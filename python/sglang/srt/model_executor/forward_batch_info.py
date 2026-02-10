@@ -78,6 +78,7 @@ from sglang.srt.runtime_context import (
     mamba_cache_chunk_size,
 )
 from sglang.srt.speculative.spec_info import SpecInputType
+from sglang.srt.true_on_policy import is_true_on_policy_enabled
 from sglang.srt.utils import (
     is_cpu,
     is_hip,
@@ -1839,7 +1840,9 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         has_multimodal_input = any(mm is not None for mm in mm_inputs)
 
         if not has_explicit_positions and (
-            rl_on_policy_target is not None or not has_multimodal_input
+            rl_on_policy_target is not None
+            or is_true_on_policy_enabled()
+            or not has_multimodal_input
         ):
             # Text-only
             positions_1d = seq_lens_int64 - 1
@@ -1936,7 +1939,11 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                     eviction_request.position_slice(extend_prefix_len, extend_seq_len),
                     dtype=torch.int64,
                 )
-            elif mm_input is None or rl_on_policy_target is not None:
+            elif (
+                mm_input is None
+                or rl_on_policy_target is not None
+                or is_true_on_policy_enabled()
+            ):
                 # text only
                 mrope_positions = (
                     torch.arange(

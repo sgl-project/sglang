@@ -71,6 +71,7 @@ def preprocessing_competes_with_the_scheduler(
     disable_fast_image_processor: bool,
     rl_on_policy_target: Optional[str],
     mm_preprocessing_device: str,
+    true_on_policy_enabled: bool = False,
 ) -> bool:
     """Whether image preprocessing contends with the serving accelerator.
 
@@ -78,7 +79,7 @@ def preprocessing_competes_with_the_scheduler(
     the same accelerator as the scheduler. A second preprocessing worker there
     adds device contention rather than CPU preprocessing parallelism.
     """
-    if _preprocessing_forced_onto_cpu(
+    if true_on_policy_enabled or _preprocessing_forced_onto_cpu(
         rl_on_policy_target=rl_on_policy_target,
         mm_preprocessing_device=mm_preprocessing_device,
     ):
@@ -124,9 +125,10 @@ def fast_image_processor_device(
     base_gpu_id: int,
     rl_on_policy_target: Optional[str],
     mm_preprocessing_device: str,
+    true_on_policy_enabled: bool = False,
 ) -> Optional[str]:
     """The device for the fast image processor, or None to leave it unset."""
-    if _preprocessing_forced_onto_cpu(
+    if true_on_policy_enabled or _preprocessing_forced_onto_cpu(
         rl_on_policy_target=rl_on_policy_target,
         mm_preprocessing_device=mm_preprocessing_device,
     ):
