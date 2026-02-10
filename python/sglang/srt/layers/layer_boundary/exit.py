@@ -72,6 +72,9 @@ from sglang.srt.runtime_context import (
     get_lora,
     get_parallel,
 )
+from sglang.srt.true_on_policy import (
+    should_disable_mlp_allreduce_fusion_for_on_policy,
+)
 
 
 def select_dp_return(
@@ -316,7 +319,8 @@ class ExitPolicy:
         if custom_can_defer is False:
             return ExitDecision(False, sum_in_reduce_scatter, complete_now)
         defer_moe_finalize = (
-            self.plan.fusions is not None
+            not should_disable_mlp_allreduce_fusion_for_on_policy()
+            and self.plan.fusions is not None
             and self.plan.fusions.can_defer_finalize(self.plan, forward_batch)
         )
         # An FFN that writes its output at a pipeline handoff completes it here.

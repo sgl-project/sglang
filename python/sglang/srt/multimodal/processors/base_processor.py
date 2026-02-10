@@ -66,6 +66,7 @@ from sglang.srt.runtime_context import (
     get_mm,
     get_serving,
 )
+from sglang.srt.true_on_policy import is_true_on_policy_enabled
 from sglang.srt.utils import envs, is_cuda_alike, logger
 from sglang.srt.utils.device import get_device_sm, is_cuda
 from sglang.srt.utils.process import kill_itself_when_parent_died
@@ -741,6 +742,7 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
             self._processor,
             disable_fast_image_processor=self.disable_fast_image_processor,
             rl_on_policy_target=get_exec().deterministic.rl_on_policy_target,
+            true_on_policy_enabled=is_true_on_policy_enabled(),
         )
 
     def _resolve_auto_mm_processor_worker_num(self) -> int:
@@ -755,6 +757,7 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
             processor,
             base_gpu_id=self.server_args.base_gpu_id,
             rl_on_policy_target=get_exec().deterministic.rl_on_policy_target,
+            true_on_policy_enabled=is_true_on_policy_enabled(),
         )
         if device == "npu":
             apply_npu_image_preprocess_patches(processor)
