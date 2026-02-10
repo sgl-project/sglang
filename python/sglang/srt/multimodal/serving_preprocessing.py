@@ -18,6 +18,7 @@ def preprocessing_competes_with_the_scheduler(
     *,
     disable_fast_image_processor: bool,
     rl_on_policy_target: Optional[str],
+    true_on_policy_enabled: bool,
 ) -> bool:
     """Whether image preprocessing contends with the serving accelerator.
 
@@ -25,7 +26,7 @@ def preprocessing_competes_with_the_scheduler(
     the same accelerator as the scheduler. A second preprocessing worker there
     adds device contention rather than CPU preprocessing parallelism.
     """
-    if _is_cpu or rl_on_policy_target is not None:
+    if _is_cpu or rl_on_policy_target is not None or true_on_policy_enabled:
         return False
     if disable_fast_image_processor:
         return False
@@ -63,10 +64,14 @@ def resolve_auto_mm_processor_worker_num(
 
 
 def fast_image_processor_device(
-    processor, *, base_gpu_id: int, rl_on_policy_target: Optional[str]
+    processor,
+    *,
+    base_gpu_id: int,
+    rl_on_policy_target: Optional[str],
+    true_on_policy_enabled: bool,
 ) -> Optional[str]:
     """The device for the fast image processor, or None to leave it unset."""
-    if _is_cpu or rl_on_policy_target is not None:
+    if _is_cpu or rl_on_policy_target is not None or true_on_policy_enabled:
         return "cpu"
     if _is_xpu:
         return "xpu"

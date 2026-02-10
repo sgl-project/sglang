@@ -259,7 +259,7 @@ RADIX_EVICTION_POLICY_CHOICES = [
     "state_cost",
 ]
 
-RL_ON_POLICY_TARGET_CHOICES = ["fsdp"]
+RL_ON_POLICY_TARGET_CHOICES = ["fsdp", "fsdp_tp"]
 
 LORA_BACKEND_CHOICES = [
     "triton",

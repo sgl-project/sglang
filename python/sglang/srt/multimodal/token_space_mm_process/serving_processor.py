@@ -25,6 +25,7 @@ from sglang.srt.multimodal.token_space_mm_process.serving_spec import (
 )
 from sglang.srt.multimodal.transport.feature_transport import MultimodalFeatureTransport
 from sglang.srt.runtime_context import get_exec, get_mm
+from sglang.srt.true_on_policy import is_true_on_policy_enabled
 from sglang.srt.utils import is_cuda_alike
 
 # MultimodalProcessorOutput token-ID field -> mm_token_expansion_params key.
@@ -92,6 +93,7 @@ class TokenSpaceSGLangProcessor:
         )
         self._disable_fast_image_processor = mm.image_processor_backend == "pil"
         self._rl_on_policy_target = get_exec().deterministic.rl_on_policy_target
+        self._true_on_policy_enabled = is_true_on_policy_enabled()
         processor_config = MultimodalProcessorConfig(
             image_processor_backend=mm.image_processor_backend,
             mm_process_config=mm.mm_process_config,
@@ -104,6 +106,7 @@ class TokenSpaceSGLangProcessor:
                     _processor,
                     disable_fast_image_processor=self._disable_fast_image_processor,
                     rl_on_policy_target=self._rl_on_policy_target,
+                    true_on_policy_enabled=self._true_on_policy_enabled,
                 ),
                 declared=None,
             ),
@@ -147,6 +150,7 @@ class TokenSpaceSGLangProcessor:
                 processor,
                 base_gpu_id=self._server_args.base_gpu_id,
                 rl_on_policy_target=self._rl_on_policy_target,
+                true_on_policy_enabled=self._true_on_policy_enabled,
             )
             if device == "npu":
                 apply_npu_image_preprocess_patches(processor)
