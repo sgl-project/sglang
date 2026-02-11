@@ -168,6 +168,7 @@ class TestCaptureRoutedIdsOnly(CustomTestCase):
                     cap.capture(layer_id=1, topk_indices=ids)
             batch = SimpleNamespace(
                 global_num_tokens_cpu=parent_sizes,
+                original_global_num_tokens_cpu=None,
                 out_cache_loc=torch.empty(parent_sizes[rank]),
             )
             return cap._get_local_slice(batch, False, None)[:, 1, 0].tolist()
