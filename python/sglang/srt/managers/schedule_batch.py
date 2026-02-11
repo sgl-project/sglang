@@ -380,8 +380,10 @@ def retract_decode(
     reqs_to_abort: List[Req] = []
     first_iter = True
     while first_iter or (not batch.check_decode_mem(selected_indices=sorted_indices)):
-        if len(sorted_indices) == 1:
-            # Always keep at least one request
+        # We should allow all requests to be retracted in decode disaggregation mode
+        # because there can be prealloc prefill requests.
+        num_minimum_reqs = 0 if get_disagg().disaggregation_mode == "decode" else 1
+        if len(sorted_indices) == num_minimum_reqs:
             break
 
         first_iter = False
