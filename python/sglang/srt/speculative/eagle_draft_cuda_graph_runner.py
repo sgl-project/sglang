@@ -707,11 +707,15 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
             forward_batch.positions,
             forward_batch.req_pool_indices,
         ]
-        if not _topk_in_place(forward_batch.spec_info, buffers):
+        max_token_id = self.model_runner.model_config.vocab_size - 1
+        if _topk_in_place(forward_batch.spec_info, buffers):
+            buffers.topk_p[:raw_bs].clamp_(0, 1)
+            buffers.topk_index[:raw_bs].clamp_(0, max_token_id)
+        else:
             copy_dsts += [buffers.topk_p[:raw_bs], buffers.topk_index[:raw_bs]]
             copy_srcs += [
-                forward_batch.spec_info.topk_p,
-                forward_batch.spec_info.topk_index,
+                forward_batch.spec_info.topk_p.clamp(0, 1),
+                forward_batch.spec_info.topk_index.clamp(0, max_token_id),
             ]
         if self.model_runner.model_config.model_is_mrope:
             if bs != raw_bs or forward_batch.mrope_positions is None:
