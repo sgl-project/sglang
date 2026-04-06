@@ -38,6 +38,7 @@ from sglang.srt.layers.quantization.base_config import (
     LinearMethodBase,
     QuantizeMethodBase,
 )
+from sglang.srt.layers.rvv_utils import _rvv_process_weight_after_loading
 from sglang.srt.layers.utils import copy_or_rebind_param
 from sglang.srt.layers.utils.common import set_weight_attrs
 from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
@@ -51,6 +52,7 @@ from sglang.srt.runtime_context import (
 )
 from sglang.srt.utils import (
     cpu_has_amx_support,
+    cpu_has_rvv_support,
     is_cpu,
     is_cuda,
     is_gfx95_supported,
@@ -60,6 +62,7 @@ from sglang.srt.utils import (
     is_npu,
     is_xpu,
     use_intel_amx_backend,
+    use_riscv_rvv_backend,
 )
 from sglang.srt.utils.custom_op import register_custom_op
 
@@ -76,8 +79,10 @@ from sglang.srt.hardware_backend.npu.quantization.moe_methods import (
 
 _is_cpu_amx_available = cpu_has_amx_support()
 _is_cuda = is_cuda()
+_is_cpu_rvv_available = cpu_has_rvv_support()
 _is_hip = is_hip()
 _is_cpu = is_cpu()
+
 _is_npu = is_npu()
 _use_aiter = envs.SGLANG_USE_AITER.get() and _is_hip
 _is_gfx95 = _is_hip and is_gfx95_supported()
@@ -1062,6 +1067,8 @@ class UnquantizedLinearMethod(LinearMethodBase):
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         if _is_cpu and _is_cpu_amx_available:
             _amx_process_weight_after_loading(layer, ["weight"])
+        elif _is_cpu and _is_cpu_rvv_available:
+            _rvv_process_weight_after_loading(layer, ["weight"])
         else:
             layer.weight.data = maybe_pad_weight_for_gfx115(layer.weight.data)
         # gfx950 only: the tiled launches are tuned there.
@@ -1114,7 +1121,7 @@ class UnquantizedLinearMethod(LinearMethodBase):
         tiled = getattr(layer, "small_m_tiled_weight", None)
         if tiled is not None and bias is None and tiled_gemm_applies(x, tiled):
             return tiled_gemm(x, tiled, *layer.weight.shape)
-        if use_intel_amx_backend(layer):
+        if use_intel_amx_backend(layer) or use_riscv_rvv_backend(layer):
             x_shapes = x.shape
             if len(x_shapes) == 3:
                 x = x.view(-1, x.shape[-1])
@@ -1122,7 +1129,7 @@ class UnquantizedLinearMethod(LinearMethodBase):
                 x,
                 layer.weight,
                 bias,
-                True,  # is_vnni
+                True,  # is_vnni / is_packed
             )
             if len(x_shapes) == 3:
                 output = output.view(x_shapes[0], x_shapes[1], -1)

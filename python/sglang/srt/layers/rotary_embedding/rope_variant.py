@@ -25,6 +25,7 @@ from sglang.srt.layers.rotary_embedding.yarn import (
 )
 from sglang.srt.utils import (
     cpu_has_amx_support,
+    cpu_has_rvv_support,
     get_device,
     is_cuda,
     is_gfx1250_supported,
@@ -37,6 +38,7 @@ _is_hip = is_hip()
 _is_npu = is_npu()
 _use_aiter_rope_gfx1250 = _use_aiter and is_gfx1250_supported()
 _is_cpu_amx_available = cpu_has_amx_support()
+_is_cpu_rvv_available = cpu_has_rvv_support()
 
 if _use_aiter_rope_gfx1250:
     import aiter
@@ -607,7 +609,7 @@ class DeepseekScalingRotaryEmbedding(RotaryEmbedding):
         offsets: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         positions = torch.add(positions, offsets) if offsets is not None else positions
-        if _is_cpu_amx_available:
+        if _is_cpu_amx_available or _is_cpu_rvv_available:
             return rotary_embedding_cpu(
                 positions, query, key, self.head_size, self.cos_sin_cache, False
             )
