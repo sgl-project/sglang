@@ -26,6 +26,7 @@ TOOL_CALL_PARSER_NAMES = [
     "k2_horizon",
     "kimi_k2",
     "kimi_k3",
+    "kimi_k2_raw_id",
     "lfm2",
     "ling3",
     "llama3",

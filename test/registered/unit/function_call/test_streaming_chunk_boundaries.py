@@ -190,6 +190,22 @@ def _dsml(block: str, invoke: str = "invoke", parameter: str = "parameter"):
     )
 
 
+_KIMI_K2 = Sample(
+    calls=_calls(
+        "<|tool_call_begin|>functions.{name}:{i}<|tool_call_argument_begin|>"
+        "{args_json}<|tool_call_end|>"
+    ),
+    prefix="<|tool_calls_section_begin|>",
+    suffix="<|tool_calls_section_end|>",
+    special_tokens=(
+        "<|tool_calls_section_begin|>",
+        "<|tool_calls_section_end|>",
+        "<|tool_call_begin|>",
+        "<|tool_call_argument_begin|>",
+        "<|tool_call_end|>",
+    ),
+)
+
 # thinkingmachines/Inkling-Small
 _INKLING = Sample(
     calls=tuple(
@@ -388,21 +404,8 @@ SAMPLES = {
             "</ifm|arg_value>",
         ),
     ),
-    "kimi_k2": Sample(
-        calls=_calls(
-            "<|tool_call_begin|>functions.{name}:{i}<|tool_call_argument_begin|>"
-            "{args_json}<|tool_call_end|>"
-        ),
-        prefix="<|tool_calls_section_begin|>",
-        suffix="<|tool_calls_section_end|>",
-        special_tokens=(
-            "<|tool_calls_section_begin|>",
-            "<|tool_calls_section_end|>",
-            "<|tool_call_begin|>",
-            "<|tool_call_argument_begin|>",
-            "<|tool_call_end|>",
-        ),
-    ),
+    "kimi_k2": _KIMI_K2,
+    "kimi_k2_raw_id": _KIMI_K2,
     "kimi_k3": Sample(
         calls=tuple(
             f'<|open|>call tool="{name}" index="{i}"<|sep|>'
