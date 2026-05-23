@@ -78,7 +78,15 @@ def build_model(*, width=32, intermediate=64, wrapped=False):
     shared = InklingSharedFusedMoE(
         2, width, intermediate, 0, "llm.layers.0.mlp.shared_experts", None, True
     )
-    block.mlp.experts = BaseLayerWithLoRA(routed, Mock()) if wrapped else routed
+    if wrapped:
+        experts = BaseLayerWithLoRA(routed, Mock())
+        # FusedMoEWithLoRA exposes the owner partitions the expert loaders read.
+        experts.moe_tp_rank = routed.moe_tp_rank
+        experts.moe_ep_size = routed.moe_ep_size
+        experts.moe_ep_rank = routed.moe_ep_rank
+    else:
+        experts = routed
+    block.mlp.experts = experts
     block.mlp.shared_experts = shared
     model.llm.layers = nn.ModuleList([block])
     return model, routed, shared
@@ -137,14 +145,9 @@ def load_per_expert(model, routed, *, changed=False, contiguous=False, offset=0)
         else torch.stack((gate, up), dim=2).flatten(1, 2)
     )
     expected_w2 = torch.stack(downs)
-    suffix = (
-        ".base_layer"
-        if isinstance(model.llm.layers[0].mlp.experts, BaseLayerWithLoRA)
-        else ""
-    )
     assert loaded == {
-        f"llm.layers.0.mlp.experts{suffix}.w13_weight",
-        f"llm.layers.0.mlp.experts{suffix}.w2_weight",
+        "llm.layers.0.mlp.experts.w13_weight",
+        "llm.layers.0.mlp.experts.w2_weight",
     }
     torch.testing.assert_close(routed.w13_weight, expected_w13, rtol=0, atol=0)
     torch.testing.assert_close(routed.w2_weight, expected_w2, rtol=0, atol=0)

@@ -241,6 +241,7 @@ class TestLayerRunnerBackendResolution(CustomTestCase):
         from sglang.srt.lora.moe.runner import MoeLoraRunner
 
         base_layer = SimpleNamespace(
+            named_parameters=lambda recurse=True: iter(()),
             quant_method=mock.MagicMock(),
             moe_runner_config=MoeRunnerConfig(
                 num_experts=8,
