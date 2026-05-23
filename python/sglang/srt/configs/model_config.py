@@ -786,7 +786,7 @@ def dsa_shared_kv_providers(config: PretrainedConfig) -> set[int]:
 
 
 def get_dsa_index_n_heads(config: PretrainedConfig) -> int:
-    assert is_deepseek_dsa(config)
+    assert is_deepseek_dsa(config) or uses_compressed_kv_attention(config)
     return get_dsa_config(config).index_n_heads
 
 
