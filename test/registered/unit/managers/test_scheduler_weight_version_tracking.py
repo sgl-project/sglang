@@ -202,7 +202,7 @@ class _WeightUpdaterManagerTestBase(CustomTestCase):
             tp_worker=SimpleNamespace(
                 model_runner=target,
                 weight_update_runners=lambda: [("target", target)],
-                deserialize_own_rank=lambda payloads: [],
+                deserialize_own_rank=lambda payloads: [("weight", torch.tensor([1.0]))],
             ),
             draft_worker=(
                 None
@@ -254,12 +254,51 @@ class TestRecordWeightVersionAfterUpdate(_WeightUpdaterManagerTestBase):
         output = manager.update_weights_from_distributed(_request())
 
         self.assertTrue(output.success)
-        self.assertEqual(self.recorded, ["v2"])
+        self.assertEqual(self.recorded, [])
         output = manager.end_weight_update(EndWeightUpdateReqInput())
 
         self.assertTrue(output.success)
         self.assertEqual(self.recorded, ["v2"])
 
+    def test_failed_distributed_update_does_not_record_the_version(self):
+        """A failed distributed refit leaves the version alone, exactly like the disk path."""
+        output = self._manager(
+            _runner((False, "boom"))
+        ).update_weights_from_distributed(_request())
+
+        self.assertFalse(output.success)
+        self.assertEqual(self.recorded, [])
+
+    def test_successful_tensor_update_records_the_version(self):
+        """The tensor refit records the version once the load reports success."""
+        updater = self._manager(_runner())
+        output = updater.update_weights_from_tensor(_request())
+
+        self.assertTrue(output.success)
+        self.assertEqual(self.recorded, [])
+        with patch("torch.distributed.barrier"):
+            output = updater.end_weight_update(EndWeightUpdateReqInput())
+
+        self.assertTrue(output.success)
+        self.assertEqual(self.recorded, ["v2"])
+
+    def test_successful_ipc_update_records_the_version(self):
+        """The checkpoint-engine IPC refit records the version like every other path."""
+        output = self._manager(_runner(), session=False).update_weights_from_ipc(
+            _request()
+        )
+
+        self.assertTrue(output.success)
+        self.assertEqual(self.recorded, ["v2"])
+
+    def test_failed_ipc_update_does_not_record_the_version(self):
+        """The IPC path branches on success separately from the cache flush, so failure must record nothing."""
+        output = self._manager(
+            _runner((False, "boom")), session=False
+        ).update_weights_from_ipc(_request())
+
+        self.assertFalse(output.success)
+        self.assertEqual(self.recorded, [])
 
 class TestWeightUpdateSession(_WeightUpdaterManagerTestBase):
     def test_rejects_all_runners_before_restoring_any_derived_weights(self):
@@ -445,8 +484,10 @@ class TestPluginWeightUpdate(_WeightUpdaterManagerTestBase):
         draft.weight_updater.load_weights_from_distributed.assert_called_once_with(
             weights
         )
-        self.assertEqual(self.recorded, ["3"])
+        self.assertEqual(self.recorded, [])
         self.assertEqual(len(self.flushes), 1)
+        manager.end_weight_update(EndWeightUpdateReqInput())
+        self.assertEqual(self.recorded, ["3"])
 
     def test_end_runs_post_load_only_after_writes_that_bypassed_load_weights(self):
         """A transport that writes parameters itself returns no tensors, like p2p peer writes."""

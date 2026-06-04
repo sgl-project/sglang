@@ -118,6 +118,10 @@ PYTHON_ONLY_REQUEST_FIELDS: dict[str, tuple[RustServer, str]] = {
         RustServer.IGNORED_BY_DESIGN,
         "Turns off Python's per-request metrics; the output is the same.",
     ),
+    "lora_backfill_paths": (
+        RustServer.IGNORED_BY_DESIGN,
+        "Only used under --enable-lora, which Rust refuses at startup.",
+    ),
     "lora_id": (
         RustServer.IGNORED_BY_DESIGN,
         "Set at admission from `lora_path`; without one, a client's id only "
