@@ -52,6 +52,7 @@
   "/plugin_weight_update": "admin_force",
   "/ready": "normal",
   "/redoc": "normal",
+  "/register_lora_adapter": "admin_force",
   "/release_memory_occupation": "admin_force",
   "/remote_instance_transfer_engine_info": "admin_optional",
   "/remove_external_corpus": "admin_force",

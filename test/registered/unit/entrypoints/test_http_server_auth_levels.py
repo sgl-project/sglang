@@ -9,13 +9,15 @@ register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 
 # Declared routes neither imported app has: the dumper's (registered under
 # DUMPER_SERVER_PORT=reuse), the metrics mount (added at launch) and the Rust
-# server's routes under it, and the Rust server's relay.
+# server's routes under it, the Rust server's relay, and the Rust server's
+# from-tensors LoRA load, which sglang-miles drops from the Python server.
 SERVED_ELSEWHERE = {
     "/dumper/{method}",
     "/metrics",
     "/metrics/",
     "/metrics/{path:path}",
     "/internal/peer",
+    "/load_lora_adapter_from_tensors",
 }
 
 

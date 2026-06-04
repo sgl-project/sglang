@@ -893,6 +893,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         self.is_pause_cond = asyncio.Condition()
         # Future for awaiting pause/continue broadcast confirmation
         self._pause_continue_future: Optional[asyncio.Future] = None
+        self._weight_update_session_open = False
+        # A staged session (adapter-only, deferred publications pending) runs
+        # under the reader lock, concurrent with generation.
+        self._weight_update_staged_session = False
+        self._weight_update_pending_version: Optional[str] = None
 
     def init_lora(self):
         # LoRA
@@ -914,6 +919,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         if get_lora().lora_paths is not None:
             for lora_ref in get_lora().lora_paths:
                 self.lora_ref_cache[lora_ref.lora_name] = lora_ref
+        # defer_publish registrations: zeroed identities on the backends, names
+        # unservable until end_weight_update commits their session
+        self._pending_lora_publications: Dict[str, LoRARef] = {}
 
     def init_disaggregation(self, *, start_pd_bootstrap_service: bool = True):
         # PD Disaggregation
@@ -2219,6 +2227,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             return None
         if not (self.enable_lora and state.obj.lora_path):
             return None
+        # A failure before the LoRA acquire leaves lora_id unset: no lease to release.
+        if state.obj.lora_id is None:
+            return None
         state.lora_released = True
         task = asyncio.create_task(self.lora_registry.release(state.obj.lora_id))
         self._lora_release_tasks.add(task)
@@ -2544,20 +2555,27 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 return_exceptions=True,
             )
 
-    def abort_request(self, rid: str = "", abort_all: bool = False):
+    def abort_request(
+        self, rid: str = "", abort_all: bool = False, prefix: bool = False
+    ):
         # Empty rid would startswith-match every request on the scheduler.
         if not abort_all and not rid:
             logger.warning("Ignore abort_request with empty rid and abort_all=False")
             return
         state = None if abort_all else self.rid_to_state.get(rid)
         if not abort_all:
-            if state is not None:
+            if prefix:
+                if get_serving().tokenizer_worker_num == 1 and not any(
+                    r.startswith(rid) for r in self.rid_to_state
+                ):
+                    return
+            elif state is not None:
                 if state.abort_sent:
                     return
                 state.abort_sent = True
             elif get_serving().tokenizer_worker_num == 1:
                 return
-        req = AbortReq(rid=rid, abort_all=abort_all)
+        req = AbortReq(rid=rid, abort_all=abort_all, prefix=prefix)
         try:
             self._dispatch_to_scheduler(req)
         except BaseException:
@@ -2569,6 +2587,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             # rest, except those a pause holds, so they are not dispatched.
             for pending in self.rid_to_state.values():
                 if not pending.dispatched and not pending.waiting_at_pause_gate:
+                    pending.abort_sent = True
+        elif prefix:
+            # Likewise for the matching requests the scheduler has not received.
+            for pending_rid, pending in self.rid_to_state.items():
+                if not pending.dispatched and pending_rid.startswith(rid):
                     pending.abort_sent = True
         if self.enable_metrics:
             # TODO: also use custom_labels from the request
@@ -4074,18 +4097,40 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         unregistered_loras = await self.lora_registry.get_unregistered_loras(
             unique_lora_paths
         )
+        backfill_paths = obj.lora_backfill_paths or {}
         for lora_path in unregistered_loras:
             if lora_path is None:
                 continue
 
-            if lora_path not in self.lora_ref_cache:
+            if lora_path in self._pending_lora_publications:
+                # a staged session is streaming this name; a disk load now would give it two identities
                 raise ValueError(
-                    f"Got LoRA adapter that has never been loaded: {lora_path}\n"
-                    f"All loaded adapters: {self.lora_ref_cache.keys()}."
+                    f"LoRA adapter '{lora_path}' is awaiting publication and "
+                    "cannot be served or backfilled yet."
                 )
+            if lora_path not in self.lora_ref_cache:
+                # a request-carried path lets a fresh or restarted engine serve any published version
+                if lora_path in backfill_paths:
+                    self.lora_ref_cache[lora_path] = LoRARef(
+                        lora_name=lora_path,
+                        lora_path=backfill_paths[lora_path],
+                        pinned=False,
+                    )
+                else:
+                    raise ValueError(
+                        f"Got LoRA adapter that has never been loaded: {lora_path}\n"
+                        f"All loaded adapters: {self.lora_ref_cache.keys()}."
+                    )
 
-            logger.info(f"Reloading evicted adapter: {lora_path}")
             new_lora_ref = self.lora_ref_cache[lora_path]
+            if not new_lora_ref.reloadable:
+                raise ValueError(
+                    f"LoRA adapter '{lora_path}' was loaded over the wire "
+                    f"(lora_path={new_lora_ref.lora_path!r}) and has no disk "
+                    "artifact to reload from; it must be re-pushed by the "
+                    "trainer instead of implicitly reloaded."
+                )
+            logger.info(f"Reloading evicted adapter: {lora_path}")
             load_result = await self.load_lora_adapter(
                 LoadLoRAAdapterReqInput(
                     lora_name=new_lora_ref.lora_name,

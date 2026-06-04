@@ -28,9 +28,9 @@ maybe_stub_sgl_kernel()
 
 from sglang.srt.lora.lora_registry import LoRARegistry
 from sglang.srt.managers.io_struct import (
-    LoadLoRAAdapterFromTensorsReqInput,
     LoadLoRAAdapterReqInput,
     LoRAUpdateOutput,
+    RegisterLoRAAdapterReqInput,
     UnloadLoRAAdapterReqInput,
 )
 from sglang.srt.managers.scheduler import Scheduler
@@ -62,7 +62,7 @@ class _Ranks:
             self.unloaded.append(obj.lora_name)
             self.unloaded_ids.append(obj.lora_id)
         else:
-            self.adapters[obj.lora_name] = getattr(obj, "lora_path", "__tensor__")
+            self.adapters[obj.lora_name] = obj.lora_path
         return [LoRAUpdateOutput(success=True, loaded_adapters=dict(self.adapters))]
 
 
@@ -73,19 +73,17 @@ def _manager(ranks):
     manager.lora_registry = LoRARegistry([])
     manager.pending_lora_unloads = {}
     manager.lora_ref_cache = {}
+    manager._pending_lora_publications = {}
     manager.update_lora_adapter_communicator = ranks
     return manager
 
 
-async def _load(manager, name, from_tensors, pinned=False):
-    if from_tensors:
-        request = LoadLoRAAdapterFromTensorsReqInput(
-            lora_name=name,
-            config_dict={},
-            serialized_named_tensors=[b""],
-            pinned=pinned,
+async def _load(manager, name, registered, pinned=False):
+    if registered:
+        request = RegisterLoRAAdapterReqInput(
+            lora_name=name, config_dict={}, lora_path=f"/{name}", pinned=pinned
         )
-        return await manager.load_lora_adapter_from_tensors(request)
+        return await manager.register_lora_adapter(request)
     request = LoadLoRAAdapterReqInput(
         lora_name=name, lora_path=f"/{name}", pinned=pinned
     )
@@ -97,16 +95,16 @@ class TestLoRALRUUnload(CustomTestCase):
         with get_context().override_server_args(
             enable_lora=True, dp_size=1, max_loaded_loras=MAX_LOADED_LORAS
         ):
-            for from_tensors in (False, True):
-                with self.subTest(from_tensors=from_tensors):
-                    asyncio.run(scenario(from_tensors))
+            for registered in (False, True):
+                with self.subTest(registered=registered):
+                    asyncio.run(scenario(registered))
 
     def test_least_recently_used_adapter_is_unloaded(self):
-        async def scenario(from_tensors):
+        async def scenario(registered):
             ranks = _Ranks()
             manager = _manager(ranks)
             for name in ("a", "b"):
-                self.assertTrue((await _load(manager, name, from_tensors)).success)
+                self.assertTrue((await _load(manager, name, registered)).success)
             # At the limit, not over it: nothing is unloaded yet.
             self.assertEqual(ranks.unloaded, [])
             # A request on "a" makes "b" the least recently used adapter.
@@ -114,7 +112,7 @@ class TestLoRALRUUnload(CustomTestCase):
                 await manager.lora_registry.acquire("a")
             )
 
-            result = await _load(manager, "c", from_tensors)
+            result = await _load(manager, "c", registered)
 
             self.assertTrue(result.success, result.error_message)
             self.assertEqual(ranks.unloaded, ["b"])
@@ -125,15 +123,15 @@ class TestLoRALRUUnload(CustomTestCase):
         self._run(scenario)
 
     def test_pinned_adapter_is_skipped(self):
-        async def scenario(from_tensors):
+        async def scenario(registered):
             ranks = _Ranks()
             manager = _manager(ranks)
             self.assertTrue(
-                (await _load(manager, "a", from_tensors, pinned=True)).success
+                (await _load(manager, "a", registered, pinned=True)).success
             )
-            self.assertTrue((await _load(manager, "b", from_tensors)).success)
+            self.assertTrue((await _load(manager, "b", registered)).success)
 
-            result = await _load(manager, "c", from_tensors)
+            result = await _load(manager, "c", registered)
 
             self.assertTrue(result.success, result.error_message)
             self.assertEqual(ranks.unloaded, ["b"])
@@ -145,11 +143,11 @@ class TestLoRALRUUnload(CustomTestCase):
         """The unload parks until the last request holding the adapter releases
         it, then sends the ranks the ID those requests acquired."""
 
-        async def scenario(from_tensors):
+        async def scenario(registered):
             ranks = _Ranks()
             manager = _manager(ranks)
             registry = manager.lora_registry
-            self.assertTrue((await _load(manager, "a", from_tensors)).success)
+            self.assertTrue((await _load(manager, "a", registered)).success)
             # Two requests hold "a".
             lora_id = await registry.acquire("a")
             self.assertEqual(await registry.acquire("a"), lora_id)
@@ -214,6 +212,7 @@ class TestSchedulerLoRAUnload(CustomTestCase):
         scheduler.tp_worker.unload_lora_adapter.side_effect = lambda req: events.append(
             ("unload", req)
         )
+        scheduler.weight_updater = Mock()
         request = UnloadLoRAAdapterReqInput(lora_name="a", lora_id="a-id")
 
         scheduler.unload_lora_adapter(request)

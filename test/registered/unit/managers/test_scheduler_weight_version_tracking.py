@@ -318,7 +318,7 @@ class _WeightUpdaterManagerTestBase(CustomTestCase):
             tp_worker=SimpleNamespace(
                 model_runner=target,
                 weight_update_runners=lambda: [("target", target)],
-                deserialize_own_rank=lambda payloads: [],
+                deserialize_own_rank=lambda payloads: [("weight", torch.tensor([1.0]))],
             ),
             draft_worker=(
                 None
@@ -381,7 +381,7 @@ class TestRecordWeightVersionAfterUpdate(_WeightUpdaterManagerTestBase):
         output = manager.update_weights_from_distributed(_request())
 
         self.assertTrue(output.success)
-        self.assertEqual(self.recorded, ["v2"])
+        self.assertEqual(self.recorded, [])
         output = manager.end_weight_update(EndWeightUpdateReqInput())
 
         self.assertTrue(output.success)
@@ -402,7 +402,7 @@ class TestRecordWeightVersionAfterUpdate(_WeightUpdaterManagerTestBase):
         output = updater.update_weights_from_tensor(_request())
 
         self.assertTrue(output.success)
-        self.assertEqual(self.recorded, ["v2"])
+        self.assertEqual(self.recorded, [])
         with patch("torch.distributed.barrier"):
             output = updater.end_weight_update(EndWeightUpdateReqInput())
 
@@ -602,8 +602,10 @@ class TestPluginWeightUpdate(_WeightUpdaterManagerTestBase):
         draft.weight_updater.load_weights_from_distributed.assert_called_once_with(
             weights
         )
-        self.assertEqual(self.recorded, ["3"])
+        self.assertEqual(self.recorded, [])
         self.assertEqual(len(self.flushes), 1)
+        manager.end_weight_update(EndWeightUpdateReqInput())
+        self.assertEqual(self.recorded, ["3"])
 
     def test_end_runs_post_load_only_after_writes_that_bypassed_load_weights(self):
         """A transport that writes parameters itself returns no tensors, like p2p peer writes."""
