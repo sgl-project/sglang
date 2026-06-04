@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import logging
 import time
 import traceback
@@ -67,6 +68,7 @@ from sglang.srt.managers.scheduler_components.request_list import (
     assert_empty,
 )
 from sglang.srt.model_executor.model_runner_components.weight_updater import (
+    LocalSerializedTensor,
     unwrap_local_serialized_tensors,
 )
 from sglang.srt.model_executor.runner_utils.pool import (
@@ -74,7 +76,8 @@ from sglang.srt.model_executor.runner_utils.pool import (
 )
 from sglang.srt.model_executor.weight_checker import overall_checksum
 from sglang.srt.platforms import current_platform
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_model, get_parallel
+from sglang.srt.weight_sync.tensor_bucket import FlattenedTensorBucket
 from sglang.srt.weight_cache.utils import assert_weight_cache_inactive
 
 if TYPE_CHECKING:
@@ -84,6 +87,30 @@ logger = logging.getLogger(__name__)
 
 # The SchedulerWeightUpdaterManager methods Engine.collective_rpc may call.
 RPC_METHODS = ("save_remote_model", "save_sharded_model")
+
+
+def _split_lora_named_tensors(named_tensors):
+    """Partition a weight-update payload on the ``{lora_name}:`` prefix.
+
+    The prefix is unconditional on streamed adapter tensors (it is both the
+    routing discriminator and the stash grouping key), so a lora_A/lora_B
+    tensor without one is a sender bug, not base data."""
+    base_tensors, lora_tensors = [], []
+    for name, tensor in named_tensors:
+        if ":" in name:
+            lora_tensors.append((name, tensor))
+        else:
+            assert ".lora_A." not in name and ".lora_B." not in name, (
+                f"LoRA tensor {name!r} arrived without a '{{lora_name}}:' prefix"
+            )
+            base_tensors.append((name, tensor))
+    return base_tensors, lora_tensors
+
+
+def _sha256_tensor(tensor: torch.Tensor) -> str:
+    return hashlib.sha256(
+        tensor.detach().cpu().contiguous().flatten().view(torch.uint8).numpy().tobytes()
+    ).hexdigest()
 
 
 def _merge_checksum_payloads(role_payloads: List[Tuple[str, Dict]]) -> Dict:
@@ -130,6 +157,8 @@ class _WeightUpdateSession(msgspec.Struct, frozen=True):
     # recorded at begin so end finalizes the same runners
     selector: str
     loaded_weights: bool = False
+    sync_base: bool = True
+    pending_version: Optional[str] = None
 
 
 @dataclass(kw_only=True, slots=True)
@@ -146,6 +175,8 @@ class SchedulerWeightUpdaterManager:
     # replicated on every TP rank, so a rejected call returns on all ranks before any barrier
     _session: Optional[_WeightUpdateSession] = None
     _plugin_state: Dict[str, Any] = field(default_factory=dict)
+    _lora_stash: Dict[str, Dict[str, torch.Tensor]] = field(default_factory=dict)
+    _lora_applied_names: Dict[str, frozenset] = field(default_factory=dict)
     tp_cpu_group: Any = field(init=False)
 
     def __post_init__(self) -> None:
@@ -192,6 +223,12 @@ class SchedulerWeightUpdaterManager:
             refresh()
 
     def record_weight_version_after_update(self, weight_version: Optional[str]) -> None:
+        if self._session is not None:
+            if weight_version is not None:
+                self._session = msgspec.structs.replace(
+                    self._session, pending_version=weight_version
+                )
+            return
         self.scheduler.record_weight_version_change(new_version=weight_version)
 
     def update_weights_from_disk(self, recv_req: UpdateWeightFromDiskReqInput):
@@ -316,17 +353,26 @@ class SchedulerWeightUpdaterManager:
                     group_name=recv_req.group_name,
                     load_format=recv_req.load_format,
                 )
+                base_tensors, lora_tensors = _split_lora_named_tensors(weights)
+                if base_tensors:
+                    assert self._session.sync_base, (
+                        "base tensors arrived in a sync_base=False weight-update session"
+                    )
+                self._stash_lora_tensors(lora_tensors)
             except Exception as e:
                 success, message = False, f"Failed to receive weights: {e}"
                 logger.error(message)
             else:
-                success, message = self._load_into_selected_runners(
-                    weights, recv_req.selector
-                )
+                success, message = True, "Succeeded to update parameter online."
+                if base_tensors:
+                    success, message = self._load_into_selected_runners(
+                        base_tensors, recv_req.selector
+                    )
             if success:
-                self._session = msgspec.structs.replace(
-                    self._session, loaded_weights=True
-                )
+                if base_tensors:
+                    self._session = msgspec.structs.replace(
+                        self._session, loaded_weights=True
+                    )
                 self.record_weight_version_after_update(recv_req.weight_version)
                 success, message = self.flush_cache_after_weight_update(
                     recv_req, success, message
@@ -379,20 +425,41 @@ class SchedulerWeightUpdaterManager:
                     )
                 except ValueError as e:
                     success, message = False, str(e)
-            if success:
-                for _, runner in runners:
-                    success, message = runner.weight_updater.update_weights_from_tensor(
-                        named_tensors=named_tensors,
-                        load_format=recv_req.load_format,
+            if success and runners:
+                load_format = recv_req.load_format
+                if load_format == "flattened_bucket":
+                    # Names live inside the bucket metadata, so the LoRA split must
+                    # run on the reconstructed tensors. A pure-base bucket keeps the
+                    # original payload and format (no behavior change).
+                    reconstructed = FlattenedTensorBucket(
+                        flattened_tensor=named_tensors["flattened_tensor"],
+                        metadata=named_tensors["metadata"],
+                    ).reconstruct_tensors()
+                    base_tensors, lora_tensors = _split_lora_named_tensors(reconstructed)
+                    if lora_tensors:
+                        named_tensors, load_format = base_tensors, None
+                else:
+                    base_tensors, lora_tensors = _split_lora_named_tensors(named_tensors)
+                    named_tensors = base_tensors
+                self._stash_lora_tensors(lora_tensors, copy_tensors=True)
+                success, message = True, "Success"
+                if base_tensors:
+                    assert self._session.sync_base, (
+                        "base tensors arrived in a sync_base=False weight-update session"
                     )
-                    if not success:
-                        break
-            # Dropped before the flush, so torch_empty_cache can return their blocks.
+                    for _, runner in runners:
+                        success, message = runner.weight_updater.update_weights_from_tensor(
+                            named_tensors=named_tensors,
+                            load_format=load_format,
+                        )
+                        if not success:
+                            break
+                    if success:
+                        self._session = msgspec.structs.replace(
+                            self._session, loaded_weights=True
+                        )
             del named_tensors
             if success:
-                self._session = msgspec.structs.replace(
-                    self._session, loaded_weights=True
-                )
                 self.record_weight_version_after_update(recv_req.weight_version)
                 success, message = self.flush_cache_after_weight_update(
                     recv_req, success, message
@@ -442,12 +509,18 @@ class SchedulerWeightUpdaterManager:
                 message="a weight-update session is already open; "
                 "call end_weight_update() first",
             )
-        if error := self._weight_update_error("begin_weight_update", recv_req.selector):
-            return BeginWeightUpdateReqOutput(success=False, message=error)
+        if recv_req.sync_base:
+            if error := self._weight_update_error("begin_weight_update", recv_req.selector):
+                return BeginWeightUpdateReqOutput(success=False, message=error)
+        runners = self._select_runners(recv_req.selector)
+        self._lora_stash = {}
         self.scheduler.wait_for_launched_forward()
-        for _, runner in self._select_runners(recv_req.selector):
-            runner.weight_updater.begin_weight_update()
-        self._session = _WeightUpdateSession(selector=recv_req.selector)
+        if recv_req.sync_base:
+            for _, runner in runners:
+                runner.weight_updater.begin_weight_update()
+        self._session = _WeightUpdateSession(
+            selector=recv_req.selector, sync_base=recv_req.sync_base
+        )
         control_request_barrier()
         return BeginWeightUpdateReqOutput(success=True, message="Success")
 
@@ -458,27 +531,101 @@ class SchedulerWeightUpdaterManager:
                 success=False,
                 message="no weight-update session is open; call begin_weight_update() first",
             )
-        run_post_load = not self._session.loaded_weights
         self.scheduler.wait_for_launched_forward()
         errors = []
-        for role, runner in self._select_runners(self._session.selector):
-            error = runner.weight_updater.end_weight_update(run_post_load=run_post_load)
-            if error is not None:
-                errors.append(f"{role}: {error}")
+        if self._session.sync_base:
+            run_post_load = not self._session.loaded_weights
+            for role, runner in self._select_runners(self._session.selector):
+                error = runner.weight_updater.end_weight_update(run_post_load=run_post_load)
+                if error is not None:
+                    errors.append(f"{role}: {error}")
+        if recv_req.abort or errors:
+            self._lora_stash = {}
+        else:
+            success, message = self._apply_lora_stash(recv_req.expected_lora_checksums)
+            if not success:
+                errors.append(message)
+        pending_version = self._session.pending_version
         self._session = None
         # Session writes (tensor, distributed, plugin) all land before this point.
         self._refresh_draft_weight_copies()
         error = " | ".join(errors) or None
-        if error is not None:
-            logger.error(error)
-        # each group's replying rank must carry the outcome of every rank in its group
-        group_errors = [
-            e for e in control_request_all_gather_object(error) if e is not None
-        ]
+        group_errors = [e for e in control_request_all_gather_object(error) if e is not None]
+        if not group_errors and not recv_req.abort:
+            self.record_weight_version_after_update(pending_version)
         return EndWeightUpdateReqOutput(
             success=not group_errors,
             message=" | ".join(dict.fromkeys(group_errors)) or "Success",
         )
+
+    def forget_lora_adapter(self, lora_name: str) -> None:
+        """Drop the partial-stream guard entry: a re-registered or unloaded name
+        is a new adapter identity and may stream a different tensor set."""
+        self._lora_applied_names.pop(lora_name, None)
+
+    def _stash_lora_tensors(self, lora_tensors, *, copy_tensors: bool = False) -> None:
+        copied_devices = set()
+        for prefixed_name, tensor in lora_tensors:
+            lora_name, hf_key = prefixed_name.split(":", 1)
+            if isinstance(tensor, LocalSerializedTensor):
+                tensor = tensor.get(get_parallel().tp_rank)
+            assert isinstance(tensor, torch.Tensor), (
+                f"streamed LoRA tensor {prefixed_name!r} must arrive as a plain tensor"
+            )
+            if copy_tensors:
+                # the stash outlives this RPC, but an IPC sender may reuse the bucket once it replies
+                tensor = tensor.clone()
+                if tensor.is_cuda:
+                    copied_devices.add(tensor.device)
+            self._lora_stash.setdefault(lora_name, {})[hf_key] = tensor
+        for device in copied_devices:
+            torch.cuda.current_stream(device).synchronize()
+
+    def _apply_lora_stash(
+        self, expected_checksums: Optional[Dict[str, Dict[str, str]]]
+    ) -> Tuple[bool, str]:
+        """Hand each streamed adapter to the LoRA manager's whole-adapter entry
+        point (config from registration, upsert in place), then clear the stash."""
+        if expected_checksums is not None and set(expected_checksums) != set(
+            self._lora_stash
+        ):
+            return False, (
+                f"[LORA-CHECK] streamed adapters {sorted(self._lora_stash)} do not "
+                f"match the expected manifest {sorted(expected_checksums)}"
+            )
+        if not self._lora_stash:
+            return True, "Success"
+        # The attribute only exists when LoRA is enabled at server start.
+        lora_manager = getattr(self.tp_worker.model_runner, "lora_manager", None)
+        if lora_manager is None:
+            return False, "streamed LoRA tensors require --enable-lora"
+        for lora_name in sorted(self._lora_stash):
+            tensors = self._lora_stash[lora_name]
+            names = frozenset(tensors)
+            if expected_checksums is not None:
+                expected = expected_checksums[lora_name]
+                if set(expected) != set(tensors):
+                    return False, (
+                        f"[LORA-CHECK] adapter {lora_name!r}: streamed tensor names "
+                        f"do not match the expected manifest"
+                    )
+                for name in sorted(tensors):
+                    if _sha256_tensor(tensors[name]) != expected[name]:
+                        return False, (
+                            f"[LORA-CHECK] adapter {lora_name!r}: checksum mismatch for {name!r}"
+                        )
+            prev = self._lora_applied_names.get(lora_name)
+            if prev is not None and prev != names:
+                return False, (
+                    f"streamed adapter {lora_name!r} arrived with a different tensor "
+                    f"set than its previous sync (partial stream?)"
+                )
+            result = lora_manager.apply_streamed_adapter(lora_name, tensors)
+            if not result.success:
+                return False, result.error_message
+            self._lora_applied_names[lora_name] = names
+        self._lora_stash = {}
+        return True, "Success"
 
     def plugin_weight_update(self, recv_req: PluginWeightUpdateReqInput):
         """Receive weights through a platform transport, then load them as update_weights_from_distributed does."""
