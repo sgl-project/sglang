@@ -1917,6 +1917,8 @@ class Envs:
 
     # ===================================================================
     # Speculative decoding
+    # Log NGRAM precompute hit-rate stats every N forward steps; <=0 disables.
+    SGLANG_LOG_NGRAM_PRECOMPUTE_STATS_INTERVAL = EnvInt(0)
     # ===================================================================
     SGLANG_ENABLE_OVERLAP_PLAN_STREAM = EnvBool(False)
     # Experimental: allow pipeline parallelism x speculative decoding
