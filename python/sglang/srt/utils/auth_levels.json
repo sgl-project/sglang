@@ -51,6 +51,7 @@
   "/pd_role_switch": "admin_force",
   "/ping": "normal",
   "/plugin_weight_update": "admin_force",
+  "/pull_weights": "admin_force",
   "/ready": "normal",
   "/redoc": "normal",
   "/register_lora_adapter": "admin_force",
