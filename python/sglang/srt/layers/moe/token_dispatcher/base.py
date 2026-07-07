@@ -33,6 +33,10 @@ if TYPE_CHECKING:
         DeepEPv2DispatchOutput,
         FlashinferCombineInput,
         FlashinferDispatchOutput,
+        MSCCLPPCombineInput,
+        MSCCLPPDispatchOutput,
+        MSCCLPPLLCombineInput,
+        MSCCLPPLLDispatchOutput,
         StandardCombineInput,
         StandardDispatchOutput,
     )
@@ -162,6 +166,18 @@ class DispatchOutputChecker:
     ) -> TypeGuard[DeepEPv2DispatchOutput]:
         return dispatch_output.format.is_deepep_v2()
 
+    @staticmethod
+    def format_is_mscclpp(
+        dispatch_output: DispatchOutput,
+    ) -> TypeGuard[MSCCLPPDispatchOutput]:
+        return dispatch_output.format.is_mscclpp()
+
+    @staticmethod
+    def format_is_mscclpp_ll(
+        dispatch_output: DispatchOutput,
+    ) -> TypeGuard[MSCCLPPLLDispatchOutput]:
+        return dispatch_output.format.is_mscclpp_ll()
+
 
 class DispatchOutputFormat(Enum):
     STANDARD = "standard"
@@ -170,6 +186,8 @@ class DispatchOutputFormat(Enum):
     FLASHINFER = "flashinfer"
     DEEPEP_V2 = "deepep_v2"
     ASCEND_OPS = "ascend_ops"
+    MSCCLPP = "mscclpp"
+    MSCCLPP_LL = "mscclpp_ll"
 
     def is_standard(self) -> bool:
         return self == DispatchOutputFormat.STANDARD
@@ -194,6 +212,12 @@ class DispatchOutputFormat(Enum):
 
     def is_deepep_v2(self) -> bool:
         return self == DispatchOutputFormat.DEEPEP_V2
+
+    def is_mscclpp(self) -> bool:
+        return self == DispatchOutputFormat.MSCCLPP
+
+    def is_mscclpp_ll(self) -> bool:
+        return self == DispatchOutputFormat.MSCCLPP_LL
 
 
 @runtime_checkable
@@ -265,6 +289,18 @@ class CombineInputChecker:
     ) -> TypeGuard[DeepEPv2CombineInput]:
         return combine_input.format == CombineInputFormat.DEEPEP_V2
 
+    @staticmethod
+    def format_is_mscclpp(
+        combine_input: CombineInput,
+    ) -> TypeGuard[MSCCLPPCombineInput]:
+        return combine_input.format == CombineInputFormat.MSCCLPP
+
+    @staticmethod
+    def format_is_mscclpp_ll(
+        combine_input: CombineInput,
+    ) -> TypeGuard[MSCCLPPLLCombineInput]:
+        return combine_input.format == CombineInputFormat.MSCCLPP_LL
+
 
 class CombineInputFormat(Enum):
     STANDARD = "standard"
@@ -273,6 +309,8 @@ class CombineInputFormat(Enum):
     FLASHINFER = "flashinfer"
     DEEPEP_V2 = "deepep_v2"
     ASCEND_OPS = "ascend_ops"
+    MSCCLPP = "mscclpp"
+    MSCCLPP_LL = "mscclpp_ll"
 
 
 class RoutewiseLayout(Enum):

@@ -59,6 +59,7 @@ class MoeA2ABackend(Enum):
     PPLX = "pplx"
     FLASHINFER_MEGAMOE = "flashinfer_megamoe"
     CUSTOMIZED = "customized"
+    MSCCLPP = "mscclpp"
 
     @classmethod
     def _missing_(cls, value):
@@ -115,6 +116,9 @@ class MoeA2ABackend(Enum):
 
     def is_customized(self):
         return self == MoeA2ABackend.CUSTOMIZED
+
+    def is_mscclpp(self):
+        return self == MoeA2ABackend.MSCCLPP
 
     def is_deepep_class(self) -> bool:
         """Whether A2A combine occurs inside a DeepEP-family dispatcher."""
@@ -417,7 +421,26 @@ class DeepEPMode(Enum):
         return self == DeepEPMode.AUTO
 
 
-class DispatcherOutputDtype(Enum):
+class MSCCLPPMode(Enum):
+    """Transport mode for the single ``mscclpp`` MoE a2a backend.
+
+    Mirrors DeepEP's two-mode design (``deepep`` backend + ``deepep_mode``):
+    one ``mscclpp`` a2a backend that runs either the high-throughput intranode
+    (``normal``) dispatcher or the low-latency (``low_latency``) dispatcher,
+    selected here instead of via separate a2a backends.
+    """
+
+    NORMAL = "normal"
+    LOW_LATENCY = "low_latency"
+
+    def is_normal(self) -> bool:
+        return self == MSCCLPPMode.NORMAL
+
+    def is_low_latency(self) -> bool:
+        return self == MSCCLPPMode.LOW_LATENCY
+
+
+class DeepEPOutputDtype(Enum):
     """
     Describes the dispatch output data type for DeepEP.
 
@@ -885,6 +908,14 @@ def get_deepep_mode() -> DeepEPMode:
         logger.warning("DEEPEP_MODE is not initialized, using auto mode")
         moe.deepep_mode = DeepEPMode.AUTO
     return moe.deepep_mode
+
+
+def get_mscclpp_mode() -> MSCCLPPMode:
+    global MSCCLPP_MODE
+    if MSCCLPP_MODE is None:
+        logger.warning("MSCCLPP_MODE is not initialized, using normal mode")
+        MSCCLPP_MODE = MSCCLPPMode.NORMAL
+    return MSCCLPP_MODE
 
 
 def get_deepep_config() -> str:
