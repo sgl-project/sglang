@@ -155,6 +155,8 @@ def get_normalized_target_modules(
 
     params_mapping = {
         "q_proj": "qkv_proj",
+        "in_proj_b": "in_proj_ba",
+        "in_proj_a": "in_proj_ba",
         "k_proj": "qkv_proj",
         "v_proj": "qkv_proj",
         "gate_proj": "gate_up_proj",
