@@ -32,7 +32,7 @@ class TestHttpRequestMetrics(CustomTestCase):
             1.0,
             REGISTRY.get_sample_value(
                 "sglang:http_requests_total",
-                {"endpoint": UNKNOWN_PATH, "method": "GET"},
+                {"endpoint": "__unhandled__", "method": "GET"},
             ),
         )
 
