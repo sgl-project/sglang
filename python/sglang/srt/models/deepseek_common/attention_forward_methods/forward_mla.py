@@ -60,7 +60,7 @@ from sglang.srt.models.deepseek_common.utils import (
     _is_musa,
     _is_sail,
 )
-from sglang.srt.runtime_context import get_exec, get_parallel
+from sglang.srt.runtime_context import get_exec, get_parallel, get_platform
 from sglang.srt.state_capturer.indexer_topk import (
     maybe_capture_indexer_topk,
 )
@@ -1228,6 +1228,11 @@ class DeepseekMLAForwardMixin:
         if self.rotary_emb is None:
             return False
         if self.current_attention_backend == "dsa":
+            # SM12x sparse MLA (packed KV layout) needs a BF16 query.
+            if get_platform().is_sm120 and getattr(
+                get_attn_backend(), "dsa_kv_cache_store_fp8", False
+            ):
+                return False
             return (
                 uses_raw_fp8_dsa_kv_layout(get_exec().kernel.dsa_decode_backend)
                 or uses_raw_fp8_dsa_kv_layout(get_exec().kernel.dsa_prefill_backend)

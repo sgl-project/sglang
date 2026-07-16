@@ -4071,20 +4071,24 @@ def calculate_mla_kv_cache_dim(
 
     disaggregation_mode = get_disagg().disaggregation_mode
     if disaggregation_mode == "decode":
-        uses_raw_fp8_kv_layout = uses_raw_fp8_dsa_kv_layout(
-            get_exec().kernel.dsa_decode_backend
-        )
+        local_dsa_backends = (get_exec().kernel.dsa_decode_backend,)
     elif disaggregation_mode == "prefill":
-        uses_raw_fp8_kv_layout = uses_raw_fp8_dsa_kv_layout(
-            get_exec().kernel.dsa_prefill_backend
-        )
+        local_dsa_backends = (get_exec().kernel.dsa_prefill_backend,)
     else:
-        uses_raw_fp8_kv_layout = uses_raw_fp8_dsa_kv_layout(
-            get_exec().kernel.dsa_prefill_backend
-        ) or uses_raw_fp8_dsa_kv_layout(get_exec().kernel.dsa_decode_backend)
+        local_dsa_backends = (
+            get_exec().kernel.dsa_prefill_backend,
+            get_exec().kernel.dsa_decode_backend,
+        )
+    uses_raw_fp8_kv_layout = any(
+        uses_raw_fp8_dsa_kv_layout(b) for b in local_dsa_backends
+    )
+    uses_prims_ts_layout = "prims_ts" in local_dsa_backends
 
     if uses_raw_fp8_kv_layout:
-        return kv_cache_dim
+        # SM12x has no trtllm-gen kernel; "trtllm" is routed to FlashInfer's
+        # native sparse MLA, which reads the 656-byte packed inline-scale layout.
+        if not (get_platform().is_sm120 and not uses_prims_ts_layout):
+            return kv_cache_dim
 
     # On HIP, TileLang and AITER DSA kernels consume the raw MLA KV layout:
     # nope(512 fp8) + rope(64 fp8), without extra per-block scales.
