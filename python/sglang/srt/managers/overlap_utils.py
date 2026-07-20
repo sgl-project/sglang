@@ -29,19 +29,46 @@ def decide_needs_cpu_seq_lens(
 ) -> bool:
     """Whether FutureMap must publish seq_lens_cpu / sum.
 
-    OR over per-backend needs_cpu_seq_lens; force True under TBO (it reads the
-    CPU mirror outside the backend layer to split the batch) or ngram (its
-    USE_FULL_MASK verify path reads the host mirror regardless of backend).
+    NGRAM precompute is an all-or-nothing fully-overlapped mode: its compact
+    tree mask is expanded on GPU, and every attention backend must explicitly
+    support GPU-only sequence lengths. Other modes retain the backend OR.
     """
-    # Local import: keep overlap_utils' module-level deps leaf-only so it stays
-    # importable everywhere; spec_info pulls in the spec/schedule_batch graph.
     from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+    spec_algo = SpeculativeAlgorithm.from_string(get_spec().speculative_algorithm)
+    ngram_precompute = (
+        spec_algo.is_ngram() and envs.SGLANG_ENABLE_NGRAM_PRECOMPUTE.get()
+    )
+
+    if ngram_precompute:
+        if get_exec().overlap.disable_overlap_schedule:
+            raise ValueError(
+                "SGLANG_ENABLE_NGRAM_PRECOMPUTE requires overlap scheduling; "
+                "remove --disable-overlap-schedule."
+            )
+        if get_exec().overlap.enable_two_batch_overlap:
+            raise ValueError(
+                "SGLANG_ENABLE_NGRAM_PRECOMPUTE is incompatible with two-batch "
+                "overlap because TBO still reads seq_lens_cpu."
+            )
+        unsupported = [
+            type(backend).__name__
+            for backend in attn_backends
+            if backend is None
+            or not getattr(backend, "supports_ngram_gpu_only_seq_lens", False)
+        ]
+        if unsupported:
+            raise ValueError(
+                "SGLANG_ENABLE_NGRAM_PRECOMPUTE requires an attention backend "
+                "with GPU-only NGRAM sequence-length support; unsupported: "
+                + ", ".join(unsupported)
+            )
+        return False
 
     if get_exec().overlap.enable_two_batch_overlap:
         # FIXME: support TBO without seq lens cpu value
         return True
-    algo = SpeculativeAlgorithm.from_string(get_spec().speculative_algorithm)
-    if algo.is_ngram():
+    if spec_algo.is_ngram():
         # ngram's USE_FULL_MASK verify path reads seq_lens_cpu per req to size
         # the tree mask, regardless of the attn backend (e.g. Triton opts out).
         return True
