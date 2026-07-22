@@ -7,8 +7,6 @@ from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, List, Literal, Optional, Tuple
 
 import torch
-import triton
-import triton.language as tl
 from huggingface_hub import snapshot_download
 
 from sglang.kernels.ops.sampling import argmax as sampling_argmax

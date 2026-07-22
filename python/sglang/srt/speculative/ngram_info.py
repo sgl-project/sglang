@@ -21,7 +21,6 @@ class NgramVerifyInput(SpecInput):
         retrieve_next_sibling: torch.Tensor = None,
         draft_token_num: int = None,
         is_compact_mask: bool = False,
-        paged_kernel_lens_capacity: Optional[int] = None,
         grammar: BaseGrammarObject = None,
         future_indices: Optional[torch.Tensor] = None,
         new_seq_lens: Optional[torch.Tensor] = None,
@@ -40,7 +39,6 @@ class NgramVerifyInput(SpecInput):
         self.num_tokens_per_req = draft_token_num
         self.num_tokens_for_logprob_per_req = draft_token_num
         self.is_compact_mask = is_compact_mask
-        self.paged_kernel_lens_capacity = paged_kernel_lens_capacity
         self.grammar = grammar
 
         # Inputs for V2 overlap worker
@@ -65,6 +63,7 @@ class NgramVerifyInput(SpecInput):
     def tree_topk(self) -> int:
         # Irregular tree: per-level branching follows the corpus matches.
         return -1
+
 
     def generate_attn_arg_prefill(
         self,
@@ -92,23 +91,10 @@ class NgramVerifyInput(SpecInput):
             * self.draft_token_num
         )
 
-        if paged_kernel_lens_sum is not None:
-            kv_indices_capacity = paged_kernel_lens_sum + self.draft_token_num * bs
-        else:
-            kv_indices_capacity = self.paged_kernel_lens_capacity
-            if kv_indices_capacity is None:
-                raise RuntimeError(
-                    "GPU-only NGRAM attention requires a KV-indices capacity."
-                )
-            raw_bs = self.custom_mask.numel() // (self.draft_token_num**2)
-            # FlashInfer CUDA graphs pad seq_lens with 1. The host allocation
-            # watermark covers real requests only, so account for graph rows.
-            kv_indices_capacity += (bs - raw_bs) * (self.draft_token_num + 1)
-
-        torch._assert_async(cum_kv_seq_len[-1] <= kv_indices_capacity)
-
         kv_indices = torch.empty(
-            kv_indices_capacity, dtype=torch.int32, device=self.device
+            paged_kernel_lens_sum + self.draft_token_num * bs,
+            dtype=torch.int32,
+            device=self.device,
         )
 
         runner_ids.pack_read_stream(
@@ -121,33 +107,24 @@ class NgramVerifyInput(SpecInput):
             kv_start_idx=None if window is None else window.start,
         )
 
-        mask_numel = kv_indices_capacity * self.draft_token_num
-        if self.is_compact_mask:
-            from sglang.srt.speculative.spec_utils import pack_ngram_full_mask
-
-            custom_mask = torch.empty(mask_numel, dtype=torch.bool, device=self.device)
-            pack_ngram_full_mask(
-                self.custom_mask,
-                cum_kv_seq_len,
-                custom_mask,
-                self.draft_token_num,
+        mask_numel = (
+            paged_kernel_lens_sum * self.draft_token_num
+            + (self.draft_token_num**2) * bs
+        )
+        custom_mask = self.custom_mask
+        if custom_mask.numel() < mask_numel:
+            custom_mask = torch.cat(
+                [
+                    custom_mask,
+                    torch.full(
+                        (mask_numel - custom_mask.numel(),),
+                        True,
+                        dtype=torch.bool,
+                        device=self.device,
+                    ),
+                ],
+                dim=0,
             )
-        else:
-            # Pad when CUDA graph adds synthetic requests to the captured batch.
-            custom_mask = self.custom_mask
-            if custom_mask.numel() < mask_numel:
-                custom_mask = torch.cat(
-                    [
-                        custom_mask,
-                        torch.full(
-                            (mask_numel - custom_mask.numel(),),
-                            True,
-                            dtype=torch.bool,
-                            device=self.device,
-                        ),
-                    ],
-                    dim=0,
-                )
 
         return kv_indices, cum_kv_seq_len, self.qo_indptr, custom_mask
 

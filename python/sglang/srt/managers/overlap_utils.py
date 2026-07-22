@@ -30,8 +30,9 @@ def decide_needs_cpu_seq_lens(
     """Whether FutureMap must publish seq_lens_cpu / sum.
 
     NGRAM precompute is an all-or-nothing fully-overlapped mode: its compact
-    tree mask is expanded on GPU, and every attention backend must explicitly
-    support GPU-only sequence lengths. Other modes retain the backend OR.
+    tree mask is converted to attention metadata on GPU, and every attention
+    backend must explicitly support GPU-only sequence lengths. Other modes
+    retain the backend OR.
     """
     from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
