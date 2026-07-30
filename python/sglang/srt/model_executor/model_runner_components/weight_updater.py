@@ -25,7 +25,7 @@ from sglang.srt.model_loader.weight_utils import (
     partial_weight_update,
 )
 from sglang.srt.platforms import current_platform
-from sglang.srt.runtime_context import get_model, get_parallel
+from sglang.srt.runtime_context import get_exec, get_model, get_parallel
 from sglang.srt.utils import (
     MultiprocessingSerializer,
     dynamic_import,
@@ -112,6 +112,7 @@ class WeightUpdater:
     recapture_cuda_graph: Callable[[], None]
     get_model_runner: Callable[[], ModelRunner]
     _model_update_group: dict = field(default_factory=dict)
+    _m2n_receivers: dict = field(default_factory=dict)
 
     def init_weights_update_group(
         self,
@@ -121,6 +122,7 @@ class WeightUpdater:
         world_size,
         group_name,
         backend="nccl",
+        m2n_manifest=None,
     ):
         """Initialize the Torch process group for model parameter updates.
 
@@ -146,13 +148,54 @@ class WeightUpdater:
 
         try:
             na = NetworkAddress(master_address, master_port)
-            self._model_update_group[group_name] = init_custom_process_group(
+            pg_options = None
+            if m2n_manifest is not None:
+                pg_options = torch.distributed.ProcessGroupNCCL.Options()
+                pg_options.config.blocking = 1
+            pg = init_custom_process_group(
                 backend=backend,
                 init_method=na.to_tcp(),
                 world_size=world_size,
                 rank=rank,
                 group_name=group_name,
+                pg_options=pg_options,
             )
+            self._model_update_group[group_name] = pg
+            if m2n_manifest is not None:
+                from sglang.srt.weight_sync.nccl_m2n import NcclM2NReceiver
+
+                ps = get_parallel()
+                moe = get_exec().moe
+                self._m2n_receivers[group_name] = NcclM2NReceiver(
+                    pg=pg,
+                    manifest=m2n_manifest,
+                    model=self.get_model(),
+                    device=torch.device(self.device),
+                    topology={
+                        "tp_rank": self.tp_rank,
+                        "tp_size": ps.tp_size,
+                        "moe_ep_rank": ps.moe_ep_rank,
+                        "moe_ep_size": ps.moe_ep_size,
+                        "moe_tp_rank": ps.moe_tp_rank,
+                        "moe_tp_size": ps.moe_tp_size,
+                        "dp_rank": ps.dp_rank or 0,
+                        "dp_size": ps.dp_size,
+                        "pp_rank": ps.pp_rank,
+                        "pp_size": ps.pp_size,
+                    },
+                    static_expert_placement=(
+                        not moe.enable_eplb
+                        and moe.elastic_ep_backend is None
+                        and moe.init_expert_location == "trivial"
+                        and moe.ep_num_redundant_experts == 0
+                    ),
+                )
+                # Let every peer complete the communicator warm-up before
+                # returning a model-specific rejection to the trainer.
+                rejection = self.load_rejection("init_weights_update_group")
+                if rejection:
+                    return False, rejection
+                return True, "Succeeded to initialize NCCL M2N process group."
             return True, "Succeeded to initialize custom process group."
         except Exception as e:
             message = f"Failed to initialize custom process group: {e}."
@@ -161,12 +204,23 @@ class WeightUpdater:
 
     def destroy_weights_update_group(self, group_name):
         try:
-            if group_name in self._model_update_group:
-                pg = self._model_update_group.pop(group_name)
-                torch.distributed.destroy_process_group(pg)
-                return True, "Succeeded to destroy custom process group."
-            else:
+            if group_name not in self._model_update_group:
                 return False, "The group to be destroyed does not exist."
+            if group_name in self._m2n_receivers:
+                # The native cache spans all PP communicators. Drain every
+                # stream and release that cache while all groups are alive.
+                # Each destroy RPC still owns just its named process group.
+                for receiver in self._m2n_receivers.values():
+                    if receiver.stream is not None:
+                        receiver.stream.synchronize()
+                for receiver in self._m2n_receivers.values():
+                    receiver.destroy()
+                self._m2n_receivers.clear()
+            torch.distributed.destroy_process_group(
+                self._model_update_group[group_name]
+            )
+            self._model_update_group.pop(group_name)
+            return True, "Succeeded to destroy custom process group."
         except Exception as e:
             message = f"Failed to destroy custom process group: {e}."
             logger.error(message)

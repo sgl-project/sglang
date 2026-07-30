@@ -583,6 +583,140 @@ class TestPluginWeightUpdate(_WeightUpdaterManagerTestBase):
         self.addCleanup(platform.stop)
         return manager
 
+    def _m2n_manager(self, *, target, draft=None, selector="target", sync_base=True):
+        from sglang.srt.platforms.cuda import CudaSRTPlatform
+
+        manager = self._manager_serving(
+            CudaSRTPlatform().get_weight_update_handlers(), target=target, draft=draft
+        )
+        manager._session = _WeightUpdateSession(selector=selector, sync_base=sync_base)
+        return manager
+
+    def _m2n_request(self, names, selector="target"):
+        return PluginWeightUpdateReqInput(
+            handler="nccl_m2n",
+            payload={"group_names": names},
+            selector=selector,
+            flush_cache=False,
+        )
+
+    @patch("sglang.srt.weight_sync.nccl_m2n.NcclM2NReceiver.receive_many")
+    def test_m2n_and_residual_broadcast_finalize_the_target_once(self, receive):
+        for names, selector in ((["pp0"], "all"), (["pp1", "pp0"], "target")):
+            with self.subTest(names=names, selector=selector):
+                target = _runner()
+                draft = _runner() if selector == "target" else None
+                receivers = {"pp0": Mock(), "pp1": Mock()}
+                target.weight_updater._m2n_receivers = receivers
+                manager = self._m2n_manager(target=target, draft=draft)
+                manager._session = None
+                self.assertTrue(
+                    manager.begin_weight_update(
+                        BeginWeightUpdateReqInput(selector=selector)
+                    ).success
+                )
+                output = manager.plugin_weight_update(
+                    self._m2n_request(names, selector)
+                )
+                self.assertTrue(output.success, output.message)
+                self.assertEqual(output.received_tensor_counts, [0])
+                receive.assert_called_once_with([receivers[name] for name in names])
+                receive.reset_mock()
+                target.weight_updater.load_weights_from_distributed.assert_not_called()
+                self.assertTrue(
+                    manager.update_weights_from_distributed(
+                        _request(selector=selector)
+                    ).success
+                )
+                target.weight_updater.load_weights_from_distributed.assert_called_once()
+                self.assertTrue(
+                    manager.end_weight_update(EndWeightUpdateReqInput()).success
+                )
+                target.weight_updater.end_weight_update.assert_called_once_with(
+                    run_post_load=True
+                )
+                if draft is not None:
+                    self.assertEqual(draft.weight_updater.mock_calls, [])
+
+    @patch("sglang.srt.weight_sync.nccl_m2n.NcclM2NReceiver.receive_many")
+    def test_m2n_rejects_adapter_only_and_draft_updates(self, receive):
+        for session_selector, selector, sync_base in (
+            ("target", "target", False),
+            ("all", "target", True),
+            ("target", "all", True),
+            ("target", "draft", True),
+        ):
+            with self.subTest(
+                session=session_selector, selector=selector, sync_base=sync_base
+            ):
+                manager = self._m2n_manager(
+                    target=_runner(),
+                    draft=_runner(),
+                    selector=session_selector,
+                    sync_base=sync_base,
+                )
+                result = manager.plugin_weight_update(
+                    self._m2n_request(["pp0"], selector)
+                )
+                self.assertFalse(result.success)
+                self.assertIn(
+                    "target-only" if sync_base else "sync_base=True", result.message
+                )
+                self.assertFalse(manager._session.direct_writes)
+        receive.assert_not_called()
+
+    @patch("sglang.srt.weight_sync.nccl_m2n.NcclM2NReceiver.receive_many")
+    def test_m2n_receive_respects_weight_cache_guards(self, receive):
+        from sglang.srt.model_executor.model_runner_components import (
+            weight_updater as wu,
+        )
+
+        for cache in ("ipc", "compensated_mhc", "model_owned"):
+            with self.subTest(cache=cache):
+                model = torch.nn.Module()
+                model.child = torch.nn.Module()
+                if cache == "compensated_mhc":
+                    model.child._hc_attn_tf32_parts = object()
+                elif cache == "model_owned":
+                    model.child._derived_weight_cache_error = (
+                        "model-owned derived cache"
+                    )
+                updater = object.__new__(wu.WeightUpdater)
+                object.__setattr__(updater, "get_model", lambda model=model: model)
+                manager = self._m2n_manager(
+                    target=SimpleNamespace(weight_updater=updater)
+                )
+                mode = "attach" if cache == "ipc" else "off"
+                with patch.object(
+                    wu,
+                    "get_model",
+                    return_value=SimpleNamespace(weight_cache_mode=mode),
+                ):
+                    result = manager.plugin_weight_update(self._m2n_request(["pp0"]))
+                self.assertFalse(result.success)
+                self.assertRegex(
+                    result.message, "weight_cache|compensated mHC|derived cache"
+                )
+        receive.assert_not_called()
+
+    @patch(
+        "sglang.srt.weight_sync.nccl_m2n.NcclM2NReceiver.receive_many",
+        side_effect=RuntimeError("lost peer"),
+    )
+    def test_failed_m2n_transfer_does_not_publish_a_version(self, receive):
+        target = _runner()
+        target.weight_updater._m2n_receivers = {"pp0": Mock()}
+        manager = self._m2n_manager(target=target)
+        request = self._m2n_request(["pp0"])
+        request.weight_version = "new"
+        output = manager.plugin_weight_update(request)
+        self.assertFalse(output.success)
+        self.assertIn("Restart", output.message)
+        self.assertIn("lost peer", output.message)
+        self.assertIsNone(manager._session.pending_version)
+        self.assertEqual(self.recorded, [])
+        self.assertEqual(self.flushes, [])
+
     def test_received_tensors_load_into_every_selected_runner(self):
         """Like update_weights_from_distributed: the transport receives, the core loads target and draft."""
         weights = [("w", object())]

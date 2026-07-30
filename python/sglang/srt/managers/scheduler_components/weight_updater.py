@@ -142,12 +142,17 @@ class PluginWeightUpdateContext(msgspec.Struct, frozen=True):
     tp_size: int
     # per-rank storage kept across calls (e.g. registered receive buffers)
     state: Dict[str, Any]
+    # The request can select a subset of the runners prepared by begin.
+    sync_base: bool = True
+    session_roles: Tuple[str, ...] = ()
 
 
 class _WeightUpdateSession(msgspec.Struct, frozen=True):
     # recorded at begin so end finalizes the same runners
     selector: str
     loaded_weights: bool = False
+    # A direct write still needs post_load_weights if other buckets used the loader.
+    direct_writes: bool = False
     sync_base: bool = True
     pending_version: Optional[str] = None
 
@@ -503,7 +508,7 @@ class SchedulerWeightUpdaterManager:
         return BeginWeightUpdateReqOutput(success=True, message="Success")
 
     def end_weight_update(self, recv_req: EndWeightUpdateReqInput):
-        """Finalize the runners begin opened; post_load_weights only if no load ran (P2P/RDMA)."""
+        """Finalize the runners begin opened, including any direct parameter writes."""
         if self._session is None:
             return EndWeightUpdateReqOutput(
                 success=False,
@@ -511,7 +516,9 @@ class SchedulerWeightUpdaterManager:
             )
         self.scheduler.wait_for_launched_forward()
         if self._session.sync_base:
-            run_post_load = not self._session.loaded_weights
+            run_post_load = (
+                self._session.direct_writes or not self._session.loaded_weights
+            )
             for _, runner in self._select_runners(self._session.selector):
                 runner.weight_updater.end_weight_update(run_post_load=run_post_load)
         if recv_req.abort:
@@ -616,11 +623,18 @@ class SchedulerWeightUpdaterManager:
             rejection = runner.weight_updater.load_rejection("plugin_weight_update")
             if rejection is not None:
                 return PluginWeightUpdateReqOutput(success=False, message=rejection)
+        session_runners = (
+            runners
+            if recv_req.selector == self._session.selector
+            else self._select_runners(self._session.selector)
+        )
         context = PluginWeightUpdateContext(
             runners=runners,
             tp_rank=get_parallel().tp_rank,
             tp_size=get_parallel().tp_size,
             state=self._plugin_state,
+            sync_base=self._session.sync_base,
+            session_roles=tuple(role for role, _ in session_runners),
         )
         with self._observe_weight_load("plugin"):
             self.scheduler.wait_for_launched_forward()
@@ -641,10 +655,14 @@ class SchedulerWeightUpdaterManager:
                 error=error, count=len(weights)
             )
             if success:
-                if any(counts):
-                    self._session = msgspec.structs.replace(
-                        self._session, loaded_weights=True
-                    )
+                # A handler returning no tensors on *every* rank wrote the
+                # parameters itself. A mixed session needs both facts at end.
+                loaded = any(counts)
+                self._session = msgspec.structs.replace(
+                    self._session,
+                    loaded_weights=self._session.loaded_weights or loaded,
+                    direct_writes=self._session.direct_writes or not loaded,
+                )
                 self.record_weight_version_after_update(recv_req.weight_version)
                 success, message = self.flush_cache_after_weight_update(
                     recv_req, success, message
