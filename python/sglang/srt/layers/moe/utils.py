@@ -440,7 +440,7 @@ class MSCCLPPMode(Enum):
         return self == MSCCLPPMode.LOW_LATENCY
 
 
-class DeepEPOutputDtype(Enum):
+class DispatcherOutputDtype(Enum):
     """
     Describes the dispatch output data type for DeepEP.
 
@@ -622,6 +622,7 @@ def initialize_moe_config():
     moe.runner_backend = resolve_moe_runner_backend(exec_moe.moe_runner_backend)
     moe.runner_backend_explicit = bool(exec_moe._moe_runner_backend_explicitly_set)
     moe.deepep_mode = DeepEPMode(exec_moe.deepep_mode)
+    moe.mscclpp_mode = MSCCLPPMode(exec_moe.mscclpp_mode)
     moe.deepep_config = exec_moe.deepep_config or ""
     moe.moe_ascend_ops_config = AscendOpsConfig.from_json_str(
         exec_moe.moe_ascend_ops_config
@@ -911,11 +912,19 @@ def get_deepep_mode() -> DeepEPMode:
 
 
 def get_mscclpp_mode() -> MSCCLPPMode:
-    global MSCCLPP_MODE
-    if MSCCLPP_MODE is None:
+    moe = get_flags().moe
+    if moe.mscclpp_mode is None:
         logger.warning("MSCCLPP_MODE is not initialized, using normal mode")
-        MSCCLPP_MODE = MSCCLPPMode.NORMAL
-    return MSCCLPP_MODE
+        moe.mscclpp_mode = MSCCLPPMode.NORMAL
+    return moe.mscclpp_mode
+
+
+def is_mscclpp_ll_rank_major() -> bool:
+    return (
+        get_moe_a2a_backend().is_mscclpp()
+        and get_mscclpp_mode().is_low_latency()
+        and get_moe_runner_backend().is_flashinfer_cutlass()
+    )
 
 
 def get_deepep_config() -> str:
@@ -1084,9 +1093,14 @@ def post_experts_output_is_complete(*, is_tp_path: bool) -> bool:
         # hang the collective.
         return True
     a2a = get_moe_a2a_backend()
-    # The flashinfer and pplx combines, and the megamoe kernel's internal
-    # combine, sum each token's expert outputs back to its source rank.
-    return a2a.is_flashinfer() or a2a.is_pplx() or a2a.is_flashinfer_megamoe()
+    # The flashinfer, pplx and MSCCL++ combines, and the megamoe kernel's
+    # internal combine, sum each token's expert outputs back to its source rank.
+    return (
+        a2a.is_flashinfer()
+        or a2a.is_pplx()
+        or a2a.is_flashinfer_megamoe()
+        or a2a.is_mscclpp()
+    )
 
 
 def should_skip_post_experts_all_reduce(*, is_tp_path: bool) -> bool:

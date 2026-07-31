@@ -44,6 +44,7 @@ from sglang.srt.layers.linear import (
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.moe import (
     get_moe_a2a_backend,
+    is_mscclpp_ll_rank_major,
 )
 from sglang.srt.layers.moe.ep_moe.layer import get_moe_impl_class
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
@@ -314,18 +315,20 @@ class Qwen3MoeSparseMoeBlock(nn.Module):
         hidden_states: torch.Tensor,
         forward_batch: Optional[ForwardBatch] = None,
     ) -> torch.Tensor:
-
         if self._use_mega_moe:
             return self._forward_mega_moe(hidden_states, forward_batch)
-        if (
-            not self.moe_a2a_backend.is_deepep_class()
-            and not self.moe_a2a_backend.is_ascend_ops()
-            and not self.moe_a2a_backend.is_ascend_fuseep()
-            and not self.moe_a2a_backend.is_mscclpp()
-        ):
-            return self.forward_normal(hidden_states)
-        else:
+        use_padding_aware_forward = (
+            self.moe_a2a_backend.is_deepep_class()
+            or self.moe_a2a_backend.is_ascend_ops()
+            or self.moe_a2a_backend.is_ascend_fuseep()
+            or (
+                self.moe_a2a_backend.is_mscclpp()
+                and not is_mscclpp_ll_rank_major()
+            )
+        )
+        if use_padding_aware_forward:
             return self.forward_deepep(hidden_states, forward_batch)
+        return self.forward_normal(hidden_states)
 
     def get_moe_weights(self):
         return get_local_expert_weights(self)
