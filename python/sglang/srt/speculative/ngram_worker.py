@@ -108,7 +108,13 @@ class NGRAMWorker(BaseSpecWorker):
         self.speculative_num_draft_tokens = get_spec().speculative_num_draft_tokens
         self.enable_precompute = envs.SGLANG_ENABLE_NGRAM_PRECOMPUTE.get()
         if self.enable_precompute and not self.enable_overlap:
-            raise ValueError("SGLANG_ENABLE_NGRAM_PRECOMPUTE requires overlap scheduling.")
+            raise ValueError(
+                "SGLANG_ENABLE_NGRAM_PRECOMPUTE requires overlap scheduling."
+            )
+        logger.info(
+            "NGRAM execution mode: %s",
+            "precompute fully overlap" if self.enable_precompute else "spec v2",
+        )
         self.precompute_wide_bonus_ratio = (
             envs.SGLANG_NGRAM_PRECOMPUTE_WIDE_BONUS_RATIO.get()
         )
@@ -789,10 +795,14 @@ class NGRAMWorker(BaseSpecWorker):
             self.ngram_corpus.batch_put(batch_tokens)
 
     def _update_ngram_corpus(self, batch: ScheduleBatch):
-        # Prompt context is inserted by insert_prompt_tails.
-        self._ensure_prev_accept_cpu_ready()
         batch_tokens = []
         i, stride = 0, self.draft_token_num
+        # Precompute accepts a one-iteration-lagged online trie so this update
+        # never needs the previous verify result. The ordinary NGRAM path keeps
+        # the original splice and its fresher corpus.
+        use_prev_tokens = (
+            self.enable_overlap and not self.enable_precompute and not batch.has_grammar
+        )
         for req in batch.reqs:
             prev_tokens = self.prev_token_ids[
                 i * stride : i * stride + self.prev_accept_lens[i]
@@ -842,6 +852,7 @@ class NGRAMWorker(BaseSpecWorker):
             return
 
         self._ensure_selected_drafts_cpu_ready()
+        self._ensure_prev_accept_cpu_ready()
 
         bs = len(batch.reqs)
         d = self.draft_token_num
