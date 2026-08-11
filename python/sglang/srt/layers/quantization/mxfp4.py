@@ -207,6 +207,9 @@ _is_xpu = is_xpu()
 _is_sail = is_sail()
 _use_aiter = envs.SGLANG_USE_AITER.get() and _is_hip
 _aiter_k3_opt = _use_aiter and get_bool_env_var("SGLANG_AITER_K3_OPT")
+# The bf16-dequant fallback (Triton runner) pads the intermediate to 64,
+# which also covers gpt_oss.py's whole-block intermediate sharding.
+_DEQUANT_PADDING_ALIGNMENT = 64
 _is_shuffle_moe_mxfp4 = is_gfx95_supported()
 _is_cpu_amx_available = cpu_has_amx_support()
 
@@ -492,6 +495,62 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         loader instead."""
         return self.use_deep_gemm and not _is_sail
 
+    def padded_intermediate_size(self, intermediate_size_per_partition: int) -> int:
+        """Backend-specific intermediate alignment for this method.
+
+        Single source of truth for the rule ``create_weights`` applies, kept
+        pure so ``FusedMoE.ep_to_tp_transform`` can ask what the TP-shaped
+        partitioning would allocate while the layer is still EP-shaped.
+        Branch order must mirror ``create_weights``.
+        """
+        isp = intermediate_size_per_partition
+        if (self.use_marlin and not self.use_mega_moe) or (
+            self.use_deepgemm_mxfp4_w4a16_valu
+        ):
+            return round_up(isp, 128)
+        if self.use_deepgemm_mxfp4_w4a16_mma:
+            return round_up(isp, 64)
+        if self.use_deep_gemm or self.use_mega_moe:
+            # Consumes the checkpoint layout directly; no padding.
+            return isp
+        if get_platform().is_sm100:
+            if self.use_flashinfer:
+                return round_up(isp, 128)
+            return round_up(isp, _DEQUANT_PADDING_ALIGNMENT)
+        if self._fi_kernel in ("cutlass_sm90", "cutlass_sm120"):
+            # Aligned only to the 32-wide mxfp4 block (gpt_oss.py shards by
+            # whole blocks), not to 128, so the loader's naive-copy fast path
+            # keeps the gate/up boundary; the CUTLASS post-load processor
+            # rebuilds the 128-aligned buffer.
+            return round_up(isp, 32)
+        if self.use_aiter_moe:
+            return round_up(isp, 128 if _aiter_k3_opt else 256)
+        if _is_xpu:
+            # The XPU grouped GEMM takes the checkpoint dims, but gpt_oss.py shards
+            # the intermediate by whole mxfp4 blocks, so align to the 32-wide block;
+            # this must precede the bf16-dequant rule.
+            return round_up(isp, 32)
+        if not _is_cpu:
+            return round_up(isp, _DEQUANT_PADDING_ALIGNMENT)
+        return isp
+
+    def rebind_partition_dims(
+        self, *, num_experts: int, intermediate_size_per_partition: int
+    ) -> None:
+        # This method caches per-partition dims (unlike fp8 / modelopt, which
+        # read them off the layer), so a redistribution has to re-point them or
+        # process_weights_after_loading validates against the old partitioning.
+        # hidden_size / hidden_pad are untouched: the hidden dim is not sharded
+        # by moe_tp, so the split cannot change them.
+        self.num_experts = num_experts
+        self.intermediate_size_per_partition = self.padded_intermediate_size(
+            intermediate_size_per_partition
+        )
+        self.intermediate_pad = (
+            self.intermediate_size_per_partition - intermediate_size_per_partition
+        )
+        self._padded_intermediate = round_up(intermediate_size_per_partition, 128)
+
     def create_weights(
         self,
         layer: torch.nn.Module,
@@ -509,19 +568,18 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         if self.use_deepgemm_mxfp4_w4a16_mma and with_bias:
             raise ValueError("SAIL MXFP4 W4A16 MMA does not support expert bias.")
         mxfp4_block = 32
-        # The bf16-dequant fallback (Triton runner) pads the intermediate to 64,
-        # which also covers gpt_oss.py's whole-block intermediate sharding.
-        dequant_padding_alignment = 64
 
         # pad the intermediate size to be a multiple of 2 * mxfp4_block
-        # for to hold non-uniform sharded tensor as well as swizzling
-        intermediate_size_per_partition_after_pad = intermediate_size_per_partition
+        # for to hold non-uniform sharded tensor as well as swizzling.
+        # The intermediate rule itself lives in padded_intermediate_size() so
+        # callers can ask what a *different* partitioning would allocate; only
+        # the hidden-size padding and the pad bookkeeping stay inline here.
+        intermediate_size_per_partition_after_pad = self.padded_intermediate_size(
+            intermediate_size_per_partition
+        )
         if (self.use_marlin and not self.use_mega_moe) or (
             self.use_deepgemm_mxfp4_w4a16_valu
         ):
-            intermediate_size_per_partition_after_pad = round_up(
-                intermediate_size_per_partition, 128
-            )
             hidden_size = round_up(hidden_size, 256)
             self.hidden_pad = hidden_size - layer.hidden_size
             self.intermediate_pad = (
@@ -529,9 +587,6 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                 - layer.intermediate_size_per_partition
             )
         elif self.use_deepgemm_mxfp4_w4a16_mma:
-            intermediate_size_per_partition_after_pad = round_up(
-                intermediate_size_per_partition, 64
-            )
             hidden_size = round_up(hidden_size, 64)
             self.hidden_pad = hidden_size - layer.hidden_size
             self.intermediate_pad = (
@@ -550,14 +605,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                 # hidden: finalize kernel needs K%32==0, block quant needs K%32==0
                 # Using 128 alignment (not 256) since 256 was overly conservative
                 # and causes 60GB/GPU waste for models like K3 (384 intermediate).
-                intermediate_size_per_partition_after_pad = round_up(
-                    intermediate_size_per_partition, 128
-                )
                 hidden_size = round_up(hidden_size, 128)
-            else:
-                intermediate_size_per_partition_after_pad = round_up(
-                    intermediate_size_per_partition, dequant_padding_alignment
-                )
         elif self._fi_kernel in ("cutlass_sm90", "cutlass_sm120"):
             # CUTLASS mixed-input GEMM dimensions must be % 128 == 0. The
             # kernels also expect ``fc1_expert_weights`` in halved
@@ -579,47 +627,20 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             # processor can exclude the never-written tail from Humming's
             # per-expert scale range.
             self._unpadded_hidden = getattr(layer, "hidden_size_unpadded", hidden_size)
-            # create_weights below aligns only to the mxfp4 block: gpt_oss.py
-            # shards by whole blocks, so a rank's slice can exceed
-            # intermediate_size / tp (736 vs 720 at tp=4). The extra rows have zero
-            # weights and bias and trail the interleaved pairs.
-            intermediate_size_per_partition_after_pad = round_up(
-                intermediate_size_per_partition, mxfp4_block
-            )
+            # padded_intermediate_size() aligns only to the mxfp4 block on this
+            # branch: gpt_oss.py shards by whole blocks, so a rank's slice can
+            # exceed intermediate_size / tp (736 vs 720 at tp=4). The extra rows
+            # have zero weights and bias and trail the interleaved pairs.
         elif self.use_aiter_moe:
             # Expert intermediate is padded to 128 or 256. On K3 (TP8) the 256
             # default costs +33% mem (3072/8=384 -> 512). K3 FlyDSL MoE works with
             # 128 padding, so relaxing to 128 saves that memory and lets the TP8
             # decode CUDA graph range grow from 20 to 120.
-            _inter_align = 128 if _aiter_k3_opt else 256
-            intermediate_size_per_partition_after_pad = round_up(
-                intermediate_size_per_partition, _inter_align
-            )
-
             hidden_size = round_up(hidden_size, 256)
             self.hidden_pad = hidden_size - layer.hidden_size
             self.intermediate_pad = (
                 intermediate_size_per_partition_after_pad
                 - layer.intermediate_size_per_partition
-            )
-        elif _is_xpu:
-            # The XPU grouped GEMM recovers K/N from the packed weight shapes and
-            # the group size from the scale shape, so it takes the checkpoint
-            # dims. Keep this ahead of the bf16-dequant branch so the XPU layout
-            # is not padded to its alignment.
-            #
-            # Align to mxfp4_block anyway: gpt_oss.py shards the intermediate by
-            # whole mxfp4 blocks (ceil(blocks / tp) * 32), so a rank's slice can
-            # exceed intermediate_size / tp -- 736 vs 720 for gpt-oss-20b at
-            # tp=4, which overflows an unaligned buffer during load. round_up to
-            # 32 reproduces the loader's shard exactly, so no rows are wasted and
-            # the kernel still sees the true dims.
-            intermediate_size_per_partition_after_pad = round_up(
-                intermediate_size_per_partition, mxfp4_block
-            )
-        elif not _is_cpu:
-            intermediate_size_per_partition_after_pad = round_up(
-                intermediate_size_per_partition, dequant_padding_alignment
             )
 
         self.intermediate_size_per_partition = intermediate_size_per_partition_after_pad
