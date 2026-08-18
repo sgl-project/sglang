@@ -31,7 +31,6 @@ class NgramCorpus:
             external_sam_budget=external_sam_budget,
             external_corpus_max_tokens=external_corpus_max_tokens,
         )
-        self.draft_token_num = draft_token_num
         self.external_corpus_max_tokens = external_corpus_max_tokens
         self._req_id_to_state_id: Dict[str, int] = {}
         self._next_state_id: int = 0
@@ -103,32 +102,8 @@ class NgramCorpus:
         state_ids = [self._get_state_id(rid) for rid in req_ids]
         return self._obj.match_stateful(state_ids, batch_tokens, total_lens)
 
-    def precompute_drafts(
-        self,
-        req_ids: List[str],
-        base_tokens: List[List[int]],
-        total_lens: List[int],
-        draft_tokens,
-        tree_mask,
-        bonus_topk: int,
-        max_trie_depth: int,
-        wide_bonus_ratio: float = 0.5,
-    ) -> Tuple[int, int, int]:
-        state_ids = [self._get_state_id(rid) for rid in req_ids]
-        return self._obj.precompute_drafts_stateful_wrapper(
-            state_ids,
-            base_tokens,
-            total_lens,
-            draft_tokens,
-            tree_mask,
-            bonus_topk,
-            max_trie_depth,
-            wide_bonus_ratio,
-        )
-
     def precompute_drafts_dense(
         self,
-        req_ids: List[str],
         base_tokens: List[List[int]],
         total_lens: List[int],
         draft_tokens,
@@ -137,9 +112,7 @@ class NgramCorpus:
         max_trie_depth: int,
         wide_bonus_ratio: float = 0.5,
     ):
-        state_ids = [self._get_state_id(rid) for rid in req_ids]
-        return self._obj.precompute_drafts_dense_stateful_wrapper(
-            state_ids,
+        return self._obj.precompute_drafts_dense_wrapper(
             base_tokens,
             total_lens,
             draft_tokens,
@@ -147,29 +120,6 @@ class NgramCorpus:
             bonus_topk,
             max_trie_depth,
             wide_bonus_ratio,
-        )
-
-    def precomputed_root_bonus_tokens(self, req_ids: List[str]) -> List[int]:
-        state_ids = [self._get_state_id(rid) for rid in req_ids]
-        return self._obj.precomputed_root_bonus_tokens_stateful_wrapper(state_ids)
-
-    def select_precomputed_drafts(
-        self,
-        req_ids: List[str],
-        accept_tokens,
-        accept_lens,
-        accept_index,
-        fallback_tokens: List[List[int]],
-        fallback_total_lens: List[int],
-    ):
-        state_ids = [self._get_state_id(rid) for rid in req_ids]
-        return self._obj.select_precomputed_drafts_stateful_wrapper(
-            state_ids,
-            accept_tokens,
-            accept_lens,
-            accept_index,
-            fallback_tokens,
-            fallback_total_lens,
         )
 
     def erase_match_state(self, req_ids: List[str]):

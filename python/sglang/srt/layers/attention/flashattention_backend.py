@@ -330,6 +330,7 @@ class FlashAttentionBackend(AttentionBackend):
             )
             self._pa_swa_max_prefill_len = 0
 
+
         # Select version
         self.fa_impl_ver = fa_impl_ver
         # FA3 kernels stop at head_dim 256; wider MHA layers (Gemma-4 full
