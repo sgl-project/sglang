@@ -882,21 +882,13 @@ class FlashAttentionBackend(AttentionBackend):
                 )
                 return
 
-            if forward_mode.is_target_verify() and (
-                self.topk > 1 or self._has_compact_tree_mask(spec_info)
-            ):
+            if forward_mode.is_target_verify() and self.topk > 1:
                 # Tree verify metadata depends on the runtime draft tree. Bind
                 # stable buffers now and fill them before each replay.
-                if self._has_compact_tree_mask(spec_info):
-                    self.forward_metadata = self.compact_tree_verify_metadata[bs]
-                    self.forward_metadata_spec_decode_expand = (
-                        self.compact_tree_verify_expand_metadata[bs]
-                    )
-                else:
-                    self.forward_metadata = self.target_verify_metadata_topk_normal[bs]
-                    self.forward_metadata_spec_decode_expand = (
-                        self.target_verify_metadata_topk_expand[bs]
-                    )
+                self.forward_metadata = self.target_verify_metadata_topk_normal[bs]
+                self.forward_metadata_spec_decode_expand = (
+                    self.target_verify_metadata_topk_expand[bs]
+                )
                 return
 
             self._apply_cuda_graph_metadata(
@@ -1889,7 +1881,7 @@ class FlashAttentionBackend(AttentionBackend):
         # - The overhead of duplicated computation of the common prefix part is small for sliding window layers (seq_len <= window_size), so we can just expand it.
         use_cascade_attn = (
             forward_batch.forward_mode.is_target_verify()
-            and (self.topk > 1 or self._has_compact_tree_mask(forward_batch.spec_info))
+            and self.topk > 1
             and not is_swa_layer
         )
 
@@ -3141,54 +3133,6 @@ class FlashAttentionBackend(AttentionBackend):
                     device=self.device,
                 )
 
-        if self.is_ngram:
-            draft_token_num = self.speculative_num_draft_tokens
-            self.compact_tree_verify_metadata = {
-                "cache_seqlens": torch.zeros(
-                    max_bs, dtype=torch.int32, device=self.device
-                ),
-                "cu_seqlens_q": torch.arange(
-                    0,
-                    max_bs * draft_token_num + 1,
-                    step=draft_token_num,
-                    dtype=torch.int32,
-                    device=self.device,
-                ),
-                "cu_seqlens_k": torch.zeros(
-                    max_bs + 1, dtype=torch.int32, device=self.device
-                ),
-                "page_table": torch.zeros(
-                    max_bs,
-                    max_num_pages,
-                    dtype=torch.int32,
-                    device=self.device,
-                ),
-            }
-            self.compact_tree_verify_expand_metadata = {
-                "cache_seqlens": torch.zeros(
-                    max_bs * draft_token_num,
-                    dtype=torch.int32,
-                    device=self.device,
-                ),
-                "cu_seqlens_q": torch.arange(
-                    0,
-                    max_bs * draft_token_num + 1,
-                    dtype=torch.int32,
-                    device=self.device,
-                ),
-                "cu_seqlens_k": torch.zeros(
-                    max_bs * draft_token_num + 1,
-                    dtype=torch.int32,
-                    device=self.device,
-                ),
-                "page_table": torch.zeros(
-                    max_bs * draft_token_num,
-                    draft_token_num,
-                    dtype=torch.int32,
-                    device=self.device,
-                ),
-            }
-
         if self.topk > 1:
             self.target_verify_metadata_topk_normal = {
                 "cache_seqlens": torch.zeros(
@@ -3391,42 +3335,7 @@ class FlashAttentionBackend(AttentionBackend):
                 self.decode_cuda_graph_metadata[bs] = metadata
 
         elif forward_mode.is_target_verify():
-            if self._has_compact_tree_mask(spec_info):
-                draft_token_num = self.speculative_num_draft_tokens
-                metadata.cache_seqlens_int32 = self.compact_tree_verify_metadata[
-                    "cache_seqlens"
-                ][:bs]
-                metadata.max_seq_len_q = draft_token_num
-                metadata.cu_seqlens_q = self.compact_tree_verify_metadata[
-                    "cu_seqlens_q"
-                ][: bs + 1]
-                metadata.cu_seqlens_k = self.compact_tree_verify_metadata[
-                    "cu_seqlens_k"
-                ][: bs + 1]
-                metadata.page_table = self.compact_tree_verify_metadata["page_table"][
-                    :bs
-                ]
-
-                num_tree_queries = bs * draft_token_num
-                metadata_expand.cache_seqlens_int32 = (
-                    self.compact_tree_verify_expand_metadata["cache_seqlens"][
-                        :num_tree_queries
-                    ]
-                )
-                metadata_expand.max_seq_len_q = 1
-                metadata_expand.cu_seqlens_q = self.compact_tree_verify_expand_metadata[
-                    "cu_seqlens_q"
-                ][: num_tree_queries + 1]
-                metadata_expand.cu_seqlens_k = self.compact_tree_verify_expand_metadata[
-                    "cu_seqlens_k"
-                ][: num_tree_queries + 1]
-                metadata_expand.page_table = self.compact_tree_verify_expand_metadata[
-                    "page_table"
-                ][:num_tree_queries]
-
-                self.compact_tree_verify_metadata[bs] = metadata
-                self.compact_tree_verify_expand_metadata[bs] = metadata_expand
-            elif self.topk <= 1:
+            if self.topk <= 1:
                 metadata.cache_seqlens_int32 = self.target_verify_metadata[
                     "cache_seqlens"
                 ][:bs]
@@ -3779,17 +3688,7 @@ class FlashAttentionBackend(AttentionBackend):
                         self._sched_meta_buf[n:] = 0
 
         elif forward_mode.is_target_verify():
-            if self._has_compact_tree_mask(spec_info):
-                metadata = self.compact_tree_verify_metadata[bs]
-                metadata_expand = self.compact_tree_verify_expand_metadata[bs]
-                self._fill_compact_tree_verify_metadata(
-                    metadata,
-                    metadata_expand,
-                    req_pool_indices,
-                    seq_lens,
-                    spec_info,
-                )
-            elif self.topk <= 1:
+            if self.topk <= 1:
                 metadata = self.target_verify_metadata[bs]
                 seq_lens = self._ring_seq_lens(forward_mode, req_pool_indices, seq_lens)
                 if ragged_verify_layout is not None:

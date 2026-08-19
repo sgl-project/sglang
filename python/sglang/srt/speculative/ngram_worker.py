@@ -10,6 +10,8 @@ from sglang.kernels.ops.speculative.reconstruct_tree import (
     reconstruct_indices_from_tree_mask_func,
 )
 from sglang.srt.environ import envs
+from sglang.kernels.ops.speculative.spec_tree import pack_ngram_full_mask
+from sglang.srt.layers.attention.verify_mask import tree_mask_numel
 from sglang.srt.kernel_plugins.nvidia.speculative_runtime import (
     STOCK_SPECULATIVE_RUNTIME_HOOKS,
 )
@@ -184,6 +186,7 @@ class NGRAMWorker(BaseSpecWorker):
         self._pending_prev_accept_cpu = None
         self._pending_selected_drafts_cpu = None
         self._precompute_copy_stream = None
+        self._full_tree_mask_fallback = None
         self.prev_token_ids = None
         self.prev_accept_lens = None
         self._ngram_precompute_stats_interval = max(
@@ -289,6 +292,9 @@ class NGRAMWorker(BaseSpecWorker):
         self.tree_mask = torch.empty(
             (max_total_mask_size,), dtype=torch.bool, device=self.device
         )
+        self.seq_len_cumsum = torch.empty(
+            (self.max_batch_size,), dtype=torch.int64, device=self.device
+        )
         fallback_mask_indices = torch.arange(self.draft_token_num, device=self.device)
         self.fallback_tree_mask = (
             (fallback_mask_indices[:, None] == fallback_mask_indices[None, :])
@@ -313,6 +319,32 @@ class NGRAMWorker(BaseSpecWorker):
             self.tree_mask_batch.append(
                 self.tree_mask[: bs * self.draft_token_num * self.draft_token_num]
             )
+
+    def _get_full_tree_mask_buffer(self, batch_size: int) -> torch.Tensor:
+        attn_backend = self.model_runner.attn_backend
+        verify_mask = attn_backend.verify_mask
+        if (
+            verify_mask is not None
+            and verify_mask.mode == TreeMaskMode.FULL_MASK
+            and verify_mask.fits(batch_size)
+        ):
+            return verify_mask.buffer
+
+        max_context_len = self.model_runner.model_config.context_len
+        required_numel = tree_mask_numel(
+            TreeMaskMode.FULL_MASK,
+            batch_size,
+            self.draft_token_num,
+            max_context_len,
+        )
+        if (
+            self._full_tree_mask_fallback is None
+            or self._full_tree_mask_fallback.numel() < required_numel
+        ):
+            self._full_tree_mask_fallback = torch.empty(
+                required_numel, dtype=torch.bool, device=self.device
+            )
+        return self._full_tree_mask_fallback
 
     def on_verify_complete_cpu(
         self, num_correct_drafts_per_req: list[int], batch_size: int = 0
@@ -653,18 +685,6 @@ class NGRAMWorker(BaseSpecWorker):
             batch, draft_tokens, tree_mask
         )
         if not used_precomputed_drafts:
-            # Pre-sync: only needs seq_lens_cpu, so build before the blocking
-            # accept sync inside _prepare_draft_tokens.
-            ones_masks = None
-            if USE_FULL_MASK and not _is_cpu and not self.enable_precompute:
-                ones_masks = [
-                    torch.ones(
-                        (self.draft_token_num, batch.seq_lens_cpu[i]),
-                        device=self.device,
-                    )
-                    for i in range(bs)
-                ]
-
             req_drafts, mask = self._prepare_draft_tokens(batch)
             if self.enable_precompute:
                 # Bootstrap (or whole-cache miss): this batch_get tree becomes
@@ -690,25 +710,14 @@ class NGRAMWorker(BaseSpecWorker):
             self.draft_token_num,
         )
 
-        # Precompute keeps the compact tree mask for FA3/FA4's cascade page-table
-        # builder. The legacy path still materializes the backend-agnostic full mask.
-        is_compact_mask = self.enable_precompute
-        if USE_FULL_MASK and not is_compact_mask:
-            compact_tree_mask = tree_mask.reshape(
-                bs, self.draft_token_num, self.draft_token_num
+        if not _is_cpu:
+            tree_mask = pack_ngram_full_mask(
+                draft_tree_mask=tree_mask,
+                seq_lens=batch.seq_lens,
+                num_draft_tokens=self.draft_token_num,
+                output=self._get_full_tree_mask_buffer(bs),
+                seq_len_cumsum=self.seq_len_cumsum[:bs],
             )
-            full_tree_mask = []
-            # TODO(siyuan): the for loop here leads to significant overhead in large batch size. Can be written into a kernel.
-            for i in range(bs):
-                req_mask = torch.cat(
-                    (
-                        req_mask,
-                        compact_tree_mask[i],
-                    ),
-                    dim=1,
-                ).to(torch.bool)
-                full_tree_mask.append(req_mask.flatten())
-            tree_mask = torch.cat(full_tree_mask, dim=0)
 
         batch.forward_mode = ForwardMode.TARGET_VERIFY
         batch.input_ids = draft_tokens
@@ -732,7 +741,6 @@ class NGRAMWorker(BaseSpecWorker):
             retrieve_next_token=retrieve_next_token,
             retrieve_next_sibling=retrieve_next_sibling,
             draft_token_num=self.draft_token_num,
-            is_compact_mask=is_compact_mask,
         )
 
     def insert_prompt_tails(self, batch: ScheduleBatch) -> None:
