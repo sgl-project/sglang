@@ -104,6 +104,7 @@ class SchedulerOutputStreamer:
     # Set when the scheduler first defers a response; see deferred_output.
     defer_outputs: bool = False
     uocr_runtime: Optional[UocrSchedulerRuntime] = None
+    is_multimodal_gen: bool = False
     _test_stream_output_count: int = 0
     output_sink: OutputSink = field(init=False)
     enable_metrics: bool = field(init=False)
@@ -331,6 +332,8 @@ class SchedulerOutputStreamer:
                 acc.customized_info[key] = values
 
         # Send to detokenizer
+        if self.is_multimodal_gen:
+            return
         payload = acc.to_payload(
             dp_rank=get_parallel().dp_rank,
             is_idle_batch=is_idle_batch,
