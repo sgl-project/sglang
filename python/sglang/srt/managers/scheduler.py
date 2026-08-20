@@ -3377,6 +3377,7 @@ class Scheduler(
             tree_cache=self.tree_cache,
             server_args=self.server_args,
             is_generation=self.is_generation,
+            is_multimodal_gen=getattr(self.model_config, "is_multimodal_gen", False),
             spec_algorithm=self.spec_algorithm,
             skip_tokenizer_init=self.skip_tokenizer_init,
             enable_hicache_storage=lambda: (
