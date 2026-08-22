@@ -130,8 +130,8 @@ def _extract_field_by_index(
         A list containing the field value at index, or None if not available.
     """
     field = getattr(output, field_name, None)
-    if field is None:
-        return None
+    if field is None or field_name in _WHOLE_BATCH_FIELDS:
+        return field
 
     should_wrap_result = field_name == "customized_info"
     if should_wrap_result:
@@ -184,8 +184,8 @@ def _extract_field_by_indices(
     output: Any, field_name: str, indices: List[int], check_length: bool = True
 ) -> Any:
     field = object.__getattribute__(output, field_name)
-    if field is None:
-        return None
+    if field is None or field_name in _WHOLE_BATCH_FIELDS:
+        return field
 
     should_wrap_result = field_name == "customized_info"
     if should_wrap_result:
@@ -248,6 +248,8 @@ _UNCHECKED_LENGTH_FIELDS = frozenset(
         "tensor_embeddings",
     }
 )
+# One value for the whole batch, copied into every split.
+_WHOLE_BATCH_FIELDS = frozenset({"indexer_topk_num_layers"})
 _NOT_SPLIT_FIELDS = frozenset(
     {
         "rids",

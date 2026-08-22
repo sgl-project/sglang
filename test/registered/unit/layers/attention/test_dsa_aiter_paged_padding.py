@@ -96,7 +96,7 @@ def test_aiter_paged_rows_and_restored_padding(
             dsa_indexer, "aiter_paged_mqa_logits", side_effect=kernel
         ) as kernel_call,
     ):
-        output = indexer._get_topk_paged(
+        output, raw_output = indexer._get_topk_paged(
             SimpleNamespace(forward_mode=mode), 0, q, weights, metadata
         )
 
@@ -105,6 +105,7 @@ def test_aiter_paged_rows_and_restored_padding(
     else:
         kernel_call.assert_called_once()
 
+    assert raw_output is None
     assert output.shape == (physical_rows, 2)
     assert output.dtype == torch.int32
     expected = torch.stack((lengths - 1, lengths - 2), dim=-1)

@@ -1902,6 +1902,11 @@ class BatchTokenIDOutput(BaseBatchReq, kw_only=True):
     # `RustServer.push_generation`; None otherwise.
     prompt_tokens: Optional[List[int]] = None
     cached_tokens: Optional[List[int]] = None
+
+    # Number of indexer layers, set when indexer_topk is non-empty. The
+    # rollout-indexer-replay consumer needs the layer count to reshape the
+    # flattened per-token topk back into (token, layer, topk).
+    indexer_topk_num_layers: Optional[int] = None
     image_tokens: Optional[List[int]] = None
     audio_tokens: Optional[List[int]] = None
     video_tokens: Optional[List[int]] = None
@@ -1993,6 +1998,10 @@ class BatchStrOutput(BaseBatchReq, kw_only=True):
 
     # See BatchTokenIDOutput.request_stats.
     request_stats: Optional[List[Optional[RequestOutputStats]]] = None
+
+    # Number of indexer layers, set when indexer_topk is non-empty (see
+    # BatchTokenIDOutput.indexer_topk_num_layers).
+    indexer_topk_num_layers: Optional[int] = None
 
     # Verify count: number of verification forward passes
     spec_verify_ct: Optional[List[int]] = None
