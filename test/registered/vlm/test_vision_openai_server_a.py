@@ -17,6 +17,9 @@ from PIL import Image, ImageDraw
 from sglang.srt.environ import envs
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.vlm_utils import (
+    IMAGE_MAN_IRONING_URL,
+    AUDIO_TRUMP_SPEECH_URL,
+    IMAGE_SGL_LOGO_URL,
     ImageOpenAITestMixin,
     TestOpenAIMLLMServerBase,
     VideoOpenAITestMixin,
