@@ -156,7 +156,8 @@ class TestNoPEPrologueHip(CustomTestCase):
 
         def capture_topk(forward_batch, layer_id, q_fp8, weights, metadata):
             captured.update(q_fp8=q_fp8.clone(), weights=weights.clone())
-            return torch.zeros(q_fp8.shape[0], 1, dtype=torch.int32, device="cuda")
+            topk = torch.zeros(q_fp8.shape[0], 1, dtype=torch.int32, device="cuda")
+            return topk, None
 
         num_tokens = loc.numel()
         seq_lens = torch.full((num_tokens,), 3000, dtype=torch.int32, device="cuda")
