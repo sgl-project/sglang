@@ -105,9 +105,21 @@ class DSATopKBackend(Enum):
         force_unfused_topk: bool = False,
         packed_extend_topk: bool = False,
         row_slice: Optional[slice] = None,
+        return_raw_indices: bool = False,
     ) -> torch.Tensor:
         if not envs.SGLANG_DSA_FUSE_TOPK.get() or force_unfused_topk:
-            return self.topk_func(logits, lengths, topk, row_starts=row_starts)
+            result = self.topk_func(logits, lengths, topk, row_starts=row_starts)
+            return (result, result) if return_raw_indices else result
+
+        # Sequence-relative selection, before the kv-cache coordinate remap done
+        # by the fused transform below. Rollout R3 replay compares against the
+        # model's natural (sequence-relative) topk, so capture must use these raw
+        # indices rather than the transformed (paged/ragged) result.
+        raw_indices = (
+            self.topk_func(logits, lengths, topk, row_starts=row_starts)
+            if return_raw_indices
+            else None
+        )
 
         # Decode-shaped PAGED top-k for the SGL backend (plain decode AND spec
         # verify / draft-extend, whose expanded rows match the same shape) routes
@@ -135,9 +147,10 @@ class DSATopKBackend(Enum):
             and paged_real_table is not None
             and lengths.shape[0] == logits.shape[0] == paged_real_table.shape[0]
         ):
-            return _topk_transform_v2_paged(
+            result = _topk_transform_v2_paged(
                 logits, lengths, topk, attn_metadata, row_slice=row_slice
             )
+            return (result, raw_indices) if return_raw_indices else result
 
         # Extend-shaped RAGGED top-k for the SGL backend routes to the same v2
         # kernel through its ragged entry point: no page table (the columns are
@@ -154,9 +167,10 @@ class DSATopKBackend(Enum):
             and 0 < topk <= 2048
             and lengths.shape[0] == logits.shape[0] == topk_indices_offset.shape[0]
         ):
-            return _topk_transform_v2_ragged(
+            result = _topk_transform_v2_ragged(
                 logits, lengths, topk, topk_indices_offset, row_starts
             )
+            return (result, raw_indices) if return_raw_indices else result
 
         # Packed PAGED extend (DSA prefill with a paged-KV prefill backend, e.g.
         # trtllm with an fp8 KV cache): exact in the default top-k mode, where the
@@ -187,7 +201,7 @@ class DSATopKBackend(Enum):
             and row_to_batch is not None
             and row_to_batch.shape[0] == logits.shape[0]
         ):
-            return _topk_transform_v2_packed(
+            result = _topk_transform_v2_packed(
                 logits,
                 lengths,
                 topk,
@@ -195,6 +209,7 @@ class DSATopKBackend(Enum):
                 row_starts=row_starts,
                 row_to_batch=row_to_batch,
             )
+            return (result, raw_indices) if return_raw_indices else result
 
         # The legacy transforms below read attn_metadata.page_table_1 (page_size=1),
         # which is always present here: the fold only drops it for the decode case
@@ -217,7 +232,7 @@ class DSATopKBackend(Enum):
                 else:
                     page_table_size_1 = attn_metadata.page_table_1
                 score_f32 = logits.float() if logits.dtype == torch.bfloat16 else logits
-                return fast_topk_transform_fused(
+                result = fast_topk_transform_fused(
                     score=score_f32,
                     lengths=lengths,
                     page_table_size_1=page_table_size_1,
@@ -225,23 +240,23 @@ class DSATopKBackend(Enum):
                     topk=topk,
                     row_starts=row_starts,
                 )
-            if topk_transform_method == TopkTransformMethod.RAGGED:
+            elif topk_transform_method == TopkTransformMethod.RAGGED:
                 if topk_indices_offset is None:
                     raise RuntimeError(
                         "RAGGED topk_transform requires topk_indices_offset; "
                         "expected extend-without-speculative metadata."
                     )
                 score_f32 = logits.float() if logits.dtype == torch.bfloat16 else logits
-                return fast_topk_transform_ragged_fused(
+                result = fast_topk_transform_ragged_fused(
                     score=score_f32,
                     lengths=lengths,
                     topk_indices_offset=topk_indices_offset,
                     topk=topk,
                     row_starts=row_starts,
                 )
-            raise RuntimeError(f"Unsupported {topk_transform_method = }.")
-
-        if self.is_flashinfer():
+            else:
+                raise RuntimeError(f"Unsupported {topk_transform_method = }.")
+        elif self.is_flashinfer():
             import flashinfer
 
             if topk_transform_method == TopkTransformMethod.PAGED:
@@ -260,7 +275,7 @@ class DSATopKBackend(Enum):
                     if row_slice is not None
                     else attn_metadata.page_table_1
                 )
-                return flashinfer.top_k_page_table_transform(
+                result = flashinfer.top_k_page_table_transform(
                     logits.contiguous(),
                     page_table_1.contiguous(),
                     lengths.contiguous(),
@@ -272,13 +287,13 @@ class DSATopKBackend(Enum):
                     row_starts=row_starts,
                     page_table_row_starts=page_table_row_starts,
                 )
-            if topk_transform_method == TopkTransformMethod.RAGGED:
+            elif topk_transform_method == TopkTransformMethod.RAGGED:
                 if topk_indices_offset is None:
                     raise RuntimeError(
                         "RAGGED topk_transform requires topk_indices_offset; "
                         "expected extend-without-speculative metadata."
                     )
-                return flashinfer.top_k_ragged_transform(
+                result = flashinfer.top_k_ragged_transform(
                     logits.contiguous(),
                     topk_indices_offset.contiguous(),
                     lengths.contiguous(),
@@ -288,9 +303,12 @@ class DSATopKBackend(Enum):
                     dsa_graph_safe=True,
                     row_starts=row_starts,
                 )
-            raise RuntimeError(f"Unsupported {topk_transform_method = }.")
+            else:
+                raise RuntimeError(f"Unsupported {topk_transform_method = }.")
+        else:
+            raise RuntimeError(f"Unsupported {self = } for SGLANG_DSA_FUSE_TOPK.")
 
-        raise RuntimeError(f"Unsupported {self = } for SGLANG_DSA_FUSE_TOPK.")
+        return (result, raw_indices) if return_raw_indices else result
 
 
 def _topk_unfused(
