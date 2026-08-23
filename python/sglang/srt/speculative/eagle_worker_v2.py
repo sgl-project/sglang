@@ -223,6 +223,33 @@ class EagleDraftWorker(EagleDraftWorkerBase):
 
         self._rebuild_topk1_chain_buffers()
 
+        self.draft_worker = self._build_draft_worker(
+            server_args=server_args,
+            gpu_id=gpu_id,
+            nccl_port=nccl_port,
+            target_worker=target_worker,
+        )
+
+        # Alias for better readability
+        self.draft_runner = self._build_draft_runner()
+        self._init_dsa_index_share_state()
+        # Eager draft-extend seed buffer (graph paths use their own static ones).
+        self.dsa_extend_topk_buf: Optional[torch.Tensor] = None
+        self.can_split_prefill_draft_extend = self._can_split_prefill_draft_extend()
+        self.tree_mask_mode = default_tree_mask_mode()
+
+        self.plan_stream, self.plan_stream_ctx = get_plan_stream(self.device)
+
+        self.target_embed_and_head_shared = False
+        self._maybe_share_embed_before_pool_sizing()
+
+    def _build_draft_worker(
+        self,
+        server_args: ServerArgs,
+        gpu_id: int,
+        nccl_port: int,
+        target_worker: TpModelWorker,
+    ):
         # Use the same attention topology during draft construction and execution.
         self.parallel_layout = resolve_draft_parallel_layout(
             model_draft_parallel_spec(
@@ -240,7 +267,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             speculative_moe_a2a_backend_context(),
             draft_model_build_scope(),
         ):
-            self.draft_worker = TpModelWorker(
+            return TpModelWorker(
                 server_args=server_args,
                 gpu_id=gpu_id,
                 nccl_port=nccl_port,
@@ -251,18 +278,8 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 load_group=load_group,
             )
 
-        # Alias for better readability
-        self.draft_runner = self.draft_worker.model_runner
-        self._init_dsa_index_share_state()
-        # Eager draft-extend seed buffer (graph paths use their own static ones).
-        self.dsa_extend_topk_buf: Optional[torch.Tensor] = None
-        self.can_split_prefill_draft_extend = self._can_split_prefill_draft_extend()
-        self.tree_mask_mode = default_tree_mask_mode()
-
-        self.plan_stream, self.plan_stream_ctx = get_plan_stream(self.device)
-
-        self.target_embed_and_head_shared = False
-        self._maybe_share_embed_before_pool_sizing()
+    def _build_draft_runner(self):
+        return self.draft_worker.model_runner
 
     def _maybe_share_embed_before_pool_sizing(self):
         """Under embedding replication the draft loads its own full embedding table on
@@ -286,7 +303,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         """Allocate draft KV cache pools (called by scheduler)."""
         self.req_to_token_pool = req_to_token_pool
         self.token_to_kv_pool_allocator = token_to_kv_pool_allocator
-        self.draft_worker.alloc_memory_pool(
+        self._alloc_draft_memory_pool(
             memory_pool_config=memory_pool_config,
             req_to_token_pool=req_to_token_pool,
             token_to_kv_pool_allocator=token_to_kv_pool_allocator,
@@ -325,6 +342,20 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                     "target tokens are never proposed and keep their full target "
                     "probability in the residual."
                 )
+
+    def _alloc_draft_memory_pool(
+        self,
+        memory_pool_config=None,
+        req_to_token_pool=None,
+        token_to_kv_pool_allocator=None,
+        sampling_params_pool=None,
+    ):
+        self.draft_worker.alloc_memory_pool(
+            memory_pool_config=memory_pool_config,
+            req_to_token_pool=req_to_token_pool,
+            token_to_kv_pool_allocator=token_to_kv_pool_allocator,
+            sampling_params_pool=sampling_params_pool,
+        )
 
     def _init_draft_probs_vocab_scatter(self) -> None:
         self.target_vocab_size = self.target_worker.model_config.vocab_size
@@ -1627,7 +1658,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
         # return proxies so scheduler dispatch remains rank-uniform.
         self._hosts_draft = get_parallel().pp_group.is_last_rank
         self._draft_worker = (
-            EagleDraftWorker(
+            self._build_draft_worker(
                 server_args,
                 gpu_id,
                 nccl_port,
@@ -1649,6 +1680,15 @@ class EAGLEWorkerV2(BaseSpecWorker):
             )
 
         self.plan_stream, self.plan_stream_ctx = get_plan_stream(self.device)
+
+    def _build_draft_worker(
+        self,
+        server_args: ServerArgs,
+        gpu_id: int,
+        nccl_port: int,
+        target_worker: TpModelWorker,
+    ):
+        return EagleDraftWorker(server_args, gpu_id, nccl_port, target_worker)
 
     @property
     def last_shared_read_runner(self):

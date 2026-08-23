@@ -124,6 +124,10 @@ def run_resolution_pipeline(server_args: Any) -> None:
 
     run_hook(validate_prefill_cp_platform, server_args)
     run_hook(handle_hardware_runtime_validation, server_args)
+    # Inject the embedded MTP config before any model_config_of reader.
+    from sglang.srt.arg_groups.speculative_hook import handle_native_mtp
+
+    run_hook(handle_native_mtp, server_args)
     if cfg.model_path.lower() in ["none", "dummy"]:
         from sglang.srt.arg_groups.boundary_reduction import resolve_boundary_reduction
 

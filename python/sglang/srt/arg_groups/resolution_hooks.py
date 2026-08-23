@@ -30,6 +30,7 @@ _OVERRIDABLE_HOOKS: FrozenSet[str] = frozenset(
         "handle_aux_hidden_state_capture",
         "validate_prefill_cp_platform",
         "handle_hardware_runtime_validation",
+        "handle_native_mtp",
         "handle_model_source_paths",
         "handle_multimodal",
         "handle_ssl_validation",

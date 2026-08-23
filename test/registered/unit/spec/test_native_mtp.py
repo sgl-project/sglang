@@ -1,0 +1,195 @@
+"""Native MTP uses resolved config and the embedded block's target topology."""
+
+import argparse
+import json
+import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import torch
+
+from sglang.srt.arg_groups.overrides import resolution_result
+from sglang.srt.configs.qwen3_next import Qwen3NextConfig
+from sglang.srt.distributed import parallel_state
+from sglang.srt.distributed.parallel_state import GroupCoordinator
+from sglang.srt.runtime_context import get_model, get_parallel, get_spec
+from sglang.srt.server_args import ServerArgs
+from sglang.srt.speculative.eagle_worker_v2 import EAGLEWorkerV2
+from sglang.srt.speculative.native_mtp_worker import (
+    NativeMTPDraftWorker,
+    NativeMTPModelRunner,
+    NativeMTPWorkerV2,
+)
+from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase, published_topology
+
+register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+
+
+def _group(width=1, rank=0):
+    group = GroupCoordinator.__new__(GroupCoordinator)
+    group.world_size = width
+    group.rank_in_group = rank
+    group.rank = rank
+    group.ranks = list(range(width))
+    return group
+
+
+class TestNativeMTPConfig(CustomTestCase):
+    def test_cli_aliases_publish_spec_and_model_override_without_changing_input(self):
+        parser = argparse.ArgumentParser()
+        ServerArgs.add_cli_args(parser)
+        for flag in ("--enable-native-mtp", "--enable_native_mtp"):
+            with self.subTest(flag=flag):
+                parsed = parser.parse_args(["--model-path", "dummy", flag])
+                self.assertTrue(parsed.enable_native_mtp)
+
+        raw_override = '{"rope_theta":123,"enable_native_mtp":false}'
+        with published_topology(
+            enable_native_mtp=True,
+            json_model_override_args=raw_override,
+        ) as server_args:
+            self.assertTrue(get_spec().enable_native_mtp)
+            self.assertEqual(server_args.json_model_override_args, raw_override)
+            expected = {"rope_theta": 123, "enable_native_mtp": True}
+            self.assertEqual(json.loads(get_model().json_model_override_args), expected)
+            self.assertEqual(
+                json.loads(resolution_result(server_args, "json_model_override_args")),
+                expected,
+            )
+
+    def test_invalid_native_mtp_inputs_fail_before_model_loading(self):
+        cases = (
+            ({"speculative_draft_model_path": "draft"}, "do not set"),
+            ({"json_model_override_args": "{"}, "valid JSON"),
+            ({"json_model_override_args": "[]"}, "JSON object"),
+            ({"json_model_override_args": "null"}, "JSON object"),
+        )
+        for fields, error in cases:
+            with self.subTest(fields=fields), self.assertRaisesRegex(ValueError, error):
+                ServerArgs(
+                    model_path="dummy", enable_native_mtp=True, **fields
+                ).resolve_once()
+
+    def test_worker_selection_keeps_regular_eagle_default(self):
+        for enabled, expected in ((False, EAGLEWorkerV2), (True, NativeMTPWorkerV2)):
+            with self.subTest(enabled=enabled):
+                server_args = ServerArgs(model_path="dummy", enable_native_mtp=enabled)
+                self.assertIs(
+                    SpeculativeAlgorithm.EAGLE.create_worker(server_args), expected
+                )
+
+
+class TestNativeMTPInitialization(CustomTestCase):
+    def _target_runner(self):
+        config = Qwen3NextConfig(num_hidden_layers=1, full_attention_interval=1)
+        mtp = SimpleNamespace(model=SimpleNamespace(config=config))
+        return SimpleNamespace(
+            model=SimpleNamespace(mtp=mtp),
+            model_config=SimpleNamespace(
+                num_hidden_layers=48,
+                num_attention_layers=12,
+                num_nextn_predict_layers=None,
+                swa_attention_layer_ids=None,
+                full_attention_layer_ids=None,
+            ),
+            device="cpu",
+            gpu_id=0,
+            dtype=torch.float32,
+            use_mla_backend=False,
+            attention_chunk_size=None,
+            page_size=1,
+            sliding_window_size=None,
+            is_hybrid_swa=False,
+            is_hybrid_swa_compress=False,
+            kv_cache_dtype=torch.float32,
+            kv_cache_dtype_str="auto",
+            pre_model_load_memory=1.0,
+            spec_aux_config=None,
+            forward_stream=None,
+            memory_pool_config=None,
+            req_to_token_pool=object(),
+            sampling_params_pool=object(),
+            token_to_kv_pool_allocator=object(),
+        )
+
+    def test_runner_uses_live_groups_and_resolved_config_without_parallel_state(self):
+        with published_topology(
+            device="cpu",
+            enable_native_mtp=True,
+            speculative_algorithm="EAGLE",
+            speculative_num_steps=2,
+            speculative_num_draft_tokens=3,
+            speculative_eagle_topk=1,
+            speculative_draft_attention_backend="triton",
+            max_running_requests=4,
+            tp_size=4,
+            attn_dp_size=2,
+        ) as server_args:
+            target = self._target_runner()
+            tp_group, pp_group = _group(4), _group()
+            with (
+                patch.object(parallel_state, "_SELF_PP", pp_group),
+                get_parallel().override(tp_group=tp_group, pp_group=pp_group),
+                get_spec().override(speculative_draft_attention_backend="fa3"),
+            ):
+                orchestrator = NativeMTPWorkerV2(
+                    server_args, 0, 0, SimpleNamespace(model_runner=target)
+                )
+                worker = orchestrator._draft_worker
+                self.assertIsInstance(worker, NativeMTPDraftWorker)
+                runner = worker.draft_runner
+                self.assertIs(runner.tp_group, tp_group)
+                self.assertIs(runner.pp_group, pp_group)
+                self.assertIsNone(worker.parallel_layout.tp_group)
+                self.assertEqual(worker.parallel_layout.attn_tp_size, 2)
+                self.assertEqual(runner.prefill_attention_backend_str, "fa3")
+                self.assertEqual(runner.layer_info.num_effective_layers, 1)
+                self.assertEqual(target.model_config.num_hidden_layers, 48)
+                self.assertIs(runner.sampling_params_pool, target.sampling_params_pool)
+                self.assertNotIn("ps", vars(runner))
+
+    def test_pool_handoff_sets_runner_owned_state(self):
+        runner = NativeMTPModelRunner.__new__(NativeMTPModelRunner)
+        runner._target_runner = SimpleNamespace(sampling_params_pool=object())
+        pools = dict(
+            memory_pool_config=object(),
+            req_to_token_pool=object(),
+            token_to_kv_pool_allocator=object(),
+            sampling_params_pool=object(),
+        )
+        observed = []
+
+        def allocate(bound_runner, config, *, draft_parallel_layout):
+            observed.append(
+                (bound_runner.sampling_params_pool, draft_parallel_layout, config)
+            )
+
+        layout = object()
+        with patch(
+            "sglang.srt.model_executor.model_runner.ModelRunner.alloc_memory_pool",
+            new=allocate,
+        ):
+            runner.alloc_memory_pool(**pools, draft_parallel_layout=layout)
+        self.assertIs(runner.req_to_token_pool, pools["req_to_token_pool"])
+        self.assertEqual(
+            observed,
+            [(pools["sampling_params_pool"], layout, pools["memory_pool_config"])],
+        )
+        self.assertIsNot(
+            runner.sampling_params_pool, runner._target_runner.sampling_params_pool
+        )
+
+    def test_non_last_pp_stage_does_not_construct_draft(self):
+        with published_topology(speculative_algorithm="EAGLE", pp_size=2):
+            with get_parallel().override(pp_group=_group(2, 0)):
+                worker = NativeMTPWorkerV2(
+                    ServerArgs(model_path="dummy"), 0, 0, object()
+                )
+                self.assertIsNone(worker._draft_worker)
+                self.assertIsNone(worker.draft_parallel_layout)
+
+
+if __name__ == "__main__":
+    unittest.main()
