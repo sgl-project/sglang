@@ -107,12 +107,17 @@ class MRotaryEmbedding(RotaryEmbedding):
 
         self.register_buffer("axis_map", self._build_axis_map(), persistent=False)
         if self.axis_map is not None:
+            # A lane-to-axis lookup derived from mrope_section, not a weight: the RL
+            # weight checker must neither poison nor compare it.
+            self.axis_map._skip_weight_check = True
             self.register_buffer("_row_axes", self.axis_map.repeat(2), persistent=False)
             self.register_buffer(
                 "_row_lanes",
                 torch.arange(self.rotary_dim, device=self.axis_map.device),
                 persistent=False,
             )
+            self._row_axes._skip_weight_check = True
+            self._row_lanes._skip_weight_check = True
         if self._force_native:
             self._forward_method = self.forward_native
 
