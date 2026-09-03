@@ -60,6 +60,8 @@ def _lora_manager(slots):
     pool.uid_to_buffer_id = {}
     pool.buffer_id_to_uid = [EMPTY_SLOT] * slots
     pool.eviction_policy = get_eviction_policy("lru")
+    pool.invalid_uids = set()
+    pool.lora_no_cpu_backup = False
     pool.load_lora_weight_to_buffer = lambda *_args: None
 
     manager = LoRAManager.__new__(LoRAManager)
@@ -323,6 +325,61 @@ class TestStagePool(CustomTestCase):
         ):
             with self.subTest(buffer_name=buffer_name):
                 self.assertEqual(set(getattr(pool, buffer_name)), {target})
+
+    def test_hybrid_mlp_allocates_dense_and_expert_buffers_on_local_stage(self):
+        """A dense prefix needs 3D buffers even without shared experts; off-stage
+        layers must still be left unallocated."""
+        config = SimpleNamespace(
+            num_hidden_layers=3,
+            hidden_size=8,
+            num_attention_heads=2,
+            num_key_value_heads=2,
+            intermediate_size=16,
+            moe_intermediate_size=8,
+            num_experts=2,
+        )
+        model = torch.nn.Module()
+        model.config = config
+        model.register_parameter("anchor", torch.nn.Parameter(torch.empty(0)))
+        dense = torch.nn.Module()
+        dense.gate_up_proj = ReplicatedLinear(8, 32, bias=False)
+        dense.down_proj = ReplicatedLinear(16, 8, bias=False)
+        experts = FusedMoE.__new__(FusedMoE)
+        torch.nn.Module.__init__(experts)
+        experts.layer_id = 1
+        experts.num_fused_shared_experts = 0
+        model.layers = torch.nn.ModuleList([dense, experts, deepcopy(dense)])
+        for has_dense in (True, False):
+            if not has_dense:
+                model.layers[0] = torch.nn.Module()
+                model.layers[2] = torch.nn.Module()
+            with (
+                self.subTest(has_dense=has_dense),
+                get_parallel().override(tp_size=1, tp_rank=0, attn_tp_size=1),
+            ):
+                pool = LoRAMemoryPool(
+                    base_hf_config=config,
+                    max_device_loras=1,
+                    dtype=torch.float32,
+                    max_lora_rank=2,
+                    target_modules={"gate_up_proj", "down_proj"},
+                    base_model=model,
+                    eviction_policy="lru",
+                    lora_added_tokens_size=0,
+                    lora_layer_ids=[0, 1],
+                    has_embed_tokens_lora=False,
+                    has_lm_head_lora=False,
+                )
+                for buffer in (pool.A_buffer, pool.B_buffer):
+                    for name in ("gate_up_proj", "down_proj"):
+                        self.assertEqual(name in buffer, has_dense)
+                        if has_dense:
+                            self.assertEqual(buffer[name][0].ndim, 3)
+                            self.assertIsNone(buffer[name][1])
+                            self.assertIsNone(buffer[name][2])
+                        self.assertEqual(buffer[name + "_moe"][0].ndim, 4)
+                        self.assertEqual(buffer[name + "_moe"][1].ndim, 4)
+                        self.assertIsNone(buffer[name + "_moe"][2])
 
     def test_each_stage_allocates_and_loads_only_its_part(self):
         first = _stage_pool(layers=[0, 1], embed_tokens=True)

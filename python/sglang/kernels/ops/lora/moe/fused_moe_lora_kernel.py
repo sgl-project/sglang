@@ -432,7 +432,8 @@ def _fused_moe_lora_expand(
         sorted_token_ids.stride(0),
         expert_ids.stride(0),
         slice_a_size=a_intermediate_cache1.numel() // num_slices,
-        slice_c_size=N * output.stride(2),
+        # the base output may be padded (Marlin), so its slices sit at output width / num_slices
+        slice_c_size=(output.shape[-1] // num_slices) * output.stride(2),
         num_slice_a=num_slices,
         num_slice_c=num_slices,
         top_k=1,
