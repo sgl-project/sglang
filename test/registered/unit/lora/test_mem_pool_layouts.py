@@ -24,6 +24,10 @@ from typing import Dict, Optional, Tuple
 
 import torch
 
+# Loaded before the patch.dict stub below, which unloads every module first
+# imported inside it; the pool imports FusedMoE when it looks for fused shared experts.
+import sglang.srt.layers.moe.fused_moe_triton.layer  # noqa: F401
+
 
 class _FakeBaseLayerWithLoRA:
     pass
@@ -370,6 +374,7 @@ class TestLoadBufferPassesMoeTpRankToSlice(unittest.TestCase):
         pool.strict_loading = False
         pool.lora_added_tokens_size = 0
         pool.max_rank_spaced_layout = False
+        pool.base_model = torch.nn.Identity()
         # Tiny placeholder buffers; the mocked slicer raises before any of
         # this is read in the buffer-copy phase.
         pool.A_buffer = {

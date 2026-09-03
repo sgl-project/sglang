@@ -62,6 +62,8 @@ def _lora_manager(slots):
     pool.uid_to_buffer_id = {}
     pool.buffer_id_to_uid = [EMPTY_SLOT] * slots
     pool.eviction_policy = get_eviction_policy("lru")
+    pool.invalid_uids = set()
+    pool.lora_no_cpu_backup = False
     pool.load_lora_weight_to_buffer = lambda *_args: None
 
     manager = LoRAManager.__new__(LoRAManager)
@@ -333,6 +335,8 @@ class TestStagePool(CustomTestCase):
         dense.down_proj = ReplicatedLinear(16, 8, bias=False)
         experts = FusedMoE.__new__(FusedMoE)
         torch.nn.Module.__init__(experts)
+        experts.layer_id = 1
+        experts.num_fused_shared_experts = 0
         model.layers = torch.nn.ModuleList([dense, experts, deepcopy(dense)])
         for has_dense in (True, False):
             if not has_dense:

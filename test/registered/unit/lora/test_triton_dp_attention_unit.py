@@ -192,8 +192,11 @@ def test_all_base_batch_clears_stale_routing_before_graph_metadata():
     adapted forward's routing before graph metadata is read, or that adapter
     would be applied again silently."""
     backend = _InactiveSkippingBackend()
+    pool = LoRAMemoryPool.__new__(LoRAMemoryPool)
+    pool.invalid_uids = set()
     manager = LoRAManager.__new__(LoRAManager)
     manager.lora_backend = backend
+    manager.memory_pool = pool
 
     manager.prepare_lora_batch(SimpleNamespace(lora_ids=[None], batch_size=1))
 

@@ -134,6 +134,10 @@ class Lora(msgspec.Struct):
             action=argparse.BooleanOptionalAction,
         ),
     ] = False
+    lora_no_cpu_backup: A[
+        bool,
+        "Keep streamed LoRA weights on the GPU and drop the staged copy once the adapter is installed in the memory pool, instead of holding a host copy per TP rank. Evicting an adapter from the pool is then refused, so every loaded adapter needs its own slot.",
+    ] = False
     lora_drain_wait_threshold: A[
         float,
         "For LoRA adapters whose requests wait longer than this threshold (seconds) and need a slot, selectively drain unpinned running adapters to make room. Draining is best effort: freed slots are not reserved and waiting time is not bounded. Set to 0 to disable draining (default).",
