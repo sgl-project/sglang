@@ -834,6 +834,30 @@ class SchedulerDisaggregationPrefillMixin:
                 else:
                     prefetch(room)
 
+    def maybe_supplemental_poll_final_chunks(self: Scheduler) -> List[Req]:
+        """Give newly submitted final chunks one bounded chance to finish."""
+        final_rooms = getattr(self, "_disagg_final_chunk_rooms", set())
+        self._disagg_final_chunk_rooms = set()
+        timeout_ms = envs.SGLANG_MOONCAKE_FINAL_POLL_TIMEOUT_MS.get()
+        if timeout_ms <= 0 or not final_rooms:
+            return []
+
+        remaining_rooms = {
+            req.bootstrap_room
+            for req in self.disagg_prefill_transfer_queue
+            if req.bootstrap_room in final_rooms
+        }
+        if not remaining_rooms:
+            return []
+
+        kv_mgr = self.disagg_prefill_bootstrap_queue.kv_manager
+        wait_for_rooms = getattr(kv_mgr, "wait_for_transfer_rooms", None)
+        if wait_for_rooms is None:
+            return []
+
+        wait_for_rooms(remaining_rooms, timeout_ms / 1000.0)
+        return self.process_disagg_prefill_transfer_queue()
+
     def checkpoint_disagg_prefill(self: Scheduler, req: Req) -> None:
         cache = self.tree_cache
         if req.pending_bootstrap and _uses_write_through_cache(cache):
@@ -1031,6 +1055,7 @@ class SchedulerDisaggregationPrefillMixin:
                 self.on_idle()
 
             self.process_disagg_prefill_transfer_queue()
+            self.maybe_supplemental_poll_final_chunks()
 
             # Update last_batch
             self.last_batch = batch
@@ -1244,6 +1269,7 @@ class SchedulerDisaggregationPrefillMixin:
                 self.on_idle()
 
             self.process_disagg_prefill_transfer_queue()
+            self.maybe_supplemental_poll_final_chunks()
 
             if war_barrier_pending:
                 self._apply_war_barrier()
@@ -2070,6 +2096,11 @@ class SchedulerDisaggregationPrefillMixin:
         start_idx = req.start_send_idx
         transfer_input_len = len(req.origin_input_ids)
         last = end_idx == transfer_input_len
+        if last:
+            final_rooms = getattr(self, "_disagg_final_chunk_rooms", None)
+            if final_rooms is None:
+                final_rooms = self._disagg_final_chunk_rooms = set()
+            final_rooms.add(req.bootstrap_room)
 
         if not last:
             end_idx = clamp_kv_send_end(req, self.tree_cache, end_idx=end_idx)
