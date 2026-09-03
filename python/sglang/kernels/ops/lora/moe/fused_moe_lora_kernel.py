@@ -403,7 +403,7 @@ def _fused_moe_lora_expand(
         lora_b_stacked[0].shape[0],
     )
     # `output[:, :, offset:]` is a view whose base is the first accumulated
-    # column. Slice i starts i * N columns later, while every flattened route
+    # column. Each slice spans its padded width, while every flattened route
     # (token * top_k + k) advances by one output.stride(1) row.
     c_ptr = output[:, :, offset:]
     _fused_moe_lora_kernel[grid](
@@ -432,7 +432,7 @@ def _fused_moe_lora_expand(
         sorted_token_ids.stride(0),
         expert_ids.stride(0),
         slice_a_size=a_intermediate_cache1.numel() // num_slices,
-        slice_c_size=N * output.stride(2),
+        slice_c_size=(output.shape[-1] // num_slices) * output.stride(2),
         num_slice_a=num_slices,
         num_slice_c=num_slices,
         top_k=1,

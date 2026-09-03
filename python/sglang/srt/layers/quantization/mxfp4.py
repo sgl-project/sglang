@@ -435,6 +435,14 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
     use_deepgemm_mxfp4_w4a16_valu = False
     use_deepgemm_mxfp4_w4a16_mma = False
     use_prims_ts: bool = False
+    _MARLIN_CHECKPOINT_PARAMETER_NAMES = (
+        "w13_weight",
+        "w13_weight_scale",
+        "w13_weight_bias",
+        "w2_weight",
+        "w2_weight_scale",
+        "w2_weight_bias",
+    )
 
     def __init__(
         self,
@@ -798,10 +806,27 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             )
             layer._derived_weight_cache_error = PRIMS_TS_ONLINE_UPDATE_ERROR
 
+        if self.use_marlin and not self.use_mega_moe:
+            layer._mxfp4_marlin_checkpoint_parameter_specs = {
+                name: (tuple(getattr(layer, name).shape), getattr(layer, name).dtype)
+                for name in self._marlin_parameter_names(layer)
+            }
+            layer._mxfp4_marlin_reload_in_place = False
+
+    def _marlin_parameter_names(self, layer):
+        # the biases only exist when the checkpoint carries them
+        return [
+            name
+            for name in self._MARLIN_CHECKPOINT_PARAMETER_NAMES
+            if hasattr(layer, name)
+        ]
+
     def _stages_deepgemm_scales(self) -> bool:
         return bool(self.use_deep_gemm_w4a8 and not self.use_mega_moe)
 
     def restore_weights_before_loading(self, layer: torch.nn.Module) -> None:
+        if self.use_marlin and not self.use_mega_moe:
+            self._restore_marlin(layer)
         if not self._stages_deepgemm_scales():
             return
         from sglang.srt.layers.quantization.fp8_utils import stage_deepgemm_ue8m0_scale
@@ -812,6 +837,27 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             stage_deepgemm_ue8m0_scale(layer, f"{p}_weight_scale", sh)
             if w.data.dtype == torch.int8:
                 w.data = w.data.view(torch.uint8)
+
+    def _restore_marlin(self, layer):
+        from sglang.srt.layers.quantization.marlin_utils_fp4 import (
+            _view_tensor_storage,
+        )
+
+        specs = layer._mxfp4_marlin_checkpoint_parameter_specs
+        runtime_specs = layer._mxfp4_marlin_runtime_parameter_specs
+        for name in self._marlin_parameter_names(layer):
+            shape, dtype = specs[name]
+            param = getattr(layer, name)
+            current_spec = (tuple(param.shape), param.dtype)
+            if current_spec not in ((shape, dtype), runtime_specs[name]):
+                raise ValueError(
+                    f"Unexpected MXFP4 Marlin parameter state for {name}: "
+                    f"shape={param.shape}, dtype={param.dtype}."
+                )
+            # the loader fills only the unpadded slice, so the padding must start at zero
+            param.data = _view_tensor_storage(param.data, shape, dtype)
+            param.data.zero_()
+        layer._mxfp4_marlin_reload_in_place = True
 
     def process_weights_after_loading(self, layer):
         if get_moe_a2a_backend().is_mori() and hasattr(layer, "dispatcher"):
@@ -870,11 +916,16 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                     "Current MXFP4 MoE layer is not supported by Marlin."
                 )
 
+            reuse_parameter_storage = layer._mxfp4_marlin_reload_in_place
             if self.moe_runner_config.gemm1_alpha is not None and getattr(
                 self.moe_runner_config, "gate_up_interleaved", True
             ):
-                deinterleave_moe_mxfp4_w13_for_marlin(layer)
-            prepare_moe_mxfp4_layer_for_marlin(layer)
+                deinterleave_moe_mxfp4_w13_for_marlin(
+                    layer, reuse_parameter_storage=reuse_parameter_storage
+                )
+            prepare_moe_mxfp4_layer_for_marlin(
+                layer, reuse_parameter_storage=reuse_parameter_storage
+            )
             if self.use_deepgemm_mxfp4_w4a16_valu:
                 # Preserve the E8M0 bit pattern: uint8 scales mark DeepGEMM's
                 # MXFP4/E2M1 path.
@@ -888,6 +939,19 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                 del scale
                 # Release the load/repack caches before KV-cache capacity is measured.
                 torch.cuda.empty_cache()
+            runtime_specs = {
+                name: (tuple(getattr(layer, name).shape), getattr(layer, name).dtype)
+                for name in self._marlin_parameter_names(layer)
+            }
+            if reuse_parameter_storage:
+                if runtime_specs != layer._mxfp4_marlin_runtime_parameter_specs:
+                    raise ValueError(
+                        "MXFP4 Marlin in-place reload changed the runtime layout: "
+                        f"{runtime_specs} vs {layer._mxfp4_marlin_runtime_parameter_specs}."
+                    )
+            else:
+                layer._mxfp4_marlin_runtime_parameter_specs = runtime_specs
+            layer._mxfp4_marlin_reload_in_place = False
             layer._mxfp4_backend = "marlin"
             return
 
@@ -1917,6 +1981,15 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             padded_hidden=self._padded_hidden,
         )
         return self.runner.run(dispatch_output, quant_info)
+
+    def get_marlin_quant_info(self, layer):
+        # consumed by FusedMoEWithLoRA's marlin branch
+        from sglang.srt.layers.quantization.mxfp4_marlin_moe import (
+            build_marlin_moe_quant_info,
+        )
+
+        assert self.use_marlin, "Marlin quant info requires the Marlin backend"
+        return build_marlin_moe_quant_info(layer)
 
     def _apply_marlin(self, layer, dispatch_output):
         """MXFP4 x BF16 MoE via the Marlin runner. The quant_info (incl. the
