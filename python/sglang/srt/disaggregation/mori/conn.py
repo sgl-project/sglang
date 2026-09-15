@@ -896,6 +896,14 @@ class MoriKVManager(CommonKVManager):
             )
 
         self._arm_abort_ack(bootstrap_room, notification)
+        if self._staging_outstanding.get(bootstrap_room, 0) <= 0:
+            with self.transfer_lock:
+                self._purge_room_state(
+                    bootstrap_room,
+                    terminal_status=KVPoll.Failed,
+                    purge_request_status=False,
+                    purge_deferred_ack_targets=False,
+                )
 
     def _arm_abort_ack(
         self,
