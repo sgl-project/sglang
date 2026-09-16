@@ -618,7 +618,22 @@ class ModelRunner:
         if is_scale:
             dist.barrier(group=parallel.tp_group.cpu_group)
             if parallel.tp_rank == 0:
-                register_scale_cohort(offset, width, self._elastic_cuda_graph_enabled())
+                cohort = register_scale_cohort(
+                    parallel.ep_join_rank_offset,
+                    width,
+                    get_exec().moe.elastic_ep_scale_timeout,
+                    get_parallel().elastic_ep_member_id,
+                    cuda_graph_enabled=self._elastic_cuda_graph_enabled(),
+                )
+                logger.info(
+                    "[Elastic EP][joiner] Assigned runtime=%s operation=%s "
+                    "rank_offset=%d target_ep_size=%d",
+                    cohort.runtime_instance_id,
+                    cohort.operation_id,
+                    cohort.rank_offset,
+                    cohort.target_ep_size,
+                )
+            dist.barrier(group=parallel.tp_group.cpu_group)
             join_scale_process_group()
             get_context().override("elastic_ep.scale_join", ep_size=width)
         else:
@@ -2449,6 +2464,8 @@ class ModelRunner:
         self._pending_elastic_scale_update = ElasticScaleUpdateReq(
             success=False,
             effective_ep_size=effective_size,
+            operation_id=ElasticEPStateManager.get_operation_id(),
+            scale_phase="failed",
             error=error,
         )
 
@@ -2534,9 +2551,20 @@ class ModelRunner:
             from sglang.srt.managers.io_struct import ElasticScaleUpdateReq
 
             # Mixed grows are rejected, so a recover batch is the contiguous tail too.
+            cohort = get_scale_cohort(effective_size)
             self._pending_elastic_scale_update = ElasticScaleUpdateReq(
                 success=True,
                 effective_ep_size=target_size,
+                operation_id=ElasticEPStateManager.get_operation_id(),
+                scale_phase="serving_expanded",
+                joining_rank_offset=effective_size,
+                joining_rank_count=target_size - effective_size,
+                ready_rank_count=target_size - effective_size,
+                joining_member_ids=(
+                    [cohort.member_id]
+                    if cohort is not None and cohort.member_id is not None
+                    else []
+                ),
                 slot_offset=effective_dp_size,
                 slot_count=target_dp_size - effective_dp_size,
                 direction="grow",
@@ -2721,7 +2749,11 @@ class ModelRunner:
                 if not unanimous:
                     return
                 try:
-                    if cohort.target_ep_size != pending_size:
+                    if (
+                        cohort.target_ep_size != pending_size
+                        or cohort.operation_id != state.operation_id
+                        or cohort.runtime_instance_id != state.runtime_instance_id
+                    ):
                         raise ValueError(
                             f"Requested target EP size {pending_size} does not match "
                             f"joining cohort target {cohort.target_ep_size}"
@@ -2736,6 +2768,22 @@ class ModelRunner:
                 except ValueError as exc:
                     self._fail_scale(str(exc), effective_size)
                     return
+                if self.tp_rank == 0 and not get_exec().moe.is_ep_scale_joiner:
+                    from sglang.srt.managers.io_struct import ElasticScaleUpdateReq
+
+                    self._pending_elastic_scale_update = ElasticScaleUpdateReq(
+                        success=True,
+                        terminal=False,
+                        effective_ep_size=effective_size,
+                        operation_id=state.operation_id,
+                        scale_phase="cohort_ready",
+                        joining_rank_offset=cohort.rank_offset,
+                        joining_rank_count=pending_size - effective_size,
+                        ready_rank_count=cohort.ready_rank_count,
+                        joining_member_ids=(
+                            [cohort.member_id] if cohort.member_id is not None else []
+                        ),
+                    )
             if not ElasticEPStateManager.begin_scale():
                 return
 
