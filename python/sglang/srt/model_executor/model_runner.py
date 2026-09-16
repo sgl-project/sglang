@@ -2469,6 +2469,20 @@ class ModelRunner:
             error=error,
         )
 
+    def _report_elastic_runtime_health(self, error: str, effective_size: int) -> None:
+        if self.tp_rank != 0 or get_exec().moe.is_ep_scale_joiner:
+            return
+        from sglang.srt.managers.io_struct import ElasticScaleUpdateReq
+
+        self._pending_elastic_scale_update = ElasticScaleUpdateReq(
+            success=False,
+            terminal=False,
+            effective_ep_size=effective_size,
+            operation_update=False,
+            runtime_health=ElasticEPStateManager.get_runtime_health(),
+            runtime_error=error,
+        )
+
     def _elastic_scale_ready_barrier(self, target_size: int, log_tag: str) -> None:
         if get_parallel().tp_rank == 0:
             logger.debug(
@@ -2701,7 +2715,17 @@ class ModelRunner:
 
         if pending_size is None:
             if state is not None and state.has_scaled:
-                # Silent: marking the state failed would block every future scale.
+                error = (
+                    "Elastic EP rank recovery is unsupported after runtime scale-up. "
+                    "Restart the expanded deployment."
+                )
+                ElasticEPStateManager.fail_recovery(error)
+                self._report_elastic_runtime_health(error, effective_size)
+                if (
+                    get_parallel().tp_rank == 0
+                    and not get_exec().moe.is_ep_scale_joiner
+                ):
+                    logger.error("[Elastic EP] %s", error)
                 return
             # Fault recovery is Mooncake's peer-state path; nixl only reports the fault.
             if get_exec().moe.elastic_ep_backend != "mooncake":
