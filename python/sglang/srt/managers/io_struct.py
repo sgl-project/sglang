@@ -2654,6 +2654,8 @@ class ScaleElasticEPReqOutput(BaseReq, kw_only=True):
     new_ep_size: int = 0
     pending_ep_size: Optional[int] = None
     scale_phase: str = "idle"
+    terminal: bool = False
+    effective_ep_size: int = 0
     required_ep_size: Optional[int] = None  # Width a waiting recover joiner sized for.
     retry_when_joiner_announces: bool = False  # No joiner announced yet; resend later.
 
