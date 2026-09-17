@@ -7155,9 +7155,13 @@ class Scheduler(
         max_ep_size = get_parallel().max_world_size
         operation_id = recv_req.operation_id
         runtime_instance_id = recv_req.runtime_instance_id
+        make_output = partial(
+            ScaleElasticEPReqOutput,
+            submission_id=recv_req.submission_id,
+        )
 
         if operation_id is None or runtime_instance_id is None:
-            return ScaleElasticEPReqOutput(
+            return make_output(
                 success=False,
                 message="Elastic EP scale requests require runtime and operation IDs.",
                 operation_id=operation_id,
@@ -7188,7 +7192,7 @@ class Scheduler(
                     f"{existing_members}, not {expected_members}."
                 )
             if conflict is not None:
-                return ScaleElasticEPReqOutput(
+                return make_output(
                     success=False,
                     conflict=True,
                     message=conflict,
@@ -7203,7 +7207,7 @@ class Scheduler(
 
             terminal = state.operation_succeeded is not None
             success = state.operation_succeeded is not False
-            return ScaleElasticEPReqOutput(
+            return make_output(
                 success=success,
                 message=(
                     state.last_error
@@ -7228,7 +7232,7 @@ class Scheduler(
         )
 
         def _reject(message: str, **extra) -> ScaleElasticEPReqOutput:
-            return ScaleElasticEPReqOutput(
+            return make_output(
                 success=False,
                 message=message,
                 operation_id=operation_id,
@@ -7265,7 +7269,7 @@ class Scheduler(
                         "Increase --ep-num-redundant-experts."
                     )
         if new_ep_size > max_ep_size:
-            return ScaleElasticEPReqOutput(
+            return make_output(
                 success=False,
                 message=(
                     f"new_ep_size ({new_ep_size}) exceeds --max-ep-size "
@@ -7295,18 +7299,7 @@ class Scheduler(
             # barriers would wait on the faulted rank, so name it instead.
             faulted = ElasticEPStateManager.get_inactive_ranks()
             pending_ep_size = ElasticEPStateManager.get_pending_ep_size()
-            # The tokenizer resends to every rank while one waits on a joiner; this
-            # rank accepted already, and peers cannot finish the scale without it.
-            if not faulted and pending_ep_size == new_ep_size:
-                return ScaleElasticEPReqOutput(
-                    success=True,
-                    message=f"Scaling to {new_ep_size} already pending",
-                    old_ep_size=old_ep_size,
-                    new_ep_size=new_ep_size,
-                    pending_ep_size=pending_ep_size,
-                    scale_phase=ElasticEPStateManager.get_scale_phase(),
-                )
-            return ScaleElasticEPReqOutput(
+            return make_output(
                 success=False,
                 message=(
                     f"Ranks {list(faulted)} are inactive at the current width "
@@ -7392,7 +7385,7 @@ class Scheduler(
             recv_req.expected_joining_member_ids,
             recover_ranks=pending_recover_ranks,
         ):
-            return ScaleElasticEPReqOutput(
+            return make_output(
                 success=False,
                 message=(
                     "Failed to queue elastic EP scale: no elastic state or "
@@ -7415,7 +7408,7 @@ class Scheduler(
             new_ep_size,
         )
 
-        return ScaleElasticEPReqOutput(
+        return make_output(
             success=True,
             message=f"Scaling initiated from {old_ep_size} to {new_ep_size}",
             operation_id=operation_id,
