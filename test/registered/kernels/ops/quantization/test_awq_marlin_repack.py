@@ -7,9 +7,10 @@ from sgl_kernel.scalar_type import scalar_types
 from sglang.kernels.ops.quantization.awq_marlin_repack import (
     awq_marlin_repack as jit_awq_marlin_repack,
 )
+from sglang.srt.layers.quantization.marlin_utils import get_weight_perm
 from sglang.srt.layers.quantization.utils import quantize_weights
 from sglang.test.ci.ci_register import register_cuda_ci
-from sglang.test.test_marlin_utils import awq_pack, get_weight_perm, marlin_weights
+from sglang.test.test_marlin_utils import awq_pack, marlin_weights
 
 register_cuda_ci(est_time=10, stage="base-b-kernel-unit", runner_config="1-gpu-small")
 
