@@ -30,6 +30,7 @@ from sglang.srt.hf_transformers import AutoConfig
 from sglang.srt.layers.utils import get_layer_id
 from sglang.srt.lora.backend.base_backend import BaseLoRABackend
 from sglang.srt.lora.lora_config import LoRAConfig
+from sglang.srt.lora.utils import get_normalized_target_modules
 from sglang.srt.model_loader.loader import DefaultModelLoader
 
 # Matches both per-expert keys ("...experts.0.<module>...") and shared-outer
@@ -66,6 +67,9 @@ class LoRAAdapter(nn.Module):
         self.uid: str = uid
         self.keep_weights_on_device: bool = keep_weights_on_device
         self.config: LoRAConfig = config
+        self.normalized_target_modules = get_normalized_target_modules(
+            config.target_modules, base_model=base_model
+        )
         assert self.config.hf_config["peft_type"].lower() == "lora"
         self.base_hf_config: AutoConfig = base_hf_config
         self.load_config: LoadConfig = load_config
@@ -143,33 +147,22 @@ class LoRAAdapter(nn.Module):
         return self._moe_is_gated_by_layer.get(layer_id) is False
 
     def initialize_weights(self):
-        from sglang.srt.lora.utils import get_normalized_target_modules
-
         model_path = self.config.path
         loader = DefaultModelLoader(self.load_config)
         revision = getattr(self.config.hf_config, "revision", None)
 
-        # Get normalized target modules for filtering
-        normalized_target_modules = get_normalized_target_modules(
-            self.config.target_modules
-        )
         for name, loaded_weight in loader._get_weights_iterator(
             DefaultModelLoader.Source(
                 model_path, revision=revision, fall_back_to_pt=True
             )
         ):
-            self._process_weight(name, loaded_weight, normalized_target_modules)
+            self._process_weight(name, loaded_weight)
 
         self._normalize_weights()
 
     def initialize_weights_from_tensors(self, tensors: Dict[str, torch.Tensor]):
-        from sglang.srt.lora.utils import get_normalized_target_modules
-
-        normalized_target_modules = get_normalized_target_modules(
-            self.config.target_modules
-        )
         for name, tensor in tensors.items():
-            self._process_weight(name, tensor, normalized_target_modules)
+            self._process_weight(name, tensor)
 
         self._normalize_weights()
 
@@ -189,12 +182,7 @@ class LoRAAdapter(nn.Module):
         self.added_tokens_embeddings.clear()
         self.pinned_added_tokens_embeddings.clear()
 
-    def _process_weight(
-        self,
-        name: str,
-        loaded_weight: torch.Tensor,
-        normalized_target_modules: set[str],
-    ):
+    def _process_weight(self, name: str, loaded_weight: torch.Tensor):
         # Remap PEFT "unembed_tokens" key to "lm_head" so the weight is
         # recognized and loaded into the correct buffer.
         if "unembed_tokens" in name:
@@ -210,8 +198,8 @@ class LoRAAdapter(nn.Module):
             # --lora-target-modules will govern which modules are active.
             module_name = "embed_tokens" if "embed_tokens" in name else "lm_head"
             if (
-                "all" in normalized_target_modules
-                or module_name in normalized_target_modules
+                "all" in self.normalized_target_modules
+                or module_name in self.normalized_target_modules
             ):
                 self.embedding_layers[name] = self._stage_weight(loaded_weight)
             else:
