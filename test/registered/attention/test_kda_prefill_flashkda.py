@@ -157,6 +157,7 @@ def test_flashkda_falls_back_without_lower_bound():
     )
     torch.cuda.synchronize()
 
+    assert isinstance(out, torch.Tensor)
     assert torch.isfinite(out).all()
     # Same Triton code path as the reference -> matches closely.
     assert _cos(ref_out, out) > 0.999, f"fallback cos too low: {_cos(ref_out, out):.4f}"
@@ -188,6 +189,7 @@ def test_flashkda_spec_verify_falls_back():
     )
     torch.cuda.synchronize()
 
+    assert isinstance(out, torch.Tensor)
     assert torch.isfinite(out).all()
     # Took the Triton fallback (not FlashKDA) -> matches chunk_kda closely. If
     # FlashKDA had run, the cross-impl cos would be ~0.985 and this would fail.
