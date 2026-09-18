@@ -18,6 +18,10 @@ from torch.multiprocessing import reductions
 
 from sglang.srt.utils.common import torch_release
 from sglang.srt.utils.device import is_mlu, is_npu
+from sglang.srt.utils.xpu_tensor_shm import (
+    monkey_patch_xpu_tensor_reductions,
+    reduction_patch_lock,
+)
 
 _is_mlu = is_mlu()
 _is_npu = is_npu()
@@ -47,28 +51,30 @@ def register_tensor_ipc_reducers():
 
 def monkey_patch_torch_reductions():
     """Monkey patching before Torch https://github.com/pytorch/pytorch/pull/149248 is fixed"""
+    with reduction_patch_lock:  # see its definition
+        _monkey_patch_torch_reductions()
 
+
+def _monkey_patch_torch_reductions():
     if _is_mlu:
         from multiprocessing.reduction import ForkingPickler
 
         ForkingPickler.register(torch.Tensor, _reduce_mlu_tensor)
         ForkingPickler.register(torch.nn.Parameter, _reduce_mlu_tensor)
     elif not _is_npu:
-        if hasattr(reductions, "_reduce_tensor_original"):
-            return
-        reductions._reduce_tensor_original = reductions.reduce_tensor
-        reductions._rebuild_cuda_tensor_original = reductions.rebuild_cuda_tensor
+        if not hasattr(reductions, "_reduce_tensor_original"):
+            reductions._reduce_tensor_original = reductions.reduce_tensor
+            reductions._rebuild_cuda_tensor_original = reductions.rebuild_cuda_tensor
 
-        reductions.reduce_tensor = _reduce_tensor_modified
-        reductions.rebuild_cuda_tensor = _rebuild_cuda_tensor_modified
-        reductions.init_reductions()
-    else:
-        # FIXME: This is a temp patch for npu as HDK does not support device uuid for now
-        if hasattr(npu_reductions, "_rebuild_npu_tensor_original"):
-            return
-
+            reductions.reduce_tensor = _reduce_tensor_modified
+            reductions.rebuild_cuda_tensor = _rebuild_cuda_tensor_modified
+            reductions.init_reductions()
+    # FIXME: This is a temp patch for npu as HDK does not support device uuid for now
+    elif not hasattr(npu_reductions, "_rebuild_npu_tensor_original"):
         npu_reductions._rebuild_npu_tensor_original = npu_reductions.rebuild_npu_tensor
         npu_reductions.rebuild_npu_tensor = _rebuild_npu_tensor_modified
+
+    monkey_patch_xpu_tensor_reductions()
 
 
 # The signature has not been changed for years, and we will not need this when the next version is released,
