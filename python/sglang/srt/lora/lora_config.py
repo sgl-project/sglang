@@ -127,6 +127,7 @@ def is_dsv41_lora_config(config) -> bool:
 def get_normalized_target_modules(
     target_modules: Union[str, Iterable[str]],
     base_hf_config=None,
+    base_model=None,
 ) -> set[str]:
     """
     Mapping a list of target module name to names of the normalized LoRA weights.
@@ -182,6 +183,11 @@ def get_normalized_target_modules(
     result = set()
     dsv41 = is_dsv41_lora_config(base_hf_config)
     for name in target_modules:
+        # Models may fuse adapter projections differently from the common HF layout.
+        if base_model is not None and hasattr(
+            base_model, "get_lora_target_module_name"
+        ):
+            name = base_model.get_lora_target_module_name(name)
         parts = name.split(".")
         base_name = parts[-1]
         qualified_name = ".".join(parts[-2:])
