@@ -114,6 +114,7 @@ PRESERVED_LORA_TARGET_NAMES = frozenset({"self_attn.gate_proj"})
 
 def get_normalized_target_modules(
     target_modules: Union[str, Iterable[str]],
+    base_model: Optional[Any] = None,
 ) -> set[str]:
     """
     Mapping a list of target module name to names of the normalized LoRA weights.
@@ -142,6 +143,11 @@ def get_normalized_target_modules(
         "v_proj": "qkv_proj",
         "gate_proj": "gate_up_proj",
         "up_proj": "gate_up_proj",
+        "in_proj_q": "in_proj_qkvz",
+        "in_proj_k": "in_proj_qkvz",
+        "in_proj_v": "in_proj_qkvz",
+        "in_proj_qkv": "in_proj_qkvz",
+        "in_proj_z": "in_proj_qkvz",
         "in_proj_b": "in_proj_ba",
         "in_proj_a": "in_proj_ba",
         "out_proj": "out_proj",
@@ -164,6 +170,11 @@ def get_normalized_target_modules(
 
     result = set()
     for name in target_modules:
+        # Models may fuse adapter projections differently from the common HF layout.
+        if base_model is not None and hasattr(
+            base_model, "get_lora_target_module_name"
+        ):
+            name = base_model.get_lora_target_module_name(name)
         qualified_name = ".".join(name.split(".")[-2:])
         if qualified_name in PRESERVED_LORA_TARGET_NAMES:
             result.add(qualified_name)

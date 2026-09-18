@@ -19,37 +19,6 @@ from sglang.srt.arg_groups.argparse_actions import LoRAPathAction
 from sglang.srt.arg_groups.choices import LORA_BACKEND_CHOICES
 from sglang.srt.lora.lora_registry import LoRARef
 
-SUPPORTED_LORA_TARGET_MODULES = [
-    "q_proj",
-    "k_proj",
-    "v_proj",
-    "o_proj",
-    "q_a_proj",
-    "kv_a_proj_with_mqa",
-    "q_b_proj",
-    "kv_b_proj",
-    "wq_b",
-    "wk",
-    "weights_proj",
-    "gate_proj",
-    "self_attn.gate_proj",
-    "up_proj",
-    "down_proj",
-    "qkv_proj",
-    "gate_up_proj",
-    "embed_tokens",
-    "lm_head",
-    # Inkling attention projections (merged q/k/v/r and its row-parallel output).
-    "qkvr",
-    "wo_ud",
-    # GDN (GatedDeltaNet) projections
-    "in_proj_qkvz",
-    "in_proj_ba",
-    "out_proj",
-]
-
-LORA_TARGET_ALL_MODULES = "all"
-
 
 class Lora(msgspec.Struct):
     """Namespace ``lora``."""
@@ -74,9 +43,12 @@ class Lora(msgspec.Struct):
     lora_target_modules: A[
         Optional[Union[set[str], List[str]]],
         Arg(
-            help="The union set of all target modules where LoRA should be applied. If not specified, it will be automatically inferred from the adapters provided in --lora-paths. If 'all' is specified, all supported modules will be targeted.",
+            help=(
+                "HF module names or paths where LoRA should be applied; fused names are "
+                "resolved by the loaded model. If not specified, infer targets from "
+                "--lora-paths. Use 'all' to target all supported modules."
+            ),
             nargs="*",
-            choices=SUPPORTED_LORA_TARGET_MODULES + [LORA_TARGET_ALL_MODULES],
         ),
     ] = None
     lora_paths: A[
