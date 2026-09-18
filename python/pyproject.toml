@@ -89,7 +89,7 @@ dependencies = [
   "sglang-kernel==0.4.12",
   "soundfile==0.13.1",
   "tiktoken",
-  "tilelang==0.1.12",
+  "tilelang==0.1.14",
   "timm==1.0.25",
   "tml-renderers==0.4.2 ; (sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')) or (sys_platform == 'darwin' and platform_machine == 'arm64')",
   "tokenizers==0.23.2",
