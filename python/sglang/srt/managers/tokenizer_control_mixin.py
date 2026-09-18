@@ -102,6 +102,9 @@ from sglang.srt.managers.io_struct import (
     unwrap_from_pickle,
 )
 from sglang.srt.managers.load_snapshot import LoadSnapshot
+from sglang.srt.model_executor.model_runner_components.weight_updater import (
+    release_undispatched,
+)
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
     get_disagg,
@@ -667,6 +670,7 @@ class TokenizerControlMixin:
         try:
             check_one_payload_per_engine_rank(obj.serialized_named_tensors)
         except ValueError as e:
+            release_undispatched(obj.serialized_named_tensors)
             return False, str(e)
 
         async with self.is_pause_cond:
@@ -748,6 +752,13 @@ class TokenizerControlMixin:
             self.pending_lora_unloads.pop(obj.lora_name)
         return result
 
+    def _check_no_incomplete_unload(self: TokenizerManager, lora_name: str) -> None:
+        if lora_name in self.pending_lora_unloads:
+            raise ValueError(
+                f"LoRA adapter '{lora_name}' has an incomplete unload. "
+                "Retry the unload before loading it again."
+            )
+
     async def _load_lora_adapter_locked(
         self: TokenizerManager,
         obj: LoadLoRAAdapterReqInput | LoadLoRAAdapterFromTensorsReqInput,
@@ -756,11 +767,7 @@ class TokenizerControlMixin:
     ) -> LoRAUpdateOutput:
         """Load one adapter on every rank and evict LRU adapters over the limit;
         the caller holds lora_update_lock."""
-        if obj.lora_name in self.pending_lora_unloads:
-            raise ValueError(
-                f"LoRA adapter '{obj.lora_name}' has an incomplete unload. "
-                "Retry the unload before loading it again."
-            )
+        self._check_no_incomplete_unload(obj.lora_name)
 
         # Generate new uniquely identifiable LoRARef object.
         new_adapter = LoRARef(
@@ -850,6 +857,7 @@ class TokenizerControlMixin:
     ) -> LoadLoRAAdapterFromTensorsReqOutput:
         self.auto_create_handle_loop()
 
+        dispatched = False
         try:
             if not get_lora().enable_lora:
                 raise ValueError(
@@ -870,12 +878,19 @@ class TokenizerControlMixin:
             check_one_payload_per_engine_rank(obj.serialized_named_tensors)
 
             async with self.lora_update_lock:
+                # _load_lora_adapter_locked checks this as well; checking first
+                # tells a load turned down here from one already dispatched.
+                self._check_no_incomplete_unload(obj.lora_name)
+                dispatched = True
                 return await self._load_lora_adapter_locked(obj, lora_path="__tensor__")
         except ValueError as e:
             return LoadLoRAAdapterFromTensorsReqOutput(
                 success=False,
                 error_message=str(e),
             )
+        finally:
+            if not dispatched:
+                release_undispatched(obj.serialized_named_tensors)
 
     async def unload_lora_adapter(
         self: TokenizerManager,
