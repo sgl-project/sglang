@@ -215,6 +215,9 @@ from sglang.srt.managers.tokenizer_manager import (
     get_tokenizer_worker_class,
     wait_for_schedulers_to_exit,
 )
+from sglang.srt.model_executor.model_runner_components.weight_updater import (
+    release_undispatched,
+)
 from sglang.srt.observability.func_timer import enable_func_timer
 from sglang.srt.observability.http_request_metrics import (
     add_http_request_metrics_middleware,
@@ -715,6 +718,21 @@ async def validation_exception_handler(request: Request, exc: HTTPException):
     return ORJSONResponse(content=error.model_dump(), status_code=exc.status_code)
 
 
+# Routes whose payloads may be staged XPU tensors (see utils/xpu_tensor_shm).
+_TENSOR_PAYLOAD_ROUTES = frozenset(
+    {"/update_weights_from_tensor", "/load_lora_adapter_from_tensors"}
+)
+
+
+def _release_rejected_tensor_payloads(body: Any) -> None:
+    """A tensor request failing validation -- an unknown selector, an entry
+    that is not base64 -- never reaches the tokenizer, which releases the XPU
+    staging of the requests it turns down, so its valid payloads would stay in
+    /dev/shm with no reader. Release them here. A no-op off XPU."""
+    if isinstance(body, dict):
+        release_undispatched(body.get("serialized_named_tensors"))
+
+
 # Custom exception handlers to change validation error status codes
 @app.exception_handler(RequestValidationError)
 async def validation_exception_handler(request: Request, exc: RequestValidationError):
@@ -726,6 +744,10 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
     /v1/systemone, keep the 422 detail list that the System One API documents.
     Otherwise use the legacy ErrorResponse shape.
     """
+    route_path = request.url.path.removeprefix(request.scope.get("root_path", ""))
+    if route_path in _TENSOR_PAYLOAD_ROUTES:
+        _release_rejected_tensor_payloads(exc.body)
+
     if request.url.path.startswith("/v1/messages"):
         return _anthropic_error_response(
             status_code=HTTPStatus.BAD_REQUEST.value,
@@ -733,7 +755,6 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
             message=_anthropic_validation_message(exc.errors()),
         )
 
-    route_path = request.url.path.removeprefix(request.scope.get("root_path", ""))
     if route_path == "/v1/systemone":
         # The System One API documents FastAPI's default 422 detail list. The
         # optional input echo is left out, since it can be any client value.
