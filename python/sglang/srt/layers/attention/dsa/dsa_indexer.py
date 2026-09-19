@@ -226,6 +226,7 @@ if _is_cuda or _is_hip:
     from sglang.srt.layers.attention.dsa.head_gate import (
         logits_head_gate_graph,
         scale_head_gate_graph,
+        scale_head_gate_no_q_scale_graph,
     )
 
 
@@ -270,12 +271,18 @@ else:
 
 if _is_cuda:
     from sglang.kernels.ops.attention.dsa.indexer_k import (
+        can_use_k_indexer_norm_rope_store_mxfp4,
         fused_k_indexer_norm_rope,
         fused_k_indexer_norm_rope_store,
+        fused_k_indexer_norm_rope_store_mxfp4,
     )
     from sglang.kernels.ops.attention.dsa.indexer_q import (
+        fused_q_indexer_rope_first_fp4_quant,
+        fused_q_indexer_rope_first_int8_quant,
         fused_q_indexer_rope_first_quant,
     )
+
+    # In-graph (PCG/BCG) head gate for the NON-prefill path
 
     def _logits_head_gate_pcg_fake_impl(
         x: torch.Tensor,
@@ -766,9 +773,19 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             _FUSED_FP8_WRITER_LOGGED = True
 
     def _can_use_dsa_indexer_fusion(self, config, is_neox_style: bool) -> bool:
+        if is_sail() and not self.use_fp8:
+            return (
+                _is_cuda
+                and (self.use_fp4 or self.use_int8)
+                and self.head_dim == 128
+                and self.rope_head_dim == 64
+                and not is_neox_style
+                and not self.fused_indexer_hadamard
+                and not self.skip_rope
+                and not envs.SGLANG_DISABLE_DSA_INDEXER_FUSION.get()
+            )
         return (
             _is_cuda
-            and (not is_sail() or self.use_fp8)
             and not envs.SGLANG_DISABLE_DSA_INDEXER_FUSION.get()
             and (not is_neox_style or getattr(config, "index_fused_neox_rope", False))
             and not self.skip_rope
@@ -899,6 +916,11 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
     def _scale_head_gates(self, weights_raw: torch.Tensor, q_scale: torch.Tensor):
         weights = weights_raw * self.n_heads**-0.5
         return weights.unsqueeze(-1) * q_scale * self.softmax_scale
+
+    @torch.compile(dynamic=True)
+    def _scale_head_gates_no_q_scale(self, weights_raw: torch.Tensor):
+        weights = weights_raw * self.n_heads**-0.5
+        return (weights.unsqueeze(-1) * self.softmax_scale).to(torch.float32)
 
     def _fused_k_weights(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         # [key | head gate] output of a merged wk / weights_proj GEMM
@@ -1507,7 +1529,34 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         if hasattr(pool, "_is_layer_owned") and not pool._is_layer_owned(layer_id):
             return
         if (
-            not _is_fp8_fnuz
+            self.use_fp4
+            and not self.fused_indexer_hadamard
+            and not self.is_neox_style
+            and not dsa_shards_index_k()
+            and not _is_fp8_fnuz
+            and out_cache_loc is not None
+            and can_use_k_indexer_norm_rope_store_mxfp4(
+                torch.bfloat16, out_cache_loc.dtype, page_size
+            )
+        ):
+            for buf, loc, rows in _index_k_write_targets(pool, layer_id, out_cache_loc):
+                fused_k_indexer_norm_rope_store_mxfp4(
+                    key_raw if rows is None else key_raw.index_select(0, rows),
+                    buf,
+                    loc,
+                    self.k_norm.weight,
+                    self.k_norm.bias,
+                    self.k_norm.variance_epsilon,
+                    self._indexer_cos_sin_cache,
+                    positions if rows is None else positions.index_select(0, rows),
+                    page_size,
+                )
+            return
+
+        if (
+            not self.use_fp4
+            and not self.use_int8
+            and not _is_fp8_fnuz
             and out_cache_loc is not None
             and not dsa_shards_index_k()
             and can_use_dsa_fused_store(torch.bfloat16, out_cache_loc.dtype, page_size)
@@ -1528,7 +1577,9 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 )
             return
 
-        # Fallback: separate K kernel + store kernel.
+        # Fallback: compute normalized/rotated K as bf16, then use the
+        # format-specific cache store below. For MXFP4, _store_index_k_cache
+        # performs the FP4 block quantization and writes the 68-byte/token layout.
         key = fused_k_indexer_norm_rope(
             key_raw,
             self.k_norm.weight,
@@ -1552,6 +1603,17 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         return act_quant(query, self.block_size, self.scale_fmt)
 
+    def _fused_q_quantize_with_head_gate(self, q, weights_raw, scale, positions):
+        if self.use_fp4:
+            quantize = fused_q_indexer_rope_first_fp4_quant
+        elif self.use_int8:
+            quantize = fused_q_indexer_rope_first_int8_quant
+        else:
+            return self._fused_q_quant(q, weights_raw, positions)
+        return quantize(
+            q.contiguous(), weights_raw, scale, self._indexer_cos_sin_cache, positions
+        )
+
     def _fused_q_prepare_and_store(
         self,
         x: torch.Tensor,
@@ -1563,9 +1625,10 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         *,
         num_tokens: Optional[int] = None,
         enable_dual_stream: bool = True,
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
+    ) -> Tuple[Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]], torch.Tensor]:
         # num_tokens (graph split-op contract) slices q/k/positions/out_cache_loc
-        # to the unpadded count; the returned q_fp8/weights are sliced to match.
+        # to the unpadded count; the returned q/weights are sliced to match.
+        q_scale_gate = self.softmax_scale * self.n_heads**-0.5
         out_cache_loc = forward_batch.out_cache_loc
         if num_tokens is not None:
             positions = positions[:num_tokens]
@@ -1587,7 +1650,9 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             q = self.wq_b(q_lora)[0].view(-1, self.n_heads, self.head_dim)
             if num_tokens is not None:
                 q = q[:num_tokens]
-            return self._fused_q_quant(q, weights_raw, positions)
+            return self._fused_q_quantize_with_head_gate(
+                q, weights_raw, q_scale_gate, positions
+            )
 
         # Two overlap stages: wq_b GEMM (alt) || wk_weights_proj GEMM (current),
         # then fused Q kernel (current) || fused K kernel + cache store (alt).
@@ -1609,7 +1674,9 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
 
         current_stream.wait_stream(self.alt_stream)
         self.alt_stream.wait_stream(current_stream)
-        q_fp8, weights = self._fused_q_quant(q, weights_raw, positions)
+        q_quant, weights = self._fused_q_quantize_with_head_gate(
+            q, weights_raw, q_scale_gate, positions
+        )
         with torch.cuda.stream(self.alt_stream):
             self._fused_k_prepare_and_store(
                 key,
@@ -1621,7 +1688,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             )
 
         current_stream.wait_stream(self.alt_stream)
-        return q_fp8, weights
+        return q_quant, weights
 
     def _fused_q_quant(
         self, q: torch.Tensor, weights_raw: torch.Tensor, positions: torch.Tensor
@@ -3487,12 +3554,19 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 if self.use_fp4:
                     # FP4 path: per-block Q scales travel with Q values, so the
                     # head-gate weights skip the q_scale factor entirely.
-                    weights = logits_head_gate_no_q_scale_pcg(
-                        x_for_gate,
-                        self.weights_proj.weight,
-                        self.n_heads**-0.5,
-                        self.softmax_scale,
-                    )
+                    if self.use_dsa_indexer_fusion:
+                        weights = scale_head_gate_no_q_scale_graph(
+                            weights_raw,
+                            self.n_heads**-0.5,
+                            self.softmax_scale,
+                        )
+                    else:
+                        weights = logits_head_gate_no_q_scale_pcg(
+                            x_for_gate,
+                            self.weights_proj.weight,
+                            self.n_heads**-0.5,
+                            self.softmax_scale,
+                        )
                 elif self.use_dsa_indexer_fusion:
                     weights = scale_head_gate_graph(
                         weights_raw,
@@ -3513,7 +3587,10 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             elif self.use_fp4:
                 # FP4 path: per-block Q scales travel with Q values, so the
                 # head-gate weights skip the q_scale factor entirely.
-                weights = self._get_logits_head_gate_no_q_scale(x_for_gate)
+                if self.use_dsa_indexer_fusion:
+                    weights = self._scale_head_gates_no_q_scale(weights_raw)
+                else:
+                    weights = self._get_logits_head_gate_no_q_scale(x_for_gate)
             elif self.use_dsa_indexer_fusion:
                 weights = self._scale_head_gates(weights_raw, q_scale)
             elif weights_proj_lora:
