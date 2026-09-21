@@ -598,7 +598,7 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
         self.index_k_scale_buffer = None
         if native.index_scales is not None:
             self.index_k_scale_buffer = alloc_func(
-                (*indexer_dims, 1),
+                (*indexer_dims, *native.index_scales.shape[-2:]),
                 dtype=native.index_scales.dtype,
                 device=self.device,
                 pin_memory=self.pin_memory,
