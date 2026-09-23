@@ -1,4 +1,6 @@
 import unittest
+from collections import deque
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import torch
@@ -86,6 +88,7 @@ class TestSchedulerFlushCacheAfterRetract(unittest.TestCase):
         scheduler.disagg_decode_transfer_queue = None
         scheduler.hisparse_coordinator = None
         scheduler.decode_offload_manager = None
+        scheduler.weight_updater = SimpleNamespace(offload_tags=set())
         scheduler.deferred_responses = DeferredResponses(
             output_streamer=None,
             request_retirer=None,
