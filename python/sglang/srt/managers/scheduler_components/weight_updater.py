@@ -705,9 +705,12 @@ class SchedulerWeightUpdaterManager:
                     queue = getattr(scheduler, "disagg_prefill_bootstrap_queue", None)
                     if queue is not None:
                         queue.release_memory_occupation()
-            self.memory_saver_adapter.pause(GPU_MEMORY_TYPE_KV_CACHE)
+            # flush_cache is a no-op once KV is tagged as offloaded, so flush before tagging.
             # Cannot be refused: its idle gate is the check at the top.
             self.flush_cache()
+            # Cache-clearing kernels must finish before KV memory is unmapped.
+            torch.get_device_module().synchronize()
+            self.memory_saver_adapter.pause(GPU_MEMORY_TYPE_KV_CACHE)
             self.offload_tags.add(GPU_MEMORY_TYPE_KV_CACHE)
 
         if GPU_MEMORY_TYPE_WEIGHTS in tags:

@@ -1,5 +1,6 @@
 import unittest
 from collections import deque
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -75,6 +76,7 @@ class TestSchedulerFlushCacheAfterRetract(unittest.TestCase):
         scheduler.disagg_decode_transfer_queue = None
         scheduler.hisparse_coordinator = None
         scheduler.decode_offload_manager = None
+        scheduler.weight_updater = SimpleNamespace(offload_tags=set())
         scheduler.deferred_responses = DeferredResponses(
             disaggregation_mode=DisaggregationMode.NULL,
             output_streamer=None,

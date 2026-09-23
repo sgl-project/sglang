@@ -342,6 +342,7 @@ class TestFlushWithDocumentState(CustomTestCase):
         ):
             setattr(scheduler, name, Mock())
         scheduler.draft_worker = None
+        scheduler.weight_updater = SimpleNamespace(offload_tags=set())
         aborted = []
         scheduler._abort_uocr_doc_windows = lambda reqs, **kw: aborted.extend(reqs)
         self.assertTrue(scheduler.flush_cache(empty_cache=False))
