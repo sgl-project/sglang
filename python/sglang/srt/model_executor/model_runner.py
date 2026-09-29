@@ -622,7 +622,7 @@ class ModelRunner:
                     parallel.ep_join_rank_offset,
                     width,
                     get_exec().moe.elastic_ep_scale_timeout,
-                    get_parallel().elastic_ep_member_id,
+                    get_parallel().elastic_ep_allocation_id,
                     cuda_graph_enabled=self._elastic_cuda_graph_enabled(),
                 )
                 logger.info(
@@ -2470,7 +2470,7 @@ class ModelRunner:
         )
 
     def _report_elastic_runtime_health(self, error: str, effective_size: int) -> None:
-        if self.tp_rank != 0 or get_exec().moe.is_ep_scale_joiner:
+        if get_parallel().tp_rank != 0 or get_exec().moe.is_ep_scale_joiner:
             return
         from sglang.srt.managers.io_struct import ElasticScaleUpdateReq
 
@@ -2583,9 +2583,9 @@ class ModelRunner:
                 joining_rank_offset=effective_size,
                 joining_rank_count=target_size - effective_size,
                 ready_rank_count=target_size - effective_size,
-                joining_member_ids=(
-                    [cohort.member_id]
-                    if cohort is not None and cohort.member_id is not None
+                joining_allocation_ids=(
+                    [cohort.allocation_id]
+                    if cohort is not None and cohort.allocation_id is not None
                     else []
                 ),
                 slot_offset=effective_dp_size,
