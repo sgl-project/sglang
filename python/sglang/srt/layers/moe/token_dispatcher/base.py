@@ -169,22 +169,22 @@ class DispatchOutputChecker:
         return dispatch_output.format.is_deepep_v2()
 
     @staticmethod
-    def format_is_mscclpp_ll(
+    def format_is_mscclpp_latency(
         dispatch_output: DispatchOutput,
     ) -> TypeGuard[MSCCLPPLLDispatchOutput]:
-        return dispatch_output.format.is_mscclpp_ll()
+        return dispatch_output.format.is_mscclpp_latency()
 
     @staticmethod
-    def format_is_mscclpp_ll_expert_major(
+    def format_is_mscclpp_latency_expert_major(
         dispatch_output: DispatchOutput,
     ) -> TypeGuard[MSCCLPPExpertMajorLLDispatchOutput]:
-        return dispatch_output.format.is_mscclpp_ll_expert_major()
+        return dispatch_output.format.is_mscclpp_latency_expert_major()
 
     @staticmethod
-    def format_is_mscclpp_ll_rank_major(
+    def format_is_mscclpp_latency_rank_major(
         dispatch_output: DispatchOutput,
     ) -> TypeGuard[MSCCLPPRankMajorLLDispatchOutput]:
-        return dispatch_output.format.is_mscclpp_ll_rank_major()
+        return dispatch_output.format.is_mscclpp_latency_rank_major()
 
 
 class DispatchOutputFormat(Enum):
@@ -194,8 +194,8 @@ class DispatchOutputFormat(Enum):
     FLASHINFER = "flashinfer"
     DEEPEP_V2 = "deepep_v2"
     ASCEND_OPS = "ascend_ops"
-    MSCCLPP_LL_EXPERT_MAJOR = "mscclpp_ll_expert_major"
-    MSCCLPP_LL_RANK_MAJOR = "mscclpp_ll_rank_major"
+    MSCCLPP_LATENCY_EXPERT_MAJOR = "mscclpp_latency_expert_major"
+    MSCCLPP_LATENCY_RANK_MAJOR = "mscclpp_latency_rank_major"
 
     def is_standard(self) -> bool:
         return self == DispatchOutputFormat.STANDARD
@@ -221,18 +221,17 @@ class DispatchOutputFormat(Enum):
     def is_deepep_v2(self) -> bool:
         return self == DispatchOutputFormat.DEEPEP_V2
 
-
-    def is_mscclpp_ll(self) -> bool:
+    def is_mscclpp_latency(self) -> bool:
         return self in [
-            DispatchOutputFormat.MSCCLPP_LL_EXPERT_MAJOR,
-            DispatchOutputFormat.MSCCLPP_LL_RANK_MAJOR,
+            DispatchOutputFormat.MSCCLPP_LATENCY_EXPERT_MAJOR,
+            DispatchOutputFormat.MSCCLPP_LATENCY_RANK_MAJOR,
         ]
 
-    def is_mscclpp_ll_expert_major(self) -> bool:
-        return self == DispatchOutputFormat.MSCCLPP_LL_EXPERT_MAJOR
+    def is_mscclpp_latency_expert_major(self) -> bool:
+        return self == DispatchOutputFormat.MSCCLPP_LATENCY_EXPERT_MAJOR
 
-    def is_mscclpp_ll_rank_major(self) -> bool:
-        return self == DispatchOutputFormat.MSCCLPP_LL_RANK_MAJOR
+    def is_mscclpp_latency_rank_major(self) -> bool:
+        return self == DispatchOutputFormat.MSCCLPP_LATENCY_RANK_MAJOR
 
 
 @runtime_checkable
@@ -305,25 +304,25 @@ class CombineInputChecker:
         return combine_input.format == CombineInputFormat.DEEPEP_V2
 
     @staticmethod
-    def format_is_mscclpp_ll(
+    def format_is_mscclpp_latency(
         combine_input: CombineInput,
     ) -> TypeGuard[MSCCLPPLLCombineInput]:
         return combine_input.format in [
-            CombineInputFormat.MSCCLPP_LL_EXPERT_MAJOR,
-            CombineInputFormat.MSCCLPP_LL_RANK_MAJOR,
+            CombineInputFormat.MSCCLPP_LATENCY_EXPERT_MAJOR,
+            CombineInputFormat.MSCCLPP_LATENCY_RANK_MAJOR,
         ]
 
     @staticmethod
-    def format_is_mscclpp_ll_expert_major(
+    def format_is_mscclpp_latency_expert_major(
         combine_input: CombineInput,
     ) -> TypeGuard[MSCCLPPExpertMajorLLCombineInput]:
-        return combine_input.format == CombineInputFormat.MSCCLPP_LL_EXPERT_MAJOR
+        return combine_input.format == CombineInputFormat.MSCCLPP_LATENCY_EXPERT_MAJOR
 
     @staticmethod
-    def format_is_mscclpp_ll_rank_major(
+    def format_is_mscclpp_latency_rank_major(
         combine_input: CombineInput,
     ) -> TypeGuard[MSCCLPPRankMajorLLCombineInput]:
-        return combine_input.format == CombineInputFormat.MSCCLPP_LL_RANK_MAJOR
+        return combine_input.format == CombineInputFormat.MSCCLPP_LATENCY_RANK_MAJOR
 
 
 class CombineInputFormat(Enum):
@@ -333,8 +332,8 @@ class CombineInputFormat(Enum):
     FLASHINFER = "flashinfer"
     DEEPEP_V2 = "deepep_v2"
     ASCEND_OPS = "ascend_ops"
-    MSCCLPP_LL_EXPERT_MAJOR = "mscclpp_ll_expert_major"
-    MSCCLPP_LL_RANK_MAJOR = "mscclpp_ll_rank_major"
+    MSCCLPP_LATENCY_EXPERT_MAJOR = "mscclpp_latency_expert_major"
+    MSCCLPP_LATENCY_RANK_MAJOR = "mscclpp_latency_rank_major"
 
 
 class RoutewiseLayout(Enum):

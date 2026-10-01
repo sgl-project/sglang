@@ -638,6 +638,7 @@ class MoeFlags(_FlagGroupBase):
     runner_backend_explicit: bool = False
     deepep_mode: Any = None
     mscclpp_mode: Any = None
+    mscclpp_ep_layout: Any = None
     deepep_config: str | None = None
     moe_ascend_ops_config: Any = None
     tbo_enabled: bool | None = None
