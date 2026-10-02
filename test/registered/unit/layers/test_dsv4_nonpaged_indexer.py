@@ -3,11 +3,13 @@ import sys
 import unittest
 import weakref
 from types import SimpleNamespace
+from typing import Optional
 from unittest.mock import MagicMock, patch
 
 import torch
 
 from sglang.srt.environ import envs
+from sglang.srt.layers.attention.dsa.dsa_topk_backend import DSATopKBackend
 from sglang.srt.layers.attention.dsv4.indexer import (
     C4IndexerBackendMixin,
     topk_transform_pytorch_vectorized,
@@ -220,7 +222,18 @@ class TestPagedIndexerMetadataChunking(CustomTestCase):
     row chunks the indexer loops over; a mismatch would silently score rows
     with another chunk's schedule."""
 
-    def _build(self, *, num_rows: int, budget, use_topk_v2: bool, **kwargs):
+    def _build(
+        self,
+        *,
+        num_rows: int,
+        budget,
+        use_topk_v2: bool,
+        torch_fallback: bool = False,
+        sm120: bool = False,
+        hip: bool = False,
+        budget_mock: Optional[MagicMock] = None,
+        **kwargs,
+    ):
         deep_gemm = SimpleNamespace(
             get_num_sms=MagicMock(return_value=1),
             get_paged_mqa_logits_metadata=MagicMock(
@@ -233,13 +246,15 @@ class TestPagedIndexerMetadataChunking(CustomTestCase):
         )
         with (
             patch.dict(sys.modules, {"deep_gemm": deep_gemm}),
-            envs.SGLANG_FP8_PAGED_MQA_LOGITS_TORCH.override(False),
+            envs.SGLANG_FP8_PAGED_MQA_LOGITS_TORCH.override(torch_fallback),
             envs.SGLANG_OPT_USE_JIT_INDEXER_METADATA.override(False),
-            patch(f"{_METADATA}.is_hip", return_value=False),
+            patch(f"{_METADATA}.is_hip", return_value=hip),
             patch(f"{_METADATA}.is_xpu", return_value=False),
-            patch(f"{_METADATA}._IS_SM120", False),
+            patch(f"{_METADATA}._IS_SM120", sm120),
             patch.object(
-                PagedIndexerMetadata, "_mqa_logits_budget", return_value=budget
+                PagedIndexerMetadata,
+                "_mqa_logits_budget",
+                budget_mock or MagicMock(return_value=budget),
             ),
             patch(
                 "sglang.kernels.ops.attention.dsv4.plan_topk_v2",
@@ -361,6 +376,158 @@ class TestPagedIndexerMetadataChunking(CustomTestCase):
         self.assertIsInstance(metadata.deep_gemm_metadata, torch.Tensor)
         deep_gemm.get_paged_mqa_logits_metadata.assert_called_once()
         plan_topk_v2.assert_called_once()
+
+    def test_torch_fallback_plans_rows_without_schedules(self):
+        # SGLANG_FP8_PAGED_MQA_LOGITS_TORCH (set by default on SM120) builds no
+        # DeepGEMM schedule, but the logits still need the budget's row chunks.
+        num_rows, budget = 4096, 512 << 20
+        metadata, deep_gemm, plan_topk_v2 = self._build(
+            num_rows=num_rows, budget=budget, use_topk_v2=True, torch_fallback=True
+        )
+        expected_rows = mqa_logits_rows_per_chunk(
+            num_rows=num_rows,
+            row_bytes=mqa_logits_row_bytes(_ISSUE_ALIGNED_COLS),
+            budget_bytes=budget,
+        )
+        chunks = list(iter_row_chunks(num_rows=num_rows, rows_per_chunk=expected_rows))
+        self.assertGreater(len(chunks), 1)
+        self.assertIsNone(metadata.deep_gemm_metadata)
+        deep_gemm.get_paged_mqa_logits_metadata.assert_not_called()
+        self.assertEqual(metadata.rows_per_chunk, expected_rows)
+        self.assertEqual(metadata.mqa_logits_budget_bytes, budget)
+        self.assertEqual(metadata.row_chunks(), [(rows, None) for rows in chunks])
+        self.assertEqual(len(metadata.topk_metadata_chunks), len(chunks))
+        plan_rows = [call.args[0] for call in plan_topk_v2.call_args_list]
+        self.assertEqual(
+            [r.shape[0] for r in plan_rows[1:]], [c.stop - c.start for c in chunks]
+        )
+
+    def test_torch_fallback_takes_the_sm120_row_cap(self):
+        num_rows = 5000
+        metadata, deep_gemm, _ = self._build(
+            num_rows=num_rows,
+            budget=None,
+            use_topk_v2=False,
+            torch_fallback=True,
+            sm120=True,
+        )
+        self.assertIsNone(metadata.deep_gemm_metadata)
+        deep_gemm.get_paged_mqa_logits_metadata.assert_not_called()
+        self.assertEqual(metadata.rows_per_chunk, 4096)
+        self.assertEqual(
+            [rows for rows, _ in metadata.row_chunks()],
+            [slice(0, 4096), slice(4096, num_rows)],
+        )
+
+    def test_hip_without_deep_gemm_metadata_keeps_the_single_call(self):
+        budget = MagicMock(return_value=512 << 20)
+        metadata, deep_gemm, _ = self._build(
+            num_rows=4096,
+            budget=None,
+            use_topk_v2=False,
+            hip=True,
+            budget_mock=budget,
+        )
+        self.assertIsNone(metadata.deep_gemm_metadata)
+        self.assertIsNone(metadata.rows_per_chunk)
+        self.assertIsNone(metadata.mqa_logits_budget_bytes)
+        budget.assert_not_called()
+        deep_gemm.get_paged_mqa_logits_metadata.assert_not_called()
+
+
+class TestPagedIndexerRowChunkLoop(CustomTestCase):
+    """The paged C4 indexer scores the metadata's row chunks one call at a time,
+    also when the kernel takes no DeepGEMM schedule (TileLang, torch), and
+    selects the same pages as one call over all rows."""
+
+    NUM_ROWS, COLS, TOPK, PAGE = 5, 512, 32, 64
+
+    def _select(self, *, row_cap: int):
+        """The selected pages and the rows of each scoring call, on SM120 with
+        the torch kernel and at most ``row_cap`` rows a call."""
+        generator = torch.Generator().manual_seed(0)
+        scores = torch.randn(self.NUM_ROWS, self.COLS, generator=generator)
+        # One row is shorter than the top-k.
+        c4_seq_lens = torch.tensor([20, 100, 300, 400, 512], dtype=torch.int32)
+        page_table = torch.randint(
+            0,
+            4096,
+            (self.NUM_ROWS, self.COLS // self.PAGE),
+            dtype=torch.int32,
+            generator=generator,
+        )
+        page_indices = torch.full((self.NUM_ROWS, self.TOPK), -1, dtype=torch.int32)
+        rows_per_call = []
+
+        def score(q, kv, weights, seq_lens, pages, schedule, *_):
+            # Each query carries its row number, so a row scores the same in any call.
+            rows = q.flatten(1)[:, 0].long()
+            self.assertIsNone(schedule)
+            torch.testing.assert_close(seq_lens, c4_seq_lens[rows])
+            torch.testing.assert_close(pages, page_table[rows])
+            rows_per_call.append(len(rows))
+            return scores[rows]
+
+        backend = C4IndexerBackendMixin()
+        backend.dsa_topk_backend = DSATopKBackend.TORCH
+        backend.hisparse_coordinator = None
+        backend.token_to_kv_pool = SimpleNamespace(
+            get_index_k_with_scale_buffer=lambda layer_id: torch.zeros(
+                (3, 64 * 132), dtype=torch.uint8
+            )
+        )
+        queries = torch.arange(self.NUM_ROWS, dtype=torch.float32)
+        backend._forward_prepare_normal = lambda *_, **__: (
+            queries[:, None, None].expand(-1, 2, 128),
+            torch.ones((self.NUM_ROWS, 2, 1)),
+        )
+        backend._get_nonpaged_indexer_plan = lambda **_: None
+        with (
+            envs.SGLANG_OPT_USE_TILELANG_INDEXER.override(False),
+            envs.SGLANG_FP8_PAGED_MQA_LOGITS_TORCH.override(True),
+            patch(f"{_METADATA}.is_hip", return_value=False),
+            patch(f"{_METADATA}.is_xpu", return_value=False),
+            patch(f"{_METADATA}._IS_SM120", True),
+            patch(f"{_METADATA}._SM120_INDEXER_M_CHUNK", row_cap),
+            patch.object(PagedIndexerMetadata, "_mqa_logits_budget", return_value=None),
+            patch(f"{_INDEXER}.is_hip", return_value=False),
+            patch(f"{_INDEXER}.get_global_indexer_capturer", return_value=None),
+            patch(
+                f"{_INDEXER}.get_platform",
+                return_value=SimpleNamespace(is_sm120=True),
+            ),
+            patch(f"{_INDEXER}.fp8_paged_mqa_logits_torch_sm120", score),
+        ):
+            backend.forward_metadata = SimpleNamespace(
+                indexer_metadata=PagedIndexerMetadata(
+                    page_size=4 * self.PAGE,
+                    compressed_page_size=self.PAGE,
+                    page_table=page_table,
+                    compressed_seq_lens=c4_seq_lens,
+                    use_topk_v2=False,
+                ),
+                core_metadata=SimpleNamespace(
+                    positions=torch.arange(self.NUM_ROWS, dtype=torch.int64),
+                    page_table=page_table,
+                    c4_sparse_page_indices=page_indices,
+                    c4_sparse_raw_indices=None,
+                ),
+            )
+            backend.forward_c4_indexer(
+                x=torch.empty((self.NUM_ROWS, 1)),
+                q_lora=torch.empty((self.NUM_ROWS, 1)),
+                c4_indexer=SimpleNamespace(use_fp4_indexer=False, layer_id=0),
+                forward_batch=SimpleNamespace(forward_mode=ForwardMode.EXTEND),
+            )
+        return page_indices, rows_per_call
+
+    def test_row_chunks_bound_each_call_and_select_the_same_pages(self):
+        whole, whole_calls = self._select(row_cap=self.NUM_ROWS)
+        chunked, chunked_calls = self._select(row_cap=2)
+        self.assertEqual(whole_calls, [5])
+        self.assertEqual(chunked_calls, [2, 2, 1])
+        self.assertEqual((whole >= 0).sum(dim=1).tolist(), [20, 32, 32, 32, 32])
+        self.assertTrue(torch.equal(chunked, whole))
 
 
 class TestChunkedTopKMatchesUnchunked(CustomTestCase):
