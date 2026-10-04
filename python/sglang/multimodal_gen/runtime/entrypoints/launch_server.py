@@ -607,7 +607,7 @@ def launch_disagg_server(server_args: ServerArgs):
     denoiser_result_ep = _result_endpoint(host, base_port, RoleType.DENOISER)
     decoder_result_ep = _result_endpoint(host, base_port, RoleType.DECODER)
 
-    frontend_endpoint = f"tcp://{host}:{base_port}"
+    frontend_endpoint = server_args.scheduler_endpoint
 
     logger.info("Starting DiffusionServer: frontend=%s", frontend_endpoint)
     for role, endpoints in (
