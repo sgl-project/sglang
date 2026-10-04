@@ -469,7 +469,7 @@ def launch_pool_disagg_server(
         logger.info("All pool role instances ready")
 
         # Start DiffusionServer
-        frontend_endpoint = f"tcp://{host}:{server_args.scheduler_port}"
+        frontend_endpoint = server_args.scheduler_endpoint
 
         diffusion_server = DiffusionServer(
             sampling_params_cls=resolve_sampling_params_cls(server_args),
@@ -603,7 +603,7 @@ def launch_disagg_server(server_args: ServerArgs):
     denoiser_result_ep = _result_endpoint(host, base_port, RoleType.DENOISER)
     decoder_result_ep = _result_endpoint(host, base_port, RoleType.DECODER)
 
-    frontend_endpoint = f"tcp://{host}:{base_port}"
+    frontend_endpoint = server_args.scheduler_endpoint
 
     logger.info("Starting DiffusionServer: frontend=%s", frontend_endpoint)
     for role, endpoints in (
