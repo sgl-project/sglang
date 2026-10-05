@@ -31,6 +31,7 @@ from sglang.srt.mem_cache.pool_host._kvcacheio import (
     MLA_KVCACHEIO_OPS,
     require_kvcacheio_ops,
 )
+from sglang.srt.mem_cache.kv_cache_dtype import QUANT_MODE_MXFP4
 from sglang.srt.mem_cache.pool_host.base import (
     _WRITE_BACK_STAGING_PAGE_CHUNK,
     HostKVCache,
@@ -131,7 +132,23 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
         if _is_xpu and not self._is_dummy:
             require_kvcacheio_ops(
                 pool=type(self).__name__, layout=layout, ops=self._kvcacheio_ops
+
+        if not self.is_dummy and getattr(
+            device_pool, "indexer_quant_mode", None
+        ) == QUANT_MODE_MXFP4:
+            # Packed-MXFP4 index-k storage (quant_lightning_indexer
+            # quant_mode 5) holds raw float4_e2m1fn_x2 bytes on the device;
+            # the host mirror and the transfer path assume the pool's
+            # storage dtype and full index_head_dim width, so they cannot
+            # round-trip it yet.  Fail at construction instead of corrupting
+            # pages silently.
+            raise ValueError(
+                "Hierarchical cache cannot mirror a quant_lightning_indexer "
+                "MXFP4 (quant_mode 5) DSA index-k cache yet; run with "
+                "--indexer-kv-cache-dtype=mxfp8 (or unset) to use "
+                "hierarchical cache with the quantized DSA indexer."
             )
+
         self.dtype = buffer_info.dtype
         self.layout = layout
         self.io_backend = io_backend
@@ -598,8 +615,8 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
         self.index_k_scale_buffer = None
         if native.index_scales is not None:
             self.index_k_scale_buffer = alloc_func(
-                (*indexer_dims, *native.index_scales.shape[-2:]),
-                dtype=native.index_scales.dtype,
+                (*indexer_dims, *device_index_k_scale.shape[4:]),
+                dtype=device_index_k_scale.dtype,
                 device=self.device,
                 pin_memory=self.pin_memory,
                 allocator=self.allocator,
@@ -1406,8 +1423,10 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
                     )
                 if scale_buffer_data_ptr is not None:
                     # Host scale layout is (page_num, num_indexer_layers,
-                    # index_page_size, 1, 2, 2) uint8: 4 E8M0 MX-scale bytes per
-                    # token per indexer layer.
+                    # page_size, 1, 2, 2) uint8 for quant_mode 3/5, or
+                    # (page_num, num_indexer_layers, page_size, 1) FP32 for
+                    # quant_mode 1: 4 bytes per token per indexer layer
+                    # either way.
                     ptr_list.append(
                         scale_buffer_data_ptr
                         + (indices[index] // self.page_size)
