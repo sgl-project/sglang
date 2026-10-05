@@ -114,6 +114,8 @@ from sglang.srt.utils.custom_op import register_custom_op
 logger = logging.getLogger(__name__)
 _FUSED_FP8_WRITER_LOGGED = False
 
+# Cached env flag: enable NaN check on logits before topk_transform.
+_enable_logits_nan_check = envs.SGLANG_BF16_TOPK_DEBUG.get()
 _is_cuda = is_cuda()
 _is_hip = is_hip()
 
@@ -225,6 +227,41 @@ if _is_cuda or _is_hip:
         logits_head_gate_graph,
         scale_head_gate_graph,
     )
+
+
+def _check_logits_nan_in_valid_range(
+    logits: torch.Tensor,
+    ks: torch.Tensor,
+    ke: torch.Tensor,
+    row_offset: int = 0,
+) -> None:
+    """Fail fast if *logits* contains NaN within valid range [ks, ke)."""
+    col_idx = torch.arange(logits.shape[1], device=logits.device)
+    valid_mask = (col_idx.unsqueeze(0) >= ks.unsqueeze(1)) & (
+        col_idx.unsqueeze(0) < ke.unsqueeze(1)
+    )
+    if (torch.isnan(logits) & valid_mask).any().item():
+        nan_in_valid = (torch.isnan(logits) & valid_mask).sum().item()
+        total_valid = valid_mask.sum().item()
+        nan_rows = torch.where((torch.isnan(logits) & valid_mask).any(dim=1))[0]
+        if nan_rows.numel() > 0:
+            r = nan_rows[0].item()
+            ks_v, ke_v = ks[r].item(), ke[r].item()
+            raise RuntimeError(
+                f"NaN detected in valid range of logits! "
+                f"shape={logits.shape}, dtype={logits.dtype}, "
+                f"NaN in valid={nan_in_valid}/{total_valid}, "
+                f"first NaN row={row_offset + r}, valid range [{ks_v},{ke_v}). "
+                f"Likely upstream mqa_logits kernel bug."
+            )
+        raise RuntimeError(
+            f"NaN detected in valid range of logits! "
+            f"shape={logits.shape}, dtype={logits.dtype}, "
+            f"NaN in valid={nan_in_valid}/{total_valid}. "
+            f"Likely upstream mqa_logits kernel bug."
+        )
+
+
 if is_sail():
     print("<SAIL>: skipping dsa indexer optimization, fallback to original path")
     SKIP_OPT_PATH = True
@@ -1164,6 +1201,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         cu_seq_len_k_start: torch.Tensor,
         cu_seq_len_k_end: torch.Tensor,
         clean_logits: bool = True,
+        force_unfused_topk: bool = False,
     ):
         if self.use_fp4:
             # FP4 path: q = (q_packed_uint8, q_sf_int32), kv = (k_packed_uint8, k_sf_int32_byte).
@@ -1182,6 +1220,13 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 cu_seq_len_k_start,
                 cu_seq_len_k_end,
                 clean_logits=clean_logits,
+                # Unfused topk (fast_topk_v2) requires fp32; the fused bf16 kernel consumes bf16 directly.
+                logits_dtype=(
+                    torch.float32
+                    if force_unfused_topk
+                    or not envs.SGLANG_DSA_USE_DSV4_BF16_TOPK.get()
+                    else torch.bfloat16
+                ),
             )
 
         assert isinstance(q, torch.Tensor)
@@ -1194,6 +1239,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
 
         if self.bf16_indexer:
             kv_cache = kv[0].view(torch.bfloat16)
+            # bf16 backend always emits fp32 logits (no logits_dtype param), safe for both topk paths.
             return deep_gemm.bf16_mqa_logits(
                 q,
                 kv_cache,
@@ -1221,6 +1267,13 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 cu_seq_len_k_start,
                 cu_seq_len_k_end,
                 clean_logits=clean_logits,
+                # Unfused topk (fast_topk_v2) requires fp32; the fused bf16 kernel consumes bf16 directly.
+                logits_dtype=(
+                    torch.float32
+                    if force_unfused_topk
+                    or not envs.SGLANG_DSA_USE_DSV4_BF16_TOPK.get()
+                    else torch.bfloat16
+                ),
             )
         raise NotImplementedError
 
@@ -1286,6 +1339,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 schedule_meta,
                 max_context_len,
                 clean_logits=clean_logits,
+                # Decode path must NOT emit bf16 logits to avoid entering the prefill-only DSV4 BF16 topk kernel.
             )
         raise NotImplementedError
 
@@ -1661,11 +1715,19 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         weights: torch.Tensor,
         ks: torch.Tensor,
         ke: torch.Tensor,
+        *,
+        force_unfused_topk: bool = False,
     ) -> torch.Tensor:
         q_padded, w_padded, _ = self._pad_heads_for_deep_gemm(q_fp8, weights)
         if is_sail():
             return self._get_mqa_logits_dispatch(
-                q_padded, kv_fp8, w_padded, ks, ke, clean_logits=False
+                q_padded,
+                kv_fp8,
+                w_padded,
+                ks,
+                ke,
+                clean_logits=False,
+                force_unfused_topk=force_unfused_topk,
             )
         if use_bf16_indexer_logits():
             return fp8_mqa_logits_bf16(q_padded, kv_fp8, w_padded, ks, ke)
@@ -2250,7 +2312,14 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 )
                 k_scale = k_scale.view(torch.float32).squeeze(-1)
                 kv_fp8 = (k_fp8, k_scale)
-        # SAIL dispatch here does not request BF16 output from the vendor API.
+        # Request BF16 computation only when the consumer has the fused PAGED
+        # kernel. RAGGED/unfused and other backends retain FP32 computation.
+        require_fp32_topk = is_sail() and (
+            metadata.topk_transform_method != TopkTransformMethod.PAGED
+            or not metadata.topk_backend.is_sgl_kernel()
+            or not envs.SGLANG_DSA_FUSE_TOPK.get()
+            or self.index_topk not in (512, 2048)
+        )
         bf16_logits = not is_sail() and use_bf16_indexer_logits()
 
         # Check if we need to chunk to avoid OOM
@@ -2353,12 +2422,27 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                     )
                 else:
                     logits = self._mqa_logits(
-                        q_first, kv_fp8, weights[:q_offset], ks, ke
+                        q_first,
+                        kv_fp8,
+                        weights[:q_offset],
+                        ks,
+                        ke,
+                        force_unfused_topk=(
+                            require_fp32_topk
+                            or getattr(metadata, "force_unfused_topk", False)
+                        ),
                     )
             assert logits.shape[0] == len(seq_lens_expanded)
             assert logits.shape[1] == k_offset
 
             self._mask_init_and_local_tokens(logits, seq_lens_expanded, ks)
+
+            # [NaN-GUARD] Gated by SGLANG_BF16_TOPK_DEBUG (default off).
+            if (
+                _enable_logits_nan_check
+                and not torch.cuda.is_current_stream_capturing()
+            ):
+                _check_logits_nan_in_valid_range(logits, ks, ke)
             raw_topk_result = metadata.topk_transform(logits, self.index_topk, ks=ks)
             topk_result[:q_offset] = raw_topk_result
             return topk_result
@@ -2435,6 +2519,10 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                         weights[start:end],
                         ks[start:end],
                         ke[start:end],
+                        force_unfused_topk=(
+                            require_fp32_topk
+                            or getattr(metadata, "force_unfused_topk", False)
+                        ),
                     )
 
             lengths_chunk = seq_lens_expanded[start:end]
@@ -2451,6 +2539,15 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 topk_offset_chunk = None
                 cu_seqlens_q_chunk = cu_seqlens_q_full[start:end]
                 batch_idx_chunk = token_to_batch_idx[start:end]
+
+            # [NaN-GUARD] Gated by SGLANG_BF16_TOPK_DEBUG (default off).
+            if (
+                _enable_logits_nan_check
+                and not torch.cuda.is_current_stream_capturing()
+            ):
+                _check_logits_nan_in_valid_range(
+                    logits_chunk, ks[start:end], ke[start:end], row_offset=start
+                )
 
             raw_topk_chunk = metadata.topk_transform(
                 logits_chunk,
@@ -2816,6 +2913,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                     ks,
                     ke,
                     clean_logits=False,
+                    force_unfused_topk=getattr(metadata, "force_unfused_topk", False),
                 )
             topk_result = metadata.topk_transform(
                 logits,
@@ -2874,6 +2972,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                     ks,
                     ke,
                     clean_logits=False,
+                    force_unfused_topk=getattr(metadata, "force_unfused_topk", False),
                 )
             actual_seq_q = torch.tensor([actual_seq_q], dtype=torch.int32).to(
                 device="cuda", non_blocking=True
