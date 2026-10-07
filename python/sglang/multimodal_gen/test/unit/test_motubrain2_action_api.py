@@ -25,7 +25,7 @@ class NativeOutputValidityTest(unittest.TestCase):
         )
         from sglang.multimodal_gen.runtime.entrypoints.action.motubrain2 import router
         from sglang.multimodal_gen.runtime.entrypoints.http_server import create_app
-        from sglang.srt.utils.auth import _iter_leaf_routes
+        from sglang.srt.utils.http_routing import iter_leaf_routes
 
         args = SimpleNamespace(
             pipeline_config=Motubrain2PipelineConfig(),
@@ -36,8 +36,7 @@ class NativeOutputValidityTest(unittest.TestCase):
         )
         app = create_app(args)
         leaf_routes = [
-            (prefix + r.path, r.endpoint)
-            for prefix, r in _iter_leaf_routes(app.router.routes)
+            (r.path, r.endpoint) for r in iter_leaf_routes(app.router.routes)
         ]
         for route in router.routes:
             with self.subTest(path=route.path):
