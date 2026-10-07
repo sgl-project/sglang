@@ -80,12 +80,12 @@ def add_http_request_metrics_middleware(app):
         if metrics is None:
             return await call_next(request)
 
-        # With recording all requests, we have the risk of high cardinality if requests have arbitrary unhandled paths.
-        # But given that SGLang engines with metrics enabled are usually behind routers this looks safe.
+        # Route templates keep arbitrary client paths out of metric labels.
         path, is_handled_path = _get_normalized_fastapi_request_path_for_metrics(
             request
         )
-        method = request.method
+        method = _get_normalized_http_method_for_metrics(request.method)
+
         routing_key = request.headers.get(ROUTING_KEY_HEADER)
 
         metrics.requests_total.labels(endpoint=path, method=method).inc()
@@ -109,26 +109,63 @@ def add_http_request_metrics_middleware(app):
                 metrics.routing_keys_active.dec(routing_key)
 
 
+def _iter_metric_routes(routes):
+    from fastapi import routing
+
+    # Newer FastAPI versions keep included routers as wrappers without a path.
+    # Resolve their route contexts to retain templates and inclusion prefixes.
+    iter_route_contexts = getattr(routing, "iter_route_contexts", None)
+    for route in routes:
+        if hasattr(route, "path"):
+            yield route
+        elif iter_route_contexts is not None:
+            yield from iter_route_contexts([route])
+        elif hasattr(route, "effective_route_contexts"):
+            # FastAPI 0.137.0/0.137.1 has wrappers but no module-level helper.
+            yield from route.effective_route_contexts()
+        else:
+            yield route
+
+
 # https://github.com/blueswen/fastapi-observability/blob/132a3c576f8b09e5311c68bd553215013bc75685/fastapi_app/utils.py#L98
 def _get_fastapi_request_path(request) -> Tuple[str, bool]:
     from starlette.routing import Match
 
-    for route in request.app.routes:
-        match, child_scope = route.matches(request.scope)
+    metric_routes = _iter_metric_routes(request.app.routes)
+    matched_route = None
+    for route in metric_routes:
+        match, _ = route.matches(request.scope)
         if match == Match.FULL:
-            return getattr(route, "path", request.url.path), True
+            matched_route = route
+            break
+        if match == Match.PARTIAL and matched_route is None:
+            matched_route = route
 
+    if matched_route is not None:
+        route_path = getattr(matched_route, "path", None)
+        if route_path is not None:
+            return route_path, True
     return request.url.path, False
 
 
 def _get_normalized_fastapi_request_path_for_metrics(request) -> Tuple[str, bool]:
     """Return a route path suitable for metrics labels.
 
-    Handled requests use FastAPI's route template. Unhandled requests are
-    collapsed to a single label to prevent unbounded cardinality growth.
+    Matched routes with a path template use that template. Unknown paths and
+    matched routes without a path template are collapsed to a single label
+    to prevent unbounded cardinality growth.
     """
     path, is_handled_path = _get_fastapi_request_path(request)
     if not is_handled_path:
         # Collapse arbitrary unknown paths to prevent unbounded cardinality growth.
         path = "__unhandled__"
     return path, is_handled_path
+
+
+_METRIC_HTTP_METHODS = frozenset(
+    {"GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS", "CONNECT", "TRACE"}
+)
+
+
+def _get_normalized_http_method_for_metrics(method: str) -> str:
+    return method if method in _METRIC_HTTP_METHODS else "__unknown__"
