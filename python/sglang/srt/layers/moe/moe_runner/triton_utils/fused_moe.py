@@ -392,7 +392,7 @@ def fused_experts(
     w2_block_shape: Optional[List[int]] = None,
     paged_expert_info: Optional[torch.Tensor] = None,
 ):
-    topk_weights, topk_ids, _ = topk_output
+    topk_weights, topk_ids = topk_output.topk_weights, topk_output.topk_ids
     filter_expert = (
         moe_runner_config.num_experts is None
         or moe_runner_config.num_experts != moe_runner_config.num_local_experts
@@ -1560,7 +1560,7 @@ def fused_moe(
     - torch.Tensor: The output tensor after applying the MoE layer.
     """
     if _is_xpu and not get_moe_runner_backend().is_triton():
-        topk_weight, topk_ids, _ = topk_output
+        topk_weight, topk_ids = topk_output.topk_weights, topk_output.topk_ids
         topk_weight, topk_ids = route_dropped_experts_to_local(
             topk_weights=topk_weight,
             topk_ids=topk_ids,
