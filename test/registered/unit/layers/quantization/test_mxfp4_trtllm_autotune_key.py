@@ -32,6 +32,9 @@ def _layer():
         w2_weight=torch.zeros(EXPERTS, HIDDEN, INTER),
         w13_weight_scale_inv=torch.zeros(EXPERTS, 2 * INTER, 1),
         w2_weight_scale_inv=torch.zeros(EXPERTS, HIDDEN, 1),
+        w13_weight_scale_inv_shuffled=torch.zeros(EXPERTS, 2 * INTER, 1),
+        w2_weight_scale_inv_shuffled=torch.zeros(EXPERTS, HIDDEN, 1),
+        _gemm1_clamp_limit_tensor=None,
         num_experts=EXPERTS,
         num_local_experts=EXPERTS,
         moe_ep_rank=0,
@@ -42,7 +45,6 @@ def _layer():
     )
     method = object.__new__(mxfp4.Mxfp4FlashinferTrtllmMoEMethod)
     method.flashinfer_mxfp4_moe_precision = "bf16"
-    method._gemm1_clamp_limit_tensor = None
     method._bypassed_routing_method = None
     return method, layer
 

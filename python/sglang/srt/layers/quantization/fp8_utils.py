@@ -2715,7 +2715,7 @@ def quant_weight_ue8m0(
 ):
     # Rows go to per-row UE8M0 scales; K granularity is 32 or 128 for DeepGEMM.
     assert 128 % weight_block_size[0] == 0 and weight_block_size[1] in (32, 128)
-    assert weight_dequant.dtype == torch.bfloat16, (
+    assert weight_dequant.dtype in (torch.bfloat16, torch.float32), (
         f"{weight_dequant.dtype=} {weight_dequant.shape=}"
     )
 
