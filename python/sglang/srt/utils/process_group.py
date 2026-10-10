@@ -16,7 +16,8 @@
 from __future__ import annotations
 
 import pickle
-from typing import Any, Optional
+from contextlib import contextmanager
+from typing import Any, List, Optional
 
 import numpy as np
 import torch
@@ -187,6 +188,25 @@ def point_to_point_pyobj(
     return []
 
 
+@contextmanager
+def _no_split_from_default_group():
+    """torch splits every new group from a device-bound default group. A group
+    that spans processes outside the default world must not be split, or each
+    process silently ends up in a group of its own."""
+    from torch.distributed.distributed_c10d import _world
+
+    default_pg = _world.default_pg
+    bound_device_id = None if default_pg is None else default_pg.bound_device_id
+    if bound_device_id is None:
+        yield
+        return
+    default_pg.bound_device_id = None
+    try:
+        yield
+    finally:
+        default_pg.bound_device_id = bound_device_id
+
+
 # Copy from pytorch and OpenRLHF to allow creating multiple main groups.
 # https://github.com/pytorch/pytorch/blob/main/torch/distributed/distributed_c10d.py
 # https://github.com/OpenRLHF/OpenRLHF/blob/main/openrlhf/utils/distributed_util.py
@@ -244,19 +264,7 @@ def init_custom_process_group(
     pg_options_param_name = (
         "backend_options" if torch_release >= (2, 6) else "pg_options"
     )
-    # Torch splits a new group from the default group when that group is bound to
-    # a device, and a split cannot reach the ranks of another launch. Hide the
-    # binding while creating the group, but keep its device, which NCCL2 would
-    # otherwise guess from the group rank.
-    default_pg = _world.default_pg
-    saved_bound_device_id = (
-        default_pg.bound_device_id if default_pg is not None else None
-    )
-    if saved_bound_device_id is not None:
-        default_pg.bound_device_id = None
-        if device_id is None:
-            device_id = saved_bound_device_id
-    try:
+    with _no_split_from_default_group():
         pg, _ = _new_process_group_helper(
             world_size,
             rank,
@@ -268,9 +276,6 @@ def init_custom_process_group(
             timeout=timeout,
             device_id=device_id,
         )
-    finally:
-        if saved_bound_device_id is not None:
-            default_pg.bound_device_id = saved_bound_device_id
     assert pg is not dist.GroupMember.NON_GROUP_MEMBER, (
         f"rank={rank} is not a member of the custom process group {group_name!r}"
     )
