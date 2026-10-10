@@ -25,12 +25,15 @@ from sglang.multimodal_gen.runtime.entrypoints.control_requests import (
     UnmergeLoraWeightsReq,
 )
 from sglang.multimodal_gen.runtime.entrypoints.post_training.io_struct import (
+    DestroyWeightsUpdateGroupReqInput,
     GetWeightsChecksumReqInput,
+    InitWeightsUpdateGroupReqInput,
     ReleaseMemoryOccupationReqInput,
     ResumeMemoryOccupationReqInput,
     UpdateWeightFromDiskReqInput,
     UpdateWeightFromTensorCheckerReqInput,
     UpdateWeightFromTensorReqInput,
+    UpdateWeightsFromDistributedReqInput,
 )
 from sglang.multimodal_gen.runtime.ipc_array import (
     array_ipc_request,
@@ -52,6 +55,14 @@ from sglang.multimodal_gen.runtime.utils.request_logger import (
 )
 
 logger = init_logger(__name__)
+
+# All replicas join one process group for these ops, so they must reach every
+# replica at once; a sequential fan-out would deadlock.
+_COLLECTIVE_REQ_TYPES = (
+    InitWeightsUpdateGroupReqInput,
+    UpdateWeightsFromDistributedReqInput,
+    DestroyWeightsUpdateGroupReqInput,
+)
 
 # Control ops mutate replica state (weights, LoRA, memory, shutdown), so with
 # DP they reach every replica unless a fatal device error aborts the fan-out.
@@ -367,7 +378,12 @@ class AsyncSchedulerClient:
             )
 
         endpoints = self.server_args.scheduler_endpoints
-        if isinstance(batch, _CONTROL_REQ_TYPES):
+        if isinstance(batch, _COLLECTIVE_REQ_TYPES):
+            results = await asyncio.gather(
+                *(self._forward_one(ep, batch, timeout_ms) for ep in endpoints)
+            )
+            output_batch = _merge_fanout_results(results)
+        elif isinstance(batch, _CONTROL_REQ_TYPES):
             results = []
             for ep in endpoints:
                 reply = await self._forward_one(ep, batch, timeout_ms)
