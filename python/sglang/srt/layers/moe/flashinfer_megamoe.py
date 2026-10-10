@@ -410,8 +410,8 @@ def ensure_fp4_moe_layer_for_flashinfer_megamoe(layer: FusedMoE) -> Any:
     return _ensure_flashinfer_megamoe_layer(
         layer,
         megakernel_config=megakernel_config,
-        w13_scale=layer.w13_weight_scale_inv,
-        w2_scale=layer.w2_weight_scale_inv,
+        w13_scale=layer.w13_weight_scale_inv_shuffled,
+        w2_scale=layer.w2_weight_scale_inv_shuffled,
     )
 
 
@@ -612,7 +612,9 @@ def prepare_fp4_moe_weights_for_flashinfer_megamoe(
         or layer.moe_runner_config.activation != "silu"
     ):
         raise ValueError("FlashInfer FP4-expert MegaMOE only supports gated SiLU.")
-    _init_flashinfer_megamoe_layer_state(layer)
+    # Captured graphs retain the runtime's workspace and transformed tensors.
+    # Same-geometry reloads refresh their storage without rebuilding the runtime.
+    _get_or_init_flashinfer_megamoe_layer_state(layer)
     if _uses_sm120_cake():
         _prepare_sm120_cake_weights(layer)
         return
@@ -644,11 +646,13 @@ def prepare_fp4_moe_weights_for_flashinfer_megamoe(
         intermediate_size=layer.intermediate_size_per_partition,
         hidden_size=layer.hidden_size,
     )
+    # Kernel scales pack four UE8M0 columns per INT32; loaders still need the
+    # original FP32 scale shape for the next checkpoint or tensor update.
     _bind_transformed_weights(
         layer,
         transformed_weights,
-        w13_scale_name="w13_weight_scale_inv",
-        w2_scale_name="w2_weight_scale_inv",
+        w13_scale_name="w13_weight_scale_inv_shuffled",
+        w2_scale_name="w2_weight_scale_inv_shuffled",
     )
 
 
