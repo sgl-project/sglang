@@ -1130,6 +1130,7 @@ class Envs:
     # AMD, ROCm, and AITER
     # ===================================================================
     SGLANG_USE_AITER = EnvBool(False)
+    SGLANG_ROCM_MIMO_FUSED_FRONT = EnvBool(False)
     # gfx950: BF16/FP16 unquantized linears without bias run the vendored tlx.ops.mm
     # (sglang.kernels.ops.gemm.tlx) ahead of every other dense GEMM path. Needs TLX (uTLX or fbtriton).
     SGLANG_USE_TLX_GEMM = EnvBool(False)

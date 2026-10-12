@@ -23,6 +23,10 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from sglang.kernels.ops.attention.mimo_fused_rope_cache import (
+    mimo_fused_front_enabled,
+    try_mimo_fused_rope_cache,
+)
 from sglang.kernels.ops.gemm.bf16_fp32 import linear_bf16_fp32
 from sglang.srt.batch_overlap.two_batch_overlap import model_forward_stages
 from sglang.srt.configs.model_config import get_mimo_v2_fused_qkv_expected_tp_size
@@ -35,6 +39,11 @@ from sglang.srt.layers.aux_hidden_states import (
     AuxHiddenStateAccumulator,
     AuxHiddenStatePacker,
 )
+from sglang.srt.layers.attention.fused_set_kv_buffer import (
+    create_fused_set_kv_buffer_arg,
+    enable_fused_set_kv_buffer,
+)
+from sglang.srt.layers.cp.utils import is_cp_active
 from sglang.srt.layers.dp_attention import (
     is_dp_attention_enabled,
 )
@@ -788,6 +797,49 @@ class MiMoV2Attention(nn.Module):
             state.pop("attn_intermediate_state")
         )
 
+    def _prepare_qkv(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        forward_batch: ForwardBatch,
+        qkv: Optional[torch.Tensor] = None,
+    ):
+        if qkv is None:
+            qkv, _ = self.qkv_proj(hidden_states)
+        q, k, v = qkv.split([self.q_size, self.k_size, self.v_size], dim=-1)
+        fused_cache = False
+        if (
+            (
+                forward_batch.forward_mode.is_decode_or_idle()
+                or forward_batch.forward_mode.is_target_verify()
+            )
+            and mimo_fused_front_enabled()
+            and enable_fused_set_kv_buffer(forward_batch)
+            and not is_cp_active(forward_batch)
+        ):
+            fused_cache = try_mimo_fused_rope_cache(
+                q,
+                k,
+                v,
+                positions,
+                self.rotary_emb,
+                (
+                    1.0
+                    if self.v_scale is None or self.v_scale_folded
+                    else self.v_scale
+                ),
+                create_fused_set_kv_buffer_arg(
+                    value=v,
+                    layer=self.attn,
+                    forward_batch=forward_batch,
+                ),
+            )
+        if not fused_cache:
+            q, k = self.rotary_emb(positions, q, k)
+            if self.v_scale is not None and not self.v_scale_folded:
+                v = v * self.v_scale
+        return q, k, v, not fused_cache
+
     def forward_prepare(
         self,
         positions: torch.Tensor,
@@ -796,23 +848,24 @@ class MiMoV2Attention(nn.Module):
     ):
         if hidden_states.shape[0] == 0:
             return hidden_states, forward_batch, None
-        qkv, _ = self.qkv_proj(hidden_states)
-        q, k, v = qkv.split([self.q_size, self.k_size, self.v_size], dim=-1)
-
-        q, k = self.rotary_emb(positions, q, k)
-        if self.v_scale is not None and not self.v_scale_folded:
-            v = v * self.v_scale
-
-        inner_state = q, k, v, forward_batch
+        q, k, v, save_kv_cache = self._prepare_qkv(
+            positions, hidden_states, forward_batch
+        )
+        inner_state = q, k, v, forward_batch, save_kv_cache
         return None, forward_batch, inner_state
 
     def forward_core(self, intermediate_state):
         hidden_states, forward_batch, inner_state = intermediate_state
         if inner_state is None:
             return hidden_states
+        q, k, v, forward_batch, save_kv_cache = inner_state
         attn_output = self.attn(
-            *inner_state,
+            q,
+            k,
+            v,
+            forward_batch,
             sinks=self.attention_sink_bias,
+            save_kv_cache=save_kv_cache,
         )
         output, _ = self.o_proj(attn_output)
         return output
@@ -855,15 +908,17 @@ class MiMoV2Attention(nn.Module):
             fused = self._forward_rope_store(qkv, positions, forward_batch)
             if fused is not None:
                 return self.o_proj(fused)[0]
-        q, k, v = qkv.split([self.q_size, self.k_size, self.v_size], dim=-1)
-
-        # [t, h, dr]
-        q, k = self.rotary_emb(positions, q, k)
-        # [t, h, d]
-
-        if self.v_scale is not None and not self.v_scale_folded:
-            v = v * self.v_scale
-        attn_output = self.attn(q, k, v, forward_batch, sinks=self.attention_sink_bias)
+        q, k, v, save_kv_cache = self._prepare_qkv(
+            positions, hidden_states, forward_batch, qkv=qkv
+        )
+        attn_output = self.attn(
+            q,
+            k,
+            v,
+            forward_batch,
+            sinks=self.attention_sink_bias,
+            save_kv_cache=save_kv_cache,
+        )
         output, _ = self.o_proj(attn_output)
         return output
 
