@@ -28,6 +28,7 @@ from sglang.srt.model_loader.loader import (
     device_loading_context,
     get_model_loader,
     post_load_weights,
+    refresh_gemma_weights,
 )
 from sglang.srt.model_loader.utils import set_default_torch_dtype
 from sglang.srt.model_loader.weight_utils import (
@@ -422,6 +423,8 @@ class WeightUpdater:
         model = self.get_model()
         if run_post_load:
             post_load_weights(model)
+        else:
+            refresh_gemma_weights(model)
         DefaultModelLoader.postprocess_weights(model, torch.device(self.device))
         self._assert_published_storage_unmoved()
         err = _unpaired_weight_halves_error(model)
