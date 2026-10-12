@@ -176,7 +176,10 @@ def _make_updater(model):
         get_model=lambda: model,
         update_model_fields=lambda model, **kwargs: None,
         recapture_cuda_graph=lambda: None,
-        get_model_runner=lambda: SimpleNamespace(server_args=get_server_args()),
+        get_model_runner=lambda: SimpleNamespace(
+            server_args=get_server_args(),
+            remote_instance_weight_transporter=SimpleNamespace(weight_info=None),
+        ),
     )
 
 
