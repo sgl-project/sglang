@@ -328,7 +328,6 @@ class DeepseekV3ForCausalLMNextN(DeepseekV3ForCausalLM):
         self.pp_group = get_parallel().pp_group
         self.num_fused_shared_experts = get_num_fused_shared_experts()
         self.use_dsa = is_deepseek_dsa(config)
-        self.init_unified_loader_mappings()
         nextn_quant_config = self._resolve_nextn_quant_config(config, quant_config)
 
         self.model = DeepseekModelNextN(

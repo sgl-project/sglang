@@ -414,6 +414,7 @@ class WeightUpdater:
         # A load outside a session (startup, update from disk) may have left a
         # half that would otherwise pair with this session's other half.
         _discard_pending_weight_halves(model)
+        self._assert_published_storage_unmoved()
 
     @_in_weight_scope
     def end_weight_update(self: WeightUpdater, *, run_post_load: bool) -> Optional[str]:
@@ -422,10 +423,38 @@ class WeightUpdater:
         if run_post_load:
             post_load_weights(model)
         DefaultModelLoader.postprocess_weights(model, torch.device(self.device))
+        self._assert_published_storage_unmoved()
         err = _unpaired_weight_halves_error(model)
         if err is None:
             model._weights_invalid_error = None
         return err
+
+    def _assert_published_storage_unmoved(self: WeightUpdater) -> None:
+        """Peers write weight updates straight into the addresses this rank published at startup (p2p), so a
+        weight-update session must leave every published parameter's storage where it was."""
+        published_weight_info = (
+            self.get_model_runner().remote_instance_weight_transporter.weight_info
+        )
+        # nothing published: nobody writes by address
+        if published_weight_info is None:
+            return
+        params = dict(self.get_model().named_parameters())
+        moved = []
+        for name, (address, numel, element_size) in published_weight_info.items():
+            param = params.get(name)
+            now = (
+                None
+                if param is None
+                else (param.data_ptr(), param.numel() * param.element_size())
+            )
+            if now != (address, numel * element_size):
+                moved.append(
+                    f"{name} published at {(address, numel * element_size)}, now {now}"
+                )
+        assert not moved, (
+            "a weight-update session moved published parameters, so peer writes would land in freed memory: "
+            f"{', '.join(moved[:5])} ({len(moved)} in all)"
+        )
 
     @_in_weight_scope
     def load_weights_from_distributed(
