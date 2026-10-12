@@ -56,7 +56,7 @@ from sglang.srt.multimodal.transport.paired_shm_cache import (
     get_mm_shm_receiver_cache,
     make_feature_cache_key,
 )
-from sglang.srt.runtime_context import (
+from sglang.srt.runtime_context import (  # noqa: F401 - SHM tests patch get_serving.
     get_disagg,
     get_server_args,
     get_serving,
@@ -1901,7 +1901,7 @@ def _wrap_model_specific_data(item, wrap_one: _WrapOne) -> None:
 
 
 def _uses_shm_transport() -> bool:
-    return not (_get_is_default_transport() or get_serving().skip_tokenizer_init)
+    return not _get_is_default_transport()
 
 
 def _wraps_model_specific_data(mm_inputs) -> bool:
@@ -2285,7 +2285,7 @@ def unwrap_shm_features(obj):
     Restore ShmPointerMMData and CachedShmFeatureRef wrappers back into tensors.
     Handles both single requests and batch requests.
     """
-    if _get_is_default_transport() or get_serving().skip_tokenizer_init:
+    if not _uses_shm_transport():
         return obj
     # Handle batch requests
     if isinstance(obj, BaseBatchReq):
@@ -2304,7 +2304,7 @@ def unwrap_shm_mm_inputs(mm_inputs):
     """Restore the SHM handles of one request's processed multimodal inputs into
     tensors: ``unwrap_shm_features``'s step for a generate request, and the
     whole of it for a request type of a caller's own that carries such inputs."""
-    if _get_is_default_transport() or get_serving().skip_tokenizer_init:
+    if not _uses_shm_transport():
         return mm_inputs
     protected_keys = _collect_cached_ref_keys(mm_inputs)
     for item in mm_inputs.mm_items:
