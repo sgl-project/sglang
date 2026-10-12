@@ -34,6 +34,7 @@ def _config(*, num_nextn_predict_layers, num_hidden_layers=1):
         num_attention_layers=num_hidden_layers,
         is_hybrid_swa=False,
         is_compressed_kv_arch=False,
+        hf_text_config=SimpleNamespace(),
     )
 
 
