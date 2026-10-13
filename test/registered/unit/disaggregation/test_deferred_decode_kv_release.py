@@ -952,6 +952,8 @@ class TestHiSparseDestinationFollowsTheHold(CustomTestCase):
 
     def _queue(self, mgr, log):
         q = _make_pop_queue()
+        q.scheduler.enable_hisparse = True
+        q.deferred_kv_release_timeout = -1
         q.request_retirer = release_only_retirer(
             q.tree_cache,
             SimpleNamespace(
@@ -972,6 +974,9 @@ class TestHiSparseDestinationFollowsTheHold(CustomTestCase):
         ):
             q.move_transferred(IndexedReqList(ListKind.WAITING))
             at_failure = list(log)
+            # A deadline cannot make HiSparse host pages safe to reuse.
+            q.resolve_deferred_releases()
+            self.assertEqual(log, at_failure)
             generation = mgr.register_deferred_abort_room(room)
             for prefill_rank in (0, 1):
                 mgr.note_abort_ack(room, prefill_rank, generation)
