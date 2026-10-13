@@ -191,6 +191,10 @@ from sglang.srt.server_args import (
     PortArgs,
     ServerArgs,
 )
+from sglang.srt.state_capturer.routed_experts_codec import (
+    BASE64_INT32,
+    encode_routed_experts,
+)
 from sglang.srt.utils import (
     configure_gc_warning,
     freeze_gc,
@@ -422,10 +426,10 @@ def _slice_streaming_output_meta_info(
 
 def _replay_output_at(
     *,
-    raw: Optional[List[Optional[torch.Tensor]]],
-    encoded: Optional[List[Optional[Union[str, torch.Tensor]]]],
+    raw: Optional[List[Optional[Union[np.ndarray, torch.Tensor]]]],
+    encoded: Optional[List[Optional[Union[str, np.ndarray, torch.Tensor]]]],
     i: int,
-) -> Optional[Union[str, torch.Tensor]]:
+) -> Optional[Union[str, np.ndarray, torch.Tensor]]:
     if raw is not None:
         return raw[i]
     if encoded:
@@ -2915,9 +2919,16 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     i=i,
                 )
                 if routed_experts is not None and collector is not None:
-                    collector.routed_experts = routed_experts
+                    collector.routed_experts = torch.from_numpy(routed_experts)
                 elif routed_experts is not None:
-                    meta_info["routed_experts"] = _encode_replay_output(routed_experts)
+                    # BatchStrOutput is pre-encoded by the detokenizer;
+                    # BatchTokenIDOutput (skip_tokenizer_init) bypasses it.
+                    encoding = get_exec().features.routed_experts_encoding
+                    if not isinstance(routed_experts, str):
+                        routed_experts = encode_routed_experts(routed_experts, encoding)
+                    meta_info["routed_experts"] = routed_experts
+                    if encoding != BASE64_INT32:
+                        meta_info["routed_experts_encoding"] = encoding
                 indexer_topk = _replay_output_at(
                     raw=recv_obj.indexer_topk_raw if is_str_output else None,
                     encoded=recv_obj.indexer_topk,

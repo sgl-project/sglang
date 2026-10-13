@@ -54,6 +54,9 @@ from sglang.srt.runtime_context import (
     publish,
 )
 from sglang.srt.server_args import PortArgs, ServerArgs
+from sglang.srt.state_capturer.routed_experts_codec import (
+    encode_routed_experts_per_request,
+)
 from sglang.srt.utils import configure_logger, freeze_gc, kill_itself_when_parent_died
 from sglang.srt.utils.hf_transformers_utils import get_tokenizer
 from sglang.srt.utils.network import get_zmq_socket
@@ -465,14 +468,16 @@ class DetokenizerManager(MultiHttpWorkerDetokenizerMixin):
             if len(recv_obj.rids) > 0
             else []
         )
-        # Requests that put these into the output store need the tensors, so the
+        # Requests that put these into the output store need the rows, so the
         # tokenizer encodes the remaining ones itself.
         if self.output_store_enabled:
             routed_experts = indexer_topk = None
             routed_experts_raw = recv_obj.routed_experts
             indexer_topk_raw = recv_obj.indexer_topk
         else:
-            routed_experts = self._b64_encode_per_request(recv_obj.routed_experts)
+            routed_experts = encode_routed_experts_per_request(
+                recv_obj.routed_experts, get_exec().features.routed_experts_encoding
+            )
             indexer_topk = self._b64_encode_per_request(recv_obj.indexer_topk)
             routed_experts_raw = indexer_topk_raw = None
         return BatchStrOutput(
