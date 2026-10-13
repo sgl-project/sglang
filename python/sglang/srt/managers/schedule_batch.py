@@ -241,9 +241,10 @@ def release_req(
     tree_cache: BasePrefixCache,
     request_retirer: RequestRetirer,
     offload_kv: bool = True,
+    requeue: bool = False,
 ) -> bool:
     """Returns whether the request can be resumed."""
-    resumable = request_retirer.retract(req, offload_kv=offload_kv)
+    resumable = request_retirer.retract(req, offload_kv=offload_kv, requeue=requeue)
     # NOTE(lsyin): we should use the newly evictable memory instantly.
     num_tokens = remaing_req_count * envs.SGLANG_RETRACT_DECODE_STEPS.get()
     evict_from_tree_cache(tree_cache, num_tokens)
@@ -300,6 +301,7 @@ def retract_all(
             tree_cache=tree_cache,
             request_retirer=request_retirer,
             offload_kv=offload_kv,
+            requeue=True,
         ):
             req.request_finish(
                 FINISH_ABORT(
@@ -1461,7 +1463,9 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                 )
                 continue
             # release memory and don't insert into the tree because we need the space instantly
-            if self.release_req(idx, len(sorted_indices), request_retirer):
+            if self.release_req(
+                idx, len(sorted_indices), request_retirer, requeue=True
+            ):
                 retracted_reqs.append(req)
             else:
                 # No backup or rebuild exists and the device KV is already freed.
@@ -1565,6 +1569,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         remaing_req_count: int,
         request_retirer: RequestRetirer,
         offload_kv: bool = True,
+        requeue: bool = False,
     ) -> bool:
         return release_req(
             req=self.reqs[idx],
@@ -1572,6 +1577,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             tree_cache=self.tree_cache,
             request_retirer=request_retirer,
             offload_kv=offload_kv,
+            requeue=requeue,
         )
 
     def prepare_encoder_info_decode(self):

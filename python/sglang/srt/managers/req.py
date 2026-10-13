@@ -527,6 +527,9 @@ class Req(ReqDllmMixin):
         # The tree lock this request holds; None while it runs on a session
         # slot's record or holds no lock.
         self.lock: Optional[TreeLock] = None
+        # Keeps a retracted request's cached prompt out of eviction once its
+        # media was released, since that prompt can no longer be re-encoded.
+        self.mm_prefix_hold: Optional[TreeLock] = None
         # Device/host prefix used to plan the latest L3 lookup. Admission uses
         # it to detect newly exposed storage demand after queue-time eviction.
         self.storage_prefetch_last_match_len: Optional[int] = None
@@ -964,6 +967,11 @@ class Req(ReqDllmMixin):
             self.multimodal_inputs.mrope_position_delta = (
                 positions.max() + 1 - positions.shape[1]
             ).reshape(1, 1)
+
+    def release_mm_prefix_hold(self, tree_cache: BasePrefixCache) -> None:
+        if self.mm_prefix_hold is not None:
+            tree_cache.unlock(self.mm_prefix_hold)
+            self.mm_prefix_hold = None
 
     def release_mm_inputs_on_abort(self) -> None:
         """Release this turn's media without invalidating session history."""
