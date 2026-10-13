@@ -37,6 +37,7 @@ from sglang.srt.arg_groups.platform_hook import (
     handle_mlu_attention_backend_compatibility,
     handle_sail_attention_backend_compatibility,
 )
+from sglang.srt.configs.mamba2_spec_replay import mamba2_spec_replay_enabled
 from sglang.srt.configs.model_config import uses_kda_attention
 from sglang.srt.connector import ConnectorType
 from sglang.srt.environ import envs
@@ -112,7 +113,6 @@ def _check_xpu_dcp(server_args: Any, model_config: Any) -> None:
 
 
 def handle_attention_backend_compatibility(server_args: Any):
-
     cfg = resolving_view(server_args)
     model_config = model_config_of(server_args)
 
@@ -467,7 +467,11 @@ def handle_linear_attn_backend(server_args: Any):
     # window (MambaPool checks it); KDA (kda_backend) keeps a window of the
     # same length and folds via its own fused verify ring-write +
     # commit_kda_replayssm_after_verify.
-    if cfg.enable_linear_replayssm_spec:
+    # Mamba2 uses FlashInfer checkpointing_ssu and has its own capability/dtype
+    # checks in handle_mamba_backend, not the GDN/KDA replay defaults below.
+    if cfg.enable_linear_replayssm_spec and not mamba2_spec_replay_enabled(
+        cfg, getattr(model_config_of(server_args).hf_text_config, "model_type", None)
+    ):
         if cfg.speculative_eagle_topk not in (None, 1):
             raise ValueError(
                 "--enable-linear-replayssm-spec requires a linear draft chain "

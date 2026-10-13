@@ -1958,6 +1958,22 @@ class HybridLinearAttnBackend(AttentionBackend):
             )
             return
 
+        mamba2_replay = getattr(mamba_pool, "enable_mamba2_spec_replay", False)
+        if mamba2_replay:
+            from sglang.kernels.ops.mamba.mamba2_spec_replay import commit_mamba2_replay
+
+            assert mamba_caches.intermediate_ssm is None
+            # Verify and acceptance/commit are enqueued on the worker's forward
+            # stream (run_eagle_verify). The next verify cannot overwrite these
+            # slot-keyed records before this commit, even with plan overlap.
+            commit_mamba2_replay(
+                mamba_caches,
+                state_indices_tensor,
+                last_correct_step_indices,
+                mamba_track_indices,
+                mamba_steps_to_track,
+            )
+
         # Lossless GDN tuple verify: the pool keeps per-step (u, k, g) tuples
         # instead of a full SSM snapshot per draft token, so the accepted SSM
         # state is replayed here instead of gather-scattered. Conv windows keep
@@ -2011,6 +2027,7 @@ class HybridLinearAttnBackend(AttentionBackend):
             mamba_caches.temporal.numel() == 0
             or mamba_caches.intermediate_ssm is not None
             or u_tuple_cache is not None
+            or mamba2_replay
         ), (
             "per-draft SSM snapshots are not allocated (ReplaySSM spec verify), "
             "but no ReplaySSM commit handled this pool"
@@ -2022,7 +2039,7 @@ class HybridLinearAttnBackend(AttentionBackend):
             mamba_track_indices,
             mamba_steps_to_track,
             src_indices_raw=src_indices_raw,
-            skip_ssm=u_tuple_cache is not None,
+            skip_ssm=u_tuple_cache is not None or mamba2_replay,
         )
 
         self._update_ple_state_after_mtp_verify(
