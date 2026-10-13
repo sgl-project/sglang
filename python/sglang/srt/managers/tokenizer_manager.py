@@ -191,10 +191,7 @@ from sglang.srt.server_args import (
     PortArgs,
     ServerArgs,
 )
-from sglang.srt.state_capturer.routed_experts_codec import (
-    BASE64_INT32,
-    encode_routed_experts,
-)
+from sglang.srt.state_capturer.routed_experts_codec import RoutedExpertsEncoder
 from sglang.srt.utils import (
     configure_gc_warning,
     freeze_gc,
@@ -656,6 +653,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
         # Init running status
         self.init_running_status()
+        self.init_routed_experts_encoder()
 
         # Init logging and dumping
         self.init_request_logging_and_dumping()
@@ -840,6 +838,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     def is_ready(self) -> bool:
         """Return whether this server should receive new requests."""
         return not self.is_pause and self.is_healthy()
+
+    def init_routed_experts_encoder(self):
+        self.routed_experts_encoder = RoutedExpertsEncoder()
 
     def init_request_logging_and_dumping(self):
         # TODO: Refactor and organize the log export code.
@@ -2923,12 +2924,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 elif routed_experts is not None:
                     # BatchStrOutput is pre-encoded by the detokenizer;
                     # BatchTokenIDOutput (skip_tokenizer_init) bypasses it.
-                    encoding = get_exec().features.routed_experts_encoding
                     if not isinstance(routed_experts, str):
-                        routed_experts = encode_routed_experts(routed_experts, encoding)
+                        routed_experts = self.routed_experts_encoder.encode(
+                            routed_experts
+                        )
                     meta_info["routed_experts"] = routed_experts
-                    if encoding != BASE64_INT32:
-                        meta_info["routed_experts_encoding"] = encoding
                 indexer_topk = _replay_output_at(
                     raw=recv_obj.indexer_topk_raw if is_str_output else None,
                     encoded=recv_obj.indexer_topk,
