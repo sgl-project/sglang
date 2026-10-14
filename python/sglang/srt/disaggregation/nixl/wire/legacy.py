@@ -112,6 +112,10 @@ def encode_register(info: KVArgsRegisterInfo, *, has_staging: bool) -> List[byte
     # Sent only by a unified-memory decode; its absence marks the other kind.
     if info.dst_unified_layout is not None:
         frames.append(json.dumps(info.dst_unified_layout).encode("ascii"))
+    if info.local_shm is not None:
+        if info.dst_unified_layout is None:
+            frames.append(b"")  # Reserve the unified-layout frame.
+        frames.append(json.dumps(info.local_shm).encode("ascii"))
     return frames
 
 
@@ -157,6 +161,7 @@ def parse_register(msg: List[bytes]) -> KVArgsRegisterInfo:
         dst_dcp_rank=int(msg[23].decode("ascii")) if _has(msg, 23) else 0,
         dst_draft_rows_dcp_collapsed=len(msg) > 25 and msg[25] == b"1",
         dst_unified_layout=json.loads(msg[26]) if _has(msg, 26) else None,
+        local_shm=json.loads(msg[27]) if _has(msg, 27) else None,
         dst_num_slots=int(msg[17].decode("ascii")) if _has(msg, 17) else None,
         dst_state_item_lens=unpack_int_lists(msg[13], "I") if _has(msg, 13) else [],
         dst_state_dim_per_tensor=(

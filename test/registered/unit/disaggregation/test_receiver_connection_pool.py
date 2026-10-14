@@ -47,6 +47,8 @@ class _ConcreteReceiver(CommonKVReceiver):
 def _manager(manager_class=CommonKVManager):
     """Construct control-plane state without creating an engine or worker threads."""
     manager = manager_class.__new__(manager_class)
+    manager.local_shm_enabled = False
+    manager.local_shm_descriptor = None
     manager.request_status = {}
     manager.prefill_response_tracker = {}
     manager.required_prefill_response_num_table = {}

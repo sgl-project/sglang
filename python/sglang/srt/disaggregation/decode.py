@@ -962,6 +962,11 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         )
         if self.transfer_backend == TransferBackend.NIXL:
             kv_args.kv_data_mem_kinds = kv_data_mem_kinds
+            if (
+                envs.SGLANG_DISAGGREGATION_NIXL_LOCAL_SHM.get()
+                and self.scheduler.enable_hisparse
+            ):
+                kv_args.local_shm_pool = transfer_kv_pool
         setup_page_row_kv_args(
             kv_args,
             token_to_kv_pool=self.token_to_kv_pool,

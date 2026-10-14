@@ -2312,6 +2312,13 @@ class TestHiSparseDsaBackendPolicy(unittest.TestCase):
         self.assertEqual(resolved["dsa_prefill_backend"], "flashmla_kv")
         self.assertEqual(resolved["dsa_decode_backend"], "flashmla_kv")
 
+        explicit = dict(dsa_prefill_backend="tilelang", dsa_decode_backend="tilelang")
+        self.assertEqual(self._resolve("fp8_e4m3", **explicit), explicit)
+        with self.assertRaisesRegex(ValueError, "both DSA backends"):
+            self._resolve("fp8_e4m3", dsa_decode_backend="tilelang")
+        with self.assertRaisesRegex(ValueError, "dcp-size"):
+            self._resolve("fp8_e4m3", **explicit, dcp_size=2)
+
     @override_platform(is_hip=False, is_xpu=False)
     def test_hisparse_accepts_flashinfer_sparse_mla_on_cuda_fp8(self):
         """SM120 GLM DSA resolves both DSA backends to flashinfer_sparse_mla, so

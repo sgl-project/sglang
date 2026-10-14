@@ -95,3 +95,4 @@ class KVArgsRegisterInfo:
     dst_aux_item_lens: Optional[List[int]] = None
     dst_unified_layout: Optional[dict] = None
     unified_layout_error: Optional[str] = None
+    local_shm: Optional[dict] = None

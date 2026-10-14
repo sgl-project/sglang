@@ -38,6 +38,7 @@ def _manager(
     *, enabled: bool = True, status: KVPoll | None = KVPoll.WaitingForInput
 ) -> NixlKVManager:
     manager = NixlKVManager.__new__(NixlKVManager)
+    manager.local_shm_enabled = False
     manager.customized_info_enabled = False
     manager.exchange_aux_item_lens = False
     manager.enable_kv_packing = False
