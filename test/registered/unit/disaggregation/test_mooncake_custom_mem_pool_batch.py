@@ -1,7 +1,6 @@
 import threading
 import time
 import unittest
-from concurrent.futures import Future
 
 from sglang.srt.disaggregation.base import KVPoll
 from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager
@@ -11,25 +10,11 @@ from sglang.test.test_utils import CustomTestCase
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 
-class ImmediateExecutor:
-    def __init__(self):
-        self.submit_count = 0
-
-    def submit(self, fn, *args):
-        self.submit_count += 1
-        future = Future()
-        try:
-            future.set_result(fn(*args))
-        except Exception as e:
-            future.set_exception(e)
-        return future
-
-
 class TestMooncakeCustomMemPoolBatch(CustomTestCase):
     def test_wait_for_transfer_rooms_wakes_on_terminal_status(self):
         manager = object.__new__(MooncakeKVManager)
         manager.request_status = {7: KVPoll.Transferring, 8: KVPoll.Transferring}
-        manager._request_status_lock = threading.RLock()
+        manager._status_lock = threading.RLock()
         manager._transfer_completion_condition = threading.Condition()
 
         def complete_rooms():
@@ -47,7 +32,7 @@ class TestMooncakeCustomMemPoolBatch(CustomTestCase):
     def test_wait_for_transfer_rooms_is_bounded(self):
         manager = object.__new__(MooncakeKVManager)
         manager.request_status = {7: KVPoll.Transferring}
-        manager._request_status_lock = threading.RLock()
+        manager._status_lock = threading.RLock()
         manager._transfer_completion_condition = threading.Condition()
 
         start_time = time.perf_counter()
