@@ -314,6 +314,10 @@ def get_default_hidden_dim(
         raise NotImplementedError("get_hidden_dim not implemented for " + module_name)
 
 
+from sglang.srt.lora.lora_config import (  # noqa: F401
+    LORA_FUSED_MEMBER_SLOTS,
+    LORA_FUSED_MEMBERS,
+)
 def get_stacked_multiply(
     module_name: str, base_model: Optional[torch.nn.Module] = None
 ) -> int:
@@ -324,14 +328,12 @@ def get_stacked_multiply(
     if base_model is not None and hasattr(base_model, "get_stacked_multiply"):
         return base_model.get_stacked_multiply(module_name)
     stacked_rank = {
-        "qkv_proj": 3,
+        **{fused: len(members) for fused, members in LORA_FUSED_MEMBERS.items()},
         "in_proj_qkvz": 4,  # GDN packed input projection
         "in_proj_ba": 2,  # GDN packed b/a input projection
-        "gate_up_proj": 2,
         "gate_up_proj_moe": 2,
         "gate_up_proj_shared_moe": 2,
         "in_proj": 2,
-        "fused_qkv_a_proj_with_mqa": 2,
     }
     return stacked_rank[module_name] if module_name in stacked_rank else 1
 

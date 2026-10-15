@@ -112,6 +112,21 @@ class LoRAConfig:
 PRESERVED_LORA_TARGET_NAMES = frozenset({"self_attn.gate_proj"})
 
 
+# Fused LoRA modules loaded member by member: each adapter projection fills its own slot of
+# the fused buffer, sliced by the wrapper of the fused layer; untrained members stay zero.
+LORA_FUSED_MEMBERS = {
+    "qkv_proj": ("q_proj", "k_proj", "v_proj"),
+    "gate_up_proj": ("gate_proj", "up_proj"),
+    "fused_qkv_a_proj_with_mqa": ("q_a_proj", "kv_a_proj_with_mqa"),
+    "qkvr": ("wq_du", "wk_dv", "wv_dv", "wr_du"),
+}
+LORA_FUSED_MEMBER_SLOTS = {
+    member: (fused, slot)
+    for fused, members in LORA_FUSED_MEMBERS.items()
+    for slot, member in enumerate(members)
+}
+
+
 def get_normalized_target_modules(
     target_modules: Union[str, Iterable[str]],
     base_model: Optional[Any] = None,
@@ -138,11 +153,7 @@ def get_normalized_target_modules(
         return {"all"}
 
     params_mapping = {
-        "q_proj": "qkv_proj",
-        "k_proj": "qkv_proj",
-        "v_proj": "qkv_proj",
-        "gate_proj": "gate_up_proj",
-        "up_proj": "gate_up_proj",
+        **{member: fused for member, (fused, _) in LORA_FUSED_MEMBER_SLOTS.items()},
         "in_proj_q": "in_proj_qkvz",
         "in_proj_k": "in_proj_qkvz",
         "in_proj_v": "in_proj_qkvz",
@@ -158,8 +169,6 @@ def get_normalized_target_modules(
         "lm_head": "lm_head",
         "output": "lm_head",
         "unembed_tokens": "lm_head",
-        "q_a_proj": "fused_qkv_a_proj_with_mqa",
-        "kv_a_proj_with_mqa": "fused_qkv_a_proj_with_mqa",
         # DSA indexer projections are qualified with their parent module name
         # because the bare leaf names collide with unrelated modules in other
         # models (e.g. DeepSeek-V4 attention `wq_b`, Pixtral vision `wk`).
