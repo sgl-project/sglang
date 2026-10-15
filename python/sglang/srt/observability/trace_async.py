@@ -825,6 +825,11 @@ class TraceReqContextAsync:
             }
         )
 
+    def trace_set_root_error(self, finish_reason: Optional[Dict[str, Any]]):
+        if not self.tracing_enable or not self.root_span:
+            return
+        _trace_mod.set_root_span_error(self.root_span, finish_reason)
+
     def rebuild_thread_context(self, ts: Optional[int] = None) -> None:
         if not self.tracing_enable:
             return
