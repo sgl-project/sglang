@@ -11,6 +11,7 @@ from sglang.srt.lora.lora_config import (
     DSV41_ATTN_LORA_NAMES,
     DSV41_COMPRESSOR_LORA_NAMES,
     DSV41_MAIN_ATTN_LORA_NAMES,
+    LORA_FUSED_MEMBERS,
     PRESERVED_LORA_TARGET_NAMES,
     get_normalized_target_modules,
     is_dsv41_lora_config,
@@ -343,15 +344,13 @@ def get_stacked_multiply(
     if base_model is not None and hasattr(base_model, "get_stacked_multiply"):
         return base_model.get_stacked_multiply(module_name)
     stacked_rank = {
-        "qkv_proj": 3,
+        **{fused: len(members) for fused, members in LORA_FUSED_MEMBERS.items()},
         "in_proj_qkvz": 4,  # GDN packed input projection
         "in_proj_ba": 2,  # GDN packed b/a input projection
-        "gate_up_proj": 2,
         "gate_up_proj_moe": 2,
         "gate_up_proj_shared_moe": 2,
         "compressor.wkv_gate": 2,
         "in_proj": 2,
-        "fused_qkv_a_proj_with_mqa": 2,
     }
     return stacked_rank[module_name] if module_name in stacked_rank else 1
 
