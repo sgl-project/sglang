@@ -33,6 +33,7 @@ limitations under the License.
 #include <torch/all.h>
 
 #include <cstdint>
+#include <cstring>
 
 #include "utils.h"
 
@@ -91,12 +92,26 @@ __device__ __forceinline__ float bf16_to_float(bf16_t v) {
 // FP8 E4M3 helpers (portable CUDA + HIP)
 // ============================================================================
 
-static constexpr float kFP8Max = 448.0f;
+#ifdef USE_ROCM
+// Runtime GPU architecture detection for ROCm multi-arch FP8 support.
+// gfx950 (MI350) and gfx1250 both use E4M3FN (max=448).
+// gfx942 (MI300) uses E4M3FNUZ (max=224).
+inline static bool is_e4m3fn_gpu() {
+  static const bool result = [] {
+    hipDeviceProp_t prop;
+    hipGetDeviceProperties(&prop, 0);
+    return strncmp(prop.gcnArchName, "gfx950", 6) == 0 || strncmp(prop.gcnArchName, "gfx1250", 7) == 0;
+  }();
+  return result;
+}
+#endif
 
 #ifndef USE_ROCM
+template <int FP8_MAX = 448>
 __device__ __forceinline__ fp8x2_e4m3_t pack_fp8(float x, float y) {
-  x = fmaxf(fminf(x, kFP8Max), -kFP8Max);
-  y = fmaxf(fminf(y, kFP8Max), -kFP8Max);
+  constexpr float kMax = static_cast<float>(FP8_MAX);
+  x = fmaxf(fminf(x, kMax), -kMax);
+  y = fmaxf(fminf(y, kMax), -kMax);
   return __nv_fp8x2_e4m3(float2{x, y});
 }
 #elif HIP_FP8_TYPE_OCP && !HIP_FP8_TYPE_FNUZ
@@ -106,14 +121,17 @@ __device__ __forceinline__ fp8x2_e4m3_t pack_fp8(float x, float y) {
 // software cast below. Testing FNUZ too because HIP sets both macros on the host pass and
 // on targets outside its list. Clip rather than ask for __HIP_SATFINITE: the x2 fast path
 // converts the value it was handed, not the clamped one (ROCm 7.2).
+template <int FP8_MAX = 448>
 __device__ __forceinline__ fp8x2_e4m3_t pack_fp8(float x, float y) {
-  const float2 v{fmaxf(fminf(x, kFP8Max), -kFP8Max), fmaxf(fminf(y, kFP8Max), -kFP8Max)};
+  constexpr float kMax = static_cast<float>(FP8_MAX);
+  const float2 v{fmaxf(fminf(x, kMax), -kMax), fmaxf(fminf(y, kMax), -kMax)};
   return __hip_cvt_float2_to_fp8x2(v, __HIP_NOSAT, __HIP_E4M3);
 }
 #else
 // Software float -> FP8 E4M3 conversion for ROCm
+template <int FP8_MAX = 448>
 __device__ __forceinline__ uint8_t cvt_float_to_fp8_e4m3(float val) {
-  constexpr float kMax = kFP8Max;
+  constexpr float kMax = static_cast<float>(FP8_MAX);
   val = fmaxf(fminf(val, kMax), -kMax);
   if (val == 0.0f) return 0;
 
@@ -151,9 +169,10 @@ __device__ __forceinline__ uint8_t cvt_float_to_fp8_e4m3(float val) {
   return sign | (static_cast<uint8_t>(exp8) << 3) | static_cast<uint8_t>(mant3);
 }
 
+template <int FP8_MAX = 448>
 __device__ __forceinline__ fp8x2_e4m3_t pack_fp8(float x, float y) {
-  uint8_t x8 = cvt_float_to_fp8_e4m3(x);
-  uint8_t y8 = cvt_float_to_fp8_e4m3(y);
+  uint8_t x8 = cvt_float_to_fp8_e4m3<FP8_MAX>(x);
+  uint8_t y8 = cvt_float_to_fp8_e4m3<FP8_MAX>(y);
   return static_cast<uint16_t>(x8) | (static_cast<uint16_t>(y8) << 8);
 }
 #endif
@@ -180,6 +199,7 @@ struct FusedQIndexerRopeHadamardQuantParams {
   uint32_t num_heads;
 };
 
+template <int FP8_MAX = 448>
 __global__ __launch_bounds__(kFusedQBlockSize, 16) void fused_q_indexer_rope_hadamard_quant_kernel(
     const __grid_constant__ FusedQIndexerRopeHadamardQuantParams params) {
   constexpr int64_t kHeadDim = 128;
@@ -265,12 +285,13 @@ __global__ __launch_bounds__(kFusedQBlockSize, 16) void fused_q_indexer_rope_had
     for (int i = 1; i < kVecSize; ++i)
       local_max = fmaxf(local_max, fabsf(data[i]));
     float abs_max = warp_reduce_max(local_max);
-    float scale = fmaxf(1e-4f, abs_max) / kFP8Max;
+    constexpr float fp8_max = static_cast<float>(FP8_MAX);
+    float scale = fmaxf(1e-4f, abs_max) / fp8_max;
     float inv_scale = 1.0f / scale;
 
     OutStorage result;
-    result[0] = pack_fp8(data[0] * inv_scale, data[1] * inv_scale);
-    result[1] = pack_fp8(data[2] * inv_scale, data[3] * inv_scale);
+    result[0] = pack_fp8<FP8_MAX>(data[0] * inv_scale, data[1] * inv_scale);
+    result[1] = pack_fp8<FP8_MAX>(data[2] * inv_scale, data[3] * inv_scale);
 
     auto out_row = static_cast<uint8_t*>(params.q_fp8) + work_id * kHeadDim;
     result.store(out_row, lane_id);
@@ -323,5 +344,13 @@ void dsv4_fused_q_indexer_rope_hadamard_quant(
   const uint32_t total_works = static_cast<uint32_t>(B * H);
   const uint32_t num_blocks = CEILDIV(total_works, kFusedQNumWarps);
 
-  fused_q_indexer_rope_hadamard_quant_kernel<<<num_blocks, kFusedQBlockSize, 0, stream>>>(params);
+#ifdef USE_ROCM
+  if (is_e4m3fn_gpu()) {
+    fused_q_indexer_rope_hadamard_quant_kernel<448><<<num_blocks, kFusedQBlockSize, 0, stream>>>(params);
+  } else {
+    fused_q_indexer_rope_hadamard_quant_kernel<224><<<num_blocks, kFusedQBlockSize, 0, stream>>>(params);
+  }
+#else
+  fused_q_indexer_rope_hadamard_quant_kernel<448><<<num_blocks, kFusedQBlockSize, 0, stream>>>(params);
+#endif
 }

@@ -16,7 +16,9 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <optional>
+#include <type_traits>
 #include <sgl_kernel/dsa/legacy_radix_topk.cuh>
 
 namespace {
@@ -25,19 +27,41 @@ constexpr int TopK = 2048;
 constexpr int kThreadsPerBlock = 1024;
 
 #ifdef USE_ROCM
-// On ROCm, the per-workgroup LDS budget depends on the target arch, so we inject a
-// per-arch value from `setup_rocm.py` via `-DSGL_TOPK_DYNAMIC_SMEM_BYTES=...`.
-#ifdef SGL_TOPK_DYNAMIC_SMEM_BYTES
-constexpr size_t kSmem = static_cast<size_t>(SGL_TOPK_DYNAMIC_SMEM_BYTES);
-#else
-constexpr size_t kSmem = 48 * 1024;  // bytes
-#endif
+// A multi-arch ROCm build (setup_rocm.py, AMDGPU_TARGET="gfx942;gfx950;...") has one
+// binary for every arch, so the dynamic smem budget is picked at runtime
+// (dispatch_smem below), one kernel instantiation per budget:
+// - gfx942 (MI300/MI325): ~64KB LDS per workgroup, 48KB dynamic smem
+// - gfx950 (MI350): larger LDS, 64KB for better performance
+// - gfx1250: 40KB to preserve occupancy
+inline static size_t get_ksmem_size() {
+  static const size_t smem_size = [] {
+    hipDeviceProp_t prop;
+    hipGetDeviceProperties(&prop, 0);
+    if (strncmp(prop.gcnArchName, "gfx950", 6) == 0) return size_t(64 * 1024);
+    if (strncmp(prop.gcnArchName, "gfx1250", 7) == 0) return size_t(40 * 1024);
+    return size_t(48 * 1024);
+  }();
+  return smem_size;
+}
 #else
 // Reduced from 128KB to 32KB to improve occupancy.
 // Each radix pass needs at most ~TopK candidates in the threshold bin,
 // so 4K entries per round (2 rounds = 8K entries = 32KB) is sufficient.
 constexpr size_t kSmem = 8 * 1024 * sizeof(uint32_t);  // 32KB (bytes)
 #endif
+
+// Calls f(std::integral_constant<size_t, N>{}) with this GPU's dynamic smem budget N.
+template <typename F>
+void dispatch_smem(F&& f) {
+#ifdef USE_ROCM
+  const size_t smem = get_ksmem_size();
+  if (smem == 64 * 1024) return f(std::integral_constant<size_t, 64 * 1024>{});
+  if (smem == 40 * 1024) return f(std::integral_constant<size_t, 40 * 1024>{});
+  return f(std::integral_constant<size_t, 48 * 1024>{});
+#else
+  return f(std::integral_constant<size_t, kSmem>{});
+#endif
+}
 
 struct FastTopKParams {
   const float* __restrict__ input;         // [B, input_stride]
@@ -76,12 +100,15 @@ __device__ void naive_topk_transform_ragged(
   }
 }
 
+template <size_t SMEM_SIZE>
 __device__ void fast_topk_cuda_tl(const float* __restrict__ input, int* __restrict__ index, int row_start, int length) {
-  ::sglang::device::legacy_radix_topk::select<kThreadsPerBlock, TopK, static_cast<int>(kSmem / (2 * sizeof(int)))>(
+  static_assert(SMEM_SIZE % (2 * sizeof(int)) == 0, "SMEM_SIZE must be a multiple of 8 bytes.");
+  ::sglang::device::legacy_radix_topk::select<kThreadsPerBlock, TopK, static_cast<int>(SMEM_SIZE / (2 * sizeof(int)))>(
       input, index, row_start, length, TopK);
   __syncthreads();
 }
 
+template <size_t SMEM_SIZE>
 __global__ __launch_bounds__(kThreadsPerBlock)  // topk
     void topk_kernel(const FastTopKParams params) {
   const auto& [input, row_starts, indices, lengths, input_stride] = params;
@@ -93,10 +120,11 @@ __global__ __launch_bounds__(kThreadsPerBlock)  // topk
   if (length <= TopK) {
     return naive_topk_cuda(score, indice, length);
   } else {
-    return fast_topk_cuda_tl(score, indice, row_start, length);
+    return fast_topk_cuda_tl<SMEM_SIZE>(score, indice, row_start, length);
   }
 }
 
+template <size_t SMEM_SIZE>
 __global__ __launch_bounds__(kThreadsPerBlock)  // decode
     void topk_transform_decode_kernel(
         const FastTopKParams params,
@@ -115,7 +143,7 @@ __global__ __launch_bounds__(kThreadsPerBlock)  // decode
     return naive_topk_transform(score, length, dst_page_entry, src_page_entry);
   } else {
     __shared__ int s_indices[TopK];
-    fast_topk_cuda_tl(score, s_indices, row_start, length);
+    fast_topk_cuda_tl<SMEM_SIZE>(score, s_indices, row_start, length);
     // copy src[s_indices] to dst, we manually unroll here
     static_assert(TopK % kThreadsPerBlock == 0);
     static_assert(TopK / kThreadsPerBlock == 2);
@@ -128,6 +156,7 @@ __global__ __launch_bounds__(kThreadsPerBlock)  // decode
   }
 }
 
+template <size_t SMEM_SIZE>
 __global__ __launch_bounds__(kThreadsPerBlock)  // prefill
     void topk_transform_prefill_kernel(
         const FastTopKParams params,
@@ -167,7 +196,7 @@ __global__ __launch_bounds__(kThreadsPerBlock)  // prefill
     return naive_topk_transform(score, length, dst_page_entry, src_page_entry);
   } else {
     __shared__ int s_indices[TopK];
-    fast_topk_cuda_tl(score, s_indices, row_start, length);
+    fast_topk_cuda_tl<SMEM_SIZE>(score, s_indices, row_start, length);
     // copy src[s_indices] to dst, we manually unroll here
     static_assert(TopK % kThreadsPerBlock == 0);
     static_assert(TopK / kThreadsPerBlock == 2);
@@ -180,6 +209,7 @@ __global__ __launch_bounds__(kThreadsPerBlock)  // prefill
   }
 }
 
+template <size_t SMEM_SIZE>
 __global__ __launch_bounds__(kThreadsPerBlock)  // prefill, ragged kv
     void topk_transform_prefill_ragged_kernel(
         const FastTopKParams params,
@@ -198,7 +228,7 @@ __global__ __launch_bounds__(kThreadsPerBlock)  // prefill, ragged kv
     return naive_topk_transform_ragged(score, length, dst_indices_entry, offset);
   } else {
     __shared__ int s_indices[TopK];
-    fast_topk_cuda_tl(score, s_indices, row_start, length);
+    fast_topk_cuda_tl<SMEM_SIZE>(score, s_indices, row_start, length);
     // copy src[s_indices] to dst, we manually unroll here
     static_assert(TopK % kThreadsPerBlock == 0);
     static_assert(TopK / kThreadsPerBlock == 2);
@@ -278,8 +308,11 @@ void fast_topk_interface(
   const auto stream = at::cuda::getCurrentCUDAStream().stream();
   const auto grid = dim3{static_cast<uint32_t>(B)};
   const auto block = dim3{kThreadsPerBlock};
-  setup_kernel_smem_once<topk_kernel, kSmem>();
-  topk_kernel<<<grid, block, kSmem, stream>>>(params);
+  dispatch_smem([&](auto smem) {
+    constexpr size_t S = decltype(smem)::value;
+    setup_kernel_smem_once<topk_kernel<S>, S>();
+    topk_kernel<S><<<grid, block, S, stream>>>(params);
+  });
   const auto result = cudaGetLastError();
   TORCH_CHECK(result == cudaSuccess, "topk kernel failed:", ::cudaGetErrorString(result));
 }
@@ -321,20 +354,23 @@ void fast_topk_transform_interface(
   // decode: row_starts_opt is null, invokes the decode kernel
   // target verify: row_starts_opt is null, invokes the prefill kernel
   const auto is_decode = !row_starts_opt.has_value() && prefill_bs == B;
-  if (is_decode) {
-    setup_kernel_smem_once<topk_transform_decode_kernel, kSmem>();
-    topk_transform_decode_kernel<<<grid, block, kSmem, stream>>>(
-        params, dst_page_table.data_ptr<int32_t>(), src_page_table.data_ptr<int32_t>(), src_stride);
-  } else {
-    setup_kernel_smem_once<topk_transform_prefill_kernel, kSmem>();
-    topk_transform_prefill_kernel<<<grid, block, kSmem, stream>>>(
-        params,
-        dst_page_table.data_ptr<int32_t>(),
-        src_page_table.data_ptr<int32_t>(),
-        src_stride,
-        cu_seqlens_q.data_ptr<int32_t>(),
-        prefill_bs);
-  }
+  dispatch_smem([&](auto smem) {
+    constexpr size_t S = decltype(smem)::value;
+    if (is_decode) {
+      setup_kernel_smem_once<topk_transform_decode_kernel<S>, S>();
+      topk_transform_decode_kernel<S><<<grid, block, S, stream>>>(
+          params, dst_page_table.data_ptr<int32_t>(), src_page_table.data_ptr<int32_t>(), src_stride);
+    } else {
+      setup_kernel_smem_once<topk_transform_prefill_kernel<S>, S>();
+      topk_transform_prefill_kernel<S><<<grid, block, S, stream>>>(
+          params,
+          dst_page_table.data_ptr<int32_t>(),
+          src_page_table.data_ptr<int32_t>(),
+          src_stride,
+          cu_seqlens_q.data_ptr<int32_t>(),
+          prefill_bs);
+    }
+  });
 
   const auto result = cudaGetLastError();
   TORCH_CHECK(result == cudaSuccess, "topk kernel failed:", ::cudaGetErrorString(result));
@@ -368,9 +404,12 @@ void fast_topk_transform_ragged_interface(
   const auto grid = dim3{static_cast<uint32_t>(B)};
   const auto block = dim3{kThreadsPerBlock};
 
-  setup_kernel_smem_once<topk_transform_prefill_ragged_kernel, kSmem>();
-  topk_transform_prefill_ragged_kernel<<<grid, block, kSmem, stream>>>(
-      params, topk_indices_ragged.data_ptr<int32_t>(), topk_indices_offset.data_ptr<int32_t>());
+  dispatch_smem([&](auto smem) {
+    constexpr size_t S = decltype(smem)::value;
+    setup_kernel_smem_once<topk_transform_prefill_ragged_kernel<S>, S>();
+    topk_transform_prefill_ragged_kernel<S><<<grid, block, S, stream>>>(
+        params, topk_indices_ragged.data_ptr<int32_t>(), topk_indices_offset.data_ptr<int32_t>());
+  });
 
   const auto result = cudaGetLastError();
   TORCH_CHECK(result == cudaSuccess, "topk kernel failed:", ::cudaGetErrorString(result));
