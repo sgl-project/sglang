@@ -29,6 +29,7 @@ from sglang.srt.lora import lora_manager as lora_manager_module
 from sglang.srt.lora.lora import LoRAAdapter
 from sglang.srt.lora.lora_config import LoRAConfig
 from sglang.srt.lora.lora_manager import LoRAManager
+from sglang.srt.lora.mem_pool import _fused_member_slot
 from sglang.srt.lora.utils import (
     auto_detect_lora_target_modules,
     get_normalized_target_modules,
@@ -282,13 +283,11 @@ class TestAttentionGateTargets(CustomTestCase):
             {attn_key: attn, mlp_key: gate, up_key: up}
         )
         weights = adapter.layers[0].weights
-        self.assertEqual(
-            set(weights), {attn_key, mlp_key.replace("gate_proj", "gate_up_proj")}
-        )
+        self.assertEqual(set(weights), {attn_key, mlp_key, up_key})
         torch.testing.assert_close(weights[attn_key], attn)
-        torch.testing.assert_close(
-            weights[mlp_key.replace("gate_proj", "gate_up_proj")], torch.cat((gate, up))
-        )
+        self.assertIsNone(_fused_member_slot(attn_key))
+        self.assertEqual(_fused_member_slot(mlp_key), ("gate_up_proj", 0))
+        self.assertEqual(_fused_member_slot(up_key), ("gate_up_proj", 1))
 
 
 class TestTargetValidation(CustomTestCase):

@@ -118,6 +118,20 @@ class _FakeDenseLayer:
         return weights
 
 
+class _FakeQKVLayer(_FakeDenseLayer):
+    def __init__(self, member_rows):
+        self.member_rows = tuple(member_rows)
+
+    def lora_b_member_full_rows(self):
+        return self.member_rows
+
+    def lora_b_member_local_offsets(self):
+        return tuple(sum(self.member_rows[:i]) for i in range(len(self.member_rows)))
+
+    def slice_lora_b_member(self, member, B):
+        return B
+
+
 def _load_lora_weight_to_buffer(pool, **kwargs):
     with mock.patch.dict(
         "sys.modules",
@@ -1040,7 +1054,9 @@ class TestMaxRankSpacedDenseLoad(unittest.TestCase):
             uid="rank2",
             buffer_id=0,
             lora_adapter=adapter,
-            lora_modules=[{"model.layers.0.self_attn.qkv_proj": _FakeDenseLayer()}],
+            lora_modules=[
+                {"model.layers.0.self_attn.qkv_proj": _FakeQKVLayer((2, 2, 2))}
+            ],
             lora_embed_tokens_module=None,
             lora_lm_head_module=None,
         )
