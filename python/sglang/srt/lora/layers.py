@@ -1092,6 +1092,7 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
         # `isinstance(module, BaseLayerWithLoRA)` so the packed params on the
         # inner FusedMoE get processed there, not here.
         self.quant_method = base_layer.quant_method
+        self.runner = base_layer.runner
         self.moe_runner_config = base_layer.moe_runner_config
         # Don't let the MoE runner overwrite hidden_states with its output:
         # dual-stream forwards (e.g. DeepseekV2MoE.forward_normal_dual_stream)
@@ -1108,6 +1109,12 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
         self.supports_routed_deferred_finalize = False
         if hasattr(base_layer, "scheme"):
             self.scheme = base_layer.scheme
+
+        # Model weight loaders read the owner partitions off `self.experts`, i.e. this wrapper.
+        self.moe_tp_size = base_layer.moe_tp_size
+        self.moe_tp_rank = base_layer.moe_tp_rank
+        self.moe_ep_size = base_layer.moe_ep_size
+        self.moe_ep_rank = base_layer.moe_ep_rank
 
         self.tp_size = base_layer.moe_tp_size
         self.tp_rank = base_layer.moe_tp_rank
