@@ -216,6 +216,7 @@ impl MmProcessor for PythonMmProcessor {
         let mut words = vec![0i64; payload.len().div_ceil(8)];
         bytemuck::cast_slice_mut::<i64, u8>(&mut words)[..payload.len()].copy_from_slice(&payload);
         let item = MmEncodedItem {
+            aux: Vec::new(),
             modality: MmModality::Image,
             feature: Tensor {
                 shape: vec![words.len()],
