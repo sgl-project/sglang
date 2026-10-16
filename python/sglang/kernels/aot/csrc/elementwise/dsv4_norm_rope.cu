@@ -94,13 +94,12 @@ __device__ __forceinline__ float bf16_to_float(bf16_t v) {
 
 #ifdef USE_ROCM
 // Runtime GPU architecture detection for ROCm multi-arch FP8 support.
-// gfx950 (MI350) and gfx1250 both use E4M3FN (max=448).
-// gfx942 (MI300) uses E4M3FNUZ (max=224).
+// gfx942 (MI300) uses E4M3FNUZ (max=224); every other supported target uses E4M3FN (max=448).
 inline static bool is_e4m3fn_gpu() {
   static const bool result = [] {
     hipDeviceProp_t prop;
     hipGetDeviceProperties(&prop, 0);
-    return strncmp(prop.gcnArchName, "gfx950", 6) == 0 || strncmp(prop.gcnArchName, "gfx1250", 7) == 0;
+    return strncmp(prop.gcnArchName, "gfx942", 6) != 0;
   }();
   return result;
 }
