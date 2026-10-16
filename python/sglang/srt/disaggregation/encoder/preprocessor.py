@@ -752,18 +752,21 @@ class EncoderPreprocessor:
 
     async def _process_video_items(self, mm_items, model_preprocessor):
         if model_preprocessor:
+            invoke = functools.partial(
+                invoke_encoder_preprocessor,
+                model_preprocessor,
+                modality=Modality.VIDEO,
+                config=self.vision_config,
+                image_processor=self.image_processor,
+            )
             if not self.encoder_media_processor_config.preprocess_off_event_loop:
-                return model_preprocessor(mm_items, Modality.VIDEO, self.vision_config)
+                return invoke(mm_items)
             videos = await self._flatten_and_load_data_by_modality(
                 mm_items, Modality.VIDEO
             )
             try:
                 return await asyncio.get_running_loop().run_in_executor(
-                    self.preproc_executor,
-                    model_preprocessor,
-                    videos,
-                    Modality.VIDEO,
-                    self.vision_config,
+                    self.preproc_executor, invoke, videos
                 )
             finally:
                 self._close_video_decoders(videos)
@@ -830,15 +833,18 @@ class EncoderPreprocessor:
         audios = await self._flatten_and_load_audios(mm_items)
 
         if model_preprocessor:
+            invoke = functools.partial(
+                invoke_encoder_preprocessor,
+                model_preprocessor,
+                modality=Modality.AUDIO,
+                config=self.vision_config,
+                image_processor=self.image_processor,
+            )
             if self.encoder_media_processor_config.preprocess_off_event_loop:
                 return await asyncio.get_running_loop().run_in_executor(
-                    self.preproc_executor,
-                    model_preprocessor,
-                    audios,
-                    Modality.AUDIO,
-                    self.vision_config,
+                    self.preproc_executor, invoke, audios
                 )
-            return model_preprocessor(audios, Modality.AUDIO, self.vision_config)
+            return invoke(audios)
 
         if not self.audio_processor:
             raise ValueError("No audio processor available")
