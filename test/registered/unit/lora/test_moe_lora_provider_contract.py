@@ -260,6 +260,8 @@ class TestLayerRunnerBackendResolution(CustomTestCase):
             should_fuse_routed_scaling_factor_in_topk=False,
             moe_tp_size=1,
             moe_tp_rank=0,
+            moe_ep_size=1,
+            moe_ep_rank=0,
             intermediate_size_per_partition=32,
             runner=SimpleNamespace(runner_backend=MoeRunnerBackend.DEEP_GEMM),
             run_moe_core=mock.Mock(),
