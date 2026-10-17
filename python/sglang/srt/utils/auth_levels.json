@@ -87,6 +87,7 @@
   "/unified-cache/external-linker": "admin_force",
   "/unload_lora_adapter": "admin_force",
   "/update_weight_version": "admin_force",
+  "/update_weights_from_colocated_param_bytes": "admin_force",
   "/update_weights_from_disk": "admin_force",
   "/update_weights_from_distributed": "admin_force",
   "/update_weights_from_ipc": "admin_force",
