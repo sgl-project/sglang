@@ -1739,14 +1739,8 @@ class HybridReqToTokenPool(ReqToTokenPool):
             enable_linear_replayssm_spec=enable_linear_replayssm_spec,
             allocate_intermediate_ssm=allocate_intermediate_ssm,
             enable_linear_lossless_verify=enable_linear_lossless_verify,
-            **(
-                dict(
-                    enable_mamba2_spec_replay=True,
-                    mamba2_replay_dtype=mamba2_replay_dtype,
-                )
-                if enable_mamba2_spec_replay
-                else {}
-            ),
+            enable_mamba2_spec_replay=enable_mamba2_spec_replay,
+            mamba2_replay_dtype=mamba2_replay_dtype,
             short_conv_layer_ids=short_conv_layer_ids,
             short_conv_state_shape=short_conv_state_shape,
             ngram_context_len=ngram_context_len,
@@ -1795,14 +1789,8 @@ class HybridReqToTokenPool(ReqToTokenPool):
             enable_linear_lossless_verify=enable_linear_lossless_verify,
             replayssm_request_ring=replayssm_request_ring,
             allocate_intermediate_ssm=allocate_intermediate_ssm,
-            **(
-                dict(
-                    enable_mamba2_spec_replay=True,
-                    mamba2_replay_dtype=mamba2_replay_dtype,
-                )
-                if enable_mamba2_spec_replay
-                else {}
-            ),
+            enable_mamba2_spec_replay=enable_mamba2_spec_replay,
+            mamba2_replay_dtype=mamba2_replay_dtype,
         )
         self.mamba_allocator = MambaSlotAllocator(
             size=mamba_size,
