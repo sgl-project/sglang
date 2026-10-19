@@ -48,6 +48,7 @@ from sglang.srt.utils.log_utils import log_info_on_rank0
 if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import ScheduleBatch
     from sglang.srt.managers.tp_worker import TpModelWorker
+    from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
     from sglang.srt.server_args import ServerArgs
 
 
@@ -768,7 +769,15 @@ class UnoWorkerV2(BaseSpecWorker):
         self,
         batch: ScheduleBatch,
         on_publish=None,
+        pp_proxy_tensors: Optional[PPProxyTensors] = None,
     ) -> GenerationBatchResult:
+        # The scheduler passes this keyword even with PP=1. UNO's startup
+        # validation forbids PP>1, so accept None but never discard real relay
+        # tensors and accidentally execute a partial model as a full model.
+        if pp_proxy_tensors is not None:
+            raise NotImplementedError(
+                "UNO requires PP=1 and does not support pipeline proxy tensors."
+            )
         self._validate_batch(batch)
 
         if batch.forward_mode == ForwardMode.EXTEND:
