@@ -508,6 +508,7 @@ class FusedMoE(torch.nn.Module):
         self._mega_moe_weights_built = False
         self._mega_moe_nvfp4 = False
         self._mega_moe_trtllm_layout = False
+        self._mega_moe_sm90_fi_nvfp4 = False
         # Read at construction: the model's MoE choices carry the draft's own value.
         self._mega_moe_w4a4 = is_w4a4_mxfp4_megamoe_enabled()
         self._pending_fp8_shared_weights: dict[tuple[int, str], torch.Tensor] = {}
