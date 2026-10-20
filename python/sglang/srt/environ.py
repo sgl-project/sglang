@@ -856,6 +856,10 @@ class Envs:
     # Opt in to loading-time FP8 quantization of checkpoint BF16 MoE experts.
     # Step5-Preview keeps its last three routed-expert layers in BF16.
     SGLANG_STEP5_QUANTIZE_BF16_MOE = EnvBool(False)
+    # PPU region-scoring fast path: feed the E4M3 bytes straight to fp8e4b15
+    # MMA and group rows that share a request onto one key-tile gather. Set
+    # false to fall back to the portable per-row/per-group Triton schedule.
+    SGLANG_STEP5_SCORING_REGION_OPT = EnvBool(True)
     # Once decode passes the sliding window, drop the SWA part of the prefill's
     # tree lock; its SWA KV becomes evictable rather than freed.
     SGLANG_OPT_RELEASE_PREFILL_SWA = EnvBool(False)
