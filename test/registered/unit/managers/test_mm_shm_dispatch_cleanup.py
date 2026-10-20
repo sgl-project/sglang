@@ -164,8 +164,8 @@ def _cuda_ipc_pool():
     with (
         patch.object(torch.cuda, "device", side_effect=lambda *_: nullcontext()),
         patch.object(torch.cuda, "set_device"),
-        patch.object(memory_pool, "stream_wait_value32", side_effect=wait),
-        patch.object(memory_pool, "stream_write_value32", side_effect=write),
+        patch.object(memory_pool, "stream_wait_value", side_effect=wait),
+        patch.object(memory_pool, "stream_write_value", side_effect=write),
         patch.object(torch, "tensor", side_effect=cpu_tensor),
     ):
         yield pool
