@@ -219,6 +219,7 @@ class _Scheduler(SchedulerDisaggregationPrefillMixin):
                 "update_device_timer",
                 "record_scheduler_active",
                 "prefill_busy_clock",
+                "stats",
             ]
         )
         self.metrics_reporter.current_scheduler_metrics_enabled = False

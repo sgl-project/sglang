@@ -514,6 +514,7 @@ class TestSchedulerIdleStepCounters(CustomTestCase):
             enable_metrics=False,
             prefill_busy_clock=PrefillBusyClock(),
             _maybe_log_idle_metrics=Mock(),
+            maybe_report_idle_stats=Mock(),
         )
         for name in (
             "record_scheduler_active",
@@ -729,7 +730,11 @@ class TestSchedulerIdleStepCounters(CustomTestCase):
         scheduler._poll_timeout_aborts = Mock(return_value=[])
         scheduler.scheduler_stage_metrics = None
         scheduler.metrics_reporter = SimpleNamespace(
-            record_scheduler_active=Mock(), prefill_busy_clock=PrefillBusyClock()
+            record_scheduler_active=Mock(),
+            prefill_busy_clock=PrefillBusyClock(),
+            maybe_report_idle_stats=Mock(),
+            # A retract pause zeroes the exported throughput gauge.
+            stats=SimpleNamespace(gen_throughput=0.0),
         )
         scheduler.invariant_checker = Mock()
         scheduler.scripted_scheduler_hook = SimpleNamespace(
