@@ -6,6 +6,7 @@ from unittest.mock import MagicMock, patch
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -127,6 +128,63 @@ class TestBaseProcessorConfigExtraction(CustomTestCase):
         self.assertIsNone(proc.mm_processor_executor)
 
 
+class TestMultimodalFeatureTransportRuntime(CustomTestCase):
+    def _server_args(self, mm_feature_transport):
+        override = get_context().override_server_args(
+            mm_feature_transport=mm_feature_transport,
+            mm_process_config={},
+            allowed_media_domains=[],
+        )
+        override.install()
+        self.addCleanup(override.restore)
+        return SimpleNamespace(
+            mm_feature_transport=mm_feature_transport,
+            image_processor_backend="auto",
+            skip_tokenizer_init=False,
+            mm_process_config={},
+            mm_preprocess_cache_size_mb=0,
+            trust_mm_content_hashes=False,
+            mm_processor_worker_num=0,
+            mm_io_worker_num=0,
+            tokenizer_worker_num=1,
+            base_gpu_id=2,
+            tp_size=8,
+            rl_on_policy_target=None,
+            allowed_media_domains=[],
+            media_url_max_file_size_mb=64,
+        )
+
+    @staticmethod
+    def _processor():
+        processor = MagicMock()
+        processor.tokenizer.encode.return_value = []
+        return processor
+
+    def test_npu_ipc_selects_the_shared_pool(self):
+        from sglang.srt.multimodal.processors import base_processor
+        from sglang.srt.multimodal.transport import feature_transport
+
+        with (
+            envs.SGLANG_USE_IPC_POOL_HANDLE_CACHE.override(True),
+            patch.object(
+                base_processor.BaseMultimodalProcessor, "__abstractmethods__", set()
+            ),
+            patch.object(feature_transport, "MmItemMemoryPool") as memory_pool,
+        ):
+            processor = base_processor.BaseMultimodalProcessor(
+                hf_config=MagicMock(),
+                server_args=self._server_args("npu_ipc"),
+                _processor=self._processor(),
+                transport_mode=None,
+            )
+
+        self.assertEqual(processor._feature_transport.mm_feature_transport, "npu_ipc")
+        self.assertTrue(processor._feature_transport.use_cuda_ipc)
+        self.assertTrue(processor.keep_mm_features_on_device)
+        self.assertTrue(processor._feature_transport.use_ipc_pool_handle_cache)
+        memory_pool.assert_called_once()
+
+
 class TestStreamOrderedMmFeaturePool(CustomTestCase):
     def test_consumer_slot_uses_global_tp_rank(self):
         from sglang.srt.multimodal.transport.memory_pool import resolve_consumer_rank
@@ -162,21 +220,47 @@ class TestStreamOrderedMmFeaturePool(CustomTestCase):
         from sglang.srt.multimodal.transport import memory_pool
 
         consumer = memory_pool.StreamOrderedPoolConsumerMixin()
+        # NPU stamps 64-bit control words, so both the ack offset and the stride
+        # follow the platform's CONTROL_WORD_BYTES rather than a hardcoded 4.
+        ready_byte_offset = 64
+        ack_byte_offset = ready_byte_offset + memory_pool.CONTROL_WORD_BYTES
         consumer._init_stream_ordered_consumer(
-            ready_byte_offset=64,
-            ack_byte_offset=68,
+            ready_byte_offset=ready_byte_offset,
+            ack_byte_offset=ack_byte_offset,
             generation=3,
             total_consumer_count=4,
             transport_name="test",
         )
-        with patch.object(memory_pool, "stream_write_value32") as write:
+        expected_addresses = [
+            1000 + ack_byte_offset + rank * memory_pool.CONTROL_WORD_BYTES
+            for rank in range(4)
+        ]
+        with patch.object(memory_pool, "stream_write_value") as write:
             consumer._acknowledge_on_stream(1000, 0, consumer_count=4)
 
         self.assertEqual(
             [call.args[1] for call in write.call_args_list],
-            [1068, 1072, 1076, 1080],
+            expected_addresses,
         )
         self.assertEqual([call.args[2] for call in write.call_args_list], [3] * 4)
+
+    def test_npu_stream_value_ops_address_the_pool_word(self):
+        from sglang.srt.multimodal.transport import memory_pool
+
+        device_module = MagicMock()
+        device_module.current_stream.return_value.npu_stream = 7
+        with (
+            patch.object(memory_pool, "_is_npu", True),
+            patch.object(memory_pool, "_acl_module") as acl_module,
+            patch.object(memory_pool, "get_device_module", return_value=device_module),
+        ):
+            acl_module.return_value.rt.value_wait.return_value = 0
+            acl_module.return_value.rt.value_write.return_value = 0
+            memory_pool.stream_wait_value(0, 4096, 5, "NPU IPC")
+            memory_pool.stream_write_value(0, 4096, 5, "NPU IPC")
+
+        acl_module.return_value.rt.value_wait.assert_called_once_with(4096, 5, 0, 7)
+        acl_module.return_value.rt.value_write.assert_called_once_with(4096, 5, 0, 7)
 
     def test_reused_pool_slot_gets_new_generation(self):
         from sglang.srt.multimodal.transport.memory_pool import (
