@@ -1912,6 +1912,17 @@ class ServingChatTestCase(CustomTestCase):
                         f"top_logprobs must be in [0, 32000], got {top_logprobs}.",
                     )
 
+    def test_validate_request_rejects_indexer_topk_without_meta_info(self):
+        req = ChatCompletionRequest(
+            model="x",
+            messages=[{"role": "user", "content": "Hi?"}],
+            return_indexer_topk=True,
+        )
+
+        self.assertEqual(
+            self.chat._validate_request(req),
+            "return_indexer_topk requires return_meta_info=true.",
+        )
     def test_convert_to_internal_request_rejects_stream_return_meta_info(self):
         req = ChatCompletionRequest(
             model="x",
