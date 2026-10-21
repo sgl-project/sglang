@@ -3926,9 +3926,8 @@ class Scheduler(
         ):
             return None, running_batch
 
-        # Ignore the check if self.chunked_req is not None.
-        # In the non-PP case, when self.chunked_req is not None, num_allocatable_reqs should always be greater than 0,
-        # as the space for the chunked requests has just been released.
+        # A continuing chunk can reuse its allocated request row even when no
+        # free rows remain, so it must bypass the new-request admission check.
         # In PP case, chunked requests (or dllm requests) can start in one microbatch and end in another microbatch, so the max_running_requests per microbatch should not be strict.
         # Instead, we should always allow chunked requests to be added, otherwise, there will be a memory leak.
         if (
@@ -3997,6 +3996,14 @@ class Scheduler(
             )
             self.chunked_req = adder.add_chunked_req(self.chunked_req)
 
+        # A continuing chunk already owns a request row. Count it against the
+        # PP batch limit, but not against the free rows needed by new requests.
+        # Keep beam chunks on the existing conservative budget: their leader
+        # row can be allocated while member rows are still pending.
+        num_reused_req_slots = sum(
+            req.kv.holds_kv and req.beam_group is None for req in adder.can_run_list
+        )
+
         if self.enable_lora:
             running_loras = {
                 req.lora_id for req in running_batch.reqs if not req.finished()
@@ -4032,8 +4039,9 @@ class Scheduler(
             candidate_beam_width = (
                 req.beam_group.beam_width if req.beam_group is not None else None
             )
-            if len(adder.can_run_list) >= self.get_num_allocatable_reqs(
-                running_bs,
+            num_new_reqs = len(adder.can_run_list) - num_reused_req_slots
+            if num_new_reqs >= self.get_num_allocatable_reqs(
+                running_bs + num_reused_req_slots,
                 candidate_beam_width,
                 running_batch=running_batch,
             ):
@@ -4041,12 +4049,13 @@ class Scheduler(
             if self.disaggregation_mode == DisaggregationMode.PREFILL:
                 # In prefill mode, prealloc queue and transfer queue can also take memory,
                 # so we need to check if the available size for the actual available size.
-                if len(adder.can_run_list) >= self.req_to_token_pool.available_size():
+                if num_new_reqs >= self.req_to_token_pool.available_size():
                     running_batch.batch_is_full = True
 
             if running_batch.batch_is_full:
-                if not self.enable_priority_preemption or not adder.preempt_to_schedule(
-                    req
+                if (
+                    not self.enable_priority_preemption
+                    or not adder.preempt_to_schedule(req)
                 ):
                     break
 
