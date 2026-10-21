@@ -308,9 +308,10 @@ def _request(**fields):
 
 class _WeightUpdaterManagerTestBase(CustomTestCase):
     def setUp(self):
-        patcher = patch("torch.distributed.barrier")
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        for target in ("torch.distributed.barrier", "torch.get_device_module"):
+            patcher = patch(target)
+            patcher.start()
+            self.addCleanup(patcher.stop)
         self.recorded = []
 
     def _build_manager(self, target, draft):
