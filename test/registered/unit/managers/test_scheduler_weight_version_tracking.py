@@ -206,6 +206,10 @@ class _WeightUpdaterManagerTestBase(CustomTestCase):
         )
         mode_patcher.start()
         self.addCleanup(mode_patcher.stop)
+        for target in ("torch.distributed.barrier", "torch.get_device_module"):
+            patcher = patch(target)
+            patcher.start()
+            self.addCleanup(patcher.stop)
         self.recorded = []
 
     def _build_manager(self, target, draft):
