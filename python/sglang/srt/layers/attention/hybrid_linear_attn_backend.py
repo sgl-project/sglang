@@ -72,6 +72,7 @@ class MambaAttnBackendBase(AttentionBackend):
     # by KDAAttnBackend where `_can_fuse_accept_state` holds. None everywhere
     # else — update_mamba_state_after_mtp_verify keys the fused branch on it.
     accept_lens_pool: Optional[torch.Tensor] = None
+    uses_request_slots_for_verify: bool = False
 
     # Most sequences the prefill graph tables hold (larger batches replay no
     # graph); set at init by backends whose supports_prefill_graph_extend holds.
@@ -188,6 +189,14 @@ class MambaAttnBackendBase(AttentionBackend):
             forward_batch.req_pool_indices
         )
         mamba_cache_indices = self._translate_mamba_indices(mamba_cache_indices)
+        if self.uses_request_slots_for_verify:
+            # Eager batches can be padded too. Request slot zero is not a
+            # live request, even when the pool maps it to its reserved state 0.
+            mamba_cache_indices = torch.where(
+                forward_batch.req_pool_indices > 0,
+                mamba_cache_indices,
+                torch.full_like(mamba_cache_indices, self.pad_slot_id),
+            )
         if forward_batch.mamba_track_indices is not None:
             forward_batch.mamba_track_indices = self._translate_mamba_indices(
                 forward_batch.mamba_track_indices
@@ -1219,6 +1228,19 @@ class HybridLinearAttnBackend(AttentionBackend):
                 type(linear_attn_backend).__name__,
             )
 
+    def configure_request_slot_verify(self) -> None:
+        """Select request-indexed scratch when the recurrent backend supports it."""
+        # GDN retains positional scratch with per-child offsets.
+        configure = getattr(
+            self.linear_attn_backend, "configure_request_slot_verify", None
+        )
+        if configure is not None:
+            configure()
+
+    @property
+    def uses_request_slots_for_verify(self) -> bool:
+        return self.linear_attn_backend.uses_request_slots_for_verify
+
     @property
     def data_type(self):
         # KV-cache dtype readers (e.g. the trtllm_mla fused-rope check) reach the
@@ -1510,10 +1532,14 @@ class HybridLinearAttnBackend(AttentionBackend):
         model,
         req_pool_indices: Optional[torch.Tensor] = None,
     ):
-        """Commit accepted Mamba states; PP rows identify the delayed batch."""
+        """Commit accepted states using the verify scratch's row namespace."""
         request_number = last_correct_step_indices.shape[0]
         src_indices_raw = None
-        if pp_spec_stable_rows_enabled() and req_pool_indices is not None:
+        if self.uses_request_slots_for_verify and req_pool_indices is None:
+            raise ValueError("Request-indexed KDA verify requires parent request slots")
+        if (
+            self.uses_request_slots_for_verify or pp_spec_stable_rows_enabled()
+        ) and req_pool_indices is not None:
             src_indices_raw = req_pool_indices[:request_number]
 
         # `mamba_track_indices` is VIRTUAL; the scatter writes physical views.

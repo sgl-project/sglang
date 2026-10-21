@@ -84,6 +84,33 @@ def build_fused_accept_indices(
     return ssm_state_indices, num_accepted_tokens
 
 
+def seed_verify_scratch(
+    *,
+    scratch: torch.Tensor,
+    committed_states: torch.Tensor,
+    scratch_rows: torch.Tensor,
+    cache_indices: torch.Tensor,
+    draft_token_num: int,
+) -> torch.Tensor:
+    """Seed arbitrary verify rows and return flat recurrent-kernel indices.
+
+    AFD maps scratch by request slot, not by this child's batch position. Build
+    the indices on device each forward so CUDA graph replay reads the current
+    request mapping. Padding writes only its reserved scratch row and all of
+    its recurrent indices remain negative.
+    """
+    scratch_steps = scratch.shape[1]
+    base_state = committed_states.index_select(
+        0, cache_indices.clamp(min=0).to(torch.int64)
+    )
+    scratch[:, 0].index_copy_(0, scratch_rows.to(torch.int64), base_state)
+    active_rows = torch.where(
+        cache_indices >= 0, scratch_rows, torch.full_like(scratch_rows, -1)
+    ).to(torch.int32)
+    step = torch.arange(draft_token_num, device=scratch.device, dtype=torch.int32)
+    return (active_rows[:, None] * scratch_steps + step[None, :]).contiguous()
+
+
 class FlashInferKDAKernel(LinearAttnKernelBase):
     """FlashInfer KDA kernel: SM100 decode + MTP (target_verify), topk=1."""
 
@@ -98,9 +125,6 @@ class FlashInferKDAKernel(LinearAttnKernelBase):
         # keyed by tensor identity. Layer params are persistent weights so id() is
         # stable; this removes the per-call reshape/float/contiguous work.
         self._gate_cache: dict = {}
-        # Cache the constant per-(row-map, batch, T) verify scatter indices
-        # (ssm_state_indices), which never change across verify calls.
-        self._verify_idx_cache: dict = {}
         # State pools whose stride layout has been validated against the
         # recurrent_kda contract (per-layer views are pool-stable, so id() is
         # a stable key — same lifetime argument as _gate_cache).
@@ -314,37 +338,15 @@ class FlashInferKDAKernel(LinearAttnKernelBase):
         else:
             num_accepted_tokens = None
             base_rows = intermediate_state_indices[:batch_size]
-            cache_key = (
-                id(intermediate_state_indices),
-                batch_size,
-                draft_token_num,
-                scratch_steps,
-            )
-            ssm_state_indices = self._verify_idx_cache.get(cache_key)
-            if ssm_state_indices is None:
-                # The fast seed copy below assumes row n in scratch belongs to
-                # request n.
-                expected = torch.arange(
-                    batch_size, device=base_rows.device, dtype=base_rows.dtype
-                )
-                if not torch.equal(base_rows, expected):
-                    raise RuntimeError(
-                        "FlashInfer KDA verify requires an identity intermediate "
-                        "row-map (verify_intermediate_state_indices must be arange)."
-                    )
-                step = torch.arange(draft_token_num, device=q.device, dtype=torch.int32)
-                ssm_state_indices = (
-                    base_rows.to(torch.int32)[:, None] * scratch_steps + step[None, :]
-                ).contiguous()  # [N, T]
-                self._verify_idx_cache[cache_key] = ssm_state_indices
-
             # Seed step 0 from committed state, then recurrent_kda overwrites it
-            # with token-0 post-state. Padded graph rows clamp to slot 0; their
-            # output is ignored.
-            base_state = ssm_states.index_select(
-                0, cache_indices[:batch_size].clamp(min=0).to(torch.int64)
+            # with token-0 post-state. The map can change between graph replays.
+            ssm_state_indices = seed_verify_scratch(
+                scratch=scratch,
+                committed_states=ssm_states,
+                scratch_rows=base_rows,
+                cache_indices=cache_indices[:batch_size],
+                draft_token_num=draft_token_num,
             )
-            scratch[:batch_size, 0].copy_(base_state)
 
         # Same storage as scratch, flattened over the allocated step stride.
         state_pool = scratch.view(

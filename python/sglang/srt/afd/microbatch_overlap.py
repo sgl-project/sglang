@@ -44,10 +44,19 @@ _AFD_MICROBATCH_OVERLAP_SUPPORTED_MODEL_ARCHS = frozenset(
         "DeepseekV32ForCausalLM",
         "DeepseekV4ForCausalLM",
         "GlmMoeDsaForCausalLM",
+        "Glm5NextForConditionalGeneration",
         "Qwen3MoeForCausalLM",
         "Qwen3_5MoeForCausalLM",
         "Qwen3_5MoeForConditionalGeneration",
     }
+)
+
+_AFD_REQUEST_TRACKING_FIELDS = (
+    "mamba_track_indices",
+    "mamba_track_mask",
+    "mamba_track_seqlens",
+    "mamba_track_seqlens_cpu",
+    "mamba_prefill_track_mask_cpu",
 )
 
 
@@ -100,6 +109,14 @@ class AFDMicrobatchAttentionBackend(AttentionBackend):
         # allocator could reuse their memory while captured graphs still
         # read it.
         self._graph_children_global_num_tokens: dict[int, torch.Tensor] = {}
+        # All children share the recurrent-state pool. Give verify scratch a
+        # request-slot namespace instead of letting each child start at row 0.
+        # Configure the primary too: serial fallback and accepted-state commit
+        # must use the same namespace as the captured child backends.
+        for backend in (self.primary, *self.children):
+            configure = getattr(backend, "configure_request_slot_verify", None)
+            if configure is not None:
+                configure()
 
     def __getattr__(self, name):
         return getattr(object.__getattribute__(self, "primary"), name)
@@ -336,6 +353,61 @@ class AFDMicrobatchAttentionBackend(AttentionBackend):
     def get_indexer_metadata(self, layer_id: int, forward_batch: ForwardBatch):
         return self.primary.get_indexer_metadata(layer_id, forward_batch)
 
+    def update_mamba_state_after_mtp_verify(
+        self,
+        last_correct_step_indices,
+        mamba_track_indices,
+        mamba_steps_to_track,
+        model,
+        req_pool_indices=None,
+    ):
+        # Commit once in parent request order. The primary hybrid backend uses
+        # explicit request slots, not its (possibly stale) forward metadata.
+        commit = getattr(self.primary, "update_mamba_state_after_mtp_verify", None)
+        if commit is not None:
+            commit(
+                last_correct_step_indices=last_correct_step_indices,
+                mamba_track_indices=mamba_track_indices,
+                mamba_steps_to_track=mamba_steps_to_track,
+                model=model,
+                req_pool_indices=req_pool_indices,
+            )
+
+    def update_verify_buffers_to_fill_after_draft(self, spec_info, cuda_graph_bs):
+        # AttentionBackend defines this method, so __getattr__ cannot forward
+        # it. Refresh the exact children whose metadata was planned before the
+        # draft completed, including graph padding at the end of the parent.
+        child_plan = (
+            get_afd_dispatcher().graph_capture_child_plan(cuda_graph_bs)
+            if cuda_graph_bs is not None
+            else ()
+        )
+        if len(child_plan) != self.num_microbatches:
+            self.primary.update_verify_buffers_to_fill_after_draft(
+                spec_info, cuda_graph_bs
+            )
+            return
+        if not self.needs_eagle_custom_mask and spec_info is not None:
+            spec_info = replace(spec_info, custom_mask=None)
+        tokens_per_request = spec_info.num_tokens_per_req
+        start_seq = 0
+        mask_offset_cache = {0: 0}
+        # The dispatcher plan contains wire capacities, not request counts.
+        # Metadata uses the same parent request split as graph capture.
+        child_sizes = split_afd_batch_size(cuda_graph_bs, self.num_microbatches)
+        for backend, child_size in zip(self.children, child_sizes, strict=True):
+            end_seq = start_seq + child_size
+            child_spec = _split_afd_spec_info(
+                spec_info,
+                start_seq,
+                end_seq,
+                start_seq * tokens_per_request,
+                end_seq * tokens_per_request,
+                mask_offset_cache=mask_offset_cache,
+            )
+            backend.update_verify_buffers_to_fill_after_draft(child_spec, child_size)
+            start_seq = end_seq
+
 
 def _split_afd_spec_info(
     spec_info: Optional[SpecInput],
@@ -429,11 +501,13 @@ def prepare_afd_microbatch_forward_batch(
     spec_info = forward_batch.spec_info
     if not needs_custom_mask and spec_info is not None:
         spec_info = replace(spec_info, custom_mask=None)
-    # Reuse upstream field slicing; AFD owns speculative child metadata.
-    batch_to_split = (
-        replace(forward_batch, spec_info=None)
-        if spec_info is not None
-        else forward_batch
+    # AFD slices speculative and recurrent tracking metadata itself. Hide both
+    # from the generic TBO slicer's unsupported-field guard, then attach the
+    # request-aligned child views below. Keep the parent's graph buffers intact.
+    batch_to_split = replace(
+        forward_batch,
+        spec_info=None,
+        **dict.fromkeys(_AFD_REQUEST_TRACKING_FIELDS),
     )
 
     children = []
@@ -464,6 +538,13 @@ def prepare_afd_microbatch_forward_batch(
         child.global_num_tokens_cpu = global_child_sizes[child_index]
         child.global_num_tokens_gpu = child_global_num_tokens_gpu[child_index]
         child.global_dp_buffer_len = sum(child.global_num_tokens_cpu)
+        for name, value in _slice_afd_request_fields(
+            forward_batch, start_seq, end_seq
+        ).items():
+            setattr(child, name, value)
+        child.num_padding = (
+            child_size - child_num_tokens[child_index] // tokens_per_request
+        )
         children.append(child)
         start_seq = end_seq
         start_token = end_token
@@ -481,6 +562,15 @@ def _split_raw_num_tokens(
         child_num_tokens.append(max(0, min(end, raw_num_tokens) - start))
         start = end
     return tuple(child_num_tokens)
+
+
+def _slice_afd_request_fields(forward_batch, start_seq, end_seq):
+    """Keep recurrent cache tracking aligned with the child request rows."""
+    fields = {}
+    for name in _AFD_REQUEST_TRACKING_FIELDS:
+        value = getattr(forward_batch, name, None)
+        fields[name] = value[start_seq:end_seq] if value is not None else None
+    return fields
 
 
 def _build_afd_microbatch_child_replay_views(
@@ -532,19 +622,6 @@ def _build_afd_microbatch_child_replay_views(
                     else None
                 ),
                 seq_lens_cpu=child_seq_lens_cpu,
-                num_padding=max(
-                    0,
-                    end_seq
-                    - max(
-                        start_seq,
-                        forward_batch.batch_size - forward_batch.num_padding,
-                    ),
-                ),
-                mamba_track_indices=(
-                    forward_batch.mamba_track_indices[start_seq:end_seq]
-                    if forward_batch.mamba_track_indices is not None
-                    else None
-                ),
                 encoder_lens=(
                     forward_batch.encoder_lens[start_seq:end_seq]
                     if forward_batch.encoder_lens is not None
@@ -578,6 +655,16 @@ def _build_afd_microbatch_child_replay_views(
                     mask_offset_cache=mask_offset_cache,
                 ),
                 num_token_non_padded=child_num_tokens[child_index],
+                num_padding=max(
+                    0,
+                    end_seq
+                    - max(
+                        start_seq,
+                        forward_batch.batch_size
+                        - getattr(forward_batch, "num_padding", 0),
+                    ),
+                ),
+                **_slice_afd_request_fields(forward_batch, start_seq, end_seq),
             )
         )
         start_seq = end_seq

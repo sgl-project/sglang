@@ -190,6 +190,7 @@ def build_local_handshake_info(
                 "num_experts": layer.num_experts,
                 "num_fused_shared_experts": layer.num_fused_shared_experts,
                 "routed_scaling_factor": layer.routed_scaling_factor,
+                "swiglu_limit": layer.experts.moe_runner_config.swiglu_limit,
             }
             for layer in moe_layers
         ],

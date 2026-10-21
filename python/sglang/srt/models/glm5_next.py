@@ -1,6 +1,7 @@
 import logging
 from array import array
 from contextlib import nullcontext
+from dataclasses import dataclass
 from typing import Iterable, List, Optional, Tuple, Union
 
 import torch
@@ -11,6 +12,7 @@ from sglang.kernels.ops.attention.fla.fused_norm_gate import FusedRMSNormGated
 from sglang.kernels.ops.layernorm.mhc import hc_contract
 from sglang.kernels.ops.layernorm.mhc import hc_post as _hc_post_fn
 from sglang.kernels.ops.layernorm.mhc import hc_pre as _hc_pre_fn
+from sglang.srt.afd.afd_config import is_afd_attn_moe_scattered
 from sglang.srt.batch_overlap.two_batch_overlap import (
     model_forward_stages,
 )
@@ -97,7 +99,10 @@ from sglang.srt.models.deepseek_common.utils import (
     _is_cuda,
     _use_aiter_gfx95,
 )
-from sglang.srt.models.deepseek_v2 import DeepseekV2AttentionMLA
+from sglang.srt.models.deepseek_v2 import (
+    DeepseekAFDMoEPending,
+    DeepseekV2AttentionMLA,
+)
 from sglang.srt.models.deepseek_v2 import DeepseekV2MLP as Glm5NextMLP
 from sglang.srt.models.deepseek_v2 import DeepseekV2MoE as Glm5NextMoE
 from sglang.srt.models.glm4v import glm4v_vision_reduces_over_attn_tp
@@ -682,6 +687,14 @@ class Glm5NextLinearAttention(nn.Module):
         )
 
 
+@dataclass(frozen=True)
+class _Glm5NextAFDLayerPending:
+    moe: DeepseekAFDMoEPending
+    topk_indices: Optional[torch.Tensor]
+    h_res: Optional[torch.Tensor]
+    h_post: Optional[torch.Tensor]
+
+
 class Glm5NextDecoderLayer(nn.Module):
     def __init__(
         self,
@@ -796,8 +809,9 @@ class Glm5NextDecoderLayer(nn.Module):
 
         terminal = layer_id == (1 if is_nextn else config.num_hidden_layers) - 1
         residual = PLAIN_RESIDUAL_OPS
+        self._mhc_state = None
         if self.config.mhc:
-            residual = MHCState(
+            self._mhc_state = MHCState(
                 hc_mult=config.hc_mult,
                 hc_attn_pre=self.hc_attn_pre,
                 hc_ffn_pre=self.hc_ffn_pre,
@@ -808,7 +822,8 @@ class Glm5NextDecoderLayer(nn.Module):
                     else None
                 ),
                 is_last_layer=terminal,
-            ).residual_ops()
+            )
+            residual = self._mhc_state.residual_ops()
         self.attn_boundary, self.ffn_boundary = append_stages(
             (
                 declare_attn(
@@ -989,6 +1004,74 @@ class Glm5NextDecoderLayer(nn.Module):
 
         return (hidden_states, topk_indices)
 
+    def forward_afd_microbatch_launch(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        forward_batch: ForwardBatch,
+        zero_allocator: BumpAllocator,
+        gemm_output_zero_allocator: Optional[BumpAllocator],
+        prev_topk_indices: Optional[torch.Tensor],
+        capture_output=None,
+    ) -> _Glm5NextAFDLayerPending:
+        hidden_states = self.attn_boundary.prepare(
+            hidden_states, forward_batch, capture=capture_output
+        )
+        hidden_states = self.self_attn(
+            positions=positions,
+            hidden_states=hidden_states,
+            forward_batch=forward_batch,
+            zero_allocator=zero_allocator,
+            input_on_attn_tp_slices=self.attn_boundary.input_on_attn_tp_slices,
+            prev_topk_indices=prev_topk_indices,
+        )
+        if isinstance(hidden_states, tuple):
+            hidden_states, topk_indices = hidden_states
+        else:
+            # KDA layers clear the preceding DSA layer's carry, as in forward().
+            topk_indices = None
+        get_attn_tp_context().clear_attn_inputs()
+        hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
+        hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
+
+        h_res = h_post = None
+        if self._mhc_state is not None:
+            # FFN prepare leaves its coefficients on the layer. Own them in this
+            # child's pending work before the next child's attention overwrites
+            # the same MHCState. The residual itself is already batch-owned.
+            h_res, h_post = self._mhc_state.h_res, self._mhc_state.h_post
+            self._mhc_state.clear_coefficients()
+        return _Glm5NextAFDLayerPending(
+            moe=self.mlp.launch_afd_experts(
+                hidden_states,
+                num_token_non_padded=forward_batch.moe_num_token_non_padded(),
+                input_ids_global=None,
+                skip_shared_experts=False,
+                gemm_output_zero_allocator=gemm_output_zero_allocator,
+                defer_shared_experts=(
+                    is_afd_attn_moe_scattered() and gemm_output_zero_allocator is None
+                ),
+            ),
+            topk_indices=topk_indices,
+            h_res=h_res,
+            h_post=h_post,
+        )
+
+    def forward_afd_microbatch_finish(
+        self,
+        pending: _Glm5NextAFDLayerPending,
+        forward_batch: ForwardBatch,
+    ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
+        if self._mhc_state is not None:
+            self._mhc_state.h_res = pending.h_res
+            self._mhc_state.h_post = pending.h_post
+        with self.ffn_boundary.exit(forward_batch) as ffn_exit:
+            hidden_states = self.mlp.finish_afd_experts(pending.moe)
+        # This applies hc_post (and the terminal hc_contract) exactly once,
+        # using this child's coefficients and residual before clearing them.
+        hidden_states = ffn_exit.finish(hidden_states)
+        return hidden_states, pending.topk_indices
+
 
 class Glm5NextModel(nn.Module):
     fall_back_to_pt_during_load = False
@@ -1101,6 +1184,27 @@ class Glm5NextModel(nn.Module):
             aux_hidden_state = hc_contract(aux_hidden_state, self.config.hc_mult)
         return aux_hidden_state
 
+    def _forward_afd_microbatch(
+        self,
+        hidden_states: torch.Tensor,
+        forward_batch: ForwardBatch,
+        zero_allocator: BumpAllocator,
+        gemm_output_zero_allocator: Optional[BumpAllocator],
+        aux_hidden_states: AuxHiddenStateList,
+    ) -> torch.Tensor:
+        from sglang.srt.afd.model_adapters.glm5_next import (
+            model_forward_afd_microbatch,
+        )
+
+        return model_forward_afd_microbatch(
+            self,
+            hidden_states,
+            forward_batch,
+            zero_allocator,
+            gemm_output_zero_allocator,
+            aux_hidden_states,
+        )
+
     def forward(
         self,
         input_ids: torch.Tensor,
@@ -1122,8 +1226,18 @@ class Glm5NextModel(nn.Module):
                 pp_proxy_tensors, forward_batch
             )
         device = hidden_states.device
+        can_run_afd_microbatch_overlap = getattr(
+            forward_batch, "can_run_afd_microbatch_overlap", False
+        )
+        afd_microbatch_count = (
+            len(forward_batch.afd_microbatch_children)
+            if can_run_afd_microbatch_overlap
+            else 1
+        )
         zero_allocator = BumpAllocator(
-            buffer_size=total_num_layers * 2 * (2 if forward_batch.can_run_tbo else 1),
+            buffer_size=total_num_layers
+            * 2
+            * (2 if forward_batch.can_run_tbo else afd_microbatch_count),
             dtype=torch.float32,
             device=device,
         )
@@ -1134,7 +1248,7 @@ class Glm5NextModel(nn.Module):
 
         gemm_output_zero_allocator = (
             BumpAllocator(
-                buffer_size=self.gemm_output_zero_allocator_size,
+                buffer_size=self.gemm_output_zero_allocator_size * afd_microbatch_count,
                 dtype=torch.float32,
                 device=device,
             )
@@ -1155,6 +1269,15 @@ class Glm5NextModel(nn.Module):
                 normal_end_layer = normal_start_layer = 0
         aux_hidden_states = AuxHiddenStateList()
         topk_indices = None
+        if can_run_afd_microbatch_overlap:
+            hidden_states = self._forward_afd_microbatch(
+                hidden_states,
+                forward_batch,
+                zero_allocator,
+                gemm_output_zero_allocator,
+                aux_hidden_states,
+            )
+            normal_start_layer = normal_end_layer = self.end_layer
         for i in range(normal_start_layer, normal_end_layer):
             # NOTE: torch dynamo does not support graph break in context manager
             ctx = (
