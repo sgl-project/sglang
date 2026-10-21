@@ -162,11 +162,13 @@ def _request(**fields):
 
 class _WeightUpdaterManagerTestBase(CustomTestCase):
     def setUp(self):
-        patcher = patch(
-            "sglang.srt.managers.scheduler_components.weight_updater.control_request_barrier"
-        )
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        for target in (
+            "sglang.srt.managers.scheduler_components.weight_updater.control_request_barrier",
+            "torch.get_device_module",
+        ):
+            patcher = patch(target)
+            patcher.start()
+            self.addCleanup(patcher.stop)
         # a single rank, whose gathers return its own outcome
         group_gather = patch(
             "sglang.srt.managers.scheduler_components.weight_updater.control_request_all_gather_object",
