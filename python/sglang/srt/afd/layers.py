@@ -200,6 +200,8 @@ class AFDAttnMoE(nn.Module):
         prefix: str = "",
         activation: str = "silu",
         routed_scaling_factor: Optional[float] = None,
+        is_gated: bool = True,
+        swiglu_limit: Optional[float] = None,
         **kwargs,
     ):
         super().__init__()
@@ -222,6 +224,8 @@ class AFDAttnMoE(nn.Module):
             num_fused_shared_experts=num_fused_shared_experts,
             params_dtype=params_dtype,
             activation=activation,
+            is_gated=is_gated,
+            swiglu_limit=swiglu_limit,
             inplace=False,
             routed_scaling_factor=routed_scaling_factor,
         )

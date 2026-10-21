@@ -540,6 +540,28 @@ class KDAAttnBackend(MambaAttnBackendBase):
                 device=model_runner.device,
             )
 
+    def configure_request_slot_verify(self) -> None:
+        """Use request-indexed scratch and explicitly commit accepted states.
+
+        Configure before graph capture when multiple backend instances share
+        a recurrent-state pool. A request may move between instances, so a
+        backend-private fused-accept length cannot own its committed state.
+        """
+        cache = self.req_to_token_pool.mamba_pool.mamba_cache
+        scratch = getattr(cache, "intermediate_ssm", None)
+        buffers = list(getattr(cache, "intermediate_conv_window", ()))
+        if scratch is not None:
+            buffers.append(scratch)
+        required_rows = self.req_to_token_pool.size + 1
+        for buffer in buffers:
+            if buffer.shape[1] < required_rows:
+                raise ValueError(
+                    "KDA verify scratch must cover every request slot: "
+                    f"requires {required_rows} rows, got {buffer.shape[1]}"
+                )
+        self.uses_request_slots_for_verify = True
+        self.accept_lens_pool = None
+
     @staticmethod
     def _can_fuse_accept_state(verify_backend) -> bool:
         """Whether the verify kernel can seed itself from the accepted checkpoint.
@@ -1247,6 +1269,7 @@ class KDAAttnBackend(MambaAttnBackendBase):
             forward_batch.req_pool_indices,
             cache_indices[: query_start_loc.shape[0] - 1] >= 0,
             self.req_to_token_pool.size,
+            use_request_slots=self.uses_request_slots_for_verify,
         )
 
         draft_token_num = forward_batch.spec_info.draft_token_num

@@ -965,7 +965,10 @@ def commit_mamba_states_after_verify(
     mamba_pool = getattr(req_pool, "mamba_pool", None)
     bs = accept_lens.shape[0]
     src_indices_raw = (
-        batch.req_pool_indices[:bs] if pp_spec_stable_rows_enabled() else None
+        batch.req_pool_indices[:bs]
+        if pp_spec_stable_rows_enabled()
+        or getattr(model_runner.attn_backend, "uses_request_slots_for_verify", False)
+        else None
     )
 
     # Fold-every-commit: replay the accepted prefix from the ring into

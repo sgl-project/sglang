@@ -114,8 +114,10 @@ def select_verify_intermediate_state_indices(
     valid,
     pool_size: int,
     intermediate_state_offset: int = 0,
+    *,
+    use_request_slots: bool = False,
 ):
-    if not pp_spec_stable_rows_enabled():
+    if not use_request_slots and not pp_spec_stable_rows_enabled():
         if default_indices is None:
             return None
         return default_indices[
