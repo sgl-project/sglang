@@ -82,7 +82,10 @@ from sglang.srt.layers.dp_attention import (
     set_is_extend_in_batch,
 )
 from sglang.srt.layers.layer_boundary.layout import input_scattered_configured
-from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+from sglang.srt.layers.logits_processor import (
+    LogitsProcessorOutput,
+    get_next_token_logits_dtype,
+)
 from sglang.srt.layers.pooler import EmbeddingPoolerOutput
 from sglang.srt.mem_cache.dsa_cache_layer_split import LayerSplitDSATokenToKVPool
 from sglang.srt.mem_cache.kv.decl import STATE_PART
@@ -904,7 +907,11 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         if graph_shared_output is None or rows > graph_shared_output.max_rows:
             return None
         return graph_shared_output.get_logits_buffer(
-            self.model_runner.model_config.vocab_size, rows=rows
+            self.model_runner.model_config.vocab_size,
+            rows=rows,
+            dtype=get_next_token_logits_dtype(
+                self.model_runner.model_config.hf_text_config
+            ),
         )
 
     def _uses_eager_prefill_tail(self) -> bool:
