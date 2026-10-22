@@ -1718,7 +1718,7 @@ class ModelRunner:
         self.moe_skips_dp_pad_rows = resolve_moe_skips_dp_pad_rows(self.model)
         self.startup_weight_load = loaded.startup_weight_load
         if loaded.remote_instance_weight_info is not None:
-            self.remote_instance_weight_transporter.weight_info = (
+            self.remote_instance_weight_transporter.weight_locations = (
                 loaded.remote_instance_weight_info
             )
 

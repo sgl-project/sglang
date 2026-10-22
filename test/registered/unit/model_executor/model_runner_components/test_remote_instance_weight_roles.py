@@ -58,9 +58,12 @@ def _publish(role, session_id, port, nixl_agent=None):
             transporter_mod, "remote_instance_transfer_engine_enabled", lambda: True
         ),
         patch.object(
+            transporter_mod, "register_weight_memory", lambda model, engine: None
+        ),
+        patch.object(
             transporter_mod,
-            "register_memory_region",
-            lambda model, engine: {f"{role}.weight": (1, 4, 2)},
+            "describe_weight_locations",
+            lambda model: {f"{role}.weight": (1, 4, 2)},
         ),
     ):
         transporter = RemoteInstanceWeightTransporter(
@@ -175,12 +178,12 @@ class TestPublicationRoles(CustomTestCase):
                 events.append("metadata")
                 return b"keys"
 
-        def register_memory_region_nixl(model, nixl_agent, gpu_id):
+        def register_weight_memory_nixl(model, nixl_agent, gpu_id):
             events.append(("registered", gpu_id))
-            return {"target.weight": (1, 4, 2)}, "registration"
+            return "registration"
 
         with patch.object(
-            transporter_mod, "register_memory_region_nixl", register_memory_region_nixl
+            transporter_mod, "register_weight_memory_nixl", register_weight_memory_nixl
         ):
             _publish("target", None, server.port, nixl_agent=_FakeNixlAgent())
 

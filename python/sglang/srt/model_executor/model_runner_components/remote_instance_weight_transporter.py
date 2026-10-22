@@ -12,8 +12,9 @@ from sglang.srt.distributed.parallel_state import RankParallelismConfig
 from sglang.srt.environ import envs
 from sglang.srt.model_loader.remote_instance_weight_loader_utils import (
     RemoteInstanceWeightLoaderBackend,
-    register_memory_region,
-    register_memory_region_nixl,
+    describe_weight_locations,
+    register_weight_memory,
+    register_weight_memory_nixl,
 )
 from sglang.srt.runtime_context import (
     get_model,
@@ -36,7 +37,8 @@ class RemoteInstanceWeightTransporter:
     engine: Optional[Any] = None
     session_id: str = ""
     nixl_agent: Optional[Any] = None
-    weight_info: Optional[dict[str, tuple[int, int, int]]] = None
+    # name -> (address, numel, element size), once this runner registered with or loaded through a transfer engine
+    weight_locations: Optional[dict[str, tuple[int, int, int]]] = None
     parallelism_config: Optional[RankParallelismConfig] = None
     _nixl_registration: Optional[Any] = None
 
@@ -106,7 +108,7 @@ class RemoteInstanceWeightTransporter:
             and get_model().remote_instance_weight_loader_backend
             != RemoteInstanceWeightLoaderBackend.MODELEXPRESS
             and (self.engine is not None or self.nixl_agent is not None)
-            and self.weight_info is None
+            and self.weight_locations is None
         ):
             # Register memory and upstream the transfer engine info to the bootstrap server
             self._register_to_engine_info_bootstrap(
@@ -124,9 +126,10 @@ class RemoteInstanceWeightTransporter:
     def _register_weights_for_peer_writes(self) -> dict:
         """Registers the weights with this runner's transport; returns what a peer needs to write them."""
         if self.nixl_agent is not None:
-            self.weight_info, self._nixl_registration = register_memory_region_nixl(
+            self._nixl_registration = register_weight_memory_nixl(
                 self.model, self.nixl_agent, self.gpu_id
             )
+            self.weight_locations = describe_weight_locations(self.model)
             return {
                 "transport": "nixl",
                 # taken after registration: it carries the registered memory's remote keys
@@ -134,13 +137,14 @@ class RemoteInstanceWeightTransporter:
                     self.nixl_agent.get_agent_metadata()
                 ).decode("ascii"),
                 "gpu_id": self.gpu_id,
-                "weights_info_dict": self.weight_info,
+                "weights_info_dict": self.weight_locations,
             }
-        self.weight_info = register_memory_region(self.model, self.engine)
+        register_weight_memory(self.model, self.engine)
+        self.weight_locations = describe_weight_locations(self.model)
         return {
             "transport": "mooncake",
             "session_id": self.session_id,
-            "weights_info_dict": self.weight_info,
+            "weights_info_dict": self.weight_locations,
         }
 
     def _bootstrap_url(self) -> str:
