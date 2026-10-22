@@ -397,6 +397,8 @@ REPLICATED_LINEAR_LORA_NAMES = [
     "self_attn.wq_a",
     "self_attn.wkv",
     *DSV41_COMPRESSOR_LORA_NAMES,
+    "f_a_proj",
+    "g_a_proj",
     *DSA_INDEXER_LORA_NAMES,
 ]
 # Attention-projection LoRA modules shard on the attention-TP group, which
@@ -419,6 +421,9 @@ ATTN_TP_LORA_MODULE_NAMES = frozenset(
         "self_attn.wq_b",
         "self_attn.wo_a",
         "self_attn.wo_b",
+        "b_proj",
+        "f_b_proj",
+        "g_b_proj",
     }
 )
 
@@ -434,6 +439,11 @@ _KNOWN_LORA_TARGET_MODULES = frozenset(
         "in_proj",
         "in_proj_qkvz",
         "in_proj_ba",
+        "b_proj",
+        "f_a_proj",
+        "f_b_proj",
+        "g_a_proj",
+        "g_b_proj",
         "up_proj",
         "gate_up_proj",
         "down_proj",
