@@ -515,6 +515,7 @@ class TestSchedulerIdleStepCounters(CustomTestCase):
             prefill_busy_clock=PrefillBusyClock(),
             _maybe_log_idle_metrics=Mock(),
             maybe_report_idle_stats=Mock(),
+            maybe_report_idle_end=Mock(),
         )
         for name in (
             "record_scheduler_active",
@@ -647,6 +648,11 @@ class TestSchedulerIdleStepCounters(CustomTestCase):
         self.assertEqual(observed_idle_flags, [False, False, after_idle, False])
         self.assertEqual(scheduler.forward_ct, 4)
         self.assertEqual(observed_iters, [1, 2, 3, 4])
+        # Every step launch may end an idle stretch, before the model forward.
+        self.assertEqual(
+            scheduler.metrics_reporter.maybe_report_idle_end.call_count,
+            scheduler.forward_ct,
+        )
         if (
             mode == ForwardMode.EXTEND
             and scheduler.disaggregation_mode == DisaggregationMode.PREFILL
@@ -733,6 +739,7 @@ class TestSchedulerIdleStepCounters(CustomTestCase):
             record_scheduler_active=Mock(),
             prefill_busy_clock=PrefillBusyClock(),
             maybe_report_idle_stats=Mock(),
+            maybe_report_idle_end=Mock(),
             # A retract pause zeroes the exported throughput gauge.
             stats=SimpleNamespace(gen_throughput=0.0),
         )
