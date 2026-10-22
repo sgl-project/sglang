@@ -720,11 +720,14 @@ class TestInklingCheckpointIndices(CustomTestCase):
             tp_size=1,
             model=SimpleNamespace(),
             model_config=SimpleNamespace(
-                dtype=torch.bfloat16, vocab_size=8, hf_config=SimpleNamespace()
+                dtype=torch.bfloat16,
+                vocab_size=8,
+                hf_config=SimpleNamespace(),
+                hf_text_config=SimpleNamespace(),
             ),
             graph_shared_output=SimpleNamespace(
-                get_logits_buffer=lambda vocab, rows: torch.zeros(
-                    rows, vocab, device="cuda"
+                get_logits_buffer=lambda vocab, rows, *, dtype: torch.zeros(
+                    rows, vocab, device="cuda", dtype=dtype
                 )
             ),
         )
@@ -761,6 +764,9 @@ class TestInklingCheckpointIndices(CustomTestCase):
                 patch.object(
                     multi, "get_draft_input_from_target_hidden_dim", return_value=64
                 ),
+                patch.object(
+                    multi, "get_next_token_logits_dtype", return_value=torch.float32
+                ),
             ):
                 return composite._allocate_buffers()
 
@@ -787,6 +793,7 @@ class TestInklingCheckpointIndices(CustomTestCase):
                 "require_mlp_sync": False,
                 "require_attn_tp_gather": False,
                 "resolve_decode_backend": Mock(cache_loc_dtype=torch.int64),
+                "get_next_token_logits_dtype": torch.float32,
             }
             for name, result in replacements.items():
                 stack.enter_context(patch.object(eagle, name, return_value=result))

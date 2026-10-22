@@ -39,10 +39,13 @@ class TestEagleDraftExtendCudaGraphRunner(unittest.TestCase):
                 dtype=torch.float32,
                 vocab_size=8,
                 hf_config=SimpleNamespace(architectures=["LlamaForCausalLM"]),
+                hf_text_config=SimpleNamespace(),
                 model_is_mrope=False,
             ),
             graph_shared_output=SimpleNamespace(
-                get_logits_buffer=lambda vocab, rows: torch.zeros(rows, vocab)
+                get_logits_buffer=lambda vocab, rows, dtype: torch.zeros(
+                    rows, vocab, dtype=dtype
+                )
             ),
         )
         worker = SimpleNamespace(
@@ -98,6 +101,7 @@ class TestEagleDraftExtendCudaGraphRunner(unittest.TestCase):
                 "get_batch_sizes_to_capture": ([1, 4], []),
                 "resolve_num_tokens_per_req": width,
                 "get_draft_input_from_target_hidden_dim": 3,
+                "get_next_token_logits_dtype": torch.float32,
                 "require_gathered_buffer": False,
                 "require_mlp_tp_gather": False,
                 "require_mlp_sync": False,
