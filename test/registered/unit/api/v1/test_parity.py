@@ -118,6 +118,7 @@ PYTHON_ONLY_REQUEST_FIELDS: dict[str, tuple[RustServer, str]] = {
         RustServer.IGNORED_BY_DESIGN,
         "Turns off Python's per-request metrics; the output is the same.",
     ),
+    "return_outputs_via_store": (RustServer.IGNORED_BY_DESIGN, "Python-only output store."),
     "lora_backfill_paths": (RustServer.IGNORED_BY_DESIGN, "Python-only adapter backfill."),
     "lora_id": (
         RustServer.IGNORED_BY_DESIGN,
