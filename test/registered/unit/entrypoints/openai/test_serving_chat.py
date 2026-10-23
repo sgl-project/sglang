@@ -39,6 +39,7 @@ from sglang.srt.entrypoints.openai.parallel_prompt_encode import encode_prompt_s
 from sglang.srt.entrypoints.openai.protocol import (
     STREAM_DELTA_CONTEXT,
     ChatCompletionRequest,
+    ChatCompletionResponse,
     DeltaMessage,
     Function,
     FunctionResponse,
@@ -1923,6 +1924,162 @@ class ServingChatTestCase(CustomTestCase):
             self.chat._validate_request(req),
             "return_indexer_topk requires return_meta_info=true.",
         )
+    def test_validate_request_rejects_output_store_without_meta_info(self):
+        """meta_info is the only place a chat response can carry the ref; without it
+        the stored object would leak."""
+        req = ChatCompletionRequest(
+            model="x",
+            messages=[{"role": "user", "content": "Hi?"}],
+            return_outputs_via_store=True,
+        )
+
+        self.assertEqual(
+            self.chat._validate_request(req),
+            "return_outputs_via_store requires return_meta_info=true.",
+        )
+
+    def _run_non_streaming(self, build):
+        ret = [
+            {
+                "meta_info": {
+                    "output_store_ref": {"backend": "m", "key": "k0", "fields": []}
+                }
+            },
+            {"meta_info": {}},
+        ]
+
+        async def generate(*args, **kwargs):
+            yield ret
+
+        self.tm.generate_request = generate
+        self.tm.output_store = Mock()
+        with patch.object(self.chat, "_build_chat_response", side_effect=build):
+            return get_or_create_event_loop().run_until_complete(
+                self.chat._handle_non_streaming_request(
+                    Mock(), self.basic_req, self.fastapi_request
+                )
+            )
+
+    def test_chat_build_failure_deletes_the_stored_outputs(self):
+        """A response that fails after the tokenizer stored its outputs is never
+        sent, so nobody could read or delete the stored objects."""
+        error = self.chat.create_error_response("bad reasoning", status_code=500)
+        self.assertIs(self._run_non_streaming(lambda *a, **kw: error), error)
+        self.tm.output_store.cleanup_refs.assert_called_once_with(
+            [{"backend": "m", "key": "k0", "fields": []}]
+        )
+
+        def raise_error(*args, **kwargs):
+            raise RuntimeError("encoding failed")
+
+        with self.assertRaises(RuntimeError):
+            self._run_non_streaming(raise_error)
+        self.tm.output_store.cleanup_refs.assert_called_once()
+
+    def test_chat_success_keeps_the_stored_outputs(self):
+        response = Mock(spec=ChatCompletionResponse)
+        self.assertIs(self._run_non_streaming(lambda *a, **kw: response), response)
+        self.tm.output_store.cleanup_refs.assert_not_called()
+
+    def test_validate_request_rejects_flat_output_top_logprobs_without_meta_info(
+        self,
+    ):
+        req = ChatCompletionRequest(
+            model="x",
+            messages=[{"role": "user", "content": "Hi?"}],
+            logprobs=True,
+            top_logprobs=2,
+            return_flat_raw_output_top_logprobs=True,
+        )
+
+        self.assertEqual(
+            self.chat._validate_request(req),
+            "return_flat_raw_output_top_logprobs requires return_meta_info=true.",
+        )
+
+    def test_convert_to_internal_request_flat_output_top_logprobs_default_to_b64(self):
+        self.tm.tokenizer = None
+        # (request flags, expected flat output, expected b64)
+        cases = (
+            ({"return_flat_raw_output_top_logprobs": True}, True, True),
+            (
+                {
+                    "return_flat_raw_output_top_logprobs": True,
+                    "return_flat_raw_top_logprobs_b64": False,
+                },
+                True,
+                False,
+            ),
+            ({}, False, False),
+        )
+        for flags, flat, b64 in cases:
+            req = ChatCompletionRequest(
+                model="x",
+                messages=[{"role": "user", "content": "Hi?"}],
+                input_ids=[101, 102, 103],
+                logprobs=True,
+                top_logprobs=2,
+                return_meta_info=True,
+                **flags,
+            )
+            with self.subTest(flags=flags):
+                adapted, _ = self.chat._convert_to_internal_request(
+                    req, self.fastapi_request
+                )
+                # The b64 default must not trip GenerateReqInput validation.
+                adapted.normalize_batch_and_arguments()
+
+                self.assertEqual(adapted.top_logprobs_num, 2)
+                self.assertEqual(adapted.return_flat_raw_output_top_logprobs, flat)
+                self.assertEqual(adapted.return_flat_raw_top_logprobs_b64, b64)
+
+    def test_validate_request_rejects_flat_sampling_mask_without_meta_info(self):
+        req = ChatCompletionRequest(
+            model="x",
+            messages=[{"role": "user", "content": "Hi?"}],
+            return_flat_raw_sampling_mask=True,
+        )
+
+        self.assertEqual(
+            self.chat._validate_request(req),
+            "return_flat_raw_sampling_mask requires return_meta_info=true.",
+        )
+
+    def test_convert_to_internal_request_flat_sampling_mask_default_to_b64(self):
+        self.tm.tokenizer = None
+        # (request flags, expected flat mask, expected b64)
+        cases = (
+            ({"return_flat_raw_sampling_mask": True}, True, True),
+            (
+                {
+                    "return_flat_raw_sampling_mask": True,
+                    "return_flat_raw_sampling_mask_b64": False,
+                },
+                True,
+                False,
+            ),
+            ({}, False, False),
+        )
+        for flags, flat, b64 in cases:
+            req = ChatCompletionRequest(
+                model="x",
+                messages=[{"role": "user", "content": "Hi?"}],
+                input_ids=[101, 102, 103],
+                return_sampling_mask=True,
+                return_meta_info=True,
+                **flags,
+            )
+            with self.subTest(flags=flags):
+                adapted, _ = self.chat._convert_to_internal_request(
+                    req, self.fastapi_request
+                )
+                # The b64 default must not trip GenerateReqInput validation.
+                adapted.normalize_batch_and_arguments()
+
+                self.assertTrue(adapted.return_sampling_mask)
+                self.assertEqual(adapted.return_flat_raw_sampling_mask, flat)
+                self.assertEqual(adapted.return_flat_raw_sampling_mask_b64, b64)
+
     def test_convert_to_internal_request_rejects_stream_return_meta_info(self):
         req = ChatCompletionRequest(
             model="x",

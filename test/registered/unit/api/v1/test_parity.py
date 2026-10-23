@@ -197,6 +197,10 @@ PYTHON_ONLY_REQUEST_FIELDS: dict[str, tuple[RustServer, str]] = {
         "Returns `meta_info.indexer_topk` only under "
         "--enable-return-indexer-topk, refused at startup.",
     ),
+    "return_outputs_via_store": (
+        RustServer.KNOWN_GAP,
+        "Python-only radix transfer plugin output-store field.",
+    ),
     "return_routed_experts": (
         RustServer.IGNORED_BY_DESIGN,
         "Returns experts only under --enable-return-routed-experts, refused at "
