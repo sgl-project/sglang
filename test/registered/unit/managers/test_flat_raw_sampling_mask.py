@@ -51,11 +51,20 @@ def _make_state(**obj_kwargs) -> ReqState:
     )
 
 
+def _first_token_of_each_row(chunk: SamplingMaskChunk) -> list:
+    """A sampled token per row that its support holds."""
+    return chunk.token_ids[np.cumsum(chunk.lengths) - chunk.lengths].tolist()
+
+
 def _meta_info(state: ReqState, chunks, finished: bool) -> dict:
     meta_info = {}
     for i, chunk in enumerate(chunks):
         _add_sampling_mask_to_meta_info(
-            meta_info, state, chunk, finished=finished and i == len(chunks) - 1
+            meta_info,
+            state,
+            chunk,
+            finished=finished and i == len(chunks) - 1,
+            output_ids=() if chunk is None else _first_token_of_each_row(chunk),
         )
     return meta_info
 
@@ -129,6 +138,8 @@ class TestFlatRawSamplingMask(CustomTestCase):
                     if mode == "support":
                         expected = [v for row in expected for v in row]
                     self.assertEqual(logprobs.tolist(), expected)
+                    key = "output_token_sampling_selected_logprobs"
+                    self.assertEqual(fields.get(key), nested.get(key))
 
     def test_a_request_finished_without_rows_gets_empty_arrays(self):
         state = _make_state(return_flat_raw_sampling_mask=True)

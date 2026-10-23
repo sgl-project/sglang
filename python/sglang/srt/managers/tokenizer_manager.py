@@ -43,6 +43,7 @@ from typing import (
     Iterable,
     List,
     Optional,
+    Sequence,
     Set,
     Tuple,
     Type,
@@ -134,6 +135,12 @@ from sglang.srt.managers.io_struct import (
 from sglang.srt.managers.load_snapshot import create_load_snapshot_reader
 from sglang.srt.managers.mm_utils import wrap_shm_features
 from sglang.srt.managers.multimodal_processor import get_mm_processor, import_processors
+from sglang.srt.managers.output_store import (
+    OUTPUT_STORE_REF_KEY,
+    OutputStoreWriter,
+    TokenOutputCollector,
+    maybe_create_output_store,
+)
 from sglang.srt.managers.positional_embeds_transport import PositionalEmbedsTransport
 from sglang.srt.managers.req_types import (
     get_request_return_hidden_states_mode,
@@ -283,6 +290,7 @@ _INCREMENTAL_STREAMING_META_INFO_KEYS = (
     "output_token_ids_logprobs",
     "output_token_sampling_mask",
     "output_token_sampling_logprobs",
+    "output_token_sampling_selected_logprobs",
 )
 
 
@@ -313,6 +321,9 @@ class ReqState:
 
     # For streaming output
     last_output_offset: int = 0
+
+    # Per-token outputs of a request that returns them via the output store.
+    token_output_collector: Optional[TokenOutputCollector] = None
 
     # Accumulate text lazily so incremental streaming can emit the incoming
     # delta directly without rebuilding the full output prefix.
@@ -374,6 +385,9 @@ class ReqState:
     output_token_sampling_mask_chunks: List[SamplingMaskChunk] = dataclasses.field(
         default_factory=list
     )
+    output_token_sampling_selected_logprobs: List[float] = dataclasses.field(
+        default_factory=list
+    )
 
     # Cached flat-format prompt top logprob fields; rebuilt only when more
     # prefill chunks arrive, so streaming decode chunks reuse the payload.
@@ -415,6 +429,27 @@ def _slice_streaming_output_meta_info(
         streaming_meta_info_keys.update(customized_info_keys)
     for key in meta_info.keys() & streaming_meta_info_keys:
         meta_info[key] = meta_info[key][last_output_offset:]
+
+
+def _replay_output_at(
+    *,
+    raw: Optional[List[Optional[torch.Tensor]]],
+    encoded: Optional[List[Optional[Union[str, torch.Tensor]]]],
+    i: int,
+) -> Optional[Union[str, torch.Tensor]]:
+    if raw is not None:
+        return raw[i]
+    if encoded:
+        return encoded[i]
+    return None
+
+
+def _encode_replay_output(value: Union[str, torch.Tensor]) -> str:
+    # The detokenizer pre-encodes unless the output store is enabled; the
+    # skip_tokenizer_init path bypasses the detokenizer entirely.
+    if isinstance(value, torch.Tensor):
+        return pybase64.b64encode(value.numpy().tobytes()).decode("utf-8")
+    return value
 
 
 def _build_flat_top_logprobs_fields(
@@ -512,14 +547,34 @@ def _add_sampling_mask_to_meta_info(
     state: ReqState,
     chunk: Optional[SamplingMaskChunk],
     finished: bool,
+    *,
+    output_ids: Sequence[int],
 ):
+    support_logprobs = state.obj.sampling_logprobs_mode == "support"
+    collector = state.token_output_collector
+    flat = collector is None and state.obj.return_flat_raw_sampling_mask
     if chunk is not None:
-        if state.obj.return_flat_raw_sampling_mask:
+        # The sampled tokens' logprobs, one per token, always stay in meta_info;
+        # only the support-sized rows move to the output store.
+        if support_logprobs:
+            state.output_token_sampling_selected_logprobs.extend(
+                chunk.selected_logprobs(output_ids).tolist()
+            )
+            if not flat:
+                meta_info["output_token_sampling_selected_logprobs"] = (
+                    state.output_token_sampling_selected_logprobs
+                )
+        if collector is not None:
+            collector.add_sampling_mask(chunk)
+            if not support_logprobs:
+                state.output_token_sampling_logprobs.extend(chunk.logprobs.tolist())
+                meta_info["output_token_sampling_logprobs"] = (
+                    state.output_token_sampling_logprobs
+                )
+        elif flat:
             state.output_token_sampling_mask_chunks.append(chunk)
         else:
-            masks, logprobs = chunk.to_lists(
-                support_logprobs=state.obj.sampling_logprobs_mode == "support"
-            )
+            masks, logprobs = chunk.to_lists(support_logprobs=support_logprobs)
             state.output_token_sampling_mask.extend(masks)
             state.output_token_sampling_logprobs.extend(logprobs)
             meta_info["output_token_sampling_mask"] = state.output_token_sampling_mask
@@ -537,6 +592,10 @@ def _add_sampling_mask_to_meta_info(
                 return_b64=state.obj.return_flat_raw_sampling_mask_b64,
             )
         )
+        if flat and support_logprobs:
+            meta_info["output_token_sampling_selected_logprobs"] = (
+                state.output_token_sampling_selected_logprobs
+            )
 
 
 class InputFormat(Enum):
@@ -575,6 +634,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     # which own no server. Class-level to leave the frozen __init__ alone.
     _server_stop_hook: Optional[Callable[[], None]] = None
     _engine_state_changed_callback: Optional[Callable[[], None]] = None
+    # Set by maybe_init_output_store; None without --output-store-backend.
+    output_store: Optional[OutputStoreWriter] = None
 
     def set_server_stop_hook(self, hook: Callable[[], None]) -> None:
         self._server_stop_hook = hook
@@ -690,6 +751,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         # Init request dispatcher
         self.init_request_dispatcher()
 
+        # Init output store
+        self.maybe_init_output_store()
+
         # Init the CUDA IPC transport for GPU-resident embedding overrides
         self.init_positional_embeds_transport()
 
@@ -700,6 +764,14 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         )
 
         self.maybe_init_router_registration()
+
+    def maybe_init_output_store(self):
+        """Connect to the output store if --output-store-backend is set."""
+        self.output_store = maybe_create_output_store(
+            backend=get_exec().features.output_store_backend,
+            extra_config=get_exec().features.output_store_backend_extra_config,
+            disaggregation_mode=get_disagg().disaggregation_mode,
+        )
 
     def init_model_config(self):
         server_args = self.server_args
@@ -1585,6 +1657,16 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     "return_flat_raw_sampling_mask can only be set when "
                     "return_sampling_mask=true."
                 )
+            if obj.return_outputs_via_store:
+                if self.output_store is None:
+                    raise ValueError(
+                        "The server is not configured with an output store. "
+                        "Please set `--output-store-backend`."
+                    )
+                if obj.stream:
+                    raise ValueError(
+                        "return_outputs_via_store does not support streaming yet."
+                    )
 
     def _validate_joint_schema_request(
         self, obj: Union[GenerateReqInput, EmbeddingReqInput], input_ids: List[int]
@@ -2236,6 +2318,42 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         task.add_done_callback(self._lora_release_tasks.discard)
         return task
 
+    async def _store_token_outputs(
+        self, *, out: dict, state: ReqState, request: Optional[fastapi.Request]
+    ) -> None:
+        collector = state.token_output_collector
+        state.token_output_collector = None
+        if collector.is_empty():
+            return
+
+        future = self.output_store.submit_put(collector)
+        try:
+            ref = await asyncio.wrap_future(future)
+        except asyncio.CancelledError:
+            # A running put keeps going after cancellation; delete what it writes.
+            self.output_store.cleanup_after(future)
+            raise
+        except Exception as e:
+            logger.error(f"Output store put failed for rid={state.obj.rid}: {e!r}")
+            raise fastapi.HTTPException(
+                status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
+                detail=f"Failed to write outputs to the output store: {e}",
+            ) from e
+        if (
+            request is not None
+            and not state.obj.background
+            and await request.is_disconnected()
+        ):
+            # Nobody can read this ref, and a client retry writes a new object.
+            self.output_store.cleanup_after(future)
+            raise ValueError(
+                "Request is disconnected from the client side after its output store "
+                f"put; scheduled deletion of the stored outputs of {state.obj.rid=}"
+            )
+        meta_info = out["meta_info"]
+        meta_info[OUTPUT_STORE_REF_KEY] = ref.to_builtins()
+        meta_info.update(collector.inline_meta_info())
+
     def _wait_one_response(
         self,
         obj: Union[GenerateReqInput, EmbeddingReqInput],
@@ -2356,6 +2474,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                         yield abort_out
                         break
 
+                if state.token_output_collector is not None:
+                    await self._store_token_outputs(
+                        out=out, state=state, request=request
+                    )
                 yield out
                 break
 
@@ -2934,6 +3056,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     state,
                     None if output_sampling_mask is None else output_sampling_mask[i],
                     finished=recv_obj.finished_reasons[i] is not None,
+                    output_ids=row_output_ids(recv_obj, i),
                 )
 
             if not isinstance(recv_obj, BatchEmbeddingOutput):
@@ -2982,23 +3105,31 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 hidden_states = recv_obj.output_hidden_states[i]
                 if hidden_states is not None:
                     meta_info["hidden_states"] = hidden_states
-            if getattr(recv_obj, "routed_experts", None):
-                val = recv_obj.routed_experts[i]
-                if val is not None:
-                    # BatchStrOutput is pre-encoded by the detokenizer;
-                    # BatchTokenIDOutput (skip_tokenizer_init) bypasses it.
-                    if isinstance(val, torch.Tensor):
-                        val = pybase64.b64encode(val.numpy().tobytes()).decode("utf-8")
-                    meta_info["routed_experts"] = val
-            if getattr(recv_obj, "indexer_topk", None):
-                val = recv_obj.indexer_topk[i]
-                if val is not None:
-                    if isinstance(val, torch.Tensor):
-                        val = pybase64.b64encode(val.numpy().tobytes()).decode("utf-8")
-                    meta_info["indexer_topk"] = val
-                    n = getattr(recv_obj, "indexer_topk_num_layers", None)
-                    if n is not None:
-                        meta_info["indexer_topk_num_layers"] = n
+            if isinstance(recv_obj, (BatchStrOutput, BatchTokenIDOutput)):
+                is_str_output = isinstance(recv_obj, BatchStrOutput)
+                collector = state.token_output_collector
+                routed_experts = _replay_output_at(
+                    raw=recv_obj.routed_experts_raw if is_str_output else None,
+                    encoded=recv_obj.routed_experts,
+                    i=i,
+                )
+                if routed_experts is not None and collector is not None:
+                    collector.routed_experts = routed_experts
+                elif routed_experts is not None:
+                    meta_info["routed_experts"] = _encode_replay_output(routed_experts)
+                indexer_topk = _replay_output_at(
+                    raw=recv_obj.indexer_topk_raw if is_str_output else None,
+                    encoded=recv_obj.indexer_topk,
+                    i=i,
+                )
+                if indexer_topk is not None and collector is not None:
+                    collector.indexer_topk = indexer_topk
+                elif indexer_topk is not None:
+                    meta_info["indexer_topk"] = _encode_replay_output(indexer_topk)
+                    if recv_obj.indexer_topk_num_layers is not None:
+                        meta_info["indexer_topk_num_layers"] = (
+                            recv_obj.indexer_topk_num_layers
+                        )
             if getattr(recv_obj, "dp_ranks", None):
                 meta_info["dp_rank"] = recv_obj.dp_ranks[i]
 
@@ -4202,12 +4333,26 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         for rid, sub_obj, bootstrap_room in items:
             time_stats = APIServerReqTimeStats(disagg_mode=self.disaggregation_mode)
             state = ReqState([], False, asyncio.Event(), sub_obj, time_stats)
+            if self._uses_output_store(sub_obj):
+                state.token_output_collector = TokenOutputCollector(
+                    sampling_support_logprobs=sub_obj.sampling_logprobs_mode
+                    == "support"
+                )
             if self.enable_trace:
                 time_stats.init_trace_ctx(rid, bootstrap_room, external_trace_header)
             time_stats.set_created_time(created_time)
             new_states[rid] = state
 
         self.rid_to_state.update(new_states)
+
+    def _uses_output_store(
+        self, obj: Union[GenerateReqInput, EmbeddingReqInput]
+    ) -> bool:
+        return (
+            self.output_store is not None
+            and isinstance(obj, GenerateReqInput)
+            and obj.return_outputs_via_store
+        )
 
     def _release_req_states_on_failure(self, request_states: Dict[str, ReqState]):
         """Release rid_to_state entries created for a failed handler.

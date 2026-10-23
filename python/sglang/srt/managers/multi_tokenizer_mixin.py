@@ -242,6 +242,8 @@ _UNCHECKED_LENGTH_FIELDS = frozenset(
         "output_hidden_states",
         "routed_experts",
         "indexer_topk",
+        "routed_experts_raw",
+        "indexer_topk_raw",
         "token_steps",
         "customized_info",
         "dp_ranks",

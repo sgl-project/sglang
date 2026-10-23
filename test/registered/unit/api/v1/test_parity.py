@@ -78,6 +78,7 @@ PYTHON_ONLY_REQUEST_FIELDS = frozenset(
         "return_flat_raw_sampling_mask",
         "return_flat_raw_sampling_mask_b64",
         "return_indexer_topk",
+        "return_outputs_via_store",
         "return_routed_experts",
         "sampling_logprobs_mode",
         "token_indices_to_pool",

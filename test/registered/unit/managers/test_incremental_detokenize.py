@@ -110,6 +110,7 @@ def _detokenizer(capacity=16):
     detok.disable_tokenizer_batch_decode = False
     detok.is_tool_call_parser_gpt_oss = False
     detok.tool_close_token_ids = frozenset()
+    detok.output_store_enabled = False
     return detok
 
 
