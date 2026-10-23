@@ -2712,6 +2712,16 @@ class Envs:
     SGLANG_SAIL_DEEPGEMM_MXFP4_W4A16 = EnvBool(False)
     # Opt into the direct MXFP4 W4A16 MMA weight layout instead of VALU.  # codespell:ignore
     SGLANG_SAIL_DEEPGEMM_MXFP4_W4A16_MMA = EnvBool(False)
+    # Opt-in SAIL SM89+ MXFP4 weights with per-token FP8 activations.
+    SGLANG_SAIL_DEEPGEMM_MXFP4_W4A8 = EnvBool(False)
+    # Manual W4A8 validation/benchmark controls (no effect on serving).
+    SGLANG_TEST_PPU_W4A8 = EnvBool(False)
+    SGLANG_TEST_PPU_W4A8_REAL_SHAPE = EnvBool(False)
+    SGLANG_TEST_PPU_W4A8_CHECKPOINT = EnvStr(None)
+    SGLANG_TEST_PPU_W4A8_EXPERTS = EnvInt(32)
+    SGLANG_TEST_PPU_W4A8_HIDDEN = EnvInt(256)
+    SGLANG_TEST_PPU_W4A8_INTERMEDIATE = EnvInt(128)
+    SGLANG_TEST_PPU_W4A8_TOPK = EnvInt(2)
     SGLANG_SAIL_DEEPGEMM_MOE_TP_FUSED = EnvBool(False)
     # Fused SiLU+Mul + per-token fp8 quant JIT kernel in the channel-wise
     # masked DeepGEMM path. Set =0 to fall back to the Triton implementation.
