@@ -134,9 +134,9 @@ class TestPackedMTPBroadcast(CustomTestCase):
             return _build_dsa_device_pool_group(pool(2), 2, (pool(1),))
 
         for layer_id, names, loaded_layers in (
-            (0, (PoolName.KV, PoolName.INDEXER), (0, 2)),
-            (1, (PoolName.KV, PoolName.INDEXER), (1,)),
-            (9, (PoolName.KV, PoolName.INDEXER), ()),
+            (0, (PoolName.KV, PoolName.COMPACT_INDEXER), (0, 2)),
+            (1, (PoolName.KV, PoolName.COMPACT_INDEXER), (1,)),
+            (9, (PoolName.KV, PoolName.COMPACT_INDEXER), ()),
             (0, (PoolName.KV,), (0, 2)),
         ):
             with self.subTest(layer=layer_id, pools=names):

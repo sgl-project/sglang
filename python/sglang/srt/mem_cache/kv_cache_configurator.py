@@ -153,12 +153,22 @@ def _should_elide_dsa_index_k(*, is_draft_worker: bool) -> bool:
     # The NPU HiCache host pool has no compact index-K layout.
     if _is_npu and memory_config.enable_hierarchical_cache:
         return False
+    # The NPU pool drops the placeholders, which the linker's layer mapping does
+    # not model.
+    if _is_npu and memory_config.enable_unified_cache_external_linker:
+        return False
     return (
         # HiSparse target shared-topk layers never read index-K. Keep the
-        # speculative path dense until its cache lifecycle is validated too.
-        (not memory_config.enable_hisparse or get_spec().speculative_algorithm is None)
+        # speculative path and the linker dense until their cache lifecycles
+        # are validated with HiSparse too.
+        (
+            not memory_config.enable_hisparse
+            or (
+                get_spec().speculative_algorithm is None
+                and not memory_config.enable_unified_cache_external_linker
+            )
+        )
         and not is_draft_worker
-        and not memory_config.enable_unified_cache_external_linker
     )
 
 
