@@ -2440,6 +2440,75 @@ class ServingChatTestCase(CustomTestCase):
             second_tools, [tool.function.model_dump() for tool in req.tools]
         )
 
+    def test_parserless_template_thinking_reaches_xgrammar_tag(self):
+        """Without a parser, the template's thinking mode drives xgrammar tags."""
+        self.template_manager.chat_template_name = None
+        self.template_manager.jinja_template_content_format = "string"
+        self.template_manager.reasoning_config = ReasoningToggleConfig(
+            toggle_param="enable_thinking", default_enabled=True
+        )
+        self.tm.server_args.reasoning_parser = None
+        self.tm.server_args.tool_call_parser = "qwen3_coder"
+        self.tm.tokenizer.apply_chat_template.return_value = [1, 2, 3]
+
+        tool = {
+            "type": "function",
+            "function": {
+                "name": "add",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "a": {"type": "integer"},
+                        "b": {"type": "integer"},
+                    },
+                    "required": ["a", "b"],
+                },
+                "strict": True,
+            },
+        }
+        cases = (
+            (None, True),
+            ({"enable_thinking": True}, True),
+            ({"enable_thinking": False}, False),
+        )
+
+        for chat_template_kwargs, expected in cases:
+            with (
+                self.subTest(chat_template_kwargs=chat_template_kwargs),
+                patch(
+                    "sglang.srt.entrypoints.openai.serving_chat.FunctionCallParser"
+                ) as parser_cls,
+            ):
+                parser = parser_cls.return_value
+                # The generic xgrammar_reasoning path, not the full-assistant
+                # constraint's own enable_thinking read.
+                parser.uses_full_assistant_constraint.return_value = False
+                parser.get_structure_constraint.return_value = (
+                    "structural_tag",
+                    "tag",
+                )
+                # A fresh serving chat per case: the constraint cache would
+                # otherwise serve later cases without rebuilding the tag.
+                chat = OpenAIServingChat(self.tm, self.template_manager)
+                chat.reasoning_parser = None
+                chat.tool_call_parser = "qwen3_coder"
+                req = ChatCompletionRequest(
+                    model="x",
+                    messages=[{"role": "user", "content": "What is 2+2?"}],
+                    tools=[tool],
+                    tool_choice="required",
+                    chat_template_kwargs=chat_template_kwargs,
+                )
+
+                result = chat._process_messages(req, is_multimodal=False)
+
+                parser.get_structure_constraint.assert_called_once()
+                self.assertEqual(
+                    parser.get_structure_constraint.call_args.kwargs["thinking_mode"],
+                    expected,
+                )
+                self.assertFalse(result.require_reasoning)
+
     def test_cached_tool_call_constraint_rebuilds_on_any_build_input_change(self):
         """A cached tool-call constraint equals a cold build, and changing any
         tool field or request setting the build reads must rebuild it."""

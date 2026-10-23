@@ -3341,8 +3341,12 @@ class OpenAIServingChat(OpenAIServingBase):
         # SGLang's ReasonerGrammarBackend owns the reasoning prefix
         # when --reasoning-parser is configured, so builtin xgrammar
         # tags must describe only the post-reasoning tool-call suffix.
+        # Without a parser nothing else owns the prefix, so the tags must
+        # admit it whenever the chat template turns thinking on.
         xgrammar_reasoning = (
-            prompt_opens_reasoning if self.uses_qwen4_thinking_kwargs else thinking_mode
+            prompt_opens_reasoning
+            if self.uses_qwen4_thinking_kwargs
+            else self._template_enables_reasoning(request)
         ) and (self.reasoning_parser is None)
         tool_call_constraint = None
         tool_call_constraint_covers_answer = False
@@ -5622,6 +5626,14 @@ class OpenAIServingChat(OpenAIServingBase):
                 "Unknown reasoning_default mode '%s', defaulting to reasoning disabled",
                 mode,
             )
+            return False
+
+        return self._template_enables_reasoning(request)
+
+    def _template_enables_reasoning(self, request: ChatCompletionRequest) -> bool:
+        """Whether the chat-template toggle config turns thinking on."""
+        config = self.template_manager.reasoning_config
+        if config is None:
             return False
 
         if config.special_case == "always":
