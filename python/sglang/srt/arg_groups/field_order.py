@@ -570,5 +570,7 @@ POSITIONAL_FIELD_ORDER = (
     "token_space_preprocess_cache_dir",
     "token_space_preprocess_cache_check_rate",
     "routed_experts_encoding",
+    "enable_routed_experts_forcing",
+    "routed_experts_forcing_max_tokens",
 )
 # fmt: on
