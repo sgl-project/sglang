@@ -289,6 +289,10 @@ class Sampler(nn.Module):
                         logprobs_via_logsoftmax_kernel = (
                             torch.nn.functional.log_softmax(logits, dim=-1)
                         )
+                # Sampling and the support log-probs need fp32 probs, also for bf16
+                # true-on-policy logits; .float() is a no-op for fp32 logits.
+                logits = logits.float()
+                if self.enable_deterministic:
                     logits[:] = torch.softmax(logits, dim=-1)
                 else:
                     # Temperature is applied before branch dispatch; the probs
