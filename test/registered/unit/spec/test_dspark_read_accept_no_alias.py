@@ -62,6 +62,25 @@ class TestDsparkReadAcceptNoAlias(unittest.TestCase):
         for field in _FIELDS.values():
             self.assertTrue(torch.equal(getattr(outs, field), expected[field]), field)
 
+    def test_writes_through_accept_buffers_reach_read_accept(self):
+        # The in-graph accept writes its results with out=accept_buffers(bs); a
+        # write target that is a copy would leave the buffers (and so every
+        # read_accept) at their previous values.
+        ep = _epilogue()
+        target = ep.accept_buffers(4)
+        written = {}
+        for i, field in enumerate(_FIELDS.values()):
+            out = getattr(target, field)
+            written[field] = torch.full_like(out, 100 + i)
+            out.copy_(written[field])
+        outs = ep.read_accept(4)
+        for field in _FIELDS.values():
+            self.assertTrue(torch.equal(getattr(outs, field), written[field]), field)
+        for name in _FIELDS:  # the next verify replay overwrites every buffer
+            getattr(ep, f"{name}_buf").fill_(-1)
+        for field in _FIELDS.values():
+            self.assertTrue(torch.equal(getattr(outs, field), written[field]), field)
+
 
 if __name__ == "__main__":
     unittest.main()
