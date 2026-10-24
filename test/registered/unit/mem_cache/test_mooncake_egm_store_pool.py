@@ -80,6 +80,7 @@ def _make_storage_config(**extra):
         model_name="test",
         tp_lcm_size=None,
         should_split_heads=False,
+        key_tp_rank=None,
         unified_suffixes=None,
         unified_chunk_spans=None,
         extra_config={

@@ -45,8 +45,9 @@ def register_kv_shard_transfer_backend(name: str) -> None:
     _KV_SHARD_TRANSFER_BACKENDS.add(name)
 
 
-# HiCache storage backends that support KV sharding.
-_KV_SHARD_STORAGE_BACKENDS: set[str] = {"file"}
+# Built-in HiCache storage backends and their required key schemes under KV sharding.
+KV_SHARD_NATIVE_STORAGE_BACKENDS = {"file": "unified", "mooncake": "rank-suffix"}
+_KV_SHARD_STORAGE_BACKENDS: set[str] = set(KV_SHARD_NATIVE_STORAGE_BACKENDS)
 
 
 def register_kv_shard_storage_backend(name: str) -> None:
@@ -137,17 +138,18 @@ def check_kv_shard_storage(
         raise ValueError(
             f"HiCache storage backend {storage_backend!r} does not support KV sharding."
         )
-    if storage_backend != "file":
+    required_key_scheme = KV_SHARD_NATIVE_STORAGE_BACKENDS.get(storage_backend)
+    if required_key_scheme is None:
         return
     if host_memory_mode != "cache":
         raise ValueError(
             "--enable-kv-cache-sharding requires --hicache-host-memory-mode "
             "cache with a storage backend."
         )
-    if key_scheme != "unified":
+    if key_scheme != required_key_scheme:
         raise ValueError(
             "--enable-kv-cache-sharding requires --hicache-storage-key-scheme "
-            "unified with File storage."
+            f"{required_key_scheme} with the {storage_backend} storage backend."
         )
 
 
@@ -243,7 +245,7 @@ def handle_kv_cache_sharding(server_args: Any, gpu_mem: Optional[float] = None) 
     if cfg.enable_hierarchical_cache and is_deepseek_dsa(
         model_config_of(server_args).hf_config
     ):
-        if storage_backend == "file":
+        if storage_backend in KV_SHARD_NATIVE_STORAGE_BACKENDS:
             raise ValueError(
                 "--enable-kv-cache-sharding does not support "
                 "--hicache-storage-backend for DSA models: sharded storage "

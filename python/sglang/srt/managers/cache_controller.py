@@ -18,6 +18,7 @@ import logging
 import threading
 import time
 from dataclasses import dataclass
+from functools import partial
 from queue import Empty, Queue
 from typing import TYPE_CHECKING, Any, Callable, List, NamedTuple, Optional
 
@@ -39,7 +40,10 @@ if TYPE_CHECKING:
     from sglang.srt.mem_cache.pool_host import HostKVCache
 
 from sglang.srt.arg_groups.hicache_hook import UNIFIED_KEY_SCHEME_STORAGE_BACKENDS
-from sglang.srt.arg_groups.kv_shard_hook import check_kv_shard_storage
+from sglang.srt.arg_groups.kv_shard_hook import (
+    KV_SHARD_NATIVE_STORAGE_BACKENDS,
+    check_kv_shard_storage,
+)
 from sglang.srt.layers.dp_attention import (
     is_dp_attention_enabled,
 )
@@ -67,6 +71,8 @@ def storage_model_name(
     model_name: Optional[str],
     host_pool: HostKVCache | LogicalHostPool | PageInterleaveHostPool,
     kv_cache_dtype: torch.dtype,
+    *,
+    storage_format_tag: Optional[str] = None,
 ) -> str:
     """Namespace storage keys by page format and the server's logical KV dtype."""
     if not isinstance(kv_cache_dtype, torch.dtype):
@@ -76,7 +82,7 @@ def storage_model_name(
         )
     parts = [
         model_name,
-        host_pool.storage_format_tag,
+        storage_format_tag or host_pool.storage_format_tag,
         f"dtype_{normalize_dtype(kv_cache_dtype)}",
     ]
     return "-".join(part for part in parts if part)
@@ -766,14 +772,49 @@ class HiCacheController:
                 host_memory_mode=self.host_memory_mode,
                 key_scheme=key_scheme,
             )
-        # File uses the controller's owner-filtered I/O. Registered backends
-        # handle KV page ownership in their own I/O paths.
-        kv_sharded_store = kv_sharded and storage_backend == "file"
+        # Native backends use the controller's owner-filtered I/O. Registered
+        # out-of-tree backends handle page ownership in their own I/O paths.
+        kv_sharded_store = (
+            kv_sharded and storage_backend in KV_SHARD_NATIVE_STORAGE_BACKENDS
+        )
+        kv_sharded_mooncake = kv_sharded_store and storage_backend == "mooncake"
+        if kv_sharded_mooncake:
+            if (storage_backend_extra_config or {}).get("tp_lcm_size"):
+                raise ValueError(
+                    "--enable-kv-cache-sharding does not support tp_lcm_size (split heads)."
+                )
+            layout = self.storage_host_pool.layout
+            if layout == "page_unified":
+                raise ValueError(
+                    "The page_unified layout is incompatible with KV-sharded "
+                    "Mooncake storage. Start the server with --hicache-mem-layout page_first."
+                )
+            if layout == "layer_first":
+                from sglang.srt.mem_cache.pool_host.mha import MHATokenToKVPoolHost
+
+                if isinstance(self.storage_host_pool.host_pool, MHATokenToKVPoolHost):
+                    raise ValueError(
+                        "KV-sharded MHA with Mooncake requires a page-oriented "
+                        "host layout. Start the server with --hicache-mem-layout page_first."
+                    )
+            other_pools = [
+                str(entry.name)
+                for entry in getattr(self.mem_pool_host, "entries", ())
+                if entry.host_pool is not self.storage_host_pool
+            ]
+            if other_pools:
+                raise ValueError(
+                    "HiCache storage with KV sharding supports only the KV "
+                    f"host pool, not {other_pools}."
+                )
 
         # Rollback-safe init: if creation fails, keep controller state consistent
         # for future attach attempts.
         self.storage_config = self._generate_storage_config(
-            model_name, storage_backend_extra_config, kv_sharded_store=kv_sharded_store
+            model_name,
+            storage_backend_extra_config,
+            kv_sharded_store=kv_sharded_store,
+            kv_sharded_mooncake=kv_sharded_mooncake,
         )
         self.storage_backend_type = storage_backend
         from sglang.srt.mem_cache.utils import get_hash_str
@@ -819,7 +860,13 @@ class HiCacheController:
             self.page_get_func = self._generic_page_get
             self.page_set_func = self._generic_page_set
 
-            if (
+            if kv_sharded_mooncake:
+                self.page_get_func = partial(self._kv_sharded_page_get, zero_copy=True)
+                self.page_set_func = partial(self._kv_sharded_page_set, zero_copy=True)
+            elif kv_sharded_store:
+                self.page_get_func = self._kv_sharded_page_get
+                self.page_set_func = self._kv_sharded_page_set
+            elif (
                 self.storage_backend_type
                 in [
                     "hf3fs",
@@ -840,9 +887,6 @@ class HiCacheController:
             ):
                 self.page_get_func = self._page_get_zero_copy
                 self.page_set_func = self._page_set_zero_copy
-            elif kv_sharded_store:
-                self.page_get_func = self._kv_sharded_page_get
-                self.page_set_func = self._kv_sharded_page_set
 
             # Ensure stop_event is clear before starting threads.
             self.storage_stop_event.clear()
@@ -933,6 +977,7 @@ class HiCacheController:
         storage_backend_extra_config: Optional[dict] = None,
         *,
         kv_sharded_store: bool = False,
+        kv_sharded_mooncake: bool = False,
     ):
         if storage_backend_extra_config is None:
             storage_backend_extra_config = {}
@@ -986,11 +1031,23 @@ class HiCacheController:
 
         attn_cp_rank, attn_cp_size = self.get_attn_cp_rank_and_size()
         dcp_size = get_parallel().attn_dcp_size
+        host_pool = self.storage_host_pool
         # Token KV views carry the server's resolved logical dtype, including
         # FP8 variants that share a uint8 backing buffer.
         model_name = storage_model_name(
-            model_name, self.storage_host_pool, getattr(anchor, "dtype", None)
+            model_name,
+            host_pool,
+            getattr(anchor, "dtype", None),
+            storage_format_tag=(
+                host_pool.sharded_storage_format_tag if kv_sharded_mooncake else None
+            ),
         )
+        key_tp_rank = None
+        if kv_sharded_mooncake:
+            # Page ownership can change between requests. Keys identify the
+            # head shard while the store still uses the actual rank.
+            key_tp_rank = parallel.attn_tp_rank
+            model_name = f"{model_name}-atp{parallel.attn_tp_size}"
         storage_writer_override = None
         if kv_sharded_store:
             # CP ranks own disjoint pages. With MLA and CP, elect one attention
@@ -1032,6 +1089,7 @@ class HiCacheController:
             logical_page_size=self.page_size if dcp_size > 1 else None,
             kv_sharded_store=kv_sharded_store,
             storage_writer_override=storage_writer_override,
+            key_tp_rank=key_tp_rank,
         )
 
     def _build_unified_plan(
@@ -1416,15 +1474,23 @@ class HiCacheController:
         return count
 
     def _kv_sharded_page_get(
-        self, operation, hash_values, host_indices, extra_info=None
+        self, operation, hash_values, host_indices, extra_info=None, *, zero_copy=False
     ) -> int:
         positions, rows = self.storage_host_pool.owned_storage_pages(host_indices)
         if not positions:
             # With no pages to load, this rank cannot shorten the prefix.
             return len(hash_values)
-        hits = self._generic_page_get(
-            operation, [hash_values[i] for i in positions], rows
-        )
+        keys = [hash_values[i] for i in positions]
+        if zero_copy:
+            try:
+                hits = self._page_get_zero_copy(operation, keys, rows, extra_info)
+            except Exception:
+                logger.exception(
+                    "Sharded storage read failed for request %s.", operation.request_id
+                )
+                hits = 0
+        else:
+            hits = self._generic_page_get(operation, keys, rows)
         # A miss limits the prefix at its original batch position. If every
         # owned page loaded, the full length lets other ranks set the limit.
         return positions[hits] if hits < len(positions) else len(hash_values)
@@ -1729,11 +1795,20 @@ class HiCacheController:
         ]
         return self.storage_backend.batch_set(hash_values, data)
 
-    def _kv_sharded_page_set(self, hash_values, host_indices, extra_info=None) -> bool:
+    def _kv_sharded_page_set(
+        self, hash_values, host_indices, extra_info=None, *, zero_copy=False
+    ) -> bool:
         positions, rows = self.storage_host_pool.owned_storage_pages(host_indices)
-        return not positions or self._generic_page_set(
-            [hash_values[i] for i in positions], rows
-        )
+        if not positions:
+            return True
+        keys = [hash_values[i] for i in positions]
+        if not zero_copy:
+            return self._generic_page_set(keys, rows)
+        try:
+            return self._page_set_zero_copy(keys, rows, extra_info)
+        except Exception:
+            logger.exception("Sharded storage write failed.")
+            return False
 
     def _page_set_zero_copy(self, hash_values, host_indices, extra_info=None) -> bool:
         return all(

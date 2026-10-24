@@ -825,11 +825,16 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             self.enable_storage_metrics = storage_config.enable_storage_metrics
 
             self.enable_pp = self.pp_size > 1
+            # The process rank still selects its NIC, storage segment and SSD
+            # directory. The attention TP rank identifies the heads in the key.
+            key_rank = storage_config.key_tp_rank
+            if key_rank is None:
+                key_rank = self.local_rank
             if self.enable_pp:
-                self.mha_suffix = f"{self.local_rank}_{self.pp_rank}"
+                self.mha_suffix = f"{key_rank}_{self.pp_rank}"
                 self.mla_suffix = f"{self.pp_rank}"
             else:
-                self.mha_suffix = f"{self.local_rank}"
+                self.mha_suffix = f"{key_rank}"
                 self.mla_suffix = ""
 
             if self.dcp_size > 1:

@@ -1843,23 +1843,45 @@ class TestShardedStorageAttach(CustomTestCase):
             create_backend.assert_not_called()
 
     def test_writer_election(self):
-        for is_mla, cp_size, writers in (
+        backends = (
+            ("file", "page_unified", "unified"),
+            ("mooncake", "page_first", "rank-suffix"),
+        )
+        topologies = (
             (True, 1, {0, 1}),
             (True, 2, {0, 2}),
             (False, 2, {0, 1, 2, 3}),
+        )
+        for (backend, layout, key_scheme), (is_mla, cp_size, writers) in product(
+            backends, topologies
         ):
             for cp_rank, tp_rank in product(range(cp_size), range(2)):
                 with (
-                    self.subTest(is_mla=is_mla, cp_rank=cp_rank, tp_rank=tp_rank),
+                    self.subTest(
+                        backend=backend,
+                        is_mla=is_mla,
+                        cp_rank=cp_rank,
+                        tp_rank=tp_rank,
+                    ),
                     unittest.mock.patch.object(StorageBackendFactory, "create_backend"),
                 ):
                     owner = cp_rank if cp_size > 1 else tp_rank
-                    controller = self._controller(owner, is_mla=is_mla)
-                    self._attach(controller, tp_rank, cp_rank=cp_rank, cp_size=cp_size)
-                    self.assertTrue(controller.storage_config.kv_sharded_store)
+                    controller = self._controller(owner, is_mla=is_mla, layout=layout)
+                    self._attach(
+                        controller,
+                        tp_rank,
+                        cp_rank=cp_rank,
+                        cp_size=cp_size,
+                        storage_backend=backend,
+                        key_scheme=key_scheme,
+                    )
+                    config = controller.storage_config
+                    self.assertTrue(config.kv_sharded_store)
                     self.assertEqual(
-                        controller.storage_config.is_storage_writer,
-                        cp_rank * 2 + tp_rank in writers,
+                        config.is_storage_writer, cp_rank * 2 + tp_rank in writers
+                    )
+                    self.assertEqual(
+                        config.key_tp_rank, tp_rank if backend == "mooncake" else None
                     )
 
     def _check_owner_rotation(self, is_mla):
@@ -1946,6 +1968,119 @@ class TestShardedStorageAttach(CustomTestCase):
             self._attach(self._controller(0, sidecar=True))
         create_backend.assert_not_called()
 
+    def test_mooncake_attach_rejects_unsupported_configs_before_creating_backend(self):
+        for controller_args, attach_args, message in (
+            ({"host_memory_mode": "buffer_only"}, {}, "host-memory-mode cache"),
+            ({}, {"key_scheme": "unified"}, "rank-suffix"),
+            ({}, {"extra_config": {"tp_lcm_size": 8}}, "tp_lcm_size"),
+            ({"sidecar": True}, {}, "only the KV host pool"),
+            ({"layout": "page_unified", "is_mla": False}, {}, "page_unified"),
+            (
+                {"layout": "layer_first", "is_mla": False},
+                {},
+                "requires a page-oriented host layout",
+            ),
+        ):
+            with (
+                self.subTest(controller_args=controller_args, attach_args=attach_args),
+                unittest.mock.patch.object(
+                    StorageBackendFactory, "create_backend"
+                ) as create_backend,
+                self.assertRaisesRegex(ValueError, message),
+            ):
+                self._attach(
+                    self._controller(0, **({"layout": "page_first"} | controller_args)),
+                    storage_backend="mooncake",
+                    **({"key_scheme": "rank-suffix"} | attach_args),
+                )
+            create_backend.assert_not_called()
+
+    def test_mooncake_namespace_tracks_format_but_ignores_cp_ownership(self):
+        names = []
+        for layout, cp_rank, attn_tp_size, native_format in (
+            ("page_first", 0, 2, None),
+            ("page_first", 1, 2, None),
+            ("page_first_direct", 0, 2, None),
+            ("page_first", 0, 4, None),
+            ("page_first", 0, 2, "hnd"),
+        ):
+            controller = self._controller(cp_rank, is_mla=False, layout=layout)
+            controller.storage_host_pool.host_pool.storage_format_tag = native_format
+            with unittest.mock.patch.object(StorageBackendFactory, "create_backend"):
+                self._attach(
+                    controller,
+                    1,
+                    cp_rank=cp_rank,
+                    cp_size=2,
+                    attn_tp_size=attn_tp_size,
+                    storage_backend="mooncake",
+                    key_scheme="rank-suffix",
+                )
+            config = controller.storage_config
+            self.assertEqual(config.tp_rank, cp_rank * attn_tp_size + 1)
+            self.assertEqual(config.key_tp_rank, 1)
+            names.append(config.model_name)
+        self.assertEqual(names[0], names[1])
+        self.assertEqual(len(set(names)), 4)
+
+    def test_mooncake_prefetch_acknowledges_all_batches_after_failure_or_cancel(self):
+        page_count = 6
+        for failure, prefix in (("read", PS), ("cancel", 2 * PS)):
+            with (
+                self.subTest(failure=failure),
+                unittest.mock.patch.object(
+                    cache_controller_module, "STORAGE_BATCH_SIZE", 2
+                ),
+                unittest.mock.patch.object(StorageBackendFactory, "create_backend"),
+            ):
+                streams = []
+                for rank in range(N):
+                    controller = self._controller(
+                        rank, shard_size=N, layout="page_first"
+                    )
+                    self._attach(
+                        controller,
+                        rank,
+                        attn_tp_size=N,
+                        storage_backend="mooncake",
+                        key_scheme="rank-suffix",
+                    )
+                    rows = controller.storage_host_pool.alloc(
+                        page_count * PS, start_owner=1
+                    )
+                    controller.storage_backend.batch_get_v1.side_effect = (
+                        IOError("failed read")
+                        if failure == "read" and rank == 2
+                        else lambda keys, *args: [True] * len(keys)
+                    )
+                    acks = []
+                    controller.prefetch_sync_queue = SimpleNamespace(put=acks.append)
+                    operation = SimpleNamespace(
+                        request_id="request",
+                        prefix_keys=None,
+                        hash_value=[f"k{i}" for i in range(page_count)],
+                        host_indices=rows,
+                        is_terminated=(
+                            unittest.mock.Mock(side_effect=[False, True])
+                            if failure == "cancel" and rank == 2
+                            else lambda: False
+                        ),
+                    )
+                    controller._page_transfer(operation)
+                    streams.append([ack.completed_tokens for ack in acks])
+                self.assertEqual([len(stream) for stream in streams], [3] * N)
+                self.assertEqual([min(acks) for acks in zip(*streams)], [prefix] * 3)
+
+    def test_mooncake_write_exception_is_reported_as_failure(self):
+        controller = self._controller(1, layout="page_first")
+        with unittest.mock.patch.object(StorageBackendFactory, "create_backend"):
+            self._attach(
+                controller, 1, storage_backend="mooncake", key_scheme="rank-suffix"
+            )
+        controller.storage_backend.batch_set_v1.side_effect = IOError("failed write")
+        rows = controller.storage_host_pool.alloc(PS, start_owner=1)
+        self.assertFalse(controller.page_set_func(["page"], rows))
+
     def test_registered_backend_keeps_its_storage_config_and_io(self):
         controller = self._controller(
             1, host_memory_mode="buffer_only", layout="layer_first"
@@ -1955,7 +2090,7 @@ class TestShardedStorageAttach(CustomTestCase):
         with (
             unittest.mock.patch(
                 "sglang.srt.arg_groups.kv_shard_hook._KV_SHARD_STORAGE_BACKENDS",
-                {"file", "dynamic"},
+                {"file", "mooncake", "dynamic"},
             ),
             unittest.mock.patch.object(
                 StorageBackendFactory, "create_backend"
@@ -1969,6 +2104,7 @@ class TestShardedStorageAttach(CustomTestCase):
         create_backend.assert_called_once_with("dynamic", config, pool)
         self.assertEqual(config.model_name, "model-external-format-dtype_float16")
         self.assertFalse(config.kv_sharded_store)
+        self.assertIsNone(config.key_tp_rank)
         self.assertTrue(controller.backup_skip)
         self.assertEqual(controller.page_get_func, controller._generic_page_get)
         self.assertEqual(controller.page_set_func, controller._generic_page_set)

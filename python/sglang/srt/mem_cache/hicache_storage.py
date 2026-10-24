@@ -56,10 +56,18 @@ class HiCacheStorageConfig:
     rank_replicated: Optional[bool] = None
     # The controller filters storage I/O to pages owned by this rank.
     kv_sharded_store: bool = False
-    # Page-interleaved File storage elects writers according to page placement.
+    # Page-interleaved storage elects writers according to page placement.
     storage_writer_override: Optional[bool] = None
+    # Mooncake keys identify the attention head shard. tp_rank identifies the
+    # process that owns the storage buffers.
+    key_tp_rank: Optional[int] = None
 
     def __post_init__(self):
+        if self.key_tp_rank is not None:
+            if not 0 <= self.key_tp_rank < self.tp_size:
+                raise ValueError("Invalid key TP rank for KV-sharded storage.")
+            if self.dcp_size != 1:
+                raise ValueError("KV-sharded storage and DCP are mutually exclusive.")
         if self.dcp_size < 1 or not 0 <= self.dcp_rank < self.dcp_size:
             raise ValueError("Invalid DCP size or rank for HiCache storage.")
         if self.dcp_size == 1:
