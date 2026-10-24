@@ -32,6 +32,9 @@ class ReqDllmMixin:
         self.dllm_block: Optional[DllmBlock] = None
         self.dllm_incomplete_ids = array("q")
         self.dllm_algo_state = None
+        self.dllm_pair_pending = None
+        self.dllm_pair_applied_offset = None
+        self.dllm_pair_future_width = None
         self.dllm_phase: Optional[DllmReqPhase] = None
         if self.dllm_config is None:
             return
@@ -146,6 +149,10 @@ class ReqDllmMixin:
                     [self.dllm_config.mask_id] * self.dllm_config.block_size,
                 )
             )
+        if self.dllm_pair_pending is not None:
+            from sglang.srt.dllm.refresh_pair_serving import apply_prefetch
+
+            apply_prefetch(self)
 
     def _update_block_offset_for_dllm(self):
         prefix_len = self.prefix_len
