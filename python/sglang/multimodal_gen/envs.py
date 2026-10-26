@@ -171,6 +171,7 @@ if TYPE_CHECKING:
     SGLANG_USE_ROCM_VAE_CONV2D_BF16: bool
     SGLANG_USE_ROCM_AITER_TGEMM: bool
     SGLANG_USE_NVENC: bool
+    SGLANG_USE_ROCM_TRITON_DENSE_ATTN: bool
 
 
 def get_default_cache_root() -> str:
@@ -504,6 +505,9 @@ _register_bool("SGLANG_USE_ROCM_VAE_CONV2D_BF16")
 # ROCm: route unquantized bf16/fp16 linears through aiter tgemm, which picks
 # the backend per (M, N, K) from aiter's bf16_tuned_gemm CSVs
 _register_bool("SGLANG_USE_ROCM_AITER_TGEMM")
+# ROCm: non-causal dense attention on bf16 [B, S, H, D] runs through the
+# Triton prefill kernel instead of SDPA/AOTriton (gfx1151: 1.6x the TFLOPs)
+_register_bool("SGLANG_USE_ROCM_TRITON_DENSE_ATTN")
 # Use NVENC to accelerate video output encoding on the GPU.
 _register_bool("SGLANG_USE_NVENC")
 
