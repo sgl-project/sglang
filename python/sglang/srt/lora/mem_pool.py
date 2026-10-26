@@ -314,16 +314,10 @@ class LoRAMemoryPool:
             return self.attn_tp_size
         return self.tp_size
 
-    def _dense_local_dim(
-        self,
-        module_name: str,
-        base_model: torch.nn.Module,
-        layer_idx: int,
-        axis: str,
-    ) -> Optional[int]:
-        """Per-rank LoRA width of a dense linear along ``axis``, read from its base layer."""
-        if module_name in ATTN_TP_LORA_MODULE_NAMES or self.is_moe_module(module_name):
-            return None
+    def _dense_linear(
+        self, module_name: str, base_model: torch.nn.Module, layer_idx: int
+    ) -> Optional[torch.nn.Module]:
+        """The base linear named ``module_name`` in decoder layer ``layer_idx``, if any."""
         linears = getattr(self, "_dense_linears", None)
         if linears is None:
             linears = {}
@@ -336,7 +330,19 @@ class LoRAMemoryPool:
                 ):
                     linears.setdefault((name.rsplit(".", 1)[-1], layer_id), base_layer)
             self._dense_linears = linears
-        base_layer = linears.get((module_name, layer_idx))
+        return linears.get((module_name, layer_idx))
+
+    def _dense_local_dim(
+        self,
+        module_name: str,
+        base_model: torch.nn.Module,
+        layer_idx: int,
+        axis: str,
+    ) -> Optional[int]:
+        """Per-rank LoRA width of a dense linear along ``axis``, read from its base layer."""
+        if module_name in ATTN_TP_LORA_MODULE_NAMES or self.is_moe_module(module_name):
+            return None
+        base_layer = self._dense_linear(module_name, base_model, layer_idx)
         if base_layer is None:
             return None
         if axis == "input":
