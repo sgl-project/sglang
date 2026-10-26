@@ -312,6 +312,7 @@ class MiMoV2MTP(MiMoV2ForCausalLM):
                         ),
                         deferred_scale_inv=deferred_qkv_scale_inv,
                         qkv_proj=self.get_submodule(name.rsplit(".", 1)[0]),
+                        config=self.config,
                     )
                 continue
 
