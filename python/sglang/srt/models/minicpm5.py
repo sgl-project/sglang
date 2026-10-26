@@ -65,6 +65,7 @@ from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTe
 from sglang.srt.model_executor.runner import get_is_capture_mode
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.glm4_moe import Glm4MoeMLP
+from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_exec, get_lora, get_parallel, get_stream
 from sglang.srt.utils import is_cuda, is_hip, is_npu
 from sglang.srt.utils.aiter import use_aiter
@@ -613,8 +614,8 @@ class MiniCPM5ForCausalLM(nn.Module):
         del self.lm_head.weight
         self.model.embed_tokens.weight = embed
         self.lm_head.weight = head
-        torch.cuda.empty_cache()
-        torch.cuda.synchronize()
+        current_platform.empty_cache()
+        current_platform.synchronize()
 
     @torch.no_grad()
     def forward(
