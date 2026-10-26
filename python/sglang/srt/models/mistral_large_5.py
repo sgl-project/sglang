@@ -67,6 +67,7 @@ from sglang.srt.models.pixtral import (
     VisionLanguageAdapter,
     VisionTransformer,
 )
+from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_parallel
 
 logger = logging.getLogger(__name__)
@@ -512,7 +513,7 @@ class MistralLarge5MTP(nn.Module):
     def set_embed_and_head(self, embed, head):
         del self.embed_tokens.weight
         self.embed_tokens.weight = embed
-        torch.cuda.empty_cache()
+        current_platform.empty_cache()
 
     def set_lm_head_from_target(self, target_lm_head: nn.Module) -> None:
         self.lm_head = target_lm_head
