@@ -1458,6 +1458,7 @@ class MiniMaxH3Attention(nn.Module):
         # are torch nn.RMSNorm, so the fused kernel is called directly.
         self._use_fused_qknorm_rope = (
             current_platform.is_cuda() or current_platform.is_rocm()
+            or current_platform.is_xpu()
         ) and can_use_fused_inplace_qknorm_rope(
             arch.attention_head_dim,
             rope_dim,
