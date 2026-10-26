@@ -188,6 +188,7 @@ if TYPE_CHECKING:
     SGLANG_ROCM_TRITON_NORM_SCALE_SHIFT: bool
     SGLANG_ROCM_VAE_NATIVE_CONV3D: bool
     SGLANG_USE_NVENC: bool
+    SGLANG_USE_ROCM_TRITON_DENSE_ATTN: bool
 
 
 def get_default_cache_root() -> str:
@@ -534,6 +535,9 @@ _register_bool("SGLANG_ROCM_TRITON_NORM_SCALE_SHIFT")
 # ROCm: keep the Conv3d weight so the VAE runs one native conv3d instead of the
 # temporal unfold
 _register_bool("SGLANG_ROCM_VAE_NATIVE_CONV3D")
+# ROCm: non-causal dense attention on bf16 [B, S, H, D] runs through the
+# Triton prefill kernel instead of SDPA/AOTriton (gfx1151: 1.6x the TFLOPs)
+_register_bool("SGLANG_USE_ROCM_TRITON_DENSE_ATTN")
 # Use NVENC to accelerate video output encoding on the GPU.
 _register_bool("SGLANG_USE_NVENC")
 
