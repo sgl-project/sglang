@@ -221,6 +221,7 @@ class TestAscendOpsDispatcherContracts(CustomTestCase):
             global_num_tokens_padded_cpu=[5, 3],
         )
         transport.mlp_reduce_scatter = False
+        transport._use_tp_moe_gather = False
         transport.gathered_rows = nullcontext()
         device = torch.device("cpu")
 

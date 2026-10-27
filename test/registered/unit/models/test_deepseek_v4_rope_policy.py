@@ -71,6 +71,7 @@ class TestDeepseekV4RoPEPolicy(CustomTestCase):
     def _make_layer(self, compress_ratio):
         parallel = SimpleNamespace(attn_tp_rank=0, attn_tp_size=1, tp_size=1)
         device = SimpleNamespace(device=torch.device("cpu"))
+        lora = SimpleNamespace(enable_lora=False, lora_paths=None)
         with (
             envs.SGLANG_OPT_FUSE_WQA_WKV.override(False),
             envs.SGLANG_OPT_USE_MULTI_STREAM_OVERLAP.override(False),
@@ -80,6 +81,7 @@ class TestDeepseekV4RoPEPolicy(CustomTestCase):
             patch.object(deepseek_v4, "is_dsa_enable_prefill_cp", return_value=False),
             patch.object(deepseek_v4, "get_parallel", return_value=parallel),
             patch.object(deepseek_v4, "get_device", return_value=device),
+            patch.object(deepseek_v4, "get_lora", return_value=lora),
             patch.object(deepseek_v4, "ReplicatedLinear", _ModuleStub),
             patch.object(deepseek_v4, "ColumnParallelLinear", _ModuleStub),
             patch.object(deepseek_v4, "RowParallelLinear", _ModuleStub),

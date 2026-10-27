@@ -38,6 +38,8 @@ class BaseLoRABackend(LoRABackendLmHeadMixing):
     # Kernels ignore lora_ranks and read stacked slice p at p * max_lora_rank;
     # the pool spaces stacked A at max_lora_rank and zeroes rank tails.
     uses_max_rank_spaced_lora_layout: bool = False
+    # Supporting backends implement grouped_sgemm_batch_infos().
+    supports_grouped_lora: bool = False
 
     def __init__(self, max_loras_per_batch: int, device: torch.device):
         self.max_loras_per_batch = max_loras_per_batch
@@ -154,6 +156,14 @@ class BaseLoRABackend(LoRABackendLmHeadMixing):
             result with shape (s, rank)
         """
         pass
+
+    def grouped_sgemm_batch_infos(
+        self, num_groups: int, num_tokens: int
+    ) -> Tuple[LoRABatchInfo, LoRABatchInfo]:
+        """A/B segment routing for a grouped projection; see ``TritonLoRABackend``."""
+        raise NotImplementedError(
+            f"grouped LoRA projections (DeepSeek-V4 wo_a) need --lora-backend triton, not {self.name!r}"
+        )
 
     def run_lora_a_sgemm(
         self, x: torch.Tensor, weights: torch.Tensor, *args, **kwargs
