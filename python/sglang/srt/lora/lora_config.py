@@ -127,6 +127,15 @@ LORA_FUSED_MEMBER_SLOTS = {
 }
 
 
+DSA_INDEXER_LORA_NAMES = frozenset(
+    {
+        "indexer.wq_b",
+        "indexer.wk",
+        "indexer.weights_proj",
+    }
+)
+
+
 def get_normalized_target_modules(
     target_modules: Union[str, Iterable[str]],
     base_model: Optional[Any] = None,
@@ -188,7 +197,16 @@ def get_normalized_target_modules(
         if qualified_name in PRESERVED_LORA_TARGET_NAMES:
             result.add(qualified_name)
             continue
-        base_name = name.split(".")[-1]
+        parent, _, base_name = name.rpartition(".")
+        # a bare DSA leaf means the indexer's; under another parent it is that
+        # parent's own projection (DeepSeek-V4's attn.wq_b)
+        if (
+            f"indexer.{base_name}" in DSA_INDEXER_LORA_NAMES
+            and parent
+            and not parent.endswith("indexer")
+        ):
+            result.add(base_name)
+            continue
         normalized_name = params_mapping.get(base_name, base_name)
         result.add(normalized_name)
     return result
