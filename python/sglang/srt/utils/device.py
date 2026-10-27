@@ -116,6 +116,7 @@ __all__ = [
     "is_gfx115_supported",
     "use_gfx115_kernels",
     "is_gfx1250_supported",
+    "is_rdna_supported",
     "get_hip_version",
     "get_nvidia_driver_version",
     "get_nvidia_driver_version_str",
@@ -1359,6 +1360,18 @@ def is_gfx1250_supported():
         return any(gfx in gcn_arch for gfx in ["gfx1250"])
     else:
         return False
+
+
+@lru_cache(maxsize=1)
+def is_rdna_supported():
+    """Whether the device is a consumer AMD RDNA GPU (gfx11xx, gfx120x).
+
+    Excludes gfx1250 (MI455).
+    """
+    if torch.version.hip:
+        arch = torch.cuda.get_device_properties(0).gcnArchName.split(":")[0]
+        return arch.startswith(("gfx11", "gfx120"))
+    return False
 
 
 def get_hip_version():
