@@ -252,6 +252,7 @@ class _Scheduler(SchedulerDisaggregationPrefillMixin):
             maybe_prepare_mlp_sync_batch=lambda batch: batch,
             shutdown_vote_pending=lambda: False,
         )
+        self.maybe_apply_weightbridge_update = Mock()
 
     def _process_hicache_events(self, should_retry_storage_prefetch=True):
         self.actions.append((self.iteration, "hicache", should_retry_storage_prefetch))
