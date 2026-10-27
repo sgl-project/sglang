@@ -569,6 +569,28 @@ class MultimemAllGatherer:
         self._state = self._create_state(hidden_size=hidden_size)
         return self._state is not None
 
+    @staticmethod
+    def _tp_group_spans_nodes(tp_group) -> bool:
+        """Whether the TP group spans nodes outside one NVLink clique."""
+        # Not at construction: building the model must run no collectives.
+        # Multi-node only: this all-reduce can segfault under some EP/mooncake setups.
+        from sglang.srt.distributed.device_communicators.custom_all_reduce_utils import (
+            is_one_nvlink_clique,
+        )
+        from sglang.srt.distributed.parallel_state import in_the_same_node_as
+
+        if get_parallel().nnodes <= 1 or all(
+            in_the_same_node_as(tp_group.cpu_group, source_rank=0)
+        ):
+            return False
+        return not (
+            is_cuda()
+            and is_one_nvlink_clique(
+                tp_group.cpu_group,
+                torch.device("cuda", torch.cuda.current_device()),
+            )
+        )
+
     def _build(self, x: torch.Tensor):
         if x.dim() != 2 or x.dtype != torch.bfloat16:
             return None
@@ -580,12 +602,18 @@ class MultimemAllGatherer:
     def _create_state(self, *, hidden_size: int):
         if hidden_size % _NUMEL_PER_THREAD != 0:
             return None
-        try:
-            from sglang.srt.distributed.parallel_state import get_tp_group
+        from sglang.srt.distributed.parallel_state import get_tp_group
 
-            tp_group = get_tp_group()
-            if tp_group.world_size <= 1:
-                return None
+        tp_group = get_tp_group()
+        if tp_group.world_size <= 1:
+            return None
+        if self._tp_group_spans_nodes(tp_group):
+            logger.warning(
+                "multimem all-gather disabled because the TP group spans "
+                "nodes outside one NVLink clique."
+            )
+            return None
+        try:
             state = create_state(
                 group=tp_group.device_group,
                 rank_in_group=tp_group.rank_in_group,
