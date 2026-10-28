@@ -1070,6 +1070,9 @@ class Envs:
     # hbm_segment_size: bytes, "<n>gb", or "auto".
     MOONCAKE_HBM_SEGMENT_SIZE = EnvStr(None)
 
+    # NIXL plugin the remote-instance weight agents use
+    SGLANG_REMOTE_INSTANCE_NIXL_BACKEND = EnvStr("UCX")
+
     # ===================================================================
     # Ascend MemCache (HiCache L3); see https://gitcode.com/Ascend/memcache
     # ===================================================================
