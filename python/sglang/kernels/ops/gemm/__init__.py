@@ -487,6 +487,12 @@ register_op(
     capabilities=spec.CUDA_SM90_ONLY | spec.CUDA_SM12X,
 )
 register_op(
+    "gemm.rdna_splitk_gemv",
+    KernelBackend.JIT,
+    spec.HIP_ONLY,
+    target="sglang.kernels.ops.gemm.rdna_small_m_gemv:rdna_splitk_gemv",
+)
+register_op(
     "gemm.sm12x_bf16_gemv",
     KernelBackend.FLASHINFER,
     spec.CUDA_SM12X,
