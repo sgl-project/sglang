@@ -131,6 +131,7 @@ from sglang.srt.lora.lora_registry import LoRARef
 from sglang.srt.managers.req_types import sanity_check_mm_pad_shift_value
 from sglang.srt.mem_cache import kv_cache_dtype
 from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
+from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
 from sglang.srt.mem_cache.kv.alloc.runner_ids import RunnerIds
 from sglang.srt.mem_cache.kv.decl import STATE_PART
 from sglang.srt.mem_cache.kv_cache_configurator import (
@@ -1393,6 +1394,7 @@ class ModelRunner:
                 num_tokens=self.runner_ids.capture_token_capacity(
                     self.max_token_pool_size
                 ),
+                max_req_len=self.max_req_len,
                 max_running_requests=self.max_running_requests,
                 stage_start_layer=self.layer_info.start_layer,
                 stage_end_layer=self.layer_info.end_layer,
@@ -1710,6 +1712,35 @@ class ModelRunner:
             if size_full is not None:
                 return size_full
         return self.effective_max_total_num_tokens
+
+    @property
+    def max_req_len(self):
+        """Longest request this engine accepts, in tokens.
+
+        The scheduler refuses anything longer, so this also bounds how many rows
+        a single forward can route when chunked prefill is off. Routed through
+        the request-length policy the worker uses, and with the same KV-capacity
+        adjustment, so the two cannot drift apart. Only ``max_req_len`` is
+        consumed: the dLLM block and reserved-token terms enter
+        ``max_req_input_len`` alone, so both are passed as zero.
+        """
+        from sglang.srt.layers.cp.base import is_cp_sharded_padded
+        from sglang.srt.layers.cp.utils import from_cp_sharded
+        from sglang.srt.managers.utils import get_request_length_limits
+
+        kv_capacity = (
+            self.effective_logical_max_total_num_tokens
+            * page_interleave_shard_size(self.token_to_kv_pool_allocator)
+        )
+        if is_cp_sharded_padded():
+            kv_capacity = from_cp_sharded(kv_capacity)
+        max_req_len, _ = get_request_length_limits(
+            self.model_config.context_len,
+            kv_capacity,
+            dllm_block_size=0,
+            num_reserved_tokens=0,
+        )
+        return max_req_len
 
     def _load_format_scope(self, load_format: Optional[str]):
         """Make this runner's load format the published one while it loads.
