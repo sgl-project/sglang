@@ -146,6 +146,10 @@ PYTHON_ONLY_REQUEST_FIELDS: dict[str, tuple[RustServer, str]] = {
         RustServer.IGNORED_BY_DESIGN,
         f"Read only by the MiniCPM-V and Unlimited-OCR {_NO_RUST_PIPELINE}.",
     ),
+    "mm_token_expansion_start_len": (
+        RustServer.KNOWN_GAP,
+        "Python-only multimodal incremental token-expansion field.",
+    ),
     "mm_routing_labels": (
         RustServer.KNOWN_GAP,
         "Python reports them as `mm_routing_spans` in dynamo-format KV events; "
