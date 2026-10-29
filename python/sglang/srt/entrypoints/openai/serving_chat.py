@@ -1502,6 +1502,11 @@ class OpenAIServingChat(OpenAIServingBase):
                 self._default_chat_template(), "response_format"
             )
         )
+        self._answer_frame_allows_tools = (
+            answer_frame is not None
+            and "json" in answer_frame.framed_key_types
+            and not self._answer_frame_off
+        )
         self._chat_template_cache: OrderedDict[bytes, tuple[tuple[int, ...], str]] = (
             OrderedDict()
         )
@@ -3204,8 +3209,10 @@ class OpenAIServingChat(OpenAIServingBase):
         """Compose ``OrFormat(json_answer, tool_calls)`` on xgrammar; skips
         ``_tool_call_constraint_cache`` because ``GrammarManager`` caches
         compiled grammars by the full serialized structural tag."""
+        # Answer frames wrap only a json grammar and let it give way to tool calls.
         if (
-            self.tokenizer_manager.config_value("grammar_backend") != "xgrammar"
+            self._answer_frame_allows_tools
+            or self.tokenizer_manager.config_value("grammar_backend") != "xgrammar"
             or isinstance(parser.detector, ResponseTemplateToolDetector)
             or isinstance(self._reasoning_detector, ResponseTemplateReasoningDetector)
         ):
