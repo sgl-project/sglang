@@ -160,12 +160,16 @@ def handle_modelscope_paths(server_args: Any):
         )
 
 
-def load_format_forced_by_path(model_path: Any) -> Optional[str]:
-    """The load format forced by ``model_path``, if any."""
+def load_format_forced_by_path(
+    model_path: Any, load_format: str | type = "auto"
+) -> Optional[str]:
+    """Object stores supply a default; other remote connectors require their loader."""
     if model_path is None:
         return None
     if is_runai_obj_uri(model_path):
-        return "runai_streamer"
+        if isinstance(load_format, str) and load_format.lower() == "auto":
+            return "runai_streamer"
+        return None
     if is_remote_url(model_path):
         return "remote"
     return None
@@ -197,7 +201,7 @@ def handle_load_format(server_args: Any):
             "Detected Mistral native format checkpoint, setting load_format='mistral'"
         )
 
-    forced = load_format_forced_by_path(cfg.model_path)
+    forced = load_format_forced_by_path(cfg.model_path, cfg.load_format)
     if forced is not None:
         declare_resolution(
             server_args,
@@ -237,41 +241,31 @@ def handle_load_format(server_args: Any):
         declare_resolution(server_args, "_handle_load_format", custom_weight_loader=[])
 
     if cfg.load_format == "remote_instance":
+        fallback_reason = None
         if cfg.remote_instance_weight_loader_backend != "modelexpress" and (
             cfg.remote_instance_weight_loader_seed_instance_ip is None
             or cfg.remote_instance_weight_loader_seed_instance_service_port is None
         ):
-            logger.warning(
-                "Fallback load_format to 'auto' due to incomplete remote instance weight loader settings."
-            )
-            declare_resolution(
-                server_args,
-                "_handle_load_format",
-                load_format="auto",
-            )
+            fallback_reason = "incomplete remote instance weight loader settings"
         elif (
             cfg.remote_instance_weight_loader_send_weights_group_ports is None
             and cfg.remote_instance_weight_loader_backend == "nccl"
         ):
-            logger.warning(
-                "Fallback load_format to 'auto' due to incomplete remote instance weight loader NCCL group ports settings."
-            )
-            declare_resolution(
-                server_args,
-                "_handle_load_format",
-                load_format="auto",
-            )
+            fallback_reason = "missing remote instance weight loader NCCL group ports"
         elif (
             cfg.remote_instance_weight_loader_backend == "transfer_engine"
             and not validate_transfer_engine(server_args)
         ):
+            fallback_reason = "unsupported transfer_engine backend"
+        if fallback_reason:
+            fallback = load_format_forced_by_path(cfg.model_path) or "auto"
             logger.warning(
-                "Fallback load_format to 'auto' due to 'transfer_engine' backend is not supported."
+                "Falling back to load_format=%r: %s.", fallback, fallback_reason
             )
             declare_resolution(
                 server_args,
                 "_handle_load_format",
-                load_format="auto",
+                load_format=fallback,
             )
 
     # Check whether TransferEngine can be used when users want to start seed service that supports TransferEngine backend.

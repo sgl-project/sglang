@@ -1245,7 +1245,10 @@ class ModelConfig:
         # path-forced format here too. A draft's named format wins.
         from sglang.srt.arg_groups.model_path_hook import load_format_forced_by_path
 
-        load_format = load_format_forced_by_path(cfg.model_path) or cfg.load_format
+        load_format = (
+            load_format_forced_by_path(cfg.model_path, cfg.load_format)
+            or cfg.load_format
+        )
         if is_draft_model:
             draft_path = cfg.speculative_draft_model_path
             draft_forced = (
