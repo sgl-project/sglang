@@ -36,7 +36,10 @@ class TokenSpaceProcessor(MultimodalProcessorMixin):
         return type(
             f"{cls.__name__}[{strategy_class.__name__}]",
             (cls,),
-            {"strategy_class": strategy_class},
+            {
+                "strategy_class": strategy_class,
+                "gpu_image_decode": strategy_class.gpu_image_decode,
+            },
         )
 
     def __init__(
@@ -58,6 +61,9 @@ class TokenSpaceProcessor(MultimodalProcessorMixin):
         self.keep_mm_features_on_device = processor_config.keep_mm_features_on_device
         self.strategy = strategy_class(
             hf_config, processor, mm_process_config=self.mm_process_config
+        )
+        self._video_preprocessing_device = self.mm_process_config.get(
+            "video_preprocessing_device", strategy_class.video_preprocessing_device
         )
 
     def _worker_thread_initializer(self):
@@ -115,6 +121,9 @@ class TokenSpaceProcessor(MultimodalProcessorMixin):
         """
         sources = (image_data, video_data, audio_data)
         self._check_media_sources(*sources)
+        # As legacy: a video request preprocesses all its media on the video device.
+        if video_data and self._video_preprocessing_device is not None:
+            image_device = video_device = self._video_preprocessing_device
         loaded = await self._load_media_lists(
             *sources,
             audio_sample_rate=self.strategy.audio_sample_rate,
