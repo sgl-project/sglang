@@ -238,6 +238,14 @@ class HfModelConfigParser(ModelConfigParserBase):
         config_dict, unused_kwargs = PretrainedConfig.get_config_dict(
             model, revision=revision, **kwargs
         )
+        if config_dict.get(
+            "speculators_model_type"
+        ) == "dspine" or "DSpineDraftModel" in (config_dict.get("architectures") or []):
+            from sglang.srt.configs.dspine import normalize_dspine_config
+
+            config = Qwen3Config(**normalize_dspine_config(config_dict))
+            config._name_or_path = str(model)
+            return config
         config = _try_load_speculators_qwen3_dense_config(
             model, config_dict, unused_kwargs
         )
