@@ -394,7 +394,6 @@ POSITIONAL_FIELD_ORDER = (
     "experts_shared_outer_loras",
     "lora_use_virtual_experts",
     "lora_strict_loading",
-    "lora_no_cpu_backup",
     "lora_drain_wait_threshold",
     "enable_two_batch_overlap",
     "enable_single_batch_overlap",
@@ -447,7 +446,6 @@ POSITIONAL_FIELD_ORDER = (
     "remote_instance_weight_loader_send_weights_group_ports",
     "remote_instance_weight_loader_backend",
     "remote_instance_weight_loader_start_seed_via_transfer_engine",
-    "remote_instance_weight_loader_start_seed_via_nixl",
     "engine_info_bootstrap_port",
     "modelexpress_config",
     "download_dir",
@@ -612,5 +610,16 @@ POSITIONAL_FIELD_ORDER = (
     "training_free_loop",
     "shared_experts_dwdp_size",
     "max_running_requests_cap",
+    # sglang-miles fields follow every upstream slot so upstream positions stay fixed.
+    "enable_prefill_only_deterministic_inference",
+    "true_on_policy_contract",
+    "disable_draft_cuda_graph",
+    "custom_pull_weights_pre_read_hook",
+    "enable_engine_info_bootstrap",
+    "enable_rdt_weight_sync",
+    "lora_no_cpu_backup",
+    "output_store_backend",
+    "output_store_backend_extra_config",
+    "remote_instance_weight_loader_start_seed_via_nixl",
 )
 # fmt: on
