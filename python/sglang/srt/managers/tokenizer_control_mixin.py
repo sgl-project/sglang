@@ -914,68 +914,6 @@ class TokenizerControlMixin:
             self.pending_lora_unloads.pop(obj.lora_name)
         return result
 
-    async def _load_lora_adapter_locked(
-        self: TokenizerManager,
-        obj: LoadLoRAAdapterReqInput,
-        *,
-        lora_path: str,
-    ) -> LoRAUpdateOutput:
-        """Load one adapter on every rank and evict LRU adapters over the limit;
-        the caller holds lora_update_lock."""
-        if obj.lora_name in self.pending_lora_unloads:
-            raise ValueError(
-                f"LoRA adapter '{obj.lora_name}' has an incomplete unload. "
-                "Retry the unload before loading it again."
-            )
-
-        new_adapter = LoRARef(
-            lora_name=obj.lora_name,
-            lora_path=lora_path,
-            pinned=obj.pinned,
-        )
-
-        # Trigger the actual loading operation at the backend processes.
-        obj.lora_id = new_adapter.lora_id
-        rank_results = await self.update_lora_adapter_communicator(obj)
-        result = _merge_lora_update_results(rank_results)
-        if result.success:
-            await self.lora_registry.register(new_adapter)
-            self.lora_ref_cache[obj.lora_name] = new_adapter
-        elif (
-            obj.lora_name not in self.lora_registry.get_all_adapters()
-            and _lora_load_needs_cleanup(rank_results, obj.lora_name)
-        ):
-            self.pending_lora_unloads[obj.lora_name] = new_adapter.lora_id
-
-        if get_lora().max_host_loras is not None:
-            while self.lora_registry.num_registered_loras > get_lora().max_host_loras:
-                lru_lora_name = await self.lora_registry.lru_lora_name(
-                    exclude_pinned=True
-                )
-                if lru_lora_name is None:
-                    raise ValueError(
-                        "Didn't find any LoRA adapters when trying to evict LRU LoRA adapter. "
-                        f"LoRA registry is: {self.lora_registry._registry}"
-                    )
-
-                logger.info(
-                    f"Unloading least recently used LoRA adapter '{lru_lora_name}' "
-                    f"(current number of adapters: {self.lora_registry.num_registered_loras}, "
-                    f"max allowed: {get_lora().max_host_loras})"
-                )
-
-                unload_result = await self._unload_lora_adapter_locked(
-                    UnloadLoRAAdapterReqInput(lora_name=lru_lora_name)
-                )
-                if not unload_result.success:
-                    raise ValueError(
-                        f"Error while unloading LRU LoRA adapter '{lru_lora_name}': "
-                        f"{unload_result.error_message}"
-                    )
-                result.loaded_adapters.pop(lru_lora_name, None)
-
-        return result
-
     async def load_lora_adapter(
         self: TokenizerManager,
         obj: LoadLoRAAdapterReqInput,
@@ -992,9 +930,58 @@ class TokenizerControlMixin:
             )
 
             async with self.lora_update_lock:
-                return await self._load_lora_adapter_locked(
-                    obj, lora_path=obj.lora_path
+                if obj.lora_name in self.pending_lora_unloads:
+                    raise ValueError(
+                        f"LoRA adapter '{obj.lora_name}' has an incomplete unload. "
+                        "Retry the unload before loading it again."
+                    )
+
+                if obj.upsert:
+                    self._validate_lora_upsert_supported()
+                    if obj.lora_name in self._pending_lora_publications:
+                        raise ValueError(
+                            f"LoRA adapter '{obj.lora_name}' is awaiting publication; "
+                            "commit or abort its session before loading over it."
+                        )
+                # A same-name adapter keeps its lora_id under upsert; otherwise
+                # the ref mints a new one.
+                new_adapter, reused = await self.lora_registry.register_or_reuse(
+                    LoRARef(
+                        lora_name=obj.lora_name,
+                        lora_path=obj.lora_path,
+                        pinned=obj.pinned,
+                    ),
+                    upsert=obj.upsert,
                 )
+
+                # Trigger the actual loading operation at the backend processes.
+                obj.lora_id = new_adapter.lora_id
+                # A fresh name uses ordinary load-failure cleanup; it has no
+                # readers whose weights could disagree across ranks.
+                obj.upsert = reused
+                if reused and get_parallel().pp_size > 1:
+                    raise ValueError(
+                        "LoRA path upsert is not supported with pipeline parallelism"
+                    )
+                rank_results = await self.update_lora_adapter_communicator(obj)
+                result = _merge_lora_update_results(rank_results)
+                if result.success:
+                    if reused:
+                        await self.lora_registry.refresh(new_adapter)
+                    else:
+                        await self.lora_registry.register(new_adapter)
+                    self.lora_ref_cache[obj.lora_name] = new_adapter
+                elif (
+                    not reused
+                    and obj.lora_name not in self.lora_registry.get_all_adapters()
+                    and _lora_load_needs_cleanup(rank_results, obj.lora_name)
+                ):
+                    self.pending_lora_unloads[obj.lora_name] = new_adapter.lora_id
+
+                for evicted in await self._evict_lru_over_cap():
+                    del result.loaded_adapters[evicted]
+
+                return result
         except ValueError as e:
             return LoadLoRAAdapterReqOutput(
                 success=False,
