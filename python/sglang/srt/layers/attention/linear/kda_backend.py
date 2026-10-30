@@ -25,6 +25,9 @@ from sglang.srt.layers.attention.linear.utils import (
     build_verify_intermediate_state_indices,
     select_verify_intermediate_state_indices,
 )
+from sglang.srt.layers.attention.mamba.mamba2_metadata import (
+    KDARequestSlotVerifyIndices,
+)
 from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
 from sglang.srt.utils import is_cpu, is_cuda, is_hip, is_npu
 from sglang.srt.utils.common import is_gfx95_supported, rank0_log
@@ -623,6 +626,61 @@ class KDAAttnBackend(MambaAttnBackendBase):
             metadata.fused_accept_state_indices,
             metadata.fused_accept_num_accepted,
         )
+
+    def _request_slot_verify_indices(
+        self,
+        *,
+        forward_batch: ForwardBatch,
+        intermediate_state_cache: torch.Tensor,
+    ) -> KDARequestSlotVerifyIndices:
+        """Build dynamic AFD row mappings once per forward, shared by all layers."""
+        metadata = self.forward_metadata
+        batch_size = metadata.query_start_loc.shape[0] - 1
+        draft_token_num = forward_batch.spec_info.draft_token_num
+        scratch_steps = intermediate_state_cache.shape[1]
+        if draft_token_num > scratch_steps:
+            raise RuntimeError(
+                f"KDA verify needs {draft_token_num} scratch steps, "
+                f"but intermediate_ssm only has {scratch_steps}."
+            )
+        indices = metadata.request_slot_verify_indices
+        if indices is None:
+            cache_indices = metadata.mamba_cache_indices[:batch_size]
+            valid_rows = cache_indices >= 0
+            scratch_rows = select_verify_intermediate_state_indices(
+                self.verify_intermediate_state_indices,
+                forward_batch.req_pool_indices,
+                valid_rows,
+                self.req_to_token_pool.size,
+                use_request_slots=True,
+            )[:batch_size]
+            active_rows = torch.where(
+                valid_rows, scratch_rows, torch.full_like(scratch_rows, -1)
+            ).to(torch.int32)
+            step = torch.arange(
+                draft_token_num, device=cache_indices.device, dtype=torch.int32
+            )
+            indices = KDARequestSlotVerifyIndices(
+                scratch_rows=scratch_rows,
+                state_indices=(
+                    active_rows[:, None] * scratch_steps + step[None, :]
+                ).contiguous(),
+                seed_gather_indices=cache_indices.clamp(min=0).to(torch.int64),
+                seed_scatter_indices=scratch_rows.to(torch.int64),
+                scratch_steps=scratch_steps,
+            )
+            metadata.request_slot_verify_indices = indices
+        else:
+            assert indices.scratch_steps == scratch_steps
+            assert indices.state_indices.shape == (batch_size, draft_token_num)
+        return indices
+
+    def init_forward_metadata_in_graph(self, forward_batch: ForwardBatch):
+        super().init_forward_metadata_in_graph(forward_batch)
+        if self.uses_request_slots_for_verify:
+            # Warmups reuse the capture metadata. Clear the Python cache on
+            # every run so the actual capture includes one device-side build.
+            self.forward_metadata.request_slot_verify_indices = None
 
     def supports_prefill_graph_extend(self) -> bool:
         return (
@@ -1264,13 +1322,25 @@ class KDAAttnBackend(MambaAttnBackendBase):
                 replayssm_beta=replayssm_beta,
             )
         intermediate_conv_window_cache = mamba_cache_params.intermediate_conv_window[0]
-        intermediate_state_indices = select_verify_intermediate_state_indices(
-            self.verify_intermediate_state_indices,
-            forward_batch.req_pool_indices,
-            cache_indices[: query_start_loc.shape[0] - 1] >= 0,
-            self.req_to_token_pool.size,
-            use_request_slots=self.uses_request_slots_for_verify,
-        )
+        request_slot_verify_indices = None
+        if (
+            self.uses_request_slots_for_verify
+            and self.kernel_dispatcher.verify_backend.is_flashinfer()
+            and self.accept_lens_pool is None
+        ):
+            request_slot_verify_indices = self._request_slot_verify_indices(
+                forward_batch=forward_batch,
+                intermediate_state_cache=intermediate_state_cache,
+            )
+            intermediate_state_indices = request_slot_verify_indices.scratch_rows
+        else:
+            intermediate_state_indices = select_verify_intermediate_state_indices(
+                self.verify_intermediate_state_indices,
+                forward_batch.req_pool_indices,
+                cache_indices[: query_start_loc.shape[0] - 1] >= 0,
+                self.req_to_token_pool.size,
+                use_request_slots=self.uses_request_slots_for_verify,
+            )
 
         draft_token_num = forward_batch.spec_info.draft_token_num
         ragged_layout = forward_batch.spec_info.ragged_verify_layout
@@ -1437,6 +1507,11 @@ class KDAAttnBackend(MambaAttnBackendBase):
             retrieve_parent_token=retrieve_parent_token,
             lower_bound=layer.lower_bound,
             **ring_kwargs,
+            **(
+                {"request_slot_verify_indices": request_slot_verify_indices}
+                if request_slot_verify_indices is not None
+                else {}
+            ),
             **(
                 dict(
                     zip(
