@@ -26,6 +26,17 @@ from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 
 
 @dataclass(kw_only=True)
+class KDARequestSlotVerifyIndices:
+    """Layer-independent AFD verify indices, owned by one forward/child."""
+
+    scratch_rows: torch.Tensor
+    state_indices: torch.Tensor
+    seed_gather_indices: torch.Tensor
+    seed_scatter_indices: torch.Tensor
+    scratch_steps: int
+
+
+@dataclass(kw_only=True)
 class ForwardMetadata:
     query_start_loc: torch.Tensor
     mamba_cache_indices: torch.Tensor
@@ -78,6 +89,10 @@ class ForwardMetadata:
     # a cuda-graph capture then holds one build instead of one per layer.
     fused_accept_state_indices: Optional[torch.Tensor] = None
     fused_accept_num_accepted: Optional[torch.Tensor] = None
+
+    # AFD request-slot verify only. Reset before each graph warmup/capture so
+    # capture records the build reading the current request mapping on replay.
+    request_slot_verify_indices: Optional[KDARequestSlotVerifyIndices] = None
 
     has_mamba_track_mask: bool = False
     mamba_track_mask_indices: Optional[torch.Tensor] = None
