@@ -81,7 +81,7 @@ def _make_scheduler(schedule):
     )
     scheduler.process_input_requests = Mock()
     scheduler.disagg_prefill_bootstrap_queue = SimpleNamespace(
-        move_bootstrapped=Mock(return_value=[])
+        move_bootstrapped=Mock(return_value=[]), readiness_pacer=None
     )
     scheduler.disagg_decode_prealloc_queue = SimpleNamespace(
         prefetch_prefill_dp_rank_queries=Mock(), queue=[]
