@@ -11,6 +11,7 @@ import os
 import re
 from array import array
 from collections.abc import Iterable
+from contextlib import contextmanager
 from functools import cached_property
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, List, Optional, Tuple
@@ -19,6 +20,8 @@ import torch
 from torch import nn
 
 from sglang.kernels.ops.attention.fla.fused_norm_gate import FusedRMSNormGated
+from sglang.srt.afd.afd_config import is_afd_attn_moe_scattered
+from sglang.srt.afd.model_adapters import kimi_k3 as kimi_k3_afd
 from sglang.srt.configs.kimi_k3 import KimiK3Config
 from sglang.srt.configs.kimi_linear import KimiLinearConfig
 from sglang.srt.distributed import (
@@ -33,7 +36,7 @@ from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.layers import zero_copy_context
 from sglang.srt.layers.activation import SiluAndMul, SituAndMul
-from sglang.srt.layers.attn_residual import aggregate_stream, get_cw
+from sglang.srt.layers.attn_residual import AttnResidual, aggregate_stream, get_cw
 from sglang.srt.layers.aux_hidden_states import (
     AuxHiddenStateAccumulator,
     AuxHiddenStateList,
@@ -437,6 +440,7 @@ class KimiK3MoE(nn.Module):
         self.num_shared_experts = config.num_shared_experts
         self.layer_idx = layer_idx
         self.alt_stream = alt_stream
+        self._afd_attn = get_moe_a2a_backend().is_afd_attn()
 
         self.use_latent_moe = config.routed_expert_hidden_size is not None
         # Merged front weight ([H, gate_up + E + latent]), built after weight
@@ -469,6 +473,16 @@ class KimiK3MoE(nn.Module):
 
             moe_quant_config = Mxfp4Config(is_checkpoint_mxfp4_serialized=True)
 
+        from sglang.srt.afd.kimi_k3_quant import (
+            install_kimi_k3_afd_expert_loaders,
+            resolve_kimi_k3_afd_routed_quant_config,
+        )
+
+        moe_quant_config = resolve_kimi_k3_afd_routed_quant_config(moe_quant_config)
+        self._afd_fp4_experts = getattr(
+            moe_quant_config, "is_afd_kimi_k3_fp4_expert", False
+        )
+
         # Routed experts (operate in moe_hidden_size space)
         # gate_up_interleaved=False: K3 loads per-expert w1/w3 into non-interleaved layout
         self.experts = get_moe_impl_class(moe_quant_config)(
@@ -491,6 +505,7 @@ class KimiK3MoE(nn.Module):
             ),
             prefix=add_prefix("experts", prefix),
         )
+        install_kimi_k3_afd_expert_loaders(self.experts)
 
         self.topk = TopK(
             top_k=config.num_experts_per_token,
@@ -552,6 +567,7 @@ class KimiK3MoE(nn.Module):
             or _a2a_backend.is_mooncake()
             or _a2a_backend.is_ascend_fuseep()
             or _a2a_backend.is_mori()
+            or (self._afd_attn and is_afd_attn_moe_scattered())
         )
 
         # Defer the trtllm-gen finalize (top-k weighted unpermute) into the
@@ -559,7 +575,8 @@ class KimiK3MoE(nn.Module):
         # so the rank-local latent never materializes. Sizes beyond the push
         # window fall back to the in-op finalize at runtime.
         self._defer_moe_finalize = (
-            get_moe_runner_backend().is_flashinfer_mxfp4()
+            not self._afd_attn
+            and get_moe_runner_backend().is_flashinfer_mxfp4()
             and config.hidden_act == "situ"
         )
 
@@ -571,9 +588,13 @@ class KimiK3MoE(nn.Module):
         shared_tp = requested_shared_tp
         if shared_tp is None and parallel.enable_shared_experts_attn_tp:
             shared_tp = parallel.attn_tp_size
-        if requested_shared_tp is not None and not self._ep_a2a:
+        if self._afd_attn and shared_tp not in (None, 1):
+            raise ValueError("Kimi-K3 AFD requires replicated TP1 shared experts.")
+        if requested_shared_tp is not None and not self._ep_a2a and not self._afd_attn:
             raise ValueError("Independent shared-expert TP requires an EP a2a backend.")
-        self._shared_experts_tp1 = self._ep_a2a and shared_tp in (None, 1)
+        self._shared_experts_tp1 = self._afd_attn or (
+            self._ep_a2a and shared_tp in (None, 1)
+        )
         self._shared_experts_tp_comm = (
             self._ep_a2a and shared_tp is not None and shared_tp > 1
         )
@@ -622,7 +643,8 @@ class KimiK3MoE(nn.Module):
         # add. NPU shared-expert TP can instead overlap the shared collectives
         # with SGLANG_NPU_FINE_GRAINED_MOE_DUAL_STREAM.
         self._sbo_shared_overlap = (
-            self._ep_a2a
+            not self._afd_attn
+            and self._ep_a2a
             and self.shared_experts is not None
             and self.alt_stream is not None
         )
@@ -666,7 +688,8 @@ class KimiK3MoE(nn.Module):
         # shared == 2*NORM_DIM (3584 / 7168). Decided once so the hot path
         # reads a bool.
         self.fuse_ar_norm = (
-            self.routed_expert_norm is not None
+            not self._afd_attn
+            and self.routed_expert_norm is not None
             and self.moe_hidden_size == k3_ar_fusion.NORM_DIM
             and hidden_size == 2 * k3_ar_fusion.NORM_DIM
         )
@@ -697,7 +720,7 @@ class KimiK3MoE(nn.Module):
         cuda graph capture); only plain bf16/fp16 dense weights are merged —
         quantized or mixed-dtype checkpoints keep the unfused path.
         """
-        if not self.use_latent_moe:
+        if self._afd_attn or not self.use_latent_moe:
             return
         # These merged layouts feed CUDA and ROCm fused front kernels. Keeping the
         # regular parameters on other devices avoids a large transient copy
@@ -736,7 +759,9 @@ class KimiK3MoE(nn.Module):
 
     @cached_property
     def _routed_needs_reduce(self):
-        return self.tp_size > 1 and get_moe_a2a_backend().is_none()
+        return (
+            not self._afd_attn and self.tp_size > 1 and get_moe_a2a_backend().is_none()
+        )
 
     @cached_property
     def _eligible_for_fused_front(self) -> bool:
@@ -746,7 +771,8 @@ class KimiK3MoE(nn.Module):
         returns the complete sum — all-reducing it again would multiply by
         tp_size) and a dense shared down weight for the direct out= GEMM."""
         return (
-            self.use_latent_moe
+            not self._afd_attn
+            and self.use_latent_moe
             and self.shared_experts is not None
             and self._front_w is not None
             and not self._front_is_ep_pair
@@ -1455,11 +1481,86 @@ class KimiK3MoE(nn.Module):
         # starts; only `a`'s producer can still be in flight at PDL entry.
         return _add3(out, shared_output, prefix_sum, prefetch_bc=True)
 
+    def _prepare_afd_route(
+        self,
+        hidden_states: torch.Tensor,
+        num_token_non_padded: Optional[torch.Tensor] = None,
+    ):
+        if hidden_states.shape[0] == 0:
+            topk_output = self.topk.empty_topk_output(
+                hidden_states.device, layer_id=self.layer_idx
+            )
+            routed_input = (
+                hidden_states.new_empty((0, self.moe_hidden_size))
+                if self.use_latent_moe
+                else hidden_states
+            )
+            return routed_input, topk_output
+        # Route in H dimensions using the native FP32 gate. AFDAttnMoE keeps
+        # top-k weights unscaled; F returns a complete, scale-final D-vector.
+        router_logits = self.gate(hidden_states)
+        topk_output = self.topk(
+            hidden_states,
+            router_logits,
+            num_token_non_padded=num_token_non_padded,
+        )
+        if not self.use_latent_moe:
+            return hidden_states, topk_output
+        routed_input, _ = self.routed_expert_down_proj(hidden_states)
+        return routed_input, topk_output
+
+    def _finish_afd_output(
+        self,
+        routed: torch.Tensor,
+        shared_output: Optional[torch.Tensor],
+        prefix_sum: Optional[torch.Tensor],
+    ) -> torch.Tensor:
+        # AFD has already combined every expert partition and applied the
+        # routed scale. Normalize only this complete latent sum, before up.
+        # In particular neither a second TP reduction nor a second scale is
+        # valid here, even when A's FFN inputs were gathered across DP.
+        if self.use_latent_moe:
+            if routed.shape[0] == 0:
+                routed = routed.new_empty((0, self.routed_expert_up_proj.output_size))
+            else:
+                routed, _ = self.routed_expert_up_proj(self._latent_norm(routed))
+        if shared_output is not None:
+            routed = routed + shared_output
+        return routed if prefix_sum is None else routed + prefix_sum
+
+    def launch_afd_experts(
+        self,
+        hidden_states: torch.Tensor,
+        *,
+        num_token_non_padded: Optional[torch.Tensor] = None,
+        prefix_sum: Optional[torch.Tensor] = None,
+    ) -> kimi_k3_afd.KimiK3MoEPending:
+        return kimi_k3_afd.launch_experts(
+            self,
+            hidden_states,
+            num_token_non_padded=num_token_non_padded,
+            prefix_sum=prefix_sum,
+        )
+
+    def finish_afd_experts(self, pending: kimi_k3_afd.KimiK3MoEPending) -> torch.Tensor:
+        return kimi_k3_afd.finish_experts(self, pending)
+
+    def _forward_afd(
+        self,
+        hidden_states: torch.Tensor,
+        prefix_sum: Optional[torch.Tensor],
+        num_token_non_padded: Optional[torch.Tensor],
+    ) -> torch.Tensor:
+        return kimi_k3_afd.forward_experts(
+            self, hidden_states, prefix_sum, num_token_non_padded
+        )
+
     def forward(
         self,
         hidden_states: torch.Tensor,
         *,
         prefix_sum: Optional[torch.Tensor] = None,
+        num_token_non_padded: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """A latent MoE, which writes the next stream itself, takes the pending
         prefix_sum: folded into the 3-way JIT tail add when covered, plain adds
@@ -1467,6 +1568,10 @@ class KimiK3MoE(nn.Module):
         residual add to its stage boundary and takes none."""
         num_tokens, hidden_size = hidden_states.shape
         hidden_states = hidden_states.view(-1, hidden_size)
+        if self._afd_attn:
+            return self._forward_afd(
+                hidden_states, prefix_sum, num_token_non_padded
+            ).view(num_tokens, hidden_size)
         if hidden_states.shape[0] > 0 and self._eligible_for_fused_front:
             out = self._forward_fused(hidden_states, prefix_sum=prefix_sum)
         else:
@@ -2365,6 +2470,7 @@ def _shards_moe_rows() -> bool:
         or backend.is_mooncake()
         or backend.is_ascend_fuseep()
         or backend.is_mori()
+        or (backend.is_afd_attn() and is_afd_attn_moe_scattered())
     ) and get_parallel().attn_tp_group.world_size > 1
 
 
@@ -2649,7 +2755,17 @@ class KimiK3DecoderLayer(nn.Module):
         )
         hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
         hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
-        if self._ffn_writes_stream:
+        if self._is_moe_layer and self.mlp._afd_attn:
+            hidden_states = self.mlp(
+                hidden_states,
+                prefix_sum=(
+                    residual_batch.written_residual(forward_batch)
+                    if self._ffn_writes_stream
+                    else None
+                ),
+                num_token_non_padded=forward_batch.moe_num_token_non_padded(),
+            )
+        elif self._ffn_writes_stream:
             hidden_states = self.mlp(
                 hidden_states,
                 prefix_sum=residual_batch.written_residual(forward_batch),
@@ -2657,6 +2773,40 @@ class KimiK3DecoderLayer(nn.Module):
         else:
             hidden_states = self.mlp(hidden_states)
         return self.ffn_boundary.finish(hidden_states, forward_batch)
+
+    def forward_afd_microbatch_launch(
+        self,
+        hidden_states: torch.Tensor,
+        forward_batch: ForwardBatch,
+        zero_allocator: BumpAllocator,
+        capture_gathered: Optional[AuxHiddenStateAccumulator] = None,
+    ) -> kimi_k3_afd.KimiK3MoEPending:
+        hidden_states = self.attn_boundary.prepare(
+            hidden_states, forward_batch, capture_gathered=capture_gathered
+        )
+        hidden_states = self._run_self_attn(
+            hidden_states, forward_batch.positions, forward_batch, zero_allocator
+        )
+        hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
+        hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
+        return self.mlp.launch_afd_experts(
+            hidden_states,
+            num_token_non_padded=forward_batch.moe_num_token_non_padded(),
+            prefix_sum=(
+                residual_batch.written_residual(forward_batch)
+                if self._ffn_writes_stream
+                else None
+            ),
+        )
+
+    def forward_afd_microbatch_finish(
+        self,
+        pending: kimi_k3_afd.KimiK3MoEPending,
+        forward_batch: ForwardBatch,
+    ) -> torch.Tensor:
+        return self.ffn_boundary.finish(
+            self.mlp.finish_afd_experts(pending), forward_batch
+        )
 
 
 class KimiK3LinearModel(nn.Module):
@@ -2698,7 +2848,11 @@ class KimiK3LinearModel(nn.Module):
         #   [1] DeepseekV2AttentionMLA base internals (forwarded; unused by K3)
         #   [2] MLA output-gate GEMM, overlaps the attention core
         # Disable on HIP code path.
-        self.alt_streams = None if _is_hip else [torch.cuda.Stream() for _ in range(3)]
+        self.alt_streams = (
+            None
+            if _is_hip or get_moe_a2a_backend().is_afd_attn()
+            else [torch.cuda.Stream() for _ in range(3)]
+        )
 
         # The attention-residual bank of one forward, which every layer's
         # stage boundaries read.
@@ -2755,6 +2909,34 @@ class KimiK3LinearModel(nn.Module):
             final_read=self._final_read if self.pp_group.is_last_rank else None,
         )
 
+    def _new_attn_bank(self, hidden_states: torch.Tensor) -> Optional[AttnResidual]:
+        """Allocate an independent bank with the same layout as a full forward."""
+        if self.attn_bank is None:
+            return None
+        return AttnResidual(
+            hidden_states, _cdiv(self.end_layer, self.config.attn_res_block_size)
+        )
+
+    @contextmanager
+    def _use_attn_bank(self, bank: Optional[AttnResidual]):
+        """Select a bank for all model boundaries and restore it on exit."""
+        if self.attn_bank is None:
+            yield
+            return
+        previous = self.attn_bank.current
+        self.attn_bank.current = bank
+        try:
+            yield
+        finally:
+            self.attn_bank.current = previous
+
+    def _forward_afd_microbatch(
+        self,
+        hidden_states: torch.Tensor,
+        forward_batch: ForwardBatch,
+    ):
+        return kimi_k3_afd.forward_microbatch(self, hidden_states, forward_batch)
+
     def forward(
         self,
         input_ids: torch.Tensor | None,
@@ -2779,6 +2961,9 @@ class KimiK3LinearModel(nn.Module):
             hidden_states = self.layers[self.start_layer].attn_boundary.from_pp(
                 pp_proxy_tensors, forward_batch
             )
+
+        if getattr(forward_batch, "can_run_afd_microbatch_overlap", False):
+            return self._forward_afd_microbatch(hidden_states, forward_batch)
 
         total_num_layers = self.end_layer - self.start_layer
         device = hidden_states.device
@@ -3061,6 +3246,14 @@ class KimiK3LinearForCausalLM(nn.Module):
         )
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]):
+        from sglang.srt.afd.kimi_k3_quant import map_kimi_k3_afd_routed_weight_name
+
+        afd_fp4_experts = any(
+            getattr(layer.mlp, "_afd_fp4_experts", False)
+            for layer in self.model.layers[
+                self.model.start_layer : self.model.end_layer
+            ]
+        )
         use_full_rank_gate = bool(
             (self.config.linear_attn_config or {}).get("use_full_rank_gate", False)
         )
@@ -3138,6 +3331,8 @@ class KimiK3LinearForCausalLM(nn.Module):
                 _lid = name.split(".layers.")[1].split(".")[0]
                 if _lid.isdigit() and int(_lid) >= num_hidden_layers:
                     continue
+
+            name = map_kimi_k3_afd_routed_weight_name(name, enabled=afd_fp4_experts)
 
             # compressed-tensors MXFP4 stores as weight_packed; Mxfp4MoEMethod uses weight
             # (NPU keeps weight_packed for NPUCompressedTensorsW4A8mxfp4MoE).

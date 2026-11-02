@@ -475,9 +475,14 @@ class DeepGemmRunnerCore(MoeRunnerCore):
             situ_beta = self.config.gemm1_alpha
             situ_linear_beta = self.config.gemm1_clamp_limit
             assert situ_beta is not None and situ_linear_beta is not None
+            # Direct MegaMoE shares its gran-8 interleaved W13 with the staged
+            # runner, so the GEMM output must use the same gate/up layout.
+            use_contig_swizzle = self.use_swizzle and not running_state.get(
+                "deepep_v2_disable_contig_swizzle", False
+            )
             if deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0:
-                # Fused SiTU + per-group fp8 quant over the compacted rows,
-                # then the proven round-up e8m0 cast (mn-major packed layout).
+                # Quantize with power-of-two scales before packing them into
+                # DeepGEMM's mn-major UE8M0 layout.
                 rows = gateup_output.shape[0]
                 half_n = N // 2
                 kg = half_n // scale_block_size
@@ -499,6 +504,7 @@ class DeepGemmRunnerCore(MoeRunnerCore):
                     situ_linear_beta,
                     GROUP=scale_block_size,
                     KG_POW2=triton.next_power_of_2(kg),
+                    SWIZZLE=use_contig_swizzle,
                     num_warps=8,
                 )
                 del gateup_output
@@ -510,8 +516,10 @@ class DeepGemmRunnerCore(MoeRunnerCore):
                     sglang_per_token_group_quant_fp8,
                 )
 
-                gate = gateup_output[:, : N // 2].float()
-                up = gateup_output[:, N // 2 :].float()
+                gate, up = _split_situ_gate_up(
+                    gateup_output, swizzle=use_contig_swizzle
+                )
+                gate, up = gate.float(), up.float()
                 gate = situ_beta * torch.tanh(gate / situ_beta) * torch.sigmoid(gate)
                 up = situ_linear_beta * torch.tanh(up / situ_linear_beta)
                 down_input = (gate * up).to(torch.bfloat16)
@@ -838,6 +846,7 @@ class DeepGemmRunnerCore(MoeRunnerCore):
                 topk=self.config.top_k,
                 beta=self.config.gemm1_alpha,
                 linear_beta=self.config.gemm1_clamp_limit,
+                swizzle=self.use_swizzle,
             )
         else:
             topk_ids_rs = running_state.get("topk_ids")
@@ -1557,6 +1566,7 @@ def _varlen_deep_gemm_situ_mul_quant(
     topk: int,
     beta: float,
     linear_beta: float,
+    swizzle: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Fused SiTU activation + per-group fp8 quant via CUDA JIT kernel."""
     from sglang.kernels.ops.moe import situ_and_mul_masked_post_quant
@@ -1589,6 +1599,7 @@ def _varlen_deep_gemm_situ_mul_quant(
         scale_ue8m0=packed_ue8m0,
         topk=topk,
         transposed=packed_ue8m0,
+        swizzle=swizzle,
     )
 
     if packed_ue8m0:
@@ -1710,9 +1721,24 @@ def _varlen_deep_gemm_silu_mul_quant(
     )
 
 
+def _split_situ_gate_up(
+    gateup_output: torch.Tensor, *, swizzle: bool
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Return logical gate/up values from the shared MegaMoE L1 layout."""
+    if not swizzle:
+        return gateup_output.chunk(2, dim=-1)
+    half_n = gateup_output.shape[-1] // 2
+    interleaved = gateup_output.reshape(*gateup_output.shape[:-1], half_n // 8, 2, 8)
+    shape = (*gateup_output.shape[:-1], half_n)
+    return (
+        interleaved[..., 0, :].reshape(shape),
+        interleaved[..., 1, :].reshape(shape),
+    )
+
+
 @triton.jit
 def _situ_mul_quant_contig_kernel(
-    g_ptr,  # [rows, 2N] bf16, non-interleaved [gate; up] halves
+    g_ptr,  # [rows, 2N] bf16, halves or gran-8 interleaved gate/up
     q_ptr,  # [rows, N] fp8 out
     s_ptr,  # [rows, KG] fp32 scales out
     N,
@@ -1721,24 +1747,34 @@ def _situ_mul_quant_contig_kernel(
     situ_linear_beta,
     GROUP: tl.constexpr,
     KG_POW2: tl.constexpr,
+    SWIZZLE: tl.constexpr = False,
 ):
     row = tl.program_id(0).to(tl.int64)
     rows2d = tl.arange(0, KG_POW2)[:, None]
     cols = tl.arange(0, GROUP)[None, :]
     offs = rows2d * GROUP + cols
     mask = rows2d < KG
-    gate = tl.load(g_ptr + row * 2 * N + offs, mask=mask, other=0.0).to(tl.float32)
-    up = tl.load(g_ptr + row * 2 * N + N + offs, mask=mask, other=0.0).to(tl.float32)
+    if SWIZZLE:
+        gate_offs = offs // 8 * 16 + offs % 8
+        up_offs = gate_offs + 8
+    else:
+        gate_offs = offs
+        up_offs = N + offs
+    gate = tl.load(g_ptr + row * 2 * N + gate_offs, mask=mask, other=0.0).to(tl.float32)
+    up = tl.load(g_ptr + row * 2 * N + up_offs, mask=mask, other=0.0).to(tl.float32)
     # tanh(x) == 2*sigmoid(2x) - 1 (avoids a libdevice dependency)
     gate_t = 2.0 * tl.sigmoid(2.0 * gate / situ_beta) - 1.0
     gate = situ_beta * gate_t * tl.sigmoid(gate)
     up_t = 2.0 * tl.sigmoid(2.0 * up / situ_linear_beta) - 1.0
     y = gate * situ_linear_beta * up_t
     amax = tl.clamp(tl.max(tl.abs(y), axis=1), min=1e-10, max=float("inf"))
-    q = (y * (448.0 / amax)[:, None]).to(tl.float8e4nv)
+    # The caller packs these scales as UE8M0. Round before quantizing the
+    # values as well; rounding only the stored scale changes dequantized y.
+    scale = tl.exp2(tl.ceil(tl.log2(amax / 448.0)))
+    q = (y / scale[:, None]).to(tl.float8e4nv)
     tl.store(q_ptr + row * N + offs, q, mask=mask)
     srow = tl.arange(0, KG_POW2)
-    tl.store(s_ptr + row * KG + srow, amax / 448.0, mask=srow < KG)
+    tl.store(s_ptr + row * KG + srow, scale, mask=srow < KG)
 
 
 def _apply_swiglu_limit(

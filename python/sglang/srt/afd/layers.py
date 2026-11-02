@@ -202,6 +202,10 @@ class AFDAttnMoE(nn.Module):
         routed_scaling_factor: Optional[float] = None,
         is_gated: bool = True,
         swiglu_limit: Optional[float] = None,
+        gemm1_alpha: Optional[float] = None,
+        gemm1_beta: Optional[float] = None,
+        gemm1_clamp_limit: Optional[float] = None,
+        gate_up_interleaved: bool = True,
         **kwargs,
     ):
         super().__init__()
@@ -226,6 +230,10 @@ class AFDAttnMoE(nn.Module):
             activation=activation,
             is_gated=is_gated,
             swiglu_limit=swiglu_limit,
+            gemm1_alpha=gemm1_alpha,
+            gemm1_beta=gemm1_beta,
+            gemm1_clamp_limit=gemm1_clamp_limit,
+            gate_up_interleaved=gate_up_interleaved,
             inplace=False,
             routed_scaling_factor=routed_scaling_factor,
         )

@@ -45,6 +45,8 @@ _AFD_MICROBATCH_OVERLAP_SUPPORTED_MODEL_ARCHS = frozenset(
         "DeepseekV4ForCausalLM",
         "GlmMoeDsaForCausalLM",
         "Glm5NextForConditionalGeneration",
+        "KimiK3ForConditionalGeneration",
+        "KimiK3LinearForCausalLM",
         "Qwen3MoeForCausalLM",
         "Qwen3_5MoeForCausalLM",
         "Qwen3_5MoeForConditionalGeneration",

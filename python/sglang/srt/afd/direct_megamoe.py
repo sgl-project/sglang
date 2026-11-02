@@ -47,6 +47,44 @@ def get_direct_megamoe_version() -> str:
         ) from exc
 
 
+def _resolve_expert_activation(
+    layers: Sequence[AFDMoELayer], *, use_nvfp4: bool, component: Any
+) -> str:
+    """Validate the model's activation before creating the M2N process group."""
+    configs = [layer.experts.moe_runner_config for layer in layers]
+    activations = {config.activation for config in configs}
+    if len(activations) != 1 or any(not config.is_gated for config in configs):
+        raise RuntimeError(
+            "AFD Direct MegaMoE requires one gated activation across all layers"
+        )
+    activation = activations.pop()
+    if activation == "silu":
+        return "swiglu"
+    if activation != "situ":
+        raise RuntimeError(
+            f"AFD Direct MegaMoE does not support activation={activation!r}"
+        )
+    if use_nvfp4:
+        raise RuntimeError("AFD Direct MegaMoE SiTU does not support NVFP4")
+    for config in configs:
+        if (
+            config.gemm1_alpha != 4.0
+            or config.gemm1_clamp_limit != 25.0
+            or config.gemm1_beta is not None
+            or config.swiglu_limit is not None
+        ):
+            raise RuntimeError(
+                "AFD Direct MegaMoE SiTU requires beta=4, linear_beta=25 "
+                "and no SwiGLU clamp or additive beta"
+            )
+    if "situ" not in getattr(component, "SUPPORTED_ACTIVATIONS", ()):
+        raise RuntimeError(
+            "AFD Direct MegaMoE SiTU requires rebuilding and installing "
+            "sgl-deep-gemm with M2N SiTU support"
+        )
+    return "situ"
+
+
 def prepare_nvfp4_megamoe_weights(experts: torch.nn.Module) -> None:
     from deep_gemm.mega import transform_weights_for_mega_moe
     from deep_gemm.utils import transform_ue4m3_sf_into_required_layout
@@ -133,12 +171,9 @@ class AFDDirectMegaMoEAdapter:
             raise RuntimeError(
                 "AFD Direct MegaMoE requires shared experts to remain on attn ranks"
             )
-        if any(
-            layer.experts.moe_runner_config.activation != "silu"
-            or not layer.experts.moe_runner_config.is_gated
-            for layer in layers
-        ):
-            raise RuntimeError("AFD Direct MegaMoE requires SwiGLU experts")
+        self._activation = _resolve_expert_activation(
+            layers, use_nvfp4=bool(nvfp4_input_scales), component=component
+        )
 
         self._role = comm.config.role
         self._layers = tuple(layers)
@@ -415,6 +450,11 @@ class AFDDirectMegaMoEAdapter:
         if self._role is not AFDRole.FFN:
             raise RuntimeError("AFD Direct MegaMoE EG requires an ffn rank")
         assert self._weight_descs is not None
+        # Preserve the SwiGLU call ABI for existing component wheels. SiTU is
+        # capability-checked before the M2N process group is created.
+        activation_kwargs = (
+            {"activation": self._activation} if self._activation == "situ" else {}
+        )
         self._component.mega_moe_m2n_eg(
             self._weight_descs,
             self._buffers[: len(wire_capacities)],
@@ -427,6 +467,7 @@ class AFDDirectMegaMoEAdapter:
             l1_alphas=self._l1_alphas,
             l2_alphas=self._l2_alphas,
             l2_act_scales=self._l2_act_scales,
+            **activation_kwargs,
         )
 
 

@@ -191,6 +191,11 @@ def build_local_handshake_info(
                 "num_fused_shared_experts": layer.num_fused_shared_experts,
                 "routed_scaling_factor": layer.routed_scaling_factor,
                 "swiglu_limit": layer.experts.moe_runner_config.swiglu_limit,
+                "activation": layer.experts.moe_runner_config.activation,
+                "is_gated": layer.experts.moe_runner_config.is_gated,
+                "gemm1_alpha": layer.experts.moe_runner_config.gemm1_alpha,
+                "gemm1_beta": layer.experts.moe_runner_config.gemm1_beta,
+                "gemm1_clamp_limit": layer.experts.moe_runner_config.gemm1_clamp_limit,
             }
             for layer in moe_layers
         ],
