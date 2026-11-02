@@ -531,8 +531,9 @@ class KimiK3MoE(nn.Module):
                         or get_moe_runner_backend().is_flashinfer_trtllm()
                     )
                 )
-                # mega pre-dispatch consumes raw topk_ids/topk_weights
+                # These dispatchers consume precomputed topk_ids/topk_weights.
                 or get_moe_a2a_backend().is_megamoe()
+                or self._afd_attn
                 else None
             ),
         )
@@ -720,7 +721,7 @@ class KimiK3MoE(nn.Module):
         cuda graph capture); only plain bf16/fp16 dense weights are merged —
         quantized or mixed-dtype checkpoints keep the unfused path.
         """
-        if self._afd_attn or not self.use_latent_moe:
+        if not self.use_latent_moe:
             return
         # These merged layouts feed CUDA and ROCm fused front kernels. Keeping the
         # regular parameters on other devices avoids a large transient copy
@@ -911,10 +912,8 @@ class KimiK3MoE(nn.Module):
             return False
         if self.gate.e_score_correction_bias is None:
             return False
-        # K3 calls self.topk() without a padding mask or EPLB dispatch info, so
-        # select_experts' post-processing collapses to the capture hook and the
-        # recorder -- both of which build_precomputed_topk_output runs. Bail out
-        # if that ever stops holding rather than silently dropping the remap.
+        # The precomputed-output builder handles padding, capture and recording.
+        # Other routing transformations still require the native TopK path.
         if not precomputed_topk_postprocess_is_noop(cfg):
             return False
         if get_exec().deterministic.enable_deterministic_inference:
@@ -939,7 +938,11 @@ class KimiK3MoE(nn.Module):
             and self._routing_contract_ok
         )
 
-    def _ep_front(self, hidden_states: torch.Tensor):
+    def _ep_front(
+        self,
+        hidden_states: torch.Tensor,
+        num_token_non_padded: Optional[torch.Tensor] = None,
+    ):
         """Merged front: returns ``(topk_output, routed_input)``, or None when the
         shape is not covered and the caller should run the unmerged path."""
         if not self._ep_front_eligible:
@@ -978,9 +981,18 @@ class KimiK3MoE(nn.Module):
                 self.layer_idx,
                 hidden_states.shape[0],
             )
-        return build_precomputed_topk_output(w, i, cfg, self.layer_idx), routed
+        return (
+            build_precomputed_topk_output(
+                w, i, cfg, self.layer_idx, num_token_non_padded
+            ),
+            routed,
+        )
 
-    def _ep_front_overlap(self, hidden_states: torch.Tensor):
+    def _ep_front_overlap(
+        self,
+        hidden_states: torch.Tensor,
+        num_token_non_padded: Optional[torch.Tensor] = None,
+    ):
         """Overlap the exact fp32 gate+top-k with the latent down projection.
 
         The side stream is joined before returning. It is then free for the
@@ -1004,7 +1016,11 @@ class KimiK3MoE(nn.Module):
         self.alt_stream.wait_stream(current_stream)
         with torch.cuda.stream(self.alt_stream):
             router_logits = self.gate(hidden_states)
-            topk_output = self.topk(hidden_states, router_logits)
+            topk_output = self.topk(
+                hidden_states,
+                router_logits,
+                num_token_non_padded=num_token_non_padded,
+            )
 
         routed_input, _ = self.routed_expert_down_proj(hidden_states)
         current_stream.wait_stream(self.alt_stream)
@@ -1496,6 +1512,12 @@ class KimiK3MoE(nn.Module):
                 else hidden_states
             )
             return routed_input, topk_output
+        front = self._ep_front(hidden_states, num_token_non_padded)
+        if front is None and not is_in_breakable_cuda_graph():
+            front = self._ep_front_overlap(hidden_states, num_token_non_padded)
+        if front is not None:
+            topk_output, routed_input = front
+            return routed_input, topk_output
         # Route in H dimensions using the native FP32 gate. AFDAttnMoE keeps
         # top-k weights unscaled; F returns a complete, scale-final D-vector.
         router_logits = self.gate(hidden_states)
@@ -1525,7 +1547,7 @@ class KimiK3MoE(nn.Module):
             else:
                 routed, _ = self.routed_expert_up_proj(self._latent_norm(routed))
         if shared_output is not None:
-            routed = routed + shared_output
+            return _add3(routed, shared_output, prefix_sum)
         return routed if prefix_sum is None else routed + prefix_sum
 
     def launch_afd_experts(
@@ -1550,15 +1572,17 @@ class KimiK3MoE(nn.Module):
         hidden_states: torch.Tensor,
         prefix_sum: Optional[torch.Tensor],
         num_token_non_padded: Optional[torch.Tensor],
+        forward_batch: Optional[ForwardBatch],
     ) -> torch.Tensor:
         return kimi_k3_afd.forward_experts(
-            self, hidden_states, prefix_sum, num_token_non_padded
+            self, hidden_states, prefix_sum, num_token_non_padded, forward_batch
         )
 
     def forward(
         self,
         hidden_states: torch.Tensor,
         *,
+        forward_batch: Optional[ForwardBatch] = None,
         prefix_sum: Optional[torch.Tensor] = None,
         num_token_non_padded: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
@@ -1570,7 +1594,7 @@ class KimiK3MoE(nn.Module):
         hidden_states = hidden_states.view(-1, hidden_size)
         if self._afd_attn:
             return self._forward_afd(
-                hidden_states, prefix_sum, num_token_non_padded
+                hidden_states, prefix_sum, num_token_non_padded, forward_batch
             ).view(num_tokens, hidden_size)
         if hidden_states.shape[0] > 0 and self._eligible_for_fused_front:
             out = self._forward_fused(hidden_states, prefix_sum=prefix_sum)
@@ -2120,6 +2144,10 @@ class KimiK3DeltaAttention(nn.Module):
                 if (
                     self._bfa_alt_stream is not None
                     and get_is_capture_mode()
+                    and not (
+                        get_moe_a2a_backend().is_afd_attn()
+                        and is_in_breakable_cuda_graph()
+                    )
                     and 0 < hidden_states.shape[0] <= self._bfa_bs_limit
                 ):
                     # Fork before both branches; capture the main projection
@@ -2758,6 +2786,7 @@ class KimiK3DecoderLayer(nn.Module):
         if self._is_moe_layer and self.mlp._afd_attn:
             hidden_states = self.mlp(
                 hidden_states,
+                forward_batch=forward_batch,
                 prefix_sum=(
                     residual_batch.written_residual(forward_batch)
                     if self._ffn_writes_stream
@@ -2848,11 +2877,7 @@ class KimiK3LinearModel(nn.Module):
         #   [1] DeepseekV2AttentionMLA base internals (forwarded; unused by K3)
         #   [2] MLA output-gate GEMM, overlaps the attention core
         # Disable on HIP code path.
-        self.alt_streams = (
-            None
-            if _is_hip or get_moe_a2a_backend().is_afd_attn()
-            else [torch.cuda.Stream() for _ in range(3)]
-        )
+        self.alt_streams = None if _is_hip else [torch.cuda.Stream() for _ in range(3)]
 
         # The attention-residual bank of one forward, which every layer's
         # stage boundaries read.

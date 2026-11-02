@@ -13,10 +13,10 @@ from sglang.srt.afd.afd_config import is_afd_attn_moe_scattered
 from sglang.srt.afd.layers import AFDDispatchHandle, afd_shared_expert_sm_budget
 from sglang.srt.layers.aux_hidden_states import AuxHiddenStateList, AuxHiddenStatePacker
 from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
+from sglang.srt.layers.logits_processor import get_in_autotune_dummy_run
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context import (
     is_in_breakable_cuda_graph,
 )
-from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
 from sglang.srt.runtime_context import get_disagg, get_parallel, get_platform
 from sglang.srt.utils.common import BumpAllocator
 
@@ -69,52 +69,49 @@ def _shared_expert_batch_scope(layer, child, num_microbatches):
 
 
 @contextmanager
-def _projection_stream(model, layer, hidden_states, child, child_index):
-    """Reuse native projection fork/join within one AFD child's attention."""
-    platform = get_platform()
-    limit = 128 if platform.is_blackwell else 64
-    if not (
-        platform.is_cuda
-        and hidden_states.device.type == "cuda"
-        and child.forward_mode.is_decode()
-        and get_is_capture_mode()
-        and not is_in_breakable_cuda_graph()
-        and 0 < hidden_states.shape[0] <= limit
-    ):
+def _child_streams(model, layer, hidden_states, child_index):
+    """Keep native attention and MoE fork/join streams local to each child."""
+    if not get_platform().is_cuda or hidden_states.device.type != "cuda":
         yield
         return
 
     attn = layer.self_attn
     if hasattr(attn, "_bfa_alt_stream"):
-        stream_attr, limit_attr = "_bfa_alt_stream", "_bfa_bs_limit"
+        stream_attr = "_bfa_alt_stream"
     elif hasattr(attn, "_gate_alt_stream"):
-        stream_attr, limit_attr = "_gate_alt_stream", "_gate_bs_limit"
+        stream_attr = "_gate_alt_stream"
     else:
-        yield
-        return
+        stream_attr = None
 
-    streams = getattr(model, "_afd_projection_streams", None)
+    streams = getattr(model, "_afd_child_streams", None)
     key = (hidden_states.device, child_index)
-    stream = None if streams is None else streams.get(key)
-    if stream is None:
+    child_streams = None if streams is None else streams.get(key)
+    if child_streams is None:
         # Full-graph warmup runs in model capture mode before actual capture.
         if torch.cuda.is_current_stream_capturing():
-            raise RuntimeError("K3 AFD projection stream was not initialized in warmup")
-        stream = torch.cuda.Stream(device=hidden_states.device)
+            raise RuntimeError("K3 AFD child streams were not initialized in warmup")
+        child_streams = tuple(
+            torch.cuda.Stream(device=hidden_states.device) for _ in range(2)
+        )
         if streams is None:
-            model._afd_projection_streams = streams = {}
-        streams[key] = stream
+            model._afd_child_streams = streams = {}
+        streams[key] = child_streams
 
-    previous = getattr(attn, stream_attr), getattr(attn, limit_attr)
-    setattr(attn, stream_attr, stream)
-    setattr(attn, limit_attr, limit)
+    if stream_attr is not None:
+        previous_projection = getattr(attn, stream_attr)
+        setattr(attn, stream_attr, child_streams[0])
+    if layer._is_moe_layer:
+        previous_moe = layer.mlp.alt_stream
+        layer.mlp.alt_stream = child_streams[1]
     try:
-        # Native attention joins before returning; its next side-stream use
+        # Native operations join before returning; their next side-stream use
         # waits on current again, protecting side-allocated output lifetimes.
         yield
     finally:
-        setattr(attn, stream_attr, previous[0])
-        setattr(attn, limit_attr, previous[1])
+        if stream_attr is not None:
+            setattr(attn, stream_attr, previous_projection)
+        if layer._is_moe_layer:
+            layer.mlp.alt_stream = previous_moe
 
 
 def launch_experts(
@@ -174,7 +171,26 @@ def forward_experts(
     hidden_states: torch.Tensor,
     prefix_sum: Optional[torch.Tensor],
     num_token_non_padded: Optional[torch.Tensor],
+    forward_batch: Optional[ForwardBatch],
 ) -> torch.Tensor:
+    if (
+        forward_batch is not None
+        and (
+            forward_batch.forward_mode.is_decode()
+            or forward_batch.forward_mode.is_target_verify()
+        )
+        and hidden_states.shape[0] > 0
+        and not get_in_autotune_dummy_run()
+    ):
+        return finish_experts(
+            moe,
+            launch_experts(
+                moe,
+                hidden_states,
+                num_token_non_padded=num_token_non_padded,
+                prefix_sum=prefix_sum,
+            ),
+        )
     routed_input, topk_output = moe._prepare_afd_route(
         hidden_states, num_token_non_padded
     )
@@ -236,7 +252,7 @@ def forward_microbatch(
     def forward_child_layer(layer, child, hidden, child_index):
         with (
             model._use_attn_bank(child_banks[child_index]),
-            _projection_stream(model, layer, hidden, child, child_index),
+            _child_streams(model, layer, hidden, child_index),
         ):
             hidden = layer(
                 positions=child.positions,
@@ -250,7 +266,7 @@ def forward_microbatch(
     def launch_child_layer(layer, child, hidden, child_index):
         with (
             model._use_attn_bank(child_banks[child_index]),
-            _projection_stream(model, layer, hidden, child, child_index),
+            _child_streams(model, layer, hidden, child_index),
             _shared_expert_batch_scope(layer, child, len(children)),
         ):
             return layer.forward_afd_microbatch_launch(
