@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional
 
 import torch
@@ -12,14 +13,25 @@ from sglang.srt.afd.microbatch_overlap import (
     run_afd_microbatch_wavefront,
     split_afd_residual_stream,
 )
+from sglang.srt.afd.model_adapters.deepseek import (
+    DeepseekAFDMoEPending,
+    run_afd_shared_experts_after_launch,
+)
 from sglang.srt.layers.aux_hidden_states import AuxHiddenStateList
 from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
-from sglang.srt.models.deepseek_v2 import run_afd_shared_experts_after_launch
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
     from sglang.srt.models.glm5_next import Glm5NextModel
     from sglang.srt.utils.common import BumpAllocator
+
+
+@dataclass(frozen=True)
+class _Glm5NextAFDLayerPending:
+    moe: DeepseekAFDMoEPending
+    topk_indices: Optional[torch.Tensor]
+    h_res: Optional[torch.Tensor]
+    h_post: Optional[torch.Tensor]
 
 
 def model_forward_afd_microbatch(
