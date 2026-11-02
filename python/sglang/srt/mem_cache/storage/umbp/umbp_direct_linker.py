@@ -6,7 +6,7 @@ import threading
 from collections import defaultdict
 from dataclasses import dataclass
 from queue import Empty, Queue
-from typing import Any, Callable
+from typing import Any, Callable, Optional
 
 import numpy as np
 import torch
@@ -21,6 +21,7 @@ from sglang.srt.mem_cache.hicache_storage import (
 from sglang.srt.mem_cache.hybrid_cache.linker_pool_assembler import (
     resolve_hybrid_device_pool_group,
 )
+from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.unified_cache.unified_cache_linker import (
     LayerWiseLoadCounter,
     TransferReady,
@@ -137,7 +138,7 @@ class UMBPDirectLinker(UnifiedCacheLinker):
         server_args,
         params: CacheInitParams,
         *,
-        components,
+        cache,
         extra_config=None,
         _storage=None,
         forward_stream=None,
@@ -177,7 +178,7 @@ class UMBPDirectLinker(UnifiedCacheLinker):
             kvcache=kvcache,
             page_size=self.page_size,
             params=params,
-            components=components,
+            components=set(cache.components),
         )
         rank_replicated = self.pool_group.rank_replicated
         self.pools = self.pool_group.entry_map
@@ -443,7 +444,13 @@ class UMBPDirectLinker(UnifiedCacheLinker):
             ]
         raise ValueError(f"Unsupported pool hit policy: {transfer.hit_policy}")
 
-    def lookup(self, rid: str, transfers: list[PoolTransfer]) -> list[int]:
+    def lookup(
+        self,
+        rid: str,
+        transfers: list[PoolTransfer],
+        key: Optional[RadixKey] = None,
+        device_hit_len: Optional[int] = None,
+    ) -> list[int]:
         expanded = self.pool_group.resolve_transfers(transfers)
         if not expanded:
             return []
@@ -474,7 +481,7 @@ class UMBPDirectLinker(UnifiedCacheLinker):
             )
         return valid_pages
 
-    def prefetch(self, transfers: list[PoolTransfer]) -> None:
+    def prefetch(self, rid: str, transfers: list[PoolTransfer]) -> None:
         return None
 
     def load(self, rid: str, transfers: list[PoolTransfer]) -> bool:
@@ -815,7 +822,10 @@ class UMBPDirectLinker(UnifiedCacheLinker):
         ]
 
     def offload(
-        self, transfers: list[PoolTransfer], session_id: str | None = None
+        self,
+        node_id: int,
+        transfers: list[PoolTransfer],
+        session_id: str | None = None,
     ) -> bool:
         expanded = self.pool_group.resolve_transfers(transfers, allow_partial=True)
         if not expanded:

@@ -32,13 +32,13 @@ _PLUGIN = """
 from sglang.srt.mem_cache.unified_cache.unified_cache_linker import UnifiedCacheLinker
 
 class ExternalLinker(UnifiedCacheLinker):
-    def __init__(self, server_args, params, *, components, extra_config, forward_stream):
-        self.args = (server_args, params, components, extra_config)
+    def __init__(self, server_args, params, *, cache, extra_config, forward_stream):
+        self.args = (server_args, params, cache, extra_config)
         self.layer_done_counter = object()
         self.forward_stream = forward_stream
         self.pools = {}
 
-    def noop(self, *args):
+    def noop(self, *args, **kwargs):
         pass
 
     lookup = load = start_layer_wise_loading = cancel_queued_load = noop
@@ -168,6 +168,7 @@ class TestExternalLinkerConfig(unittest.TestCase):
 
 class TestExternalLinkerFactory(unittest.TestCase):
     def setUp(self):
+        self.cache = Mock(components={"full"})
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         Path(directory.name, "test_external_linker_plugin.py").write_text(_PLUGIN)
@@ -184,16 +185,19 @@ class TestExternalLinkerFactory(unittest.TestCase):
             unified_cache_external_linker_config={**_CONFIG, **config},
         ):
             return _create_startup_linker(
-                "args", "params", components={"full"}, forward_stream=forward_stream
+                "args",
+                "params",
+                cache=self.cache,
+                forward_stream=forward_stream,
             )
 
     def test_passes_forward_stream_to_plugin(self):
-        """Legacy layer-wise plugins remain usable without a prefetch override."""
+        """Layer-wise plugins use the default load mode."""
         stream = object()
         linker = self._create(forward_stream=stream)
         self.assertIs(linker.forward_stream, stream)
         self.assertEqual(linker.load_mode, "layer_wise")
-        self.assertIsNone(linker.prefetch([]))
+        self.assertIsNone(linker.prefetch("rid", []))
 
     def test_loads_unregistered_module_and_copies_extra_config(self):
         linker = self._create(
@@ -204,7 +208,8 @@ class TestExternalLinkerFactory(unittest.TestCase):
         self.assertEqual(linker.load_mode, "prefetch")
         self.assertEqual(linker.prefetch_policy, "wait_complete")
         self.assertTrue(linker.prefetch_async_lookup)
-        self.assertEqual(linker.args[:3], ("args", "params", {"full"}))
+        self.assertEqual(linker.args[:2], ("args", "params"))
+        self.assertIs(linker.args[2], self.cache)
         self.assertEqual(linker.args[3], _CONFIG["linker_extra_config"])
         linker.args[3]["nested"]["directory"] = "changed"
         self.assertEqual(
@@ -239,7 +244,7 @@ class TestExternalLinkerFactory(unittest.TestCase):
             ),
             self.assertRaisesRegex(ValueError, "must be a JSON object"),
         ):
-            _create_startup_linker("args", "params", components={"full"})
+            _create_startup_linker("args", "params", cache=self.cache)
 
 
 class TestBuiltinLinkerConfig(unittest.TestCase):
@@ -252,7 +257,7 @@ class TestBuiltinLinkerConfig(unittest.TestCase):
             UMBPDirectLinker(
                 Mock(),
                 Mock(),
-                components={"full"},
+                cache=Mock(components={"full"}),
                 extra_config={"load_mode": "prefetch"},
             )
 
