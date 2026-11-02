@@ -1653,6 +1653,12 @@
                     "pages": [
                       "cookbook/autoregressive/Zyphra/Zaya1.5"
                     ]
+                  },
+                  {
+                    "group": "StartLux",
+                    "pages": [
+                      "cookbook/autoregressive/StartLux/StartLux-Decision-v1.1-27B-AutoThink"
+                    ]
                   }
                 ]
               },
