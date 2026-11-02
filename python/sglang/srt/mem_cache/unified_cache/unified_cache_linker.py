@@ -75,7 +75,7 @@ device_module = get_device_module()
 
 # Legal terminal pages for a single source, or (covered, terminal) rows per source.
 PrefetchLookupResult = list[int] | tuple[list[int], ...]
-PrefetchSubmitFn = Callable[[list[PoolTransfer]], Future[bool] | None]
+PrefetchSubmitFn = Callable[[str, list[PoolTransfer]], Future[bool] | None]
 
 # The token and state components the linker stores, besides the tree's window
 # slots (which it finds by family, whatever ids the tree gives them).
@@ -214,7 +214,7 @@ class UnifiedCacheLinker(ABC):
     """External KV store reached directly from the device pools.
 
     Out-of-tree linkers are constructed per worker as
-    ``Linker(server_args, params, components=..., extra_config=..., forward_stream=...)``.
+    ``Linker(server_args, params, cache=..., extra_config=..., forward_stream=...)``.
     Store ``forward_stream`` and use ``record_transfer_ready()`` to gate loads
     and offloads. ``layer_done_counter`` provides ``set_consumer(index)`` and
     ``wait_until(layer)``. Report completion only after device copies finish.
@@ -256,7 +256,7 @@ class UnifiedCacheLinker(ABC):
             self.layer_done_counter, min(self.pools[PoolName.DRAFT].layer_mapping)
         )
 
-    def prefetch(self, transfers: list[PoolTransfer]) -> Future[bool] | None:
+    def prefetch(self, rid: str, transfers: list[PoolTransfer]) -> Future[bool] | None:
         """Read all layers; the future completes after all device writes stop."""
         return None
 
@@ -271,6 +271,7 @@ class UnifiedCacheLinker(ABC):
 
         Return ``None`` to use the standard single-source path, or ``(pages, submit)``
         where ``pages == 0`` skips prefetch.
+        The wrapper calls ``submit(rid, transfers)`` once the device slots are ready.
 
         Contract for overrides:
         - Even when ``submit_lookup()`` normally returns a tuple, ``result`` falls
@@ -291,6 +292,8 @@ class UnifiedCacheLinker(ABC):
         self,
         rid: str,
         transfers: list[PoolTransfer],
+        key: Optional[RadixKey] = None,
+        device_hit_len: Optional[int] = None,
         peer_hint: Optional[str] = None,
     ) -> Future[PrefetchLookupResult] | None:
         """Submit a non-blocking lookup."""
@@ -302,7 +305,7 @@ class UnifiedCacheLinker(ABC):
             type(self).__name__,
         )
         future = Future()
-        future.set_result(self.lookup(rid, transfers))
+        future.set_result(self.lookup(rid, transfers, key, device_hit_len))
         return future
 
     def pinned_slots(self, pool: PoolName) -> int:
@@ -310,8 +313,18 @@ class UnifiedCacheLinker(ABC):
         return 0
 
     @abstractmethod
-    def lookup(self, rid: str, transfers: list[PoolTransfer]) -> list[int]:
+    def lookup(
+        self,
+        rid: str,
+        transfers: list[PoolTransfer],
+        key: Optional[RadixKey] = None,
+        device_hit_len: Optional[int] = None,
+    ) -> list[int]:
         """Return every prefix length (in pages) that is fully restorable.
+
+        ``key`` is the full radix prefix and ``device_hit_len`` is its resident
+        token count, with ``0`` representing an empty resident prefix. Hash-based
+        backends can use the keys in ``transfers``.
 
         A length is included only when *all* pools satisfy their hit policy at
         that exact boundary (contiguous prefix pools, plus each trailing-window
@@ -329,9 +342,16 @@ class UnifiedCacheLinker(ABC):
     uniform_attn_keys: bool = False
 
     def lookup_many(
-        self, requests: Sequence[tuple[str, list[PoolTransfer]]]
+        self,
+        requests: Sequence[
+            tuple[str, list[PoolTransfer], Optional[RadixKey], Optional[int]]
+        ],
     ) -> list[list[int]]:
-        return [self.lookup(rid, transfers) for rid, transfers in requests]
+        """Look up each request with the same arguments as :meth:`lookup`."""
+        return [
+            self.lookup(rid, transfers, key, device_hit_len)
+            for rid, transfers, key, device_hit_len in requests
+        ]
 
     def lookup_coverage(
         self,
@@ -346,9 +366,8 @@ class UnifiedCacheLinker(ABC):
         tiered linker can fill a prefix from a faster tier (e.g. peer L1) and
         stitch a contiguous suffix from this tier even when page 1 is missing here.
 
-        The default implementation falls back to :meth:`lookup` (contiguous prefix
-        from page 1 only), so any existing ``UnifiedCacheLinker`` works as a
-        fallback tier without modification.
+        The default implementation uses hash-based :meth:`lookup` and reports
+        coverage for a contiguous prefix from page 1.
         """
         valid_ends = [p for p in self.lookup(rid, transfers) if 1 <= p <= len(hashes)]
         max_end = max(valid_ends, default=0)
@@ -377,10 +396,14 @@ class UnifiedCacheLinker(ABC):
 
     @abstractmethod
     def offload(
-        self, transfers: list[PoolTransfer], session_id: Optional[str] = None
+        self,
+        node_id: NodeId,
+        transfers: list[PoolTransfer],
+        session_id: Optional[str] = None,
     ) -> bool:
         """Queue every transfer for atomic persistence.
 
+        ``node_id`` identifies the radix node whose slots are being offloaded.
         ``session_id`` names the session whose insert produced the transfers,
         when known; backends may attribute the stored objects to it.
         """
@@ -619,13 +642,20 @@ class UnifiedCacheLinkerWrapper:
             return result
 
         # Tail-relative: page 0 of `tail_hashes` is the first uncached page.
-        restorable = self.cache_linker.lookup(rid=req.rid, transfers=lookup_transfers)
+        restorable = self.cache_linker.lookup(
+            req.rid, lookup_transfers, key, device_hit_len
+        )
         hit_pages, longest_pages = self._sync_restorable_prefix(
             restorable, num_pages=len(tail_hashes), device_hit_pages=0
         )
         if 0 < hit_pages < longest_pages:
             hit_pages = self._sync_leased_prefix(
-                rid=req.rid, hashes=tail_hashes, restorable=restorable, pages=hit_pages
+                rid=req.rid,
+                key=key,
+                device_hit_len=device_hit_len,
+                hashes=tail_hashes,
+                restorable=restorable,
+                pages=hit_pages,
             )
         self._record_lookup(len(tail_hashes) * page, hit_pages * page)
         return self._apply_prepared_match(prepared, hit_pages)
@@ -719,7 +749,10 @@ class UnifiedCacheLinkerWrapper:
         probes = not self.cache_linker.uniform_attn_keys or self._is_attn_leader()
         if probes:
             results = self.cache_linker.lookup_many(
-                [(plan.req.rid, plan.transfers) for plan in plans]
+                [
+                    (plan.req.rid, plan.transfers, plan.key, plan.device_hit_len)
+                    for plan in plans
+                ]
             )
         else:
             results = [[] for _ in plans]
@@ -807,10 +840,16 @@ class UnifiedCacheLinkerWrapper:
                 )
                 if isinstance(peer_hint, str):
                     lookup_future = self.cache_linker.submit_lookup(
-                        req.rid, lookups, peer_hint=peer_hint
+                        req.rid,
+                        lookups,
+                        key=key,
+                        device_hit_len=start,
+                        peer_hint=peer_hint,
                     )
                 else:
-                    lookup_future = self.cache_linker.submit_lookup(req.rid, lookups)
+                    lookup_future = self.cache_linker.submit_lookup(
+                        req.rid, lookups, key=key, device_hit_len=start
+                    )
             except Exception:
                 logger.warning(
                     "External linker prefetch lookup submission failed", exc_info=True
@@ -825,7 +864,7 @@ class UnifiedCacheLinkerWrapper:
                 return
         else:
             try:
-                restorable = self.cache_linker.lookup(req.rid, lookups)
+                restorable = self.cache_linker.lookup(req.rid, lookups, key, start)
             except Exception:
                 logger.warning("External linker prefetch lookup failed", exc_info=True)
                 if self.metrics is not None:
@@ -1050,6 +1089,8 @@ class UnifiedCacheLinkerWrapper:
         try:
             can_load = submit is not None or self._lease_agreed_prefix(
                 rid=request.rid,
+                key=state.key,
+                device_hit_len=state.device_hit_len,
                 hashes=state.hashes,
                 restorable=restorable,
                 pages=pages,
@@ -1063,9 +1104,8 @@ class UnifiedCacheLinkerWrapper:
                         break
                     state.component_transfers.append((component, transfer))
                 if len(state.component_transfers) == len(self._components):
-                    state.load_future = submit_fn(
-                        [transfer for _, transfer in state.component_transfers]
-                    )
+                    transfers = [transfer for _, transfer in state.component_transfers]
+                    state.load_future = submit_fn(request.rid, transfers)
         except Exception:
             logger.warning("External linker prefetch submission failed", exc_info=True)
             if self.metrics is not None:
@@ -1188,12 +1228,24 @@ class UnifiedCacheLinkerWrapper:
         return int(common[-1].item()), longest_pages
 
     def _sync_leased_prefix(
-        self, *, rid: str, hashes: list[str], restorable: list[int], pages: int
+        self,
+        *,
+        rid: str,
+        key: RadixKey,
+        device_hit_len: int,
+        hashes: list[str],
+        restorable: list[int],
+        pages: int,
     ) -> int:
         """The agreed ``pages`` if every rank holds it leased, else 0."""
         leased = torch.tensor(
             self._lease_agreed_prefix(
-                rid=rid, hashes=hashes, restorable=restorable, pages=pages
+                rid=rid,
+                key=key,
+                device_hit_len=device_hit_len,
+                hashes=hashes,
+                restorable=restorable,
+                pages=pages,
             ),
             dtype=torch.int,
         )
@@ -1201,7 +1253,14 @@ class UnifiedCacheLinkerWrapper:
         return pages if leased.item() else 0
 
     def _lease_agreed_prefix(
-        self, *, rid: str, hashes: list[str], restorable: list[int], pages: int
+        self,
+        *,
+        rid: str,
+        key: RadixKey,
+        device_hit_len: int,
+        hashes: list[str],
+        restorable: list[int],
+        pages: int,
     ) -> bool:
         """Re-look up an agreed prefix shorter than this rank's longest hit, which its lookup did not lease."""
         if pages >= max(restorable, default=0):
@@ -1214,7 +1273,10 @@ class UnifiedCacheLinkerWrapper:
         ]
         if any(transfer is None for transfer in lookups):
             return False
-        return pages in self.cache_linker.lookup(rid=rid, transfers=lookups)
+        end = device_hit_len + pages * self.cache.page_size
+        return pages in self.cache_linker.lookup(
+            rid, lookups, key[:end], device_hit_len
+        )
 
     def _tail_hashes(
         self, key: RadixKey, result: MatchResult, device_hit_len: int
@@ -1545,7 +1607,9 @@ class UnifiedCacheLinkerWrapper:
         lock_params = cache.inc_lock_ref(node_id).to_dec_params()
         try:
             queued = self.cache_linker.offload(
-                transfers, session_id=getattr(cache, "insert_session_id", None)
+                node_id,
+                transfers,
+                session_id=getattr(cache, "insert_session_id", None),
             )
         except BaseException:
             cache.dec_lock_ref(node_id, lock_params)

@@ -8,6 +8,7 @@ from collections.abc import Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from copy import deepcopy
 from queue import Empty, Queue
+from typing import Optional
 
 import numpy as np
 import torch
@@ -24,6 +25,7 @@ from sglang.srt.mem_cache.hicache_storage import (
 from sglang.srt.mem_cache.hybrid_cache.linker_pool_assembler import (
     resolve_hybrid_device_pool_group,
 )
+from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.unified_cache.linker_mla_dedup import (
     LinkerMLADedupBroadcaster,
 )
@@ -147,7 +149,7 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         server_args,
         params: CacheInitParams,
         *,
-        components,
+        cache,
         extra_config=None,
         storage=None,
         forward_stream=None,
@@ -159,7 +161,7 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             kvcache=kvcache,
             page_size=self.page_size,
             params=params,
-            components=components,
+            components=set(cache.components),
         )
         self.pools = self.pool_group.entry_map
         self.num_layers = self.pool_group.num_layers
@@ -392,14 +394,17 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             )
 
     def lookup_many(
-        self, requests: Sequence[tuple[str, list[PoolTransfer]]]
+        self,
+        requests: Sequence[
+            tuple[str, list[PoolTransfer], Optional[RadixKey], Optional[int]]
+        ],
     ) -> list[list[int]]:
         # Under PP, one query probes every stage's keys of every request.
         if self.pp_stage_suffixes is None or self.pp_rank != 0:
             return super().lookup_many(requests)
         keys: list[str] = []
         plans = []
-        for index, (rid, transfers) in enumerate(requests):
+        for index, (_, transfers, _, _) in enumerate(requests):
             expanded = self.pool_group.resolve_transfers(transfers)
             kv = next(
                 transfer for transfer in transfers if transfer.name == PoolName.KV
@@ -431,9 +436,15 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             self._record_lookup(requests[index][0], results[index])
         return results
 
-    def lookup(self, rid: str, transfers: list[PoolTransfer]) -> list[int]:
+    def lookup(
+        self,
+        rid: str,
+        transfers: list[PoolTransfer],
+        key: Optional[RadixKey] = None,
+        device_hit_len: Optional[int] = None,
+    ) -> list[int]:
         if self.pp_stage_suffixes is not None and self.pp_rank == 0:
-            return self.lookup_many([(rid, transfers)])[0]
+            return self.lookup_many([(rid, transfers, key, device_hit_len)])[0]
         expanded = self.pool_group.resolve_transfers(transfers)
         if not expanded:
             return []
@@ -447,7 +458,12 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         return restorable
 
     def submit_lookup(
-        self, rid: str, transfers: list[PoolTransfer]
+        self,
+        rid: str,
+        transfers: list[PoolTransfer],
+        key: Optional[RadixKey] = None,
+        device_hit_len: Optional[int] = None,
+        peer_hint: Optional[str] = None,
     ) -> Future[list[int]] | None:
         if self.lookup_thread is None or not self.lookup_thread.is_alive():
             return None
@@ -469,7 +485,7 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         self.pending_loads[rid] = expanded
         return True
 
-    def prefetch(self, transfers: list[PoolTransfer]) -> Future[bool] | None:
+    def prefetch(self, rid: str, transfers: list[PoolTransfer]) -> Future[bool] | None:
         if self.load_mode != "prefetch" or not self.load_thread.is_alive():
             return None
         expanded = self.pool_group.resolve_transfers(
@@ -926,7 +942,10 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             )
 
     def offload(
-        self, transfers: list[PoolTransfer], session_id: str | None = None
+        self,
+        node_id: int,
+        transfers: list[PoolTransfer],
+        session_id: str | None = None,
     ) -> bool:
         expanded = self.pool_group.resolve_transfers(transfers, allow_partial=True)
         if not expanded:
