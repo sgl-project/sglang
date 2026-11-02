@@ -45,28 +45,30 @@ def install_kimi_k3_afd_expert_loaders(
     if not isinstance(method, Fp8MoEMethod) or not method.is_fp4_expert:
         return
 
-    parameters = [
-        (getattr(experts, name), kind, wrap_loader)
-        for names, kind, wrap_loader in (
-            (
-                ("w13_weight", "w2_weight"),
-                "weight",
-                wrap_kimi_k3_mxfp4_weight_loader,
-            ),
-            (
-                ("w13_weight_scale_inv", "w2_weight_scale_inv"),
-                "scale",
-                wrap_kimi_k3_mxfp4_scale_loader,
-            ),
-        )
-        for name in names
-    ]
-    for param, kind, wrap_loader in parameters:
-        loader = param.weight_loader
-        if getattr(loader, "_kimi_k3_mxfp4_codec", None) != kind:
-            loader = wrap_loader(loader)
-            loader._kimi_k3_mxfp4_codec = kind
-            param.weight_loader = loader
+    loader = experts._weight_loader_impl
+    if getattr(loader, "_kimi_k3_mxfp4_codec", False):
+        return
+
+    load_weight = wrap_kimi_k3_mxfp4_weight_loader(loader)
+    load_scale = wrap_kimi_k3_mxfp4_scale_loader(loader)
+
+    @wraps(loader)
+    def load_local_weight(param, loaded_weight, *args, **kwargs):
+        if param is experts.w13_weight or param is experts.w2_weight:
+            selected_loader = load_weight
+        elif (
+            param is experts.w13_weight_scale_inv
+            or param is experts.w2_weight_scale_inv
+        ):
+            selected_loader = load_scale
+        else:
+            selected_loader = loader
+        return selected_loader(param, loaded_weight, *args, **kwargs)
+
+    # The outer loader owns EP/EPLB selection; decode only selected experts,
+    # while still reinterpreting packed weights before TP slices their K axis.
+    load_local_weight._kimi_k3_mxfp4_codec = True
+    experts._weight_loader_impl = load_local_weight
 
 
 def resolve_kimi_k3_afd_routed_quant_config(
@@ -150,7 +152,7 @@ def decode_kimi_k3_mxfp4_scale(scale: torch.Tensor) -> torch.Tensor:
 
 
 def wrap_kimi_k3_mxfp4_scale_loader(weight_loader: Callable) -> Callable:
-    """Decode the checkpoint before the existing EP/TP shard loader copies it."""
+    """Decode the checkpoint before the existing TP shard loader copies it."""
 
     @wraps(weight_loader)
     def load_scale(param, loaded_weight, *args, **kwargs):
