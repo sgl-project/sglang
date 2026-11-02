@@ -48,9 +48,11 @@ def _require_kimi_k3_aiter_gluon_dcp_support() -> None:
         )
 
 
-@_register_for("KimiK3ForConditionalGeneration")
+@_register_for("KimiK3ForConditionalGeneration", "KimiK3LinearForCausalLM")
 def _kimi_k3_overrides(server_args: Any, hf_config: Any) -> dict:
     cfg = resolving_view(server_args)
+    if cfg.afd_role is not None and cfg.dcp_size > 1:
+        raise ValueError("Kimi-K3 AFD requires --dcp-size 1.")
     if cfg.dcp_size > 1:
         overrides = {}
         if cfg.enable_symm_mem:
@@ -184,7 +186,7 @@ def _kimi_k3_overrides(server_args: Any, hf_config: Any) -> dict:
     return overrides
 
 
-@_register_for("KimiK3ForConditionalGeneration")
+@_register_for("KimiK3ForConditionalGeneration", "KimiK3LinearForCausalLM")
 def _kimi_k3_moe_runner_overrides(server_args: Any, hf_config: Any) -> dict:
     # MoE runner default, independent of the attention-backend gate above.
     # trtllm-gen fused MoE (flashinfer_mxfp4) beats marlin on both the decode
@@ -194,6 +196,10 @@ def _kimi_k3_moe_runner_overrides(server_args: Any, hf_config: Any) -> dict:
     cfg = resolving_view(server_args)
     if cfg.moe_runner_backend != "auto":
         return {}
+    if cfg.afd_role is not None:
+        # The F side executes native DeepEP for staged prefill and prepares
+        # the same MXFP4 weights for the direct decode backend.
+        return {"moe_runner_backend": "deep_gemm"}
     if not (get_platform().is_sm100 and get_platform().device_sm in (100, 103, 107)):
         return {}
     if not _is_mxfp4_pack_quantized(hf_config):

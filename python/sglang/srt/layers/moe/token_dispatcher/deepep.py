@@ -560,6 +560,7 @@ class _DeepEPDispatcherImplNormal(_DeepEPDispatcherImplBase):
     ):
         topk_weights, topk_ids = topk_output.topk_weights, topk_output.topk_ids
         topk_ids = topk_ids.to(torch.int64)
+        original_scale_cols = None
         if deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM and self.use_fp8:
             # TODO hard code 128 block quant,use fp8 communication
             hidden_states = sglang_per_token_group_quant_fp8(
@@ -569,8 +570,21 @@ class _DeepEPDispatcherImplNormal(_DeepEPDispatcherImplBase):
                 scale_tma_aligned=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
                 scale_ue8m0=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
             )
+            if not _is_npu and self.group.size() > 8:
+                x, scales = hidden_states
+                if scales.shape[1] % 2:
+                    # Legacy internode dispatch places an 8-byte SourceMeta after
+                    # the 32-bit scales. Keep it aligned, including packed UE8M0.
+                    original_scale_cols = scales.shape[1]
+                    hidden_states = (x, torch.nn.functional.pad(scales, (0, 1)))
         previous_event = Buffer.capture() if self.async_finish else None
-        return hidden_states, topk_ids, topk_weights, previous_event
+        return (
+            hidden_states,
+            topk_ids,
+            topk_weights,
+            previous_event,
+            original_scale_cols,
+        )
 
     def _get_quantization_kwargs(self, buffer: Buffer) -> dict:
         if not _is_npu:
@@ -606,7 +620,14 @@ class _DeepEPDispatcherImplNormal(_DeepEPDispatcherImplBase):
             "use_fp8/use_mxfp4/use_mxfp8 or quant_mode."
         )
 
-    def dispatch_b(self, hidden_states, topk_ids, topk_weights, previous_event):
+    def dispatch_b(
+        self,
+        hidden_states,
+        topk_ids,
+        topk_weights,
+        previous_event,
+        original_scale_cols=None,
+    ):
         (
             hidden_states,
             topk_ids,
@@ -618,6 +639,8 @@ class _DeepEPDispatcherImplNormal(_DeepEPDispatcherImplBase):
 
         if isinstance(hidden_states, tuple):
             hidden_states, hidden_states_scale = hidden_states
+            if original_scale_cols is not None:
+                hidden_states_scale = hidden_states_scale[:, :original_scale_cols]
         else:
             hidden_states_scale = None
 
