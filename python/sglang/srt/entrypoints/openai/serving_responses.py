@@ -1784,6 +1784,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                 ),
                 answer_or_tools=request._answer_or_tools_constrained,
                 strip_answer_framing=self.reasoning_parser != "kimi_k3",
+                parallel_tool_calls=request.parallel_tool_calls is not False,
             )
             detector_owns_format = self._tool_parser_owns_format(parser)
             should_try_native = not is_required or detector_owns_format
@@ -3319,6 +3320,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                 ),
                 answer_or_tools=request._answer_or_tools_constrained,
                 strip_answer_framing=self.reasoning_parser != "kimi_k3",
+                parallel_tool_calls=request.parallel_tool_calls is not False,
             )
         reasoning_parser_obj: Optional[ReasoningParser] = None
         if token_stream is None and self.reasoning_parser:

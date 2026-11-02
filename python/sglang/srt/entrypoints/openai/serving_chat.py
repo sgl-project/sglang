@@ -4744,6 +4744,7 @@ class OpenAIServingChat(OpenAIServingBase):
                             self.reasoning_parser == "kimi_k3"
                             and request.separate_reasoning
                         ),
+                        parallel_tool_calls=request.parallel_tool_calls,
                     )
                 except ToolCallParseError as e:
                     logger.warning("Request %s: %s", ret_item["meta_info"]["id"], e)
@@ -4969,6 +4970,7 @@ class OpenAIServingChat(OpenAIServingBase):
         stop_token_ids: Sequence[int] | None = None,
         answer_or_tools: bool = False,
         strip_answer_framing: bool = True,
+        parallel_tool_calls: bool = True,
     ) -> ToolCallProcessingResult:
         """Process tool calls in the response"""
 
@@ -4987,6 +4989,7 @@ class OpenAIServingChat(OpenAIServingBase):
                 constrained=constrained,
                 answer_or_tools=answer_or_tools,
                 strip_answer_framing=strip_answer_framing,
+                parallel_tool_calls=parallel_tool_calls,
             )
             detector_owns_format = parser.owns_tool_format()
             should_try_parser = not is_required or detector_owns_format
@@ -5509,6 +5512,7 @@ class OpenAIServingChat(OpenAIServingBase):
                         tool_choice=request.tool_choice,
                         prefix=request._response_parser_prefix,
                         constrained=constrained,
+                        parallel_tool_calls=request.parallel_tool_calls,
                     )
                     use_native_parser = probe.owns_tool_format()
                 if use_native_parser:
@@ -5527,6 +5531,7 @@ class OpenAIServingChat(OpenAIServingBase):
                         self.reasoning_parser == "kimi_k3"
                         and request.separate_reasoning
                     ),
+                    parallel_tool_calls=request.parallel_tool_calls,
                 )
 
         parser = parser_dict[index]
