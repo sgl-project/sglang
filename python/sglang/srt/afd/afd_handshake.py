@@ -88,6 +88,8 @@ class AFDHandshakeInfo:
     decode_graph_token_buckets: list[int] = field(default_factory=list, repr=False)
     # A graph buckets count per-DP requests, not per-rank transport rows.
     decode_graph_batch_sizes: list[int] = field(default_factory=list, repr=False)
+    # A captures each batch size once per attention graph variant.
+    decode_graph_num_variants: int = 1
     disable_cuda_graph_padding: bool = False
     # A-authoritative count used by the ffn side to allocate decode slots.
     decode_num_microbatches: int = 1
@@ -206,7 +208,7 @@ class AFDGraphCaptureVariant:
 @dataclass(frozen=True)
 class AFDGraphCapturePlan:
     # Kept in the attn runner's descending capture order. Different parent
-    # buckets may intentionally share the same child shape tuple.
+    # buckets and attention variants may share the same child shape tuple.
     attn_graph_variants: tuple[AFDGraphCaptureVariant, ...]
     ffn_graph_variants: tuple[tuple[int, int], ...]
 
@@ -431,6 +433,7 @@ def build_afd_graph_capture_plan(
                     attn_wire_capacity,
                     child_wire_capacities,
                 ) in attn_graph_shapes
+                for _ in range(attn.decode_graph_num_variants)
             ),
             ffn_graph_variants=(),
         )
@@ -552,7 +555,11 @@ def build_afd_graph_capture_plan(
         standalone_ffn_variants = tuple(ffn_capacity_by_wire.items())
 
     return AFDGraphCapturePlan(
-        attn_graph_variants=tuple(attn_variants),
+        attn_graph_variants=tuple(
+            variant
+            for variant in attn_variants
+            for _ in range(attn.decode_graph_num_variants)
+        ),
         ffn_graph_variants=standalone_ffn_variants,
     )
 
@@ -710,6 +717,7 @@ def _check_attn_members_compatible(
         "attn_tp_size",
         "decode_token_buckets",
         "decode_graph_batch_sizes",
+        "decode_graph_num_variants",
         "disable_cuda_graph_padding",
         "decode_num_microbatches",
         "decode_num_tokens_per_bs",

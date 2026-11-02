@@ -28,7 +28,11 @@ from sglang.srt.afd.dispatcher import (
 )
 from sglang.srt.afd.layers import collect_afd_moe_layers
 from sglang.srt.environ import envs
+from sglang.srt.layers.attention.graph_variants import (
+    resolve_attention_graph_variants,
+)
 from sglang.srt.model_executor.cuda_graph_config import Backend
+from sglang.srt.model_executor.forward_batch_info import ForwardMode
 from sglang.srt.model_executor.runner.base_cuda_graph_runner import (
     get_batch_sizes_to_capture,
 )
@@ -122,6 +126,7 @@ def build_local_handshake_info(
     decode_token_buckets = []
     decode_graph_token_buckets = []
     decode_graph_batch_sizes = []
+    decode_graph_num_variants = 1
     decode_config = get_exec().graph.cuda_graph_config.decode
     decode_num_tokens_per_bs = (
         get_afd_decode_num_tokens_per_bs() if role.is_attn() else 1
@@ -135,6 +140,17 @@ def build_local_handshake_info(
                 decode_num_tokens_per_bs,
             )
             decode_graph_batch_sizes = list(local_batch_sizes)
+            model_runner = scheduler.tp_worker.model_runner
+            capture_forward_mode = (
+                ForwardMode.TARGET_VERIFY
+                if model_runner.spec_algorithm.is_speculative()
+                else ForwardMode.DECODE
+            )
+            graph_variants = resolve_attention_graph_variants(
+                model_runner, capture_forward_mode, decode_num_tokens_per_bs
+            )
+            if graph_variants is not None:
+                decode_graph_num_variants = len(graph_variants.capture_labels)
         if local_batch_sizes is None:
             raise RuntimeError("AFD requires normalized decode batch sizes")
         request_batch_buckets = build_capacity_buckets(
@@ -215,6 +231,7 @@ def build_local_handshake_info(
         decode_token_buckets=decode_token_buckets,
         decode_graph_token_buckets=decode_graph_token_buckets,
         decode_graph_batch_sizes=decode_graph_batch_sizes,
+        decode_graph_num_variants=decode_graph_num_variants,
         decode_num_tokens_per_bs=decode_num_tokens_per_bs,
         disable_cuda_graph_padding=get_exec().graph.disable_cuda_graph_padding,
         decode_num_microbatches=(

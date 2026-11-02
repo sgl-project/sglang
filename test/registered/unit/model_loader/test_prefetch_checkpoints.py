@@ -404,13 +404,21 @@ class TestPrefetchDispatch(CustomTestCase):
             )
         )
 
-    def test_afd_filters_only_target_routed_experts(self):
+    def test_afd_filters_weights_by_role(self):
         weights = {
             "model.layers.0.self_attn.q_proj.weight": torch.tensor([1.0]),
             "model.layers.0.mlp.gate.weight": torch.tensor([2.0]),
             "model.layers.0.mlp.shared_experts.gate_proj.weight": torch.tensor([3.0]),
             "model.layers.0.mlp.experts.0.gate_proj.weight": torch.tensor([4.0]),
         }
+        attn_only_names = {
+            "model.layers.1.engram.embed.weight",
+            "model.layers.0.mlp.gate.bias_vl",
+            "vision.layers.0.attn.wqkv.weight",
+            "aligner.proj.weight",
+            "image_start",
+        }
+        weights.update({name: torch.tensor([5.0]) for name in attn_only_names})
         expert_name = "model.layers.0.mlp.experts.0.gate_proj.weight"
         with tempfile.TemporaryDirectory() as directory:
             checkpoint = os.path.join(directory, "model.safetensors")
@@ -420,11 +428,12 @@ class TestPrefetchDispatch(CustomTestCase):
                     {"enable_multithread_load": multithread, "num_threads": 2}
                 )
                 for disable_mmap in (False, True):
-                    for role, is_draft in (
-                        (None, False),
-                        ("attn", False),
-                        ("attn", True),
-                        ("ffn", False),
+                    for role, is_draft, model_type in (
+                        (None, False, "deepseek_v41"),
+                        ("attn", False, "deepseek_v41"),
+                        ("attn", True, "deepseek_v41"),
+                        ("ffn", False, "deepseek_v41"),
+                        ("ffn", False, "deepseek_v4"),
                     ):
                         with (
                             self.subTest(
@@ -432,6 +441,7 @@ class TestPrefetchDispatch(CustomTestCase):
                                 disable_mmap=disable_mmap,
                                 role=role,
                                 is_draft=is_draft,
+                                model_type=model_type,
                             ),
                             patch(
                                 "sglang.srt.model_loader.loader.get_model",
@@ -444,7 +454,8 @@ class TestPrefetchDispatch(CustomTestCase):
                         ):
                             source = self._make_source()
                             source.model_config = SimpleNamespace(
-                                is_draft_model=is_draft
+                                is_draft_model=is_draft,
+                                hf_config=SimpleNamespace(model_type=model_type),
                             )
                             resolved = DefaultModelLoader.ResolvedSource(
                                 source=source,
@@ -460,6 +471,8 @@ class TestPrefetchDispatch(CustomTestCase):
                             expected_names = set(weights)
                             if role == "attn" and not is_draft:
                                 expected_names.remove(expert_name)
+                            elif role == "ffn" and model_type == "deepseek_v41":
+                                expected_names.difference_update(attn_only_names)
                             self.assertEqual(set(actual), expected_names)
                             for name, tensor in actual.items():
                                 torch.testing.assert_close(tensor, weights[name])
