@@ -1615,25 +1615,6 @@ class TestAFDHybridState(CustomTestCase):
             ),
         ):
             default_indices = build_verify_intermediate_state_indices(3, "cpu")
-        scratch = torch.zeros(4, 2)
-        for offset, rows, values in (
-            (0, [8, 5], [[80, 81], [50, 51]]),
-            (2, [7, 0], [[70, 71], [-1, -1]]),
-            (4, [0, 0], [[-1, -1], [-1, -1]]),
-        ):
-            rows = torch.tensor(rows)
-            indices = select_verify_intermediate_state_indices(
-                default_indices,
-                rows,
-                rows != 0,
-                pool_size=3,
-                intermediate_state_offset=offset,
-            )
-            scratch[indices.long()] = torch.tensor(values, dtype=scratch.dtype)
-        torch.testing.assert_close(
-            scratch, torch.tensor([[80, 81], [50, 51], [70, 71], [-1, -1.0]])
-        )
-
         state = torch.zeros(9)
         mapping = torch.tensor([0, 0, 0, 0, 0, 2, 0, 6, 4])
         req_pool = SimpleNamespace(
@@ -1647,6 +1628,7 @@ class TestAFDHybridState(CustomTestCase):
             _translate_mamba_indices=lambda rows: rows,
             forward_metadata=SimpleNamespace(mamba_cache_indices=torch.tensor([1])),
             accept_lens_pool=None,
+            uses_request_slots_for_verify=False,
         )
         primary._update_ple_state_after_mtp_verify = lambda *args: None
         wrapper = AFDMicrobatchAttentionBackend.__new__(AFDMicrobatchAttentionBackend)
@@ -1660,21 +1642,115 @@ class TestAFDHybridState(CustomTestCase):
             )
             destination[indices] = scratch[source_rows, steps]
 
-        with patch(
-            "sglang.srt.layers.attention.hybrid_linear_attn_backend."
-            "scatter_mamba_states_after_mtp_verify",
-            side_effect=scatter,
+        for use_request_slots, pool_size, expected_rows in (
+            (False, 3, [0, 1, 2, 3]),
+            (True, 8, [8, 5, 7, 0]),
         ):
-            wrapper.update_mamba_state_after_mtp_verify(
-                torch.tensor([1, 0, 1]),
-                None,
-                None,
-                model=None,
-                req_pool_indices=torch.tensor([8, 5, 7]),
-            )
-        torch.testing.assert_close(
-            state, torch.tensor([0, 0, 50, 0, 81, 0, 71, 0, 0.0])
+            with self.subTest(use_request_slots=use_request_slots):
+                primary.linear_attn_backend.uses_request_slots_for_verify = (
+                    use_request_slots
+                )
+                state.zero_()
+                scratch = torch.zeros(pool_size + 1, 2)
+                for offset, rows, values in (
+                    (0, [8, 5], [[80, 81], [50, 51]]),
+                    (2, [7, 0], [[70, 71], [-1, -1]]),
+                    (4, [0, 0], [[-1, -1], [-1, -1]]),
+                ):
+                    rows = torch.tensor(rows)
+                    indices = select_verify_intermediate_state_indices(
+                        default_indices,
+                        rows,
+                        rows != 0,
+                        pool_size=pool_size,
+                        intermediate_state_offset=offset,
+                        use_request_slots=use_request_slots,
+                    )
+                    scratch[indices.long()] = torch.tensor(values, dtype=scratch.dtype)
+                torch.testing.assert_close(
+                    scratch[expected_rows],
+                    torch.tensor([[80, 81], [50, 51], [70, 71], [-1, -1.0]]),
+                )
+
+                with patch(
+                    "sglang.srt.layers.attention.hybrid_linear_attn_backend."
+                    "scatter_mamba_states_after_mtp_verify",
+                    side_effect=scatter,
+                ):
+                    wrapper.update_mamba_state_after_mtp_verify(
+                        torch.tensor([1, 0, 1]),
+                        None,
+                        None,
+                        model=None,
+                        req_pool_indices=torch.tensor([8, 5, 7]),
+                    )
+                torch.testing.assert_close(
+                    state, torch.tensor([0, 0, 50, 0, 81, 0, 71, 0, 0.0])
+                )
+
+    def test_kda_verify_indices_refresh_for_capture(self):
+        from sglang.srt.layers.attention.linear.kda_backend import KDAAttnBackend
+        from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardMetadata
+
+        backend = KDAAttnBackend.__new__(KDAAttnBackend)
+        backend.uses_request_slots_for_verify = True
+        backend.req_to_token_pool = SimpleNamespace(size=8)
+        backend.verify_intermediate_state_indices = torch.arange(9, dtype=torch.int32)
+        backend.forward_metadata = ForwardMetadata(
+            query_start_loc=torch.tensor([0, 4, 8, 12]),
+            mamba_cache_indices=torch.empty(3, dtype=torch.int32),
         )
+        batch = SimpleNamespace(
+            req_pool_indices=torch.empty(3, dtype=torch.int64),
+            spec_info=SimpleNamespace(draft_token_num=4),
+        )
+        scratch = torch.empty(9, 5, 1)
+
+        # Warmup and capture share metadata, but the request mapping can change.
+        for requests, cache_slots, scratch_rows, state_indices, gather_indices in (
+            (
+                [8, 5, 7],
+                [4, 2, -1],
+                [8, 5, 0],
+                [[40, 41, 42, 43], [25, 26, 27, 28], [-5, -4, -3, -2]],
+                [4, 2, 0],
+            ),
+            (
+                [7, 8, 0],
+                [6, 4, -1],
+                [7, 8, 0],
+                [[35, 36, 37, 38], [40, 41, 42, 43], [-5, -4, -3, -2]],
+                [6, 4, 0],
+            ),
+        ):
+            with self.subTest(requests=requests):
+                batch.req_pool_indices.copy_(torch.tensor(requests))
+                backend.forward_metadata.mamba_cache_indices.copy_(
+                    torch.tensor(cache_slots)
+                )
+                backend.init_forward_metadata_in_graph(batch)
+                indices = backend._request_slot_verify_indices(
+                    forward_batch=batch, intermediate_state_cache=scratch
+                )
+                torch.testing.assert_close(
+                    indices.scratch_rows, torch.tensor(scratch_rows, dtype=torch.int32)
+                )
+                torch.testing.assert_close(
+                    indices.state_indices,
+                    torch.tensor(state_indices, dtype=torch.int32),
+                )
+                torch.testing.assert_close(
+                    indices.seed_gather_indices, torch.tensor(gather_indices)
+                )
+                torch.testing.assert_close(
+                    indices.seed_scatter_indices, torch.tensor(scratch_rows)
+                )
+                self.assertIs(
+                    backend._request_slot_verify_indices(
+                        forward_batch=batch, intermediate_state_cache=scratch
+                    ),
+                    indices,
+                )
 
 
 if __name__ == "__main__":
