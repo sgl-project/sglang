@@ -1289,6 +1289,7 @@ def _handshake_info(
     decode_num_microbatches: int = 1,
     attn_tp_size: int = 1,
     decode_graph_batch_sizes=None,
+    decode_graph_num_variants: int = 1,
 ):
     return AFDHandshakeInfo(
         role=role,
@@ -1311,6 +1312,7 @@ def _handshake_info(
         ),
         decode_num_tokens_per_bs=decode_num_tokens_per_bs,
         decode_num_microbatches=decode_num_microbatches,
+        decode_graph_num_variants=decode_graph_num_variants,
     )
 
 
@@ -1328,9 +1330,8 @@ class TestAFDHandshake(CustomTestCase):
             decode_num_microbatches=2,
         )
         ffn = _handshake_info("ffn", decode_graph_token_buckets=[1])
-        plan = build_afd_graph_capture_plan(
-            AFDHandshakeResult(attn, ffn, "127.0.0.1", 1, 2)
-        )
+        handshake = AFDHandshakeResult(attn, ffn, "127.0.0.1", 1, 2)
+        plan = build_afd_graph_capture_plan(handshake)
         self.assertEqual(
             [
                 (v.attn_batch_size, v.attn_wire_capacity, v.child_wire_capacities)
@@ -1338,8 +1339,16 @@ class TestAFDHandshake(CustomTestCase):
             ],
             [(12, 9, (6, 3)), (8, 6, (3, 3)), (4, 3, (3,))],
         )
+        attn.decode_graph_num_variants = 2
+        repeated_plan = build_afd_graph_capture_plan(handshake)
+        self.assertEqual(
+            repeated_plan.attn_graph_variants,
+            tuple(variant for variant in plan.attn_graph_variants for _ in range(2)),
+        )
         dispatcher = AFDDispatcher.__new__(AFDDispatcher)
-        dispatcher._enable_parent_graph_variants(plan.attn_graph_variants, paired=True)
+        dispatcher._enable_parent_graph_variants(
+            repeated_plan.attn_graph_variants, paired=True
+        )
         self.assertEqual(dispatcher.select_graph_variant(10).attn_batch_size, 12)
 
     def test_tp_verify_deepep_lane_capacity_covers_split_children(self):
@@ -1362,6 +1371,48 @@ class TestAFDHandshake(CustomTestCase):
             build_direct_deepep_lane_capacities([1, 2, 3, 4, 5], 2, token_alignment),
             (5, 2),
         )
+
+    def test_attention_graph_variants_repeat_paired_capture_in_batch_order(self):
+        """F must finish every A attention variant before the next batch size."""
+        for backend in ("nccl", "nvshmem", "direct_deepep", "direct_megamoe"):
+            for microbatches in (1, 2):
+                attn = _handshake_info(
+                    "attn",
+                    backend=backend,
+                    afd_ffn_moe_backend="deepep",
+                    decode_token_buckets=[1, 2, 4, 8],
+                    decode_graph_batch_sizes=[2, 4],
+                    decode_num_microbatches=microbatches,
+                )
+                ffn = _handshake_info(
+                    "ffn",
+                    backend=backend,
+                    afd_ffn_moe_backend="deepep",
+                    decode_graph_token_buckets=[1, 2, 4, 8],
+                )
+                handshake = AFDHandshakeResult(
+                    local=ffn,
+                    peer=attn,
+                    dist_host="127.0.0.1",
+                    sync_port=1,
+                    dist_port=2,
+                )
+                default_plan = build_afd_graph_capture_plan(handshake)
+                for count, expected in (
+                    (1, [4, 2]),
+                    (2, [4, 4, 2, 2]),
+                    (4, [4, 4, 4, 4, 2, 2, 2, 2]),
+                ):
+                    with self.subTest(backend=backend, mb=microbatches, variants=count):
+                        attn.decode_graph_num_variants = count
+                        plan = build_afd_graph_capture_plan(handshake)
+                        self.assertEqual(
+                            [v.attn_batch_size for v in plan.attn_graph_variants],
+                            expected,
+                        )
+                        self.assertEqual(
+                            plan.ffn_graph_variants, default_plan.ffn_graph_variants
+                        )
 
     def test_staged_ffn_capacity_uses_graph_children_and_transport_max(self):
         ffn = _handshake_info(

@@ -49,6 +49,7 @@ from sglang.srt.afd.model_adapters.deepseek import DeepseekAFDMoEPending
 from sglang.srt.afd.model_adapters.deepseek_v4 import (
     _DeepseekV4AFDChildState,
     _DeepseekV4AFDLayerPending,
+    _DeepseekV41AFDLayerPending,
     forward_afd_microbatch,
 )
 from sglang.srt.compilation.compilation_config import register_split_op
@@ -2744,7 +2745,8 @@ class DeepseekV4DecoderLayer(nn.Module):
             is_nextn=is_nextn,
             is_deepseek_v4=True,
             vl_correction_bias=config.model_type == "deepseek_v41"
-            and config.vision_n_layers > 0,
+            and config.vision_n_layers > 0
+            and get_disagg().afd_role != "ffn",
         )
 
         self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
@@ -3333,7 +3335,9 @@ class DeepseekV4DecoderLayer(nn.Module):
         forward_batch: ForwardBatch,
         input_ids_global: torch.Tensor,
         seam_open: bool = True,
-    ) -> mhc.HcState:
+        *,
+        _afd_microbatch_launch: bool = False,
+    ) -> Union[mhc.HcState, _DeepseekV41AFDLayerPending]:
         """The layer's two hyper-connections, each collapsing with the previous one's
         pre-mix. ``seam_open`` is False when the late-layer tail narrows the rows after
         this layer, so nothing precomputed for the next one would still describe it."""
@@ -3372,7 +3376,9 @@ class DeepseekV4DecoderLayer(nn.Module):
                 world_size=world_size,
             )
 
-        def run_ffn_hc(state: mhc.HcState) -> mhc.HcState:
+        def run_ffn_hc(
+            state: mhc.HcState,
+        ) -> Union[mhc.HcState, _DeepseekV41AFDLayerPending]:
             assert self.ffn_hc is not None
             residual = state.residual
             mhc.fork_stats_stream(stats_stream)
@@ -3389,8 +3395,17 @@ class DeepseekV4DecoderLayer(nn.Module):
                 input_ids=input_ids,
                 input_ids_global=input_ids_global,
                 return_moe_output=fuse_all_reduce_mhc,
+                afd_microbatch_launch=_afd_microbatch_launch,
             )
             del x
+            if _afd_microbatch_launch:
+                moe, context = y
+                return _DeepseekV41AFDLayerPending(
+                    moe=moe,
+                    context=context,
+                    residual=residual,
+                    stats_stream=stats_stream,
+                )
             return mhc.run_moe_post(
                 self.ffn_hc,
                 y,
@@ -3888,9 +3903,21 @@ class DeepseekV4DecoderLayer(nn.Module):
     def forward_afd_microbatch_launch(
         self,
         child: ForwardBatch,
-        state: _DeepseekV4AFDChildState,
+        state: Union[_DeepseekV4AFDChildState, mhc.HcState],
         input_ids_global: torch.Tensor,
-    ) -> _DeepseekV4AFDLayerPending:
+    ) -> Union[_DeepseekV4AFDLayerPending, _DeepseekV41AFDLayerPending]:
+        if self.hc_pre_from_prev_sublayer:
+            return cast(
+                _DeepseekV41AFDLayerPending,
+                self.forward_hc_pre_from_prev(
+                    child.positions,
+                    state,
+                    child.input_ids,
+                    child,
+                    input_ids_global,
+                    _afd_microbatch_launch=True,
+                ),
+            )
         return cast(
             _DeepseekV4AFDLayerPending,
             self.forward(
@@ -3909,14 +3936,23 @@ class DeepseekV4DecoderLayer(nn.Module):
     def forward_afd_microbatch_finish(
         self,
         child: ForwardBatch,
-        pending: _DeepseekV4AFDLayerPending,
-    ) -> _DeepseekV4AFDChildState:
+        pending: Union[_DeepseekV4AFDLayerPending, _DeepseekV41AFDLayerPending],
+    ) -> Union[_DeepseekV4AFDChildState, mhc.HcState]:
         hidden_states = self.mlp.finish_afd_experts(pending.moe)
         hidden_states = self._finish_moe_ffn_dp_sync(
             hidden_states,
             child,
             pending.context,
         )
+        if self.hc_pre_from_prev_sublayer:
+            return mhc.run_moe_post(
+                self.ffn_hc,
+                hidden_states,
+                pending.residual,
+                stats_stream=pending.stats_stream,
+                next=self.next_boundary,
+                world_size=self.mlp.tp_size,
+            )
         residual, post, comb = pending.residual, pending.post, pending.comb
         if not self.use_fused_mhc_post_pre:
             hidden_states = self.hc_post(hidden_states, residual, post, comb)
@@ -4007,7 +4043,9 @@ class DeepseekV4Model(nn.Module):
             and config.hc_pre_from_prev_sublayer
             else None
         )
-        self.engram_layout = EngramLayout.from_config(config)
+        self.engram_layout = (
+            EngramLayout.from_config(config) if get_disagg().afd_role != "ffn" else None
+        )
         self.layers, self.start_layer, self.end_layer = make_pp_layers(
             config.num_hidden_layers,
             lambda idx, prefix: DeepseekV4DecoderLayer(
@@ -4134,6 +4172,64 @@ class DeepseekV4Model(nn.Module):
                 "set logprob_start_len to the prompt length"
             )
 
+    def _compute_engram_hash_ids(
+        self,
+        input_ids: torch.Tensor,
+        forward_batch: ForwardBatch,
+        num_rows: int,
+    ) -> Optional[torch.Tensor]:
+        if self.engram_hasher is None:
+            return None
+        if is_cp_active(forward_batch) and forward_batch.forward_mode.is_extend():
+            # Hash before splitting: each token needs its prompt predecessors.
+            total = int(forward_batch.attn_cp_metadata.total_seq_lens)
+            hash_ids = self.engram_hasher(
+                forward_batch.input_ids[:total], forward_batch
+            )
+            parallel = get_parallel()
+            hash_ids = hash_ids[parallel.attn_cp_rank :: parallel.attn_cp_size]
+            pad_rows = num_rows - hash_ids.shape[0]
+            if pad_rows > 0:
+                hash_ids = torch.cat(
+                    [hash_ids, hash_ids.new_zeros(pad_rows, *hash_ids.shape[1:])]
+                )
+            return hash_ids
+        if forward_batch.forward_mode.is_extend() and is_in_breakable_cuda_graph():
+            return bcg_deepseek_v4_engram_hash_ids(self.engram_hasher, input_ids)
+        return self.engram_hasher(input_ids, forward_batch)
+
+    def _apply_engram(
+        self,
+        layer: DeepseekV4DecoderLayer,
+        state: mhc.HcState,
+        input_ids: torch.Tensor,
+        hash_ids: Optional[torch.Tensor],
+        forward_batch: ForwardBatch,
+    ) -> mhc.HcState:
+        if layer.engram is None:
+            return state
+        residual = state.residual
+        hidden_states = layer.engram(
+            residual,
+            hash_ids[:, layer.engram.layer_hash_index],
+            forward_batch,
+            cp_all_tokens=(
+                is_cp_active(forward_batch) and forward_batch.forward_mode.is_extend()
+            ),
+        )
+        # Image placeholders must not update the text n-gram residual.
+        if (
+            self.config.model_type == "deepseek_v41"
+            and self.config.vision_n_layers > 0
+            and forward_batch.contains_mm_inputs()
+        ):
+            hidden_states = torch.where(
+                (input_ids == self.config.image_token_id)[:, None, None],
+                residual,
+                hidden_states,
+            )
+        return state.with_residual(hidden_states)
+
     def _forward_layers_hc_pre_from_prev(
         self,
         positions: torch.Tensor,
@@ -4145,32 +4241,9 @@ class DeepseekV4Model(nn.Module):
         dspark_aux_hidden_states: List[torch.Tensor],
     ) -> Tuple[torch.Tensor, torch.Tensor, Optional[LateLayerTail]]:
         assert self.pp_group.world_size == 1, "pre-mix hand-off across PP is not wired"
-        hash_ids = None
-        cp_extend = (
-            is_cp_active(forward_batch) and forward_batch.forward_mode.is_extend()
+        hash_ids = self._compute_engram_hash_ids(
+            input_ids, forward_batch, hidden_states.shape[0]
         )
-        if self.engram_hasher is not None:
-            if cp_extend:
-                # n-gram hashing needs each token's predecessors: hash the whole prompt
-                total = int(forward_batch.attn_cp_metadata.total_seq_lens)
-                hash_ids = self.engram_hasher(
-                    forward_batch.input_ids[:total], forward_batch
-                )
-                parallel = get_parallel()
-                hash_ids = hash_ids[parallel.attn_cp_rank :: parallel.attn_cp_size]
-                pad_rows = hidden_states.shape[0] - hash_ids.shape[0]
-                if pad_rows > 0:
-                    hash_ids = torch.cat(
-                        [hash_ids, hash_ids.new_zeros(pad_rows, *hash_ids.shape[1:])]
-                    )
-            elif (
-                forward_batch.forward_mode.is_extend() and is_in_breakable_cuda_graph()
-            ):
-                hash_ids = bcg_deepseek_v4_engram_hash_ids(
-                    self.engram_hasher, input_ids
-                )
-            else:
-                hash_ids = self.engram_hasher(input_ids, forward_batch)
         tail = None
         if (
             self.late_layer_start is not None
@@ -4197,28 +4270,9 @@ class DeepseekV4Model(nn.Module):
                 positions = tail.positions
                 if hash_ids is not None:
                     hash_ids = tail.rows(hash_ids)
-            engram = self.layers[i].engram
-            if engram is not None:
-                before_engram = state.residual
-                hidden_states = engram(
-                    state.residual,
-                    hash_ids[:, engram.layer_hash_index],
-                    forward_batch,
-                    cp_all_tokens=cp_extend,
-                )
-                # Only multimodal placeholders become image_token_id, so a text-only
-                # batch skips this full-residual where.
-                if (
-                    self.config.model_type == "deepseek_v41"
-                    and self.config.vision_n_layers > 0
-                    and forward_batch.contains_mm_inputs()
-                ):
-                    hidden_states = torch.where(
-                        (input_ids == self.config.image_token_id)[:, None, None],
-                        before_engram,
-                        hidden_states,
-                    )
-                state = state.with_residual(hidden_states)
+            state = self._apply_engram(
+                self.layers[i], state, input_ids, hash_ids, forward_batch
+            )
             if capture_dspark and i in self.dspark_layers_to_capture:
                 # The draft head reads the attention input of its target layers.
                 aux = state.residual
@@ -4453,7 +4507,15 @@ class DeepseekV4Model(nn.Module):
             )
         last_pre = None
         tail = None
-        if self.hc_pre_from_prev_sublayer:
+        if forward_batch.can_run_afd_microbatch_overlap:
+            hidden_states, last_pre, dspark_aux_hidden_states = forward_afd_microbatch(
+                self,
+                hidden_states,
+                input_ids,
+                input_ids_global,
+                forward_batch,
+            )
+        elif self.hc_pre_from_prev_sublayer:
             assert not run_tbo, "two-batch overlap is not wired for this hc scheme"
             hidden_states, last_pre, tail = self._forward_layers_hc_pre_from_prev(
                 positions,
@@ -4463,13 +4525,6 @@ class DeepseekV4Model(nn.Module):
                 input_ids_global,
                 capture_dspark,
                 dspark_aux_hidden_states,
-            )
-        elif forward_batch.can_run_afd_microbatch_overlap:
-            hidden_states, dspark_aux_hidden_states = forward_afd_microbatch(
-                self,
-                hidden_states,
-                input_ids_global,
-                forward_batch,
             )
         elif run_tbo:
             # Two-batch-overlap prefill (EP / mori). Cross-layer mHC fusion is
@@ -4579,8 +4634,6 @@ class DeepseekV4ForCausalLM(nn.Module):
         prefix: str = "",
     ) -> None:
         super().__init__()
-        if get_disagg().afd_role is not None and config.hc_pre_from_prev_sublayer:
-            raise ValueError("AFD does not support hc_pre_from_prev_sublayer yet")
         # DeepseekV4 enables, by default, the CK w8a8-block GEMM (MLA proj) and the
         # batched/contiguous-load rope kernels (faster on gfx95; .
         # Module-level toggles default OFF; flipped True here for DSV4
@@ -4596,14 +4649,22 @@ class DeepseekV4ForCausalLM(nn.Module):
         self.wo_a_fp8 = wo_a_fp8_gemm_enabled(quant_config)
         self.determine_num_fused_shared_experts()
         self.vision = None
-        if config.model_type == "deepseek_v41" and config.vision_n_layers > 0:
+        if (
+            config.model_type == "deepseek_v41"
+            and config.vision_n_layers > 0
+            and get_disagg().afd_role != "ffn"
+        ):
             if (
                 get_parallel().attn_cp_size != 1
                 or get_parallel().pp_group.world_size != 1
-                or not get_moe_a2a_backend().is_none()
+                or not (
+                    get_moe_a2a_backend().is_none()
+                    or get_moe_a2a_backend().is_afd_attn()
+                )
             ):
                 raise ValueError(
-                    "V4.1 vision currently supports TP/EP/DP without CP, PP or MoE A2A"
+                    "V4.1 vision supports TP/EP/DP or AFD attention "
+                    "without CP, PP or other MoE A2A backends"
                 )
 
             args = SimpleNamespace(**vars(config), dim=config.hidden_size)
@@ -5211,10 +5272,12 @@ class DeepseekV4ForCausalLM(nn.Module):
                         num_hidden_layers=self.config.num_hidden_layers,
                     )
 
-                    # V4.1 checkpoint tensors with no module in the text model yet.
+                    # V4.1 tensors omitted by this model's role or configuration.
                     skip_group = None
                     if not is_dsv41:
                         pass
+                    elif get_disagg().afd_role == "ffn" and ".engram." in name:
+                        skip_group = "engram"
                     elif self.vision is None and name.startswith(
                         ("vision.", "aligner.", "image_")
                     ):
@@ -5479,7 +5542,7 @@ class DeepseekV4ForCausalLM(nn.Module):
         if skipped_by_group:
             log_info_on_rank0(
                 logger,
-                "Skipped checkpoint tensors not wired yet: "
+                "Skipped checkpoint tensors not used by this model: "
                 + ", ".join(f"{k}={v}" for k, v in sorted(skipped_by_group.items())),
             )
         unloaded_params = params_dict.keys() - loaded_params

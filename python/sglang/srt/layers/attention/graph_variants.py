@@ -68,6 +68,16 @@ def create_attention_graph_variants(hf_config) -> Optional[AttentionGraphVariant
     return None
 
 
+def resolve_attention_graph_variants(
+    model_runner, capture_forward_mode, captured_req_width: int = 0
+) -> Optional[AttentionGraphVariants]:
+    return create_attention_graph_variants(
+        model_runner.model_config.hf_config
+    ) or create_dsv41_candidate_graph_variants(
+        model_runner, capture_forward_mode, captured_req_width
+    )
+
+
 DSV41_CANDIDATE_FILTERED = "candidate_filtered"
 
 

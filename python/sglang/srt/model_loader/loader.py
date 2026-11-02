@@ -154,6 +154,14 @@ def _keep_afd_attn_target_weight(name: str) -> bool:
     return ".experts." not in name
 
 
+def _keep_deepseek_v41_afd_ffn_weight(name: str) -> bool:
+    return not (
+        ".engram." in name
+        or name.startswith(("vision.", "aligner.", "image_"))
+        or name.endswith((".gate.bias_vl", ".gate.e_score_correction_bias_vl"))
+    )
+
+
 @contextmanager
 def device_loading_context(module: torch.nn.Module, target_device: torch.device):
     if target_device.type == "cpu":
@@ -631,10 +639,15 @@ class DefaultModelLoader(BaseModelLoader):
         if (
             use_safetensors
             and source.model_config is not None
-            and get_disagg().afd_role == "attn"
             and not source.model_config.is_draft_model
         ):
-            weight_name_filter = _keep_afd_attn_target_weight
+            if get_disagg().afd_role == "attn":
+                weight_name_filter = _keep_afd_attn_target_weight
+            elif (
+                get_disagg().afd_role == "ffn"
+                and source.model_config.hf_config.model_type == "deepseek_v41"
+            ):
+                weight_name_filter = _keep_deepseek_v41_afd_ffn_weight
 
         if self.load_config.load_format == LoadFormat.NPCACHE:
             # Currently np_cache only support *.bin checkpoints

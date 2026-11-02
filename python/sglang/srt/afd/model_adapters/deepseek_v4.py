@@ -1,4 +1,4 @@
-"""AFD microbatch orchestration for DeepSeek-V4."""
+"""AFD microbatch orchestration for DeepSeek-V4 and V4.1."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ from sglang.srt.afd.model_adapters.deepseek import (
     DeepseekAFDMoEPending,
     run_afd_shared_experts_after_launch,
 )
+from sglang.srt.models import deepseek_v4_mhc as mhc
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -35,12 +36,21 @@ class _DeepseekV4AFDLayerPending:
     comb: torch.Tensor
 
 
+@dataclass(frozen=True)
+class _DeepseekV41AFDLayerPending:
+    moe: DeepseekAFDMoEPending
+    context: _DeepseekV4MoEContext
+    residual: torch.Tensor
+    stats_stream: Optional[torch.cuda.Stream]
+
+
 def forward_afd_microbatch(
     model: DeepseekV4Model,
     hidden_states: torch.Tensor,
+    input_ids: torch.Tensor,
     input_ids_global: torch.Tensor,
     forward_batch: ForwardBatch,
-) -> tuple[torch.Tensor, List[torch.Tensor]]:
+) -> tuple[torch.Tensor, Optional[torch.Tensor], List[torch.Tensor]]:
     from sglang.srt.afd.microbatch_overlap import (
         run_afd_microbatch_wavefront,
     )
@@ -69,17 +79,41 @@ def forward_afd_microbatch(
                 rank_offsets[rank_index] = end
             child_input_ids_global.append(torch.cat(child_parts))
 
-    child_states = [
-        _DeepseekV4AFDChildState(
-            hidden_states=hidden_states[slice(*child.tbo_parent_token_range)],
-            prev_residual=None,
-            prev_post=None,
-            prev_comb=None,
+    hash_ids = None
+    if model.hc_pre_from_prev_sublayer:
+        # Hash once per parent step; decode hashing also advances history.
+        hash_ids = model._compute_engram_hash_ids(
+            input_ids, forward_batch, hidden_states.shape[0]
         )
-        for child in children
-    ]
+        child_states = [
+            mhc.HcState(hidden_states[slice(*child.tbo_parent_token_range)])
+            for child in children
+        ]
+    else:
+        child_states = [
+            _DeepseekV4AFDChildState(
+                hidden_states=hidden_states[slice(*child.tbo_parent_token_range)],
+                prev_residual=None,
+                prev_post=None,
+                prev_comb=None,
+            )
+            for child in children
+        ]
 
     def launch_child_layer(layer, child, state, child_index):
+        if model.hc_pre_from_prev_sublayer:
+            child_hash_ids = (
+                hash_ids[slice(*child.tbo_parent_token_range)]
+                if hash_ids is not None
+                else None
+            )
+            state = model._apply_engram(
+                layer, state, child.input_ids, child_hash_ids, child
+            )
+            if layer.layer_id in captured_children:
+                captured_children[layer.layer_id][child_index] = state.residual.mean(
+                    dim=1
+                )
         return layer.forward_afd_microbatch_launch(
             child,
             state,
@@ -88,7 +122,7 @@ def forward_afd_microbatch(
 
     def finish_child_layer(layer, child, pending, child_index):
         state = layer.forward_afd_microbatch_finish(child, pending)
-        if layer.layer_id in captured_children:
+        if not model.hc_pre_from_prev_sublayer and layer.layer_id in captured_children:
             completed = (
                 layer.hc_post(
                     state.hidden_states,
@@ -113,7 +147,11 @@ def forward_afd_microbatch(
         after_launch_layer=run_afd_shared_experts_after_launch,
     )
 
-    if model.use_fused_mhc_post_pre:
+    last_pre = None
+    if model.hc_pre_from_prev_sublayer:
+        child_hidden_states = [state.residual for state in child_states]
+        last_pre = torch.cat([state.pre for state in child_states])
+    elif model.use_fused_mhc_post_pre:
         last_layer = model.layers[model.end_layer - 1]
         child_hidden_states = [
             last_layer.hc_post(
@@ -131,4 +169,4 @@ def forward_afd_microbatch(
         torch.cat(captured_children[layer_id])
         for layer_id in model.dspark_layers_to_capture or ()
     ]
-    return torch.cat(child_hidden_states), aux_hidden_states
+    return torch.cat(child_hidden_states), last_pre, aux_hidden_states
