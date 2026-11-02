@@ -307,7 +307,7 @@ class Memory(msgspec.Struct):
         str,
         Arg(
             help="Linker backend. Use supernode for peer L1 sharing with optional L3 fallback.",
-            choices=["mooncake", "mori", "supernode", "dynamic"],
+            choices=["mooncake", "mori", "supernode", "lmcache", "dynamic"],
         ),
     ] = "mooncake"
     unified_cache_external_linker_config: A[

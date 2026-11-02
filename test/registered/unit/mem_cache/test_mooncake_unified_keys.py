@@ -512,7 +512,7 @@ class TestMooncakeUnifiedLinker(CustomTestCase):
             linker = mooncake_direct_linker.MooncakeDirectLinker(
                 types.SimpleNamespace(enable_linker_mla_dedup=False),
                 params,
-                components={ComponentType.FULL},
+                cache=types.SimpleNamespace(components={ComponentType.FULL}),
                 extra_config={
                     **STORE_CONFIG,
                     "load_mode": load_mode,
@@ -529,7 +529,7 @@ class TestMooncakeUnifiedLinker(CustomTestCase):
 
     def _load(self, linker, transfer):
         if linker.load_mode == "prefetch":
-            return linker.prefetch([transfer]).result(timeout=5)
+            return linker.prefetch("request", [transfer]).result(timeout=5)
         self.assertTrue(linker.load("request", [transfer]))
         return linker.finish_layer_wise_loading(linker.start_layer_wise_loading())
 
@@ -600,7 +600,7 @@ class TestMooncakeUnifiedLinker(CustomTestCase):
         # Delete the host objects first. A write that only finds existing keys
         # would not prove that the linker emits the same bytes.
         expected = {key: cluster.objects.pop(key) for key in _chunk_keys(cluster)}
-        self.assertTrue(linker.offload([transfer]))
+        self.assertTrue(linker.offload(1, [transfer]))
         linker.offload_queue.join()
         self.assertTrue(linker.pop_completed_offload())
         self.assertEqual(
@@ -665,7 +665,7 @@ class TestMooncakeUnifiedLinker(CustomTestCase):
                 expected = {
                     key: cluster.objects.pop(key) for key in _chunk_keys(cluster)
                 }
-                self.assertTrue(linker.offload([transfer]))
+                self.assertTrue(linker.offload(1, [transfer]))
                 linker.offload_queue.join()
                 self.assertTrue(linker.pop_completed_offload())
                 self.assertEqual(

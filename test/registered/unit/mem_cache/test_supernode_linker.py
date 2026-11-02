@@ -60,21 +60,21 @@ class _FakeFallbackLinker(UnifiedCacheLinker):
     def lookup_coverage(self, transfers, hashes, rid=""):
         return self.coverage
 
-    def prefetch(self, transfers):
+    def prefetch(self, rid, transfers):
         self.prefetch_calls.append(transfers)
         fut: Future[bool] = Future()
         self.prefetch_futures.append(fut)
         return fut
 
-    def prefetch_direct(self, transfers):
+    def prefetch_direct(self, rid, transfers):
         self.direct_calls.append(transfers)
         return self.direct_future
 
-    def offload(self, transfers, session_id=None):
+    def offload(self, node_id, transfers, session_id=None):
         self.offload_calls += 1
         return True
 
-    def lookup(self, rid, transfers):
+    def lookup(self, rid, transfers, key=None, device_hit_len=None):
         return []
 
     def load(self, rid, transfers):
@@ -273,7 +273,7 @@ class TestSupernodeLinker(CustomTestCase):
             linker = SupernodeLinker(
                 server_args=None,
                 params=params,
-                components=set(),
+                cache=SimpleNamespace(components=set()),
                 extra_config={"max_prefetch_tokens": max_prefetch_tokens},
             )
         self.addCleanup(linker.close)
@@ -324,7 +324,7 @@ class TestSupernodeLinker(CustomTestCase):
             device_indices=torch.arange(8, dtype=torch.int64),
             keys=["h1", "h2", "h3", "h4"],
         )
-        joined = submit([kv_transfer])
+        joined = submit("rid", [kv_transfer])
         self.assertIsNotNone(joined)
         self.assertEqual(len(peer_calls), 1)
         self.assertEqual(peer_calls[0][1], 0)
@@ -356,7 +356,7 @@ class TestSupernodeLinker(CustomTestCase):
             keys=["h1", "h2", "h3", "h4"],
             device_indices=torch.arange(8),
         )
-        return submit([transfer])
+        return submit("rid", [transfer])
 
     def test_peer_failure_retries_full_prefix_only_at_valid_storage_end(self):
         incomplete, backup = _FakeFallbackLinker(), _FakeFallbackLinker()
@@ -1099,7 +1099,7 @@ class TestEvictionScope(CustomTestCase):
             linker = SupernodeLinker(
                 server_args=None,
                 params=SimpleNamespace(page_size=1),
-                components=set(),
+                cache=SimpleNamespace(components=set()),
                 extra_config={"max_prefetch_tokens": 32},
             )
         self.addCleanup(linker.close)
