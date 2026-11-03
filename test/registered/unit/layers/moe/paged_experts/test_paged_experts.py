@@ -734,6 +734,7 @@ class TestSizing(CustomTestCase):
             extra_mamba_cache_bytes_per_req=0,
             extra_mamba_cache_bytes_per_request_row=0,
             attn_dp_size=1,
+            _mamba2_spec_replay_enabled=False,
         )
         exec_ = SimpleNamespace(
             mamba=SimpleNamespace(
