@@ -7,44 +7,28 @@ from typing import TYPE_CHECKING, Callable
 
 import torch
 
+from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8MoEMethod
+
 if TYPE_CHECKING:
     from sglang.srt.layers.quantization.base_config import QuantizationConfig
 
 
-def install_kimi_k3_afd_expert_loaders(
-    experts: torch.nn.Module, *, is_draft: bool = False
-) -> None:
-    """Install routed checkpoint codecs after expert construction, before load.
+class KimiK3AFDMxfp4Config(Fp8Config):
+    """Adapt MXFP4 checkpoint storage to the native FP8xFP4 expert path.
 
-    The ordinary FP8 allocator and runner do not own K3's checkpoint format.
-    Keep their allocated parameters and shard loaders; only adapt incoming
-    packed weights/scales on the direct F instance. Repeated setup is harmless.
+    Allocation, post-load layouts and execution remain owned by Fp8MoEMethod.
+    Only the checkpoint codecs differ from its float-scale input format.
     """
-    method = getattr(experts, "quant_method", None)
-    if is_draft or not getattr(
-        getattr(method, "quant_config", None), "is_afd_kimi_k3_fp4_expert", False
-    ):
-        return
 
-    from sglang.srt.afd.afd_config import afd_role_from_args, is_direct_afd_backend
-    from sglang.srt.runtime_context import get_disagg
+    def get_quant_method(self, layer: torch.nn.Module, prefix: str):
+        method = super().get_quant_method(layer, prefix)
+        # Preserve the native factory's ignored-layer and backend selection.
+        if isinstance(method, Fp8MoEMethod) and method.is_fp4_expert:
+            _install_expert_weight_loader(layer)
+        return method
 
-    disagg = get_disagg()
-    role = afd_role_from_args(disagg)
-    if (
-        role is None
-        or not role.is_ffn()
-        or not is_direct_afd_backend(disagg.afd_backend)
-    ):
-        return
 
-    from sglang.srt.layers.quantization.fp8 import Fp8MoEMethod
-
-    # An ignored layer can retain the routed config but use an unquantized
-    # method. Its checkpoint loader must remain untouched.
-    if not isinstance(method, Fp8MoEMethod) or not method.is_fp4_expert:
-        return
-
+def _install_expert_weight_loader(experts: torch.nn.Module) -> None:
     loader = experts._weight_loader_impl
     if getattr(loader, "_kimi_k3_mxfp4_codec", False):
         return
@@ -101,19 +85,13 @@ def resolve_kimi_k3_afd_routed_quant_config(
     ):
         return quant_config
 
-    from sglang.srt.layers.quantization.fp8 import Fp8Config
-
-    routed_config = Fp8Config(
+    return KimiK3AFDMxfp4Config(
         is_checkpoint_fp8_serialized=True,
         activation_scheme="dynamic",
         weight_block_size=[1, 32],
         is_fp4_experts=True,
         ignored_layers=list(quant_config.ignored_layers or []),
     )
-    # The FP8 method already owns the packed FP4 allocation and both DeepGEMM
-    # weight layouts. This marker only adapts its checkpoint loaders.
-    routed_config.is_afd_kimi_k3_fp4_expert = True
-    return routed_config
 
 
 def map_kimi_k3_afd_routed_weight_name(name: str, *, enabled: bool) -> str:
