@@ -47,6 +47,44 @@ def get_direct_megamoe_version() -> str:
         ) from exc
 
 
+def _resolve_expert_activation(
+    layers: Sequence[AFDMoELayer], *, use_nvfp4: bool, component: Any
+) -> str:
+    """Validate the model's activation before creating the M2N process group."""
+    configs = [layer.experts.moe_runner_config for layer in layers]
+    activations = {config.activation for config in configs}
+    if len(activations) != 1 or any(not config.is_gated for config in configs):
+        raise RuntimeError(
+            "AFD Direct MegaMoE requires one gated activation across all layers"
+        )
+    activation = activations.pop()
+    if activation == "silu":
+        if not any(config.gemm1_alpha is not None for config in configs):
+            return "swiglu"
+        if use_nvfp4:
+            raise RuntimeError("AFD Direct MegaMoE SwiGLU-OAI does not support NVFP4")
+        if any(
+            config.gemm1_alpha != 1.702
+            or config.gemm1_beta != 1.0
+            or config.gemm1_clamp_limit != 7.0
+            or config.swiglu_limit is not None
+            for config in configs
+        ):
+            raise RuntimeError(
+                "AFD Direct MegaMoE SwiGLU-OAI requires alpha=1.702, beta=1, "
+                "clamp=7 and no ordinary SwiGLU limit"
+            )
+        if "swigluoai" not in getattr(component, "SUPPORTED_ACTIVATIONS", ()):
+            raise RuntimeError(
+                "AFD Direct MegaMoE SwiGLU-OAI requires rebuilding and installing "
+                "sgl-deep-gemm with M2N SwiGLU-OAI support"
+            )
+        return "swigluoai"
+    raise RuntimeError(
+        f"AFD Direct MegaMoE does not support activation={activation!r}"
+    )
+
+
 def prepare_nvfp4_megamoe_weights(experts: torch.nn.Module) -> None:
     from deep_gemm.mega import transform_weights_for_mega_moe
     from deep_gemm.utils import transform_ue4m3_sf_into_required_layout
@@ -133,12 +171,9 @@ class AFDDirectMegaMoEAdapter:
             raise RuntimeError(
                 "AFD Direct MegaMoE requires shared experts to remain on attn ranks"
             )
-        if any(
-            layer.experts.moe_runner_config.activation != "silu"
-            or not layer.experts.moe_runner_config.is_gated
-            for layer in layers
-        ):
-            raise RuntimeError("AFD Direct MegaMoE requires SwiGLU experts")
+        self._activation = _resolve_expert_activation(
+            layers, use_nvfp4=bool(nvfp4_input_scales), component=component
+        )
 
         self._role = comm.config.role
         self._layers = tuple(layers)
@@ -294,8 +329,8 @@ class AFDDirectMegaMoEAdapter:
                 experts, "_mega_moe_weights_built", False
             ):
                 raise RuntimeError(
-                    "AFD Direct MegaMoE requires prepared NVFP4, MXFP4 or "
-                    "128x128 block-wise FP8 weights"
+                    "AFD Direct MegaMoE requires prepared NVFP4, MXFP4, native MXFP8 "
+                    "or 128x128 block-wise FP8 weights"
                 )
             if experts.num_local_experts != self._num_experts_per_rank:
                 raise RuntimeError(
@@ -313,7 +348,18 @@ class AFDDirectMegaMoEAdapter:
                     mma_type=self._mma_type,
                 )
             )
-            activation_clamps.add(experts.moe_runner_config.swiglu_limit)
+            if self._activation == "swigluoai":
+                if (
+                    not getattr(quant_method, "use_mxfp8", False)
+                    or quant_method.quant_config.weight_block_size != [1, 32]
+                    or experts.w13_weight.dtype != torch.float8_e4m3fn
+                ):
+                    raise RuntimeError(
+                        "AFD Direct MegaMoE SwiGLU-OAI requires native MXFP8 weights"
+                    )
+                activation_clamps.add(experts.moe_runner_config.gemm1_clamp_limit)
+            else:
+                activation_clamps.add(experts.moe_runner_config.swiglu_limit)
             weight_dtypes.add(experts.w13_weight.dtype)
 
         if len(weight_dtypes) != 1:
@@ -415,6 +461,11 @@ class AFDDirectMegaMoEAdapter:
         if self._role is not AFDRole.FFN:
             raise RuntimeError("AFD Direct MegaMoE EG requires an ffn rank")
         assert self._weight_descs is not None
+        # Preserve the ordinary SwiGLU ABI for existing wheels; other
+        # activations are capability-checked before process-group creation.
+        activation_kwargs = (
+            {"activation": self._activation} if self._activation != "swiglu" else {}
+        )
         self._component.mega_moe_m2n_eg(
             self._weight_descs,
             self._buffers[: len(wire_capacities)],
@@ -427,6 +478,7 @@ class AFDDirectMegaMoEAdapter:
             l1_alphas=self._l1_alphas,
             l2_alphas=self._l2_alphas,
             l2_act_scales=self._l2_act_scales,
+            **activation_kwargs,
         )
 
 

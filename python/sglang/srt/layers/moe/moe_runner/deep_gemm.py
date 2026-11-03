@@ -351,6 +351,11 @@ class DeepGemmRunnerCore(MoeRunnerCore):
         assert self.config.activation in ("silu", "situ")
         assert self.config.is_gated
         self.swiglu_limit = self.config.swiglu_limit
+        self.afd_swiglu_oai = (
+            requires_afd_mega_moe_weights()
+            and config.activation == "silu"
+            and config.gemm1_alpha is not None
+        )
         # SM120's contiguous GEMM only consumes standard-layout activations, so
         # it opts out of swizzle regardless of the a2a backend.
         self.use_swizzle = (
@@ -471,7 +476,26 @@ class DeepGemmRunnerCore(MoeRunnerCore):
         dispose_tensor(hidden_states)
         dispose_tensor(hidden_states_scale)
 
-        if self.config.activation == "situ":
+        if self.afd_swiglu_oai:
+            # M2N and staged prefill share W13's gran-8 gate/up layout. Reuse
+            # the OAI masked quantizer as one contiguous group, retaining M3's
+            # FP32 activation math and per-K32 UE8M0 scales.
+            down_input_fp8, down_input_scale = _varlen_deep_gemm_silu_mul_quant(
+                gateup_output.unsqueeze(0),
+                masked_m=None,
+                group_size=scale_block_size,
+                topk=1,
+                swizzle=self.use_swizzle
+                and not running_state.get("deepep_v2_disable_contig_swizzle", False),
+                gemm1_alpha=self.config.gemm1_alpha,
+                gemm1_clamp_limit=self.config.gemm1_clamp_limit,
+                num_real_tokens=all_tokens,
+                afd_swiglu_oai=True,
+            )
+            down_input_fp8 = down_input_fp8.squeeze(0)
+            down_input_scale = down_input_scale.squeeze(0)
+            del gateup_output
+        elif self.config.activation == "situ":
             situ_beta = self.config.gemm1_alpha
             situ_linear_beta = self.config.gemm1_clamp_limit
             assert situ_beta is not None and situ_linear_beta is not None
@@ -862,6 +886,7 @@ class DeepGemmRunnerCore(MoeRunnerCore):
                 gemm1_clamp_limit=self.config.gemm1_clamp_limit,
                 num_real_tokens=num_real_tokens,
                 silu_mul_keep_fp32=self.config.silu_mul_keep_fp32,
+                afd_swiglu_oai=self.afd_swiglu_oai,
             )
         if trace_deepep_v2_masked:
             torch.cuda.synchronize()
@@ -1608,8 +1633,9 @@ def _varlen_deep_gemm_silu_mul_quant(
     gemm1_clamp_limit: Optional[float] = None,
     num_real_tokens: Optional[int] = None,
     silu_mul_keep_fp32: bool = False,
+    afd_swiglu_oai: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    assert masked_m is not None
+    assert masked_m is not None or afd_swiglu_oai
     hidden_states_device = gateup_output.device
     E, N, D_2 = gateup_output.shape
     D = D_2 // 2
@@ -1627,7 +1653,9 @@ def _varlen_deep_gemm_silu_mul_quant(
         assert swiglu_limit is None, (
             "swiglu_limit and gemm1_alpha are mutually exclusive"
         )
-        assert not swizzle, "swizzle is not supported with gemm1_alpha"
+        assert not swizzle or afd_swiglu_oai, (
+            "swizzled SwiGLU-OAI requires the AFD MXFP8 path"
+        )
         from sglang.kernels.ops.moe.ep_moe_kernels import (
             silu_and_mul_masked_post_quant_fwd,
         )
@@ -1641,11 +1669,16 @@ def _varlen_deep_gemm_silu_mul_quant(
         down_input = torch.empty(
             (E, N, D), device=hidden_states_device, dtype=torch.float8_e4m3fn
         )
+        # Packed TMA scales need a 16-byte row stride, including small or
+        # unaligned contiguous batches. Preserve the existing non-AFD layout.
+        scale_rows = ceil_div(N, 4) * 4 if use_packed and afd_swiglu_oai else N
         down_input_scale = torch.empty(
-            (E, G // 4, N) if use_packed else (E, N, G),
+            (E, G // 4, scale_rows) if use_packed else (E, N, G),
             device=hidden_states_device,
             dtype=torch.int32 if use_packed else torch.float32,
         )
+        if use_packed and afd_swiglu_oai:
+            down_input_scale = down_input_scale[..., :N]
         silu_and_mul_masked_post_quant_fwd(
             gateup_output,
             down_input,
@@ -1657,6 +1690,8 @@ def _varlen_deep_gemm_silu_mul_quant(
             gemm1_clamp_limit=gemm1_clamp_limit or 0.0,
             num_real_tokens=num_real_tokens,
             topk=topk,
+            swizzle=swizzle,
+            fp32_act=afd_swiglu_oai,
         )
         if use_packed:
             down_input_scale = down_input_scale.transpose(-1, -2)
