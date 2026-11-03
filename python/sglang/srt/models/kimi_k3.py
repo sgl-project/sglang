@@ -473,15 +473,13 @@ class KimiK3MoE(nn.Module):
 
             moe_quant_config = Mxfp4Config(is_checkpoint_mxfp4_serialized=True)
 
-        from sglang.srt.afd.kimi_k3_quant import (
-            install_kimi_k3_afd_expert_loaders,
+        from sglang.srt.afd.model_adapters.kimi_k3_quant import (
+            KimiK3AFDMxfp4Config,
             resolve_kimi_k3_afd_routed_quant_config,
         )
 
         moe_quant_config = resolve_kimi_k3_afd_routed_quant_config(moe_quant_config)
-        self._afd_fp4_experts = getattr(
-            moe_quant_config, "is_afd_kimi_k3_fp4_expert", False
-        )
+        self._afd_fp4_experts = isinstance(moe_quant_config, KimiK3AFDMxfp4Config)
 
         # Routed experts (operate in moe_hidden_size space)
         # gate_up_interleaved=False: K3 loads per-expert w1/w3 into non-interleaved layout
@@ -505,7 +503,6 @@ class KimiK3MoE(nn.Module):
             ),
             prefix=add_prefix("experts", prefix),
         )
-        install_kimi_k3_afd_expert_loaders(self.experts)
 
         self.topk = TopK(
             top_k=config.num_experts_per_token,
@@ -3271,7 +3268,9 @@ class KimiK3LinearForCausalLM(nn.Module):
         )
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]):
-        from sglang.srt.afd.kimi_k3_quant import map_kimi_k3_afd_routed_weight_name
+        from sglang.srt.afd.model_adapters.kimi_k3_quant import (
+            map_kimi_k3_afd_routed_weight_name,
+        )
 
         afd_fp4_experts = any(
             getattr(layer.mlp, "_afd_fp4_experts", False)
