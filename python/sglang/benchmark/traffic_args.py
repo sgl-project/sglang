@@ -154,6 +154,11 @@ class TrafficArgs(
     random_image_count: bool = False
     image_format: str = "jpeg"
     image_content: str = "random"
+    video_count: int = 1
+    video_resolution: str = "720p"
+    video_frames: int = 8
+    random_video_count: bool = False
+    video_format: str = "mp4"
     request_rate: float = float("inf")
     use_trace_timestamps: bool = False
     max_concurrency: Optional[int] = None
@@ -308,7 +313,7 @@ class TrafficArgs(
             type=float,
             default=cls.random_range_ratio,
             help="Range of sampled ratio of input/output length, "
-            "used only for random and image dataset.",
+            "used only for random, image, and video datasets.",
         )
         # image dataset args
         parser.add_argument(
@@ -344,6 +349,44 @@ class TrafficArgs(
             type=str,
             default=cls.image_content,
             help=("Content for images for image dataset. Supports random and blank."),
+        )
+        # video dataset args
+        parser.add_argument(
+            "--video-count",
+            type=int,
+            default=cls.video_count,
+            help="Number of videos per request (only available with the video dataset)",
+        )
+        parser.add_argument(
+            "--video-resolution",
+            type=str,
+            default=cls.video_resolution,
+            help=(
+                "Resolution of videos for video dataset. Supports the same presets "
+                "and custom/random bounds as --image-resolution."
+            ),
+        )
+        parser.add_argument(
+            "--video-frames",
+            type=int,
+            default=cls.video_frames,
+            help=(
+                "Raw frame count encoded into each synthetic video (only available "
+                "with the video dataset). This is the frame count the client "
+                "encodes, not necessarily the frame count a target model samples "
+                "from it -- that depends on the model's own video preprocessing."
+            ),
+        )
+        parser.add_argument(
+            "--random-video-count",
+            action="store_true",
+            help="Enable Random Video Count",
+        )
+        parser.add_argument(
+            "--video-format",
+            type=str,
+            default=cls.video_format,
+            help=("Container format for videos for video dataset."),
         )
         parser.add_argument(
             "--request-rate",
