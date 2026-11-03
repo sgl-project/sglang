@@ -6,6 +6,7 @@ import importlib
 import importlib.metadata
 import logging
 from collections.abc import Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -22,6 +23,67 @@ logger = logging.getLogger(__name__)
 _COMPONENT_DISTRIBUTION = "sgl-deep-gemm"
 _COMPONENT_MODULE = "deep_gemm.mega.m2n"
 _PROCESS_GROUP_NAME = "afd_direct_megamoe_m2n"
+
+
+@contextmanager
+def shared_expert_full_dependency():
+    """Require producer completion at the shared branch entry during capture."""
+    if (
+        not torch.cuda.is_current_stream_capturing()
+        # CUDA forbids removing edges from graphs with allocation/free nodes.
+        or torch.cuda.memory.get_allocator_backend() == "cudaMallocAsync"
+    ):
+        yield
+        return
+
+    from cuda.bindings import runtime as rt
+
+    from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.cuda_utils import (
+        checkCudaErrors,
+    )
+
+    def successors(node):
+        _, _, count = checkCudaErrors(rt.cudaGraphNodeGetDependentNodes(node, 0))
+        if not count:
+            return []
+        nodes, edges, count = checkCudaErrors(
+            rt.cudaGraphNodeGetDependentNodes(node, count)
+        )
+        return list(zip(nodes[:count], edges[:count], strict=True))
+
+    stream = torch.cuda.current_stream().cuda_stream
+    _, capture_id, graph, frontier, _, count = checkCudaErrors(
+        rt.cudaStreamGetCaptureInfo(stream)
+    )
+    boundary = [
+        (node, {int(child) for child, _ in successors(node)})
+        for node in frontier[:count]
+    ]
+    yield
+    status, current_id, *_ = checkCudaErrors(rt.cudaStreamGetCaptureInfo(stream))
+    if (
+        status != rt.cudaStreamCaptureStatus.cudaStreamCaptureStatusActive
+        or current_id != capture_id
+    ):
+        return
+
+    # Change only new edges crossing the shared branch entry. Internal PDL
+    # edges and existing side-stream dependencies remain intact.
+    for parent, previous in boundary:
+        for child, edge in successors(parent):
+            if (
+                int(child) not in previous
+                and edge.type
+                == rt.cudaGraphDependencyType.cudaGraphDependencyTypeProgrammatic
+            ):
+                checkCudaErrors(
+                    rt.cudaGraphRemoveDependencies(graph, [parent], [child], [edge], 1)
+                )
+                checkCudaErrors(
+                    rt.cudaGraphAddDependencies(
+                        graph, [parent], [child], [rt.cudaGraphEdgeData()], 1
+                    )
+                )
 
 
 def _import_component() -> Any:

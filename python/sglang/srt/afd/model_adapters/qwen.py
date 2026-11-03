@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Optional
 
 import torch
 
-from sglang.srt.afd.layers import AFDDispatchHandle, afd_shared_expert_sm_budget
+from sglang.srt.afd.layers import AFDDispatchHandle, afd_shared_expert_scope
 from sglang.srt.afd.microbatch_overlap import (
     merge_afd_residual_streams,
     run_afd_microbatch_wavefront,
@@ -73,7 +73,7 @@ def launch_afd_experts(
         if defer_shared_experts:
             shared_input = hidden_states
         elif hidden_states.shape[0] > 0:
-            with afd_shared_expert_sm_budget(handle):
+            with afd_shared_expert_scope(handle):
                 shared_output = moe._forward_shared_experts(hidden_states)
     return QwenAFDMoEPending(
         handle=handle, shared_output=shared_output, shared_input=shared_input

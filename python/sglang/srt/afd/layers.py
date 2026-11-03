@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from typing import Optional
 
@@ -10,6 +11,10 @@ import torch
 from torch import nn
 
 from sglang.srt.afd.afd_config import AFDRole
+from sglang.srt.afd.direct_megamoe import (
+    AFDDirectMegaMoEDispatchOutput,
+    shared_expert_full_dependency,
+)
 from sglang.srt.afd.dispatcher import (
     AFDDispatchWorkHandle,
     get_afd_dispatcher,
@@ -84,7 +89,8 @@ AFDDispatchHandle = (
 )
 
 
-def afd_shared_expert_sm_budget(handle: AFDDispatchHandle):
+@contextmanager
+def afd_shared_expert_scope(handle: AFDDispatchHandle):
     dispatcher = get_afd_dispatcher()
     # A standalone communication graph bypasses begin_batch(); its wave always
     # uses one lane, regardless of the last eager or parent-graph child plan.
@@ -93,7 +99,18 @@ def afd_shared_expert_sm_budget(handle: AFDDispatchHandle):
         if isinstance(handle, _AFDCommunicationGraphHandle)
         else dispatcher.current_num_children
     )
-    return compute_sm_budget(dispatcher.shared_expert_compute_num_sms(num_lanes))
+    if isinstance(handle, _AFDCommunicationGraphHandle):
+        handle = handle.handle
+    dependency_scope = (
+        shared_expert_full_dependency()
+        if isinstance(handle, AFDDirectMegaMoEDispatchOutput)
+        else nullcontext()
+    )
+    with (
+        compute_sm_budget(dispatcher.shared_expert_compute_num_sms(num_lanes)),
+        dependency_scope,
+    ):
+        yield
 
 
 def run_afd_shared_experts_batch(pending, forward_shared_experts):
@@ -107,7 +124,7 @@ def run_afd_shared_experts_batch(pending, forward_shared_experts):
         inputs = torch.cat([pending[i].shared_input for i in active], dim=0)
         # The existing budget reserves every child lane, including empty
         # children and lanes whose AG may already have completed.
-        with afd_shared_expert_sm_budget(pending[active[0]].handle):
+        with afd_shared_expert_scope(pending[active[0]].handle):
             output = forward_shared_experts(inputs)
         outputs = output.split(sizes, dim=0)
 
