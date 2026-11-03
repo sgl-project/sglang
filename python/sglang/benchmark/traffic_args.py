@@ -300,13 +300,13 @@ class TrafficArgs(
             "--random-input-len",
             type=int,
             default=cls.random_input_len,
-            help="Number of input tokens per request, used only for random and image dataset.",
+            help="Number of input tokens per request, used only for random, image, and video datasets.",
         )
         parser.add_argument(
             "--random-output-len",
             default=cls.random_output_len,
             type=int,
-            help="Number of output tokens per request, used only for random and image dataset.",
+            help="Number of output tokens per request, used only for random, image, and video datasets.",
         )
         parser.add_argument(
             "--random-range-ratio",
