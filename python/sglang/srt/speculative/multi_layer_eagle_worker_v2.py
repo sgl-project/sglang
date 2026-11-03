@@ -204,13 +204,16 @@ def compute_boundary_kv_front_tokens(
     target_hidden_size: int,
     draft_hidden_size: int,
     conv_kernel_size: int,
+    chain_mtp_hidden_states: bool = False,
 ) -> int:
     if not (
         topk == 1
         and num_steps > 1
-        # The fix stashes the mamba/sconv boundary state, so it only applies
-        # to hybrid models; non-hybrid MTP drafts (e.g. MiMoV2) must skip it.
-        and holds_state_slots
+        # The K - 1 front rows rebuild draft KV that a step wrote from a
+        # token still a draft guess at the time; hybrid models add the conv
+        # warm-up rows on top. Chain drafts need the rows on any cache.
+        # Non-chain drafts on a plain cache (e.g. MiMoV2) still skip it.
+        and (chain_mtp_hidden_states or holds_state_slots)
     ):
         return 0
     if draft_hidden_size != target_hidden_size:
@@ -221,7 +224,7 @@ def compute_boundary_kv_front_tokens(
             target_hidden_size,
         )
         return 0
-    return num_steps - 1 + conv_kernel_size
+    return num_steps - 1 + (conv_kernel_size if holds_state_slots else 0)
 
 
 class MultiLayerEagleWorkerV2(BaseSpecWorker):
@@ -420,6 +423,7 @@ class MultiLayerEagleWorkerV2(BaseSpecWorker):
             target_hidden_size=target_hidden_size,
             draft_hidden_size=draft_hidden_size,
             conv_kernel_size=conv_kernel_size,
+            chain_mtp_hidden_states=self.chain_mtp_hidden_states,
         )
         if front == 0:
             return
