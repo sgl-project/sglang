@@ -137,9 +137,11 @@ def prepare_afd_ffn_moe_backend(server_args: ServerArgs) -> None:
             declare_resolution(
                 server_args,
                 "prepare_afd_ffn_moe_backend",
-                deepep_mode="low_latency"
-                if cfg.moe_runner_backend == "flashinfer_cutedsl"
-                else "auto",
+                deepep_mode=(
+                    "low_latency"
+                    if cfg.moe_runner_backend == "flashinfer_cutedsl"
+                    else "auto"
+                ),
             )
         return
 
@@ -285,17 +287,6 @@ def _check_decode_microbatch_args(
     if num_microbatches not in (2, 3):
         raise ValueError(
             "--afd-decode-num-microbatches currently supports only 1, 2, or 3"
-        )
-    if cfg.attn_dp_size <= 1:
-        raise ValueError(
-            "--afd-decode-num-microbatches greater than 1 requires DP attention with "
-            "--attn-dp-size greater than 1"
-        )
-    if cfg.tp_size != cfg.attn_dp_size:
-        raise ValueError(
-            "--afd-decode-num-microbatches greater than 1 currently requires "
-            "attention TP size 1 "
-            "(--tp must equal --attn-dp-size)"
         )
     if cfg.enable_lora:
         raise ValueError(
@@ -590,13 +581,10 @@ def _check_attn_args(server_args: ServerArgs) -> None:
             "AFD attn instance requires --ep-size 1 and --moe-dp-size 1; "
             "configure expert parallelism only on the ffn instance"
         )
-    # FULL gathers expert inputs and combines ffn shard outputs through the
-    # attn instance's native DP/TP collectives. Additional attn ranks can
-    # contribute zero remote routed output to the same collective.
-    if cfg.tp_size > 1 and cfg.attn_dp_size != cfg.tp_size:
+    if cfg.tp_size > cfg.attn_dp_size and cfg.disable_attn_tp_gather:
         raise ValueError(
-            "AFD attn instance requires attn_tp_size == 1: with --tp > 1, pass "
-            "--attn-dp-size equal to --tp-size"
+            "AFD attention TP requires token-aligned MoE inputs; "
+            "do not set --disable-attn-tp-gather"
         )
 
 

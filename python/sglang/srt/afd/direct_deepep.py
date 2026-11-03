@@ -45,22 +45,23 @@ def get_direct_deepep_version() -> str:
 def build_direct_deepep_lane_capacities(
     token_buckets: Sequence[int],
     num_lanes: int,
-    tokens_per_batch: int,
+    token_alignment: int,
 ) -> tuple[int, ...]:
     buckets = sorted(set(token_buckets))
     max_tokens = buckets[-1]
     if num_lanes == 1:
         return (max_tokens,)
 
-    max_batch_size = max_tokens // tokens_per_batch
-    child_size, remainder = divmod(max_batch_size, num_lanes)
+    # Split complete request groups after their rows are sharded across A TP.
+    max_token_groups = max_tokens // token_alignment
+    child_size, remainder = divmod(max_token_groups, num_lanes)
     child_sizes = tuple(
         child_size + (lane_id < remainder) for lane_id in range(num_lanes)
     )
     # Lane 0 also serves the N=1 fallback; other lanes only serve split children.
     lane_capacities = [max_tokens]
-    for child_batch_size in child_sizes[1:]:
-        required_tokens = child_batch_size * tokens_per_batch
+    for child_groups in child_sizes[1:]:
+        required_tokens = child_groups * token_alignment
         lane_capacities.append(buckets[bisect.bisect_left(buckets, required_tokens)])
     return tuple(lane_capacities)
 
@@ -439,7 +440,7 @@ def build_afd_direct_deepep_adapters(
     layers: Sequence[AFDMoELayer],
     token_buckets: Sequence[int],
     num_lanes: int,
-    tokens_per_batch: int,
+    token_alignment: int,
     dtype: torch.dtype,
     comm_sm_budget: int | None,
     nvfp4_input_scales: Sequence[float],
@@ -540,7 +541,7 @@ def build_afd_direct_deepep_adapters(
     lane_capacities = build_direct_deepep_lane_capacities(
         token_buckets,
         num_lanes,
-        tokens_per_batch,
+        token_alignment,
     )
     return tuple(
         AFDDirectDeepEPAdapter(
