@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Optional
 import torch
 
 from sglang.srt.afd.afd_config import is_afd_attn_moe_scattered
-from sglang.srt.afd.layers import AFDDispatchHandle, afd_shared_expert_sm_budget
+from sglang.srt.afd.layers import AFDDispatchHandle, afd_shared_expert_scope
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -80,7 +80,7 @@ def launch_afd_experts(
             shared_input = hidden_states
         else:
             # Shared GEMMs overlap the remote routed work after dispatch.
-            with afd_shared_expert_sm_budget(handle):
+            with afd_shared_expert_scope(handle):
                 shared_output = moe._forward_shared_experts(
                     hidden_states, gemm_output_zero_allocator
                 )

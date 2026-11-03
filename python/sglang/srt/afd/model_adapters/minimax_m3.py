@@ -10,7 +10,7 @@ import torch
 from sglang.srt.afd.dispatcher import get_afd_dispatcher_or_none
 from sglang.srt.afd.layers import (
     AFDDispatchHandle,
-    afd_shared_expert_sm_budget,
+    afd_shared_expert_scope,
     run_afd_shared_experts_batch,
 )
 from sglang.srt.eplb.expert_distribution import (
@@ -101,7 +101,7 @@ def launch_experts(
             # Retain this child's FFN input until the shared batch is materialized.
             shared_input = hidden_states
         else:
-            with afd_shared_expert_sm_budget(handle):
+            with afd_shared_expert_scope(handle):
                 shared_output = moe.shared_experts(hidden_states)
     return MiniMaxM3MoEPending(handle, shared_output, shared_input)
 
