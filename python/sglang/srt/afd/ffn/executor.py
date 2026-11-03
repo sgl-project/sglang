@@ -21,6 +21,7 @@ from sglang.srt.afd.comm.base import AFDCommBackend
 from sglang.srt.afd.dispatcher import (
     AFDFixedBufferPool,
     AFDWorkHandle,
+    afd_microbatch_alignment,
     afd_work_generation,
     is_afd_fixed_shape_mode,
 )
@@ -150,7 +151,14 @@ class AFDFFNExecutor:
                 layers=self._layers,
                 token_buckets=handshake.peer.decode_token_buckets,
                 num_lanes=self._decode_num_microbatches,
-                tokens_per_batch=handshake.peer.decode_num_tokens_per_bs,
+                token_alignment=(
+                    afd_microbatch_alignment(
+                        handshake.peer.attn_tp_size,
+                        handshake.peer.decode_num_tokens_per_bs,
+                    )
+                    * handshake.peer.decode_num_tokens_per_bs
+                    // handshake.peer.attn_tp_size
+                ),
                 dtype=self._dtype,
                 comm_sm_budget=handshake.local.afd_comm_sm_budget,
                 nvfp4_input_scales=handshake.local.direct_nvfp4_input_scales,

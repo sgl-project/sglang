@@ -3534,7 +3534,7 @@ class DeepseekV4DecoderLayer(nn.Module):
                 self.mlp.launch_afd_experts(
                     hidden_states,
                     num_token_non_padded=(
-                        forward_batch.num_token_non_padded
+                        forward_batch.moe_num_token_non_padded()
                         if is_afd_attn_moe_scattered()
                         else None
                     ),

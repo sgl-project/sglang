@@ -16,6 +16,7 @@ from sglang.srt.afd.afd_config import (
 from sglang.srt.afd.afd_handshake import (
     AFDGraphCapturePlan,
     AFDHandshakeResult,
+    attn_wire_capacity,
     build_afd_attn_local_graph_variants,
     build_afd_graph_capture_plan,
     run_handshake_attn,
@@ -32,6 +33,7 @@ from sglang.srt.afd.comm import (
 )
 from sglang.srt.afd.dispatcher import (
     AFDDispatcher,
+    afd_microbatch_alignment,
     get_afd_dispatcher,
     is_afd_fixed_shape_mode,
     select_token_bucket,
@@ -55,7 +57,7 @@ from sglang.srt.runtime_context import (
     get_parallel,
 )
 from sglang.srt.speculative.spec_info import spec_scale_global_num_tokens
-from sglang.srt.utils.common import broadcast_pyobj
+from sglang.srt.utils.common import broadcast_pyobj, ceil_align
 
 if TYPE_CHECKING:
     from sglang.srt.afd.afd_handshake import AFDGraphCaptureVariant
@@ -87,7 +89,14 @@ def _init_afd_attn_dispatcher(
             layers=layers,
             token_buckets=handshake.local.decode_token_buckets,
             num_lanes=handshake.local.decode_num_microbatches,
-            tokens_per_batch=handshake.local.decode_num_tokens_per_bs,
+            token_alignment=(
+                afd_microbatch_alignment(
+                    handshake.local.attn_tp_size,
+                    handshake.local.decode_num_tokens_per_bs,
+                )
+                * handshake.local.decode_num_tokens_per_bs
+                // handshake.local.attn_tp_size
+            ),
             dtype=scheduler.tp_worker.model_runner.dtype,
             comm_sm_budget=handshake.peer.afd_comm_sm_budget,
             nvfp4_input_scales=handshake.peer.direct_nvfp4_input_scales,
@@ -286,6 +295,7 @@ class _AFDPreparedAttnStep:
     control_wire_capacity: int
     child_wire_capacities: tuple[int, ...]
     paired_graph_preflight: bool
+    attn_batch_size: int
 
 
 class _AFDDirectAttnCoordinator:
@@ -439,6 +449,7 @@ class _AFDDirectAttnCoordinator:
                 wire_capacity=prepared.control_wire_capacity,
                 can_run_graph=can_run_graph,
                 child_wire_capacities=prepared.child_wire_capacities,
+                attn_batch_size=prepared.attn_batch_size,
             )
         )
 
@@ -469,9 +480,7 @@ class _AFDDirectAttnCoordinator:
         child_wire_capacities = plan.child_wire_capacities
         graph_variant = None
         if plan.communication_graph and len(child_wire_capacities) > 1:
-            graph_variant = self._dispatcher.select_graph_variant(
-                plan.parent_wire_capacity
-            )
+            graph_variant = self._dispatcher.select_graph_variant(plan.attn_batch_size)
             if (
                 graph_variant is None
                 or graph_variant.child_wire_capacities != child_wire_capacities
@@ -488,14 +497,8 @@ class _AFDDirectAttnCoordinator:
             graph_variant=graph_variant,
         )
         if plan.communication_graph:
-            num_tokens_per_bs = self._handshake.local.decode_num_tokens_per_bs
-            graph_batch_size = (
-                graph_variant.attn_batch_size
-                if graph_variant is not None
-                else plan.wire_capacity // num_tokens_per_bs
-            )
             self._scheduler.tp_worker.model_runner.afd_cuda_graph_batch_size = (
-                graph_batch_size
+                plan.attn_batch_size
             )
         return _decide_afd_attn_graph(
             plan.communication_graph,
@@ -542,7 +545,7 @@ def _decide_afd_attn_graph(
     )
 
 
-def _tokens_per_rank(batch: ScheduleBatch, num_attn_ranks: int) -> list[int]:
+def _tokens_per_dp(batch: ScheduleBatch, num_dp_ranks: int) -> list[int]:
     # Only mirror cross-DP padding when the model uses that layout. A replayed
     # graph may add a separate fixed-stride layer through wire_capacity.
     model_uses_cross_dp_layout = (
@@ -559,10 +562,10 @@ def _tokens_per_rank(batch: ScheduleBatch, num_attn_ranks: int) -> list[int]:
     else:
         tokens = [batch.extend_num_tokens]
 
-    if len(tokens) != num_attn_ranks:
+    if len(tokens) != num_dp_ranks:
         raise RuntimeError(
-            f"tokens_per_rank has {len(tokens)} entries but the attn instance "
-            f"has {num_attn_ranks} ranks"
+            f"tokens_per_dp has {len(tokens)} entries but the attn instance "
+            f"has {num_dp_ranks} DP groups"
         )
     if model_uses_cross_dp_layout and len(tokens) > 1:
         from sglang.srt.layers.dp_attention import DpPaddingMode
@@ -576,7 +579,7 @@ def _tokens_per_rank(batch: ScheduleBatch, num_attn_ranks: int) -> list[int]:
 
 
 def _effective_forward_mode(
-    batch: ScheduleBatch, tokens_per_rank: Sequence[int]
+    batch: ScheduleBatch, tokens_per_dp: Sequence[int]
 ) -> ForwardMode:
     if batch.global_forward_mode is not None:
         return ForwardMode(batch.global_forward_mode)
@@ -584,89 +587,106 @@ def _effective_forward_mode(
         return batch.forward_mode
     if batch.is_extend_in_batch:
         return ForwardMode.EXTEND
-    if sum(tokens_per_rank) > 0:
+    if sum(tokens_per_dp) > 0:
         return ForwardMode.DECODE
     return ForwardMode.IDLE
 
 
 def _select_child_wire_capacities(
-    tokens_per_rank: Sequence[int],
+    tokens_per_dp: Sequence[int],
     token_buckets: Sequence[int],
     num_microbatches: int,
     *,
     scattered: bool,
-    num_tokens_per_bs: int = 1,
+    rows_per_request: int,
+    request_alignment: int,
+    attn_tp_size: int,
 ) -> tuple[int, ...]:
     logical_batch_sizes = [
-        num_tokens // num_tokens_per_bs for num_tokens in tokens_per_rank
+        num_tokens // rows_per_request for num_tokens in tokens_per_dp
     ]
-    if any(batch_size < num_microbatches for batch_size in logical_batch_sizes):
-        return ()
-    per_rank_child_sizes = [
+    per_dp_child_tokens = [
         tuple(
-            child_batch_size * num_tokens_per_bs
-            for child_batch_size in split_afd_batch_size(batch_size, num_microbatches)
+            child_batch_size * rows_per_request
+            for child_batch_size in split_afd_batch_size(
+                batch_size, num_microbatches, alignment=request_alignment
+            )
         )
         for batch_size in logical_batch_sizes
     ]
     return tuple(
         select_token_bucket(
             token_buckets,
-            max(child_sizes) if scattered else sum(child_sizes),
+            max(child_sizes) // attn_tp_size if scattered else sum(child_sizes),
         )
-        for child_sizes in zip(*per_rank_child_sizes, strict=True)
+        for child_sizes in zip(*per_dp_child_tokens, strict=True)
     )
 
 
 def _prepare_afd_attn_step(
     scheduler: Scheduler,
     *,
-    tokens_per_rank: Sequence[int],
+    tokens_per_dp: Sequence[int],
     forward_mode: ForwardMode,
     can_run_decode_cuda_graph: bool,
-    microbatch_tokens_per_rank: Optional[Sequence[int]] = None,
+    microbatch_tokens_per_dp: Optional[Sequence[int]] = None,
 ) -> bool:
     dispatcher = get_afd_dispatcher()
-    num_attn_ranks = scheduler.afd_handshake.local.num_ranks
-    tokens_per_rank = list(tokens_per_rank)
-    if len(tokens_per_rank) != num_attn_ranks:
+    attn = scheduler.afd_handshake.local
+    attn_tp_size = attn.attn_tp_size
+    num_dp_ranks = attn.num_ranks // attn_tp_size
+    tokens_per_dp = list(tokens_per_dp)
+    if len(tokens_per_dp) != num_dp_ranks:
         raise RuntimeError(
-            f"tokens_per_rank has {len(tokens_per_rank)} entries but the attn "
-            f"instance has {num_attn_ranks} ranks"
+            f"tokens_per_dp has {len(tokens_per_dp)} entries but the attn "
+            f"instance has {num_dp_ranks} DP groups"
         )
-    if any(num_tokens < 0 for num_tokens in tokens_per_rank):
-        raise RuntimeError("AFD tokens_per_rank cannot contain negative values")
-    total_tokens = sum(tokens_per_rank)
+    if any(num_tokens < 0 for num_tokens in tokens_per_dp):
+        raise RuntimeError("AFD tokens_per_dp cannot contain negative values")
+    total_tokens = sum(tokens_per_dp)
 
     model_runner = scheduler.tp_worker.model_runner
-    num_tokens_per_bs = scheduler.afd_handshake.local.decode_num_tokens_per_bs
+    num_tokens_per_bs = attn.decode_num_tokens_per_bs
     if forward_mode.is_target_verify():
-        if any(num_tokens % num_tokens_per_bs != 0 for num_tokens in tokens_per_rank):
+        if any(num_tokens % num_tokens_per_bs != 0 for num_tokens in tokens_per_dp):
             raise RuntimeError(
                 "AFD TARGET_VERIFY token counts must be divisible by the "
                 "negotiated rows per request: "
-                f"tokens_per_rank={tokens_per_rank}, "
+                f"tokens_per_dp={tokens_per_dp}, "
                 f"rows_per_request={num_tokens_per_bs}"
             )
         logical_batch_sizes = [
-            num_tokens // num_tokens_per_bs for num_tokens in tokens_per_rank
+            num_tokens // num_tokens_per_bs for num_tokens in tokens_per_dp
         ]
         model_runner.afd_cuda_graph_batch_size = (
             max(logical_batch_sizes) if total_tokens > 0 else None
         )
     else:
         model_runner.afd_cuda_graph_batch_size = (
-            max(tokens_per_rank) if forward_mode.is_decode() else None
+            max(tokens_per_dp) if forward_mode.is_decode() else None
         )
 
     scattered = get_disagg().afd_ffn_moe_backend == "deepep"
-    dp_capacity = tokens_per_rank[get_parallel().tp_rank] if scattered else total_tokens
+    rows_per_request = num_tokens_per_bs if forward_mode.is_target_verify() else 1
+    request_alignment = afd_microbatch_alignment(attn_tp_size, rows_per_request)
+    token_alignment = request_alignment * rows_per_request
+    padded_tokens_per_dp = [
+        ceil_align(num_tokens, token_alignment) for num_tokens in tokens_per_dp
+    ]
+    tokens_per_rank = [
+        num_tokens // attn_tp_size
+        for num_tokens in padded_tokens_per_dp
+        for _ in range(attn_tp_size)
+    ]
+    dp_capacity = (
+        tokens_per_rank[get_parallel().tp_rank] if scattered else sum(tokens_per_rank)
+    )
     if is_afd_fixed_shape_mode(forward_mode):
         minimum_wire_capacity = (
             max(tokens_per_rank)
             if scattered
             else (
-                max(tokens_per_rank) * num_attn_ranks
+                max(padded_tokens_per_dp) * num_dp_ranks
                 if get_exec().graph.cuda_graph_config.decode.backend != Backend.DISABLED
                 else dp_capacity
             )
@@ -689,7 +709,9 @@ def _prepare_afd_attn_step(
     # padded children; only the eager fallback requires nonempty children.
     # Without padding, the runner requires an exact logical batch-size match.
     if num_microbatches > 1 and fixed_shape_decode and can_run_decode_cuda_graph:
-        graph_variant = dispatcher.select_graph_variant(minimum_wire_capacity)
+        graph_variant = dispatcher.select_graph_variant(
+            model_runner.afd_cuda_graph_batch_size
+        )
         if (
             graph_variant is not None
             and len(graph_variant.child_wire_capacities) == num_microbatches
@@ -702,27 +724,27 @@ def _prepare_afd_attn_step(
             parent_graph_variant = graph_variant
             child_wire_capacities = graph_variant.child_wire_capacities
 
-    eager_tokens_per_rank = (
-        tokens_per_rank
-        if microbatch_tokens_per_rank is None
-        else microbatch_tokens_per_rank
+    eager_tokens_per_dp = (
+        tokens_per_dp if microbatch_tokens_per_dp is None else microbatch_tokens_per_dp
     )
-    eager_rows_per_request = num_tokens_per_bs if forward_mode.is_target_verify() else 1
     can_split_eager = (
         num_microbatches > 1
         and fixed_shape_decode
         and all(
-            num_tokens >= num_microbatches * eager_rows_per_request
-            for num_tokens in eager_tokens_per_rank
+            num_tokens >= num_microbatches * token_alignment
+            and num_tokens % token_alignment == 0
+            for num_tokens in eager_tokens_per_dp
         )
     )
     eager_child_wire_capacities = (
         _select_child_wire_capacities(
-            tokens_per_rank,
+            tokens_per_dp,
             scheduler.afd_handshake.local.decode_token_buckets,
             num_microbatches,
             scattered=scattered,
-            num_tokens_per_bs=eager_rows_per_request,
+            rows_per_request=rows_per_request,
+            request_alignment=request_alignment,
+            attn_tp_size=attn_tp_size,
         )
         if can_split_eager
         else ()
@@ -741,17 +763,29 @@ def _prepare_afd_attn_step(
     if fixed_shape_decode and total_tokens > 0:
         if uses_microbatch_overlap:
             paired_graph_preflight = parent_graph_variant is not None
-        elif control_wire_capacity in (
-            scheduler.afd_handshake.local.decode_graph_token_buckets
-        ):
-            if num_microbatches == 1:
-                paired_graph_preflight = True
-            else:
-                graph_wire_tokens_per_bs = num_tokens_per_bs * (
-                    1 if scattered else num_attn_ranks
+        else:
+            graph_batch_size = next(
+                (
+                    batch_size
+                    for batch_size in attn.decode_graph_batch_sizes
+                    if batch_size >= model_runner.afd_cuda_graph_batch_size
+                ),
+                None,
+            )
+            paired_graph_preflight = (
+                graph_batch_size is not None
+                and attn_wire_capacity(
+                    graph_batch_size * num_tokens_per_bs,
+                    num_ranks=attn.num_ranks,
+                    attn_tp_size=attn_tp_size,
+                    scattered=scattered,
                 )
-                graph_batch_size = control_wire_capacity // graph_wire_tokens_per_bs
-                paired_graph_preflight = graph_batch_size < num_microbatches
+                == control_wire_capacity
+                and (
+                    num_microbatches == 1
+                    or graph_batch_size < num_microbatches * request_alignment
+                )
+            )
 
     direct_coordinator = scheduler._afd_attn_coordinator
     if direct_coordinator is not None:
@@ -764,6 +798,7 @@ def _prepare_afd_attn_step(
                 control_wire_capacity=control_wire_capacity,
                 child_wire_capacities=eager_child_wire_capacities,
                 paired_graph_preflight=paired_graph_preflight,
+                attn_batch_size=model_runner.afd_cuda_graph_batch_size or 0,
             )
         )
         return paired_graph_preflight
@@ -799,12 +834,15 @@ def prepare_afd_attn_batch(scheduler: Scheduler, batch: ScheduleBatch) -> None:
         ):
             return
 
-    num_attn_ranks = scheduler.afd_handshake.local.num_ranks
-    tokens_per_rank = _tokens_per_rank(batch, num_attn_ranks)
-    forward_mode = _effective_forward_mode(batch, tokens_per_rank)
+    num_dp_ranks = (
+        scheduler.afd_handshake.local.num_ranks
+        // scheduler.afd_handshake.local.attn_tp_size
+    )
+    tokens_per_dp = _tokens_per_dp(batch, num_dp_ranks)
+    forward_mode = _effective_forward_mode(batch, tokens_per_dp)
     _prepare_afd_attn_step(
         scheduler,
-        tokens_per_rank=tokens_per_rank,
+        tokens_per_dp=tokens_per_dp,
         forward_mode=forward_mode,
         can_run_decode_cuda_graph=batch.can_run_decode_cuda_graph,
     )
@@ -865,11 +903,14 @@ def prepare_afd_attn_forward_batch(
             f"negotiated={negotiated_num_tokens_per_bs}"
         )
 
-    num_attn_ranks = scheduler.afd_handshake.local.num_ranks
+    num_dp_ranks = (
+        scheduler.afd_handshake.local.num_ranks
+        // scheduler.afd_handshake.local.attn_tp_size
+    )
     global_num_tokens = forward_batch.original_global_num_tokens_cpu
     if global_num_tokens is not None:
-        tokens_per_rank = [count * num_tokens_per_bs for count in global_num_tokens]
-        microbatch_tokens_per_rank = list(tokens_per_rank)
+        tokens_per_dp = [count * num_tokens_per_bs for count in global_num_tokens]
+        microbatch_tokens_per_dp = list(tokens_per_dp)
         model_uses_cross_dp_layout = (
             forward_batch.global_num_tokens_cpu is not None
             and len(forward_batch.global_num_tokens_cpu) > 1
@@ -879,27 +920,27 @@ def prepare_afd_attn_forward_batch(
 
             padding_mode = DpPaddingMode.get_dp_padding_mode(
                 forward_batch.is_extend_in_batch,
-                tokens_per_rank,
+                tokens_per_dp,
             )
             if padding_mode.is_max_len():
-                tokens_per_rank = [max(tokens_per_rank)] * len(tokens_per_rank)
+                tokens_per_dp = [max(tokens_per_dp)] * len(tokens_per_dp)
     else:
-        if num_attn_ranks != 1:
+        if num_dp_ranks != 1:
             raise RuntimeError(
-                "AFD multi-rank target verify requires global token counts"
+                "AFD multi-DP target verify requires global token counts"
             )
-        tokens_per_rank = [forward_batch.input_ids.shape[0]]
-        microbatch_tokens_per_rank = list(tokens_per_rank)
+        tokens_per_dp = [forward_batch.input_ids.shape[0]]
+        microbatch_tokens_per_dp = list(tokens_per_dp)
 
     forward_mode = (
-        ForwardMode.TARGET_VERIFY if sum(tokens_per_rank) > 0 else ForwardMode.IDLE
+        ForwardMode.TARGET_VERIFY if sum(tokens_per_dp) > 0 else ForwardMode.IDLE
     )
     paired_graph_preflight = _prepare_afd_attn_step(
         scheduler,
-        tokens_per_rank=tokens_per_rank,
+        tokens_per_dp=tokens_per_dp,
         forward_mode=forward_mode,
         can_run_decode_cuda_graph=forward_batch.can_run_decode_cuda_graph,
-        microbatch_tokens_per_rank=microbatch_tokens_per_rank,
+        microbatch_tokens_per_dp=microbatch_tokens_per_dp,
     )
     direct_coordinator = scheduler._afd_attn_coordinator
     if direct_coordinator is None:

@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Callable, Optional
 import torch
 
 from sglang.srt.afd.dispatcher import (
+    afd_microbatch_alignment,
     get_afd_dispatcher,
     split_afd_batch_size,
 )
@@ -32,6 +33,7 @@ from sglang.srt.model_executor.forward_context import (
     get_forward_context,
 )
 from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
+from sglang.srt.runtime_context import get_parallel
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -257,6 +259,10 @@ class AFDMicrobatchAttentionBackend(AttentionBackend):
             for backend, child in zip(
                 self.children, forward_batch.afd_microbatch_children, strict=True
             ):
+                if get_parallel().attn_tp_size > 1:
+                    child.set_local_num_token_non_padded(
+                        sharded=child.attn_tp_sequence_sharded
+                    )
                 backend.init_forward_metadata_in_graph(child)
 
     def set_cuda_graph_decode_backend_variant(self, variant_label, decode_impl):
@@ -279,8 +285,15 @@ class AFDMicrobatchAttentionBackend(AttentionBackend):
 
     def init_cuda_graph_state(self, max_bs: int, max_num_tokens: int):
         self.primary.init_cuda_graph_state(max_bs=max_bs, max_num_tokens=max_num_tokens)
-        child_max_bs = (max_bs + self.num_microbatches - 1) // self.num_microbatches
         tokens_per_request = max_num_tokens // max_bs
+        alignment = afd_microbatch_alignment(
+            get_parallel().attn_tp_size, tokens_per_request
+        )
+        child_max_bs = (
+            (max_bs + self.num_microbatches * alignment - 1)
+            // (self.num_microbatches * alignment)
+            * alignment
+        )
         child_max_num_tokens = child_max_bs * tokens_per_request
         for child in self.children:
             child.init_cuda_graph_state(
@@ -328,8 +341,8 @@ class AFDMicrobatchAttentionBackend(AttentionBackend):
             )
         child_token_sizes = tuple(
             child_size * tokens_per_request
-            for child_size in split_afd_batch_size(
-                parent_batch_size, self.num_microbatches
+            for child_size in _split_afd_request_batch(
+                parent_batch_size, self.num_microbatches, tokens_per_request
             )
         )
         child_num_tokens = _split_raw_num_tokens(child_token_sizes, raw_num_tokens)
@@ -394,7 +407,9 @@ class AFDMicrobatchAttentionBackend(AttentionBackend):
         mask_offset_cache = {0: 0}
         # The dispatcher plan contains wire capacities, not request counts.
         # Metadata uses the same parent request split as graph capture.
-        child_sizes = split_afd_batch_size(cuda_graph_bs, self.num_microbatches)
+        child_sizes = _split_afd_request_batch(
+            cuda_graph_bs, self.num_microbatches, tokens_per_request
+        )
         for backend, child_size in zip(self.children, child_sizes, strict=True):
             end_seq = start_seq + child_size
             child_spec = _split_afd_spec_info(
@@ -475,7 +490,9 @@ def prepare_afd_microbatch_forward_batch(
         raise RuntimeError("AFD microbatch overlap requires decode or target verify")
 
     tokens_per_request = _tokens_per_request(forward_batch)
-    child_sizes = split_afd_batch_size(forward_batch.batch_size, num_microbatches)
+    child_sizes = _split_afd_request_batch(
+        forward_batch.batch_size, num_microbatches, tokens_per_request
+    )
     child_token_sizes = tuple(
         child_size * tokens_per_request for child_size in child_sizes
     )
@@ -538,6 +555,8 @@ def prepare_afd_microbatch_forward_batch(
         child.global_num_tokens_cpu = global_child_sizes[child_index]
         child.global_num_tokens_gpu = child_global_num_tokens_gpu[child_index]
         child.global_dp_buffer_len = sum(child.global_num_tokens_cpu)
+        if get_parallel().attn_tp_size > 1:
+            child.set_local_num_token_non_padded(sharded=child.attn_tp_sequence_sharded)
         for name, value in _slice_afd_request_fields(
             forward_batch, start_seq, end_seq
         ).items():
@@ -588,7 +607,9 @@ def _build_afd_microbatch_child_replay_views(
     init_forward_metadata_out_graph, not the full ForwardBatch surface.
     A missing field fails loudly with AttributeError.
     """
-    child_sizes = split_afd_batch_size(forward_batch.batch_size, num_microbatches)
+    child_sizes = _split_afd_request_batch(
+        forward_batch.batch_size, num_microbatches, tokens_per_request
+    )
     spec_info = forward_batch.spec_info
     if not needs_custom_mask and spec_info is not None:
         spec_info = replace(spec_info, custom_mask=None)
@@ -680,8 +701,8 @@ def _split_global_num_tokens(
     per_rank = [
         tuple(
             child_size * tokens_per_request
-            for child_size in split_afd_batch_size(
-                num_tokens // tokens_per_request, num_microbatches
+            for child_size in _split_afd_request_batch(
+                num_tokens // tokens_per_request, num_microbatches, tokens_per_request
             )
         )
         for num_tokens in global_num_tokens
@@ -689,6 +710,17 @@ def _split_global_num_tokens(
     return [
         [sizes[child_id] for sizes in per_rank] for child_id in range(num_microbatches)
     ]
+
+
+def _split_afd_request_batch(
+    batch_size: int, num_microbatches: int, tokens_per_request: int
+) -> tuple[int, ...]:
+    attn_tp_size = get_parallel().attn_tp_size
+    return split_afd_batch_size(
+        batch_size,
+        num_microbatches,
+        alignment=afd_microbatch_alignment(attn_tp_size, tokens_per_request),
+    )
 
 
 def _tokens_per_request(forward_batch: ForwardBatch) -> int:
