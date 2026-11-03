@@ -299,7 +299,7 @@ def check_weightbridge_receiver_args(server_args: Any) -> None:
             "--enable-weightbridge-receiver does not support data-parallel replicas "
             "(--dp-size > 1); attention DP (--attn-dp-size) is supported"
         )
-    if cfg.disaggregation_mode != "null" or cfg.enable_pdmux:
+    if cfg.disaggregation_mode != "null":
         raise ValueError(
             "--enable-weightbridge-receiver does not support PD disaggregation"
         )
