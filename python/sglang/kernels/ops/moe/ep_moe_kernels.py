@@ -299,6 +299,9 @@ def _silu_and_mul_post_quant_kernel(
     SCALE_UE8M0: tl.constexpr,
     GEMM1_ALPHA: tl.constexpr,
     GEMM1_CLAMP_LIMIT: tl.constexpr,
+    SWIZZLE: tl.constexpr,
+    FP32_ACT: tl.constexpr,
+    NUM_TOKENS: tl.constexpr,
 ):
     expert_id = tl.program_id(2)
     token_id = tl.program_id(1)
@@ -306,7 +309,10 @@ def _silu_and_mul_post_quant_kernel(
 
     block_num_per_expert = tl.num_programs(1)
 
-    token_num_cur_expert = tl.load(masked_m_ptr + expert_id)
+    if masked_m_ptr is None:
+        token_num_cur_expert = NUM_TOKENS
+    else:
+        token_num_cur_expert = tl.load(masked_m_ptr + expert_id)
 
     stride_input_0 = tl.cast(stride_input_0, dtype=tl.int64)
     stride_output_0 = tl.cast(stride_output_0, dtype=tl.int64)
@@ -316,7 +322,13 @@ def _silu_and_mul_post_quant_kernel(
     N_GROUPS: tl.constexpr = BLOCK_N // QUANT_GROUP_SIZE
 
     offs_in_d = hidden_dim_block_index * BLOCK_N + tl.arange(0, BLOCK_N)
-    input_ptr_offs = input_ptr + expert_id * stride_input_0 + offs_in_d
+    if SWIZZLE:
+        gate_offs = offs_in_d // 8 * 16 + offs_in_d % 8
+        up_offs = gate_offs + 8
+    else:
+        gate_offs = offs_in_d
+        up_offs = offs_in_d + size_n
+    input_ptr_offs = input_ptr + expert_id * stride_input_0
     output_ptr_offs = output_ptr + expert_id * stride_output_0 + offs_in_d
     scale_base = (
         output_scale_ptr
@@ -328,15 +340,17 @@ def _silu_and_mul_post_quant_kernel(
         token_id, token_num_cur_expert, block_num_per_expert, num_stages=NUM_STAGE
     ):
         gate = tl.load(
-            input_ptr_offs + token_index * stride_input_1,
+            input_ptr_offs + token_index * stride_input_1 + gate_offs,
             mask=offs_in_d < size_n,
             other=0.0,
         ).to(tl.float32)
         up = tl.load(
-            input_ptr_offs + token_index * stride_input_1 + size_n,
+            input_ptr_offs + token_index * stride_input_1 + up_offs,
             mask=offs_in_d < size_n,
             other=0.0,
         )
+        if FP32_ACT:
+            up = up.to(tl.float32)
         if GEMM1_ALPHA > 0:
             gate = tl.minimum(gate, GEMM1_CLAMP_LIMIT)
             up = tl.clamp(up, -GEMM1_CLAMP_LIMIT, GEMM1_CLAMP_LIMIT)
@@ -375,18 +389,22 @@ def silu_and_mul_masked_post_quant_fwd(
     output: torch.Tensor,
     output_scale: torch.Tensor,
     quant_group_size: int,
-    masked_m: torch.Tensor,
+    masked_m: Optional[torch.Tensor],
     scale_ue8m0: bool = False,
     gemm1_alpha: float = 0.0,
     gemm1_clamp_limit: float = 0.0,
     num_real_tokens: Optional[int] = None,
     topk: Optional[int] = None,
+    swizzle: bool = False,
+    fp32_act: bool = False,
 ):
     """Masked (EP-MoE) fused silu_and_mul + per-token-group fp8 quant.
 
     input  [expert_num, token_num_padded, hidden_dim * 2]
     output [expert_num, token_num_padded, hidden_dim], dtype fp8
-    masked_m [expert_num]
+    masked_m [expert_num], or None for one contiguous group.
+    swizzle reads gran-8 interleaved gate/up; fp32_act keeps up+1 in FP32.
+    Both default off to preserve existing callers' arithmetic and layout.
 
     ``output_scale``'s dtype selects the scale format and kernel schedule:
       float32 [E, token_num_padded, G]: row-major scales (rounded to powers of
@@ -404,7 +422,7 @@ def silu_and_mul_masked_post_quant_fwd(
     assert output.dtype == torch.float8_e4m3fn
     assert output.is_contiguous()
     assert len(input.shape) == 3
-    assert input.shape[0] == masked_m.shape[0]
+    assert input.shape[0] == (masked_m.shape[0] if masked_m is not None else 1)
     assert input.shape[-1] % 2 == 0
 
     size_n = input.shape[-1] // 2
@@ -421,6 +439,8 @@ def silu_and_mul_masked_post_quant_fwd(
         assert num_real_tokens is not None and topk is not None, (
             "the packed schedule sizes its grid from num_real_tokens * topk"
         )
+        if masked_m is None:
+            assert num_real_tokens == input.shape[1] and topk == 1
         E, m_max, _ = input.shape
         G = size_n // quant_group_size
         assert G % 4 == 0, "packed UE8M0 path requires num_groups % 4 == 0"
@@ -449,11 +469,13 @@ def silu_and_mul_masked_post_quant_fwd(
             GEMM1_ALPHA=gemm1_alpha,
             GEMM1_CLAMP_LIMIT=gemm1_clamp_limit,
             E_PADDED=triton.next_power_of_2(E),
+            SWIZZLE=swizzle,
+            FP32_ACT=fp32_act,
             num_warps=1,
         )
         return
 
-    expert_num = len(masked_m)
+    expert_num = input.shape[0]
 
     if expert_num < 4:
         BLOCK_NUM_PER_EXPERT = 64
@@ -497,6 +519,9 @@ def silu_and_mul_masked_post_quant_fwd(
         SCALE_UE8M0=scale_ue8m0,
         GEMM1_ALPHA=gemm1_alpha,
         GEMM1_CLAMP_LIMIT=gemm1_clamp_limit,
+        SWIZZLE=swizzle,
+        FP32_ACT=fp32_act,
+        NUM_TOKENS=input.shape[1],
     )
     return
 
@@ -525,21 +550,27 @@ def _silu_and_mul_post_quant_packed_kernel(
     GEMM1_ALPHA: tl.constexpr,
     GEMM1_CLAMP_LIMIT: tl.constexpr,
     E_PADDED: tl.constexpr,
+    SWIZZLE: tl.constexpr,
+    FP32_ACT: tl.constexpr,
 ):
     # Flat work dim rides axis 0 (x): num_real_tokens*topk can exceed the 65535 grid.y/z limit.
     work_id = tl.program_id(0)
     hidden_dim_block_index = tl.program_id(1)
 
-    e_off = tl.arange(0, E_PADDED)
-    mm = tl.load(masked_m_ptr + e_off, mask=e_off < num_experts, other=0)
-    incl = tl.cumsum(mm)
-    total = tl.sum(mm)
-    if work_id >= total:
-        return
-    excl = incl - mm  # first global slot of each expert
-    owner = (excl <= work_id) & (work_id < incl)
-    expert_id = tl.sum(tl.where(owner, e_off, 0))
-    token_index = work_id - tl.sum(tl.where(owner, excl, 0))
+    if masked_m_ptr is None:
+        expert_id = 0
+        token_index = work_id
+    else:
+        e_off = tl.arange(0, E_PADDED)
+        mm = tl.load(masked_m_ptr + e_off, mask=e_off < num_experts, other=0)
+        incl = tl.cumsum(mm)
+        total = tl.sum(mm)
+        if work_id >= total:
+            return
+        excl = incl - mm  # first global slot of each expert
+        owner = (excl <= work_id) & (work_id < incl)
+        expert_id = tl.sum(tl.where(owner, e_off, 0))
+        token_index = work_id - tl.sum(tl.where(owner, excl, 0))
 
     stride_input_0 = tl.cast(stride_input_0, tl.int64)
     stride_input_1 = tl.cast(stride_input_1, tl.int64)
@@ -553,8 +584,16 @@ def _silu_and_mul_post_quant_packed_kernel(
     in_base = input_ptr + expert_id * stride_input_0 + token_index * stride_input_1
     out_base = output_ptr + expert_id * stride_output_0 + token_index * stride_output_1
 
-    gate = tl.load(in_base + offs_in_d, mask=mask_d, other=0.0).to(tl.float32)
-    up = tl.load(in_base + offs_in_d + size_n, mask=mask_d, other=0.0)
+    if SWIZZLE:
+        gate_offs = offs_in_d // 8 * 16 + offs_in_d % 8
+        up_offs = gate_offs + 8
+    else:
+        gate_offs = offs_in_d
+        up_offs = offs_in_d + size_n
+    gate = tl.load(in_base + gate_offs, mask=mask_d, other=0.0).to(tl.float32)
+    up = tl.load(in_base + up_offs, mask=mask_d, other=0.0)
+    if FP32_ACT:
+        up = up.to(tl.float32)
     if GEMM1_ALPHA > 0:
         gate = tl.minimum(gate, GEMM1_CLAMP_LIMIT)
         up = tl.clamp(up, -GEMM1_CLAMP_LIMIT, GEMM1_CLAMP_LIMIT)

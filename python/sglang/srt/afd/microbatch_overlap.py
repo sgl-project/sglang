@@ -5,7 +5,7 @@ from __future__ import annotations
 from contextlib import nullcontext
 from dataclasses import replace
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Callable, Optional
+from typing import TYPE_CHECKING, Callable, Optional, Sequence
 
 import torch
 
@@ -47,6 +47,8 @@ _AFD_MICROBATCH_OVERLAP_SUPPORTED_MODEL_ARCHS = frozenset(
         "DeepseekV4ForCausalLM",
         "GlmMoeDsaForCausalLM",
         "Glm5NextForConditionalGeneration",
+        "MiniMaxM3SparseForCausalLM",
+        "MiniMaxM3SparseForConditionalGeneration",
         "Qwen3MoeForCausalLM",
         "Qwen3_5MoeForCausalLM",
         "Qwen3_5MoeForConditionalGeneration",
@@ -74,10 +76,26 @@ def assert_afd_microbatch_overlap_supported_model(model_architecture: str) -> No
 def build_afd_attention_backend(*, model_config, creator, num_microbatches):
     from sglang.srt.model_loader.utils import get_architecture_class_name
 
-    assert_afd_microbatch_overlap_supported_model(
-        get_architecture_class_name(model_config)
+    architecture = get_architecture_class_name(model_config)
+    assert_afd_microbatch_overlap_supported_model(architecture)
+    initialize_primary_for_children = architecture in (
+        "MiniMaxM3SparseForCausalLM",
+        "MiniMaxM3SparseForConditionalGeneration",
     )
-    return AFDMicrobatchAttentionBackend.init_new(creator, num_microbatches)
+    backend = AFDMicrobatchAttentionBackend.init_new(
+        creator,
+        num_microbatches,
+        initialize_primary_for_children=initialize_primary_for_children,
+    )
+    if initialize_primary_for_children:
+        from sglang.srt.afd.model_adapters.minimax_m3 import (
+            select_parent_metadata_backend,
+        )
+
+        backend._parent_metadata_backend = select_parent_metadata_backend(
+            backend.primary, model_config.hf_text_config
+        )
+    return backend
 
 
 class AFDMicrobatchAttentionBackend(AttentionBackend):
@@ -87,6 +105,8 @@ class AFDMicrobatchAttentionBackend(AttentionBackend):
         self,
         primary: AttentionBackend,
         children: list[AttentionBackend],
+        *,
+        initialize_primary_for_children: bool = False,
     ):
         super().__init__()
         if len(children) not in (2, 3):
@@ -96,14 +116,20 @@ class AFDMicrobatchAttentionBackend(AttentionBackend):
         self.primary = primary
         self.children = children
         self.num_microbatches = len(children)
-        self.token_to_kv_pool = primary.token_to_kv_pool
-        self.req_to_token_pool = primary.req_to_token_pool
+        self._parent_metadata_backend = (
+            primary if initialize_primary_for_children else None
+        )
+        # M3 executes its dense prefix on the parent before splitting at MoE.
+        # Its hybrid backend delegates pool ownership to its dense backend.
+        pool_backend = primary.dense if initialize_primary_for_children else primary
+        self.token_to_kv_pool = pool_backend.token_to_kv_pool
+        self.req_to_token_pool = pool_backend.req_to_token_pool
         self.kv_index_translator = primary.kv_index_translator
         self.extend_dummy_seqs_capped_by_req_pool = (
             primary.extend_dummy_seqs_capped_by_req_pool
         )
-        self.data_type = primary.data_type
-        self.kv_cache_dtype = primary.kv_cache_dtype
+        self.data_type = pool_backend.data_type
+        self.kv_cache_dtype = pool_backend.kv_cache_dtype
         self._graph_children_num_token_non_padded: Optional[torch.Tensor] = None
         # Owns each parent bucket's captured child global_num_tokens tensor.
         # CUDA graphs record raw device pointers without holding Python
@@ -151,11 +177,14 @@ class AFDMicrobatchAttentionBackend(AttentionBackend):
         cls,
         creator: Callable[[], AttentionBackend],
         num_microbatches: int,
+        *,
+        initialize_primary_for_children: bool = False,
     ):
         primary = creator()
         return cls(
             primary=primary,
             children=[creator() for _ in range(num_microbatches)],
+            initialize_primary_for_children=initialize_primary_for_children,
         )
 
     def prepare_forward_batch(self, forward_batch: ForwardBatch) -> None:
@@ -177,6 +206,8 @@ class AFDMicrobatchAttentionBackend(AttentionBackend):
             self.primary.init_forward_metadata(forward_batch)
             return
         with compute_sm_budget(get_afd_dispatcher().compute_num_sms):
+            if self._parent_metadata_backend is not None:
+                self._parent_metadata_backend.init_forward_metadata(forward_batch)
             for backend, child in zip(
                 self.children, forward_batch.afd_microbatch_children, strict=True
             ):
@@ -240,6 +271,10 @@ class AFDMicrobatchAttentionBackend(AttentionBackend):
                 needs_custom_mask=self.needs_eagle_custom_mask,
             )
         with compute_sm_budget(get_afd_dispatcher().compute_num_sms):
+            if self._parent_metadata_backend is not None:
+                self._parent_metadata_backend.init_forward_metadata_out_graph(
+                    forward_batch, in_capture=in_capture
+                )
             for backend, child in zip(self.children, child_batches, strict=True):
                 if in_capture:
                     # Adjacent parent buckets can reuse a child batch size with
@@ -256,6 +291,8 @@ class AFDMicrobatchAttentionBackend(AttentionBackend):
             self.primary.init_forward_metadata_in_graph(forward_batch)
             return
         with compute_sm_budget(get_afd_dispatcher().compute_num_sms):
+            if self._parent_metadata_backend is not None:
+                self._parent_metadata_backend.init_forward_metadata_in_graph(forward_batch)
             for backend, child in zip(
                 self.children, forward_batch.afd_microbatch_children, strict=True
             ):
@@ -789,7 +826,12 @@ def run_afd_microbatch_wavefront(
     launch_child_layer: Callable,
     finish_child_layer: Callable,
     after_launch_layer: Optional[Callable] = None,
+    layer_ids: Optional[Sequence[int]] = None,
 ):
+    # Keep physical layer IDs even when local-only layers separate routed MoEs.
+    if layer_ids is None:
+        layer_ids = range(start_layer, end_layer)
+    first_layer_id = layer_ids[0]
     children = forward_batch.afd_microbatch_children
     parent_context = get_forward_context()
     child_contexts = [
@@ -821,21 +863,23 @@ def run_afd_microbatch_wavefront(
             with (
                 forward_context(child_context),
                 get_global_expert_distribution_recorder().with_current_layer(
-                    start_layer
+                    first_layer_id
                 ),
             ):
                 pending[child_index] = launch_child_layer(
-                    layers[start_layer],
+                    layers[first_layer_id],
                     child,
                     child_states[child_index],
                     child_index,
                 )
 
         if after_launch_layer is not None:
-            pending = after_launch_layer(layers[start_layer], pending)
+            pending = after_launch_layer(layers[first_layer_id], pending)
 
-        for layer_id in range(start_layer, end_layer):
-            next_layer_id = layer_id + 1
+        for layer_index, layer_id in enumerate(layer_ids):
+            next_layer_id = (
+                layer_ids[layer_index + 1] if layer_index + 1 < len(layer_ids) else None
+            )
             for child_index, (child, child_context) in enumerate(
                 zip(children, child_contexts, strict=True)
             ):
@@ -847,7 +891,7 @@ def run_afd_microbatch_wavefront(
                         pending[child_index],
                         child_index,
                     )
-                    if next_layer_id < end_layer:
+                    if next_layer_id is not None:
                         recorder = get_global_expert_distribution_recorder()
                         with recorder.with_current_layer(next_layer_id):
                             pending[child_index] = launch_child_layer(
@@ -857,7 +901,7 @@ def run_afd_microbatch_wavefront(
                                 child_index,
                             )
 
-            if next_layer_id < end_layer and after_launch_layer is not None:
+            if next_layer_id is not None and after_launch_layer is not None:
                 pending = after_launch_layer(layers[next_layer_id], pending)
 
     set_dp_buffer_len(

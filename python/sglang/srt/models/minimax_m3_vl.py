@@ -7,6 +7,7 @@ from typing import Iterable, List, Optional, Tuple
 import torch
 import torch.nn as nn
 
+from sglang.srt.afd.model_adapters import minimax_m3 as minimax_m3_afd
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.moe.utils import (
     get_moe_a2a_backend,
@@ -44,7 +45,7 @@ from sglang.srt.models.minimax_vl_common import (
     merge_vit_qkv_weights,
 )
 from sglang.srt.models.utils import WeightsMapper
-from sglang.srt.runtime_context import get_mm, get_parallel
+from sglang.srt.runtime_context import get_disagg, get_mm, get_parallel
 from sglang.srt.utils import (
     add_prefix,
     get_device_sm,
@@ -85,6 +86,8 @@ class MiniMaxM3SparseForConditionalGeneration(nn.Module):
         self.config = config
         self.quant_config = quant_config
         self.pp_group = get_parallel().pp_group
+        if get_disagg().afd_role is not None:
+            minimax_m3_afd.validate_afd_config(quant_config)
 
         self.use_data_parallel = get_mm().mm_enable_dp_encoder
 
@@ -151,6 +154,8 @@ class MiniMaxM3SparseForConditionalGeneration(nn.Module):
         """Why this checkpoint cannot fuse its shared expert, or None. Asked by
         the loader before any layer is built; the experts live on the text
         config."""
+        if get_disagg().afd_role is not None:
+            return "MiniMax-M3 AFD keeps shared experts on the attention instance."
         text_config = getattr(hf_config, "text_config", hf_config)
         if not getattr(text_config, "n_shared_experts", None):
             return "No shared experts are defined in the config."
@@ -179,7 +184,7 @@ class MiniMaxM3SparseForConditionalGeneration(nn.Module):
 
     def _determine_num_fused_shared_experts(self) -> None:
         # The decision was installed by the loader; this only reads it.
-        if is_shared_experts_fusion_disabled():
+        if get_disagg().afd_role is not None or is_shared_experts_fusion_disabled():
             return
         self.num_fused_shared_experts = self.config.text_config.n_shared_experts
         assert self.num_fused_shared_experts == 1, (

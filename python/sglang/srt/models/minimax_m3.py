@@ -23,6 +23,7 @@ import torch
 from torch import nn
 from transformers import PretrainedConfig
 
+from sglang.srt.afd.model_adapters import minimax_m3 as minimax_m3_afd
 from sglang.srt.batch_overlap.two_batch_overlap import model_forward_stages
 from sglang.srt.configs.model_config import (
     get_minimax_sparse_disable_value_layer_ids,
@@ -90,7 +91,7 @@ from sglang.srt.model_loader.weight_utils import (
 from sglang.srt.models.deepseek_common.utils import tiny_router_gemm_max_tokens
 from sglang.srt.models.minimax_m2 import MiniMaxM2RMSNormTP
 from sglang.srt.models.utils import WeightsMapper
-from sglang.srt.runtime_context import get_exec, get_parallel, get_stream
+from sglang.srt.runtime_context import get_disagg, get_exec, get_parallel, get_stream
 from sglang.srt.utils import (
     add_prefix,
     get_device_sm,
@@ -349,9 +350,12 @@ class MiniMaxM3MoE(nn.Module):
         super().__init__()
         self.tp_size = get_parallel().tp_size
         self.alt_stream = alt_stream
+        self._afd_attn = get_moe_a2a_backend().is_afd_attn()
         self.n_shared_experts = getattr(config, "n_shared_experts", None)
         self.num_fused_shared_experts = (
-            0 if is_shared_experts_fusion_disabled() else config.n_shared_experts
+            0
+            if get_disagg().afd_role is not None or is_shared_experts_fusion_disabled()
+            else config.n_shared_experts
         )
 
         if self.tp_size > config.num_local_experts:
@@ -388,6 +392,11 @@ class MiniMaxM3MoE(nn.Module):
             gemm1_clamp_limit=config.swiglu_limit,
             prefix=add_prefix("experts", prefix),
             gate_up_interleaved=False,
+            **(
+                {"routed_scaling_factor": self.routed_scaling_factor}
+                if get_disagg().afd_role is not None
+                else {}
+            ),
         )
         self.topk = TopK(
             top_k=config.num_experts_per_tok + self.num_fused_shared_experts,
@@ -397,14 +406,14 @@ class MiniMaxM3MoE(nn.Module):
             correction_bias=self.e_score_correction_bias,
             num_fused_shared_experts=self.num_fused_shared_experts,
             routed_scaling_factor=self.routed_scaling_factor,
-            apply_routed_scaling_factor_on_output=True,
+            apply_routed_scaling_factor_on_output=not self._afd_attn,
         )
 
         if self.n_shared_experts is not None and self.num_fused_shared_experts == 0:
             intermediate_size = config.intermediate_size * self.n_shared_experts
             # DeepEP all-gathers (not all-reduces) the layer output, so a TP-sharded
             # shared MLP would leave an unreduced partial; replicate (tp_size=1), like GLM4 / DSV2.
-            shared_experts_tp1 = get_moe_a2a_backend().is_deepep()
+            shared_experts_tp1 = self._afd_attn or get_moe_a2a_backend().is_deepep()
             self.shared_experts = MiniMaxM3MLP(
                 config=config,
                 quant_config=quant_config,
@@ -446,6 +455,8 @@ class MiniMaxM3MoE(nn.Module):
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
     ) -> torch.Tensor:
+        if self._afd_attn:
+            return minimax_m3_afd.forward_experts(self, hidden_states, forward_batch)
         if get_moe_a2a_backend().is_deepep():
             return self.forward_deepep(hidden_states, forward_batch)
         else:
@@ -1542,6 +1553,8 @@ class MiniMaxM3DecoderLayer(nn.Module):
                 declare_ffn(
                     sparse=self.is_layer_sparse,
                     next_layer_sparse=is_next_layer_sparse,
+                    output_complete=self.is_layer_sparse
+                    and get_moe_a2a_backend().is_afd_attn(),
                 ),
                 self.post_attention_layernorm,
             ),
@@ -1576,6 +1589,30 @@ class MiniMaxM3DecoderLayer(nn.Module):
             hidden_states = self.mlp(hidden_states, forward_batch=forward_batch)
         return self.ffn_boundary.finish(hidden_states, forward_batch)
 
+    def forward_afd_microbatch_launch(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        forward_batch: ForwardBatch,
+        captured_last_layer_outputs: Optional[AuxHiddenStateAccumulator] = None,
+    ) -> minimax_m3_afd.MiniMaxM3MoEPending:
+        return minimax_m3_afd.launch_layer(
+            self,
+            positions,
+            hidden_states,
+            forward_batch,
+            captured_last_layer_outputs,
+        )
+
+    def forward_afd_microbatch_finish(
+        self,
+        pending: minimax_m3_afd.MiniMaxM3MoEPending,
+        forward_batch: ForwardBatch,
+    ) -> torch.Tensor:
+        return self.ffn_boundary.finish(
+            minimax_m3_afd.finish_experts(self.mlp, pending), forward_batch
+        )
+
 
 class MiniMaxM3Model(nn.Module):
     """MiniMax Model implementation."""
@@ -1593,6 +1630,9 @@ class MiniMaxM3Model(nn.Module):
         self.padding_idx = getattr(config, "pad_token_id", 0)
         self.vocab_size = config.vocab_size
         self.pp_group = get_parallel().pp_group
+        self._afd_attn = get_moe_a2a_backend().is_afd_attn()
+        if get_disagg().afd_role is not None:
+            minimax_m3_afd.validate_afd_config(quant_config)
         self.use_gemma_norm = getattr(config, "use_gemma_norm", False)
 
         if self.pp_group.is_first_rank:
@@ -1656,7 +1696,11 @@ class MiniMaxM3Model(nn.Module):
             )
 
         aux_hidden_states = AuxHiddenStateList()
-        if forward_batch.can_run_tbo:
+        if self._afd_attn and forward_batch.can_run_afd_microbatch_overlap:
+            hidden_states = minimax_m3_afd.forward_microbatch(
+                self, positions, hidden_states, forward_batch, aux_hidden_states
+            )
+        elif forward_batch.can_run_tbo:
             hidden_states = model_forward_stages(
                 layers=self.layers,
                 enable_tbo=True,
@@ -1746,6 +1790,8 @@ class MiniMaxM3SparseForCausalLM(nn.Module):
     def shared_experts_fusion_disable_reason(cls, hf_config, quant_config):
         """Why this checkpoint cannot fuse its shared expert, or None. Asked by
         the loader before any layer is built."""
+        if get_disagg().afd_role is not None:
+            return "MiniMax-M3 AFD keeps shared experts on the attention instance."
         if not getattr(hf_config, "n_shared_experts", None):
             return "No shared experts are defined in the config."
         if quant_config is not None and quant_config.get_name() == "modelopt_mixed":
@@ -1767,7 +1813,7 @@ class MiniMaxM3SparseForCausalLM(nn.Module):
 
     def determine_num_fused_shared_experts(self):
         # The decision was installed by the loader; this only reads it.
-        if is_shared_experts_fusion_disabled():
+        if get_disagg().afd_role is not None or is_shared_experts_fusion_disabled():
             return
         self.num_fused_shared_experts = self.config.n_shared_experts
         assert self.num_fused_shared_experts == 1, (
