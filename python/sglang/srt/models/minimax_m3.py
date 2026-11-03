@@ -41,6 +41,7 @@ from sglang.srt.layers.dp_attention import (
     is_dp_attention_enabled,
 )
 from sglang.srt.layers.layer_boundary import (
+    ExitRows,
     append_stages,
     declare_attn,
     declare_ffn,
@@ -1546,6 +1547,17 @@ class MiniMaxM3DecoderLayer(nn.Module):
             return moe_layer_freq[lid] != 0
 
         is_next_layer_sparse = _is_layer_sparse(layer_id + 1)
+        # Materialize the complete residual stream on attention rows before
+        # splitting the dense prefix output into AFD child batches.
+        afd_prefix_split = (
+            get_disagg().afd_role == "attn"
+            and get_disagg().afd_decode_num_microbatches > 1
+            and is_dense_ffn_fully_dp()
+            and not self.is_layer_sparse
+            and layer_id + 1 < config.num_hidden_layers
+            and is_next_layer_sparse
+            and not any(moe_layer_freq[:layer_id])
+        )
 
         self.attn_boundary, self.ffn_boundary = append_stages(
             (declare_attn(), self.input_layernorm),
@@ -1553,6 +1565,7 @@ class MiniMaxM3DecoderLayer(nn.Module):
                 declare_ffn(
                     sparse=self.is_layer_sparse,
                     next_layer_sparse=is_next_layer_sparse,
+                    exit_rows=ExitRows.ATTENTION if afd_prefix_split else None,
                     output_complete=self.is_layer_sparse
                     and get_moe_a2a_backend().is_afd_attn(),
                 ),
@@ -1632,7 +1645,7 @@ class MiniMaxM3Model(nn.Module):
         self.pp_group = get_parallel().pp_group
         self._afd_attn = get_moe_a2a_backend().is_afd_attn()
         if get_disagg().afd_role is not None:
-            minimax_m3_afd.validate_afd_config(quant_config)
+            minimax_m3_afd.validate_afd_config()
         self.use_gemma_norm = getattr(config, "use_gemma_norm", False)
 
         if self.pp_group.is_first_rank:

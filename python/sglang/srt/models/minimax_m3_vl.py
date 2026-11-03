@@ -87,7 +87,7 @@ class MiniMaxM3SparseForConditionalGeneration(nn.Module):
         self.quant_config = quant_config
         self.pp_group = get_parallel().pp_group
         if get_disagg().afd_role is not None:
-            minimax_m3_afd.validate_afd_config(quant_config)
+            minimax_m3_afd.validate_afd_config()
 
         self.use_data_parallel = get_mm().mm_enable_dp_encoder
 
