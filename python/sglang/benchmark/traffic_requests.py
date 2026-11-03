@@ -84,6 +84,7 @@ class RequestFuncInput:
     extra_request_body: Dict[str, Any]
     timestamp: Optional[float] = None
     routing_key: Optional[str] = None
+    audio_data: Optional[List[str]] = None
     # Not in the repr: --print-requests prints each input.
     args: Optional["TrafficArgs"] = field(default=None, repr=False)
 
@@ -451,14 +452,20 @@ async def async_request_openai_chat_completions(
 
     if isinstance(request_func_input.prompt, list):
         messages = request_func_input.prompt
-    elif request_func_input.image_data:
-        # Build multi-image content: a list of image_url entries followed by the text
+    elif request_func_input.image_data or request_func_input.audio_data:
+        # Build multimodal content: image/audio entries followed by the text
         content_items = [
             {
                 "type": "image_url",
                 "image_url": {"url": img_url},
             }
-            for img_url in request_func_input.image_data
+            for img_url in request_func_input.image_data or []
+        ] + [
+            {
+                "type": "audio_url",
+                "audio_url": {"url": audio_url},
+            }
+            for audio_url in request_func_input.audio_data or []
         ]
         content_items.append({"type": "text", "text": request_func_input.prompt})
         messages = [
@@ -694,9 +701,11 @@ async def async_request_sglang_generate(
         if args.token_ids_logprob is not None:
             payload["token_ids_logprob"] = args.token_ids_logprob
 
-        # Add image data if available (list of image urls/base64)
+        # Add image/audio data if available (list of urls/base64)
         if request_func_input.image_data:
             payload["image_data"] = request_func_input.image_data
+        if request_func_input.audio_data:
+            payload["audio_data"] = request_func_input.audio_data
 
         headers = get_request_headers(args)
         if request_func_input.routing_key:

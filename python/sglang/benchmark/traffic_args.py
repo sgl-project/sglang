@@ -154,6 +154,11 @@ class TrafficArgs(
     random_image_count: bool = False
     image_format: str = "jpeg"
     image_content: str = "random"
+    audio_count: int = 1
+    audio_duration: float = 5.0
+    audio_channels: int = 1
+    random_audio_count: bool = False
+    audio_format: str = "wav"
     request_rate: float = float("inf")
     use_trace_timestamps: bool = False
     max_concurrency: Optional[int] = None
@@ -295,20 +300,20 @@ class TrafficArgs(
             "--random-input-len",
             type=int,
             default=cls.random_input_len,
-            help="Number of input tokens per request, used only for random and image dataset.",
+            help="Number of input tokens per request, used only for random, image, and audio datasets.",
         )
         parser.add_argument(
             "--random-output-len",
             default=cls.random_output_len,
             type=int,
-            help="Number of output tokens per request, used only for random and image dataset.",
+            help="Number of output tokens per request, used only for random, image, and audio datasets.",
         )
         parser.add_argument(
             "--random-range-ratio",
             type=float,
             default=cls.random_range_ratio,
             help="Range of sampled ratio of input/output length, "
-            "used only for random and image dataset.",
+            "used only for random, image, and audio datasets.",
         )
         # image dataset args
         parser.add_argument(
@@ -344,6 +349,36 @@ class TrafficArgs(
             type=str,
             default=cls.image_content,
             help=("Content for images for image dataset. Supports random and blank."),
+        )
+        # audio dataset args
+        parser.add_argument(
+            "--audio-count",
+            type=int,
+            default=cls.audio_count,
+            help="Number of audio clips per request (only available with the audio dataset)",
+        )
+        parser.add_argument(
+            "--audio-duration",
+            type=float,
+            default=cls.audio_duration,
+            help="Duration in seconds of each synthetic audio clip (only available with the audio dataset)",
+        )
+        parser.add_argument(
+            "--audio-channels",
+            type=int,
+            default=cls.audio_channels,
+            help="Number of channels per synthetic audio clip (1=mono, 2=stereo)",
+        )
+        parser.add_argument(
+            "--random-audio-count",
+            action="store_true",
+            help="Enable Random Audio Count",
+        )
+        parser.add_argument(
+            "--audio-format",
+            type=str,
+            default=cls.audio_format,
+            help=("Encoding format for audio dataset. Supports wav."),
         )
         parser.add_argument(
             "--request-rate",
