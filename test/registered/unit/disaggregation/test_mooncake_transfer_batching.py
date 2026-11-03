@@ -743,6 +743,7 @@ class TestMooncakeEarlySend(CustomTestCase):
         manager = SimpleNamespace(
             enable_trace=False,
             enable_staging=False,
+            enable_failed_session_repair=False,
             enable_deferred_decode_kv_release=True,
             _staging_outstanding=defaultdict(int),
             request_status={1: KVPoll.WaitingForInput},
@@ -765,7 +766,13 @@ class TestMooncakeEarlySend(CustomTestCase):
             note_send_finished=MagicMock(),
         )
         manager.check_status = lambda room: manager.request_status[room]
-        for name in ("_add_staging_outstanding", "_pop_staging_outstanding"):
+        for name in (
+            "_add_staging_outstanding",
+            "_pop_staging_outstanding",
+            "_session_transfer_allowed",
+            "_release_session_repair_room",
+            "_finish_session_repair",
+        ):
             setattr(manager, name, partial(getattr(MooncakeKVManager, name), manager))
         return manager, queue
 
