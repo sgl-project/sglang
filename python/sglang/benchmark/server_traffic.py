@@ -119,7 +119,7 @@ def __getattr__(name: str):
     return getattr(importlib.import_module(module), name)
 
 
-_EMBEDDING_UNSUPPORTED_DATASETS = {"image", "mmmu"}
+_EMBEDDING_UNSUPPORTED_DATASETS = {"image", "video", "mmmu"}
 
 
 async def get_request(
@@ -306,6 +306,7 @@ async def benchmark(
         output_len=min(test_request.output_len, 32),
         lora_name=lora_name,
         image_data=test_request.image_data,
+        video_data=test_request.video_data,
         extra_request_body=extra_request_body,
         args=args,
     )
@@ -425,6 +426,7 @@ async def benchmark(
             output_len=request.output_len,
             lora_name=lora_name,
             image_data=request.image_data,
+            video_data=request.video_data,
             extra_request_body=merged_extra_body,
             timestamp=request.timestamp,
             routing_key=request.routing_key,
@@ -580,6 +582,12 @@ async def benchmark(
                 f"{args.random_output_len}_{args.image_count}imgs_"
                 f"{args.image_resolution}.jsonl"
             )
+        elif args.dataset_name == "video":
+            output_file_name = (
+                f"{args.backend}_{now}_{args.num_prompts}_{args.random_input_len}_"
+                f"{args.random_output_len}_{args.video_count}vids_"
+                f"{args.video_frames}frames_{args.video_resolution}.jsonl"
+            )
         elif args.dataset_name.startswith("random"):
             output_file_name = f"{args.backend}_{now}_{args.num_prompts}_{args.random_input_len}_{args.random_output_len}.jsonl"
         else:
@@ -654,7 +662,7 @@ def print_traffic_result(
         ("Total input tokens:", metrics.total_input, ""),
         ("Total input text tokens:", metrics.total_input_text, ""),
     ]
-    if args.dataset_name in ["image", "mmmu"]:
+    if args.dataset_name in ["image", "video", "mmmu"]:
         rows.append(("Total input vision tokens:", metrics.total_input_vision, ""))
     if generates:
         rows.append(("Total generated tokens:", metrics.total_output, ""))
@@ -838,10 +846,10 @@ def run_benchmark(
         print(f"{args.dataset_name} dataset is unsupported for embeddings benchmark")
         sys.exit(1)
 
-    if args.dataset_name in ["image", "mmmu"]:
+    if args.dataset_name in ["image", "video", "mmmu"]:
         args.apply_chat_template = True
         assert not args.tokenize_prompt, (
-            "`--tokenize-prompt` not compatible with image dataset"
+            f"`--tokenize-prompt` not compatible with {args.dataset_name} dataset"
         )
 
     args.validate_lora()
