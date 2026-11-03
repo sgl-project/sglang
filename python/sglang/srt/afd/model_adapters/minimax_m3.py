@@ -49,28 +49,20 @@ def select_parent_metadata_backend(primary, config):
     return primary.dense
 
 
-def validate_afd_config(quant_config) -> None:
-    """Keep the first M3 AFD lane limited to its validated transport contract."""
+def validate_afd_config() -> None:
+    """Validate constraints specific to MiniMax-M3's AFD implementation."""
     disagg = get_disagg()
-    if disagg.afd_role is None:
-        return
     if disagg.afd_backend != "direct_megamoe":
         raise ValueError("MiniMax-M3 AFD requires --afd-backend direct_megamoe.")
-    if quant_config is None or quant_config.get_name() != "mxfp8":
-        raise ValueError("MiniMax-M3 AFD currently requires an MXFP8 checkpoint.")
-    parallel = get_parallel()
-    if parallel.pp_size != 1:
-        raise ValueError("MiniMax-M3 AFD requires pipeline size one.")
     if get_spec().speculative_algorithm is not None:
         raise ValueError("MiniMax-M3 AFD does not support speculative decoding yet.")
-    if disagg.afd_decode_num_microbatches not in (1, 2):
-        raise ValueError("MiniMax-M3 AFD supports one or two decode microbatches.")
-    if disagg.afd_role == "attn":
-        shared_tp = parallel.shared_experts_tp_size
-        if shared_tp is None and parallel.enable_shared_experts_attn_tp:
-            shared_tp = parallel.attn_tp_size
-        if shared_tp not in (None, 1):
-            raise ValueError("MiniMax-M3 AFD requires replicated TP1 shared experts.")
+    parallel = get_parallel()
+    if (
+        disagg.afd_role == "attn"
+        and parallel.enable_shared_experts_attn_tp
+        and parallel.attn_tp_size > 1
+    ):
+        raise ValueError("MiniMax-M3 AFD requires replicated TP1 shared experts.")
 
 
 @dataclass(frozen=True)
@@ -171,8 +163,6 @@ def forward_microbatch(
         split_afd_residual_stream,
     )
 
-    if model.pp_group.world_size != 1:
-        raise ValueError("MiniMax-M3 AFD microbatches require pipeline size one.")
     start = model.start_layer
     parent_context = get_forward_context()
     # Keep the dense FFN prefix at the parent batch size. The AFD backend
