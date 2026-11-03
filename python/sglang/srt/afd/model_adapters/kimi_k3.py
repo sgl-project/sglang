@@ -44,7 +44,7 @@ def _shared_expert_batch_scope(layer, child, num_microbatches):
     # attention-TP bank, or an unrelated launch must be consumed immediately.
     defer = (
         num_microbatches == 2
-        and child.forward_mode.is_decode()
+        and (child.forward_mode.is_decode() or child.forward_mode.is_target_verify())
         and not is_in_breakable_cuda_graph()
         and get_disagg().afd_backend == "direct_megamoe"
         and is_afd_attn_moe_scattered()
