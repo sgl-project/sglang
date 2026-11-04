@@ -542,9 +542,12 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
         device: torch.device,
     ):
         """Allocate persistent metadata buffers for CUDA graph capture."""
-        if forward_mode.is_target_verify() and bs in self.decode_cuda_graph_metadata:
-            # Token tiers at the same slot count must share one per-bs buffer
-            # set (each graph bakes in the tensors it captured).
+        if (
+            forward_mode.is_target_verify() or forward_mode.is_decode_or_idle()
+        ) and bs in self.decode_cuda_graph_metadata:
+            # Verify token tiers and AFD decode children can capture the same
+            # slot count more than once. Keep the buffers baked into those
+            # graphs identical to the buffers refreshed during replay.
             self.forward_decode_metadata = self.decode_cuda_graph_metadata[bs]
             return
         metadata = TRTLLMMLADecodeMetadata()
