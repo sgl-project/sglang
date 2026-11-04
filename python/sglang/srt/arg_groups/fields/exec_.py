@@ -483,6 +483,19 @@ class ExecKernel(msgspec.Struct):
             resolvable=True,
         ),
     ] = "sgl-kernel"
+    qsa_indexer_backend: A[
+        str,
+        Arg(
+            help="QSA indexer (Qwen3.8-Flash-Next) block scoring and top-k backend. "
+            "'auto' (default) runs FlashInfer's SM90 kernels on SM90 when FlashInfer "
+            "ships them, and TileLang scoring with SGLang's top-k otherwise; "
+            "'tilelang' forces the latter; 'flashinfer' also logs a warning where "
+            "FlashInfer's kernels cannot run. Calls outside FlashInfer's kernels (an "
+            "fp8 indexer cache, a block top-k other than 512, batch-invariant mode) "
+            "keep the TileLang path.",
+            choices=["auto", "tilelang", "flashinfer"],
+        ),
+    ] = "auto"
     disable_flashinfer_autotune: A[
         bool,
         "Disable FlashInfer autotuning.",

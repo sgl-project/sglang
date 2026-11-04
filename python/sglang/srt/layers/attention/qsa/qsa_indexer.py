@@ -9,6 +9,7 @@ import torch.nn.functional as F
 
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.layers.attention.dsa.dsa_topk_backend import topk_unfused_v2
+from sglang.srt.layers.attention.qsa import flashinfer_indexer
 from sglang.srt.layers.attention.qsa.kernel import (
     average_pool_qsa_keys,
     expand_qsa_block_indices,
@@ -102,6 +103,7 @@ class QSAIndexer(MultiPlatformOp):
             self.index_head_dim, eps=getattr(config, "rms_norm_eps", 1e-6)
         )
         self._rope_axis_map_cache = None
+        self.use_flashinfer_indexer = flashinfer_indexer.runtime_ok()
 
     @staticmethod
     def _validate_config(config) -> None:
@@ -568,6 +570,31 @@ class QSAIndexer(MultiPlatformOp):
         if rows == 0:
             return output
 
+        if (
+            not _is_npu
+            and self.use_flashinfer_indexer
+            and flashinfer_indexer.prefill_supported(
+                q, compressed_keys, self.block_topk, self.index_n_heads, max_row_keys
+            )
+        ):
+            block_indices = flashinfer_indexer.select_prefill_blocks(
+                q,
+                compressed_keys,
+                row_starts,
+                row_ends,
+                max_row_keys,
+                _QSA_PREFILL_LOGITS_BUDGET_BYTES,
+            )
+            if defer_expansion:
+                return block_indices
+            return expand_qsa_block_indices(
+                block_indices,
+                query_positions,
+                sequence_lengths_for_rows,
+                compress_ratio=self.compress_ratio,
+                token_topk=self.token_topk,
+            )
+
         relative = (
             not _is_npu
             and max_row_keys is not None
@@ -682,6 +709,34 @@ class QSAIndexer(MultiPlatformOp):
         defer_expansion: bool = False,
         rows_per_request: int = 1,
     ) -> torch.Tensor:
+        if (
+            not _is_npu
+            and q.shape[0] > 0
+            and self.use_flashinfer_indexer
+            and flashinfer_indexer.decode_supported(
+                q,
+                compressed_cache,
+                compressed_page_table,
+                self.block_topk,
+                self.index_n_heads,
+            )
+        ):
+            block_indices = flashinfer_indexer.select_decode_blocks(
+                q,
+                compressed_cache,
+                compressed_page_table,
+                compressed_lengths,
+                rows_per_request,
+            )
+            if defer_expansion:
+                return block_indices
+            return expand_qsa_block_indices(
+                block_indices,
+                query_positions,
+                sequence_lengths,
+                compress_ratio=self.compress_ratio,
+                token_topk=self.token_topk,
+            )
         # Ragged v2 selects every key on short rows without reading their scores.
         use_topk_v2 = (
             not _is_npu
