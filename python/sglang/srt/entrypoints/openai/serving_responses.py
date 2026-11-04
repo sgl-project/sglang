@@ -941,6 +941,11 @@ class OpenAIServingResponses(OpenAIServingChat):
 
                     context: ConversationContext
                     if self.use_harmony:
+                        function_names = {
+                            tool.name
+                            for tool in request.tools
+                            if tool.type == "function" and tool.name is not None
+                        }
                         context_cls = (
                             StreamingHarmonyContext
                             if request.stream
@@ -951,6 +956,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                             tool_sessions,
                             max_tool_calls=request.max_tool_calls,
                             max_output_tokens=request.max_output_tokens,
+                            function_names=function_names,
                         )
                     else:
                         context = SimpleContext()
