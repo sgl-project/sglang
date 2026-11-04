@@ -1966,6 +1966,10 @@ def _set_envs_and_config(server_args: ServerArgs):
     configure_torch_cuda_env(
         borrow_graph_pool=envs.SGLANG_ENABLE_GRAPH_POOL_BORROW.get()
     )
+    if cfg.device == "xpu":
+        # Workaround: the torch XPU static Triton launcher segfaults loading inductor kernels
+        # (compiled repetition penalty); drop once torch XPU fixes it. Must be set before workers spawn.
+        os.environ.setdefault("TORCHINDUCTOR_USE_STATIC_CUDA_LAUNCHER", "0")
 
     if os.environ.get("TRTLLM_ENABLE_PDL", "1") != "0":
         # flashinfer uses this environment variable for various kernels from MoE to quant kernels
