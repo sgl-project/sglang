@@ -16,12 +16,13 @@ from sglang.srt.afd.afd_handshake import (
     AFDHandshakeInfo,
     AFDHandshakeResult,
     _check_compatible,
+    attn_wire_capacity,
     build_afd_ffn_capacity_plan,
     build_afd_graph_capture_plan,
 )
 from sglang.srt.afd.afd_scheduler import (
     _prepare_afd_attn_step,
-    _tokens_per_rank,
+    _tokens_per_dp,
     init_afd_mlp_sync_metadata,
     prepare_afd_attn_forward_batch,
 )
@@ -30,8 +31,11 @@ from sglang.srt.afd.afd_sync import (
     AFDSyncMsg,
 )
 from sglang.srt.afd.comm.base import AFDCommConfig
-from sglang.srt.afd.direct_deepep import AFDDirectDeepEPAdapter
-from sglang.srt.afd.dispatcher import AFDDispatcher
+from sglang.srt.afd.direct_deepep import (
+    AFDDirectDeepEPAdapter,
+    build_direct_deepep_lane_capacities,
+)
+from sglang.srt.afd.dispatcher import AFDDispatcher, afd_microbatch_alignment
 from sglang.srt.afd.ffn.executor import AFDFFNExecutor
 from sglang.srt.afd.ffn.scheduler import (
     _AFDFFNCohortSelector,
@@ -46,6 +50,7 @@ from sglang.srt.afd.microbatch_overlap import (
 )
 from sglang.srt.arg_groups.overrides import resolving_view
 from sglang.srt.layers.compute_sm import get_compute_num_sms
+from sglang.srt.layers.moe.utils import MoeA2ABackend
 from sglang.srt.managers.scheduler_components.dp_attn import _update_gather_batch
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
@@ -55,7 +60,7 @@ from sglang.srt.model_executor.forward_batch_info import ForwardBatch, ForwardMo
 from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (
     build_replay_fb_view,
 )
-from sglang.srt.runtime_context import get_context, get_disagg, get_parallel
+from sglang.srt.runtime_context import get_context, get_disagg, get_flags, get_parallel
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.eagle_info import EagleVerifyInput
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -90,9 +95,11 @@ class TestAFDDPMetadata(unittest.TestCase):
             afd_handshake=SimpleNamespace(
                 local=SimpleNamespace(
                     num_ranks=2,
+                    attn_tp_size=1,
+                    decode_graph_batch_sizes=[4, 8],
+                    afd_ffn_moe_backend="deepep",
                     decode_num_tokens_per_bs=4,
                     decode_token_buckets=[16, 32, 48],
-                    decode_graph_token_buckets=[16, 32],
                 )
             ),
             ps=SimpleNamespace(tp_rank=0),
@@ -130,6 +137,10 @@ class TestAFDDPMetadata(unittest.TestCase):
             with self.subTest(layout=layout):
                 begin_calls.clear()
                 control_calls.clear()
+                scheduler.afd_handshake.local.afd_ffn_moe_backend = layout
+                scheduler.afd_handshake.local.decode_graph_batch_sizes = (
+                    [2, 4] if layout == "none" else [4, 8]
+                )
                 forward_batch.global_num_tokens_cpu = model_tokens
                 with (
                     get_disagg().override(afd_ffn_moe_backend=layout),
@@ -194,10 +205,10 @@ class TestAFDDPMetadata(unittest.TestCase):
                     begin_calls.clear()
                     can_run_paired_graph = _prepare_afd_attn_step(
                         scheduler,
-                        tokens_per_rank=[12, 12],
+                        tokens_per_dp=[12, 12],
                         forward_mode=ForwardMode.TARGET_VERIFY,
                         can_run_decode_cuda_graph=can_run_graph,
-                        microbatch_tokens_per_rank=original_tokens,
+                        microbatch_tokens_per_dp=original_tokens,
                     )
                     self.assertEqual(
                         (
@@ -341,7 +352,7 @@ class TestAFDDPMetadata(unittest.TestCase):
         with patch(
             "sglang.srt.layers.dp_attention.DpPaddingMode.get_dp_padding_mode"
         ) as get_padding_mode:
-            self.assertEqual(_tokens_per_rank(batch, 4), [4, 8, 6, 7])
+            self.assertEqual(_tokens_per_dp(batch, 4), [4, 8, 6, 7])
             get_padding_mode.assert_not_called()
 
         draft = SimpleNamespace(
@@ -1276,11 +1287,14 @@ def _handshake_info(
     afd_ffn_moe_backend: str = "none",
     decode_num_tokens_per_bs: int = 1,
     decode_num_microbatches: int = 1,
+    attn_tp_size: int = 1,
+    decode_graph_batch_sizes=None,
 ):
     return AFDHandshakeInfo(
         role=role,
         model_identity="m:abc",
         num_ranks=num_ranks,
+        attn_tp_size=attn_tp_size,
         rank_node_ids=["node-0"] * num_ranks,
         afd_backend=backend,
         afd_ffn_moe_backend=afd_ffn_moe_backend,
@@ -1292,12 +1306,63 @@ def _handshake_info(
         decode_graph_token_buckets=(
             [] if decode_graph_token_buckets is None else decode_graph_token_buckets
         ),
+        decode_graph_batch_sizes=(
+            [] if decode_graph_batch_sizes is None else decode_graph_batch_sizes
+        ),
         decode_num_tokens_per_bs=decode_num_tokens_per_bs,
         decode_num_microbatches=decode_num_microbatches,
     )
 
 
-class TestAFDHandshake(unittest.TestCase):
+class TestAFDHandshake(CustomTestCase):
+    def test_tp_verify_graph_preserves_request_aligned_children(self):
+        attn = _handshake_info(
+            "attn",
+            num_ranks=4,
+            attn_tp_size=4,
+            backend="direct_megamoe",
+            afd_ffn_moe_backend="deepep",
+            decode_token_buckets=[3, 6, 9],
+            decode_graph_batch_sizes=[4, 8, 12],
+            decode_num_tokens_per_bs=3,
+            decode_num_microbatches=2,
+        )
+        ffn = _handshake_info("ffn", decode_graph_token_buckets=[1])
+        plan = build_afd_graph_capture_plan(
+            AFDHandshakeResult(attn, ffn, "127.0.0.1", 1, 2)
+        )
+        self.assertEqual(
+            [
+                (v.attn_batch_size, v.attn_wire_capacity, v.child_wire_capacities)
+                for v in plan.attn_graph_variants
+            ],
+            [(12, 9, (6, 3)), (8, 6, (3, 3)), (4, 3, (3,))],
+        )
+        dispatcher = AFDDispatcher.__new__(AFDDispatcher)
+        dispatcher._enable_parent_graph_variants(plan.attn_graph_variants, paired=True)
+        self.assertEqual(dispatcher.select_graph_variant(10).attn_batch_size, 12)
+
+    def test_tp_verify_deepep_lane_capacity_covers_split_children(self):
+        attn = _handshake_info(
+            "attn",
+            num_ranks=4,
+            attn_tp_size=4,
+            afd_ffn_moe_backend="deepep",
+            decode_num_tokens_per_bs=4,
+        )
+        token_alignment = attn_wire_capacity(
+            afd_microbatch_alignment(attn.attn_tp_size, attn.decode_num_tokens_per_bs)
+            * attn.decode_num_tokens_per_bs,
+            num_ranks=attn.num_ranks,
+            attn_tp_size=attn.attn_tp_size,
+            scattered=True,
+        )
+        # Five requests split into 3+2 rows per sender. Lane 0 also serves serial.
+        self.assertEqual(
+            build_direct_deepep_lane_capacities([1, 2, 3, 4, 5], 2, token_alignment),
+            (5, 2),
+        )
+
     def test_staged_ffn_capacity_uses_graph_children_and_transport_max(self):
         ffn = _handshake_info(
             "ffn",
@@ -1310,7 +1375,7 @@ class TestAFDHandshake(unittest.TestCase):
             num_ranks=4,
             afd_ffn_moe_backend="deepep",
             decode_token_buckets=[32, 64, 96],
-            decode_graph_token_buckets=[64],
+            decode_graph_batch_sizes=[64],
             decode_num_microbatches=2,
         )
         attn1 = _handshake_info(
@@ -1318,7 +1383,7 @@ class TestAFDHandshake(unittest.TestCase):
             num_ranks=2,
             afd_ffn_moe_backend="deepep",
             decode_token_buckets=[16, 32, 64],
-            decode_graph_token_buckets=[32],
+            decode_graph_batch_sizes=[32],
             decode_num_microbatches=2,
         )
 
@@ -1372,7 +1437,7 @@ class TestAFDHandshake(unittest.TestCase):
                         backend=backend,
                         afd_ffn_moe_backend=layout,
                         decode_token_buckets=wire_capacities,
-                        decode_graph_token_buckets=wire_capacities,
+                        decode_graph_batch_sizes=[4, 8],
                         decode_num_tokens_per_bs=4,
                     )
                     ffn = _handshake_info(
@@ -1421,7 +1486,7 @@ class TestAFDHandshake(unittest.TestCase):
             num_ranks=4,
             afd_ffn_moe_backend="deepep",
             decode_token_buckets=[32, 64],
-            decode_graph_token_buckets=[64],
+            decode_graph_batch_sizes=[64],
             decode_num_microbatches=3,
         )
         ffn = _handshake_info(
@@ -1496,7 +1561,7 @@ class TestAFDDirectUnion(unittest.TestCase):
             num_ranks=2,
             backend="direct_deepep",
             decode_token_buckets=[16, 32, 64],
-            decode_graph_token_buckets=[64],
+            decode_graph_batch_sizes=[32],
             decode_num_microbatches=2,
         )
         handshake = SimpleNamespace(peer=peer)
@@ -1510,9 +1575,23 @@ class TestAFDDirectUnion(unittest.TestCase):
             ),
         )
         proposals = [
-            AFDDirectProposal(3, (24, 32), int(ForwardMode.DECODE), 32, True, (16, 16)),
             AFDDirectProposal(
-                5, (40, 48), int(ForwardMode.TARGET_VERIFY), 64, True, (32, 32)
+                3,
+                (24, 32),
+                int(ForwardMode.DECODE),
+                32,
+                True,
+                (16, 16),
+                attn_batch_size=32,
+            ),
+            AFDDirectProposal(
+                5,
+                (40, 48),
+                int(ForwardMode.TARGET_VERIFY),
+                64,
+                True,
+                (32, 32),
+                attn_batch_size=48,
             ),
         ]
 
@@ -1561,6 +1640,91 @@ class TestAFDHybridState(CustomTestCase):
         )
         override.install()
         self.addCleanup(override.restore)
+
+    def test_tp_microbatches_preserve_requests_and_own_each_verify_token_once(self):
+        for width, batch_size, raw_size, expected_sizes, dp_tokens, dp_rank in (
+            (3, 12, 10, (8, 4), [36], 0),
+            (4, 5, 4, (3, 2), [20], 0),
+            (4, 5, 4, (3, 2), [8, 20], 1),
+        ):
+            tokens = torch.arange(batch_size * width)
+            spec = EagleVerifyInput(
+                draft_token=tokens,
+                custom_mask=None,
+                positions=tokens,
+                retrieve_index=tokens.view(batch_size, width),
+                retrieve_next_token=None,
+                retrieve_next_sibling=None,
+                retrieve_cum_len=None,
+                spec_steps=width - 1,
+                topk=1,
+                draft_token_num=width,
+                capture_hidden_mode=None,
+                seq_lens_sum=None,
+                seq_lens_cpu=None,
+            )
+            batch = ForwardBatch(
+                forward_mode=ForwardMode.TARGET_VERIFY,
+                batch_size=batch_size,
+                input_ids=tokens,
+                req_pool_indices=torch.arange(batch_size),
+                seq_lens=torch.full((batch_size,), 10),
+                seq_lens_sum=10 * batch_size,
+                out_cache_loc=tokens,
+                positions=tokens,
+                mamba_track_indices=torch.arange(batch_size) + 20,
+                spec_info=spec,
+                global_num_tokens_cpu=dp_tokens,
+                global_num_tokens_gpu=torch.tensor(dp_tokens),
+                global_num_token_non_padded_cpu=raw_size * width,
+                attn_tp_sequence_sharded=True,
+            )
+            owned_tokens = []
+            for rank in range(4):
+                with (
+                    self.subTest(width=width, dp=dp_rank, rank=rank),
+                    get_disagg().override(afd_ffn_moe_backend="deepep"),
+                    get_flags().moe.override(a2a_backend=MoeA2ABackend.AFD_ATTN),
+                    get_parallel().override(
+                        tp_size=4 * len(dp_tokens),
+                        tp_rank=4 * dp_rank + rank,
+                        attn_dp_size=len(dp_tokens),
+                        attn_dp_rank=dp_rank,
+                        attn_dp_enabled=len(dp_tokens) > 1,
+                        num_dp_ranks=len(dp_tokens),
+                        attn_tp_size=4,
+                        attn_tp_rank=rank,
+                        moe_tp_size=4 * len(dp_tokens),
+                        moe_tp_rank=4 * dp_rank + rank,
+                        moe_dense_tp_size=1,
+                        enable_dp_lm_head=True,
+                    ),
+                ):
+                    batch.afd_microbatch_children = None
+                    prepare_afd_microbatch_forward_batch(batch, 2)
+                    children = batch.afd_microbatch_children
+                    self.assertEqual(
+                        tuple(child.batch_size for child in children), expected_sizes
+                    )
+                    for field in ("req_pool_indices", "mamba_track_indices"):
+                        torch.testing.assert_close(
+                            torch.cat([getattr(child, field) for child in children]),
+                            getattr(batch, field),
+                        )
+                    torch.testing.assert_close(
+                        torch.cat([child.spec_info.draft_token for child in children]),
+                        tokens,
+                    )
+                    for child in children:
+                        self.assertEqual(child.input_ids.numel() % 4, 0)
+                        shard_size = child.input_ids.numel() // 4
+                        owned = int(child.num_token_non_padded)
+                        owned_tokens.extend(
+                            child.input_ids[
+                                rank * shard_size : rank * shard_size + owned
+                            ].tolist()
+                        )
+            self.assertEqual(sorted(owned_tokens), list(range(raw_size * width)))
 
     def test_microbatches_keep_request_tracking_aligned(self):
         batch = ForwardBatch(
@@ -1615,25 +1779,6 @@ class TestAFDHybridState(CustomTestCase):
             ),
         ):
             default_indices = build_verify_intermediate_state_indices(3, "cpu")
-        scratch = torch.zeros(4, 2)
-        for offset, rows, values in (
-            (0, [8, 5], [[80, 81], [50, 51]]),
-            (2, [7, 0], [[70, 71], [-1, -1]]),
-            (4, [0, 0], [[-1, -1], [-1, -1]]),
-        ):
-            rows = torch.tensor(rows)
-            indices = select_verify_intermediate_state_indices(
-                default_indices,
-                rows,
-                rows != 0,
-                pool_size=3,
-                intermediate_state_offset=offset,
-            )
-            scratch[indices.long()] = torch.tensor(values, dtype=scratch.dtype)
-        torch.testing.assert_close(
-            scratch, torch.tensor([[80, 81], [50, 51], [70, 71], [-1, -1.0]])
-        )
-
         state = torch.zeros(9)
         mapping = torch.tensor([0, 0, 0, 0, 0, 2, 0, 6, 4])
         req_pool = SimpleNamespace(
@@ -1647,6 +1792,7 @@ class TestAFDHybridState(CustomTestCase):
             _translate_mamba_indices=lambda rows: rows,
             forward_metadata=SimpleNamespace(mamba_cache_indices=torch.tensor([1])),
             accept_lens_pool=None,
+            uses_request_slots_for_verify=False,
         )
         primary._update_ple_state_after_mtp_verify = lambda *args: None
         wrapper = AFDMicrobatchAttentionBackend.__new__(AFDMicrobatchAttentionBackend)
@@ -1660,21 +1806,115 @@ class TestAFDHybridState(CustomTestCase):
             )
             destination[indices] = scratch[source_rows, steps]
 
-        with patch(
-            "sglang.srt.layers.attention.hybrid_linear_attn_backend."
-            "scatter_mamba_states_after_mtp_verify",
-            side_effect=scatter,
+        for use_request_slots, pool_size, expected_rows in (
+            (False, 3, [0, 1, 2, 3]),
+            (True, 8, [8, 5, 7, 0]),
         ):
-            wrapper.update_mamba_state_after_mtp_verify(
-                torch.tensor([1, 0, 1]),
-                None,
-                None,
-                model=None,
-                req_pool_indices=torch.tensor([8, 5, 7]),
-            )
-        torch.testing.assert_close(
-            state, torch.tensor([0, 0, 50, 0, 81, 0, 71, 0, 0.0])
+            with self.subTest(use_request_slots=use_request_slots):
+                primary.linear_attn_backend.uses_request_slots_for_verify = (
+                    use_request_slots
+                )
+                state.zero_()
+                scratch = torch.zeros(pool_size + 1, 2)
+                for offset, rows, values in (
+                    (0, [8, 5], [[80, 81], [50, 51]]),
+                    (2, [7, 0], [[70, 71], [-1, -1]]),
+                    (4, [0, 0], [[-1, -1], [-1, -1]]),
+                ):
+                    rows = torch.tensor(rows)
+                    indices = select_verify_intermediate_state_indices(
+                        default_indices,
+                        rows,
+                        rows != 0,
+                        pool_size=pool_size,
+                        intermediate_state_offset=offset,
+                        use_request_slots=use_request_slots,
+                    )
+                    scratch[indices.long()] = torch.tensor(values, dtype=scratch.dtype)
+                torch.testing.assert_close(
+                    scratch[expected_rows],
+                    torch.tensor([[80, 81], [50, 51], [70, 71], [-1, -1.0]]),
+                )
+
+                with patch(
+                    "sglang.srt.layers.attention.hybrid_linear_attn_backend."
+                    "scatter_mamba_states_after_mtp_verify",
+                    side_effect=scatter,
+                ):
+                    wrapper.update_mamba_state_after_mtp_verify(
+                        torch.tensor([1, 0, 1]),
+                        None,
+                        None,
+                        model=None,
+                        req_pool_indices=torch.tensor([8, 5, 7]),
+                    )
+                torch.testing.assert_close(
+                    state, torch.tensor([0, 0, 50, 0, 81, 0, 71, 0, 0.0])
+                )
+
+    def test_kda_verify_indices_refresh_for_capture(self):
+        from sglang.srt.layers.attention.linear.kda_backend import KDAAttnBackend
+        from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardMetadata
+
+        backend = KDAAttnBackend.__new__(KDAAttnBackend)
+        backend.uses_request_slots_for_verify = True
+        backend.req_to_token_pool = SimpleNamespace(size=8)
+        backend.verify_intermediate_state_indices = torch.arange(9, dtype=torch.int32)
+        backend.forward_metadata = ForwardMetadata(
+            query_start_loc=torch.tensor([0, 4, 8, 12]),
+            mamba_cache_indices=torch.empty(3, dtype=torch.int32),
         )
+        batch = SimpleNamespace(
+            req_pool_indices=torch.empty(3, dtype=torch.int64),
+            spec_info=SimpleNamespace(draft_token_num=4),
+        )
+        scratch = torch.empty(9, 5, 1)
+
+        # Warmup and capture share metadata, but the request mapping can change.
+        for requests, cache_slots, scratch_rows, state_indices, gather_indices in (
+            (
+                [8, 5, 7],
+                [4, 2, -1],
+                [8, 5, 0],
+                [[40, 41, 42, 43], [25, 26, 27, 28], [-5, -4, -3, -2]],
+                [4, 2, 0],
+            ),
+            (
+                [7, 8, 0],
+                [6, 4, -1],
+                [7, 8, 0],
+                [[35, 36, 37, 38], [40, 41, 42, 43], [-5, -4, -3, -2]],
+                [6, 4, 0],
+            ),
+        ):
+            with self.subTest(requests=requests):
+                batch.req_pool_indices.copy_(torch.tensor(requests))
+                backend.forward_metadata.mamba_cache_indices.copy_(
+                    torch.tensor(cache_slots)
+                )
+                backend.init_forward_metadata_in_graph(batch)
+                indices = backend._request_slot_verify_indices(
+                    forward_batch=batch, intermediate_state_cache=scratch
+                )
+                torch.testing.assert_close(
+                    indices.scratch_rows, torch.tensor(scratch_rows, dtype=torch.int32)
+                )
+                torch.testing.assert_close(
+                    indices.state_indices,
+                    torch.tensor(state_indices, dtype=torch.int32),
+                )
+                torch.testing.assert_close(
+                    indices.seed_gather_indices, torch.tensor(gather_indices)
+                )
+                torch.testing.assert_close(
+                    indices.seed_scatter_indices, torch.tensor(scratch_rows)
+                )
+                self.assertIs(
+                    backend._request_slot_verify_indices(
+                        forward_batch=batch, intermediate_state_cache=scratch
+                    ),
+                    indices,
+                )
 
 
 if __name__ == "__main__":

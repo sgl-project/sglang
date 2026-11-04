@@ -521,15 +521,24 @@ def build_mega_moe_experts_weights(experts) -> None:
     w2 = experts.w2_weight.data
     w2_sf_fp32 = experts.w2_weight_scale_inv.data
 
+    fp8_scale_group_size = 128
     if w13.dtype == torch.float8_e4m3fn:
         w13_sf, w2_sf = w13_sf_fp32, w2_sf_fp32
-        if experts.quant_method.quant_config.weight_block_size != [128, 128] or any(
+        block_size = experts.quant_method.quant_config.weight_block_size
+        native_mxfp8 = (
+            use_afd
+            and getattr(experts.quant_method, "use_mxfp8", False)
+            and block_size == [1, 32]
+        )
+        if (block_size != [128, 128] and not native_mxfp8) or any(
             scale.dtype != torch.int32 for scale in (w13_sf, w2_sf)
         ):
             raise RuntimeError(
-                "AFD MegaMoE FP8 requires 128x128 block weights "
-                "prepared with DeepGEMM UE8M0 scales"
+                "MegaMoE FP8 requires 128x128 block FP8 (or native 1x32 MXFP8 "
+                "for AFD) weights prepared with DeepGEMM UE8M0 scales"
             )
+        if native_mxfp8:
+            fp8_scale_group_size = 32
     else:
         num_groups, n1, half_k1 = w13.shape
         k1 = half_k1 * 2
@@ -566,9 +575,11 @@ def build_mega_moe_experts_weights(experts) -> None:
         (w13, w13_sf), mma_type
     )
     w13_sf_utccp = _transpose_mega_moe_sf_for_utccp(
-        _mega_moe_kernel_scale(w13, w13_sf_interleaved)
+        _mega_moe_kernel_scale(w13, w13_sf_interleaved, fp8_scale_group_size)
     )
-    w2_sf_utccp = _transpose_mega_moe_sf_for_utccp(_mega_moe_kernel_scale(w2, w2_sf))
+    w2_sf_utccp = _transpose_mega_moe_sf_for_utccp(
+        _mega_moe_kernel_scale(w2, w2_sf, fp8_scale_group_size)
+    )
 
     experts.w13_weight.data = w13_interleaved
     experts.w13_weight_scale_inv.data = w13_sf_interleaved
@@ -582,9 +593,14 @@ def build_mega_moe_experts_weights(experts) -> None:
     experts._mega_moe_weights_built = True
 
 
-def _mega_moe_kernel_scale(weight: torch.Tensor, sf: torch.Tensor) -> torch.Tensor:
-    if weight.dtype != torch.float8_e4m3fn:
+def _mega_moe_kernel_scale(
+    weight: torch.Tensor, sf: torch.Tensor, fp8_scale_group_size: int = 128
+) -> torch.Tensor:
+    # Native MXFP8 already has one exponent per K32 group. Preserve those
+    # checkpoint scales; only the block-FP8 path needs K128 -> K32 expansion.
+    if weight.dtype != torch.float8_e4m3fn or fp8_scale_group_size == 32:
         return sf
+    assert fp8_scale_group_size == 128
     # Repeat each K128 exponent for four K32 groups without requantizing weights.
     k = weight.shape[-1]
     exponents = sf.contiguous().view(-1).view(torch.uint8).view(*sf.shape[:-1], -1)

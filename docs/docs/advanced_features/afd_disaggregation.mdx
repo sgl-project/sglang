@@ -124,8 +124,9 @@ size and tune it against the workload before using it as a production configurat
 
 ### Attention instance
 
-Start A on its assigned GPUs and connect it to F's API address. With `--tp 2`,
-AFD requires `--attn-dp-size 2` so that each attention group has TP size one.
+Start A on its assigned GPUs and connect it to F's API address. This example uses
+two attention DP groups. To shard attention across both GPUs instead, use
+`--attn-dp-size 1`.
 
 ```bash
 MODEL_PATH=/path/to/Qwen3-30B-A3B-FP8
@@ -171,21 +172,21 @@ F's API endpoint.
 
 ## Parallelism and batching
 
-- **A parallelism:** when `--tp` is greater than one, set `--attn-dp-size` to the
-  same value. Each attention group has tensor parallel size one. Leave A's
-  expert-parallel and MoE DP sizes at their defaults of one.
+- **A parallelism:** `--tp` sets A's GPU count and `--attn-dp-size` sets the number
+  of attention DP groups. Attention TP size is their quotient; for example,
+  `--tp 4 --attn-dp-size 2` gives TP2 × DP2. Leave A's expert-parallel and MoE DP
+  sizes at their defaults of one.
 - **F parallelism:** configure tensor and expert parallelism on F. Do not enable
   attention DP or model DP on F.
 - **Shared F:** set `--afd-attn-instances` on F to the number of A instances that
   will connect. Every instance must complete its handshake before serving
   starts. Staged backends batch compatible ready steps across A instances;
   direct backends use a joint world across all participating ranks. The A
-  instances must have matching GPU counts, token and graph buckets, and
-  microbatch configurations.
+  instances must have matching GPU counts, attention TP sizes, token and graph
+  buckets, and microbatch configurations.
 - **Decode overlap:** set `--afd-decode-num-microbatches 2` or `3` on A to overlap
   microbatches. The default is `1`. All A instances sharing F must use the same
-  microbatch count. Values greater than one require attention DP greater than
-  one and do not support LoRA.
+  microbatch count. Values greater than one do not support LoRA.
 
 Keep capacity settings at their defaults unless the workload requires an
 override. Configure request admission and decode graph sizes on A; AFD derives

@@ -37,7 +37,7 @@ class AFDCommConfig:
     # Attn ranks visible to this backend view: one session for staged backends
     # and Direct A ranks, and the full Direct union on F ranks.
     num_local_attn_ranks: int
-    # Rank within the local instance (attn: DP rank; ffn: local TP rank).
+    # Physical rank within the local A or F instance.
     instance_rank: int
     # Rendezvous store endpoint on the ffn side (host from --afd-ffn-addr on
     # the attn side; port negotiated in the handshake).

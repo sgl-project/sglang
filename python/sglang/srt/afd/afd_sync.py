@@ -26,7 +26,7 @@ class AFDSyncMsg(msgspec.Struct, tag="sync", forbid_unknown_fields=True):
     """
 
     step_id: int
-    # Effective token slots per attn DP rank after native DP padding.
+    # Effective token slots owned by each physical attention rank.
     tokens_per_rank: List[int]
     forward_mode: int  # ForwardMode value (extend/decode/idle/...)
     # Common decode bucket. Eager SCATTERED prefill derives each pair's exact
@@ -56,6 +56,7 @@ class AFDDirectProposal(
     wire_capacity: int
     can_run_graph: bool = False
     child_wire_capacities: tuple[int, ...] = ()
+    attn_batch_size: int = 0
 
 
 class AFDDirectCommonPlan(
@@ -71,6 +72,7 @@ class AFDDirectCommonPlan(
     wire_capacity: int
     communication_graph: bool = False
     child_wire_capacities: tuple[int, ...] = ()
+    attn_batch_size: int = 0
 
 
 def _check_direct_plan(

@@ -7,6 +7,7 @@ import logging
 from collections import deque
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
+from math import gcd
 from typing import TYPE_CHECKING, Iterator, Optional, Sequence
 
 import torch
@@ -33,31 +34,18 @@ def is_afd_fixed_shape_mode(forward_mode: ForwardMode) -> bool:
     return forward_mode.is_decode() or forward_mode.is_target_verify()
 
 
-def build_decode_token_buckets(
-    local_batch_sizes: Sequence[int],
-    max_local_requests: int,
-    wire_token_multiplier: int,
+def build_capacity_buckets(
+    capture_capacities: Sequence[int], max_capacity: int
 ) -> list[int]:
-    """Convert A-side per-rank decode buckets to wire capacities."""
-    if max_local_requests <= 0 or wire_token_multiplier <= 0:
-        raise ValueError(
-            "AFD decode bucket bounds must be positive: "
-            f"max_local_requests={max_local_requests}, "
-            f"wire_token_multiplier={wire_token_multiplier}"
-        )
-    if any(batch_size <= 0 for batch_size in local_batch_sizes):
-        raise ValueError("AFD decode batch sizes must be positive")
+    """Extend capture buckets with progressively coarser admission buckets."""
+    if max_capacity <= 0:
+        raise ValueError(f"AFD maximum capacity must be positive: {max_capacity}")
+    if any(capacity <= 0 for capacity in capture_capacities):
+        raise ValueError("AFD capture capacities must be positive")
 
-    local_buckets = {
-        batch_size
-        for batch_size in local_batch_sizes
-        if batch_size <= max_local_requests
-    }
-    # max_running_requests can exceed CUDA graph max_bs. Preserve the configured
-    # graph buckets, then add progressively coarser transport buckets instead of
-    # jumping directly to the largest slot.
-    last_bucket = max(local_buckets, default=0)
-    while last_bucket < max_local_requests:
+    buckets = {capacity for capacity in capture_capacities if capacity <= max_capacity}
+    last_bucket = max(buckets, default=0)
+    while last_bucket < max_capacity:
         if last_bucket < 16:
             step = 1
         elif last_bucket < 256:
@@ -66,13 +54,10 @@ def build_decode_token_buckets(
             step = 16
         else:
             step = 32
-        last_bucket = min(
-            ((last_bucket // step) + 1) * step,
-            max_local_requests,
-        )
-        local_buckets.add(last_bucket)
-    local_buckets.add(max_local_requests)
-    return sorted(batch_size * wire_token_multiplier for batch_size in local_buckets)
+        last_bucket = min(((last_bucket // step) + 1) * step, max_capacity)
+        buckets.add(last_bucket)
+    buckets.add(max_capacity)
+    return sorted(buckets)
 
 
 def select_token_bucket(token_buckets: Sequence[int], num_tokens: int) -> int:
@@ -87,17 +72,24 @@ def select_token_bucket(token_buckets: Sequence[int], num_tokens: int) -> int:
     return token_buckets[bucket_index]
 
 
-def split_afd_batch_size(batch_size: int, num_microbatches: int) -> tuple[int, ...]:
+def afd_microbatch_alignment(attn_tp_size: int, num_tokens_per_req: int) -> int:
+    return attn_tp_size // gcd(attn_tp_size, num_tokens_per_req)
+
+
+def split_afd_batch_size(
+    batch_size: int, num_microbatches: int, *, alignment: int = 1
+) -> tuple[int, ...]:
     if num_microbatches < 2:
         raise ValueError("AFD microbatch overlap requires at least two children")
-    if batch_size < num_microbatches:
+    if batch_size % alignment or batch_size < num_microbatches * alignment:
         raise ValueError(
-            "AFD parent batch size must be at least the number of microbatches: "
-            f"batch_size={batch_size}, microbatches={num_microbatches}"
+            "AFD parent batch size must hold aligned nonempty microbatches: "
+            f"batch_size={batch_size}, microbatches={num_microbatches}, "
+            f"alignment={alignment}"
         )
-    child_size, remainder = divmod(batch_size, num_microbatches)
+    child_size, remainder = divmod(batch_size // alignment, num_microbatches)
     return tuple(
-        child_size + (child_index < remainder)
+        (child_size + (child_index < remainder)) * alignment
         for child_index in range(num_microbatches)
     )
 
@@ -403,7 +395,7 @@ class AFDDispatcher:
         self._parent_graph_variants_by_batch_size: dict[
             int, AFDGraphCaptureVariant
         ] = {}
-        self._parent_graph_variants_by_wire: tuple[AFDGraphCaptureVariant, ...] = ()
+        self._parent_graph_variants_sorted: tuple[AFDGraphCaptureVariant, ...] = ()
         self._paired_parent_graph_variants: frozenset[AFDGraphCaptureVariant] = (
             frozenset()
         )
@@ -508,10 +500,10 @@ class AFDDispatcher:
         self._parent_graph_variants_by_batch_size = {
             variant.attn_batch_size: variant for variant in normalized
         }
-        self._parent_graph_variants_by_wire = tuple(
+        self._parent_graph_variants_sorted = tuple(
             sorted(
                 normalized,
-                key=lambda variant: variant.attn_wire_capacity,
+                key=lambda variant: variant.attn_batch_size,
             )
         )
         self._paired_parent_graph_variants = (
@@ -524,10 +516,10 @@ class AFDDispatcher:
         return () if variant is None else variant.child_wire_capacities
 
     def select_graph_variant(
-        self, minimum_parent_wire_capacity: int
+        self, minimum_attn_batch_size: int
     ) -> Optional[AFDGraphCaptureVariant]:
-        for variant in self._parent_graph_variants_by_wire:
-            if variant.attn_wire_capacity >= minimum_parent_wire_capacity:
+        for variant in self._parent_graph_variants_sorted:
+            if variant.attn_batch_size >= minimum_attn_batch_size:
                 return variant
         return None
 

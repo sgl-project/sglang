@@ -1,7 +1,6 @@
 import logging
 from array import array
 from contextlib import nullcontext
-from dataclasses import dataclass
 from typing import Iterable, List, Optional, Tuple, Union
 
 import torch
@@ -13,6 +12,7 @@ from sglang.kernels.ops.layernorm.mhc import hc_contract
 from sglang.kernels.ops.layernorm.mhc import hc_post as _hc_post_fn
 from sglang.kernels.ops.layernorm.mhc import hc_pre as _hc_pre_fn
 from sglang.srt.afd.afd_config import is_afd_attn_moe_scattered
+from sglang.srt.afd.model_adapters.glm5_next import _Glm5NextAFDLayerPending
 from sglang.srt.batch_overlap.two_batch_overlap import (
     model_forward_stages,
 )
@@ -99,10 +99,7 @@ from sglang.srt.models.deepseek_common.utils import (
     _is_cuda,
     _use_aiter_gfx95,
 )
-from sglang.srt.models.deepseek_v2 import (
-    DeepseekAFDMoEPending,
-    DeepseekV2AttentionMLA,
-)
+from sglang.srt.models.deepseek_v2 import DeepseekV2AttentionMLA
 from sglang.srt.models.deepseek_v2 import DeepseekV2MLP as Glm5NextMLP
 from sglang.srt.models.deepseek_v2 import DeepseekV2MoE as Glm5NextMoE
 from sglang.srt.models.glm4v import glm4v_vision_reduces_over_attn_tp
@@ -685,14 +682,6 @@ class Glm5NextLinearAttention(nn.Module):
         return cp_sequence_to_interleave_order(
             self.o_proj(core_attn_out)[0], forward_batch, gathered_rows
         )
-
-
-@dataclass(frozen=True)
-class _Glm5NextAFDLayerPending:
-    moe: DeepseekAFDMoEPending
-    topk_indices: Optional[torch.Tensor]
-    h_res: Optional[torch.Tensor]
-    h_post: Optional[torch.Tensor]
 
 
 class Glm5NextDecoderLayer(nn.Module):

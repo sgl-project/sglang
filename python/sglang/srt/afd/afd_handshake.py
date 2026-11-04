@@ -25,7 +25,8 @@ import zmq
 
 from sglang.srt.afd.afd_config import is_direct_afd_backend
 from sglang.srt.afd.dispatcher import (
-    build_decode_token_buckets,
+    afd_microbatch_alignment,
+    build_capacity_buckets,
     split_afd_batch_size,
 )
 from sglang.srt.environ import envs
@@ -57,8 +58,7 @@ def afd_handshake_port(ffn_api_port: int) -> int:
 class AFDHandshakeInfo:
     role: str  # AFDRole value
     model_identity: str
-    # Number of data-plane ranks (attn: DP ranks, one per GPU since
-    # attn_tp_size == 1 is enforced; ffn: local TP ranks).
+    # Number of physical data-plane ranks in this instance.
     num_ranks: int
     # Node identity for each instance rank, in rank order. NVSHMEM uses this
     # to assign node-major PEs independently of the logical A/F rank space.
@@ -69,6 +69,7 @@ class AFDHandshakeInfo:
     afd_ffn_moe_backend: str
     wire_dtype: str
     moe_layers: list[dict] = field(repr=False)
+    attn_tp_size: int = 1
     direct_backend_version: str | None = field(default=None, repr=False)
     # F-authoritative per-layer activation quantization scales for native
     # Direct NVFP4 dispatch. An empty list selects the FP8 activation path.
@@ -83,9 +84,10 @@ class AFDHandshakeInfo:
     # A-authoritative wire capacities. FULL uses global-token capacities;
     # SCATTERED uses per-rank capacities.
     decode_token_buckets: list[int] = field(default_factory=list, repr=False)
-    # Stable first dimensions captured by this role's local decode graphs.
-    # Attn reports transport wire capacities; ffn reports expert capacities.
+    # F graph buckets count expert-input rows. Empty on A.
     decode_graph_token_buckets: list[int] = field(default_factory=list, repr=False)
+    # A graph buckets count per-DP requests, not per-rank transport rows.
+    decode_graph_batch_sizes: list[int] = field(default_factory=list, repr=False)
     disable_cuda_graph_padding: bool = False
     # A-authoritative count used by the ffn side to allocate decode slots.
     decode_num_microbatches: int = 1
@@ -233,47 +235,59 @@ def _select_ffn_graph_capacity(
     return compute_capacity
 
 
+def attn_wire_capacity(
+    num_rows: int, *, num_ranks: int, attn_tp_size: int, scattered: bool
+) -> int:
+    """Map one attention DP group's rows to the transport shape."""
+    if scattered:
+        return (num_rows + attn_tp_size - 1) // attn_tp_size
+    return num_rows * (num_ranks // attn_tp_size)
+
+
 def _build_attn_graph_shapes(
     attn: AFDHandshakeInfo,
 ) -> tuple[tuple[int, int, tuple[int, ...]], ...]:
-    attn_graph_capacities = tuple(
-        sorted(set(attn.decode_graph_token_buckets), reverse=True)
-    )
     transport_buckets = sorted(set(attn.decode_token_buckets))
-    transport_capacities = tuple(reversed(transport_buckets))
-    if not set(attn_graph_capacities).issubset(transport_capacities):
-        raise RuntimeError(
-            "AFD attn graph capacities must be transport capacities: "
-            f"graph={attn_graph_capacities}, "
-            f"transport={transport_capacities}"
-        )
-
-    wire_token_multiplier = _attn_wire_tokens_per_bs(attn)
+    graph_batch_sizes = sorted(set(attn.decode_graph_batch_sizes), reverse=True)
     shapes = []
-    for attn_wire_capacity in attn_graph_capacities:
-        if attn_wire_capacity % wire_token_multiplier != 0:
+    for attn_batch_size in graph_batch_sizes:
+        parent_wire_capacity = attn_wire_capacity(
+            attn_batch_size * attn.decode_num_tokens_per_bs,
+            num_ranks=attn.num_ranks,
+            attn_tp_size=attn.attn_tp_size,
+            scattered=attn.afd_ffn_moe_backend == "deepep",
+        )
+        if parent_wire_capacity not in transport_buckets:
             raise RuntimeError(
-                "AFD attn graph capacity is not divisible by the fixed wire "
-                "rows per request: "
-                f"capacity={attn_wire_capacity}, "
-                f"rows_per_request={wire_token_multiplier}"
+                "AFD attn graph capacities must be transport capacities: "
+                f"capacity={parent_wire_capacity}, "
+                f"transport={transport_buckets}"
             )
-        attn_batch_size = attn_wire_capacity // wire_token_multiplier
         num_microbatches = attn.decode_num_microbatches
-        if num_microbatches > 1 and attn_batch_size >= num_microbatches:
-            child_batch_sizes = split_afd_batch_size(attn_batch_size, num_microbatches)
+        alignment = afd_microbatch_alignment(
+            attn.attn_tp_size, attn.decode_num_tokens_per_bs
+        )
+        if num_microbatches > 1 and attn_batch_size >= num_microbatches * alignment:
+            child_batch_sizes = split_afd_batch_size(
+                attn_batch_size, num_microbatches, alignment=alignment
+            )
             child_wire_capacities = tuple(
                 transport_buckets[
                     bisect.bisect_left(
                         transport_buckets,
-                        child_batch_size * wire_token_multiplier,
+                        attn_wire_capacity(
+                            child_batch_size * attn.decode_num_tokens_per_bs,
+                            num_ranks=attn.num_ranks,
+                            attn_tp_size=attn.attn_tp_size,
+                            scattered=attn.afd_ffn_moe_backend == "deepep",
+                        ),
                     )
                 ]
                 for child_batch_size in child_batch_sizes
             )
         else:
-            child_wire_capacities = (attn_wire_capacity,)
-        shapes.append((attn_batch_size, attn_wire_capacity, child_wire_capacities))
+            child_wire_capacities = (parent_wire_capacity,)
+        shapes.append((attn_batch_size, parent_wire_capacity, child_wire_capacities))
     return tuple(shapes)
 
 
@@ -349,10 +363,9 @@ def build_afd_ffn_capacity_plan(
         )
     else:
         graph_buckets = tuple(
-            build_decode_token_buckets(
-                local_batch_sizes=sorted(graph_capacities),
-                max_local_requests=graph_max_capacity,
-                wire_token_multiplier=1,
+            build_capacity_buckets(
+                capture_capacities=sorted(graph_capacities),
+                max_capacity=graph_max_capacity,
             )
         )
 
@@ -360,17 +373,6 @@ def build_afd_ffn_capacity_plan(
         graph_token_buckets=graph_buckets,
         deepep_dispatch_limit=deepep_dispatch_limit,
     )
-
-
-def _attn_wire_tokens_per_bs(attn: AFDHandshakeInfo) -> int:
-    num_tokens_per_bs = attn.decode_num_tokens_per_bs
-    if not isinstance(num_tokens_per_bs, int) or num_tokens_per_bs <= 0:
-        raise RuntimeError(
-            "AFD decode_num_tokens_per_bs must be a positive integer; "
-            f"got {num_tokens_per_bs!r}"
-        )
-    rank_multiplier = 1 if attn.afd_ffn_moe_backend == "deepep" else attn.num_ranks
-    return num_tokens_per_bs * rank_multiplier
 
 
 def build_afd_attn_local_graph_variants(
@@ -436,7 +438,6 @@ def build_afd_graph_capture_plan(
     transport_buckets = sorted(set(attn.decode_token_buckets))
     transport_capacities = tuple(reversed(transport_buckets))
     scattered = attn.afd_ffn_moe_backend == "deepep"
-    wire_token_multiplier = _attn_wire_tokens_per_bs(attn)
     ffn_max_fan_in = (
         (attn.num_ranks + ffn.num_ranks - 1) // ffn.num_ranks if scattered else 1
     )
@@ -450,9 +451,9 @@ def build_afd_graph_capture_plan(
         # Eligible buckets become multi-child parent variants below; only
         # undersized batches keep a single-child pairing.
         candidate_capacities = tuple(
-            capacity
-            for capacity in attn_graph_capacities
-            if capacity // wire_token_multiplier < attn.decode_num_microbatches
+            wire_capacity
+            for _, wire_capacity, children in attn_graph_shapes
+            if len(children) == 1
         )
     else:
         candidate_capacities = (
@@ -637,10 +638,19 @@ def _check_fixed_multi_token_forward_compatible(
     attn: AFDHandshakeInfo,
     ffn: AFDHandshakeInfo,
 ) -> None:
-    _attn_wire_tokens_per_bs(attn)
+    if attn.attn_tp_size <= 0 or attn.num_ranks % attn.attn_tp_size:
+        raise RuntimeError("AFD attention TP size must divide its physical rank count")
+    if (
+        not isinstance(attn.decode_num_tokens_per_bs, int)
+        or attn.decode_num_tokens_per_bs <= 0
+    ):
+        raise RuntimeError(
+            "AFD decode_num_tokens_per_bs must be a positive integer; "
+            f"got {attn.decode_num_tokens_per_bs!r}"
+        )
     if attn.decode_num_tokens_per_bs == 1:
         return
-    if not attn.decode_graph_token_buckets:
+    if not attn.decode_graph_batch_sizes:
         raise RuntimeError(
             "AFD fixed multi-token target forward requires attn FULL CUDA graphs"
         )
@@ -697,8 +707,9 @@ def _check_attn_members_compatible(
     baseline = attn_members[0]
     fields = (
         "num_ranks",
+        "attn_tp_size",
         "decode_token_buckets",
-        "decode_graph_token_buckets",
+        "decode_graph_batch_sizes",
         "disable_cuda_graph_padding",
         "decode_num_microbatches",
         "decode_num_tokens_per_bs",
