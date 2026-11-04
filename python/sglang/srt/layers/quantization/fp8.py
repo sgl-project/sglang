@@ -1959,6 +1959,11 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                 return
 
         if self.convert_mxfp8_to_block:
+            if requires_afd_mega_moe_weights():
+                raise RuntimeError(
+                    "AFD Direct MegaMoE requires native MXFP8 expert weights; "
+                    "disable MXFP8-to-block-FP8 conversion"
+                )
             # Only aiter-shuffle when the MoE runner is aiter; the triton runner
             # consumes un-shuffled weights (shuffling the wrong runner corrupts output).
             self._convert_mxfp8_moe_to_block_fp8(layer)
@@ -2009,9 +2014,20 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             prepare_mxfp8_moe_weights_for_flashinfer_megamoe(layer)
             return
         elif self.use_mxfp8:
+            use_afd_mega_moe = requires_afd_mega_moe_weights()
+            if use_afd_mega_moe and not self.runner.runner_backend.is_deep_gemm():
+                raise RuntimeError(
+                    "AFD Direct MegaMoE MXFP8 requires the deep_gemm MoE runner"
+                )
             self._process_mxfp8_moe_weights(
                 layer, quantize=not self.quant_config.is_checkpoint_fp8_serialized
             )
+            if use_afd_mega_moe:
+                from sglang.srt.layers.moe.mega_moe import (
+                    build_mega_moe_experts_weights,
+                )
+
+                build_mega_moe_experts_weights(layer)
             return
 
         # If ROCm, normalize the weights and scales to e4m3fnuz

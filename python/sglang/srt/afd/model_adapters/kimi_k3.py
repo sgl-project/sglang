@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Optional
 import torch
 
 from sglang.srt.afd.afd_config import is_afd_attn_moe_scattered
-from sglang.srt.afd.layers import AFDDispatchHandle, afd_shared_expert_sm_budget
+from sglang.srt.afd.layers import AFDDispatchHandle, afd_shared_expert_scope
 from sglang.srt.layers.aux_hidden_states import AuxHiddenStateList, AuxHiddenStatePacker
 from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
 from sglang.srt.layers.logits_processor import get_in_autotune_dummy_run
@@ -133,7 +133,7 @@ def launch_experts(
         else:
             # Consume borrowed DP gather buffers before another child reuses
             # them. Shared experts always read H, never the routed D input.
-            with afd_shared_expert_sm_budget(handle):
+            with afd_shared_expert_scope(handle):
                 shared_output = moe.shared_experts(hidden_states)
     return KimiK3MoEPending(handle, shared_output, prefix_sum, shared_input)
 
@@ -146,8 +146,9 @@ def run_shared_experts_batch(layer, pending: list[KimiK3MoEPending]):
     inputs = [pending[i].shared_input for i in active]
     sizes = [rows.shape[0] for rows in inputs]
     # Keep all child AG lanes reserved; one shared GEMM does not mean one lane.
-    with afd_shared_expert_sm_budget(pending[active[0]].handle):
-        outputs = layer.mlp.shared_experts(torch.cat(inputs, dim=0)).split(sizes)
+    inputs = torch.cat(inputs, dim=0)
+    with afd_shared_expert_scope(pending[active[0]].handle):
+        outputs = layer.mlp.shared_experts(inputs).split(sizes)
     result = list(pending)
     for i, output in zip(active, outputs, strict=True):
         # Views retain this layer's output allocation until each finish; no

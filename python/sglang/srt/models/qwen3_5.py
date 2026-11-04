@@ -33,11 +33,7 @@ from sglang.kernels.ops.attention.triton_gdn_fused_proj import (
 )
 from sglang.kernels.ops.elementwise.elementwise import fused_sigmoid_mul
 from sglang.srt.afd.afd_config import is_afd_attn_moe_scattered
-from sglang.srt.afd.microbatch_overlap import (
-    merge_afd_residual_streams,
-    run_afd_microbatch_wavefront,
-    split_afd_residual_stream,
-)
+from sglang.srt.afd.model_adapters.qwen import forward_afd_microbatch
 
 # Configs
 from sglang.srt.configs.model_config import (
@@ -1898,58 +1894,6 @@ class Qwen3_5ForCausalLM(nn.Module):
     def end_layer(self) -> int:
         return self._end_layer
 
-    def _forward_afd_microbatch(
-        self, hidden_states, forward_batch, aux_hidden_states, input_deepstack_embeds
-    ):
-        child_states = split_afd_residual_stream(hidden_states, forward_batch)
-        child_captures = [AuxHiddenStateList() for _ in child_states]
-
-        def launch_child_layer(layer, child, hidden, child_index):
-            return layer.forward_afd_microbatch_launch(
-                child.positions,
-                hidden,
-                child,
-                captured_last_layer_outputs=(
-                    child_captures[child_index]
-                    if getattr(layer, "_is_layer_to_capture", False)
-                    else None
-                ),
-            )
-
-        def finish_child_layer(layer, child, pending, _child_index):
-            hidden = layer.forward_afd_microbatch_finish(pending, child)
-            if (
-                input_deepstack_embeds is not None
-                and input_deepstack_embeds.numel() > 0
-                and layer.layer_id < 3
-            ):
-                rows = slice(*child.tbo_parent_token_range)
-                sep = self.hidden_size * layer.layer_id
-                hidden = residual_batch.add_to_output(
-                    hidden,
-                    child,
-                    input_deepstack_embeds[rows, sep : sep + self.hidden_size],
-                )
-            return hidden
-
-        def after_launch_layer(layer, pending):
-            return layer.mlp.run_afd_shared_experts_batch(pending)
-
-        child_states = run_afd_microbatch_wavefront(
-            layers=self.layers,
-            start_layer=self.start_layer,
-            end_layer=self.end_layer,
-            forward_batch=forward_batch,
-            child_states=child_states,
-            launch_child_layer=launch_child_layer,
-            finish_child_layer=finish_child_layer,
-            after_launch_layer=after_launch_layer,
-        )
-        aux_hidden_states.extend(
-            torch.cat(captures) for captures in zip(*child_captures, strict=True)
-        )
-        return merge_afd_residual_streams(child_states, forward_batch)
-
     @torch.no_grad()
     def forward(
         self,
@@ -1985,8 +1929,12 @@ class Qwen3_5ForCausalLM(nn.Module):
 
         aux_hidden_states = AuxHiddenStateList()
         if forward_batch.can_run_afd_microbatch_overlap:
-            hidden_states = self._forward_afd_microbatch(
-                hidden_states, forward_batch, aux_hidden_states, input_deepstack_embeds
+            hidden_states = forward_afd_microbatch(
+                self,
+                hidden_states,
+                forward_batch,
+                aux_hidden_states,
+                input_deepstack_embeds,
             )
             layer_range = ()
         else:

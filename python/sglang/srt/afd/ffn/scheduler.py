@@ -564,6 +564,7 @@ def _build_direct_union_action(
         ForwardMode(selected_proposals[0].forward_mode)
     )
 
+    attn_batch_size = max(proposal.attn_batch_size for proposal in selected_proposals)
     communication_graph = False
     child_wire_capacities: tuple[int, ...] = ()
     if fixed_shape:
@@ -579,19 +580,20 @@ def _build_direct_union_action(
                 (
                     variant
                     for variant in session.plan.attn_graph_variants
-                    if variant.attn_wire_capacity >= minimum_wire_capacity
+                    if variant.attn_batch_size >= attn_batch_size
                 ),
-                key=lambda variant: variant.attn_wire_capacity,
+                key=lambda variant: variant.attn_batch_size,
                 default=None,
             )
             if graph_variant is not None and (
                 not session.handshake.peer.disable_cuda_graph_padding
                 or all(
-                    max(proposal.tokens_per_rank) == graph_variant.attn_wire_capacity
+                    proposal.attn_batch_size == graph_variant.attn_batch_size
                     for proposal in selected_proposals
                 )
             ):
                 communication_graph = True
+                attn_batch_size = graph_variant.attn_batch_size
                 parent_wire_capacity = graph_variant.attn_wire_capacity
                 if len(graph_variant.child_wire_capacities) > 1:
                     child_wire_capacities = graph_variant.child_wire_capacities
@@ -629,6 +631,7 @@ def _build_direct_union_action(
         wire_capacity=wire_capacity,
         communication_graph=communication_graph,
         child_wire_capacities=child_wire_capacities,
+        attn_batch_size=attn_batch_size,
     )
     tokens_per_rank = [
         num_tokens if active else 0

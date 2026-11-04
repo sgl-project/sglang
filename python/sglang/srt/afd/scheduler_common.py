@@ -14,6 +14,7 @@ from sglang.srt.afd.afd_config import (
 from sglang.srt.afd.afd_handshake import (
     AFDHandshakeInfo,
     AFDHandshakeResult,
+    attn_wire_capacity,
     compute_model_identity,
 )
 from sglang.srt.afd.comm import (
@@ -22,7 +23,8 @@ from sglang.srt.afd.comm import (
     create_afd_comm_backend,
 )
 from sglang.srt.afd.dispatcher import (
-    build_decode_token_buckets,
+    afd_microbatch_alignment,
+    build_capacity_buckets,
 )
 from sglang.srt.afd.layers import collect_afd_moe_layers
 from sglang.srt.environ import envs
@@ -115,15 +117,14 @@ def build_local_handshake_info(
         scheduler.tp_worker.model_runner.model,
         role,
     )
+    num_ranks = get_parallel().tp_size
+    attn_tp_size = get_parallel().attn_tp_size if role.is_attn() else 1
     decode_token_buckets = []
     decode_graph_token_buckets = []
+    decode_graph_batch_sizes = []
     decode_config = get_exec().graph.cuda_graph_config.decode
-    scattered = get_disagg().afd_ffn_moe_backend == "deepep"
     decode_num_tokens_per_bs = (
         get_afd_decode_num_tokens_per_bs() if role.is_attn() else 1
-    )
-    wire_token_multiplier = decode_num_tokens_per_bs * (
-        1 if scattered else get_parallel().tp_size
     )
     if role.is_attn():
         if decode_config.backend == Backend.DISABLED:
@@ -133,15 +134,26 @@ def build_local_handshake_info(
                 scheduler.tp_worker.model_runner,
                 decode_num_tokens_per_bs,
             )
-            decode_graph_token_buckets = [
-                batch_size * wire_token_multiplier for batch_size in local_batch_sizes
-            ]
+            decode_graph_batch_sizes = list(local_batch_sizes)
         if local_batch_sizes is None:
             raise RuntimeError("AFD requires normalized decode batch sizes")
-        decode_token_buckets = build_decode_token_buckets(
-            local_batch_sizes=local_batch_sizes,
-            max_local_requests=scheduler.tp_worker.model_runner.max_running_requests,
-            wire_token_multiplier=wire_token_multiplier,
+        request_batch_buckets = build_capacity_buckets(
+            capture_capacities=local_batch_sizes,
+            max_capacity=scheduler.tp_worker.model_runner.max_running_requests,
+        )
+        alignment = afd_microbatch_alignment(attn_tp_size, decode_num_tokens_per_bs)
+        decode_token_buckets = sorted(
+            {
+                attn_wire_capacity(
+                    ((batch_size + alignment - 1) // alignment)
+                    * alignment
+                    * decode_num_tokens_per_bs,
+                    num_ranks=num_ranks,
+                    attn_tp_size=attn_tp_size,
+                    scattered=get_disagg().afd_ffn_moe_backend == "deepep",
+                )
+                for batch_size in request_batch_buckets
+            }
         )
     elif decode_config.backend == Backend.FULL:
         decode_graph_token_buckets = list(decode_config.bs)
@@ -169,7 +181,8 @@ def build_local_handshake_info(
     return AFDHandshakeInfo(
         role=role.value,
         model_identity=compute_model_identity(get_model().model_path),
-        num_ranks=get_parallel().tp_size,
+        num_ranks=num_ranks,
+        attn_tp_size=attn_tp_size,
         rank_node_ids=rank_node_ids,
         afd_backend=get_disagg().afd_backend,
         afd_ffn_moe_backend=get_disagg().afd_ffn_moe_backend,
@@ -201,6 +214,7 @@ def build_local_handshake_info(
         ],
         decode_token_buckets=decode_token_buckets,
         decode_graph_token_buckets=decode_graph_token_buckets,
+        decode_graph_batch_sizes=decode_graph_batch_sizes,
         decode_num_tokens_per_bs=decode_num_tokens_per_bs,
         disable_cuda_graph_padding=get_exec().graph.disable_cuda_graph_padding,
         decode_num_microbatches=(

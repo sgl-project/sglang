@@ -6,6 +6,7 @@ import importlib
 import importlib.metadata
 import logging
 from collections.abc import Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -22,6 +23,67 @@ logger = logging.getLogger(__name__)
 _COMPONENT_DISTRIBUTION = "sgl-deep-gemm"
 _COMPONENT_MODULE = "deep_gemm.mega.m2n"
 _PROCESS_GROUP_NAME = "afd_direct_megamoe_m2n"
+
+
+@contextmanager
+def shared_expert_full_dependency():
+    """Require producer completion at the shared branch entry during capture."""
+    if (
+        not torch.cuda.is_current_stream_capturing()
+        # CUDA forbids removing edges from graphs with allocation/free nodes.
+        or torch.cuda.memory.get_allocator_backend() == "cudaMallocAsync"
+    ):
+        yield
+        return
+
+    from cuda.bindings import runtime as rt
+
+    from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.cuda_utils import (
+        checkCudaErrors,
+    )
+
+    def successors(node):
+        _, _, count = checkCudaErrors(rt.cudaGraphNodeGetDependentNodes(node, 0))
+        if not count:
+            return []
+        nodes, edges, count = checkCudaErrors(
+            rt.cudaGraphNodeGetDependentNodes(node, count)
+        )
+        return list(zip(nodes[:count], edges[:count], strict=True))
+
+    stream = torch.cuda.current_stream().cuda_stream
+    _, capture_id, graph, frontier, _, count = checkCudaErrors(
+        rt.cudaStreamGetCaptureInfo(stream)
+    )
+    boundary = [
+        (node, {int(child) for child, _ in successors(node)})
+        for node in frontier[:count]
+    ]
+    yield
+    status, current_id, *_ = checkCudaErrors(rt.cudaStreamGetCaptureInfo(stream))
+    if (
+        status != rt.cudaStreamCaptureStatus.cudaStreamCaptureStatusActive
+        or current_id != capture_id
+    ):
+        return
+
+    # Change only new edges crossing the shared branch entry. Internal PDL
+    # edges and existing side-stream dependencies remain intact.
+    for parent, previous in boundary:
+        for child, edge in successors(parent):
+            if (
+                int(child) not in previous
+                and edge.type
+                == rt.cudaGraphDependencyType.cudaGraphDependencyTypeProgrammatic
+            ):
+                checkCudaErrors(
+                    rt.cudaGraphRemoveDependencies(graph, [parent], [child], [edge], 1)
+                )
+                checkCudaErrors(
+                    rt.cudaGraphAddDependencies(
+                        graph, [parent], [child], [rt.cudaGraphEdgeData()], 1
+                    )
+                )
 
 
 def _import_component() -> Any:
@@ -59,7 +121,27 @@ def _resolve_expert_activation(
         )
     activation = activations.pop()
     if activation == "silu":
-        return "swiglu"
+        if not any(config.gemm1_alpha is not None for config in configs):
+            return "swiglu"
+        if use_nvfp4:
+            raise RuntimeError("AFD Direct MegaMoE SwiGLU-OAI does not support NVFP4")
+        if any(
+            config.gemm1_alpha != 1.702
+            or config.gemm1_beta != 1.0
+            or config.gemm1_clamp_limit != 7.0
+            or config.swiglu_limit is not None
+            for config in configs
+        ):
+            raise RuntimeError(
+                "AFD Direct MegaMoE SwiGLU-OAI requires alpha=1.702, beta=1, "
+                "clamp=7 and no ordinary SwiGLU limit"
+            )
+        if "swigluoai" not in getattr(component, "SUPPORTED_ACTIVATIONS", ()):
+            raise RuntimeError(
+                "AFD Direct MegaMoE SwiGLU-OAI requires rebuilding and installing "
+                "sgl-deep-gemm with M2N SwiGLU-OAI support"
+            )
+        return "swigluoai"
     if activation != "situ":
         raise RuntimeError(
             f"AFD Direct MegaMoE does not support activation={activation!r}"
@@ -329,8 +411,8 @@ class AFDDirectMegaMoEAdapter:
                 experts, "_mega_moe_weights_built", False
             ):
                 raise RuntimeError(
-                    "AFD Direct MegaMoE requires prepared NVFP4, MXFP4 or "
-                    "128x128 block-wise FP8 weights"
+                    "AFD Direct MegaMoE requires prepared NVFP4, MXFP4, native MXFP8 "
+                    "or 128x128 block-wise FP8 weights"
                 )
             if experts.num_local_experts != self._num_experts_per_rank:
                 raise RuntimeError(
@@ -348,7 +430,18 @@ class AFDDirectMegaMoEAdapter:
                     mma_type=self._mma_type,
                 )
             )
-            activation_clamps.add(experts.moe_runner_config.swiglu_limit)
+            if self._activation == "swigluoai":
+                if (
+                    not getattr(quant_method, "use_mxfp8", False)
+                    or quant_method.quant_config.weight_block_size != [1, 32]
+                    or experts.w13_weight.dtype != torch.float8_e4m3fn
+                ):
+                    raise RuntimeError(
+                        "AFD Direct MegaMoE SwiGLU-OAI requires native MXFP8 weights"
+                    )
+                activation_clamps.add(experts.moe_runner_config.gemm1_clamp_limit)
+            else:
+                activation_clamps.add(experts.moe_runner_config.swiglu_limit)
             weight_dtypes.add(experts.w13_weight.dtype)
 
         if len(weight_dtypes) != 1:
@@ -450,10 +543,10 @@ class AFDDirectMegaMoEAdapter:
         if self._role is not AFDRole.FFN:
             raise RuntimeError("AFD Direct MegaMoE EG requires an ffn rank")
         assert self._weight_descs is not None
-        # Preserve the SwiGLU call ABI for existing component wheels. SiTU is
-        # capability-checked before the M2N process group is created.
+        # Preserve the ordinary SwiGLU ABI for existing wheels; other
+        # activations are capability-checked before process-group creation.
         activation_kwargs = (
-            {"activation": self._activation} if self._activation == "situ" else {}
+            {"activation": self._activation} if self._activation != "swiglu" else {}
         )
         self._component.mega_moe_m2n_eg(
             self._weight_descs,
