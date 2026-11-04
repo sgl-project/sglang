@@ -1411,7 +1411,7 @@ class Envs:
     # prefix-cache tracking then uses packed state checkpoints. The default stays off.
     SGLANG_ROCM_GFX950_GDN_PREFILL = EnvBool(False)
     # Rotate those projections by a 32-wide block Hadamard matrix before MXFP4.
-    # Without hadamard_rotate on per_1x32_f4_quant_hip (aiter#6734), plain MXFP4.
+    # Needs hadamard_rotate on per_1x32_f4_quant_hip (ROCm/aiter#6734).
     SGLANG_ROCM_GDN_ONLINE_MXFP4_HADAMARD = EnvBool(True)
     # ROCm decode attention kernel: auto (aiter_sparse on gfx950, tilelang elsewhere) |
     # aiter_sparse | tilelang | triton | torch | comparison | unified_kv_triton

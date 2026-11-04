@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 
-import inspect
 import logging
 import threading
 from typing import Any, Callable, Optional
@@ -28,7 +27,6 @@ from sglang.srt.layers.quantization.quark.utils import Nvfp4SourceConfig
 from sglang.srt.utils import is_hip
 from sglang.srt.utils.custom_op import direct_register_custom_op
 from sglang.srt.utils.device import is_gfx95_supported, is_gfx1250_supported
-from sglang.srt.utils.log_utils import print_warning_once
 
 NVFP4_BLOCK_SIZE = 16
 
@@ -1002,18 +1000,6 @@ class AiterMxfp4OnlineLinearMethod(LinearMethodBase):
     PRESHUFFLE_MAX_M = 64
 
     def __init__(self, hadamard: bool = False):
-        if hadamard:
-            from aiter import per_1x32_f4_quant_hip
-
-            if (
-                "hadamard_rotate"
-                not in inspect.signature(per_1x32_f4_quant_hip).parameters
-            ):
-                print_warning_once(
-                    "AITER has no hadamard_rotate on per_1x32_f4_quant_hip "
-                    "(ROCm/aiter#6734); online MXFP4 runs without the Hadamard rotation"
-                )
-                hadamard = False
         self.hadamard = hadamard
         self.quant_kwargs = {"hadamard_rotate": True} if hadamard else {}
 
