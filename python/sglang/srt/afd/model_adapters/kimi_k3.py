@@ -12,12 +12,13 @@ import torch
 from sglang.srt.afd.afd_config import is_afd_attn_moe_scattered
 from sglang.srt.afd.layers import AFDDispatchHandle, afd_shared_expert_scope
 from sglang.srt.layers.aux_hidden_states import AuxHiddenStateList, AuxHiddenStatePacker
+from sglang.srt.layers.communication import k3_ar_fusion
 from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
 from sglang.srt.layers.logits_processor import get_in_autotune_dummy_run
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context import (
     is_in_breakable_cuda_graph,
 )
-from sglang.srt.runtime_context import get_disagg, get_parallel, get_platform
+from sglang.srt.runtime_context import get_disagg, get_platform
 from sglang.srt.utils.common import BumpAllocator
 
 if TYPE_CHECKING:
@@ -40,15 +41,14 @@ class KimiK3MoEPending:
 
 @contextmanager
 def _shared_expert_batch_scope(layer, child, num_microbatches):
-    # The TP1 bank readout owns its H rows. A DP-gather buffer, a sliced
-    # attention-TP bank, or an unrelated launch must be consumed immediately.
+    # Bank readouts own their normalized H rows, including attention-TP
+    # shards. A DP-gather buffer must instead be consumed immediately.
     defer = (
         num_microbatches == 2
         and (child.forward_mode.is_decode() or child.forward_mode.is_target_verify())
         and not is_in_breakable_cuda_graph()
         and get_disagg().afd_backend == "direct_megamoe"
         and is_afd_attn_moe_scattered()
-        and get_parallel().attn_tp_size == 1
         and layer.use_attn_residuals
         and layer.mlp._shared_experts_tp1
     )
@@ -167,6 +167,13 @@ def finish_experts(moe: KimiK3MoE, pending: KimiK3MoEPending) -> torch.Tensor:
     )
 
 
+def _own_collective_output(hidden_states: torch.Tensor) -> torch.Tensor:
+    # Tuned TP gathers can return storage reused by the next child.
+    if k3_ar_fusion.find_mc_ptr(hidden_states) is not None:
+        return hidden_states.clone()
+    return hidden_states
+
+
 def forward_experts(
     moe: KimiK3MoE,
     hidden_states: torch.Tensor,
@@ -280,6 +287,11 @@ def forward_microbatch(
     def finish_child_layer(layer, child, pending, child_index):
         with model._use_attn_bank(child_banks[child_index]):
             hidden = layer.forward_afd_microbatch_finish(pending, child)
+            if layer.layer_idx == end - 1:
+                owned = _own_collective_output(hidden)
+                if owned is not hidden:
+                    residual_batch.fold(hidden, child)
+                    hidden = residual_batch.set_written(owned, child)
             return capture_output(layer, child, hidden, child_index)
 
     # Dense layers run locally. Each contiguous MoE span uses the existing
@@ -315,19 +327,18 @@ def forward_microbatch(
     outputs = []
     for index, (hidden, child) in enumerate(zip(child_states, children, strict=True)):
         with model._use_attn_bank(child_banks[index]):
-            outputs.append(
-                residual_batch.final_norm(
-                    hidden,
-                    child,
-                    model._final_read,
-                    capture=(
-                        child_captures[index].capture
-                        if captures_at_input and model.end_layer - 1 in captures
-                        else None
-                    ),
-                    skip_empty=True,
-                )
+            output = residual_batch.final_norm(
+                hidden,
+                child,
+                model._final_read,
+                capture=(
+                    child_captures[index].capture
+                    if captures_at_input and model.end_layer - 1 in captures
+                    else None
+                ),
+                skip_empty=True,
             )
+            outputs.append(_own_collective_output(output))
     hidden_states = torch.cat(outputs)
     # final_norm consumed each child's stream. The parent has no pending
     # residual update; its output is already the terminal bank read.

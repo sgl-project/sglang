@@ -6,6 +6,7 @@ from unittest.mock import MagicMock, patch
 import torch
 
 from sglang.srt.model_executor.forward_batch_info import ForwardMode
+from sglang.srt.runtime_context import get_context
 from sglang.srt.speculative.dp_spec_prefill_coordination import (
     DPSpecPrefillCoordinationPlan,
 )
@@ -20,6 +21,11 @@ MODULE = "sglang.srt.speculative.dspark_components.dspark_worker_v2"
 
 
 class TestDSparkDPSpecPrefillCoordination(CustomTestCase):
+    def setUp(self):
+        override = get_context().override_server_args(afd_role=None)
+        override.install()
+        self.addCleanup(override.restore)
+
     def test_draft_counts_are_not_scaled_twice(self):
         for width in (6, 7):
             for rank, local_tokens in ((0, 0), (1, 3 * width), (2, 0)):
