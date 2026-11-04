@@ -5,21 +5,29 @@ With SGLANG_K3_SP_ATTN_RES the bank and the stream stay on each rank's shard
 across SP-MoE layers."""
 
 import unittest
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import test_declared_decoder_boundary as fixture
+import torch
 from torch import nn
 
+from sglang.srt.afd import microbatch_overlap
+from sglang.srt.afd.model_adapters import kimi_k3 as kimi_k3_afd
 from sglang.srt.environ import envs
 from sglang.srt.layers.communication import k3_ar_fusion, k3_sp_collective
 from sglang.srt.layers.layer_boundary import BatchVariant, layer_stack
 from sglang.srt.layers.layer_boundary import prepare as comm_ops
 from sglang.srt.layers.layer_boundary.ops import attn_tp_gather_input, keep_output
+from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
+from sglang.srt.layers.layer_boundary.residual.add_norm import PLAIN_ADD
 from sglang.srt.layers.layer_boundary.residual.attn_bank import (
     AttnBank,
     AttnBankOutputRead,
 )
+from sglang.srt.model_executor.forward_batch_info import ForwardMode
+from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
 from sglang.srt.models import kimi_k3
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -216,6 +224,104 @@ class TestKimiK3BankOnShards(CustomTestCase):
                 ),
             ):
                 self.assertEqual(kimi_k3._carries_bank_slices(config), carries)
+
+
+class TestKimiK3MicrobatchOutputOwnership(CustomTestCase):
+    def test_collective_scratch_does_not_overwrite_another_child(self):
+        """Retained span and terminal outputs outlive the next child's gather."""
+        hidden = torch.arange(8, dtype=torch.float32).reshape(4, 2)
+        scratch = torch.empty(2, 2)
+
+        class Layer:
+            def __init__(self, index):
+                self.layer_idx = index
+                self._is_moe_layer = index != 1
+                self.use_attn_residuals = True
+                self.mlp = SimpleNamespace(
+                    _shared_experts_tp1=True, shared_experts=None
+                )
+
+            def forward_afd_microbatch_launch(self, value, child, *args, **kwargs):
+                residual_batch.stream_of(child).check(value)
+                return SimpleNamespace(
+                    hidden=value + 10 * (self.layer_idx + 1), shared_input=None
+                )
+
+            def forward_afd_microbatch_finish(self, pending, child):
+                value = (
+                    scratch.copy_(pending.hidden)
+                    if borrowed.startswith("span")
+                    else pending.hidden
+                )
+                if borrowed == "span_pending":
+                    residual_batch.start(child)
+                    return residual_batch.stream_of(child).record(value, PLAIN_ADD)
+                return residual_batch.set_written(value, child)
+
+            def __call__(self, *, hidden_states, forward_batch, **kwargs):
+                residual_batch.stream_of(forward_batch).check(hidden_states)
+                return residual_batch.set_written(hidden_states * 2, forward_batch)
+
+        for borrowed in ("span", "span_pending", "terminal"):
+            children = [
+                SimpleNamespace(
+                    tbo_parent_token_range=(2 * index, 2 * index + 2),
+                    tbo_padded_len=2,
+                    global_dp_buffer_len=2,
+                    global_num_tokens_cpu=[2],
+                    dp_padding_mode=SimpleNamespace(is_max_len=lambda: True),
+                    positions=None,
+                    forward_mode=ForwardMode.DECODE,
+                )
+                for index in range(2)
+            ]
+            parent = SimpleNamespace(
+                afd_microbatch_children=children,
+                input_ids=torch.arange(4),
+                global_dp_buffer_len=4,
+                global_num_tokens_cpu=[4],
+                dp_padding_mode=SimpleNamespace(is_max_len=lambda: True),
+            )
+            residual_batch.start(parent)
+            model = SimpleNamespace(
+                pp_group=SimpleNamespace(world_size=1),
+                start_layer=0,
+                end_layer=3,
+                layers=[Layer(index) for index in range(3)],
+                attn_bank=None,
+                dspark_layers_to_capture=None,
+                _new_attn_bank=lambda value: None,
+                _use_attn_bank=lambda bank: nullcontext(),
+                _final_read=lambda value: (
+                    scratch.copy_(value + 1) if borrowed == "terminal" else value + 1
+                ),
+            )
+            with (
+                self.subTest(borrowed=borrowed),
+                patch.object(
+                    k3_ar_fusion,
+                    "find_mc_ptr",
+                    lambda value: 1 if value.data_ptr() == scratch.data_ptr() else None,
+                ),
+                patch.object(microbatch_overlap, "set_dp_buffer_len"),
+                patch.object(
+                    kimi_k3_afd,
+                    "get_disagg",
+                    return_value=SimpleNamespace(afd_backend="direct_deepep"),
+                ),
+                patch.object(
+                    microbatch_overlap,
+                    "get_afd_dispatcher",
+                    return_value=SimpleNamespace(compute_num_sms=None),
+                ),
+                forward_context(ForwardContext(SimpleNamespace(children=[None, None]))),
+            ):
+                output = kimi_k3_afd.forward_microbatch(model, hidden, parent)
+                torch.testing.assert_close(output, hidden * 2 + 51, rtol=0, atol=0)
+                self.assertIsNone(parent.residual_stream)
+                self.assertTrue(
+                    all(child.residual_stream is None for child in children)
+                )
 
 
 if __name__ == "__main__":

@@ -57,12 +57,16 @@ def _init_state() -> Optional[_State]:
     if explicit and not envs.SGLANG_K3_SP_COLLECTIVE.get():
         return None
 
+    from sglang.srt.afd.afd_config import is_afd_attn_moe_scattered
     from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
         CustomAllReduceV2,
     )
     from sglang.srt.utils.common import get_device_sm
 
     a2a = get_exec().moe.moe_a2a_backend
+    supports_sp_moe = a2a in ("megamoe", "deepep") or (
+        a2a == "afd" and is_afd_attn_moe_scattered()
+    )
     group = get_parallel().attn_tp_group
     comm = group.ca_comm
     device_sm = get_device_sm()
@@ -76,14 +80,14 @@ def _init_state() -> Optional[_State]:
     if (
         device_sm not in (100, 103)
         or group.world_size not in _SUPPORTED_WORLD_SIZES
-        or a2a not in ("megamoe", "deepep")
+        or not supports_sp_moe
         or not is_custom_allreduce
         or comm_disabled
         or not has_multicast
     ):
         message = (
             "K3 SP collective requires SM100/SM103, TP4/TP8/TP16, "
-            "MegaMoE/DeepEP, and CustomAllReduceV2 with multicast; using NCCL "
+            "MegaMoE/DeepEP or scattered AFD, and CustomAllReduceV2 with multicast; using NCCL "
             "(sm=%s, world_size=%s, a2a=%s, comm=%s, disabled=%s, "
             "has_multicast=%s)."
             % (
