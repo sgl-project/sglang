@@ -37,14 +37,24 @@ _ATTN_RES_AG = "sp_attn_res_ag"  # ... and of its attention-residual fusion
 
 
 class _State:
-    def __init__(self, group: GroupCoordinator, comm: CustomAllReduceV2):
+    def __init__(
+        self,
+        group: GroupCoordinator,
+        comm: CustomAllReduceV2,
+        max_symm_rows: Optional[int] = None,
+    ):
         self.group = group
         self.comm = comm
+        self.max_symm_rows = max_symm_rows
 
 
 _STATE: Optional[_State] = None
 _INITIALIZED = False
 _O_PROJ_RESULT_BUFFERS: dict[int, torch.Tensor] = {}
+
+
+def _fits_symmetric_buffer(state: _State, rows: int) -> bool:
+    return state.max_symm_rows is None or rows <= state.max_symm_rows
 
 
 def _init_state() -> Optional[_State]:
@@ -124,7 +134,12 @@ def _init_state() -> Optional[_State]:
 
     sp_collective.register_comm(comm.obj)
     attn_res.register_comm(comm.obj)
-    _STATE = _State(group, comm)
+    # AFD decode/verify rows can exceed the prefill-sized symmetric buffers.
+    _STATE = _State(
+        group,
+        comm,
+        max_symm_rows=k3_ar_fusion._max_buffer_rows() if a2a == "afd" else None,
+    )
     logger.info(
         "K3 SP collective enabled (TP%d, fused RS residual + AG)",
         group.world_size,
@@ -155,7 +170,7 @@ def requires_symmetric_rs(
 ) -> bool:
     """Whether standalone or fused RS reads o_proj through its NVLS alias."""
     state = _init_state()
-    if state is None:
+    if state is None or not _fits_symmetric_buffer(state, num_tokens):
         return False
     from sglang.kernels.ops.communication import sp_collective
 
@@ -280,6 +295,8 @@ def reduce_scatter_res(
             tuning=dispatch.tuning,
         )
     if dispatch.strategy == "pull":
+        if not _fits_symmetric_buffer(state, tensor.shape[0]):
+            return None
         tensor, input_mc_ptr = _resolve_symmetric_o_proj_input(tensor)
         if input_mc_ptr == 0:
             logger.warning("K3 pull RS input is not symmetric; using NCCL.")
@@ -310,6 +327,7 @@ def reduce_scatter_attn_res(
         state is None
         or not envs.SGLANG_K3_SP_ATTN_RES.get()
         or not _eligible(state, tensor, residual)
+        or not _fits_symmetric_buffer(state, tensor.shape[0])
     ):
         return None
     local_tokens = tensor.shape[0] // state.group.world_size
@@ -396,6 +414,8 @@ def all_gather(tensor: torch.Tensor) -> Optional[torch.Tensor]:
             tuning=dispatch.tuning,
         )
     if dispatch.strategy == "direct":
+        if not _fits_symmetric_buffer(state, global_tokens):
+            return None
         output = _symm_buffer(
             state, _ALL_GATHER, global_tokens, tensor.shape[1], tensor.dtype
         )
@@ -441,6 +461,8 @@ def attn_res_all_gather(
     from sglang.kernels.ops.communication import sp_collective
 
     global_tokens = prefix.shape[0] * state.group.world_size
+    if not _fits_symmetric_buffer(state, global_tokens):
+        return None
     dispatch = sp_collective.get_fusion_dispatch(
         "attn_res_all_gather",
         state.group.world_size,

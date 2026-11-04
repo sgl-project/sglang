@@ -389,6 +389,8 @@ def _route_sp_o_proj_output(o_proj: RowParallelLinear) -> None:
     reads through it (the bank's FFN read); otherwise the stage boundary
     reduce-scatters it from regular memory."""
     if k3_sp_collective.enabled():
+        if get_moe_a2a_backend().is_afd_attn() and not _o_proj_takes_output(o_proj):
+            return
         # The table selects NVLS pull RS for larger token buckets.
         # Only those o_proj outputs come from the persistent symmetric
         # buffer; small push RS keeps the regular graph allocator.
