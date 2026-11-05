@@ -511,6 +511,9 @@ class Req(ReqDllmMixin):
         self.host_hit_length = 0
         # Host-hit tokens per window sub-pool.
         self.matched_window_host_hit_lengths: Mapping[str, int] = {}
+        self.host_hit_write_back = 0
+        self.host_hit_prefetch = 0
+        self.host_hit_source_ranges = ()
         self.mamba_host_hit_length = 0
         # The branching point seqlen to track mamba state. If set, given by prefix
         # match, it will be the tracked seqlen in the ping pong buffer for the
@@ -644,6 +647,8 @@ class Req(ReqDllmMixin):
         # Detailed breakdown of cached tokens by source (for HiCache)
         self.cached_tokens_device = 0  # Tokens from device cache (GPU)
         self.cached_tokens_host = 0  # Tokens from host cache (CPU memory)
+        self.cached_tokens_host_write_back = 0  # host portion backed up from device
+        self.cached_tokens_host_prefetch = 0  # host portion prefetched from L3
         self.cached_tokens_storage = 0  # Tokens from L3 storage backend
         self._cache_breakdown_computed = (
             False  # Track if breakdown was already computed
