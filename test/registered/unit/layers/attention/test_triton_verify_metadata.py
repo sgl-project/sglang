@@ -1,5 +1,6 @@
 import sys
 from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
@@ -12,6 +13,7 @@ from sglang.srt.layers.attention.triton_backend import (
 from sglang.srt.layers.radix_attention import AttentionType
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.srt.speculative.spec_info import SpecInput, SpecInputType
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -168,6 +170,7 @@ def _make_extend_backend(batch_size, *, deterministic, backend_cls=TritonAttnBac
     backend.device = torch.device("cpu")
     backend.dcp_size = 1
     backend.enable_deterministic = deterministic
+    backend.use_unified_prefill = deterministic
     backend.use_dense_fp8_chunked_prefill = False
     backend.allow_bidirectional_attention_in_extend = False
     backend.page_size = 1
@@ -225,6 +228,50 @@ def _make_layer(sliding_window_size):
         scaling=0.5,
         xai_temperature_len=None,
     )
+
+
+def test_explicit_unified_prefill_routes_extend_without_determinism():
+    runner = Mock(
+        device="cpu",
+        gpu_id=0,
+        page_size=1,
+        sliding_window_size=None,
+        is_draft_worker=False,
+    )
+    runner.req_to_token_pool.size = 1
+    runner.req_to_token_pool.row_width = 16
+    runner.model_config.head_dim = 4
+    runner.model_config.get_max_num_attention_heads.return_value = 1
+    runner.model_config.get_num_kv_heads.return_value = 1
+    runner.runner_ids.window_sub_pools = ()
+    runner.runner_ids.is_translating = False
+    runner.token_to_kv_pool.layer_router.sub_pool.return_value = None
+    with (
+        get_context().override_server_args(enable_deterministic_inference=False),
+        get_parallel().override(attn_tp_size=1, attn_dcp_size=1),
+        patch.object(TritonAttnBackend, "_value_widths", return_value=(4, ())),
+        patch(
+            "sglang.srt.layers.attention.triton_backend.get_device_core_count",
+            return_value=1,
+        ),
+        patch(
+            "sglang.kernels.ops.attention.extend_attention._get_block_sizes_for_extend_attention",
+            return_value=(4, 0, 4, 16, 16, 1),
+        ),
+    ):
+        backend = TritonAttnBackend(runner, use_unified_prefill=True)
+
+    batch = SimpleNamespace(forward_mode=ForwardMode.EXTEND, mha_one_shot=False)
+    q = torch.zeros(1, 4)
+    with patch.object(backend, "_forward_extend_unified") as unified:
+        output, lse = backend.forward_extend(
+            q, q, q, _make_layer(None), batch, save_kv_cache=False, return_lse=True
+        )
+    unified.assert_called_once()
+    assert output is unified.call_args.args[1]
+    assert lse is unified.call_args.kwargs["lse"]
+    assert lse is not None
+    assert not backend.enable_deterministic
 
 
 @pytest.mark.parametrize("with_spec_info", (False, True))

@@ -342,28 +342,44 @@ class TestFlashInferGDNPrefillBackendPolicy(CustomTestCase):
 
         torch.testing.assert_close(metadata.conv_states_mask_indices, torch.tensor([7]))
 
-    def _run_flydsl_extend(self, *, eager_mixed_as_extend):
+    def test_flydsl_checkpoint_routing(self):
+        for snapshots in (False, True):
+            with self.subTest(snapshots=snapshots):
+                self._run_flydsl_extend(snapshots)
+
+    def _run_flydsl_extend(self, snapshots):
         extend_kernel = MagicMock(spec=FlyDSLGDNKernel)
         extend_kernel.extend.return_value = (sentinel.output, None, None)
         extend_kernel.build_prefill_metadata.return_value = sentinel.schedule
+        extend_kernel.supports_track_state_snapshot = True
+        extend_kernel.uses_state_checkpoints = False
         dispatcher = object.__new__(GDNKernelDispatcher)
         dispatcher.extend_kernel = extend_kernel
         backend = object.__new__(GDNAttnBackend)
         backend.kernel_dispatcher = dispatcher
+        backend._track_mamba_state_extend = MagicMock()
         backend._convolve_prefill = lambda layer, batch, qkv, *_: qkv
         backend._prefill_gates = lambda layer, a, b: (a, b)
-        state = torch.zeros(2, 1, 2, 2)
+        state = torch.zeros(4, 1, 2, 2)
+        conv = torch.zeros(4, 6, 2)
         backend.state_layer_cache = lambda _: SimpleNamespace(
-            conv=[state], temporal=state
+            conv=[conv], temporal=state
         )
         metadata = ForwardMetadata(
-            query_start_loc=torch.tensor([0, 2, 4]),
+            query_start_loc=torch.tensor([0, 2, 67]),
             mamba_cache_indices=torch.tensor([1, 0]),
+            has_mamba_track_mask=True,
+            track_conv_indices=torch.tensor([[64, 65]]),
+            mamba_track_mask_indices=torch.tensor([1]),
+            track_chunk_idx=torch.tensor([-1, 1], dtype=torch.int32),
+            track_ssm_h_src=torch.tensor([2]),
         )
         batch = SimpleNamespace(
             forward_mode=ForwardMode.EXTEND,
-            eager_mixed_as_extend=eager_mixed_as_extend,
-            extend_seq_lens_cpu=[2, 2],
+            logical_forward_mode=ForwardMode.EXTEND,
+            eager_mixed_as_extend=False,
+            mamba_track_indices=torch.tensor([2, 3]),
+            extend_seq_lens_cpu=[2, 65],
             extend_prefix_lens=None,
             multi_item_delimiter_indices=None,
         )
@@ -386,23 +402,32 @@ class TestFlashInferGDNPrefillBackendPolicy(CustomTestCase):
             instance.forward_metadata = metadata
 
         with (
+            get_context().override_server_args(enable_gdn_fp32_snapshots=snapshots),
+            patch.object(
+                gdn_backend, "is_batch_invariant_mode_enabled", return_value=False
+            ),
             patch.object(MambaAttnBackendBase, "init_forward_metadata", init_base),
             patch.object(gdn_backend, "is_cuda", return_value=False),
             patch.object(gdn_backend, "is_hip", return_value=False),
             patch.object(gdn_backend, "is_xpu", return_value=False),
         ):
+            backend.configure_fp32_snapshots(torch.float32, torch.bfloat16)
             backend.init_forward_metadata(batch)
-            backend.forward_extend(layer, batch, torch.zeros(4, 6), None, None)
+            backend.forward_extend(layer, batch, torch.zeros(67, 6), None, None)
 
-        prefill_metadata = extend_kernel.extend.call_args.kwargs["prefill_metadata"]
-        if eager_mixed_as_extend:
+        args = extend_kernel.extend.call_args.kwargs
+        if snapshots:
             extend_kernel.build_prefill_metadata.assert_not_called()
-            self.assertIsNone(prefill_metadata)
-            return
-        extend_kernel.build_prefill_metadata.assert_called_once_with(
-            [2, 2], cu_seqlens=metadata.query_start_loc
-        )
-        self.assertIs(prefill_metadata, sentinel.schedule)
+            self.assertIsNone(args["prefill_metadata"])
+            self.assertIs(args["track_chunk_idx"], metadata.track_chunk_idx)
+            self.assertEqual(args["track_state"].dtype, torch.float32)
+        else:
+            extend_kernel.build_prefill_metadata.assert_called_once_with(
+                [2, 65], cu_seqlens=metadata.query_start_loc
+            )
+            self.assertIs(args["prefill_metadata"], sentinel.schedule)
+            self.assertIsNone(args["track_chunk_idx"])
+            self.assertIsNone(args["track_state"])
 
 
 if __name__ == "__main__":
