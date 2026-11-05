@@ -889,6 +889,8 @@ class Envs:
     # forward ends; only the last stage, which samples the first token, sends the aux.
     # Set to 0 to disable; layouts outside the verified set keep the regular path.
     SGLANG_ENABLE_PP_PD_PREFILL_EARLY_SEND = EnvBool(True)
+    SGLANG_DISAGG_PREFILL_EARLY_REGISTER = EnvBool(False)
+    SGLANG_DISAGG_PREFILL_POLL_TRANSFERS_BEFORE_FORWARD = EnvBool(False)
     SGLANG_DISAGGREGATION_ZMQ_MAX_SOCKETS = EnvInt(16384)
     SGLANG_DISAGGREGATION_ALL_CP_RANKS_TRANSFER = EnvBool(False)
     SGLANG_DISAGGREGATION_FORCE_QUERY_PREFILL_DP_RANK = EnvBool(False)

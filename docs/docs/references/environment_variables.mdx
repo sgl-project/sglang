@@ -363,6 +363,8 @@ SGLang supports various environment variables that can be used to configure its 
 | `SGLANG_DISAGGREGATION_NIXL_BACKEND_PARAMS` | JSON parameters passed to the NIXL backend. | `{}` |
 | `SGLANG_DISAGGREGATION_ALL_CP_RANKS_TRANSFER` | Have all context-parallel ranks participate in KV transfer. | `false` |
 | `SGLANG_DISAGGREGATION_FORCE_QUERY_PREFILL_DP_RANK` | Force querying the prefill DP rank for routing. | `false` |
+| `SGLANG_DISAGG_PREFILL_EARLY_REGISTER` | Publish the selected P DP rank from the controller to its local Python bootstrap registry. Uses a bounded background queue. Worker registration takes precedence over controller hints and supplies the mapping when early publication fails. Run the updated Python bootstrap registry with the controller. | `false` |
+| `SGLANG_DISAGG_PREFILL_POLL_TRANSFERS_BEFORE_FORWARD` | On PD prefill with PP size one, poll completed transfers before the next admission pass so completed requests release their KV before a new forward. Existing post-forward polling also runs. | `false` |
 
 ## Mooncake KV Store & Transfer
 
