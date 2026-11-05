@@ -13,10 +13,12 @@ from sglang.srt.layers.attention.linear.gdn_backend import (
     GDNKernelDispatcher,
 )
 from sglang.srt.layers.attention.linear.kda_backend import KDAAttnBackend
+from sglang.srt.layers.attention.linear.kernels.gdn_triton import TritonGDNKernel
 from sglang.srt.layers.attention.mamba import mamba
 from sglang.srt.layers.attention.mamba.mamba import MambaMixer2
 from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardMetadata
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -237,6 +239,35 @@ class TestTrackConvStateDtype(CustomTestCase):
         untouched = torch.ones(8, dtype=torch.bool)
         untouched[[5, 2]] = False
         self.assertTrue(torch.all(conv_state[untouched] == 0))
+
+
+class TestTritonGDNTrackSnapshot(CustomTestCase):
+    def test_snapshot_policy(self):
+        kernel = TritonGDNKernel()
+        kernel.supports_track_state_snapshot = True
+        for requested, invariant, activation_dtype, expected in (
+            (False, False, torch.bfloat16, False),
+            (True, False, torch.bfloat16, True),
+            (True, False, torch.float32, False),
+            (False, True, torch.float32, True),
+        ):
+            with (
+                self.subTest(
+                    requested=requested, invariant=invariant, dtype=activation_dtype
+                ),
+                get_context().override_server_args(enable_gdn_fp32_snapshots=requested),
+                patch.object(
+                    gdn_backend,
+                    "is_batch_invariant_mode_enabled",
+                    return_value=invariant,
+                ),
+            ):
+                self.assertIs(
+                    gdn_backend.use_track_state_snapshot(
+                        kernel, torch.float32, activation_dtype
+                    ),
+                    expected,
+                )
 
 
 class TestKdaCutedslVerifyStateDtypeGate(CustomTestCase):

@@ -8,7 +8,10 @@ from sglang.srt.layers.attention.linear.kernels.kernel_backend import (
 from sglang.srt.utils import is_cpu, is_npu, is_xpu
 from sglang.srt.utils.custom_op import register_custom_op
 
-if not is_cpu():
+_is_cpu = is_cpu()
+_is_npu = is_npu()
+
+if not _is_cpu:
     from sglang.kernels.ops.attention.fla.chunk import chunk_gated_delta_rule
     from sglang.kernels.ops.attention.fla.fused_recurrent import (
         fused_recurrent_gated_delta_rule_packed_decode,
@@ -20,7 +23,7 @@ if not is_cpu():
         fused_sigmoid_gating_delta_rule_update,
     )
 
-if is_npu():
+if _is_npu:
     from sgl_kernel_npu.operators.attention.gdn import (
         chunk_gated_delta_rule_npu,
     )
@@ -29,7 +32,7 @@ if is_npu():
     )
 
     chunk_gated_delta_rule = chunk_gated_delta_rule_npu
-elif is_cpu():
+elif _is_cpu:
     from sgl_kernel.mamba import chunk_gated_delta_rule_cpu
 
     chunk_gated_delta_rule = chunk_gated_delta_rule_cpu
@@ -81,11 +84,11 @@ class TritonGDNKernel(LinearAttnKernelBase):
 
     supports_request_scratch = True
 
-    supports_packed_decode: bool = not is_cpu() and not is_npu()
+    supports_packed_decode: bool = not _is_cpu and not _is_npu
     supports_strided_target_verify_qkv: bool = True
     # The shared chunk kernel writes the fp32 track snapshot; without it, prefix-cache
     # checkpoints fall back to the per-chunk states, rounded to the activation dtype.
-    supports_track_state_snapshot: bool = not is_cpu() and not is_npu() and not is_xpu()
+    supports_track_state_snapshot: bool = not _is_cpu and not _is_npu and not is_xpu()
     # The chunk kernel steps slots by the pool's stride(0) in int64.
     extend_honors_slot_pitch: bool = True
 
@@ -239,47 +242,52 @@ class TritonGDNKernel(LinearAttnKernelBase):
         output_indices: Optional[torch.Tensor] = None,
         **kwargs,
     ) -> tuple:
-        recurrent_state = ssm_states
-        recurrent_state_indices_args = {"initial_state_indices": cache_indices}
-        inplace_update_args = {"inplace_update": inplace_update}
-        output_args = {}
         if (out is None) != (output_indices is None):
             raise ValueError("out and output_indices must be supplied together")
-        if out is not None:
-            if is_cpu() or is_npu() or is_xpu():
-                raise NotImplementedError(
-                    "mapped GDN MIS output requires the Triton chunk kernel"
-                )
-            output_args = {"out": out, "output_indices": output_indices}
-        track_args = {}
-        if self.supports_track_state_snapshot:
-            track_args = {
-                "track_state": kwargs.get("track_state"),
-                "track_chunk_idx": kwargs.get("track_chunk_idx"),
-            }
-        # Static tables of a CUDA-graph captured prefill (gdn_prefill_graph.py).
-        graph_table_args = {}
-        if kwargs.get("chunk_indices") is not None:
-            graph_table_args = {
-                "chunk_indices": kwargs["chunk_indices"],
-                "chunk_offsets": kwargs["chunk_offsets"],
-            }
-        if is_cpu():
+        if out is not None and (_is_cpu or _is_npu or is_xpu()):
+            raise NotImplementedError(
+                "mapped GDN MIS output requires the Triton chunk kernel"
+            )
+
+        if _is_cpu:
             if not inplace_update:
                 raise NotImplementedError(
                     "GDN multi-item scoring is not supported by the CPU chunk kernel"
                 )
-            inplace_update_args = {}
-        elif is_npu():
+            # note (wirybeaver): the native CPU kernel only accepts indexed state.
+            return chunk_gated_delta_rule(
+                q=q,
+                k=k,
+                v=v,
+                g=g,
+                beta=beta,
+                initial_state=ssm_states,
+                initial_state_indices=cache_indices,
+                cu_seqlens=query_start_loc,
+                head_first=False,
+                use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+            )
+        if _is_npu:
             if not inplace_update:
                 raise NotImplementedError(
                     "GDN multi-item scoring is not supported by the NPU chunk kernel"
                 )
-            recurrent_state = ssm_states[cache_indices]
-            recurrent_state_indices_args = {}
-            # The external NPU kernel does not expose the optional write-back
-            # control. Its existing behavior is equivalent to True.
-            inplace_update_args = {}
+            ssm_states = ssm_states[cache_indices]
+            chunk_args = {}
+        else:
+            chunk_args = {
+                "initial_state_indices": cache_indices,
+                "inplace_update": inplace_update,
+            }
+            if out is not None:
+                chunk_args["out"] = out
+                chunk_args["output_indices"] = output_indices
+            if kwargs.get("chunk_indices") is not None:
+                chunk_args["chunk_indices"] = kwargs["chunk_indices"]
+                chunk_args["chunk_offsets"] = kwargs["chunk_offsets"]
+            if kwargs.get("track_state") is not None:
+                chunk_args["track_state"] = kwargs["track_state"]
+                chunk_args["track_chunk_idx"] = kwargs["track_chunk_idx"]
 
         return chunk_gated_delta_rule(
             q=q,
@@ -287,15 +295,11 @@ class TritonGDNKernel(LinearAttnKernelBase):
             v=v,
             g=g,
             beta=beta,
-            initial_state=recurrent_state,
+            initial_state=ssm_states,
             cu_seqlens=query_start_loc,
             head_first=False,
             use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
-            **recurrent_state_indices_args,
-            **inplace_update_args,
-            **track_args,
-            **graph_table_args,
-            **output_args,
+            **chunk_args,
         )
 
     def target_verify(
