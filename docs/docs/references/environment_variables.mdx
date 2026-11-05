@@ -363,6 +363,7 @@ SGLang supports various environment variables that can be used to configure its 
 | `SGLANG_DISAGGREGATION_NIXL_BACKEND_PARAMS` | JSON parameters passed to the NIXL backend. | `{}` |
 | `SGLANG_DISAGGREGATION_ALL_CP_RANKS_TRANSFER` | Have all context-parallel ranks participate in KV transfer. | `false` |
 | `SGLANG_DISAGGREGATION_FORCE_QUERY_PREFILL_DP_RANK` | Force querying the prefill DP rank for routing. | `false` |
+| `SGLANG_PD_DECODE_CACHE_INPUT_ONLY` | Experimental PD decode retention policy. Cache only page-aligned input prefixes, excluding generated output. Requires decode radix caching, EAGLE/NEXTN, Mooncake, PP/CP/DCP=1 and a Python FULL-only device cache. HiCache, decode offload, external KV stores and session radix caching are unsupported. Default off; four-node GLM-5.2 validation of the current port is pending. | `false` |
 
 ## Mooncake KV Store & Transfer
 
