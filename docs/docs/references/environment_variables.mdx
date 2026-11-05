@@ -554,6 +554,7 @@ MPS and does not read them.
 | --- | --- | --- |
 | `SGLANG_ENABLE_METRICS_DEVICE_TIMER` | Enable device-timer-based metrics. | `false` |
 | `SGLANG_ENABLE_METRICS_DP_ATTENTION` | Enable data-parallel attention metrics. | `false` |
+| `SGLANG_DP_ROUND_TRACE` | Log each prefill queue scan (visited, admitted, skip and stop reasons) and scheduler forward. Join DP_ADMISSION and DP_ROUND by scan ID within one scheduler process. Scans without a forward are logged separately. Enable SGLANG_ENABLE_METRICS_DP_ATTENTION for the existing token imbalance and synchronization wait samples. | `false` |
 
 ## External Models
 
