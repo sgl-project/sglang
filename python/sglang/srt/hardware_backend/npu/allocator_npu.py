@@ -15,6 +15,9 @@ if TYPE_CHECKING:
     from sglang.srt.mem_cache.memory_pool import KVCache
 
 
+_ALLOC_EXTEND_MIN_JIT_BOUND = 2048
+
+
 @cache
 def _accepts_num_new_pages(alloc_extend_indices):
     return "num_new_pages" in signature(alloc_extend_indices).parameters
@@ -83,7 +86,9 @@ class NPUPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
             )
         elif num_new_pages_item < 200 and self.page_size.bit_count() == 1:
             # Older wheels use the extension bound as a constexpr and require power-of-two pages.
-            alloc_extend_indices(*args, next_power_of_2(extend_num_tokens))
+            # The legacy Triton kernel covers 2048 tokens per iteration.
+            bound = max(_ALLOC_EXTEND_MIN_JIT_BOUND, next_power_of_2(extend_num_tokens))
+            alloc_extend_indices(*args, bound)
         else:
             alloc_extend_naive(
                 prefix_lens,
