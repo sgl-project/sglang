@@ -103,6 +103,7 @@ class Parallel(msgspec.Struct):
                 "follow_bootstrap_room",
                 "total_requests",
                 "total_tokens",
+                "decode_session_tokens",
             ],
         ),
     ] = "auto"
