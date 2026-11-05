@@ -1,7 +1,8 @@
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, patch, sentinel
 
+import numpy as np
 import torch
 
 from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
@@ -12,11 +13,16 @@ from sglang.srt.layers.attention.linear.gdn_backend import (
     GDNAttnBackend,
     GDNKernelDispatcher,
 )
+from sglang.srt.layers.attention.linear.gdn_prefill_graph import GDNPrefillGraphMetadata
 from sglang.srt.layers.attention.linear.kda_backend import KDAAttnBackend
+from sglang.srt.layers.attention.linear.kda_prefill_graph import KDAPrefillTrackRows
+from sglang.srt.layers.attention.linear.kernels import gdn_triton
+from sglang.srt.layers.attention.linear.kernels.gdn_triton import TritonGDNKernel
 from sglang.srt.layers.attention.mamba import mamba
 from sglang.srt.layers.attention.mamba.mamba import MambaMixer2
 from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardMetadata
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -237,6 +243,110 @@ class TestTrackConvStateDtype(CustomTestCase):
         untouched = torch.ones(8, dtype=torch.bool)
         untouched[[5, 2]] = False
         self.assertTrue(torch.all(conv_state[untouched] == 0))
+
+
+class TestTritonGDNTrackSnapshot(CustomTestCase):
+    """The Triton GDN kernel hands the fp32 track snapshot to the chunk kernel.
+
+    Without the snapshot, prefix-cache checkpoints fall back to the per-chunk
+    states ``h``, which are rounded to the activation dtype. The CPU, NPU and
+    XPU paths use other chunk kernels and keep that fallback.
+    """
+
+    def test_opt_out_uses_original_chunk_arguments(self):
+        for cpu in (False, True):
+            with self.subTest(cpu=cpu):
+                self._check_opt_out_chunk_arguments(cpu)
+
+    def _check_opt_out_chunk_arguments(self, cpu):
+        chunk = Mock(return_value=sentinel.output)
+        x = torch.zeros(1, 2, 1, 2)
+        with (
+            patch.object(gdn_triton, "chunk_gated_delta_rule", chunk),
+            patch.object(TritonGDNKernel, "supports_track_state_snapshot", not cpu),
+            patch.object(gdn_triton, "is_cpu", return_value=cpu),
+            patch.object(gdn_triton, "is_npu", return_value=False),
+        ):
+            kernel = TritonGDNKernel()
+            kernel.configure_chunk_state(False)
+            output = kernel.extend(
+                x,
+                x,
+                x,
+                x[..., 0],
+                x[..., 0],
+                ssm_states=torch.zeros(4, 1, 2, 2),
+                cache_indices=torch.tensor([3]),
+                query_start_loc=torch.tensor([0, 2]),
+                track_state=sentinel.track_state,
+                track_chunk_idx=sentinel.track_chunk_idx,
+            )
+        self.assertIs(output, sentinel.output)
+        chunk.assert_called_once()
+        kwargs = chunk.call_args.kwargs
+        self.assertNotIn("track_state", kwargs)
+        self.assertNotIn("track_chunk_idx", kwargs)
+        if cpu:
+            self.assertNotIn("inplace_update", kwargs)
+        else:
+            self.assertTrue(kwargs["inplace_update"])
+        torch.testing.assert_close(kwargs["initial_state_indices"], torch.tensor([3]))
+
+    def test_graph_chunk_source_for_second_sequence(self):
+        rows = KDAPrefillTrackRows(
+            chunk_rows=[(1, 1)],
+            final_rows=[0],
+            conv_rows=[],
+            conv_len=0,
+            dst=torch.tensor([2, 3]),
+        )
+        for fp32_snapshots in (False, True):
+            with self.subTest(fp32_snapshots=fp32_snapshots):
+                meta = GDNPrefillGraphMetadata.allocate(
+                    num_tokens=256,
+                    max_seqs_cap=2,
+                    track=True,
+                    fp32_snapshots=fp32_snapshots,
+                    cache_index_dtype=torch.int32,
+                    device=torch.device("cpu"),
+                )
+                meta._write_host_tables(lens=np.array([128, 100]), track_rows=rows)
+                meta.packed.copy_(torch.from_numpy(meta.host))
+                self.assertEqual(meta.track_h_row.tolist(), [0, 3])
+                if not fp32_snapshots:
+                    self.assertIsNone(meta.track_chunk_idx)
+                    continue
+                self.assertEqual(meta.track_chunk_idx.tolist(), [-1, 1])
+                meta._write_host_tables(lens=np.array([64]), track_rows=None)
+                meta.packed.copy_(torch.from_numpy(meta.host))
+                self.assertEqual(meta.track_chunk_idx.tolist(), [-1, -1])
+
+    def test_snapshot_policy(self):
+        kernel = TritonGDNKernel()
+        kernel.supports_track_state_snapshot = True
+        for requested, invariant, activation_dtype, expected in (
+            (False, False, torch.bfloat16, False),
+            (True, False, torch.bfloat16, True),
+            (True, False, torch.float32, False),
+            (False, True, torch.float32, True),
+        ):
+            with (
+                self.subTest(
+                    requested=requested, invariant=invariant, dtype=activation_dtype
+                ),
+                get_context().override_server_args(enable_gdn_fp32_snapshots=requested),
+                patch.object(
+                    gdn_backend,
+                    "is_batch_invariant_mode_enabled",
+                    return_value=invariant,
+                ),
+            ):
+                self.assertIs(
+                    gdn_backend.use_track_state_snapshot(
+                        kernel, torch.float32, activation_dtype
+                    ),
+                    expected,
+                )
 
 
 class TestKdaCutedslVerifyStateDtypeGate(CustomTestCase):
