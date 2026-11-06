@@ -1,4 +1,9 @@
-"""A-side execution for fixed-depth AFD decode microbatch overlap."""
+"""A-side execution for fixed-depth AFD decode microbatch overlap.
+
+Keep dense prefixes on the unsplit parent batch and split at the first MoE:
+dense layers have no remote expert work to overlap. Adapters that require
+child-local state, such as GLM with ReplaySSM, retain child-only execution.
+"""
 
 from __future__ import annotations
 
@@ -33,7 +38,7 @@ from sglang.srt.model_executor.forward_context import (
     get_forward_context,
 )
 from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
-from sglang.srt.runtime_context import get_exec, get_parallel
+from sglang.srt.runtime_context import get_parallel
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -98,22 +103,23 @@ def build_afd_attention_backend(*, model_config, creator, num_microbatches):
             backend.primary, model_config.hf_text_config
         )
     elif (
-        architecture == "Glm5NextForConditionalGeneration"
-        and num_microbatches > 1
+        architecture
+        in (
+            "DeepseekV3ForCausalLM",
+            "DeepseekV32ForCausalLM",
+            "GlmMoeDsaForCausalLM",
+        )
         and model_config.hf_text_config.first_k_dense_replace > 0
-        and not get_exec().mamba.enable_linear_replayssm
     ):
-        # ReplaySSM keeps the child-only path: initializing both would advance
-        # the shared per-request ring cursor twice.
         backend._parent_metadata_backend = backend.primary
-        full_attn_layers = getattr(backend.primary, "full_attn_layers", None)
-        if full_attn_layers is not None and not any(
-            layer_id < model_config.hf_text_config.first_k_dense_replace
-            for layer_id in full_attn_layers
-        ):
-            # A KDA-only prefix does not consume parent DSA metadata. Keep the
-            # hybrid primary intact for prefill and unsplit fallback batches.
-            backend._parent_metadata_backend = backend.primary.linear_attn_backend
+    elif architecture == "Glm5NextForConditionalGeneration":
+        from sglang.srt.afd.model_adapters.glm5_next import (
+            select_parent_metadata_backend,
+        )
+
+        backend._parent_metadata_backend = select_parent_metadata_backend(
+            backend.primary, model_config.hf_text_config
+        )
     return backend
 
 

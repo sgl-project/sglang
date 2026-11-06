@@ -34,6 +34,23 @@ if TYPE_CHECKING:
     from sglang.srt.utils.common import BumpAllocator
 
 
+def select_parent_metadata_backend(primary, config):
+    if config.first_k_dense_replace <= 0:
+        return None
+    # ReplaySSM keeps the child-only path: initializing both would advance
+    # the shared per-request ring cursor twice.
+    if get_exec().mamba.enable_linear_replayssm:
+        return None
+    full_attn_layers = getattr(primary, "full_attn_layers", None)
+    if full_attn_layers is not None and not any(
+        layer_id < config.first_k_dense_replace for layer_id in full_attn_layers
+    ):
+        # A KDA-only prefix does not consume parent DSA metadata. Keep the
+        # hybrid primary intact for prefill and unsplit fallback batches.
+        return primary.linear_attn_backend
+    return primary
+
+
 @dataclass(frozen=True)
 class _Glm5NextAFDLayerPending:
     moe: DeepseekAFDMoEPending
