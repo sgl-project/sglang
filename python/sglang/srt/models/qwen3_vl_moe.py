@@ -31,7 +31,10 @@ from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.utils import get_layer_id
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_loader.auto_loader import VL_STACKED_MAPPING
-from sglang.srt.model_loader.weight_utils import default_weight_loader
+from sglang.srt.model_loader.weight_utils import (
+    default_weight_loader,
+    maybe_remap_kv_scale_name,
+)
 from sglang.srt.models.qwen3_moe import Qwen3MoeDecoderLayer, Qwen3MoeModel
 from sglang.srt.models.qwen3_vl import Qwen3VLForConditionalGeneration
 from sglang.srt.runtime_context import get_exec
@@ -240,6 +243,10 @@ class Qwen3MoeWeightLoader:
     ) -> Optional[str]:
         """Return the missing parameter name only when the caller should report it."""
         name = name.replace("model.language_model.", "model.")
+        if "scale" in name:
+            name = maybe_remap_kv_scale_name(name, self.params)
+            if name is None:
+                return None
         if "visual" in name:
             name = name.replace("model.visual.", "visual.")
         elif "mlp.experts" in name:
