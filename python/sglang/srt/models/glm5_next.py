@@ -31,6 +31,7 @@ from sglang.srt.layers.conv import Conv2dLayer
 from sglang.srt.layers.dp_attention import is_dp_attention_enabled
 from sglang.srt.layers.layer_boundary import (
     PLAIN_RESIDUAL_OPS,
+    ExitRows,
     MHCState,
     SumGroup,
     append_stages,
@@ -117,6 +118,8 @@ from sglang.srt.multimodal.mm_utils import (
     run_dp_sharded_mrope_vision_model,
 )
 from sglang.srt.runtime_context import (
+    get_disagg,
+    get_exec,
     get_lora,
     get_mm,
     get_parallel,
@@ -813,6 +816,17 @@ class Glm5NextDecoderLayer(nn.Module):
                 is_last_layer=terminal,
             )
             residual = self._mhc_state.residual_ops()
+        # The AFD adapter splits the parent after its dense prefix. Return
+        # complete attention rows here, including replicated dense-FFN TP slices.
+        afd_prefix_split = (
+            get_disagg().afd_role == "attn"
+            and get_disagg().afd_decode_num_microbatches > 1
+            and not get_exec().mamba.enable_linear_replayssm
+            and is_dense_ffn_fully_dp()
+            and not is_nextn
+            and layer_id + 1 == config.first_k_dense_replace
+            and is_next_layer_sparse
+        )
         self.attn_boundary, self.ffn_boundary = append_stages(
             (
                 declare_attn(
@@ -833,6 +847,7 @@ class Glm5NextDecoderLayer(nn.Module):
                 declare_ffn(
                     sparse=self.is_layer_sparse,
                     next_layer_sparse=is_next_layer_sparse,
+                    exit_rows=ExitRows.ATTENTION if afd_prefix_split else None,
                     read=residual.ffn_readout,
                     update=residual.ffn_update,
                 ),
