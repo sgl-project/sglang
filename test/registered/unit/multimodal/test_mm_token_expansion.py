@@ -20,12 +20,22 @@ TokenSpaceProcessor.process(media, IDs)
   strategy loading options -> load kwargs
   worker_thread_device d -> IO and processor threads start on device d
   worker_thread_device d, no processor pool -> inline processing on device d
+  item feature cache, [B A] after [A] with another prompt -> only B loaded, same output
+  item feature cache, same image on another device -> loaded again
+  item feature cache, same image on another GPU (serving vs a trainer rank) -> reused
+  one map, processors of another checkpoint, mm_process_config or library version -> loaded again
+  item feature cache, check rate 1 -> a hit is computed again, equal to the cache, not rewritten;
+      the global random stream is untouched
+  item feature cache, a sampled hit computes to other features -> RuntimeError
+  item feature cache, a slow or failing write -> the request returns first; a failure is logged
 
 get_mm_processor -> TokenSpaceSGLangProcessor
   each strategy and serving spec keep the legacy processor's loader and worker defaults
   registered serving spec -> mm_tokens, IO threads, item split; none -> the defaults
   tokenizer + strategy -> served output; caller IDs never decoded
   --allowed-media-domains / max file size / timeout / local files -> the core's media URL policy
+  budget or trusted URLs without --enable-token-space-preprocess-cache -> the core caches nothing
+  --token-space-preprocess-cache-dir -> the core caches on disk; the check rate reaches the core
   adjacent images -> two offsets from mm_spans, not one scanned run
   equal features, different grids -> different item hashes
   finalize_cache_identities -> items already bound; identity unchanged
@@ -37,6 +47,9 @@ import asyncio
 import base64
 import contextlib
 import io
+import random
+import tempfile
+import threading
 import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -44,7 +57,7 @@ from unittest.mock import AsyncMock, patch
 import torch
 from PIL import Image
 from tokenizers import Tokenizer, models, pre_tokenizers
-from transformers import PreTrainedTokenizerFast
+from transformers import PretrainedConfig, PreTrainedTokenizerFast
 
 from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
 from sglang.srt.entrypoints.openai.serving_chat import _collect_message_media
@@ -54,6 +67,7 @@ from sglang.srt.managers.multimodal_processor import (
     get_mm_processor,
     import_processors,
 )
+from sglang.srt.multimodal.cache import DiskPreprocessCache, MultimodalPreprocessCache
 from sglang.srt.multimodal.media_io import (
     configure_media_url_security,
     media_url_security_config,
@@ -61,6 +75,7 @@ from sglang.srt.multimodal.media_io import (
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.processors.base_processor import BaseMultimodalProcessor
 from sglang.srt.multimodal.processors.processor_config import MultimodalProcessorConfig
+from sglang.srt.multimodal.token_space_mm_process import processor as processor_module
 from sglang.srt.multimodal.token_space_mm_process.expansion import (
     expand_token_placeholders,
 )
@@ -194,6 +209,8 @@ class _ImageVideoStrategy(TokenSpaceProcessStrategy):
         }
 
 
+_CHECKPOINT = PretrainedConfig(name_or_path="ckpt")
+
 _IMAGES_THEN_VIDEO = [(Modality.IMAGE,), (Modality.IMAGE,), (Modality.VIDEO,)]
 
 
@@ -226,11 +243,25 @@ class TestLocateMedia(CustomTestCase):
 
 
 class TestTokenSpaceProcessor(CustomTestCase):
-    def _processor(self, strategy_class=_ImageWidthStrategy):
+    def _processor(
+        self,
+        strategy_class=_ImageWidthStrategy,
+        hf_config=None,
+        mm_process_config=None,
+        item_feature_cache=None,
+        keep_mm_features_on_device=False,
+        item_feature_cache_check_rate=None,
+    ):
         processor = TokenSpaceProcessor.for_strategy(strategy_class)(
-            None,
+            hf_config,
             _bare_tokenizer(),
-            processor_config=MultimodalProcessorConfig(mm_processor_worker_num=1),
+            processor_config=MultimodalProcessorConfig(
+                mm_process_config=mm_process_config or {},
+                mm_processor_worker_num=1,
+                keep_mm_features_on_device=keep_mm_features_on_device,
+            ),
+            item_feature_cache=item_feature_cache,
+            item_feature_cache_check_rate=item_feature_cache_check_rate,
         )
         self.addCleanup(processor.shutdown)
         return processor
@@ -326,6 +357,183 @@ class TestTokenSpaceProcessor(CustomTestCase):
             )
         self.assertEqual(device.call_count, 2)  # the item, then the output
         device.assert_called_with(3)
+
+    def test_item_feature_cache_reuses_an_image_across_prompts(self):
+        """Keys leave out the prompt, and a partial hit keeps every item in its place."""
+        two, three = Image.new("RGB", (2, 1)), Image.new("RGB", (3, 1))
+        processor = self._processor(hf_config=_CHECKPOINT, item_feature_cache={})
+        load = AsyncMock(wraps=processor._load_media_lists)
+        with patch.object(processor, "_load_media_lists", load):
+            asyncio.run(processor.process([two], input_ids=[1, IMAGE]))
+            output = asyncio.run(
+                processor.process([three, two], input_ids=[IMAGE, 2, IMAGE])
+            )
+        self.assertEqual(load.await_args.args[0], [three])
+        expected = asyncio.run(
+            self._processor().process([three, two], input_ids=[IMAGE, 2, IMAGE])
+        )
+        self.assertEqual(output.keys(), expected.keys())
+        for name in ("input_ids", "pixel_values"):
+            self.assertTrue(torch.equal(output[name], expected[name]))
+        self.assertEqual(output["mm_spans"], expected["mm_spans"])
+
+    def test_item_feature_cache_misses_when_the_device_changes(self):
+        """The preprocessing device can change pixels, so it is part of every key."""
+        image = Image.new("RGB", (2, 1))
+        processor = self._processor(hf_config=_CHECKPOINT, item_feature_cache={})
+        load = AsyncMock(wraps=processor._load_media_lists)
+        with patch.object(processor, "_load_media_lists", load):
+            for image_device in (None, None, "cpu"):
+                asyncio.run(
+                    processor.process(
+                        [image], input_ids=[1, IMAGE], image_device=image_device
+                    )
+                )
+        self.assertEqual(
+            [call.args[0] for call in load.await_args_list], [[image], None, [image]]
+        )
+
+    def test_item_feature_cache_reuses_features_from_another_gpu(self):
+        """Serving on cuda:0 without a video device, then a trainer rank on cuda:3 with one."""
+        image = Image.new("RGB", (2, 1))
+        processor = self._processor(hf_config=_CHECKPOINT, item_feature_cache={})
+        load = AsyncMock(wraps=processor._load_media_lists)
+        with (
+            patch.object(processor, "_load_media_lists", load),
+            patch.object(
+                processor,
+                "_temporary_fast_processor_cuda_pool",
+                lambda device: contextlib.nullcontext(),
+            ),
+        ):
+            asyncio.run(
+                processor.process([image], input_ids=[1, IMAGE], image_device="cuda:0")
+            )
+            asyncio.run(
+                processor.process(
+                    [image],
+                    input_ids=[1, IMAGE],
+                    image_device="cuda:3",
+                    video_device="cuda:3",
+                )
+            )
+        self.assertEqual(
+            [call.args[0] for call in load.await_args_list], [[image], None]
+        )
+
+    def test_item_feature_cache_hit_joins_the_misses_on_their_device(self):
+        """With features kept on the device, a hit loaded on the CPU must not meet a miss in torch.cat."""
+        image = Image.new("RGB", (2, 1))
+        item_feature_cache = {}
+        asyncio.run(
+            self._processor(
+                hf_config=_CHECKPOINT, item_feature_cache=item_feature_cache
+            ).process([image], input_ids=[1, IMAGE], image_device="meta")
+        )
+        (cached,) = item_feature_cache.values()
+        self.assertEqual(cached["pixel_values"].device.type, "cpu")
+
+        processor = self._processor(
+            hf_config=_CHECKPOINT,
+            item_feature_cache=item_feature_cache,
+            keep_mm_features_on_device=True,
+        )
+        output = asyncio.run(
+            processor.process([image], input_ids=[1, IMAGE], image_device="meta")
+        )
+        self.assertEqual(output["pixel_values"].device.type, "meta")
+
+    def test_item_feature_cache_sampled_hit_is_computed_again_and_checked(self):
+        """A checked hit is loaded like a miss, must equal the cache, and is not rewritten."""
+        image = Image.new("RGB", (2, 1))
+        item_feature_cache = {}
+        processor = self._processor(
+            hf_config=_CHECKPOINT, item_feature_cache=item_feature_cache
+        )
+        expected = asyncio.run(processor.process([image], input_ids=[1, IMAGE]))
+        ((key, cached),) = item_feature_cache.items()
+
+        processor = self._processor(
+            hf_config=_CHECKPOINT,
+            item_feature_cache=item_feature_cache,
+            item_feature_cache_check_rate=1,
+        )
+        load = AsyncMock(wraps=processor._load_media_lists)
+        global_random_state = random.getstate()
+        with patch.object(processor, "_load_media_lists", load):
+            output = asyncio.run(processor.process([image], input_ids=[1, IMAGE]))
+        # A trainer seeds the global stream; sampling must not draw from it.
+        self.assertEqual(random.getstate(), global_random_state)
+        self.assertEqual(load.await_args.args[0], [image])
+        self.assertTrue(torch.equal(output["pixel_values"], expected["pixel_values"]))
+        self.assertIs(item_feature_cache[key], cached)
+
+        cached["pixel_values"] = cached["pixel_values"] + 1
+        with self.assertRaisesRegex(RuntimeError, "other pixel_values"):
+            asyncio.run(processor.process([image], input_ids=[1, IMAGE]))
+
+    def test_item_feature_cache_writes_behind_the_request(self):
+        """A request returns with its features while the cache write is still running."""
+        image = Image.new("RGB", (2, 1))
+        written = {}
+        release = threading.Event()
+
+        class _SlowCache(dict):
+            def __setitem__(self, key, value):
+                release.wait(timeout=10)
+                written[key] = value
+
+        processor = self._processor(
+            hf_config=_CHECKPOINT, item_feature_cache=_SlowCache()
+        )
+
+        async def run():
+            output = await processor.process([image], input_ids=[1, IMAGE])
+            self.assertEqual(written, {})
+            release.set()
+            return output
+
+        output = asyncio.run(run())
+        self.assertEqual(len(written), 1)
+        (cached,) = written.values()
+        self.assertTrue(torch.equal(cached["pixel_values"], output["pixel_values"]))
+
+        class _FailingCache(dict):
+            def __setitem__(self, key, value):
+                raise OSError("disk full")
+
+        processor = self._processor(
+            hf_config=_CHECKPOINT, item_feature_cache=_FailingCache()
+        )
+        with self.assertLogs(processor_module.logger, level="WARNING") as logs:
+            asyncio.run(processor.process([image], input_ids=[1, IMAGE]))
+        self.assertIn("disk full", "\n".join(logs.output))
+
+    def test_item_feature_cache_is_shared_only_by_matching_processors(self):
+        """A trainer and serving may share one map; another checkpoint, config or upgrade must miss."""
+        image = Image.new("RGB", (2, 1))
+        item_feature_cache = {}
+        loaded = []
+        for name_or_path, mm_process_config, transformers_version in (
+            ("ckpt", {}, "5.0"),
+            ("ckpt", {}, "5.0"),
+            ("other", {}, "5.0"),
+            ("ckpt", {"image": {"max_pixels": 4}}, "5.0"),
+            ("ckpt", {}, "5.1"),
+        ):
+            processor = self._processor(
+                hf_config=PretrainedConfig(name_or_path=name_or_path),
+                mm_process_config=mm_process_config,
+                item_feature_cache=item_feature_cache,
+            )
+            load = AsyncMock(wraps=processor._load_media_lists)
+            with (
+                patch.object(processor, "_load_media_lists", load),
+                patch("transformers.__version__", transformers_version),
+            ):
+                asyncio.run(processor.process([image], input_ids=[1, IMAGE]))
+            loaded.append(load.await_args.args[0])
+        self.assertEqual(loaded, [[image], None, [image], [image], [image]])
 
     def test_media_sources_must_be_lists(self):
         # A bare source would otherwise be iterated item by item, e.g. a URL per character.
@@ -550,6 +758,58 @@ class TestTokenSpaceSGLangProcessor(CustomTestCase):
         self.assertEqual(
             media_url_security_config(), (["media.example.com"], 7, 3.0, False)
         )
+
+    def test_served_core_caches_only_when_enabled(self):
+        """The switch picks the cache: a budget or trusted URLs alone must not turn it on."""
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        for cache_args, cache_type in (
+            (
+                dict(
+                    mm_preprocess_cache_size_mb=8,
+                    token_space_preprocess_cache_trust_url=True,
+                ),
+                type(None),
+            ),
+            (
+                dict(
+                    mm_preprocess_cache_size_mb=8,
+                    token_space_preprocess_cache_trust_url=True,
+                    enable_token_space_preprocess_cache=True,
+                ),
+                MultimodalPreprocessCache,
+            ),
+            (
+                dict(
+                    token_space_preprocess_cache_trust_url=True,
+                    enable_token_space_preprocess_cache=True,
+                    token_space_preprocess_cache_dir=directory.name,
+                    token_space_preprocess_cache_check_rate=0.5,
+                ),
+                DiskPreprocessCache,
+            ),
+        ):
+            with self.subTest(**cache_args):
+                reset_context()
+                self.addCleanup(reset_context)
+                server_args = ServerArgs(
+                    model_path="dummy",
+                    model_impl="sglang",
+                    mm_process_config={},
+                    enable_token_space_processor=True,
+                    mm_processor_worker_num=1,
+                    **cache_args,
+                )
+                publish(server_args, role="test")
+                processor = TokenSpaceSGLangProcessor.for_strategy_and_serving_spec(
+                    _ImageWidthStrategy, TokenSpaceServingSpec
+                )(None, server_args, _bare_tokenizer(), None)
+                self.addCleanup(processor.shutdown)
+                self.assertIsInstance(processor._core._item_feature_cache, cache_type)
+                self.assertEqual(
+                    processor._core._item_feature_cache_check_rate,
+                    cache_args.get("token_space_preprocess_cache_check_rate"),
+                )
 
     def test_chat_media_reach_a_partially_expanded_request(self):
         """Chat sends every turn's image; only the new turn's placeholder expands."""
