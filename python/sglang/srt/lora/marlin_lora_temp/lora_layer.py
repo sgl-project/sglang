@@ -38,6 +38,11 @@ def init_experimental_sgl_marlin_lora(layer, base_layer) -> None:
         intermediate_size=base_layer.intermediate_size_per_partition,
         is_gated=base_layer.moe_runner_config.is_gated,
     )
+    from sglang.srt.layers.quantization.modelopt_quant import (
+        warn_if_up_scale_ratio_unused,
+    )
+
+    warn_if_up_scale_ratio_unused(quant_info)
     weight_device = quant_info.w13_qweight.device
     device_capability = (
         torch.cuda.get_device_capability(weight_device)
