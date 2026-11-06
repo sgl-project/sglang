@@ -33,7 +33,7 @@ from sglang.srt.model_executor.forward_context import (
     get_forward_context,
 )
 from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_exec, get_parallel
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -97,6 +97,23 @@ def build_afd_attention_backend(*, model_config, creator, num_microbatches):
         backend._parent_metadata_backend = select_parent_metadata_backend(
             backend.primary, model_config.hf_text_config
         )
+    elif (
+        architecture == "Glm5NextForConditionalGeneration"
+        and num_microbatches > 1
+        and model_config.hf_text_config.first_k_dense_replace > 0
+        and not get_exec().mamba.enable_linear_replayssm
+    ):
+        # ReplaySSM keeps the child-only path: initializing both would advance
+        # the shared per-request ring cursor twice.
+        backend._parent_metadata_backend = backend.primary
+        full_attn_layers = getattr(backend.primary, "full_attn_layers", None)
+        if full_attn_layers is not None and not any(
+            layer_id < model_config.hf_text_config.first_k_dense_replace
+            for layer_id in full_attn_layers
+        ):
+            # A KDA-only prefix does not consume parent DSA metadata. Keep the
+            # hybrid primary intact for prefill and unsplit fallback batches.
+            backend._parent_metadata_backend = backend.primary.linear_attn_backend
     return backend
 
 
@@ -294,7 +311,9 @@ class AFDMicrobatchAttentionBackend(AttentionBackend):
             return
         with compute_sm_budget(get_afd_dispatcher().compute_num_sms):
             if self._parent_metadata_backend is not None:
-                self._parent_metadata_backend.init_forward_metadata_in_graph(forward_batch)
+                self._parent_metadata_backend.init_forward_metadata_in_graph(
+                    forward_batch
+                )
             for backend, child in zip(
                 self.children, forward_batch.afd_microbatch_children, strict=True
             ):
@@ -439,6 +458,10 @@ class AFDMicrobatchAttentionBackend(AttentionBackend):
                 spec_info, cuda_graph_bs
             )
             return
+        if self._parent_metadata_backend is not None:
+            self._parent_metadata_backend.update_verify_buffers_to_fill_after_draft(
+                spec_info, cuda_graph_bs
+            )
         if not self.needs_eagle_custom_mask and spec_info is not None:
             spec_info = replace(spec_info, custom_mask=None)
         tokens_per_request = spec_info.num_tokens_per_req
