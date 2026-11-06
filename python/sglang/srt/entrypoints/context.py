@@ -9,11 +9,13 @@ try:
 except ImportError:
     pass
 
-from openai_harmony import Author, Message, Role, TextContent
+from openai_harmony import Author, HarmonyError, Message, Role, TextContent
 
-from sglang.srt.entrypoints.harmony_recovery import RecoveringHarmonyParser
 from sglang.srt.entrypoints.harmony_utils import (
     get_encoding,
+    get_streamable_parser_for_assistant,
+    recover_harmony_header,
+    recover_harmony_missing_message,
     render_for_completion,
 )
 from sglang.srt.entrypoints.tool import Tool
@@ -92,9 +94,7 @@ class HarmonyContext(ConversationContext):
         # Indices into ``messages`` of tool calls this server will not dispatch.
         self.unexecuted_tool_calls: set[int] = set()
 
-        self.parser = RecoveringHarmonyParser(
-            get_encoding(), function_names=function_names
-        )
+        self.parser = get_streamable_parser_for_assistant()
         self.function_names = function_names
         self.num_init_messages = len(messages)
         self._num_checked_messages = self.num_history_messages
@@ -110,7 +110,7 @@ class HarmonyContext(ConversationContext):
             output_token_ids = output["output_ids"]
 
             for token_id in output_token_ids:
-                self.parser.process(token_id)
+                self._process_token(token_id)
             meta_info = output["meta_info"]
 
             if isinstance(meta_info, dict):
@@ -122,7 +122,7 @@ class HarmonyContext(ConversationContext):
                     self.num_output_tokens += meta_info["completion_tokens"]
                 self._record_finish_reason(meta_info)
                 if meta_info.get("finish_reason") is not None:
-                    self.parser.finish()
+                    self._finish_parser()
 
             output_msgs = self.parser.messages
 
@@ -131,9 +131,7 @@ class HarmonyContext(ConversationContext):
             # The next turn is a new completion that starts inside the assistant
             # header, which the parser cannot reach from the <|call|> that ended
             # the turn before it.
-            self.parser = RecoveringHarmonyParser(
-                get_encoding(), function_names=self.function_names
-            )
+            self.parser = get_streamable_parser_for_assistant()
 
         self._messages.extend(output_msgs)
         self._record_unexecutable_tool_call()
@@ -192,6 +190,20 @@ class HarmonyContext(ConversationContext):
     def ends_with_unexecuted_tool_call(self) -> bool:
         """Whether the response stopped on a refused call, so it carries no answer."""
         return self._generated_index() in self.unexecuted_tool_calls
+
+    def _process_token(self, token_id: int) -> None:
+        try:
+            self.parser.process(token_id)
+        except HarmonyError:
+            repaired = recover_harmony_header(self.parser)
+            if repaired is None:
+                raise
+            self.parser = repaired
+
+    def _finish_parser(self) -> None:
+        repaired = recover_harmony_missing_message(self.parser, self.function_names)
+        if repaired is not None:
+            self.parser = repaired
 
     def _record_finish_reason(self, meta_info: dict) -> None:
         # Last non-null wins: a builtin-tool continuation turn supersedes the
@@ -329,10 +341,10 @@ class StreamingHarmonyContext(HarmonyContext):
 
             ended_a_message = False
             for token_id in new_token_ids:
-                self.parser.process(token_id)
+                self._process_token(token_id)
                 ended_a_message |= token_id in self._message_end_tokens
             if meta_info.get("finish_reason") is not None:
-                self.parser.finish()
+                self._finish_parser()
             if ended_a_message:
                 self._record_unexecutable_tool_call()
 
