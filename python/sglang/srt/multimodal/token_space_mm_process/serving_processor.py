@@ -6,7 +6,11 @@ import torch
 from transformers import BaseImageProcessor, BatchFeature, ProcessorMixin
 
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalProcessorOutput
-from sglang.srt.multimodal.cache import build_processor_fingerprint
+from sglang.srt.multimodal.cache import (
+    DiskPreprocessCache,
+    MultimodalPreprocessCache,
+    build_processor_fingerprint,
+)
 from sglang.srt.multimodal.exact_gpu_image_preprocess import (
     with_exact_gpu_image_preprocess,
 )
@@ -30,7 +34,7 @@ from sglang.srt.multimodal.token_space_mm_process.serving_spec import (
     TokenSpaceServingSpec,
 )
 from sglang.srt.multimodal.transport.feature_transport import MultimodalFeatureTransport
-from sglang.srt.runtime_context import get_exec, get_mm
+from sglang.srt.runtime_context import get_exec, get_mm, get_serving
 from sglang.srt.true_on_policy import is_true_on_policy_enabled
 from sglang.srt.utils import is_cuda, is_cuda_alike
 
@@ -131,12 +135,31 @@ class TokenSpaceSGLangProcessor:
         ):
             # The same exact copy the legacy processors use, so both routes match.
             _processor = with_exact_gpu_image_preprocess(_processor)
+        # As legacy: each tokenizer worker takes its share of the budget; zero disables it.
+        cache_size_bytes = (
+            (mm.mm_preprocess_cache_size_mb or 0)
+            * 1024
+            * 1024
+            // get_serving().tokenizer_worker_num
+        )
+        self._mm_preprocess_cache = MultimodalPreprocessCache(
+            max_size_bytes=cache_size_bytes
+        )
+        item_feature_cache = None
+        if mm.enable_token_space_preprocess_cache:
+            item_feature_cache = (
+                self._mm_preprocess_cache
+                if mm.token_space_preprocess_cache_dir is None
+                else DiskPreprocessCache(mm.token_space_preprocess_cache_dir)
+            )
         self._core = TokenSpaceProcessor.for_strategy(strategy_class)(
             hf_config,
             _processor,
             processor_config=processor_config,
             # nvJPEG and GPU video decode use bare "cuda", cuda:0 on a pool thread.
             worker_thread_device=server_args.base_gpu_id if is_cuda_alike() else None,
+            item_feature_cache=item_feature_cache,
+            item_feature_cache_check_rate=mm.token_space_preprocess_cache_check_rate,
         )
         # The tokenizer manager sets pad values through it.
         self.hash_executor = MultimodalHashExecutor()
@@ -339,7 +362,8 @@ class TokenSpaceSGLangProcessor:
         return resolve_hf_image_token_counts(self._core._processor, images)
 
     def clear_preprocess_cache(self) -> None:
-        """No preprocess cache to clear; token-space output is never cached."""
+        # Weights do not change preprocessing, and other processes share the disk cache.
+        self._mm_preprocess_cache.clear()
 
     def shutdown(self) -> None:
         self.hash_executor.shutdown()
