@@ -48,6 +48,8 @@ from sglang.srt.managers.scheduler_components.request_receiver import (
 )
 from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_params import SamplingParams
+from sglang.srt.server_args import DP_ATTENTION_HANDSHAKE_PORT_DELTA
+from sglang.srt.utils.network import try_bind_socket
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
@@ -215,6 +217,24 @@ class TestJoinerWorkerPortAdmission(CustomTestCase):
                     self._launch_joiner(parallel, handshake, launch)
 
                 launch.assert_not_called()
+
+
+class TestSingleNodeWorkerPortHandshake(CustomTestCase):
+    def test_server_on_handshake_port_does_not_block_launch(self):
+        # Another server listens at our --port + DP_ATTENTION_HANDSHAKE_PORT_DELTA.
+        # On one node nothing asks for the worker ports, so that is no conflict.
+        other = try_bind_socket(port=0, listen=True)
+        port = other.getsockname()[1] - DP_ATTENTION_HANDSHAKE_PORT_DELTA
+        controller = _make_controller(num_dp_ranks=2)
+        controller.context = zmq.Context()
+        try:
+            with get_context().override_server_args(port=port, nnodes=1):
+                ports = controller._broadcast_worker_ports(MagicMock(), [7000, 7001])
+        finally:
+            other.close()
+            # destroy() closes any socket the call left open; term() would wait.
+            controller.context.destroy(linger=0)
+        self.assertEqual(ports, [7000, 7001])
 
 
 class TestLocalKvHintSources(CustomTestCase):
