@@ -96,6 +96,7 @@ from sglang.srt.layers.dcp.planner import (
 )
 from sglang.srt.layers.flashinfer_comm_fusion import uses_cutedsl_ar_fusion
 from sglang.srt.layers.layer_boundary import (
+    ExitRows,
     append_stages,
     declare_attn,
     declare_ffn,
@@ -219,6 +220,7 @@ from sglang.srt.runtime_context import (
     LoRABatchLayout,
     attention_backends,
     get_device,
+    get_disagg,
     get_exec,
     get_forward,
     get_lora,
@@ -2748,6 +2750,16 @@ class DeepseekV2DecoderLayer(nn.Module):
             from sglang.srt.layers.layer_boundary.fusions.cutedsl import CuteDSLFusion
 
             fusions = CuteDSLFusion()
+        # Complete the dense prefix's attention rows before the AFD split,
+        # including rows distributed across replicated dense-FFN TP ranks.
+        afd_prefix_split = (
+            get_disagg().afd_role == "attn"
+            and get_disagg().afd_decode_num_microbatches > 1
+            and is_dense_ffn_fully_dp()
+            and not self.is_nextn
+            and self.layer_id + 1 == self.config.first_k_dense_replace
+            and self._stage_next_sparse
+        )
         attn_boundary, ffn_boundary = append_stages(
             (
                 declare_attn(output_transform=attn_output),
@@ -2758,6 +2770,7 @@ class DeepseekV2DecoderLayer(nn.Module):
                 declare_ffn(
                     sparse=self.is_layer_sparse,
                     next_layer_sparse=self._stage_next_sparse,
+                    exit_rows=ExitRows.ATTENTION if afd_prefix_split else None,
                     output_transform=output,
                 ),
                 post_attention_layernorm,

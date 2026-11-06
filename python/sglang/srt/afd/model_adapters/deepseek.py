@@ -9,6 +9,11 @@ import torch
 
 from sglang.srt.afd.afd_config import is_afd_attn_moe_scattered
 from sglang.srt.afd.layers import AFDDispatchHandle, afd_shared_expert_scope
+from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
+from sglang.srt.model_executor.forward_context import (
+    forward_context,
+    get_forward_context,
+)
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -102,36 +107,46 @@ def forward_afd_microbatch(
 ) -> torch.Tensor:
     from sglang.srt.afd.microbatch_overlap import (
         merge_afd_residual_streams,
-        run_afd_microbatch_serial_layers,
         run_afd_microbatch_wavefront,
         split_afd_residual_stream,
     )
 
-    child_states = [
-        (hidden, None)
-        for hidden in split_afd_residual_stream(hidden_states, forward_batch)
-    ]
-
-    def forward_child_layer(layer, child, state, _child_index):
-        child_hidden_states, child_topk_indices = state
-        return layer(
-            child.positions,
-            child_hidden_states,
-            child,
-            zero_allocator,
-            gemm_output_zero_allocator,
-            prev_topk_indices=child_topk_indices,
-        )
-
-    moe_start_layer = max(model.start_layer, model.first_k_dense_replace)
-    child_states = run_afd_microbatch_serial_layers(
-        layers=model.layers,
-        start_layer=model.start_layer,
-        end_layer=moe_start_layer,
-        forward_batch=forward_batch,
-        child_states=child_states,
-        forward_child_layer=forward_child_layer,
+    moe_start_layer = min(
+        model.end_layer, max(model.start_layer, model.first_k_dense_replace)
     )
+    topk_indices = None
+    # Keep the dense prefix at the parent batch size: it has no routed work
+    # to overlap. The first MoE receives request-aligned residual/TopK slices.
+    parent_context = get_forward_context()
+    with forward_context(
+        replace(parent_context, attn_backend=parent_context.attn_backend.primary)
+    ):
+        for layer_id in range(model.start_layer, moe_start_layer):
+            with get_global_expert_distribution_recorder().with_current_layer(layer_id):
+                hidden_states, topk_indices = model.layers[layer_id](
+                    forward_batch.positions,
+                    hidden_states,
+                    forward_batch,
+                    zero_allocator,
+                    gemm_output_zero_allocator,
+                    prev_topk_indices=topk_indices,
+                )
+    if moe_start_layer == model.end_layer:
+        return hidden_states
+
+    child_states = [
+        (
+            hidden,
+            topk_indices[slice(*child.tbo_parent_token_range)]
+            if topk_indices is not None
+            else None,
+        )
+        for hidden, child in zip(
+            split_afd_residual_stream(hidden_states, forward_batch),
+            forward_batch.afd_microbatch_children,
+            strict=True,
+        )
+    ]
 
     def launch_child_layer(layer, child, state, _child_index):
         child_hidden_states, child_topk_indices = state
