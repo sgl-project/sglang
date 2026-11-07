@@ -52,12 +52,9 @@ def _can_use_strided_sana_ln_modulate(
     x: torch.Tensor,
     scale: torch.Tensor,
     shift: torch.Tensor,
-    *,
-    prefer_strided: bool,
 ) -> bool:
     if (
-        not prefer_strided
-        or not x.is_cuda
+        not x.is_cuda
         or x.dtype is not torch.bfloat16
         or x.dim() != 3
         or x.is_contiguous()
@@ -72,7 +69,6 @@ def _can_use_strided_sana_ln_modulate(
         and (batch <= 1 or x.stride(0) == seq_len * hidden)
         and can_use_fused_layernorm_modulate(x.dtype, hidden)
         and is_plain_layer_norm(norm, hidden)
-        and current_arch().is_sm(9, 0)
     ):
         return False
 
@@ -99,7 +95,6 @@ def sana_ln_modulate(
     shift: torch.Tensor,
     *,
     allow_eager: bool = False,
-    prefer_strided: bool = False,
 ) -> torch.Tensor:
     """Single-kernel ``LN(x) * (1 + scale) + shift``, bit-exact vs eager.
 
@@ -114,12 +109,12 @@ def sana_ln_modulate(
     is CPU-launch bound and one Triton launch costs more Python than the
     whole aten chain it replaces (+14% forward wall), so default-stream
     serving keeps the eager chain. SANA-Video opts into eager inference for
-    its larger activations and may opt into direct strided reads.
+    its larger activations.
 
-    ``x`` reaches the image path transposed (patch-embed / GLUMBConv permute
-    layout); aten's LayerNorm contiguizes internally, and that fast path
-    issues the same copy explicitly. SANA-Video uses direct strided reads for
-    its validated transposed layout.
+    ``x`` may reach the model transposed (patch-embed / GLUMBConv permute
+    layout); aten's LayerNorm contiguizes internally, and the contiguous fast
+    path issues the same copy explicitly. Validated dense-transposed inputs
+    use direct strided reads.
     """
     global _SANA_LN_MOD_DISABLED
 
@@ -127,12 +122,15 @@ def sana_ln_modulate(
         return _eager_ln_modulate(norm, x, scale, shift)
 
     capturing = torch.cuda.is_current_stream_capturing()
-    strided_eligible = _can_use_strided_sana_ln_modulate(
-        norm, x, scale, shift, prefer_strided=prefer_strided
-    )
+    strided_eligible = _can_use_strided_sana_ln_modulate(norm, x, scale, shift)
     variant = "strided" if strided_eligible else "contiguous"
+    architecture = None
+    if strided_eligible:
+        cuda_arch = current_arch().cuda
+        architecture = cuda_arch.capability if cuda_arch is not None else None
     sig = (
         variant,
+        architecture,
         x.shape,
         x.stride(),
         x.dtype,
