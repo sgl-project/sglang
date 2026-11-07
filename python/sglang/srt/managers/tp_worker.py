@@ -207,14 +207,17 @@ class BaseTpWorker(ABC):
     def deserialize_own_rank(self, serialized_named_tensors):
         """Each rank deserializes only its own payload, at its engine world rank
         (tp_size * pp_rank + tp_rank); deserializing another rank's copy would
-        break producer-side CUDA-IPC refcounting."""
+        break producer-side CUDA-IPC refcounting. A single entry is one payload
+        shared by every rank: HTTP callers ship plain CPU tensors, which carry
+        no per-rank IPC handles, so they need not send a copy per rank."""
         parallel = get_parallel()
         monkey_patch_torch_reductions()
-        return MultiprocessingSerializer.deserialize(
-            serialized_named_tensors[
-                parallel.tp_size * parallel.pp_rank + parallel.tp_rank
-            ]
+        index = (
+            parallel.tp_size * parallel.pp_rank + parallel.tp_rank
+            if len(serialized_named_tensors) > 1
+            else 0
         )
+        return MultiprocessingSerializer.deserialize(serialized_named_tensors[index])
 
     def get_weights_by_name(self, recv_req: GetWeightsByNameReqInput):
         parameter = self.model_runner.weight_exporter.get_weights_by_name(
