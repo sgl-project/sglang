@@ -439,7 +439,12 @@ class SanaVideoTransformerBlock(nn.Module):
         ).unbind(dim=2)
 
         norm_hidden_states = sana_ln_modulate(
-            self.norm1, hidden_states, scale_msa, shift_msa, allow_eager=True
+            self.norm1,
+            hidden_states,
+            scale_msa,
+            shift_msa,
+            allow_eager=True,
+            prefer_strided=True,
         )
         hidden_states = sana_residual_gate_add(
             hidden_states,
@@ -451,7 +456,12 @@ class SanaVideoTransformerBlock(nn.Module):
         )
 
         norm_hidden_states = sana_ln_modulate(
-            self.norm2, hidden_states, scale_mlp, shift_mlp, allow_eager=True
+            self.norm2,
+            hidden_states,
+            scale_mlp,
+            shift_mlp,
+            allow_eager=True,
+            prefer_strided=True,
         )
         norm_hidden_states = norm_hidden_states.unflatten(1, (frames, height, width))
         ff_output = self.ff(norm_hidden_states).flatten(1, 3)
