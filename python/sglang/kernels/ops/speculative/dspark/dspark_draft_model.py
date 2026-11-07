@@ -13,6 +13,7 @@ from sglang.kernels.ops.gemm import (
     low_latency_mxfp8_supported,
 )
 from sglang.kernels.ops.quantization.mxfp8_input import Mxfp8SwizzledInput
+from sglang.kernels.ops.speculative.dspark.dispatch import inputs_on_triton_device
 from sglang.srt.utils import is_npu
 
 _is_npu = is_npu()
@@ -48,7 +49,7 @@ class MarkovGreedyStep:
         prev_embeds: torch.Tensor,
         w2_weight: torch.Tensor,
     ) -> torch.Tensor:
-        if base_logits.is_cuda:
+        if inputs_on_triton_device(base_logits):
             return cls.triton(
                 base_logits=base_logits, prev_embeds=prev_embeds, w2_weight=w2_weight
             )

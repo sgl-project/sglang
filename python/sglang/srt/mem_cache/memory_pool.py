@@ -297,6 +297,7 @@ def _set_kv_buffer_impl(
     # take the indexed-copy path below.
     if (
         _is_xpu
+        and k_cache.is_xpu
         and v_row_dim == row_dim
         and k_cache.is_contiguous()
         and v_cache.is_contiguous()
