@@ -237,7 +237,10 @@ from sglang.srt.managers.io_struct import (
     UpdateWeightVersionReqInput,
     UpdateWeightVersionReqOutput,
 )
-from sglang.srt.managers.load_snapshot import create_load_snapshot_writer
+from sglang.srt.managers.load_snapshot import (
+    DispatchLoadAck,
+    create_load_snapshot_writer,
+)
 from sglang.srt.managers.min_free_slots_delayer import (
     MinFreeSlotsDelayer,
     resolve_min_free_slots,
@@ -989,6 +992,8 @@ class Scheduler(
         writer.publish_counter = 0
         try:
             load = self.load_inquirer.get_loads()
+            load.dp_dispatch_ack_seq = self.dispatch_load_ack.sequence
+            load.dp_dispatch_ack_cum_tokens = self.dispatch_load_ack.cumulative_tokens
             writer.write(load)
             return load
         except Exception as e:
@@ -2696,6 +2701,7 @@ class Scheduler(
         try:
             for recv_req in recv_reqs:
                 self._process_input_request(recv_req)
+                self.observe_dp_dispatch_accounted(recv_req)
             self._flush_linker_ingress_batch()
         finally:
             self._linker_ingress_pending = None
@@ -3213,7 +3219,20 @@ class Scheduler(
             publish_interval=get_observability().load_snapshot_publish_interval,
         )
 
+    def observe_dp_dispatch_accounted(self, recv_req):
+        requests = (
+            recv_req
+            if isinstance(
+                recv_req,
+                (BatchTokenizedGenerateReqInput, BatchTokenizedEmbeddingReqInput),
+            )
+            else (recv_req,)
+        )
+        for request in requests:
+            self.dispatch_load_ack.observe(request)
+
     def init_load_inquirer(self) -> None:
+        self.dispatch_load_ack = DispatchLoadAck()
         self.total_prefill_uncached_tokens = 0
         self.total_prefill_busy_us = 0
         self.decode_moment_totals: list[float] = [0.0] * 6
