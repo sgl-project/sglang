@@ -40,7 +40,7 @@ class MHATokenToKVPoolMXFP8Host(MHATokenToKVPoolHost):
         self,
         buffer_info: MHABufferInfo,
         host_to_device_ratio: float,
-        host_size: int,
+        host_size: float,
         page_size: int,
         layout: str,
         pin_memory: bool = True,
@@ -55,6 +55,7 @@ class MHATokenToKVPoolMXFP8Host(MHATokenToKVPoolHost):
         pool_label: str = "kv",
         host_token_capacity: int | None = None,
         io_backend: str = "kernel",
+        min_host_tokens: int = 0,
     ):
         if layout != "page_first":
             raise NotImplementedError(
@@ -95,6 +96,7 @@ class MHATokenToKVPoolMXFP8Host(MHATokenToKVPoolHost):
             pool_label=pool_label,
             host_token_capacity=host_token_capacity,
             io_backend=io_backend,
+            min_host_tokens=min_host_tokens,
         )
         if self.page_size != buffer_info.page_size:
             raise ValueError(
