@@ -21,12 +21,59 @@ from sglang.srt.multimodal.media_io import (
     load_audio,
     load_image,
     load_video,
-    smart_to_rgb,
+    to_rgb,
 )
 from sglang.srt.multimodal.modality import Modality, MultimodalInputFormat
 from sglang.srt.multimodal.processors.executor import MultimodalProcessorExecutor
 from sglang.srt.multimodal.transport.host_copy import move_feature_to_cpu
 from sglang.srt.utils import logger
+
+
+def load_image_item(
+    data,
+    *,
+    gpu_image_decode: GPUImageDecodeMode,
+    discard_alpha_channel: bool,
+    rgb_conversion: str,
+):
+    """Decode one image source to a PIL image, or a GPU tensor when nvJPEG decoded it.
+
+    ``rgb_conversion`` is one of ``RGB_CONVERSIONS``: how an image with alpha becomes RGB.
+    """
+    img, _ = load_image(data, gpu_image_decode)
+    if isinstance(img, torch.Tensor):
+        return img  # JPEG already decoded on GPU by nvJPEG
+    if discard_alpha_channel:
+        img = to_rgb(img, rgb_conversion)
+    # PIL decodes lazily; do it here in the io worker so the decode
+    # doesn't run later on the event-loop thread.
+    img.load()
+    return img
+
+
+def load_video_item(data, *, video_decode_device: Optional[str]):
+    return load_video(data, use_gpu=video_decode_device != "cpu")
+
+
+def load_audio_item(data, *, audio_sample_rate: Optional[int]):
+    return load_audio(data, audio_sample_rate)
+
+
+@contextmanager
+def media_load_errors(data):
+    """Report a loader failure on `data` as ValueError for client media errors, RuntimeError otherwise."""
+    try:
+        yield
+    except CLIENT_MEDIA_EXCEPTIONS as e:
+        data_str = str(data)
+        if len(data_str) > 100:
+            data_str = data_str[:100] + "..."
+        raise ValueError(f"Error while loading data {data_str}: {e}") from e
+    except Exception as e:
+        data_str = str(data)
+        if len(data_str) > 100:
+            data_str = data_str[:100] + "..."
+        raise RuntimeError(f"Error while loading data {data_str}: {e}") from e
 
 
 def _tokenizer_of(processor):
