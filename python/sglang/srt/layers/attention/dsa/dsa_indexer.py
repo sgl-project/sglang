@@ -2376,7 +2376,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         # fused writer when fusion is on, else the unfused path. ROCm has no
         # k-only fused kernel, so it takes the branch below, where _maybe_rotate
         # skips the Hadamard to match the AITER fused writer.
-        if _is_cuda and self.use_dsa_indexer_fusion:
+        if _is_cuda and self.use_dsa_indexer_fusion and not is_cp_active(forward_batch):
             key_raw, _ = self._fused_k_weights(x)
             if num_tokens is not None:
                 assert num_tokens <= key_raw.shape[0]
@@ -2392,6 +2392,11 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             )
         else:
             key = self._get_k_bf16(x, positions)
+            # Match the full Q/K path: restore global K before the cache write.
+            if is_cp_active(forward_batch):
+                key = get_cp_strategy().materialize_full_indexer_k_cache(
+                    key, forward_batch
+                )
             if num_tokens is not None:
                 assert num_tokens <= key.shape[0]
                 key = key[:num_tokens]
@@ -2654,7 +2659,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             )
 
         # Optimization: fast path when skipping topk computation
-        if skip_logits_computation and (not self.dsa_enable_prefill_cp):
+        if skip_logits_computation:
             topk_result = self._forward_cuda_k_only(
                 x,
                 positions,
