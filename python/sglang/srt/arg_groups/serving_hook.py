@@ -14,7 +14,11 @@ from sglang.srt.arg_groups.model_override_base import model_config_of, resolving
 from sglang.srt.arg_groups.overrides import declare_resolution
 from sglang.srt.environ import envs
 from sglang.srt.model_executor.cuda_graph_config import Backend, Phase, with_phase
-from sglang.srt.multimodal.media_io import configure_media_url_security
+from sglang.srt.multimodal.media_io import (
+    configure_media_url_security,
+    resolve_gpu_image_decode,
+    resolve_rgb_conversion,
+)
 from sglang.srt.runtime_context import get_platform
 from sglang.srt.sampling.watermarking.config import load_watermark_config
 from sglang.srt.utils.device import (
@@ -196,6 +200,17 @@ def handle_multimodal(server_args: Any):
                     f"mm_process_config['{key}'] must be a dict, "
                     f"but got {type(cfg.mm_process_config[key])}"
                 )
+        if cfg.enable_token_space_processor:
+            # A bad value fails here, at argument resolution, not when the processor is built.
+            resolve_gpu_image_decode(cfg.mm_process_config, True)
+            resolve_rgb_conversion(cfg.mm_process_config, "convert")
+        else:
+            for key in ("image_decoder", "image_rgb_conversion"):
+                if key in cfg.mm_process_config:
+                    raise ValueError(
+                        f"mm_process_config['{key}'] is read by the token-space processor only; "
+                        "it requires --enable-token-space-processor"
+                    )
 
 
 def handle_crash_dump_env(server_args: Any):
