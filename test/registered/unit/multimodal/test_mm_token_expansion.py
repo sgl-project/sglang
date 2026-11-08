@@ -56,7 +56,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import torch
-from PIL import Image
+from PIL import Image, UnidentifiedImageError
 from tokenizers import Tokenizer, models, pre_tokenizers
 from transformers import PretrainedConfig, PreTrainedTokenizerFast
 
@@ -522,32 +522,56 @@ class TestTokenSpaceProcessor(CustomTestCase):
         with self.assertRaisesRegex(TypeError, "must be a list or None"):
             asyncio.run(self._processor().process("image.png", input_ids=[1, IMAGE]))
 
-    def test_strategy_loading_options_reach_the_loader(self):
-        class LoaderOptionsStrategy(_ImageWidthStrategy):
+    def test_strategy_loader_options_reach_the_decoded_media(self):
+        """The strategy's loader options act on the IO path itself: what `process_image` receives
+        is decided by the strategy's attributes and the server's config, not by kwargs the core forwards."""
+        seen = []
+
+        class _RecordingStrategy(_ImageWidthStrategy):
             audio_sample_rate = 24000
+
+            def process_image(self, image, processor, preprocess_kwargs, **kwargs):
+                seen.append((image.mode, image.getpixel((0, 0))))
+                return super().process_image(
+                    image, processor, preprocess_kwargs, **kwargs
+                )
+
+        class _KeepAlphaStrategy(_RecordingStrategy):
             discard_alpha_channel = False
 
-        processor = self._processor(LoaderOptionsStrategy)
-        load = AsyncMock(return_value=([Image.new("RGB", (1, 1))], [], []))
-        with patch.object(processor, "_load_media_lists", load):
-            asyncio.run(processor.process(["image"], input_ids=[1, IMAGE]))
-        load.assert_awaited_once_with(
-            ["image"],
-            None,
-            None,
-            audio_sample_rate=24000,
-            discard_alpha_channel=False,
-            video_decode_device=None,
-        )
+        rgba = io.BytesIO()
+        Image.new("RGBA", (2, 1), (10, 20, 30, 0)).save(rgba, format="PNG")
+        for strategy_class, mm_process_config, expected in (
+            (_RecordingStrategy, None, ("RGB", (10, 20, 30))),
+            (
+                _RecordingStrategy,
+                {"image_rgb_conversion": "white"},
+                ("RGB", (255, 255, 255)),
+            ),
+            (_KeepAlphaStrategy, None, ("RGBA", (10, 20, 30, 0))),
+        ):
+            seen.clear()
+            processor = self._processor(
+                strategy_class, mm_process_config=mm_process_config
+            )
+            asyncio.run(processor.process([rgba.getvalue()], input_ids=[1, IMAGE]))
+            self.assertEqual(seen, [expected])
+        with patch(
+            "sglang.srt.multimodal.multimodal_processor_mixin.load_audio"
+        ) as load_audio:
+            _RecordingStrategy(None, None).load_audio("clip.wav")
+        load_audio.assert_called_once_with("clip.wav", 24000)
 
 
 # Class attributes the media loader and worker pools read.
 _LOADER_ATTRIBUTES = (
     "gpu_image_decode",
-    "smart_rgb_conversion",
+    "rgb_conversion",
     "video_preprocessing_device",
     "supports_mm_processor_concurrency",
 )
+# A strategy that composites alpha as the model's reference pipeline does, where the legacy processor only drops it.
+_STRATEGY_RGB_CONVERSION = {"QwenTokenSpaceProcessStrategy": "white"}
 
 
 class _StopInit(Exception):
@@ -562,7 +586,14 @@ def _legacy_defaults(processor_cls, hf_config):
         contextlib.suppress(_StopInit),
     ):
         processor_cls.__init__(processor, hf_config, None, None)
-    defaults = {name: getattr(processor, name) for name in _LOADER_ATTRIBUTES}
+    defaults = {
+        name: getattr(processor, name)
+        for name in _LOADER_ATTRIBUTES
+        if name != "rgb_conversion"
+    }
+    defaults["rgb_conversion"] = (
+        "smart" if processor.smart_rgb_conversion else "convert"
+    )
     # None and an unset worker default both mean the base's own choice.
     defaults["auto_mm_processor_worker_num"] = (
         processor.auto_mm_processor_worker_num or 2
@@ -573,13 +604,17 @@ def _legacy_defaults(processor_cls, hf_config):
 
 def _token_space_defaults(strategy_class, hf_config):
     core_cls = TokenSpaceProcessor.for_strategy(strategy_class)
-    defaults = {name: getattr(core_cls, name) for name in _LOADER_ATTRIBUTES}
+    defaults = {
+        "supports_mm_processor_concurrency": core_cls.supports_mm_processor_concurrency
+    }
     # The wrapper's auto count when preprocessing does not compete with the scheduler.
     defaults["auto_mm_processor_worker_num"] = 2
     # Serving takes the IO thread default from the serving spec, not the core.
     serving_spec = serving_spec_for(hf_config)(hf_config)
     defaults["auto_mm_io_worker_num"] = serving_spec.auto_mm_io_worker_num
-    defaults["video_preprocessing_device"] = strategy_class.video_preprocessing_device
+    # The strategy's loader defaults apply per instance; the core class keeps the mixin's.
+    for name in ("gpu_image_decode", "rgb_conversion", "video_preprocessing_device"):
+        defaults[name] = getattr(strategy_class, name)
     return defaults
 
 
@@ -587,6 +622,124 @@ def _token_space_defaults(strategy_class, hf_config):
 
 
 class TestTokenSpaceSGLangProcessor(CustomTestCase):
+    def test_strategies_keep_the_legacy_processor_defaults(self):
+        """A token-space model loads and schedules media like the legacy processor it replaces,
+        except the alpha compositing `_STRATEGY_RGB_CONVERSION` records for it."""
+        import_processors("sglang.srt.multimodal.processors")
+        register_token_space_models()
+        legacy = {
+            model_cls.__name__: cls for model_cls, cls in PROCESSOR_MAPPING.items()
+        }
+        for arch, strategy_class in TOKEN_SPACE_STRATEGY_MAPPING.items():
+            if arch not in legacy:
+                continue
+            for model_type in _MODEL_TYPES_BY_ARCH[arch]:
+                hf_config = SimpleNamespace(model_type=model_type, architectures=[arch])
+                hf_config.thinker_config = hf_config
+                expected = _legacy_defaults(legacy[arch], hf_config)
+                expected["rgb_conversion"] = _STRATEGY_RGB_CONVERSION.get(
+                    strategy_class.__name__, expected["rgb_conversion"]
+                )
+                with self.subTest(arch=arch, model_type=model_type):
+                    self.assertEqual(
+                        _token_space_defaults(strategy_class, hf_config), expected
+                    )
+
+    def test_strategy_alone_serves_a_model_without_an_hf_processor(self):
+        """A strategy plus a tokenizer is enough to register, build, and serve."""
+        reset_context()
+        self.addCleanup(reset_context)
+        server_args = ServerArgs(
+            model_path="dummy",
+            model_impl="sglang",
+            mm_process_config={},
+            enable_token_space_processor=True,
+            mm_processor_worker_num=1,
+        )
+        publish(server_args, role="test")
+        config = SimpleNamespace(
+            architectures=list(_ImageWidthStrategy.models),
+            model_type="image_width",
+            to_dict=lambda: {"model_type": "image_width"},
+        )
+        tokenizer = _bare_tokenizer()
+        with patch.dict(
+            TOKEN_SPACE_STRATEGY_MAPPING,
+            {_ImageWidthStrategy.models[0]: _ImageWidthStrategy},
+            clear=True,
+        ):
+            processor = get_mm_processor(config, server_args, tokenizer, None)
+        self.addCleanup(processor.shutdown)
+        self.assertIsInstance(processor, TokenSpaceSGLangProcessor)
+        with patch.object(
+            tokenizer,
+            "decode",
+            side_effect=AssertionError("Caller IDs must never decode"),
+        ):
+            output = asyncio.run(
+                processor.process_mm_data_async(
+                    image_data=[Image.new("RGB", (2, 1))], input_ids=[1, IMAGE, 2]
+                )
+            )
+        self.assertEqual(output.input_ids, [1, IMAGE, IMAGE, 2])
+        self.assertEqual([item.offsets for item in output.mm_items], [[(1, 2)]])
+        self.assertEqual(output.im_token_id, IMAGE)
+
+    def test_serving_spec_is_selected_apart_from_the_strategy(self):
+        """The wrapper reads the spec registered for the architecture, else the defaults."""
+        mm_tokens = object()
+        split_calls = []
+
+        class _MarkerSpec(TokenSpaceServingSpec):
+            models = _ImageWidthStrategy.models
+            auto_mm_io_worker_num = 7
+
+            def build_mm_tokens(self, processor):
+                return mm_tokens
+
+            def split_mm_items(self, mm_items):
+                split_calls.append(len(mm_items))
+                return super().split_mm_items(mm_items)
+
+        reset_context()
+        self.addCleanup(reset_context)
+        server_args = ServerArgs(
+            model_path="dummy",
+            model_impl="sglang",
+            mm_process_config={},
+            enable_token_space_processor=True,
+            mm_processor_worker_num=1,
+        )
+        publish(server_args, role="test")
+        config = SimpleNamespace(
+            architectures=list(_ImageWidthStrategy.models),
+            model_type="image_width",
+            to_dict=lambda: {"model_type": "image_width"},
+        )
+        strategies = {_ImageWidthStrategy.models[0]: _ImageWidthStrategy}
+        for specs, expected_tokens, expected_io in (
+            ({_ImageWidthStrategy.models[0]: _MarkerSpec}, mm_tokens, 7),
+            ({}, None, TokenSpaceServingSpec.auto_mm_io_worker_num),
+        ):
+            with (
+                self.subTest(spec_registered=bool(specs)),
+                patch.dict(TOKEN_SPACE_STRATEGY_MAPPING, strategies, clear=True),
+                patch.dict(TOKEN_SPACE_SERVING_SPEC_MAPPING, specs, clear=True),
+            ):
+                processor = get_mm_processor(
+                    config, server_args, _bare_tokenizer(), None
+                )
+                self.addCleanup(processor.shutdown)
+                self.assertIs(processor.mm_tokens, expected_tokens)
+                self.assertEqual(processor._core.mm_io_worker_num, expected_io)
+                split_calls.clear()
+                asyncio.run(
+                    processor.process_mm_data_async(
+                        image_data=[Image.new("RGB", (2, 1))], input_ids=[1, IMAGE, 2]
+                    )
+                )
+                self.assertEqual(split_calls, [1] if specs else [])
+
     def test_served_core_applies_the_server_media_url_policy(self):
         """Building a core resets the process-wide URL policy to its config's.
 
@@ -841,6 +994,58 @@ class TestTokenSpaceSGLangProcessor(CustomTestCase):
 
         self.assertEqual(item.identity, identity)
         self.assertIsNone(output.padded_input_ids)
+
+
+class TestStrategyLoaders(CustomTestCase):
+    """The IO path decodes every source with the strategy's loaders, the shared ones by default."""
+
+    def _processor(self, strategy_class):
+        processor = TokenSpaceProcessor.for_strategy(strategy_class)(
+            None,
+            _bare_tokenizer(),
+            processor_config=MultimodalProcessorConfig(mm_processor_worker_num=1),
+        )
+        self.addCleanup(processor.shutdown)
+        return processor
+
+    def test_sources_go_through_the_strategy_loaders(self):
+        png = io.BytesIO()
+        Image.new("RGB", (3, 1)).save(png, format="PNG")
+
+        class _ReversedImageStrategy(_ImageWidthStrategy):
+            def load_image(self, source):
+                return Image.open(io.BytesIO(source)).transpose(Image.ROTATE_90)
+
+        # Default: the shared loader decodes the bytes; override: the strategy's own decode.
+        for strategy_class, width in (
+            (_ImageWidthStrategy, 3),
+            (_ReversedImageStrategy, 1),
+        ):
+            output = asyncio.run(
+                self._processor(strategy_class).process(
+                    [png.getvalue()], input_ids=[1, IMAGE]
+                )
+            )
+            self.assertEqual(output["input_ids"].tolist(), [[1] + [IMAGE] * width])
+
+    def test_loader_failures_classify_as_the_mixins(self):
+        """A client media error becomes a ValueError; anything else a RuntimeError, as legacy loading.
+
+        An undecodable image is an OSError subclass that the mixin lists as a client error, so the
+        classification must come from `media_load_errors`, not from the core's own except clauses.
+        """
+
+        class _FailingStrategy(_ImageWidthStrategy):
+            def load_image(self, source):
+                raise {"bad": UnidentifiedImageError, "io": OSError}[source](
+                    "cannot decode"
+                )
+
+        processor = self._processor(_FailingStrategy)
+        with self.assertRaises(ValueError):
+            asyncio.run(processor.process(["bad"], input_ids=[1, IMAGE]))
+        with self.assertRaises(RuntimeError):
+            asyncio.run(processor.process(["io"], input_ids=[1, IMAGE]))
 
 
 if __name__ == "__main__":

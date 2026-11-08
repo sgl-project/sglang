@@ -15,16 +15,67 @@ from sglang.srt.multimodal.media_budget import (
 from sglang.srt.multimodal.media_errors import media_load_error
 from sglang.srt.multimodal.media_io import (
     CLIENT_MEDIA_EXCEPTIONS,
+    GPUImageDecodeMode,
     configure_worker_media_policy,
     load_audio,
     load_image,
     load_video,
-    smart_to_rgb,
+    to_rgb,
 )
 from sglang.srt.multimodal.modality import Modality, MultimodalInputFormat
 from sglang.srt.multimodal.processors.executor import MultimodalProcessorExecutor
 from sglang.srt.multimodal.transport.host_copy import copy_to_host
 from sglang.srt.utils import logger
+
+
+def load_image_item(
+    data,
+    *,
+    gpu_image_decode: GPUImageDecodeMode,
+    discard_alpha_channel: bool,
+    rgb_conversion: str,
+    apply_exif_orientation: bool = False,
+):
+    """Decode one image source to a PIL image, or a GPU tensor when nvJPEG decoded it.
+
+    ``rgb_conversion`` is one of ``RGB_CONVERSIONS``: how an image with alpha becomes RGB.
+    """
+    img, _ = load_image(
+        data, gpu_image_decode, apply_exif_orientation=apply_exif_orientation
+    )
+    if isinstance(img, torch.Tensor):
+        return img  # JPEG already decoded on GPU by nvJPEG
+    if discard_alpha_channel:
+        img = to_rgb(img, rgb_conversion)
+    # PIL decodes lazily; do it here in the io worker so the decode
+    # doesn't run later on the event-loop thread.
+    img.load()
+    return img
+
+
+def load_video_item(data, *, video_decode_device: Optional[str]):
+    return load_video(data, use_gpu=video_decode_device != "cpu")
+
+
+def load_audio_item(data, *, audio_sample_rate: Optional[int]):
+    return load_audio(data, audio_sample_rate)
+
+
+@contextmanager
+def media_load_errors(data):
+    """Report a loader failure on `data` as ValueError for client media errors, RuntimeError otherwise."""
+    try:
+        yield
+    except CLIENT_MEDIA_EXCEPTIONS as e:
+        data_str = str(data)
+        if len(data_str) > 100:
+            data_str = data_str[:100] + "..."
+        raise ValueError(f"Error while loading data {data_str}: {e}") from e
+    except Exception as e:
+        data_str = str(data)
+        if len(data_str) > 100:
+            data_str = data_str[:100] + "..."
+        raise RuntimeError(f"Error while loading data {data_str}: {e}") from e
 
 
 def _tokenizer_of(processor):
@@ -345,24 +396,15 @@ class MultimodalProcessorMixin:
         """
         if cls._is_preprocessed_input(data):
             return data
-        try:
+        with media_load_errors(data):
             if modality == Modality.IMAGE:
-                img, _ = load_image(
+                return load_image_item(
                     data,
-                    cls.gpu_image_decode,
+                    gpu_image_decode=cls.gpu_image_decode,
+                    discard_alpha_channel=discard_alpha_channel,
+                    rgb_conversion="smart" if cls.smart_rgb_conversion else "convert",
                     apply_exif_orientation=cls.apply_exif_orientation,
                 )
-                if isinstance(img, torch.Tensor):
-                    return img  # JPEG already decoded to a device tensor
-                # PIL decodes lazily; do it here in the io worker so the decode
-                # doesn't run later on the event-loop thread.
-                if discard_alpha_channel:
-                    if cls.smart_rgb_conversion:
-                        return smart_to_rgb(img)
-                    if img.mode != "RGB":
-                        return img.convert("RGB")
-                img.load()
-                return img
             elif modality == Modality.VIDEO:
                 if video_decode_device is None:
                     video_decode_device = cls.video_preprocessing_device
@@ -370,15 +412,8 @@ class MultimodalProcessorMixin:
                     data, use_gpu=cls.gpu_video_decode and video_decode_device != "cpu"
                 )
             elif modality == Modality.AUDIO:
-                return load_audio(data, audio_sample_rate)
-
-        except CLIENT_MEDIA_EXCEPTIONS as e:
-            error, cause = media_load_error(ValueError, modality, data, e)
-        except Exception as e:
-            error, cause = media_load_error(RuntimeError, modality, data, e)
-        else:
+                return load_audio_item(data, audio_sample_rate=audio_sample_rate)
             return None
-        raise error from cause
 
     @classmethod
     def _loads_on_cpu(cls, data, modality: Modality) -> bool:
