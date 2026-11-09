@@ -806,6 +806,9 @@ class Envs:
     SGLANG_BEAM_DECODE_GRAPH_FIXED_WIDTH = EnvInt(None)
     # Tokens per request the beam graphs hold; needed when the model has no trie.
     SGLANG_BEAM_DECODE_GRAPH_NEW_TOKEN_CAPACITY = EnvInt(None)
+    # Kill switch: finalize/pack/send finished beam groups inline instead of
+    # after the next batch launch.
+    SGLANG_DISABLE_BEAM_DEFERRED_OUTPUT = EnvBool(False)
 
     # ===================================================================
     # Overlap scheduler and pipeline parallelism
