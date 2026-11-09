@@ -1,9 +1,11 @@
 """Static per-tensor FP8 (amax / 448 weight scale, unit activation scale) for
 Kimi-K3 BF16 dense linears on ROCm; decode GEMMs there are weight-bandwidth bound.
 
-``SGLANG_K3_TARGET_DENSE_FP8``: ``off`` | ``qkvg`` (KDA q/k/v/g) | ``front``
-(merged MoE front) | ``wide`` (front + KDA q/k/v/g). The front scopes replace the
-fp32 front (exact router logits) with a bf16-output FP8 GEMM, so they are opt-in.
+``SGLANG_K3_TARGET_DENSE_FP8``: ``auto`` (default: ``qkvg`` on gfx95 without
+``--enable-amd-monokernel`` or ``--kda-dwdp-size``, ``off`` otherwise) | ``off`` |
+``qkvg`` (KDA q/k/v/g) | ``front`` (merged MoE front) | ``wide`` (front + KDA
+q/k/v/g). The front scopes replace the fp32 front (exact router logits) with a
+bf16-output FP8 GEMM, so they are opt-in.
 """
 
 from __future__ import annotations
@@ -11,18 +13,36 @@ from __future__ import annotations
 import torch
 
 from sglang.srt.environ import envs
+from sglang.srt.runtime_context import get_exec, get_parallel
+from sglang.srt.utils import is_gfx95_supported
 
 _FP8 = torch.float8_e4m3fn
 _FP8_MAX = torch.finfo(_FP8).max
+_SCOPES = ("off", "qkvg", "front", "wide")
+
+
+def resolve_scope(value: str, gfx95: bool, amd_monokernel: bool, kda_dwdp: bool) -> str:
+    """``auto`` enables ``qkvg`` only on gfx95, whose FP8 is the OCP E4M3 emitted
+    here (gfx942 uses the fnuz variant), and only without the AMD monokernel or
+    KDA DWDP, which read and stream the KDA projections as bf16. The front scopes
+    stay opt-in."""
+    value = value.lower()
+    if value == "auto":
+        return "qkvg" if gfx95 and not (amd_monokernel or kda_dwdp) else "off"
+    if value not in _SCOPES:
+        raise ValueError(
+            f"SGLANG_K3_TARGET_DENSE_FP8={value!r}; expected auto|off|qkvg|front|wide"
+        )
+    return value
 
 
 def scope() -> str:
-    value = envs.SGLANG_K3_TARGET_DENSE_FP8.get().lower()
-    if value not in ("off", "qkvg", "front", "wide"):
-        raise ValueError(
-            f"SGLANG_K3_TARGET_DENSE_FP8={value!r}; expected off|qkvg|front|wide"
-        )
-    return value
+    return resolve_scope(
+        envs.SGLANG_K3_TARGET_DENSE_FP8.get(),
+        gfx95=is_gfx95_supported(),
+        amd_monokernel=bool(get_exec().kernel.enable_amd_monokernel),
+        kda_dwdp=get_parallel().kda_dwdp_size is not None,
+    )
 
 
 def front_enabled() -> bool:
