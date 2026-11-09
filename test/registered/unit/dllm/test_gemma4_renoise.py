@@ -3,8 +3,14 @@ from types import SimpleNamespace
 
 import torch
 
+from sglang.srt.arg_groups.model_override_base import resolving_view
 from sglang.srt.dllm.algorithm.gemma4_renoise import Gemma4Renoise, _sample_denoiser
 from sglang.srt.dllm.config import DllmConfig
+from sglang.srt.model_executor.cuda_graph_config import (
+    Backend,
+    CudaGraphConfig,
+    PhaseConfig,
+)
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -119,6 +125,32 @@ class TestGemma4Renoise(unittest.TestCase):
                 torch.testing.assert_close(
                     generator.get_state(), reference_generator.get_state()
                 )
+
+    def test_configure_server_args_allows_quantized_checkpoints(self):
+        hf_config = SimpleNamespace(
+            tie_word_embeddings=True,
+            text_config=SimpleNamespace(tie_word_embeddings=True),
+        )
+        for quant in ("compressed-tensors", "fp8", "modelopt_fp4"):
+            quant_args = SimpleNamespace(
+                device="cuda",
+                _model_config=SimpleNamespace(hf_config=hf_config, quantization=quant),
+                model_path="diffusiongemma",
+                pp_size=1,
+                dcp_size=1,
+                attn_cp_size=1,
+                attention_backend="triton",
+                prefill_attention_backend=None,
+                decode_attention_backend=None,
+                disable_radix_cache=False,
+                cuda_graph_config=CudaGraphConfig(
+                    decode=PhaseConfig(backend=Backend.FULL),
+                    prefill=PhaseConfig(backend=Backend.DISABLED),
+                ),
+                chunked_prefill_size=128,
+            )
+            Gemma4Renoise.configure_server_args(quant_args)
+            self.assertTrue(resolving_view(quant_args).disable_radix_cache)
 
     def test_request_rng_is_invariant_to_batch_order(self):
         values = dict(
