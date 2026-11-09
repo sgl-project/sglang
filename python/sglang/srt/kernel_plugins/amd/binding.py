@@ -367,13 +367,23 @@ def monokernel_weights_iterator(
     return watched()
 
 
+# Backends whose drafter plugins also run the draft extend step (a verify-shaped
+# step of the draft model: its rows are the target's verified positions).
+_DRAFT_EXTEND_BACKENDS = frozenset({"xpu"})
+
+
 def shape_key(forward_batch: ForwardBatch) -> Optional[ShapeKey]:
-    """The graph key of a DECODE or TARGET_VERIFY step, else None."""
+    """The graph key of a DECODE, TARGET_VERIFY or DRAFT_EXTEND_V2 step, else None.
+
+    Only a backend in ``_DRAFT_EXTEND_BACKENDS`` serves the draft extend keys.
+    """
     mode = forward_batch.forward_mode
     if mode.is_decode():
         name = "decode"
     elif mode.is_target_verify():
         name = "target_verify"
+    elif mode.is_draft_extend_v2():
+        name = "draft_extend"
     else:
         return None
     bs, rows = int(forward_batch.batch_size), int(forward_batch.input_ids.shape[0])
@@ -492,6 +502,12 @@ def install_monokernel_forward(
         if w % tokens == 0 and (not capture_keys or w in capture_rows)
     )
     served = _served_keys(mode=mode, widths=widths, tokens=tokens)
+    if mode == "decode" and tokens == 1 and _chain_draft():
+        served |= _draft_extend_keys(
+            backend=backend,
+            widths=spec.widths(isa),
+            sizes={k.batch_size for k in capture_keys},
+        )
     # Different routes would leave ranks waiting in incompatible collectives.
     if any(other != served for other in _gather_tp(served)):
         raise RuntimeError(f"{_flag()}: the ranks route different graph keys")
@@ -613,6 +629,25 @@ def _served_keys(
         ShapeKey(forward_mode=mode, batch_size=w // tokens, tokens_per_request=tokens)
         for w in widths
         if w % tokens == 0
+    )
+
+
+def _draft_extend_keys(
+    *, backend: str, widths: tuple[int, ...], sizes: set[int]
+) -> frozenset[ShapeKey]:
+    """The graph keys of a chain draft's draft extend steps: every request holds the
+    verify width's tokens. ``sizes`` are the captured batch sizes (empty without graphs)."""
+    tokens = int(get_spec().speculative_num_draft_tokens or 0)
+    if backend not in _DRAFT_EXTEND_BACKENDS or tokens < 2:
+        return frozenset()
+    return frozenset(
+        ShapeKey(
+            forward_mode="draft_extend",
+            batch_size=w // tokens,
+            tokens_per_request=tokens,
+        )
+        for w in widths
+        if w % tokens == 0 and (not sizes or w // tokens in sizes)
     )
 
 
