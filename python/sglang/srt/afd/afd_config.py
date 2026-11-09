@@ -625,6 +625,8 @@ def _check_ffn_args(server_args: ServerArgs) -> None:
             "AFD ffn instance requires --attn-dp-size 1 and --dp-size 1; "
             "it only accepts tp/ep parallel args"
         )
+    if cfg.dcp_size != 1:
+        raise ValueError("AFD ffn instances require --dcp-size 1.")
     if not cfg.skip_server_warmup:
         # The ffn event loop never serves generation requests, so HTTP warmup
         # would block forever waiting for a completion.
