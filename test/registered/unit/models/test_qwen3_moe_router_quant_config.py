@@ -163,6 +163,7 @@ class TestUnquantizeRouterIfStoredSo(CustomTestCase):
             params_dtype=torch.bfloat16,
             quant_config=object() if quantized else None,
         )
+        model.model.layers[0].mlp.gate.is_moe_router = True
         return model, dict(model.named_parameters())
 
     def _call(self, model, params_dict, name, weight):
@@ -187,6 +188,7 @@ class TestUnquantizeRouterIfStoredSo(CustomTestCase):
                 self._call(model, params_dict, name, torch.ones(8, 16, dtype=dtype))
                 gate = model.model.layers[0].mlp.gate
                 self.assertIsInstance(gate.quant_method, _Unquantized)
+                self.assertTrue(gate.is_moe_router)
                 self.assertEqual(gate.weight.dtype, torch.bfloat16)
                 self.assertIs(params_dict[name], gate.weight)
 

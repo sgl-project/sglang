@@ -239,6 +239,7 @@ def unquantize_router_if_stored_so(
             quant_config=None,
             prefix=prefix,
         )
+    unquantized.is_moe_router = getattr(router, "is_moe_router", False)
     setattr(model.get_submodule(parent_name), child, unquantized)
     for key in [k for k in params_dict if k.startswith(prefix + ".")]:
         del params_dict[key]
