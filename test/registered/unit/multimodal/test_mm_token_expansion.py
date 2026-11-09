@@ -619,6 +619,18 @@ def _token_space_defaults(strategy_class, hf_config):
 
 
 # The model types each registered architecture is served with.
+_MODEL_TYPES_BY_ARCH = {
+    "Qwen2VLForConditionalGeneration": ("qwen2_vl",),
+    "Qwen2_5_VLForConditionalGeneration": ("qwen2_5_vl",),
+    "Qwen3VLForConditionalGeneration": ("qwen3_vl",),
+    "Qwen3VLMoeForConditionalGeneration": ("qwen3_vl_moe",),
+    "Qwen3_5ForConditionalGeneration": ("qwen3_5",),
+    "Qwen3_5MoeForConditionalGeneration": ("qwen3_5_moe",),
+    "Qwen3_5ForCausalLMMTP": ("qwen3_5",),
+    "Qwen3OmniMoeForConditionalGeneration": ("qwen3_omni_moe",),
+    "Qwen4ExpForConditionalGeneration": ("qwen4_exp",),
+    "InklingForConditionalGeneration": ("inkling_mm_model",),
+}
 
 
 class TestTokenSpaceSGLangProcessor(CustomTestCase):
