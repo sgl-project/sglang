@@ -47,10 +47,17 @@ def _fake_store_class():
     return FakeMooncakeDistributedStore
 
 
-def _fake_mooncake_modules(fake_store_cls):
+def _fake_mooncake_modules(fake_store_cls, *, with_exist_options=False):
     mooncake = types.ModuleType("mooncake")
     mooncake_store = types.ModuleType("mooncake.store")
     mooncake_store.MooncakeDistributedStore = fake_store_cls
+    if with_exist_options:
+
+        class FakeExistOptions:
+            def __init__(self):
+                self.prefetch_to_memory = False
+
+        mooncake_store.ExistOptions = FakeExistOptions
     return {
         "mooncake": mooncake,
         "mooncake.store": mooncake_store,
@@ -178,6 +185,83 @@ class TestMooncakeSsdOffloadPath(CustomTestCase):
                 for cp_rank in range(4)
             }
             self.assertEqual(len(paths), 8)
+
+    def test_enable_ssd_prefetch_passes_dict_setup_with_private_rank_offload_path(self):
+        fake_store_cls = _fake_store_class()
+        with tempfile.TemporaryDirectory() as base:
+            cfg = _make_config(tp_rank=2, pp_rank=0, ssd_offload_path=base, dp_rank=1)
+            cfg.extra_config["enable_ssd_prefetch"] = True
+            cfg.extra_config["ssd_prefetch_cooldown_sec"] = 3
+            cfg.extra_config["ssd_prefetch_dedup_ttl_sec"] = 15
+            captured = []
+            orig_setup = fake_store_cls.setup
+
+            def record_setup(store_self, *args, **kwargs):
+                captured.append((args, kwargs))
+                return orig_setup(store_self, *args, **kwargs)
+
+            fake_store_cls.setup = record_setup
+            with patch.dict(
+                "sys.modules",
+                {
+                    **_fake_mooncake_modules(fake_store_cls, with_exist_options=True),
+                    **_fake_host_pool_modules(),
+                },
+            ):
+                from sglang.srt.mem_cache.storage.mooncake_store.mooncake_store import (
+                    MooncakeStore,
+                )
+
+                enabled_store = MooncakeStore(cfg)
+                self.assertIsNotNone(enabled_store._prefetch_exist_options)
+                self.assertTrue(
+                    enabled_store._prefetch_exist_options.prefetch_to_memory
+                )
+
+                disabled_cfg = _make_config(
+                    tp_rank=2, pp_rank=0, ssd_offload_path=base, dp_rank=2
+                )
+                disabled_store = MooncakeStore(disabled_cfg)
+                self.assertIsNone(disabled_store._prefetch_exist_options)
+
+            self.assertEqual(len(captured), 2)
+            (setup_dict,), kwargs = captured[0]
+            self.assertEqual(kwargs, {})
+            self.assertTrue(setup_dict["enable_ssd_prefetch"])
+            self.assertEqual(setup_dict["ssd_prefetch_cooldown_sec"], 3)
+            self.assertEqual(setup_dict["ssd_prefetch_dedup_ttl_sec"], 15)
+            self.assertEqual(
+                setup_dict["ssd_offload_path"],
+                os.path.join(base, "rank_1_2_0_0"),
+            )
+
+            # Fallback to positional setup() must also clear _prefetch_exist_options.
+            fallback_cls = _fake_store_class()
+            orig_fb_setup = fallback_cls.setup
+
+            def reject_dict_setup(store_self, *args, **kwargs):
+                if len(args) == 1 and isinstance(args[0], dict):
+                    raise TypeError("dict setup unsupported")
+                return orig_fb_setup(store_self, *args, **kwargs)
+
+            fallback_cls.setup = reject_dict_setup
+            with patch.dict(
+                "sys.modules",
+                {
+                    **_fake_mooncake_modules(fallback_cls, with_exist_options=True),
+                    **_fake_host_pool_modules(),
+                },
+            ):
+                from sglang.srt.mem_cache.storage.mooncake_store.mooncake_store import (
+                    MooncakeStore,
+                )
+
+                fb_cfg = _make_config(
+                    tp_rank=2, pp_rank=0, ssd_offload_path=base, dp_rank=3
+                )
+                fb_cfg.extra_config["enable_ssd_prefetch"] = True
+                fb_store = MooncakeStore(fb_cfg)
+                self.assertIsNone(fb_store._prefetch_exist_options)
 
 
 if __name__ == "__main__":

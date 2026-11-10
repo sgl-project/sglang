@@ -103,6 +103,12 @@ def _normalize_tenant_id(value) -> str:
     return tenant_id if tenant_id else DEFAULT_TENANT_ID
 
 
+def _parse_optional_int(value) -> Optional[int]:
+    if value is None:
+        return None
+    return int(value)
+
+
 def _normalize_egm_numa_nodes(value) -> Optional[str]:
     if value is None:
         return None
@@ -171,6 +177,9 @@ class MooncakeStoreConfig:
     local_buffer_size: int = DEFAULT_LOCAL_BUFFER_SIZE
     enable_egm_store_pool: bool = False
     egm_numa_nodes: Optional[str] = None
+    enable_ssd_prefetch: bool = False
+    ssd_prefetch_cooldown_sec: Optional[int] = None
+    ssd_prefetch_dedup_ttl_sec: Optional[int] = None
 
     def __post_init__(self):
         self.local_buffer_size = int(self.local_buffer_size)
@@ -270,6 +279,20 @@ class MooncakeStoreConfig:
             egm_numa_nodes=_normalize_egm_numa_nodes(
                 config.get("egm_numa_nodes", envs.MOONCAKE_EGM_NUMA_NODES.get())
             ),
+            enable_ssd_prefetch=envs.MOONCAKE_ENABLE_SSD_PREFETCH.parse(
+                str(
+                    config.get(
+                        "enable_ssd_prefetch",
+                        envs.MOONCAKE_ENABLE_SSD_PREFETCH.get(),
+                    )
+                ).strip()
+            ),
+            ssd_prefetch_cooldown_sec=_parse_optional_int(
+                config.get("ssd_prefetch_cooldown_sec")
+            ),
+            ssd_prefetch_dedup_ttl_sec=_parse_optional_int(
+                config.get("ssd_prefetch_dedup_ttl_sec")
+            ),
         )
 
     @staticmethod
@@ -306,6 +329,7 @@ class MooncakeStoreConfig:
             egm_numa_nodes=_normalize_egm_numa_nodes(
                 envs.MOONCAKE_EGM_NUMA_NODES.get()
             ),
+            enable_ssd_prefetch=envs.MOONCAKE_ENABLE_SSD_PREFETCH.get(),
         )
 
     @staticmethod
@@ -371,6 +395,20 @@ class MooncakeStoreConfig:
             egm_numa_nodes=_normalize_egm_numa_nodes(
                 extra_config.get("egm_numa_nodes", envs.MOONCAKE_EGM_NUMA_NODES.get())
             ),
+            enable_ssd_prefetch=envs.MOONCAKE_ENABLE_SSD_PREFETCH.parse(
+                str(
+                    extra_config.get(
+                        "enable_ssd_prefetch",
+                        envs.MOONCAKE_ENABLE_SSD_PREFETCH.get(),
+                    )
+                ).strip()
+            ),
+            ssd_prefetch_cooldown_sec=_parse_optional_int(
+                extra_config.get("ssd_prefetch_cooldown_sec")
+            ),
+            ssd_prefetch_dedup_ttl_sec=_parse_optional_int(
+                extra_config.get("ssd_prefetch_dedup_ttl_sec")
+            ),
         )
 
 
@@ -391,8 +429,9 @@ def load_mooncake_store_config(extra_config: Optional[dict]) -> MooncakeStoreCon
         config = MooncakeStoreConfig.load_from_env()
         logger.info("Mooncake Configuration loaded from env successfully.")
 
-    # The EGM keys configure this rank's own segment, so an explicit value in
-    # extra_config applies even when the endpoint comes from a file or env.
+    # The EGM and SSD-prefetch keys configure this rank's own client, so an
+    # explicit value in extra_config applies even when the endpoint comes from
+    # a file or env.
     if extra_config:
         if "enable_egm_store_pool" in extra_config:
             config.enable_egm_store_pool = envs.MOONCAKE_ENABLE_EGM_STORE_POOL.parse(
@@ -401,6 +440,18 @@ def load_mooncake_store_config(extra_config: Optional[dict]) -> MooncakeStoreCon
         if "egm_numa_nodes" in extra_config:
             config.egm_numa_nodes = _normalize_egm_numa_nodes(
                 extra_config["egm_numa_nodes"]
+            )
+        if "enable_ssd_prefetch" in extra_config:
+            config.enable_ssd_prefetch = envs.MOONCAKE_ENABLE_SSD_PREFETCH.parse(
+                str(extra_config["enable_ssd_prefetch"]).strip()
+            )
+        if "ssd_prefetch_cooldown_sec" in extra_config:
+            config.ssd_prefetch_cooldown_sec = _parse_optional_int(
+                extra_config["ssd_prefetch_cooldown_sec"]
+            )
+        if "ssd_prefetch_dedup_ttl_sec" in extra_config:
+            config.ssd_prefetch_dedup_ttl_sec = _parse_optional_int(
+                extra_config["ssd_prefetch_dedup_ttl_sec"]
             )
 
     return config
@@ -447,6 +498,27 @@ class MooncakeBaseStore:
             except Exception:
                 supports_group_ids = False
         return ReplicateConfig, supports_group_ids
+
+    def _import_mooncake_prefetch_types(self):
+        exist_options = None
+        try:
+            from mooncake.store import ExistOptions
+
+            exist_options = ExistOptions()
+            exist_options.prefetch_to_memory = True
+        except Exception:
+            exist_options = None
+
+        complete_status = None
+        terminal_statuses = ()
+        try:
+            from mooncake.store import ReplicaStatus
+
+            complete_status = ReplicaStatus.COMPLETE
+            terminal_statuses = (ReplicaStatus.FAILED, ReplicaStatus.REMOVED)
+        except Exception:
+            pass
+        return exist_options, complete_status, terminal_statuses
 
     def _load_config(self, storage_config: Any = None):
         return load_mooncake_store_config(
@@ -562,6 +634,10 @@ class MooncakeBaseStore:
 
 
 class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
+    _prefetch_exist_options = None
+    _replica_complete_status = None
+    _replica_terminal_statuses = ()
+
     @staticmethod
     def _standalone_required_bytes(mem_pool: Any) -> int:
         """Compute total bytes of host buffers that must be visible to the real client.
@@ -620,6 +696,11 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         # Mooncake builds with ReplicateConfig.session_ids publish the writing
         # session on their stored KV events.
         self._supports_session_ids = self._replicate_config_supports("session_ids")
+        (
+            self._prefetch_exist_options,
+            self._replica_complete_status,
+            self._replica_terminal_statuses,
+        ) = self._import_mooncake_prefetch_types()
         try:
             self.store = MooncakeDistributedStore()
 
@@ -687,6 +768,7 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                         f"Failed to parse device_name as JSON: {device_name}"
                     )
                     device_name = ""
+            ssd_prefetch_enabled = False
             if self.config.standalone_storage:
                 if not isinstance(mem_pool.allocator, MooncakeHostTensorAllocator):
                     raise RuntimeError(
@@ -763,16 +845,72 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                     setup_kwargs["ssd_offload_path"] = ssd_offload_path
                 if self.config.tenant_id != DEFAULT_TENANT_ID:
                     setup_kwargs["tenant_id"] = self.config.tenant_id
-
                 if self.config.enable_egm_store_pool:
+                    if self.config.enable_ssd_prefetch:
+                        setup_kwargs["enable_ssd_prefetch"] = True
+                    if self.config.ssd_prefetch_cooldown_sec is not None:
+                        setup_kwargs["ssd_prefetch_cooldown_sec"] = (
+                            self.config.ssd_prefetch_cooldown_sec
+                        )
+                    if self.config.ssd_prefetch_dedup_ttl_sec is not None:
+                        setup_kwargs["ssd_prefetch_dedup_ttl_sec"] = (
+                            self.config.ssd_prefetch_dedup_ttl_sec
+                        )
                     ret_code = self._setup_egm_store_pool(
                         local_hostname=client_hostname,
                         device_name=device_name,
                         global_segment_size=per_rank_global_segment_size,
                         setup_kwargs=setup_kwargs,
                     )
+                    ssd_prefetch_enabled = self.config.enable_ssd_prefetch
                 else:
-                    while True:
+                    if self.config.enable_ssd_prefetch and transfer_engine is not None:
+                        logger.warning(
+                            "Mooncake SSD prefetch requires dict-based setup without "
+                            "a shared transfer_engine; disabling queue-time SSD prefetch."
+                        )
+                    use_config_dict = transfer_engine is None and (
+                        self.config.enable_ssd_prefetch
+                        or self.config.ssd_prefetch_cooldown_sec is not None
+                        or self.config.ssd_prefetch_dedup_ttl_sec is not None
+                    )
+                    ret_code = None
+                    if use_config_dict:
+                        setup_dict = {
+                            "local_hostname": client_hostname,
+                            "metadata_server": self.config.metadata_server,
+                            "global_segment_size": per_rank_global_segment_size,
+                            "local_buffer_size": self.config.local_buffer_size,
+                            "protocol": self.config.protocol,
+                            "rdma_devices": device_name,
+                            "master_server_addr": self.config.master_server_address,
+                            "enable_ssd_offload": self.config.enable_ssd_offload,
+                            "tenant_id": self.config.tenant_id,
+                            "enable_ssd_prefetch": self.config.enable_ssd_prefetch,
+                        }
+                        if "ssd_offload_path" in setup_kwargs:
+                            setup_dict["ssd_offload_path"] = setup_kwargs[
+                                "ssd_offload_path"
+                            ]
+                        if self.config.ssd_prefetch_cooldown_sec is not None:
+                            setup_dict["ssd_prefetch_cooldown_sec"] = (
+                                self.config.ssd_prefetch_cooldown_sec
+                            )
+                        if self.config.ssd_prefetch_dedup_ttl_sec is not None:
+                            setup_dict["ssd_prefetch_dedup_ttl_sec"] = (
+                                self.config.ssd_prefetch_dedup_ttl_sec
+                            )
+                        try:
+                            ret_code = self.store.setup(setup_dict)
+                            ssd_prefetch_enabled = self.config.enable_ssd_prefetch
+                        except TypeError:
+                            logger.warning(
+                                "The installed Mooncake version does not support "
+                                "dict-based setup() for SSD prefetch; falling back "
+                                "to positional setup()."
+                            )
+
+                    while ret_code is None:
                         try:
                             ret_code = self.store.setup(
                                 client_hostname,
@@ -811,6 +949,8 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                 raise RuntimeError(
                     f"Failed to setup Mooncake store, error code: {ret_code}"
                 )
+            if not ssd_prefetch_enabled:
+                self._prefetch_exist_options = None
             logger.info("Mooncake store setup successfully.")
 
             self.local_rank = storage_config.tp_rank
@@ -1338,15 +1478,17 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         pool_transfers: Optional[List[PoolTransfer]] = None,
         extra_info: Optional[HiCacheStorageExtraInfo] = None,
         probe: bool = True,
+        prefetch_to_memory: bool = False,
     ) -> PoolTransferResult:
         probe = probe and hasattr(self.store, "batch_probe_key")
         if self.mem_pool_host.kv_buffer is None:
             # Logical anchor: no physical KV object exists in Mooncake, so the
             # usable prefix is determined entirely by required sidecar objects.
             kv_pages = len(keys)
+        elif prefetch_to_memory:
+            kv_pages = self.batch_exists(keys, extra_info, prefetch_to_memory=True)
         else:
             kv_pages = self.batch_exists(keys, extra_info)
-
         hit_count: dict = {PoolName.KV: kv_pages} if kv_pages else {}
         # Start from every KV prefix and let each pool remove the stop points it
         # cannot serve. Collect the whole set, not just its maximum: a
@@ -1370,7 +1512,11 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
 
         with self.request_context(**self._request_context_from_extra_info(extra_info)):
             all_exists = self._batch_exist_pool_pages(
-                all_component_keys, prepared, kv_pages, probe
+                all_component_keys,
+                prepared,
+                kv_pages,
+                probe,
+                prefetch_to_memory=prefetch_to_memory,
             )
         for transfer, key_multiplier, start, end in prepared:
             if not restorable:
@@ -1437,11 +1583,17 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                 with self.request_context(
                     **self._request_context_from_extra_info(extra_info)
                 ):
-                    leased = self._batch_exist(window)
+                    leased = self._call_batch_exist(
+                        window, prefetch_to_memory=prefetch_to_memory
+                    )
                 # Evicted since the probe: look up again, leasing every page.
                 if any(r != 1 for r in leased):
                     return self.batch_exists_v2(
-                        keys, pool_transfers, extra_info, probe=False
+                        keys,
+                        pool_transfers,
+                        extra_info,
+                        probe=False,
+                        prefetch_to_memory=prefetch_to_memory,
                     )
         return PoolTransferResult(final_pages, hit_count, restorable)
 
@@ -1989,7 +2141,10 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         return exist_result[0] == 1
 
     def batch_exists(
-        self, keys, extra_info: Optional[HiCacheStorageExtraInfo] = None
+        self,
+        keys,
+        extra_info: Optional[HiCacheStorageExtraInfo] = None,
+        prefetch_to_memory: bool = False,
     ) -> int:
         # Apply config prefix if available.
         keys = self._tag_keys(keys)
@@ -2016,7 +2171,9 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                 key_multiplier = 2
 
         with self.request_context(**self._request_context_from_extra_info(extra_info)):
-            exist_result = self._batch_exist(query_keys)
+            exist_result = self._call_batch_exist(
+                query_keys, prefetch_to_memory=prefetch_to_memory
+            )
         for i in range(len(query_keys)):
             if exist_result[i] != 1:
                 return i // key_multiplier
@@ -2072,14 +2229,37 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             )
         return self.store.batch_get_into(key_strs, buffer_ptrs, buffer_sizes)
 
-    def _batch_exist(self, key_strs: List[str]) -> List[int]:
+    def _call_batch_exist(
+        self, key_strs: List[str], *, prefetch_to_memory: bool = False
+    ) -> List[int]:
+        if prefetch_to_memory:
+            return self._batch_exist(key_strs, prefetch_to_memory=True)
+        return self._batch_exist(key_strs)
+
+    def _batch_exist(
+        self, key_strs: List[str], prefetch_to_memory: bool = False
+    ) -> List[int]:
+        if prefetch_to_memory and self._prefetch_exist_options is not None:
+            try:
+                return self.store.batch_is_exist(key_strs, self._prefetch_exist_options)
+            except TypeError:
+                self._prefetch_exist_options = None
         return self.store.batch_is_exist(key_strs)
 
     def _batch_exist_pool_pages(
-        self, keys: List[str], prepared: list, kv_pages: int, probe: bool
+        self,
+        keys: List[str],
+        prepared: list,
+        kv_pages: int,
+        probe: bool,
+        prefetch_to_memory: bool = False,
     ) -> List[int]:
         if not keys or not probe:
-            return self._batch_exist(keys) if keys else []
+            return (
+                self._call_batch_exist(keys, prefetch_to_memory=prefetch_to_memory)
+                if keys
+                else []
+            )
         exists = [0] * len(keys)
         leased = []
         for transfer, key_multiplier, start, end in prepared:
@@ -2090,10 +2270,48 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             else:
                 leased.extend(range(start, end))
         if leased:
-            results = self._batch_exist([keys[i] for i in leased])
+            results = self._call_batch_exist(
+                [keys[i] for i in leased], prefetch_to_memory=prefetch_to_memory
+            )
             for i, result in zip(leased, results):
                 exists[i] = result
         return exists
+
+    def _is_complete_memory_replica(self, desc: Any) -> bool:
+        if not desc.is_memory_replica():
+            return False
+        if self._replica_complete_status is None:
+            return True
+        return desc.status == self._replica_complete_status
+
+    def filter_pending_memory_keys(self, key_strs: List[str]) -> List[str]:
+        """Return the subset of ``key_strs`` still waiting on DRAM promotion."""
+        if not key_strs or self.store is None or self._prefetch_exist_options is None:
+            return []
+        try:
+            replica_map = self.store.batch_get_replica_desc(key_strs)
+        except AttributeError:
+            return []
+        except Exception:
+            logger.warning(
+                "Mooncake replica status query failed during prefetch poll",
+                exc_info=True,
+            )
+            return []
+        if not replica_map:
+            return []
+        pending: List[str] = []
+        terminal = self._replica_terminal_statuses
+        for key in key_strs:
+            replicas = replica_map.get(key)
+            if not replicas:
+                continue
+            if any(self._is_complete_memory_replica(r) for r in replicas):
+                continue
+            if terminal and all(r.status in terminal for r in replicas):
+                continue
+            pending.append(key)
+        return pending
 
     def get_stats(self):
         storage_metrics = StorageMetrics()

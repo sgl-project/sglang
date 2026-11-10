@@ -4,14 +4,26 @@ import threading
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor, TimeoutError, wait
+from types import SimpleNamespace
 from unittest.mock import patch
 
-from sglang.srt.mem_cache.hicache_storage import PoolName, PoolTransfer
+from sglang.srt.mem_cache.hicache_storage import (
+    PoolHitPolicy,
+    PoolName,
+    PoolTransfer,
+    PoolTransferResult,
+)
+from sglang.srt.mem_cache.hybrid_cache.linker_pool_assembler import (
+    DevicePoolEntry,
+    DevicePoolGroup,
+)
 from sglang.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker import (
     MooncakeDirectLinker,
 )
+from sglang.srt.mem_cache.storage.mooncake_store.mooncake_store import MooncakeStore
 from sglang.srt.mem_cache.unified_cache.unified_cache_linker import (
     LayerWiseLoadCounter,
+    PrefetchStatus,
     TransferReady,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -401,6 +413,254 @@ class TestLoadFence(CustomTestCase):
                     self.assertEqual(events, ["indices"] + ["build"] * 3)
                     self.assertEqual(store.calls, [])
                     self.assertEqual(linker.layer_done_counter.order, [])
+
+
+class _FakeReplicaDesc:
+    def __init__(self, *, memory: bool, status: int = 3):
+        self._memory = memory
+        self.status = status
+
+    def is_memory_replica(self) -> bool:
+        return self._memory
+
+
+class TestMooncakeStoreMemoryPrefetch(CustomTestCase):
+    COMPLETE = 3
+    PROCESSING = 2
+    FAILED = 5
+
+    def _make_linker_with_storage(
+        self,
+        replicas_by_key,
+        *,
+        exist_options_cls=None,
+        with_probe: bool = False,
+        missing_keys=(),
+    ):
+        import torch
+
+        missing = set(missing_keys)
+        calls = {"exist": [], "probe": [], "replicas": []}
+
+        class _StoreClient:
+            def batch_is_exist(self, keys, *args):
+                calls["exist"].append((list(keys), args))
+                return [0 if k in missing else 1 for k in keys]
+
+            def batch_get_replica_desc(self, keys):
+                calls["replicas"].append(list(keys))
+                return {k: replicas_by_key[k] for k in keys if k in replicas_by_key}
+
+        if with_probe:
+
+            class _ProbingStoreClient(_StoreClient):
+                def batch_probe_key(self, keys):
+                    calls["probe"].append(list(keys))
+                    return [0 if k in missing else 1 for k in keys]
+
+            client = _ProbingStoreClient()
+        else:
+            client = _StoreClient()
+
+        storage = MooncakeStore.__new__(MooncakeStore)
+        storage.store = client
+        storage.config_prefix = "model"
+        storage.unified_suffixes = None
+        storage.mla_suffix = "tp0_cp0_pp0"
+        storage.mha_suffix = "tp0_cp0_pp0"
+        storage._replica_complete_status = self.COMPLETE
+        storage._replica_terminal_statuses = (self.FAILED,)
+        if exist_options_cls is not None:
+            opts = exist_options_cls()
+            opts.prefetch_to_memory = True
+            storage._prefetch_exist_options = opts
+
+        kv_pool = DevicePoolEntry(
+            name=PoolName.KV,
+            indices_from_pool=PoolName.KV,
+            device_pool=None,
+            components=[[torch.zeros((8, 4), dtype=torch.uint8)]],
+            layer_mapping={0: 0},
+            page_size=1,
+            rows_are_pages=False,
+        )
+        swa_pool = DevicePoolEntry(
+            name=PoolName.SWA,
+            indices_from_pool=PoolName.SWA,
+            device_pool=None,
+            components=[[torch.zeros((8, 4), dtype=torch.uint8)]],
+            layer_mapping={0: 0},
+            page_size=1,
+            rows_are_pages=False,
+        )
+        pool_group = DevicePoolGroup([kv_pool, swa_pool], num_layers=1, page_size=1)
+        storage.mem_pool_host = pool_group
+        storage.registered_pools = pool_group.entry_map
+
+        linker = MooncakeDirectLinker.__new__(MooncakeDirectLinker)
+        linker.load_mode = "layer_wise"
+        linker.pool_group = pool_group
+        linker.pools = pool_group.entry_map
+        linker.storage = storage
+        linker.pending_loads = {}
+        linker.pending_prefetches = {}
+        linker.broadcast_loads = {}
+        linker.stats = {"lookup": 0, "load": 0, "offload": 0}
+        return linker, calls
+
+    def test_lookup_prefetch_passes_exist_options_and_prunes_promoted_keys(self):
+        """Subsequent readiness polls must query only keys not yet in COMPLETE MEMORY."""
+
+        class _ExistOptions:
+            def __init__(self):
+                self.prefetch_to_memory = False
+
+        k0 = "model_p0_tp0_cp0_pp0_k"
+        k1 = "model_p1_tp0_cp0_pp0_k"
+        k2 = "model_p2_tp0_cp0_pp0_k"
+        s0 = "model_p0_tp0_cp0_pp0_swa"
+        s1 = "model_p1_tp0_cp0_pp0_swa"
+        s2 = "model_p2_tp0_cp0_pp0_swa"
+        transfers = [
+            PoolTransfer(name=PoolName.KV, keys=["p0", "p1", "p2"]),
+            PoolTransfer(
+                name=PoolName.SWA,
+                keys=["p2"],
+                hit_policy=PoolHitPolicy.TRAILING_PAGES,
+            ),
+        ]
+        for with_probe in (False, True):
+            with self.subTest(with_probe=with_probe):
+                replicas = {
+                    k0: [_FakeReplicaDesc(memory=True, status=self.COMPLETE)],
+                    k1: [
+                        _FakeReplicaDesc(memory=False, status=self.COMPLETE),
+                        _FakeReplicaDesc(memory=True, status=self.PROCESSING),
+                    ],
+                    k2: [_FakeReplicaDesc(memory=False, status=self.COMPLETE)],
+                    s1: [_FakeReplicaDesc(memory=True, status=self.COMPLETE)],
+                    s2: [_FakeReplicaDesc(memory=False, status=self.COMPLETE)],
+                }
+                linker, calls = self._make_linker_with_storage(
+                    replicas,
+                    exist_options_cls=_ExistOptions,
+                    with_probe=with_probe,
+                    missing_keys={k2, s2},
+                )
+                # Restrict restorable boundary to 2 pages so p2 keys are not tracked,
+                # and trailing SWA window of 1 page selects only p1 (s1), not p0.
+                restorable = linker.lookup("r1", transfers, prefetch=True)
+
+                self.assertEqual(restorable, [1, 2])
+                if with_probe:
+                    # #53586: probe SWA without leasing/promoting s0, then promote [s1].
+                    self.assertEqual(calls["probe"], [[s0, s1, s2]])
+                    self.assertEqual(len(calls["exist"]), 2)
+                    self.assertEqual(calls["exist"][0][0], [k0, k1, k2])
+                    self.assertEqual(calls["exist"][1][0], [s1])
+                    for _, exist_args in calls["exist"]:
+                        self.assertEqual(len(exist_args), 1)
+                        self.assertTrue(exist_args[0].prefetch_to_memory)
+                else:
+                    self.assertEqual(len(calls["exist"]), 1)
+                    _, exist_args = calls["exist"][0]
+                    self.assertEqual(len(exist_args), 1)
+                    self.assertTrue(exist_args[0].prefetch_to_memory)
+                # Tracked keys at 2-page boundary: KV [k0, k1] + trailing SWA [s1].
+                self.assertEqual(linker.pending_prefetches["r1"], [k0, k1, s1])
+
+                # Poll 1: k0 and s1 are COMPLETE MEMORY -> pruned; k1 is PROCESSING -> kept.
+                self.assertEqual(linker.prefetch_status("r1"), PrefetchStatus.PENDING)
+                self.assertEqual(calls["replicas"][-1], [k0, k1, s1])
+                self.assertEqual(linker.pending_prefetches["r1"], [k1])
+
+                # Poll 2: queries ONLY k1; once k1 becomes COMPLETE MEMORY, rid retires.
+                replicas[k1] = [_FakeReplicaDesc(memory=True, status=self.COMPLETE)]
+                self.assertEqual(linker.prefetch_status("r1"), PrefetchStatus.READY)
+                self.assertEqual(calls["replicas"][-1], [k1])
+                self.assertNotIn("r1", linker.pending_prefetches)
+
+                # Non-prefetch lookup does not pass ExistOptions or record pending_prefetches.
+                linker.lookup("r2", transfers, prefetch=False)
+                self.assertEqual(calls["exist"][-1][1], ())
+                self.assertNotIn("r2", linker.pending_prefetches)
+
+    def test_disk_hits_are_ready_without_native_prefetch(self):
+        """Disk-only hits must admit immediately when native SSD prefetch is inactive."""
+        key = "model_p0_tp0_cp0_pp0_k"
+        transfers = [
+            PoolTransfer(name=PoolName.KV, keys=["p0"]),
+            PoolTransfer(name=PoolName.SWA, keys=["p0"]),
+        ]
+
+        # Case 1: _prefetch_exist_options disabled by MooncakeStore.__init__ (enable_ssd_prefetch=False).
+        linker, calls = self._make_linker_with_storage(
+            {key: [_FakeReplicaDesc(memory=False, status=self.COMPLETE)]}
+        )
+        self.assertEqual(linker.lookup("disk", transfers, prefetch=True), [1])
+        self.assertEqual(linker.prefetch_status("disk"), PrefetchStatus.READY)
+        self.assertEqual(linker.pending_prefetches, {})
+        self.assertEqual(calls["exist"][0][1], ())
+        self.assertEqual(calls["replicas"], [])
+
+        # Case 2: runtime TypeError fallback when 1-arg batch_is_exist rejects ExistOptions.
+        linker_fb, calls_fb = self._make_linker_with_storage(
+            {key: [_FakeReplicaDesc(memory=False, status=self.COMPLETE)]},
+            exist_options_cls=SimpleNamespace,
+        )
+        orig_exist = linker_fb.storage.store.batch_is_exist
+
+        def one_arg_only(keys):
+            return orig_exist(keys)
+
+        linker_fb.storage.store.batch_is_exist = one_arg_only
+        self.assertEqual(linker_fb.lookup("disk-fb", transfers, prefetch=True), [1])
+        self.assertIsNone(linker_fb.storage._prefetch_exist_options)
+        self.assertEqual(linker_fb.prefetch_status("disk-fb"), PrefetchStatus.READY)
+        self.assertEqual(linker_fb.pending_prefetches, {})
+        self.assertEqual(calls_fb["replicas"], [])
+
+    def test_evicted_or_failed_replicas_do_not_block_and_lifecycle_cleans_up(self):
+        """Evicted or terminal-failed keys must report READY instead of stalling admission."""
+        k0 = "model_p0_tp0_cp0_pp0_k"
+        k1 = "model_p1_tp0_cp0_pp0_k"
+        replicas = {
+            k0: [],
+            k1: [_FakeReplicaDesc(memory=False, status=self.FAILED)],
+        }
+        linker, _ = self._make_linker_with_storage(
+            replicas, exist_options_cls=SimpleNamespace
+        )
+        linker.storage.batch_exists_v2 = (
+            lambda keys, expanded, prefetch_to_memory=False: PoolTransferResult(
+                2, {PoolName.KV: 2}, [1, 2]
+            )
+        )
+        transfers = [
+            PoolTransfer(name=PoolName.KV, keys=["p0", "p1"]),
+            PoolTransfer(
+                name=PoolName.SWA, keys=["p1"], hit_policy=PoolHitPolicy.TRAILING_PAGES
+            ),
+        ]
+        linker.lookup("missing", transfers, prefetch=True)
+        self.assertEqual(linker.prefetch_status("missing"), PrefetchStatus.READY)
+        self.assertEqual(linker.pending_prefetches, {})
+
+        # Active pending key is cleared by load(), cancel_prefetch(), and reset().
+        replicas[k0] = [_FakeReplicaDesc(memory=False, status=self.COMPLETE)]
+        linker.lookup("load-rid", transfers, prefetch=True)
+        self.assertEqual(linker.prefetch_status("load-rid"), PrefetchStatus.PENDING)
+        self.assertTrue(
+            linker.load(
+                "load-rid",
+                [PoolTransfer(name=PoolName.KV, keys=["p0"], device_indices=None)],
+            )
+        )
+        self.assertNotIn("load-rid", linker.pending_prefetches)
+
+        linker.lookup("cancel-rid", transfers, prefetch=True)
+        linker.cancel_prefetch("cancel-rid")
+        self.assertEqual(linker.prefetch_status("cancel-rid"), PrefetchStatus.READY)
 
 
 if __name__ == "__main__":
