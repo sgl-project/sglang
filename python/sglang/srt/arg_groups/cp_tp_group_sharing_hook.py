@@ -55,15 +55,30 @@ def resolve_cp_tp_group_sharing(server_args: Any, model: Any) -> None:
             "CP-TP group sharing requires --attn-cp-size == --tp-size, got "
             f"attn_cp_size={view.attn_cp_size}, tp_size={cfg.tp_size}."
         )
+    is_glm5_next = arch == "Glm5NextForConditionalGeneration"
     strategy = "interleave" if arch in _INTERLEAVE_MODELS else "zigzag"
-    if cfg.cp_strategy != strategy:
+    # Default Flash path stays interleave. Zigzag is an experimental DSA/KCP
+    # path (vLLM #59303/#59304 style): Glm5Next opts in with --cp-strategy
+    # zigzag; other models keep the fixed strategy rule.
+    if is_glm5_next:
+        if cfg.cp_strategy not in ("interleave", "zigzag"):
+            raise ValueError(
+                "CP-TP group sharing for Glm5Next requires --cp-strategy "
+                f"interleave|zigzag, got {cfg.cp_strategy!r}."
+            )
+    elif cfg.cp_strategy != strategy:
         raise ValueError(f"CP-TP group sharing requires --cp-strategy {strategy}.")
 
     # This hook runs before speculative defaults and NEXTN alias resolution.
     # Native MTP keeps the target's CP/TP placement. DFLASH consumes the
     # target's gathered hidden states and runs its draft with ordinary TP.
     # Both integrated and PD prefill consume the CP-gathered target states.
+    # Zigzag DSA/KCP first cut rejects speculative decoding (same as vLLM draft).
     if cfg.speculative_algorithm is not None:
+        if cfg.cp_strategy == "zigzag":
+            raise ValueError(
+                "Glm5Next zigzag Prefill-CP does not support speculative decoding yet."
+            )
         if arch == "KimiK31ForConditionalGeneration":
             if cfg.speculative_algorithm.upper() != "DFLASH":
                 raise ValueError(

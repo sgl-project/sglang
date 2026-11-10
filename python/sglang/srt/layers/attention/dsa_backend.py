@@ -1836,7 +1836,9 @@ class DeepseekSparseAttnBackend(
 
             if can_dsa_prefill_cp_interleave(forward_batch):
                 strategy = get_cp_strategy()
-                seqlens_expanded = strategy.shard_local_tokens(seqlens_expanded)
+                seqlens_expanded = strategy.shard_local_tokens(
+                    seqlens_expanded, forward_batch
+                )
                 extend_seq_lens_cpu, extend_seq_lens, bs_idx_cpu, bs_idx = (
                     strategy.shard_per_request(extend_seq_lens_cpu, extend_seq_lens)
                 )
@@ -2212,10 +2214,12 @@ class DeepseekSparseAttnBackend(
         token_to_batch_idx = torch.cat(token_to_batch_idx, dim=0)
         if bs_idx is not None:
             assert can_dsa_prefill_cp_interleave(forward_batch)
-            split_per_token = get_cp_strategy().shard_local_tokens
-            ks = split_per_token(ks)
-            ke = split_per_token(ke)
-            token_to_batch_idx = split_per_token(token_to_batch_idx)
+            strategy = get_cp_strategy()
+            ks = strategy.shard_local_tokens(ks, forward_batch)
+            ke = strategy.shard_local_tokens(ke, forward_batch)
+            token_to_batch_idx = strategy.shard_local_tokens(
+                token_to_batch_idx, forward_batch
+            )
         return (ks, ke), token_to_batch_idx, ks_cpu
 
     def init_cuda_graph_state(self, max_bs: int, max_num_tokens: int):
