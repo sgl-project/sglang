@@ -104,7 +104,7 @@ from sglang.srt.layers.attention.dsa.prims_ts import (
     check_prims_ts_sparse_mla_support,
 )
 from sglang.srt.layers.attention.dsa.utils import (
-    can_dsa_prefill_cp_interleave,
+    can_dsa_prefill_cp_sharded,
     compute_dsa_seqlens,
     dsa_cache_seqlens_may_be_padded,
     dsa_use_prefill_cp,
@@ -1834,7 +1834,7 @@ class DeepseekSparseAttnBackend(
                 )
                 kpool_inputs.full_seqlens_expanded = seqlens_expanded
 
-            if can_dsa_prefill_cp_interleave(forward_batch):
+            if can_dsa_prefill_cp_sharded(forward_batch):
                 strategy = get_cp_strategy()
                 seqlens_expanded = strategy.shard_local_tokens(
                     seqlens_expanded, forward_batch
@@ -2213,7 +2213,7 @@ class DeepseekSparseAttnBackend(
         ke = torch.cat(ke_list, dim=0)
         token_to_batch_idx = torch.cat(token_to_batch_idx, dim=0)
         if bs_idx is not None:
-            assert can_dsa_prefill_cp_interleave(forward_batch)
+            assert can_dsa_prefill_cp_sharded(forward_batch)
             strategy = get_cp_strategy()
             ks = strategy.shard_local_tokens(ks, forward_batch)
             ke = strategy.shard_local_tokens(ke, forward_batch)
