@@ -291,8 +291,9 @@ class Memory(msgspec.Struct):
             help=(
                 "JSON configuration for the selected linker backend. Common "
                 "options include load_mode (layer_wise or prefetch) and "
-                "prefetch_policy (best_effort, wait_complete, or timeout). "
-                "Defaults are layer_wise and timeout. Prefetch lookup is synchronous "
+                "prefetch_policy (best_effort, wait_complete, or timeout; "
+                "defaults to --hicache-storage-prefetch-policy). load_mode "
+                "defaults to layer_wise. Prefetch lookup is synchronous "
                 "by default. Set prefetch_async_lookup to true to enable asynchronous "
                 "lookup in prefetch mode. Built-in backends accept storage options "
                 "directly. The dynamic backend "
