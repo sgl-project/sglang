@@ -476,6 +476,12 @@ class GPTQXPUConfig(GPTQConfig):
     def get_supported_act_dtypes(cls) -> List[torch.dtype]:
         return [torch.half, torch.bfloat16]
 
+    @classmethod
+    def from_config(cls, config: Dict[str, Any]) -> GPTQXPUConfig:
+        quant_config = super().from_config(config)
+        quant_config.is_sym = cls.get_from_keys_or(config, ["sym"], default=False)
+        return quant_config
+
     def get_quant_method(
         self, layer: torch.nn.Module, prefix: str
     ) -> Optional[QuantizeMethodBase]:

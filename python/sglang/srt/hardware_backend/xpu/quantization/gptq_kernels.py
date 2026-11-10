@@ -6,6 +6,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Optional
 
 import torch
+import torch.nn.functional as F
 
 from sglang.srt.hardware_backend.xpu.quantization.int4pack_utils import (
     SUPPORTED_GROUP_SIZES,
@@ -24,8 +25,52 @@ class GPTQXPULinearKernel:
     def __init__(self, quant_config: Optional[QuantizationConfig] = None):
         self.quant_config = quant_config
         self.use_v2_format = getattr(quant_config, "checkpoint_format", "") == "gptq_v2"
+        self.is_sym = quant_config.is_sym
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        weight_bits = self.quant_config.weight_bits
+        if weight_bits == 4:
+            self._process_int4pack(layer)
+        elif 32 % weight_bits == 0:
+            self._process_dequant(layer, weight_bits=weight_bits)
+        else:
+            raise ValueError(
+                f"GPTQ on XPU supports 2/4/8-bit weights, got {weight_bits}-bit."
+            )
+
+    def _zero_points(self, qzeros: torch.Tensor, weight_bits: int) -> torch.Tensor:
+        """``[K // gs, N // pf]`` packed qzeros -> ``[K // gs, N]`` int32 zero-points."""
+        num_groups = qzeros.shape[0]
+        n = qzeros.shape[1] * (32 // weight_bits)
+        if self.is_sym:
+            # Symmetric zero is 2^(bits - 1) by construction. Ignore stored qzeros
+            # as Marlin does; GPTQModel 8-bit sym checkpoints can store bad ones.
+            return torch.full(
+                (num_groups, n),
+                1 << (weight_bits - 1),
+                dtype=torch.int32,
+                device=qzeros.device,
+            )
+        zp = unpack_gptq_qzeros(qzeros, bits=weight_bits).to(torch.int32)
+        # GPTQ v1 stores zero - 1.
+        return zp if self.use_v2_format else zp + 1
+
+    def _process_dequant(self, layer: torch.nn.Module, weight_bits: int) -> None:
+        # The XPU int4pack op is 4-bit only and _weight_int8pack_mm has no
+        # group scales/zeros, so other bit widths run as a dense weight.
+        scales = layer.scales.data  # [K // gs, N]
+        codes = unpack_gptq_qweight(layer.qweight.data, bits=weight_bits)  # [K, N]
+        zp = self._zero_points(layer.qzeros.data, weight_bits=weight_bits)
+        g_idx = layer.g_idx.data.to(torch.int64)  # [K], also covers desc_act
+        weight = (codes - zp[g_idx]).to(scales.dtype) * scales[g_idx]  # [K, N]
+
+        replace_parameter(layer, "qweight", weight.t().contiguous())  # [N, K]
+        del layer.qzeros
+        del layer.scales
+        del layer.g_idx
+        layer.xpu_dense = True
+
+    def _process_int4pack(self, layer: torch.nn.Module) -> None:
         group_size = self.quant_config.group_size
         if group_size not in SUPPORTED_GROUP_SIZES:
             raise ValueError(
@@ -42,10 +87,7 @@ class GPTQXPULinearKernel:
         codes = unpack_gptq_qweight(qweight)  # [K, N]
         k, n = codes.shape
 
-        # qzeros -> [K // gs, N] effective zero-points (v1 is off-by-one).
-        zp = unpack_gptq_qzeros(qzeros).to(torch.int32)  # [num_groups, N]
-        if not self.use_v2_format:
-            zp = zp + 1
+        zp = self._zero_points(qzeros, weight_bits=4)  # [num_groups, N]
 
         act_perm = None
         if desc_act:
@@ -112,6 +154,7 @@ class GPTQXPULinearKernel:
 
         layer.xpu_out_features = n
         layer.xpu_group_size = group_size
+        layer.xpu_dense = False
 
     def apply(
         self,
@@ -119,6 +162,8 @@ class GPTQXPULinearKernel:
         x: torch.Tensor,
         bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        if layer.xpu_dense:
+            return F.linear(x, layer.qweight, bias)
         act_perm = getattr(layer, "xpu_act_perm", None)
         if act_perm is not None:
             x = x.index_select(-1, act_perm)
