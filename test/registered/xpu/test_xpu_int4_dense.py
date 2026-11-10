@@ -38,23 +38,25 @@ def _awq_pack(codes: torch.Tensor) -> torch.Tensor:
     return packed
 
 
-def _gptq_pack_qweight(codes: torch.Tensor) -> torch.Tensor:
-    """``[K, N]`` codes -> ``[K // 8, N]`` int32 (packed sequentially along K)."""
+def _gptq_pack_qweight(codes: torch.Tensor, bits: int = 4) -> torch.Tensor:
+    """``[K, N]`` codes -> ``[K // pf, N]`` int32 (packed sequentially along K)."""
+    pf = 32 // bits
     k, n = codes.shape
-    codes = codes.reshape(k // 8, 8, n)
-    packed = torch.zeros(k // 8, n, dtype=torch.int32, device=codes.device)
-    for i in range(8):
-        packed |= codes[:, i, :].to(torch.int32) << (4 * i)
+    codes = codes.reshape(k // pf, pf, n)
+    packed = torch.zeros(k // pf, n, dtype=torch.int32, device=codes.device)
+    for i in range(pf):
+        packed |= codes[:, i, :].to(torch.int32) << (bits * i)
     return packed
 
 
-def _gptq_pack_qzeros(zc: torch.Tensor) -> torch.Tensor:
-    """``[ng, N]`` codes -> ``[ng, N // 8]`` int32 (packed sequentially along N)."""
+def _gptq_pack_qzeros(zc: torch.Tensor, bits: int = 4) -> torch.Tensor:
+    """``[ng, N]`` codes -> ``[ng, N // pf]`` int32 (packed sequentially along N)."""
+    pf = 32 // bits
     ng, n = zc.shape
-    zc = zc.reshape(ng, n // 8, 8)
-    packed = torch.zeros(ng, n // 8, dtype=torch.int32, device=zc.device)
-    for j in range(8):
-        packed |= zc[:, :, j].to(torch.int32) << (4 * j)
+    zc = zc.reshape(ng, n // pf, pf)
+    packed = torch.zeros(ng, n // pf, dtype=torch.int32, device=zc.device)
+    for j in range(pf):
+        packed |= zc[:, :, j].to(torch.int32) << (bits * j)
     return packed
 
 
@@ -94,14 +96,17 @@ def _awq_config(group_size: int):
     return cfg
 
 
-def _gptq_config(group_size: int, desc_act: bool, fmt: str):
+def _gptq_config(
+    group_size: int, desc_act: bool, fmt: str, bits: int = 4, sym: bool = False
+):
     from sglang.srt.layers.quantization.gptq import GPTQXPUConfig
 
     cfg = GPTQXPUConfig.__new__(GPTQXPUConfig)
     cfg.group_size = group_size
     cfg.desc_act = desc_act
     cfg.checkpoint_format = fmt
-    cfg.weight_bits = 4
+    cfg.weight_bits = bits
+    cfg.is_sym = sym
     cfg.lm_head_quantized = False
     cfg.dynamic = {}
     return cfg
@@ -165,15 +170,44 @@ class TestXPUInt4DenseKernel(CustomTestCase):
                             ):
                                 self._run_gptq(m, k, n, gs, dtype, desc_act, fmt)
 
-    def _run_gptq(self, m, k, n, gs, dtype, desc_act, fmt, tp_size=1):
+    def test_gptq_non_int4_numeric(self):
+        """Mixed-bit GPTQModel ``dynamic`` checkpoints put 8-bit layers on the XPU
+        path; they must not be unpacked as 4-bit (crashed with a qZeros shape error).
+        """
+        for bits in (2, 8):
+            for desc_act in (False, True):
+                for k, n, gs in SHAPES:
+                    with self.subTest(bits=bits, desc_act=desc_act, K=k, N=n, gs=gs):
+                        self._run_gptq(
+                            8, k, n, gs, torch.bfloat16, desc_act, "", bits=bits
+                        )
+
+    def test_gptq_sym_ignores_stored_qzeros(self):
+        """Symmetric GPTQ uses the implied zero 2^(bits - 1), as Marlin does; the
+        stored qzeros of GPTQModel 8-bit sym checkpoints can be wrong (0x6f bytes).
+        """
+        for bits in (4, 8):
+            with self.subTest(bits=bits):
+                self._run_gptq(
+                    8, 256, 128, 32, torch.bfloat16, False, "", bits=bits, sym=True
+                )
+
+    def _run_gptq(
+        self, m, k, n, gs, dtype, desc_act, fmt, tp_size=1, bits=4, sym=False
+    ):
         from sglang.srt.hardware_backend.xpu.quantization.gptq_kernels import (
             GPTQXPULinearKernel,
         )
 
         torch.manual_seed(0)
         ng = k // gs
-        qnat = torch.randint(0, 16, (k, n), device=DEV)
-        zc = torch.randint(0, 14, (ng, n), device=DEV)  # room for v1 +1
+        maxq = (1 << bits) - 1
+        qnat = torch.randint(0, maxq + 1, (k, n), device=DEV)
+        if sym:
+            # Stored zeros are garbage; only the implied zero may be used.
+            zc = torch.full((ng, n), 0x6F & maxq, device=DEV)
+        else:
+            zc = torch.randint(0, maxq - 1, (ng, n), device=DEV)  # room for v1 +1
         scales = torch.rand(ng, n, device=DEV, dtype=dtype) * 0.05 + 0.005
 
         if desc_act:
@@ -182,20 +216,25 @@ class TestXPUInt4DenseKernel(CustomTestCase):
         else:
             g_idx = (torch.arange(k, device=DEV) // gs).to(torch.int32)
 
-        zp_eff = zc + (0 if fmt == "gptq_v2" else 1)
+        if sym:
+            zp_eff = torch.full_like(zc, 1 << (bits - 1))
+        else:
+            zp_eff = zc + (0 if fmt == "gptq_v2" else 1)
         w_true = (qnat.to(dtype) - zp_eff[g_idx].to(dtype)) * scales[g_idx]
         x = torch.randn(m, k, device=DEV, dtype=dtype)
         ref = x @ w_true
 
         layer = _make_layer()
         layer.qweight = torch.nn.Parameter(
-            _gptq_pack_qweight(qnat), requires_grad=False
+            _gptq_pack_qweight(qnat, bits), requires_grad=False
         )
-        layer.qzeros = torch.nn.Parameter(_gptq_pack_qzeros(zc), requires_grad=False)
+        layer.qzeros = torch.nn.Parameter(
+            _gptq_pack_qzeros(zc, bits), requires_grad=False
+        )
         layer.scales = torch.nn.Parameter(scales, requires_grad=False)
         layer.g_idx = torch.nn.Parameter(g_idx, requires_grad=False)
 
-        kernel = GPTQXPULinearKernel(_gptq_config(gs, desc_act, fmt))
+        kernel = GPTQXPULinearKernel(_gptq_config(gs, desc_act, fmt, bits, sym))
         layer.tp_group = SimpleNamespace(world_size=tp_size)
         kernel.process_weights_after_loading(layer)
         out = kernel.apply(layer, x)
