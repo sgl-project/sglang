@@ -3517,6 +3517,41 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             for layer_id in (staging_slots.get("slot_layer_ids") or [])
         )
 
+        # G4 interop shim (decode side): a prefill built before sglang#47638 parses a
+        # 20-frame registration with no dst_aux_item_lens frame at index 6 and reads
+        # the state pointers there; the extra frame shifts every later field
+        # (dst_tp_rank would be parsed from the packed state pointers). With
+        # SGLANG_G4_PD_LEGACY_REGISTRATION=1 the frame is left out for such peers.
+        legacy_registration = (
+            os.environ.get("SGLANG_G4_PD_LEGACY_REGISTRATION", "0") == "1"
+        )
+        if legacy_registration and self.customized_info_enabled:
+            raise RuntimeError(
+                "SGLANG_G4_PD_LEGACY_REGISTRATION=1 cannot carry customized-info "
+                "aux item lengths; unset SGLANG_DISAGG_CUSTOMIZED_INFO_MAX_BYTES"
+            )
+        if legacy_registration and not getattr(self, "_g4_legacy_logged", False):
+            self._g4_legacy_logged = True
+            logger.info(
+                "G4 legacy PD registration: sending the pre-#47638 20-frame "
+                "KV-args registration (no dst_aux_item_lens frame)"
+            )
+        aux_item_lens_frame = (
+            []
+            if legacy_registration
+            else [
+                # Always sent, empty unless customized-info transfer is enabled.
+                (
+                    struct.pack(
+                        f"{len(self.kv_args.aux_item_lens)}Q",
+                        *self.kv_args.aux_item_lens,
+                    )
+                    if self.customized_info_enabled
+                    else b""
+                )
+            ]
+        )
+
         return [
             "None".encode("ascii"),
             self.local_ip.encode("ascii"),
@@ -3524,14 +3559,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             session_id.encode("ascii"),
             packed_kv_data_ptrs,
             packed_aux_data_ptrs,
-            # Always sent, empty unless customized-info transfer is enabled.
-            (
-                struct.pack(
-                    f"{len(self.kv_args.aux_item_lens)}Q", *self.kv_args.aux_item_lens
-                )
-                if self.customized_info_enabled
-                else b""
-            ),
+            *aux_item_lens_frame,
             packed_state_data_ptrs,
             dst_tp_rank,
             dst_attn_tp_size,
