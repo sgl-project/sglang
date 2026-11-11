@@ -1288,9 +1288,10 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         else:
             seqlens_32_2d = seqlens_32.contiguous().view(-1, 1)
         if _is_cuda:
+            sm_count = self.sm_count if use_cute_dsl else deep_gemm.get_num_sms()
             if schedule_metadata is None:
                 schedule_metadata = deep_gemm.get_paged_mqa_logits_metadata(
-                    seqlens_32_2d, blocksize, self.sm_count
+                    seqlens_32_2d, blocksize, sm_count
                 )
 
         assert len(kv_cache_fp8.shape) == 2
@@ -1317,7 +1318,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             batch_size, chunk_next_n = q.shape[:2]
             if batch_size == 0:
                 return torch.empty((0, max_len), dtype=torch.float32, device=q.device)
-            if batch_size <= self.sm_count:
+            if batch_size <= sm_count:
                 return deep_gemm.fp8_paged_mqa_logits(
                     q,
                     kv_cache,
@@ -1329,11 +1330,11 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                     clean_logits=clean_logits,
                 )
             logits_chunks = []
-            for start in range(0, batch_size, self.sm_count):
-                end = min(start + self.sm_count, batch_size)
+            for start in range(0, batch_size, sm_count):
+                end = min(start + sm_count, batch_size)
                 chunk_context_lens = context_lens[start:end]
                 chunk_schedule_metadata = deep_gemm.get_paged_mqa_logits_metadata(
-                    chunk_context_lens, blocksize, self.sm_count
+                    chunk_context_lens, blocksize, sm_count
                 )
                 logits_chunks.append(
                     deep_gemm.fp8_paged_mqa_logits(
