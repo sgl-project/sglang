@@ -598,6 +598,10 @@ async def benchmark(
         "errors": [output.error for output in outputs],
     }
 
+    if args.backend in ("sglang", "sglang-native"):
+        result_details["output_len_reported"] = [o.output_len_reported for o in outputs]
+        result_details["finish_reasons"] = [o.finish_reason for o in outputs]
+
     if args.cache_report:
         result_details["cached_tokens"] = [o.cached_tokens for o in outputs]
         result_details["cached_tokens_details"] = [

@@ -116,6 +116,7 @@ class RequestFuncOutput:
     # multi-turn replay is unchanged while fallback retokenization encodes
     # each segment independently.
     extra_generated_texts: List[str] = field(default_factory=list)
+    finish_reason: Optional[str] = None
 
     @staticmethod
     def init_new(request_func_input: RequestFuncInput):
@@ -986,6 +987,7 @@ async def async_request_sglang_generate(
                 url=api_url, json=payload, headers=headers
             ) as response:
                 if response.status == 200:
+                    saw_payload = False
                     async for payload_bytes in _stream_payloads(response):
                         latency = time.perf_counter() - st
                         if payload_bytes == b"[DONE]":
@@ -993,8 +995,20 @@ async def async_request_sglang_generate(
                         # Cumulative chunks make parsing O(n^2) per request on this
                         # single asyncio thread; meteorjson on raw bytes is ~2.2x cheaper.
                         data = meteorjson.loads(payload_bytes)
+                        if data.get("error") is not None:
+                            raise RuntimeError(f"Error in /generate: {data['error']}")
+                        saw_payload = True
 
                         _meta_info = data.get("meta_info") or {}
+                        finish = _meta_info.get("finish_reason")
+                        if finish is not None:
+                            output.finish_reason = (
+                                finish.get("type")
+                                if isinstance(finish, dict)
+                                else finish
+                            )
+                            if output.finish_reason == "abort":
+                                raise RuntimeError(f"Generation aborted: {finish}")
                         if _meta_info.get("spec_accept_length") is not None:
                             output.spec_accept_length = _meta_info["spec_accept_length"]
 
@@ -1016,6 +1030,9 @@ async def async_request_sglang_generate(
                                     num_tokens=completion_tokens - last_output_len
                                 )
                                 last_output_len = completion_tokens
+                        elif finish is not None:
+                            # An intermediate count cannot certify the final length.
+                            output.output_len_reported = False
 
                         if data.get("text"):
                             # Each chunk carries the whole text so far.
@@ -1023,6 +1040,8 @@ async def async_request_sglang_generate(
                             if completion_tokens is None:
                                 timer.record()
 
+                    if not saw_payload:
+                        raise RuntimeError("Empty /generate response")
                     output.generated_text = generated_text
                     output.success = True
                     output.latency = latency

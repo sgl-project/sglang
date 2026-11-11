@@ -2,11 +2,15 @@
 from __future__ import annotations
 
 import logging
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 
-from sglang.srt.layers.moe.utils import get_moe_a2a_backend, get_moe_runner_backend
+from sglang.srt.layers.moe.utils import (
+    MoeRunnerBackend,
+    get_moe_a2a_backend,
+    get_moe_runner_backend,
+)
 from sglang.srt.layers.quantization.compressed_tensors.compressed_tensors import (
     CompressedTensorsFusedMoEMethod,
 )
@@ -22,11 +26,28 @@ from sglang.srt.layers.quantization.utils import (
 from sglang.srt.runtime_context import get_platform
 from sglang.srt.utils import is_hip
 
+if TYPE_CHECKING:
+    from sglang.srt.layers.moe.moe_runner.flashinfer_cutile import (
+        FlashInferCuTileMoeQuantInfo,
+    )
+
 _is_hip = is_hip()
 if _is_hip:
     from sglang.srt.layers.quantization import minimax_m3_nvfp4_hip as _hip
 
 logger = logging.getLogger(__name__)
+
+_CUTILE_WEIGHT_UPDATE_ERROR = (
+    "Online weight updates are not supported with flashinfer_cutile: prepared "
+    "NVFP4 weights cannot be restored to the checkpoint layout. Restart the "
+    "engine to load a different checkpoint."
+)
+
+_CUTILE_WEIGHT_EXPORT_ERROR = (
+    "Weight export is not supported with flashinfer_cutile: prepared NVFP4 "
+    "expert weights cannot be serialized as a complete checkpoint. Use the "
+    "original checkpoint instead."
+)
 
 
 class MiniMaxM3Nvfp4Config(Fp8Config):
@@ -125,7 +146,12 @@ class MiniMaxM3Nvfp4Config(Fp8Config):
 
 
 class MiniMaxM3Nvfp4MoE(CompressedTensorsW4A4Nvfp4MoE):
-    """MegaMoE, TRT-LLM and CuteDSL experts on Blackwell, requantized on gfx950, Marlin W4A16 elsewhere."""
+    """Select an expert backend for MiniMax's compressed-tensors NVFP4 weights.
+
+    cuTile and Marlin are explicit options on SM12x. Existing paths use
+    MegaMoE, TRT-LLM, or CuteDSL on Blackwell, requantized experts on gfx950,
+    or Marlin W4A16 elsewhere.
+    """
 
     # Cleared because __init__ below supplies a non-Blackwell expert path.
     requires_blackwell = False
@@ -134,14 +160,30 @@ class MiniMaxM3Nvfp4MoE(CompressedTensorsW4A4Nvfp4MoE):
         super().__init__()
         # Marlin's kernels are CUDA-only; gfx950 requantizes the experts at load
         platform = get_platform()
-        self.requantizes_experts = platform.is_hip and platform.is_gfx95
-        # Marlin unpacks the packed NVFP4 weights in-register and multiplies on
-        # bf16 tensor cores, keeping the 4-bit footprint without FP4 hardware.
-        self.use_marlin = not platform.is_blackwell and not self.requantizes_experts
-        self.use_flashinfer_trtllm = (
-            not self.use_marlin
+        backend = get_moe_runner_backend()
+        self.cutile_quant_info: FlashInferCuTileMoeQuantInfo | None = None
+        self.use_flashinfer_cutile = backend.is_flashinfer_cutile()
+        self.requantizes_experts = (
+            platform.is_hip and platform.is_gfx95 and not self.use_flashinfer_cutile
+        )
+        # SM12x is also Blackwell. Honor explicit Marlin requests there
+        # without changing automatic selection or the SM100 paths.
+        self.use_marlin = (
+            (
+                not platform.is_blackwell
+                or (
+                    platform.device_sm in (120, 121)
+                    and backend == MoeRunnerBackend.MARLIN
+                )
+            )
             and not self.requantizes_experts
-            and get_moe_runner_backend().is_flashinfer_trtllm_routed()
+            and not self.use_flashinfer_cutile
+        )
+        self.use_flashinfer_trtllm = (
+            not self.use_flashinfer_cutile
+            and not self.use_marlin
+            and not self.requantizes_experts
+            and backend.is_flashinfer_trtllm_routed()
         )
         self.use_mega_moe_prefill = (
             self.use_flashinfer_trtllm and get_moe_a2a_backend().is_megamoe()
@@ -150,12 +192,13 @@ class MiniMaxM3Nvfp4MoE(CompressedTensorsW4A4Nvfp4MoE):
         self.use_flashinfer_cutedsl = (
             not self.use_marlin
             and not self.requantizes_experts
-            and get_moe_runner_backend().is_flashinfer_cutedsl()
+            and backend.is_flashinfer_cutedsl()
             and get_moe_a2a_backend().is_deepep()
         )
         if (
             not self.use_marlin
             and not self.requantizes_experts
+            and not self.use_flashinfer_cutile
             and not self.use_flashinfer_trtllm
             and not self.use_flashinfer_cutedsl
             and not get_moe_a2a_backend().is_megamoe()
@@ -176,6 +219,33 @@ class MiniMaxM3Nvfp4MoE(CompressedTensorsW4A4Nvfp4MoE):
         # Compressed-tensors loaders do not perform the ModelOpt W31 remap.
         return False
 
+    def create_weights(
+        self,
+        layer: torch.nn.Module,
+        num_experts: int,
+        hidden_size: int,
+        intermediate_size_per_partition: int,
+        params_dtype: torch.dtype,
+        **extra_weight_attrs: object,
+    ) -> None:
+        super().create_weights(
+            layer=layer,
+            num_experts=num_experts,
+            hidden_size=hidden_size,
+            intermediate_size_per_partition=intermediate_size_per_partition,
+            params_dtype=params_dtype,
+            **extra_weight_attrs,
+        )
+        if self.use_flashinfer_cutile:
+            # Updater/exporter preflight checks inspect modules before loading
+            # or sending weights. Install both guards before preparation.
+            setattr(layer, "_derived_weight_cache_error", _CUTILE_WEIGHT_UPDATE_ERROR)
+            setattr(layer, "_weight_export_error", _CUTILE_WEIGHT_EXPORT_ERROR)
+            # Dynamic checkpoints may omit these scales. Initialize before
+            # loading so explicit non-unit checkpoint values still fail validation.
+            layer.get_parameter("w13_input_global_scale").fill_(1.0)
+            layer.get_parameter("w2_input_global_scale").fill_(1.0)
+
     def create_moe_runner(self, layer, moe_runner_config):
         self.moe_runner_config = moe_runner_config
         if self.requantizes_experts:
@@ -185,6 +255,12 @@ class MiniMaxM3Nvfp4MoE(CompressedTensorsW4A4Nvfp4MoE):
             from sglang.srt.layers.moe import MoeRunner, MoeRunnerBackend
 
             self.runner = MoeRunner(MoeRunnerBackend.MARLIN, moe_runner_config)
+        elif self.use_flashinfer_cutile:
+            from sglang.srt.layers.moe import MoeRunner, MoeRunnerBackend
+
+            self.runner = MoeRunner(
+                MoeRunnerBackend.FLASHINFER_CUTILE, moe_runner_config
+            )
         elif self.use_flashinfer_cutedsl:
             import sglang.srt.layers.moe.moe_runner.flashinfer_cutedsl  # noqa: F401
             from sglang.srt.layers.moe import MoeRunner, MoeRunnerBackend
@@ -280,6 +356,33 @@ class MiniMaxM3Nvfp4MoE(CompressedTensorsW4A4Nvfp4MoE):
             global_num_experts=global_num_experts,
         )
 
+    def restore_weights_before_loading(self, layer: torch.nn.Module) -> None:
+        if self.cutile_quant_info is not None:
+            raise RuntimeError(_CUTILE_WEIGHT_UPDATE_ERROR)
+        super().restore_weights_before_loading(layer)
+
+    def _process_cutile_weights(self, layer: torch.nn.Module) -> None:
+        from sglang.srt.layers.moe.moe_runner.flashinfer_cutile import (
+            prepare_flashinfer_cutile_nvfp4_weights,
+        )
+
+        if self.cutile_quant_info is not None:
+            raise RuntimeError(_CUTILE_WEIGHT_UPDATE_ERROR)
+        self.cutile_quant_info = prepare_flashinfer_cutile_nvfp4_weights(
+            layer=layer, config=self.moe_runner_config
+        )
+        # Release the source tensors only after the pack owns the prepared
+        # weights. The pack lives outside nn.Module's parameter traversal.
+        for name in (
+            "w13_weight_packed",
+            "w2_weight_packed",
+            "w13_weight_scale",
+            "w2_weight_scale",
+        ):
+            layer.register_parameter(name, None)
+        setattr(layer, "_mega_moe_nvfp4", False)
+        setattr(layer, "_mega_moe_weights_built", False)
+
     def _process_trtllm_weights(self, layer: torch.nn.Module) -> None:
         if self.use_mega_moe_prefill:
             _set_mega_moe_alphas(layer)
@@ -374,6 +477,9 @@ class MiniMaxM3Nvfp4MoE(CompressedTensorsW4A4Nvfp4MoE):
         if self.use_marlin:
             self._process_marlin_weights(layer)
             return
+        if self.use_flashinfer_cutile:
+            self._process_cutile_weights(layer)
+            return
         if self.use_flashinfer_trtllm:
             self._process_trtllm_weights(layer)
             return
@@ -415,6 +521,9 @@ class MiniMaxM3Nvfp4MoE(CompressedTensorsW4A4Nvfp4MoE):
             return _hip.apply_requantized_experts(self, layer, dispatch_output)
         if self.use_marlin:
             return self.runner.run(dispatch_output, self.get_marlin_quant_info(layer))
+        if self.use_flashinfer_cutile:
+            assert self.cutile_quant_info is not None
+            return self.runner.run(dispatch_output, self.cutile_quant_info)
         if self.use_flashinfer_cutedsl:
             from sglang.srt.layers.moe.moe_runner.flashinfer_cutedsl import (
                 CuteDslFp4MoeQuantInfo,
