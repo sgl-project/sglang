@@ -587,6 +587,15 @@ def ensure_nvfp4_moe_layer_for_flashinfer_megamoe(layer: FusedMoE) -> Any:
             **activation_kwargs,
         )
 
+    # G4 evidence only: one line per MegaMoE layer built on this rank (built lazily
+    # at the layer's first forward), so the decode log proves MegaMoE ran on every rank.
+    logger.info(
+        "G4 MegaMoE build: layer %s ep_rank %s/%s config %s",
+        layer.layer_id,
+        getattr(layer, "moe_ep_rank", "?"),
+        getattr(layer, "moe_ep_size", "?"),
+        type(megakernel_config).__name__,
+    )
     return _ensure_flashinfer_megamoe_layer(
         layer,
         megakernel_config=megakernel_config,
