@@ -84,6 +84,18 @@ class MoeRunner:
                 "--moe-runner-backend hpc_ops for this model."
             )
 
+        # An explicit cuTile request must reach the supported quantization
+        # scheme; silently selecting another per-layer runner hides a mismatch.
+        if (
+            get_moe_runner_backend().is_flashinfer_cutile()
+            and not runner_backend.is_flashinfer_cutile()
+        ):
+            raise ValueError(
+                "--moe-runner-backend flashinfer_cutile was requested, but this "
+                f"MoE layer selected the '{runner_backend.value}' runner. "
+                "FlashInfer cuTile currently supports MiniMax-M3.1 NVFP4 experts only."
+            )
+
         a2a_backend = get_moe_a2a_backend()
         if a2a_backend.is_deepep_v2() and not runner_backend.is_deep_gemm():
             raise ValueError(
@@ -181,6 +193,14 @@ class MoeRunner:
             or runner_backend.is_flashinfer_cutlass()
         ):
             self.runner_core = None  # Fused path only.
+        elif runner_backend.is_flashinfer_cutile():
+            if lora_enabled:
+                raise ValueError("FlashInfer cuTile does not support LoRA")
+            from sglang.srt.layers.moe.moe_runner.flashinfer_cutile import (
+                FlashInferCuTileRunnerCore,
+            )
+
+            self.runner_core = FlashInferCuTileRunnerCore(config)
         elif runner_backend.is_flashinfer_mxfp4():
             self.runner_core = None  # FlashInfer MXFP4 only supports fused path
             # Import flashinfer_cutlass here (not at module top, to avoid a circular
