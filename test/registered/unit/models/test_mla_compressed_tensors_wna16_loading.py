@@ -32,6 +32,8 @@ from sglang.srt.layers.quantization.compressed_tensors.schemes.compressed_tensor
 from sglang.srt.layers.quantization.compressed_tensors.utils import (
     should_ignore_layer,
 )
+from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+from sglang.srt.lora.layers import BaseLayerWithLoRA
 from sglang.srt.model_executor.model_runner_components.weight_updater import (
     _unsupported_derived_weight_cache_error,
 )
@@ -377,6 +379,36 @@ class TestPostLoadPackedKvBProj(CustomTestCase):
         error = _unsupported_derived_weight_cache_error(model)
         self.assertIsNotNone(error)
         self.assertIn("compressed-tensors WNA16", error)
+
+
+class TestPostLoadLoraKvBProj(CustomTestCase):
+    def test_a_lora_wrapped_kv_b_proj_rebuilds_the_absorbed_weights(self):
+        """A LoRA-served MLA model's weight update ended in post_load_weights,
+        which read kv_b_proj.quant_method off the LoRA wrapper and raised."""
+        heads, kv_lora_rank, nope, v = 2, 64, 4, 8
+        base = torch.nn.Linear(kv_lora_rank, heads * (nope + v), bias=False)
+        base.weight.data = torch.randn_like(base.weight, dtype=torch.bfloat16)
+        base.quant_method = UnquantizedLinearMethod()
+        self_attn = SimpleNamespace(
+            kv_b_proj=BaseLayerWithLoRA(base, lora_backend=None),
+            qk_nope_head_dim=nope,
+            v_head_dim=v,
+            w_kc=None,
+            w_vc=None,
+            w_scale=1.0,
+        )
+        loader = DeepseekV2WeightLoaderMixin.__new__(DeepseekV2WeightLoaderMixin)
+        loader.config = SimpleNamespace(num_hidden_layers=1, architectures=["X"])
+        loader.quant_config = None
+        loader.model = SimpleNamespace(
+            start_layer=0, end_layer=1, layers=[SimpleNamespace(self_attn=self_attn)]
+        )
+
+        loader.post_load_weights()
+
+        w_kc, w_vc = base.weight.unflatten(0, (-1, nope + v)).split([nope, v], dim=1)
+        torch.testing.assert_close(self_attn.w_kc, w_kc, rtol=0, atol=0)
+        torch.testing.assert_close(self_attn.w_vc, w_vc.transpose(1, 2), rtol=0, atol=0)
 
 
 class TestGlm47FlashW4A16Config(CustomTestCase):

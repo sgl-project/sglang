@@ -49,6 +49,7 @@ from sglang.srt.layers.quantization.int8_utils import (
 )
 from sglang.srt.layers.quantization.mxfp8_block_convert import dequant_mxfp8_2d_to_bf16
 from sglang.srt.layers.utils import get_layer_id
+from sglang.srt.lora.layers import BaseLayerWithLoRA
 from sglang.srt.model_loader.utils import (
     maybe_executor_submit,
     should_async_load,
@@ -689,6 +690,10 @@ class DeepseekV2WeightLoaderMixin:
 
             if not hasattr(self_attn, "kv_b_proj"):
                 continue
+            # A LoRA wrapper mirrors the parameters but not the quant method or scheme.
+            kv_b_base = self_attn.kv_b_proj
+            if isinstance(kv_b_base, BaseLayerWithLoRA):
+                kv_b_base = kv_b_base.base_layer
 
             if hasattr(self_attn.kv_b_proj, "qweight"):
                 # awq compatible, dequantize the weight if supported
@@ -704,15 +709,15 @@ class DeepseekV2WeightLoaderMixin:
                         "AWQ dequantize function is not supported for the current device"
                     )
             elif isinstance(
-                self_attn.kv_b_proj.quant_method, CompressedTensorsLinearMethod
-            ) and isinstance(self_attn.kv_b_proj.scheme, CompressedTensorsWNA16):
+                kv_b_base.quant_method, CompressedTensorsLinearMethod
+            ) and isinstance(kv_b_base.scheme, CompressedTensorsWNA16):
                 # Still in the checkpoint layout: the kernel repack runs after
                 # load_weights.
-                w = self_attn.kv_b_proj.scheme.dequantize_weight(self_attn.kv_b_proj)
+                w = kv_b_base.scheme.dequantize_weight(kv_b_base)
                 # Once repacked it cannot be read back, so an online update's
                 # post_load_weights could not rebuild w_kc/w_vc. Refuse updates
                 # before they write any weight.
-                self_attn.kv_b_proj._derived_weight_cache_error = (
+                kv_b_base._derived_weight_cache_error = (
                     "Online weight updates are not supported for compressed-"
                     "tensors WNA16 MLA checkpoints: the absorbed w_kc/w_vc "
                     "weights are built from kv_b_proj before its kernel repack "
