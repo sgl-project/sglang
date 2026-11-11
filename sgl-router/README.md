@@ -391,8 +391,9 @@ unset fields inherit the CLI flags. See
   [circuit breaker](REFERENCE.md#circuit-breaker).
 - **DP-rank routing**: `--dp-aware` also picks the DP rank inside multi-rank
   engines; for ranks that no routing key or cached prefix decides,
-  `--dp-rank-policy round_robin` cycles them and `least_tokens` picks the
-  one expected to hold the fewest KV tokens by the engine's load feed; in PD
+  `--dp-rank-policy round_robin` cycles them, `least_tokens` picks the
+  one expected to hold the fewest KV tokens by the engine's load feed, and
+  `shape_aware` balances their prefill and decode load separately; in PD
   mode,
   `--decode-dp-rank-policy` sets the decode rank's policy on its own, and
   `--decode-dispatch-limit N` picks the decode rank shortly before the KV

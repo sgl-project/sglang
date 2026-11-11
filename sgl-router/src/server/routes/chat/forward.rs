@@ -10,7 +10,9 @@ use super::preparation::{
 };
 use crate::config::DpRankPolicy;
 use crate::discovery::{ModelId, WorkerId, WorkerMode};
-use crate::policies::dp_rank::{expected_rank_tokens, select_dp_rank};
+use crate::policies::dp_rank::{
+    expected_rank_tokens, request_token_load, select_dp_rank, shape_aware_rank_tokens,
+};
 use crate::proxy::grpc::{Additions, GrpcResponse};
 use crate::proxy::sse::{self, ErrorEventScanner, PumpItem, StreamEnd, StreamEndReason};
 use crate::proxy::Proxy;
@@ -22,7 +24,7 @@ use crate::server::metrics::{
 };
 use crate::state::kv_events::prefix_provider::RankDepths;
 use crate::state::load_monitor::router_inflight_load::RouterInflightLoadGuard;
-use crate::workers::{DecodeSlot, DpRankGuard, LoadGuard, Worker};
+use crate::workers::{DecodeSlot, DpRankGuard, LoadGuard, TokenLoad, Worker};
 use axum::body::Body;
 use axum::http::header::CONTENT_TYPE;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Response, StatusCode};
@@ -188,8 +190,18 @@ async fn dispatch<T: Transport>(
     // The engine gives fan-out item i the room `room + i`, so in PD decode looks
     // for each item on a different prefill rank; one pinned rank would break that.
     let unpin_prefill = dp_aware && decode.is_some() && request.fans_out;
+    // In PD mode the prefill rank only computes the prompt; decode owns the output.
+    let request_load = request_token_load(request.input_token_count, request.output_tokens);
+    let prefill_load = TokenLoad {
+        output_tokens: if decode.is_some() {
+            0
+        } else {
+            request_load.output_tokens
+        },
+        ..request_load
+    };
     let prefill_rank = (dp_aware && !unpin_prefill)
-        .then(|| prompt_dp_rank(ctx, request, &headers, &prefill))
+        .then(|| prompt_dp_rank(ctx, request, &headers, &prefill, prefill_load))
         .flatten();
 
     // Track worker occupancy and the prompt's contribution to active load.
@@ -251,7 +263,14 @@ async fn dispatch<T: Transport>(
     let prefill_load_guards = (
         worker_load_guard,
         active_request_guard,
-        prefill_rank.map(|rank| rank_guard(&prefill, rank, ctx.config.model.dp_rank_policy)),
+        prefill_rank.map(|rank| {
+            rank_guard(
+                &prefill,
+                rank,
+                ctx.config.model.dp_rank_policy,
+                prefill_load,
+            )
+        }),
     );
 
     // In PD mode, prefill runs independently and decode supplies the client response.
@@ -294,10 +313,14 @@ async fn dispatch<T: Transport>(
                 .await?;
                 abort.disarm();
             }
+            let decode_rank_load = TokenLoad {
+                input_tokens: 0,
+                ..request_load
+            };
             let decode_policy = ctx.config.model.decode_dp_rank_policy();
             let decode_rank = dp_aware
                 .then(|| {
-                    let rank_tokens = rank_tokens(ctx, &decode, decode_policy);
+                    let rank_tokens = rank_tokens(ctx, &decode, decode_policy, decode_rank_load);
                     select_dp_rank(&decode, None, &[], None, &rank_tokens, decode_policy)
                 })
                 .flatten();
@@ -310,7 +333,7 @@ async fn dispatch<T: Transport>(
                     1,
                     request_started_at.elapsed(),
                 ),
-                decode_rank.map(|rank| rank_guard(&decode, rank, decode_policy)),
+                decode_rank.map(|rank| rank_guard(&decode, rank, decode_policy, decode_rank_load)),
             );
             let decode_leg = Leg::new(
                 dp_aware,
@@ -736,6 +759,7 @@ fn prompt_dp_rank(
     request: &PreparedRequest,
     headers: &HeaderMap,
     worker: &Worker,
+    load: TokenLoad,
 ) -> Option<u32> {
     if worker.dp_ranks() <= 1 {
         return None;
@@ -756,7 +780,7 @@ fn prompt_dp_rank(
         }
         _ => RankDepths::default(),
     };
-    let rank_tokens = rank_tokens(ctx, worker, model.dp_rank_policy);
+    let rank_tokens = rank_tokens(ctx, worker, model.dp_rank_policy, load);
     let rank = select_dp_rank(
         worker,
         key,
@@ -773,28 +797,41 @@ fn prompt_dp_rank(
     rank
 }
 
-/// KV tokens per rank of `worker` when `policy` is `least_tokens`: what each
-/// rank is expected to hold, from the engine's fresh readings and this
-/// router's dispatches since them.
+/// Tokens per rank of `worker` for the token-scored policies: under
+/// `least_tokens`, what each rank is expected to hold, from the engine's fresh
+/// readings and this router's dispatches since them; under `shape_aware`, each
+/// rank's heavier phase once `request` joins.
 /// Empty under any other policy, and while any rank lacks a fresh reading,
 /// which makes the selector fall back to its in-flight count.
-fn rank_tokens(ctx: &AppContext, worker: &Worker, policy: DpRankPolicy) -> Vec<(u32, u64)> {
-    if policy != DpRankPolicy::LeastTokens || worker.dp_ranks() <= 1 {
+fn rank_tokens(
+    ctx: &AppContext,
+    worker: &Worker,
+    policy: DpRankPolicy,
+    request: TokenLoad,
+) -> Vec<(u32, u64)> {
+    if worker.dp_ranks() <= 1 {
         return Vec::new();
     }
-    ctx.engine_reported_load
-        .fresh_rank_loads(&worker.url, Instant::now())
-        .map_or_else(Vec::new, |loads| expected_rank_tokens(worker, &loads))
+    match policy {
+        DpRankPolicy::LeastTokens => ctx
+            .engine_reported_load
+            .fresh_rank_loads(&worker.url, Instant::now())
+            .map_or_else(Vec::new, |loads| expected_rank_tokens(worker, &loads)),
+        DpRankPolicy::ShapeAware => shape_aware_rank_tokens(worker, request),
+        DpRankPolicy::LeastInFlight | DpRankPolicy::RoundRobin => Vec::new(),
+    }
 }
 
-/// Holds the rank slot; stamped under `least_tokens` so later selections can
-/// count it against the engine's last reading.
-fn rank_guard(worker: &Worker, rank: u32, policy: DpRankPolicy) -> DpRankGuard {
-    if policy == DpRankPolicy::LeastTokens {
+/// Holds the rank slot and the request's estimated `load`; stamped under
+/// `least_tokens` so later selections can count it against the engine's last
+/// reading.
+fn rank_guard(worker: &Worker, rank: u32, policy: DpRankPolicy, load: TokenLoad) -> DpRankGuard {
+    let guard = if policy == DpRankPolicy::LeastTokens {
         worker.dp_rank_timestamped_guard(rank)
     } else {
         worker.dp_rank_guard(rank)
-    }
+    };
+    guard.with_tokens(load)
 }
 
 /// Under `--dp-aware` the router owns the rank: the header pins it for chat, and

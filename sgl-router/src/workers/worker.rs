@@ -89,12 +89,63 @@ fn grpc_client(host: &str, port: u16) -> Option<SglangServiceClient<tonic::trans
     )
 }
 
+/// Estimated engine work of one request on a DP rank, in tokens.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TokenLoad {
+    /// Prompt tokens the rank has yet to prefill.
+    pub input_tokens: u64,
+    /// Tokens the rank has yet to generate, up to its decode budget.
+    pub output_tokens: u64,
+}
+
+/// Estimated tokens this router has in flight on one DP rank.
+#[derive(Default)]
+struct TokenCounters {
+    input_tokens: AtomicU64,
+    output_tokens: AtomicU64,
+}
+
+impl TokenCounters {
+    fn add(&self, load: TokenLoad) {
+        self.input_tokens
+            .fetch_add(load.input_tokens, Ordering::Relaxed);
+        self.output_tokens
+            .fetch_add(load.output_tokens, Ordering::Relaxed);
+    }
+
+    fn sub(&self, load: TokenLoad) {
+        self.input_tokens
+            .fetch_sub(load.input_tokens, Ordering::Relaxed);
+        self.output_tokens
+            .fetch_sub(load.output_tokens, Ordering::Relaxed);
+    }
+
+    fn get(&self) -> TokenLoad {
+        TokenLoad {
+            input_tokens: self.input_tokens.load(Ordering::Relaxed),
+            output_tokens: self.output_tokens.load(Ordering::Relaxed),
+        }
+    }
+}
+
 /// Holds one router in-flight slot on a DP rank; see [`Worker::dp_rank_guard`].
 #[must_use = "dropping a DpRankGuard releases the rank slot"]
 pub struct DpRankGuard {
     inflight: Arc<[AtomicUsize]>,
     rank: usize,
     stamp: Option<(Arc<[SlotRegistry]>, u64)>,
+    tokens: Arc<[TokenCounters]>,
+    charged: TokenLoad,
+}
+
+impl DpRankGuard {
+    /// Also counts `load` on the rank's in-flight tokens until dropped.
+    pub fn with_tokens(mut self, load: TokenLoad) -> Self {
+        self.tokens[self.rank].add(load);
+        self.charged.input_tokens += load.input_tokens;
+        self.charged.output_tokens += load.output_tokens;
+        self
+    }
 }
 
 impl Drop for DpRankGuard {
@@ -103,6 +154,7 @@ impl Drop for DpRankGuard {
         if let Some((slots, id)) = &self.stamp {
             slots[self.rank].release(*id);
         }
+        self.tokens[self.rank].sub(self.charged);
     }
 }
 
@@ -263,6 +315,8 @@ pub struct Worker {
     /// Timestamped dispatches per DP rank, claimed only by
     /// [`Worker::dp_rank_timestamped_guard`].
     dp_rank_slots: Arc<[SlotRegistry]>,
+    /// Estimated tokens of the in-flight requests per DP rank whose guards carry them.
+    dp_rank_tokens: Arc<[TokenCounters]>,
     /// Round-robin position over this worker's DP ranks.
     dp_rank_turn: AtomicUsize,
     openai: Option<Arc<OpenAiSettings>>,
@@ -317,6 +371,9 @@ impl Worker {
             dp_rank_inflight: (0..dp_ranks.max(1)).map(|_| AtomicUsize::new(0)).collect(),
             dp_rank_slots: (0..dp_ranks.max(1))
                 .map(|_| SlotRegistry::default())
+                .collect(),
+            dp_rank_tokens: (0..dp_ranks.max(1))
+                .map(|_| TokenCounters::default())
                 .collect(),
             dp_rank_turn: AtomicUsize::new(0),
             openai,
@@ -428,6 +485,11 @@ impl Worker {
         self.dp_rank_inflight[rank as usize].load(Ordering::Relaxed)
     }
 
+    /// Estimated tokens this router has in flight on `rank`.
+    pub fn dp_rank_tokens(&self, rank: u32) -> TokenLoad {
+        self.dp_rank_tokens[rank as usize].get()
+    }
+
     /// Advances the round-robin DP-rank position and returns the previous one.
     pub fn next_dp_rank_turn(&self) -> usize {
         self.dp_rank_turn.fetch_add(1, Ordering::Relaxed)
@@ -454,6 +516,8 @@ impl Worker {
             inflight: Arc::clone(&self.dp_rank_inflight),
             rank,
             stamp,
+            tokens: Arc::clone(&self.dp_rank_tokens),
+            charged: TokenLoad::default(),
         }
     }
 

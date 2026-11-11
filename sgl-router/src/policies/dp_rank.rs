@@ -7,11 +7,12 @@
 //! replicas agree without shared state; else the rank with the deepest cached
 //! prefix; else [`DpRankPolicy`] picks: the fewest router in-flight requests,
 //! the fewest KV tokens the rank is expected to hold by the engine's load
-//! feed, or the worker's ranks in turn.
+//! feed, the worker's ranks in turn, or the rank whose heavier phase, prefill
+//! or decode, stays lightest.
 
 use crate::config::DpRankPolicy;
 use crate::state::load_monitor::engine_reported_load::RankLoad;
-use crate::workers::Worker;
+use crate::workers::{TokenLoad, Worker};
 use sha2::{Digest, Sha256};
 
 /// `rank_tokens` for [`select_dp_rank`]: the KV each rank is expected to
@@ -63,12 +64,41 @@ pub fn expected_rank_tokens(worker: &Worker, loads: &[RankLoad]) -> Vec<(u32, u6
         .collect()
 }
 
+/// Output tokens charged to a request that sets no cap; the engine's default
+/// `SGLANG_CLIP_MAX_NEW_TOKENS_ESTIMATION`.
+pub const UNBOUNDED_OUTPUT_TOKENS: u64 = 4096;
+
+/// What `request` adds to a rank, as [`DpRankPolicy::ShapeAware`] scores it.
+/// `output_tokens` is `None` when the request sets no cap.
+pub fn request_token_load(input_tokens: usize, output_tokens: Option<u64>) -> TokenLoad {
+    TokenLoad {
+        input_tokens: input_tokens as u64,
+        output_tokens: output_tokens
+            .unwrap_or(UNBOUNDED_OUTPUT_TOKENS)
+            .min(UNBOUNDED_OUTPUT_TOKENS),
+    }
+}
+
+/// `rank_tokens` for [`select_dp_rank`] under `shape_aware`: each rank's heavier
+/// phase, prompt or output tokens this router has in flight, once `request` joins.
+pub fn shape_aware_rank_tokens(worker: &Worker, request: TokenLoad) -> Vec<(u32, u64)> {
+    (0..worker.dp_ranks())
+        .map(|rank| {
+            let held = worker.dp_rank_tokens(rank);
+            let input = held.input_tokens.saturating_add(request.input_tokens);
+            let output = held.output_tokens.saturating_add(request.output_tokens);
+            (rank, input.max(output))
+        })
+        .collect()
+}
+
 /// `None` for a single-rank worker. `prefix_depths` is `(rank, cached blocks)`;
 /// `preferred` breaks a load tie among the deepest ranks (media affinity's
 /// rendezvous rank, so replicas agree) and never outranks load or depth;
-/// `rank_tokens` is `(rank, expected KV tokens)` from the engine's load feed, read
-/// only under `least_tokens`, and ignored unless it covers every candidate so a
-/// rank with no reading never looks idle.
+/// `rank_tokens` is `(rank, tokens)`: expected KV from the engine's load feed
+/// under `least_tokens`, or [`shape_aware_rank_tokens`] under `shape_aware`; read
+/// only under those two, and ignored unless it covers every candidate so a rank
+/// with no reading never looks idle.
 pub fn select_dp_rank(
     worker: &Worker,
     affinity_key: Option<&str>,
@@ -107,7 +137,7 @@ pub fn select_dp_rank(
             .find(|&&(reported, _)| reported == rank)
             .map(|&(_, tokens)| tokens)
     };
-    let by_tokens = policy == DpRankPolicy::LeastTokens
+    let by_tokens = matches!(policy, DpRankPolicy::LeastTokens | DpRankPolicy::ShapeAware)
         && candidates.iter().all(|&rank| tokens_of(rank).is_some());
     let key = |rank: u32| {
         let tokens = if by_tokens {
@@ -160,6 +190,7 @@ mod tests {
 
     const LEAST: DpRankPolicy = DpRankPolicy::LeastInFlight;
     const TOKENS: DpRankPolicy = DpRankPolicy::LeastTokens;
+    const SHAPE: DpRankPolicy = DpRankPolicy::ShapeAware;
 
     #[test]
     fn affinity_then_prefix_then_load() {
@@ -288,5 +319,63 @@ mod tests {
         // its three queued requests count at the other rank's 1000 each.
         let loads = [reading(0, 0, 3, newer), reading(1, 5_000, 5, newer)];
         assert_eq!(expected_rank_tokens(&w, &loads), [(0, 3_000), (1, 10_000)]);
+    }
+
+    fn load(input_tokens: u64, output_tokens: u64) -> TokenLoad {
+        TokenLoad {
+            input_tokens,
+            output_tokens,
+        }
+    }
+
+    fn shape_aware(w: &Worker, request: TokenLoad) -> Option<u32> {
+        let rank_tokens = shape_aware_rank_tokens(w, request);
+        select_dp_rank(w, None, &[], None, &rank_tokens, SHAPE)
+    }
+
+    #[test]
+    fn shape_aware_balances_the_post_admission_bottleneck() {
+        let w = worker(3);
+        let _held = [
+            w.dp_rank_guard(0).with_tokens(load(100, 10)),
+            w.dp_rank_guard(1).with_tokens(load(20, 90)),
+            w.dp_rank_guard(2).with_tokens(load(60, 50)),
+        ];
+        // Rank 2's heavier phase stays at 80, against 120 and 110.
+        assert_eq!(shape_aware(&w, load(20, 20)), Some(2));
+        // A decode-heavy request avoids the rank already deepest in decode.
+        assert_eq!(shape_aware(&w, load(1, 80)), Some(0));
+    }
+
+    #[test]
+    fn shape_aware_ties_break_on_request_count() {
+        let w = worker(2);
+        let _held = [w.dp_rank_guard(0), w.dp_rank_guard(0)];
+        assert_eq!(shape_aware(&w, load(0, 0)), Some(1));
+    }
+
+    #[test]
+    fn shape_aware_releases_load_when_the_guard_drops() {
+        let w = worker(2);
+        drop(
+            w.dp_rank_guard(0)
+                .with_tokens(load(100, 10))
+                .with_tokens(load(400, 490)),
+        );
+        assert_eq!(w.dp_rank_tokens(0), load(0, 0));
+        assert_eq!(w.dp_rank_inflight(0), 0);
+    }
+
+    #[test]
+    fn unset_output_cap_scores_as_the_ceiling() {
+        assert_eq!(
+            request_token_load(7, None),
+            load(7, UNBOUNDED_OUTPUT_TOKENS)
+        );
+        assert_eq!(request_token_load(7, Some(10)), load(7, 10));
+        assert_eq!(
+            request_token_load(7, Some(131_000)),
+            load(7, UNBOUNDED_OUTPUT_TOKENS)
+        );
     }
 }

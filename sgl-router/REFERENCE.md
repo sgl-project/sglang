@@ -242,7 +242,14 @@ client sent. The router picks the first of these that applies:
    than current KV because KV in use lags: a rank whose requests are all
    young holds little now and the most later. Ties, and a worker without a
    fresh reading for every one of its ranks, fall back to the in-flight
-   count.
+   count. With `--dp-rank-policy shape_aware`, the rank whose heavier phase
+   stays lightest: that policy tracks, per rank, the prompt tokens and the
+   output tokens (`max_tokens`, capped at 4096 and charged 4096 when unset) of
+   this router's in-flight requests, and sends the request where
+   `max(input, output)` is smallest after it joins, so prefill-heavy and
+   decode-heavy requests are balanced separately. In PD mode the prefill rank
+   is charged the prompt and the decode rank the output; ties fall back to the
+   in-flight count.
 
 In PD mode, decode is ranked by step 3 only, under `--decode-dp-rank-policy`
 when set and `--dp-rank-policy` otherwise, so prefill and decode can balance
