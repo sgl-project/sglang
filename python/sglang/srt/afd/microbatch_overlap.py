@@ -230,9 +230,9 @@ class AFDMicrobatchAttentionBackend(AttentionBackend):
         if forward_batch.afd_microbatch_children is None:
             self.primary.init_forward_metadata(forward_batch)
             return
+        if self._parent_metadata_backend is not None:
+            self._parent_metadata_backend.init_forward_metadata(forward_batch)
         with compute_sm_budget(get_afd_dispatcher().compute_num_sms):
-            if self._parent_metadata_backend is not None:
-                self._parent_metadata_backend.init_forward_metadata(forward_batch)
             for backend, child in zip(
                 self.children, forward_batch.afd_microbatch_children, strict=True
             ):
@@ -295,11 +295,11 @@ class AFDMicrobatchAttentionBackend(AttentionBackend):
                 tokens_per_request,
                 needs_custom_mask=self.needs_eagle_custom_mask,
             )
+        if self._parent_metadata_backend is not None:
+            self._parent_metadata_backend.init_forward_metadata_out_graph(
+                forward_batch, in_capture=in_capture
+            )
         with compute_sm_budget(get_afd_dispatcher().compute_num_sms):
-            if self._parent_metadata_backend is not None:
-                self._parent_metadata_backend.init_forward_metadata_out_graph(
-                    forward_batch, in_capture=in_capture
-                )
             for backend, child in zip(self.children, child_batches, strict=True):
                 if in_capture:
                     # Adjacent parent buckets can reuse a child batch size with
@@ -315,11 +315,9 @@ class AFDMicrobatchAttentionBackend(AttentionBackend):
         if forward_batch.afd_microbatch_children is None:
             self.primary.init_forward_metadata_in_graph(forward_batch)
             return
+        if self._parent_metadata_backend is not None:
+            self._parent_metadata_backend.init_forward_metadata_in_graph(forward_batch)
         with compute_sm_budget(get_afd_dispatcher().compute_num_sms):
-            if self._parent_metadata_backend is not None:
-                self._parent_metadata_backend.init_forward_metadata_in_graph(
-                    forward_batch
-                )
             for backend, child in zip(
                 self.children, forward_batch.afd_microbatch_children, strict=True
             ):
