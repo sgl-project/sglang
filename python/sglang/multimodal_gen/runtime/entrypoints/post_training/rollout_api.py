@@ -38,6 +38,9 @@ from sglang.multimodal_gen.runtime.entrypoints.post_training.utils import (
 )
 from sglang.multimodal_gen.runtime.entrypoints.utils import prepare_request
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch
+from sglang.multimodal_gen.runtime.pipelines_core.stages.decoding import (
+    SKIP_DECODE_UNSUPPORTED_ERROR,
+)
 from sglang.multimodal_gen.runtime.post_training.rl_dataclasses import (
     RolloutDebugTensors,
     RolloutDenoisingEnv,
@@ -379,12 +382,14 @@ def _build_response(
     result: OutputBatch,
     video_dtype: str | None = None,
     stored: dict[str, torch.Tensor] | None = None,
+    num_outputs: int | None = None,
 ) -> list[RolloutResponse]:
     """
     rollout: bool - set to False when evaluating the model
     stored: collects the batched tensors to put in the output store, or None to inline them
+    num_outputs: the response count when the batch carries no decoded output
     """
-    batch_size = result.output.shape[0]
+    batch_size = result.output.shape[0] if result.output is not None else num_outputs
     inference_time_s = (
         result.metrics.total_duration_s
         if result.metrics and result.metrics.total_duration_s > 0
@@ -409,25 +414,25 @@ def _build_response(
 
     responses: list[RolloutResponse] = []
     for sample_idx in range(batch_size):
-        out_i = result.output[sample_idx]
+        out_i = result.output[sample_idx] if result.output is not None else None
         if isinstance(out_i, torch.Tensor):
             if video_dtype == "uint8":
                 out_i = _quantize_video_uint8(out_i)
             out_i = out_i.contiguous()
-        serialized_generated_output = _maybe_serialize(out_i)
         if not rollout:
             responses.append(
                 RolloutResponse(
                     request_id=request_id,
                     prompt=prompt,
                     seed=seed,
-                    generated_output=serialized_generated_output,
+                    generated_output=_maybe_serialize(out_i),
                     inference_time_s=inference_time_s,
                     peak_memory_mb=peak_memory_mb,
                 )
             )
             continue
         if stored is None:
+            serialized_generated_output = _maybe_serialize(out_i)
             per_sample_trajectory = _slice_rollout_trajectory_for_sample(
                 result.rollout_trajectory_data, sample_idx, batch_size
             )
@@ -437,6 +442,14 @@ def _build_response(
                 serialized_dit_sigmas=serialized_dit_sigmas,
             )
         else:
+            # None when the request skipped the decode
+            serialized_generated_output = None
+            if out_i is not None:
+                # some pipelines return a numpy array, which the inline path serializes as a tensor too
+                stored[f"generated_output.{sample_idx}"] = torch.as_tensor(out_i)
+                serialized_generated_output = {
+                    "__store__": f"generated_output.{sample_idx}"
+                }
             serialized = _serialize_rollout_trajectory_via_store(
                 result.rollout_trajectory_data,
                 sample_idx,
@@ -543,6 +556,11 @@ def _allowed_extra_sampling_params() -> frozenset[str]:
     )
 
 
+def _engine_error(error: str) -> HTTPException:
+    status_code = 400 if error == SKIP_DECODE_UNSUPPORTED_ERROR else 500
+    return HTTPException(status_code=status_code, detail=error)
+
+
 def _build_sampling_kwargs(request: RolloutRequest) -> dict:
     sampling_kwargs: dict = dict(
         prompt=request.prompt,
@@ -565,8 +583,10 @@ def _build_sampling_kwargs(request: RolloutRequest) -> dict:
         rollout_debug_mode=request.rollout_debug_mode,
         rollout_return_denoising_env=request.rollout_return_denoising_env,
         rollout_return_dit_trajectory=request.rollout_return_dit_trajectory,
+        rollout_return_generated_output=request.rollout_return_generated_output,
         rollout_sde_step_indices=request.rollout_sde_step_indices,
         rollout_return_step_indices=request.rollout_return_step_indices,
+        rollout_stop_step_index=request.rollout_stop_step_index,
         suppress_logs=request.suppress_logs,
         save_output=False,
         return_trajectory_latents=False,
@@ -652,7 +672,7 @@ async def rollout_generate(request: RolloutRequest):
             status_code=500, detail=f"Generation failed: {exc}"
         ) from exc
     if output_batch.error:
-        raise HTTPException(status_code=500, detail=output_batch.error)
+        raise _engine_error(output_batch.error)
     seed = request.seed if request.seed is not None else sampling_params.seed
 
     def _serialize_response() -> tuple[list[bytes], StoreRef | None]:
@@ -666,6 +686,7 @@ async def rollout_generate(request: RolloutRequest):
                 output_batch,
                 video_dtype=request.rollout_video_dtype,
                 stored=stored,
+                num_outputs=sampling_params.num_outputs_per_prompt,
             )
         ref = None
         if stored:
