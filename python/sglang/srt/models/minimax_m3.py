@@ -2346,6 +2346,12 @@ class MiniMaxM3Model(nn.Module):
 
         aux_hidden_states = AuxHiddenStateList()
         fused_next_input = None
+        # Earlier PP stages' DSpark captures, concatenated in layer order.
+        if (
+            not self.pp_group.is_first_rank
+            and "dspark_hidden_states" in pp_proxy_tensors.tensors
+        ):
+            aux_hidden_states.capture(pp_proxy_tensors["dspark_hidden_states"])
         if forward_batch.can_run_tbo:
             hidden_states = model_forward_stages(
                 layers=self.layers,
@@ -2394,7 +2400,12 @@ class MiniMaxM3Model(nn.Module):
                         fused_next_input = None
 
         if not self.pp_group.is_last_rank:
-            return residual_batch.to_pp(hidden_states, forward_batch)
+            proxy = residual_batch.to_pp(hidden_states, forward_batch)
+            if aux_hidden_states:
+                proxy.tensors["dspark_hidden_states"] = torch.cat(
+                    aux_hidden_states, dim=-1
+                )
+            return proxy
         if fused_next_input is not None:
             residual_batch.clear(forward_batch)
             hidden_states = fused_next_input
