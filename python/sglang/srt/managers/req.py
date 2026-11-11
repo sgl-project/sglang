@@ -637,6 +637,9 @@ class Req(ReqDllmMixin):
         self.send_token_offset: int = 0
         # Whether the DetokenizeHeader went out, so the detokenizer holds its state.
         self.detokenize_header_sent = False
+        # Only a stream with an outstanding header holds a worker slot.
+        self.detokenize_worker_slot: Optional[int] = None
+        self.detokenize_output_held = False
         # TODO (Byron): send_output_token_logprobs_offset and send_token_offset can be different in disaggregation mode
         # because the decode server does not have the first output token logprobs
         self.send_output_token_logprobs_offset: int = 0
@@ -1608,7 +1611,7 @@ class Req(ReqDllmMixin):
             self.finished_reason = FINISH_MATCHED_TOKEN(matched=self.output_ids[-1])
             return
 
-    def reset_for_retract(self):
+    def reset_for_retract(self, *, resumable: bool = True):
         # Increment retraction count before resetting other state. We should not reset this
         # since we are tracking the total number of retractions for each request.
         self.retraction_count += 1
@@ -1649,8 +1652,13 @@ class Req(ReqDllmMixin):
         # output_ids will have no use, but will lead to wrong size cache indexes.
         # Therefore, we discard the generated output_ids and restart prefill and generation
         # to ensure shape consistency in KV cache.
-        if self.input_embeds is not None:
+        # A terminal retraction still owes the client any held streaming IDs.
+        keep_held = self.detokenize_output_held and (
+            not resumable or isinstance(self.to_finish, FINISH_ABORT)
+        )
+        if self.input_embeds is not None and not keep_held:
             self.output_ids = array("q")
+            self.detokenize_output_held = False
             self.ignored_stop_token_len = None
             self.weight_version_events = truncate_weight_version_events(
                 self.weight_version_events, num_kept_tokens=self.send_token_offset

@@ -796,6 +796,24 @@ class TestAbortOutputPayload(CustomTestCase):
         self.assertEqual(state.out_list[0]["meta_info"]["completion_tokens"], 3)
         self.assertNotIn("routed_experts", state.out_list[0]["meta_info"])
 
+    def test_abort_coalesces_only_the_pending_text_delta(self):
+        """An incremental abort must not replay text already delivered."""
+        tm = _make_tokenizer_manager(self)
+        tm.incremental_streaming_output = True
+        rid = "abort_pending_text_rid"
+        state = _make_req_state(rid)
+        state.obj.stream = True
+        state.append_text("already sent")
+        state.append_text("pending")
+        state.out_list.append({"text": "pending", "output_ids": [], "meta_info": {}})
+        tm.rid_to_state[rid] = state
+
+        tm._handle_abort_req(_make_abort_req(rid))
+
+        out = tm._coalesce_streaming_chunks(state.out_list, rid)
+        self.assertEqual(out["text"], "pending")
+        self.assertEqual(out["meta_info"]["finish_reason"]["type"], "abort")
+
 
 class TestRidToStateCleanupOnBatchOutput(CustomTestCase):
     """Test that _handle_batch_output removes rid from rid_to_state on completion."""

@@ -459,6 +459,8 @@ class TestSchedulerPauseGeneration(CustomTestCase):
                     req.output_ids.append(7)
                 sent.input_embeds = unsent.input_embeds = [[0.0]] * 3
                 sent.send_token_offset = 1
+                unsent.stream = True
+                unsent.detokenize_output_held = True
 
                 reqs_to_abort = retract_all(
                     reqs=[plain, sent, unsent], request_retirer=retirer
@@ -466,6 +468,9 @@ class TestSchedulerPauseGeneration(CustomTestCase):
                 for req in reqs_to_abort:
                     retirer.abort_retracted(req, reason=req.to_finish)
 
+                # Only a retry discards held output before regenerating it.
+                self.assertEqual(list(unsent.output_ids), [7] if decode else [])
+                self.assertEqual(unsent.detokenize_output_held, decode)
                 self.assertEqual(reqs_to_abort, [sent, unsent] if decode else [sent])
                 aborted = [c.args[1] for c in retirer.send_abort_output.call_args_list]
                 # An aborted request drops its cache-side state like a queued one.

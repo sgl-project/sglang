@@ -468,6 +468,7 @@ class TestNemotronFastDiffuser(CustomTestCase):
 
         import msgspec
 
+        from sglang.srt.disaggregation.mode import DisaggregationMode
         from sglang.srt.dllm.mixin.req import DllmReqPhase
         from sglang.srt.managers.io_struct import (
             SessionParams,
@@ -485,7 +486,10 @@ class TestNemotronFastDiffuser(CustomTestCase):
             ("token_indices_to_pool", [0]),
             ("multi_item_delimiter_indices", [1]),
         ):
-            with self.subTest(session_field=field), get_parallel().override(tp_rank=0):
+            with (
+                self.subTest(session_field=field),
+                get_parallel().override(tp_rank=0, attn_dp_size=1, pp_size=1),
+            ):
                 kwargs = {field: value} if field is not None else {}
                 tok_req = TokenizedGenerateReqInput(
                     rid=f"session-{field or 'default'}",
@@ -602,7 +606,6 @@ class TestNemotronFastDiffuser(CustomTestCase):
                         self.assertEqual(len(session.turns), 1)
                     from contextlib import ExitStack
 
-                    from sglang.srt.disaggregation.mode import DisaggregationMode
                     from sglang.srt.managers.req import Req
                     from sglang.srt.managers.scheduler_components.request_retirer import (
                         RequestRetirer,
@@ -993,11 +996,17 @@ class TestNemotronFastDiffuser(CustomTestCase):
                     self.assertLess(delta_peak, 2 * 8192 * itemsize)
                 from sglang.srt.managers.io_struct import GenerateReqInput
 
-                manager = SimpleNamespace(mm_processor=None)
+                manager = SimpleNamespace(
+                    mm_processor=None,
+                    is_generation=True,
+                    disaggregation_mode=DisaggregationMode.NULL,
+                )
                 tok_obj = GenerateReqInput(
                     input_ids=[1, 2, 3],
                     session_params={"id": "s1"},
                     sampling_params={"max_new_tokens": 0},
+                    return_logprob=True,
+                    logprob_start_len=0,
                     token_indices_to_pool=(
                         value if field == "token_indices_to_pool" else None
                     ),

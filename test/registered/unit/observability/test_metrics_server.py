@@ -14,7 +14,7 @@ import types
 import unittest
 from contextlib import contextmanager
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import DEFAULT, MagicMock, patch
 
 import httpx
 from fastapi import FastAPI
@@ -227,19 +227,24 @@ class TestDedicatedMetricsServer(CustomTestCase):
                             scheduler_info={},
                         ),
                     ),
-                    patch.object(http_server, "OpenAIServingCompletion"),
-                    patch.object(http_server, "OpenAIServingEmbedding"),
-                    patch.object(http_server, "CohereServingEmbedding"),
-                    patch.object(http_server, "OpenAIServingClassify"),
-                    patch.object(http_server, "OpenAIServingScore"),
-                    patch.object(http_server, "OpenAIServingDecisions"),
-                    patch.object(http_server, "OpenAIServingRerank"),
-                    patch.object(http_server, "OpenAIServingTokenize"),
-                    patch.object(http_server, "OpenAIServingDetokenize"),
-                    patch.object(http_server, "OpenAIServingTranscription"),
-                    patch.object(http_server, "OllamaServing"),
-                    patch.object(http_server, "AnthropicServing"),
-                    patch.object(http_server, "SystemOneServing"),
+                    # Keep the handler mocks in one context to stay below
+                    # Python 3.12's limit on statically nested blocks.
+                    patch.multiple(
+                        http_server,
+                        OpenAIServingCompletion=DEFAULT,
+                        OpenAIServingEmbedding=DEFAULT,
+                        CohereServingEmbedding=DEFAULT,
+                        OpenAIServingClassify=DEFAULT,
+                        OpenAIServingScore=DEFAULT,
+                        OpenAIServingDecisions=DEFAULT,
+                        OpenAIServingRerank=DEFAULT,
+                        OpenAIServingTokenize=DEFAULT,
+                        OpenAIServingDetokenize=DEFAULT,
+                        OpenAIServingTranscription=DEFAULT,
+                        OllamaServing=DEFAULT,
+                        AnthropicServing=DEFAULT,
+                        SystemOneServing=DEFAULT,
+                    ),
                     patch.object(
                         http_server,
                         "add_prometheus_middleware",

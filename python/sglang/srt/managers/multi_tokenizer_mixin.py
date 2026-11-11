@@ -28,7 +28,6 @@ import signal
 import sys
 import threading
 import traceback
-import zlib
 from functools import lru_cache
 from multiprocessing import shared_memory
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
@@ -41,6 +40,7 @@ import zmq.asyncio
 
 from sglang.srt.environ import envs
 from sglang.srt.managers.disagg_service import start_disagg_service
+from sglang.srt.managers.incremental_detokenize import detokenizer_worker_index
 from sglang.srt.managers.io_struct import (
     AbortReq,
     BaseBatchReq,
@@ -610,8 +610,7 @@ class MultiDetokenizerRouter:
 
     Each request is pinned to a worker by hashing its ``rid`` with ``zlib.crc32``
     (deterministic across runs), so all outputs of a rid land on the same
-    detokenizer and ``detokenize_state_table`` stays consistent. The route cannot
-    be the key: only some outputs of a request carry its ``http_worker_ipc``.
+    detokenizer and consume a slot on the worker chosen by the scheduler.
     """
 
     def __init__(self, ipc_name_list: List[str], port_args: PortArgs):
@@ -624,7 +623,7 @@ class MultiDetokenizerRouter:
         )
 
     def _pick(self, key: str) -> str:
-        return self.ipc_name_list[zlib.crc32(key.encode()) % self.num_workers]
+        return self.ipc_name_list[detokenizer_worker_index(key, self.num_workers)]
 
     def _send(self, ipc_name: str, obj: Any) -> None:
         self.socket_mapping.send_output(ipc_name, obj, is_tokenizer=False)

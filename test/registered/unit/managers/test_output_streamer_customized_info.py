@@ -26,7 +26,8 @@ from sglang.srt.managers.io_struct import (
     unwrap_from_pickle,
 )
 from sglang.srt.managers.req import Req
-from sglang.srt.managers.req_types import FINISH_LENGTH
+from sglang.srt.managers.req_types import FINISH_ABORT, FINISH_LENGTH
+from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.batch_result_processor import (
     SchedulerBatchResultProcessor,
 )
@@ -163,7 +164,9 @@ def _enter_streamer_scope(test):
     """Patch what `SchedulerOutputStreamer` reads per call, for `test`."""
     serving_patch = patch(
         "sglang.srt.managers.scheduler_components.output_streamer.get_serving",
-        return_value=SimpleNamespace(stream_interval=1, weight_version="default"),
+        return_value=SimpleNamespace(
+            stream_interval=1, weight_version="default", detokenizer_worker_num=1
+        ),
     )
     observability_patch = patch(
         "sglang.srt.managers.scheduler_components.output_streamer.get_observability",
@@ -1070,7 +1073,110 @@ class TestOutputStreamerDetokenizeHeader(unittest.TestCase):
         req.output_ids.append(7)
         streamer.stream_output([req], False)
         streamer.release_detokenize_state(req)
-        self.assertEqual(outputs[-1], DetokenizeReleaseReq(rid="r"))
+        self.assertEqual(
+            outputs[-1], DetokenizeReleaseReq(rid="r", http_worker_ipc="worker-a")
+        )
+
+    def test_full_detokenizer_defers_output_without_consuming_tokens(self):
+        outputs = []
+        with patch(
+            "sglang.srt.managers.scheduler_components.output_streamer.DETOKENIZER_MAX_STATES",
+            1,
+        ):
+            streamer = _streamer(outputs)
+            active = self._req("active")
+            active.output_ids.append(7)
+            streamer.stream_output([active], False)
+
+            held = self._req("held")
+            held.output_ids.append(8)
+            streamer.stream_output([held], False)
+
+            self.assertEqual(len(outputs), 1)
+            self.assertEqual(held.send_token_offset, 0)
+            self.assertTrue(held.detokenize_output_held)
+
+            streamer.release_detokenize_state(active)
+            held.output_ids.append(9)
+            streamer.stream_output([held], False)
+
+        payload = outputs[-1]
+        self.assertEqual(list(row_output_ids(payload, 0)), [8, 9])
+        self.assertEqual(payload.rids, ["held"])
+        self.assertEqual(payload.detokenize_headers[0].http_worker_ipc, "worker-a")
+        self.assertFalse(held.detokenize_output_held)
+
+    def test_held_stream_aborts_in_one_terminal_row(self):
+        """A terminal retraction must deliver held IDs and the error together."""
+        outputs = []
+        with patch(
+            "sglang.srt.managers.scheduler_components.output_streamer.DETOKENIZER_MAX_STATES",
+            0,
+        ):
+            streamer = _streamer(outputs)
+        req = self._req()
+        req.input_embeds = [[0.0]] * len(req.origin_input_ids)
+        req.output_ids.extend([7, 8])
+        streamer.stream_output([req], False)
+        self.assertEqual(outputs, [])
+
+        reason = FINISH_ABORT("out of memory", status_code=503)
+        req.request_finish(reason)
+        req.reset_for_retract()
+        scheduler = SimpleNamespace(rust_server=None, output_streamer=streamer)
+        abort = io_struct.AbortReq(rid=req.rid, finished_reason=reason.to_json())
+        Scheduler.send_abort_output(scheduler, abort, req)
+
+        [payload] = outputs
+        self.assertEqual(list(row_output_ids(payload, 0)), [7, 8])
+        self.assertEqual(payload.finished_reasons, [reason.to_json()])
+        self.assertEqual(payload.http_worker_ipcs, ["worker-a"])
+        self.assertIsNotNone(payload.detokenize_headers[0])
+
+    def test_same_batch_reuses_a_finished_streams_slot(self):
+        """A terminal row frees capacity before a later row in the batch."""
+        outputs = []
+        with patch(
+            "sglang.srt.managers.scheduler_components.output_streamer.DETOKENIZER_MAX_STATES",
+            1,
+        ):
+            streamer = _streamer(outputs)
+        done, waiting = self._req("done"), self._req("waiting")
+        done.output_ids.append(7)
+        waiting.output_ids.append(8)
+        streamer.stream_output([done, waiting], False)
+        self.assertEqual(outputs[0].rids, ["done"])
+
+        done.finished_reason = FINISH_LENGTH(length=1)
+        waiting.output_ids.append(9)
+        streamer.stream_output([done, waiting], False)
+        self.assertEqual(outputs[1].rids, ["done", "waiting"])
+        self.assertEqual(list(row_output_ids(outputs[1], 1)), [8, 9])
+        self.assertIsNone(outputs[1].detokenize_headers[0])
+        self.assertIsNotNone(outputs[1].detokenize_headers[1])
+
+    def test_detokenizer_capacity_remainder_is_assigned_to_lowest_rank(self):
+        for rank, expected in ((0, 1), (1, 0), (2, 0)):
+            with (
+                self.subTest(rank=rank),
+                published_topology(dp_size=3, ranks={"dp_rank": rank}),
+                patch(
+                    "sglang.srt.managers.scheduler_components.output_streamer.DETOKENIZER_MAX_STATES",
+                    1,
+                ),
+            ):
+                outputs = []
+                streamer = _streamer(outputs)
+                req = self._req()
+                req.output_ids.append(7)
+                streamer.stream_output([req], False)
+                self.assertEqual(len(outputs), expected)
+                req.finished_reason = FINISH_LENGTH(length=1)
+                streamer.stream_output([req], False)
+                self.assertEqual(
+                    sum(len(payload.output_ids_flat) for payload in outputs), 1
+                )
+                self.assertEqual(outputs[-1].finished_reasons[0]["type"], "length")
 
     def test_finished_rows_carry_their_route(self):
         outputs = []
@@ -1084,8 +1190,8 @@ class TestOutputStreamerDetokenizeHeader(unittest.TestCase):
                 done.finished_reason = FINISH_LENGTH(length=2)
             streamer.stream_output([running, done], False)
 
-        self.assertIsNone(outputs[0].http_worker_ipcs)
-        self.assertEqual(outputs[1].http_worker_ipcs, [None, "worker-b"])
+        self.assertEqual(outputs[0].http_worker_ipcs, ["worker-a", "worker-b"])
+        self.assertEqual(outputs[1].http_worker_ipcs, ["worker-a", "worker-b"])
 
     def test_skip_tokenizer_init_rows_carry_ipc_and_no_header(self):
         outputs = []

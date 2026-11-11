@@ -155,26 +155,20 @@ class OllamaServing:
                 is_done = chunk.get("meta_info", {}).get("finish_reason") is not None
 
                 # Calculate delta (new text since last chunk)
-                delta = text[len(previous_text) :]
+                delta = (
+                    text
+                    if self.tokenizer_manager.incremental_streaming_output
+                    else text[len(previous_text) :]
+                )
                 previous_text = text
 
-                if is_done:
-                    # Final chunk
-                    response = OllamaChatStreamResponse(
-                        model=model_name,
-                        created_at=self._get_timestamp(),
-                        message=OllamaMessage(role="assistant", content=""),
-                        done=True,
-                        done_reason="stop",
-                    )
-                else:
-                    response = OllamaChatStreamResponse(
-                        model=model_name,
-                        created_at=self._get_timestamp(),
-                        message=OllamaMessage(role="assistant", content=delta),
-                        done=False,
-                    )
-
+                response = OllamaChatStreamResponse(
+                    model=model_name,
+                    created_at=self._get_timestamp(),
+                    message=OllamaMessage(role="assistant", content=delta),
+                    done=is_done,
+                    done_reason="stop" if is_done else None,
+                )
                 yield meteorjson.dumps(response.model_dump()) + b"\n"
 
         return StreamingResponse(
@@ -272,25 +266,20 @@ class OllamaServing:
                 is_done = chunk.get("meta_info", {}).get("finish_reason") is not None
 
                 # Calculate delta (new text since last chunk)
-                delta = text[len(previous_text) :]
+                delta = (
+                    text
+                    if self.tokenizer_manager.incremental_streaming_output
+                    else text[len(previous_text) :]
+                )
                 previous_text = text
 
-                if is_done:
-                    response = OllamaGenerateStreamResponse(
-                        model=model_name,
-                        created_at=self._get_timestamp(),
-                        response="",
-                        done=True,
-                        done_reason="stop",
-                    )
-                else:
-                    response = OllamaGenerateStreamResponse(
-                        model=model_name,
-                        created_at=self._get_timestamp(),
-                        response=delta,
-                        done=False,
-                    )
-
+                response = OllamaGenerateStreamResponse(
+                    model=model_name,
+                    created_at=self._get_timestamp(),
+                    response=delta,
+                    done=is_done,
+                    done_reason="stop" if is_done else None,
+                )
                 yield meteorjson.dumps(response.model_dump()) + b"\n"
 
         return StreamingResponse(
