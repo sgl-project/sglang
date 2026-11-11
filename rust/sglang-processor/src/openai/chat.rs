@@ -2083,9 +2083,9 @@ mod tests {
         }
     }
 
-    /// A K3 request whose `tool_choice` forces a call is lowered with the
-    /// forced-call tag and the tools close as a stop, and its output's calls
-    /// are parsed as under `auto`. Another tool parser has no such tag here.
+    /// A K3 request with ordinary and deferred tools whose `tool_choice` forces
+    /// a call gets the forced-call tag and tools-close stop, and its output's
+    /// calls are parsed as under `auto`. Another tool parser has no such tag.
     #[test]
     fn forced_tool_choice_lowers_and_parses_kimi_k3_calls() {
         let k3 = ChatModel {
@@ -2102,13 +2102,18 @@ mod tests {
             {"type": "function", "function": {"name": "get_weather", "parameters": {
                 "type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}},
             {"type": "function", "function": {"name": "get_time"}},
+            {"type": "function", "defer_loading": true, "function": {
+                "name": "DeferredToolPlaceholder", "parameters": {"type": "object", "properties": {}}}},
         ]);
         let output = "I need the weather.<|close|>think<|sep|><|open|>tools<|sep|>\
             <|open|>call tool=\"get_weather\" index=\"1\"<|sep|>\
             <|open|>argument key=\"city\" type=\"string\"<|sep|>Paris<|close|>argument<|sep|>\
             <|close|>call<|sep|>";
         for (choice, callable) in [
-            (json!("required"), vec!["get_weather", "get_time"]),
+            (
+                json!("required"),
+                vec!["get_weather", "get_time", "DeferredToolPlaceholder"],
+            ),
             (
                 json!({"type": "function", "function": {"name": "get_weather"}}),
                 vec!["get_weather"],
@@ -2236,9 +2241,9 @@ mod tests {
         }
     }
 
-    /// A K3 request with tools and `tool_choice: "none"` is lowered with the
-    /// nonempty-response tag, no tools-close stop, and its output as content.
-    /// Another constraint or another tool parser leaves the request untagged.
+    /// A K3 request with ordinary and deferred tools and `tool_choice: "none"`
+    /// gets the nonempty-response tag, no tools-close stop, and its output as
+    /// content. Another constraint or tool parser leaves it untagged.
     #[test]
     fn none_tool_choice_constrains_kimi_k3_to_a_response() {
         let k3 = ChatModel {
@@ -2253,7 +2258,11 @@ mod tests {
         let body = json!({
             "model": "m",
             "messages": [{"role": "user", "content": "hello"}],
-            "tools": [{"type": "function", "function": {"name": "get_time"}}],
+            "tools": [
+                {"type": "function", "function": {"name": "get_time"}},
+                {"type": "function", "defer_loading": true, "function": {
+                    "name": "DeferredToolPlaceholder", "parameters": {"type": "object", "properties": {}}}},
+            ],
             "tool_choice": "none",
         });
         let lower = |body: &Value, settings: &OpenAiSettings| {

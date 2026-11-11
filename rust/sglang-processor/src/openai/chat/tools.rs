@@ -8,6 +8,7 @@ use serde_json::{Map, Value, json};
 
 use super::{Unsupported, schema_is_standard};
 use crate::openai::kimi_k3_tag::ForcedChoice;
+use crate::render::pydantic_bool;
 
 const DEFINITION_KEYS: [&str; 2] = ["$defs", "definitions"];
 
@@ -18,6 +19,11 @@ struct Tool {
     kind: String,
     #[serde(deserialize_with = "from_object")]
     function: Function,
+    /// Read only to refuse what pydantic would: every renderer dumps a deferred
+    /// tool as `Tool._propagate_defer_loading` leaves it, and the templates
+    /// that read the flag hide the tool as Python's do.
+    #[allow(dead_code)]
+    #[serde(default, deserialize_with = "lax_bool")]
     defer_loading: Option<bool>,
 }
 
@@ -29,7 +35,17 @@ struct Function {
     #[serde(default)]
     parameters: Value,
     strict: Option<bool>,
+    #[allow(dead_code)]
+    #[serde(default, deserialize_with = "lax_bool")]
     defer_loading: Option<bool>,
+}
+
+/// An `Optional[bool]` as pydantic's lax mode reads it.
+fn lax_bool<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<bool>, D::Error> {
+    match Option::<Value>::deserialize(deserializer)? {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => pydantic_bool(&value).map(Some).map_err(D::Error::custom),
+    }
 }
 
 fn function_type() -> String {
@@ -52,9 +68,7 @@ impl Tool {
 
     fn reproduced(&self, forced: bool) -> bool {
         let parameters = &self.function.parameters;
-        self.defer_loading.is_none()
-            && self.function.defer_loading.is_none()
-            && (parameters.is_null() || schema_is_standard(parameters))
+        (parameters.is_null() || schema_is_standard(parameters))
             && !(forced && has_nested_definitions(parameters))
     }
 
@@ -342,8 +356,9 @@ mod tests {
             json!(["function", {"name": "f"}]),
             json!({"function": {"name": "f", "strict": "true"}}),
             json!({"function": {"name": "f", "description": 1}}),
-            json!({"function": {"name": "f"}, "defer_loading": true}),
-            json!({"function": {"name": "f", "defer_loading": false}}),
+            json!({"function": {"name": "f"}, "defer_loading": 2}),
+            json!({"function": {"name": "f", "defer_loading": "maybe"}}),
+            json!({"function": {"name": "f", "defer_loading": [true]}}),
             json!({"function": {"name": "f", "parameters": {"type": "varchar"}}}),
         ] {
             assert_eq!(
@@ -398,6 +413,63 @@ mod tests {
                 "required": ["name", "parameters"]}}))
         );
         assert_eq!(constraint(&tools, json!("auto"), true), Ok(None));
+    }
+
+    /// Claude Code's deferred tools (`defer_loading: true`, on the tool as the
+    /// Anthropic conversion puts it or on the function) lower with the rest,
+    /// whatever flag pydantic's lax `bool` accepts.
+    #[test]
+    fn deferred_tools_lower() {
+        let placeholder = |defer: Value| {
+            json!({"type": "function", "defer_loading": defer, "function": {
+                "name": "DeferredToolPlaceholder",
+                "description": "Reserved placeholder that keeps deferred tool loading active; never call this tool.",
+                "parameters": {"type": "object", "properties": {}}}})
+        };
+        let read = tool("Read", json!({"type": "object"}));
+        for defer in [
+            json!(true),
+            json!(false),
+            json!(null),
+            json!(1),
+            json!(0.0),
+            json!("no"),
+            json!("TRUE"),
+        ] {
+            let tools = [read.clone(), placeholder(defer.clone())];
+            for choice in [json!("auto"), json!("required")] {
+                let parsed = request(&tools, choice).unwrap().unwrap();
+                assert_eq!(parsed.tools.len(), 2, "{defer}");
+            }
+        }
+        let on_function = json!({"type": "function", "function": {
+            "name": "DeferredToolPlaceholder", "defer_loading": true, "parameters": {"type": "object"}}});
+        assert!(request(&[read, on_function], json!("auto")).is_ok());
+    }
+
+    /// `get_json_schema_constraint` does not filter deferred tools: a forced
+    /// call may name one, and `required` lists it in the `anyOf`.
+    #[test]
+    fn deferred_tools_stay_in_the_forced_call_schema() {
+        let deferred = json!({"type": "function", "defer_loading": true, "function": {
+            "name": "Deferred", "parameters": {"type": "object", "properties": {"q": {"type": "string"}}}}});
+        let tools = [tool("Read", Value::Null), deferred];
+        let required = constraint(&tools, json!("required"), true)
+            .unwrap()
+            .unwrap();
+        let names: Vec<&Value> = required["items"]["anyOf"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|call| &call["properties"]["name"]["enum"][0])
+            .collect();
+        assert_eq!(names, [&json!("Read"), &json!("Deferred")]);
+        let named = json!({"type": "function", "function": {"name": "Deferred"}});
+        let named = constraint(&tools, named, true).unwrap().unwrap();
+        assert_eq!(
+            named["items"]["properties"]["name"]["enum"],
+            json!(["Deferred"])
+        );
     }
 
     #[test]
