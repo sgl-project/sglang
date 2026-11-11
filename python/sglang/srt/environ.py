@@ -434,6 +434,10 @@ class Envs:
     # HiCache: GPU sleep cycles before each layer's host-to-device load, so a forward
     # that skips the per-layer load wait reads unloaded layers
     SGLANG_TEST_HICACHE_H2D_DELAY_CYCLES = EnvInt(0)
+    # HiCache, test only: before each prefill batch is formed, evict every unlocked
+    # device prefix, so later matches reload from the host tier (accuracy tests of
+    # its KV format). Never set it in a performance run.
+    SGLANG_TEST_HICACHE_EVICT_DEVICE_BEFORE_PREFILL = EnvBool(False)
 
     # ===================================================================
     # CI reporting: per-model metrics jsonl for nightly XPU dashboard
@@ -824,6 +828,9 @@ class Envs:
     # Under overlap, publish decode KV destinations one iteration later instead of
     # reading them back inline; False restores the inline publish.
     SGLANG_ENABLE_DISAGG_DECODE_DEFERRED_PUBLISH = EnvBool(True)
+    # Decode preallocation may admit a later request past one whose KV does not
+    # fit yet, at most this many times per waiting request; 0 keeps strict FIFO.
+    SGLANG_DISAGG_DECODE_PREALLOC_MAX_OVERTAKES = EnvInt(0)
 
     # ===================================================================
     # Distributed and model-parallel runtime
@@ -852,6 +859,10 @@ class Envs:
     # this long, logging an error. A pause that never resumes means work the
     # resume depends on is stuck behind a parked chunk. 0 disables it.
     SGLANG_GATED_TRANSFER_WATCHDOG_MS = EnvInt(1000)
+    # reduce_scatterv with equal per-rank sizes (every MAX_LEN-padded DP decode
+    # graph) issues one NCCL ReduceScatter instead of a grouped Reduce per rank;
+    # same sum in another order, so default off.
+    SGLANG_ENABLE_REDUCE_SCATTERV_EQUAL_FAST = EnvBool(False)
 
     # ===================================================================
     # Tool calling and native web search
@@ -893,6 +904,8 @@ class Envs:
     # Buffer mode: store only the SWA window ending at each node (what a
     # prefetch ending there restores) instead of every SWA page.
     SGLANG_ENABLE_HICACHE_SWA_TAIL_ONLY_BACKUP = EnvBool(False)
+    # --hicache-host-kv-dtype nvfp4: also store DSA index keys as NVFP4 (0 keeps them FP8).
+    SGLANG_ENABLE_HICACHE_NVFP4_HOST_INDEXER = EnvBool(True)
     SGLANG_HICACHE_NIXL_BACKEND_STORAGE_DIR = EnvStr(None)
     # Enable O_DIRECT when opening NIXL POSIX backend files (bypasses OS page cache).
     # Disable with SGLANG_HICACHE_NIXL_USE_DIRECT_IO=0 or via the
@@ -924,6 +937,13 @@ class Envs:
     # synchronous all-layer Mooncake batch. Set to a positive value to split
     # larger transfers; 0 preserves the legacy single-batch behavior.
     SGLANG_MOONCAKE_MAX_TRANSFER_BATCH_INDICES = EnvInt(0)
+    # With SGLANG_MOONCAKE_CUSTOM_MEM_POOL=NVLINK (MNNVL), send every layer of a
+    # KV chunk as this many batch transfers instead of one per layer; 0 keeps
+    # one batch per layer.
+    SGLANG_MOONCAKE_NVLINK_LAYER_BATCHES = EnvInt(0)
+    # Log prefill transfer-worker timings (queue wait, send time, GB/s) every
+    # this many seconds; 0 disables.
+    SGLANG_LOG_MOONCAKE_TRANSFER_STATS_INTERVAL = EnvFloat(0.0)
     ENABLE_ASCEND_TRANSFER_WITH_MOONCAKE = EnvBool(False)
     ASCEND_NPU_PHY_ID = EnvInt(-1)
     SGLANG_MOONCAKE_SEND_AUX_TCP = EnvBool(False)
@@ -1309,6 +1329,20 @@ class Envs:
     # traffic with a small accuracy tradeoff and require FC2 reduce outside the
     # kernel.
     SGLANG_FLASHINFER_MEGAMOE_COMBINE_DTYPE = EnvStr("bf16")
+    # Run the NVFP4 W4A4 MegaMOE on a FlashInfer SM107 kernel under expert parallelism:
+    # "inference" (generic) or "genphase" (one cross-rank token exchange per layer).
+    # Needs at most 1024 tokens per rank and the BF16 combine; empty keeps the default.
+    SGLANG_FLASHINFER_MEGAMOE_SM107_VARIANT = EnvStr("")
+    # FlashInfer knobs for that SM107 kernel: a JSON object of overrides, "cache" or
+    # "auto"; empty keeps FlashInfer's configuration defaults.
+    SGLANG_FLASHINFER_MEGAMOE_SM107_KNOBS = EnvStr("")
+    # On that SM107 kernel, write only the live rows of the top-k reduce, and at
+    # decode and verify run the shared-expert add with the next layer's residual add
+    # and input RMSNorm in one kernel. Bitwise equal.
+    SGLANG_OPT_FLASHINFER_MEGAMOE_FUSED_EPILOGUE = EnvBool(False)
+    # End the SM107 inference kernel with one NVLink barrier instead of two
+    # (FlashInfer 0.7.3); outputs are unchanged. Every EP rank must set the same value.
+    SGLANG_OPT_FLASHINFER_MEGAMOE_SM107_SINGLE_TAIL_BARRIER = EnvBool(False)
     # Enable per-token FP32 activation scaling for serialized ModelOpt FP4 with
     # FlashInfer TRT-LLM or CuTe DSL v2 MoE.
     SGLANG_FLASHINFER_NVFP4_PER_TOKEN_ACTIVATION = EnvBool(False)
@@ -1426,6 +1460,10 @@ class Envs:
     # ===================================================================
     SGLANG_ENABLE_JIT_DEEPGEMM = EnvBool(True)
     SGLANG_BATCH_INVARIANT_OPS_ENABLE_MM_FALLBACK_VARIANT = EnvBool(False)
+    # Send the BF16 GEMM shapes in unquant's _BF16_SPLITK_HEURISTIC_M_RANGES (GLM-5.2 at
+    # attention TP 1, measured on SM107) to split-K kernels; (M, N, K) in the SM107
+    # tuned-tactic table keep that route. Needs --bf16-gemm-backend cutedsl.
+    SGLANG_ENABLE_BF16_SPLITK_GEMM_HEURISTIC = EnvBool(False)
     SGLANG_DEEPGEMM_STANDARD_LAYOUT = EnvStr("auto")
     SGLANG_DEEPGEMM_MASKED_MEMORY_BUDGET_FRACTION = EnvFloat(0.25)
     # Cap the DeepGEMM masked grouped-GEMM per-expert padded capacity at
@@ -1591,6 +1629,10 @@ class Envs:
     SGLANG_FORCE_FUSED_OP_BACKEND = EnvStr(None)
     USE_TRITON_W8A8_FP8_KERNEL = EnvBool(False)
     SGLANG_MOE_PADDING = EnvBool(False)
+    # MLA decode, verify and draft extend: one Triton launch for the q_a and kv_a
+    # RMSNorms, which also sums fused_qkv_a's split-K partials when it splits K.
+    # Same math in another reduction order, so default off.
+    SGLANG_OPT_FUSED_MLA_QKV_A_NORM = EnvBool(False)
 
     # ===================================================================
     # Logits and log-probability processing
@@ -1743,6 +1785,16 @@ class Envs:
     # than the graph saves (e.g. DeepEP MoE workspace captured at full dispatch
     # capacity).
     SGLANG_DISABLE_DRAFT_EXTEND_CUDA_GRAPH = EnvBool(False)
+    # Greedy topk=1 EAGLE drafts (decode steps and draft extend) take the token
+    # from per-rank vocab-shard argmax candidates exchanged by a small all-reduce
+    # instead of all-gathering the full logits. Bit-identical tokens; falls back
+    # to the gather when the TP all-reduce would go to NCCL or the LM head layout
+    # is not plain vocab-parallel.
+    SGLANG_SPEC_DRAFT_ARGMAX_EXCHANGE = EnvBool(False)
+    # Same exchange for the replicated --enable-dp-lm-head head on a pure-DP-attention
+    # decode node: the draft's LM head runs vocab-parallel over the DP ranks (their
+    # rows all-gathered, a row slice of the full weight per rank). Target untouched.
+    SGLANG_OPT_SPEC_DRAFT_TP_LM_HEAD = EnvBool(False)
 
     # ===================================================================
     # Multimodal processing
@@ -2152,6 +2204,17 @@ class Envs:
     # DSA backend (GLM 5 and DeepSeek V3.2)
     # ===================================================================
     SGLANG_DSA_FUSE_TOPK = EnvBool(True)
+    # Bound the per-replay DSA metadata kernels (decode, target verify, draft
+    # extend) by a program budget that strides over each row's live kv blocks,
+    # instead of one program per 128 columns of the --context-length-wide table
+    # (CUDA, kpool 1, no KPool metadata fusion). Outputs are bit-identical.
+    # It also writes the MTP draft-decode metadata of every step backend in one
+    # launch (DeepseekSparseAttnMultiStepBackend).
+    SGLANG_DSA_BOUNDED_REPLAY_METADATA = EnvBool(False)
+    # Score each request's MTP draft-extend rows as one DeepGEMM paged-MQA request
+    # (q = [bs, next_n, H, D]), as target verify does, instead of one request per
+    # row, which rereads the index-K cache next_n times (SM100, DeepGEMM backend).
+    SGLANG_OPT_DSA_DRAFT_EXTEND_NATIVE_MQA_LOGITS = EnvBool(False)
     SGLANG_DSA_TOPK_FLASHINFER_DETERMINISTIC = EnvBool(False)
     SGLANG_DSA_TOPK_FLASHINFER_TIE_BREAK = EnvStr(None)
     SGLANG_DSA_PREFILL_DENSE_ATTN_KV_LEN_THRESHOLD = EnvInt(2048)

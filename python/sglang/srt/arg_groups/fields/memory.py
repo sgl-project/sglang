@@ -148,6 +148,21 @@ class Memory(msgspec.Struct):
             ],
         ),
     ] = "page_first"
+    hicache_host_kv_dtype: A[
+        str,
+        Arg(
+            help=(
+                "Data type of the KV the HiCache host pool (and so L3) stores. "
+                "'auto' keeps the device KV bytes. 'nvfp4' stores FP8 MLA rows and "
+                "DSA index keys as NVFP4 (E2M1 with an E4M3 scale per 16 values, "
+                "1.78x fewer bytes per MLA row) and decodes them back to FP8 on "
+                "load; the device pool, attention and PD transfer stay FP8. "
+                "Requires --hicache-io-backend direct and --hicache-mem-layout "
+                "page_first_direct."
+            ),
+            choices=["auto", "nvfp4"],
+        ),
+    ] = "auto"
     hicache_storage_backend: A[
         Optional[str],
         Arg(
