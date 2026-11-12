@@ -1295,6 +1295,10 @@ class Envs:
     # ROCm Kimi-K3: static per-tensor FP8 for BF16 dense linears
     # (models/kimi_k3_amd/dense_fp8.py): off | qkvg | front | wide.
     SGLANG_K3_TARGET_DENSE_FP8 = EnvStr("off")
+    # Kimi-K3 on ROCm: comma list of dense groups that get a prefill-only FP8
+    # copy next to their BF16 weight (k3_rocm_prefill_fp8); empty = off.
+    SGLANG_K3_PREFILL_DENSE_FP8 = EnvStr("")
+    SGLANG_K3_PREFILL_DENSE_FP8_MIN_TOKENS = EnvInt(1024)
     # ROCm decode attention kernel: auto (aiter_sparse on gfx950, tilelang elsewhere) |
     # aiter_sparse | tilelang | triton | torch | comparison | unified_kv_triton
     SGLANG_HACK_FLASHMLA_BACKEND = EnvStr("auto")
