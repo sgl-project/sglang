@@ -43,7 +43,7 @@ dependencies = [
   "ninja",
   "numba==0.65.1",
   "numpy",
-  "openai==2.6.1",
+  "openai==2.8.0",
   "openai-harmony==0.0.4",
   "outlines==0.1.11",
   "outlines_core==0.1.26",
