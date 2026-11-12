@@ -67,6 +67,9 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+# Complete CPU broadcasts during idle periods before the Gloo timeout expires.
+_FFN_IDLE_POLL_TIMEOUT_MS = 1000
+
 
 def init_ffn_model_worker_state(scheduler: Scheduler) -> None:
     """``Scheduler.init_model_worker`` branch for the ffn role.
@@ -412,7 +415,7 @@ def _event_loop_afd_ffn_cohort(
     ) -> tuple[Optional[list[tuple[int, object]]], bool]:
         nonlocal next_session_index
         assert is_rank0 and poller is not None and selector is not None
-        events = dict(poller.poll() if block else poller.poll(0))
+        events = dict(poller.poll(_FFN_IDLE_POLL_TIMEOUT_MS if block else 0))
         if not events:
             return None, False
         if scheduler_input_socket in events:
@@ -485,9 +488,11 @@ def _event_loop_afd_ffn_cohort(
                 continue
 
             if not selector.has_pending:
-                immediate, _ = receive_controls(block=True)
+                immediate, consumed = receive_controls(block=True)
                 if immediate is not None:
                     return immediate
+                if not consumed:
+                    return []
                 immediate = drain_ready_controls()
                 if immediate is not None:
                     return immediate
@@ -502,6 +507,9 @@ def _event_loop_afd_ffn_cohort(
                 broadcast_pyobj(action, rank, scheduler.tp_cpu_group, src=0)
         else:
             action = broadcast_pyobj([], rank, scheduler.tp_cpu_group, src=0)
+
+        if not action:
+            continue
 
         if len(action) == 1 and action[0][0] == -1:
             if _handle_ffn_scheduler_request(scheduler, action[0][1], is_rank0):
@@ -702,8 +710,11 @@ def _event_loop_afd_ffn_direct_union(
         while True:
             if is_rank0:
                 assert poller is not None
+                action = None
                 while True:
-                    events = dict(poller.poll())
+                    events = dict(poller.poll(_FFN_IDLE_POLL_TIMEOUT_MS))
+                    if not events:
+                        break
                     if scheduler_input_socket in events:
                         action = (None, sock_recv(scheduler_input_socket))
                         break
@@ -745,6 +756,9 @@ def _event_loop_afd_ffn_direct_union(
                     scheduler.tp_cpu_group,
                     src=0,
                 )
+
+            if action is None:
+                continue
 
             plan, msg = action
             if plan is None:
@@ -878,8 +892,10 @@ def event_loop_afd_ffn(scheduler: Scheduler) -> None:
     session = sessions[0]
     while True:
         if is_rank0:
-            events = dict(poller.poll())
-            if scheduler_input_socket in events:
+            events = dict(poller.poll(_FFN_IDLE_POLL_TIMEOUT_MS))
+            if not events:
+                session_id, msg = None, None
+            elif scheduler_input_socket in events:
                 session_id = -1
                 msg = sock_recv(scheduler_input_socket)
             else:
@@ -893,6 +909,9 @@ def event_loop_afd_ffn(scheduler: Scheduler) -> None:
             ((session_id, msg),) = broadcast_pyobj(
                 [], rank, scheduler.tp_cpu_group, src=0
             )
+
+        if session_id is None:
+            continue
 
         if session_id == -1:
             if _handle_ffn_scheduler_request(scheduler, msg, is_rank0):
