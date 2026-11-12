@@ -116,6 +116,17 @@ def get_remote_instance_transfer_engine_info_per_rank(seed_url: str, rank: int):
 
 
 def register_memory_region(model, transfer_engine):
+    import torch
+
+    from sglang.srt.utils.device import is_xpu
+
+    allocator = torch.xpu.memory if is_xpu() else torch.cuda.memory
+    return _register_merged_weight_blocks(
+        model, transfer_engine, allocator.memory_snapshot
+    )
+
+
+def _register_merged_weight_blocks(model, transfer_engine, take_memory_snapshot):
     start_tic = time.time()
 
     weight_mr_dict = {}
@@ -128,9 +139,7 @@ def register_memory_region(model, transfer_engine):
         )
         weight_addr_set.add(weight.data_ptr())
 
-    import torch
-
-    memory_snapshot = torch.cuda.memory.memory_snapshot()
+    memory_snapshot = take_memory_snapshot()
     weight_blocks_for_reg_mr = []
     # Blocks in each segment have continuous physical addresses,
     # so they can be merged for memory registration.
