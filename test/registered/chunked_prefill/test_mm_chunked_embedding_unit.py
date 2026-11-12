@@ -663,6 +663,29 @@ def test_kept_rows_are_not_served_to_another_request(monkeypatch, path):
     assert not mm_schedule._prefill_rows
 
 
+def test_batched_videos_skip_kept_rows():
+    """A continuing video must not be encoded again alongside new cache misses."""
+    mm_schedule.init_mm_embedding_cache(0)
+    items = [_media_item(i) for i in range(1, 4)]
+    _, prefix = RUNS_VIDEO_CHUNKS[0]
+    first = _run_video_chunk(_encoder_tensor, items[:1], 0, prefix)
+    encoder = Mock(side_effect=_encoder_tensor)
+    lengths = [RUNS_VIDEO_LEN - prefix, RUNS_VIDEO_LEN, RUNS_VIDEO_LEN]
+    rest, _ = mm_schedule._get_chunked_prefill_embedding(
+        encoder,
+        items,
+        [0, 1, 2, 3],
+        [prefix, 0, 0],
+        lengths,
+        [item.offsets for item in items],
+        torch.zeros(sum(lengths), dtype=torch.long),
+        owner_rids=["r", "s", "t"],
+    )
+
+    assert torch.equal(torch.cat([first, rest]), _encoder_tensor(items))
+    encoder.assert_called_once_with(items[1:])
+
+
 def test_kept_rows_hit_skips_the_cache():
     mm_schedule.init_mm_embedding_cache(1 << 30)
     item = _media_item()
