@@ -672,7 +672,7 @@ def _can_use_sparse_uno_tree_target_sampling(
     from sglang.srt.speculative.uno_utils import _SPARSE_TOP_K_LIMIT
 
     return bool(
-        _is_cuda
+        (_is_cuda or _is_xpu)
         and max_top_k <= _SPARSE_TOP_K_LIMIT
         and not sampling_info.facts.seeded
         and not sampling_info.facts.need_min_p
@@ -884,16 +884,21 @@ def _tree_accept(
     bs = len(batch.seq_lens)
     predict_shape = list(next_token_logits.shape)[:-1]
     use_rejection_sampling = get_spec().speculative_use_rejection_sampling
-    greedy = _verify_uses_greedy(
+    # UNO's compact target sampler needs no platform sampling kernel, so it is
+    # chosen before the platform greedy fallback (XPU forces greedy otherwise).
+    sparse = (
+        not sampling_info.facts.all_greedy
+        and _can_use_sparse_uno_tree_target_sampling(
+            uno_target_max_top_k,
+            sampling_info,
+        )
+    )
+    greedy = not sparse and _verify_uses_greedy(
         is_all_greedy=sampling_info.facts.all_greedy,
         is_cpu=_is_cpu,
         is_hip=_is_hip,
         is_xpu=_is_xpu,
         use_rejection_sampling=use_rejection_sampling,
-    )
-    sparse = not greedy and _can_use_sparse_uno_tree_target_sampling(
-        uno_target_max_top_k,
-        sampling_info,
     )
     sharded_predict = None
     if vocab_shard is not None:
