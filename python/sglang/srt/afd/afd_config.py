@@ -122,7 +122,9 @@ def prepare_afd_ffn_moe_backend(server_args: ServerArgs) -> None:
             moe_a2a_backend="afd" if role.is_attn() else "deepep",
         )
         if role.is_ffn():
-            if cfg.moe_runner_backend == "auto":
+            # Model defaults may have resolved "auto" before AFD runs. Preserve
+            # an explicit runner, but choose AFD defaults from the raw input.
+            if server_args.moe_runner_backend == "auto":
                 declare_resolution(
                     server_args,
                     "prepare_afd_ffn_moe_backend",
