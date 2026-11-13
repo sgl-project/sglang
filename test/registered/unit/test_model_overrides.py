@@ -1635,6 +1635,27 @@ class TestGoldenModelOverrides(_IsolatedPublish):
                             arch, ServerArgs(model_path="dummy", **invalid), config
                         )
 
+    def test_tlx_page_constraint(self):
+        from sglang.srt.arg_groups.model_override_base import ResolvedView
+        from sglang.srt.arg_groups.overrides import _tlx_page_constraint
+
+        for backend, decode_backend, page_size, expected in (
+            ("tlx", None, 1, {"page_size": 16}),
+            (None, "tlx", 64, {}),
+            ("aiter", None, 1, {}),
+        ):
+            with self.subTest(backend=backend, decode_backend=decode_backend):
+                view = ResolvedView(
+                    SimpleNamespace(
+                        attention_backend=backend,
+                        decode_attention_backend=decode_backend,
+                        prefill_attention_backend=None,
+                        speculative_draft_attention_backend=None,
+                        page_size=page_size,
+                    )
+                )
+                self.assertEqual(_tlx_page_constraint(view), expected)
+
 
 class TestDeclarationValidation(CustomTestCase):
     def test_declarations_never_mutate_server_args(self):
