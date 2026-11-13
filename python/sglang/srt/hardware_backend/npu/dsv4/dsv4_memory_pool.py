@@ -724,6 +724,51 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
 
         return data_ptrs, data_lens, item_lens
 
+    def get_main_kv_layer_ids(self) -> List[int]:
+        """Global layer id for each entry of :meth:`get_contiguous_buf_infos`.
+
+        A PP prefill stage holds disjoint ratio groups, so PD must pair these
+        entries by layer id instead of by position. The order mirrors the
+        export exactly: the C4 group (KV, index K, index scale) when the model
+        has it, then each low-ratio group (KV, index K, index scale), skipping
+        the empty A3 index scales the export skips.
+        """
+        layer_ids: List[int] = []
+
+        def extend_group(layers: List[int], buffers) -> None:
+            assert len(buffers) == len(layers), (
+                "KV buffer count does not match its layer ids: "
+                f"{len(buffers)} buffers for {len(layers)} layers"
+            )
+            layer_ids.extend(layers)
+
+        if self.c4_kv_pool is not None:
+            c4_layers = list(self.sources_by_ratio.get(4, ()))
+            indexer_pool = self._indexer_pool(4)
+            extend_group(c4_layers, self.c4_kv_pool.kv_buffer)
+            extend_group(c4_layers, indexer_pool.index_k_buffer)
+            extend_group(c4_layers, indexer_pool.index_scale_buffer)
+
+        for ratio in NPUDSV4KVLayout.COMPRESSED_RATIOS:
+            kv_pool = self.kv_pools.get(ratio)
+            if kv_pool is None:
+                continue
+            sources = list(self.sources_by_ratio.get(ratio, ()))
+            extend_group(sources, kv_pool.kv_buffer)
+            indexer_pool = self._indexer_pool(ratio)
+            assert (
+                len(indexer_pool.index_k_buffer)
+                == len(sources)
+                == len(indexer_pool.index_scale_buffer)
+            ), "indexer buffer count does not match its source layers"
+            for buf, layer_id in zip(
+                (*indexer_pool.index_k_buffer, *indexer_pool.index_scale_buffer),
+                sources * 2,
+            ):
+                if buf.numel():
+                    layer_ids.append(layer_id)
+        return layer_ids
+
     def get_state_buf_infos(self) -> Tuple[List[int], List[int], List[int]]:
         """SWA KV, C4 attention state, then C4 indexer state, all SWA-page indexed."""
         buffers = self.swa_kv_pool.kv_buffer

@@ -511,6 +511,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                 self.model_runner.get_pp_proxy_dspark_hidden_size()
             ),
             input_embeds_dtype=input_embeds_dtype,
+            pp_proxy_mhc_pre_width=self.model_runner.get_pp_proxy_hc_pre_width(),
         )
         self.buffers.share_buffers()
         # Token-axis FB-shared slot registry adopting PrefillInputBuffers
