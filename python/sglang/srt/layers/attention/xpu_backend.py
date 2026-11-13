@@ -312,6 +312,7 @@ class XPUAttentionBackend(AttentionBackend):
 
     supports_prefill_cuda_graph_max_context_size: bool = True
     # Set in __init__; the class defaults cover instances built without it.
+    _kv_shard_pool = None
     _cp_pool_kv_heads = None
     _cp_plan: Optional[XPUCPForwardPlan] = None
 
@@ -348,6 +349,13 @@ class XPUAttentionBackend(AttentionBackend):
         self.token_to_kv_pool = model_runner.token_to_kv_pool
         self.runner_ids = model_runner.runner_ids
         self.req_to_token = model_runner.req_to_token_pool.req_to_token
+        # Imported only when sharding is on: the pool module pulls in the
+        # CUDA gather stack, which the plain XPU path must not depend on.
+        self._kv_shard_pool = None
+        if get_parallel().enable_kv_cache_sharding:
+            from sglang.srt.layers.attention.kv_shard_hooks import get_kv_shard_pool
+
+            self._kv_shard_pool = get_kv_shard_pool(self.token_to_kv_pool)
         # Under prefill CP the pool is sized for attention TP, not the full TP.
         self._cp_pool_kv_heads = (
             model_runner.model_config.get_num_kv_heads(get_parallel().attn_tp_size)
@@ -948,6 +956,20 @@ class XPUAttentionBackend(AttentionBackend):
                 self.workspace_prefill = torch.empty(
                     workspace_prefill_size, device=self.device, dtype=torch.uint8
                 )
+
+        # Sharded extend: attention reads the gathered scratch, not the pool.
+        # Must run before the `// page_size` reduction below, as in FA3.
+        if self._kv_shard_pool is not None:
+            from sglang.srt.layers.attention.kv_shard_hooks import (
+                prepare_kv_shard_forward,
+            )
+
+            if prepare_kv_shard_forward(
+                self._kv_shard_pool, self.req_to_token, forward_batch
+            ):
+                metadata.page_table = self._kv_shard_pool.translate_loc_to_scratch(
+                    metadata.page_table
+                ).to(torch.int32)
 
         # Convert the page table to a strided format which is needed by FA3 API.
         # Encoder-decoder page_table holds token-slot indices for the varlen

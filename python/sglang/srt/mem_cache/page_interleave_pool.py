@@ -64,7 +64,7 @@ from __future__ import annotations
 import logging
 import math
 from contextlib import contextmanager, nullcontext
-from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Dict, List, Optional, Tuple, Union
 
 import torch
 
@@ -73,6 +73,7 @@ from sglang.kernels.ops.attention.dsa.dequant_k_cache import (
 )
 from sglang.kernels.ops.kvcache import dsa_index_k_cache
 from sglang.kernels.ops.kvcache.mla_buffer import get_mla_kv_buffer_triton
+from sglang.srt import platforms
 from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
 from sglang.srt.distributed.device_communicators.gated_transfer import (
     Link,
@@ -110,6 +111,31 @@ _TensorSpec = Tuple[Tuple[int, ...], torch.dtype]
 _NUM_SCRATCH_SLOTS = 2
 # Every slot tensor starts on a 4 KiB boundary of the symmetric buffer.
 _SCRATCH_ALIGN_BYTES = 4096
+
+
+class _TorchDistributedAllGather:
+    """The NCCL-path gather interface over torch.distributed, for platforms
+    without PyNccl (e.g. XPU, whose group backend is xccl).
+
+    Owns a group of its own over the shard ranks, as the PyNccl path owns a
+    communicator, so layer-ahead gathers do not queue behind the shard group's
+    model collectives. The collective runs on the caller's current stream.
+    """
+
+    def __init__(self, shard_group: GroupCoordinator) -> None:
+        self.group = torch.distributed.new_group(
+            ranks=shard_group.ranks,
+            backend=torch.distributed.get_backend(shard_group.device_group),
+            use_local_synchronization=True,
+        )
+        self.backend = torch.distributed.get_backend(self.group)
+
+    @contextmanager
+    def change_state(self, enable: bool = True):
+        yield
+
+    def all_gather(self, output: torch.Tensor, send: torch.Tensor) -> None:
+        torch.distributed.all_gather_into_tensor(output, send, group=self.group)
 
 
 def _multicast_gather_supported(
@@ -240,8 +266,18 @@ class PageInterleaveKVPoolMixin:
         ]
         # Otherwise a dedicated communicator, so the layer-ahead gathers never
         # interleave with the group's main collectives.
-        self.kv_gather_comm: Optional[PyNcclCommunicator] = None
-        if self._multicast_gather is None:
+        self.kv_gather_comm: Optional[
+            Union[PyNcclCommunicator, _TorchDistributedAllGather]
+        ] = None
+        gather_backend = "multicast"
+        if (
+            self._multicast_gather is None
+            and not platforms.current_platform.capabilities.supports_pynccl
+        ):
+            self.kv_gather_comm = _TorchDistributedAllGather(shard_group)
+            gather_backend = self.kv_gather_comm.backend
+        elif self._multicast_gather is None:
+            gather_backend = "NCCL"
             self.kv_gather_comm = PyNcclCommunicator(
                 group=shard_group.cpu_group, device=shard_group.device
             )
@@ -293,7 +329,7 @@ class PageInterleaveKVPoolMixin:
             spec.chunk_tokens,
             scratch_rows,
             scratch_bytes / (1024 * 1024),
-            "multicast" if self._multicast_gather is not None else "NCCL",
+            gather_backend,
         )
 
     @contextmanager
