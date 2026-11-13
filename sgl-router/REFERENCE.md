@@ -885,8 +885,8 @@ change for a launch that passed no `--chat-routing`:
 
 - `--policy` defaults to `power_of_two` instead of `round_robin`.
 - Flags only the previous path supports fail at startup, and the error names
-  the fix: `--policy round_robin`, `random`, `load_based`, `fused_score`,
-  `score_policy` or `sticky`; `--fuse`; `--filter prefix_cache`;
+  the fix: `--policy round_robin`, `random`, `load_based`, `shape_aware`,
+  `fused_score`, `score_policy` or `sticky`; `--fuse`; `--filter prefix_cache`;
   `--decode-policy legacy_host_affinity`; `--affinity-mode strict` or `soft`;
   `--stable-pair`; the `global-*` session affinity modes; `--min-load-choices`
   other than 2; the pressure-guard flags; `--worker-queue-limit`,
