@@ -585,5 +585,87 @@ class TestGroupedVerifyRows(CustomTestCase):
         self.assertTrue(torch.equal(table, per_request_table[1:]))
 
 
+class TestCandidateIndexerGating(CustomTestCase):
+    def test_candidate_indexer_gating(self):
+        from sglang.srt.layers.attention.dsv4 import v41_indexer
+        from sglang.srt.layers.attention.dsv4.v41_indexer.dense_blocks import (
+            DenseBlocksBackend,
+        )
+
+        def sm100(value):
+            return patch.object(v41_indexer, "is_sm100", lambda: value)
+
+        def make(topk_blocks, block_size):
+            # The prefill choice reads the real DeepGEMM build and is cached.
+            with patch.object(v41_indexer, "_use_deep_gemm_prefill", lambda: False):
+                return v41_indexer.make_candidate_indexer(
+                    token_to_kv_pool=None,
+                    req_to_token=torch.zeros((1, 1), dtype=torch.int32),
+                    page_size=256,
+                    candidate_topk_blocks=topk_blocks,
+                    candidate_block_size=block_size,
+                )
+
+        flag = "sglang.srt.layers.deep_gemm_wrapper.configurer.DEEPGEMM_PAGED_SPARSE_MQA_LOGITS"
+        # V4 configs carry no candidate fields (0 / 0): no layer is a candidate
+        # source, so Blackwell must not build the DeepGEMM backend for them.
+        # Hopper serves candidates on dense block ids.
+        for is_sm100, topk_blocks, block_size in ((True, 0, 0), (False, 2048, 8)):
+            with self.subTest(sm100=is_sm100, topk_blocks=topk_blocks):
+                with sm100(is_sm100), patch(flag, False):
+                    prefill, decode = make(topk_blocks, block_size)
+                self.assertIsInstance(prefill, DenseBlocksBackend)
+                self.assertIsInstance(decode, DenseBlocksBackend)
+        # Blackwell without DeepGEMM's sparse logits fails instead of falling back.
+        with sm100(True), patch(flag, False):
+            with self.assertRaises(RuntimeError):
+                make(2048, 8)
+
+
+class TestPrefillSelectionPadding(CustomTestCase):
+    """The fused ragged selection pads a row shorter than ``k`` with -1, so those
+    slots must not be gathered as if they were reachable."""
+
+    def test_padded_slots_stay_unreachable(self):
+        from sglang.srt.layers.attention.dsv4.v41_indexer.scoring import (
+            ChunkScores,
+            RequestScores,
+            write_prefill,
+        )
+
+        rows, k, lc = 2, 4, 6
+        request = RequestScores(
+            lc=lc,
+            k=k,
+            columns=torch.arange(lc),
+            tok=torch.tensor([2, 5]),
+            lens=torch.tensor([lc, 3], dtype=torch.int32),
+            slots=torch.arange(100, 100 + lc),
+        )
+        chunk = ChunkScores(
+            rows=slice(0, rows),
+            tok=request.tok,
+            lens=request.lens,
+            scores=torch.zeros((rows, lc)),
+        )
+        untouched = torch.full((8, k), -9, dtype=torch.int32)
+        inputs = SimpleNamespace(
+            out_page_indices=untouched.clone(),
+            out_raw_indices=untouched.clone(),
+        )
+        # Unordered, exactly as `topk_transform_ragged_v2` emits it for these rows.
+        idx = torch.tensor([[5, 1, 3, 0], [2, 1, -1, -1]], dtype=torch.int32)
+
+        write_prefill(inputs, request, chunk, idx)
+
+        blank = [-9] * k
+        self.assertEqual(
+            inputs.out_raw_indices.tolist(),
+            [blank, blank, [0, 1, 3, 5], blank, blank, [-1, -1, 1, 2], blank, blank],
+        )
+        self.assertEqual(inputs.out_page_indices[2].tolist(), [100, 101, 103, 105])
+        self.assertEqual(inputs.out_page_indices[5].tolist(), [-1, -1, 101, 102])
+
+
 if __name__ == "__main__":
     unittest.main()
