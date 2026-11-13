@@ -85,11 +85,20 @@ dsv4_backend._ds41_ops = lambda: DS41
 
 
 def setUpModule():
-    # DS41 mocks the packed A5 ABI, regardless of the machine collecting the suite.
-    for module in (dsv4_backend, dsv4_memory_pool):
-        unittest.enterModuleContext(
-            patch.object(module, "is_npu_arch35", return_value=True)
-        )
+    # This suite describes the arch35 packed path. A3 has separate BF16
+    # contract tests; do not let the host running this suite select its ABI.
+    global _arch_patches
+    _arch_patches = [
+        patch.object(module, "is_npu_arch35", return_value=True)
+        for module in (dsv4_backend, dsv4_memory_pool)
+    ]
+    for arch_patch in _arch_patches:
+        arch_patch.start()
+
+
+def tearDownModule():
+    for arch_patch in reversed(_arch_patches):
+        arch_patch.stop()
 
 
 def _low_ratio_backend(*, ratios=(1, 2), window=128):
@@ -101,6 +110,8 @@ def _low_ratio_backend(*, ratios=(1, 2), window=128):
     backend._dsv4_has_low_ratio = any(
         r in (1, 2) for r in backend._dsv4_compress_ratios
     )
+    # Non-PP layout: every layer of this stub model is on the stage.
+    backend._dsv4_stage_layer_ids = frozenset(range(len(backend._dsv4_compress_ratios)))
     backend._dsv4_sliding_window_size = window
     backend._dsv4_q_head_num = 64
     backend._dsv4_head_dim = 512
@@ -157,6 +168,7 @@ def _replay_decode_rows(batch, live):
     metadata = SimpleNamespace(
         block_tables=torch.zeros((len(live), 1), dtype=torch.int32),
         actual_seq_lengths_q_pa=torch.arange(len(live) + 1, dtype=torch.int32),
+        actual_seq_lengths_kv=torch.ones(len(live), dtype=torch.int32),
         kernel_metadata={},
     )
     _seed_graph_index_page_tables(backend, bs=len(live), cols=1)
@@ -771,6 +783,7 @@ class TestGraphBuffers(CustomTestCase):
         metadata = SimpleNamespace(
             block_tables=torch.zeros((4, 2), dtype=torch.int32),
             actual_seq_lengths_q_pa=torch.arange(5, dtype=torch.int32),
+            actual_seq_lengths_kv=torch.ones(4, dtype=torch.int32),
         )
         metadata.kernel_metadata = {}
         _seed_graph_index_page_tables(backend, bs=4, cols=2)
@@ -799,6 +812,7 @@ class TestGraphBuffers(CustomTestCase):
         metadata = SimpleNamespace(
             block_tables=block_tables,
             actual_seq_lengths_q_pa=torch.arange(2, dtype=torch.int32),
+            actual_seq_lengths_kv=torch.ones(1, dtype=torch.int32),
             kernel_metadata={},
         )
         _seed_graph_index_page_tables(backend, bs=1, cols=2)
@@ -820,6 +834,7 @@ class TestGraphBuffers(CustomTestCase):
         metadata = SimpleNamespace(
             block_tables=torch.tensor([[7, 8]], dtype=torch.int32),
             actual_seq_lengths_q_pa=torch.arange(2, dtype=torch.int32),
+            actual_seq_lengths_kv=torch.ones(1, dtype=torch.int32),
             kernel_metadata={},
         )
         _seed_graph_index_page_tables(backend, bs=1, cols=2)
@@ -858,6 +873,7 @@ class TestGraphBuffers(CustomTestCase):
         metadata = SimpleNamespace(
             block_tables=block_tables,
             actual_seq_lengths_q_pa=torch.arange(2, dtype=torch.int32),
+            actual_seq_lengths_kv=torch.ones(1, dtype=torch.int32),
             kernel_metadata={},
         )
         _seed_graph_index_page_tables(backend, bs=1, cols=2)
@@ -874,6 +890,7 @@ class TestGraphBuffers(CustomTestCase):
         metadata = SimpleNamespace(
             block_tables=block_tables,
             actual_seq_lengths_q_pa=torch.arange(2, dtype=torch.int32),
+            actual_seq_lengths_kv=torch.ones(1, dtype=torch.int32),
             kernel_metadata={},
         )
         _seed_graph_index_page_tables(backend, bs=1, cols=2)
@@ -901,6 +918,7 @@ class TestGraphBuffers(CustomTestCase):
         metadata = SimpleNamespace(
             block_tables=torch.zeros((2, 2), dtype=torch.int32),
             actual_seq_lengths_q_pa=torch.arange(0, 3, dtype=torch.int32),
+            actual_seq_lengths_kv=torch.ones(2, dtype=torch.int32),
         )
         metadata.kernel_metadata = {}
         _seed_graph_index_page_tables(backend, bs=2, cols=2)
@@ -961,6 +979,7 @@ class TestGraphBuffers(CustomTestCase):
                         block_tables=torch.zeros((bs, 2), dtype=torch.int32),
                         actual_seq_lengths_q_pa=torch.arange(bs + 1, dtype=torch.int32)
                         * width,
+                        actual_seq_lengths_kv=torch.ones(bs, dtype=torch.int32),
                         kernel_metadata={},
                     )
                     _seed_graph_index_page_tables(backend, bs=bs, cols=2)
@@ -1960,6 +1979,7 @@ class TestKernelMetadataBuilders(CustomTestCase):
             actual_seq_lengths_q_pa=(
                 torch.arange(bs + 1, dtype=torch.int32) * tokens_per_req
             ),
+            actual_seq_lengths_kv=torch.ones(bs, dtype=torch.int32),
         )
         metadata.kernel_metadata = {}
         _seed_graph_index_page_tables(backend, bs=bs, cols=2)
@@ -2393,6 +2413,7 @@ class TestVerifyGraphRefresh(CustomTestCase):
         metadata = SimpleNamespace(
             block_tables=torch.tensor([[7, 8], [9, 10]], dtype=torch.int32)[:bs],
             actual_seq_lengths_q_pa=actual_seq_lengths_q_pa,
+            actual_seq_lengths_kv=torch.ones(bs, dtype=torch.int32),
             kernel_metadata={},
         )
         _seed_graph_index_page_tables(backend, bs=bs, cols=2)

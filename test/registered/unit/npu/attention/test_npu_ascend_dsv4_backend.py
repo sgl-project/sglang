@@ -282,6 +282,8 @@ class TestC4StateTransferLayout(CustomTestCase):
     def _pool(stage_layers, c4_layers, c128_layers=(), ring_size=8):
         pool = DSV4NPUTokenToKVPool.__new__(DSV4NPUTokenToKVPool)
         pool.stage_layer_ids = tuple(stage_layers)
+        # Model-wide ratios; no request-scoped layer sits outside this stage.
+        pool.compression_ratios = [0, 0, 4, 128, 4]
         pool.sources_by_ratio = {4: list(c4_layers), 128: list(c128_layers)}
         pool.swa_kv_pool = SimpleNamespace(
             kv_buffer=[
@@ -805,6 +807,7 @@ class TestSparseAttentionMetadata(CustomTestCase):
             backend._dsv4_head_dim = 512
             backend._dsv4_has_c4 = False
             backend._dsv4_has_c128 = False
+            backend._is_dspark_draft_worker = False
 
             forward_batch = SimpleNamespace(
                 spec_info=SimpleNamespace(draft_token_num=2),
