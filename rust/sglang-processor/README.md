@@ -343,6 +343,8 @@ lower_chat(body, &headers, &settings, &chat_model, render, tokenizer) -> Result<
 responder.unary(items) / responder.stream_data(item) -> OpenAI JSON or SSE events
 // item is Result<GenerateResponse, GenerateStreamError>; unary accepts a Vec of items
 responder.stream_end() // after the transport receives [DONE]
+responder.rejected(error) / responder.malformed_output(field) -> Reply // in the response's shape
+chat_responder.error_reply(reply) -> Reply // a host's own error after lowering, in the response's shape
 ```
 
 SGLang-only: Python's OpenAI layer (`entrypoints/openai/`) over the engine's
@@ -365,6 +367,18 @@ forced call takes K3's structural tag (above). Strict tools under a tool-call
 parser or a chat encoding spec, a forced call under any other, and a forced
 call over tool schemas with definitions nested below their root, are
 `Unsupported`.
+
+A `kimi_k3` chat encoding answers chat in Kimi-K3's shape (`openai/kimi_k3_wire.rs`,
+after `kimi_k3_wire.py`): `chatcmpl-` ids, deltas without null fields, a
+`reasoning_content: ""` frame where reasoning ends, tool calls opened with
+empty arguments, each choice's usage on its end frame, both usage details,
+`server_interrupted` for an abort, a stream that fails mid-response ending its
+choices, and errors under an `error` key. A K3 stream that sgl-router converts
+for the Messages API takes `_KIMI_MESSAGES_WIRE` instead
+(`ChatResponder::use_kimi_messages_stream`): deltas without null fields and a
+client error before the stream starts as the reply, with OpenAI's ids, finish
+reasons and errors. Its usage headers are not sent, and a stream asking for
+`internal_content` is `Unsupported`.
 
 ```rust
 chat_model.deepseek_output(reasoning_parser, tool_call_parser)? // Option<&DeepSeekOutput>

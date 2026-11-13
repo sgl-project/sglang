@@ -14,13 +14,14 @@ use sglang_api_types::api::v1::{
 };
 
 use super::kimi_k3_tag::{auto_tool_call_tag, forced_tool_call_tag, none_tool_call_tag};
+use super::kimi_k3_wire::{self, ChatWire, KimiK3Wire};
 use super::request::{
     OneOrList, ResponseFormat, StreamOptions, custom_labels, default_model, format_json_schema,
     lora_path, one, usage_flags, yes,
 };
 use super::wire::{
-    Reply, StreamState, abort_event, client_abort_reply, finish_fields, logprob_slice,
-    logprobs_length, now, unary_reply,
+    Reply, StreamState, abort_event, abort_status, cached_per_prompt, client_abort_reply,
+    finish_fields, logprob_slice, logprobs_length, now, unary_reply, unary_response,
 };
 use super::{OPENAI_MAX_N, OpenAiHeaders, OpenAiSettings, OpenAiTokenizer, Unsupported};
 use crate::py::python_json;
@@ -532,6 +533,17 @@ pub fn lower_chat(
     {
         return Err(Unsupported("invalid_request"));
     }
+    // The K3 wire's `internal_content` needs token provenance this layer does
+    // not keep.
+    if model.is_kimi_k3()
+        && raw.get("stream") == Some(&Value::Bool(true))
+        && raw
+            .get("stream_options")
+            .and_then(|options| options.get("include_internal_content"))
+            .is_some_and(|wants| !wants.is_null() && wants != false)
+    {
+        return Err(Unsupported("internal_content"));
+    }
     let mut request: ChatRequest =
         serde_json::from_value(Value::Object(raw)).map_err(|_| Unsupported("unparsed_request"))?;
     validate(&request, settings, model)?;
@@ -664,6 +676,9 @@ pub fn lower_chat(
     }
     let (include_usage, continuous_usage_stats) =
         usage_flags(request.stream_options.as_ref(), settings);
+    let wire = ChatWire::new(model.is_kimi_k3());
+    // The K3 wires report usage only at each choice's end and in the summary.
+    let continuous_usage_stats = continuous_usage_stats && !wire.is_kimi_k3_stream();
     let reasoning = parser
         .filter(|_| request.separate_reasoning)
         .map(|config| ReasoningConfig {
@@ -690,7 +705,6 @@ pub fn lower_chat(
         },
         include_usage,
         continuous_usage_stats,
-        kimi_messages_stream: false,
         settings: settings.clone(),
         tokenizer,
         created: now(),
@@ -700,6 +714,8 @@ pub fn lower_chat(
         finish_reasons: Vec::new(),
         tool_detectors: HashMap::new(),
         has_tool_calls: HashSet::new(),
+        wire,
+        interruption: None,
     };
     Ok((lowered, responder))
 }
@@ -1119,7 +1135,6 @@ pub struct ChatResponder {
     parsing: OutputParsing,
     include_usage: bool,
     continuous_usage_stats: bool,
-    kimi_messages_stream: bool,
     settings: OpenAiSettings,
     tokenizer: Option<Arc<dyn OpenAiTokenizer>>,
     /// The stream's `created`, which every chunk repeats.
@@ -1130,13 +1145,33 @@ pub struct ChatResponder {
     tool_detectors: HashMap<u64, Box<dyn ToolDetector>>,
     has_tool_calls: HashSet<u64>,
     finish_reasons: Vec<(u64, String, Value)>,
+    /// The response shape: OpenAI's, or one of the K3 chat encoding's.
+    wire: ChatWire,
+    /// How a K3 stream that cannot finish ends its open choices.
+    interruption: Option<Interruption>,
+}
+
+/// Why a K3 stream ends its open choices as `server_interrupted` rather than
+/// with an error event (`errors_end_choices`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Interruption {
+    /// An abort with a status code; the usage summary still follows.
+    Abort,
+    /// An engine error mid-stream; nothing follows the end frames.
+    Error,
 }
 
 impl ChatResponder {
+    /// A K3 stream that sgl-router converts for the Messages API, which
+    /// `serving_chat` serves with `_KIMI_MESSAGES_WIRE` when the
+    /// `x-sgl-messages-stream` header is set: the role frame carries the prompt
+    /// usage, and cached tokens are always reported.
     pub fn use_kimi_messages_stream(&mut self) {
-        self.kimi_messages_stream = true;
-        self.continuous_usage_stats = false;
-        self.settings.enable_cache_report = true;
+        self.wire = std::mem::replace(&mut self.wire, ChatWire::OpenAi).for_messages_stream();
+        if self.wire.is_messages_stream() {
+            self.continuous_usage_stats = false;
+            self.settings.enable_cache_report = true;
+        }
     }
 
     /// `_handle_non_streaming_request` over a `/generate` response.
@@ -1176,6 +1211,9 @@ impl ChatResponder {
             if !tool_calls.is_null() {
                 message["tool_calls"] = tool_calls;
             }
+            if self.wire.kimi_k3().is_some() {
+                finish_type = finish_type.map(|f| kimi_k3_wire::finish_reason(&f).to_owned());
+            }
             choices.push(json!({
                 "index": index,
                 "message": message,
@@ -1184,14 +1222,47 @@ impl ChatResponder {
                 "matched_stop": matched_stop,
             }));
         }
-        unary_reply(
+        let cache_report = self.settings.enable_cache_report;
+        let ChatWire::KimiK3(mut wire) = self.wire else {
+            return unary_reply(
+                &ret,
+                self.n,
+                cache_report,
+                "chat.completion",
+                &self.model,
+                choices,
+            );
+        };
+        let mut response = unary_response(
             &ret,
             self.n,
-            self.settings.enable_cache_report,
+            cache_report,
             "chat.completion",
             &self.model,
             choices,
-        )
+        )?;
+        let rid = response["id"].as_str().unwrap_or_default().to_owned();
+        let created = response["created"].as_u64().unwrap_or_default();
+        response["id"] = json!(wire.response_id(created, &rid));
+        kimi_k3_wire::finalize_usage(&mut response["usage"], cached_per_prompt(&ret, self.n));
+        Some(Reply {
+            status: 200,
+            body: response.to_string(),
+        })
+    }
+
+    /// An error reply in the shape of this response's wire (`error_body`), for
+    /// the host's own errors after lowering as for the engine's.
+    pub fn error_reply(&self, reply: Reply) -> Reply {
+        self.wire.error_reply(reply)
+    }
+
+    /// `response_id`: the K3 wire's own, once a frame set it, else the rid.
+    fn response_id(&self) -> &str {
+        self.wire
+            .kimi_k3()
+            .and_then(KimiK3Wire::id)
+            .unwrap_or(&self.stream.last_id)
     }
 
     /// One choice's whole output as `(reasoning, content, tool calls)`; the
@@ -1225,10 +1296,13 @@ impl ChatResponder {
         if self.stream.done {
             return Ok(Vec::new());
         }
+        let started = self.stream.started;
         let mut events = match data {
             Ok(content) => {
-                if self.kimi_messages_stream
-                    && !self.stream.started
+                // `check_abort`: before a K3 stream starts, a client error is
+                // the reply, as the `HTTPException` handler shapes it.
+                if self.wire.is_kimi_k3_stream()
+                    && !started
                     && let Some(reply) = client_abort_reply(
                         content
                             .meta_info
@@ -1236,12 +1310,22 @@ impl ChatResponder {
                             .and_then(|m| m.finish_reason.as_ref()),
                     )
                 {
-                    return Err(reply);
+                    return Err(self.wire.error_reply(reply));
                 }
                 self.stream.started = true;
                 self.stream_frame(&content)
             }
-            Err(error) => self.stream.error(error)?,
+            // `errors_end_choices`: a K3 stream that fails mid-response ends
+            // its open choices instead of sending an error event.
+            Err(_) if self.wire.kimi_k3().is_some() && started => {
+                self.interruption = Some(Interruption::Error);
+                self.stream.stopped = true;
+                Vec::new()
+            }
+            Err(error) => self
+                .stream
+                .error(error)
+                .map_err(|reply| self.error_reply(reply))?,
         };
         if self.stream.ending() {
             events.extend(self.stream_end());
@@ -1254,11 +1338,15 @@ impl ChatResponder {
         self.stream.done
     }
 
+    /// One `/generate` frame.
     fn stream_frame(&mut self, content: &GenerateResponse) -> Vec<String> {
         let index = u64::from(content.index.unwrap_or(0));
         let mut meta = content.meta_info.clone().unwrap_or_default();
         self.report_prompt_tokens(&mut meta);
         self.stream.record(index, &meta);
+        if let Some(wire) = self.wire.kimi_k3_mut() {
+            wire.response_id(self.created, &meta.id);
+        }
         let (finish_type, matched_stop) = finish_fields(meta.finish_reason.as_ref());
 
         let mut logprobs = None;
@@ -1282,6 +1370,17 @@ impl ChatResponder {
 
         let mut events = Vec::new();
         if let Some(finish_type) = &finish_type {
+            // `errors_end_choices`: a K3 abort with a status code (a client
+            // error before the stream started is already the reply) ends the
+            // open choices.
+            if self.wire.kimi_k3().is_some() && abort_status(meta.finish_reason.as_ref()).is_some()
+            {
+                self.finish_reasons
+                    .push((index, "abort".into(), Value::Null));
+                self.interruption = Some(Interruption::Abort);
+                self.stream.stopped = true;
+                return Vec::new();
+            }
             if let Some(event) = abort_event(meta.finish_reason.as_ref()) {
                 self.stream.stopped = true;
                 return vec![event];
@@ -1292,9 +1391,9 @@ impl ChatResponder {
         if self.roles_sent.insert(index) {
             events.push(self.chunk(
                 index,
-                self.delta_without_reasoning(json!({"role": "assistant", "content": ""})),
+                self.delta(json!({"role": "assistant", "content": ""})),
                 None,
-                self.kimi_messages_stream.then(|| {
+                self.wire.is_messages_stream().then(|| {
                     super::wire::usage(
                         meta.prompt_tokens.into(),
                         0,
@@ -1336,11 +1435,13 @@ impl ChatResponder {
                 .entry(index)
                 .or_insert_with(|| ThinkDetector::new(config.think, &config.options));
             let (mut reasoning, mut normal) = detector.push(&delta);
-            if finish_type.as_deref().is_some_and(|t| t != "abort") {
+            let finishing = finish_type.as_deref().is_some_and(|t| t != "abort");
+            if finishing {
                 let (end_reasoning, end_normal) = detector.finish();
                 reasoning.push_str(&end_reasoning);
                 normal.push_str(&end_normal);
             }
+            let in_reasoning = detector.in_reasoning();
             delta = normal;
             if !reasoning.is_empty() {
                 let usage = self.chunk_usage(index);
@@ -1350,6 +1451,11 @@ impl ChatResponder {
                     remaining_logprobs.take(),
                     usage,
                 ));
+            }
+            if let Some(wire) = self.wire.kimi_k3_mut()
+                && wire.ends_reasoning(index, &reasoning, in_reasoning, finishing)
+            {
+                events.push(self.chunk(index, json!({"reasoning_content": ""}), None, None));
             }
         }
         if let Some(tools) = tools {
@@ -1368,23 +1474,23 @@ impl ChatResponder {
             }
             for call in calls {
                 self.has_tool_calls.insert(index);
-                let mut tool_call = self.tool_call(call.tool_index, &call);
-                // Python streams an id and name only for a non-empty name.
-                if call.name.is_empty() {
-                    tool_call["id"] = Value::Null;
-                    tool_call["function"]["name"] = Value::Null;
+                for tool_call in self.stream_tool_calls(&call) {
+                    let calls = json!([tool_call]);
+                    let mut chunk = self.chunk_json(
+                        index,
+                        self.tool_delta(Value::Null, Some(calls)),
+                        None,
+                        None,
+                    );
+                    chunk["usage"] = usage.clone();
+                    events.push(format!("data: {chunk}\n\n"));
                 }
-                let calls = json!([tool_call]);
-                let mut chunk =
-                    self.chunk_json(index, self.tool_delta(Value::Null, Some(calls)), None, None);
-                chunk["usage"] = usage.clone();
-                events.push(format!("data: {chunk}\n\n"));
             }
         } else if !delta.is_empty() {
             let usage = self.chunk_usage(index);
             events.push(self.chunk(
                 index,
-                self.delta_without_reasoning(json!({"content": delta})),
+                self.delta(json!({"content": delta})),
                 remaining_logprobs.take(),
                 usage,
             ));
@@ -1393,14 +1499,39 @@ impl ChatResponder {
             self.settings.reasoning_parser.is_some() || self.settings.tool_call_parser.is_some();
         if remaining_logprobs.is_some() && has_parser {
             let usage = self.chunk_usage(index);
-            events.push(self.chunk(
-                index,
-                self.delta_without_reasoning(json!({})),
-                remaining_logprobs,
-                usage,
-            ));
+            events.push(self.chunk(index, self.delta(json!({})), remaining_logprobs, usage));
         }
         events
+    }
+
+    /// The `ToolCall` deltas one streamed call item sends. Python streams an id
+    /// and name only for a non-empty name; on the K3 wires a continuation delta
+    /// carries only the index and the arguments (`STREAM_DELTA_CONTEXT`), and
+    /// `KimiK3WireResponse` opens a named call with `arguments: ""`
+    /// (`split_tool_call_opening`).
+    fn stream_tool_calls(&self, call: &ToolCallItem) -> Vec<Value> {
+        let named = !call.name.is_empty();
+        let arguments = |arguments: &str| json!({"index": call.tool_index, "function": {"arguments": arguments}});
+        if !named && self.wire.is_kimi_k3_stream() {
+            return vec![arguments(&call.parameters)];
+        }
+        if self.wire.kimi_k3().is_none() {
+            let mut tool_call = self.tool_call(call.tool_index, call);
+            if !named {
+                tool_call["id"] = Value::Null;
+                tool_call["function"]["name"] = Value::Null;
+            }
+            return vec![tool_call];
+        }
+        let opening = ToolCallItem {
+            parameters: String::new(),
+            ..call.clone()
+        };
+        let mut deltas = vec![self.tool_call(call.tool_index, &opening)];
+        if !call.parameters.is_empty() {
+            deltas.push(arguments(&call.parameters));
+        }
+        deltas
     }
 
     /// `token_output_sse_chunks`: a reasoning chunk, a content chunk, then one
@@ -1419,7 +1550,7 @@ impl ChatResponder {
             events.push(self.chunk(index, delta, logprobs.take(), usage.clone()));
         }
         if !content.is_empty() {
-            let delta = self.delta_without_reasoning(json!({"content": content}));
+            let delta = self.delta(json!({"content": content}));
             events.push(self.chunk(index, delta, logprobs.take(), usage.clone()));
         }
         for piece in pieces {
@@ -1440,12 +1571,7 @@ impl ChatResponder {
             events.push(format!("data: {chunk}\n\n"));
         }
         if logprobs.is_some() {
-            events.push(self.chunk(
-                index,
-                self.delta_without_reasoning(json!({})),
-                logprobs,
-                usage,
-            ));
+            events.push(self.chunk(index, self.delta(json!({})), logprobs, usage));
         }
         events
     }
@@ -1457,31 +1583,54 @@ impl ChatResponder {
         self.stream.done = true;
         let mut events = Vec::new();
         if !self.stream.failed && self.stream.started {
+            if self.interruption.is_some() {
+                // `end_frames(close_open_choices=True)`: a choice that has not
+                // finished ends as an abort.
+                for index in 0..self.n as u64 {
+                    if !self.finish_reasons.iter().any(|(i, ..)| *i == index) {
+                        self.finish_reasons
+                            .push((index, "abort".into(), Value::Null));
+                    }
+                }
+            }
             for (index, finish_type, matched_stop) in std::mem::take(&mut self.finish_reasons) {
-                let mut chunk =
-                    self.chunk_json(index, self.delta_without_reasoning(json!({})), None, None);
+                let mut chunk = self.chunk_json(index, self.delta(json!({})), None, None);
                 // A call the stream left open does not finish as `tool_calls`.
                 let tool_calls = self.has_tool_calls.contains(&index)
                     && !self
                         .tool_detectors
                         .get(&index)
                         .is_some_and(|detector| detector.has_incomplete_call());
-                chunk["choices"][0]["finish_reason"] = if finish_type == "stop" && tool_calls {
-                    "tool_calls".into()
-                } else {
-                    finish_type.into()
+                let finish_reason = match finish_type.as_str() {
+                    "stop" if tool_calls => "tool_calls",
+                    _ if self.wire.kimi_k3().is_some() => kimi_k3_wire::finish_reason(&finish_type),
+                    _ => &finish_type,
                 };
+                chunk["choices"][0]["finish_reason"] = json!(finish_reason);
                 chunk["choices"][0]["matched_stop"] = matched_stop;
+                if self.wire.kimi_k3().is_some() {
+                    // `choice_usage`: each choice's end frame carries its usage.
+                    let (mut usage, cached) = self.stream.reported_choice_usage(index);
+                    kimi_k3_wire::finalize_usage(&mut usage, cached);
+                    chunk["choices"][0]["usage"] = usage;
+                }
                 events.push(format!("data: {chunk}\n\n"));
             }
-            if self.include_usage {
+            // A stream that failed mid-response sends no usage summary.
+            if self.include_usage && self.interruption != Some(Interruption::Error) {
+                let mut usage = self
+                    .stream
+                    .total_usage(self.n, self.settings.enable_cache_report);
+                if self.wire.kimi_k3().is_some() {
+                    kimi_k3_wire::finalize_usage(&mut usage, self.stream.cached_per_prompt(self.n));
+                }
                 let chunk = json!({
-                    "id": self.stream.last_id,
+                    "id": self.response_id(),
                     "object": "chat.completion.chunk",
                     "created": self.created,
                     "model": self.model,
                     "choices": [],
-                    "usage": self.stream.total_usage(self.n, self.settings.enable_cache_report),
+                    "usage": usage,
                 });
                 events.push(format!("data: {chunk}\n\n"));
             }
@@ -1525,16 +1674,19 @@ impl ChatResponder {
         )
     }
 
+    /// `ChatCompletionResponseStreamChoice._serialize` omits absent tool calls.
     fn tool_delta(&self, content: Value, calls: Option<Value>) -> Value {
-        let mut delta = self.delta_without_reasoning(json!({"role": null, "content": content}));
+        let mut delta = self.delta(json!({"role": null, "content": content}));
         if let Some(calls) = calls {
             delta["tool_calls"] = calls;
         }
         delta
     }
 
-    fn delta_without_reasoning(&self, mut delta: Value) -> Value {
-        if !self.kimi_messages_stream {
+    /// A `DeltaMessage`, whose unset `reasoning_content` OpenAI's wire sends as
+    /// null; `chunk_json` drops it with the other null fields on the K3 wires.
+    fn delta(&self, mut delta: Value) -> Value {
+        if delta.get("reasoning_content").is_none() {
             delta["reasoning_content"] = Value::Null;
         }
         delta
@@ -1547,8 +1699,15 @@ impl ChatResponder {
         logprobs: Option<Value>,
         usage: Option<Value>,
     ) -> Value {
+        // The K3 wires' deltas leave out null fields (`omit_null_delta`).
+        let delta = match delta {
+            Value::Object(fields) if self.wire.is_kimi_k3_stream() => {
+                Value::Object(fields.into_iter().filter(|(_, v)| !v.is_null()).collect())
+            }
+            delta => delta,
+        };
         let mut chunk = json!({
-            "id": self.stream.last_id,
+            "id": self.response_id(),
             "object": "chat.completion.chunk",
             "created": self.created,
             "model": self.model,
@@ -2154,8 +2313,157 @@ mod tests {
         assert!(sampling.get("structural_tag").is_none_or(Value::is_null));
     }
 
+    /// A K3 stream asking for `internal_content` goes to the engine, which
+    /// keeps the token provenance it needs; other models ignore the option.
+    #[test]
+    fn kimi_k3_internal_content_goes_to_the_engine() {
+        let k3 = ChatModel {
+            chat_encoding_spec: Some("kimi_k3".into()),
+            ..ChatModel::default()
+        };
+        let lower = |model: &ChatModel| {
+            let body = json!({
+                "model": "m",
+                "messages": [{"role": "user", "content": "hi"}],
+                "stream": true,
+                "stream_options": {"include_internal_content": true},
+            });
+            lower_chat(
+                &serde_json::to_vec(&body).unwrap(),
+                &OpenAiHeaders::default(),
+                &OpenAiSettings::default(),
+                model,
+                |_: &Value| Some(vec![1]),
+                None,
+            )
+            .err()
+            .map(|reason| reason.0)
+        };
+        assert_eq!(lower(&k3), Some("internal_content"));
+        assert_eq!(lower(&ChatModel::default()), None);
+    }
+
+    /// A K3 stream sgl-router converts for the Messages API takes
+    /// `_KIMI_MESSAGES_WIRE`: OpenAI's ids and finish reasons, deltas without
+    /// null fields, the prompt usage on the role frame, continuation tool-call
+    /// deltas with only the index and arguments, and a client abort before the
+    /// stream starts as the K3 error reply.
+    #[test]
+    fn kimi_k3_messages_stream_takes_the_messages_wire() {
+        let k3 = ChatModel {
+            chat_encoding_spec: Some("kimi_k3".into()),
+            ..ChatModel::default()
+        };
+        let settings = OpenAiSettings {
+            tool_call_parser: Some("kimi_k3".into()),
+            tool_strict_level: Some(0),
+            ..OpenAiSettings::default()
+        };
+        let responder = || {
+            let body = json!({
+                "model": "m",
+                "messages": [{"role": "user", "content": "time?"}],
+                "tools": [{"type": "function", "function": {"name": "get_time"}}],
+                "stream": true,
+            });
+            let (_, mut responder) = lower_chat(
+                &serde_json::to_vec(&body).unwrap(),
+                &OpenAiHeaders::default(),
+                &settings,
+                &k3,
+                |_: &Value| Some(vec![1]),
+                None,
+            )
+            .unwrap();
+            responder.use_kimi_messages_stream();
+            responder
+        };
+        let frame = |text: &str, finish_reason: Value| -> GenerateResponse {
+            serde_json::from_value(json!({
+                "text": text,
+                "output_ids": [2],
+                "meta_info": {
+                    "id": "r",
+                    "finish_reason": finish_reason,
+                    "prompt_tokens": 5,
+                    "completion_tokens": 1,
+                    "cached_tokens": 2,
+                },
+            }))
+            .unwrap()
+        };
+        let chunks = |events: Vec<String>| -> Vec<Value> {
+            events
+                .iter()
+                .filter_map(|e| serde_json::from_str(e.strip_prefix("data: ")?.trim()).ok())
+                .collect()
+        };
+
+        let mut stream = responder();
+        let mut events = stream
+            .stream_data(Ok(frame(
+                "<|open|>tools<|sep|><|open|>call tool=\"get_time\" index=\"1\"<|sep|>",
+                Value::Null,
+            )))
+            .unwrap();
+        events.extend(
+            stream
+                .stream_data(Ok(frame(
+                    "<|close|>call<|sep|>",
+                    json!({"type": "abort", "message": "Cancelled."}),
+                )))
+                .unwrap(),
+        );
+        events.extend(stream.stream_end());
+        let chunks = chunks(events);
+        assert!(chunks.iter().all(|c| c["id"] == "r"), "{chunks:?}");
+        let role = &chunks[0];
+        assert_eq!(
+            role["choices"][0]["delta"],
+            json!({"role": "assistant", "content": ""})
+        );
+        // K3's generation stub is left out of the reported prompt tokens.
+        assert_eq!(role["usage"]["prompt_tokens"], 2);
+        assert_eq!(role["usage"]["prompt_tokens_details"]["cached_tokens"], 2);
+        let calls: Vec<&Value> = chunks
+            .iter()
+            .filter_map(|c| c["choices"][0]["delta"].get("tool_calls"))
+            .collect();
+        assert_eq!(calls[0][0]["function"]["name"], "get_time");
+        assert_eq!(calls[0][0]["function"]["arguments"], "{");
+        for call in &calls[1..] {
+            let keys: Vec<&String> = call[0].as_object().unwrap().keys().collect();
+            assert_eq!(keys, ["function", "index"], "{call}");
+        }
+        for chunk in &chunks {
+            let delta = &chunk["choices"][0]["delta"];
+            assert!(
+                delta
+                    .as_object()
+                    .is_none_or(|d| d.values().all(|v| !v.is_null()))
+            );
+        }
+        assert!(
+            chunks
+                .iter()
+                .any(|c| c["choices"][0]["finish_reason"] == "abort")
+        );
+
+        let mut aborted = responder();
+        let reply = aborted
+            .stream_data(Ok(frame(
+                "",
+                json!({"type": "abort", "message": "Rejected.", "status_code": 429}),
+            )))
+            .unwrap_err();
+        assert_eq!(reply.status, 429);
+        let body: Value = serde_json::from_str(&reply.body).unwrap();
+        assert_eq!(body["error"]["message"], "Rejected.");
+    }
+
     /// The usage of a one-frame chat reply with cache reporting on: unary
-    /// without `stream_options`, streamed with them.
+    /// without `stream_options`, streamed with them. A K3 stream has no
+    /// continuous usage; its first usage is on the choice's end frame.
     fn one_frame_usage(
         model: &ChatModel,
         stream_options: Option<&Value>,
@@ -2201,7 +2509,13 @@ mod tests {
         events
             .iter()
             .filter_map(|event| serde_json::from_str::<Value>(event.strip_prefix("data: ")?).ok())
-            .find_map(|chunk| chunk.get("usage").filter(|u| !u.is_null()).cloned())
+            .find_map(|chunk| {
+                let choice_usage = chunk["choices"].get(0).and_then(|c| c.get("usage"));
+                choice_usage
+                    .or_else(|| chunk.get("usage"))
+                    .filter(|u| !u.is_null())
+                    .cloned()
+            })
             .expect("usage chunk")
     }
 }
