@@ -506,6 +506,26 @@ def _drop_diverged_autotune_cache(
 
 
 @contextlib.contextmanager
+def _profile_captures_on_current_stream():
+    """Profiles captured while tuning use the current stream, not a pool stream.
+
+    The first ``torch.cuda.graph()`` without a stream draws a pool stream for its
+    class-wide capture stream. Only a launch that tunes (a cold tactic cache) captures
+    here, so it would draw that stream earlier than a launch served from the cache, and
+    every pool stream drawn afterwards would land on another slot and hardware queue.
+    """
+    graph_cls = torch.cuda.graph
+    if graph_cls.default_capture_stream is not None:
+        yield
+        return
+    graph_cls.default_capture_stream = torch.cuda.current_stream()
+    try:
+        yield
+    finally:
+        graph_cls.default_capture_stream = None
+
+
+@contextlib.contextmanager
 def flashinfer_autotune_context(model_runner: ModelRunner, *, run_lm_head: bool):
     from sglang.srt.layers.logits_processor import autotune_dummy_run_mode
 
@@ -519,7 +539,11 @@ def flashinfer_autotune_context(model_runner: ModelRunner, *, run_lm_head: bool)
     # calls on default stream (unsupported by CUDA) when --enable-symm-mem is used.
     mr.forward_stream.wait_stream(torch.cuda.current_stream())
     with torch.get_device_module(mr.device).stream(mr.forward_stream):
-        with tuning, autotune_dummy_run_mode(run_lm_head=run_lm_head):
+        with (
+            tuning,
+            autotune_dummy_run_mode(run_lm_head=run_lm_head),
+            _profile_captures_on_current_stream(),
+        ):
             yield
     torch.cuda.current_stream().wait_stream(mr.forward_stream)
     logger.info("FlashInfer autotune completed.")
