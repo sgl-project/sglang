@@ -124,6 +124,7 @@ jobs:
           python3 -m pytest -q tools/sglang-simulator/test/test_simulation_offline_blocking.py
           python3 -m pytest -q tools/sglang-simulator/test/test_aisimulate_predictor.py
           python3 -m pytest -q tools/sglang-simulator/test/test_pd_bench_runner.py
+          python3 -m pytest -q tools/sglang-simulator/test/test_energy_predictor.py
 
       - name: Run PD CPU end-to-end tests
         timeout-minutes: 15

@@ -4,6 +4,7 @@ from pathlib import Path
 from typing import Optional
 
 from sglang_simulator.simulation.manager.env import Envs
+from sglang_simulator.simulation.manager.state import StateManager
 from sglang_simulator.simulation.types import PlatformConfig, SchedulerConfig
 from sglang_simulator.simulation.utils import (
     calc_kv_cache_cell_elems,
@@ -245,6 +246,48 @@ class ConfigManager:
     ) -> InferTimePredictor:
         # Reject unsupported clock accounting before constructing a predictor.
         cls.ignore_cpu_overhead()
+        energy_config = cls._get_raw_config().get("predictor", {}).get("energy")
+        if energy_config is None:
+            return cls._get_time_predictor(
+                model=model,
+                hw=hw,
+                sched_config=sched_config,
+                disaggregation_mode=disaggregation_mode,
+            )
+        if (
+            not isinstance(energy_config, dict)
+            or set(energy_config) != {"calibration_path"}
+            or not isinstance(energy_config["calibration_path"], str)
+        ):
+            raise ValueError('predictor.energy must be {"calibration_path": "<path>"}')
+
+        from sglang_simulator.time_predictor.energy import (
+            EnergyCalibration,
+            EnergyPredictor,
+        )
+
+        calibration = EnergyCalibration.from_file(
+            cls.resolve_config_relative_path(energy_config["calibration_path"])
+        )
+        return EnergyPredictor(
+            inner=cls._get_time_predictor(
+                model=model,
+                hw=hw,
+                sched_config=sched_config,
+                disaggregation_mode=disaggregation_mode,
+            ),
+            calibration=calibration,
+            clock=StateManager.get_global_clock,
+        )
+
+    @classmethod
+    def _get_time_predictor(
+        cls,
+        model: ModelInfo,
+        hw: AcceleratorInfo,
+        sched_config: SchedulerConfig,
+        disaggregation_mode: Optional[str],
+    ) -> InferTimePredictor:
         config = cls._get_raw_config()
         predictor_config = config.get("predictor", {})
         if predictor_config.get("name") == "aisimulate":
