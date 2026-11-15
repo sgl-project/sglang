@@ -304,7 +304,6 @@ def _use_nvfp4_moe_lowm_sm120(hidden_states: torch.Tensor) -> bool:
     )
 
 
-@register_custom_op(out_shape="hidden_states")
 def _scale_up_half(
     gemm1_out: torch.Tensor,
     up_scale_ratio: torch.Tensor,
@@ -329,6 +328,7 @@ def _scale_up_half(
     up.copy_((up.float() * ratio.unsqueeze(1)).to(up.dtype))
 
 
+@register_custom_op(out_shape="hidden_states")
 def fused_marlin_moe(
     hidden_states: torch.Tensor,
     w1: torch.Tensor,
@@ -477,6 +477,7 @@ def fused_marlin_moe(
 
     if (
         is_nvfp4_marlin
+        and w1_up_scale_ratio is None
         and _use_nvfp4_moe_lowm_sm120(hidden_states)
         and (K, N, topk) == (2048, 512, 8)
         and topk_ids.dtype == torch.int32
