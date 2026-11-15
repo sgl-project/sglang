@@ -3113,22 +3113,24 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
             # w13_up_scale_ratio). Other backends keep the raw scale and split
             # the halves later (see _compute_gemm1_alphas).
             layer.w13_up_scale_ratio = None
-            if layer.moe_runner_config.is_gated:
-                if layer.w13_weight_scale_2.dim() == 1:
-                    # Some checkpoints store a shared scale for w1/w3.
-                    w13_weight_scale_2 = layer.w13_weight_scale_2
-                else:
-                    gate_scale = layer.w13_weight_scale_2[:, 0]
-                    if layer.w13_weight_scale_2.shape[1] >= 2 and not torch.equal(
-                        gate_scale, layer.w13_weight_scale_2[:, 1]
-                    ):
+            w13_weight_scale_2 = layer.w13_weight_scale_2
+            if layer.moe_runner_config.is_gated and w13_weight_scale_2.dim() > 1:
+                gate_scale = w13_weight_scale_2[:, 0]
+                if w13_weight_scale_2.shape[1] >= 2:
+                    up_scale = w13_weight_scale_2[:, 1]
+                    if get_exec().moe.enable_paged_experts:
+                        # Every chunk needs the same per-expert parameter layout.
+                        ratio = torch.where(
+                            up_scale == gate_scale,
+                            1.0,
+                            up_scale.float() / gate_scale.float(),
+                        )
+                        copy_or_rebind_param(layer, "w13_up_scale_ratio", ratio)
+                    elif not torch.equal(up_scale, gate_scale):
                         layer.w13_up_scale_ratio = (
-                            layer.w13_weight_scale_2[:, 1].float() / gate_scale.float()
+                            up_scale.float() / gate_scale.float()
                         ).contiguous()
-
-                    w13_weight_scale_2 = gate_scale
-            else:
-                w13_weight_scale_2 = layer.w13_weight_scale_2[:]
+                w13_weight_scale_2 = gate_scale
             copy_or_rebind_param(
                 layer,
                 "w13_weight_scale_2",

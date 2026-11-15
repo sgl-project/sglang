@@ -522,6 +522,7 @@ def fused_marlin_moe(
 
     if (
         is_nvfp4_marlin
+        and w1_up_scale_ratio is None
         and _use_nvfp4_moe_lowm_sm120(hidden_states)
         and (K, N, topk) == (2048, 512, 8)
         and topk_ids.dtype == torch.int32
