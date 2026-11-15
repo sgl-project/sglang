@@ -134,12 +134,18 @@ class CustomAllreduce:
             self.meta = ops.allocate_meta_buffer(ops.meta_size() + max_size)
             allocator_settings = _allocator_settings()
             expandable_segments = bool(allocator_settings.get("expandable_segments"))
-            # `self.buffer` is exported with hipIpcGetMemHandle, which rejects
-            # the VMM-backed memory of an expandable segment.
-            with _expandable_segments_disabled(allocator_settings):
-                self.buffer = torch.empty(
-                    max_size, dtype=torch.uint8, device=self.device
-                )
+            if full_nvlink:
+                # `self.buffer` is exported with hipIpcGetMemHandle, which rejects
+                # the VMM-backed memory of an expandable segment.
+                with _expandable_segments_disabled(allocator_settings):
+                    self.buffer = torch.empty(
+                        max_size, dtype=torch.uint8, device=self.device
+                    )
+            else:
+                # Without XGMI, peers read this buffer over PCIe and would miss
+                # writes still held in this GPU's L2 (gfx11 cannot flush it from
+                # a kernel), so the staging buffer bypasses the cache.
+                self.buffer = ops.allocate_meta_buffer(max_size)
             handle = ops.get_meta_buffer_ipc_handle(self.meta)
             shard_data = (
                 bytes(handle),  # ipc handle to base ptr
