@@ -13,6 +13,7 @@
 # ==============================================================================
 from __future__ import annotations
 
+import ast
 import contextlib
 import datetime
 import functools
@@ -525,6 +526,47 @@ def _profile_captures_on_current_stream():
         graph_cls.default_capture_stream = None
 
 
+def _tactic_pin_group(file_key: str) -> Optional[tuple]:
+    """(op, input shapes) of a FlashInfer cache key: one dispatch decision, any runner."""
+    try:
+        parts = ast.literal_eval(file_key)
+    except (ValueError, SyntaxError):
+        return None
+    if not isinstance(parts, tuple) or len(parts) < 3:
+        return None
+    return parts[0], parts[2]
+
+
+def apply_flashinfer_tactic_pins(tuner, path: str) -> int:
+    """Make the pinned entries the only tactics the tuner holds for their shapes.
+
+    Tuned winners and loaded entries of a pinned shape are dropped for every runner,
+    so dispatch, CUDA graph capture and the saved cache all see the pinned tactic
+    whether this launch tuned from cold or loaded a cache.
+    """
+    from flashinfer.autotuner import _json_to_tactic
+
+    pins = {
+        k: v
+        for k, v in json.loads(Path(path).read_text()).items()
+        if not k.startswith("_")
+    }
+    groups = {_tactic_pin_group(k) for k in pins} - {None}
+    with tuner._lock:
+        caches = [tuner.profiling_cache, *tuner._winner_partitions.values()]
+        for cache in caches:
+            for key in [k for k in cache if _tactic_pin_group(k.file_key) in groups]:
+                del cache[key]
+        for key in [k for k in tuner._file_configs if _tactic_pin_group(k) in groups]:
+            del tuner._file_configs[key]
+            tuner._file_config_policies.pop(key, None)
+        for key, value in pins.items():
+            tuner._file_configs[key] = (value[0], _json_to_tactic(value[1]))
+            if len(value) > 2:
+                tuner._file_config_policies[key] = tuple(value[2])
+    return len(pins)
+
+
 @contextlib.contextmanager
 def flashinfer_autotune_context(
     model_runner: ModelRunner, *, run_lm_head: bool, prefill_shapes: bool = False
@@ -617,6 +659,10 @@ def _json_cache_autotune(model_runner: ModelRunner, *, prefill_shapes: bool):
     tuner = AutoTuner.get()
     if reuse_cache and autotune_cache.is_file():
         tuner.load_configs(str(autotune_cache))
+    pins_path = envs.SGLANG_FLASHINFER_AUTOTUNE_TACTIC_PINS.get()
+    if pins_path:
+        # Pinned shapes hit the cache inside the tuning pass, so they are never profiled.
+        apply_flashinfer_tactic_pins(tuner, pins_path)
     mega_context = empty_context()
     if (
         get_exec().moe.moe_runner_backend == "flashinfer_megamoe"
@@ -656,6 +702,11 @@ def _json_cache_autotune(model_runner: ModelRunner, *, prefill_shapes: bool):
         mega_context,
     ):
         yield
+    if pins_path:
+        n = apply_flashinfer_tactic_pins(tuner, pins_path)
+        log_info_on_rank0(
+            logger, f"FlashInfer autotune: {n} pinned tactics from {pins_path}."
+        )
     if reuse_cache:
         tuner.save_configs(str(autotune_cache))
 

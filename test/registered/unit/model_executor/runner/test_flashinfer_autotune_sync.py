@@ -17,6 +17,7 @@ import os
 import tempfile
 import traceback
 import unittest
+from collections import namedtuple
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -221,6 +222,38 @@ class TestAutotuneCachePhases(CustomTestCase):
                 ):
                     self.assertNotIn("target_prefill", tuner._file_configs)
                     self.assertNotIn("draft_decode", tuner._file_configs)
+
+
+class TestAutotuneTacticPins(CustomTestCase):
+    """A pin is the only tactic left for its shape, for every runner and source."""
+
+    def test_pin_replaces_tuned_and_loaded_tactics_of_its_shape(self):
+        from flashinfer.autotuner import AutoTuner
+
+        shape = "((8, 288), (288, 5120), (-1,))"
+        other = "((8, 1024), (1024, 5120), (-1,))"
+        key = lambda runner, s: f"('flashinfer::mxfp8_gemm', '{runner}', {s})"
+        tuner = AutoTuner.get()
+        tuner.clear_cache()
+        self.addCleanup(tuner.clear_cache)
+        cache_key = namedtuple("ProfilingCacheKey", "file_key")
+        tuned = cache_key(key("WarpRunner", shape))
+        kept = cache_key(key("WarpRunner", other))
+        tuner.profiling_cache[tuned] = ((16, 8), None)
+        tuner.profiling_cache[kept] = ((32, 8), None)
+        tuner._file_configs[key("GemmRunner", shape)] = ("GemmRunner", ((128, 128),))
+        with tempfile.TemporaryDirectory() as directory:
+            pins = Path(directory) / "pins.json"
+            pins.write_text(
+                json.dumps(
+                    {"_metadata": {}, key("GemmRunner", shape): ["GemmRunner", -1]}
+                )
+            )
+            self.assertEqual(autotune.apply_flashinfer_tactic_pins(tuner, pins), 1)
+        self.assertEqual(list(tuner.profiling_cache), [kept])
+        self.assertEqual(
+            tuner._file_configs, {key("GemmRunner", shape): ("GemmRunner", -1)}
+        )
 
 
 if __name__ == "__main__":
