@@ -362,6 +362,9 @@ A minimal simulator configuration looks like this:
   `"predictor": {"name": "linear", "base_ms": 10.0, "per_token_ms": 0.0}`.
   Both coefficients are optional. The predictor adds the base to the per-token
   cost of scheduled tokens on each nonempty rank and takes the maximum across ranks.
+  An optional `"energy": {"calibration_path": "..."}` entry also estimates
+  energy from a measured power calibration; see
+  [Estimate energy](../../docs/docs/advanced_features/sglang_simulator.mdx#estimate-energy).
 - `scheduler` supplies predictor backend metadata and simulator timing options.
   Set TP and EP through the native SGLang options `--tp-size` and `--ep-size`.
   The simulator rejects parallel sizes in this JSON section, including the old
@@ -766,6 +769,7 @@ python3 -m pytest -q tools/sglang-simulator/test/test_simulation_sglang_serving.
 python3 -m pytest -q tools/sglang-simulator/test/test_simulation_cache_hit_ratio.py
 python3 -m pytest -q tools/sglang-simulator/test/test_simulation_offline_blocking.py
 python3 -m pytest -q tools/sglang-simulator/test/test_aisimulate_predictor.py
+python3 -m pytest -q tools/sglang-simulator/test/test_energy_predictor.py
 ```
 
 Run each file as a separate pytest command because the runner test installs

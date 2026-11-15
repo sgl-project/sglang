@@ -64,6 +64,14 @@ def calc_iteration_metrics(
     return metrics
 
 
+def calc_energy_per_token_metrics(metrics: dict) -> dict:
+    if "energy_total_j" not in metrics or not metrics["total_output"]:
+        return {}
+    return {
+        "energy_j_per_output_token": metrics["energy_total_j"] / metrics["total_output"]
+    }
+
+
 def calc_metrics(requests: list[RequestStats]) -> dict:
     ttfts = []
     tpots = []

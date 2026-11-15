@@ -310,6 +310,15 @@ class C_ModelRunnerHook(BaseHook):
                 load_start=load_start,
                 sync_deadlines_fn=sync_deadlines_fn,
             )
+            if coordinator.is_root and any(batch.reqs for batch in batches):
+                record_start = time.perf_counter()
+                # The step's compute ends at ready_at; a KV load wait before it is a gap.
+                self.simulation_predictor.record_step(
+                    batches,
+                    start=self.simulation_ready_at - stage_duration,
+                    end=self.simulation_ready_at,
+                )
+                StateManager.record_prediction_time(time.perf_counter() - record_start)
 
             stage_predictor_metrics: tuple[dict, ...] = ()
             if pp_size > 1:
