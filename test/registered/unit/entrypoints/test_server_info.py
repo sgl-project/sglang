@@ -408,6 +408,22 @@ class TestServerInfoKvEventsField(CustomTestCase):
     # ----- bad scheduler context ---------------------------------------
 
 
+class TestServerInfoToolStrictLevel(CustomTestCase):
+    """sgl-router's lowered chat reads `SGLANG_TOOL_STRICT_LEVEL` here: the
+    levels change the tool grammars it builds."""
+
+    def test_reports_the_tool_strict_level(self):
+        args = ServerArgs(model_path="dummy")
+        for level in (0, 2):
+            with (
+                self.subTest(level=level),
+                envs.SGLANG_TOOL_STRICT_LEVEL.override(level),
+            ):
+                self.assertEqual(
+                    _call_server_info_with(args)["tool_strict_level"], level
+                )
+
+
 class TestServerInfoControlPlaneUpdates(CustomTestCase):
     """/server_info answers what was asked for, not what is in effect."""
 

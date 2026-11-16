@@ -583,17 +583,21 @@ SGLang would reject. Chat also needs a renderer verified against SGLang (the
 `AllText` scope: DeepSeek-V4, V4.1, GLM-5.3, Kimi-K3, MiniMax-M3, Qwen3.8 and StepFun today), router `--default-chat-template-kwargs`
 equal to the workers', a reasoning parser the processor reproduces
 (`deepseek-v4`, `deepseek-v41`, `glm45`, `kimi_k3`, `qwen3`) or none, and no media yet. Tools are served with `tool_choice`
-`auto` or `none`, non-strict, with standard JSON-schema types, and a tool
-parser the processor reproduces (`deepseekv4`, `deepseekv41`, `kimi_k3`, `qwen3_coder`); `required`, named and strict
-tools take a constraint from the engine's xgrammar, so they go to the engine
-(`kimi_k3`'s `auto` tag is reproduced).
+`auto` or `none` (under `kimi_k3` also `required` or named), non-strict, with
+standard JSON-schema types, and a tool parser the processor reproduces (`deepseekv4`, `deepseekv41`, `kimi_k3`, `qwen3_coder`); strict
+tools, and a `required` or named `tool_choice` under another tool parser, take
+a constraint from the engine's xgrammar, so they go to the engine (`kimi_k3`'s
+`auto`, `required`, named and `none` tags are reproduced).
 With `--tool-call-parser glm47`, a chat with tools also goes to the engine: its
 grammar needs `ebnf_full_assistant`, which `/generate` does not accept.
 The router reads the model's `config.json` and `generation_config.json` beside
 `--tokenizer-path` (or from the HF repo), as the engine reads them, so a local
-path should point into the model's directory. Engine env vars that change the
-layer (`SGLANG_TOOL_STRICT_LEVEL`, `SGLANG_FORWARD_UNKNOWN_TOOLS`) are taken as
-unset. `sgl_router_openai_route_total` counts each outcome.
+path should point into the model's directory. `SGLANG_TOOL_STRICT_LEVEL` is
+read from the `tool_strict_level` a worker's `/server_info` reports: above
+`OFF`, a chat whose tools a tool parser constrains goes to the engine, and so
+does a `kimi_k3` `required` or named `tool_choice` when the workers report no
+level. `SGLANG_FORWARD_UNKNOWN_TOOLS` is taken as unset.
+`sgl_router_openai_route_total` counts each outcome.
 
 ## Embeddings
 
