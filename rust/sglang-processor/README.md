@@ -304,8 +304,18 @@ needs no `parser` feature. `tests/reasoning_parity.rs` and the test in
 `tool_call/models/<model>.rs` and its names in that `models/mod.rs`. A detector
 that overrides the base splitting, as Kimi-K3's does, is its own `ThinkConfig`
 variant. Tool detectors get the request's tools: Qwen3-Coder's types argument
-values by their schemas. Kimi-K3's `auto` tool-call structural tag is in `openai/kimi_k3_tag.rs`;
-`tests/fixtures/openai_parity/kimi-k3.json` checks it byte for byte.
+values by their schemas. Kimi-K3's tool-call structural tags, for `auto`, for a
+`required` or named `tool_choice` over non-strict tools, and for `none` over
+declared tools, are in `openai/kimi_k3_tag.rs`;
+`tests/fixtures/openai_parity/kimi-k3.json` checks them byte for byte. The
+lowered chat path serves a forced `tool_choice` under a tool parser only for
+`kimi_k3`. The grammars model only the
+default `SGLANG_TOOL_STRICT_LEVEL`, `OFF`: above it Python constrains `auto`
+over any tools, and at `PARAMETER` holds every tool strict. `/server_info`
+reports the level as `tool_strict_level`. Above `OFF`, a request whose tools a
+tool parser constrains goes to the engine, and so does a forced `tool_choice`
+when the engine does not report the level; `auto` then assumes `OFF`. The Rust
+server refuses any other level at startup.
 
 Pass-through for parsing:
 - Other reasoning parsers go through
@@ -350,9 +360,11 @@ Chat splits reasoning with `think/`, and serves only the parser names
 Without a tool-call parser, a `required` or named `tool_choice` is constrained
 by the JSON-schema array `get_json_schema_constraint` builds
 (`openai/chat/tools.rs`), and the model's array comes back as `content`,
-as SGLang returns it without a parser. A forced call or strict tools under a
-tool-call parser or a chat encoding spec, and tool schemas with definitions
-nested below their root, are `Unsupported`.
+as SGLang returns it without a parser. Under the `kimi_k3` tool parser a
+forced call takes K3's structural tag (above). Strict tools under a tool-call
+parser or a chat encoding spec, a forced call under any other, and a forced
+call over tool schemas with definitions nested below their root, are
+`Unsupported`.
 
 ```rust
 chat_model.deepseek_output(reasoning_parser, tool_call_parser)? // Option<&DeepSeekOutput>
