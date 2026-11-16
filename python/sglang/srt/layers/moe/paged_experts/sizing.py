@@ -343,3 +343,152 @@ class ExpertSlotSizing:
                 floor.minimum,
                 kv_tokens,
             )
+
+
+def _paged_layers(model) -> list:
+    from sglang.srt.layers.moe.paged_experts.method import PagedExpertsMoEMethod
+
+    return [
+        m
+        for m in model.modules()
+        if isinstance(getattr(m, "quant_method", None), PagedExpertsMoEMethod)
+    ]
+
+
+def _probe_runner(model_runner):
+    """A runner for eager dummy forwards (``BaseRunner._dummy_run``) and nothing else: it owns
+    no buffers, so the server's own runners are not touched."""
+    from sglang.srt.model_executor.runner.base_runner import BaseRunner
+
+    class _Probe(BaseRunner):
+        def can_run_graph(self, forward_batch):
+            return False
+
+        def load_batch(self, forward_batch, **kwargs):
+            raise NotImplementedError
+
+        def execute(self, forward_batch, **kwargs):
+            raise NotImplementedError
+
+    return _Probe(model_runner)
+
+
+def _try_prefill_step(runner, tokens: int, vocab_size: int = 1) -> Optional[int]:
+    """Run one eager ``tokens``-token prefill step (one request, paged experts as in serving)
+    and return its peak GPU memory beyond what was in use before it (PyTorch's peak plus
+    what kernels took outside it), or None if it ran out of memory. The prompt's token ids
+    are distinct (up to ``vocab_size``): memory that grows with distinct ids (staged
+    embedding rows) is what a real prompt of that size needs at most."""
+    from sglang.srt.model_executor.forward_mode import ForwardMode
+    from sglang.srt.model_executor.runner.flashinfer_autotune import (
+        autotune_dummy_run_ctx,
+    )
+
+    dm = torch.get_device_module(runner.model_runner.device)
+    gc.collect()
+    dm.empty_cache()
+    free = dm.mem_get_info()[0]
+    allocated, reserved = dm.memory_allocated(), dm.memory_reserved()
+    dm.reset_peak_memory_stats()
+    buffers = None
+    try:
+        buffers = runner._alloc_dummy_decode_buffers(
+            1, num_tokens_per_req=tokens, allocate_logits_buffer=False
+        )
+        ids = buffers.input_ids[:tokens]
+        torch.remainder(
+            torch.arange(1, tokens + 1, device=ids.device), vocab_size, out=ids
+        )
+        with runner.model_context(), torch.no_grad():
+            runner._dummy_run(
+                1,
+                run_ctx=autotune_dummy_run_ctx(runner.model_runner, buffers),
+                forward_mode_override=ForwardMode.EXTEND,
+                buffers=buffers,
+                extend_num_tokens_per_req=tokens,
+            )
+        dm.synchronize()
+    except torch.OutOfMemoryError:
+        return None
+    finally:
+        del buffers
+    outside = free - dm.mem_get_info()[0] - (dm.memory_reserved() - reserved)
+    return dm.max_memory_allocated() - allocated + max(0, outside)
+
+
+# The steps measured at startup, after one unmeasured step that pays first-use costs; the
+# larger reaches paths that start at 2048 tokens (Qwen3.8 stages a prompt's PLE rows on the
+# GPU from 2048 rows). None is larger than the configured chunk.
+_PROBE_STEPS = (1024, 2048)
+# What PyTorch's caching allocator holds but cannot hand to a step (fragments of its segments,
+# blocks cached by other streams): ~0.4 GiB at an out-of-memory error on Qwen3.8 / 16 GB.
+_ALLOCATOR_MARGIN = 512 << 20
+_MIN_CHUNK = 512
+_CHUNK_ALIGN = 64
+
+
+def fit_prefill_chunk(model_runner, chunk: Optional[int]) -> Optional[int]:
+    """Paged experts: the prefill chunk to serve with, ``chunk`` or smaller.
+
+    Auto K gives the expert slots what the KV cache leaves of the static budget; a prefill
+    step's activations get what is free after startup. Once every startup allocation is made
+    (slots, KV cache, graphs, sampling buffers), eager prefill steps of two sizes (paged
+    experts as in serving) give the line a step's memory follows; a chunk that would not fit
+    next to the allocator's margin is lowered to one that does, with a warning. A free memory
+    too small for even ``_MIN_CHUNK`` tokens stops the server, naming the flags that make
+    room. Small steps only: a step that runs out of memory can leave model state
+    half-updated, so none is retried."""
+    layers = _paged_layers(model_runner.model)
+    if not layers or not chunk or chunk <= 0:
+        return chunk
+    context_len = model_runner.model_config.context_len
+    sizes = sorted({min(n, chunk, context_len) for n in _PROBE_STEPS})
+    vocab_size = model_runner.model_config.vocab_size
+    runner = _probe_runner(model_runner)
+    dm = torch.get_device_module(model_runner.device)
+    # The first step pays first-use costs (kernel loads, lazy buffers): not measured.
+    _try_prefill_step(runner, sizes[0], vocab_size)
+    peaks = [_try_prefill_step(runner, n, vocab_size) for n in sizes]
+    dm.empty_cache()
+    free = dm.mem_get_info()[0]
+    k = min(layer.quant_method.num_resident for layer in layers)
+    advice = (
+        f"next to K={k} expert slots and the KV cache ({free / _GIB:.2f} GiB free after "
+        "startup); set a smaller --paged-experts-num-resident or --max-total-tokens"
+    )
+    if None in peaks:
+        raise RuntimeError(
+            f"Paged experts: a {sizes[peaks.index(None)]}-token prefill step does not fit "
+            f"in GPU memory {advice}"
+        )
+    if len(sizes) == 2 and peaks[1] > peaks[0]:
+        per_token = (peaks[1] - peaks[0]) / (sizes[1] - sizes[0])
+        base = max(0.0, peaks[0] - per_token * sizes[0])
+    else:
+        per_token, base = max(peaks[-1] / sizes[-1], 1.0), 0.0
+    fits = int((free - _ALLOCATOR_MARGIN - base) // per_token)
+    if fits >= chunk:
+        logger.info(
+            "Paged experts: a %d-token prefill step fits in GPU memory (%.2f GiB free after "
+            "startup)",
+            chunk,
+            free / _GIB,
+        )
+        return chunk
+    fits = fits // _CHUNK_ALIGN * _CHUNK_ALIGN
+    if fits < _MIN_CHUNK:
+        raise RuntimeError(
+            f"Paged experts: a {_MIN_CHUNK}-token prefill step does not fit in GPU memory "
+            f"{advice}"
+        )
+    logger.warning(
+        "Paged experts: --chunked-prefill-size %d lowered to %d: a %d-token prefill step "
+        "would not fit in GPU memory next to K=%d expert slots and the KV cache (%.2f GiB "
+        "free after startup)",
+        chunk,
+        fits,
+        chunk,
+        k,
+        free / _GIB,
+    )
+    return fits

@@ -532,6 +532,8 @@ class Scheduler(
     rust_server: Optional[RustServer] = None
     # The alignment a truncated prefill chunk is cut to; None leaves it free.
     truncation_align_size: Optional[int] = None
+    # Paged experts: the prefill chunk that fits next to the expert slots (None: as configured).
+    paged_experts_prefill_chunk: Optional[int] = None
 
     # Class-level default so on_idle's stall gate works even if a fork
     # overrides init_load_publisher (which would otherwise not set it).
@@ -1303,6 +1305,16 @@ class Scheduler(
 
         refresh_deep_gemm_layout_memory_budget(model_runner, only_if_initialized=True)
 
+        if get_exec().moe.enable_paged_experts:
+            # Every startup allocation is made: lower the prefill chunk if a step of the
+            # configured size would not fit (init_chunked_prefill takes it).
+            from sglang.srt.layers.moe.paged_experts.sizing import fit_prefill_chunk
+
+            with device_module.stream(self.forward_stream):
+                self.paged_experts_prefill_chunk = fit_prefill_chunk(
+                    model_runner, get_schedule().chunked_prefill_size
+                )
+
         if (
             get_exec().moe.elastic_ep_backend is not None
             and get_exec().moe.ep_join_mode == "recover"
@@ -1477,6 +1489,8 @@ class Scheduler(
 
     def init_chunked_prefill(self):
         self.chunked_prefill_size = get_schedule().chunked_prefill_size
+        if self.paged_experts_prefill_chunk is not None:
+            self.chunked_prefill_size = self.paged_experts_prefill_chunk
         self.prefill_decode_interval = get_schedule().prefill_decode_interval or 0
         self._prefill_decode_interval_remaining = 0
         self.prefill_decode_interval_min_bs = (

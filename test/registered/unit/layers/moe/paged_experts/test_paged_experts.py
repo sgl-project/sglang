@@ -634,6 +634,7 @@ class TestSizing(CustomTestCase):
         context_length=None,
         refuse=False,
         reserve_slots=0,
+        adjust=0,
         **schedule,
     ):
         """Two layers built with K = top_k, sized through ``ExpertSlotSizing`` against a static
@@ -672,7 +673,7 @@ class TestSizing(CustomTestCase):
                 if refuse
                 else (contextlib.nullcontext())
             ):
-                ks = slots.size(kv_tokens)
+                ks = slots.size(kv_tokens, adjust)
         return ks, built, caps, overrides
 
     @staticmethod
@@ -778,6 +779,125 @@ class TestSizing(CustomTestCase):
                 budget, per_slot, mamba_full_memory_ratio=ratio
             )
             self.assertEqual(size, sizing._mamba_share(budget, ratio, per_slot))
+
+    def _fit(self, peaks, free, chunk=8192, context_len=16384, tried=None, layers=1):
+        """``fit_prefill_chunk`` on ``layers`` paged layers (K slots) where a step of ``t``
+        tokens takes ``peaks[t]`` bytes, or runs out of memory when ``t`` is missing, and
+        ``free`` bytes are free after startup; appends the steps tried to ``tried``."""
+        tried = [] if tried is None else tried
+
+        def step(runner, tokens, vocab_size):
+            tried.append(tokens)
+            self.assertEqual(vocab_size, 1000)
+            return peaks.get(tokens)
+
+        mr = SimpleNamespace(
+            model=torch.nn.ModuleList([_paged_layer()[1] for _ in range(layers)]),
+            model_config=SimpleNamespace(context_len=context_len, vocab_size=1000),
+            device="cpu",
+        )
+        dm = SimpleNamespace(
+            mem_get_info=lambda: (free, 8 << 30), empty_cache=lambda: None
+        )
+        with (
+            patch(self._SIZING + "_try_prefill_step", side_effect=step),
+            patch(self._SIZING + "_probe_runner", return_value=None),
+            patch(self._SIZING + "torch.get_device_module", return_value=dm),
+        ):
+            return sizing.fit_prefill_chunk(mr, chunk)
+
+    # 1024 tokens take 300 MiB and 2048 take 400: a step needs 200 MiB + 100 MiB per 1024.
+    _MIB = 1 << 20
+    _PEAKS = {1024: 300 * _MIB, 2048: 400 * _MIB}
+
+    def _free_for(self, tokens):
+        return (
+            200 * self._MIB
+            + sizing._ALLOCATOR_MARGIN
+            + tokens * 100 * self._MIB // 1024
+        )
+
+    def test_a_prefill_chunk_that_fits_is_kept(self):
+        """One unmeasured 1024-token step, then 1024 and 2048 with distinct ids (the
+        vocabulary size is passed); nothing is run without paged experts or a chunk."""
+        tried = []
+        with self.assertLogs(sizing.logger, "INFO") as logs:
+            self.assertEqual(
+                self._fit(self._PEAKS, self._free_for(8192), tried=tried), 8192
+            )
+        self.assertIn("a 8192-token prefill step fits", logs.output[0])
+        self.assertEqual(tried, [1024, 1024, 2048])
+        self.assertEqual(self._fit({}, 0, chunk=None, tried=tried), None)
+        self.assertEqual(self._fit({}, 0, layers=0, tried=tried), 8192)
+        self.assertEqual(tried, [1024, 1024, 2048])
+
+    def test_a_prefill_chunk_that_does_not_fit_is_lowered_with_a_warning(self):
+        """Room for 4096 tokens lowers chunk 8192 to 4096; 1 MiB less, to the 64-aligned
+        4032. A chunk or context below 2048 measures only that size."""
+        with self.assertLogs(sizing.logger, "WARNING") as logs:
+            self.assertEqual(self._fit(self._PEAKS, self._free_for(4096)), 4096)
+        self.assertIn("--chunked-prefill-size 8192 lowered to 4096", logs.output[0])
+        free = self._free_for(4096) - self._MIB
+        self.assertEqual(self._fit(self._PEAKS, free), 4032)
+        tried = []
+        self._fit({1024: 300 * self._MIB}, 8 << 30, chunk=1024, tried=tried)
+        self.assertEqual(tried, [1024, 1024])
+        tried = []
+        self._fit(
+            {1024: 200 * self._MIB, 1500: 300 * self._MIB},
+            8 << 30,
+            context_len=1500,
+            tried=tried,
+        )
+        self.assertEqual(tried, [1024, 1024, 1500])
+
+    def test_no_room_for_a_small_prefill_step_stops_the_server(self):
+        """Room for fewer than 512 tokens, or a probe step running out of memory, stops the
+        server naming the flags that make room."""
+        with self.assertRaisesRegex(
+            RuntimeError,
+            "512-token prefill step does not fit.*--paged-experts-num-resident",
+        ):
+            self._fit(self._PEAKS, self._free_for(448))
+        with self.assertRaisesRegex(
+            RuntimeError, "2048-token prefill step does not fit.*K=4"
+        ):
+            self._fit({1024: self._MIB}, 8 << 30)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "needs a GPU")
+    def test_a_prefill_steps_peak_is_measured_and_an_oom_is_none(self):
+        """A stand-in step allocating 64 MiB at its peak measures about that (its inputs
+        included); one allocating nothing about nothing; one running out of memory None."""
+        seen = []
+
+        def runner(nbytes, fail=False):
+            def dummy_run(requests, *, extend_num_tokens_per_req, buffers, **kw):
+                ids = buffers.input_ids[:extend_num_tokens_per_req]
+                seen.append((requests, extend_num_tokens_per_req, ids.unique().numel()))
+                if fail:
+                    raise torch.OutOfMemoryError("no room")
+                x = torch.empty(nbytes, dtype=torch.uint8, device="cuda")
+                del x
+
+            return SimpleNamespace(
+                model_runner=SimpleNamespace(device="cuda"),
+                _alloc_dummy_decode_buffers=lambda *a, **kw: SimpleNamespace(
+                    input_ids=torch.zeros(1 << 15, dtype=torch.int64, device="cuda")
+                ),
+                _dummy_run=dummy_run,
+                model_context=contextlib.nullcontext,
+            )
+
+        ctx = "sglang.srt.model_executor.runner.flashinfer_autotune.autotune_dummy_run_ctx"
+        with patch(ctx, side_effect=lambda mr, buffers: contextlib.nullcontext()):
+            sizing._try_prefill_step(runner(0), 2048, 1000)  # first-use kernel loads
+            measured = sizing._try_prefill_step(runner(64 << 20), 2048, 1000)
+            self.assertGreaterEqual(measured, 64 << 20)
+            self.assertLess(measured, 66 << 20)
+            # 2048 tokens over a vocabulary of 1000: every id is used.
+            self.assertEqual(seen[-1], (1, 2048, 1000))
+            self.assertLess(sizing._try_prefill_step(runner(0), 2048), 2 << 20)
+            self.assertIsNone(sizing._try_prefill_step(runner(0, fail=True), 2048))
 
 
 def _tiered_layer(
