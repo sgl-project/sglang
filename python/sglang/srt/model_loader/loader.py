@@ -19,6 +19,7 @@ import math
 import os
 import re
 import shutil
+import signal
 import socket
 import tempfile
 import threading
@@ -42,6 +43,7 @@ from typing import (
 
 import huggingface_hub
 import numpy as np
+import psutil
 import torch
 
 from sglang.srt.beam_search.trie_config import TRIE_OUTPUT_HEAD_FILENAME
@@ -3679,6 +3681,17 @@ class GGUFModelLoader(BaseModelLoader):
         return model
 
 
+def _init_send_group_or_abort(*seed_args) -> None:
+    ok, message = trigger_init_weights_send_group_for_remote_instance_request(
+        *seed_args
+    )
+    if not ok:
+        # The client ranks keep waiting in their group rendezvous after the seed
+        # gives up, so fail the server now, as a scheduler exception does.
+        logger.error(f"{message} (aborting the remote instance weight load)")
+        psutil.Process().parent().send_signal(signal.SIGQUIT)
+
+
 class RemoteInstanceModelLoader(BaseModelLoader):
     """Model loader that can load Tensors from remote sglang instance."""
 
@@ -3855,15 +3868,18 @@ class RemoteInstanceModelLoader(BaseModelLoader):
         )
         can_trigger = cfg.tp_rank == 0 and all(seed_args[:3])
         if can_trigger:
-            init_fn = trigger_init_weights_send_group_for_remote_instance_request
-            threading.Thread(target=init_fn, args=seed_args).start()
+            threading.Thread(target=_init_send_group_or_abort, args=seed_args).start()
 
         start_build_group_tic = time.time()
-        client.build_group(
+        ok, message = client.build_group(
             gpu_id=device_config.gpu_id,
             tp_rank=cfg.tp_rank,
             instance_ip=instance_ip,
         )
+        if not ok:
+            raise RuntimeError(
+                f"Cannot load weights from the remote instance: {message}"
+            )
         current_platform.synchronize()
         end_build_group_tic = time.time()
         logger.debug(

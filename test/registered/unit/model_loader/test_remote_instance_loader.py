@@ -95,7 +95,7 @@ class TestRemoteInstanceModelLoaderExtraConfig(CustomTestCase):
         cfg.tp_rank = tp_rank
         ret = NS(status_code=status, json=lambda: resp)
         p1 = patch.object(u.requests, "post", side_effect=err, return_value=ret)
-        k = "trigger_init_weights_send_group_for_remote_instance_request"
+        k = "_init_send_group_or_abort"
         bg = Mock(side_effect=StopIteration)
         args = (model, NS(build_group=bg), NS(dtype=torch.float32), NS(gpu_id=tp_rank))
         with p1, patch.object(loader_mod, k) as init:
@@ -274,6 +274,112 @@ class TestRemoteInstanceTransferEngineRegistration(CustomTestCase):
         registered = [c.args for c in engine.register_memory.call_args_list]
         self.assertEqual(registered, [(a, 96), (c, 8)])
         self.assertEqual(set(info), {"a", "b", "c"})
+
+
+def _seed_exporter(*, tp_size):
+    return exporter_mod.WeightExporter(
+        tp_rank=0,
+        tp_size=tp_size,
+        gpu_id=1,
+        get_model_path=lambda: "",
+        get_model=lambda: nn.Linear(2, 2),
+    )
+
+
+class TestRemoteInstanceSeedRejectsBadRequests(CustomTestCase):
+    def test_bad_client_request_is_reported_not_raised(self):
+        """A TP2 client against a TP1 seed, or a send before the group exists,
+        used to raise in the seed's scheduler and take the seed down."""
+        exporter = _seed_exporter(tp_size=1)
+        with (
+            patch.object(exporter_mod, "init_custom_process_group") as init_group,
+            patch.object(
+                exporter_mod.torch.distributed, "is_initialized", return_value=True
+            ),
+        ):
+            requests = {
+                "init, TP-mismatched ports": lambda: (
+                    exporter.init_weights_send_group_for_remote_instance(
+                        master_address="10.0.0.1",
+                        ports="29500,29501",
+                        group_rank=0,
+                        world_size=2,
+                        group_name="send_weights_10.0.0.2",
+                    )
+                ),
+                "send, TP-mismatched ports": lambda: (
+                    exporter.send_weights_to_remote_instance(
+                        master_address="10.0.0.1",
+                        ports="29500,29501",
+                        group_name="send_weights_10.0.0.2",
+                    )
+                ),
+                "send, group never initialized": lambda: (
+                    exporter.send_weights_to_remote_instance(
+                        master_address="10.0.0.1",
+                        ports="29500",
+                        group_name="send_weights_10.0.0.2",
+                    )
+                ),
+            }
+            for case, request in requests.items():
+                with self.subTest(case=case):
+                    ok, message = request()
+                    self.assertFalse(ok)
+                    self.assertTrue(message)
+        init_group.assert_not_called()
+
+
+def _trigger(post):
+    with (
+        patch.object(u.requests, "post", post),
+        patch.object(u, "_seed_admin_headers", return_value={}),
+    ):
+        return u.trigger_init_weights_send_group_for_remote_instance_request(
+            "10.0.0.1", 30000, [29500, 29501], "10.0.0.2"
+        )
+
+
+class TestRemoteInstanceClientAbortsOnSeedRejection(CustomTestCase):
+    def test_trigger_reports_a_rejected_or_unreachable_seed(self):
+        """The trigger ignored the seed's answer, so the client kept waiting in
+        its group rendezvous after the seed had refused."""
+        rejected = MagicMock(status_code=400)
+        rejected.json.return_value = {"success": False, "message": "Expected 1 ports"}
+        ok, message = _trigger(MagicMock(return_value=rejected))
+        self.assertFalse(ok)
+        self.assertIn("Expected 1 ports", message)
+
+        ok, _ = _trigger(MagicMock(side_effect=ConnectionError("refused")))
+        self.assertFalse(ok)
+
+        ok, _ = _trigger(MagicMock(return_value=MagicMock(status_code=200)))
+        self.assertTrue(ok)
+
+
+class TestRemoteInstanceClientGroupFailure(CustomTestCase):
+    def test_failed_group_build_fails_the_load_with_its_reason(self):
+        """The loader ignored a failed group build and went on to broadcast,
+        dying on a missing attribute instead of the reason the group failed."""
+        loader = loader_mod.RemoteInstanceModelLoader(_load_config("nccl"))
+        client = MagicMock()
+        client.build_group.return_value = (False, "rendezvous timed out")
+        dist = loader_mod.torch.distributed
+        with (
+            published_topology(),
+            patch.object(loader_mod, "get_exec"),
+            patch.object(dist, "broadcast") as broadcast,
+            patch.object(loader_mod, "trigger_transferring_weights_request"),
+            patch.object(loader_mod.current_platform, "synchronize"),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "rendezvous timed out"):
+                loader.load_model_from_remote_instance_by_nccl(
+                    nn.Linear(2, 2),
+                    client,
+                    MagicMock(dtype=torch.float32),
+                    MagicMock(gpu_id=0),
+                )
+        broadcast.assert_not_called()
 
 
 if __name__ == "__main__":
