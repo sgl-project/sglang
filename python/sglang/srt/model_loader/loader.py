@@ -3696,11 +3696,15 @@ class RemoteInstanceModelLoader(BaseModelLoader):
         load_config = self.load_config
         instance_ip = socket.gethostbyname(socket.gethostname())
         start_build_group_tic = time.time()
-        client.build_group(
+        ok, message = client.build_group(
             gpu_id=device_config.gpu_id,
             tp_rank=load_config.tp_rank,
             instance_ip=instance_ip,
         )
+        if not ok:
+            raise RuntimeError(
+                f"Cannot load weights from the remote instance: {message}"
+            )
         current_platform.synchronize()
         end_build_group_tic = time.time()
         logger.debug(
