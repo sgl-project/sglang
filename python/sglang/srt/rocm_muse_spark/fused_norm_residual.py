@@ -18,6 +18,7 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.ops.gemm.fp8w_small_m_gemm import F8, F8_MAX, quantize_rows
 from sglang.srt.environ import envs
 from sglang.srt.rocm_muse_spark import fused_op_tuning
 from sglang.srt.rocm_muse_spark.base_fused_op import BaseFusedOp
@@ -77,6 +78,7 @@ def _fused_norm_residual_triton_kernel(
     PRE_NORM_BF16: tl.constexpr,
     M_BUCKET: tl.constexpr,
     HAS_FP8: tl.constexpr,
+    FP8_MAX: tl.constexpr,
     BRANCH_SPLITS: tl.constexpr = 1,
 ):
     row = tl.program_id(0)
@@ -149,10 +151,12 @@ def _fused_norm_residual_triton_kernel(
     if HAS_ROUTER:
         tl.store(ROUTER_OUT + row * H + offs, normed, mask=mask)
     if HAS_FP8:
-        # per-row FP8 e4m3 copy for the next layer's FP8 QKV GEMM (448 = e4m3 max)
-        scale = tl.maximum(tl.max(tl.where(mask, tl.abs(normed), 0.0)), 1e-20) / 448.0
+        # per-row FP8 copy (the arch's format, OUT_FP8's dtype) for the next FP8 GEMM
+        scale = tl.maximum(tl.max(tl.where(mask, tl.abs(normed), 0.0)), 1e-20) / FP8_MAX
         tl.store(
-            OUT_FP8 + row * H + offs, (normed / scale).to(tl.float8e4nv), mask=mask
+            OUT_FP8 + row * H + offs,
+            (normed / scale).to(OUT_FP8.dtype.element_ty),
+            mask=mask,
         )
         tl.store(OUT_SCALE + row, scale)
 
@@ -323,8 +327,8 @@ class FusedPostNormResidualPreNorm(BaseFusedOp):
         fp8_out: bool = False,
     ):
         """Fused Triton implementation for the BF16/FP32 path. With ``fp8_out`` the pre-norm output also comes as
-        a per-row FP8 e4m3 copy + FP32 scales (two extra returns). ``branch`` may be the FP32 ``[2, M, H]`` split-K
-        partials of its GEMM, summed and rounded here as that GEMM's sum kernel would."""
+        a per-row FP8 (``F8``) copy + FP32 scales (two extra returns). ``branch`` may be the FP32 ``[2, M, H]``
+        split-K partials of its GEMM, summed and rounded here as that GEMM's sum kernel would."""
         if branch.numel() == 0 or not self._triton_supported(
             stream, branch, branch_dtype, router_dtype, pre_norm_dtype
         ):
@@ -339,8 +343,6 @@ class FusedPostNormResidualPreNorm(BaseFusedOp):
             )  # fmt: skip
             if not fp8_out:
                 return res
-            from sglang.kernels.ops.gemm.fp8w_small_m_gemm import quantize_rows
-
             return (*res, *quantize_rows(res[0]))
 
         M, H = stream.shape
@@ -380,7 +382,7 @@ class FusedPostNormResidualPreNorm(BaseFusedOp):
         output = torch.empty(M, H, dtype=branch_dtype, device=branch.device)
         new_stream_out = torch.empty(M, H, dtype=torch.float32, device=branch.device)
         out_fp8 = (
-            torch.empty(M, H, dtype=torch.float8_e4m3fn, device=branch.device)
+            torch.empty(M, H, dtype=F8, device=branch.device)
             if fp8_out
             else self._cc_empty_fp32
         )
@@ -431,6 +433,7 @@ class FusedPostNormResidualPreNorm(BaseFusedOp):
             pre_norm_dtype is torch.bfloat16,
             m_bucket,
             fp8_out,
+            F8_MAX,
             2 if branch.dim() == 3 else 1,
             num_warps=num_warps,
             num_stages=num_stages,
