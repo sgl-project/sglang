@@ -3204,7 +3204,8 @@ class Fp8MoEMethod(FusedMoEMethodBase):
 
     def process_weights_hip_scale_padding(self, layer: Module):
         padding_size = get_moe_padding_size(_use_aiter)
-        if _use_aiter:
+        runner_backend = self.get_moe_runner_backend(layer)
+        if _use_aiter and runner_backend is not None and runner_backend.is_aiter():
             layer.w13_weight = torch.nn.Parameter(
                 shuffle_weight(layer.w13_weight.data, (16, 16)),
                 requires_grad=False,
@@ -3224,6 +3225,10 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             # ROCm (_use_aiter): using column-wise scaling
             layer.w13_weight_scale1 *= layer.w13_weight_scale.unsqueeze(-1)
             layer.w2_weight_scale1 *= layer.w2_weight_scale.unsqueeze(-1)
+        elif _use_aiter:
+            # The Triton runner consumes the existing weight layout and scales.
+            # Do not apply aiter-specific shuffling, scale folding or extra padding.
+            pass
         elif padding_size:
             # If ROCm, apply weight padding (min. Mem channel contention) only if set
             layer.w13_weight = torch.nn.Parameter(
