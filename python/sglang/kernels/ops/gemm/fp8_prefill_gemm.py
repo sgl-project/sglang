@@ -16,7 +16,8 @@ import torch
 import triton
 import triton.language as tl
 
-F8 = torch.float8_e4m3fn
+from sglang.kernels.ops.gemm.fp8w_small_m_gemm import F8, F8_MAX
+
 # Rows from which the CK GEMM (+ the row quantization) beats hipBLASLt, measured cold on MI355X
 # (bench_prefill_fp8_dense.py): the per-rank TP4 / TP8 shapes only from 2048 rows (aiter's default a8w8 config is
 # slower than BF16 at 129..1024 rows, +5..+90 %, -4..-18 % from 4096); the gathered Ulysses QKV / O [18432, 8192] /
@@ -40,6 +41,7 @@ def _quantize_rows_kernel(
     HW: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_K: tl.constexpr,
+    FP8_MAX: tl.constexpr,
 ):
     rows = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
     cols = tl.arange(0, BLOCK_K)
@@ -52,14 +54,14 @@ def _quantize_rows_kernel(
         + (cols % HW)[None, :]
     )
     x = tl.load(src, mask=mask, other=0.0).to(tl.float32)
-    # 448 = e4m3 max; the floor keeps an all-zero row at zeros instead of NaN (same as the boundary kernel).
+    # The floor keeps an all-zero row at zeros instead of NaN (same as the boundary kernel).
     amax = tl.maximum(tl.max(tl.abs(x), axis=1), 1e-20)
-    f8_max = tl.full(amax.shape, 448.0, tl.float32)
+    f8_max = tl.full(amax.shape, FP8_MAX, tl.float32)
     # Correctly rounded per-row divisions (Triton's `/` is an approximate reciprocal on AMD), then one exact
-    # multiply per element: bit-identical to torch's ``x * (448 / amax)`` and ``amax / 448``.
+    # multiply per element: bit-identical to torch's ``x * (F8_MAX / amax)`` and ``amax / F8_MAX``.
     scale = tl.div_rn(amax, f8_max)
     inv = tl.div_rn(f8_max, amax)
-    xq = (x * inv[:, None]).to(tl.float8e4nv)
+    xq = (x * inv[:, None]).to(XQ.dtype.element_ty)
     tl.store(XQ + rows.to(tl.int64)[:, None] * K + cols[None, :], xq, mask=mask)
     tl.store(XS + rows, scale, mask=rows < M)
 
@@ -80,14 +82,15 @@ def _quantize(x: torch.Tensor, m: int, k: int, hw: int, stride_w: int):
         hw,
         block_m,
         triton.next_power_of_2(k),
+        F8_MAX,
         num_warps=warps,
     )
     return xq, xs
 
 
 def quantize_rows_fp8(x: torch.Tensor):
-    """Per-row FP8 e4m3 copy of the BF16 rows ``x [M, K]`` and their FP32 scales [M]: ``xs = amax / 448`` and
-    ``xq = fp8(x * (448 / amax))`` per row, so ``xq * xs[:, None] ~= x``."""
+    """Per-row FP8 ``F8`` copy of the BF16 rows ``x [M, K]`` and their FP32 scales [M]: ``xs = amax / F8_MAX`` and
+    ``xq = fp8(x * (F8_MAX / amax))`` per row, so ``xq * xs[:, None] ~= x``."""
     assert x.dim() == 2 and x.dtype == torch.bfloat16
     x = x.contiguous()
     return _quantize(x, x.shape[0], x.shape[1], x.shape[1], 0)
