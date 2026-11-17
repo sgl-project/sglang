@@ -69,7 +69,10 @@ from sglang.srt.layers.quantization.fp8 import Fp8MoEMethod
 from sglang.srt.layers.quantization.fp8_utils import quantize_block_fp8_weight_to_mxfp4
 from sglang.srt.layers.quantization.minimax_m3_nvfp4 import MiniMaxM3Nvfp4MoE
 from sglang.srt.layers.quantization.modelopt_quant import ModelOptNvFp4FusedMoEMethod
-from sglang.srt.layers.quantization.unquant import UnquantizedFusedMoEMethod
+from sglang.srt.layers.quantization.unquant import (
+    UnquantizedFusedMoEMethod,
+    aiter_moe_padded_intermediate_size,
+)
 from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
     get_tc_piecewise_forward_context,
     is_in_tc_piecewise_cuda_graph,
@@ -566,6 +569,10 @@ class FusedMoE(torch.nn.Module):
         ):
             self.intermediate_size_per_partition = round_up(
                 self.intermediate_size_per_partition, 128
+            )
+        if type(self.quant_method) is UnquantizedFusedMoEMethod:
+            self.intermediate_size_per_partition = aiter_moe_padded_intermediate_size(
+                self.intermediate_size_per_partition
             )
         self.moe_runner_config.intermediate_size_per_partition = (
             self.intermediate_size_per_partition

@@ -1202,6 +1202,10 @@ class Envs:
     # (matches `gate_mode="separated"`, the layout used by gptoss_fp4 tuned
     # configs and by Mxfp4MoEMethod's post-fix weight shuffle).
     SGLANG_USE_AITER_MOE_GU_ITLV = EnvBool(True)
+    # Zero-pad the unquantized MoE intermediate size up to a multiple of 128 at
+    # load time so aiter CK fused-MoE can run it (e.g. Gemma 4 26B-A4B: 704 -> 768).
+    # Exact: padded gate/up rows and down columns are zero.
+    SGLANG_AITER_MOE_PAD_INTERMEDIATE = EnvBool(False)
     # gfx1250 GPT-OSS W4A8 MoE (aiter moe_gemm_a8w4): backend of both expert
     # GEMMs. "" lets aiter choose (gluon on gfx1250); "triton" or "gluon" forces one.
     SGLANG_GFX1250_W4A8_BACKEND = EnvStr("")
