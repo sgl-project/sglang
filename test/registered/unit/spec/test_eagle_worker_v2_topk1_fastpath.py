@@ -61,6 +61,11 @@ def _make_chain_lists(num_steps: int, bs: int):
     return score_list, token_list, parents_list
 
 
+def _bare_eagle_worker_v2():
+    """An EAGLEWorkerV2 without __init__; each test sets only the fields it reads."""
+    return object.__new__(EAGLEWorkerV2)
+
+
 def _make_worker(num_steps: int, num_draft_tokens: int):
     worker = object.__new__(EagleDraftWorker)
     worker.topk = 1
@@ -124,7 +129,7 @@ class TestEagleWorkerV2ZeroStepVerifyInput(CustomTestCase):
     def test_zero_step_verify_candidates_are_int64(self):
         """The steps=0 verify input must carry int64 candidates, the only dtype the
         greedy and sampling verify kernels accept."""
-        worker = object.__new__(EAGLEWorkerV2)
+        worker = _bare_eagle_worker_v2()
         worker.device = DEVICE
         worker.topk = 1
         worker._target_worker = SimpleNamespace(
@@ -173,7 +178,7 @@ class TestEagleWorkerV2BackendFallback(CustomTestCase):
             # topk=1 buffers are exercised by the fast-path tests above.
             _rebuild_topk1_chain_buffers=lambda: None,
         )
-        worker = object.__new__(EAGLEWorkerV2)
+        worker = _bare_eagle_worker_v2()
         worker._draft_worker = draft_worker
         worker._target_worker = SimpleNamespace(
             model_runner=SimpleNamespace(
