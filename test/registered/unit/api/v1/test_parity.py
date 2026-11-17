@@ -177,6 +177,10 @@ PYTHON_ONLY_REQUEST_FIELDS: dict[str, tuple[RustServer, str]] = {
         RustServer.IGNORED_BY_DESIGN,
         "Engine-API tensors, which JSON cannot carry; Python fails on a JSON value.",
     ),
+    "replay_layer_splits": (
+        RustServer.KNOWN_GAP,
+        "Python-only radix transfer plugin output-store layer-split field.",
+    ),
     "received_time": (
         RustServer.IGNORED_BY_DESIGN,
         "Set by the OpenAI and Anthropic entrypoints from the server's "
