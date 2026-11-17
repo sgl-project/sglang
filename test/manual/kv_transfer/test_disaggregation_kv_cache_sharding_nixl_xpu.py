@@ -39,10 +39,7 @@ _NIXL_XPU_ENV = {"UCX_TLS": "ze_copy,ze_ipc,ib,tcp", "UCX_MEMTYPE_CACHE": "n"}
 
 class _NixlMixin:
     kv_transfer_backend = "nixl"
-    extra_prefill_env = {
-        "SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND": "python",
-        **_NIXL_XPU_ENV,
-    }
+    extra_prefill_env = _NIXL_XPU_ENV
     extra_decode_env = _NIXL_XPU_ENV
 
 

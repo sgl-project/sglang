@@ -1387,7 +1387,7 @@ class TestPPPrefillEarlySend(CustomTestCase):
                 sender._prepare_send_indices = Mock(
                     return_value=([1], slice(0, 1), True, False)
                 )
-                sender.kv_mgr = Mock()
+                sender.kv_mgr = Mock(kv_shard_size=1)
                 sender.kv_mgr.prepare_send_state_indices.side_effect = lambda s: s
                 CommonKVSender.send(sender, [1], send_aux=send_aux)
                 kwargs = sender.kv_mgr.add_transfer_request.call_args.kwargs
