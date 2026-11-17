@@ -178,7 +178,8 @@ class ExecFeatures(msgspec.Struct):
     ] = False
     enable_return_indexer_topk: A[
         bool,
-        "Enable returning indexer topk indices of layers with indexer with responses.",
+        "Enable returning indexer topk indices of layers with indexer with "
+        "responses. Not supported with pipeline parallelism.",
     ] = False
     enable_encoder_swa_bounded_replay: A[
         bool,

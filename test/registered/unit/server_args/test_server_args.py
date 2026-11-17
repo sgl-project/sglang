@@ -3535,6 +3535,7 @@ class TestPipelineParallelCompat(CustomTestCase):
             min_free_slots_delay=None,
             scheduler_recv_interval=1,
             enable_return_routed_experts=False,
+            enable_return_indexer_topk=False,
         )
         cfg.update(overrides)
         return SimpleNamespace(**cfg)
@@ -3599,6 +3600,13 @@ class TestPipelineParallelCompat(CustomTestCase):
             check_pipeline_parallel_compat(cfg)
             with self.assertRaisesRegex(AssertionError, "SGLANG_ENABLE_PP_SPEC"):
                 check_pipeline_parallel_compat(self._cfg(speculative_algorithm="EAGLE"))
+
+    def test_indexer_topk_capture_is_rejected(self):
+        """Each stage captures only its indexer layers into a zeroed buffer,
+        and only the first stage's capture reaches the response,
+        so the other stages' layers would be returned as zeros."""
+        with self.assertRaisesRegex(AssertionError, "pipeline parallelism"):
+            check_pipeline_parallel_compat(self._cfg(enable_return_indexer_topk=True))
 
     def test_nextn_resolves_to_eagle_and_is_allowed(self):
         """`--speculative-algorithm NEXTN` has collapsed to EAGLE by the time the
