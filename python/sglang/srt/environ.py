@@ -1652,6 +1652,13 @@ class Envs:
     # Deterministic inference and all-reduce
     # ===================================================================
     SGLANG_ENABLE_DETERMINISTIC_INFERENCE = EnvBool(False)
+    # Deterministic top-p renorm through the multi-CTA JIT kernel
+    # (kernels/ops/sampling/air_top_p_parallel.py), bitwise equal to flashinfer's
+    # deterministic AIR kernel; off until its bitwise GPU test passes on the target.
+    SGLANG_OPT_AIR_TOP_P_PARALLEL = EnvBool(False)
+    # If set (e.g. "10.0f"), the JIT build of that kernel must target exactly this; checked before
+    # the first build, so a worker never runs a build that was not validated.
+    SGLANG_AIR_TOP_P_REQUIRED_TARGET = EnvStr("")
     # Use 1-stage all-reduce kernel on AMD (deterministic, fixed accumulation order)
     # If not set: auto (enabled when --enable-deterministic-inference is on)
     # Set to 1: force enable (even without --enable-deterministic-inference)
