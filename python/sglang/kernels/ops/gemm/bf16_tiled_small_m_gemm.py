@@ -389,9 +389,17 @@ def flydsl_gemm(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     return gemm_a16w16(x, weight, dtype=out_dtype, **launch)
 
 
+def rowmajor_gemm_split_k(x: torch.Tensor, weight: torch.Tensor) -> int:
+    """K partitions of the row-major kernel ``rowmajor_gemm(x, weight)`` runs (more than one: FP32 partials, then
+    the sum kernel), or 0 when it runs the FlyDSL GEMM instead. For operands ``rowmajor_gemm_applies`` covers."""
+    if flydsl_gemm_applies(x, weight, torch.bfloat16):
+        return 0
+    return rowmajor_gemm_partials_split(x.shape[0], *weight.shape)
+
+
 def rowmajor_gemm(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     """``x @ W.T`` (BF16 out) reading the stored row-major ``W [n, k]``."""
-    if flydsl_gemm_applies(x, weight, torch.bfloat16):
+    if rowmajor_gemm_split_k(x, weight) == 0:
         return flydsl_gemm(x, weight)
     p = rowmajor_gemm_partials(x, weight)
     if p.dtype == torch.bfloat16:
