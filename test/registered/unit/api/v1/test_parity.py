@@ -121,6 +121,7 @@ PYTHON_ONLY_REQUEST_FIELDS: dict[str, tuple[RustServer, str]] = {
     "return_outputs_via_store": (RustServer.IGNORED_BY_DESIGN, "Python-only output store."),
     "lora_backfill_paths": (RustServer.IGNORED_BY_DESIGN, "Python-only adapter backfill."),
     "mm_token_expansion_start_len": (RustServer.IGNORED_BY_DESIGN, "Python-only token expansion."),
+    "replay_layer_splits": (RustServer.IGNORED_BY_DESIGN, "Python-only replay blocks."),
     "lora_id": (
         RustServer.IGNORED_BY_DESIGN,
         "Set at admission from `lora_path`; without one, a client's id only "
