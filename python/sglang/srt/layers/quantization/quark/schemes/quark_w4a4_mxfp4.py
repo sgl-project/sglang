@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import importlib
 import logging
 import threading
 from typing import Any, Callable, Optional
@@ -161,18 +162,50 @@ def _dequant_mxfp4_to_bf16(
     return w.to(torch.bfloat16)
 
 
+_AITER_MXFP4_TRITON_OPS = (
+    ("aiter.ops.triton.quant", "dynamic_mxfp4_quant"),
+    ("aiter.ops.triton.gemm_afp4wfp4", "gemm_afp4wfp4"),
+    ("aiter.ops.triton.gemm_afp4wfp4_pre_quant_atomic", "gemm_afp4wfp4_pre_quant"),
+    (
+        "aiter.ops.triton.gemm.fused.fused_gemm_afp4wfp4_split_cat",
+        "fused_gemm_afp4wfp4_split_cat",
+    ),
+)
+_AITER_MXFP4_ASM_OPS = (
+    ("aiter", "gemm_a4w4"),
+    ("aiter", "per_1x32_f4_quant_hip"),
+    ("aiter.ops.shuffle", "shuffle_weight"),
+)
+# (module, name) -> kernel, or the ImportError to re-raise; failures are cached
+# too so a missing kernel is not re-imported on every call.
+_aiter_mxfp4_ops: dict[tuple[str, str], Callable | ImportError] = {}
+
+
+def _aiter_mxfp4_op(module: str, name: str) -> Callable:
+    # Resolved on first use, not at import: this module is imported for every
+    # model on ROCm, and older or partial AITER installs may lack these kernels.
+    op = _aiter_mxfp4_ops.get((module, name))
+    if op is None:
+        try:
+            op = getattr(importlib.import_module(module), name)
+        except (ImportError, AttributeError) as e:
+            op = ImportError(
+                f"Quark MXFP4 on ROCm requires `{module}.{name}` from AITER, which "
+                "the installed AITER does not provide. Install an AITER build that "
+                "ships the MXFP4 kernels."
+            )
+            op.__cause__ = e
+        _aiter_mxfp4_ops[(module, name)] = op
+    if isinstance(op, ImportError):
+        raise op.with_traceback(None)
+    return op
+
+
+def _dynamic_mxfp4_quant_orig(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    return _aiter_mxfp4_op("aiter.ops.triton.quant", "dynamic_mxfp4_quant")(x)
+
+
 if _is_hip:
-    from aiter import gemm_a4w4 as _gemm_a4w4_orig
-    from aiter import per_1x32_f4_quant_hip as _per_1x32_f4_quant_hip_orig
-    from aiter.ops.shuffle import shuffle_weight
-    from aiter.ops.triton.gemm.fused.fused_gemm_afp4wfp4_split_cat import (
-        fused_gemm_afp4wfp4_split_cat as _fused_gemm_afp4wfp4_split_cat_orig,
-    )
-    from aiter.ops.triton.gemm_afp4wfp4 import gemm_afp4wfp4 as _gemm_afp4wfp4_orig
-    from aiter.ops.triton.gemm_afp4wfp4_pre_quant_atomic import (
-        gemm_afp4wfp4_pre_quant as _gemm_afp4wfp4_pre_quant_orig,
-    )
-    from aiter.ops.triton.quant import dynamic_mxfp4_quant as _dynamic_mxfp4_quant_orig
 
     def _aiter_gemm_afp4wfp4(
         x: torch.Tensor,
@@ -181,7 +214,9 @@ if _is_hip:
         w_scales: torch.Tensor,
         y: torch.Tensor,
     ) -> None:
-        _gemm_afp4wfp4_orig(x, w, x_scales, w_scales, y.dtype, y)
+        _aiter_mxfp4_op("aiter.ops.triton.gemm_afp4wfp4", "gemm_afp4wfp4")(
+            x, w, x_scales, w_scales, y.dtype, y
+        )
 
     def _aiter_gemm_afp4wfp4_fake(
         x: torch.Tensor,
@@ -208,7 +243,9 @@ if _is_hip:
         w_scales: torch.Tensor,
         y: torch.Tensor,
     ) -> None:
-        _gemm_afp4wfp4_pre_quant_orig(x, w, w_scales, y.dtype, y)
+        _aiter_mxfp4_op(
+            "aiter.ops.triton.gemm_afp4wfp4_pre_quant_atomic", "gemm_afp4wfp4_pre_quant"
+        )(x, w, w_scales, y.dtype, y)
 
     def _aiter_gemm_afp4wfp4_pre_quant_fake(
         x: torch.Tensor,
@@ -257,7 +294,7 @@ if _is_hip:
     def _aiter_per_1x32_f4_quant(
         x: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        return _per_1x32_f4_quant_hip_orig(x, shuffle=True)
+        return _aiter_mxfp4_op("aiter", "per_1x32_f4_quant_hip")(x, shuffle=True)
 
     def _aiter_per_1x32_f4_quant_fake(
         x: torch.Tensor,
@@ -286,7 +323,7 @@ if _is_hip:
         w_scales: torch.Tensor,
         output_dtype_ref: torch.Tensor,
     ) -> torch.Tensor:
-        return _gemm_a4w4_orig(
+        return _aiter_mxfp4_op("aiter", "gemm_a4w4")(
             x,
             w.view(x.dtype),
             x_scales,
@@ -330,7 +367,10 @@ if _is_hip:
         S1: int,
         S2: int,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        return _fused_gemm_afp4wfp4_split_cat_orig(
+        return _aiter_mxfp4_op(
+            "aiter.ops.triton.gemm.fused.fused_gemm_afp4wfp4_split_cat",
+            "fused_gemm_afp4wfp4_split_cat",
+        )(
             x=x,
             w=w,
             y=y,
@@ -405,6 +445,15 @@ class QuarkW4A4MXFP4(QuarkLinearScheme):
                 "Using online MXFP4 quantization in dense linear layers from a higher precision checkpoint. Beware that this optimization may degrade prediction quality - please validate your model accuracy. More details at https://docs.sglang.io/advanced_features/quantization.html#online-quantization."
             )
 
+        if _is_hip and not _dequant_linear_to_bf16:
+            # Fail at model load rather than inside a custom op during warmup or
+            # CUDA-graph capture.
+            ops = _AITER_MXFP4_TRITON_OPS
+            if _use_aiter_asm_fp4_gemm and is_gfx95_supported():
+                ops += _AITER_MXFP4_ASM_OPS
+            for module, name in ops:
+                _aiter_mxfp4_op(module, name)
+
     @classmethod
     def get_min_capability(cls) -> int:
         return 70
@@ -450,6 +499,7 @@ class QuarkW4A4MXFP4(QuarkLinearScheme):
             _swizzle_asm_fp4_scale(layer.weight_scale.data),
             requires_grad=False,
         )
+        shuffle_weight = _aiter_mxfp4_op("aiter.ops.shuffle", "shuffle_weight")
         layer.weight = torch.nn.Parameter(
             shuffle_weight(layer.weight.data, layout=(16, 16)),
             requires_grad=False,
