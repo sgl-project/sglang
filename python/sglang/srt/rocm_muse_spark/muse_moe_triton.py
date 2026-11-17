@@ -33,6 +33,8 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.ops.gemm.fp8_prefill_gemm import quantize_rows_fp8
+from sglang.kernels.ops.gemm.fp8w_small_m_gemm import F8
 from sglang.srt.utils import is_gfx1250_supported
 
 
@@ -51,7 +53,8 @@ def _fp4_e2m1_to_f32(n):
 def fused_moe_gemm_kernel(
     a_ptr,
     b_ptr,
-    bs_ptr,  # MXFP4 only: e8m0 scales [E, N(+N), K//32] uint8
+    bs_ptr,  # MXFP4: e8m0 scales [E, N(+N), K//32] uint8; FP8: fp32 channel scales [E, N(+N)]
+    as_ptr,  # FP8 only: fp32 per-row activation scales, indexed like the A rows
     c_ptr,
     sorted_token_ids_ptr,
     expert_ids_ptr,
@@ -75,6 +78,7 @@ def fused_moe_gemm_kernel(
     FUSE_SILU_MUL: tl.constexpr,
     W_MXFP4: tl.constexpr,
     FP4_DOT_SCALED: tl.constexpr,
+    W_FP8: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
@@ -83,6 +87,9 @@ def fused_moe_gemm_kernel(
 ):
     """C[sorted_row, n] = sum_k A[a_row, k] * B[expert, n, k]  (B stored [E, N, K], or
     [E, N, K//2] packed fp4 when W_MXFP4).
+
+    W_FP8 (W8A8, per-channel weights x per-row activations): A and B are FP8 in the same format, the dot runs
+    on the FP8 MFMA and the epilogue applies A's row scale and B's channel scale (linear, so also per K split).
 
     For stage 1 (FUSE_SILU_MUL) N is the intermediate size I and B holds
     [gate rows 0..I) ++ [up rows I..2I); the program accumulates both and stores
@@ -217,6 +224,17 @@ def fused_moe_gemm_kernel(
                 b2_ptrs += BLOCK_K * stride_bk
             a_ptrs += BLOCK_K * stride_ak
             b_ptrs += BLOCK_K * stride_bk
+
+    if W_FP8:
+        a_s = tl.load(as_ptr + a_rows, mask=token_mask, other=0.0)
+        bs_base = bs_ptr + off_expert * stride_se
+        acc = acc * a_s[:, None] * tl.load(bs_base + offs_bn * stride_sn)[None, :]
+        if FUSE_SILU_MUL:
+            acc2 = (
+                acc2
+                * a_s[:, None]
+                * tl.load(bs_base + (offs_bn + N) * stride_sn)[None, :]
+            )
 
     if SPLIT_K == 1:
         if FUSE_SILU_MUL:
@@ -713,6 +731,7 @@ def _launch_gemm(
     mxfp4,
     cfg,
     split_k=1,
+    a_scale=None,
 ):
     cap = sorted_ids.numel()
     # Every expert that receives a slot owns at least one real M-block, so the number of
@@ -720,8 +739,11 @@ def _launch_gemm(
     # would otherwise launch ~E*(BLOCK_M-1)/BLOCK_M blocks per N-tile that exit immediately.
     num_m_blocks = min(triton.cdiv(cap, cfg["BLOCK_M"]), max(num_valid, 1))
     grid = (num_m_blocks * triton.cdiv(N, cfg["BLOCK_N"]) * split_k,)
+    fp8 = a_scale is not None
     if mxfp4:
         s_strides = (b_scale.stride(0), b_scale.stride(1), b_scale.stride(2))
+    elif fp8:
+        s_strides = (b_scale.stride(0), b_scale.stride(1), 0)
     else:
         b_scale = c  # dummy pointer
         s_strides = (0, 0, 0)
@@ -729,6 +751,7 @@ def _launch_gemm(
         a,
         b,
         b_scale,
+        a_scale if fp8 else c,
         c,
         sorted_ids,
         expert_ids,
@@ -750,6 +773,7 @@ def _launch_gemm(
         FUSE_SILU_MUL=fuse_silu,
         W_MXFP4=mxfp4,
         FP4_DOT_SCALED=(FP4_MODE == "dot_scaled"),
+        W_FP8=fp8,
         BLOCK_M=cfg["BLOCK_M"],
         BLOCK_N=cfg["BLOCK_N"],
         BLOCK_K=cfg["BLOCK_K"],
@@ -769,20 +793,23 @@ def muse_moe_triton(
     hidden_states: torch.Tensor,  # [M, K] bf16 (already pooled + pre-expert-normed)
     topk_scores: torch.Tensor,  # [M, topk] fp32
     topk_ids: torch.Tensor,  # [M, topk] int32/int64 global ids
-    w13: torch.Tensor,  # [E_local, 2I, K] bf16   or  [E_local, 2I, K//2] uint8 (MXFP4)
-    w2: torch.Tensor,  # [E_local, H, I] bf16     or  [E_local, H, I//2] uint8 (MXFP4)
+    w13: torch.Tensor,  # [E_local, 2I, K] bf16 / FP8, or [E_local, 2I, K//2] uint8 (MXFP4)
+    w2: torch.Tensor,  # [E_local, H, I] bf16 / FP8, or [E_local, H, I//2] uint8 (MXFP4)
     local_expert_start: int,
     post_norm_weight: torch.Tensor | None,  # [H] stored gamma (any dtype) or None
     eps: float = 1e-8,
     cfg: dict | None = None,
     post_norm_gain: float = 0.0,  # gain center added to gamma (zero-centered gamma); 0 if not
     has_norm: bool = True,  # False -> plain weighted sum (no per-expert RMSNorm)
-    w13_scale: torch.Tensor | None = None,  # MXFP4: [E_local, 2I, K//32] uint8 e8m0
-    w2_scale: torch.Tensor | None = None,  # MXFP4: [E_local, H, I//32] uint8 e8m0
+    w13_scale: torch.Tensor
+    | None = None,  # MXFP4: [E_local, 2I, K//32] uint8 e8m0; FP8: [E_local, 2I] fp32
+    w2_scale: torch.Tensor
+    | None = None,  # MXFP4: [E_local, H, I//32] uint8 e8m0; FP8: [E_local, H] fp32
 ) -> torch.Tensor:
     M, K = hidden_states.shape
     topk = topk_ids.shape[1]
     mxfp4 = w13.dtype == torch.uint8
+    fp8 = w13.dtype == F8
     E, two_i, kw = w13.shape
     I = two_i // 2
     _, H, iw = w2.shape
@@ -806,6 +833,15 @@ def muse_moe_triton(
         )
     else:
         assert K == kw and I == iw, "shape mismatch between w13/w2/hidden"
+    if fp8:
+        assert w2.dtype == F8 and hidden_states.dtype == torch.bfloat16
+        assert w13_scale is not None and w2_scale is not None, (
+            "FP8 weights need channel scales"
+        )
+        assert w13_scale.shape == (E, two_i) and w2_scale.shape == (E, H)
+        assert w13_scale.dtype == w2_scale.dtype == torch.float32
+    # FP8 (W8A8) experts take the BF16 tiles: untuned, but spill-free on gfx942 (BLOCK_K 128 at the large tile
+    # spills there).
     cfg = cfg or _pick_config(M, topk, E, mxfp4)
     assert (
         K % cfg["BLOCK_K"] == 0 and I % cfg["BLOCK_K"] == 0 and cfg["BLOCK_K"] % 32 == 0
@@ -833,6 +869,9 @@ def muse_moe_triton(
     ):
         split_k //= 2
     dev = hidden_states.device
+    # FP8 experts: per-token dynamic activation quantization (the checkpoint's PTPC numerics) of the stage-1 input
+    # rows and, below, of the stage-2 input slots.
+    a1, a1_scale = quantize_rows_fp8(hidden_states) if fp8 else (hidden_states, None)
 
     inter = torch.empty((num_valid, I), dtype=hidden_states.dtype, device=dev)
     if split_k > 1:
@@ -840,7 +879,7 @@ def muse_moe_triton(
             (split_k, num_valid, 2 * I), dtype=torch.float32, device=dev
         )
         _launch_gemm(
-            hidden_states,
+            a1,
             w13,
             w13_scale,
             part1,
@@ -856,6 +895,7 @@ def muse_moe_triton(
             mxfp4,
             cfg,
             split_k,
+            a_scale=a1_scale,
         )
         _splitk_silu_mul_kernel[(num_valid, triton.cdiv(I, 1024))](
             part1,
@@ -868,8 +908,9 @@ def muse_moe_triton(
             num_warps=4,
         )
         y = torch.empty((split_k, num_valid, H), dtype=torch.float32, device=dev)
+        a2, a2_scale = quantize_rows_fp8(inter) if fp8 else (inter, None)
         _launch_gemm(
-            inter,
+            a2,
             w2,
             w2_scale,
             y,
@@ -885,11 +926,12 @@ def muse_moe_triton(
             mxfp4,
             cfg,
             split_k,
+            a_scale=a2_scale,
         )
         stride_yk = y.stride(0)
     else:
         _launch_gemm(
-            hidden_states,
+            a1,
             w13,
             w13_scale,
             inter,
@@ -904,10 +946,12 @@ def muse_moe_triton(
             True,
             mxfp4,
             cfg,
+            a_scale=a1_scale,
         )
         y = torch.empty((num_valid, H), dtype=hidden_states.dtype, device=dev)
+        a2, a2_scale = quantize_rows_fp8(inter) if fp8 else (inter, None)
         _launch_gemm(
-            inter,
+            a2,
             w2,
             w2_scale,
             y,
@@ -922,6 +966,7 @@ def muse_moe_triton(
             False,
             mxfp4,
             cfg,
+            a_scale=a2_scale,
         )
         stride_yk = 0
 
