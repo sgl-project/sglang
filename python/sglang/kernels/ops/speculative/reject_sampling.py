@@ -14,6 +14,39 @@ _SPLIT_SCRATCH: dict = {}
 
 
 @triton.jit
+def _accept_draft_token(
+    p,
+    q_ptr,
+    coin,
+    threshold_single,
+    threshold_acc,
+    TARGET_ONLY: tl.constexpr,
+):
+    if TARGET_ONLY:
+        # The draft is a point mass on its token, as in
+        # tree_speculative_sampling_target_only; q_ptr is never read.
+        accept = (p > 0.0) & ((coin < p / threshold_acc) | (p >= threshold_single))
+    else:
+        q = tl.load(q_ptr)
+        # A proposal token must have positive probability under its draft distribution.
+        q_is_prob = (q > 0.0) & (q <= 1.0)
+        accept = q_is_prob & (coin * q < p)
+    return accept
+
+
+@triton.jit
+def _rejected_draft_token(cand_ptr_base, stride_cand_s, num_accept, NUM_SLOTS):
+    """The first rejected chain token, or -1 when every draft was accepted. In
+    target-only mode it is the only token removed from the residual: relu(p - q)
+    with q a point mass on it."""
+    return tl.load(
+        cand_ptr_base + (num_accept + 1) * stride_cand_s,
+        mask=num_accept < NUM_SLOTS - 1,
+        other=-1,
+    )
+
+
+@triton.jit
 def speculative_sampling_classic_kernel(
     # Pointers
     Predicts,
@@ -38,12 +71,15 @@ def speculative_sampling_classic_kernel(
     stride_dp_b,
     stride_dp_s,
     stride_dp_v,
+    threshold_single,
+    threshold_acc,
     # Constants
     NUM_SLOTS: tl.constexpr,
     VOCAB_SIZE: tl.constexpr,
     BLOCK_V: tl.constexpr,
     BLOCK_VERIFICATION: tl.constexpr = False,
     BLOCK_REDUCE: tl.constexpr = 4096,
+    TARGET_ONLY: tl.constexpr = False,
 ):
     pid = tl.program_id(0)
     cur_prob_row = 0
@@ -148,16 +184,19 @@ def speculative_sampling_classic_kernel(
                 + cur_prob_row * stride_tp_s
                 + draft_token * stride_tp_v
             )
-            q = tl.load(
+            coin = tl.load(uni_ptr_base + (step - 1) * stride_uni_s)
+            accept = _accept_draft_token(
+                p,
                 DraftProbs
                 + pid * stride_dp_b
                 + cur_prob_row * stride_dp_s
-                + draft_token * stride_dp_v
+                + draft_token * stride_dp_v,
+                coin,
+                threshold_single,
+                threshold_acc,
+                TARGET_ONLY,
             )
-            coin = tl.load(uni_ptr_base + (step - 1) * stride_uni_s)
-            # A proposal token must have positive probability under its draft distribution.
-            q_is_prob = (q > 0.0) & (q <= 1.0)
-            if q_is_prob & (coin * q < p):
+            if accept:
                 num_accept += 1
                 cur_prob_row = step
                 tl.store(Predicts + last_accepted_global_idx, draft_token)
@@ -182,6 +221,9 @@ def speculative_sampling_classic_kernel(
     # DraftProbs, but the all-accepted branch samples pure target p and never
     # dereferences this pointer; on rejection cur_prob_row <= num_steps - 1.
     dp_base_ptr_safe = DraftProbs + (pid * stride_dp_b) + (cur_prob_row * stride_dp_s)
+    rejected_token = _rejected_draft_token(
+        cand_ptr_base, stride_cand_s, num_accept, NUM_SLOTS
+    )
 
     # Reuse the selected prefix mass as the correction normalizer.
     if norm_sum < 0.0:
@@ -194,7 +236,9 @@ def speculative_sampling_classic_kernel(
             p_ptr = tp_base_ptr + v_offsets * stride_tp_v
             p_val = tl.load(p_ptr, mask=mask, other=0.0)
 
-            if all_drafts_accepted:
+            if TARGET_ONLY:
+                val = tl.where(v_offsets == rejected_token, 0.0, p_val)
+            elif all_drafts_accepted:
                 val = p_val
             else:
                 q_ptr = dp_base_ptr_safe + v_offsets * stride_dp_v
@@ -224,7 +268,9 @@ def speculative_sampling_classic_kernel(
             p_ptr = tp_base_ptr + v_offsets * stride_tp_v
             p_val = tl.load(p_ptr, mask=mask, other=0.0)
 
-            if all_drafts_accepted:
+            if TARGET_ONLY:
+                val = tl.where(v_offsets == rejected_token, 0.0, p_val)
+            elif all_drafts_accepted:
                 val = p_val
             else:
                 q_ptr = dp_base_ptr_safe + v_offsets * stride_dp_v
@@ -273,7 +319,10 @@ def _split_chain_walk(
     stride_dp_b,
     stride_dp_s,
     stride_dp_v,
+    threshold_single,
+    threshold_acc,
     NUM_SLOTS: tl.constexpr,
+    TARGET_ONLY: tl.constexpr,
 ):
     """The chain walk of ``speculative_sampling_classic_kernel`` (non-block-verification
     branch), with the stores made only by the program that owns them."""
@@ -298,15 +347,19 @@ def _split_chain_walk(
             + cur_prob_row * stride_tp_s
             + draft_token * stride_tp_v
         )
-        q = tl.load(
+        coin = tl.load(uni_ptr_base + (step - 1) * stride_uni_s)
+        accept = _accept_draft_token(
+            p,
             DraftProbs
             + pid * stride_dp_b
             + cur_prob_row * stride_dp_s
-            + draft_token * stride_dp_v
+            + draft_token * stride_dp_v,
+            coin,
+            threshold_single,
+            threshold_acc,
+            TARGET_ONLY,
         )
-        coin = tl.load(uni_ptr_base + (step - 1) * stride_uni_s)
-        q_is_prob = (q > 0.0) & (q <= 1.0)
-        if q_is_prob & (coin * q < p):
+        if accept:
             num_accept += 1
             cur_prob_row = step
             if do_store:
@@ -325,6 +378,7 @@ def _split_chain_walk(
 
 @triton.jit
 def _split_residual_tile(
+    Candidates,
     TargetProbs,
     DraftProbs,
     pid,
@@ -332,14 +386,18 @@ def _split_residual_tile(
     all_drafts_accepted,
     residual_scale,
     v_start,
+    stride_cand_b,
+    stride_cand_s,
     stride_tp_b,
     stride_tp_s,
     stride_tp_v,
     stride_dp_b,
     stride_dp_s,
     stride_dp_v,
+    NUM_SLOTS: tl.constexpr,
     VOCAB_SIZE: tl.constexpr,
     BLOCK_V: tl.constexpr,
+    TARGET_ONLY: tl.constexpr,
 ):
     """One tile of the residual distribution, identical to the tile body of both
     full-vocabulary passes above, including the non-probability guard on q."""
@@ -348,7 +406,12 @@ def _split_residual_tile(
     v_offsets = v_start + tl.arange(0, BLOCK_V)
     mask = v_offsets < VOCAB_SIZE
     p_val = tl.load(tp_base_ptr + v_offsets * stride_tp_v, mask=mask, other=0.0)
-    if all_drafts_accepted:
+    if TARGET_ONLY:
+        rejected_token = _rejected_draft_token(
+            Candidates + pid * stride_cand_b, stride_cand_s, cur_prob_row, NUM_SLOTS
+        )
+        val = tl.where(v_offsets == rejected_token, 0.0, p_val)
+    elif all_drafts_accepted:
         val = p_val
     else:
         q_val = tl.load(
@@ -384,10 +447,13 @@ def _split_sum_kernel(
     stride_dp_b,
     stride_dp_s,
     stride_dp_v,
+    threshold_single,
+    threshold_acc,
     NUM_SLOTS: tl.constexpr,
     VOCAB_SIZE: tl.constexpr,
     BLOCK_V: tl.constexpr,
     NUM_TILES: tl.constexpr,
+    TARGET_ONLY: tl.constexpr,
 ):
     """Pass 1, split: every program repeats the chain walk and reduces one tile.
     Tile 0 additionally performs the stores the stock kernel makes along the walk."""
@@ -415,7 +481,10 @@ def _split_sum_kernel(
         stride_dp_b,
         stride_dp_s,
         stride_dp_v,
+        threshold_single,
+        threshold_acc,
         NUM_SLOTS,
+        TARGET_ONLY,
     )
     if tile == 0:
         tl.store(AcceptTokenNum + pid, num_accept)
@@ -423,6 +492,7 @@ def _split_sum_kernel(
         tl.store(Result + pid, VOCAB_SIZE - 1)
     all_drafts_accepted = num_accept == NUM_SLOTS - 1
     val = _split_residual_tile(
+        Candidates,
         TargetProbs,
         DraftProbs,
         pid,
@@ -430,14 +500,18 @@ def _split_sum_kernel(
         all_drafts_accepted,
         1.0,
         tile * BLOCK_V,
+        stride_cand_b,
+        stride_cand_s,
         stride_tp_b,
         stride_tp_s,
         stride_tp_v,
         stride_dp_b,
         stride_dp_s,
         stride_dp_v,
+        NUM_SLOTS,
         VOCAB_SIZE,
         BLOCK_V,
+        TARGET_ONLY,
     )
     tl.store(TileSums + pid * NUM_TILES + tile, tl.sum(val))
 
@@ -466,10 +540,13 @@ def _split_cdf_kernel(
     stride_dp_b,
     stride_dp_s,
     stride_dp_v,
+    threshold_single,
+    threshold_acc,
     NUM_SLOTS: tl.constexpr,
     VOCAB_SIZE: tl.constexpr,
     BLOCK_V: tl.constexpr,
     NUM_TILES: tl.constexpr,
+    TARGET_ONLY: tl.constexpr,
 ):
     """Pass 2, split. Each program adds the tile sums in tile order, which gives both
     the normalizer and the running sum in front of its own tile, then applies the stock
@@ -500,7 +577,10 @@ def _split_cdf_kernel(
         stride_dp_b,
         stride_dp_s,
         stride_dp_v,
+        threshold_single,
+        threshold_acc,
         NUM_SLOTS,
+        TARGET_ONLY,
     )
     all_drafts_accepted = num_accept == NUM_SLOTS - 1
 
@@ -515,6 +595,7 @@ def _split_cdf_kernel(
     target_u = tl.load(UniformSamplesFinal + pid) * norm_sum
     v_start = tile * BLOCK_V
     val = _split_residual_tile(
+        Candidates,
         TargetProbs,
         DraftProbs,
         pid,
@@ -522,14 +603,18 @@ def _split_cdf_kernel(
         all_drafts_accepted,
         1.0,
         v_start,
+        stride_cand_b,
+        stride_cand_s,
         stride_tp_b,
         stride_tp_s,
         stride_tp_v,
         stride_dp_b,
         stride_dp_s,
         stride_dp_v,
+        NUM_SLOTS,
         VOCAB_SIZE,
         BLOCK_V,
+        TARGET_ONLY,
     )
     total_cumsum = cum_sum + tl.cumsum(val, axis=0)
     candidates_mask = total_cumsum > target_u
@@ -597,6 +682,8 @@ def _chain_speculative_sampling_split(
     uniform_samples_for_final_sampling,
     target_probs,
     draft_probs,
+    threshold_single,
+    threshold_acc,
     *,
     batch_size,
     num_slots,
@@ -604,6 +691,7 @@ def _chain_speculative_sampling_split(
     num_tiles,
     block_v,
     num_warps,
+    target_only,
 ):
     """Same outputs as ``speculative_sampling_classic_kernel`` on the
     non-block-verification path. Returns False if the split path cannot run now."""
@@ -624,12 +712,15 @@ def _chain_speculative_sampling_split(
         draft_probs.stride(0),
         draft_probs.stride(1),
         draft_probs.stride(2),
+        threshold_single,
+        threshold_acc,
     )
     consts = dict(
         NUM_SLOTS=num_slots,
         VOCAB_SIZE=vocab_size,
         BLOCK_V=block_v,
         NUM_TILES=num_tiles,
+        TARGET_ONLY=target_only,
     )
     grid = (batch_size, num_tiles)
     _split_sum_kernel[grid](
@@ -1141,7 +1232,18 @@ def chain_speculative_sampling_triton(
     deterministic,  # not used
     *,
     block_verification: bool = False,
+    target_only: bool = False,
 ):
+    """Chain (topk=1) verify. By default it is rejection sampling against
+    ``draft_probs``, and the accept thresholds are ignored. With ``target_only``
+    it is the chain case of ``tree_speculative_sampling_target_only``: each draft
+    is treated as a point mass, ``draft_probs`` is not read (may be None), and the
+    thresholds apply."""
+    if target_only:
+        assert not block_verification
+        draft_probs = target_probs
+        # Same clamp as the CUDA target-only kernel launcher.
+        threshold_acc = max(threshold_acc, 1e-9)
     batch_size, num_slots = candidates.shape
     vocab_size = target_probs.shape[-1]
     # Keep CDF tiles small, and cap multi-tile reductions to avoid register spills.
@@ -1189,12 +1291,15 @@ def chain_speculative_sampling_triton(
             uniform_samples_for_final_sampling,
             target_probs,
             draft_probs,
+            threshold_single,
+            threshold_acc,
             batch_size=batch_size,
             num_slots=num_slots,
             vocab_size=vocab_size,
             num_tiles=num_tiles,
             block_v=block_v,
             num_warps=num_warps,
+            target_only=target_only,
         ):
             return
 
@@ -1221,10 +1326,51 @@ def chain_speculative_sampling_triton(
         draft_probs.stride(0),
         draft_probs.stride(1),
         draft_probs.stride(2),
+        threshold_single,
+        threshold_acc,
         NUM_SLOTS=num_slots,
         VOCAB_SIZE=vocab_size,
         BLOCK_V=block_v,
         BLOCK_VERIFICATION=block_verification,
         BLOCK_REDUCE=block_reduce,
+        TARGET_ONLY=target_only,
         num_warps=num_warps,
+    )
+
+
+def chain_speculative_sampling_target_only_triton(
+    predicts,
+    accept_index,
+    accept_token_num,
+    candidates,
+    retrive_index,
+    retrive_next_token,
+    retrive_next_sibling,
+    uniform_samples,
+    uniform_samples_for_final_sampling,
+    target_probs,
+    draft_probs=None,
+    threshold_single=1.0,
+    threshold_acc=1.0,
+    deterministic=True,
+):
+    """``tree_speculative_sampling_target_only`` for a chain draft (topk=1), in
+    Triton, with the same signature. ``retrive_next_token`` and
+    ``retrive_next_sibling`` are not read: the chain order is the slot order."""
+    chain_speculative_sampling_triton(
+        predicts,
+        accept_index,
+        accept_token_num,
+        candidates,
+        retrive_index,
+        retrive_next_token,
+        retrive_next_sibling,
+        uniform_samples,
+        uniform_samples_for_final_sampling,
+        target_probs,
+        draft_probs,
+        threshold_single,
+        threshold_acc,
+        deterministic,
+        target_only=True,
     )

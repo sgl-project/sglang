@@ -303,6 +303,9 @@ def _k31_gb_best(best: Any, default: Any) -> Callable[[], Any]:
 
 
 class Envs:
+    # Opt in to ROCm target-only sampling verification for topk=1 drafts.
+    SGLANG_ROCM_CHAIN_TARGET_SAMPLING = EnvBool(False)
+
     # Organization principles for this registry:
     # - Put every field in exactly one topical section. Prefer an existing
     #   section; add a new one only when no current section is a clear fit.

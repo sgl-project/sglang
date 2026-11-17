@@ -17,6 +17,7 @@ from sglang.kernels.ops.speculative.spec_tree import (
     verify_tree_greedy_func,
 )
 from sglang.kernels.ops.speculative.verify_sampling import (
+    chain_speculative_sampling_target_only_triton,
     chain_speculative_sampling_triton,
     tree_speculative_sampling_target_only,
 )
@@ -653,15 +654,26 @@ def _verify_uses_greedy(
     is_hip: bool,
     is_xpu: bool,
     use_rejection_sampling: bool,
+    is_chain: bool = False,
 ) -> bool:
     """Whether EAGLE verify must commit argmax instead of taking the sampling path.
 
-    HIP has no CUDA/MUSA sampling-verify kernels, so it used to be listed here
-    unconditionally. Rejection sampling routes it through the pure-Triton chain
-    sampler instead, so only a HIP run without that still has to go greedy. Every
-    other platform reduces to the original predicate.
+    HIP has no CUDA/MUSA tree sampling-verify kernel, so it used to be listed here
+    unconditionally. Rejection sampling, or the target-only Triton sampler for a
+    chain (topk=1) draft, route it through the pure-Triton chain sampler instead,
+    so only a HIP tree draft without rejection sampling still has to go greedy.
+    Every other platform reduces to the original predicate.
     """
-    return is_all_greedy or is_cpu or is_xpu or (is_hip and not use_rejection_sampling)
+    return (
+        is_all_greedy
+        or is_cpu
+        or is_xpu
+        or (
+            is_hip
+            and not use_rejection_sampling
+            and (not is_chain or not envs.SGLANG_ROCM_CHAIN_TARGET_SAMPLING.get())
+        )
+    )
 
 
 def _can_use_sparse_uno_tree_target_sampling(
@@ -903,6 +915,7 @@ def _tree_accept(
         is_hip=_is_hip,
         is_xpu=_is_xpu,
         use_rejection_sampling=use_rejection_sampling,
+        is_chain=verify_input.tree_topk == 1,
     )
     sparse = not greedy and _can_use_sparse_uno_tree_target_sampling(
         uno_target_max_top_k,
@@ -1083,6 +1096,8 @@ def _tree_accept(
             sampling_fn = chain_speculative_sampling_triton
             if get_spec().speculative_use_block_verification:
                 sampling_fn = partial(sampling_fn, block_verification=True)
+        elif _is_hip:
+            sampling_fn = chain_speculative_sampling_target_only_triton
         else:
             sampling_fn = tree_speculative_sampling_target_only
 
@@ -1107,11 +1122,12 @@ def _tree_accept(
                 ),
             )
         target_probs = target_probs.reshape(bs, verify_input.draft_token_num, -1)
-        draft_probs = (
-            verify_input.draft_probs
-            if use_rejection_sampling
-            else torch.zeros_like(target_probs)
-        )
+        if use_rejection_sampling:
+            draft_probs = verify_input.draft_probs
+        elif _is_hip:
+            draft_probs = None
+        else:
+            draft_probs = torch.zeros_like(target_probs)
         # Defense-in-depth behind the spec_hook startup allowlist: validate
         # the actual kernel inputs before the Triton kernel.
         if use_rejection_sampling and (

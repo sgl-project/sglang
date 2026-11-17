@@ -73,6 +73,23 @@ def _should_auto_enable_hip_rejection_sampling(
     )
 
 
+def _warn_hip_tree_verify_is_greedy(server_args: ServerArgs) -> None:
+    view = resolved_view(server_args)
+    if (
+        get_platform().is_hip
+        and envs.SGLANG_ROCM_CHAIN_TARGET_SAMPLING.get()
+        and (view.speculative_eagle_topk or 1) > 1
+        and not view.speculative_use_rejection_sampling
+    ):
+        logger.warning(
+            "ROCm has no tree sampling-verify kernel: with "
+            "--speculative-eagle-topk %s, speculative verify commits the target "
+            "argmax and ignores temperature / top_p / top_k. Use "
+            "--speculative-eagle-topk 1 to sample.",
+            view.speculative_eagle_topk,
+        )
+
+
 def _disable_overlap_schedule_for_cpu(server_args: ServerArgs) -> None:
     cfg = resolving_view(server_args)
     if cfg.device != "cpu" or cfg.disable_overlap_schedule:
@@ -1174,6 +1191,8 @@ def _handle_frozen_kv_mtp(server_args: ServerArgs) -> None:
             "Frozen-KV MTP speculative decoding."
         )
 
+    _warn_hip_tree_verify_is_greedy(server_args)
+
 
 def _handle_iquest_q1_mtp_draft(server_args: ServerArgs) -> bool:
     from sglang.srt.configs.iquest_q1 import IQuestQ1MTPConfig
@@ -1399,10 +1418,10 @@ def _handle_eagle_family(server_args: ServerArgs) -> None:
                 "trtllm_mha backend only supports topk = 1 for speculative decoding."
             )
 
-    # ROCm/HIP has no CUDA/MUSA sampling-verify kernels, so EAGLE verify would
-    # otherwise fall back to greedy (argmax) and silently ignore temperature and
-    # top_p. Default rejection sampling on -- it routes verify through the Triton
-    # chain sampler -- for configs that support it. See
+    # On ROCm/HIP a topk=1 EAGLE verify otherwise uses the target-only Triton
+    # chain sampler (greedy draft). Default rejection sampling on -- it routes
+    # verify through the Triton chain sampler with the sampled draft
+    # distribution -- for configs that support it. See
     # _should_auto_enable_hip_rejection_sampling for the cases we must not flip.
     if _should_auto_enable_hip_rejection_sampling(
         is_hip=get_platform().is_hip,
@@ -1484,6 +1503,8 @@ def _handle_eagle_family(server_args: ServerArgs) -> None:
             "_handle_eagle_family",
             speculative_num_draft_tokens=cfg.speculative_num_steps + 1,
         )
+
+    _warn_hip_tree_verify_is_greedy(server_args)
 
     # topk > 1 + page_size > 1 needs the two-pass cascade draft-decode (shared prefix
     # pass + per-branch expand pass with prefix-tail dup). Only these backends implement
