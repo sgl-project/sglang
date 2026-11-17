@@ -146,7 +146,6 @@ class NPUACLFormat(IntEnum):
 
 
 def _call_once(fn: Callable):
-
     @functools.wraps(fn)
     def wrapper(*args, **kwargs):
         if getattr(fn, "_has_been_called", False):
@@ -554,17 +553,6 @@ def copy_moe_w13(dst: torch.Tensor, src: torch.Tensor) -> None:
         dst.copy_(src.clone(memory_format=torch.contiguous_format))
 
 
-from sglang.srt.hardware_backend.npu.stream_management import (
-    get_indexer_weight_stream,
-    get_routed_stream,
-    get_share_stream,
-    process_routed_expert,
-    process_shared_expert,
-    set_routed_stream,
-    set_share_stream,
-    wait_routed_stream,
-    wait_share_stream,
-)
 
 
 def init_zbal(world_size, gpu_id, world_rank, do_check=True):
