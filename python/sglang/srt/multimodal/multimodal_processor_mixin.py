@@ -404,7 +404,7 @@ class MultimodalProcessorMixin:
                     "[load_mm_data(simple)] invalid %s data at index=%d: %s",
                     modality.name,
                     idx,
-                    e,
+                    str(e),
                 )
                 raise ValueError(
                     f"An exception occurred while loading {modality.name} data "

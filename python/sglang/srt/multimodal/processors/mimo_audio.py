@@ -14,6 +14,7 @@ import pybase64
 import torch
 
 from sglang.srt.multimodal import media_io
+from sglang.srt.observability.log_redaction import redact_content, redact_exception
 
 logger = logging.getLogger(__name__)
 
@@ -196,14 +197,14 @@ class MiMoAudioPipeline:
                         if dl_elapsed_ms > 1000.0:
                             logger.warning(
                                 f"Slow audio download: {dl_elapsed_ms:.2f}ms, "
-                                f"size={len(content) / 1024:.1f}KB, url={audio}"
+                                f"size={len(content) / 1024:.1f}KB, url={redact_content(audio)}"
                             )
                         file = io.BytesIO(content)
                     except Exception as e:
                         dl_elapsed_ms = (time.perf_counter() - dl_start) * 1000
                         logger.error(
                             f"Failed to download audio: {dl_elapsed_ms:.2f}ms, "
-                            f"error={type(e).__name__}: {e}, url={audio}"
+                            f"error={redact_exception(e)}, url={redact_content(audio)}"
                         )
                         raise
                 elif audio.startswith("file://"):
@@ -225,7 +226,10 @@ class MiMoAudioPipeline:
                     and (audio.startswith("http://") or audio.startswith("https://"))
                     else "<bytes or base64>"
                 )
-                logger.error(f"Failed to decode audio: {e}, source={audio_source}")
+                logger.error(
+                    f"Failed to decode audio: {redact_exception(e)}, "
+                    f"source={redact_content(audio_source)}"
+                )
                 raise ValueError(
                     f"Invalid audio format: source={audio_source}, detail={e}"
                 ) from e

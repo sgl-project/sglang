@@ -24,6 +24,7 @@ from sglang.srt.multimodal.processors.mimo_audio import (
     AudioInput,
     MiMoAudioPipeline,
 )
+from sglang.srt.observability.log_redaction import redact_exception
 
 logger = logging.getLogger(__name__)
 
@@ -237,7 +238,9 @@ class MiMoV2ASRProcessor(BaseMultimodalProcessor):
                 lambda: self._process_contents(contents),
             )
         except RuntimeError as e:
-            logger.error(f"MiMo ASR processor failed in process_mm_data_async: {e}")
+            logger.error(
+                f"MiMo ASR processor failed in process_mm_data_async: {redact_exception(e)}"
+            )
             raise ValueError(f"Multimodal data is corrupted or cannot be decoded: {e}")
 
         input_ids_flat = input_ids.flatten()

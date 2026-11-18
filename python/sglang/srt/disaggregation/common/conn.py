@@ -67,6 +67,7 @@ from sglang.srt.disaggregation.utils import (
 )
 from sglang.srt.environ import envs
 from sglang.srt.mem_cache.page_interleave import get_kv_shard_group
+from sglang.srt.observability.log_redaction import redact_content
 from sglang.srt.observability.trace import TraceNullContext, TraceReqContext
 from sglang.srt.runtime_context import (
     get_device,
@@ -1685,7 +1686,7 @@ class CommonKVManager(BaseKVManager):
                     "PD rebootstrap prefill failed for rid=%s status=%s body=%s",
                     rid,
                     response.status_code,
-                    response.text[:512],
+                    redact_content(response.text[:512]),
                 )
                 self._fail_prefill_recompute(
                     kv_receiver,

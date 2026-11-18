@@ -40,6 +40,7 @@ from sglang.srt.model_executor.forward_batch_info import (
     get_server_return_hidden_states_mode,
 )
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
+from sglang.srt.observability.log_redaction import redact_content, redact_exception
 from sglang.srt.runtime_context import (
     get_disagg,
     get_exec,
@@ -930,7 +931,8 @@ class SchedulerBatchResultProcessor:
                 # grammar. This can happen if the grammar is not set correctly or the
                 # token is invalid.
                 logger.error(
-                    f"Grammar accept_token failed for req {req.rid} with token {next_token_id}: {e}"
+                    f"Grammar accept_token failed for req {req.rid} with token "
+                    f"{redact_content(next_token_id)}: {redact_exception(e)}"
                 )
                 req.request_finish(
                     FINISH_ABORT(
@@ -1055,7 +1057,7 @@ class SchedulerBatchResultProcessor:
             # (misconfigured grammar or invalid token); abort the request.
             logger.error(
                 f"Grammar accept_token failed for req {req.rid} with token "
-                f"{tokens}: {e}"
+                f"{redact_content(tokens)}: {redact_exception(e)}"
             )
             req.request_finish(
                 FINISH_ABORT(
