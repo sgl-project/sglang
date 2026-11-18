@@ -718,6 +718,7 @@ _KEEP_16 = {
     "below_multiple": (16, 992, True),
     "float": (992.0, 512, True),
 }
+_KEEP_32 = {**_KEEP_16, "below_multiple": (32, 992, True)}
 
 
 def _size_alignment_models():
@@ -728,7 +729,18 @@ def _size_alignment_models():
     from sglang.multimodal_gen.configs.pipeline_configs.diffusers_generic import (
         DiffusersGenericPipelineConfig,
     )
+    from sglang.multimodal_gen.configs.pipeline_configs.wan import (
+        Wan2_2_T2V_A14B_Config,
+        Wan2_2_TI2V_5B_Config,
+        WanI2V480PConfig,
+        WanT2V480PConfig,
+        WanT2V720PConfig,
+    )
     from sglang.multimodal_gen.configs.sample.anima import AnimaSamplingParams
+    from sglang.multimodal_gen.configs.sample.wan import (
+        Wan2_2_T2V_A14B_SamplingParam,
+        Wan2_2_TI2V_5B_SamplingParam,
+    )
 
     diffusers = DiffusersGenericPipelineConfig()
 
@@ -746,6 +758,71 @@ def _size_alignment_models():
             both(_KEEP_16),
         ),
         ("anima-diffusers", "Anima", 16, AnimaSamplingParams, diffusers, unchanged),
+        (
+            "wan-t2v-1.3b",
+            "Wan T2V",
+            16,
+            WanT2V_1_3B_SamplingParams,
+            WanT2V480PConfig(),
+            both(_KEEP_16),
+        ),
+        (
+            "wan-t2v-14b",
+            "Wan T2V",
+            16,
+            WanT2V_14B_SamplingParams,
+            WanT2V720PConfig(),
+            both(_KEEP_16),
+        ),
+        (
+            "wan2.2-t2v-a14b",
+            "Wan T2V",
+            16,
+            Wan2_2_T2V_A14B_SamplingParam,
+            Wan2_2_T2V_A14B_Config(),
+            both(_KEEP_16),
+        ),
+        # I2V configs subclass the T2V config but size the output from the input image.
+        (
+            "wan-t2v-params-i2v-config",
+            "Wan T2V",
+            16,
+            WanT2V_1_3B_SamplingParams,
+            WanI2V480PConfig(),
+            unchanged,
+        ),
+        (
+            "wan-i2v-480p",
+            "Wan T2V",
+            16,
+            WanI2V_14B_480P_SamplingParam,
+            WanI2V480PConfig(),
+            unchanged,
+        ),
+        (
+            "wan-t2v-diffusers",
+            "Wan T2V",
+            16,
+            WanT2V_1_3B_SamplingParams,
+            diffusers,
+            unchanged,
+        ),
+        (
+            "wan2.2-ti2v-5b",
+            "Wan2.2 TI2V",
+            32,
+            Wan2_2_TI2V_5B_SamplingParam,
+            Wan2_2_TI2V_5B_Config(),
+            both(_KEEP_32),
+        ),
+        (
+            "wan2.2-ti2v-diffusers",
+            "Wan2.2 TI2V",
+            16,
+            Wan2_2_TI2V_5B_SamplingParam,
+            diffusers,
+            unchanged,
+        ),
     ]
 
 
@@ -788,14 +865,17 @@ class TestRequestSizeAlignment(unittest.TestCase):
     def test_request_size_alignment(self):
         capture = _WarningCapture()
         # An earlier ServerArgs leaves the root level at its log_level, so set the
-        # emitting logger's own level instead of inheriting it.
-        emitter = logging.getLogger(
-            "sglang.multimodal_gen.configs.sample.sampling_params"
-        )
-        self.addCleanup(emitter.setLevel, emitter.level)
-        emitter.setLevel(logging.WARNING)
-        emitter.addHandler(capture)
-        self.addCleanup(emitter.removeHandler, capture)
+        # emitting loggers' own level instead of inheriting it. Models not yet on
+        # the shared hook still warn from their own module.
+        for name in (
+            "sglang.multimodal_gen.configs.sample.sampling_params",
+            "sglang.multimodal_gen.configs.sample.wan",
+        ):
+            emitter = logging.getLogger(name)
+            self.addCleanup(emitter.setLevel, emitter.level)
+            emitter.setLevel(logging.WARNING)
+            emitter.addHandler(capture)
+            self.addCleanup(emitter.removeHandler, capture)
         for (
             row_id,
             label,
