@@ -3792,6 +3792,19 @@ def apply_fp8_linear(
             )
         return output.view(*output_shape)
 
+    if _is_xpu and not cutlass_compatible_b:
+        # XPU torch._scaled_mm requires both GEMM dims divisible by 16
+        # (e.g. a 4304-wide MLP split over TP=2); the Triton GEMM does not.
+        output = triton_scaled_mm(
+            qinput.view(-1, qinput.shape[-1]),
+            weight,
+            x_scale,
+            weight_scale,
+            output_dtype,
+            bias,
+        )
+        return _process_scaled_mm_output(output, input_2d.shape, output_shape)
+
     # torch.scaled_mm supports per tensor weights + activations only
     # so fallback to naive if per channel or per token
     per_tensor_weights = weight_scale.numel() == 1
