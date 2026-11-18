@@ -94,6 +94,7 @@ endif()
 set(SGLANG_CPU_X86_ONLY_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/gemm_int4.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/gemm_int8.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/gemm_fp8_w8a8.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/moe.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/moe_fp4.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/moe_fp8.cpp
