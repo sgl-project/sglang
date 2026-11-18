@@ -90,7 +90,7 @@ class AFDFFNExecutor:
         self._device_module = scheduler.device_module
         self._rank = self._comm.config.instance_rank
         self._num_ranks = self._comm.config.num_ffn_ranks
-        self._scattered = get_disagg().afd_ffn_moe_backend == "deepep"
+        self._scattered = get_disagg().afd_token_layout == "scattered"
         direct_deepep = handshake.local.afd_backend == "direct_deepep"
         direct_megamoe = handshake.local.afd_backend == "direct_megamoe"
         direct_backend = direct_deepep or direct_megamoe

@@ -149,7 +149,7 @@ def _init_afd_attn_dispatcher(
         token_buckets=handshake.local.decode_token_buckets,
         dtype=scheduler.tp_worker.model_runner.dtype,
         device=torch.device(backend.config.device),
-        scattered=handshake.local.afd_ffn_moe_backend == "deepep",
+        scattered=handshake.local.afd_token_layout == "scattered",
         num_slots=handshake.local.decode_num_microbatches,
         direct_deepep_lanes=direct_deepep_lanes,
         direct_megamoe=direct_megamoe,
@@ -666,7 +666,7 @@ def _prepare_afd_attn_step(
             max(tokens_per_dp) if forward_mode.is_decode() else None
         )
 
-    scattered = get_disagg().afd_ffn_moe_backend == "deepep"
+    scattered = get_disagg().afd_token_layout == "scattered"
     rows_per_request = num_tokens_per_bs if forward_mode.is_target_verify() else 1
     request_alignment = afd_microbatch_alignment(attn_tp_size, rows_per_request)
     token_alignment = request_alignment * rows_per_request

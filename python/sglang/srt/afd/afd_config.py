@@ -108,7 +108,7 @@ def normalize_afd_ffn_speculative_args(server_args: ServerArgs) -> None:
 
 
 def prepare_afd_ffn_moe_backend(server_args: ServerArgs) -> None:
-    """Separate AFD's logical expert layout from the local MoE backend."""
+    """Resolve the A/F token layout and each role's local MoE backend."""
     cfg = resolving_view(server_args)
     role = afd_role_from_args(server_args)
     if role is None:
@@ -118,7 +118,7 @@ def prepare_afd_ffn_moe_backend(server_args: ServerArgs) -> None:
         declare_resolution(
             server_args,
             "prepare_afd_ffn_moe_backend",
-            afd_ffn_moe_backend="deepep",
+            afd_token_layout="scattered",
             moe_a2a_backend="afd" if role.is_attn() else "deepep",
         )
         if role.is_ffn():
@@ -135,7 +135,7 @@ def prepare_afd_ffn_moe_backend(server_args: ServerArgs) -> None:
                     ),
                 )
             # Direct owns decode. This mode only selects the native dispatcher
-            # used by the staged prefill fallback.
+            # used by staged prefill.
             declare_resolution(
                 server_args,
                 "prepare_afd_ffn_moe_backend",
@@ -147,13 +147,19 @@ def prepare_afd_ffn_moe_backend(server_args: ServerArgs) -> None:
             )
         return
 
+    if role.is_attn() and cfg.moe_a2a_backend == "afd":
+        # Resolution runs again during validation; retain the resolved layout.
+        return
     requested_backend = cfg.moe_a2a_backend
-    if role.is_attn() and requested_backend == "afd":
-        requested_backend = cfg.afd_ffn_moe_backend
+    if requested_backend not in ("none", "deepep"):
+        raise ValueError(
+            "AFD supports F-internal --moe-a2a-backend none or deepep; "
+            f"got {requested_backend!r}"
+        )
     declare_resolution(
         server_args,
         "prepare_afd_ffn_moe_backend",
-        afd_ffn_moe_backend=requested_backend,
+        afd_token_layout="scattered" if requested_backend == "deepep" else "full",
     )
     if role.is_attn():
         declare_resolution(
@@ -169,7 +175,7 @@ def is_afd_attn_moe_scattered() -> bool:
     return (
         role is not None
         and role.is_attn()
-        and server_args.afd_ffn_moe_backend == "deepep"
+        and server_args.afd_token_layout == "scattered"
     )
 
 
@@ -226,11 +232,30 @@ def check_afd_server_args(server_args: ServerArgs) -> None:
         endpoint = f"api_port={cfg.port}"
 
     logger.info(
-        "AFD enabled: role=%s backend=%s %s",
+        "AFD enabled: role=%s backend=%s token_layout=%s %s",
         role.value,
         cfg.afd_backend,
+        cfg.afd_token_layout,
         endpoint,
     )
+    if role.is_ffn() and is_direct_afd_backend(cfg.afd_backend):
+        if server_args.moe_a2a_backend not in ("none", cfg.moe_a2a_backend):
+            logger.warning(
+                "--afd-backend %s overrides --moe-a2a-backend %s with %s "
+                "for staged prefill on the FFN instance",
+                cfg.afd_backend,
+                server_args.moe_a2a_backend,
+                cfg.moe_a2a_backend,
+            )
+        logger.info(
+            "AFD FFN paths: prefill=staged NCCL + DeepEP (%s) + %s; "
+            "decode/target_verify=%s",
+            cfg.deepep_mode,
+            cfg.moe_runner_backend,
+            "M2N fused MegaMoE"
+            if cfg.afd_backend == "direct_megamoe"
+            else f"Elastic dispatch/combine + {cfg.moe_runner_backend}",
+        )
 
 
 def finalize_afd_speculative_args(server_args: ServerArgs) -> None:
@@ -573,11 +598,6 @@ def _check_attn_args(server_args: ServerArgs) -> None:
             "AFD attn instance requires the internal MoE backend 'afd'; "
             f"got {cfg.moe_a2a_backend!r}"
         )
-    if cfg.afd_ffn_moe_backend not in ("none", "deepep"):
-        raise ValueError(
-            "AFD supports F-internal --moe-a2a-backend none or deepep; "
-            f"got {cfg.afd_ffn_moe_backend!r}"
-        )
     if cfg.ep_size != 1 or cfg.moe_dp_size != 1:
         raise ValueError(
             "AFD attn instance requires --ep-size 1 and --moe-dp-size 1; "
@@ -611,11 +631,6 @@ def _check_ffn_args(server_args: ServerArgs) -> None:
     ):
         raise ValueError(
             "SGLANG_AFD_STAGED_COHORT_JOIN_TIMEOUT_US must be non-negative"
-        )
-    if cfg.moe_a2a_backend not in ("none", "deepep"):
-        raise ValueError(
-            "AFD ffn instance supports --moe-a2a-backend none or deepep; "
-            f"got {cfg.moe_a2a_backend!r}"
         )
     if cfg.moe_a2a_backend == "none":
         _normalize_ffn_runner_backend(server_args)

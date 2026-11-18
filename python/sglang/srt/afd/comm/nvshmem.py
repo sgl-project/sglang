@@ -251,7 +251,7 @@ def _build_session_arena_layout(
         raise ValueError("AFD handshake has no attn-side arena authority")
     if ffn_info.role != "ffn":
         raise ValueError("AFD handshake has no ffn-side arena authority")
-    scattered = attn_info.afd_ffn_moe_backend == "deepep"
+    scattered = attn_info.afd_token_layout == "scattered"
     if scattered:
         num_channels = (
             attn_info.num_ranks + ffn_info.num_ranks - 1

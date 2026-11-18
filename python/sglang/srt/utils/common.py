@@ -4162,7 +4162,7 @@ def require_mlp_tp_gather(*, moe_a2a_backend=None):
             return True
         elif (
             get_disagg().afd_role == "attn"
-            and get_disagg().afd_ffn_moe_backend != "deepep"
+            and get_disagg().afd_token_layout != "scattered"
         ):
             return True
         elif moe_a2a_backend.is_flashinfer():

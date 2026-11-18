@@ -10,6 +10,7 @@ from sglang.srt.afd.afd_config import (
     AFDRole,
     check_afd_server_args,
     finalize_afd_speculative_args,
+    prepare_afd_ffn_moe_backend,
 )
 from sglang.srt.afd.afd_handshake import (
     AFDGraphCaptureVariant,
@@ -73,7 +74,7 @@ class TestAFDDPMetadata(unittest.TestCase):
     def setUp(self):
         override = get_context().override_server_args(
             afd_role="attn",
-            afd_ffn_moe_backend="none",
+            afd_token_layout="full",
             afd_decode_num_microbatches=1,
             disable_cuda_graph_padding=False,
             cuda_graph_config=default_cuda_graph_config(),
@@ -97,7 +98,7 @@ class TestAFDDPMetadata(unittest.TestCase):
                     num_ranks=2,
                     attn_tp_size=1,
                     decode_graph_batch_sizes=[4, 8],
-                    afd_ffn_moe_backend="deepep",
+                    afd_token_layout="scattered",
                     decode_num_tokens_per_bs=4,
                     decode_token_buckets=[16, 32, 48],
                 )
@@ -131,19 +132,19 @@ class TestAFDDPMetadata(unittest.TestCase):
             expected_wire_capacity,
             expected_tokens,
         ) in (
-            ("none", [8, 12], 24, 32, [12, 12]),
-            ("deepep", [8], 8, 16, [8, 12]),
+            ("full", [8, 12], 24, 32, [12, 12]),
+            ("scattered", [8], 8, 16, [8, 12]),
         ):
             with self.subTest(layout=layout):
                 begin_calls.clear()
                 control_calls.clear()
-                scheduler.afd_handshake.local.afd_ffn_moe_backend = layout
+                scheduler.afd_handshake.local.afd_token_layout = layout
                 scheduler.afd_handshake.local.decode_graph_batch_sizes = (
-                    [2, 4] if layout == "none" else [4, 8]
+                    [2, 4] if layout == "full" else [4, 8]
                 )
                 forward_batch.global_num_tokens_cpu = model_tokens
                 with (
-                    get_disagg().override(afd_ffn_moe_backend=layout),
+                    get_disagg().override(afd_token_layout=layout),
                     patch(
                         "sglang.srt.afd.afd_scheduler.get_afd_dispatcher",
                         return_value=dispatcher,
@@ -185,7 +186,7 @@ class TestAFDDPMetadata(unittest.TestCase):
         )
         with (
             get_disagg().override(
-                afd_ffn_moe_backend="none", afd_decode_num_microbatches=2
+                afd_token_layout="full", afd_decode_num_microbatches=2
             ),
             patch(
                 "sglang.srt.afd.afd_scheduler.get_afd_dispatcher",
@@ -1090,7 +1091,7 @@ def _make_args(**overrides) -> ServerArgs:
         disable_overlap_schedule=False,
         debug_cuda_graph=False,
         moe_a2a_backend="none",
-        afd_ffn_moe_backend="none",
+        afd_token_layout="full",
         moe_runner_backend="auto",
         quantization=None,
         tp_size=1,
@@ -1130,19 +1131,25 @@ def _make_eagle_args(**overrides) -> ServerArgs:
 
 class TestAFDServerArgsCheck(unittest.TestCase):
     def test_static_topk1_eagle_is_supported(self):
-        for backend, layout in (
-            ("nccl", "none"),
-            ("direct_deepep", "deepep"),
+        for backend, moe_backend, layout in (
+            ("nccl", "none", "full"),
+            ("nccl", "deepep", "scattered"),
+            ("nvshmem", "none", "full"),
+            ("nvshmem", "deepep", "scattered"),
+            ("direct_deepep", "none", "scattered"),
+            ("direct_megamoe", "none", "scattered"),
         ):
             with self.subTest(backend=backend, layout=layout):
                 args = _make_eagle_args(
                     afd_backend=backend,
-                    moe_a2a_backend=layout,
+                    moe_a2a_backend=moe_backend,
                 )
+                # The pipeline resolves once before validation resolves again.
+                prepare_afd_ffn_moe_backend(args)
                 check_afd_server_args(args)
                 finalize_afd_speculative_args(args)
 
-                self.assertEqual(resolving_view(args).afd_ffn_moe_backend, layout)
+                self.assertEqual(resolving_view(args).afd_token_layout, layout)
                 self.assertEqual(
                     resolving_view(args).speculative_moe_a2a_backend, "none"
                 )
@@ -1284,7 +1291,7 @@ def _handshake_info(
     backend: str = "nccl",
     decode_token_buckets=None,
     decode_graph_token_buckets=None,
-    afd_ffn_moe_backend: str = "none",
+    afd_token_layout: str = "full",
     decode_num_tokens_per_bs: int = 1,
     decode_num_microbatches: int = 1,
     attn_tp_size: int = 1,
@@ -1298,7 +1305,7 @@ def _handshake_info(
         attn_tp_size=attn_tp_size,
         rank_node_ids=["node-0"] * num_ranks,
         afd_backend=backend,
-        afd_ffn_moe_backend=afd_ffn_moe_backend,
+        afd_token_layout=afd_token_layout,
         wire_dtype="bfloat16",
         moe_layers=[],
         decode_token_buckets=(
@@ -1323,7 +1330,7 @@ class TestAFDHandshake(CustomTestCase):
             num_ranks=4,
             attn_tp_size=4,
             backend="direct_megamoe",
-            afd_ffn_moe_backend="deepep",
+            afd_token_layout="scattered",
             decode_token_buckets=[3, 6, 9],
             decode_graph_batch_sizes=[4, 8, 12],
             decode_num_tokens_per_bs=3,
@@ -1356,7 +1363,7 @@ class TestAFDHandshake(CustomTestCase):
             "attn",
             num_ranks=4,
             attn_tp_size=4,
-            afd_ffn_moe_backend="deepep",
+            afd_token_layout="scattered",
             decode_num_tokens_per_bs=4,
         )
         token_alignment = attn_wire_capacity(
@@ -1379,7 +1386,7 @@ class TestAFDHandshake(CustomTestCase):
                 attn = _handshake_info(
                     "attn",
                     backend=backend,
-                    afd_ffn_moe_backend="deepep",
+                    afd_token_layout="scattered",
                     decode_token_buckets=[1, 2, 4, 8],
                     decode_graph_batch_sizes=[2, 4],
                     decode_num_microbatches=microbatches,
@@ -1387,7 +1394,7 @@ class TestAFDHandshake(CustomTestCase):
                 ffn = _handshake_info(
                     "ffn",
                     backend=backend,
-                    afd_ffn_moe_backend="deepep",
+                    afd_token_layout="scattered",
                     decode_graph_token_buckets=[1, 2, 4, 8],
                 )
                 handshake = AFDHandshakeResult(
@@ -1418,13 +1425,13 @@ class TestAFDHandshake(CustomTestCase):
         ffn = _handshake_info(
             "ffn",
             num_ranks=2,
-            afd_ffn_moe_backend="deepep",
+            afd_token_layout="scattered",
             decode_graph_token_buckets=[1],
         )
         attn0 = _handshake_info(
             "attn",
             num_ranks=4,
-            afd_ffn_moe_backend="deepep",
+            afd_token_layout="scattered",
             decode_token_buckets=[32, 64, 96],
             decode_graph_batch_sizes=[64],
             decode_num_microbatches=2,
@@ -1432,7 +1439,7 @@ class TestAFDHandshake(CustomTestCase):
         attn1 = _handshake_info(
             "attn",
             num_ranks=2,
-            afd_ffn_moe_backend="deepep",
+            afd_token_layout="scattered",
             decode_token_buckets=[16, 32, 64],
             decode_graph_batch_sizes=[32],
             decode_num_microbatches=2,
@@ -1456,10 +1463,10 @@ class TestAFDHandshake(CustomTestCase):
 
     def test_fixed_multi_token_graph_supports_asymmetric_layouts(self):
         topologies = (
-            ("full_a_gt_f", "none", 4, 2),
-            ("full_a_lt_f", "none", 2, 4),
-            ("scattered_a_gt_f", "deepep", 4, 2),
-            ("scattered_a_lt_f", "deepep", 2, 4),
+            ("full_a_gt_f", "full", 4, 2),
+            ("full_a_lt_f", "full", 2, 4),
+            ("scattered_a_gt_f", "scattered", 4, 2),
+            ("scattered_a_lt_f", "scattered", 2, 4),
         )
         for backend in ("nccl", "nvshmem"):
             for (
@@ -1469,7 +1476,7 @@ class TestAFDHandshake(CustomTestCase):
                 num_ffn_ranks,
             ) in topologies:
                 with self.subTest(backend=backend, topology=name):
-                    scattered = layout == "deepep"
+                    scattered = layout == "scattered"
                     wire_multiplier = 4 * (1 if scattered else num_attn_ranks)
                     fan_in = (
                         (num_attn_ranks + num_ffn_ranks - 1) // num_ffn_ranks
@@ -1486,7 +1493,7 @@ class TestAFDHandshake(CustomTestCase):
                         "attn",
                         num_ranks=num_attn_ranks,
                         backend=backend,
-                        afd_ffn_moe_backend=layout,
+                        afd_token_layout=layout,
                         decode_token_buckets=wire_capacities,
                         decode_graph_batch_sizes=[4, 8],
                         decode_num_tokens_per_bs=4,
@@ -1495,7 +1502,7 @@ class TestAFDHandshake(CustomTestCase):
                         "ffn",
                         num_ranks=num_ffn_ranks,
                         backend=backend,
-                        afd_ffn_moe_backend=layout,
+                        afd_token_layout=layout,
                         decode_graph_token_buckets=compute_capacities,
                     )
                     handshake = AFDHandshakeResult(
@@ -1535,7 +1542,7 @@ class TestAFDHandshake(CustomTestCase):
         attn = _handshake_info(
             "attn",
             num_ranks=4,
-            afd_ffn_moe_backend="deepep",
+            afd_token_layout="scattered",
             decode_token_buckets=[32, 64],
             decode_graph_batch_sizes=[64],
             decode_num_microbatches=3,
@@ -1543,7 +1550,7 @@ class TestAFDHandshake(CustomTestCase):
         ffn = _handshake_info(
             "ffn",
             num_ranks=2,
-            afd_ffn_moe_backend="deepep",
+            afd_token_layout="scattered",
             decode_graph_token_buckets=[64, 128],
         )
         plan = build_afd_graph_capture_plan(
@@ -1734,7 +1741,7 @@ class TestAFDHybridState(CustomTestCase):
             for rank in range(4):
                 with (
                     self.subTest(width=width, dp=dp_rank, rank=rank),
-                    get_disagg().override(afd_ffn_moe_backend="deepep"),
+                    get_disagg().override(afd_token_layout="scattered"),
                     get_flags().moe.override(a2a_backend=MoeA2ABackend.AFD_ATTN),
                     get_parallel().override(
                         tp_size=4 * len(dp_tokens),

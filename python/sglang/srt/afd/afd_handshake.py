@@ -18,7 +18,7 @@ import hashlib
 import logging
 import os
 from dataclasses import dataclass, field
-from typing import Sequence, Tuple
+from typing import Literal, Sequence, Tuple
 
 import msgspec
 import zmq
@@ -64,9 +64,9 @@ class AFDHandshakeInfo:
     # to assign node-major PEs independently of the logical A/F rank space.
     rank_node_ids: list[str] = field(repr=False)
     afd_backend: str
-    # Logical F-internal expert layout. The attn process advertises the same
-    # layout after replacing its process-local backend with AFDAttnMoE.
-    afd_ffn_moe_backend: str
+    # FULL carries the global batch; SCATTERED carries each A rank's rows.
+    # This describes the A/F contract, not the F-side MoE implementation.
+    afd_token_layout: Literal["full", "scattered"]
     wire_dtype: str
     moe_layers: list[dict] = field(repr=False)
     attn_tp_size: int = 1
@@ -257,7 +257,7 @@ def _build_attn_graph_shapes(
             attn_batch_size * attn.decode_num_tokens_per_bs,
             num_ranks=attn.num_ranks,
             attn_tp_size=attn.attn_tp_size,
-            scattered=attn.afd_ffn_moe_backend == "deepep",
+            scattered=attn.afd_token_layout == "scattered",
         )
         if parent_wire_capacity not in transport_buckets:
             raise RuntimeError(
@@ -281,7 +281,7 @@ def _build_attn_graph_shapes(
                             child_batch_size * attn.decode_num_tokens_per_bs,
                             num_ranks=attn.num_ranks,
                             attn_tp_size=attn.attn_tp_size,
-                            scattered=attn.afd_ffn_moe_backend == "deepep",
+                            scattered=attn.afd_token_layout == "scattered",
                         ),
                     )
                 ]
@@ -300,7 +300,7 @@ def build_afd_ffn_capacity_plan(
 ) -> AFDFFNCapacityPlan:
     """Derive staged F graph and DeepEP capacities from A admission limits."""
     graph_enabled = bool(ffn.decode_graph_token_buckets)
-    scattered = ffn.afd_ffn_moe_backend == "deepep"
+    scattered = ffn.afd_token_layout == "scattered"
     graph_capacities: set[int] = set()
     graph_capacities_by_session: list[set[int]] = []
     graph_maxima: list[int] = []
@@ -440,7 +440,7 @@ def build_afd_graph_capture_plan(
 
     transport_buckets = sorted(set(attn.decode_token_buckets))
     transport_capacities = tuple(reversed(transport_buckets))
-    scattered = attn.afd_ffn_moe_backend == "deepep"
+    scattered = attn.afd_token_layout == "scattered"
     ffn_max_fan_in = (
         (attn.num_ranks + ffn.num_ranks - 1) // ffn.num_ranks if scattered else 1
     )
@@ -618,11 +618,11 @@ def _check_compatible(local: AFDHandshakeInfo, peer: AFDHandshakeInfo) -> None:
             f"attn={attn.direct_backend_version!r} "
             f"ffn={ffn.direct_backend_version!r}"
         )
-    if attn.afd_ffn_moe_backend != ffn.afd_ffn_moe_backend:
+    if attn.afd_token_layout != ffn.afd_token_layout:
         raise RuntimeError(
-            "AFD handshake: --moe-a2a-backend mismatch, "
-            f"attn_expected_ffn={attn.afd_ffn_moe_backend!r} "
-            f"ffn_actual={ffn.afd_ffn_moe_backend!r}"
+            "AFD handshake: token layout mismatch, "
+            f"attn={attn.afd_token_layout!r} "
+            f"ffn={ffn.afd_token_layout!r}"
         )
     if attn.wire_dtype != ffn.wire_dtype:
         raise RuntimeError(
