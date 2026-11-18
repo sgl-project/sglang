@@ -9,12 +9,31 @@ from typing import Any, Dict, List, Optional, Tuple
 import torch
 import triton
 
-from sglang.srt.runtime_context import get_exec
+from sglang.srt.layers.moe.utils import get_moe_a2a_backend
+from sglang.srt.runtime_context import get_exec, get_parallel
 from sglang.srt.utils import get_device_name, is_hip
 
 logger = logging.getLogger(__name__)
 _is_hip = is_hip()
 _LOW_SMEM_FP8_DEFAULT_CUTOFF_BYTES = 128 * 1024
+
+
+def _get_standard_dispatcher_ep_size() -> int:
+    # StandardDispatcher keeps global (M, topk) ids with non-local experts masked to -1,
+    # so only M * topk / ep_size slots reach this rank's E_local experts.
+    if get_moe_a2a_backend().is_none():
+        return get_parallel().moe_ep_size
+    return 1
+
+
+def _get_meff_block_size_m(M: int, E: int, topk: int) -> int:
+    # Expected routed rows per expert; E is E_local, so scale back to global under EP.
+    m_per_expert = (M * topk) / (max(E, 1) * _get_standard_dispatcher_ep_size())
+    if m_per_expert <= 4.0:
+        return 16
+    if m_per_expert <= 16.0:
+        return 32
+    return 64
 
 
 @functools.lru_cache(maxsize=None)
@@ -235,11 +254,12 @@ def get_default_config(
                     }
         else:
             # Block-wise quant: BLOCK_SIZE_K must be divisible by block_shape[1]
+            block_size_m = _get_meff_block_size_m(M=M, E=E, topk=topk)
             config = {
-                "BLOCK_SIZE_M": 64,
+                "BLOCK_SIZE_M": block_size_m,
                 "BLOCK_SIZE_N": block_shape[0],
                 "BLOCK_SIZE_K": block_shape[1],
-                "GROUP_SIZE_M": 32,
+                "GROUP_SIZE_M": 1 if block_size_m == 16 else 16,
                 "num_warps": 4,
                 "num_stages": 2 if _is_hip else 3,
             }
