@@ -741,6 +741,7 @@ _PER_SIDE_16 = {
     "zero": (0, 512, True),
     "negative": (-16, 512, True),
 }
+_PER_SIDE_32 = {**_PER_SIDE_16, "below_multiple": (32, 992, True)}
 
 
 def _size_alignment_models():
@@ -762,6 +763,9 @@ def _size_alignment_models():
     from sglang.multimodal_gen.configs.pipeline_configs.moss_image import (
         MOSSImagePipelineConfig,
     )
+    from sglang.multimodal_gen.configs.pipeline_configs.qwen_image21 import (
+        QwenImage21PipelineConfig,
+    )
     from sglang.multimodal_gen.configs.pipeline_configs.sana_video import (
         SanaVideoPipelineConfig,
     )
@@ -775,6 +779,9 @@ def _size_alignment_models():
     from sglang.multimodal_gen.configs.sample.cosmos3 import Cosmos3SamplingParams
     from sglang.multimodal_gen.configs.sample.moss_image import (
         MOSSImageSamplingParams,
+    )
+    from sglang.multimodal_gen.configs.sample.qwenimage21 import (
+        QwenImage21SamplingParams,
     )
     from sglang.multimodal_gen.configs.sample.sana_video2 import (
         SanaVideo2SamplingParams,
@@ -855,6 +862,23 @@ def _size_alignment_models():
             Cosmos3MultiviewConfig(),
             unchanged,
         ),
+        # Qwen-Image 2.1 aligns at construction and warmup on every backend, not in _adjust.
+        (
+            "qwen21",
+            "Qwen-Image 2.1",
+            32,
+            QwenImage21SamplingParams,
+            QwenImage21PipelineConfig(),
+            {"adjust": _UNCHANGED, "warmup": _PER_SIDE_32, "init": _PER_SIDE_32},
+        ),
+        (
+            "qwen21-diffusers",
+            "Qwen-Image 2.1",
+            32,
+            QwenImage21SamplingParams,
+            diffusers,
+            {"adjust": _UNCHANGED, "warmup": _PER_SIDE_32, "init": _PER_SIDE_32},
+        ),
         (
             "flux3",
             "FLUX.3",
@@ -913,14 +937,17 @@ class TestRequestSizeAlignment(unittest.TestCase):
     def test_request_size_alignment(self):
         capture = _WarningCapture()
         # An earlier ServerArgs leaves the root level at its log_level, so set the
-        # emitting logger's own level instead of inheriting it.
-        emitter = logging.getLogger(
-            "sglang.multimodal_gen.configs.sample.sampling_params"
-        )
-        self.addCleanup(emitter.setLevel, emitter.level)
-        emitter.setLevel(logging.WARNING)
-        emitter.addHandler(capture)
-        self.addCleanup(emitter.removeHandler, capture)
+        # emitting loggers' own level instead of inheriting it. Models not yet on
+        # the shared hook still warn from their own module.
+        for name in (
+            "sglang.multimodal_gen.configs.sample.sampling_params",
+            "sglang.multimodal_gen.configs.sample.qwenimage21",
+        ):
+            emitter = logging.getLogger(name)
+            self.addCleanup(emitter.setLevel, emitter.level)
+            emitter.setLevel(logging.WARNING)
+            emitter.addHandler(capture)
+            self.addCleanup(emitter.removeHandler, capture)
         for (
             row_id,
             label,
