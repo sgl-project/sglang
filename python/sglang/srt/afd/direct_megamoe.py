@@ -185,14 +185,28 @@ def prepare_nvfp4_megamoe_weights(experts: torch.nn.Module) -> None:
     w2_sf = transform_ue4m3_sf_into_required_layout(
         experts.w2_weight_scale.data, experts.w2_weight.shape[1]
     )
-    # Prefill needs contiguous gate/up halves. Only W13 needs a second layout;
-    # W2 is shared, and the original scales remain available to CuteDSL.
-    experts.mega_l1_weights, experts.mega_l2_weights = transform_weights_for_mega_moe(
+    l1_weights, experts.mega_l2_weights = transform_weights_for_mega_moe(
         (experts.w13_weight.data.view(torch.int8), w13_sf),
         (experts.w2_weight.data.view(torch.int8), w2_sf),
         mma_type="nvfp4xnvfp4",
     )
+    # Keep one W13 allocation; staged prefill restores its layout per layer.
+    experts.w13_weight.data.copy_(l1_weights[0].view(torch.uint8))
+    experts.mega_l1_weights = (experts.w13_weight.data.view(torch.int8), l1_weights[1])
     experts._mega_moe_weights_built = True
+
+
+def restore_nvfp4_prefill_w13(weight: torch.Tensor) -> torch.Tensor:
+    # Copy packed FP4 in 64-bit words instead of individual bytes.
+    packed = weight.view(torch.int64)
+    num_experts, rows, cols = packed.shape
+    # Undo [gate-even, up-even, gate-odd, up-odd] blocks of 16 channels.
+    return (
+        packed.reshape(num_experts, rows // 32, 2, 2, 8, cols)
+        .permute(0, 3, 1, 4, 2, 5)
+        .reshape_as(packed)
+        .view(torch.uint8)
+    )
 
 
 @dataclass(frozen=True)

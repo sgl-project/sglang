@@ -3202,10 +3202,15 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
                         "SGLANG_FLASHINFER_CUTEDSL_NVFP4_W4A16 does not support "
                         "the CuTe DSL v1 DeepEP masked MoE path."
                     )
+                w13_weight = layer.w13_weight
+                if requires_afd_mega_moe_weights():
+                    from sglang.srt.afd.direct_megamoe import restore_nvfp4_prefill_w13
+
+                    w13_weight = restore_nvfp4_prefill_w13(w13_weight)
                 # v1 path: DeepEP low-latency + flashinfer_cutedsl_moe_masked.
                 # Weights are [Gate, Up] (non-interleaved) with swizzled blockscales.
                 quant_info = CuteDslFp4MoeQuantInfo(
-                    w13_weight=layer.w13_weight,
+                    w13_weight=w13_weight,
                     w2_weight=layer.w2_weight,
                     w13_weight_sf=layer.w13_blockscale_swizzled,
                     w2_weight_sf=layer.w2_blockscale_swizzled,
