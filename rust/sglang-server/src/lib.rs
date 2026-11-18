@@ -229,6 +229,7 @@ impl MmProcessor for PythonMmProcessor {
             identity: None,
             offsets: Vec::new(),
             model_specific_data: Default::default(),
+            auxiliary_tensors: Default::default(),
         };
         Ok(MmProcessOutput {
             input_ids,
