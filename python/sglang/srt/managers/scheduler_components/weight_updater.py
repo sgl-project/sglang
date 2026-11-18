@@ -250,6 +250,11 @@ class SchedulerWeightUpdaterManager:
 
     def _weight_update_error(self, op: str, selector: str = "all") -> Optional[str]:
         if "draft" in _parse_runner_selector(selector):
+            if selector == "draft" and not self._select_runners(selector):
+                return (
+                    f"selector {selector!r} selects no model runner; "
+                    "this server has no draft model"
+                )
             error = getattr(self.draft_worker, "_draft_weight_update_error", None)
             if error is not None:
                 return error
@@ -464,15 +469,11 @@ class SchedulerWeightUpdaterManager:
         selector, error = _resolve_load_selector(
             selector=recv_req.selector, session_selector=self._session.selector
         )
+        if error is None:
+            error = self._weight_update_error("plugin_weight_update", selector)
         if error is not None:
             return PluginWeightUpdateReqOutput(success=False, message=error)
         runners = self._select_runners(selector)
-        # The load-side guards, before the transport runs: they are startup-determined and
-        # rank-uniform, and a transport that writes parameters itself never reaches a load.
-        for _, runner in runners:
-            rejection = runner.weight_updater.load_rejection("plugin_weight_update")
-            if rejection is not None:
-                return PluginWeightUpdateReqOutput(success=False, message=rejection)
         context = PluginWeightUpdateContext(
             runners=runners,
             tp_rank=get_parallel().tp_rank,
