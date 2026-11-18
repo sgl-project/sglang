@@ -226,9 +226,10 @@ jobs:
           # docker/xpu.Dockerfile that already ships libssl-dev.
           docker exec -e DEBIAN_FRONTEND=noninteractive "${CONTAINER_NAME}" apt-get update
           docker exec -e DEBIAN_FRONTEND=noninteractive "${CONTAINER_NAME}" apt-get install -y libssl-dev
-          # Pin the image's torch so test deps (e.g. lmcache) cannot swap in a CUDA build.
+          # Pin the image's torch so test deps cannot swap in a CUDA build. No lmcache:
+          # it pulls cuda-python 13, and nixl's meta package then wants a missing nixl_cu13.
           docker exec "${CONTAINER_NAME}" bash -c "uv pip freeze --python /opt/venv/bin/python3 | grep -iE '^(torch|torchvision|torchaudio|triton-xpu)==' > /tmp/image-pins.txt"
-          docker exec "${CONTAINER_NAME}" uv pip install --python /opt/venv/bin/python3 -c /tmp/image-pins.txt pytest expecttest ray huggingface_hub tabulate "lmcache>=0.3.9" accelerate
+          docker exec "${CONTAINER_NAME}" uv pip install --python /opt/venv/bin/python3 -c /tmp/image-pins.txt pytest expecttest ray huggingface_hub tabulate accelerate
           docker exec "${CONTAINER_NAME}" uv pip uninstall --python /opt/venv/bin/python3 flashinfer-python sgl-kernel sglang
           docker exec "${CONTAINER_NAME}" cp /sglang-checkout/python/pyproject_xpu.toml /sglang-checkout/python/pyproject.toml
           # Fetch tags so setuptools_scm resolves a real version instead of
@@ -371,9 +372,10 @@ jobs:
           # docker/xpu.Dockerfile that already ships libssl-dev.
           docker exec -e DEBIAN_FRONTEND=noninteractive "${CONTAINER_NAME}" apt-get update
           docker exec -e DEBIAN_FRONTEND=noninteractive "${CONTAINER_NAME}" apt-get install -y libssl-dev
-          # Pin the image's torch so test deps (e.g. lmcache) cannot swap in a CUDA build.
+          # Pin the image's torch so test deps cannot swap in a CUDA build. No lmcache:
+          # it pulls cuda-python 13, and nixl's meta package then wants a missing nixl_cu13.
           docker exec "${CONTAINER_NAME}" bash -c "uv pip freeze --python /opt/venv/bin/python3 | grep -iE '^(torch|torchvision|torchaudio|triton-xpu)==' > /tmp/image-pins.txt"
-          docker exec "${CONTAINER_NAME}" uv pip install --python /opt/venv/bin/python3 -c /tmp/image-pins.txt pytest expecttest ray huggingface_hub tabulate "lmcache>=0.3.9"
+          docker exec "${CONTAINER_NAME}" uv pip install --python /opt/venv/bin/python3 -c /tmp/image-pins.txt pytest expecttest ray huggingface_hub tabulate
           docker exec "${CONTAINER_NAME}" uv pip uninstall --python /opt/venv/bin/python3 flashinfer-python sgl-kernel sglang
           docker exec "${CONTAINER_NAME}" cp /sglang-checkout/python/pyproject_xpu.toml /sglang-checkout/python/pyproject.toml
           # Fetch tags so setuptools_scm resolves a real version instead of
