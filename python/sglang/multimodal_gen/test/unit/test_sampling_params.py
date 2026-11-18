@@ -917,7 +917,6 @@ class TestRequestSizeAlignment(unittest.TestCase):
         # the shared hook still warn from their own module.
         for name in (
             "sglang.multimodal_gen.configs.sample.sampling_params",
-            "sglang.multimodal_gen.configs.sample.cosmos3",
             "sglang.multimodal_gen.configs.pipeline_configs.flux3_image",
         ):
             emitter = logging.getLogger(name)
