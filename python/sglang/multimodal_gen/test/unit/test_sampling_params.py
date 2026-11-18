@@ -913,17 +913,14 @@ class TestRequestSizeAlignment(unittest.TestCase):
     def test_request_size_alignment(self):
         capture = _WarningCapture()
         # An earlier ServerArgs leaves the root level at its log_level, so set the
-        # emitting loggers' own level instead of inheriting it. Models not yet on
-        # the shared hook still warn from their own module.
-        for name in (
-            "sglang.multimodal_gen.configs.sample.sampling_params",
-            "sglang.multimodal_gen.configs.pipeline_configs.flux3_image",
-        ):
-            emitter = logging.getLogger(name)
-            self.addCleanup(emitter.setLevel, emitter.level)
-            emitter.setLevel(logging.WARNING)
-            emitter.addHandler(capture)
-            self.addCleanup(emitter.removeHandler, capture)
+        # emitting logger's own level instead of inheriting it.
+        emitter = logging.getLogger(
+            "sglang.multimodal_gen.configs.sample.sampling_params"
+        )
+        self.addCleanup(emitter.setLevel, emitter.level)
+        emitter.setLevel(logging.WARNING)
+        emitter.addHandler(capture)
+        self.addCleanup(emitter.removeHandler, capture)
         for (
             row_id,
             label,
