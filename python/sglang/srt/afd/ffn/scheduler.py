@@ -336,7 +336,7 @@ def _log_ffn_step(session: _AFDFFNSession, compute, msg: AFDSyncMsg, rank: int) 
             graph_capacity = max(child_compute_capacities)
         if graph_capacity is not None:
             compute_capacity = graph_capacity
-        elif handshake.local.afd_ffn_moe_backend == "deepep":
+        elif handshake.local.afd_token_layout == "scattered":
             attn_ranks = backend.config.attn_ranks_for_ffn(
                 rank,
                 scattered=True,
@@ -346,7 +346,7 @@ def _log_ffn_step(session: _AFDFFNSession, compute, msg: AFDSyncMsg, rank: int) 
             compute_capacity = max(msg.child_wire_capacities)
     elif graph_capacity is not None:
         compute_capacity = graph_capacity
-    elif handshake.local.afd_ffn_moe_backend == "deepep":
+    elif handshake.local.afd_token_layout == "scattered":
         attn_ranks = backend.config.attn_ranks_for_ffn(
             rank,
             scattered=True,
@@ -361,7 +361,12 @@ def _log_ffn_step(session: _AFDFFNSession, compute, msg: AFDSyncMsg, rank: int) 
     compute_graph = graph_capacity is not None or (
         is_direct_afd_backend(handshake.local.afd_backend) and msg.communication_graph
     )
-    path = "direct" if is_direct_afd_backend(handshake.local.afd_backend) else "staged"
+    path = (
+        "direct"
+        if is_direct_afd_backend(handshake.local.afd_backend)
+        and is_afd_fixed_shape_mode(forward_mode)
+        else "staged"
+    )
     logger.info(
         "AFD step: side=ffn path=%s session=%d session_step=%d mode=%s "
         "tokens_per_rank=%s total_tokens=%d wire=%d children=%s "

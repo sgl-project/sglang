@@ -182,7 +182,10 @@ class Disagg(msgspec.Struct):
         "so every instance must be up before serving starts. Staged backends "
         "automatically batch compatible ready steps across multiple instances.",
     ] = 1
-    afd_ffn_moe_backend: A[str, Arg(no_cli=True, resolvable=True)] = "none"
+    # A/F token ownership, independent of the F-side compute implementation.
+    afd_token_layout: A[
+        Literal["full", "scattered"], Arg(no_cli=True, resolvable=True)
+    ] = "full"
 
     # -------------------------------------------------------------------------
     # Encode prefill disaggregation

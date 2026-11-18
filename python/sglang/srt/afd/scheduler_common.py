@@ -166,7 +166,7 @@ def build_local_handshake_info(
                     * decode_num_tokens_per_bs,
                     num_ranks=num_ranks,
                     attn_tp_size=attn_tp_size,
-                    scattered=get_disagg().afd_ffn_moe_backend == "deepep",
+                    scattered=get_disagg().afd_token_layout == "scattered",
                 )
                 for batch_size in request_batch_buckets
             }
@@ -201,7 +201,7 @@ def build_local_handshake_info(
         attn_tp_size=attn_tp_size,
         rank_node_ids=rank_node_ids,
         afd_backend=get_disagg().afd_backend,
-        afd_ffn_moe_backend=get_disagg().afd_ffn_moe_backend,
+        afd_token_layout=get_disagg().afd_token_layout,
         wire_dtype=str(scheduler.tp_worker.model_runner.dtype).removeprefix("torch."),
         direct_backend_version=direct_backend_version,
         direct_nvfp4_input_scales=direct_nvfp4_input_scales,

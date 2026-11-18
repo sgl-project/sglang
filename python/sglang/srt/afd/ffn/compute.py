@@ -99,14 +99,15 @@ class AFDFFNCompute:
         self._enable_cudagraph_gc = get_exec().graph.enable_cudagraph_gc
         self._enable_memory_saver = get_exec().features.enable_memory_saver
         direct_backend = is_direct_afd_backend(get_disagg().afd_backend)
-        self._scattered = get_disagg().afd_ffn_moe_backend == "deepep"
+        self._scattered = get_disagg().afd_token_layout == "scattered"
+        staged_uses_deepep = get_exec().moe.moe_a2a_backend == "deepep"
         self._deepep_adapter = (
             DeepEPCudaGraphRunnerAdapter()
-            if self._scattered and not direct_backend
+            if staged_uses_deepep and not direct_backend
             else None
         )
-        self._uses_deepep_low_latency = (
-            self._scattered and get_exec().moe.deepep_mode != "normal"
+        self._staged_uses_deepep_low_latency = (
+            staged_uses_deepep and get_exec().moe.deepep_mode != "normal"
         )
         self._deepep_dispatch_limit: int | None = None
         self._max_graph_capacity = 0
@@ -136,7 +137,7 @@ class AFDFFNCompute:
         self,
         dispatch_limit: int | None,
     ) -> None:
-        if not self._uses_deepep_low_latency:
+        if not self._staged_uses_deepep_low_latency:
             return
         if dispatch_limit is None:
             raise RuntimeError("AFD DeepEP low-latency capacity was not derived")
@@ -160,8 +161,7 @@ class AFDFFNCompute:
             else []
         )
 
-        if self._uses_deepep_low_latency:
-            self.configure_native_deepep_dispatch_limit(plan.deepep_dispatch_limit)
+        self.configure_native_deepep_dispatch_limit(plan.deepep_dispatch_limit)
 
         if self._tp_group.rank_in_group == 0:
             logger.info(
