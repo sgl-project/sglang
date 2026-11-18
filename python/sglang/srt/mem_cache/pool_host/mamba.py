@@ -219,7 +219,20 @@ class MambaPoolHost(HostKVCache):
         self.kv_buffer = self.init_kv_buffer()
         self._init_write_back_staging_buffers()
         self.lock = threading.RLock()
+        self._host_memory_released = False
         self.clear()
+
+    def _host_buffer_attr_names(self) -> tuple[str, ...]:
+        return (
+            "kv_buffer",
+            "temporal_buffer",
+            "conv_buffer",
+            "slot_state_buffers",
+        )
+
+    def _rebuild_host_buffers(self) -> None:
+        self.kv_buffer = self.init_kv_buffer()
+        self._init_write_back_staging_buffers()
 
     def init_kv_buffer(self):
         _host_alloc = ALLOC_MEMORY_FUNCS[self._buffer_device.type]
