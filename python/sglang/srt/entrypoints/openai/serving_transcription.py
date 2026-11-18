@@ -55,6 +55,7 @@ from sglang.srt.entrypoints.openai.streaming_asr import (
 )
 from sglang.srt.entrypoints.openai.transcription_adapters import resolve_adapter
 from sglang.srt.managers.io_struct import GenerateReqInput
+from sglang.srt.observability.log_redaction import redact_exception
 from sglang.srt.runtime_context import get_serving
 
 if TYPE_CHECKING:
@@ -124,7 +125,9 @@ class OpenAIServingTranscription(OpenAIServingBase):
                 audio = load_audio(audio_data, sr=16000, mono=True)
                 return audio.shape[-1] / 16000.0
             except Exception as e:
-                logger.warning(f"Could not calculate audio duration: {e}")
+                logger.warning(
+                    f"Could not calculate audio duration: {redact_exception(e)}"
+                )
                 return 0.0
 
     async def create_transcription(

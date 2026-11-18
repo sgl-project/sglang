@@ -23,6 +23,7 @@ from typing import Callable, Dict, List, NamedTuple, Optional, Sequence, Tuple
 
 import torch
 
+from sglang.srt.observability.log_redaction import redact_content
 from sglang.srt.parser.reasoning_parser import ReasoningParser
 from sglang.srt.runtime_context import (
     get_context,
@@ -183,7 +184,9 @@ class InvalidGrammarObject(BaseGrammarObject):
         self.error_message = error_message
 
     def __repr__(self):
-        return f"InvalidGrammarObject(error_message={self.error_message!r})"
+        return (
+            f"InvalidGrammarObject(error_message={redact_content(self.error_message)})"
+        )
 
     def memory_size_bytes(self) -> int:
         # The scheduler caches failed compilations too, so a stream of distinct
@@ -224,7 +227,9 @@ class BaseGrammarBackend:
         self.cache_size_bytes = 0
 
     def _not_supported(self, key_type: str, key_string: str) -> BaseGrammarObject:
-        logger.warning(f"Skip unsupported {key_type=}, {key_string=}")
+        logger.warning(
+            f"Skip unsupported {key_type=}, key_string={redact_content(key_string)}"
+        )
         return InvalidGrammarObject()
 
     @property

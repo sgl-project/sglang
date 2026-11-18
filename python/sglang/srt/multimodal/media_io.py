@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import errno
+import hashlib
 import ipaddress
 import json
 import logging
@@ -53,6 +54,7 @@ from sglang.srt.multimodal.media_budget import (
     charge_media_bytes,
     check_decoded_bytes,
 )
+from sglang.srt.observability.log_redaction import redact_content, redact_exception
 from sglang.srt.utils.device import is_cuda, is_npu
 from sglang.srt.utils.video_decoder import _BACKEND, VideoDecoderWrapper
 
@@ -809,7 +811,7 @@ def load_audio(
             # torchcodec's bytes-buffer IO can fail on WAV files that carry
             # large trailing metadata chunks. Fall back to soundfile, which reads the PCM payload directly.
             logger.warning(
-                f"torchcodec AudioDecoder failed ({e}); falling back to soundfile + torchaudio."
+                f"torchcodec AudioDecoder failed ({redact_exception(e)}); falling back to soundfile + torchaudio."
             )
 
     # Fallback: soundfile + torchaudio (ARM / no FFmpeg / torchcodec failure)
@@ -946,19 +948,19 @@ def is_jpeg_with_cuda(
 
 
 @lru_cache(maxsize=16)
-def _warn_fancy_jpeg_fallback(error: str) -> None:
+def _warn_fancy_jpeg_fallback(error_key: bytes, redacted_error: str) -> None:
     logger.warning(
         "High-fidelity GPU JPEG decode is unavailable; falling back to PIL. "
         "Install the Kimi-K3 serving image or NVIDIA nvImageCodec. Error: %s",
-        error,
+        redacted_error,
     )
 
 
 @lru_cache(maxsize=16)
-def _warn_gpu_jpeg_fallback(error: str) -> None:
+def _warn_gpu_jpeg_fallback(error_key: bytes, redacted_error: str) -> None:
     logger.warning(
         "Failed to decode JPEG on GPU with torchcodec, falling back to PIL. Error: %s",
-        error,
+        redacted_error,
     )
 
 
@@ -990,10 +992,14 @@ def _load_image(
 
                 return decode_jpeg(image_bytes, mode="RGB", device="cuda")
         except Exception as e:
+            error_key = hashlib.blake2b(
+                f"{type(e).__name__}: {e}".encode("utf-8", "replace"),
+                digest_size=8,
+            ).digest()
             if gpu_image_decode == "nvjpeg_fancy":
-                _warn_fancy_jpeg_fallback(f"{type(e).__name__}: {e}")
+                _warn_fancy_jpeg_fallback(error_key, redact_exception(e))
             else:
-                _warn_gpu_jpeg_fallback(f"{type(e).__name__}: {e}")
+                _warn_gpu_jpeg_fallback(error_key, redact_exception(e))
     elif is_npu() and gpu_image_decode is True:
         # DVPP supports ordinary decoding; models requesting "nvjpeg_fancy" use PIL.
         from sglang.srt.hardware_backend.npu.jpeg import (
@@ -1216,7 +1222,7 @@ def sample_video_frames(video, *, desired_fps: int, max_frames: int) -> list[int
 
 def encode_video(video_path, frame_count_limit=None):
     if not os.path.exists(video_path):
-        logger.error(f"Video {video_path} does not exist")
+        logger.error(f"Video {redact_content(video_path)} does not exist")
         return []
 
     if frame_count_limit == 0:
