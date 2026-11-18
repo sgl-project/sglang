@@ -1,18 +1,14 @@
-"""MLA (DeepSeek-family) *_mla_* KV-transfer kernels on Intel XPU.
+"""MLA (DeepSeek-family) HiCache offload/reload on Intel XPU, with NIXL backup.
 
-Kernel selection (see pool_host/mla.py load_to_device_per_layer /
-backup_from_device_all_layer):
-
-    io_backend  mem_layout    load kernel                      backup kernel
-    ----------  ------------  -------------------------------  -------------------------------
-    kernel      layer_first   transfer_kv_per_layer_mla        transfer_kv_all_layer_mla
-    kernel      page_first    transfer_kv_per_layer_mla_pf_lf  transfer_kv_all_layer_mla_lf_pf
-
-The table holds on XPU because MLATokenToKVPoolHost gates can_use_jit on
-(_is_cuda or _is_hip) in mla.py, so the jit_transfer_hicache_*_mla branch
-preceding each transfer_kv_* call never fires here.
+kernel/page_first loads with transfer_kv_per_layer_mla_pf_lf and backs up with
+transfer_kv_all_layer_mla_lf_pf (pool_host/mla.py). That holds on XPU because
+MLATokenToKVPoolHost gates can_use_jit on (_is_cuda or _is_hip), so the
+jit_transfer_hicache_*_mla branch never fires here. kernel/page_first runs per PR
+in test_hicache_xpu_storage.py; this nightly file runs kernel/layer_first
+(transfer_kv_per_layer_mla / transfer_kv_all_layer_mla).
 """
 
+import os
 import shutil
 import tempfile
 import unittest
@@ -20,16 +16,20 @@ import unittest
 from sglang.test.ci.ci_register import register_xpu_ci
 from sglang.test.hicache_xpu_common import (
     COMPARE_TOKENS,
+    DETERMINISTIC_DECODE_ARGS,
     EVICT_DEVICE_POOL_TOKENS,
     EVICT_HICACHE_RATIO,
     XPU_AVAILABLE,
     complete,
     launch_server,
     load_back_tokens,
+    nixl_posix_config,
+    nixl_posix_unavailable_reason,
     prime_cache,
     resolve_base_url,
     shared_prefix_len,
     wait_load_back_tokens,
+    wait_storage_settled,
 )
 from sglang.test.test_utils import (
     DEFAULT_SMALL_MODEL_NAME_FOR_TEST_QWEN,
@@ -37,10 +37,10 @@ from sglang.test.test_utils import (
     terminate_and_kill_process_tree,
 )
 
-register_xpu_ci(est_time=120, suite="extra-test-1-gpu-xpu")
+register_xpu_ci(est_time=110, suite="nightly-kernel-main-test-1-gpu-xpu", nightly=True)
 
 
-def _write_tiny_mla_model(model_dir):
+def write_tiny_mla_model(model_dir):
     """Save a random 2-layer DeepseekV3 with the real MLA dims to model_dir.
 
     Built locally so the test needs no private or third-party HF repo;
@@ -85,53 +85,49 @@ def _write_tiny_mla_model(model_dir):
     model.save_pretrained(model_dir)
 
 
-_model_dir = None
+class MlaKernelMixin:
+    """One MLA HiCache server per test class, plus the scenario it runs.
 
-
-def setUpModule():
-    """Build the checkpoint once; both server classes load the same weights."""
-    global _model_dir
-    if not XPU_AVAILABLE:
-        return
-    _model_dir = tempfile.mkdtemp(prefix="hc_xpu_mla_model_")
-    try:
-        _write_tiny_mla_model(_model_dir)
-    except BaseException:
-        # tearDownModule does not run when setUpModule raises.
-        shutil.rmtree(_model_dir, ignore_errors=True)
-        _model_dir = None
-        raise
-
-
-def tearDownModule():
-    if _model_dir is not None:
-        shutil.rmtree(_model_dir, ignore_errors=True)
-
-
-class _MlaKernelServer(CustomTestCase):
-    """One MLA HiCache server with a host tier only, plus the scenario it runs."""
+    NIXL-POSIX storage backs the host tier when it can run here. Otherwise, outside
+    CI or on a CI image that predates the L3 build, the server is host-only and the
+    L1<->L2 kernels are still covered.
+    """
 
     model = None
     io_backend = None
     mem_layout = None
     process = None
+    tmp_dir = None
+    storage_skip_reason = None
 
     @classmethod
     def setUpClass(cls):
-        if cls is _MlaKernelServer:
-            raise unittest.SkipTest(
-                "abstract base; concrete subclasses set io_backend and mem_layout"
-            )
         cls.base_url = resolve_base_url()
-        cls.model = _model_dir
+        cls.tmp_dir = tempfile.mkdtemp(
+            prefix=f"hc_xpu_mla_{cls.io_backend}_{cls.mem_layout}_"
+        )
+        cls.model = os.path.join(cls.tmp_dir, "model")
+        write_tiny_mla_model(cls.model)
+        cls.storage_dir = os.path.join(cls.tmp_dir, "storage")
+        os.makedirs(cls.storage_dir, exist_ok=True)
+        cls.storage_skip_reason = nixl_posix_unavailable_reason()
+        storage_args = []
+        env_extra = None
+        if cls.storage_skip_reason is None:
+            storage_args = [
+                "--hicache-storage-backend",
+                "nixl",
+                "--hicache-storage-backend-extra-config",
+                nixl_posix_config(),
+            ]
+            env_extra = {"SGLANG_HICACHE_NIXL_BACKEND_STORAGE_DIR": cls.storage_dir}
         cls.process = launch_server(
             cls.model,
             cls.base_url,
             [
                 "--tp",
                 1,
-                "--attention-backend",
-                "triton",
+                *DETERMINISTIC_DECODE_ARGS,
                 "--enable-hierarchical-cache",
                 # The device KV pool is (mem-fraction x device mem), so 0.1
                 # keeps the host pin under ~3 GB on a 22 GB Arc and leaves the
@@ -148,22 +144,26 @@ class _MlaKernelServer(CustomTestCase):
                 cls.io_backend,
                 "--hicache-mem-layout",
                 cls.mem_layout,
+                *storage_args,
                 "--enable-cache-report",
                 "--enable-metrics",
             ],
+            env_extra=env_extra,
         )
 
     @classmethod
     def tearDownClass(cls):
         if cls.process is not None:
             terminate_and_kill_process_tree(cls.process)
+        if cls.tmp_dir is not None:
+            shutil.rmtree(cls.tmp_dir, ignore_errors=True)
 
     def test_offload_reload_round_trip(self):
-        """Evict a long prefix to the host tier, reload it, and compare greedily.
+        """Evict a long prefix to host/storage, reload it, and compare greedily.
 
-        One method rather than several: the cached-token assertions are only
-        meaningful after the eviction has run, and unittest orders methods
-        alphabetically, not causally.
+        One method rather than several: the storage-file and cached-token
+        assertions are only meaningful after the eviction has run, and unittest
+        orders methods alphabetically, not causally.
         """
         # 444 + 8 x 128 tokens overflow the 1024-token device pool, forcing a reload.
         prefix = "The history of computing is a long and fascinating story. " * 40
@@ -224,25 +224,23 @@ class _MlaKernelServer(CustomTestCase):
             out2,
             out1,
             f"{tag} reloaded continuation diverged after {spl} chars "
-            f"(first={out1!r} reloaded={out2!r}) -> the host round trip "
+            f"(first={out1!r} reloaded={out2!r}) -> host/storage round trip "
             f"corrupted the KV",
         )
+        if self.storage_skip_reason is None:
+            self.assertGreater(
+                wait_storage_settled(self.storage_dir),
+                0,
+                f"{tag} no NIXL storage files written -> host<->storage tier idle",
+            )
 
 
 @unittest.skipUnless(XPU_AVAILABLE, "Intel XPU not available")
-class TestMlaKernelLayerFirst(_MlaKernelServer):
+class TestMlaKernelLayerFirst(MlaKernelMixin, CustomTestCase):
     """kernel/layer_first: transfer_kv_per_layer_mla / transfer_kv_all_layer_mla."""
 
     io_backend = "kernel"
     mem_layout = "layer_first"
-
-
-@unittest.skipUnless(XPU_AVAILABLE, "Intel XPU not available")
-class TestMlaKernelPageFirst(_MlaKernelServer):
-    """kernel/page_first: transfer_kv_per_layer_mla_pf_lf / *_all_layer_mla_lf_pf."""
-
-    io_backend = "kernel"
-    mem_layout = "page_first"
 
 
 if __name__ == "__main__":
