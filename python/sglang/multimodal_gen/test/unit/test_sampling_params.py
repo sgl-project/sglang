@@ -718,6 +718,8 @@ _KEEP_16 = {
     "below_multiple": (16, 992, True),
     "float": (992.0, 512, True),
 }
+# MOSS-Image and Ideogram 4 leave a non-int size to request validation.
+_KEEP_16_INT_ONLY = {**_KEEP_16, "float": (1000.0, 520, False)}
 
 
 def _size_alignment_models():
@@ -728,7 +730,15 @@ def _size_alignment_models():
     from sglang.multimodal_gen.configs.pipeline_configs.diffusers_generic import (
         DiffusersGenericPipelineConfig,
     )
+    from sglang.multimodal_gen.configs.pipeline_configs.ideogram import (
+        Ideogram4DistilledPipelineConfig,
+        Ideogram4PipelineConfig,
+    )
     from sglang.multimodal_gen.configs.sample.anima import AnimaSamplingParams
+    from sglang.multimodal_gen.configs.sample.ideogram import (
+        Ideogram4FastSamplingParams,
+        Ideogram4SamplingParams,
+    )
 
     diffusers = DiffusersGenericPipelineConfig()
 
@@ -746,6 +756,31 @@ def _size_alignment_models():
             both(_KEEP_16),
         ),
         ("anima-diffusers", "Anima", 16, AnimaSamplingParams, diffusers, unchanged),
+        (
+            "ideogram4",
+            "Ideogram 4",
+            16,
+            Ideogram4SamplingParams,
+            Ideogram4PipelineConfig(),
+            both(_KEEP_16_INT_ONLY),
+        ),
+        # The distilled pipelines subclass the config and keep its patch grid.
+        (
+            "ideogram4-fast-distilled",
+            "Ideogram 4",
+            16,
+            Ideogram4FastSamplingParams,
+            Ideogram4DistilledPipelineConfig(),
+            both(_KEEP_16_INT_ONLY),
+        ),
+        (
+            "ideogram4-diffusers",
+            "Ideogram 4",
+            16,
+            Ideogram4SamplingParams,
+            diffusers,
+            unchanged,
+        ),
     ]
 
 
@@ -788,14 +823,17 @@ class TestRequestSizeAlignment(unittest.TestCase):
     def test_request_size_alignment(self):
         capture = _WarningCapture()
         # An earlier ServerArgs leaves the root level at its log_level, so set the
-        # emitting logger's own level instead of inheriting it.
-        emitter = logging.getLogger(
-            "sglang.multimodal_gen.configs.sample.sampling_params"
-        )
-        self.addCleanup(emitter.setLevel, emitter.level)
-        emitter.setLevel(logging.WARNING)
-        emitter.addHandler(capture)
-        self.addCleanup(emitter.removeHandler, capture)
+        # emitting loggers' own level instead of inheriting it. Models not yet on
+        # the shared hook still warn from their own module.
+        for name in (
+            "sglang.multimodal_gen.configs.sample.sampling_params",
+            "sglang.multimodal_gen.configs.sample.ideogram",
+        ):
+            emitter = logging.getLogger(name)
+            self.addCleanup(emitter.setLevel, emitter.level)
+            emitter.setLevel(logging.WARNING)
+            emitter.addHandler(capture)
+            self.addCleanup(emitter.removeHandler, capture)
         for (
             row_id,
             label,
