@@ -63,6 +63,9 @@ class ModelContext:
         # estimate, and what the layers pinned so far (layers of other formats can be larger).
         self.fits_bytes: Optional[int] = None
         self.pinned_bytes = 0
+        # Every expert fits in host memory only without the input embedding: it stays on the
+        # GPU (host_embedding.py).
+        self.embedding_stays = False
         self.token_routed = 0  # leading layers that keep every expert in host memory
         self.space_checked = False
         self.device_state = None
@@ -85,7 +88,10 @@ def host_memory_budget_bytes(need_bytes: int) -> Optional[int]:
     """Pinned host memory for all expert stores, which need ``need_bytes`` to hold every
     expert: ``--paged-experts-host-memory-gb``; unset, None (every expert pinned, as without
     the disk tier) while they fit what is available now within the container's memory limit,
-    else that less the reserve HiCache also leaves."""
+    else that less the reserve HiCache also leaves. The input embedding's pinned table comes
+    out of the same budget, unless every expert fits only without it: then it stays on the GPU
+    (``host_embedding``) rather than send experts to disk."""
+    from sglang.srt.layers.moe.paged_experts.host_embedding import planned_bytes
     from sglang.srt.mem_cache.pool_host.base import (
         HICACHE_HOST_MEMORY_RESERVE_BYTES,
         host_memory_budget_plain_hugetlb,
@@ -93,21 +99,30 @@ def host_memory_budget_bytes(need_bytes: int) -> Optional[int]:
     from sglang.srt.mem_cache.storage.mmap.mmap_allocator import HUGEPAGE_MODE_OFF
     from sglang.srt.runtime_context import get_exec
 
+    table = planned_bytes()
     gb = get_exec().moe.paged_experts_host_memory_gb
     if gb is not None:
-        return int(gb * _GIB)
-    try:
-        # Plain RAM: pinned host rows are not hugetlb pages.
-        budget, _ = host_memory_budget_plain_hugetlb(
-            auto_size=True, page_size_and_mode=(0, HUGEPAGE_MODE_OFF)
-        )
-    except (RuntimeError, ValueError, KeyError) as e:
-        raise RuntimeError(
-            "Paged experts: cannot read the container's memory limit to size the host "
-            "budget for the disk tier; set --paged-experts-host-memory-gb"
-        ) from e
-    if need_bytes <= budget + HICACHE_HOST_MEMORY_RESERVE_BYTES:
-        current_model().fits_bytes = budget + HICACHE_HOST_MEMORY_RESERVE_BYTES
+        budget, slack = int(gb * _GIB), 0
+    else:
+        try:
+            # Plain RAM: pinned host rows are not hugetlb pages.
+            budget, _ = host_memory_budget_plain_hugetlb(
+                auto_size=True, page_size_and_mode=(0, HUGEPAGE_MODE_OFF)
+            )
+        except (RuntimeError, ValueError, KeyError) as e:
+            raise RuntimeError(
+                "Paged experts: cannot read the container's memory limit to size the host "
+                "budget for the disk tier; set --paged-experts-host-memory-gb"
+            ) from e
+        slack = HICACHE_HOST_MEMORY_RESERVE_BYTES
+    if table and budget - table + slack < need_bytes <= budget + slack:
+        current_model().embedding_stays = True
+        table = 0
+    budget -= table
+    if gb is not None:
+        return max(0, budget)
+    if need_bytes <= budget + slack:
+        current_model().fits_bytes = budget + slack
         return None
     return max(0, budget)
 

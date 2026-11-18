@@ -1510,6 +1510,13 @@ class ModelRunner:
 
         if not self.is_draft_worker:
             get_offloader().post_init()
+        if get_exec().moe.enable_paged_experts and not self.is_draft_worker:
+            # Before the KV cache and the expert slots are sized: they get the table's VRAM.
+            from sglang.srt.layers.moe.paged_experts.host_embedding import (
+                move_input_embeddings_to_host,
+            )
+
+            move_input_embeddings_to_host(self.model)
 
         self.maybe_precompile_model_kernels_after_loading()
         install_monokernel_forward(

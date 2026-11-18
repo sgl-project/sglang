@@ -1192,7 +1192,8 @@ class ExecMoe(msgspec.Struct):
     ] = False
     paged_experts_host_memory_gb: A[
         Optional[float],
-        "Pinned host memory (GiB) for the experts of all MoE layers with --enable-paged-experts. "
+        "Pinned host memory (GiB) for the experts of all MoE layers with --enable-paged-experts "
+        "(and the input embedding, which Paged Experts reads from pinned host memory). "
         "When not every expert fits, each layer keeps only some experts in pinned memory and "
         "reads the others from its file under $SGLANG_CACHE_DIR/paged_experts, which needs "
         "--paged-experts-enable-disk. Unset: every expert is pinned; with "
