@@ -1317,7 +1317,6 @@ class KDAAttnBackend(MambaAttnBackendBase):
             _kcp_step_prep,
             conv_halo_size,
             flash_state_to_merge,
-            kcp_track_conv_windows,
             plan_for_forward_batch,
             run_local_kcp_conv,
             run_zigzag_kcp_from_plan,
@@ -1341,47 +1340,6 @@ class KDAAttnBackend(MambaAttnBackendBase):
         mixed_qkv = mixed_qkv[:local_tokens]
         a = a[:, :local_tokens] if a.ndim >= 2 else a[:local_tokens]
         b = b[:, :local_tokens] if b.ndim >= 2 else b[:local_tokens]
-
-        # Triton pack/AG tails + windows + one batched causal_conv1d.
-        # ``conv_windows`` reads prefix halo from ``conv_states[slots]`` when
-        # ``layout.prefill_has_initial_state`` is set, then writes finals back.
-        qkv = run_local_kcp_conv(
-            plan,
-            mixed_qkv,
-            layer.conv_weights,
-            layer.bias,
-            conv_states,
-            cache_indices,
-        )
-        slots = cache_indices.reshape(-1)[: layout.num_prefill_reqs]
-
-        q, k, v = qkv.split([layer.q_dim, layer.k_dim, layer.v_dim], dim=-1)
-        q = q.unflatten(-1, (-1, layer.head_q_dim)).unsqueeze(0)
-        k = k.unflatten(-1, (-1, layer.head_k_dim)).unsqueeze(0)
-        v = v.unflatten(-1, (-1, layer.head_v_dim)).unsqueeze(0)
-
-        if a.ndim == 3:
-            a = a.unflatten(-1, (-1, layer.head_k_dim))
-        if a.ndim == 2:
-            a = a.unsqueeze(0)
-        if b.ndim == 2:
-            b = b.unsqueeze(0)
-
-        scale = layer.head_k_dim**-0.5
-        g = a
-        lb = getattr(layer, "lower_bound", None)
-        if lb is not None and not isinstance(lb, float):
-            lb = float(lb)
-
-        # Seed merge from live recurrent cache for radix/prefix hits.
-        # Pool temporal is Flash layout [H, V, K]; merge API wants [H, K, V].
-        s_base = None
-        has_init = layout.prefill_has_initial_state
-        if _kcp_step_prep(plan, None, mixed_qkv.device).has_init_any:
-            s_flash = ssm_states[slots].to(dtype=torch.float32)
-            mask = has_init.reshape(-1, *([1] * (s_flash.ndim - 1)))
-            s_flash = torch.where(mask, s_flash, torch.zeros_like(s_flash))
-            s_base = flash_state_to_merge(s_flash)
 
         fm = self.forward_metadata
         track_aligned_lens = None
@@ -1413,6 +1371,73 @@ class KDAAttnBackend(MambaAttnBackendBase):
                     )
                 forward_batch._kcp_track_aligned_lens = aligned
             track_aligned_lens = [int(x) for x in aligned.tolist()]
+
+        # Track conv windows ride the same tails all-gather as the main conv
+        # (no extra collective): per-rank appended rows + owner reassembly,
+        # built once per step.
+        track_meta = None
+        if (
+            needs_mid_h
+            and fm.track_ssm_h_dst is not None
+            and fm.track_ssm_h_dst.numel() > 0
+        ):
+            from sglang.srt.layers.cp.kda_kcp import build_track_conv_meta
+
+            track_meta = getattr(forward_batch, "_kcp_track_conv_meta", None)
+            if track_meta is None:
+                batch_src = [int(x) for x in fm.track_ssm_h_batch_src.tolist()]
+                track_meta = build_track_conv_meta(
+                    plan,
+                    track_aligned_lens,
+                    batch_src,
+                    mamba_cache_params.conv[0],
+                    fm.track_ssm_h_dst,
+                    cache_indices,
+                    mixed_qkv.device,
+                )
+                forward_batch._kcp_track_conv_meta = track_meta
+
+        # Triton pack/AG tails + windows + one batched causal_conv1d.
+        # ``conv_windows`` reads prefix halo from ``conv_states[slots]`` when
+        # ``layout.prefill_has_initial_state`` is set, then writes finals back.
+        qkv = run_local_kcp_conv(
+            plan,
+            mixed_qkv,
+            layer.conv_weights,
+            layer.bias,
+            conv_states,
+            cache_indices,
+            track_meta=track_meta,
+        )
+        slots = cache_indices.reshape(-1)[: layout.num_prefill_reqs]
+
+        q, k, v = qkv.split([layer.q_dim, layer.k_dim, layer.v_dim], dim=-1)
+        q = q.unflatten(-1, (-1, layer.head_q_dim)).unsqueeze(0)
+        k = k.unflatten(-1, (-1, layer.head_k_dim)).unsqueeze(0)
+        v = v.unflatten(-1, (-1, layer.head_v_dim)).unsqueeze(0)
+
+        if a.ndim == 3:
+            a = a.unflatten(-1, (-1, layer.head_k_dim))
+        if a.ndim == 2:
+            a = a.unsqueeze(0)
+        if b.ndim == 2:
+            b = b.unsqueeze(0)
+
+        scale = layer.head_k_dim**-0.5
+        g = a
+        lb = getattr(layer, "lower_bound", None)
+        if lb is not None and not isinstance(lb, float):
+            lb = float(lb)
+
+        # Seed merge from live recurrent cache for radix/prefix hits.
+        # Pool temporal is Flash layout [H, V, K]; merge API wants [H, K, V].
+        s_base = None
+        has_init = layout.prefill_has_initial_state
+        if _kcp_step_prep(plan, None, mixed_qkv.device).has_init_any:
+            s_flash = ssm_states[slots].to(dtype=torch.float32)
+            mask = has_init.reshape(-1, *([1] * (s_flash.ndim - 1)))
+            s_flash = torch.where(mask, s_flash, torch.zeros_like(s_flash))
+            s_base = flash_state_to_merge(s_flash)
 
         core, final_states, mid_states = run_zigzag_kcp_from_plan(
             q,
@@ -1447,30 +1472,10 @@ class KDAAttnBackend(MambaAttnBackendBase):
                 if mid_states is None:
                     raise RuntimeError("KCP mid-track requested but mid_states is None")
                 # Non-KCP contract: h_track_buf rows follow the batch; dst uses
-                # track_ssm_h_batch_src integer index.
+                # track_ssm_h_batch_src integer index. The raw conv windows at
+                # the same boundaries were already written into conv0[dst] by
+                # run_local_kcp_conv's track pass (riding the main tails AG).
                 h_track_buf = mid_states.to(dtype=torch.float32)
-                if (
-                    fm.track_ssm_h_batch_src is not None
-                    and fm.track_ssm_h_dst is not None
-                    and fm.track_ssm_h_dst.numel() > 0
-                ):
-                    step_prep = _kcp_step_prep(
-                        plan, track_aligned_lens, mixed_qkv.device
-                    )
-                    raw_win = kcp_track_conv_windows(
-                        plan,
-                        step_prep,
-                        mixed_qkv,
-                        conv_states=conv_states,
-                        cache_indices=cache_indices,
-                    )
-                    # KDA pool conv: [slots, halo, C] after transpose back.
-                    # causal_conv1d uses [slots, C, halo]; pool storage is
-                    # conv[0] with shape matching decode (halo, C) or (C, halo).
-                    # Non-KCP writes mixed_qkv rows directly into conv[0][dst].
-                    # Mirror that: store [halo, C] into track dst rows.
-                    batch_src = fm.track_ssm_h_batch_src
-                    conv0[fm.track_ssm_h_dst] = raw_win[batch_src].to(conv0.dtype)
 
             self._track_mamba_state_extend(
                 forward_batch,

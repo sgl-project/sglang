@@ -626,7 +626,7 @@ def kcp_merge_left(
             pass
 
     s_in_all, s_final = merge_affine_segment_states_batched(
-        s_ext, m, slot_present, s_base=None
+        s_ext.float(), m.float(), slot_present, s_base=None
     )
     # Scatter initials for local segments.
     for n in range(n_req):
@@ -918,11 +918,24 @@ if _TRITON_AVAILABLE:
             )
 
 
-def gather_conv_tails(plan: KcpPlan, qkv: torch.Tensor) -> torch.Tensor:
-    """Pack local tails with Triton and AG to ``[P*N*2*halo, C]`` (vLLM layout)."""
+def gather_conv_tails(
+    plan: KcpPlan, qkv: torch.Tensor, extra_src: Optional[torch.Tensor] = None
+) -> torch.Tensor:
+    """Pack local tails with Triton and AG to ``[P*(N*2+R)*halo, C]``.
+
+    ``extra_src`` appends per-rank rows (e.g. track-window source rows owned
+    by this rank; other positions stay zero and are contributed by their
+    owners), so mid-boundary windows ride the same all-gather — no extra
+    collective.
+    """
     if not _TRITON_AVAILABLE:
         raise RuntimeError("gather_conv_tails requires triton")
-    rows = int(plan.tail_src_idx.numel())
+    tail_src = (
+        torch.cat([plan.tail_src_idx, extra_src])
+        if extra_src is not None
+        else plan.tail_src_idx
+    )
+    rows = int(tail_src.numel())
     channels = int(qkv.shape[-1])
     cp_size = get_parallel().attn_cp_size
     group = get_parallel().attn_cp_group
@@ -930,7 +943,7 @@ def gather_conv_tails(plan: KcpPlan, qkv: torch.Tensor) -> torch.Tensor:
     block = 256
     _pack_conv_tail_rows[(rows * triton.cdiv(channels, block),)](
         qkv,
-        plan.tail_src_idx,
+        tail_src,
         local,
         qkv.stride(0),
         qkv.stride(1),
@@ -950,6 +963,97 @@ def gather_conv_tails(plan: KcpPlan, qkv: torch.Tensor) -> torch.Tensor:
     parts = [torch.empty_like(flat) for _ in range(cp_size)]
     torch.distributed.all_gather(parts, flat, group=group.device_group)
     return torch.cat(parts, dim=0)
+
+
+@dataclass
+class TrackConvMeta:
+    """Appended-tail metadata for mid-boundary track conv windows.
+
+    The window at boundary T can sit anywhere inside a slot (not only in a
+    slot tail), so the main tail pack cannot cover it; instead each window
+    column is appended to the tail pack by its OWNER rank (others zero) and
+    reassembled from the gathered buffer — one shared all-gather, no extra
+    collective.
+    """
+
+    extra_src: torch.Tensor  # [R*halo] owner-local mixed_qkv row, -1 elsewhere
+    flat_idx: torch.Tensor  # [R, halo] flat row into gathered buffer, -1 = prefix
+    prefix_cols: torch.Tensor  # [R, halo] bool
+    batch_slots: torch.Tensor  # [R] live pool slot per tracked request
+    track_t: torch.Tensor  # [R] boundary T per tracked request (extend-relative)
+    dst_state: torch.Tensor  # conv pool tensor to write into (conv0)
+    dst_indices: torch.Tensor  # [R] track ping-pong dst slots
+
+
+def build_track_conv_meta(
+    plan: KcpPlan,
+    aligned_lens: Sequence[int],
+    batch_src: Sequence[int],
+    dst_state: torch.Tensor,
+    dst_indices: torch.Tensor,
+    cache_indices: torch.Tensor,
+    device: torch.device,
+) -> TrackConvMeta:
+    """Host-side per-step builder (cached by the caller on the batch)."""
+    layout = plan.layout
+    n_req = layout.num_prefill_reqs
+    halo = int(plan.halo_size)
+    world = layout.world
+    rank = layout.rank
+    slot_lens_host = [
+        [int(x) for x in layout.slot_lens[n].tolist()] for n in range(n_req)
+    ]
+
+    R = len(batch_src)
+    extra_src = torch.full((R * halo,), -1, dtype=torch.int64)
+    flat_idx = torch.full((R, halo), -1, dtype=torch.int64)
+    prefix_cols = torch.zeros((R, halo), dtype=torch.bool)
+    main_rows = n_req * 2 * halo  # main tails rows per rank
+    rows_total = main_rows + R * halo
+
+    for ri, b in enumerate(batch_src):
+        lens_b = slot_lens_host[b]
+        lens_b = slot_lens_host[b]
+        T = int(aligned_lens[b])
+        for col in range(halo):
+            p = T - halo + col
+            if p < 0:
+                prefix_cols[ri, col] = True
+                continue
+            # slot containing p (extend-relative coordinates)
+            cum = 0
+            slot = -1
+            for s, ln in enumerate(lens_b):
+                if ln <= 0:
+                    continue
+                if p < cum + ln:
+                    slot = s
+                    break
+                cum += ln
+            if slot < 0:
+                continue
+            owner = _slot_owner(slot, world)
+            # Appended rows are identical in every rank's pack layout, so the
+            # gathered row is always the OWNER's contribution.
+            flat_idx[ri, col] = owner * rows_total + main_rows + ri * halo + col
+            if owner == rank:
+                local = _local_row_for_chrono(layout, b, p)
+                if local is not None:
+                    extra_src[ri * halo + col] = int(local)
+
+    return TrackConvMeta(
+        extra_src=extra_src.to(device=device),
+        flat_idx=flat_idx.to(device=device),
+        prefix_cols=prefix_cols.to(device=device),
+        batch_slots=cache_indices.reshape(-1)[
+            torch.as_tensor(list(batch_src), dtype=torch.long)
+        ].to(device=device),
+        track_t=torch.as_tensor(
+            [int(aligned_lens[b]) for b in batch_src], dtype=torch.int64
+        ).to(device=device),
+        dst_state=dst_state,
+        dst_indices=dst_indices.to(device=device),
+    )
 
 
 def conv_windows(
@@ -1011,18 +1115,27 @@ def run_local_kcp_conv(
     conv_bias: Optional[torch.Tensor],
     conv_states: torch.Tensor,
     cache_indices: torch.Tensor,
+    *,
+    track_meta: Optional[TrackConvMeta] = None,
 ) -> torch.Tensor:
     """One batched short-conv over local zigzag segments (vLLM ``_forward_kcp``).
 
     Packs and all-gathers tails, builds initial windows, runs ``causal_conv1d_fn`` once
     over ``scan_cu_seqlens``, then publishes request-final windows into
     ``conv_states[cache_indices]``.
+
+    When ``track_meta`` is set, the same gathered tails also reassemble the
+    mid-boundary track windows (appended rows from every owner) and write
+    them into ``track_meta.dst_state[track_meta.dst_indices]`` — no extra
+    collective.
     """
     from sglang.kernels.ops.mamba.causal_conv1d_triton import causal_conv1d_fn
 
     layout = plan.layout
     slots = cache_indices.reshape(-1)[: layout.num_prefill_reqs]
-    tails = gather_conv_tails(plan, mixed_qkv)
+    tails = gather_conv_tails(
+        plan, mixed_qkv, extra_src=None if track_meta is None else track_meta.extra_src
+    )
     windows = conv_windows(plan, tails, conv_states, slots, final=False)
     if layout.num_segments == 0:
         conv_windows(plan, tails, conv_states, slots, final=True)
@@ -1043,6 +1156,25 @@ def run_local_kcp_conv(
         seq_lens_cpu=seq_lens_cpu,
     ).transpose(0, 1)
     conv_windows(plan, tails, conv_states, slots, final=True)
+    if track_meta is not None and int(track_meta.dst_indices.numel()) > 0:
+        halo = int(plan.halo_size)
+        R = track_meta.flat_idx.shape[0]
+        win = mixed_qkv.new_zeros(R, halo, mixed_qkv.shape[-1])
+        valid = track_meta.flat_idx >= 0
+        if valid.any():
+            win[valid] = tails.reshape(-1, mixed_qkv.shape[-1])[
+                track_meta.flat_idx[valid]
+            ]
+        if track_meta.prefix_cols.any():
+            rows, cols = track_meta.prefix_cols.nonzero(as_tuple=True)
+            # Prefix column p = T - halo + col < 0 lives in the LIVE conv
+            # cache at column p + halo = T + col.
+            win[track_meta.prefix_cols] = track_meta.dst_state[
+                track_meta.batch_slots[rows], :, track_meta.track_t[rows] + cols
+            ].to(win.dtype)
+        track_meta.dst_state[track_meta.dst_indices] = win.to(
+            track_meta.dst_state.dtype
+        )
     return qkv
 
 
@@ -1945,9 +2077,13 @@ def merge_packed_flash_summaries(
     device = packed.device
     dtype = torch.float32
     # Physical → chronological without Python matmul / .item() in the fold.
-    chrono_packed = packed.float().index_select(
+    # Keep BF16: the Triton merge kernel converts to FP32 in registers on
+    # load, so a packed.float() here would be a wasted full-size convert
+    # (hundreds of MB alloc + copy per layer). Only the rare Python fallback
+    # path converts explicitly.
+    chrono_packed = packed.index_select(
         0, _chrono_phys_idx(cp_size, device)
-    )  # [S,N,H,V+K,K]
+    )  # [S,N,H,V+K,K] BF16
     s_t = chrono_packed[:, :, :, :d_v, :]  # [S,N,H,V,K] = S^T
     m_t = chrono_packed[:, :, :, d_v:, :]  # [S,N,H,K,K] = M^T
     # key-first: S = (S^T)^T, M = (M^T)^T, state' = S + M @ state
@@ -1961,9 +2097,11 @@ def merge_packed_flash_summaries(
             s_base_flash.to(device=device, dtype=dtype).transpose(-2, -1).contiguous()
         )
         s_in_all, s_final = merge_affine_segment_states_batched(
-            s_ext, m, slot_present, s_base=s_base
+            s_ext.float(), m.float(), slot_present, s_base=s_base
         )
-        initial = s_ext.new_zeros(max(num_segments, 1), heads, d_k, d_v)
+        initial = torch.zeros(
+            max(num_segments, 1), heads, d_k, d_v, device=device, dtype=dtype
+        )
         for n in range(n_req):
             if dump_slot is not None and dump_out_kf is not None:
                 ds = int(dump_slot[n])
