@@ -33,6 +33,7 @@ import os
 import subprocess
 import sys
 import tempfile
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -47,8 +48,11 @@ from sglang.kernels.ops.attention.dsv4.topk import (
     topk_transform_ragged_v2,
 )
 from sglang.srt.environ import envs
+from sglang.srt.layers.attention.dsa import dsa_dcp_sharded
+from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import is_hip
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
+from sglang.test.test_utils import published_topology
 
 register_cuda_ci(est_time=150, stage="base-b-kernel-unit", runner_config="1-gpu-large")
 register_amd_ci(est_time=30, stage="base-a-jit-kernel-unit", runner_config="amd")
@@ -962,6 +966,38 @@ def test_topk_v2_candidates_match_ragged(seq: int, with_row_starts: bool) -> Non
         want_bits = scores[row, start + local].view(torch.int32)
         assert torch.equal(cand[row, valid, 0], want_bits)
         assert bool((cand[row, ~valid, 0] == 0).all())
+
+
+@pytest.mark.skipif(is_hip(), reason="CUDA candidate epilogue")
+@torch.inference_mode()
+def test_ppu_bf16_logits_candidate_graph_replay() -> None:
+    """PPU BF16 paged logits must reach the FP32-only candidate kernel aligned."""
+    topk, rows, width, world, rank = 2048, 2, 2051, 8, 3
+    logits = torch.empty(rows, 2064, device="cuda", dtype=torch.bfloat16)[:, :width]
+    lengths = torch.tensor([width, 0], device="cuda", dtype=torch.int32)
+    rng = torch.Generator(device="cuda").manual_seed(23)
+    # Exercise PPU dispatch with the real FP32 kernel and graph on CUDA CI.
+    with (
+        patch.object(dsa_dcp_sharded, "is_sail", return_value=True),
+        published_topology(tp_size=world, dcp_size=world),
+        get_parallel().override(attn_dcp_rank=rank),
+    ):
+        logits.normal_(generator=rng)
+        dsa_dcp_sharded._local_candidates(logits, lengths, topk)
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            candidates = dsa_dcp_sharded._local_candidates(logits, lengths, topk)
+        for _ in range(2):
+            logits.normal_(generator=rng)
+            order = torch.argsort(logits[0], descending=True, stable=True)[:topk]
+            graph.replay()
+            sorted_positions, permutation = candidates[0, :, 1].sort()
+            expected = order.sort().values
+            assert torch.equal(sorted_positions, expected * world + rank)
+            scores = candidates[0, permutation, 0].view(torch.float32)
+            assert torch.equal(scores, logits[0, expected].float())
+            assert bool((candidates[1, :, 1] == -1).all())
 
 
 def _candidate_sets(scores, seq_lens, k, dcp_size, dcp_rank, **kwargs):

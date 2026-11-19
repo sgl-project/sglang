@@ -2353,8 +2353,18 @@ class DeepseekSparseAttnBackend(
             )
             if not self.dsa_shards_index_k:
                 paged_mqa_ctx_lens_2d = capacity_ctx_lens
+            if (
+                self.dsa_shards_index_k
+                and request_indices is not None
+                and not envs.SGLANG_SAIL_BF16_INDEXER.get()
+            ):
+                # The grouped FP4 schedule is sized by query rows, and its
+                # live KV bounds must match the local page table at capture.
+                schedule_ctx_lens_2d = paged_mqa_ctx_lens_2d
+            else:
+                schedule_ctx_lens_2d = capacity_ctx_lens
             paged_mqa_schedule_metadata = self._build_paged_mqa_schedule_metadata(
-                capacity_ctx_lens, request_indices=request_indices
+                schedule_ctx_lens_2d, request_indices=request_indices
             )
         elif _IS_GFX95:
             paged_mqa_ctx_lens_2d = dsa_backend_hip.sharded_index_k_ctx_lens(
@@ -4115,6 +4125,16 @@ class DeepseekSparseAttnBackend(
             q_nope.dtype,
             q_nope.device,
         )
+        # Skip redundant concat when alt_stream already pre-packed (q_nope, q_rope)
+        # into this in-place padded buffer and passed back zero-copy views of it.
+        if (
+            q_nope.data_ptr() == out.data_ptr()
+            and q_rope.data_ptr()
+            == out.data_ptr() + self.kv_lora_rank * q_nope.element_size()
+            and q_nope.stride() == out.stride()
+            and q_rope.stride() == out.stride()
+        ):
+            return out
         concat_mla_absorb_q_general(q_nope, q_rope, out=out[:, :num_heads])
         return out
 
