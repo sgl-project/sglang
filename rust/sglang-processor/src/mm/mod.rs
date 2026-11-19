@@ -2,8 +2,10 @@
 
 mod video;
 
+use dynamo_multimodal::audio::decode::{DecodeLimits as AudioDecodeLimits, decode_wav_pcm16};
 use dynamo_multimodal::image::decode::{DecodeLimits, decode_rgb};
 use dynamo_multimodal::image::resize::Resample;
+use dynamo_multimodal::models::qwen3_asr::MAX_SAMPLES;
 use dynamo_multimodal::processor::{
     DecodedMedia, MmFamilyProcessor, Modality, NamedTensors, PositionOutput, ProcessedItem, Tensor,
     TextEncoder,
@@ -85,6 +87,30 @@ impl MmProcessor {
     /// Expand an images-only prompt; see [`Self::process_media`].
     pub fn process(&self, input_ids: &[i32], images: &[&[u8]]) -> Result<MmOutput, ProcessorError> {
         self.process_media(input_ids, images, &[], &NoText)
+    }
+
+    /// Process one PCM16 WAV through the selected shared audio family.
+    pub fn process_audio(
+        &self,
+        input_ids: &[i32],
+        bytes: &[u8],
+    ) -> Result<MmOutput, ProcessorError> {
+        let decoded = decode_wav_pcm16(
+            bytes,
+            &AudioDecodeLimits {
+                max_bytes: 1024 * 1024,
+                max_frames: MAX_SAMPLES,
+            },
+        )
+        .map_err(mm_error)?;
+        self.expand(
+            input_ids,
+            std::iter::once(Ok(MmDecoded {
+                media: decoded,
+                hash: content_hash_bytes(bytes),
+            })),
+            &NoText,
+        )
     }
 
     /// Expand a prompt and preprocess its media, as Python's `process_mm_data_async`
