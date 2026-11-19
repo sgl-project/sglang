@@ -4,7 +4,7 @@ from typing import Any, List, Optional, Union
 from fastapi import APIRouter, Body, HTTPException
 from pydantic import BaseModel, Field
 
-from sglang.multimodal_gen.registry import get_model_info, get_pipeline_class
+from sglang.multimodal_gen.registry import get_served_pipeline_class
 from sglang.multimodal_gen.runtime.entrypoints.control_requests import (
     ListLorasReq,
     MergeLoraWeightsReq,

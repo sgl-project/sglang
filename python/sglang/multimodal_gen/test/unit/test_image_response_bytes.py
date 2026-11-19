@@ -18,6 +18,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from PIL import Image
 
+from sglang.multimodal_gen.configs.post_training.rl_rollout import PRIMARY_STREAM
 from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
 from sglang.multimodal_gen.configs.task_type import DataType
 from sglang.multimodal_gen.runtime.disaggregation.transport.codec import unpack_tensors
@@ -38,6 +39,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import (
     Req,
 )
 from sglang.multimodal_gen.runtime.post_training.rl_dataclasses import (
+    RolloutStreamData,
     RolloutTrajectoryData,
 )
 
@@ -215,7 +217,11 @@ def test_dynamic_batch_split_keeps_each_requests_rollout_trajectory():
     scheduler = object.__new__(Scheduler)
     reqs = [Req(sampling_params=SamplingParams()) for _ in range(2)]
     batched_data = RolloutTrajectoryData(
-        rollout_log_probs=torch.tensor([[1.0, 1.0], [2.0, 2.0]]),
+        streams={
+            PRIMARY_STREAM: RolloutStreamData(
+                rollout_log_probs=torch.tensor([[1.0, 1.0], [2.0, 2.0]]),
+            )
+        },
     )
 
     outputs = scheduler._split_batched_output(
@@ -231,7 +237,9 @@ def test_dynamic_batch_split_keeps_each_requests_rollout_trajectory():
         True,
     ]
     assert [
-        output.rollout_trajectory_data.rollout_log_probs.flatten().tolist()
+        output.rollout_trajectory_data.streams[PRIMARY_STREAM]
+        .rollout_log_probs.flatten()
+        .tolist()
         for output in outputs
     ] == [[1.0, 1.0], [2.0, 2.0]]
 
