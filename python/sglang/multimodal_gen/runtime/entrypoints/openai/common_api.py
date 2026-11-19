@@ -4,7 +4,7 @@ from typing import Any, List, Optional, Union
 from fastapi import APIRouter, Body, HTTPException
 from pydantic import BaseModel, Field
 
-from sglang.multimodal_gen.registry import get_model_info, get_pipeline_class
+from sglang.multimodal_gen.registry import get_served_pipeline_class
 from sglang.multimodal_gen.runtime.entrypoints.control_requests import (
     ListLorasReq,
     MergeLoraWeightsReq,
@@ -59,7 +59,6 @@ def get_served_pipeline_class(server_args: ServerArgs):
         revision=getattr(server_args, "revision", None),
     )
     return model_info.pipeline_cls if model_info else None
-
 
 def _build_model_card(
     server_args: ServerArgs, served_model_name: str
