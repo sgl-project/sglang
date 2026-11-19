@@ -39,6 +39,9 @@ class TestNemotronFastDiffuser(CustomTestCase):
                 "_model_config": SimpleNamespace(quantization=None),
                 "speculative_algorithm": None,
                 "enable_two_batch_overlap": False,
+                "attention_backend": "flashinfer",
+                "prefill_attention_backend": None,
+                "decode_attention_backend": None,
                 **overrides,
             }
         )

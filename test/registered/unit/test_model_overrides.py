@@ -419,11 +419,11 @@ class _IsolatedRegistry(CustomTestCase):
 
 
 class TestNemotronLabsDiffusionDefaults(CustomTestCase):
-    def test_fa4_default_does_not_change_ar_or_other_gpus(self):
-        for is_sm100, algorithm in ((False, "NemotronFastDiffuser"), (True, None)):
-            with self.subTest(sm100=is_sm100, algorithm=algorithm):
+    def test_default_does_not_change_ar(self):
+        for is_sm100 in (False, True):
+            with self.subTest(sm100=is_sm100):
                 args = SimpleNamespace(
-                    dllm_algorithm=algorithm,
+                    dllm_algorithm=None,
                     attention_backend=None,
                     prefill_attention_backend=None,
                     decode_attention_backend=None,
@@ -2314,22 +2314,27 @@ class TestGoldenModelOverrides(_IsolatedPublish):
         )
 
     def test_nemotron_diffusion_preserves_split_attention_backends(self):
-        """Resolving a missing global backend must keep requested phase backends."""
-        for global_backend, prefill, decode, expected_global in (
-            (None, "fa4", None, "fa4"),
-            (None, None, "fa4", "fa4"),
-            (None, "flashinfer", "fa4", "fa4"),
-            (None, "fa4", "flashinfer", "fa4"),
-            (None, "flashinfer", "flashinfer", "flashinfer"),
-            ("flashinfer", "fa4", None, "flashinfer"),
+        """Phase backends must survive resolution unless denoising would ignore them."""
+        for sm100, global_backend, prefill, decode, expected_global in (
+            (True, None, "fa4", None, "fa4"),
+            (True, None, None, "fa4", "fa4"),
+            (True, None, "flashinfer", "fa4", None),
+            (True, None, "fa4", "flashinfer", None),
+            (True, None, "flashinfer", "flashinfer", "flashinfer"),
+            (True, "flashinfer", "fa4", None, "flashinfer"),
+            (False, None, "fa4", None, "flashinfer"),
+            (False, None, None, "fa4", None),
         ):
             with (
                 self.subTest(
-                    global_backend=global_backend, prefill=prefill, decode=decode
+                    sm100=sm100,
+                    global_backend=global_backend,
+                    prefill=prefill,
+                    decode=decode,
                 ),
-                override_platform(is_cuda=True, is_sm100=True),
+                override_platform(is_cuda=True, is_sm100=sm100),
             ):
-                args = self._construct(
+                construct = lambda: self._construct(
                     "NemotronLabsDiffusionModel",
                     "nemotron_labs_diffusion",
                     config_extra={"head_dim": 16},
@@ -2338,6 +2343,11 @@ class TestGoldenModelOverrides(_IsolatedPublish):
                     prefill_attention_backend=prefill,
                     decode_attention_backend=decode,
                 )
+                if expected_global is None:
+                    with self.assertRaisesRegex(ValueError, "prefill attention"):
+                        construct()
+                    continue
+                args = construct()
                 self.assertEqual(
                     self._resolved(args, "attention_backend"), expected_global
                 )

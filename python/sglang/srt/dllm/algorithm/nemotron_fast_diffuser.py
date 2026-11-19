@@ -37,6 +37,14 @@ class NemotronFastDiffuser(DllmAlgorithm):
             raise ValueError(
                 "NemotronFastDiffuser does not support speculative or two-batch overlap decoding"
             )
+        if cfg.decode_attention_backend not in (
+            None,
+            cfg.prefill_attention_backend or cfg.attention_backend,
+        ):
+            raise ValueError(
+                "NemotronFastDiffuser denoises with the prefill attention backend. "
+                "Use --attention-backend or --prefill-attention-backend to choose it"
+            )
         declare_resolution(
             server_args,
             cls.__name__,
