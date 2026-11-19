@@ -1,5 +1,3 @@
-"""Config-time attention defaults for Nemotron Labs Diffusion."""
-
 from typing import Any
 
 from sglang.srt.arg_groups.model_override_base import (

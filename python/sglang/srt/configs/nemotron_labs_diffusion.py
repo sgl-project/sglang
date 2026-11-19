@@ -1,8 +1,6 @@
 # Copyright 2026 SGLang Team
 # Copyright contributors to the vLLM project
 # Licensed under the Apache License, Version 2.0.
-"""Configuration for Nemotron Labs Diffusion checkpoints."""
-
 from transformers import PretrainedConfig
 
 
