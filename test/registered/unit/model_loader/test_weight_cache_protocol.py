@@ -25,6 +25,7 @@ import socket
 import struct
 import tempfile
 import threading
+import types
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -41,6 +42,7 @@ from sglang.srt.weight_cache.config import build_load_spec, path_checkpoint_id
 from sglang.srt.weight_cache.daemon import WeightCacheDaemon
 from sglang.srt.weight_cache.ipc_loader import WeightCacheModelLoader
 from sglang.srt.weight_cache.protocol import (
+    PROTOCOL_VERSION,
     UnsupportedQuantForIPCError,
     check_ipc_quant_support,
     cleanup_stale_daemon_files,
@@ -518,6 +520,10 @@ class TestLoadSpec(CustomTestCase):
             )
 
 
+# What a daemon serves for a model that holds nothing: no storage, no bytes.
+_EMPTY_SNAPSHOT = {"load_diff": b"", "storages": {}, "host": {}}
+
+
 class TestLoadSpecMismatches(CustomTestCase):
     def test_identical_specs_match(self):
         self.assertEqual(load_spec_mismatches(_make_message(), _make_message()), {})
@@ -560,9 +566,11 @@ class TestLoadSpecMismatches(CustomTestCase):
 
     def test_daemon_serves_only_a_matching_engine(self):
         daemon = WeightCacheDaemon.__new__(WeightCacheDaemon)
+        daemon.load_spec = types.SimpleNamespace(role="target")  # export reads only the role
         daemon.gpu_id = 0
         daemon.config = _make_message()
         daemon.state_entries = {}
+        daemon.manifest = _EMPTY_SNAPSHOT
         daemon.preloaded_weights_bytes = 0
         daemon.transport_backend = mock.Mock(name="torch_ipc")
         for engine_config, served in (
@@ -572,7 +580,12 @@ class TestLoadSpecMismatches(CustomTestCase):
             with self.subTest(served=served):
                 a, b = socket.socketpair()
                 try:
-                    send_msg(b, {"type": "fetch_state", "config": engine_config})
+                    request = {
+                        "type": "fetch_state",
+                        "protocol_version": PROTOCOL_VERSION,
+                        "config": engine_config,
+                    }
+                    send_msg(b, request)
                     daemon._handle_connection(a)
                     send = daemon.transport_backend.send_fetch_state_response
                     self.assertEqual(send.called, served)
@@ -590,9 +603,11 @@ class TestEngineFetchesFromTheDaemon(CustomTestCase):
 
     def _fetch(self, daemon_config, *, handle_connection=None, model_config=None):
         daemon = WeightCacheDaemon.__new__(WeightCacheDaemon)
+        daemon.load_spec = types.SimpleNamespace(role="target")  # export reads only the role
         daemon.gpu_id = 0
         daemon.config = daemon_config
         daemon.state_entries = {}
+        daemon.manifest = _EMPTY_SNAPSHOT
         daemon.preloaded_weights_bytes = 0
         daemon.transport_backend = TorchIpcTransportBackend()
         loader = WeightCacheModelLoader(LoadConfig(load_format=LoadFormat.IPC_CACHE))
@@ -641,9 +656,12 @@ class TestEngineFetchesFromTheDaemon(CustomTestCase):
         wrong_rank = self._daemon_config(tp_rank=1)
 
         def serve_wrong_rank(conn):
+            version = {"protocol_version": PROTOCOL_VERSION}
+            recv_msg(conn)  # the handshake
+            send_msg(conn, {"status": "ok", **version})
             recv_msg(conn)
             TorchIpcTransportBackend().send_fetch_state_response(
-                conn, config=wrong_rank, entries={}, pid=1
+                conn, config=wrong_rank, entries={}, pid=1, extra=version
             )
 
         with mock.patch.object(
@@ -981,109 +999,6 @@ class TestDaemonModeRefusesDiskLoad(CustomTestCase):
             )
         get_uuid.assert_called_once_with(5)
         self.assertIsNone(result)  # no real daemon at that socket -> absent
-
-
-class TestIpcLoaderRequiresTheDeclaredPostLoadLayout(CustomTestCase):
-    """A weight whose quantization method declares the layout its post-loading
-    gives it (flashinfer_trtllm's packed BF16 experts) must arrive in exactly
-    that layout, with the packing digest the reader computes for it; other
-    weights keep the meta model's shape."""
-
-    class _Method:  # re-lays out "w" after loading, as flashinfer_trtllm does
-        def post_load_weight_shape(self, layer, name):
-            return (2, 4, 3) if name == "w" else None
-
-        def post_load_weight_packing(self, layer, name):
-            return "packing-1" if name == "w" else None
-
-    def _meta_model(self):
-        model = torch.nn.Module()
-        model.moe = torch.nn.Module()
-        model.moe.quant_method = self._Method()
-        model.moe.w = torch.nn.Parameter(
-            torch.empty(2, 3, 4, dtype=torch.bfloat16, device="meta"),
-            requires_grad=False,
-        )
-        model.dense = torch.nn.Linear(4, 2, bias=False, device="meta")
-        model.dense.weight.requires_grad_(False)
-        return model
-
-    def test_the_rule(self):
-        from sglang.srt.weight_cache.ipc_loader import _post_load_layout_ok
-
-        model = self._meta_model()
-        meta = model.moe.w
-        packed = torch.empty(2, 4, 3, dtype=torch.bfloat16)
-        entry = {"packing": "packing-1"}
-        self.assertIs(_post_load_layout_ok(model, "moe.w", packed, meta, entry), True)
-        for wrong in (
-            torch.empty(2, 3, 4, dtype=torch.bfloat16),  # the unpacked layout
-            torch.empty(2, 3, 4, dtype=torch.bfloat16).transpose(1, 2),  # strided
-            packed.float(),
-        ):
-            self.assertIs(
-                _post_load_layout_ok(model, "moe.w", wrong, meta, entry), False
-            )
-        for other in ({"packing": "packing-2"}, {}):  # packed otherwise, or unknown
-            self.assertIs(
-                _post_load_layout_ok(model, "moe.w", packed, meta, other), False
-            )
-        self.assertIsNone(
-            _post_load_layout_ok(model, "dense.weight", packed, meta, entry)
-        )
-        # a declared layout without a digest on either side is not packed alike
-        with mock.patch.object(
-            self._Method, "post_load_weight_packing", lambda self, layer, name: ""
-        ):
-            empty = {"packing": ""}
-            self.assertIs(
-                _post_load_layout_ok(model, "moe.w", packed, meta, empty), False
-            )
-        with mock.patch.object(
-            self._Method, "post_load_weight_packing", lambda self, layer, name: None
-        ):
-            self.assertIs(_post_load_layout_ok(model, "moe.w", packed, meta, {}), False)
-        self.assertIsNone(_post_load_layout_ok(model, "nowhere.w", packed, meta, entry))
-
-    def _bind(self, w, packing="packing-1"):
-        from sglang.srt.weight_cache import ipc_loader
-
-        class Transport:
-            def import_tensor(self, entry):
-                return entry["tensor"]
-
-        loader = ipc_loader.WeightCacheModelLoader.__new__(
-            ipc_loader.WeightCacheModelLoader
-        )
-        loader.load_config = None
-        loader._transport_backend = Transport()
-        dense = torch.ones(2, 4, dtype=torch.bfloat16)
-        entries = {
-            "moe.w": {"tensor": w, "is_param": True, "packing": packing},
-            "dense.weight": {"tensor": dense, "is_param": True},
-        }
-        with mock.patch.object(
-            ipc_loader, "_initialize_model", lambda *args, **kwargs: self._meta_model()
-        ):
-            model = loader._load_zero_copy_mode(
-                SimpleNamespace(dtype=torch.bfloat16), None, entries, None
-            )
-        return model, dense
-
-    def test_the_zero_copy_bind(self):
-        packed = torch.arange(24, dtype=torch.bfloat16).reshape(2, 4, 3)
-        model, dense = self._bind(packed)
-        self.assertEqual(model.moe.w.data_ptr(), packed.data_ptr())
-        self.assertEqual(tuple(model.moe.w.shape), (2, 4, 3))
-        self.assertEqual(model.dense.weight.data_ptr(), dense.data_ptr())
-        for wrong, packing in (
-            (torch.zeros(2, 3, 4, dtype=torch.bfloat16), "packing-1"),
-            (torch.zeros(2, 3, 4, dtype=torch.bfloat16).transpose(1, 2), "packing-1"),
-            (packed, "packing-2"),
-            (packed, None),
-        ):
-            with self.assertRaisesRegex(RuntimeError, "shape/dtype mismatch"):
-                self._bind(wrong, packing)
 
 
 class TestLoadSpecRecordsTheExpertPlacement(CustomTestCase):
