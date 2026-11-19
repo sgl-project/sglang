@@ -99,6 +99,25 @@ class TestNemotronFastDiffuser(CustomTestCase):
             error = NemotronFastDiffuser.validate_request(request)
             self.assertEqual(error is not None, hidden_states)
 
+    def test_mask_predictions_still_resolve_the_block(self):
+        algorithm = NemotronFastDiffuser(
+            DllmConfig(
+                algorithm="NemotronFastDiffuser",
+                algorithm_config={},
+                block_size=4,
+                mask_id=3,
+                max_running_requests=1,
+                first_done_first_out_mode=True,
+                requires_separate_context_encoding=True,
+            )
+        )
+        batch = SimpleNamespace(input_ids=torch.tensor([0, 3, 3, 3]))
+        logits = torch.tensor([[0.0, 1.0, 0.0, 5.0]]).repeat(4, 1)
+        for _ in range(3):
+            done = algorithm.step(batch, logits, [{}])
+        self.assertEqual(done, [True])
+        self.assertEqual(batch.input_ids.tolist(), [0, 1, 1, 1])
+
     def test_context_seeds_survive_scheduler_handoff_and_batched_denoising(self):
         algorithm = NemotronFastDiffuser(
             DllmConfig(

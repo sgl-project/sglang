@@ -100,7 +100,7 @@ class NemotronFastDiffuser(DllmAlgorithm):
         if not forward_batch.forward_mode.is_dllm_extend():
             out = model_runner.forward(forward_batch, pp_proxy_tensors=None)
             seeds = out.logits_output.next_token_logits.argmax(dim=-1)
-            states = [{"seed": seed, "started": False, "steps": 0} for seed in seeds]
+            states = [{"seed": seed, "started": False} for seed in seeds]
             return out.logits_output, [], None, states, out.can_run_graph
         if algo_states is None or any(state is None for state in algo_states):
             raise RuntimeError(
@@ -123,24 +123,17 @@ class NemotronFastDiffuser(DllmAlgorithm):
     def step(self, forward_batch, full_logits, states):
         blocks = forward_batch.input_ids.view(-1, self.block_size)
         logits = full_logits.view(-1, self.block_size, full_logits.shape[-1])
-        predictions = logits.argmax(dim=-1)
-        confidence = (
-            logits.softmax(dim=-1).gather(-1, predictions.unsqueeze(-1)).squeeze(-1)
-        )
+        probabilities = logits.softmax(dim=-1)
+        # Committing the mask token would leave its slot masked indefinitely.
+        probabilities[..., self.mask_id] = 0
+        confidence, predictions = probabilities.max(dim=-1)
         masked = blocks == self.mask_id
         confidence = confidence.masked_fill(~masked, -torch.inf)
         best = confidence.argmax(dim=-1, keepdim=True)
         commit = masked & (confidence >= self.threshold)
         commit.scatter_(1, best, masked.gather(1, best))
         blocks.copy_(torch.where(commit, predictions, blocks))
-        done = (blocks != self.mask_id).all(dim=-1).tolist()
-        for index, state in enumerate(states):
-            state["steps"] += 1
-            if not done[index] and state["steps"] >= self.block_size:
-                raise RuntimeError(
-                    "NemotronFastDiffuser could not resolve its mask tokens"
-                )
-        return done
+        return (blocks != self.mask_id).all(dim=-1).tolist()
 
 
 Algorithm = NemotronFastDiffuser
