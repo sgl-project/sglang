@@ -7,6 +7,8 @@ from typing import Optional, Tuple
 
 import torch
 
+from sglang.srt.layers.moe.utils import has_per_rank_fused_shared_slots
+from sglang.srt.runtime_context import get_model
 from sglang.srt.utils.aiter import use_aiter
 
 _use_aiter = use_aiter()
@@ -22,8 +24,8 @@ if _use_aiter:
 
 def router_max_tokens(gate, config, is_hash_moe: bool) -> int:
     """Rows up to which the split-K router serves gate (a MoEGate), -1 when it never does:
-    V4.1 and single-group sigmoid routing (GLM-5.3-Flash), whose Triton router sums the
-    partials; DSv4 keeps aiter's router GEMM and gate."""
+    V4.1 and single-group sigmoid routing with a fused shared expert slot (GLM-5.3-Flash),
+    whose Triton router sums the partials; DSv4 keeps aiter's router GEMM and gate."""
     if (
         _use_aiter
         and not gate.is_deepseek_v4
@@ -33,6 +35,10 @@ def router_max_tokens(gate, config, is_hash_moe: bool) -> int:
         and (getattr(config, "n_group", None) or 1) == 1
         and (getattr(config, "topk_group", None) or 1) == 1
     ):
+        # without a global shared slot the partials would only be reduced back to logits
+        num_shared_slots = get_model().shared_experts.num_shared_topk_slots
+        if num_shared_slots == 0 or has_per_rank_fused_shared_slots(num_shared_slots):
+            return -1
         if (
             rocm_gemv_split_k_max_tokens(
                 n=config.n_routed_experts,
