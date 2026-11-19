@@ -722,6 +722,14 @@ class Envs:
     # topk<=1 even when prefill/target verify keep their default kernels; set 0
     # for the CK fallback. Target verify still requires SGLANG_USE_AITER_UNIFIED_ATTN.
     SGLANG_AITER_UNIFIED_DRAFT_EXTEND = EnvBool(True)
+    # Attention (aiter, ROCm): which kernel serves a plain extend (prefill) when
+    # SGLANG_USE_AITER_UNIFIED_ATTN is on. "auto" (default) picks the kernel the
+    # layer's shape requires: CK mha_batch_prefill for head dim <= 256, Triton
+    # unified_attention where CK cannot run (head dim > 256) or where a sliding
+    # window KV pool already forces unified on. "1" keeps the old behaviour of
+    # routing every extend to unified_attention, for deployments that want
+    # prefill and decode on the same kernel (e.g. logprob consistency).
+    SGLANG_AITER_UNIFIED_EXTEND = EnvStr("auto")
     # Use ASM prefill for gfx950 HD128 FP8 KV, including cached prefixes.
     SGLANG_AITER_ASM_PREFILL_HD128 = EnvBool(True)
     # Attention (aiter, ROCm): hand chunked prefill the page-level KV view so

@@ -957,6 +957,26 @@ class AiterAttnBackend(AttentionBackend):
             self.use_triton_unified_attention = get_bool_env_var(
                 "SGLANG_USE_AITER_UNIFIED_ATTN"
             )
+        # How a plain extend (prefill) picks its kernel, once unified attention is
+        # on at all. "auto" derives it from the layer shape (see forward_extend);
+        # "1" keeps every extend on unified_attention, which some deployments want
+        # so prefill and decode share one kernel. gfx1250 stays on unified even
+        # under "auto": CK's paged batch_prefill is not verified there, and the
+        # unified extend is the path that arch is qualified with.
+        _extend_mode = envs.SGLANG_AITER_UNIFIED_EXTEND.get().strip()
+        if _extend_mode not in ("auto", "1", "0"):
+            raise ValueError(
+                "SGLANG_AITER_UNIFIED_EXTEND must be one of 'auto', '1', '0', "
+                f"got {_extend_mode!r}"
+            )
+        # "auto" derives the prefill kernel from the layer shape; "1" restores the
+        # pre-PR behaviour of routing every extend to unified_attention. "0" also
+        # keeps unified for extend (there is no third prefill kernel, and turning
+        # unified off entirely is SGLANG_USE_AITER_UNIFIED_ATTN's job), so it reads
+        # as "do not let this PR change the extend kernel" -- a synonym for "1".
+        # gfx1250 additionally pins to unified under "auto": CK's paged
+        # batch_prefill is not qualified on that arch.
+        self.unified_extend_always = _extend_mode != "auto" or (is_gfx1250_supported())
         # Deterministic mode allows aiter decode only for the paged_attention_ragged
         # path and aiter prefill only for the batch prefill path; the unified-attention
         # and 5D-pool kernels are not verified batch-invariant.
@@ -3600,7 +3620,8 @@ class AiterAttnBackend(AttentionBackend):
                 # with unified on, a layer whose head dim is <= 256 still falls
                 # through to CK (see forward_extend), and for page-64 4D LINEAR
                 # fp8 hd256 there is no CK arm at all -- that branch raises
-                # instead of falling back, so it must have this view.
+                # instead of falling back, so it must have this view. When every
+                # extend is pinned to unified there is no CK extend to serve.
                 paged_kv_view = None
                 if (
                     envs.SGLANG_AITER_PAGED_PREFILL_ASM.get()
@@ -3609,6 +3630,7 @@ class AiterAttnBackend(AttentionBackend):
                     and not self.kv_cache_is_vectorized_5d
                     and not self.use_sliding_window_kv_pool
                     and not getattr(self, "_muse_ck_block_prefill", False)
+                    and not getattr(self, "unified_extend_always", False)
                 ):
                     paged_kv_view = _build_paged_kv_view(
                         self.indices_updater_prefill.kv_indices,
@@ -5703,10 +5725,13 @@ class AiterAttnBackend(AttentionBackend):
                 self.use_triton_unified_attention
                 and not forward_batch.forward_mode.is_draft_extend_v2()
                 and (
+                    # SGLANG_AITER_UNIFIED_EXTEND=1 (and gfx1250 under "auto",
+                    # see __init__): keep every extend on unified_attention.
+                    self.unified_extend_always
                     # A sliding-window KV pool forces unified attention on (see
                     # __init__): those models keep it for extend, which also
                     # serves their dedicated extend kernels.
-                    self.use_sliding_window_kv_pool
+                    or self.use_sliding_window_kv_pool
                     # unified_attention has no head_dim cap; route extend through
                     # it only where CK cannot run (Gemma-4's 512-wide
                     # full-attention layers hit the CK `head dimension at most
