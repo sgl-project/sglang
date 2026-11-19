@@ -4771,12 +4771,16 @@ class DeepseekV4AttnBackend(
                 else:
                     flash_mla_with_kvcache = self._flash_mla_with_kvcache
 
-                if is_cuda() and self.is_dsv41 and (
-                    not self._swa_interleaved
-                    or _flashmla_v41_splits_kv(
-                        swa_page_indices,
-                        extra_indices,
-                        self._flashmla_split_kv_min_topk,
+                if (
+                    is_cuda()
+                    and self.is_dsv41
+                    and (
+                        not self._swa_interleaved
+                        or _flashmla_v41_splits_kv(
+                            swa_page_indices,
+                            extra_indices,
+                            self._flashmla_split_kv_min_topk,
+                        )
                     )
                 ):
                     _maybe_precompute_flashmla_sched_meta(

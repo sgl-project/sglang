@@ -1077,6 +1077,59 @@ def resolve_mxfp8_dense_gemm_backend() -> Mxfp8DenseGemmBackend:
     return Mxfp8DenseGemmBackend.UNSUPPORTED
 
 
+XPU_MXFP8_GROUP_SIZE = 32
+
+
+def _xpu_mxfp8_quantize_torch(x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Pure-torch twin of the sgl-kernel quantizer: scale ``2**ceil(log2(amax / 448))``."""
+    m, k = x.shape
+    fp8_info = torch.finfo(torch.float8_e4m3fn)
+    xf = x.to(torch.float32).view(m, k // XPU_MXFP8_GROUP_SIZE, XPU_MXFP8_GROUP_SIZE)
+    amax = xf.abs().amax(dim=-1).clamp_min(1e-10)
+    exp = torch.ceil(torch.log2(amax / fp8_info.max)).clamp(-127, 127)
+    q = (
+        torch.clamp(xf / torch.exp2(exp).unsqueeze(-1), fp8_info.min, fp8_info.max)
+        .to(torch.float8_e4m3fn)
+        .view(m, k)
+    )
+    scale = (exp.to(torch.int32) + 127).to(torch.uint8).view(torch.float8_e8m0fnu)
+    return q, scale
+
+
+def xpu_mxfp8_quantize(x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+    """MXFP8-quantize a [M, K] tensor to e4m3 and row-major [M, K // 32] e8m0
+    scales, the layout ``torch._scaled_mm``'s BlockWise1x32 probe expects on XPU."""
+    m, k = x.shape
+    if k % XPU_MXFP8_GROUP_SIZE != 0:
+        raise ValueError(f"K={k} must be divisible by {XPU_MXFP8_GROUP_SIZE} for MXFP8.")
+    # The v2 kernel is instantiated for bf16 and fp16 only.
+    if x.dtype not in (torch.bfloat16, torch.float16):
+        x = x.to(torch.bfloat16)
+    x = x.contiguous()
+    try:
+        from sgl_kernel import sgl_per_token_group_quant_8bit
+    except ImportError:
+        return _xpu_mxfp8_quantize_torch(x)
+
+    fp8_info = torch.finfo(torch.float8_e4m3fn)
+    q = torch.empty(m, k, dtype=torch.float8_e4m3fn, device=x.device)
+    scale = torch.empty(
+        m, k // XPU_MXFP8_GROUP_SIZE, dtype=torch.float8_e8m0fnu, device=x.device
+    )
+    sgl_per_token_group_quant_8bit(
+        input=x,
+        output_q=q,
+        output_s=scale,
+        group_size=XPU_MXFP8_GROUP_SIZE,
+        eps=1e-10,
+        fp8_min=fp8_info.min,
+        fp8_max=fp8_info.max,
+        scale_ue8m0=True,
+        enable_v2=True,
+    )
+    return q, scale
+
+
 def _unsupported_mxfp8_linear(*args, **kwargs) -> torch.Tensor:
     raise RuntimeError(
         "No MXFP8 dense GEMM kernel is available on this device. MXFP8 dense linear "
