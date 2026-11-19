@@ -26,6 +26,7 @@ from sglang.srt.utils import (
     is_cpu,
     is_cuda,
     is_gfx95_supported,
+    is_gfx942_supported,
     is_gfx1250_supported,
     is_hip,
     is_mlu,
@@ -54,6 +55,7 @@ _is_cpu = is_cpu()
 _is_xpu = is_xpu()
 _device_sm = get_device_sm()
 _is_gfx95_supported = is_gfx95_supported()
+_is_gfx942_supported = is_gfx942_supported()
 # gfx1250 reuses the gfx95 (CDNA4) code paths for MXFP4 q/k-norm kernels, but it
 # runs sglang's rope modules, which lack the separate cos_cache/sin_cache buffers
 # the gfx95 fused-rope decode path expects. This flag lets gfx1250 carve out of
@@ -61,6 +63,8 @@ _is_gfx95_supported = is_gfx95_supported()
 _is_gfx1250_supported = is_gfx1250_supported()
 _use_aiter_gfx95 = use_aiter_gfx95()
 _use_aiter_bpreshuffle_gfx95 = use_aiter_bpreshuffle_gfx95()
+# aiter's fused MLA RoPE + concat + KV-write Triton kernels ship gfx942 and gfx95 configs.
+_use_aiter_fused_mla_rope = _use_aiter and (_is_gfx95_supported or _is_gfx942_supported)
 
 _is_cublas_ge_129 = is_nvidia_cublas_version_ge_12_9()
 
