@@ -48,6 +48,21 @@ class TestHiCacheLPMCost(CustomTestCase):
             result = policy.calc_priority([cold, host, device])
         self.assertEqual([req.rid for req in result], ["device", "host", "cold"])
 
+    def test_bounded_batch_uses_the_same_host_load_cost(self):
+        planner = self.policy(64)
+        batch = [request("host", cached=200, host=150), request("device", cached=10)]
+        with patch.object(planner, "_compute_prefix_matches", return_value=set()):
+            planner._rank_bounded_batch(batch)
+        self.assertEqual([req.rid for req in batch], ["device", "host"])
+
+    def test_explicit_priority_takes_precedence_over_cost(self):
+        host = request("host", cached=200, host=150)
+        device = request("device", cached=10)
+        host.priority, device.priority = 2, 1
+        queue = [device, host]
+        LpmRanker(priority_sign=-1, compute_weight=64).sort(queue, set())
+        self.assertEqual(queue, [host, device])
+
     def test_zero_preserves_longest_prefix_order(self):
         policy = self.policy(0)
         queue = [request("short", cached=10), request("long", cached=100, host=100)]

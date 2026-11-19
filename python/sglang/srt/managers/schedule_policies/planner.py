@@ -144,9 +144,12 @@ class SchedulePlanner:
             elif p == SchedulePolicy.LPM:
                 weight = envs.SGLANG_HICACHE_LPM_COMPUTE_WEIGHT.get()
                 if weight < 0:
-                    raise ValueError("SGLANG_HICACHE_LPM_COMPUTE_WEIGHT must be nonnegative")
+                    raise ValueError(
+                        "SGLANG_HICACHE_LPM_COMPUTE_WEIGHT must be nonnegative"
+                    )
                 if weight and (
-                    not enable_hierarchical_cache or get_disagg().disaggregation_mode != "prefill"
+                    not enable_hierarchical_cache
+                    or get_disagg().disaggregation_mode != "prefill"
                 ):
                     weight = 0
                 return LpmRanker(priority_sign, compute_weight=weight)
