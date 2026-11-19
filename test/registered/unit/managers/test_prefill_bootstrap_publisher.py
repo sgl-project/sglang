@@ -64,12 +64,12 @@ class TestPrefillBootstrapPublisher(CustomTestCase):
             self.assertEqual(connection.return_value.close.call_count, 2)
 
     def test_selected_dispatch_is_published_after_send(self):
-        controller = DataParallelController.__new__(DataParallelController)
+        controller = SimpleNamespace()
         controller.workers = [Mock()]
         controller.prefill_bootstrap_publisher = Mock()
         request = SimpleNamespace(bootstrap_room=11)
         with patch("sglang.srt.managers.data_parallel_controller.sock_send") as send:
-            controller._send_selected_worker(0, request)
+            DataParallelController._send_selected_worker(controller, 0, request)
             send.assert_called_once_with(controller.workers[0], request)
         controller.prefill_bootstrap_publisher.publish.assert_called_once_with(11, 0)
         controller.prefill_bootstrap_publisher.reset_mock()
@@ -78,7 +78,7 @@ class TestPrefillBootstrapPublisher(CustomTestCase):
             side_effect=OSError,
         ):
             with self.assertRaises(OSError):
-                controller._send_selected_worker(0, request)
+                DataParallelController._send_selected_worker(controller, 0, request)
         controller.prefill_bootstrap_publisher.publish.assert_not_called()
 
     def test_authoritative_registration_wins_in_either_arrival_order(self):
@@ -92,12 +92,14 @@ class TestPrefillBootstrapPublisher(CustomTestCase):
                     }
                 )
             )
-            return await server._handle_register_dp_rank(request)
+            return await CommonKVBootstrapServer._handle_register_dp_rank(
+                server, request
+            )
 
         async def check():
             for hint_first in (True, False):
                 with self.subTest(hint_first=hint_first):
-                    server = CommonKVBootstrapServer.__new__(CommonKVBootstrapServer)
+                    server = SimpleNamespace()
                     server.lock = asyncio.Lock()
                     server.room_to_dp_rank = {}
                     if hint_first:
