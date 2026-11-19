@@ -9,10 +9,12 @@ from sglang.kernels.jit.utils import (
     load_jit,
     make_cpp_args,
 )
-from sglang.srt.utils import is_gfx95_supported
+from sglang.srt.utils import is_gfx95_supported, is_xpu
 
 from .kv_layout import KVLayout
 from .utils import make_name
+
+_is_xpu = is_xpu()
 
 
 @cache_once
@@ -94,7 +96,14 @@ def fused_store_cache(
         RoPE tail in-kernel, so ``input`` must then be the un-rotated latent.
     """
     layout = KVLayout.parse(layout)
-    if is_hip_runtime() and layout is KVLayout.V4:
+    if _is_xpu and type == "flashmla":
+        from sgl_kernel import fused_store_cache_flashmla
+
+        # Byte-exact port of the V4 / V41 FlashMLA stores; in-kernel RoPE only
+        # serves the fp4 layout, which XPU does not support.
+        assert freqs_cis is None, "in-kernel RoPE is not supported on XPU"
+        fused_store_cache_flashmla(input, cache, indices, page_size, layout.value)
+    elif is_hip_runtime() and layout is KVLayout.V4:
         assert freqs_cis is None, "the V4 store receives already-rotated inputs"
         from sglang.kernels.ops.kvcache.triton_store_cache import (
             triton_fused_store_cache,
