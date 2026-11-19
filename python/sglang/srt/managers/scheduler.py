@@ -3154,6 +3154,7 @@ class Scheduler(
             uocr_runtime=self.uocr_runtime,
             prefill_launched_reqs=self.prefill_launched_reqs,
             still_in_batch=self.still_in_batch,
+            inflight_step_reqs=self.inflight_step_reqs,
         )
 
     def init_internal_state(self) -> None:
@@ -5276,6 +5277,15 @@ class Scheduler(
             or req in self.prefill_launched_reqs
             or req in self.chunked_reqs
         )
+
+    def inflight_step_reqs(self) -> List[Req]:
+        """Rows of the step launched before the result being processed: in the
+        overlap loop, the batch queued behind that result. Empty when no step is
+        in flight (the non-overlap loop, a result processed before the next
+        launch, a pause drain)."""
+        if not self.enable_overlap or not self.result_queue:
+            return []
+        return self.result_queue[0][0].reqs
 
     def _on_step_launch(self, batch: ScheduleBatch) -> Optional[ForwardLaunch]:
         """The bookkeeping of every step launch, before its forward is issued.

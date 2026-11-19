@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import partial
 from http import HTTPStatus
 from typing import (
@@ -190,6 +190,12 @@ class SchedulerBatchResultProcessor:
     # staging.
     prefill_launched_reqs: ReqList
     uocr_runtime: Optional[UocrSchedulerRuntime] = None
+    # Rows of the step launched before the result being processed; empty when
+    # none is in flight, and then no first token is held.
+    inflight_step_reqs: Callable[[], List[Req]] = lambda: []
+    # Running requests whose prefill-sampled token waits for their first decode
+    # output.
+    held_first_token_reqs: List[Req] = field(default_factory=list)
 
     def process_batch_result_prebuilt(self, batch: ScheduleBatch):
         assert self.disaggregation_mode == DisaggregationMode.DECODE
@@ -392,6 +398,75 @@ class SchedulerBatchResultProcessor:
         self.output_streamer.stream_output(
             stream_reqs, batch.return_logprob, skip_stream_req
         )
+
+    def _hold_first_tokens(
+        self, batch: ScheduleBatch, stream_reqs: List[Req]
+    ) -> List[Req]:
+        """Hold the prefill-sampled token of each request whose first decode is
+        the step already in flight, as a PD decode server does at admission, and
+        return the requests to send now.
+
+        A token is held only when its request is a row of the step launched
+        before this result was processed (the overlap loop), so the next result
+        carries it, with that step's tokens, after one forward. Everything else
+        is sent now: finished requests, the decoding rows of a mixed batch, and
+        every request when no step is in flight or the step in flight does not
+        decode it (the non-overlap loop, or a prefill scheduled first).
+
+        The first decode output carries the held token; the output streamer sends
+        it at once because ``send_token_offset == 0``. The prefill-to-first-decode
+        interval then counts in TTFT instead of in the request's inter-token
+        latency.
+        """
+        inflight_reqs = self.inflight_step_reqs()
+        if not inflight_reqs:
+            return stream_reqs
+        inflight = {id(req) for req in inflight_reqs}
+        send_now = []
+        for req in stream_reqs:
+            if (
+                id(req) in inflight
+                and not req.finished()
+                and req is not batch.chunked_req
+                and not (batch.decoding_reqs and req in batch.decoding_reqs)
+                and req.send_token_offset == 0
+                and len(req.output_ids) == 1
+            ):
+                self.held_first_token_reqs.append(req)
+            else:
+                send_now.append(req)
+        return send_now
+
+    def stream_held_first_tokens(
+        self, batch_reqs: List[Req], skip_stream_req: Optional[Req] = None
+    ) -> None:
+        """Before a result's outputs are sent, send the held tokens of requests
+        it does not stream, then forget every held request.
+
+        Each held request is a row of the step whose result is processed next,
+        so this runs on that result: a held request in ``batch_reqs`` goes out
+        with it, and one that left the step after launch (retracted, including
+        by a retract-mode pause, which drains that result first) is sent here.
+        A held token is therefore sent with or before the result of the step
+        that was in flight when it was held. A finished request is sent by
+        whatever finished it; a request with nothing unsent (an
+        ``input_embeds`` request retracted and reset) sends nothing.
+        """
+        if not self.held_first_token_reqs:
+            return
+        in_batch = {id(req) for req in batch_reqs if req is not skip_stream_req}
+        reqs = [
+            req
+            for req in self.held_first_token_reqs
+            if id(req) not in in_batch
+            and not req.finished()
+            and len(req.output_ids) > req.send_token_offset
+        ]
+        self.held_first_token_reqs.clear()
+        if reqs:
+            self.output_streamer.stream_output(
+                reqs, any(req.return_logprob for req in reqs)
+            )
 
     def process_batch_result_prefill(
         self,
@@ -660,6 +735,10 @@ class SchedulerBatchResultProcessor:
                     # being chunked reqs' prefill is not finished
                     req.time_stats.set_last_chunked_prefill_finish_time()
 
+        stream_reqs = self._reqs_still_in_batch(batch, still_in_batch_rows)
+        if self.is_generation:
+            self.stream_held_first_tokens(stream_reqs, skip_stream_req)
+            stream_reqs = self._hold_first_tokens(batch, stream_reqs)
         # The state slots the queued checkpoints take, taken in one take.
         with self.tree_cache.lease_checkpoint_state_slots(checkpoint_reqs):
             if self.is_generation and auxiliary_output is not None:
@@ -671,7 +750,7 @@ class SchedulerBatchResultProcessor:
                 auxiliary_output.consume(batch, commits)
             self._flush_prefill(
                 batch,
-                self._reqs_still_in_batch(batch, still_in_batch_rows),
+                stream_reqs,
                 kv_ops,
                 skip_stream_req,
             )
@@ -1303,6 +1382,7 @@ class SchedulerBatchResultProcessor:
                 auxiliary_output_starts,
             )
 
+        self.stream_held_first_tokens(reqs_still_in_batch)
         self.output_streamer.stream_output(reqs_still_in_batch, batch.return_logprob)
         self.token_to_kv_pool_allocator.free_group_end()
 
