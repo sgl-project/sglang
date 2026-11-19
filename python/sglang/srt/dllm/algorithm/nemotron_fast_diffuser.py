@@ -70,8 +70,9 @@ class NemotronFastDiffuser(DllmAlgorithm):
             or req.custom_logit_processor
             or req.return_logprob
             or req.return_sampling_mask
+            or req.return_hidden_states
         ):
-            return "NemotronFastDiffuser supports greedy decoding without penalties, grammars, custom processors or logprobs; use temperature=0"
+            return "NemotronFastDiffuser supports greedy decoding without penalties, grammars, custom processors, logprobs or hidden states. Use temperature=0"
         return None
 
     def __init__(self, config):

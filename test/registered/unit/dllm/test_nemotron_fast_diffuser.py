@@ -74,6 +74,31 @@ class TestNemotronFastDiffuser(CustomTestCase):
                 self.assertTrue(resolved.disable_radix_cache)
                 self.assertEqual(resolved.chunked_prefill_size, -1)
 
+    def test_requests_for_hidden_states_are_rejected(self):
+        sampling = SimpleNamespace(
+            top_k=1,
+            frequency_penalty=0,
+            presence_penalty=0,
+            repetition_penalty=1,
+            min_new_tokens=0,
+            min_p=0,
+            logit_bias=None,
+            json_schema=None,
+            regex=None,
+            ebnf=None,
+            structural_tag=None,
+        )
+        for hidden_states in (False, True):
+            request = SimpleNamespace(
+                sampling_params=sampling,
+                custom_logit_processor=None,
+                return_logprob=False,
+                return_sampling_mask=False,
+                return_hidden_states=hidden_states,
+            )
+            error = NemotronFastDiffuser.validate_request(request)
+            self.assertEqual(error is not None, hidden_states)
+
     def test_context_seeds_survive_scheduler_handoff_and_batched_denoising(self):
         algorithm = NemotronFastDiffuser(
             DllmConfig(
