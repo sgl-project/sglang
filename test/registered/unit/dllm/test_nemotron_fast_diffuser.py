@@ -25,6 +25,30 @@ register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 
 class TestNemotronFastDiffuser(CustomTestCase):
+    def _launch_args(self, **overrides):
+        return SimpleNamespace(
+            **{
+                "device": "cuda",
+                "dllm_fdfo": True,
+                "pp_size": 1,
+                "dcp_size": 1,
+                "attn_cp_size": 1,
+                "attn_dp_size": 1,
+                "ep_join_mode": None,
+                "enable_lora": False,
+                "_model_config": SimpleNamespace(quantization=None),
+                "speculative_algorithm": None,
+                "enable_two_batch_overlap": False,
+                **overrides,
+            }
+        )
+
+    def test_launch_rejects_attention_dp(self):
+        with self.assertRaisesRegex(ValueError, "attention DP"):
+            NemotronFastDiffuser.configure_server_args(
+                self._launch_args(attn_dp_size=2)
+            )
+
     def test_launch_keeps_graph_choices_and_disables_prefix_caching(self):
         for decode, prefill in (
             (Backend.FULL, Backend.BREAKABLE),
@@ -32,17 +56,7 @@ class TestNemotronFastDiffuser(CustomTestCase):
             (Backend.DISABLED, Backend.DISABLED),
         ):
             with self.subTest(decode=decode, prefill=prefill):
-                args = SimpleNamespace(
-                    device="cuda",
-                    dllm_fdfo=True,
-                    pp_size=1,
-                    dcp_size=1,
-                    attn_cp_size=1,
-                    enable_dp_attention=False,
-                    enable_lora=False,
-                    _model_config=SimpleNamespace(quantization=None),
-                    speculative_algorithm=None,
-                    enable_two_batch_overlap=False,
+                args = self._launch_args(
                     cuda_graph_config=CudaGraphConfig(
                         decode=PhaseConfig(backend=decode),
                         prefill=PhaseConfig(backend=prefill),

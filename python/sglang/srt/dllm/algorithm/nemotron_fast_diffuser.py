@@ -9,6 +9,7 @@ import torch
 from sglang.srt.arg_groups.model_override_base import model_config_of, resolving_view
 from sglang.srt.arg_groups.overrides import declare_resolution
 from sglang.srt.dllm.algorithm.base import DllmAlgorithm
+from sglang.srt.runtime_context import attn_dp_enabled_of
 
 
 class NemotronFastDiffuser(DllmAlgorithm):
@@ -26,7 +27,7 @@ class NemotronFastDiffuser(DllmAlgorithm):
             raise ValueError("NemotronFastDiffuser requires FDFO scheduling")
         if cfg.pp_size > 1 or cfg.dcp_size > 1 or cfg.attn_cp_size > 1:
             raise ValueError("NemotronFastDiffuser does not support PP or CP")
-        if cfg.enable_dp_attention:
+        if attn_dp_enabled_of(cfg):
             raise ValueError("NemotronFastDiffuser does not support attention DP")
         if cfg.enable_lora or model_config_of(server_args).quantization is not None:
             raise ValueError(
