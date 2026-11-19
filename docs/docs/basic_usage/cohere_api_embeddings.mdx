@@ -90,7 +90,7 @@ When `input_type` is omitted, `texts` are tokenized without adding a task instru
 ### Image and mixed inputs
 
 <Note>
-Image request conversion is implemented. Real image-model GPU inference and Nemotron 3.5 Embed HF-reference validation have not been completed for this endpoint. The examples below specify the request format; they do not provide a validated multimodal model deployment recipe.
+`nvidia/Nemotron-3.5-Embed-1B-BF16` and its NVFP4 checkpoint are validated on this endpoint against the Hugging Face reference; see [Nemotron-3.5-Embed](/docs/supported-models/embedding_models#nemotron-3-5-embed) for a request example.
 </Note>
 
 Image requests require a multimodal embedding model and an embedding-compatible chat template that represents images. The text-only Qwen3 server above rejects image requests with HTTP 400. An unavailable template also returns HTTP 400.
