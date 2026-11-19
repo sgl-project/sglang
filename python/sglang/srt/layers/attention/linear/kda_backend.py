@@ -1314,9 +1314,10 @@ class KDAAttnBackend(MambaAttnBackendBase):
         last mamba chunk boundary — same contract as non-KCP ``h_track_buf``.
         """
         from sglang.srt.layers.cp.kda_kcp import (
+            _kcp_step_prep,
             conv_halo_size,
             flash_state_to_merge,
-            gather_kcp_raw_conv_windows,
+            kcp_track_conv_windows,
             plan_for_forward_batch,
             run_local_kcp_conv,
             run_zigzag_kcp_from_plan,
@@ -1401,11 +1402,16 @@ class KDAAttnBackend(MambaAttnBackendBase):
                 "should use the h_track_buf path only."
             )
         if needs_mid_h:
-            aligned = forward_batch.mamba_track_aligned_lens()
+            # Hoisted per step: 20 layers share one compute + one .tolist()
+            # GPU sync instead of each layer repeating both.
+            aligned = getattr(forward_batch, "_kcp_track_aligned_lens", None)
             if aligned is None:
-                raise RuntimeError(
-                    "KCP mid-track requires mamba_track_aligned_lens on the batch"
-                )
+                aligned = forward_batch.mamba_track_aligned_lens()
+                if aligned is None:
+                    raise RuntimeError(
+                        "KCP mid-track requires mamba_track_aligned_lens on the batch"
+                    )
+                forward_batch._kcp_track_aligned_lens = aligned
             track_aligned_lens = [int(x) for x in aligned.tolist()]
 
         core, final_states, mid_states = run_zigzag_kcp_from_plan(
@@ -1448,11 +1454,13 @@ class KDAAttnBackend(MambaAttnBackendBase):
                     and fm.track_ssm_h_dst is not None
                     and fm.track_ssm_h_dst.numel() > 0
                 ):
-                    ends = track_aligned_lens or [0] * layout.num_prefill_reqs
-                    raw_win = gather_kcp_raw_conv_windows(
+                    step_prep = _kcp_step_prep(
+                        plan, track_aligned_lens, mixed_qkv.device
+                    )
+                    raw_win = kcp_track_conv_windows(
                         plan,
+                        step_prep,
                         mixed_qkv,
-                        ends,
                         conv_states=conv_states,
                         cache_indices=cache_indices,
                     )
