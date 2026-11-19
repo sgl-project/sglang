@@ -491,6 +491,8 @@ if _TRITON_AVAILABLE:
         segment_of_slot_ptr,
         initial_ptr,
         final_ptr,
+        dump_slot_ptr,
+        dump_out_ptr,
         N,
         S: tl.constexpr,
         H: tl.constexpr,
@@ -502,7 +504,11 @@ if _TRITON_AVAILABLE:
 
         ``s_ext`` [S,N,H,DK,DV], ``m`` [S,N,H,DK,DK], writes local-segment
         initials into ``initial`` [L,H,DK,DV] when ``segment_of_slot >= 0``,
-        and final states into ``final`` [N,H,DK,DV].
+        and final states into ``final`` [N,H,DK,DV]. When
+        ``dump_slot[n] >= 0``, additionally stores the state at the START of
+        that slot (``dump_slot == S`` dumps the final state) into
+        ``dump_out`` [N,H,DK,DV] — mid-track snapshots reuse this instead of
+        re-folding the chain.
         """
         nh = tl.program_id(0).to(tl.int64)
         n = nh // H
@@ -511,12 +517,19 @@ if _TRITON_AVAILABLE:
         dk = tl.arange(0, DK)[None, :]
         dkk = tl.arange(0, DK)[:, None]
         mask_v = dv < DV
+        dump_c = tl.load(dump_slot_ptr + n)
 
         # state [BDV, DK] stored as rows=dv, cols=dk — we keep [DK, DV] logically
         # by loading/storing with (dk, dv) indexing below.
         # Use [DK, BDV] tiles: rows dk, cols dv.
         state = tl.zeros((DK, BDV), dtype=tl.float32)
         for c in range(0, S):
+            if c == dump_c:
+                tl.store(
+                    dump_out_ptr + ((n * H + h) * DK + dkk) * DV + dv.reshape(1, BDV),
+                    state,
+                    mask=mask_v.reshape(1, BDV),
+                )
             present = tl.load(slot_present_ptr + n * S + c)
             segment = tl.load(segment_of_slot_ptr + n * S + c).to(tl.int64)
             if segment >= 0:
@@ -541,6 +554,12 @@ if _TRITON_AVAILABLE:
                 m_tile = tl.load(m_block + dkk * DK + dk).to(tl.float32)
                 # state' = S_ext + M @ state   (DK,BDV)
                 state = s_ext + tl.dot(m_tile, state)
+        if dump_c == S:
+            tl.store(
+                dump_out_ptr + ((n * H + h) * DK + dkk) * DV + dv.reshape(1, BDV),
+                state,
+                mask=mask_v.reshape(1, BDV),
+            )
         tl.store(
             final_ptr + ((n * H + h) * DK + dkk) * DV + dv.reshape(1, BDV),
             state,
@@ -555,11 +574,16 @@ def kcp_merge_left(
     segment_of_slot: torch.Tensor,
     initial: torch.Tensor,
     final: torch.Tensor,
+    dump_slot: Optional[torch.Tensor] = None,
+    dump_out: Optional[torch.Tensor] = None,
 ) -> None:
     """Merge chronological summaries into local-segment initials + finals.
 
     Prefers Triton on CUDA; falls back to the Python batched fold.
-    ``s_ext``/``m`` are chronological ``[S, N, H, ...]``.
+    ``s_ext``/``m`` are chronological ``[S, N, H, ...]``. When ``dump_slot``
+    (int32 ``[N]``) is given, also writes the state at the START of
+    ``dump_slot[n]`` (``num_slots`` = final state) into ``dump_out``
+    fp32 ``[N, H, dk, dv]``.
     """
     num_slots, n_req, heads, d_k, d_v = s_ext.shape
     use_triton = (
@@ -570,6 +594,9 @@ def kcp_merge_left(
         and d_v % 16 == 0
     )
     if use_triton:
+        if dump_slot is None or dump_out is None:
+            dump_slot = torch.full((n_req,), -1, dtype=torch.int32, device=s_ext.device)
+            dump_out = s_ext.new_zeros(1, heads, d_k, d_v)  # never written
         bdv = 64 if d_v >= 64 else max(d_v, 16)
         # Pad DV to block if needed by viewing into padded buffers — require exact.
         if d_v % bdv != 0:
@@ -582,6 +609,8 @@ def kcp_merge_left(
                 segment_of_slot.contiguous(),
                 initial,
                 final,
+                dump_slot.contiguous(),
+                dump_out.contiguous(),
                 n_req,
                 S=num_slots,
                 H=heads,
@@ -606,6 +635,12 @@ def kcp_merge_left(
             if seg >= 0:
                 initial[seg].copy_(s_in_all[slot, n])
         final[n].copy_(s_final[n])
+        if dump_slot is not None and dump_out is not None:
+            ds = int(dump_slot[n])
+            if ds >= num_slots:
+                dump_out[n].copy_(s_final[n])
+            elif ds >= 0:
+                dump_out[n].copy_(s_in_all[ds, n])
 
 
 # ---------------------------------------------------------------------------
@@ -1090,13 +1125,18 @@ def zigzag_slot_lengths_for_request(extend_len: int, cp_size: int) -> List[int]:
 
 
 def _flash_state_to_merge(state: torch.Tensor) -> torch.Tensor:
-    """FlashKDA ``[H, V, K]`` → merge layout ``[H, dk=K, dv=V]``."""
+    """FlashKDA ``[..., H, V, K]`` → merge layout ``[..., H, dk=K, dv=V]``."""
     return state.transpose(-1, -2).contiguous()
 
 
 def _merge_state_to_flash(state: torch.Tensor) -> torch.Tensor:
-    """Merge layout ``[H, dk, dv]`` → FlashKDA ``[H, V, K]``."""
+    """Merge layout ``[..., H, dk, dv]`` → FlashKDA ``[..., H, V, K]``."""
     return state.transpose(-1, -2).contiguous()
+
+
+def flash_state_to_merge(state: torch.Tensor) -> torch.Tensor:
+    """Public alias: pool temporal ``[..., V, K]`` → KCP merge ``[..., K, V]``."""
+    return _flash_state_to_merge(state)
 
 
 def reference_affine_summary(
@@ -1274,6 +1314,322 @@ def split_local_early_late(
 
 
 # ---------------------------------------------------------------------------
+# Mamba radix mid-track snapshots (unaligned ends → last chunk boundary)
+# ---------------------------------------------------------------------------
+
+
+def _local_row_for_chrono(
+    layout: HybridPCPLayout, request: int, position: int
+) -> Optional[int]:
+    """Local packed row for chronological ``position`` in ``request``, else None."""
+    for seg_i, (n, seg_start, local_start) in enumerate(
+        zip(layout.segment_request, layout.segment_start, layout.segment_local_start)
+    ):
+        if int(n) != int(request):
+            continue
+        length = int(layout.scan_cu[seg_i + 1] - layout.scan_cu[seg_i])
+        if seg_start <= position < seg_start + length:
+            return int(local_start) + (position - seg_start)
+    return None
+
+
+def _allreduce_sum_(tensor: torch.Tensor) -> torch.Tensor:
+    group = get_parallel().attn_cp_group
+    if get_parallel().attn_cp_size <= 1:
+        return tensor
+    if hasattr(group, "all_reduce"):
+        group.all_reduce(tensor)
+    else:
+        torch.distributed.all_reduce(tensor, group=group.device_group)
+    return tensor
+
+
+def gather_kcp_raw_conv_windows(
+    plan: KcpPlan,
+    mixed_qkv: torch.Tensor,
+    ends: Sequence[int],
+    *,
+    conv_states: Optional[torch.Tensor] = None,
+    cache_indices: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Raw pre-conv windows ``[N, halo, C]`` ending at chronological ``ends[n]``.
+
+    Matches non-KCP track semantics: KDA track conv stores the last ``halo``
+    pre-conv input rows at the snapshot boundary. Positions ``< 0`` read the
+    live prefix conv cache when provided.
+    """
+    layout = plan.layout
+    n_req = layout.num_prefill_reqs
+    halo = int(plan.halo_size)
+    device = mixed_qkv.device
+    c_dim = mixed_qkv.shape[-1]
+    out = torch.zeros(n_req, halo, c_dim, device=device, dtype=mixed_qkv.dtype)
+    if n_req == 0 or halo <= 0:
+        return out
+
+    slots = None
+    if conv_states is not None and cache_indices is not None:
+        slots = cache_indices.reshape(-1)[:n_req]
+
+    # Only extend-owned rows participate in the sum-reduce. Prefix halo columns
+    # are replicated in conv_states and filled after the reduce (otherwise CP
+    # ranks would multiply those values by world size).
+    for n, end in enumerate(ends):
+        end = int(end)
+        for col, position in enumerate(range(end - halo, end)):
+            if position < 0:
+                continue
+            local = _local_row_for_chrono(layout, n, position)
+            if local is not None:
+                out[n, col] = mixed_qkv[local]
+
+    out = _allreduce_sum_(out)
+    if slots is not None and conv_states is not None:
+        for n, end in enumerate(ends):
+            end = int(end)
+            for col, position in enumerate(range(end - halo, end)):
+                if position < 0:
+                    # conv_states layout for causal_conv1d_fn: [slots, C, halo]
+                    out[n, col] = conv_states[slots[n], :, position + halo]
+    return out
+
+
+def locate_track_boundaries(
+    slot_lens_host: List[List[int]],
+    aligned_lens: Sequence[int],
+    num_slots: int,
+) -> Tuple[List[int], List[int]]:
+    """Per request: ``(dump_slot, offset)`` for the track snapshot at T.
+
+    ``dump_slot`` is the slot whose START state the merge should dump:
+    ``num_slots`` dumps the final state (T at/past the extend end), ``-1``
+    means T <= 0 (snapshot is the base state). ``offset`` is how deep T sits
+    inside ``dump_slot`` (0 → boundary, no partial summary needed).
+    """
+    dump_slots: List[int] = []
+    offsets: List[int] = []
+    for lens_row, T in zip(slot_lens_host, aligned_lens):
+        T = int(T)
+        if T <= 0:
+            dump_slots.append(-1)
+            offsets.append(0)
+            continue
+        pos = 0
+        dump_slot, offset = num_slots, 0
+        for slot in range(num_slots):
+            length = int(lens_row[slot])
+            if length <= 0:
+                continue
+            if pos + length <= T:
+                pos += length
+                continue
+            dump_slot, offset = slot, T - pos
+            break
+        dump_slots.append(dump_slot)
+        offsets.append(offset)
+    return dump_slots, offsets
+
+
+def _flash_partial_summary(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    *,
+    A_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    lower_bound: float,
+    scale: float,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """FlashKDA partial affine summary of a leading slice ``[1, T, H, D]``.
+
+    Re-prepares the slice into a scratch workspace and runs the fused summary
+    kernel on it (chunk-local K1 is deterministic, so this matches a
+    truncated summary of the full slot bitwise). Returns merge-layout
+    ``(s_ext, m)`` fp32, same contract as ``reference_affine_summary``.
+    """
+    import flash_kda
+
+    _B, T, H, D = q.shape
+    device = q.device
+    # FlashKDA fuses gate/beta activation in-kernel and requires BF16 inputs.
+    g = g.to(torch.bfloat16)
+    beta = beta.to(torch.bfloat16)
+    beta_t = beta[0].transpose(0, 1).contiguous()  # [H, T]
+    tiles = (T + 15) // 16 + 1
+    workspace = torch.empty(
+        H * tiles * WORKSPACE_BYTES_PER_TILE, dtype=torch.uint8, device=device
+    )
+    cu = torch.tensor([0, T], device=device, dtype=torch.int32)
+    flash_kda.kcp_flash_prepare(
+        q.contiguous(),
+        k.contiguous(),
+        g.contiguous(),
+        beta_t,
+        A_log.reshape(-1).contiguous(),
+        dt_bias.reshape(H, D).contiguous(),
+        cu,
+        workspace,
+        float(scale),
+        float(lower_bound),
+    )
+    out = torch.zeros(1, H, D + D, D, dtype=torch.bfloat16, device=device)
+    flash_kda.kcp_flash_summary(
+        v.contiguous(),
+        beta_t,
+        workspace,
+        cu,
+        torch.zeros(1, device=device, dtype=torch.int64),
+        out,
+    )
+    s_t = out[0, :, :D, :]  # [H, V, K] = S^T
+    m_t = out[0, :, D:, :]  # [H, K, K] = M^T
+    s_ext = s_t.transpose(-1, -2).float().contiguous()  # [H, K, V]
+    m = m_t.transpose(-1, -2).float().contiguous()  # [H, K, K]
+    return s_ext, m
+
+
+def compute_kcp_track_mid_states(
+    plan: KcpPlan,
+    slot_start_states: torch.Tensor,
+    s_base: Optional[torch.Tensor],
+    aligned_lens: Sequence[int],
+    dump_slots: Sequence[int],
+    offsets: Sequence[int],
+    *,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    scale: float,
+    flash_ctx: Optional[Tuple[torch.Tensor, torch.Tensor, float]] = None,
+    partial_s: Optional[torch.Tensor] = None,
+    partial_m: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Merge-layout mid states ``[N, H, dk, dv]`` at per-request ``aligned_lens``.
+
+    ``slot_start_states[n]`` is the FP32 state at the START of
+    ``dump_slots[n]``, dumped by the merge pass (see ``locate_track_boundaries``);
+    ``dump_slots[n] == -1`` means the snapshot is the base state
+    (``s_base`` / zeros). ``offsets[n] > 0`` means T sits inside the slot and
+    one partial affine summary of the slot's leading tokens is composed on
+    top. Partials come from ``partial_s``/``partial_m`` when given (already
+    exchanged by the summary AG — 拼法 B); otherwise they are computed locally
+    with FlashKDA (``flash_ctx``) or the fused-recurrent reference and shared
+    via one sum all-reduce (non-owners contribute zeros).
+    """
+    layout = plan.layout
+    n_req = layout.num_prefill_reqs
+    device = slot_start_states.device
+    H, dk, dv = (
+        slot_start_states.shape[1],
+        slot_start_states.shape[2],
+        slot_start_states.shape[3],
+    )
+
+    if s_base is None:
+        cur0 = torch.zeros(n_req, H, dk, dv, device=device, dtype=torch.float32)
+    else:
+        cur0 = s_base.to(device=device, dtype=torch.float32)
+
+    # Partial summaries for straddling requests. ``any_partial`` is derived
+    # from global layout data (identical on every rank), so all ranks join
+    # the all-reduce; only the owner fills real values.
+    any_partial = any(
+        int(ds) >= 0 and int(off) > 0 for ds, off in zip(dump_slots, offsets)
+    )
+    if partial_s is None or partial_m is None:
+        partial_s = torch.zeros(n_req, H, dk, dv, device=device, dtype=torch.float32)
+        partial_m = torch.zeros(n_req, H, dk, dk, device=device, dtype=torch.float32)
+        compute_partial = any_partial
+    else:
+        compute_partial = False
+    if compute_partial:
+        use_flash = flash_ctx is not None and flash_kda_kcp_available()
+        for n, (slot, offset) in enumerate(zip(dump_slots, offsets)):
+            slot, offset = int(slot), int(offset)
+            if slot < 0 or offset <= 0:
+                continue
+            # Owner of this chronological slot holds the leading tokens locally.
+            local_row = None
+            for _seg_i, (rn, rslot, local_start) in enumerate(
+                zip(
+                    layout.segment_request,
+                    layout.segment_slot,
+                    layout.segment_local_start,
+                )
+            ):
+                if int(rn) == n and int(rslot) == slot:
+                    local_row = int(local_start)
+                    break
+            if local_row is None:
+                continue
+            qs = q[:, local_row : local_row + offset].contiguous()
+            ks = k[:, local_row : local_row + offset].contiguous()
+            vs = v[:, local_row : local_row + offset].contiguous()
+            gs = g[:, local_row : local_row + offset].contiguous()
+            bs = beta[:, local_row : local_row + offset].contiguous()
+            if use_flash:
+                A_log, dt_bias, lower_bound = flash_ctx
+                s_ext, m = _flash_partial_summary(
+                    qs,
+                    ks,
+                    vs,
+                    gs,
+                    bs,
+                    A_log=A_log,
+                    dt_bias=dt_bias,
+                    lower_bound=lower_bound,
+                    scale=scale,
+                )
+            else:
+                s_ext, m = reference_affine_summary(qs, ks, vs, gs, bs, scale=scale)
+            partial_s[n] = s_ext.to(dtype=torch.float32)
+            partial_m[n] = m.to(dtype=torch.float32)
+        _allreduce_sum_(partial_s)
+        _allreduce_sum_(partial_m)
+
+    out = cur0.clone()
+    for n in range(n_req):
+        ds, off = int(dump_slots[n]), int(offsets[n])
+        if ds < 0:
+            continue  # snapshot is the base state
+        start = slot_start_states[n].float()
+        if off > 0:
+            out[n] = partial_s[n] + torch.matmul(partial_m[n], start)
+        else:
+            out[n] = start
+    return out
+
+
+def chrono_slot_summaries_from_flash_packed(
+    packed: torch.Tensor,
+    *,
+    cp_size: int,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Physical flash ``[2P,N,H,V+K,K]`` → chronological merge ``(s_ext, m)``."""
+    num_phys, _n_req, _heads, vk, d_k = packed.shape
+    d_v = vk - d_k
+    num_slots = 2 * cp_size
+    if num_phys != num_slots:
+        raise ValueError(f"packed phys {num_phys} != 2*cp {num_slots}")
+    device = packed.device
+    phys_idx = torch.tensor(
+        [_chrono_to_physical_slot(c, cp_size) for c in range(num_slots)],
+        device=device,
+        dtype=torch.long,
+    )
+    chrono_packed = packed.float().index_select(0, phys_idx)
+    s_t = chrono_packed[:, :, :, :d_v, :]
+    m_t = chrono_packed[:, :, :, d_v:, :]
+    s_ext = s_t.transpose(-2, -1).contiguous()
+    m = m_t.transpose(-2, -1).contiguous()
+    return s_ext, m
+
+
+# ---------------------------------------------------------------------------
 # FlashKDA kcp_flash_* path (vLLM #59304 / FlashKDA #14)
 # ---------------------------------------------------------------------------
 
@@ -1317,13 +1673,18 @@ def merge_packed_flash_summaries(
     cp_size: int,
     s_base_flash: Optional[torch.Tensor] = None,
     num_segments: Optional[int] = None,
+    dump_slot: Optional[torch.Tensor] = None,
+    dump_out_kf: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Fold physical ``[2P, N, H, V+K, K]`` BF16 ``[S^T; M^T]`` summaries.
 
     Converts flash value-first packed blocks into chronological key-first
     ``(s_ext, m)`` and reuses Triton ``kcp_merge_left`` (no per-slot
-    ``.item()`` sync storm). Prefill-with-prefix is rejected upstream, so
-    ``s_base_flash`` must be ``None`` for the fast path.
+    ``.item()`` sync storm). When ``s_base_flash`` is set (radix/prefix hit),
+    falls back to the Python batched fold so merge can seed from cache;
+    otherwise uses the zero-init Triton fast path. When ``dump_slot`` is set,
+    the state at the START of ``dump_slot[n]`` (``num_slots`` = final) is
+    written to ``dump_out_kf`` key-first fp32 ``[N, H, K, V]``.
 
     Returns:
         ``initial`` value-first FP32 ``[L, H, V, K]`` for local segments,
@@ -1367,6 +1728,12 @@ def merge_packed_flash_summaries(
         )
         initial = s_ext.new_zeros(max(num_segments, 1), heads, d_k, d_v)
         for n in range(n_req):
+            if dump_slot is not None and dump_out_kf is not None:
+                ds = int(dump_slot[n])
+                if ds >= num_slots:
+                    dump_out_kf[n].copy_(s_final[n])
+                elif ds >= 0:
+                    dump_out_kf[n].copy_(s_in_all[ds, n])
             for slot in range(num_slots):
                 seg = int(segment_of_slot[n, slot].item())
                 if seg >= 0:
@@ -1391,6 +1758,8 @@ def merge_packed_flash_summaries(
         segment_of_slot,
         initial_kf,
         final_kf,
+        dump_slot=dump_slot,
+        dump_out=dump_out_kf,
     )
     if num_segments == 0:
         initial_kf = initial_kf[:0]
@@ -1415,8 +1784,13 @@ def run_zigzag_kcp_flash(
     scale: float,
     lower_bound: float,
     s_base_flash: Optional[torch.Tensor] = None,
-) -> Tuple[torch.Tensor, torch.Tensor]:
-    """KCP five-step on FlashKDA ``kcp_flash_{prepare,summary,scan}``."""
+    track_aligned_lens: Optional[Sequence[int]] = None,
+) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+    """KCP five-step on FlashKDA ``kcp_flash_{prepare,summary,scan}``.
+
+    Returns ``(core, final_flash, mid_flash_or_none)``. ``mid_flash`` is set when
+    ``track_aligned_lens`` requests unaligned mamba-track snapshots.
+    """
     import flash_kda
 
     layout = plan.layout
@@ -1426,45 +1800,109 @@ def run_zigzag_kcp_flash(
     if dim != 128:
         raise NotImplementedError(f"FlashKDA KCP requires head_dim=128, got {dim}")
     device = q.device
-    # beta_t: [H, T]
-    beta_t = beta[0].transpose(0, 1).contiguous()
-    tiles = (tokens + 15) // 16 + max(layout.num_segments, 1)
+
+    # Mid-track: locate dump slots and partial slices BEFORE prepare so each
+    # straddling slot's leading-offset tokens ride the SAME prepare/summary/AG
+    # as an appended segment (拼法 B). K1/K2/summary are purely cu_seqlens
+    # driven; appending at the end keeps every real segment's tile_base in the
+    # workspace unchanged, so scan can keep using the un-extended cu.
+    mid_enabled = track_aligned_lens is not None and any(
+        int(x) >= 0 for x in track_aligned_lens
+    )
+    dump_slots: Optional[List[int]] = None
+    offsets: Optional[List[int]] = None
+    straddle_idx: dict = {}  # request -> partial row index (global order)
+    part_slices: List[Tuple[int, int, int, int]] = []  # (n, idx, local_row, offset)
+    if mid_enabled:
+        slot_lens_host = [
+            [int(x) for x in layout.slot_lens[n].tolist()] for n in range(n_req)
+        ]
+        dump_slots, offsets = locate_track_boundaries(
+            slot_lens_host, track_aligned_lens, layout.num_slots
+        )
+        for n, (ds, off) in enumerate(zip(dump_slots, offsets)):
+            if int(ds) >= 0 and int(off) > 0:
+                straddle_idx[n] = len(straddle_idx)
+        for n, idx in straddle_idx.items():
+            ds, off = int(dump_slots[n]), int(offsets[n])
+            local_row = None
+            for _seg_i, (rn, rslot, local_start) in enumerate(
+                zip(
+                    layout.segment_request,
+                    layout.segment_slot,
+                    layout.segment_local_start,
+                )
+            ):
+                if int(rn) == n and int(rslot) == ds:
+                    local_row = int(local_start)
+                    break
+            if local_row is not None:
+                part_slices.append((n, idx, local_row, off))
+    n_straddle = len(straddle_idx)
+
+    cu = layout.scan_cu_seqlens.to(device=device, dtype=torch.int32).contiguous()
+    beta_t = beta[0].transpose(0, 1).contiguous()  # [H, T] for the scan
+    if part_slices:
+        q_in = torch.cat(
+            [q] + [q[:, ls : ls + off] for _, _, ls, off in part_slices], dim=1
+        )
+        k_in = torch.cat(
+            [k] + [k[:, ls : ls + off] for _, _, ls, off in part_slices], dim=1
+        )
+        v_in = torch.cat(
+            [v] + [v[:, ls : ls + off] for _, _, ls, off in part_slices], dim=1
+        )
+        g_in = torch.cat(
+            [g] + [g[:, ls : ls + off] for _, _, ls, off in part_slices], dim=1
+        )
+        beta_in = torch.cat(
+            [beta] + [beta[:, ls : ls + off] for _, _, ls, off in part_slices], dim=1
+        )
+        ext_cu = list(layout.scan_cu)
+        for _, _, _, off in part_slices:
+            ext_cu.append(ext_cu[-1] + off)
+        cu_prep = torch.tensor(ext_cu, device=device, dtype=torch.int32)
+    else:
+        q_in, k_in, v_in, g_in, beta_in = q, k, v, g, beta
+        cu_prep = cu
+    beta_t_in = beta_in[0].transpose(0, 1).contiguous()
+    tiles = (q_in.shape[1] + 15) // 16 + max(layout.num_segments + len(part_slices), 1)
     workspace = torch.empty(
         heads * tiles * WORKSPACE_BYTES_PER_TILE,
         dtype=torch.uint8,
         device=device,
     )
-    cu = layout.scan_cu_seqlens.to(device=device, dtype=torch.int32).contiguous()
     flash_kda.kcp_flash_prepare(
-        q.contiguous(),
-        k.contiguous(),
-        g.contiguous(),
-        beta_t,
+        q_in.contiguous(),
+        k_in.contiguous(),
+        g_in.contiguous(),
+        beta_t_in,
         A_log.reshape(-1).contiguous(),
         dt_bias.reshape(heads, dim).contiguous(),
-        cu,
+        cu_prep,
         workspace,
         float(scale),
         float(lower_bound),
     )
 
-    # Local summary rows [2, N] → flat [2N]; AG → [2P N].
-    local_rows = 2 * n_req
+    # Local summary rows: [2N real] + [n_straddle partial]; non-owners leave
+    # their partial rows zero — the gathered buffer is uniform across ranks.
+    local_rows = 2 * n_req + n_straddle
     local_sum = torch.zeros(
         local_rows, heads, dim + dim, dim, device=device, dtype=torch.bfloat16
     )
-    if layout.num_segments > 0:
-        # out_rows: local index part*N + n for each segment in scan order.
-        out_rows = []
-        for n, slot in zip(layout.segment_request, layout.segment_slot):
-            part = 0 if slot < cp_size else 1
-            out_rows.append(part * n_req + n)
+    out_rows = []
+    for n, slot in zip(layout.segment_request, layout.segment_slot):
+        part = 0 if slot < cp_size else 1
+        out_rows.append(part * n_req + n)
+    out_rows.extend(2 * n_req + idx for _, idx, _, _ in part_slices)
+    if out_rows:
         out_rows_t = torch.tensor(out_rows, device=device, dtype=torch.int64)
         flash_kda.kcp_flash_summary(
-            v.contiguous(),
-            beta_t,
+            v_in.contiguous(),
+            beta_t_in,
             workspace,
-            cu,
+            cu_prep,
             out_rows_t,
             local_sum,
         )
@@ -1483,12 +1921,36 @@ def run_zigzag_kcp_flash(
         parts = [torch.empty_like(flat) for _ in range(cp_size)]
         torch.distributed.all_gather(parts, flat, group=group.device_group)
         gathered = torch.cat(parts, dim=0)
-    packed = gathered.view(cp_size, 2, n_req, heads, dim + dim, dim)
+    gathered3 = gathered.view(cp_size, local_rows, heads, dim + dim, dim)
+    packed = gathered3[:, : 2 * n_req].reshape(cp_size, 2, n_req, heads, dim + dim, dim)
     # Physical [2P, N, H, V+K, K]: slot 2r = rank r part0, 2r+1 = rank r part1.
     phys = local_sum.new_empty(2 * cp_size, n_req, heads, dim + dim, dim)
     for r in range(cp_size):
         phys[2 * r] = packed[r, 0]
         phys[2 * r + 1] = packed[r, 1]
+    # Partial summaries ride the same AG: read the OWNER rank's row.
+    partial_s = None
+    partial_m = None
+    if n_straddle:
+        partial_s = torch.zeros(
+            n_req, heads, dim, dim, device=device, dtype=torch.float32
+        )
+        partial_m = torch.zeros(
+            n_req, heads, dim, dim, device=device, dtype=torch.float32
+        )
+        for n, idx in straddle_idx.items():
+            owner = _slot_owner(int(dump_slots[n]), cp_size)
+            row = gathered3[owner, 2 * n_req + idx]
+            partial_s[n] = row[:, :dim, :].transpose(-1, -2).float()
+            partial_m[n] = row[:, dim:, :].transpose(-1, -2).float()
+
+    dump_slot_t = None
+    dump_kf = None
+    if mid_enabled:
+        dump_slot_t = torch.tensor(dump_slots, device=device, dtype=torch.int32)
+        dump_kf = torch.zeros(
+            n_req, heads, dim, dim, device=device, dtype=torch.float32
+        )
 
     initial, final_flash = merge_packed_flash_summaries(
         phys,
@@ -1497,7 +1959,33 @@ def run_zigzag_kcp_flash(
         cp_size=cp_size,
         s_base_flash=s_base_flash,
         num_segments=layout.num_segments,
+        dump_slot=dump_slot_t,
+        dump_out_kf=dump_kf,
     )
+
+    mid_flash = None
+    if mid_enabled:
+        s_base_m = None
+        if s_base_flash is not None:
+            s_base_m = _flash_state_to_merge(s_base_flash.float())
+        mid_m = compute_kcp_track_mid_states(
+            plan,
+            dump_kf,
+            s_base_m,
+            track_aligned_lens,
+            dump_slots,
+            offsets,
+            q=q,
+            k=k,
+            v=v,
+            g=g,
+            beta=beta,
+            scale=scale,
+            flash_ctx=(A_log, dt_bias, float(lower_bound)),
+            partial_s=partial_s,
+            partial_m=partial_m,
+        )
+        mid_flash = _merge_state_to_flash(mid_m)
 
     out = torch.empty_like(v)
     if layout.num_segments > 0:
@@ -1509,7 +1997,7 @@ def run_zigzag_kcp_flash(
             initial.contiguous(),
             out,
         )
-    return out, final_flash
+    return out, final_flash, mid_flash
 
 
 # ---------------------------------------------------------------------------
@@ -1530,7 +2018,8 @@ def run_zigzag_kcp_from_plan(
     A_log: Optional[torch.Tensor] = None,
     dt_bias: Optional[torch.Tensor] = None,
     lower_bound: Optional[float] = None,
-) -> Tuple[torch.Tensor, torch.Tensor]:
+    track_aligned_lens: Optional[Sequence[int]] = None,
+) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
     """Full KCP five-step driven by ``KcpPlan`` (supports bs>=1).
 
     Prefers FlashKDA ``kcp_flash_*`` when the extension is installed and
@@ -1541,9 +2030,12 @@ def run_zigzag_kcp_from_plan(
         q,k,v,g,beta: ``[1, T_local, H, ...]`` packed all-early then all-late.
         s_base: optional merge-layout ``[N, H, dk, dv]`` prefix (reference path)
             or ignored when Flash path uses ``s_base`` converted to flash layout.
+        track_aligned_lens: optional per-request floored track lengths; when set,
+            also returns mid-track flash states for unaligned radix saves.
 
     Returns:
-        ``core_out`` ``[1, T_local, H, V]``, ``final_states`` flash ``[N, H, V, K]``.
+        ``core_out``, ``final_states`` flash ``[N, H, V, K]``,
+        ``mid_states`` flash ``[N, H, V, K]`` or ``None``.
     """
     use_flash = (
         flash_kda_kcp_available()
@@ -1568,6 +2060,7 @@ def run_zigzag_kcp_from_plan(
             scale=scale,
             lower_bound=float(lower_bound),
             s_base_flash=s_base_flash,
+            track_aligned_lens=track_aligned_lens,
         )
 
     layout = plan.layout
@@ -1611,6 +2104,20 @@ def run_zigzag_kcp_from_plan(
         s_local, m_local, cp_size=cp_size, cp_rank=cp_rank
     )
     # [S, N, H, ...] chronological
+    mid_enabled = track_aligned_lens is not None
+    dump_slot_t = None
+    dump_kf = None
+    dump_slots: Optional[List[int]] = None
+    offsets: Optional[List[int]] = None
+    if mid_enabled:
+        slot_lens_host = [
+            [int(x) for x in layout.slot_lens[n].tolist()] for n in range(n_req)
+        ]
+        dump_slots, offsets = locate_track_boundaries(
+            slot_lens_host, track_aligned_lens, layout.num_slots
+        )
+        dump_slot_t = torch.tensor(dump_slots, device=device, dtype=torch.int32)
+        dump_kf = torch.zeros(n_req, H, Kdim, Vdim, device=device, dtype=torch.float32)
     if s_base is not None:
         # Seed fold by rewriting slot-0 path via Python when prefix present.
         s_in_all, s_final = merge_affine_segment_states_batched(
@@ -1621,6 +2128,13 @@ def run_zigzag_kcp_from_plan(
             zip(layout.segment_request, layout.segment_slot)
         ):
             initial[seg_i] = s_in_all[slot, n]
+        if mid_enabled:
+            for n in range(n_req):
+                ds = dump_slots[n]
+                if ds >= layout.num_slots:
+                    dump_kf[n].copy_(s_final[n])
+                elif ds >= 0:
+                    dump_kf[n].copy_(s_in_all[ds, n])
         final_merge = s_final
     else:
         initial = s_slots.new_empty(layout.num_segments, H, Kdim, Vdim)
@@ -1632,7 +2146,27 @@ def run_zigzag_kcp_from_plan(
             plan.segment_of_slot,
             initial,
             final_merge,
+            dump_slot=dump_slot_t,
+            dump_out=dump_kf,
         )
+
+    mid_flash = None
+    if mid_enabled:
+        mid_m = compute_kcp_track_mid_states(
+            plan,
+            dump_kf,
+            s_base,
+            track_aligned_lens,
+            dump_slots,
+            offsets,
+            q=q,
+            k=k,
+            v=v,
+            g=g,
+            beta=beta,
+            scale=scale,
+        )
+        mid_flash = _merge_state_to_flash(mid_m)
 
     outs = []
     for seg_i, part in enumerate(part_tensors):
@@ -1649,7 +2183,7 @@ def run_zigzag_kcp_from_plan(
     outs.sort(key=lambda x: x[0])
     core = torch.cat([o for _, o in outs], dim=1)
     final_flash = _merge_state_to_flash(final_merge)
-    return core, final_flash
+    return core, final_flash, mid_flash
 
 
 def run_zigzag_kcp_on_qkv(
