@@ -53,11 +53,12 @@ from sglang.srt.mem_cache.device_pool_info import DevicePoolInfo
 from sglang.srt.mem_cache.hicache_storage import PoolName
 from sglang.srt.mem_cache.memory_pool import KVCache
 from sglang.srt.runtime_context import get_exec, get_platform, get_spec
-from sglang.srt.utils import ceil_div, is_gfx95_supported, is_hip
+from sglang.srt.utils import ceil_div, is_gfx95_supported, is_hip, is_xpu
 
 logger = logging.getLogger(__name__)
 
 _is_hip = is_hip()
+_is_xpu = is_xpu()
 
 ONLINE_C128 = not _is_hip and envs.SGLANG_OPT_USE_ONLINE_COMPRESS.get()
 
@@ -235,6 +236,17 @@ def select_dsv4_kv_layout() -> Tuple[KVLayout, Optional[str]]:
     if mode == "v4":
         return KVLayout.V4, None if option == "auto" else option
     assert mode in ("v41", "v41_new", "auto"), f"unknown SGLANG_DSV4_KV_LAYOUT={mode!r}"
+    if _is_xpu:
+        # XPU writes and reads the block-split fp8 V4.1 layout (528 B/token) only,
+        # so the compressed caches stay fp8 too; auto keeps V4. A pool with C4 /
+        # C128 caches rejects V4.1 on XPU (DeepSeekV4TokenToKVPool).
+        if mode == "auto":
+            return KVLayout.V4, None
+        assert mode == "v41", "the interleaved V4.1 KV layout is not supported on XPU"
+        assert option in ("auto", "fp8"), (
+            "the fp4 compressed KV layout is not supported on XPU"
+        )
+        return KVLayout.V41, "fp8"
     is_sm100 = current_arch().is_sm(10)
     if _is_hip:
         supported = (
@@ -1093,6 +1105,17 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
             KVLayout.V41_NEW,
         ), f"{self.kv_layout} is only valid for a compressed (extra) cache"
         self.compressed_kv_layout_option = compressed_kv_layout
+        if (
+            torch.device(device).type == "xpu"
+            and self.kv_layout is not KVLayout.V4
+            and {4, 128} & set(compression_ratios)
+        ):
+            # Ratio 1 / 2 caches go through fused_store_cache; the XPU C4 / C128
+            # compressor (compress_norm_rope_store) writes the V4 layout only.
+            raise ValueError(
+                "the V4.1 KV layouts are not supported on XPU for models with C4 / "
+                "C128 compressed caches; use SGLANG_DSV4_KV_LAYOUT=v4"
+            )
         c4_logical_size = c128_size * 32
 
         self.max_num_reqs = max_num_reqs

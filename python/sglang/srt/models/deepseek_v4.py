@@ -1867,6 +1867,11 @@ class MQALayer(MqaAttentionBase):
             if q_out is not None and q_out.dtype == torch.float8_e4m3fn:
                 fused_q_norm_rope(q, q_out, None, self.freqs_cis, positions)
                 return q_out
+            if _is_xpu:
+                # One pass on XPU: RoPE the tail and write q_out (in place without q_out).
+                out = q if q_out is None else q_out
+                fused_q_norm_rope(q, out, None, self.freqs_cis, positions)
+                return out
             # TODO: enable zero-copy path to skip the extra no-rope copy overhead
             if (_is_cuda or _is_gfx95_supported) and q_out is not None:
                 fused_q_norm_rope(

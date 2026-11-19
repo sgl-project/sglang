@@ -1,11 +1,14 @@
-"""The DeepSeek-V4 / V4.1 FlashMLA KV cache store and dequant on XPU.
+"""The DeepSeek-V4 / V4.1 FlashMLA KV cache paths on XPU.
 
-The store is sgl-kernel-xpu's ``fused_store_cache_flashmla`` and the V4.1 dequant
-runs the Triton kernels on Triton-XPU; both are checked byte for byte against the
-pure-torch quantizers the CUDA tests use.
+The stores are sgl-kernel-xpu's ``fused_store_cache_flashmla`` and
+``fused_k_norm_rope_flashmla`` and the V4.1 dequant runs the Triton kernels on
+Triton-XPU; they are checked byte for byte against the pure-torch quantizers the
+CUDA tests use. Also covers the V4.1 query RoPE and the XPU KV layout selection.
 """
 
 import unittest
+from types import SimpleNamespace
+from unittest import mock
 
 import torch
 
@@ -14,6 +17,13 @@ from sglang.kernels.ops.attention.dsv4.dequant_k_cache import (
     dequantize_k_cache_paged_dsv4,
 )
 from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
+from sglang.kernels.ops.attention.dsv4.norm_rope import (
+    fused_k_norm_rope_flashmla,
+    fused_q_norm_rope,
+)
+from sglang.srt.environ import envs
+from sglang.srt.mem_cache import deepseek_v4_memory_pool as pool
+from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_xpu_ci
 from sglang.test.kernels.deepseek_v4 import dsv41_kv_quant_reference as tq
 from sglang.test.kernels.deepseek_v4.k_cache_reference import (
@@ -54,6 +64,21 @@ def token_rows(pages, layout: KVLayout, page_size: int, locs: torch.Tensor):
     data = pages[page[:, None], slot[:, None] * data_stride + data_cols]
     scale = pages[page[:, None], scale_base + slot[:, None] * scale_stride + scale_cols]
     return data, scale
+
+
+def random_freqs(n: int, g: torch.Generator) -> torch.Tensor:
+    angles = torch.randn(n, 32, generator=g, device=DEVICE)
+    return torch.polar(torch.ones_like(angles), angles)
+
+
+def rope_tail(x: torch.Tensor, freqs: torch.Tensor) -> torch.Tensor:
+    """Rotate the last 64 features of x [T, ..., D] with complex freqs [T, 32] in
+    fp32 and round once to x.dtype."""
+    head, tail = x[..., :-64], x[..., -64:]
+    tc = torch.view_as_complex(tail.float().unflatten(-1, (-1, 2)).contiguous())
+    f = freqs.view(x.shape[0], *([1] * (x.ndim - 2)), 32)
+    rotated = torch.view_as_real(tc * f).flatten(-2).to(x.dtype)
+    return torch.cat([head, rotated], dim=-1)
 
 
 def bits(t: torch.Tensor) -> torch.Tensor:
@@ -202,6 +227,172 @@ class TestDSV41KVDequantXPU(CustomTestCase):
                 self.assertTrue(torch.equal(bits(out), bits(expect[:, None])))
                 self.assertTrue(bool((workspace[:head] == 7).all()))
                 self.assertTrue(bool((workspace[head + n :] == 7).all()))
+
+
+@unittest.skipUnless(_xpu_available(), "needs an Intel XPU")
+class TestDSV41NormRopeXPU(CustomTestCase):
+    def test_k_norm_rope_store_v41(self):
+        """The fused RMSNorm + RoPE + V41 store equals norm -> rope -> fused_store_cache."""
+        g = torch.Generator(device=DEVICE).manual_seed(3)
+        page_size = 256
+        freqs = random_freqs(1024, g)
+        for n, num_pages in ((300, 3), (4097, 20)):
+            with self.subTest(tokens=n):
+                pos = torch.randint(0, 1024, (n,), generator=g, device=DEVICE)
+                locs = torch.randperm(
+                    num_pages * page_size, generator=g, device=DEVICE
+                )[:n].to(torch.int32)
+                locs[7] = -1  # a row without a write target is skipped
+                valid = locs >= 0
+                x = (torch.randn(n, 512, generator=g, device=DEVICE) * 3).to(
+                    torch.bfloat16
+                )
+                w = (torch.randn(512, generator=g, device=DEVICE) * 0.3 + 1).to(
+                    torch.bfloat16
+                )
+                cache = torch.zeros(
+                    num_pages,
+                    KVLayout.V41.page_bytes(page_size),
+                    dtype=torch.uint8,
+                    device=DEVICE,
+                )
+                fused_k_norm_rope_flashmla(
+                    x, w, 1e-6, freqs, pos, locs, cache, page_size, layout="v41"
+                )
+                xf = x.float()
+                normed = xf * torch.rsqrt(xf.square().mean(-1, keepdim=True) + 1e-6)
+                normed = (normed * w.float()).to(torch.bfloat16)
+                rotated = rope_tail(normed, freqs[pos])
+                unfused = torch.zeros_like(cache)
+                fused_store_cache(
+                    rotated[valid],
+                    unfused,
+                    locs[valid],
+                    page_size=page_size,
+                    type="flashmla",
+                    layout=KVLayout.V41,
+                )
+                # fp32 RMSNorm summation order may move a value on a rounding
+                # boundary by one code.
+                self.assertGreater((cache == unfused).float().mean().item(), 0.999)
+                got = dequantize_k_cache_paged_dsv4(
+                    cache, locs[valid], page_size, layout=KVLayout.V41
+                )
+                ref = dequantize_k_cache_paged_dsv4(
+                    unfused, locs[valid], page_size, layout=KVLayout.V41
+                )
+                torch.testing.assert_close(
+                    got.float(), ref.float(), rtol=0.13, atol=0.06
+                )
+
+    def test_k_norm_rope_rejects_unsupported_layouts(self):
+        g = torch.Generator(device=DEVICE).manual_seed(4)
+        x = torch.zeros(1, 512, dtype=torch.bfloat16, device=DEVICE)
+        pos = torch.zeros(1, dtype=torch.int64, device=DEVICE)
+        locs = torch.zeros(1, dtype=torch.int32, device=DEVICE)
+        for layout in (KVLayout.V41_FP4, KVLayout.V41_NEW):
+            with self.subTest(layout=layout.name), self.assertRaises(AssertionError):
+                cache = torch.zeros(
+                    1, layout.page_bytes(64), dtype=torch.uint8, device=DEVICE
+                )
+                fused_k_norm_rope_flashmla(
+                    x, x[0], 1e-6, random_freqs(4, g), pos, locs, cache, 64, layout
+                )
+
+    def test_q_rope_without_norm(self):
+        """eps=None (the V4.1 query): RoPE the tail only, out of place, in place, into
+        an fp8 output and into the head slice of a padded buffer, as _compute_q_b
+        passes ``q_padded[:, :n_local_heads, :]``."""
+        g = torch.Generator(device=DEVICE).manual_seed(5)
+        freqs = random_freqs(4096, g)
+        for tokens, heads in ((1, 64), (7, 16), (333, 64)):
+            with self.subTest(tokens=tokens, heads=heads):
+                q = torch.randn(tokens, heads, 512, generator=g, device=DEVICE).to(
+                    torch.bfloat16
+                )
+                pos = torch.randint(0, 4096, (tokens,), generator=g, device=DEVICE)
+                ref = rope_tail(q, freqs[pos])
+                out = torch.empty_like(q)
+                fused_q_norm_rope(q, out, None, freqs, pos)
+                inplace = q.clone()
+                fused_q_norm_rope(inplace, inplace, None, freqs, pos)
+                fp8 = torch.empty(q.shape, dtype=torch.float8_e4m3fn, device=DEVICE)
+                fused_q_norm_rope(q, fp8, None, freqs, pos)
+                padded = torch.full(
+                    (tokens, heads + 16, 512), 7.0, dtype=q.dtype, device=DEVICE
+                )
+                fused_q_norm_rope(q, padded[:, :heads], None, freqs, pos)
+                for got in (out, inplace):
+                    self.assertTrue(torch.equal(got[..., :-64], q[..., :-64]))
+                    torch.testing.assert_close(
+                        got.float(), ref.float(), rtol=1.6e-2, atol=1e-2
+                    )
+                self.assertTrue(torch.equal(inplace, out))
+                self.assertTrue(torch.equal(fp8, out.to(torch.float8_e4m3fn)))
+                self.assertTrue(torch.equal(padded[:, :heads], out))
+                self.assertTrue(bool((padded[:, heads:] == 7).all()))
+
+
+class TestDSV4KVLayoutSelectionXPU(CustomTestCase):
+    def _select(self, mode, option="auto"):
+        exec_ = SimpleNamespace(kernel=SimpleNamespace(dsv4_attn_backend="flashmla"))
+        with (
+            mock.patch.object(pool, "_is_xpu", True),
+            mock.patch.object(pool, "get_exec", return_value=exec_),
+            envs.SGLANG_DSV4_KV_LAYOUT.override(mode),
+            envs.SGLANG_DSV4_COMPRESSED_KV_LAYOUT.override(option),
+        ):
+            return pool.select_dsv4_kv_layout()
+
+    def test_select(self):
+        self.assertEqual(self._select("auto"), (KVLayout.V4, None))
+        self.assertEqual(self._select("v4"), (KVLayout.V4, None))
+        self.assertEqual(self._select("v41"), (KVLayout.V41, "fp8"))
+        self.assertEqual(self._select("v41", "fp8"), (KVLayout.V41, "fp8"))
+        with self.assertRaises(AssertionError):
+            self._select("v41", "fp4")
+        with self.assertRaises(AssertionError):
+            self._select("v41_new")
+
+    def _make_pool(self, ratios, kv_source_layers, kv_layout):
+        page_size = 256
+        override = get_context().override_server_args(page_size=page_size)
+        override.install()
+        self.addCleanup(override.restore)
+        return pool.DeepSeekV4TokenToKVPool(
+            max_num_reqs=16,
+            swa_size=4 * page_size,
+            c4_size=page_size if 4 in ratios else 0,
+            c128_size=page_size if 128 in ratios else 0,
+            c4_state_pool_size=16 if 4 in ratios else 0,
+            c128_state_pool_size=16 if 128 in ratios else 0,
+            page_size=page_size,
+            swa_page_size=page_size,
+            dtype=torch.float8_e4m3fn,
+            c4_state_dtype=torch.float32,
+            c128_state_dtype=torch.float32,
+            qk_nope_head_dim=448,
+            qk_rope_head_dim=64,
+            indexer_head_dim=128,
+            layer_num=len(ratios),
+            device=DEVICE,
+            enable_memory_saver=False,
+            compression_ratios=ratios,
+            kv_source_layers=kv_source_layers,
+            full_size=4 * page_size,
+            kv_layout=kv_layout,
+            compressed_kv_layout="fp8",
+        )
+
+    @unittest.skipUnless(_xpu_available(), "needs an Intel XPU")
+    def test_c4_c128_pool_rejects_v41(self):
+        """The XPU C4 / C128 compressor writes V4 only, so such a pool rejects V4.1
+        up front; the ratio 1 / 2 caches of DSV4.1 pair V41 with V41."""
+        with self.assertRaises(ValueError):
+            self._make_pool([0, 4, 128], [], KVLayout.V41)
+        dsv41 = self._make_pool([0, 0, 2, 1, 1], [2, 3], KVLayout.V41)
+        for ratio in (1, 2):
+            self.assertIs(dsv41.kv_pools[ratio].kv_layout, KVLayout.V41)
 
 
 if __name__ == "__main__":
