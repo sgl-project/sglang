@@ -1430,6 +1430,13 @@ class KcpStepPrep:
     partial_ns: List[int] = field(default_factory=list)
     partial_ns_t: Optional[torch.Tensor] = None
     partial_rows_t: Optional[torch.Tensor] = None  # flat rows into gathered buffer
+    straddle_rows: List[int] = field(default_factory=list)
+    boundary_rows: List[int] = field(default_factory=list)
+    straddle_rows_t: Optional[torch.Tensor] = None
+    boundary_rows_t: Optional[torch.Tensor] = None
+    has_init_any: bool = False
+    conv_has_local: bool = False
+    conv_has_prefix: bool = False
 
 
 def _kcp_step_prep(
@@ -1455,6 +1462,7 @@ def _kcp_step_prep(
     slot_lens_host = [
         [int(x) for x in layout.slot_lens[n].tolist()] for n in range(n_req)
     ]
+    has_init = layout.prefill_has_initial_state
     # Summary out_rows: real segments then partial rows (layer-invariant).
     out_rows = []
     for n, slot in zip(layout.segment_request, layout.segment_slot):
@@ -1465,6 +1473,7 @@ def _kcp_step_prep(
         and any(int(x) >= 0 for x in track_aligned_lens),
         slot_lens_host=slot_lens_host,
         out_rows_t=torch.tensor(out_rows, device=device, dtype=torch.int64),
+        has_init_any=bool(has_init is not None and has_init.any().item()),
     )
     if prep.mid_enabled:
         assert track_aligned_lens is not None
@@ -1533,9 +1542,53 @@ def _kcp_step_prep(
                     row.append(local if local is not None else -2)
                 idx_rows.append(row)
             prep.conv_win_idx = torch.tensor(idx_rows, device=device, dtype=torch.long)
+        prep.conv_has_local = any(any(v >= 0 for v in row) for row in idx_rows)
+        prep.conv_has_prefix = any(any(v == -1 for v in row) for row in idx_rows)
+        prep.straddle_rows = [
+            n for n in range(n_req) if int(dump_slots[n]) >= 0 and int(offsets[n]) > 0
+        ]
+        prep.boundary_rows = [
+            n for n in range(n_req) if int(dump_slots[n]) >= 0 and int(offsets[n]) == 0
+        ]
+        prep.straddle_rows_t = (
+            torch.tensor(prep.straddle_rows, device=device, dtype=torch.long)
+            if prep.straddle_rows
+            else None
+        )
+        prep.boundary_rows_t = (
+            torch.tensor(prep.boundary_rows, device=device, dtype=torch.long)
+            if prep.boundary_rows
+            else None
+        )
 
     layout.shared[key] = prep
     return prep
+
+
+def _kcp_buf(
+    plan: KcpPlan,
+    name: str,
+    shape: Tuple[int, ...],
+    dtype: torch.dtype,
+    device: torch.device,
+    zero: bool = False,
+) -> torch.Tensor:
+    """Shape-keyed per-step buffer reuse. A caching-allocator miss costs a
+    ~1ms cudaMalloc (with an implicit sync); the KCP path used to pay it
+    every layer for workspace/sums/outputs. Buffers are consumed within the
+    layer, so reuse across layers of the same step is safe."""
+    key = ("kcp_buf", name, tuple(shape), str(dtype))
+    cache = plan.layout.shared.get("kcp_bufs")
+    if cache is None:
+        cache = {}
+        plan.layout.shared["kcp_bufs"] = cache
+    buf = cache.get(key)
+    if buf is None:
+        buf = torch.empty(shape, dtype=dtype, device=device)
+        cache[key] = buf
+    if zero:
+        buf.zero_()
+    return buf
 
 
 def kcp_track_conv_windows(
@@ -1558,13 +1611,13 @@ def kcp_track_conv_windows(
     idx = prep.conv_win_idx
     if idx is None or n_req == 0:
         return out
-    has_local = idx >= 0
-    if bool(has_local.any()):
+    if prep.conv_has_local:
+        has_local = idx >= 0
         src = idx.clamp(min=0)
         out[has_local] = mixed_qkv[src[has_local]]
     _allreduce_sum_(out)  # no-op at CP=1; non-owners contribute zeros
-    prefix = idx < 0
-    if bool(prefix.any()) and conv_states is not None and cache_indices is not None:
+    if prep.conv_has_prefix and conv_states is not None and cache_indices is not None:
+        prefix = idx < 0
         slots = cache_indices.reshape(-1)[:n_req]
         rows, cols = prefix.nonzero(as_tuple=True)
         # conv_states: [slots, C, halo]; position p<0 lives in column p+halo.
@@ -1772,25 +1825,21 @@ def compute_kcp_track_mid_states(
         _allreduce_sum_(partial_m)
 
     out = cur0.clone()
-    # Batched assembly: one bmm for all straddling rows, one index copy for
-    # boundary rows, base rows untouched.
-    straddle_rows = [
-        n for n in range(n_req) if int(dump_slots[n]) >= 0 and int(offsets[n]) > 0
-    ]
-    boundary_rows = [
-        n for n in range(n_req) if int(dump_slots[n]) >= 0 and int(offsets[n]) == 0
-    ]
-    if straddle_rows:
-        rows_t = torch.tensor(straddle_rows, device=device, dtype=torch.long)
+    # Batched assembly via the per-step prep (row tensors built once, not per
+    # layer): one bmm for all straddling rows, one index copy for boundary
+    # rows, base rows untouched.
+    step_prep = _kcp_step_prep(plan, aligned_lens, device)
+    rows_t = step_prep.straddle_rows_t
+    bound_t = step_prep.boundary_rows_t
+    if rows_t is not None:
         m_batch = partial_m[rows_t]
         s_batch = slot_start_states[rows_t].float()
-        r = len(straddle_rows)
+        r = rows_t.numel()
         composed = partial_s[rows_t] + torch.bmm(
             m_batch.reshape(r * H, dk, dk), s_batch.reshape(r * H, dk, dv)
         ).reshape(r, H, dk, dv)
         out[rows_t] = composed
-    if boundary_rows:
-        bound_t = torch.tensor(boundary_rows, device=device, dtype=torch.long)
+    if bound_t is not None:
         out[bound_t] = slot_start_states[bound_t].float()
     return out
 
@@ -1998,20 +2047,43 @@ def run_zigzag_kcp_flash(
     cu = layout.scan_cu_seqlens.to(device=device, dtype=torch.int32).contiguous()
     beta_t = beta[0].transpose(0, 1).contiguous()  # [H, T] for the scan
     if part_slices:
-        q_in = torch.cat(
-            [q] + [q[:, ls : ls + off] for _, _, ls, off in part_slices], dim=1
+        q_in = _kcp_buf(
+            plan,
+            "q_in",
+            (1, tokens + sum(o for _, _, _, o in part_slices), heads, dim),
+            q.dtype,
+            device,
         )
-        k_in = torch.cat(
-            [k] + [k[:, ls : ls + off] for _, _, ls, off in part_slices], dim=1
+        k_in = _kcp_buf(plan, "k_in", q_in.shape, k.dtype, device)
+        v_in = _kcp_buf(plan, "v_in", q_in.shape, v.dtype, device)
+        g_in = _kcp_buf(plan, "g_in", q_in.shape, g.dtype, device)
+        beta_in = _kcp_buf(
+            plan, "beta_in", (1, q_in.shape[1], beta.shape[2]), beta.dtype, device
         )
-        v_in = torch.cat(
-            [v] + [v[:, ls : ls + off] for _, _, ls, off in part_slices], dim=1
+        torch.cat(
+            [q] + [q[:, ls : ls + off] for _, _, ls, off in part_slices],
+            dim=1,
+            out=q_in,
         )
-        g_in = torch.cat(
-            [g] + [g[:, ls : ls + off] for _, _, ls, off in part_slices], dim=1
+        torch.cat(
+            [k] + [k[:, ls : ls + off] for _, _, ls, off in part_slices],
+            dim=1,
+            out=k_in,
         )
-        beta_in = torch.cat(
-            [beta] + [beta[:, ls : ls + off] for _, _, ls, off in part_slices], dim=1
+        torch.cat(
+            [v] + [v[:, ls : ls + off] for _, _, ls, off in part_slices],
+            dim=1,
+            out=v_in,
+        )
+        torch.cat(
+            [g] + [g[:, ls : ls + off] for _, _, ls, off in part_slices],
+            dim=1,
+            out=g_in,
+        )
+        torch.cat(
+            [beta] + [beta[:, ls : ls + off] for _, _, ls, off in part_slices],
+            dim=1,
+            out=beta_in,
         )
         cu_prep = prep.cu_prep
     else:
@@ -2019,10 +2091,12 @@ def run_zigzag_kcp_flash(
         cu_prep = cu
     beta_t_in = beta_in[0].transpose(0, 1).contiguous()
     tiles = (q_in.shape[1] + 15) // 16 + max(layout.num_segments + len(part_slices), 1)
-    workspace = torch.empty(
-        heads * tiles * WORKSPACE_BYTES_PER_TILE,
-        dtype=torch.uint8,
-        device=device,
+    workspace = _kcp_buf(
+        plan,
+        "workspace",
+        (heads * tiles * WORKSPACE_BYTES_PER_TILE,),
+        torch.uint8,
+        device,
     )
     flash_kda.kcp_flash_prepare(
         q_in.contiguous(),
@@ -2040,8 +2114,13 @@ def run_zigzag_kcp_flash(
     # Local summary rows: [2N real] + [n_straddle partial]; non-owners leave
     # their partial rows zero — the gathered buffer is uniform across ranks.
     local_rows = 2 * n_req + n_straddle
-    local_sum = torch.zeros(
-        local_rows, heads, dim + dim, dim, device=device, dtype=torch.bfloat16
+    local_sum = _kcp_buf(
+        plan,
+        "local_sum",
+        (local_rows, heads, dim + dim, dim),
+        torch.bfloat16,
+        device,
+        zero=True,
     )
     out_rows_t = prep.out_rows_t
     if out_rows_t is not None and out_rows_t.numel() > 0:
@@ -2071,8 +2150,18 @@ def run_zigzag_kcp_flash(
     gathered3 = gathered.view(cp_size, local_rows, heads, dim + dim, dim)
     packed = gathered3[:, : 2 * n_req].reshape(cp_size, 2, n_req, heads, dim + dim, dim)
     # Physical [2P, N, H, V+K, K] via the cached chrono->physical index.
-    phys = packed.reshape(2 * cp_size, n_req, heads, dim + dim, dim).index_select(
-        0, _chrono_phys_idx(cp_size, device)
+    phys = _kcp_buf(
+        plan,
+        "phys",
+        (2 * cp_size, n_req, heads, dim + dim, dim),
+        torch.bfloat16,
+        device,
+    )
+    torch.index_select(
+        packed.reshape(2 * cp_size, n_req, heads, dim + dim, dim),
+        0,
+        _chrono_phys_idx(cp_size, device),
+        out=phys,
     )
     # Partial summaries ride the same AG: read the OWNER rank's row.
     partial_s = None
@@ -2080,11 +2169,21 @@ def run_zigzag_kcp_flash(
     if n_straddle:
         blk = gathered3.reshape(-1, heads, dim + dim, dim)
         ext = blk[prep.partial_rows_t]  # [R, H, V+K, K]
-        partial_s = torch.zeros(
-            n_req, heads, dim, dim, device=device, dtype=torch.float32
+        partial_s = _kcp_buf(
+            plan,
+            "partial_s",
+            (n_req, heads, dim, dim),
+            torch.float32,
+            device,
+            zero=True,
         )
-        partial_m = torch.zeros(
-            n_req, heads, dim, dim, device=device, dtype=torch.float32
+        partial_m = _kcp_buf(
+            plan,
+            "partial_m",
+            (n_req, heads, dim, dim),
+            torch.float32,
+            device,
+            zero=True,
         )
         partial_s[prep.partial_ns_t] = ext[:, :, :dim, :].transpose(-1, -2).float()
         partial_m[prep.partial_ns_t] = ext[:, :, dim:, :].transpose(-1, -2).float()
@@ -2092,8 +2191,8 @@ def run_zigzag_kcp_flash(
     dump_slot_t = prep.dump_slot_t if mid_enabled else None
     dump_kf = None
     if mid_enabled:
-        dump_kf = torch.zeros(
-            n_req, heads, dim, dim, device=device, dtype=torch.float32
+        dump_kf = _kcp_buf(
+            plan, "dump_kf", (n_req, heads, dim, dim), torch.float32, device, zero=True
         )
 
     initial, final_flash = merge_packed_flash_summaries(
@@ -2131,7 +2230,7 @@ def run_zigzag_kcp_flash(
         )
         mid_flash = _merge_state_to_flash(mid_m)
 
-    out = torch.empty_like(v)
+    out = _kcp_buf(plan, "core_out", tuple(v.shape), v.dtype, device)
     if layout.num_segments > 0:
         flash_kda.kcp_flash_scan(
             v.contiguous(),

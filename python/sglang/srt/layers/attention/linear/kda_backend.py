@@ -1377,7 +1377,7 @@ class KDAAttnBackend(MambaAttnBackendBase):
         # Pool temporal is Flash layout [H, V, K]; merge API wants [H, K, V].
         s_base = None
         has_init = layout.prefill_has_initial_state
-        if has_init is not None and bool(has_init.any()):
+        if _kcp_step_prep(plan, None, mixed_qkv.device).has_init_any:
             s_flash = ssm_states[slots].to(dtype=torch.float32)
             mask = has_init.reshape(-1, *([1] * (s_flash.ndim - 1)))
             s_flash = torch.where(mask, s_flash, torch.zeros_like(s_flash))
