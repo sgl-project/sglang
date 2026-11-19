@@ -552,9 +552,6 @@ def copy_moe_w13(dst: torch.Tensor, src: torch.Tensor) -> None:
     else:
         dst.copy_(src.clone(memory_format=torch.contiguous_format))
 
-
-
-
 def init_zbal(world_size, gpu_id, world_rank, do_check=True):
     """
     init zbal, if is mix alloc mode, only register for sma & comm
