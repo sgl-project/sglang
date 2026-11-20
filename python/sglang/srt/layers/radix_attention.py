@@ -24,7 +24,10 @@ import torch
 from torch import nn
 
 from sglang.srt.compilation.compilation_config import register_split_op
-from sglang.srt.model_executor.forward_context import get_attn_backend
+from sglang.srt.model_executor.forward_context import (
+    get_attn_backend,
+    run_post_attention_hook,
+)
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
     eager_on_graph,
     is_in_breakable_cuda_graph,
@@ -290,7 +293,7 @@ class RadixAttention(nn.Module):
                     key_value_num_tokens=key_value_num_tokens,
                     **kwargs,
                 )
-            return get_attn_backend().forward(
+            output = get_attn_backend().forward(
                 q,
                 k,
                 v,
@@ -299,6 +302,8 @@ class RadixAttention(nn.Module):
                 save_kv_cache,
                 **kwargs,
             )
+            run_post_attention_hook(self.layer_id)
+            return output
 
 
 def _new_attention_output(

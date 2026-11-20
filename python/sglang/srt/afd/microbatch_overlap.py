@@ -862,13 +862,17 @@ def run_afd_microbatch_wavefront(
         layer_ids = range(start_layer, end_layer)
     first_layer_id = layer_ids[0]
     children = forward_batch.afd_microbatch_children
+    dispatcher = get_afd_dispatcher()
     parent_context = get_forward_context()
     child_contexts = [
-        replace(parent_context, attn_backend=child_backend)
+        replace(
+            parent_context,
+            attn_backend=child_backend,
+            post_attention_hook=dispatcher.launch_pending_direct_combine,
+        )
         for child_backend in parent_context.attn_backend.children
     ]
     pending = [None] * len(children)
-    dispatcher = get_afd_dispatcher()
     capture_context = (
         dispatcher.capture_parent_graph(forward_batch.batch_size)
         if get_is_capture_mode()
@@ -894,6 +898,7 @@ def run_afd_microbatch_wavefront(
                 get_global_expert_distribution_recorder().with_current_layer(
                     first_layer_id
                 ),
+                dispatcher.defer_direct_combine(first_layer_id),
             ):
                 pending[child_index] = launch_child_layer(
                     layers[first_layer_id],
@@ -922,7 +927,10 @@ def run_afd_microbatch_wavefront(
                     )
                     if next_layer_id is not None:
                         recorder = get_global_expert_distribution_recorder()
-                        with recorder.with_current_layer(next_layer_id):
+                        with (
+                            recorder.with_current_layer(next_layer_id),
+                            dispatcher.defer_direct_combine(next_layer_id),
+                        ):
                             pending[child_index] = launch_child_layer(
                                 layers[next_layer_id],
                                 child,

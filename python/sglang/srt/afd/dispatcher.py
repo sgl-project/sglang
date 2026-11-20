@@ -356,6 +356,7 @@ class AFDDispatcher:
         self._scattered = scattered
         self._direct_deepep_lanes = tuple(direct_deepep_lanes)
         self._direct_megamoe = direct_megamoe
+        self._deferred_combine_layer_id: int | None = None
         self._ffn_global_ranks = tuple(
             comm.config.ffn_global_rank(rank)
             for rank in comm.config.ffn_ranks_for_attn(
@@ -939,6 +940,9 @@ class AFDDispatcher:
                     topk_weights,
                     lane_id=child_index,
                     num_max_dispatch_tokens_per_rank=capacity,
+                    defer_combine=(
+                        num_children > 1 and self._deferred_combine_layer_id == layer_id
+                    ),
                 )
                 self._active_handles.append(handle)
                 self._next_dispatch_index += 1
@@ -1040,6 +1044,25 @@ class AFDDispatcher:
         self._active_handles.append(handle)
         self._next_dispatch_index += 1
         return handle
+
+    @contextmanager
+    def defer_direct_combine(self, layer_id: int) -> Iterator[None]:
+        previous = self._deferred_combine_layer_id
+        self._deferred_combine_layer_id = layer_id
+        try:
+            yield
+        finally:
+            self._deferred_combine_layer_id = previous
+
+    def launch_pending_direct_combine(self, layer_id: int) -> None:
+        if (
+            self._direct_megamoe is not None
+            and self._deferred_combine_layer_id == layer_id
+            and len(self._child_wire_capacities) > 1
+            and len(self._active_handles) == len(self._child_wire_capacities) - 1
+        ):
+            # The oldest child is consumed before another attention can start.
+            self._direct_megamoe.launch_combine(self._active_handles[0])
 
     def combine(self, handle: AFDDispatchWorkHandle) -> torch.Tensor:
         if self._forward_mode is None:

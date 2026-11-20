@@ -148,6 +148,7 @@ from sglang.srt.model_executor.forward_batch_info import (
 from sglang.srt.model_executor.forward_context import (
     get_attn_backend,
     get_token_to_kv_pool,
+    run_post_attention_hook,
 )
 from sglang.srt.model_executor.runner import (
     compile_in_capture_mode,
@@ -2472,6 +2473,7 @@ class MQALayer(MqaAttentionBase):
                     **({} if inv_rope is None else {"inv_rope": inv_rope}),
                 )
             o = o[:, tp_slice, :]
+        run_post_attention_hook(self.attn_mqa.layer_id)
         if (
             self.wo_a_fp8
             and _wo_a_fp8_mxscale_fused_invrope is not None

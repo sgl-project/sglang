@@ -24,7 +24,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Callable, Optional
 
 if TYPE_CHECKING:
     from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
@@ -38,6 +38,7 @@ class ForwardContext:
     write time — use dataclasses.replace for per-call overrides."""
 
     attn_backend: AttentionBackend
+    post_attention_hook: Optional[Callable[[int], None]] = None
 
 
 _current: Optional[ForwardContext] = None
@@ -65,6 +66,13 @@ def get_forward_context() -> ForwardContext:
 
 def get_attn_backend() -> AttentionBackend:
     return get_forward_context().attn_backend
+
+
+def run_post_attention_hook(layer_id: int) -> None:
+    """Mark the core-attention stream boundary before output projection."""
+    hook = get_forward_context().post_attention_hook
+    if hook is not None:
+        hook(layer_id)
 
 
 def get_token_to_kv_pool() -> KVCache:

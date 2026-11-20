@@ -21,7 +21,10 @@ import torch
 from torch import nn
 
 from sglang.srt.compilation.compilation_config import register_split_op
-from sglang.srt.model_executor.forward_context import get_attn_backend
+from sglang.srt.model_executor.forward_context import (
+    get_attn_backend,
+    run_post_attention_hook,
+)
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
     eager_on_graph,
     is_in_breakable_cuda_graph,
@@ -139,13 +142,15 @@ class RadixLinearAttention(nn.Module):
             )
             return output
 
-        return get_attn_backend().forward(
+        output = get_attn_backend().forward(
             layer=self,
             forward_batch=forward_batch,
             mixed_qkv=mixed_qkv,
             a=a,
             b=b,
         )
+        run_post_attention_hook(self.layer_id)
+        return output
 
 
 def _linear_extend_in_graph() -> bool:

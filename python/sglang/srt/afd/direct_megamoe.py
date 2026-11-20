@@ -8,6 +8,7 @@ import logging
 from collections.abc import Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -311,6 +312,7 @@ class AFDDirectMegaMoEAdapter:
                 for ag_lanes in range(1, self._num_lanes + 1)
             )
         self._capture_start_barrier_pending = False
+        self._pending_combines = {}
         self._num_experts_per_rank = first.num_experts // comm.config.num_ffn_ranks
         if self._num_experts_per_rank * comm.config.num_ffn_ranks != first.num_experts:
             raise RuntimeError(
@@ -494,6 +496,7 @@ class AFDDirectMegaMoEAdapter:
         *,
         lane_id: int,
         num_max_dispatch_tokens_per_rank: int,
+        defer_combine: bool = False,
     ) -> AFDDirectMegaMoEDispatchOutput:
         if self._role is not AFDRole.ATTN:
             raise RuntimeError("AFD Direct MegaMoE dispatch requires an attn rank")
@@ -527,26 +530,43 @@ class AFDDirectMegaMoEAdapter:
         if self._capture_start_barrier_pending:
             self._comm.startup_barrier()
             self._capture_start_barrier_pending = False
+        launch = partial(
+            self._component.mega_moe_m2n_ag,
+            output,
+            hidden_states,
+            topk_ids,
+            topk_weights,
+            self._buffers[lane_id],
+            output_scale=self._output_scales[layer_id],
+            num_sms=self._ag_num_sms,
+            input_scale=self._nvfp4_input_scales.get(layer_id),
+        )
         with torch.cuda.stream(communication_stream):
-            self._component.mega_moe_m2n_ag(
-                output,
-                hidden_states,
-                topk_ids,
-                topk_weights,
-                self._buffers[lane_id],
-                output_scale=self._output_scales[layer_id],
-                num_sms=self._ag_num_sms,
-                input_scale=self._nvfp4_input_scales.get(layer_id),
-            )
+            launch(phase=1 if defer_combine else 0)
+        if defer_combine:
+            assert lane_id not in self._pending_combines
+            self._pending_combines[lane_id] = partial(launch, phase=2)
         return AFDDirectMegaMoEDispatchOutput(
             lane_id=lane_id,
             input_tokens=num_tokens,
             hidden_states=output[:num_tokens],
         )
 
+    def launch_combine(self, dispatch_output: AFDDirectMegaMoEDispatchOutput) -> None:
+        launch = self._pending_combines.pop(dispatch_output.lane_id, None)
+        if launch is None:
+            return
+        stream = self._communication_streams[dispatch_output.lane_id]
+        stream.wait_stream(
+            torch.cuda.current_stream(dispatch_output.hidden_states.device)
+        )
+        with torch.cuda.stream(stream):
+            launch()
+
     def combine(self, dispatch_output: AFDDirectMegaMoEDispatchOutput) -> torch.Tensor:
         if self._role is not AFDRole.ATTN:
             raise RuntimeError("AFD Direct MegaMoE combine requires an attn rank")
+        self.launch_combine(dispatch_output)
         communication_stream = self._communication_streams[dispatch_output.lane_id]
         torch.cuda.current_stream(dispatch_output.hidden_states.device).wait_stream(
             communication_stream

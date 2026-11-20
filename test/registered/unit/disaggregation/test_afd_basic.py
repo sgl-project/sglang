@@ -36,6 +36,7 @@ from sglang.srt.afd.direct_deepep import (
     AFDDirectDeepEPAdapter,
     build_direct_deepep_lane_capacities,
 )
+from sglang.srt.afd.direct_megamoe import AFDDirectMegaMoEDispatchOutput
 from sglang.srt.afd.dispatcher import AFDDispatcher, afd_microbatch_alignment
 from sglang.srt.afd.ffn.executor import AFDFFNExecutor
 from sglang.srt.afd.ffn.scheduler import (
@@ -48,6 +49,7 @@ from sglang.srt.afd.microbatch_overlap import (
     AFDMicrobatchAttentionBackend,
     _build_afd_microbatch_child_replay_views,
     prepare_afd_microbatch_forward_batch,
+    run_afd_microbatch_wavefront,
 )
 from sglang.srt.arg_groups.overrides import resolving_view
 from sglang.srt.layers.compute_sm import get_compute_num_sms
@@ -58,6 +60,12 @@ from sglang.srt.model_executor.cuda_graph_config import (
     default_cuda_graph_config,
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, ForwardMode
+from sglang.srt.model_executor.forward_context import (
+    ForwardContext,
+    forward_context,
+    get_forward_context,
+    run_post_attention_hook,
+)
 from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (
     build_replay_fb_view,
 )
@@ -993,6 +1001,110 @@ class TestAFDDispatcher(unittest.TestCase):
         prefill_output = dispatcher.combine(prefill)
         self.assertEqual(comm.recv_shapes[-1], [(5, 4)])
         self.assertTrue(torch.all(prefill_output == 3))
+
+
+class TestAFDDeferredCombine(CustomTestCase):
+    def test_attention_boundary_preserves_wavefront_and_dense_gaps(self):
+        """No waiting combine may survive into the next child's attention."""
+
+        def batch(size):
+            return SimpleNamespace(
+                global_dp_buffer_len=size,
+                tbo_padded_len=size,
+                input_ids=torch.empty(size),
+                dp_padding_mode=SimpleNamespace(is_max_len=lambda: True),
+                global_num_tokens_cpu=[size],
+            )
+
+        for child_tokens in ((1, 1), (1, 1, 1), (1, 1, 0)):
+            with self.subTest(child_tokens=child_tokens):
+                num_children = len(child_tokens)
+                combine_started = {}
+
+                def dispatch(layer_id, hidden, ids, weights, *, lane_id, **kwargs):
+                    self.assertTrue(kwargs["defer_combine"])
+                    work = AFDDirectMegaMoEDispatchOutput(lane_id, len(hidden), hidden)
+                    combine_started[id(work)] = False
+                    return work
+
+                def launch_combine(work):
+                    combine_started[id(work)] = True
+
+                def combine(work):
+                    combine_started.pop(id(work))
+                    return work.hidden_states
+
+                layers = {
+                    i: SimpleNamespace(layer_id=i, hidden_size=4, top_k=2)
+                    for i in (3, 7)
+                }
+                dispatcher = AFDDispatcher(
+                    comm=_FakeAFDCommBackend(),
+                    layers=list(layers.values()),
+                    token_buckets=(1,),
+                    dtype=torch.float32,
+                    device=torch.device("cpu"),
+                    scattered=True,
+                    num_slots=num_children,
+                    direct_megamoe=SimpleNamespace(
+                        dispatch=dispatch,
+                        launch_combine=launch_combine,
+                        combine=combine,
+                        compute_num_sms_by_ag_lanes=(None,) * 4,
+                    ),
+                )
+                dispatcher.begin_batch(
+                    ForwardMode.DECODE,
+                    dp_capacity=num_children,
+                    wire_capacity=num_children,
+                    child_wire_capacities=(1,) * num_children,
+                )
+                parent = batch(num_children)
+                parent.afd_microbatch_children = [batch(1) for _ in child_tokens]
+                parent_context = ForwardContext(
+                    SimpleNamespace(children=[None] * num_children)
+                )
+
+                def launch(layer, child, hidden, index):
+                    run_post_attention_hook(layer.layer_id - 1)
+                    self.assertFalse(any(combine_started.values()))
+                    if len(hidden):
+                        run_post_attention_hook(layer.layer_id)
+                        if layer.layer_id == 7 or index == num_children - 1:
+                            self.assertEqual(sum(combine_started.values()), 1)
+                    return dispatcher.dispatch(
+                        layer.layer_id,
+                        hidden,
+                        torch.zeros((len(hidden), 2), dtype=torch.int32),
+                        torch.ones((len(hidden), 2)),
+                    )
+
+                def finish(layer, child, work, index):
+                    hidden = dispatcher.combine(work)
+                    # A local dense layer between routed MoEs must not start a wait.
+                    run_post_attention_hook(layer.layer_id + 1)
+                    self.assertFalse(any(combine_started.values()))
+                    return hidden
+
+                with (
+                    get_context().override_server_args(model_path="dummy"),
+                    patch("sglang.srt.afd.dispatcher._DISPATCHER", dispatcher),
+                    forward_context(parent_context),
+                ):
+                    run_afd_microbatch_wavefront(
+                        layers=layers,
+                        start_layer=3,
+                        end_layer=8,
+                        layer_ids=(3, 7),
+                        forward_batch=parent,
+                        child_states=[torch.empty((n, 4)) for n in child_tokens],
+                        launch_child_layer=launch,
+                        finish_child_layer=finish,
+                    )
+                    self.assertIs(get_forward_context(), parent_context)
+                self.assertFalse(combine_started)
+                self.assertFalse(dispatcher._active_handles)
+                self.assertIsNone(dispatcher._deferred_combine_layer_id)
 
 
 class TestAFDFFNExecutor(unittest.TestCase):
