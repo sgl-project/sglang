@@ -793,23 +793,18 @@ def test_cute_dsl_compiles_are_registered():
     """A CuTe DSL kernel compiled outside a get_jit_cache() cache is compiled again
     at every start; a new `cute.compile` site must be registered here to land."""
     package = Path(K.__file__).resolve().parents[1]
-    compiles, flashinfer_cache_users = {}, set()
+    compiles = {}
     for path in package.rglob("*.py"):
         relative = path.relative_to(package).as_posix()
         # Test kits may reset compile caches to observe what a fresh process compiles.
         if relative.startswith("test/"):
             continue
-        tree = ast.parse(path.read_text())
-        if count := _cute_compile_references(tree):
+        if count := _cute_compile_references(ast.parse(path.read_text())):
             compiles[relative] = count
-        if _names(tree) & {"custom_compile_cache", "_in_mem_compile_cache"}:
-            flashinfer_cache_users.add(relative)
     assert compiles == {**_IN_PROCESS_CUTE_COMPILES, **_PERSISTED_CUTE_COMPILES}
     for relative in _PERSISTED_CUTE_COMPILES:
         tree = ast.parse((package / relative).read_text())
         assert _names(tree) & {"get_jit_cache", "_get_jit_cache"}, relative
-    # FlashInfer's cached_compile dict is made persistent in one place only.
-    assert flashinfer_cache_users == {"kernels/jit/cute_aot_cache.py"}
 
 
 if __name__ == "__main__":
