@@ -436,7 +436,8 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                         draft_kv_size = int(
                             target_kv_size * draft_num_layers / target_kv_num_layers
                         )
-                    draft_kv_size *= draft_loc_space_scale
+                    # An int for a fractional ratio.
+                    draft_kv_size = int(draft_kv_size * draft_loc_space_scale)
                     # _compute_dsa_indexer_cell_size already applies the
                     # HiSparse logical-space ratio to the draft indexer.
                     draft_indexer_size = self._compute_dsa_indexer_cell_size(
@@ -460,7 +461,9 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                     draft_kv_size = int(
                         draft_cell_size * draft_num_layers / int(num_layers)
                     )
-                    self._cell_size += draft_kv_size * draft_loc_space_scale * dcp_size
+                    self._cell_size += int(
+                        draft_kv_size * draft_loc_space_scale * dcp_size
+                    )
 
         # DFLASH/DSPARK: the draft's per-token KV cost can differ from the target's
         # (e.g. MLA target, per-head K/V draft), so size from the draft config.
