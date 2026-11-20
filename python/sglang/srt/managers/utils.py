@@ -214,6 +214,7 @@ class GenerationBatchResult:
     # Host stop bits are sufficient for scheduling a continuing canvas.
     dllm_decision_ready: Optional[torch.cuda.Event] = None
     can_run_cuda_graph: bool = False
+    tail_cuda_graph_replayed: Optional[bool] = None
 
     # PP: no output came over the ring and next_token_ids are placeholder zeros.
     # A regular prefill result must never consume them; a PD prefill stage off
