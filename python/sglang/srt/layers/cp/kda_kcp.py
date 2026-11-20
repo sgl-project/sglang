@@ -1165,10 +1165,11 @@ def run_local_kcp_conv(
         R = track_meta.flat_idx.shape[0]
         win = mixed_qkv.new_zeros(R, halo, mixed_qkv.shape[-1])
         if track_meta.has_valid:
-            valid = track_meta.flat_idx >= 0
-            win[valid] = tails.reshape(-1, mixed_qkv.shape[-1])[
-                track_meta.flat_idx[valid]
-            ]
+            # Mask-multiply instead of boolean-mask indexing (which calls
+            # nonzero() -> a GPU->CPU sync per layer).
+            idx = track_meta.flat_idx.clamp(min=0)
+            keep = (track_meta.flat_idx >= 0).to(win.dtype).unsqueeze(-1)
+            win = tails.reshape(-1, mixed_qkv.shape[-1])[idx] * keep
         if track_meta.has_prefix:
             rows, cols = track_meta.prefix_cols.nonzero(as_tuple=True)
             # Prefix column p = T - halo + col < 0 lives in the LIVE conv
