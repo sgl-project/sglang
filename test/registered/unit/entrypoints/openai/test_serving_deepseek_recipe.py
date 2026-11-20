@@ -260,6 +260,58 @@ class TestHandlerRequestSemantics(CustomTestCase):
                     self.tokenizer.decode(token_ids, skip_special_tokens=False),
                 )
 
+    def test_responses_matches_chat_template_effort(self):
+        from sglang.srt.entrypoints.openai.protocol import (
+            ChatCompletionRequest,
+            ResponsesRequest,
+        )
+        from sglang.srt.entrypoints.openai.serving_responses import (
+            OpenAIServingResponses,
+        )
+
+        chat = _serving(self, self.tokenizer)
+        responses = OpenAIServingResponses(
+            chat.tokenizer_manager, chat.template_manager
+        )
+        for effort, native_effort, budget in (
+            ("low", None, 50),
+            ("max", None, 100),
+            (30, None, 30),
+            ("low", "max", 50),
+            (None, "low", 50),
+        ):
+            with self.subTest(effort=effort, native_effort=native_effort):
+                template_kwargs = {"thinking": True}
+                if effort is not None:
+                    template_kwargs["reasoning_effort"] = effort
+                generated, _ = chat._convert_to_internal_request(
+                    ChatCompletionRequest(
+                        model=MODEL,
+                        messages=[{"role": "user", "content": "hi"}],
+                        reasoning_effort=native_effort,
+                        chat_template_kwargs=dict(template_kwargs),
+                    )
+                )
+                _, _, engine_prompts, _ = asyncio.run(
+                    responses._make_request(
+                        ResponsesRequest(
+                            model=MODEL,
+                            input="hi",
+                            reasoning=(
+                                {"effort": native_effort} if native_effort else None
+                            ),
+                            chat_template_kwargs=template_kwargs,
+                        ),
+                        None,
+                        self.tokenizer,
+                    )
+                )
+                self.assertIn(
+                    f"Reasoning Effort: {budget} ",
+                    self.tokenizer.decode(engine_prompts[0], skip_special_tokens=False),
+                )
+                self.assertEqual(engine_prompts, [generated.input_ids])
+
 
 SEARCH_TOOL = {"type": "tool_search", "execution": "client"}
 STRING = {"type": "string"}
@@ -795,6 +847,17 @@ class TestNativeToolLoading(CustomTestCase):
         self.assertEqual(
             [d["stop_reason"] for d in deltas if "stop_reason" in d], ["end_turn"]
         )
+
+    def test_native_responses_applies_template_effort_before_rendering(self):
+        respond, engine, _ = self._responses()
+        respond(
+            "Sunny.",
+            input="Weather in Paris?",
+            tools=[SEARCH_TOOL, DEFERRED_WEATHER],
+            reasoning={"effort": "max"},
+            chat_template_kwargs={"thinking": True, "reasoning_effort": "low"},
+        )
+        self.assertIn("Reasoning Effort: 50 ", engine.prompts[-1])
 
 
 if __name__ == "__main__":
