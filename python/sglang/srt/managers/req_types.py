@@ -65,7 +65,6 @@ def sanity_check_mm_pad_shift_value(vocab_size: int) -> None:
 
 
 ReturnHiddenStatesMode = Union[bool, Literal["last"]]
-SamplingLogprobsMode = Literal["selected", "support"]
 
 
 def get_return_hidden_states_mode(

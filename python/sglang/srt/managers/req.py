@@ -62,7 +62,6 @@ from sglang.srt.managers.req_types import (
     MultimodalDataItem,
     MultimodalInputs,
     ReturnHiddenStatesMode,
-    SamplingLogprobsMode,
     get_return_hidden_states_mode,
     media_kv_namespace_identities,
 )
@@ -418,8 +417,8 @@ class Req(ReqDllmMixin):
         top_logprobs_num: int = 0,
         dllm_config: Optional[DllmConfig] = None,
         token_ids_logprob: List[int] = None,
+        return_sampling_logprobs: bool = False,
         return_sampling_mask: bool = False,
-        sampling_logprobs_mode: SamplingLogprobsMode = "selected",
         return_flat_raw_top_logprobs: bool = False,
         stream: bool = False,
         origin_input_ids_unpadded: Optional[array[int]] = None,
@@ -699,8 +698,9 @@ class Req(ReqDllmMixin):
             top_logprobs_num=top_logprobs_num,
             token_ids_logprob=token_ids_logprob,
         )
+        self.return_sampling_logprobs = return_sampling_logprobs
         self.return_sampling_mask = return_sampling_mask
-        self.sampling_logprobs_mode = sampling_logprobs_mode
+        self.captures_sampling = return_sampling_logprobs or return_sampling_mask
         self.return_flat_raw_top_logprobs = return_flat_raw_top_logprobs
 
         # Logprobs (return values)
@@ -1774,6 +1774,11 @@ class Req(ReqDllmMixin):
             self.finished_reason = FINISH_MATCHED_TOKEN(matched=self.output_ids[-1])
             return
 
+    def disable_sampling_capture(self) -> None:
+        self.return_sampling_logprobs = False
+        self.return_sampling_mask = False
+        self.captures_sampling = False
+
     def _init_generation(self) -> None:
         # refresh_fill_ids relies on append-only output within a generation.
         self.output_ids = array("q")
@@ -1803,7 +1808,7 @@ class Req(ReqDllmMixin):
         if self.return_logprob:
             self.logprob.reset_output()
         self.sampling_mask_rows: Optional[SamplingMaskRows] = (
-            SamplingMaskRows() if self.return_sampling_mask else None
+            SamplingMaskRows() if self.captures_sampling else None
         )
         self.hidden_states: List[List[float]] = []
         self.hidden_states_tensor = None  # PD transfers MTP hidden states as a tensor.
@@ -1984,7 +1989,7 @@ class Req(ReqDllmMixin):
             )
         self.bidir_prefix_len = -1
         self.return_logprob = False
-        self.return_sampling_mask = False
+        self.disable_sampling_capture()
         self.logprob_start_len = -1
         # Positions in, and the layout of, the prompt that the one token replaced.
         if self.eviction_request is not None:

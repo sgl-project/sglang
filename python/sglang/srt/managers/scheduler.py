@@ -490,6 +490,7 @@ from sglang.srt.rust_server.server import (
     drain_notify_name,
 )
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
+from sglang.srt.sampling.sampling_mask import returns_sampling_output
 from sglang.srt.sampling.sampling_mask_validation import validate_sampling_mask_request
 from sglang.srt.server_args import PortArgs, ServerArgs
 from sglang.srt.session.session_controller import SessionController
@@ -4208,8 +4209,8 @@ class Scheduler(
                 return_logprob=recv_req.return_logprob,
                 top_logprobs_num=recv_req.top_logprobs_num,
                 token_ids_logprob=recv_req.token_ids_logprob,
+                return_sampling_logprobs=recv_req.return_sampling_logprobs,
                 return_sampling_mask=recv_req.return_sampling_mask,
-                sampling_logprobs_mode=recv_req.sampling_logprobs_mode,
                 return_flat_raw_top_logprobs=recv_req.return_flat_raw_top_logprobs,
                 stream=recv_req.stream,
                 lora_id=recv_req.lora_id,
@@ -4480,7 +4481,7 @@ class Scheduler(
             )
             return
 
-        if req.return_sampling_mask:
+        if req.captures_sampling:
             error_msg = validate_sampling_mask_request(
                 req,
                 max_tokens=self.server_args.sampling_mask_max_tokens,
@@ -4494,7 +4495,7 @@ class Scheduler(
             # Prefill raises a zero budget to 1 to sample the handoff token, for
             # which the client gets no row.
             if req.sampling_params.max_new_tokens == 0:
-                req.return_sampling_mask = False
+                req.disable_sampling_capture()
 
         # Handle multimodal inputs
         if recv_req.mm_inputs is not None:
@@ -4611,7 +4612,7 @@ class Scheduler(
                 return
         if req.sampling_params.max_new_tokens == 0:
             # The clamps can also leave no output token.
-            req.return_sampling_mask = False
+            req.disable_sampling_capture()
         if req.eviction_request is not None:
             max_pos_emb = int(
                 vars(self.model_config.hf_text_config).get("max_position_embeddings", 0)
@@ -4786,7 +4787,7 @@ class Scheduler(
             or recv_req.mm_inputs is not None
             or recv_req.input_embeds is not None
             or recv_req.positional_embed_overrides is not None
-            or recv_req.return_sampling_mask
+            or returns_sampling_output(recv_req)
             or sampling.json_schema
             or sampling.regex
             or sampling.ebnf

@@ -1143,6 +1143,7 @@ impl ChatFormatter {
         let mut required_by = None;
         for flag in [
             "return_sampling_mask",
+            "return_sampling_logprobs",
             "return_flat_raw_output_top_logprobs",
             "return_flat_raw_sampling_mask",
         ] {
@@ -1456,6 +1457,7 @@ mod tests {
 
         for flag in [
             "return_sampling_mask",
+            "return_sampling_logprobs",
             "return_flat_raw_output_top_logprobs",
             "return_flat_raw_sampling_mask",
         ] {

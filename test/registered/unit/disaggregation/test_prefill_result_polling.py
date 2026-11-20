@@ -1121,7 +1121,7 @@ def _early_req(
         to_finish=None,
         finished_reason=None,
         return_logprob=False,
-        return_sampling_mask=False,
+        captures_sampling=False,
         grammar=None,
         bootstrap_host="10.0.0.1",
         disagg_kv_sender=SimpleNamespace(

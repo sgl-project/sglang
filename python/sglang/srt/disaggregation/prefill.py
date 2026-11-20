@@ -251,7 +251,7 @@ def _may_send_last_chunk_early(req: Req) -> bool:
     # prefill being off for pp_size > 1, the only setting this loop runs in.
     return (
         not req.return_logprob
-        and not req.return_sampling_mask
+        and not req.captures_sampling
         and req.grammar is None
         and req.bootstrap_host != FAKE_BOOTSTRAP_HOST
         # Without host indices the send would read them on this thread.
@@ -1844,7 +1844,7 @@ class SchedulerDisaggregationPrefillMixin:
                     continue
 
                 sampling_mask_finish_reason = None
-                if req.return_sampling_mask:
+                if req.captures_sampling:
                     assert logits_output is not None
                     statuses = logits_output.next_token_sampling_mask_status
                     status = None if statuses is None else statuses[i]
@@ -1923,7 +1923,7 @@ class SchedulerDisaggregationPrefillMixin:
                         logits_output,
                     )
                     logprob_pt += num_input_logprobs
-                if req.return_sampling_mask:
+                if req.captures_sampling:
                     self.batch_result_processor.add_sampling_mask_return_values(
                         i, req, logits_output
                     )

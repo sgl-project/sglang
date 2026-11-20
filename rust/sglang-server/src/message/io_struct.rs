@@ -71,7 +71,7 @@ wire_struct! {
         cache_salt: Option<&'a str>,
         kv_hints: Option<&'a super::request::KvHintsEnvelope>,
         pp_prefetch_ticketed: bool,
-        sampling_logprobs_mode: &'a str,
+        return_sampling_logprobs: bool,
         lora_name: (),
         mm_routing_labels: (),
         token_ids_logprob_rows: (),
@@ -459,7 +459,7 @@ impl<'a> From<&'a GenerateRequest> for TokenizedGenerateReqInput<'a> {
             cache_salt: req.cache_salt.as_deref(),
             kv_hints: req.kv_hints.as_ref(),
             pp_prefetch_ticketed: false,
-            sampling_logprobs_mode: "selected",
+            return_sampling_logprobs: false,
             lora_name: (),
             mm_routing_labels: (),
             token_ids_logprob_rows: (),
@@ -1461,9 +1461,9 @@ mod tests {
         assert_eq!(arr[45].as_str(), Some("pepper"), "cache_salt at 45");
         assert_eq!(arr[47].as_bool(), Some(false), "pp_prefetch_ticketed at 47");
         assert_eq!(
-            arr[48].as_str(),
-            Some("selected"),
-            "sampling_logprobs_mode at 48"
+            arr[48].as_bool(),
+            Some(false),
+            "return_sampling_logprobs at 48"
         );
         assert_eq!(arr[53].as_i64(), Some(-1), "bidir_prefix_len at 53");
         assert_eq!(

@@ -59,7 +59,7 @@ class TestRoutedExpertsStartLenMultimodal(CustomTestCase):
         req = MagicMock(
             origin_input_ids=list(PROMPT),
             origin_input_ids_unpadded=list(PROMPT),
-            return_sampling_mask=False,
+            captures_sampling=False,
             is_prefill_only=False,
             return_logprob=False,
             eviction_request=None,

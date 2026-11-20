@@ -942,15 +942,22 @@ fn python_truthy(value: &serde_json::Value) -> bool {
     }
 }
 
-/// Whether Python reads `sampling_logprobs_mode` as set: any value but `null`,
-/// or for a batch of `n` prompts a list naming a mode for one of them (Python
-/// reads no entry past them; an empty list is set, being no per-prompt list).
-fn sampling_logprobs_mode_set(mode: &serde_json::Value, batch: Option<usize>) -> bool {
-    match (mode, batch) {
-        (serde_json::Value::Null, _) => false,
-        (serde_json::Value::Array(modes), Some(n)) => {
-            modes.is_empty() || modes.iter().take(n).any(|mode| !mode.is_null())
-        }
+/// Python's message for the removed `sampling_logprobs_mode`.
+const SAMPLING_LOGPROBS_MODE_REMOVED: &str = "sampling_logprobs_mode was removed. Set \
+     return_sampling_logprobs for each output token's sampling logprob and \
+     return_sampling_mask for the sampling support with its logprobs.";
+
+/// Whether Python reads `return_sampling_logprobs` as set: `true`, or for a
+/// batch of `n` prompts a list with `true` for one of them (Python reads no
+/// entry past them). A list sent with a single prompt is set unless empty.
+fn return_sampling_logprobs_set(flag: &serde_json::Value, batch: Option<usize>) -> bool {
+    match (flag, batch) {
+        (serde_json::Value::Null | serde_json::Value::Bool(false), _) => false,
+        (serde_json::Value::Array(flags), Some(n)) => flags
+            .iter()
+            .take(n)
+            .any(|flag| flag.as_bool() == Some(true)),
+        (serde_json::Value::Array(flags), None) => !flags.is_empty(),
         _ => true,
     }
 }
@@ -1150,6 +1157,7 @@ pub(super) fn generate_requests(
     let bidir_prefix_len = body.get("bidir_prefix_len").cloned();
     let flat_top_logprobs = flat_top_logprobs_of(&body);
     let refused = crate::message::request::check_refused_body_fields(&body);
+    let return_sampling_logprobs = body.get("return_sampling_logprobs").cloned();
     // The schema (sglang_api_types) is the contract: decode errors carry
     // serde's field-level text, as Python's 400s do.
     let mut body: api::GenerateRequest = match serde_json::from_value(body) {
@@ -1167,11 +1175,18 @@ pub(super) fn generate_requests(
             tracing::warn!(error = %e, "rejected request");
             (StatusCode::BAD_REQUEST, e.to_string(), stream)
         })?;
-    // Python refuses a mode without `return_sampling_mask=true`, and
-    // `into_requests` refused the mask.
+    // The Rust server returns no sampling logprobs; `into_requests` refused the mask.
     let batch = is_batch.then_some(requests.len());
-    if sampling_logprobs_mode.is_some_and(|mode| sampling_logprobs_mode_set(&mode, batch)) {
-        let message = "sampling_logprobs_mode can only be set when return_sampling_mask=true.";
+    let returns_sampling_logprobs =
+        return_sampling_logprobs.is_some_and(|flag| return_sampling_logprobs_set(&flag, batch));
+    let refused = if sampling_logprobs_mode.is_some_and(|mode| !mode.is_null()) {
+        Some(SAMPLING_LOGPROBS_MODE_REMOVED)
+    } else if returns_sampling_logprobs {
+        Some("return_sampling_logprobs is not supported by the Rust server")
+    } else {
+        None
+    };
+    if let Some(message) = refused {
         tracing::warn!(error = %message, "rejected request");
         return Err((StatusCode::BAD_REQUEST, message.into(), stream));
     }
@@ -2298,15 +2313,23 @@ mod tests {
             ),
             (
                 serde_json::json!({"text": "hi", "sampling_logprobs_mode": "support"}),
-                "sampling_logprobs_mode can only be set when return_sampling_mask=true.",
+                SAMPLING_LOGPROBS_MODE_REMOVED,
             ),
             (
-                serde_json::json!({"text": "hi", "sampling_logprobs_mode": [null]}),
-                "sampling_logprobs_mode can only be set when return_sampling_mask=true.",
+                serde_json::json!({"text": ["a", "b"], "sampling_logprobs_mode": [null, null]}),
+                SAMPLING_LOGPROBS_MODE_REMOVED,
             ),
             (
-                serde_json::json!({"text": ["a", "b"], "sampling_logprobs_mode": [null, "support"]}),
-                "sampling_logprobs_mode can only be set when return_sampling_mask=true.",
+                serde_json::json!({"text": "hi", "return_sampling_logprobs": true}),
+                "return_sampling_logprobs is not supported by the Rust server",
+            ),
+            (
+                serde_json::json!({"text": "hi", "return_sampling_logprobs": [false]}),
+                "return_sampling_logprobs is not supported by the Rust server",
+            ),
+            (
+                serde_json::json!({"text": ["a", "b"], "return_sampling_logprobs": [false, true]}),
+                "return_sampling_logprobs is not supported by the Rust server",
             ),
             (
                 serde_json::json!({
@@ -2399,7 +2422,7 @@ mod tests {
             matches!(rejections.as_slice(), [line] if line.contains("ERROR") && line.contains(message)),
             "{rejections:?}"
         );
-        // A mode or field Python reads as unset passes, as do the fields
+        // A field Python reads as unset passes, as do the fields
         // Python acts on only under a flag Rust-server mode refuses at startup,
         // and `mm_content_hashes`, which only verify the media.
         let unset_fields = REFUSED_BODY_FIELDS.iter().flat_map(|field| {
@@ -2414,7 +2437,8 @@ mod tests {
         });
         for body in [
             serde_json::json!({"text": "hi", "sampling_logprobs_mode": null}),
-            serde_json::json!({"text": ["a", "b"], "sampling_logprobs_mode": [null, null, "support"]}),
+            serde_json::json!({"text": "hi", "return_sampling_logprobs": false}),
+            serde_json::json!({"text": ["a", "b"], "return_sampling_logprobs": [false, false, true]}),
             serde_json::json!({
                 "text": "hi",
                 "lora_id": "x",

@@ -62,7 +62,7 @@ class _Req(FakeReq):
         self.get_mm_token_counts = Mock()
         self.release_mm_inputs_on_abort = Mock()
         self.return_logprob = False
-        self.return_sampling_mask = False
+        self.captures_sampling = False
         self.grammar = None
         self.output_ids = []
         self.origin_input_ids = list(range(100))
@@ -451,7 +451,6 @@ class TestEarlySentLastChunkResult(CustomTestCase):
         req.to_finish = None
         req.extend_end = len(req.origin_input_ids)
         req.pending_bootstrap = False
-        req.return_sampling_mask = False
         req.bootstrap_host = "10.0.0.1"
         req.disagg_kv_sender = SimpleNamespace(
             supports_host_tensor_indices=True,

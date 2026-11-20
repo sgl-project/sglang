@@ -1,4 +1,4 @@
-"""Request-admission validation for ``return_sampling_mask``."""
+"""Request admission for sampling logprobs and masks."""
 
 from __future__ import annotations
 
@@ -26,7 +26,7 @@ def validate_sampling_mask_request(
     disaggregation_mode: DisaggregationMode,
     transfer_backend: TransferBackend,
 ) -> Optional[str]:
-    """Return an error when this server cannot return the request's masks.
+    """Return an error when this server cannot capture the requested sampling rows.
 
     The sampler, not this check, enforces each row's exact size."""
     if disaggregation_mode == DisaggregationMode.DECODE:
@@ -36,11 +36,11 @@ def validate_sampling_mask_request(
         ):
             return (
                 "Fake PD decode synthesizes its first token without a sampler. "
-                "return_sampling_mask requires a real prefill result."
+                "return_sampling_logprobs or return_sampling_mask requires a real prefill result."
             )
         if req.bootstrap_host is None:
             return (
-                "PD decode sampling-mask requests require a bootstrap_host "
+                "PD decode sampling output requests require a bootstrap_host "
                 "identifying the real prefill peer."
             )
 
@@ -49,7 +49,7 @@ def validate_sampling_mask_request(
         return None
 
     if use_mlx():
-        return "The MLX backend does not support return_sampling_mask."
+        return "The MLX backend does not support return_sampling_logprobs or return_sampling_mask."
 
     if (
         disaggregation_mode != DisaggregationMode.NULL
@@ -61,7 +61,7 @@ def validate_sampling_mask_request(
         and not envs.SGLANG_ENABLE_DISAGG_SAMPLING_MASK.get()
     ):
         return (
-            "return_sampling_mask requires SGLANG_ENABLE_DISAGG_SAMPLING_MASK=1 on "
+            "return_sampling_logprobs or return_sampling_mask requires SGLANG_ENABLE_DISAGG_SAMPLING_MASK=1 on "
             "both prefill and decode servers when using disaggregated serving."
         )
 
@@ -82,7 +82,7 @@ def _validate_support_bound(
     if finite_top_k or top_p_only:
         return None
     return (
-        f"return_sampling_mask requires 1 <= top_k <= {max_tokens} "
+        f"return_sampling_logprobs or return_sampling_mask requires 1 <= top_k <= {max_tokens} "
         "(--sampling-mask-max-tokens) or top-p-only sampling (top_p < 1, min_p = 0, "
         f"top_k unset or -1); got top_k={-1 if top_k == TOP_K_ALL else top_k}, "
         f"top_p={sampling_params.top_p}, min_p={sampling_params.min_p}."
