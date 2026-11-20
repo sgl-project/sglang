@@ -983,6 +983,8 @@ class TrackConvMeta:
     track_t: torch.Tensor  # [R] boundary T per tracked request (extend-relative)
     dst_state: torch.Tensor  # conv pool tensor to write into (conv0)
     dst_indices: torch.Tensor  # [R] track ping-pong dst slots
+    has_valid: bool  # any window column served by the gathered buffer
+    has_prefix: bool  # any window column read from the live conv cache
 
 
 def build_track_conv_meta(
@@ -1053,6 +1055,8 @@ def build_track_conv_meta(
         ).to(device=device),
         dst_state=dst_state,
         dst_indices=dst_indices.to(device=device),
+        has_valid=bool((flat_idx >= 0).any().item()),
+        has_prefix=bool(prefix_cols.any().item()),
     )
 
 
@@ -1160,12 +1164,12 @@ def run_local_kcp_conv(
         halo = int(plan.halo_size)
         R = track_meta.flat_idx.shape[0]
         win = mixed_qkv.new_zeros(R, halo, mixed_qkv.shape[-1])
-        valid = track_meta.flat_idx >= 0
-        if valid.any():
+        if track_meta.has_valid:
+            valid = track_meta.flat_idx >= 0
             win[valid] = tails.reshape(-1, mixed_qkv.shape[-1])[
                 track_meta.flat_idx[valid]
             ]
-        if track_meta.prefix_cols.any():
+        if track_meta.has_prefix:
             rows, cols = track_meta.prefix_cols.nonzero(as_tuple=True)
             # Prefix column p = T - halo + col < 0 lives in the LIVE conv
             # cache at column p + halo = T + col.
