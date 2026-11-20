@@ -2373,16 +2373,40 @@ def run_zigzag_kcp_flash(
         )
         mid_flash = _merge_state_to_flash(mid_m)
 
-    out = _kcp_buf(plan, "core_out", tuple(v.shape), v.dtype, device)
     if layout.num_segments > 0:
-        flash_kda.kcp_flash_scan(
-            v.contiguous(),
-            beta_t,
-            workspace,
-            cu,
-            initial.contiguous(),
-            out,
-        )
+        if part_slices:
+            # The workspace was prepared with the extended cu (main segments +
+            # appended partials); the scan must walk that same layout or the
+            # main rows come out wrong. Partial-segment rows scan with a dummy
+            # initial and are sliced away.
+            initial_ext = torch.cat(
+                [initial, initial.new_zeros(len(part_slices), *initial.shape[1:])],
+                dim=0,
+            )
+            out_ext = _kcp_buf(
+                plan, "core_out_ext", tuple(v_in.shape), v_in.dtype, device
+            )
+            flash_kda.kcp_flash_scan(
+                v_in.contiguous(),
+                beta_t_in,
+                workspace,
+                cu_prep,
+                initial_ext.contiguous(),
+                out_ext,
+            )
+            out = out_ext[:, : v.shape[1]]
+        else:
+            out = _kcp_buf(plan, "core_out", tuple(v.shape), v.dtype, device)
+            flash_kda.kcp_flash_scan(
+                v.contiguous(),
+                beta_t,
+                workspace,
+                cu,
+                initial.contiguous(),
+                out,
+            )
+    else:
+        out = _kcp_buf(plan, "core_out", tuple(v.shape), v.dtype, device)
     return out, final_flash, mid_flash
 
 

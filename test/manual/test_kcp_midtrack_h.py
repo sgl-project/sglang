@@ -572,6 +572,31 @@ def test_flash_mid_h_via_appended_segment(cuda_device, L, T):
         )
         err = (mid[0].float() - gold).abs().max().item()
         assert err < 5e-2, f"flash mid-h max abs err {err} (L={L} T={T})"
+
+        # Regression (拼法 B): with a partial appended to the workspace, the
+        # main scan must still walk the extended cu — assert the core output
+        # too, not just mid-h (this used to silently produce garbage).
+        from sglang.kernels.ops.attention.fla.kda import fused_recurrent_kda
+
+        gold_out, _ = fused_recurrent_kda(
+            q=q_c.float(),
+            k=k_c.float(),
+            v=v_c.float(),
+            g=g_act,
+            beta=b_act,
+            scale=scale,
+            initial_state=torch.zeros(1, H, D, D, device=device, dtype=torch.float32),
+            inplace_final_state=False,
+            use_qk_l2norm_in_kernel=True,
+            cu_seqlens=None,
+        )
+        scale_ref = gold_out[0].float().abs().max()
+        core_err = (
+            (_core[0].float() - gold_out[0].float()).abs().max() / scale_ref
+        ).item()
+        assert core_err < 2e-2, (
+            f"flash core with appended partial rel err {core_err} (L={L} T={T})"
+        )
     finally:
         _restore_parallel(*orig)
 
@@ -708,5 +733,146 @@ def test_mid_h_batch_mixed_track_rows(cuda_device):
             assert err < 5e-2, f"req{n} mixed-track mid err {err}"
         # r1（垃圾 -5）未崩即达标：dump_slot=-1 → base（全零）
         assert torch.isfinite(mid[1].float()).all()
+    finally:
+        _restore_parallel(*orig)
+
+
+@pytest.mark.parametrize("sbase_kind", ["gold", "saved_mid"])
+def test_flash_resume_sbase(cuda_device, sbase_kind):
+    """Resume (radix hit): KCP prefill seeded with s_base vs continuous gold.
+
+    Covers the resume read path end to end at CP=1: merge fold seeded from
+    cache + scan initial layout. ``gold`` seeds with the fp32 boundary state;
+    ``saved_mid`` runs the full save->restore cycle (tracked first extend
+    saves mid-h, resume consumes it).
+    """
+    from sglang.kernels.ops.attention.fla.kda import fused_recurrent_kda
+    from sglang.srt.layers.cp.base import init_cp_strategy
+    from sglang.srt.layers.cp.kda_kcp import (
+        build_hybrid_pcp_layout,
+        build_kcp_plan,
+        flash_kda_kcp_available,
+        run_zigzag_kcp_flash,
+    )
+
+    if not flash_kda_kcp_available():
+        pytest.skip("flash_kda kcp ops not available")
+    try:
+        init_cp_strategy("zigzag")
+    except Exception:
+        pass
+
+    device = cuda_device
+    H, D = 16, 128
+    lower_bound = -5.0
+    scale = D**-0.5
+    L1, T, L2 = 300, 256, 64
+    total = T + L2
+    gen = torch.Generator(device=device)
+    gen.manual_seed(0)
+    q = (
+        torch.randn(1, total, H, D, device=device, dtype=torch.bfloat16, generator=gen)
+        * 0.02
+    )
+    k = (
+        torch.randn(1, total, H, D, device=device, dtype=torch.bfloat16, generator=gen)
+        * 0.02
+    )
+    v = (
+        torch.randn(1, total, H, D, device=device, dtype=torch.bfloat16, generator=gen)
+        * 0.02
+    )
+    g_raw = (
+        torch.randn(1, total, H, D, device=device, dtype=torch.bfloat16, generator=gen)
+        * 0.05
+    )
+    beta_raw = torch.rand(
+        1, total, H, device=device, dtype=torch.bfloat16, generator=gen
+    )
+    A_log = torch.randn(H, device=device, dtype=torch.float32) * 0.1
+    dt_bias = torch.randn(H * D, device=device, dtype=torch.float32) * 0.1
+
+    g_act = lower_bound * torch.sigmoid(
+        torch.exp(A_log).view(1, 1, H, 1) * (g_raw.float() + dt_bias.view(1, 1, H, D))
+    )
+    b_act = torch.sigmoid(beta_raw.float())
+
+    def gold_scan(qq, kk, vv, gg, bb, init=None):
+        if init is None:
+            init = torch.zeros(1, H, D, D, device=device, dtype=torch.float32)
+        else:
+            init = init.float().unsqueeze(0).contiguous()
+        out, final = fused_recurrent_kda(
+            q=qq.float(),
+            k=kk.float(),
+            v=vv.float(),
+            g=gg.float(),
+            beta=bb.float(),
+            scale=scale,
+            initial_state=init,
+            inplace_final_state=False,
+            use_qk_l2norm_in_kernel=True,
+            cu_seqlens=None,
+        )
+        return out.float(), final[0].float()
+
+    gold_out, gold_state_end = gold_scan(q, k, v, g_act, b_act)
+    _, gold_state_T = gold_scan(
+        q[:, :T], k[:, :T], v[:, :T], g_act[:, :T], b_act[:, :T]
+    )
+
+    orig = _install_parallel(1, 0)
+    try:
+        if sbase_kind == "gold":
+            s_base = gold_state_T
+        else:
+            batch1 = _make_batch(L1, device, prefix=0)
+            plan1 = build_kcp_plan(
+                build_hybrid_pcp_layout(batch1, device=device), halo_size=4
+            )
+            _, _, mid = run_zigzag_kcp_flash(
+                q[:, :L1],
+                k[:, :L1],
+                v[:, :L1],
+                g_raw[:, :L1],
+                beta_raw[:, :L1],
+                plan1,
+                A_log=A_log,
+                dt_bias=dt_bias,
+                scale=scale,
+                lower_bound=lower_bound,
+                s_base_flash=None,
+                track_aligned_lens=[T],
+            )
+            s_base = mid[0].detach().clone()
+            save_err = (s_base.float() - gold_state_T).abs().max().item()
+            assert save_err < 5e-2, f"saved mid-h err {save_err}"
+
+        batch2 = _make_batch(L2, device, prefix=T)
+        plan2 = build_kcp_plan(
+            build_hybrid_pcp_layout(batch2, device=device), halo_size=4
+        )
+        core, final, _ = run_zigzag_kcp_flash(
+            q[:, T:],
+            k[:, T:],
+            v[:, T:],
+            g_raw[:, T:],
+            beta_raw[:, T:],
+            plan2,
+            A_log=A_log,
+            dt_bias=dt_bias,
+            scale=scale,
+            lower_bound=lower_bound,
+            s_base_flash=s_base.float().unsqueeze(0).contiguous(),
+            track_aligned_lens=None,
+        )
+        out_ref = gold_out[0, T:].float().abs().max()
+        e_out = (
+            (core[0].float() - gold_out[0, T:].float()).abs().max() / out_ref
+        ).item()
+        fin_ref = gold_state_end.abs().max()
+        e_fin = ((final[0].float() - gold_state_end).abs().max() / fin_ref).item()
+        assert e_out < 5e-2, f"resume out rel err {e_out} ({sbase_kind})"
+        assert e_fin < 5e-2, f"resume final rel err {e_fin} ({sbase_kind})"
     finally:
         _restore_parallel(*orig)
