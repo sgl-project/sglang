@@ -499,7 +499,8 @@ class TestRayAttentionDpPortArgs(CustomTestCase):
     def test_scheduler_actors_share_the_launcher_instance_id(self):
         """Under DP attention every scheduler actor derives its own PortArgs but must
         keep the launcher's instance_id, which names the load-snapshot SHM file and
-        the drain notification; this holds for both placement-group branches."""
+        the drain notification, and pass the launcher's PortArgs as
+        engine_port_args; this holds for both placement-group branches."""
         ray = ModuleType("ray")
         ray.remote = lambda cls: cls
         ray.get = lambda refs: []
@@ -565,7 +566,7 @@ class TestRayAttentionDpPortArgs(CustomTestCase):
                         ),
                         patch.object(
                             ray_dp.PortArgs, "init_new", side_effect=rank_port_args
-                        ),
+                        ) as init_new,
                         patch.object(
                             ray_dp, "_create_scheduler_actor", side_effect=create_actor
                         ),
@@ -579,6 +580,13 @@ class TestRayAttentionDpPortArgs(CustomTestCase):
                     self.assertEqual(
                         [args.instance_id for args in actor_port_args],
                         ["launcher", "launcher"],
+                    )
+                    self.assertEqual(
+                        [
+                            c.kwargs.get("engine_port_args")
+                            for c in init_new.call_args_list
+                        ],
+                        [launcher_port_args, launcher_port_args],
                     )
 
 
