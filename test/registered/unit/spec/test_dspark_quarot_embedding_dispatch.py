@@ -95,6 +95,7 @@ class TestDSparkQuaRotEmbeddingDispatch(CustomTestCase):
                     model.embed_tokens.weight.copy_(torch.arange(32).reshape(8, 4))
                 model._glm_dspark_quarot_config = object()
                 model.draft_config = SimpleNamespace(is_mla=False)
+                model.input_adapter = nn.Identity()
                 capture = _CaptureLayer()
                 model.layers = nn.ModuleList([capture])
                 forwarded = []
@@ -174,6 +175,7 @@ class TestDSparkQuaRotEmbeddingDispatch(CustomTestCase):
         cap = _CaptureLayer()
         cap.input_layernorm = nn.LayerNorm(4, dtype=torch.bfloat16)
         m.layers, m.draft_config = nn.ModuleList([cap]), SimpleNamespace(is_mla=False)
+        m.input_adapter = nn.Identity()
         lm = nn.Linear(4, 4, bias=False, dtype=torch.bfloat16)
         emb = lambda dt: nn.Embedding(4, 4, dtype=dt)
         m.attach_shared_modules(embed_tokens=emb(torch.bfloat16), lm_head=lm)

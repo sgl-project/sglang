@@ -4,6 +4,7 @@ import contextlib
 import functools
 import gc
 import logging
+import sys
 from dataclasses import dataclass, field
 from typing import (
     TYPE_CHECKING,
@@ -266,6 +267,9 @@ class WeightUpdater:
             except Exception as e:
                 message = f"Failed to get weights iterator: {e}."
                 return False, message
+            _expect_full_checkpoint(
+                self.get_model(), expected=weight_name_filter is None
+            )
             try:
                 model = model_load_weights(self.get_model(), iter)
             except Exception as e:
@@ -274,6 +278,9 @@ class WeightUpdater:
                 )
                 del iter
                 gc.collect()
+                # The rollback re-reads model_path, which already names the new
+                # checkpoint; a required-weight check would fail again and raise.
+                _expect_full_checkpoint(self.get_model(), expected=False)
                 iter = get_weight_iter(self.model_config)
                 model_load_weights(self.get_model(), iter)
                 return False, message
@@ -605,6 +612,16 @@ def _discard_pending_weight_halves(model: torch.nn.Module) -> List[str]:
         if hasattr(module, "discard_pending_weight_halves")
         for name in module.discard_pending_weight_halves()
     ]
+
+
+def _expect_full_checkpoint(model: torch.nn.Module, *, expected: bool) -> None:
+    """Tell a narrow DFlash draft, which checks for its adapters,
+    whether the next load carries the whole checkpoint."""
+    # A DFlash draft has already imported its module; the updater does not
+    # import model implementations itself.
+    dflash = sys.modules.get("sglang.srt.models.dflash")
+    if dflash is not None and isinstance(model, dflash.DFlashDraftModel):
+        model.expect_full_checkpoint(expected=expected)
 
 
 def _unpaired_weight_halves_error(model: torch.nn.Module) -> Optional[str]:
