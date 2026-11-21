@@ -556,6 +556,14 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             max_bs=self.max_bs,
             max_num_token=self.max_num_token,
             hidden_size=self.model_runner.model_config.hidden_size,
+            # A DFlash draft uses the target's embeddings, so this buffer needs the
+            # target's hidden size, which is larger than a narrow draft's.
+            input_embeds_hidden_size=(
+                getattr(self.model_runner.model, "input_embeds_hidden_size", None)
+                if self.model_runner.spec_algorithm.is_dflash_family()
+                and self.model_runner.is_draft_worker
+                else None
+            ),
             next_token_logits_buffer=self.model_runner.graph_shared_output.get_logits_buffer(
                 self.model_runner.model_config.vocab_size, rows=logits_buffer_rows
             ),

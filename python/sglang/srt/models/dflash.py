@@ -324,6 +324,12 @@ def _is_pow2_above_one(n: int) -> bool:
     return n > 1 and n & (n - 1) == 0
 
 
+def _width_adapter(in_features: int, out_features: int) -> nn.Module:
+    if in_features == out_features:
+        return nn.Identity()
+    return nn.Linear(in_features, out_features, bias=False)
+
+
 def _get_dflash_attention_type(config, *, default: AttentionType) -> AttentionType:
     """Honor explicit causality while preserving legacy layer defaults."""
     text_config = config.get_text_config()
@@ -1181,6 +1187,10 @@ class DFlashDraftModel(nn.Module):
         self.config = config
 
         hidden_size = int(config.hidden_size)
+        # The target model's hidden size. A narrow draft has a smaller hidden_size.
+        self.target_hidden_size = int(
+            getattr(config, "target_hidden_size", None) or hidden_size
+        )
         num_layers = int(config.num_hidden_layers)
         rms_norm_eps = float(getattr(config, "rms_norm_eps", 1e-6))
         self.rms_norm_eps = rms_norm_eps
@@ -1216,6 +1226,13 @@ class DFlashDraftModel(nn.Module):
                 quant_config=quant_config,
                 prefix=embed_prefix,
             )
+        # Width of the input embeddings: the target's, unless the draft has its own
+        # embedding. Adapters map between the two widths; they are no-ops when equal.
+        self.input_embeds_hidden_size = (
+            hidden_size if self.embed_tokens is not None else self.target_hidden_size
+        )
+        self.input_adapter = _width_adapter(self.input_embeds_hidden_size, hidden_size)
+        self.output_adapter = _width_adapter(hidden_size, self.target_hidden_size)
 
         if _muse_gfx95_like and envs.SGLANG_ROCM_MUSE_DFLASH_DENSE.get():
             register_gfx950_unquantized_gemm_shapes(
@@ -1253,8 +1270,9 @@ class DFlashDraftModel(nn.Module):
         self.norm = norm_cls(hidden_size, eps=rms_norm_eps)
 
         # Project per-token target context features:
-        # concat(K * hidden_size) -> hidden_size, where K is the number of target-layer
-        # feature tensors concatenated per token (not necessarily equal to num_layers).
+        # concat(K * target_hidden_size) -> hidden_size,
+        # where K is the number of target-layer feature tensors concatenated per token
+        # (not necessarily equal to num_layers).
         if draft_config.num_target_layers is not None:
             target_num_layers = int(draft_config.num_target_layers)
         elif draft_config.target_layer_ids is not None:
@@ -1272,7 +1290,7 @@ class DFlashDraftModel(nn.Module):
         if self.quantizable:
             fc_prefix = f"{prefix}.fc" if prefix else "fc"
             self.fc = ReplicatedLinear(
-                self.num_context_features * hidden_size,
+                self.num_context_features * self.target_hidden_size,
                 hidden_size,
                 bias=False,
                 quant_config=quant_config,
@@ -1281,7 +1299,9 @@ class DFlashDraftModel(nn.Module):
         elif self.fc_tp_columns is not None:
             start, end = self.fc_tp_columns
             self.fc = nn.Linear(
-                self.num_context_features * hidden_size, end - start, bias=False
+                self.num_context_features * self.target_hidden_size,
+                end - start,
+                bias=False,
             )
             logger.info(
                 "DFLASH aux fc split across TP: columns [%d, %d) of %d "
@@ -1292,7 +1312,9 @@ class DFlashDraftModel(nn.Module):
             )
         else:
             self.fc = nn.Linear(
-                self.num_context_features * hidden_size, hidden_size, bias=False
+                self.num_context_features * self.target_hidden_size,
+                hidden_size,
+                bias=False,
             )
         self.hidden_norm = norm_cls(hidden_size, eps=rms_norm_eps)
 
@@ -1360,7 +1382,7 @@ class DFlashDraftModel(nn.Module):
             raise ValueError(
                 "DFLASH target_hidden feature dim mismatch. "
                 f"Expected shape [N, {expected}] "
-                f"(num_context_features={self.num_context_features}, hidden_size={int(self.config.hidden_size)}), "
+                f"(num_context_features={self.num_context_features}, target_hidden_size={self.target_hidden_size}), "
                 f"but got shape={tuple(target_hidden.shape)}. "
                 "This usually means the target model is capturing a different number of layer features than "
                 "the draft checkpoint/config expects."
@@ -1440,7 +1462,7 @@ class DFlashDraftModel(nn.Module):
                     "DFlashDraftModel requires `input_embeds` (use the target "
                     "embedding)."
                 )
-        hidden_states = input_embeds
+        hidden_states = self.input_adapter(input_embeds)
         residual: Optional[torch.Tensor] = None
         attn_kwargs = {}
         if self.draft_config.is_mla:
@@ -1475,7 +1497,7 @@ class DFlashDraftModel(nn.Module):
 
         return LogitsProcessorOutput(
             next_token_logits=None,
-            hidden_states=hidden_states,
+            hidden_states=self.output_adapter(hidden_states),
         )
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
@@ -1546,7 +1568,7 @@ class DFlashDraftModel(nn.Module):
                     if self.is_nemotron_35_draft:
                         expected_shape = (
                             int(self.config.hidden_size),
-                            int(self.num_context_features * self.config.hidden_size),
+                            int(self.num_context_features * self.target_hidden_size),
                         )
                         loaded_shape = _logical_linear_weight_shape(
                             param,
@@ -1560,7 +1582,7 @@ class DFlashDraftModel(nn.Module):
                     elif self.fc_tp_columns is not None:
                         expected_shape = (
                             int(self.config.hidden_size),
-                            int(self.num_context_features * self.config.hidden_size),
+                            int(self.num_context_features * self.target_hidden_size),
                         )
                         loaded_shape = tuple(loaded_weight.shape)
                         shape_matches = loaded_shape == expected_shape
@@ -1576,7 +1598,7 @@ class DFlashDraftModel(nn.Module):
                             "DFLASH fc.weight shape mismatch. This usually means the draft checkpoint's "
                             "number of context features (K) does not match this config. "
                             f"Expected fc.weight.shape={expected_shape} "
-                            f"(num_context_features={self.num_context_features}, hidden_size={int(self.config.hidden_size)}), "
+                            f"(num_context_features={self.num_context_features}, target_hidden_size={self.target_hidden_size}), "
                             f"but got {loaded_shape} for weight '{name}'."
                         )
                 if resolved_name.startswith(("prefix_gru.", "embed_proj.")) and tuple(
@@ -1604,6 +1626,15 @@ class DFlashDraftModel(nn.Module):
                     "DFLASH Domino checkpoint is missing required projector weights: "
                     f"{sorted(missing)}."
                 )
+        # Without this check, a missing adapter would silently run on random weights.
+        missing_adapters = (
+            {"input_adapter.weight", "output_adapter.weight"} & params_dict.keys()
+        ) - loaded_params
+        if missing_adapters:
+            raise ValueError(
+                "DFLASH draft narrower than its target (target_hidden_size="
+                f"{self.target_hidden_size}) is missing {sorted(missing_adapters)}."
+            )
         self.post_load_weights()
 
     def post_load_weights(self) -> None:

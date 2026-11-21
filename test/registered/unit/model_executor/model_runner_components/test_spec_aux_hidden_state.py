@@ -10,6 +10,9 @@ from sglang.srt.layers.aux_hidden_states import (
     pack_aux_hidden_states,
 )
 from sglang.srt.mem_cache.draft_kv_budget import resolve_dflash_draft_cell_size
+from sglang.srt.model_executor.model_runner_components.spec_aux_hidden_state import (
+    _check_dflash_target_hidden_size,
+)
 from sglang.srt.speculative.draft_parallel import legacy_draft_attn_tp_size
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -78,6 +81,29 @@ def test_packer_writes_into_graph_buffer_like_list_path():
     too_small = SimpleNamespace(aux_hidden_states_buffer=shared[:4])
     with pytest.raises(ValueError):
         AuxHiddenStatePacker.for_batch(too_small, 3).append(captures[0])
+
+
+@pytest.mark.parametrize(
+    "draft_hf_config",
+    [
+        SimpleNamespace(),
+        # Exported full-width drafts write `"target_hidden_size": null`.
+        SimpleNamespace(target_hidden_size=None),
+        SimpleNamespace(target_hidden_size=4096),
+    ],
+)
+def test_dflash_draft_target_width_accepts_matching_or_unset(draft_hf_config):
+    _check_dflash_target_hidden_size(
+        draft_hf_config=draft_hf_config, target_hidden_size=4096
+    )
+
+
+def test_dflash_draft_target_width_rejects_another_target():
+    with pytest.raises(ValueError, match="expects a target with hidden_size=4096"):
+        _check_dflash_target_hidden_size(
+            draft_hf_config=SimpleNamespace(target_hidden_size=4096),
+            target_hidden_size=5120,
+        )
 
 
 if __name__ == "__main__":

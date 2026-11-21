@@ -223,6 +223,10 @@ def _resolve_dflash_aux_hidden_state(
         dflash_draft_config = parse_dflash_draft_config(
             draft_hf_config=draft_model_config.hf_config
         )
+        _check_dflash_target_hidden_size(
+            draft_hf_config=draft_model_config.hf_config,
+            target_hidden_size=model_config.hidden_size,
+        )
         draft_num_layers = dflash_draft_config.require_num_layers()
         trained_target_layers = dflash_draft_config.num_target_layers
 
@@ -290,3 +294,17 @@ def _resolve_dflash_aux_hidden_state(
         config.draft_model_config = draft_model_config
         config.draft_kv_num_layers = int(draft_num_layers)
         config.dflash_target_layer_ids = target_layer_ids
+
+
+def _check_dflash_target_hidden_size(
+    *, draft_hf_config, target_hidden_size: int
+) -> None:
+    expected_target_hidden_size = getattr(draft_hf_config, "target_hidden_size", None)
+    if expected_target_hidden_size is not None and int(
+        expected_target_hidden_size
+    ) != int(target_hidden_size):
+        raise ValueError(
+            "DFLASH draft expects a target with "
+            f"hidden_size={expected_target_hidden_size}, "
+            f"but the target model has hidden_size={target_hidden_size}."
+        )
