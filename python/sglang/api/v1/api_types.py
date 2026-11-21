@@ -1544,6 +1544,7 @@ class GenerateRequest(msgspec.Struct, kw_only=True, frozen=True):
     return_sampling_mask: Optional[BoolOrList] = None
     modalities: Optional[OptionalStringList] = None
     encoder_handoff: Optional[Any] = None
+    skip_detokenize: Optional[bool] = None
 
     @classmethod
     def from_json_value(cls, value: Any) -> "GenerateRequest":
@@ -7095,6 +7096,8 @@ def decode_GenerateRequest(value: Any) -> GenerateRequest:
             kw["modalities"] = None if x is None else decode_OptionalStringList(x)
         elif key == "encoder_handoff":
             kw["encoder_handoff"] = x
+        elif key == "skip_detokenize":
+            kw["skip_detokenize"] = None if x is None else _expect_bool(x, expected="a boolean")
     return GenerateRequest(**kw)
 
 
@@ -7178,6 +7181,8 @@ def encode_GenerateRequest(v: GenerateRequest) -> Dict[str, Any]:
         d["modalities"] = encode_OptionalStringList(v.modalities)
     if v.encoder_handoff is not None:
         d["encoder_handoff"] = v.encoder_handoff
+    if v.skip_detokenize is not None:
+        d["skip_detokenize"] = v.skip_detokenize
     return d
 
 

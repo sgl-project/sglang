@@ -7541,6 +7541,9 @@ impl ::serde::Serialize for GenerateRequest {
                     .unwrap_or(::serde_json::Value::Null),
             )?;
         }
+        if let Some(v) = &self.skip_detokenize {
+            ::serde::ser::SerializeMap::serialize_entry(&mut map, "skip_detokenize", v)?;
+        }
         ::serde::ser::SerializeMap::end(map)
     }
 }
@@ -7597,6 +7600,7 @@ impl<'de> ::serde::Deserialize<'de> for GenerateRequest {
                 let mut f_return_sampling_mask = None;
                 let mut f_modalities = None;
                 let mut f_encoder_handoff = None;
+                let mut f_skip_detokenize = None;
                 while let Some(key) = map.next_key::<::std::borrow::Cow<'_, str>>()? {
                     match key.as_ref() {
                         "rid" => {
@@ -7890,6 +7894,12 @@ impl<'de> ::serde::Deserialize<'de> for GenerateRequest {
                                     .map(|v| v.to_string()),
                             );
                         }
+                        "skip_detokenize" => {
+                            if f_skip_detokenize.is_some() {
+                                return Err(::serde::de::Error::duplicate_field("skip_detokenize"));
+                            }
+                            f_skip_detokenize = Some(map.next_value::<Option<bool>>()?);
+                        }
                         _ => {
                             map.next_value::<::serde::de::IgnoredAny>()?;
                         }
@@ -7936,6 +7946,7 @@ impl<'de> ::serde::Deserialize<'de> for GenerateRequest {
                     return_sampling_mask: f_return_sampling_mask.flatten(),
                     modalities: f_modalities.flatten(),
                     encoder_handoff: f_encoder_handoff.flatten(),
+                    skip_detokenize: f_skip_detokenize.flatten(),
                 })
             }
         }

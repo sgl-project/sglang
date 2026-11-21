@@ -107,6 +107,7 @@ pub fn into_requests(
         token_ids_logprob,
         return_hidden_states,
         return_text_in_logprobs,
+        skip_detokenize,
         bootstrap_host,
         bootstrap_port,
         bootstrap_room,
@@ -528,6 +529,7 @@ pub fn into_requests(
                 return_text_in_logprobs,
                 // Outside the schema: native `/generate` sets them from the body.
                 flat_top_logprobs: FlatTopLogprobs::default(),
+                skip_detokenize: skip_detokenize.unwrap_or(false),
                 bootstrap_host,
                 bootstrap_port,
                 bootstrap_room,
@@ -748,6 +750,9 @@ pub struct GenerateRequest {
     /// Consumed on the way out by native `/generate`; only the prompt flag
     /// reaches the scheduler, which then assembles the prompt rows as arrays.
     pub flat_top_logprobs: FlatTopLogprobs,
+    /// Bypass output decoding for this request without disabling the tokenizer
+    /// shared by other requests. Output IDs and numeric metadata are unchanged.
+    pub skip_detokenize: bool,
     /// PD-disaggregation routing, forwarded verbatim to the scheduler (which
     /// fills a `None` port from `--disaggregation-bootstrap-port` and 400-aborts
     /// a room-less request in PD mode).
@@ -1361,6 +1366,25 @@ mod tests {
                     .unwrap_err()
                     .to_string()
                     .contains("encoder_handoff")
+            );
+        }
+    }
+
+    #[test]
+    fn skip_detokenize_defaults_to_false_and_applies_to_every_prompt() {
+        for (flag, expected) in [
+            ("", false),
+            (r#", "skip_detokenize": null"#, false),
+            (r#", "skip_detokenize": false"#, false),
+            (r#", "skip_detokenize": true"#, true),
+        ] {
+            let body = format!(r#"{{"text": ["first", "second"]{flag}}}"#);
+            let (batch, _) = requests(&body).unwrap();
+            assert_eq!(batch.len(), 2);
+            assert!(
+                batch
+                    .iter()
+                    .all(|request| request.skip_detokenize == expected)
             );
         }
     }

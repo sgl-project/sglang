@@ -91,6 +91,9 @@ message GenerateRequest {
   // already asked to encode this request's media, so the worker only registers
   // its receive address there. Requires unexpanded input_ids and a rid.
   optional string encoder_handoff = 41 [(sglang.json.v1.field_json).raw_json = true];
+  // Return output_ids and metadata without decoding generated text. This is
+  // request-local and also leaves logprob text unset, even when requested.
+  optional bool skip_detokenize = 42;
 }
 
 // Per-request Unlimited-OCR options. The processor owns mode validation and
