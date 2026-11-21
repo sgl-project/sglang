@@ -4,6 +4,8 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.srt.utils.triton_utils import next_power_of_2
+
 # Split row reductions across CTAs and fuse temperature scaling. _MAX_BLOCK keeps
 # many-row batches from getting one huge block per row, which spills registers.
 _MIN_BLOCK = 2048
@@ -79,7 +81,7 @@ def _split_geometry(rows: int, vocab_size: int):
     splits = min(
         triton.cdiv(_TARGET_CTAS, rows), max(1, triton.cdiv(vocab_size, _MIN_BLOCK))
     )
-    block = max(_MIN_BLOCK, triton.next_power_of_2(triton.cdiv(vocab_size, splits)))
+    block = max(_MIN_BLOCK, next_power_of_2(triton.cdiv(vocab_size, splits)))
     block = min(block, _MAX_BLOCK)
     return block, triton.cdiv(vocab_size, block)
 
@@ -141,7 +143,7 @@ def temperature_softmax(
         vocab_size,
         num_splits,
         BLOCK=block,
-        SPLITS_BLOCK=triton.next_power_of_2(num_splits),
+        SPLITS_BLOCK=next_power_of_2(num_splits),
         num_warps=8,
     )
     return probs
