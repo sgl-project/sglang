@@ -70,8 +70,10 @@ def provider(monkeypatch):
     monkeypatch.setattr(custom, "can_fuse_all_reduce", lambda m, h: True)
     plain = Mock(return_value=(torch.ones(2, 8), torch.full((2, 8), 2.0)))
     finalize = Mock(return_value=(torch.ones(2, 8), torch.full((2, 8), 3.0)))
-    monkeypatch.setattr(custom, "all_reduce_residual_norm", plain)
-    monkeypatch.setattr(custom, "moe_finalize_all_reduce_residual_norm", finalize)
+    monkeypatch.setattr(custom.ar_fusion, "all_reduce_residual_norm", plain)
+    monkeypatch.setattr(
+        custom.ar_fusion, "moe_finalize_all_reduce_residual_norm", finalize
+    )
     rows = Layout(frozenset())
     plan = SimpleNamespace(
         norm=_norm(),
