@@ -99,6 +99,7 @@ SGLang supports various environment variables that can be used to configure its 
 | `SGLANG_ENABLE_COLOCATED_BATCH_GEN` | Enable colocated batch generation. | `false` |
 | `SGLANG_ENABLE_MOE_DEFERRED_FINALIZE` | Defer the MoE finalize step to overlap it with other work. | `true` |
 | `SGLANG_PATCH_TOKENIZER` | Patch the tokenizer to cache `all_special_tokens`/`all_special_ids` (notably for Kimi tiktoken, where ITL can otherwise regress under high batch size). | `true` |
+| `SGLANG_ENABLE_ORDINARY_TEXT_CONTENT` | On the text-only chat path of built-in Python chat templates (GLM-5.3 and GLM-5.3-Flash when not overridden by `--chat-template`), encode caller-supplied text (messages, reasoning, tool schemas, arguments, and tool results) with the base vocabulary so control-token spellings do not become control IDs. Multimodal requests (handled by the HF processor) and `--chat-template` overrides are unaffected. Set to `false` to encode caller text like template text. First use per tokenizer worker copies the tokenizer without `added_tokens` and caches it (~1.3 s once on GLM-5.3's ~154K-token vocabulary). | `true` |
 | `SGLANG_ENABLE_LOGPROB_CHUNK` | Process logits in chunks to reduce peak memory. | `true` |
 | `SGLANG_LOGPROB_CHUNK_SIZE` | Chunk size (in tokens) used when logits-processor chunking is enabled. | `2048` |
 | `SGLANG_FLASHINFER_USE_PAGED` | Use the paged FlashInfer attention path. | `false` |
