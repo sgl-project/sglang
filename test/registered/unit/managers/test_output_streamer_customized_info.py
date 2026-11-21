@@ -10,6 +10,8 @@ import numpy as np
 import torch
 
 from sglang.api.v1.api_types import GenerateMetaInfo
+from sglang.srt.activation_monitors.base import OutputSpec
+from sglang.srt.activation_monitors.output import MonitorOutputBuffer
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.layers.logits_processor import (
     LogitsProcessorOutput,
@@ -111,6 +113,8 @@ class _FakeReq(FakeReq):
         self.request_stats_retraction_count = None
         self.time_stats = None
         self.return_hidden_states = False
+        self.return_activation_monitors = False
+        self.activation_monitor_output = None
         self.return_routed_experts = False
         self.return_indexer_topk = False
         self.return_sampling_mask = sampling_mask_rows is not None
@@ -139,6 +143,7 @@ class _FakeReq(FakeReq):
 def _accumulator(
     current_weight_version="default",
     return_sampling_mask=False,
+    return_activation_monitors=False,
     request_level_keys=frozenset(),
     output_sink=OutputSink.DETOKENIZER,
 ):
@@ -148,6 +153,7 @@ def _accumulator(
         return_routed_experts=False,
         return_indexer_topk=False,
         return_sampling_mask=return_sampling_mask,
+        return_activation_monitors=return_activation_monitors,
         spec_algorithm=SpeculativeAlgorithm.NONE,
         disaggregation_mode=DisaggregationMode.NULL,
         default_stream_interval=1,
@@ -181,6 +187,38 @@ def _enter_streamer_scope(test):
 class TestOutputStreamerCustomizedInfo(unittest.TestCase):
     def setUp(self):
         _enter_streamer_scope(self)
+
+    @patch.object(io_struct, "_USE_PICKLE_IPC", False)
+    def test_monitor_field_preserves_clipped_rows_and_custom_metadata(self):
+        """Native IPC carries monitor deltas without exposing them as custom keys."""
+        req = _FakeReq(
+            "monitored", array("q", [10, 11]), customized_info={"other": [7, 8]}
+        )
+        req.return_activation_monitors = True
+        req.activation_monitor_output = MonitorOutputBuffer(
+            scores=bytearray(np.array([1.0, 0.0, 99.0], dtype=np.float32).tobytes()),
+            valid=bytearray(b"\1\0\1"),
+            descriptors=(("probe", (OutputSpec("risk", "logit"),)),),
+        )
+        accumulator = _accumulator(return_activation_monitors=True)
+        accumulator.accept(req=_FakeReq("unrequested", array("q", [20])))
+        accumulator.accept(req=req)
+        payload = msgpack_decode(
+            msgpack_encode(accumulator.to_payload(dp_rank=0, is_idle_batch=False))
+        )
+        self.assertEqual(
+            unwrap_from_pickle(payload.customized_info), {"other": [[None], [7, 8]]}
+        )
+        self.assertIsNone(payload.activation_monitor_output[0])
+        chunk = payload.activation_monitor_output[1]
+        self.assertEqual(chunk.token_start, 0)
+        self.assertEqual(
+            np.frombuffer(chunk.scores, dtype=np.float32).tolist(), [1.0, 0.0]
+        )
+        self.assertEqual(chunk.valid, b"\1\0")
+        self.assertEqual(req.activation_monitor_output.token_start, 2)
+        self.assertEqual(len(req.activation_monitor_output.scores), 4)
+        self.assertEqual(chunk.descriptors, req.activation_monitor_output.descriptors)
 
     def test_customized_info_is_padded_for_mixed_batches(self):
         accumulator = _accumulator()

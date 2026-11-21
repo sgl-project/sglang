@@ -932,6 +932,7 @@ def run_eagle_verify(
         pp_proxy_tensors=pp_proxy_tensors,
     )
     logits_output = forward_batch_output.logits_output
+    forward_auxiliary_output = forward_batch_output.forward_auxiliary_output
 
     attn_verify_mask = target_worker.model_runner.attn_backend.verify_mask
     verify = TargetVerify.prepare(
@@ -976,6 +977,10 @@ def run_eagle_verify(
                 tokens=predict, accept_lens=accept_lens, accept_index=accept_index
             ),
         )
+        if forward_auxiliary_output is not None:
+            forward_auxiliary_output = forward_auxiliary_output.select_rows(
+                accept_index
+            )
         return GenerationBatchResult(
             logits_output=logits_output,
             next_token_ids=predict,
@@ -990,6 +995,7 @@ def run_eagle_verify(
             kv_weight_version_record=forward_batch_output.kv_weight_version_record,
             extra_keep_alive_refs=[verify_forward_batch],
             prepared_draft_extend_inputs=post[5],
+            forward_auxiliary_output=forward_auxiliary_output,
         )
 
     accept = accept_draft_tree(
@@ -1009,6 +1015,8 @@ def run_eagle_verify(
         accept.accept_lens,
         accept.accept_index,
     )
+    if forward_auxiliary_output is not None:
+        forward_auxiliary_output = forward_auxiliary_output.select_rows(accept_index)
     fused_commit_outputs = predict.is_cuda and not batch.forward_mode.is_idle()
     prepared_commit_steps = prepared_draft_inputs = None
     if fused_commit_outputs and topk == 1:
@@ -1111,6 +1119,7 @@ def run_eagle_verify(
         new_seq_lens=new_seq_lens,
         routed_experts_output=forward_batch_output.routed_experts_output,
         indexer_topk_output=forward_batch_output.indexer_topk_output,
+        forward_auxiliary_output=forward_auxiliary_output,
         kv_weight_version_record=forward_batch_output.kv_weight_version_record,
         extra_keep_alive_refs=[verify_forward_batch],
         prepared_draft_extend_inputs=prepared_draft_inputs,

@@ -298,6 +298,50 @@ class TestForwardBatchPrefillCompletion(unittest.TestCase):
                 )
 
 
+class TestMonitorDeliveryBatch(CustomTestCase):
+    def test_delivery_opt_in_follows_merge_filter_and_overlap_snapshot(self):
+        self.enterContext(get_context().override_server_args())
+        batches = []
+        for requested in (False, True):
+            req = Req(
+                str(requested),
+                None,
+                [1],
+                SamplingParams(max_new_tokens=2),
+                return_activation_monitors=requested,
+            )
+            batch = ScheduleBatch.init_new(
+                [req],
+                types.SimpleNamespace(device="cpu"),
+                None,
+                None,
+                types.SimpleNamespace(
+                    is_encoder_decoder=False, vocab_size=32, token_id_vocab_size=32
+                ),
+                enable_overlap=False,
+                spec_algorithm=SpeculativeAlgorithm.NONE,
+            )
+            for name in (
+                "req_pool_indices",
+                "req_pool_indices_cpu",
+                "seq_lens",
+                "orig_seq_lens",
+            ):
+                setattr(batch, name, torch.ones(1, dtype=torch.int64))
+            batch.sampling_info = MagicMock()
+            self.assertEqual(batch.return_activation_monitors, requested)
+            batches.append(batch)
+        batch = batches[0]
+        batch.merge_batch(batches[1])
+        snapshot = batch.copy()
+        self.assertTrue(batch.return_activation_monitors)
+        batch.filter_batch(keep_indices=[0])
+        self.assertFalse(batch.return_activation_monitors)
+        self.assertTrue(snapshot.return_activation_monitors)
+        snapshot.filter_batch(keep_indices=[])
+        self.assertFalse(snapshot.return_activation_monitors)
+
+
 class TestMergeBatchOutOfPlace(unittest.TestCase):
     def test_merge_batch_rebinds_lists_without_mutating_either_side(self):
         """merge_batch must build new list objects; no field of either side may be mutated in place."""

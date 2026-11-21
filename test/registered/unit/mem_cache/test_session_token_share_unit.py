@@ -59,6 +59,7 @@ def _recv(rid, input_ids, max_new_tokens=8, parent=None):
         sampling_logprobs_mode="selected",
         require_reasoning=False,
         return_hidden_states=False,
+        return_activation_monitors=False,
         return_routed_experts=False,
         routed_experts_start_len=0,
         bootstrap_host=None,
@@ -163,6 +164,15 @@ class TestSessionTokenShare(CustomTestCase):
 
         r3 = self._create("r3", [3])
         self.assertEqual(r3.get_mm_token_counts(), (2, 3, 4))
+
+    def test_monitor_opt_in_is_preserved_per_turn(self):
+        """Session continuation must not silently discard requested scores."""
+        for i, requested in enumerate((True, False, True)):
+            incoming = _recv(f"r{i}", [i + 1])
+            incoming.return_activation_monitors = requested
+            req = self.session.create_req(incoming, tokenizer=None, vocab_size=VOCAB)
+            self.assertEqual(req.return_activation_monitors, requested)
+            self._decode_and_finish(req, [9])
 
     def test_mid_turn_abort_then_continue(self):
         in1, out1 = list(range(200, 210)), [1, 2, 3]

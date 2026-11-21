@@ -9,6 +9,7 @@ import math
 import os
 from typing import Any, Collection, Dict, List, Optional
 
+from sglang.srt.activation_monitors.validation import validate_configuration
 from sglang.srt.arg_groups.arg_utils import (
     _field_default,
     _field_to_cli_name,
@@ -288,6 +289,9 @@ def check_server_args(server_args: Any):
     from sglang.srt.arg_groups.lora_hook import check_lora_server_args
 
     cfg = resolving_view(server_args)
+
+    if cfg.activation_monitors is not None:
+        validate_configuration(cfg)
 
     # Check parallel size constraints
     if cfg.ep_join_mode != "scale":

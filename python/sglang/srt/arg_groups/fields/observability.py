@@ -24,6 +24,14 @@ class Observability(msgspec.Struct):
     """Namespace ``observability``."""
 
     _NS_PATH = "observability"
+    activation_monitors: A[
+        Optional[List[dict[str, Any]]],
+        Arg(
+            help="JSON list of trusted activation monitor factories and checkpoint configurations.",
+            type_parser=json_list_type,
+        ),
+    ] = None
+
     # -------------------------------------------------------------------------
     # Logging, metrics, and tracing
     # -------------------------------------------------------------------------

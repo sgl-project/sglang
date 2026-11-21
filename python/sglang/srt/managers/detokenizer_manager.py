@@ -463,6 +463,7 @@ class DetokenizerManager(MultiHttpWorkerDetokenizerMixin):
             routed_experts=routed_experts,
             indexer_topk=indexer_topk,
             customized_info=recv_obj.customized_info,
+            activation_monitor_output=recv_obj.activation_monitor_output,
             placeholder_tokens_idx=None,
             placeholder_tokens_val=None,
             weight_versions=recv_obj.weight_versions,

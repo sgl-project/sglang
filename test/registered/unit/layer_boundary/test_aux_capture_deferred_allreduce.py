@@ -166,6 +166,8 @@ def build_model(model_cls, *, defer, capture):
     model.dflash_capture = capture
     model.enable_a2a_moe = False
     model.config = SimpleNamespace(mhc=False, num_hidden_layers=NUM_LAYERS)
+    if model_cls is Qwen3Model:
+        model.aux_hidden_state_consumer = None
     if model_cls is BailingMoELinearModel:
         # Bailing-v3 captures after the layer; other models use boundary indices
         model.layers_to_capture = [0, 1, 2] if capture else []
@@ -195,6 +197,41 @@ def build_model(model_cls, *, defer, capture):
 
 
 class TestAuxCaptureDeferredAllreduce(CustomTestCase):
+    def test_qwen_monitors_share_residual_capture_with_draft_hidden_states(self):
+        inputs = torch.tensor([[0.25, -0.5, 0.75, 1.0], [1.5, 2.0, -1.0, 0.0]])
+        tap_ids = (1, NUM_LAYERS)
+        for defer in (False, True):
+            for capture in (False, True):
+                with self.subTest(defer=defer, capture=capture):
+                    model = build_model(Qwen3Model, defer=defer, capture=capture)
+                    taps, completed = {}, []
+
+                    def on_tap(tap_id, hidden, *, owned=False):
+                        taps[tap_id] = hidden.clone()
+
+                    def run(rows):
+                        self.assertEqual(list(taps), list(tap_ids))
+                        completed.append(rows)
+
+                    model.aux_hidden_state_consumer = SimpleNamespace(
+                        capture_layers=tap_ids, capture=on_tap, finish=run
+                    )
+                    batch = SimpleNamespace(
+                        can_run_tbo=False,
+                        forward_mode=ForwardMode.DECODE,
+                        capture_hidden_mode=SimpleNamespace(
+                            need_capture=lambda: capture
+                        ),
+                    )
+                    result = model(None, None, batch, input_embeds=inputs.clone())
+                    output, aux = result if capture else (result, [])
+                    torch.testing.assert_close(output, inputs + NUM_LAYERS)
+                    torch.testing.assert_close(taps[tap_ids[0]], inputs + 1)
+                    torch.testing.assert_close(taps[tap_ids[1]], inputs + NUM_LAYERS)
+                    self.assertEqual(completed, [len(inputs)])
+                    for layer, hidden in enumerate(aux, 1):
+                        torch.testing.assert_close(hidden, inputs + layer)
+
     def test_skipping_an_empty_capture_does_not_complete_its_output(self):
         boundary = stub_plan()
         boundary.norm = None

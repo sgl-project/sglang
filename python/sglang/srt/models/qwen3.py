@@ -9,7 +9,7 @@ from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.attention.qk_norm_rope import qk_norm_rope
 from sglang.kernels.ops.attention.table_qk_norm_rope import table_qk_norm_rope_
 from sglang.srt.environ import envs
-from sglang.srt.layers.aux_hidden_states import AuxHiddenStateList
+from sglang.srt.layers.aux_hidden_states import AuxHiddenStateList, ResidualCaptureModel
 from sglang.srt.layers.layer_boundary import (
     NORM_QUANT_READOUT,
     append_stages,
@@ -737,6 +737,7 @@ class Qwen3Model(Qwen2Model):
             decoder_layer_type=Qwen3DecoderLayer,
             alt_stream=alt_stream,
         )
+        self.aux_hidden_state_consumer = None
 
     def forward(
         self,
@@ -755,27 +756,33 @@ class Qwen3Model(Qwen2Model):
             hidden_states = self.layers[self.start_layer].attn_boundary.from_pp(
                 pp_proxy_tensors, forward_batch
             )
-        aux_hidden_states = AuxHiddenStateList()
+        aux_hidden_states = AuxHiddenStateList(
+            capture_layers=self.layers_to_capture,
+            consumer=self.aux_hidden_state_consumer,
+        )
         for i in range(self.start_layer, self.end_layer):
             hidden_states = self.layers[i](
                 positions,
                 hidden_states,
                 forward_batch,
-                capture_output=aux_hidden_states.capture
-                if i in self.layers_to_capture
-                else None,
+                capture_output=aux_hidden_states.layer_callback(i),
             )
         if not self.pp_group.is_last_rank:
             return residual_batch.to_pp(hidden_states, forward_batch)
         hidden_states = residual_batch.final_norm(
-            hidden_states, forward_batch, self.norm, skip_empty=True
+            hidden_states,
+            forward_batch,
+            self.norm,
+            capture=aux_hidden_states.layer_callback(self.config.num_hidden_layers),
+            skip_empty=True,
         )
+        aux_hidden_states.finish(hidden_states.shape[0])
         return (
             (hidden_states, aux_hidden_states) if aux_hidden_states else hidden_states
         )
 
 
-class Qwen3ForCausalLM(nn.Module):
+class Qwen3ForCausalLM(ResidualCaptureModel, nn.Module):
     # BitandBytes specific attributes
     default_bitsandbytes_target_modules = [
         ".gate_proj.",
@@ -830,6 +837,11 @@ class Qwen3ForCausalLM(nn.Module):
 
         # For EAGLE3 support
         self.capture_aux_hidden_states = False
+
+    def get_residual_capture_layout(self, layer_id: int, dtype: torch.dtype):
+        if get_exec().deterministic.rl_on_policy_target is not None:
+            dtype = torch.float32
+        return super().get_residual_capture_layout(layer_id, dtype)
 
     def get_input_embeddings(self) -> nn.Embedding:
         return self.model.get_input_embeddings()

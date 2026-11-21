@@ -1,0 +1,164 @@
+---
+title: "Activation monitors"
+description: "Compute checkpoint-backed scores from model activations and return them with generated tokens."
+---
+
+Activation monitors reduce selected residual activations on the serving GPU. The
+native `/generate` endpoint and `Engine.generate` can return the resulting scores
+per output token. The caller owns thresholds and any action taken on a score.
+
+## Currently Supported
+
+### Models
+
+| Model | Status |
+| --- | --- |
+| Beam | ✅ |
+| Qwen3 dense | ✅ |
+
+### Capabilities
+
+| Capability | Status |
+| --- | --- |
+| Stateless monitors | ✅ Linear and MLP |
+| Native generation and streaming scores | ✅ |
+| Eager execution and CUDA graphs | ✅ full decode; full/breakable prefill |
+| Aggregate serving and tensor parallelism | ✅ Replicated residuals |
+| Speculative decoding | ✅ EAGLE, EAGLE3, STANDALONE, DFLASH |
+| Disaggregation | ❌ |
+| Monitor sharding | ❌ |
+| OpenAI-compatible score output | ❌ |
+
+Requires NVIDIA CUDA, the Python frontend, and model-provided activation taps.
+Unsupported execution configurations fail at startup.
+
+## Configure a monitor
+
+```bash
+python -m sglang.launch_server \
+  --model-path "$MODEL_ID" --revision "$MODEL_REVISION" --tp 1 \
+  --activation-monitors '[{"name":"probe","factory":"sglang.srt.activation_monitors.linear:create_linear_monitor","config":{"checkpoint":"/models/probe"}}]'
+```
+
+Factories are trusted, operator-installed Python code loaded at startup. Requests
+cannot select a factory or load weights. Names must be unique. Omitting
+`--activation-monitors`, or passing `[]`, disables monitors.
+
+Validate monitor scores for the served weights and precision; weight updates
+require a restart. Scores can vary with batch and cache
+shapes in reduced precision. Persistent buffers are reserved before KV-cache
+sizing; leave temporary workspace headroom with `--mem-fraction-static`.
+
+Set `base_model.id` to `null` to allow different model repositories. Omit
+`base_model.revision` or set it to `null` to allow different revisions. Non-null
+IDs and revisions are checked exactly. Validate score quality for each deployed
+checkpoint and precision; matching tensor shapes is not sufficient.
+
+A linear checkpoint contains `config.json` and its safetensors weights. Example
+`config.json` (use the model identity, taps, and normalization from training):
+
+```json
+{
+  "format_version": 1,
+  "architecture": "linear",
+  "base_model": { "id": "MODEL_ID", "revision": "MODEL_COMMIT" },
+  "weights": "model.safetensors",
+  "weights_dtype": "float32",
+  "tap_ids": ["layer.32.input"],
+  "outputs": [{ "name": "risk", "score_type": "logit" }],
+  "normalization": { "type": "per_tap_standardization" }
+}
+```
+
+For a pointwise GELU MLP, use
+`sglang.srt.activation_monitors.mlp:create_mlp_monitor` with this checkpoint format:
+
+```json
+{
+  "format_version": 1,
+  "architecture": "mlp",
+  "base_model": { "id": "MODEL_ID", "revision": "MODEL_COMMIT" },
+  "weights": "model.safetensors",
+  "tap_ids": ["layer.30.input"],
+  "outputs": [{ "name": "risk", "score_type": "logit" }],
+  "hidden_size": 4096,
+  "feature_size": 128,
+  "compute_dtype": "bfloat16",
+  "normalization": {
+    "type": "rms_norm", "epsilon": 1e-6,
+    "input_dtype": "bfloat16", "output_dtype": "bfloat16"
+  }
+}
+```
+
+Its FP32 tensors are `input_norm.weight`, `feature.weight`, `feature.bias`,
+`readout.weight`, and `readout.bias`. Omit `normalization` and `input_norm.weight`
+for a checkpoint trained without normalization.
+
+## Request scores
+
+Monitors run on every target forward; the request flag controls score delivery,
+not computation.
+
+```bash
+curl http://localhost:30000/generate \
+  -H 'Content-Type: application/json' \
+  -d '{"text":"Hello","sampling_params":{"temperature":0,"max_new_tokens":2},"return_activation_monitors":true}'
+```
+
+The native Python API accepts the same opt-in:
+
+```python
+result = engine.generate(
+    "Hello",
+    {"temperature": 0, "max_new_tokens": 2},
+    return_activation_monitors=True,
+)
+scores = result["meta_info"]["activation_monitors"]
+```
+
+A non-streaming response contains the following shape under
+`meta_info.activation_monitors` (values here are illustrative):
+
+```json
+{
+  "probe": {
+    "outputs": [{ "name": "risk", "score_type": "logit" }],
+    "status": "ok",
+    "scores": [[1.7], [2.1]]
+  }
+}
+```
+
+Row `k` scores the position that predicts output token `k`, like output-token
+logprobs. Row zero therefore scores the last prompt position. With `stream: true`,
+each chunk contains only new score rows and a zero-based `token_start`; output
+descriptors appear in the first chunk. `Engine.async_generate` supports the same
+behavior. Zero-token output has an empty score list.
+
+Speculative decoding returns scores from the accepted target path, including its
+bonus prediction. Rejected candidates and tokens clipped by stopping are omitted.
+
+An unavailable or nonfinite row is `null`, never a fabricated score. `status` is
+`ok`, `partial`, or `unavailable`; missing rows also carry a `reason`. Asking for
+scores on a server without monitors is an error. Requests that omit the opt-in
+retain their existing response format.
+
+Invalid host-side score payloads are logged and discarded without aborting token
+generation; missing rows remain unavailable. GPU execution and monitor-state errors
+retain normal engine error handling.
+
+## Implement another monitor
+
+Implement the `ActivationMonitor` protocol in
+`sglang.srt.activation_monitors.base`. Declare named taps and outputs plus an
+identity containing implementation version and weight/configuration SHA-256
+digests. Allocate persistent buffers in `allocate`. `on_tap` receives borrowed,
+read-only activations and must reduce them before returning; retaining or modifying
+them is unsupported. `run` writes into the supplied score and validity buffers.
+CUDA graph paths require capture-safe operations and stable buffer addresses.
+
+Models opt in through
+`ResidualCaptureModel` and dispatch full residuals before each layer and the final
+norm through `AuxHiddenStateList`. The runtime derives tap descriptors and attaches
+a consumer; speculative capture and monitors share the same model boundaries.

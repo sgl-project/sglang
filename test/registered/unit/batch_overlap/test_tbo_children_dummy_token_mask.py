@@ -126,6 +126,7 @@ class TestTboChildrenDummyTokenMask(CustomTestCase):
                 out_num_token_non_padded_cpu=0,
             )
         self.assertEqual(child.global_num_token_non_padded_cpu, 0)
+        self.assertFalse(child.return_activation_monitors)
 
     def test_capture_count_falls_back_to_physical_rows(self):
         batch = _make_decode_capture_batch(num_tokens=8)

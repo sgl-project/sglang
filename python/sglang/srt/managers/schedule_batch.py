@@ -158,6 +158,7 @@ from sglang.srt.utils.token_sequence_matcher import TokenSequenceMatcher
 if TYPE_CHECKING:
     from typing import Any, Dict
 
+    from sglang.srt.activation_monitors.output import MonitorOutputBuffer
     from sglang.srt.configs.model_config import ModelConfig
     from sglang.srt.dllm.config import DllmConfig
     from sglang.srt.layers.engram_staging import StagedRows
@@ -497,6 +498,7 @@ class Req(ReqDllmMixin):
         session_id: Optional[str] = None,
         cache_salt: Optional[str] = None,
         filler_seed: Optional[int] = None,
+        return_activation_monitors: bool = False,
     ):
         # Input and output info
         self.rid = rid
@@ -582,6 +584,8 @@ class Req(ReqDllmMixin):
         # Unlimited-OCR v2 split-document window state; None for other requests.
         self.uocr_doc: Optional[UocrReqState] = None
         self.return_hidden_states = return_hidden_states
+        self.return_activation_monitors = return_activation_monitors
+        self.activation_monitor_output: Optional[MonitorOutputBuffer] = None
         self.return_hidden_states_mode = get_return_hidden_states_mode(
             return_hidden_states
         )
@@ -2155,6 +2159,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
 
     # For processing logprobs
     return_logprob: bool = False
+    return_activation_monitors: bool = False
 
     # Whether this batch is prefill-only (no token generation needed)
     is_prefill_only: bool = False
@@ -2241,6 +2246,9 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             model_config=model_config,
             enable_overlap=enable_overlap,
             return_logprob=return_logprob,
+            return_activation_monitors=any(
+                req.return_activation_monitors for req in reqs
+            ),
             has_grammar=any(req.grammar for req in reqs),
             device=req_to_token_pool.device,
             spec_algorithm=spec_algorithm,
@@ -3404,6 +3412,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             # Filter out all requests. Stale tensors are left as-is: is_empty()
             # keys off reqs, so callers drop the batch before a forward reads them.
             self.reqs = []
+            self.return_activation_monitors = False
             self.return_hidden_states = False
             self.return_hidden_states_mode = CaptureHiddenMode.NULL
             return
@@ -3453,6 +3462,9 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         self.mamba_cow_dst_indices = None
         self.mamba_clear_indices = None
         self.return_logprob = any(req.return_logprob for req in self.reqs)
+        self.return_activation_monitors = any(
+            req.return_activation_monitors for req in self.reqs
+        )
         if self.return_logprob:
             self.top_logprobs_nums = [self.top_logprobs_nums[i] for i in keep_indices]
             self.token_ids_logprobs = [self.token_ids_logprobs[i] for i in keep_indices]
@@ -3526,6 +3538,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             self.multimodal_inputs = self.multimodal_inputs + other.multimodal_inputs
 
         self.return_logprob = self.return_logprob or other.return_logprob
+        self.return_activation_monitors |= other.return_activation_monitors
         self.has_grammar = self.has_grammar or other.has_grammar
         self.return_hidden_states_mode = max(
             self.return_hidden_states_mode, other.return_hidden_states_mode
@@ -3556,6 +3569,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             forward_mode=self.forward_mode,
             out_cache_loc=self.out_cache_loc,
             return_logprob=self.return_logprob,
+            return_activation_monitors=self.return_activation_monitors,
             has_grammar=self.has_grammar,
             return_hidden_states=self.return_hidden_states,
             return_hidden_states_mode=self.return_hidden_states_mode,

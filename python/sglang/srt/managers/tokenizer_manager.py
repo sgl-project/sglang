@@ -58,6 +58,11 @@ import zmq
 import zmq.asyncio
 from fastapi import BackgroundTasks
 
+from sglang.srt.activation_monitors.output import (
+    MonitorOutputBuffer,
+    accumulate_monitor_output,
+    format_monitor_output,
+)
 from sglang.srt.beam_search.output import (
     build_beam_search_out,
     try_build_beam_search_out_dict,
@@ -395,6 +400,7 @@ class ReqState:
     # Accumulated keys written to meta_info. Cumulative streams re-report only
     # these, so a subclass can accumulate values it keeps out of responses.
     customized_info_reported_keys: Set[str] = dataclasses.field(default_factory=set)
+    activation_monitor_output: Optional[MonitorOutputBuffer] = None
 
     # For return_prompt_token_ids: stores prompt token IDs captured after tokenization
     prompt_token_ids: Optional[List[int]] = None
@@ -687,6 +693,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         self.elastic_scale_phase = "idle"
         self.elastic_last_error = None
         self.enable_metrics = get_observability().enable_metrics
+        self.has_activation_monitors = bool(get_observability().activation_monitors)
         self.incremental_streaming_output = get_serving().incremental_streaming_output
         self.enable_lora = get_lora().enable_lora
         self.enable_trace = get_observability().enable_trace
@@ -1579,6 +1586,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             self._validate_token_ids_logprob(obj)
             self._validate_top_logprobs_num(obj)
             self._validate_logprob_start_len(obj)
+            if obj.return_activation_monitors and not self.has_activation_monitors:
+                raise ValueError("The server has no activation monitors configured")
             self._validate_token_ids_logprob_rows(obj)
             requested_hidden_mode = get_request_return_hidden_states_mode(
                 obj.return_hidden_states
@@ -1904,6 +1913,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 custom_logit_processor=obj.custom_logit_processor,
                 require_reasoning=obj.require_reasoning,
                 return_hidden_states=obj.return_hidden_states,
+                return_activation_monitors=obj.return_activation_monitors,
                 return_routed_experts=obj.return_routed_experts,
                 routed_experts_start_len=obj.routed_experts_start_len,
                 return_indexer_topk=obj.return_indexer_topk,
@@ -2346,6 +2356,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     ):
         # Not all request types have `stream` (e.g., EmbeddingReqInput). Default to non-streaming.
         is_stream = getattr(obj, "stream", False)
+        monitor_token_start = 0
         # 0.0 polls on the first output, catching a client lost while queued.
         next_disconnect_poll = 0.0
         while True:
@@ -2416,6 +2427,16 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     # Intermediate beam output; skip until finished.
                     continue
                 out = build_beam_search_out(out)
+
+            if finished or is_stream:
+                monitor_token_start = format_monitor_output(
+                    out["meta_info"],
+                    state.activation_monitor_output,
+                    requested=isinstance(obj, GenerateReqInput)
+                    and obj.return_activation_monitors,
+                    stream=is_stream,
+                    token_start=monitor_token_start,
+                )
 
             if finished:
                 # Record response sent time right before we log finished results and metrics.
@@ -3054,6 +3075,12 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 if request_stats.video_tokens:
                     meta_info["video_tokens"] = request_stats.video_tokens
 
+            if isinstance(recv_obj, (BatchTokenIDOutput, BatchStrOutput)):
+                if recv_obj.activation_monitor_output is not None:
+                    state.activation_monitor_output = accumulate_monitor_output(
+                        state.activation_monitor_output,
+                        recv_obj.activation_monitor_output[i],
+                    )
             if getattr(recv_obj, "output_hidden_states", None):
                 hidden_states = recv_obj.output_hidden_states[i]
                 if hidden_states is not None:

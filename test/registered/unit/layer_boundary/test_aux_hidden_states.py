@@ -18,6 +18,30 @@ register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 
 
 class TestAuxStorage(CustomTestCase):
+    def test_consumer_reduces_selected_layers_without_extra_hidden_snapshots(self):
+        features, completed = {}, []
+        consumer = SimpleNamespace(
+            capture_layers=(0, 2),
+            capture=lambda layer, hidden: features.update({layer: hidden.sum(-1)}),
+            finish=completed.append,
+        )
+        outputs = AuxHiddenStateList(capture_layers=(1, 2), consumer=consumer)
+        self.assertIsNone(outputs.layer_callback(3))
+        hidden = torch.ones(2, 4)
+        with patch.object(torch.Tensor, "clone", side_effect=AssertionError("clone")):
+            outputs.layer_callback(0)(hidden)
+        self.assertEqual(len(outputs), 0)
+        outputs.layer_callback(1)(hidden)
+        owned = torch.full((2, 4), 3.0)
+        outputs.layer_callback(2)(owned, owned=True)
+        outputs.finish(2)
+        hidden.zero_()
+        torch.testing.assert_close(features[0], torch.full((2,), 4.0))
+        torch.testing.assert_close(features[2], torch.full((2,), 12.0))
+        torch.testing.assert_close(outputs[0], torch.ones(2, 4))
+        self.assertIs(outputs[1], owned)
+        self.assertEqual(completed, [2])
+
     def test_breakable_graph_copies_aux_collector_into_plain_list(self):
         from sglang.srt.model_executor.runner_backend.breakable_cuda_graph_backend import (
             BreakableCudaGraphBackend,

@@ -3568,6 +3568,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                 ),
             )
             routed_experts_output = indexer_topk_output = None
+            forward_auxiliary_output = None
             kv_weight_version_record = None
         else:
             seq_lens_cpu_backup = batch.seq_lens_cpu
@@ -3615,6 +3616,12 @@ class DFlashWorkerV2(BaseSpecWorker):
             routed_experts_output = target_out.routed_experts_output
             indexer_topk_output = target_out.indexer_topk_output
             kv_weight_version_record = target_out.kv_weight_version_record
+            forward_auxiliary_output = target_out.forward_auxiliary_output
+            if forward_auxiliary_output is not None:
+                indices = torch.arange(bs * block_size, device=device).view(
+                    bs, block_size
+                )
+                forward_auxiliary_output = forward_auxiliary_output.select_rows(indices)
         logits_output = target_out.logits_output
         can_run_cuda_graph = target_out.can_run_cuda_graph
         target_predict = None
@@ -3784,6 +3791,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             cap_lens=None if layout is None else layout.verify_lens.to(torch.int32),
             routed_experts_output=routed_experts_output,
             indexer_topk_output=indexer_topk_output,
+            forward_auxiliary_output=forward_auxiliary_output,
             kv_weight_version_record=kv_weight_version_record,
         )
 

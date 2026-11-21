@@ -26,6 +26,7 @@ from sglang.kernels.ops.speculative.eagle import prepare_verify_commit_outputs
 from sglang.srt.environ import envs
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.model_executor.model_runner import ModelRunnerOutput
 from sglang.srt.runtime_context import publish, reset_context
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative import (
@@ -204,7 +205,7 @@ def _declining_graphs(sim_len=None):
     )
 
 
-def _run_eagle_verify(hooks, graphs, *, kvcache=None, idle=False):
+def _run_eagle_verify(hooks, graphs, *, kvcache=None, idle=False, forward_output=None):
     """run_eagle_verify of a one-request chain round on a CPU host, up to sampling."""
     batch = SimpleNamespace(
         spec_info=SimpleNamespace(max_tree_depth=7),
@@ -215,19 +216,26 @@ def _run_eagle_verify(hooks, graphs, *, kvcache=None, idle=False):
         has_grammar=False,
         device="cpu",
         forward_mode=ForwardMode.IDLE if idle else ForwardMode.TARGET_VERIFY,
-        sampling_info=SimpleNamespace(watermark=None, has_custom_logit_processor=False),
+        sampling_info=SimpleNamespace(
+            watermark=None, step_penalties=None, has_custom_logit_processor=False
+        ),
         return_logprob=False,
     )
     target_worker = SimpleNamespace(
-        forward_batch_generation=lambda **_: SimpleNamespace(
-            logits_output=SimpleNamespace(
-                next_token_logits=torch.zeros(7, 8),
-                next_token_logits_vocab_shard=None,
+        forward_batch_generation=lambda **_: (
+            forward_output
+            or SimpleNamespace(
+                logits_output=SimpleNamespace(
+                    next_token_logits=torch.zeros(7, 8),
+                    next_token_logits_vocab_shard=None,
+                ),
+                forward_auxiliary_output=None,
             )
         ),
         model_runner=SimpleNamespace(
             watermark=None,
             attn_backend=SimpleNamespace(verify_mask=None),
+            canary_manager=None,
         ),
     )
     with (
@@ -239,7 +247,7 @@ def _run_eagle_verify(hooks, graphs, *, kvcache=None, idle=False):
             return_value=(SimpleNamespace(), True),
         ),
     ):
-        eagle_worker_common.run_eagle_verify(
+        return eagle_worker_common.run_eagle_verify(
             batch,
             speculative_runtime_hooks=hooks,
             target_worker=target_worker,
@@ -302,6 +310,29 @@ class TestPostVerifyGraphs(CustomTestCase):
             ):
                 _run_eagle_verify(_EagerHooks(), graphs, kvcache=kvcache)
             self.assertEqual(graphs.run.called, not clears_c128)
+
+    def test_a_replayed_round_selects_the_accepted_activation_monitor_rows(self):
+        """When the post-verify graphs replay a round, activation monitor rows from the
+        verify forward follow the accepted path."""
+        accept_index = torch.tensor([[0, 2, -1]])
+        graphs = _declining_graphs()
+        graphs.run.return_value = (None, None, accept_index, None, None, None)
+        monitor_output = MagicMock()
+        forward_output = ModelRunnerOutput(
+            logits_output=SimpleNamespace(
+                next_token_logits=torch.zeros(7, 8),
+                next_token_logits_vocab_shard=None,
+            ),
+            can_run_graph=True,
+            forward_auxiliary_output=monitor_output,
+        )
+
+        result = _run_eagle_verify(None, graphs, forward_output=forward_output)
+
+        monitor_output.select_rows.assert_called_once_with(accept_index)
+        self.assertIs(
+            result.forward_auxiliary_output, monitor_output.select_rows.return_value
+        )
 
     def test_only_batches_a_graph_can_replay_take_the_post_verify_graphs(self):
         """A batch whose sampling a captured graph cannot reproduce (grammar, penalties,

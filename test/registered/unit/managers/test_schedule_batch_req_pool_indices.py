@@ -21,6 +21,7 @@ def _make_req(req_pool_idx, origin_input_ids, output_ids):
         origin_input_ids=origin_input_ids,
         output_ids=output_ids,
         return_logprob=False,
+        return_activation_monitors=False,
         grammar=None,
         return_hidden_states=False,
         return_hidden_states_mode=CaptureHiddenMode.NULL,

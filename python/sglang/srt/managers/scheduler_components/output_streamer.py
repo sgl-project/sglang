@@ -18,6 +18,7 @@ from typing import (
 import torch
 import zmq
 
+from sglang.srt.activation_monitors.output import MonitorOutputChunk
 from sglang.srt.beam_search.output import (
     beam_completion_tokens,
     pack_beam_search_output,
@@ -283,6 +284,9 @@ class SchedulerOutputStreamer:
             return_logprob=return_logprob,
             return_hidden_states=return_hidden_states,
             return_routed_experts=return_routed_experts,
+            return_activation_monitors=any(
+                req.return_activation_monitors for req in reqs if req is not skip_req
+            ),
             return_indexer_topk=return_indexer_topk,
             return_sampling_mask=return_sampling_mask,
             spec_algorithm=self.spec_algorithm,
@@ -457,6 +461,7 @@ class _GenerationStreamAccumulator:
     return_routed_experts: bool
     return_indexer_topk: bool
     return_sampling_mask: bool = False
+    return_activation_monitors: bool = False
     spec_algorithm: Any
     disaggregation_mode: DisaggregationMode
     default_stream_interval: int
@@ -500,6 +505,7 @@ class _GenerationStreamAccumulator:
     output_hidden_states: Optional[list] = None
     routed_experts: Optional[list] = None
     indexer_topk: Optional[list] = None
+    activation_monitor_output: Optional[list[Optional[MonitorOutputChunk]]] = None
     customized_info: dict = field(default_factory=dict)
     beam_search_output: list = field(default_factory=list)
     input_token_logprobs_val: Optional[list] = None
@@ -552,6 +558,8 @@ class _GenerationStreamAccumulator:
             self.routed_experts = []
         if self.return_indexer_topk:
             self.indexer_topk = []
+        if self.return_activation_monitors:
+            self.activation_monitor_output = []
 
         if self.return_logprob:
             self.input_token_logprobs_val = []
@@ -854,6 +862,12 @@ class _GenerationStreamAccumulator:
 
         offsets = self.output_ids_offsets
         current_output_len = offsets[-1] - offsets[-2]
+        if self.activation_monitor_output is not None:
+            self.activation_monitor_output.append(
+                req.activation_monitor_output.take(send_token_offset, len(output_ids_))
+                if req.activation_monitor_output is not None
+                else None
+            )
         if req.customized_info is not None:
             for key, req_values in req.customized_info.items():
                 is_request_level = self.is_request_level_customized_info_key(key)
@@ -973,6 +987,7 @@ class _GenerationStreamAccumulator:
                 if customized_info
                 else None
             ),
+            activation_monitor_output=self.activation_monitor_output,
             placeholder_tokens_idx=None,
             placeholder_tokens_val=None,
             # All-None means no beam item in this batch; drop the list so

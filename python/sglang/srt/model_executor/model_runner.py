@@ -25,6 +25,7 @@ from typing import List, Optional, Union
 import torch
 import torch.distributed as dist
 
+from sglang.srt.activation_monitors.runtime import create_monitor_runtime
 from sglang.srt.beam_search.trie_output_head import configure_model_trie_output_heads
 from sglang.srt.configs.draft_parallel import DraftParallelLayout
 from sglang.srt.configs.load_config import (
@@ -107,6 +108,7 @@ from sglang.srt.layers.offloader import (
 from sglang.srt.layers.sampler import create_sampler
 from sglang.srt.lora.lora_manager import LoRAManager, init_lora_cuda_graph_moe_buffers
 from sglang.srt.lora.lora_registry import LoRARef
+from sglang.srt.managers.auxiliary_output import DeviceForwardOutput
 from sglang.srt.managers.schedule_batch import sanity_check_mm_pad_shift_value
 from sglang.srt.mem_cache import kv_cache_dtype
 from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
@@ -224,6 +226,7 @@ from sglang.srt.runtime_context import (
     get_lora,
     get_memory,
     get_model,
+    get_observability,
     get_parallel,
     get_schedule,
     get_spec,
@@ -303,6 +306,7 @@ class ModelRunnerOutput:
     expert_distribution_metrics: Optional[ExpertDistributionMetrics] = None
     routed_experts_output: Optional[TopkCaptureOutput] = None
     indexer_topk_output: Optional[TopkCaptureOutput] = None
+    forward_auxiliary_output: Optional[DeviceForwardOutput] = None
     kv_weight_version_record: Optional[KvWeightVersionRecord] = None
 
 
@@ -424,6 +428,7 @@ class ModelRunner:
         self.capture_tail_hooks = []
         # Called as hook(graph_runner, forward_batch) first inside each decode graph capture.
         self.capture_head_hooks = []
+        self.activation_monitors = None
         self.page_size = get_schedule().page_size
         self.req_to_token_pool = req_to_token_pool
         self.token_to_kv_pool_allocator = token_to_kv_pool_allocator
@@ -786,6 +791,17 @@ class ModelRunner:
             is_draft=self.is_draft_worker,
         )
         allocate_mega_moe_buffers(self.model)
+        self.maybe_init_activation_monitors()
+
+    def maybe_init_activation_monitors(self):
+        if not get_observability().activation_monitors or self.is_draft_worker:
+            return
+        self.activation_monitors = create_monitor_runtime(
+            model=self.model,
+            model_config=self.model_config,
+            dtype=self.dtype,
+            device=torch.device(self.device, self.gpu_id),
+        )
 
     def init_memory_saver_adapter(self):
         self.memory_saver_adapter = TorchMemorySaverAdapter.create(
@@ -1908,6 +1924,8 @@ class ModelRunner:
         forward_batch.apply_deprecated_skip_attn_backend_init(skip_attn_backend_init)
 
         self.forward_pass_id += 1
+        if self.activation_monitors is not None:
+            self.activation_monitors.prepare(forward_batch)
 
         # On the forward stream, outside every CUDA graph: orders a reused row's
         # reset after its previous request's last forward.
@@ -1962,6 +1980,10 @@ class ModelRunner:
                     output, forward_batch, pp_proxy_tensors
                 )
         output.expert_distribution_metrics = recorder_outputs.get("metrics")
+        if self.activation_monitors is not None:
+            output.forward_auxiliary_output = self.activation_monitors.result(
+                forward_batch
+            )
         if isinstance(output.logits_output, LogitsProcessorOutput):
             output.logits_output.own_customized_info()
         if (

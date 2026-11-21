@@ -8,7 +8,10 @@ import pytest
 import torch
 
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
-from sglang.srt.managers.auxiliary_output import CompositeHostAuxiliaryOutput
+from sglang.srt.managers.auxiliary_output import (
+    CompositeDeviceAuxiliaryOutput,
+    CompositeHostAuxiliaryOutput,
+)
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.tp_worker import TpModelWorker
 from sglang.srt.managers.utils import GenerationBatchResult
@@ -73,16 +76,29 @@ def _tp_worker(runner):
 
 
 @pytest.mark.parametrize(
-    ("has_observer", "can_run_graph"), [(False, False), (True, False), (True, True)]
+    ("has_observer", "can_run_graph", "observer_has_output"),
+    [
+        (False, False, False),
+        (True, False, False),
+        (True, True, False),
+        (True, False, True),
+        (True, True, True),
+    ],
 )
-def test_tp_worker_attaches_observer_output_to_the_result(has_observer, can_run_graph):
+@pytest.mark.parametrize("has_forward_output", [False, True])
+def test_tp_worker_attaches_observer_output_to_the_result(
+    has_observer, can_run_graph, observer_has_output, has_forward_output
+):
     logits_output = LogitsProcessorOutput(next_token_logits=torch.zeros(1, 4))
-    device_output = DeviceOutput(torch.tensor([1.0]))
+    device_output = DeviceOutput(torch.tensor([1.0])) if observer_has_output else None
+    forward_output = DeviceOutput(torch.tensor([2.0])) if has_forward_output else None
     observer = Mock(after_forward=Mock(return_value=device_output))
     runner = SimpleNamespace(
         forward=Mock(
             return_value=ModelRunnerOutput(
-                logits_output=logits_output, can_run_graph=can_run_graph
+                logits_output=logits_output,
+                can_run_graph=can_run_graph,
+                forward_auxiliary_output=forward_output,
             )
         ),
         forward_observer=observer if has_observer else None,
@@ -106,9 +122,20 @@ def test_tp_worker_attaches_observer_output_to_the_result(has_observer, can_run_
         observer.after_forward.assert_called_once_with(
             batch, forward_batch, logits_output, can_run_graph=can_run_graph
         )
-        assert result.forward_auxiliary_output is device_output
     else:
-        assert result.forward_auxiliary_output is None
+        observer.after_forward.assert_not_called()
+    if forward_output is not None and device_output is not None:
+        assert isinstance(
+            result.forward_auxiliary_output, CompositeDeviceAuxiliaryOutput
+        )
+        assert result.forward_auxiliary_output.outputs == (
+            forward_output,
+            device_output,
+        )
+    else:
+        assert result.forward_auxiliary_output is (
+            forward_output if forward_output is not None else device_output
+        )
     assert result.next_token_ids.tolist() == [3]
 
 

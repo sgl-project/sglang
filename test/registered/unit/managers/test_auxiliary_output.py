@@ -135,6 +135,34 @@ def test_auxiliary_output_releases_device_holder_after_copy():
     assert result.copy_done.record_count == 1
 
 
+@pytest.mark.parametrize("with_sampling_output", [False, True])
+def test_forward_output_survives_alongside_sampling_output(with_sampling_output):
+    forward_output = DeviceOutput(torch.tensor([1.0]))
+    sampling_output = (
+        DeviceOutput(torch.tensor([2.0])) if with_sampling_output else None
+    )
+    result = GenerationBatchResult(
+        logits_output=LogitsProcessorOutput(
+            next_token_logits=None, auxiliary_device_output=sampling_output
+        ),
+        forward_auxiliary_output=forward_output,
+    )
+    with patch("sglang.srt.managers.utils._async_d2h", side_effect=torch.clone):
+        result.copy_auxiliary_output_to_cpu()
+        result.copy_auxiliary_output_to_cpu()
+
+    host = result.auxiliary_host_output
+    outputs = host.outputs if with_sampling_output else (host,)
+    assert [output.values.item() for output in outputs] == (
+        [1.0, 2.0] if with_sampling_output else [1.0]
+    )
+    assert result.forward_auxiliary_output is None
+    assert result.logits_output.auxiliary_device_output is None
+    assert forward_output.copy_count == 1
+    if with_sampling_output:
+        assert sampling_output.copy_count == 1
+
+
 def test_sampling_mask_output_uses_generation_result_copy_path():
     sampling_output = SamplingMaskOutput(
         token_ids=torch.tensor([[3, 5]], dtype=torch.int32),
@@ -408,6 +436,30 @@ def test_scheduler_preserves_pipeline_parallel_output_for_transport():
     assert result.copy_done is None
     result.copy_to_cpu.assert_not_called()
     scheduler.device_module.Event.assert_not_called()
+
+
+def test_scheduler_copies_forward_only_output_without_overlap():
+    event = CopyDone()
+    scheduler = object.__new__(Scheduler)
+    scheduler.device_module = SimpleNamespace(Event=lambda: event)
+    output = DeviceOutput(torch.tensor([1.5, 2.5]))
+    result = GenerationBatchResult(
+        logits_output=LogitsProcessorOutput(next_token_logits=None),
+        next_token_ids=torch.tensor([7, 8]),
+        forward_auxiliary_output=output,
+    )
+    batch = SimpleNamespace(return_logprob=False, return_hidden_states=False)
+
+    with published_topology():
+        Scheduler._copy_auxiliary_output_to_cpu(scheduler, batch, result)
+
+    torch.testing.assert_close(
+        result.auxiliary_host_output.values, torch.tensor([1.5, 2.5])
+    )
+    assert result.forward_auxiliary_output is None
+    assert output.copy_count == 1
+    assert result.copy_done is event
+    assert event.record_count == 1
 
 
 def test_disaggregated_prefill_consumes_auxiliary_output_after_commit():

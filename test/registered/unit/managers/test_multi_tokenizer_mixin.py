@@ -18,6 +18,8 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
 
+from sglang.srt.activation_monitors.base import OutputSpec
+from sglang.srt.activation_monitors.output import MonitorOutputChunk
 from sglang.srt.beam_search.types import BeamSearchSequence
 from sglang.srt.entrypoints import http_server
 from sglang.srt.environ import envs
@@ -639,6 +641,41 @@ class TestMultiTokenizerMixin(CustomTestCase):
                 sent, expected_grouped if batching else expected_individual
             )
             self.assertEqual(pickle.dumps(output), original)
+
+    def test_return_path_preserves_monitor_scores_for_singleton_workers(self):
+        """Routing one request per worker must retain scores and opt-out rows."""
+        chunk = MonitorOutputChunk(
+            token_start=0,
+            scores=np.array([0.25], dtype=np.float32).tobytes(),
+            valid=b"\1",
+            descriptors=(("probe", (OutputSpec("risk", "logit"),)),),
+        )
+        for make_output in (_make_batch_token_id_output, _make_batch_str_output):
+            for batching in (True, False):
+                with (
+                    self.subTest(output=make_output.__name__, batching=batching),
+                    envs.SGLANG_BATCH_TOKENIZER_OUTPUTS.override(batching),
+                ):
+                    output = make_output()
+                    output.activation_monitor_output = [None, chunk]
+                    sent = []
+                    mapping = SimpleNamespace(
+                        send_output=lambda target, obj, *, is_tokenizer: sent.append(
+                            (target, obj.rids, obj.activation_monitor_output)
+                        )
+                    )
+
+                    _send_output_to_tokenizer_workers(
+                        output, ["worker-a", "worker-b"], mapping
+                    )
+
+                    self.assertEqual(
+                        sent,
+                        [
+                            ("worker-a", [output.rids[0]], [None]),
+                            ("worker-b", [output.rids[1]], [chunk]),
+                        ],
+                    )
 
     def test_return_path_falls_back_before_sending_any_group(self):
         output = _make_batch_embedding_output()

@@ -32,6 +32,7 @@ from sglang.srt.hf_transformers import (
 )
 from sglang.srt.layers.cp.base import is_cp_sharded_padded
 from sglang.srt.layers.cp.utils import from_cp_sharded
+from sglang.srt.managers.auxiliary_output import append_auxiliary_output
 from sglang.srt.managers.io_struct import (
     DestroyWeightsUpdateGroupReqInput,
     GetWeightsByNameReqInput,
@@ -708,6 +709,7 @@ class TpModelWorker(BaseTpWorker):
                 )
             batch_result = GenerationBatchResult(
                 logits_output=logits_output,
+                forward_auxiliary_output=out.forward_auxiliary_output,
                 can_run_cuda_graph=can_run_cuda_graph,
                 expert_distribution_metrics=out.expert_distribution_metrics,
                 routed_experts_output=merge_relayed_routed_experts(
@@ -729,11 +731,14 @@ class TpModelWorker(BaseTpWorker):
                 batch is not None
                 and (observer := self.model_runner.forward_observer) is not None
             ):
-                batch_result.forward_auxiliary_output = observer.after_forward(
-                    batch,
-                    forward_batch,
-                    logits_output,
-                    can_run_graph=can_run_cuda_graph,
+                batch_result.forward_auxiliary_output = append_auxiliary_output(
+                    batch_result.forward_auxiliary_output,
+                    observer.after_forward(
+                        batch,
+                        forward_batch,
+                        logits_output,
+                        can_run_graph=can_run_cuda_graph,
+                    ),
                 )
 
             capture_pre_sample_logits(batch, forward_batch, logits_output)

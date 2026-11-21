@@ -84,6 +84,7 @@ jobs:
               - "python/pyproject.toml"
               - "python/setup.py"
               - "python/sglang/!(multimodal_gen|kernels)/**/!(*.md)"
+              - "python/sglang_activation_monitor_core/**/!(*.md)"
               # ops/diffusion/common stays since kda_kernels (an srt path) imports it.
               - "python/sglang/kernels/{,ops/,jit/,jit/csrc/}!(*.md)"
               - "python/sglang/kernels/!(aot|ops|jit)/**/!(*.md)"

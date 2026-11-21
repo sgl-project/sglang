@@ -43,6 +43,7 @@ from sglang.srt.distributed import (
 )
 from sglang.srt.environ import envs
 from sglang.srt.layers.activation import SiluAndMul
+from sglang.srt.layers.aux_hidden_states import AuxHiddenStateList, ResidualCaptureModel
 from sglang.srt.layers.dp_attention import (
     dp_gather_replicate,
     dp_scatter,
@@ -967,6 +968,7 @@ class BeamModel(nn.Module):
         )
         # Decoder layers whose outputs feed a speculative drafter (DFlash).
         self.layers_to_capture = ()
+        self.aux_hidden_state_consumer = None
         # Deferred expert sums read base weights directly, bypassing LoRA.
         self.fuse_moe_all_reduce = (
             quant_config is None
@@ -1150,20 +1152,23 @@ class BeamModel(nn.Module):
             hidden_states = pp_proxy_tensors["hidden_states"]
         # Positions are shared by every full-attention layer of this stage.
         scale = compute_ssmax_scale(positions) if self.has_full_attention else None
-        aux_hidden_states = []
+        aux_hidden_states = AuxHiddenStateList(
+            capture_layers=tuple(i + 1 for i in self.layers_to_capture),
+            consumer=self.aux_hidden_state_consumer,
+        )
         if self.fuse_layers:
             return self._forward_fused(
                 positions, hidden_states, forward_batch, aux_hidden_states, scale
             )
+        aux_hidden_states.capture_layer(self.start_layer, hidden_states)
         for layer_id in range(self.start_layer, self.end_layer):
             hidden_states = self.layers[layer_id](
                 positions, hidden_states, forward_batch, scale
             )
-            if layer_id in self.layers_to_capture:
-                # The post-layer residual stream, before the final norm.
-                aux_hidden_states.append(hidden_states)
+            aux_hidden_states.capture_layer(layer_id + 1, hidden_states, owned=True)
         if not self.pp_group.is_last_rank:
             return PPProxyTensors({"hidden_states": hidden_states})
+        aux_hidden_states.finish(hidden_states.shape[0])
         hidden_states = self.norm(hidden_states)
         if self.layers_to_capture:
             return hidden_states, aux_hidden_states
@@ -1174,7 +1179,7 @@ class BeamModel(nn.Module):
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
-        aux_hidden_states: list,
+        aux_hidden_states: AuxHiddenStateList,
         ssmax_scale: torch.Tensor | None,
     ):
         # Each fused transition also produces the next layer's normalized input,
@@ -1198,6 +1203,7 @@ class BeamModel(nn.Module):
             mlp_flashinfer_ar = attention_flashinfer_ar
         residual = hidden_states
         normed = self.layers[self.start_layer].input_layernorm(residual)
+        aux_hidden_states.capture_layer(self.start_layer, residual)
         for layer_id in range(self.start_layer, self.end_layer):
             if layer_id + 1 < self.end_layer:
                 next_norm_weight = self.layers[layer_id + 1].input_layernorm.weight
@@ -1218,10 +1224,10 @@ class BeamModel(nn.Module):
                 mlp_beam_ar_comm=mlp_beam_ar_comm,
                 mlp_flashinfer_ar=mlp_flashinfer_ar,
             )
-            if layer_id in self.layers_to_capture:
-                aux_hidden_states.append(residual)
+            aux_hidden_states.capture_layer(layer_id + 1, residual, owned=True)
         if not self.pp_group.is_last_rank:
             return PPProxyTensors({"hidden_states": residual})
+        aux_hidden_states.finish(residual.shape[0])
         # `normed` already holds `self.norm(residual)`.
         if self.layers_to_capture:
             return normed, aux_hidden_states
@@ -1275,7 +1281,7 @@ def get_beam_supported_moe_runners(quant_scheme: Optional[str]) -> Tuple[str, ..
     }.get(quant_scheme, ())
 
 
-class BeamForCausalLM(nn.Module):
+class BeamForCausalLM(ResidualCaptureModel, nn.Module):
     packed_modules_mapping = {
         "qkv_proj": ["q_proj", "k_proj", "v_proj"],
         "gate_up_proj": ["gate_proj", "up_proj"],
