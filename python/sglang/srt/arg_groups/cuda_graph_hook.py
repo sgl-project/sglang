@@ -375,13 +375,6 @@ def handle_cuda_graph_persistence(server_args: Any):
         )
         _drop_cuda_graph_persistence(server_args)
         return
-    if cfg.enable_unified_memory:
-        logger.warning(
-            "--cuda-graph-persistence does not support --enable-unified-memory; "
-            "persistence is disabled and the server initializes natively."
-        )
-        _drop_cuda_graph_persistence(server_args)
-        return
     from sglang.srt.utils.foundry_adapter import activate_foundry
 
     activate_foundry(server_args).pin_server_args(server_args)
