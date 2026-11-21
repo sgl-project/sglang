@@ -146,6 +146,7 @@ class _WeightUpdateSession(msgspec.Struct, frozen=True):
 class SchedulerWeightUpdaterManager:
     tp_worker: Any
     draft_worker: Any
+    spec_algorithm: Any
     memory_saver_adapter: Any
     flush_cache: Callable[..., bool]
     is_fully_idle: Callable[..., bool]
@@ -250,7 +251,8 @@ class SchedulerWeightUpdaterManager:
 
     def _weight_update_error(self, op: str, selector: str = "all") -> Optional[str]:
         if "draft" in _parse_runner_selector(selector):
-            if selector == "draft" and not self._select_runners(selector):
+            # Only the last PP stage may host the draft, but all stages must agree.
+            if selector == "draft" and not self.spec_algorithm.has_draft_model():
                 return (
                     f"selector {selector!r} selects no model runner; "
                     "this server has no draft model"
