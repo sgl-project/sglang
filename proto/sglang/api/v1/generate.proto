@@ -94,6 +94,9 @@ message GenerateRequest {
   // Single-source initial reasoning boundary ("closed" | "open" | "self_opened")
   // kept separate from `require_reasoning` (grammar gate).
   optional string initial_reasoning_state = 42;
+  // Return output_ids and metadata without decoding generated text. This is
+  // request-local and also leaves logprob text unset, even when requested.
+  optional bool skip_detokenize = 43;
 }
 
 // Per-request Unlimited-OCR options. The processor owns mode validation and

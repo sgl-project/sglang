@@ -7584,6 +7584,9 @@ impl ::serde::Serialize for GenerateRequest {
         if let Some(v) = &self.initial_reasoning_state {
             ::serde::ser::SerializeMap::serialize_entry(&mut map, "initial_reasoning_state", v)?;
         }
+        if let Some(v) = &self.skip_detokenize {
+            ::serde::ser::SerializeMap::serialize_entry(&mut map, "skip_detokenize", v)?;
+        }
         ::serde::ser::SerializeMap::end(map)
     }
 }
@@ -7641,6 +7644,7 @@ impl<'de> ::serde::Deserialize<'de> for GenerateRequest {
                 let mut f_modalities = None;
                 let mut f_encoder_handoff = None;
                 let mut f_initial_reasoning_state = None;
+                let mut f_skip_detokenize = None;
                 while let Some(key) = map.next_key::<::std::borrow::Cow<'_, str>>()? {
                     match key.as_ref() {
                         "rid" => {
@@ -7943,6 +7947,12 @@ impl<'de> ::serde::Deserialize<'de> for GenerateRequest {
                             f_initial_reasoning_state =
                                 Some(map.next_value::<Option<::prost::alloc::string::String>>()?);
                         }
+                        "skip_detokenize" => {
+                            if f_skip_detokenize.is_some() {
+                                return Err(::serde::de::Error::duplicate_field("skip_detokenize"));
+                            }
+                            f_skip_detokenize = Some(map.next_value::<Option<bool>>()?);
+                        }
                         _ => {
                             map.next_value::<::serde::de::IgnoredAny>()?;
                         }
@@ -7990,6 +8000,7 @@ impl<'de> ::serde::Deserialize<'de> for GenerateRequest {
                     modalities: f_modalities.flatten(),
                     encoder_handoff: f_encoder_handoff.flatten(),
                     initial_reasoning_state: f_initial_reasoning_state.flatten(),
+                    skip_detokenize: f_skip_detokenize.flatten(),
                 })
             }
         }
