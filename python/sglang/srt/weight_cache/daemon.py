@@ -5,8 +5,9 @@ TP-sharded model weights in GPU memory and serves them via pluggable transport b
 Each GPU runs one daemon process for its TP rank. The daemon:
 1. Loads model weights from disk (full pipeline: disk → TP shard → quantize)
 2. Describes the loaded model for engines (weight_cache/load_diff.py): every
-   tensor it holds as a view of a storage, and every plain value that
-   loading changed; and exports the storages through the selected transport
+   tensor it holds as a view of a storage, every plain value that loading
+   changed, and the expert map it placed its experts by; and exports the
+   storages through the selected transport
    (--weight-cache-transport): CUDA IPC handles (torch_ipc), or CUDA VMM
    allocations shared as file descriptors (vmm_fd)
 3. Serves the description and transport entries over a Unix socket to
@@ -630,7 +631,9 @@ class WeightCacheDaemon:
     def _initialize_eplb_expert_location_metadata(self, model_config) -> None:
         """Build the same initial physical expert layout as the engine
         (ModelRunner.maybe_init_expert_location_metadata), with or without EPLB:
-        a static --init-expert-location map places the experts in both."""
+        a static --init-expert-location map places the experts in both. The
+        experts are loaded into it, and load_diff.export records it for the
+        engines."""
         from sglang.srt.eplb.expert_location import (
             compute_initial_expert_location_metadata,
             set_global_expert_location_metadata,

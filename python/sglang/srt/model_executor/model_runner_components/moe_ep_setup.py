@@ -111,6 +111,15 @@ def init_lplb_solvers(*, model_config: ModelConfig) -> None:
     if architectures:
         assert_lplb_supported_model(architectures[0])
 
+    rebuild_lplb_solvers()
+
+
+def rebuild_lplb_solvers() -> None:
+    """Build the per-layer LPLB solvers from the current expert location
+    metadata, for a caller without a model config: init_lplb_solvers checked
+    the model when it first built them."""
+    from sglang.srt.runtime_context import get_parallel
+
     metadata = get_global_expert_location_metadata()
     if metadata is None:
         return

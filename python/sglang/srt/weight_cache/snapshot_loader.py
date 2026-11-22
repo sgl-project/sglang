@@ -277,8 +277,8 @@ def pre_load_check(
 ) -> Optional[SnapshotManifest]:
     """Look up and preflight a hit, then vote before fetching or loading raw.
 
-    After it returns, every rank loads the same snapshot version, or every rank
-    loads raw. An owner publishes under the identity built here. ``group`` is
+    After it returns, every rank loads the same snapshot version, with the same
+    expert map, or every rank loads raw. An owner publishes under the identity built here. ``group`` is
     every rank that loads this model, and only those (resolve_load_group), the
     same on every one of them: a vote cannot repair a group the ranks disagree
     on. None is a load that each rank decides alone. A load that snapshot_support
@@ -286,7 +286,7 @@ def pre_load_check(
     _check_raw_fallback. ``settings`` defaults to snapshot_settings(), read here
     so that an error reading them reaches the vote.
     """
-    manifest, error = None, None
+    manifest, error, expert_map = None, None, b""
     agree = b""
     try:
         spec = build_load_spec(
@@ -321,6 +321,7 @@ def pre_load_check(
                 raise ValueError("Snapshot was published under another snapshot policy")
             if isinstance(loader, SnapshotLoader):
                 loader._preflight(model_config=model_config, manifest=manifest)
+            expert_map = load_diff.owner_expert_map_digest(manifest)
         version = manifest.version if manifest is not None else None
         # Ranks that differ in ballot revision, policy or decision (a refused
         # rank next to an eligible miss would publish where its peer does not)
@@ -333,6 +334,7 @@ def pre_load_check(
                 _BALLOT_REVISION,
                 SNAPSHOT_POLICY_DIGEST,
                 decision,
+                expert_map,
             )
         )
     except Exception as e:  # every rank must learn it before any rank moves on

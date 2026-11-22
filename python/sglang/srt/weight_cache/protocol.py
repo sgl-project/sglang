@@ -222,8 +222,10 @@ MAX_MSG_SIZE = 256 * 1024 * 1024  # 256 MiB
 # the CPU storages' bytes (sglang.srt.weight_cache.load_diff), and the packing
 # digest of every weight its kernels re-laid out (post_load_packings). 3: the
 # load_diff bytes are of format 2 (the objects that loading added: modules
-# and NamedTuples of listed classes, objects it moved).
-PROTOCOL_VERSION = 3
+# and NamedTuples of listed classes, objects it moved). 4: they are of format
+# 3, which also carries the expert map the daemon placed its experts by; an
+# engine dispatches by it, not by its own.
+PROTOCOL_VERSION = 4
 
 
 class ProtocolVersionError(RuntimeError):

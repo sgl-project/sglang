@@ -218,6 +218,13 @@ class TestSnapshotLoader(CustomTestCase):
         override = get_context().override_server_args()
         override.install()
         self.addCleanup(override.restore)
+        # The manifests here carry stand-in load_diff bytes; a test that checks
+        # the expert map in a ballot patches this itself.
+        patcher = mock.patch.object(
+            load_diff, "owner_expert_map_digest", return_value=b""
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
         patcher = mock.patch.object(
             loader_mod, "get_model_architecture", return_value=(_TinyModel, "Tiny")
         )
@@ -845,16 +852,20 @@ class TestSnapshotLoader(CustomTestCase):
 
     def test_pre_load_check_votes_on_every_outcome_but_the_rank(self):
         ballots = []
-        manifest = _manifest(tp_rank=1)
+        # Stand-in load_diff bytes name the expert map they carry (see below).
+        manifest = msgspec.structs.replace(_manifest(tp_rank=1), load_diff=b"map A")
+        other_map = msgspec.structs.replace(manifest, load_diff=b"map B")
         failing = _Source(LoadConfig())
         failing._find = mock.Mock(side_effect=OSError("daemon socket refused"))
         found = _Source(LoadConfig(), found=(manifest, _MemoryTransport()))
+        found_other_map = _Source(LoadConfig(), found=(other_map, _MemoryTransport()))
         cases = [
             (_Source(LoadConfig()), 0, 2),
             (_Source(LoadConfig()), 1, 2),
             (failing, 0, 2),
             (found, 1, 2),
             (_Source(LoadConfig()), 0, 4),
+            (found_other_map, 1, 2),
         ]
         with (
             mock.patch.object(
@@ -863,6 +874,8 @@ class TestSnapshotLoader(CustomTestCase):
             mock.patch.object(load_diff, "preflight"),
             mock.patch.object(validator, "preflight"),
             mock.patch.object(validator, "record_construction"),
+            # Stands in for load-diff reading the expert map's digest in its bytes.
+            mock.patch.object(load_diff, "owner_expert_map_digest", lambda m: m.load_diff),
         ):
             for loader, rank, size in cases:
                 with _topology(rank, size):
@@ -872,7 +885,7 @@ class TestSnapshotLoader(CustomTestCase):
         self.assertEqual(ballots[0].agree, ballots[1].agree)
         self.assertIn("daemon socket refused", ballots[2].error)
         # Rank 1 accepted its own manifest: the same load as rank 0, at version v1.
-        group, version, revision, policy, decision = msgspec.msgpack.decode(
+        group, version, revision, policy, decision, expert_map = msgspec.msgpack.decode(
             ballots[3].agree
         )
         self.assertEqual(
@@ -881,7 +894,14 @@ class TestSnapshotLoader(CustomTestCase):
         )
         self.assertEqual(group, msgspec.msgpack.decode(ballots[0].agree)[0])
         self.assertEqual(version, "v1")
+        # ... with the expert map its snapshot carries; ranks that miss carry none.
+        self.assertEqual(expert_map, b"map A")
+        self.assertEqual(msgspec.msgpack.decode(ballots[0].agree)[-1], b"")
         self.assertNotEqual(ballots[4].agree, ballots[0].agree)
+        # The same version with another expert map: the ranks would dispatch
+        # by different maps.
+        self.assertIsNone(ballots[5].error)
+        self.assertNotEqual(ballots[5].agree, ballots[3].agree)
 
         # When the ranks reject the load, a rank that found a snapshot releases it.
         transport = _MemoryTransport()
