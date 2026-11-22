@@ -248,6 +248,7 @@ class DataParallelController:
         # Launch data parallel workers
         self.scheduler_procs = []
         self.local_kv_hint_sources = []
+        self.local_kv_event_sources = []
         self.workers: list[zmq.Socket | None] = [None] * self.max_dp_size
         self.status: list[bool] = list(self.dp_active)
         self._active_workers: list[int] = list(range(self.launch_dp_size))
@@ -870,9 +871,15 @@ class DataParallelController:
             for info in scheduler_info
             for source in info.get("kv_hint_sources", [])
         ]
+        event_sources = [
+            source
+            for info in scheduler_info
+            for source in info.get("kv_event_sources", [])
+        ]
         with self.env_lock:
             # Only a storage backend owning a router source reports any.
             self.local_kv_hint_sources.extend(hint_sources)
+            self.local_kv_event_sources.extend(event_sources)
 
         self._record_scheduler_init_infos(scheduler_info)
 
@@ -1085,6 +1092,12 @@ def run_data_parallel_controller_process(
         if controller.local_kv_hint_sources:
             init_info["kv_hint_sources"] = sorted(
                 controller.local_kv_hint_sources, key=lambda source: source["dp_rank"]
+            )
+        # Schedulers report raw event sources only for a storage backend that
+        # publishes its own residency.
+        if controller.local_kv_event_sources:
+            init_info["kv_event_sources"] = sorted(
+                controller.local_kv_event_sources, key=lambda source: source["dp_rank"]
             )
         pipe_writer.send(init_info)
         # The primary owns routing for the expanded scheduler set.
