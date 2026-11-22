@@ -136,91 +136,6 @@ SGL_DEVICE float philox_coin(uint64_t seed, uint64_t step, uint32_t row, uint32_
   return static_cast<float>(word >> 8) * 0x1p-24f;
 }
 
-/// \brief Block-wide reductions and scan in a fixed order (warp shuffles, then the
-/// warp results in warp order); every thread gets the same result.
-template <uint32_t kThreads>
-struct Block {
-  static constexpr uint32_t kWarps = kThreads / device::kWarpThreads;
-  static_assert(kThreads % device::kWarpThreads == 0 && kWarps <= device::kWarpThreads);
-
-  /// Exclusive prefix (in thread order) and the block total of `x`. Two barriers.
-  SGL_DEVICE static float exclusive_scan(float x, float* s_warp, float& total) {
-    using namespace device;
-    const uint32_t lane = threadIdx.x % kWarpThreads, warp_id = threadIdx.x / kWarpThreads;
-    const float inclusive = warp::inclusive_sum(x);
-    const float in_warp = __shfl_up_sync(warp::kFullMask, inclusive, 1);
-    if (lane == kWarpThreads - 1) s_warp[warp_id] = inclusive;
-    __syncthreads();
-    float before = 0.0f, sum = 0.0f;
-#pragma unroll
-    for (uint32_t w = 0; w < kWarps; ++w) {
-      const float v = s_warp[w];
-      if (w < warp_id) before += v;
-      sum += v;
-    }
-    total = sum;
-    __syncthreads();
-    return before + (lane == 0 ? 0.0f : in_warp);
-  }
-
-  SGL_DEVICE static float sum(float x, float* s_warp) {
-    using namespace device;
-    const uint32_t lane = threadIdx.x % kWarpThreads, warp_id = threadIdx.x / kWarpThreads;
-    const float w_sum = warp::reduce_sum(x);
-    if (lane == 0) s_warp[warp_id] = w_sum;
-    __syncthreads();
-    float total = 0.0f;
-#pragma unroll
-    for (uint32_t w = 0; w < kWarps; ++w)
-      total += s_warp[w];
-    __syncthreads();
-    return total;
-  }
-
-  SGL_DEVICE static float max(float x, float* s_warp) {
-    using namespace device;
-    const uint32_t lane = threadIdx.x % kWarpThreads, warp_id = threadIdx.x / kWarpThreads;
-    const float w_max = warp::reduce_max(x);
-    if (lane == 0) s_warp[warp_id] = w_max;
-    __syncthreads();
-    float result = -INFINITY;
-#pragma unroll
-    for (uint32_t w = 0; w < kWarps; ++w)
-      result = fmaxf(result, s_warp[w]);
-    __syncthreads();
-    return result;
-  }
-
-  SGL_DEVICE static void argmax(float& value, int32_t& index, float* s_value, int32_t* s_index) {
-    using namespace device;
-    const uint32_t lane = threadIdx.x % kWarpThreads, warp_id = threadIdx.x / kWarpThreads;
-#pragma unroll
-    for (uint32_t mask = kWarpThreads / 2; mask >= 1; mask >>= 1) {
-      const float other_value = __shfl_xor_sync(warp::kFullMask, value, mask);
-      const int32_t other_index = __shfl_xor_sync(warp::kFullMask, index, mask);
-      if (argmax_before(other_value, other_index, value, index)) {
-        value = other_value;
-        index = other_index;
-      }
-    }
-    if (lane == 0) {
-      s_value[warp_id] = value;
-      s_index[warp_id] = index;
-    }
-    __syncthreads();
-    value = s_value[0];
-    index = s_index[0];
-#pragma unroll
-    for (uint32_t w = 1; w < kWarps; ++w) {
-      if (argmax_before(s_value[w], s_index[w], value, index)) {
-        value = s_value[w];
-        index = s_index[w];
-      }
-    }
-    __syncthreads();
-  }
-};
-
 /// Cluster-wide values every CTA reads after an exchange (written by thread 0).
 struct RowView {
   float mass[kCluster];    ///< each CTA's mass in the row scale (masked after round 0)
@@ -249,13 +164,14 @@ SGL_DEVICE void fill_view(RowView& view, const float* mass, float scale) {
  * row owns tokens c * kChunk + k * kThreads + t (k < kItems); the sampling order
  * is (c, t, k). Cross-CTA data is pushed into every CTA's shared memory before a
  * cluster barrier, so no CTA reads another's shared memory after its last barrier.
+ * Round 0 takes 3 cluster barriers with top_p < 1 (2 without) and 4-5 CTA barriers.
  */
 template <uint32_t kThreads, uint32_t kItems, bool kArgmax, bool kUsePDL>
 __global__ void __launch_bounds__(kThreads, 1) verify_topp_chain_kernel(const Params p) {
   using namespace device;
-  using B = Block<kThreads>;
-  constexpr uint32_t kWarps = B::kWarps;
+  constexpr uint32_t kWarps = kThreads / kWarpThreads;
   constexpr uint32_t kChunk = kItems * kThreads;
+  static_assert(kThreads % kWarpThreads == 0 && kWarps <= kWarpThreads);
 
   __shared__ Publish s_pub[kCluster];  // round 0, pushed by every CTA
   __shared__ float s_w[kCluster];      // masked masses of rounds > 0, pushed
@@ -263,27 +179,32 @@ __global__ void __launch_bounds__(kThreads, 1) verify_topp_chain_kernel(const Pa
   __shared__ int32_t s_pick_token;     // pushed by the round's owner
   __shared__ float s_pick_value;
   __shared__ RowView s_view;
-  __shared__ float s_row_max;
   __shared__ int32_t s_amax;
-  __shared__ float s_warp[kWarps];
-  __shared__ float s_warp_value[kWarps];
-  __shared__ int32_t s_warp_index[kWarps];
-  __shared__ int32_t s_first, s_last, s_own_token;
-  __shared__ float s_own_value;
+  // One buffer per CTA-wide reduction, so none needs a barrier before its reuse.
+  __shared__ float s_wmax[kWarps], s_wval[kWarps], s_wscan[kWarps], s_wsum[kWarps];
+  __shared__ int32_t s_widx[kWarps];
+  __shared__ int32_t s_first, s_last;
 
   cg::cluster_group cluster = cg::this_cluster();
   const uint32_t crank = cluster.block_rank();
   const uint32_t row = blockIdx.y;
   const uint32_t tid = threadIdx.x;
+  const uint32_t lane = tid % kWarpThreads, warp_id = tid / kWarpThreads;
   const uint32_t request = row / p.num_draft;
   const uint32_t base = crank * kChunk;
   const uint64_t step = static_cast<uint64_t>(reinterpret_cast<volatile unsigned long long*>(p.state)[kStep]);
+  if (tid == 0) {
+    s_first = kNone;
+    s_last = -1;
+    s_pick_token = -1;
+  }
 
   PDLWaitPrimary<kUsePDL>();
 
   const float temperature = p.temperatures[static_cast<int64_t>(request) * p.temperature_stride];
   const float top_p = p.top_ps != nullptr ? p.top_ps[static_cast<int64_t>(request) * p.top_p_stride] : 1.0f;
   const float* src = p.logits + static_cast<int64_t>(row) * p.row_stride;
+  const bool unit_temperature = temperature == 1.0f;
 
   // ---- load, scale, local max, raw argmax (the round-cap fallback, always kept) ----
   float e[kItems];
@@ -300,26 +221,76 @@ __global__ void __launch_bounds__(kThreads, 1) verify_topp_chain_kernel(const Pa
         best_value = raw;
         best_index = static_cast<int32_t>(idx);
       }
-      // IEEE round-to-nearest division, as torch's logits / temperatures.
-      scaled = __fdiv_rn(raw, temperature);
+      // IEEE round-to-nearest division, as torch's logits / temperatures (exact at T = 1).
+      scaled = unit_temperature ? raw : __fdiv_rn(raw, temperature);
     }
     e[k] = scaled;
     local_max = fmaxf(local_max, scaled);
   }
-  const float cta_max = B::max(local_max, s_warp);
+  // CTA barrier 1: warp max and warp argmax.
+  local_max = warp::reduce_max(local_max);
+#pragma unroll
+  for (uint32_t mask = kWarpThreads / 2; mask >= 1; mask >>= 1) {
+    const float other_value = __shfl_xor_sync(warp::kFullMask, best_value, mask);
+    const int32_t other_index = __shfl_xor_sync(warp::kFullMask, best_index, mask);
+    if (argmax_before(other_value, other_index, best_value, best_index)) {
+      best_value = other_value;
+      best_index = other_index;
+    }
+  }
+  if (lane == 0) {
+    s_wmax[warp_id] = local_max;
+    s_wval[warp_id] = best_value;
+    s_widx[warp_id] = best_index;
+  }
+  __syncthreads();
+  float cta_max = -INFINITY;
+#pragma unroll
+  for (uint32_t w = 0; w < kWarps; ++w)
+    cta_max = fmaxf(cta_max, s_wmax[w]);
+
+  // CTA barrier 2: exclusive prefix (thread order) of the local masses.
   float thread_mass = 0.0f;
 #pragma unroll
   for (uint32_t k = 0; k < kItems; ++k) {
-    e[k] = (cta_max == -INFINITY || e[k] == -INFINITY) ? 0.0f : expf(e[k] - cta_max);
+    e[k] = (cta_max == -INFINITY || e[k] == -INFINITY) ? 0.0f : __expf(e[k] - cta_max);
     thread_mass += e[k];
   }
-  float cta_sum;
-  float excl = B::exclusive_scan(thread_mass, s_warp, cta_sum);
-  B::argmax(best_value, best_index, s_warp_value, s_warp_index);
+  float excl, cta_sum;
+  {
+    const float inclusive = warp::inclusive_sum(thread_mass);
+    const float in_warp = __shfl_up_sync(warp::kFullMask, inclusive, 1);
+    if (lane == kWarpThreads - 1) s_wscan[warp_id] = inclusive;
+    __syncthreads();
+    float before = 0.0f, sum = 0.0f;
+#pragma unroll
+    for (uint32_t w = 0; w < kWarps; ++w) {
+      const float v = s_wscan[w];
+      if (w < warp_id) before += v;
+      sum += v;
+    }
+    excl = before + (lane == 0 ? 0.0f : in_warp);
+    cta_sum = sum;
+  }
 
-  // ---- round-0 exchange ----
-  if (tid < kCluster) *cluster.map_shared_rank(&s_pub[crank], tid) = Publish{cta_max, cta_sum, best_value, best_index};
+  // ---- round-0 exchange (cluster barrier 1) ----
+  if (tid == 0) {
+    float amax_value = s_wval[0];
+    int32_t amax_index = s_widx[0];
+#pragma unroll
+    for (uint32_t w = 1; w < kWarps; ++w) {
+      if (argmax_before(s_wval[w], s_widx[w], amax_value, amax_index)) {
+        amax_value = s_wval[w];
+        amax_index = s_widx[w];
+      }
+    }
+    const Publish pub{cta_max, cta_sum, amax_value, amax_index};
+#pragma unroll
+    for (uint32_t r = 0; r < kCluster; ++r)
+      *cluster.map_shared_rank(&s_pub[crank], r) = pub;
+  }
   cluster.sync();
+  // CTA barrier 3: the row view.
   if (tid == 0) {
     float row_max = -INFINITY;
 #pragma unroll
@@ -335,7 +306,6 @@ __global__ void __launch_bounds__(kThreads, 1) verify_topp_chain_kernel(const Pa
       mass[r] = s_pub[r].sum_exp * f;
     }
     fill_view(s_view, mass, scale);
-    s_row_max = row_max;
     float amax_value = s_pub[0].max_logit;
     int32_t amax_index = s_pub[0].argmax;
 #pragma unroll
@@ -362,9 +332,27 @@ __global__ void __launch_bounds__(kThreads, 1) verify_topp_chain_kernel(const Pa
 #pragma unroll
       for (uint32_t k = 0; k < kItems; ++k)
         masked += e[k] > lower ? e[k] : 0.0f;
-      float cta_masked;
-      excl = B::exclusive_scan(masked, s_warp, cta_masked);
-      if (tid < kCluster) *cluster.map_shared_rank(&s_w[crank], tid) = cta_masked;
+      const float inclusive = warp::inclusive_sum(masked);
+      const float in_warp = __shfl_up_sync(warp::kFullMask, inclusive, 1);
+      if (lane == kWarpThreads - 1) s_wscan[warp_id] = inclusive;
+      if (tid == 0) {
+        s_first = kNone;
+        s_last = -1;
+      }
+      __syncthreads();
+      float before = 0.0f, sum = 0.0f;
+#pragma unroll
+      for (uint32_t w = 0; w < kWarps; ++w) {
+        const float v = s_wscan[w];
+        if (w < warp_id) before += v;
+        sum += v;
+      }
+      excl = before + (lane == 0 ? 0.0f : in_warp);
+      if (tid == 0) {
+#pragma unroll
+        for (uint32_t r = 0; r < kCluster; ++r)
+          *cluster.map_shared_rank(&s_w[crank], r) = sum;
+      }
       cluster.sync();
       if (tid == 0) fill_view(s_view, s_w, scale);
       __syncthreads();
@@ -388,13 +376,6 @@ __global__ void __launch_bounds__(kThreads, 1) verify_topp_chain_kernel(const Pa
       // In the CTA's own scale in round 0, in the row scale after.
       const float local_target =
           clamp ? INFINITY : (round == 0 ? (target - s_view.prefix[owner]) / scale : target - s_view.prefix[owner]);
-      if (tid == 0) {
-        s_first = kNone;
-        s_last = -1;
-        s_own_token = -1;
-        s_own_value = INFINITY;
-      }
-      __syncthreads();
       float running = excl;
       int32_t first = kNone, last = -1;
 #pragma unroll
@@ -409,6 +390,7 @@ __global__ void __launch_bounds__(kThreads, 1) verify_topp_chain_kernel(const Pa
       }
       if (first != kNone) atomicMin(&s_first, first);
       if (last >= 0) atomicMax(&s_last, last);
+      // CTA barrier 4 (owner only).
       __syncthreads();
       const int32_t pos = s_first != kNone ? s_first : s_last;
       if (pos >= 0 && static_cast<uint32_t>(pos) / kItems == tid) {
@@ -417,15 +399,16 @@ __global__ void __launch_bounds__(kThreads, 1) verify_topp_chain_kernel(const Pa
 #pragma unroll
         for (uint32_t k = 0; k < kItems; ++k)
           if (k == k_pick) value = e[k];
-        s_own_token = static_cast<int32_t>(base + k_pick * kThreads + tid);
-        s_own_value = round == 0 ? value * scale : value;
-      }
-      __syncthreads();
-      if (tid < kCluster) {
-        *cluster.map_shared_rank(&s_pick_token, tid) = s_own_token;
-        *cluster.map_shared_rank(&s_pick_value, tid) = s_own_value;
+        const int32_t picked_token = static_cast<int32_t>(base + k_pick * kThreads + tid);
+        const float picked_value = round == 0 ? value * scale : value;
+#pragma unroll
+        for (uint32_t r = 0; r < kCluster; ++r) {
+          *cluster.map_shared_rank(&s_pick_token, r) = picked_token;
+          *cluster.map_shared_rank(&s_pick_value, r) = picked_value;
+        }
       }
     }
+    // Cluster barrier 2.
     cluster.sync();
     token = s_pick_token;
     const float picked = s_pick_value;
@@ -433,15 +416,25 @@ __global__ void __launch_bounds__(kThreads, 1) verify_topp_chain_kernel(const Pa
       accepted = token >= 0;
       break;
     }
-    // Top-p test: the mass strictly above the sample, in the row scale.
+    // Top-p test: the mass strictly above the sample, in the row scale (CTA barrier 5, cluster barrier 3).
     float above = 0.0f;
 #pragma unroll
     for (uint32_t k = 0; k < kItems; ++k) {
       const float m = round == 0 ? e[k] * scale : e[k];
       above += m > picked ? m : 0.0f;
     }
-    const float cta_above = B::sum(above, s_warp);
-    if (tid < kCluster) *cluster.map_shared_rank(&s_g[crank], tid) = cta_above;
+    above = warp::reduce_sum(above);
+    if (lane == 0) s_wsum[warp_id] = above;
+    __syncthreads();
+    if (tid == 0) {
+      float cta_above = 0.0f;
+#pragma unroll
+      for (uint32_t w = 0; w < kWarps; ++w)
+        cta_above += s_wsum[w];
+#pragma unroll
+      for (uint32_t r = 0; r < kCluster; ++r)
+        *cluster.map_shared_rank(&s_g[crank], r) = cta_above;
+    }
     cluster.sync();
     float mass_above = 0.0f;
 #pragma unroll
