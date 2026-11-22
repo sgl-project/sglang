@@ -1659,6 +1659,13 @@ class Envs:
     # If set (e.g. "10.0f"), the JIT build of that kernel must target exactly this; checked before
     # the first build, so a worker never runs a build that was not validated.
     SGLANG_AIR_TOP_P_REQUIRED_TARGET = EnvStr("")
+    # EAGLE topk-1 chain verify at T > 0 (top-p or not): one target sample per row
+    # from a single cluster kernel (kernels/ops/speculative/verify_topp_chain.py),
+    # then the fused chain acceptance; replaces softmax + top-p renorm + tree sampling
+    # + the rank-0 broadcasts. Needs the fused chain accept (NV mega runtime umbrella).
+    SGLANG_OPT_SPEC_CHAIN_TOPP_SAMPLING = EnvBool(False)
+    # Debug: compare that path's samples across the TP group on every eager call.
+    SGLANG_OPT_SPEC_CHAIN_TOPP_SAMPLING_CHECK = EnvBool(False)
     # Use 1-stage all-reduce kernel on AMD (deterministic, fixed accumulation order)
     # If not set: auto (enabled when --enable-deterministic-inference is on)
     # Set to 1: force enable (even without --enable-deterministic-inference)
