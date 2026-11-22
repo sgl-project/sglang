@@ -164,7 +164,7 @@ SGL_DEVICE void fill_view(RowView& view, const float* mass, float scale) {
  * row owns tokens c * kChunk + k * kThreads + t (k < kItems); the sampling order
  * is (c, t, k). Cross-CTA data is pushed into every CTA's shared memory before a
  * cluster barrier, so no CTA reads another's shared memory after its last barrier.
- * Round 0 takes 3 cluster barriers with top_p < 1 (2 without) and 4-5 CTA barriers.
+ * Round 0 takes 3 cluster barriers with top_p < 1 (2 without), plus the start barrier, and 4-5 CTA barriers.
  */
 template <uint32_t kThreads, uint32_t kItems, bool kArgmax, bool kUsePDL>
 __global__ void __launch_bounds__(kThreads, 1) verify_topp_chain_kernel(const Params p) {
@@ -198,6 +198,9 @@ __global__ void __launch_bounds__(kThreads, 1) verify_topp_chain_kernel(const Pa
     s_last = -1;
     s_pick_token = -1;
   }
+  // A CTA may write another's shared memory only once every CTA of the cluster has
+  // started: arrive now, wait before the first push (the load and exp hide the barrier).
+  asm volatile("barrier.cluster.arrive.relaxed.aligned;" ::: "memory");
 
   PDLWaitPrimary<kUsePDL>();
 
@@ -274,6 +277,7 @@ __global__ void __launch_bounds__(kThreads, 1) verify_topp_chain_kernel(const Pa
   }
 
   // ---- round-0 exchange (cluster barrier 1) ----
+  asm volatile("barrier.cluster.wait.aligned;" ::: "memory");
   if (tid == 0) {
     float amax_value = s_wval[0];
     int32_t amax_index = s_widx[0];
