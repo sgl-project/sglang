@@ -3,6 +3,7 @@
 import socket
 import unittest
 from types import SimpleNamespace
+from unittest import mock
 
 import torch
 import torch.distributed as dist
@@ -17,6 +18,7 @@ from sglang.test.test_utils import (
 
 maybe_stub_sgl_kernel()
 
+from sglang.srt.layers import sampler as sampler_module
 from sglang.srt.layers.sampler import Sampler
 
 register_cpu_ci(est_time=15, suite="base-a-test-cpu")
@@ -50,6 +52,23 @@ def _two_rank_worker(rank: int, port: int, results) -> None:
 
 
 class TestSamplerTokenIdSync(CustomTestCase):
+    def test_grammar_sync_uses_pynccl_with_outside_graphs_flag(self):
+        pynccl_comm = mock.Mock()
+        group = mock.Mock()
+        ids = torch.tensor([5, 1, 7])
+        with (
+            mock.patch.object(
+                sampler_module,
+                "pynccl_comm_for_device_group",
+                side_effect=lambda g: pynccl_comm if g is group else None,
+            ),
+            mock.patch.object(dist, "get_world_size", return_value=2),
+            mock.patch.object(torch.distributed, "all_reduce") as all_reduce,
+        ):
+            _sampler(group)._sync_token_ids_across_tp(ids, _GRAMMAR_BATCH)
+        all_reduce.assert_not_called()
+        pynccl_comm.all_reduce.assert_called_once_with(ids, op=dist.ReduceOp.MIN)
+
     def test_two_rank_group_still_reduces_with_min(self):
         ctx = mp.get_context("fork")
         with ctx.Manager() as manager:
