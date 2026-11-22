@@ -25,6 +25,7 @@ from sglang.srt.layers.moe.topk import TopK
 from sglang.srt.layers.moe.utils import draft_model_build_scope
 from sglang.srt.layers.quantization.unquant import UnquantizedFusedMoEMethod
 from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import (
     get_context,
     get_exec,
@@ -94,9 +95,10 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
                     ids = torch.tensor([7, 99, 99])
                     hidden = torch.ones((3, 4))
                     batch = SimpleNamespace(
+                        forward_mode=ForwardMode.EXTEND,
                         moe_num_token_non_padded=lambda: torch.tensor(
                             2, dtype=torch.int32
-                        )
+                        ),
                     )
 
                     def run_experts(_experts, x, topk_ids, weights, **kwargs):

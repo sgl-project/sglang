@@ -14,6 +14,7 @@ from sglang.srt.model_executor.cuda_graph_buffer_registry import (
     build_prefill_registry,
 )
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner.prefill_cuda_graph_runner import (
     PrefillCudaGraphRunner,
     get_prefill_num_tokens_to_capture,
@@ -80,7 +81,10 @@ class TestPrefillCudaGraphRunnerHelpers(CustomTestCase):
                         return_value=cuda,
                     ),
                     runner._prefill_forward_context(
-                        SimpleNamespace(moe_num_token_non_padded=lambda: None),
+                        SimpleNamespace(
+                            forward_mode=ForwardMode.EXTEND,
+                            moe_num_token_non_padded=lambda: None,
+                        ),
                         num_tokens=4,
                         raw_num_tokens=2,
                     ),
