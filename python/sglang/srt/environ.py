@@ -1805,6 +1805,12 @@ class Envs:
     # to the gather when the TP all-reduce would go to NCCL or the LM head layout
     # is not plain vocab-parallel.
     SGLANG_SPEC_DRAFT_ARGMAX_EXCHANGE = EnvBool(False)
+    # The multimem (NVLS) logits all-gather also when the TP group spans the trays of
+    # one multi-node NVLink domain (MNNVL, e.g. GB300 / Rubin NVL72 racks): the
+    # symmetric buffer's multicast object then spans the nodes. Without it a TP group
+    # across nodes gathers on NCCL. Every rank must get a multicast pointer, else all
+    # fall back to NCCL.
+    SGLANG_OPT_MULTIMEM_AG_MNNVL = EnvBool(False)
     # Same exchange for the replicated --enable-dp-lm-head head on a pure-DP-attention
     # decode node: the draft's LM head runs vocab-parallel over the DP ranks (their
     # rows all-gathered, a row slice of the full weight per rank). Target untouched.
