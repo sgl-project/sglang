@@ -1734,6 +1734,27 @@ class Envs:
     # target-verify metadata apply to; larger batches keep the graph / eager path.
     # 0: no limit.
     SGLANG_OPT_SPEC_STEP_SEAMS_MAX_BS = EnvInt(0)
+    # T90a wave 2: more step seams (umbrella, default off; items follow it).
+    SGLANG_OPT_SPEC_STEP_SEAMS2 = EnvBool(False)
+    # An unchanged batch takes the draft extend's bonus tokens as the post-verify
+    # wrote them (int32) instead of converting them to the relay buffer's int64; the
+    # chain verify tree widens them. Needs SGLANG_OPT_DSA_CHAIN_VERIFY_TREE.
+    SGLANG_OPT_SPEC_RELAY_NATIVE_BONUS = EnvBool(SGLANG_OPT_SPEC_STEP_SEAMS2.get)
+    # The draft-decode replay copies its hidden state and DSA top-k seed in the same
+    # small-copy launch as its other inputs, instead of two more memcpy launches.
+    SGLANG_OPT_SPEC_DRAFT_PREP_ONE_COPY = EnvBool(SGLANG_OPT_SPEC_STEP_SEAMS2.get)
+    # An unchanged batch takes the last round's new seq_lens as its seq_lens instead
+    # of gathering them back from the FutureMap (the scatter still runs). Only for
+    # rounds whose post-verify ran eagerly, within SGLANG_OPT_SPEC_STEP_SEAMS_MAX_BS.
+    SGLANG_OPT_SPEC_SEQ_LENS_RELAY = EnvBool(SGLANG_OPT_SPEC_STEP_SEAMS2.get)
+    # The forked in-graph replay metadata (SGLANG_OPT_DSA_DE_META_IN_GRAPH) is forked
+    # at the graph head but enqueued at its first reader, so the graph's front nodes
+    # come first in the graph and launch first.
+    SGLANG_OPT_DSA_META_FORK_LATE = EnvBool(SGLANG_OPT_SPEC_STEP_SEAMS2.get)
+    # A replicated (tp 1) unquantized embedding looks up <= 64 ids with a one-program-
+    # per-(id, column block) row gather (bit copies) instead of index_select's
+    # small-index kernel, which loads the ids one after another (~6.6 us at 8 rows).
+    SGLANG_OPT_SMALL_EMBEDDING_GATHER = EnvBool(SGLANG_OPT_SPEC_STEP_SEAMS2.get)
     # Experimental: allow pipeline parallelism x speculative decoding
     # (EAGLE/MTP). Off by default; see the PP+spec RFC for constraints
     # (non-overlap schedule, no DP attention).

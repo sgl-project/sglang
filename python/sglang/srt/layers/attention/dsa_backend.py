@@ -581,10 +581,8 @@ def _validate_flashmla_sparse_q8_backend(
 _replay_metadata_streams: dict = {}
 
 
-def _fork_replay_metadata(write: Callable[[], None]) -> torch.cuda.Event:
-    """Run ``write`` (replay-metadata device work) on a side stream forked from the
-    current one; return the event its readers wait on. Under capture this records a
-    parallel branch of the graph."""
+def _replay_metadata_side_stream() -> torch.cuda.Stream:
+    """The side stream forked from the current one at this point."""
     main = torch.cuda.current_stream()
     side = _replay_metadata_streams.get(main.device)
     if side is None:
@@ -592,11 +590,22 @@ def _fork_replay_metadata(write: Callable[[], None]) -> torch.cuda.Event:
             device=main.device
         )
     side.wait_stream(main)
+    return side
+
+
+def _run_on(side: torch.cuda.Stream, write: Callable[[], None]) -> torch.cuda.Event:
     with torch.cuda.stream(side):
         write()
     ready = torch.cuda.Event()
     ready.record(side)
     return ready
+
+
+def _fork_replay_metadata(write: Callable[[], None]) -> torch.cuda.Event:
+    """Run ``write`` (replay-metadata device work) on a side stream forked from the
+    current one; return the event its readers wait on. Under capture this records a
+    parallel branch of the graph."""
+    return _run_on(_replay_metadata_side_stream(), write)
 
 
 class DeepseekSparseAttnBackend(
@@ -622,6 +631,9 @@ class DeepseekSparseAttnBackend(
     # Event of the forked in-graph replay metadata (SGLANG_OPT_DSA_DE_META_IN_GRAPH)
     # that the forward's first metadata reader waits on.
     _replay_metadata_ready: Optional[torch.cuda.Event] = None
+    # SGLANG_OPT_DSA_META_FORK_LATE: the branch forked at the graph head whose kernels
+    # are enqueued at the first reader, so the graph front's nodes come first.
+    _pending_metadata: Optional[tuple] = None
 
     def _call_flash_mla_sparse_fwd(self, **kwargs):
         from sglang.kernels.ops.attention.flash_mla_interface import (
@@ -1300,6 +1312,7 @@ class DeepseekSparseAttnBackend(
         if in_capture:
             self._metadata_recorded_in_graph.discard(key)
             self._replay_metadata_ready = None
+            self._pending_metadata = None
         seq_lens_cpu = (
             forward_batch.seq_lens.cpu() if in_capture else forward_batch.seq_lens_cpu
         )
@@ -1349,7 +1362,12 @@ class DeepseekSparseAttnBackend(
                 out_cache_loc=forward_batch.out_cache_loc,
             )
 
-        self._replay_metadata_ready = _fork_replay_metadata(write_metadata)
+        if envs.SGLANG_OPT_DSA_META_FORK_LATE.get():
+            # Forked here (no dependency on the front), enqueued at the first reader.
+            self._pending_metadata = (_replay_metadata_side_stream(), write_metadata)
+            self._replay_metadata_ready = None
+        else:
+            self._replay_metadata_ready = _fork_replay_metadata(write_metadata)
         if torch.cuda.is_current_stream_capturing():
             self._metadata_recorded_in_graph.add((forward_batch.forward_mode, bs))
 
@@ -1379,6 +1397,9 @@ class DeepseekSparseAttnBackend(
     def _join_replay_metadata(self) -> None:
         """Order the current stream after the forked replay metadata; every reader
         of forward_metadata calls this first."""
+        pending, self._pending_metadata = self._pending_metadata, None
+        if pending is not None:
+            self._replay_metadata_ready = _run_on(*pending)
         ready = self._replay_metadata_ready
         if ready is not None:
             torch.cuda.current_stream().wait_event(ready)
@@ -1387,6 +1408,7 @@ class DeepseekSparseAttnBackend(
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         """Init the metadata for a forward pass."""
         self._replay_metadata_ready = None
+        self._pending_metadata = None
         batch_size = forward_batch.batch_size
         device = forward_batch.seq_lens.device
 
