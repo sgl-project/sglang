@@ -2231,6 +2231,24 @@ class Envs:
     # It also writes the MTP draft-decode metadata of every step backend in one
     # launch (DeepseekSparseAttnMultiStepBackend).
     SGLANG_DSA_BOUNDED_REPLAY_METADATA = EnvBool(False)
+    # Warm the out-of-graph replay prep of every captured graph shape at capture time: after
+    # each decode / target-verify / draft-decode / draft-extend graph is captured, run that
+    # shape's replay metadata prep once on the capture batch, with the device idle, so every
+    # Triton specialization it launches (e.g. the bounded DSA metadata kernels, whose batch
+    # size is a constexpr) has its module loaded before serving. A first launch while serving
+    # loads the module mid-run (cuModuleLoadData), which can block on a device whose
+    # cross-GPU spin-wait kernels wait for this rank (T81: a 1,800 s hang).
+    SGLANG_WARM_REPLAY_PREP = EnvBool(True)
+    # Any Triton module that still loads after the CUDA graphs are captured synchronizes the
+    # device first (outside stream capture; a post-verify graph capture synchronizes before
+    # it begins), and is logged once per kernel name, so a missed warm-up cannot load a module
+    # while this rank's spin-wait kernels are in flight.
+    SGLANG_TRITON_LAZY_LOAD_SYNC = EnvBool(True)
+    # Server warm-up also runs the serving shapes before "ready": one sampled request, then
+    # min(max_running_requests, 8) concurrent sampled requests with staggered lengths, so the
+    # sampled post-verify graphs and every decode batch size up to that count are captured /
+    # loaded before serving (speculative decoding, non-disaggregated servers).
+    SGLANG_WARMUP_SERVING_SHAPES = EnvBool(True)
     # Score each request's MTP draft-extend rows as one DeepGEMM paged-MQA request
     # (q = [bs, next_n, H, D]), as target verify does, instead of one request per
     # row, which rereads the index-K cache next_n times (SM100, DeepGEMM backend).
