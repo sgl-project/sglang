@@ -124,6 +124,7 @@ def aiter_paged_mqa_logits(
     gluon = _gluon_paged_mqa_logits()
     if (
         next_n == 1
+        and persistent_schedule is None
         and gluon is not None
         and gluon.supported(
             q_fp8, kv_cache_fp8, preshuffle=preshuffle, kv_block_size=kv_block_size
