@@ -316,7 +316,8 @@ class BlockRemoved(KVCacheEvent):
 
 
 class AllBlocksCleared(KVCacheEvent):
-    pass
+    # Same meaning as BlockStored.ownership: an owner's clear drops only its pages.
+    ownership: Optional[str] = None
 
 
 # The dynamo format publishes namespaced hashes as block hashes. If you change

@@ -14,10 +14,17 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 
+from sglang.srt.disaggregation.kv_events import (
+    AllBlocksCleared,
+    BlockRemoved,
+    BlockStored,
+    StorageMedium,
+)
 from sglang.srt.managers.req import Req, ReqKvInfo
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.mem_cache.base_prefix_cache import (
     CacheRequestHandle,
+    CacheRequestOutcome,
     EvictParams,
     InitLoadBackParams,
     InsertParams,
@@ -25,6 +32,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     MatchResult,
 )
 from sglang.srt.mem_cache.common import release_kv_cache
+from sglang.srt.mem_cache.events import KVCacheEventRecorder
 from sglang.srt.mem_cache.hicache_storage import (
     PoolHitPolicy,
     PoolName,
@@ -54,6 +62,7 @@ from sglang.srt.mem_cache.unified_cache.unified_cache_linker import (
     UnifiedCacheLinker,
     UnifiedCacheLinkerWrapper,
 )
+from sglang.srt.mem_cache.unified_cache.unified_tree_core import UnifiedTreeCore
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.observability.metrics_collector import RadixCacheMetricsCollector
 from sglang.srt.runtime_context import get_context, get_disagg
@@ -178,6 +187,18 @@ class _FakeLinker(UnifiedCacheLinker):
         self.closed = True
 
 
+class _ContextLinker(_FakeLinker):
+    def __init__(self):
+        super().__init__()
+        self.contexts = {}
+
+    def set_request_context(self, handle, kv_hints):
+        self.contexts[handle] = kv_hints
+
+    def release_request_context(self, handle):
+        self.contexts.pop(handle)
+
+
 class _FakeExternalTreeCore:
     def __init__(self, nodes=None, offload_transfers=None):
         self.enable_external_cache_linker = False
@@ -220,6 +241,10 @@ def _cache_for_wrapper(**kwargs):
         "pp_group": None,
         "metrics_collector": None,
         "token_to_kv_pool_allocator": None,
+        "attn_cp_group": None,
+        "attn_tp_group": None,
+        "tp_world_size": 1,
+        "_all_reduce_attn_groups": lambda value, op: None,
     }
     defaults.update(kwargs)
     # The stand-in's window slots, as a tree with these slots reports them.
@@ -1655,7 +1680,68 @@ def test_restorable_prefix_ignores_candidates_outside_the_tail():
     )
 
 
-def test_async_offload_pins_node_until_completion():
+@pytest.mark.parametrize(
+    "path", ["match_rejected", "allocation_failure", "device_hit", "load_refused"]
+)
+def test_lookup_claims_released_when_device_load_is_unnecessary(
+    full_linker_component, monkeypatch, path
+):
+    """Rejected or superseded loads must not retain lookup claims or cache hits."""
+    backend = _FakeLinker()
+    backend.requires_lookup_confirmation = True
+    backend.restorable = [1]
+    claims = {"held"}
+
+    def discard(rid, transfers, pages):
+        if pages:
+            return False
+        claims.clear()
+        return True
+
+    backend.confirm_lookup = discard
+    if path == "allocation_failure":
+        full_linker_component.build_external_linker_transfer = lambda *args: None
+    wrapper = UnifiedCacheLinkerWrapper(
+        _cache_for_wrapper(
+            _components_tuple=(full_linker_component,),
+            page_size=2,
+            tree_core=SimpleNamespace(
+                enable_external_cache_linker=False, is_eagle=False
+            ),
+        ),
+        backend,
+    )
+    key = RadixKey(array("q", [1, 2]))
+    if path in ("allocation_failure", "device_hit"):
+        wrapper.hit_markers["discard"] = ExternalCacheHitMarker(["page"], 0)
+    if path == "load_refused":
+        wrapper.hit_markers["discard"] = ExternalCacheHitMarker(["page"], 0)
+        backend.load = lambda *args: False
+    req = SimpleNamespace(
+        rid="discard",
+        last_node=0,
+        cache_request_handle=CacheRequestHandle("discard", 0),
+        kv_hints=None,
+    )
+    if path in ("device_hit", "match_rejected"):
+        monkeypatch.setattr(
+            "sglang.srt.mem_cache.utils.get_native_hash", lambda *args: ["page"]
+        )
+        result = MatchResult(
+            device_prefix_len=2 if path == "device_hit" else 0,
+            last_device_node=0,
+            last_host_node=0,
+            best_match_node=0,
+        )
+        assert wrapper.match(key, req, result) == result
+    else:
+        assert wrapper.load_back(req) == (0, 0)
+    assert not claims
+    assert not wrapper.has_hit(req.rid)
+
+
+@pytest.mark.parametrize("success", [False, True])
+def test_async_offload_pins_node_until_completion(success):
     linker = _FakeLinker()
     lock_params = object()
     locks = []
@@ -1685,13 +1771,45 @@ def test_async_offload_pins_node_until_completion():
     assert node.write_through_pending_id == node_id
     assert not unlocks
 
-    linker.completed_offloads.append(False)
+    linker.completed_offloads.append(success)
     completed = wrapper.take_completed_offloads(finish_count=1)
     wrapper.commit_completed_offloads(completed)
 
-    assert not node.external_cache_stored
+    assert node.external_cache_stored == success
     assert node.write_through_pending_id is None
     assert unlocks == [(node_id, lock_params)]
+
+
+@pytest.mark.parametrize(
+    "confirmed,expected,probes",
+    [({2}, 2, [2]), ({1}, 1, [2, 1]), (set(), 0, [2, 1, 0])],
+)
+def test_restorable_prefix_retries_shorter_confirmed_boundary(
+    confirmed, expected, probes
+):
+    """Rejecting the longest shared boundary must retry a shorter shared one."""
+    # The other rank restores 1 or 2 pages; its trailing slot is 4 - 2.
+    remote_mask = torch.tensor([0, 1, 1, 0, 0, 2], dtype=torch.int)
+    seen = []
+
+    def confirm(pages):
+        seen.append(pages)
+        return True
+
+    def intersect_remote(mask, op):
+        assert op == torch.distributed.ReduceOp.MIN
+        if mask.numel() > 1:
+            mask.copy_(torch.minimum(mask, remote_mask))
+        else:
+            mask[0] &= int(seen[-1] in confirmed)
+
+    cache = _cache_for_wrapper(_all_reduce_attn_groups=intersect_remote)
+    wrapper = UnifiedCacheLinkerWrapper(cache, _FakeLinker())
+
+    assert wrapper._sync_restorable_prefix(
+        [1, 2, 4], num_pages=4, device_hit_pages=0, confirm=confirm
+    ) == (expected, 4)
+    assert seen == probes
 
 
 def test_offload_carries_the_inserting_session():
@@ -1714,6 +1832,193 @@ def test_offload_carries_the_inserting_session():
     wrapper.offload_nodes([8])
 
     assert linker.offload_sessions == ["session-a", None]
+
+
+@pytest.mark.parametrize("success", [False, True])
+@pytest.mark.parametrize("events_enabled", [False, True])
+@pytest.mark.parametrize("remote_removal", [False, True])
+@pytest.mark.parametrize("namespace_seed", [None, b"\x01" * 32])
+def test_local_inventory_tracks_storage_removal_after_tree_eviction(
+    success, events_enabled, remote_removal, namespace_seed, monkeypatch
+):
+    hashes = ["1" * 64, "2" * 64]
+    root = SimpleNamespace(parent=None, hash_value=[])
+    node = SimpleNamespace(
+        id=7,
+        external_cache_stored=False,
+        write_through_pending_id=None,
+        key=RadixKey(array("q", [1, 2, 3, 4])),
+        hash_value=hashes,
+        parent=root,
+    )
+    core = _FakeExternalTreeCore(
+        {node.id: node}, [PoolTransfer(name=PoolName.KV, keys=hashes)]
+    )
+    core._node_arena = core.nodes
+    core._external_cache_event_hashes = {}
+    core.node_by_id = core.nodes.__getitem__
+    core.kv_events = KVCacheEventRecorder(enabled=events_enabled, page_size=2)
+    # Removal IDs must equal the published IDs, including namespace projection.
+    monkeypatch.setattr(core.kv_events, "_namespace_seed", lambda node: namespace_seed)
+    core.record_external_cache_store = lambda node_ids, medium: (
+        UnifiedTreeCore.record_external_cache_store(core, node_ids, medium)
+    )
+    core.remove_external_cache_storage = lambda keys, medium, **kwargs: (
+        UnifiedTreeCore.remove_external_cache_storage(core, keys, medium, **kwargs)
+    )
+    backend = _FakeLinker()
+    backend.local_storage_medium = StorageMedium.CPU
+    removals = []
+    backend.pop_storage_removals = lambda: list(removals)
+    cache = _cache_for_wrapper(
+        tree_core=core,
+        inc_lock_ref=lambda node: SimpleNamespace(to_dec_params=object),
+        dec_lock_ref=lambda *args: None,
+    )
+    wrapper = UnifiedCacheLinkerWrapper(cache, backend)
+    wrapper.offload_nodes([node.id])
+    assert core.kv_events.take() == []
+    backend.completed_offloads.append(success)
+    completed = wrapper.take_completed_offloads(1)
+    assert core.kv_events.take() == []
+    wrapper.commit_completed_offloads(completed)
+    stored = core.kv_events.take()
+    assert bool(stored) == (success and events_enabled)
+    if stored:
+        assert isinstance(stored[0], BlockStored)
+        assert stored[0].medium == StorageMedium.CPU
+
+    if remote_removal:
+        cache.tp_world_size = 2
+        cache.tp_group = object()
+        cache._all_reduce_attn_groups = lambda value, op: value.fill_(1)
+        monkeypatch.setattr(torch.distributed, "get_world_size", lambda **kwargs: 2)
+        monkeypatch.setattr(
+            torch.distributed,
+            "all_gather_object",
+            lambda gathered, local, **kwargs: gathered.__setitem__(
+                slice(None), [local, hashes[:1]]
+            ),
+        )
+        wrapper.drain_storage_removals()
+        assert not node.external_cache_stored
+        assert core.kv_events.take() == []
+        assert set(core._external_cache_event_hashes) == (
+            set(hashes) if stored else set()
+        )
+
+    removals.append(hashes[0])
+    wrapper.drain_storage_removals()
+    assert not node.external_cache_stored
+    removed = core.kv_events.take()
+    if stored:
+        assert isinstance(removed[0], BlockRemoved)
+        assert removed[0].block_hashes == stored[0].block_hashes[:1]
+    else:
+        assert removed == []
+
+    core.nodes.clear()
+    removals[:] = [hashes[1]]
+    wrapper.drain_storage_removals()
+    removed = core.kv_events.take()
+    if stored:
+        assert removed[0].block_hashes == stored[0].block_hashes[1:]
+        assert removed[0].medium == StorageMedium.CPU
+    else:
+        assert removed == []
+
+
+@pytest.mark.parametrize("tree_core_backend", ["python", "rust"])
+@pytest.mark.parametrize("linker_mode", ["none", "default", "owned"])
+def test_take_events_tags_only_linker_local_storage(
+    tree_core_backend, linker_mode, monkeypatch
+):
+    monkeypatch.setattr(shared_cache_suite, "get_device", lambda: "cpu")
+    cache, allocator, _ = build_fixture(
+        CacheConfig(page_size=1, kv_size=8, max_context_len=8),
+        enable_kv_cache_events=True,
+        tree_core_backend=tree_core_backend,
+    )
+    cache.take_events()
+    inserted = cache.insert(
+        InsertParams(key=RadixKey(array("q", [1, 2])), value=allocator.alloc(2))
+    )
+    core = cache.tree_core
+    core.record_external_cache_store([inserted.last_device_node], StorageMedium.CPU)
+    hashes = core.get_hash_values(inserted.last_device_node)
+    core.remove_external_cache_storage(hashes[:1], StorageMedium.CPU)
+    cache.evict(EvictParams(num_tokens=2))
+    core.kv_events.record_all_cleared()
+    if linker_mode != "none":
+        backend = _FakeLinker()
+        assert backend.local_storage_ownership is None
+        backend.local_storage_medium = StorageMedium.CPU
+        if linker_mode == "owned":
+            backend.local_storage_ownership = "kvcr"
+        cache.init_cache_linker(backend)
+    owner = "kvcr" if linker_mode == "owned" else None
+    events = cache.take_events()
+    assert [
+        (type(event), getattr(event, "medium", None), event.ownership)
+        for event in events
+    ] == [
+        (BlockStored, StorageMedium.GPU, None),
+        (BlockStored, StorageMedium.CPU, owner),
+        (BlockRemoved, StorageMedium.CPU, owner),
+        (BlockRemoved, StorageMedium.GPU, None),
+        (AllBlocksCleared, None, None),
+    ]
+    cache.reset()
+    assert cache.take_events() == [AllBlocksCleared()]
+    core.remove_external_cache_storage(hashes[1:], StorageMedium.CPU)
+    assert cache.take_events() == [
+        BlockRemoved(
+            block_hashes=events[1].block_hashes[1:],
+            medium=StorageMedium.CPU,
+            ownership=owner,
+        )
+    ]
+
+
+@pytest.mark.parametrize("tree_core_backend", ["python", "rust"])
+def test_linker_inventory_clear_is_distinct_and_ordered(tree_core_backend, monkeypatch):
+    monkeypatch.setattr(shared_cache_suite, "get_device", lambda: "cpu")
+    cache, _, _ = build_fixture(
+        CacheConfig(page_size=1, kv_size=8, max_context_len=8),
+        enable_kv_cache_events=True,
+        tree_core_backend=tree_core_backend,
+    )
+    cache.take_events()
+    backend = _FakeLinker()
+    backend.local_storage_medium = StorageMedium.CPU
+    backend.local_storage_ownership = "kvcr"
+    backend.get_kv_hint_sources = lambda: [{"cache_owner_id": "owner"}]
+    cache.init_cache_linker(backend)
+    cache.reset()
+    assert cache.take_events() == [
+        AllBlocksCleared(),
+        AllBlocksCleared(ownership="kvcr"),
+    ]
+
+
+@pytest.mark.parametrize("event_type", [BlockStored, BlockRemoved])
+def test_kv_event_coalescing_preserves_ownership(event_type):
+    recorder = KVCacheEventRecorder(enabled=True, page_size=1)
+    for index, owner in enumerate([None, "kvcr", "kvcr", None]):
+        fields = dict(block_hashes=[index], medium=StorageMedium.CPU, ownership=owner)
+        if event_type is BlockStored:
+            fields.update(
+                parent_block_hash=index - 1 if index else None,
+                token_ids=[index],
+                block_size=1,
+                lora_id=None,
+            )
+        recorder.enqueue(event_type(**fields))
+    assert [(event.block_hashes, event.ownership) for event in recorder.take()] == [
+        ([0], None),
+        ([1, 2], "kvcr"),
+        ([3], None),
+    ]
 
 
 def test_offload_skips_node_already_stored_by_tree_core():
@@ -1913,6 +2218,76 @@ def test_release_request_cancels_queued_load():
     assert metrics.value(metrics.linker_load_tokens, mode="layer_wise") == 0
 
 
+@pytest.mark.parametrize("cancel_load", [False, True])
+@pytest.mark.parametrize("finish", ["drain", "reset", "close"])
+def test_request_release_notifies_backend_without_unpinning_load(cancel_load, finish):
+    backend = _ContextLinker()
+    unlocked = []
+    cache = _cache_for_wrapper(dec_lock_ref=lambda *args: unlocked.append(args))
+    wrapper = UnifiedCacheLinkerWrapper(cache, backend)
+    handle = CacheRequestHandle("rid", 1)
+    wrapper._request_handles[handle.rid] = handle
+    backend.set_request_context(handle, {"scope": "first"})
+    wrapper.inflight_load_rids = [handle.rid]
+    wrapper.private_load_indices[handle.rid] = torch.arange(4)
+    wrapper._load_request_handles[handle.rid] = handle
+
+    wrapper.release_request(handle, cancel_load=cancel_load)
+
+    assert backend.contexts == {}
+    assert not unlocked
+    if finish == "drain":
+        wrapper.start_layer_wise_loading()
+        assert wrapper.finish_loads() == []
+    else:
+        getattr(wrapper, finish)()
+    assert unlocked == []  # Request-private slots never acquire tree locks.
+    assert wrapper.private_load_indices == {}
+    assert wrapper._load_request_handles == {}
+    assert wrapper._request_handles == {}
+
+
+def test_successful_request_releases_linker_context():
+    released = []
+    cache = UnifiedRadixCache.__new__(UnifiedRadixCache)
+    cache.linker = SimpleNamespace(
+        release_request=lambda handle, **kwargs: released.append((handle, kwargs))
+    )
+    handle = CacheRequestHandle("rid", 2)
+
+    cache.finish(handle, CacheRequestOutcome.SUCCESS)
+
+    assert released == [(handle, {"cancel_load": False})]
+
+
+@pytest.mark.parametrize("finished", [False, True])
+@pytest.mark.parametrize("session_claims", [False, True])
+@pytest.mark.parametrize("checkpointed", [False, True])
+def test_normal_release_cleans_context_only_for_finished_request(
+    finished, session_claims, checkpointed
+):
+    backend = _ContextLinker()
+    wrapper = UnifiedCacheLinkerWrapper(_cache_for_wrapper(), backend)
+    handle = CacheRequestHandle("rid", 0)
+    wrapper._request_handles[handle.rid] = handle
+    backend.set_request_context(handle, None)
+    cache = UnifiedRadixCache.__new__(UnifiedRadixCache)
+    cache.cache_controller = None
+    cache.linker = wrapper
+    cache._components_tuple = ()
+    cache.request_mamba_only = False
+    cache.session = SimpleNamespace(try_cache_finished_req=lambda req: session_claims)
+    req = SimpleNamespace(
+        rid="rid", cache_request_handle=handle, finished=lambda: finished
+    )
+
+    assert cache.claim_kv_row(req) == session_claims
+    if not session_claims:
+        assert backend.contexts == {handle: None}
+        cache.on_release(req, checkpointed=checkpointed)
+    assert backend.contexts == ({} if finished else {handle: None})
+
+
 def test_failed_offload_rolls_back_split_fragments():
     linker = _FakeLinker()
     lock_params = object()
@@ -1990,6 +2365,7 @@ def test_check_hicache_events_commits_common_rank_results():
         take_completed_offloads=lambda count: [True] * count,
         commit_completed_offloads=committed.append,
         check_prefetch_events=lambda: None,
+        drain_storage_removals=lambda: None,
     )
 
     reduce_calls = 0
@@ -2080,7 +2456,13 @@ def test_linker_filters_unstored_swa_from_lookup(full_linker_component):
         best_match_node=0,
     )
     matched = wrapper.match(
-        RadixKey(array("q", [1, 2, 3, 4])), SimpleNamespace(rid="match"), result
+        RadixKey(array("q", [1, 2, 3, 4])),
+        SimpleNamespace(
+            rid="match",
+            cache_request_handle=CacheRequestHandle("match", 0),
+            kv_hints=None,
+        ),
+        result,
     )
     assert matched.host_hit_length == 4
     assert [c.args[0] for c in full.build_external_linker_transfer.call_args_list] == [
@@ -2236,6 +2618,33 @@ def test_linker_load_preserves_swa_boundaries(
     if not participates:
         swa.build_external_linker_transfer.assert_not_called()
         swa.update_external_linker_load.assert_not_called()
+
+
+class TestPublishingLinker(CustomTestCase):
+    def test_storage_events_follow_the_linker_and_detach_is_refused(self):
+        from sglang.srt.mem_cache.unified_cache.linker_attachment import (
+            LinkerAttachment,
+        )
+
+        enabled = UnifiedRadixCache.storage_kv_events_enabled.fget
+        cache = SimpleNamespace(linker=None, _hicache_publishes_kv_events=False)
+        self.assertFalse(enabled(cache))
+        cache.linker = SimpleNamespace(
+            cache_linker=SimpleNamespace(publishes_kv_events=True)
+        )
+        self.assertTrue(enabled(cache))
+        cache.linker.cache_linker.publishes_kv_events = False
+        self.assertFalse(enabled(cache))
+
+        cache = SimpleNamespace(storage_kv_events_enabled=True)
+        attachment = LinkerAttachment(
+            cache, build_linker=MagicMock(), publish_linker=MagicMock()
+        )
+        with get_context().override_server_args(model_path="dummy"):
+            ok, message = attachment.update(attach=False)
+        self.assertFalse(ok)
+        self.assertIn("publishes KV events", message)
+        attachment._publish_linker.assert_not_called()
 
 
 if __name__ == "__main__":

@@ -282,7 +282,7 @@ class Memory(msgspec.Struct):
         str,
         Arg(
             help="Storage backend for --enable-unified-cache-external-linker.",
-            choices=["mooncake", "mori", "dynamic"],
+            choices=["mooncake", "mori", "kvcr", "dynamic"],
         ),
     ] = "mooncake"
     unified_cache_external_linker_config: A[
@@ -303,7 +303,7 @@ class Memory(msgspec.Struct):
     ] = None
     enable_linker_mla_dedup: A[
         bool,
-        "Load replicated MLA KV on rank 0 and broadcast each layer with the Mooncake linker.",
+        "Read rank-replicated MLA KV once per TP group (Mooncake or KVCR linker).",
     ] = False
 
     # -------------------------------------------------------------------------
