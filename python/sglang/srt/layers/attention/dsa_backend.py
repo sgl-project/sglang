@@ -1914,6 +1914,34 @@ class DeepseekSparseAttnBackend(
                 device=self.device,
                 is_read=False,
             )
+            self._warm_chain_verify_tree(max_bs)
+
+    def _warm_chain_verify_tree(self, max_bs: int) -> None:
+        """Load the chain-tree kernel of every graph batch size before serving (a PD
+        decode role runs no warm-up requests; a module first loaded mid-serving stalls
+        a rank while its peers spin). Dtypes as the verify passes them."""
+        from sglang.kernels.ops.speculative.eagle import build_chain_tree
+        from sglang.srt.model_executor.runner.replay_prep_warmup import warm_replay_prep
+
+        steps = get_spec().speculative_num_steps or 0
+        if self._verify_mask is None or self.topk != 1 or steps + 1 != (
+            self.speculative_num_draft_tokens or 0
+        ):
+            return
+        for bs in range(1, max_bs + 1):
+            ones = torch.ones((bs,), dtype=torch.int64, device=self.device)
+            warm_replay_prep(
+                "chain verify tree",
+                bs,
+                lambda: build_chain_tree(
+                    ones,
+                    torch.zeros((bs, steps), dtype=torch.int64, device=self.device),
+                    ones,
+                    self._verify_mask.buffer,
+                    req_pool_indices=torch.zeros_like(ones),
+                    req_to_token=self.req_to_token,
+                ),
+            )
 
     @property
     def verify_mask(self) -> Optional[VerifyMask]:
