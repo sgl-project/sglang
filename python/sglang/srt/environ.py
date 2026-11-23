@@ -436,6 +436,9 @@ class Envs:
     # Above the idle expiry of common client pools (httpx 5 s, aiohttp 15 s) and load balancers
     # (AWS ALB 60 s), so the client closes an idle connection first; 75 s is nginx's default.
     SGLANG_TIMEOUT_KEEP_ALIVE = EnvInt(75)
+    # Bound /server_info's internal-state fan-out. The underlying query keeps
+    # running after a timeout and is reused by the next caller.
+    SGLANG_SERVER_INFO_TIMEOUT = EnvFloat(2.0)
     # Uvicorn multiprocess supervisor pings each worker on this interval; default 5s is
     # too short when many workers cold-start and load tokenizers in parallel.
     SGLANG_UVICORN_WORKER_HEALTHCHECK_TIMEOUT = EnvInt(10)
