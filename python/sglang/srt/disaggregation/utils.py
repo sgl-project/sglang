@@ -470,7 +470,6 @@ def answered_by_prefill(
 
 
 def has_sampling_handoff_row(req: Req) -> bool:
-    """Whether PD prefill and decode hand off a first-token sampling row."""
     return req.captures_sampling and req.sampling_params.max_new_tokens > 0
 
 

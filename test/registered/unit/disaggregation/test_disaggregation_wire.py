@@ -5384,7 +5384,6 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
                     length, mask, mask_logprobs, logprob = buffers.get_buf(0)[6:10]
                     self.assertEqual(length[0].item(), 3)
                     self.assertEqual(mask.tolist(), [7, 8, 9])
-                    # One logprob per mask id, and the sampled token's on its own.
                     self.assertEqual(mask_logprobs.tolist(), [-1.25, -1.5, -2.0])
                     self.assertEqual(logprob.tolist(), [-1.5] + [0.0] * 15)
                 else:
@@ -5398,29 +5397,15 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
         self.assertEqual(len(enabled_ptrs) - len(disabled_ptrs), 4)
         self.assertEqual(sum(enabled_sizes) - sum(disabled_sizes), (3 + 3) * 4 + 128)
 
-    def test_sampling_logprob_is_sent_without_a_mask(self):
-        """A captured request that returns sampling logprobs only still sends its
-        first token's logprob, with an empty mask."""
-        with envs.SGLANG_ENABLE_DISAGG_SAMPLING_MASK.override(True):
-            buffers = MetadataBuffers(
-                size=1,
-                hidden_size=2,
-                hidden_states_dtype=torch.float32,
-                max_sampling_mask_tokens=3,
-            )
-            buffers.set_buf(self._make_req(None, sampling_logprob=-0.5))
-            length, _, _, logprob = buffers.get_buf(0)[6:10]
-            self.assertEqual(length[0].item(), 0)
-            self.assertEqual(logprob[0].item(), -0.5)
-
     def test_sampling_mask_row_reaches_decode_unchanged(self):
         """The prefill worker's first-token row is the row the decode worker streams."""
-        for logprob, mask, mask_logprobs in (
-            (-1.5, [7, 8, 9], [-1.25, -1.5, -2.0]),
-            (-0.5, [], []),
+        for budget, logprob, mask, mask_logprobs in (
+            (8, -1.5, [7, 8, 9], [-1.25, -1.5, -2.0]),
+            (8, -0.5, [], []),
+            (0, -1.5, [7, 8], [-1.5, -2.0]),
         ):
             with (
-                self.subTest(mask=mask),
+                self.subTest(mask=mask, budget=budget),
                 envs.SGLANG_ENABLE_DISAGG_SAMPLING_MASK.override(True),
             ):
                 buffers = self._sampling_mask_buffers(max_sampling_mask_tokens=4)
@@ -5432,6 +5417,12 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
                         sampling_mask_logprobs=mask_logprobs,
                     )
                 )
+                if budget == 0:
+                    # Reuse a populated slot: decode must ignore the previous row.
+                    prefill_req = self._make_req(None, max_new_tokens=0)
+                    prefill_req.captures_sampling = True
+                    prefill_req.sampling_mask_rows = SamplingMaskRows()
+                    buffers.set_buf(prefill_req)
                 fields = dict.fromkeys(
                     f.name for f in dataclasses.fields(SchedulerBatchResultProcessor)
                 )
@@ -5460,7 +5451,7 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
                     _is_reasoning_over=True,
                     return_logprob=False,
                     captures_sampling=True,
-                    sampling_params=SimpleNamespace(max_new_tokens=8),
+                    sampling_params=SimpleNamespace(max_new_tokens=budget),
                     sampling_mask_rows=SamplingMaskRows(),
                     time_stats=SimpleNamespace(set_wait_queue_entry_time=lambda: None),
                 )
@@ -5475,68 +5466,14 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
 
                 self.assertEqual(req.output_ids, [101])
                 chunk = req.sampling_mask_rows.take()
+                if budget == 0:
+                    self.assertEqual(chunk.selected_logprobs.tolist(), [])
+                    self.assertEqual(chunk.lengths.tolist(), [])
+                    continue
                 self.assertEqual(
                     (chunk.selected_logprobs.tolist(), *chunk.support_rows()),
                     ([logprob], [mask], [mask_logprobs]),
                 )
-
-    def test_prefill_only_request_skips_sampling_handoff_row(self):
-        """A max_new_tokens=0 request has no sampled token, so set_buf must not
-        require a row and decode must not read stale bytes or queue a row."""
-        with envs.SGLANG_ENABLE_DISAGG_SAMPLING_MASK.override(True):
-            buffers = MetadataBuffers(
-                size=1,
-                hidden_size=2,
-                hidden_states_dtype=torch.float32,
-                max_sampling_mask_tokens=4,
-            )
-            # Populate slot 0 with a previous request's sampling data.
-            buffers.set_buf(
-                self._make_req(
-                    None,
-                    sampling_logprob=-1.5,
-                    sampling_mask=[7, 8],
-                    sampling_mask_logprobs=[-1.5, -2.0],
-                )
-            )
-            prefill_req = self._make_req(None, max_new_tokens=0)
-            prefill_req.captures_sampling = True
-            prefill_req.sampling_mask_rows = SamplingMaskRows()
-            buffers.set_buf(prefill_req)
-
-            fields = dict.fromkeys(
-                f.name for f in dataclasses.fields(SchedulerBatchResultProcessor)
-            )
-            fields["model_config"] = SimpleNamespace(self_opened_think_start_ids=None)
-            queue = DecodeTransferQueue.__new__(DecodeTransferQueue)
-            queue.scheduler = SimpleNamespace(
-                kv_checksum_computer=None,
-                batch_result_processor=SchedulerBatchResultProcessor(**fields),
-            )
-            queue.spec_algorithm = SimpleNamespace(is_none=lambda: True)
-            queue.metadata_buffers = buffers
-            decode_req = SimpleNamespace(
-                rid="r0",
-                bootstrap_host="127.0.0.1",
-                bootstrap_room=9,
-                output_ids=[],
-                require_reasoning=False,
-                return_logprob=False,
-                captures_sampling=True,
-                sampling_params=SimpleNamespace(max_new_tokens=0),
-                sampling_mask_rows=SamplingMaskRows(),
-                time_stats=SimpleNamespace(set_wait_queue_entry_time=lambda: None),
-            )
-            queue._commit_transfer_to_req(
-                DecodeRequest(
-                    req=decode_req,
-                    kv_receiver=SimpleNamespace(clear=lambda: None),
-                    metadata_buffer_index=0,
-                )
-            )
-            chunk = decode_req.sampling_mask_rows.take()
-            self.assertEqual(chunk.selected_logprobs.tolist(), [])
-            self.assertEqual(chunk.lengths.tolist(), [])
 
     def test_rebootstrap_commit_keeps_emitted_output(self):
         """A PD rebootstrap with output keeps its output ids and their sampling-mask
