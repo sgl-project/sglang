@@ -212,6 +212,70 @@ class TestSpecKVLayoutBootstrap(CustomTestCase):
         self.assertEqual(route(server)[0], 503)
 
 
+class TestDSparkAttentionTPAdmission(CustomTestCase):
+    """A DSpark decode admits a prefill with a different attention TP size when both
+    run CP 1 on an MLA pool (every attention-TP rank holds the whole target/draft KV
+    and state) or when the prefill's CP ranks make up the decode's TP size (MLA)."""
+
+    LAYOUT = {"block_size": 5}  # a published DSpark PD layout, the same on both
+
+    def admit(self, decode_tp, prefill_tp, *, decode_cp=1, prefill_cp=1, pool="mla"):
+        manager = decode_manager(None)
+        manager.dsv41_spec_layout = self.LAYOUT
+        manager.attn_tp_size, manager.attn_cp_size = decode_tp, decode_cp
+        manager.is_mla_backend = pool == "mla"
+        manager.is_hybrid_mla_backend = pool == "hybrid_mla"
+        manager.enable_all_cp_ranks_for_transfer = False
+        response = prefill_info(
+            None,
+            attn_tp_size=prefill_tp,
+            attn_cp_size=prefill_cp,
+            dsv41_spec_layout=self.LAYOUT,
+        )
+        with patch(
+            "sglang.srt.disaggregation.common.conn.requests.get", return_value=response
+        ):
+            admitted = manager.try_ensure_parallel_info("prefill:8998")
+        self.assertTrue(admitted)
+        return manager.prefill_info_table["prefill:8998"]
+
+    def test_cp1_mla_pools_admit_a_different_attention_tp(self):
+        # (decode TP, prefill TP, pool) -> (target TP ranks, decode ranks per prefill rank)
+        cases = {
+            (4, 2, "mla"): ([0], 2),
+            (2, 4, "mla"): ([0, 1], 1),
+            (4, 2, "hybrid_mla"): ([0], 2),
+            (4, 4, "mla"): ([0], 1),
+        }
+        for (decode_tp, prefill_tp, pool), (ranks, dst) in cases.items():
+            with self.subTest(decode_tp=decode_tp, prefill_tp=prefill_tp, pool=pool):
+                info = self.admit(decode_tp, prefill_tp, pool=pool)
+                self.assertEqual(info.target_tp_ranks, ranks)
+                self.assertEqual(info.required_dst_info_num, dst)
+
+    def test_prefill_cp_ranks_that_make_up_the_decode_tp_are_admitted(self):
+        info = self.admit(4, 2, prefill_cp=2)
+        self.assertEqual(info.target_cp_ranks, [0])
+
+    def test_other_layouts_with_a_different_attention_tp_are_refused(self):
+        cases = {
+            "non-MLA pool": dict(decode_tp=4, prefill_tp=2, pool="mha"),
+            "prefill CP ranks short of the decode TP": dict(
+                decode_tp=4, prefill_tp=1, prefill_cp=2
+            ),
+            "decode CP 2": dict(decode_tp=2, prefill_tp=4, decode_cp=2),
+        }
+        for name, case in cases.items():
+            with self.subTest(name):
+                with self.assertRaisesRegex(
+                    RuntimeError, "requires the same attention TP size"
+                ):
+                    self.admit(**case)
+
+    def test_the_same_attention_tp_needs_no_mla_pool(self):
+        self.assertEqual(self.admit(4, 4, pool="mha").target_tp_ranks, [0])
+
+
 class TestVersionNegotiation(CustomTestCase):
     def test_decode_picks_the_highest_common_version_pair(self):
         v0_v1 = {0: (0, 0), 1: (1, 2)}
