@@ -66,8 +66,8 @@ impl StickyPolicy {
     }
 
     /// Test constructor: injectable clock, no background sweeper.
-    #[cfg(test)]
-    fn with_clock(
+    #[cfg(any(test, feature = "offline"))]
+    pub(crate) fn with_clock(
         idle: Duration,
         fallback: Arc<dyn Policy>,
         clock: Arc<dyn crate::state::load_monitor::router_inflight_load::Clock>,
@@ -80,8 +80,8 @@ impl StickyPolicy {
         }
     }
 
-    #[cfg(test)]
-    fn sweep_expired(&self) -> usize {
+    #[cfg(any(test, feature = "offline"))]
+    pub(crate) fn sweep_expired(&self) -> usize {
         self.store.sweep_expired()
     }
 

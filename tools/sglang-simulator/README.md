@@ -152,6 +152,7 @@ export SGLANG_SIMULATOR_OUTPUT_MODE=OFFLINE
 export SIMULATOR_OUTPUT_DIR=/tmp/sglang-simulator-serving-001
 test ! -e "$SIMULATOR_OUTPUT_DIR"
 export SGLANG_SIMULATOR_OUTPUT_DIR="$SIMULATOR_OUTPUT_DIR"
+export SGLANG_ADMIN_API_KEY=<key>
 
 python3 -m sglang_simulator.simulation.sglang.launch_server \
   --model-path /absolute/path/to/model \
@@ -159,13 +160,14 @@ python3 -m sglang_simulator.simulation.sglang.launch_server \
   --port 30000
 ```
 
-In the benchmark terminal, export the same output directory before sending
+In the benchmark terminal, export the same output directory and admin key before sending
 timestamped traffic with the simulator-aware benchmark adapter:
 
 ```bash
 cd /path/to/sglang
 export SIMULATOR_OUTPUT_DIR=/tmp/sglang-simulator-serving-001
 export SGLANG_SIMULATOR_OUTPUT_DIR="$SIMULATOR_OUTPUT_DIR"
+export SGLANG_ADMIN_API_KEY=<key>
 
 python3 benchmark/simulator/bench_serving.py \
   --simulator-mode offline \
@@ -321,15 +323,20 @@ finally:
     runner.shutdown()
 ```
 
-For several instances, pass a list of `ServerArgs` per role, each prefill
-instance with its own `disaggregation_bootstrap_port`, and optionally a
-`PDRouter`. Like the SGLang PD router, it picks the prefill and the decode
-instance of each request independently, in arrival order. It runs the gateway's
-own policies (`round_robin`, the default, `random`, `cache_aware`,
-`power_of_two`, `manual`, `bucket` for prefill, `consistent_hashing` and
-`prefix_hash`) through `sglang_router`, which must be built from
-`sgl-model-gateway/bindings/python` in this tree. Keyword arguments are the
-router's policy flags, with `launch_router`'s defaults:
+多实例场景为每个角色传入 `ServerArgs` 列表，并可配置 `PDRouter`。
+路由直接复用当前 `sgl-router` 的 Rust 策略和 P/D 选择链，不启动代理服务。
+先安装同一 checkout 的可选 binding（需要 Rust 工具链）：
+
+```bash
+uv pip install ./sgl-router/bindings/python
+```
+
+Prefill 默认 `round_robin`，也支持 `random`、`power_of_two`、`load_based`、
+`session_aware`、`cache_aware`、`sticky`、`fused_score`、`score_policy`。
+Decode 独立配置，默认 `power_of_two`，另支持 `legacy_host_affinity`。
+关键字参数对应当前 router CLI 的下划线形式，并沿用其配置校验。
+旧 gateway 的 `manual`、`bucket`、`consistent_hashing`、`prefix_hash` 及
+`cache_threshold` 等旧参数会明确报错，不会静默切换为其他策略。
 
 ```python
 from benchmark.simulator.pd_bench_runner import PDRouter
@@ -339,21 +346,27 @@ runner = PDDisaggBenchmarkRunner(
                 disaggregation_transfer_backend="mooncake",
                 disaggregation_bootstrap_port=8998 + i) for i in range(2)],
     [ServerArgs(**common, disaggregation_mode="decode") for _ in range(2)],
-    router=PDRouter(prefill_policy="cache_aware", decode_policy="power_of_two",
-                    cache_threshold=0.3),
+    router=PDRouter(prefill_policy="round_robin", decode_policy="power_of_two"),
 )
 ```
 
-As in the gateway, a request counts against both its instances from routing
-until it completes, and `cache_aware`, `power_of_two` and `prefix_hash` read
-that count. Routing precedes the simulation, so completion times come from
-`PDRouter(end_times={rid: seconds})`, e.g. a measured run, or else the runner
-simulates the workload `routing_rounds` times (default 2), routing each round
-with the completion times of the round before. The router passes the prompt
-text when a policy needs it and, like the HTTP router, no tokens; `manual` and
-`consistent_hashing` read the routing key from `custom_params["headers"]`.
-Wall-clock parts of the policies, such as bucket boundary adjustment and cache
-tree eviction, do not follow the simulated clock.
+`end_times` 支持 `{rid: seconds}`，也支持
+`{rid: {"prefill": prefill_done, "decode": decode_done}}`，分角色释放负载。
+未提供完成时间时，runner 默认运行两轮（`routing_rounds=2`），用上一轮结果
+估计下一轮的 in-flight 请求数；这是离线迭代估计，不是实时路由反馈。
+`sticky` / `session_aware` 从 `custom_params["headers"]` 读取键，过期时间
+随工作负载的 `created_time` 推进，而不是随运行机器的墙钟推进。
+HTTP/gRPC 共用同一套选择语义；token IDs 由数据集显式提供。
+
+缓存感知路由必须在每个请求的 `custom_params["routing_prefix"]` 提供
+`{"query_blocks": N, "matches": {prefill_url: matched_prefix_blocks}}`。
+空 `matches` 表示已知冷缓存，缺失整个快照则报错；仿真不会凭空假设命中。
+`custom_params["routing_engine_loads"]` 可提供按 worker URL 索引的完整
+调度快照，字段与 `offline.rs::EngineLoad` 一致。未提供时使用上游原生的
+router-local 负载回退；提供却遗漏 worker 或必需字段时会失败。
+`fused_score` / `score_policy` 需要显式配置如 `fuse="load_based=1.0"`；
+`prefix_cache` 评分项依赖完整 KV 事件树，当前快照接口不支持，因而明确拒绝。
+此接口不模拟服务发现、健康探测、静态 bucket、DP rank 或网络代理。
 
 The run has two passes with a transfer step between them:
 
@@ -384,10 +397,9 @@ the waves were built from. Each request statistic also carries
 
 Requirements:
 
-- The prefill instance needs a real transfer backend because SGLang rejects
-  `fake` on a prefill server. With `mooncake`, the Mooncake transfer engine is
-  initialised at startup, so `mooncake-transfer-engine` must be installed, but
-  nothing is sent.
+- Prefill 的 ServerArgs 仍使用合法的生产后端名称，以保留上游参数校验。
+  simulator 启动入口仅在仿真进程中切换为无网络 manager/sender/receiver，
+  不初始化真实 Mooncake engine；CPU PD 仿真不需要安装 Mooncake 或 GPU 驱动。
 - The decode instance always uses the `fake` backend, so decode radix cache is
   unavailable and the whole prompt is transferred.
 

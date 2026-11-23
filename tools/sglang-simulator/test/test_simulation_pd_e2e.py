@@ -12,17 +12,13 @@ import sys
 from pathlib import Path
 
 import pytest
+
+# CI 中 binding 缺失必须直接失败，不能把整个模块标为 skip。
+from sgl_router_policy import PyRouter
 from sglang_simulator.dataset import GenericRequest, SimpleDataset
 from sglang_simulator.simulation.benchmark import BenchmarkConfig
 
-# A prefill server cannot run SGLang's fake backend, and the Mooncake backend
-# initialises its transfer engine at startup even though nothing is sent.
-pytest.importorskip("mooncake.engine")
-if not hasattr(pytest.importorskip("sglang_router.sglang_router_rs"), "PyPolicy"):
-    pytest.skip(
-        "routing needs sglang_router built from sgl-model-gateway",
-        allow_module_level=True,
-    )
+PyRouter()
 
 ASSETS = Path(__file__).parent / "assets"
 EXAMPLE_PROFILES = (
@@ -133,13 +129,19 @@ def _dataset(count: int) -> SimpleDataset:
 def test_pd_disagg_runs_every_instance(
     sim_config, tmp_path, num_prefill, num_decode, expected_waves
 ):
-    from benchmark.simulator.pd_bench_runner import PDDisaggBenchmarkRunner
+    from benchmark.simulator.pd_bench_runner import PDDisaggBenchmarkRunner, PDRouter
 
     count = len(expected_waves)
     runner = PDDisaggBenchmarkRunner(
         [_server_args("prefill", i) for i in range(num_prefill)],
         [_server_args("decode", i) for i in range(num_decode)],
         output_dir=str(tmp_path / "out"),
+        router=PDRouter(
+            decode_policy="legacy_host_affinity",
+            prefill_urls=[f"http://node-{i}:30000" for i in range(num_prefill)],
+            decode_urls=[f"http://node-{i}:30001" for i in range(num_decode)],
+        ),
+        routing_rounds=1,
     )
     try:
         dataset = _dataset(count)

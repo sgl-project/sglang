@@ -54,12 +54,82 @@ pub fn build_policy(
 ) -> Result<Arc<dyn Policy>> {
     validate_eligibility(model)?;
     let inner = build_kind(model.policy, model, &tree, &block_size_oracle)?;
+    with_filters(model, &tree, &block_size_oracle, inner)
+}
+
+/// 离线调用复用同一策略与约束，仅把会话过期时钟交给调用者。
+#[cfg(feature = "offline")]
+pub struct OfflinePolicy {
+    pub policy: Arc<dyn Policy>,
+    pub sweep: Box<dyn Fn() + Send + Sync>,
+    pub sweep_interval: Option<u64>,
+}
+
+#[cfg(feature = "offline")]
+pub fn build_offline_policy(
+    model: &ModelConfig,
+    tree: Arc<HashTree>,
+    oracle: Arc<BlockSizeOracle>,
+    clock: Arc<dyn crate::state::load_monitor::router_inflight_load::Clock>,
+) -> Result<OfflinePolicy> {
+    validate_eligibility(model)?;
+    let result = match model.policy {
+        PolicyKind::SessionAware => {
+            let config = model.affinity.clone().unwrap_or_default();
+            let interval = config.session_eviction_interval_secs;
+            let policy = Arc::new(SessionAwarePolicy::with_clock(config, clock));
+            let timer = Arc::clone(&policy);
+            OfflinePolicy {
+                policy,
+                sweep: Box::new(move || {
+                    timer.sweep_expired();
+                }),
+                sweep_interval: Some(interval),
+            }
+        }
+        PolicyKind::Sticky => {
+            let config = model.sticky.clone().unwrap_or_default();
+            let policy = Arc::new(StickyPolicy::with_clock(
+                Duration::from_secs(config.idle_secs),
+                build_sticky_fallback(config.fallback_policy),
+                clock,
+            ));
+            let timer = Arc::clone(&policy);
+            OfflinePolicy {
+                policy,
+                sweep: Box::new(move || {
+                    timer.sweep_expired();
+                }),
+                sweep_interval: Some(config.eviction_interval_secs),
+            }
+        }
+        _ => {
+            return Ok(OfflinePolicy {
+                policy: build_policy(model, tree, oracle)?,
+                sweep: Box::new(|| {}),
+                sweep_interval: None,
+            })
+        }
+    };
+    Ok(OfflinePolicy {
+        policy: with_filters(model, &tree, &oracle, result.policy)?,
+        sweep: result.sweep,
+        sweep_interval: result.sweep_interval,
+    })
+}
+
+fn with_filters(
+    model: &ModelConfig,
+    tree: &Arc<HashTree>,
+    block_size_oracle: &Arc<BlockSizeOracle>,
+    inner: Arc<dyn Policy>,
+) -> Result<Arc<dyn Policy>> {
     let Some(elig) = model.eligibility.as_ref().filter(|e| !e.filters.is_empty()) else {
         return Ok(inner);
     };
     let mut filters = Vec::with_capacity(elig.filters.len());
     for &kind in &elig.filters {
-        filters.push(build_filter(kind, model, &tree, &block_size_oracle));
+        filters.push(build_filter(kind, model, tree, block_size_oracle));
     }
     Ok(Arc::new(Pipeline::new(filters, inner)?))
 }
@@ -344,6 +414,7 @@ mod tests {
                 decode_policy: Default::default(),
                 dp_aware: false,
                 dp_rank_policy: Default::default(),
+                decode_dp_rank_policy: None,
                 bucket_config: None,
                 reorg_buckets: None,
                 reorg_admission: Default::default(),

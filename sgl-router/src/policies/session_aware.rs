@@ -35,8 +35,8 @@ impl SessionAwarePolicy {
         }
     }
 
-    #[cfg(test)]
-    fn with_clock(
+    #[cfg(any(test, feature = "offline"))]
+    pub(crate) fn with_clock(
         config: AffinityConfig,
         clock: Arc<dyn crate::state::load_monitor::router_inflight_load::Clock>,
     ) -> Self {
@@ -47,8 +47,8 @@ impl SessionAwarePolicy {
         }
     }
 
-    #[cfg(test)]
-    fn sweep_expired(&self) -> usize {
+    #[cfg(any(test, feature = "offline"))]
+    pub(crate) fn sweep_expired(&self) -> usize {
         self.store.sweep_expired()
     }
 

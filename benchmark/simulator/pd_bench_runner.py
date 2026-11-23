@@ -2,6 +2,8 @@
 
 import asyncio
 import heapq
+import json
+import math
 import random
 from dataclasses import asdict, replace
 from typing import Optional, Sequence, Union
@@ -31,93 +33,61 @@ DEFAULT_BOOTSTRAP_PORT = 30500
 _STAT_TIME_KEYS = ("created_time", "queue_start", "queue_end", "last_event_time")
 
 
-def _gateway():
+def _router_bindings():
     try:
-        from sglang_router import sglang_router_rs
+        import sgl_router_policy
     except ImportError as error:
         raise ImportError(
-            "PD routing runs the gateway's own policies and needs sglang_router, "
-            "built from sgl-model-gateway/bindings/python."
+            "PD routing requires sgl-router-policy built from "
+            "this checkout's sgl-router/bindings/python."
         ) from error
-    if not hasattr(sglang_router_rs, "PyPolicy"):
-        raise ImportError(
-            "The installed sglang_router has no PyPolicy; rebuild it from "
-            "sgl-model-gateway/bindings/python."
-        )
-    return sglang_router_rs
+    return sgl_router_policy
 
 
 class _InstancePool:
-    """One role's instances as the gateway sees them.
+    """由请求完成事件驱动的 router-local in-flight 计数。"""
 
-    The gateway counts a request against its instance from routing until the
-    response completes; that count is the load the policies read.
-    """
-
-    def __init__(self, policy, urls: list, worker_type: str):
-        self.policy = policy
+    def __init__(self, urls: list[str]):
         self.urls = urls
-        self.worker_type = worker_type
         self._loads = [0] * len(urls)
         self._inflight = []
-        # The gateway seeds bucket boundaries from the prefill pool only.
-        if worker_type == "prefill" or policy.name() != "bucket":
-            policy.init_workers(self._workers())
 
-    def _workers(self) -> list:
-        worker_info = _gateway().PyWorkerInfo
-        return [
-            worker_info(url, load=load, worker_type=self.worker_type)
-            for url, load in zip(self.urls, self._loads)
-        ]
-
-    def route(self, arrival: float, end: Optional[float], **request) -> int:
+    def snapshot(self, arrival: float) -> list[tuple[str, int]]:
         while self._inflight and self._inflight[0][0] <= arrival:
             self._loads[heapq.heappop(self._inflight)[1]] -= 1
-        index = self.policy.select_worker(self._workers(), **request)
-        if index is None:
-            raise RuntimeError(
-                f"Policy {self.policy.name()} selected no {self.worker_type} instance"
-            )
-        if end is not None and end > arrival:
-            self._loads[index] += 1
-            heapq.heappush(self._inflight, (end, index))
-        return index
+        return list(zip(self.urls, self._loads))
+
+    def dispatched(self, index: int, arrival: float, end: Optional[float]):
+        if end is not None:
+            if not math.isfinite(end):
+                raise ValueError("Request completion time must be finite")
+            if end > arrival:
+                self._loads[index] += 1
+                heapq.heappush(self._inflight, (end, index))
 
 
 class PDRouter:
-    """Pick a prefill and a decode instance for each request in arrival order.
+    """按到达时间复用 sgl-router 的 Prefill 与 Decode 选择链。
 
-    The policies are the gateway's own, run through ``sglang_router_rs.PyPolicy``;
-    ``policy_args`` are the router's policy flags (``cache_threshold``,
-    ``balance_abs_threshold``, ``assignment_mode``, ...), defaulting as
-    ``launch_router`` does. ``decode_policy`` defaults to ``prefill_policy``, as
-    the gateway falls back to its main policy.
-
-    ``connection`` follows the gateway's two PD routers. Over ``http``, prefill
-    and decode each have their own policy instance and see the prompt text only
-    when a policy asks for it, never tokens. Over ``grpc``, one policy instance
-    picks both and sees text and tokens; ``prefix_hash`` hashes tokens, so it
-    selects nothing over ``http``.
-
-    ``cache_aware``, ``power_of_two`` and ``prefix_hash`` read how many requests
-    are in flight on each instance, which needs each request's completion time.
-    Pass ``end_times`` (rid -> completion time on the workload's clock), e.g.
-    from a measured run; without them the benchmark runner takes them from a
-    previous simulation round. ``prefill_urls`` and ``decode_urls`` name the
-    instances; consistent hashing places instances on its ring by URL.
+    策略参数使用当前 CLI 名称的下划线形式；旧 gateway 参数不再支持。
+    Decode 默认 power_of_two，也可使用 legacy_host_affinity。HTTP/gRPC
+    使用相同的策略语义，实例均以 HTTP URL 标识，token IDs 由数据集提供。
+    end_times 可为 rid -> 完成时间，或 rid -> {prefill, decode} 分角色时间。
+    未提供时间时，benchmark 使用上一轮仿真的完成事件估计 in-flight 负载。
     """
 
     POLICIES = (
         "round_robin",
         "random",
-        "cache_aware",
         "power_of_two",
-        "manual",
-        "bucket",
-        "consistent_hashing",
-        "prefix_hash",
+        "load_based",
+        "session_aware",
+        "cache_aware",
+        "sticky",
+        "fused_score",
+        "score_policy",
     )
+    DECODE_POLICIES = ("power_of_two", "legacy_host_affinity")
 
     def __init__(
         self,
@@ -129,46 +99,57 @@ class PDRouter:
         connection: str = "http",
         **policy_args,
     ):
-        decode_policy = decode_policy or prefill_policy
+        decode_policy = decode_policy or "power_of_two"
         if connection not in ("http", "grpc"):
             raise ValueError(f"Unknown connection {connection!r}: http or grpc")
-        if connection == "grpc" and decode_policy != prefill_policy:
-            raise ValueError("The gRPC PD router picks both roles with one policy.")
-        if decode_policy == "bucket":
-            raise ValueError("The gateway supports the bucket policy for prefill only.")
+        if prefill_policy not in self.POLICIES:
+            raise ValueError(
+                f"Unsupported sgl-router prefill policy: {prefill_policy}; old gateway policies must be migrated"
+            )
+        if decode_policy not in self.DECODE_POLICIES:
+            raise ValueError(
+                f"Unsupported sgl-router decode policy: {decode_policy}; expected {self.DECODE_POLICIES}"
+            )
         self.prefill_policy = prefill_policy
         self.decode_policy = decode_policy
         self.connection = connection
         self.end_times = end_times
-        self.prefill_urls = list(prefill_urls) if prefill_urls else None
-        self.decode_urls = list(decode_urls) if decode_urls else None
+        self.prefill_urls = list(prefill_urls) if prefill_urls is not None else None
+        self.decode_urls = list(decode_urls) if decode_urls is not None else None
         self.policy_args = policy_args
-        # A bad policy name or argument fails here, before the engines start.
-        for policy in {prefill_policy, decode_policy}:
-            _gateway().PyPolicy(policy, **policy_args)
+        self._args = []
+        for name, value in policy_args.items():
+            flag = "--" + name.replace("_", "-")
+            if isinstance(value, bool):
+                if value:
+                    self._args.append(flag)
+                else:
+                    raise ValueError(f"Omit {name} instead of passing False")
+            elif isinstance(value, (list, tuple)):
+                self._args.extend((flag, ",".join(map(str, value))))
+            else:
+                self._args.extend((flag, str(value)))
+        self._new_router()
+
+    def _new_router(self):
+        return _router_bindings().PyRouter(
+            self.prefill_policy, self.decode_policy, self._args
+        )
 
     @property
     def load_aware(self) -> bool:
-        def reads_load(policy):
-            return policy in ("cache_aware", "power_of_two", "prefix_hash") or (
-                policy == "manual"
-                and self.policy_args.get("assignment_mode") == "min_load"
-            )
+        # 新版两种 Decode 策略均读取负载，不能仅检查 Prefill 策略。
+        return True
 
-        return reads_load(self.prefill_policy) or reads_load(self.decode_policy)
-
-    def _pool(self, policy, urls, count: int, worker_type: str) -> _InstancePool:
-        urls = urls or [
-            f"{self.connection}://{worker_type}-{index}" for index in range(count)
-        ]
+    @staticmethod
+    def _pool(urls, count: int, worker_type: str) -> _InstancePool:
+        if count < 1:
+            raise ValueError("PD routing requires at least one instance per role")
+        if urls is None:
+            urls = [f"http://{worker_type}-{index}:30000" for index in range(count)]
         if len(urls) != count:
             raise ValueError(f"{len(urls)} {worker_type} URLs for {count} instances")
-        if policy.name() == "power_of_two" and count < 2:
-            raise ValueError(
-                f"Power-of-two policy for {worker_type} requires at least 2 "
-                f"{worker_type} workers"
-            )
-        return _InstancePool(policy, urls, worker_type)
+        return _InstancePool(urls)
 
     def assign(
         self,
@@ -177,44 +158,37 @@ class PDRouter:
         num_decode: int,
         end_times: Optional[dict] = None,
     ) -> list[tuple[int, int]]:
-        """(prefill index, decode index) for each request, in arrival order.
-
-        Each call starts from a freshly launched router. A request without an
-        entry in ``end_times`` adds no load.
-        """
-        policy = _gateway().PyPolicy
-        prefill_policy = policy(self.prefill_policy, **self.policy_args)
-        decode_policy = (
-            prefill_policy
-            if self.connection == "grpc"
-            else policy(self.decode_policy, **self.policy_args)
-        )
-        prefill = self._pool(prefill_policy, self.prefill_urls, num_prefill, "prefill")
-        decode = self._pool(decode_policy, self.decode_urls, num_decode, "decode")
-        ring_urls = prefill.urls + decode.urls
-        grpc = self.connection == "grpc"
-        send_text = grpc or any(
-            pool.policy.needs_request_text() for pool in (prefill, decode)
-        )
+        """每次调用重置策略状态，但请求间保留负载与会话状态。"""
+        router = self._new_router()
+        prefill = self._pool(self.prefill_urls, num_prefill, "prefill")
+        decode = self._pool(self.decode_urls, num_decode, "decode")
+        end_times = self.end_times if end_times is None else end_times
         end_times = end_times or {}
         pairs = []
         for req in requests:
-            arrival = req.custom_params.get("created_time", 0)
+            arrival = float(req.custom_params.get("created_time", 0))
             end = end_times.get(req.extra_args.get("rid"))
-            request = dict(
-                request_text=req.prompt
-                if send_text and isinstance(req.prompt, str)
-                else None,
-                tokens=list(req.token_ids) if grpc and req.token_ids else None,
-                headers=req.custom_params.get("headers"),
-                ring_urls=ring_urls,
+            request = {
+                "created_time": arrival,
+                "input_length": req.input_length,
+                "output_length": req.output_length,
+                "tokens": list(req.token_ids) if req.token_ids is not None else None,
+                "headers": req.custom_params.get("headers") or {},
+                "prefix": req.custom_params.get("routing_prefix"),
+                "engine_loads": req.custom_params.get("routing_engine_loads"),
+            }
+            p, d = router.route(
+                prefill.snapshot(arrival),
+                decode.snapshot(arrival),
+                json.dumps(request, allow_nan=False),
             )
-            pairs.append(
-                (
-                    prefill.route(arrival, end, **request),
-                    decode.route(arrival, end, **request),
-                )
+            prefill.dispatched(
+                p, arrival, end.get("prefill") if isinstance(end, dict) else end
             )
+            decode.dispatched(
+                d, arrival, end.get("decode") if isinstance(end, dict) else end
+            )
+            pairs.append((p, d))
         return pairs
 
 
@@ -245,6 +219,7 @@ class PDDisaggBenchmarkRunner(BaseBenchmarkRunner):
     ):
         if routing_rounds < 1:
             raise ValueError("routing_rounds must be >= 1")
+        self.router = router or PDRouter()
         base_dir = output_dir or SGLANG_SIMULATOR_OUTPUT_DIR
         # Separate directories: every instance writes its own request.jsonl.
         self.prefill_runners = [
@@ -255,7 +230,6 @@ class PDDisaggBenchmarkRunner(BaseBenchmarkRunner):
             SGLangBenchmarkRunner(args, output_dir=f"{base_dir}/decode_{index}")
             for index, args in enumerate(_as_list(decode_server_args))
         ]
-        self.router = router or PDRouter()
         self.routing_rounds = routing_rounds
         self._rng = random.Random(seed)
         self.routes = {}
@@ -462,7 +436,12 @@ class PDDisaggBenchmarkRunner(BaseBenchmarkRunner):
         for round_index in range(rounds):
             if round_index:
                 end_times = {
-                    stat.rid: stat.last_event_time for stat in self.request_stats
+                    rid: {
+                        "prefill": stat["last_event_time"],
+                        "decode": self.decode_stats[rid]["last_event_time"],
+                    }
+                    for rid, stat in self.prefill_stats.items()
+                    if rid in self.decode_stats
                 }
                 for req, arrival in zip(dataset, arrivals):
                     req.custom_params["created_time"] = arrival

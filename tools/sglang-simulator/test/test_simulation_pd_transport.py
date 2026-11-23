@@ -1,0 +1,144 @@
+"""传输适配层单测；真实调度路径由 PD E2E 单独验证。"""
+
+import sys
+from types import ModuleType, SimpleNamespace
+
+import pytest
+from sglang_simulator.simulation.sglang import disaggregation
+
+
+def module(monkeypatch, name, **attrs):
+    result = ModuleType(name)
+    result.__dict__.update(attrs)
+    monkeypatch.setitem(sys.modules, name, result)
+    return result
+
+
+@pytest.fixture
+def transport_modules(monkeypatch):
+    calls = []
+    classes = SimpleNamespace(
+        BOOTSTRAP_SERVER="bootstrap",
+        MANAGER="manager",
+        SENDER="sender",
+        RECEIVER="receiver",
+        KVARGS="args",
+    )
+
+    def get_kv_class(backend, kind):
+        calls.append((backend, kind))
+        return backend, kind
+
+    def init_engine(*, gpu_id):
+        calls.append(("engine", gpu_id))
+
+    mode = SimpleNamespace(disaggregation_mode="prefill")
+    module(monkeypatch, "sglang")
+    module(monkeypatch, "sglang.srt")
+    module(monkeypatch, "sglang.srt.distributed")
+    utils = module(
+        monkeypatch,
+        "sglang.srt.disaggregation.utils",
+        get_kv_class=get_kv_class,
+        KVClassType=classes,
+        TransferBackend=SimpleNamespace(FAKE="fake"),
+    )
+    module(monkeypatch, "sglang.srt.disaggregation", utils=utils)
+    engine = module(
+        monkeypatch,
+        "sglang.srt.distributed.device_communicators.mooncake_transfer_engine",
+        maybe_init_shared_mooncake_transfer_engine=init_engine,
+    )
+    module(
+        monkeypatch,
+        "sglang.srt.distributed.device_communicators",
+        mooncake_transfer_engine=engine,
+    )
+    module(monkeypatch, "sglang.srt.runtime_context", get_disagg=lambda: mode)
+    monkeypatch.setattr(disaggregation, "_TRANSPORT_HOOKS_INSTALLED", False)
+    return utils, engine, mode, calls, get_kv_class, init_engine
+
+
+def test_inactive_hooks_preserve_production_functions(transport_modules):
+    utils, engine, _, _, original, init = transport_modules
+    assert utils.get_kv_class is original
+    assert engine.maybe_init_shared_mooncake_transfer_engine is init
+
+
+def test_simulator_uses_fake_classes_without_engine(transport_modules):
+    utils, engine, mode, calls, _, _ = transport_modules
+    disaggregation.install_transport_hooks()
+    disaggregation.install_transport_hooks()
+    for kind in ("args", "manager", "sender", "receiver"):
+        assert utils.get_kv_class("mooncake", kind) == ("fake", kind)
+    bootstrap = utils.get_kv_class("mooncake", "bootstrap")(host="localhost", port=0)
+    bootstrap.shutdown()
+    for role in ("prefill", "decode"):
+        mode.disaggregation_mode = role
+        engine.maybe_init_shared_mooncake_transfer_engine(gpu_id=0)
+    assert all(call[0] == "fake" for call in calls)
+    mode.disaggregation_mode = "null"
+    engine.maybe_init_shared_mooncake_transfer_engine(gpu_id=0)
+    assert calls[-1] == ("engine", 0)
+
+
+@pytest.mark.parametrize("method", ["_poll_with_metadata_gate", "_poll_with_staging"])
+def test_transfer_gate_handles_req_list_without_extend(monkeypatch, method):
+    polls = SimpleNamespace(Success=1, Transferring=2, Failed=0)
+    module(monkeypatch, "sglang.srt.disaggregation.base.conn", KVPoll=polls)
+    clock = [0.0]
+    pending = {}
+    state = disaggregation.StateManager
+    monkeypatch.setattr(state, "get_global_clock", lambda: clock[0])
+    monkeypatch.setattr(state, "get_pending_transfer_completion", pending.get)
+    monkeypatch.setattr(state, "set_pending_transfer_completion", pending.__setitem__)
+    monkeypatch.setattr(
+        state, "clear_pending_transfer_completion", lambda rid: pending.pop(rid, None)
+    )
+
+    class Queue:
+        def _poll_with_metadata_gate(self):
+            return [polls.Success]
+
+        def _poll_with_staging(self):
+            return [polls.Success]
+
+    req = SimpleNamespace(
+        rid="r",
+        sampling_params=SimpleNamespace(
+            custom_params={"simulation": {"created_time": 0, "kv_xfer_visible_s": 5}}
+        ),
+    )
+    disaggregation.C_DecodeTransferQueueHook.hook(Queue)
+    queue = Queue()
+    queue.queue = SimpleNamespace(items=lambda: [SimpleNamespace(req=req)])
+    assert getattr(queue, method)() == [polls.Transferring]
+    assert pending == {"r": 5}
+    clock[0] = 4
+    assert getattr(queue, method)() == [polls.Transferring]
+    clock[0] = 5
+    assert getattr(queue, method)() == [polls.Success]
+    assert pending == {}
+
+
+@pytest.mark.parametrize("raises", [False, True])
+def test_sender_hook_restores_request_host(monkeypatch, raises):
+    module(monkeypatch, "sglang.srt.disaggregation.utils", FAKE_BOOTSTRAP_HOST="fake")
+
+    class Queue:
+        def create_sender(self, req):
+            assert req.bootstrap_host == "fake"
+            if raises:
+                raise RuntimeError("sender failed")
+            req.disagg_kv_sender = SimpleNamespace(waiting_timeout=60)
+            return None
+
+    disaggregation.C_PrefillBootstrapQueueHook.hook(Queue)
+    req = SimpleNamespace(bootstrap_host="original", disagg_kv_sender=None)
+    if raises:
+        with pytest.raises(RuntimeError, match="sender failed"):
+            Queue().create_sender(req)
+    else:
+        assert Queue().create_sender(req) is None
+        assert req.disagg_kv_sender.waiting_timeout == float("inf")
+    assert req.bootstrap_host == "original"

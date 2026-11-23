@@ -57,6 +57,7 @@ def install_simulator_hooks() -> None:
             mem_pool_host.C_GenericHostKVCacheSubclassHook,
         ]
     )
+    disaggregation.install_transport_hooks()
     _HOOKS_INSTALLED = True
 
 

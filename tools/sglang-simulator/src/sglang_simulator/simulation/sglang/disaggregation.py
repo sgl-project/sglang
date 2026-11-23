@@ -10,6 +10,50 @@ from sglang_simulator.hook import BaseHook
 from sglang_simulator.simulation.manager.state import StateManager
 
 
+class _SimulationBootstrapServer:
+    """仿真进程保留 bootstrap 生命周期接口，但不绑定端口。"""
+
+    def __init__(self, **kwargs):
+        pass
+
+    def shutdown(self):
+        pass
+
+
+_TRANSPORT_HOOKS_INSTALLED = False
+
+
+def install_transport_hooks():
+    """仅由 simulator 启动入口调用，必须早于调度器导入。"""
+    global _TRANSPORT_HOOKS_INSTALLED
+    if _TRANSPORT_HOOKS_INSTALLED:
+        return
+
+    from sglang.srt.disaggregation import utils
+    from sglang.srt.distributed.device_communicators import mooncake_transfer_engine
+
+    original_get_kv_class = utils.get_kv_class
+    original_init = mooncake_transfer_engine.maybe_init_shared_mooncake_transfer_engine
+
+    def simulated_kv_class(transfer_backend, class_type):
+        if class_type == utils.KVClassType.BOOTSTRAP_SERVER:
+            return _SimulationBootstrapServer
+        return original_get_kv_class(utils.TransferBackend.FAKE, class_type)
+
+    def maybe_init_engine(*, gpu_id):
+        from sglang.srt.runtime_context import get_disagg
+
+        if get_disagg().disaggregation_mode in ("prefill", "decode"):
+            return
+        return original_init(gpu_id=gpu_id)
+
+    utils.get_kv_class = simulated_kv_class
+    mooncake_transfer_engine.maybe_init_shared_mooncake_transfer_engine = (
+        maybe_init_engine
+    )
+    _TRANSPORT_HOOKS_INSTALLED = True
+
+
 class C_PrefillBootstrapQueueHook(BaseHook):
     """Select FakeKVSender on a prefill instance."""
 
@@ -31,7 +75,7 @@ class C_PrefillBootstrapQueueHook(BaseHook):
                 created = original_create_sender(self, req, *args, **kwargs)
             finally:
                 req.bootstrap_host = original_host
-            if created and req.disagg_kv_sender is not None:
+            if req.disagg_kv_sender is not None:
                 # Simulated queueing is not paced by the fake sender's wall clock.
                 req.disagg_kv_sender.waiting_timeout = float("inf")
             return created
@@ -69,22 +113,8 @@ class C_DecodeTransferQueueHook(BaseHook):
 
     @classmethod
     def hook(cls, target) -> None:
-        original_extend = target.extend
         original_poll_with_metadata_gate = target._poll_with_metadata_gate
         original_poll_with_staging = target._poll_with_staging
-
-        def wrapped_extend(self, decode_reqs):
-            now = StateManager.get_global_clock()
-            for decode_req in decode_reqs:
-                custom_params = decode_req.req.sampling_params.custom_params or {}
-                simulation = custom_params.get("simulation") or {}
-                done = float(simulation.get("created_time", now)) + float(
-                    simulation.get("kv_xfer_visible_s", 0.0)
-                )
-                StateManager.set_pending_transfer_completion(
-                    decode_req.req.rid, max(now, done)
-                )
-            return original_extend(self, decode_reqs)
 
         def _gate_polls(polls, decode_reqs):
             from sglang.srt.disaggregation.base.conn import KVPoll
@@ -93,6 +123,16 @@ class C_DecodeTransferQueueHook(BaseHook):
             for index, (poll, decode_req) in enumerate(zip(polls, decode_reqs)):
                 rid = decode_req.req.rid
                 done = StateManager.get_pending_transfer_completion(rid)
+                if done is None:
+                    # 新版 ReqList 直接 move 入队；首次轮询登记绝对完成时间。
+                    custom = decode_req.req.sampling_params.custom_params or {}
+                    simulation = custom.get("simulation") or {}
+                    done = max(
+                        now,
+                        float(simulation.get("created_time", now))
+                        + float(simulation.get("kv_xfer_visible_s", 0.0)),
+                    )
+                    StateManager.set_pending_transfer_completion(rid, done)
                 if poll == KVPoll.Success and done is not None and now < done:
                     polls[index] = KVPoll.Transferring
                 elif poll in (KVPoll.Success, KVPoll.Failed):
@@ -111,6 +151,5 @@ class C_DecodeTransferQueueHook(BaseHook):
                 original_poll_with_staging(self), list(self.queue.items())
             )
 
-        target.extend = wrapped_extend
         target._poll_with_metadata_gate = wrapped_poll_with_metadata_gate
         target._poll_with_staging = wrapped_poll_with_staging
