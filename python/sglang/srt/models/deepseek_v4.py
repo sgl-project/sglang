@@ -258,6 +258,8 @@ class MhcOps(NamedTuple):
     mhc_pre: Optional[Callable[..., Any]]
     mhc_post: Optional[Callable[..., Any]]
     fused_hc_head: Optional[Callable[..., Any]]
+    mhc_pre_delayed: Optional[Callable[..., Any]]
+    mhc_fused_post_pre_delayed: Optional[Callable[..., Any]]
 
 
 @functools.cache
@@ -273,10 +275,12 @@ def get_mhc_ops() -> MhcOps:
     if _is_xpu:
         from sgl_kernel import (
             fused_hc_head,
-            hc_post,
             hc_split_sinkhorn,
             mhc_fused_post_pre,
+            mhc_fused_post_pre_delayed,
+            mhc_post,
             mhc_pre,
+            mhc_pre_delayed,
         )
 
         return MhcOps(
@@ -284,8 +288,10 @@ def get_mhc_ops() -> MhcOps:
             mhc_fused_post_pre=mhc_fused_post_pre,
             npu_hc_pre=None,
             mhc_pre=mhc_pre,
-            mhc_post=hc_post,
+            mhc_post=mhc_post,
             fused_hc_head=fused_hc_head,
+            mhc_pre_delayed=mhc_pre_delayed,
+            mhc_fused_post_pre_delayed=mhc_fused_post_pre_delayed,
         )
 
     from sglang.kernels.ops.layernorm.mhc import (
@@ -301,6 +307,8 @@ def get_mhc_ops() -> MhcOps:
         mhc_pre=None,
         mhc_post=None,
         fused_hc_head=None,
+        mhc_pre_delayed=None,
+        mhc_fused_post_pre_delayed=None,
     )
 
 

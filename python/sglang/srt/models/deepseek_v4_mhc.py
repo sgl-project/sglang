@@ -525,6 +525,17 @@ def fork_stats_stream(stats_stream: Optional[torch.cuda.Stream]) -> None:
         stats_stream.wait_stream(torch.cuda.current_stream())
 
 
+def _xpu_delayed_mhc_ops(cfg: HcConfig):
+    if not (_is_xpu and cfg.pre_from_prev):
+        return None
+    from sglang.srt.models.deepseek_v4 import get_mhc_ops
+
+    ops = get_mhc_ops()
+    if ops.mhc_pre_delayed is None:
+        return None
+    return ops
+
+
 def combine(
     hc: HcSubLayer,
     state: HcState,
@@ -539,6 +550,27 @@ def combine(
         return shortcut.rows
     if isinstance(shortcut, HcNormed):
         return shortcut.rows
+    delayed_ops = _xpu_delayed_mhc_ops(hc.cfg)
+    if delayed_ops is not None and state.stats is None and state.residual.shape[0] > 0:
+        delayed_result = delayed_ops.mhc_pre_delayed(
+            residual=state.residual,
+            fn=hc.fn,
+            hc_scale=hc.scale,
+            hc_base=hc.base,
+            rms_eps=hc.cfg.rms_eps,
+            hc_pre_eps=hc.cfg.eps,
+            hc_sinkhorn_eps=hc.cfg.eps,
+            hc_post_mult_value=MHC_POST_MULT_VALUE,
+            sinkhorn_repeat=hc.cfg.sinkhorn_iters,
+            pre_mix=state.pre,
+            norm_weight=hc.norm.weight.data,
+            norm_eps=hc.norm.variance_epsilon,
+        )
+        if delayed_result is not None:
+            post_mix, comb_mix, layer_input, next_pre_mix = delayed_result
+            state.stats = (next_pre_mix, post_mix, comb_mix)
+            state.input = HcNormed(layer_input)
+            return layer_input
     return _combine(hc, state, quantized)
 
 
@@ -860,6 +892,41 @@ def _post_fusion(
     combine computes itself."""
     cfg = hc.cfg
     pre, post_mix, comb = coefficients
+    delayed_ops = _xpu_delayed_mhc_ops(cfg)
+    if (
+        delayed_ops is not None
+        and delayed_ops.mhc_fused_post_pre_delayed is not None
+        and next is not None
+        and next.norm_fusable
+        and next.hc is not None
+        and y.shape[0] > 0
+    ):
+        next_hc = next.hc
+        delayed_result = delayed_ops.mhc_fused_post_pre_delayed(
+            x=y,
+            residual=residual,
+            post_layer_mix=post_mix,
+            comb_res_mix=comb,
+            fn=next_hc.fn,
+            hc_scale=next_hc.scale,
+            hc_base=next_hc.base,
+            rms_eps=next_hc.cfg.rms_eps,
+            hc_pre_eps=next_hc.cfg.eps,
+            hc_sinkhorn_eps=next_hc.cfg.eps,
+            hc_post_mult_value=MHC_POST_MULT_VALUE,
+            sinkhorn_repeat=next_hc.cfg.sinkhorn_iters,
+            pre_mix=pre,
+            norm_weight=next.norm.weight.data,
+            norm_eps=next.norm.variance_epsilon,
+        )
+        if delayed_result is not None:
+            residual_cur, next_post, next_comb, layer_input, next_pre = delayed_result
+            return HcState(
+                residual_cur,
+                next_pre,
+                HcNormed(layer_input),
+                (next_pre, next_post, next_comb),
+            )
     if (
         next is not None
         and next.norm_fusable
