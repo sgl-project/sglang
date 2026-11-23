@@ -43,6 +43,13 @@ class TestMode(CustomTestCase):
             with self.assertRaises(ValueError):
                 m.nextn_moe_fp8_mode()
 
+    def test_defer_finalize_default_off(self):
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertFalse(m.defer_finalize_requested())
+        for v, want in (("0", False), ("", False), ("1", True), ("on", True)):
+            with mock.patch.dict(os.environ, {m.DEFER_ENV: v}):
+                self.assertEqual(m.defer_finalize_requested(), want, v)
+
 
 class TestBlockFp8(CustomTestCase):
     def test_scales_and_error(self):

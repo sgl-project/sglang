@@ -33,6 +33,9 @@ from torch.nn.parameter import Parameter
 logger = logging.getLogger(__name__)
 
 ENV = "SGLANG_NEXTN_MOE_FP8"
+# The draft MoE's finalize + shared-expert add as SGLang's deferred finalize (one fused kernel
+# or the next fused collective) instead of the TRT-LLM finalize and a separate add.
+DEFER_ENV = "SGLANG_NEXTN_MOE_DEFER_FINALIZE"
 FP8_MAX = 448.0
 BLOCK = 128
 MX_BLOCK = 32
@@ -54,8 +57,13 @@ def nextn_moe_fp8_mode() -> Optional[str]:
     raise ValueError(f"{ENV}={v!r}: expected block, mxfp8 or unset")
 
 
-def unsupported_reason(experts: Module) -> Optional[str]:
-    """Why ``experts`` (a FusedMoE) cannot take the FP8 copy, or None."""
+def defer_finalize_requested() -> bool:
+    return os.environ.get(DEFER_ENV, "").strip().lower() in ("1", "on", "true")
+
+
+def unsupported_reason(experts: Module, dtype_check: bool = True) -> Optional[str]:
+    """Why ``experts`` (a FusedMoE) cannot take the FP8 copy (or, without ``dtype_check``,
+    the deferred finalize), or None."""
     from sglang.srt.layers.quantization.unquant import UnquantizedFusedMoEMethod
 
     qm = getattr(experts, "quant_method", None)
@@ -76,6 +84,8 @@ def unsupported_reason(experts: Module) -> Optional[str]:
         return "fused shared experts are not served"
     if cfg.routing_method_type is None:
         return "no routing method type"
+    if not dtype_check:
+        return None
     if experts.w13_weight.dtype != torch.bfloat16:
         return f"expert weights are {experts.w13_weight.dtype}, not bfloat16"
     hidden, inter = experts.hidden_size, experts.intermediate_size_per_partition

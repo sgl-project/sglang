@@ -58,14 +58,26 @@ _is_npu = is_npu()
 
 def _request_nextn_moe_fp8(decoder: nn.Module) -> None:
     """SGLANG_NEXTN_MOE_FP8 (default off): ask the draft layer's BF16 routed experts for an
-    FP8 copy, built at process_weights_after_loading (layers/moe/nextn_moe_fp8.py)."""
+    FP8 copy, built at process_weights_after_loading (layers/moe/nextn_moe_fp8.py).
+    SGLANG_NEXTN_MOE_DEFER_FINALIZE (default off): their finalize as the deferred finalize."""
     from sglang.srt.layers.moe import nextn_moe_fp8
 
     mode = nextn_moe_fp8.nextn_moe_fp8_mode()
     experts = getattr(getattr(decoder, "mlp", None), "experts", None)
-    if mode is None or experts is None:
+    if experts is None:
         return
-    setattr(experts, nextn_moe_fp8.REQUEST_ATTR, mode)
+    if mode is not None:
+        setattr(experts, nextn_moe_fp8.REQUEST_ATTR, mode)
+    if nextn_moe_fp8.defer_finalize_requested():
+        why = nextn_moe_fp8.unsupported_reason(experts, dtype_check=False)
+        if why:
+            logger.warning("%s declined: %s", nextn_moe_fp8.DEFER_ENV, why)
+        else:
+            experts.supports_deferred_finalize = True
+            logger.info(
+                "%s: the draft MoE finalizes with the shared-expert add (deferred finalize)",
+                nextn_moe_fp8.DEFER_ENV,
+            )
 
 
 class DeepseekModelNextN(nn.Module):
