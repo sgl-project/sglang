@@ -404,11 +404,14 @@ class _PostVerifyGraphs:
         stream after it. _draw_sim_len waits for the turn's last reader before reuse."""
         if self._sim_stream is None:
             self._sim_stream = torch.cuda.Stream(device=device)
+            # Uninitialized on purpose: a fill kernel on the current stream would
+            # land after the side stream's first copy (the current stream is busy).
             self._sim_dev = [
-                torch.zeros((1,), dtype=torch.int64, device=device)
+                torch.empty((1,), dtype=torch.int64, device=device)
                 for _ in self._sim_host
             ]
             self._sim_ready = [torch.cuda.Event() for _ in self._sim_host]
+            self._sim_stream.wait_stream(torch.cuda.current_stream())
         dst, ready = self._sim_dev[turn], self._sim_ready[turn]
         with torch.cuda.stream(self._sim_stream):
             dst.copy_(sim_len, non_blocking=True)
