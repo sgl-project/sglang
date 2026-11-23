@@ -1697,6 +1697,30 @@ class Envs:
     # Speculative decoding
     # ===================================================================
     SGLANG_ENABLE_OVERLAP_PLAN_STREAM = EnvBool(False)
+    # GLM-5.2 low latency (T90a): trim the eager seams between the target-verify,
+    # post-verify, draft-extend and draft-decode graphs of an EAGLE step. Umbrella,
+    # default off; each item below follows it unless set on its own.
+    SGLANG_OPT_SPEC_STEP_SEAMS = EnvBool(False)
+    # A topk=1 chain over DSA (whose target never reads spec_info.custom_mask) builds
+    # the verify tokens / positions / retrieve arrays with the one chain-tree launch
+    # into a qlen x qlen mask, instead of cat + 2 fills + build_tree_efficient over a
+    # FULL_MASK of bs x context bools.
+    SGLANG_OPT_DSA_CHAIN_VERIFY_TREE = EnvBool(SGLANG_OPT_SPEC_STEP_SEAMS.get)
+    # SGLang's post-verify graph body (sampling, acceptance, commit outputs) launched
+    # eagerly on the round's inputs: no staging launch and no graph entry / exit gaps
+    # (the host runs a round ahead). Same kernels and values as a replay.
+    SGLANG_OPT_SPEC_EAGER_POST_VERIFY = EnvBool(SGLANG_OPT_SPEC_STEP_SEAMS.get)
+    # eagle_prepare_for_decode stages the page-aligned KV lengths on the device only
+    # for a round that allocates (the only reader), not every decode round.
+    SGLANG_OPT_SPEC_LAZY_ALLOC_H2D = EnvBool(SGLANG_OPT_SPEC_STEP_SEAMS.get)
+    # A spec_v2 batch whose backends need no host seq_lens gathers them from the
+    # FutureMap on the forward stream (stream-ordered after the publish, as on HIP)
+    # instead of on the schedule stream, which the forward then waits for.
+    SGLANG_OPT_SPEC_STREAM_ORDERED_SEQ_LENS = EnvBool(SGLANG_OPT_SPEC_STEP_SEAMS.get)
+    # DSA graph-replay metadata plans the top-k v2 routing straight into the captured
+    # plan buffer: no temporary and no copy launch (the copy is all a small batch,
+    # whose planner writes nothing, ever launched).
+    SGLANG_OPT_DSA_TOPK_PLAN_IN_PLACE = EnvBool(SGLANG_OPT_SPEC_STEP_SEAMS.get)
     # Experimental: allow pipeline parallelism x speculative decoding
     # (EAGLE/MTP). Off by default; see the PP+spec RFC for constraints
     # (non-overlap schedule, no DP attention).

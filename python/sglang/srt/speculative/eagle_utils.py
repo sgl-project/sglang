@@ -1428,8 +1428,14 @@ def eagle_prepare_for_decode(batch: ScheduleBatch):
 
     # non_blocking H2D: a blocking .to() syncs the schedule stream, which the WAR
     # barrier has chained to the prev forward -> host stalls a full forward.
-    cur_kv_lens_device = cur_kv_lens_cpu.to(device=batch.device, non_blocking=True)
-    nxt_kv_lens_device = nxt_kv_lens_cpu.to(device=batch.device, non_blocking=True)
+    # Only an allocating round reads the device copies; with
+    # SGLANG_OPT_SPEC_LAZY_ALLOC_H2D the others skip two pageable H2D launches
+    # that the next forward would wait for.
+    if num_needed_tokens > 0 or not envs.SGLANG_OPT_SPEC_LAZY_ALLOC_H2D.get():
+        cur_kv_lens_device = cur_kv_lens_cpu.to(device=batch.device, non_blocking=True)
+        nxt_kv_lens_device = nxt_kv_lens_cpu.to(device=batch.device, non_blocking=True)
+    else:
+        cur_kv_lens_device = nxt_kv_lens_device = None
     tree_cache = batch.tree_cache
     req_to_token_pool = batch.req_to_token_pool
     req_pool_indices = batch.req_pool_indices

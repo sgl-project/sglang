@@ -112,6 +112,7 @@ from sglang.srt.layers.attention.trtllm_mla_backend import (
     grow_multi_ctas_kv_counter_buffer_if_needed,
     make_persistent_multi_ctas_kv_counter_buffer,
 )
+from sglang.srt.layers.attention.verify_mask import VerifyMask, maybe_create_verify_mask
 from sglang.srt.layers.cp.base import get_cp_strategy
 from sglang.srt.layers.cp.utils import (
     cp_live_store_rows,
@@ -590,6 +591,9 @@ class DeepseekSparseAttnBackend(
     # init_cuda_graph_state sizes this for every backend, but only the TRT-LLM
     # branch of __init__ allocates one.
     _multi_ctas_kv_counter_buffer: Optional[torch.Tensor] = None
+    # The qlen x qlen chain mask of SGLANG_OPT_DSA_CHAIN_VERIFY_TREE (never read:
+    # sparse MLA masks the verify rows by position); None keeps the FULL_MASK build.
+    _verify_mask: Optional[VerifyMask] = None
 
     def _call_flash_mla_sparse_fwd(self, **kwargs):
         from sglang.kernels.ops.attention.flash_mla_interface import (
@@ -651,6 +655,8 @@ class DeepseekSparseAttnBackend(
             raise ValueError("DSA index kpool does not support --dcp-size > 1.")
         self._init_kpool_metadata_fusion()
         self.max_context_len = model_runner.model_config.context_len
+        self._is_draft_worker = model_runner.is_draft_worker
+        self._skip_prefill = skip_prefill
         self._memory_saver_adapter = TorchMemorySaverAdapter.create(
             enable=get_exec().features.enable_memory_saver
             and envs.SGLANG_MEMORY_SAVER_CUDA_GRAPH.get()
@@ -1151,7 +1157,16 @@ class DeepseekSparseAttnBackend(
             return
         from sglang.kernels.ops.attention.dsv4.topk import plan_topk_v2
 
-        metadata.topk_v2_plan.copy_(plan_topk_v2(metadata.dsa_seqlens_expanded))
+        seqlens = metadata.dsa_seqlens_expanded
+        if (
+            envs.SGLANG_OPT_DSA_TOPK_PLAN_IN_PLACE.get()
+            and metadata.topk_v2_plan.shape[0] == seqlens.shape[0] + 1
+        ):
+            # The planner writes nothing when the transform takes its small-batch
+            # kernel, which reads no plan; the copy then moved uninitialized bytes.
+            plan_topk_v2(seqlens, out=metadata.topk_v2_plan)
+            return
+        metadata.topk_v2_plan.copy_(plan_topk_v2(seqlens))
 
     def _get_fused_topk_page_table(self, topk_indices: torch.Tensor) -> torch.Tensor:
         if (
@@ -1792,6 +1807,20 @@ class DeepseekSparseAttnBackend(
         # Sized by query rows, not requests: target verify captures
         # speculative_num_draft_tokens rows per request.
         self._ensure_multi_ctas_kv_counter_capacity(max(max_bs, max_num_tokens))
+        if envs.SGLANG_OPT_DSA_CHAIN_VERIFY_TREE.get():
+            self._verify_mask = maybe_create_verify_mask(
+                is_draft_runner=self._is_draft_worker,
+                skip_prefill=self._skip_prefill,
+                max_bs=max_bs,
+                max_context_len=self.max_context_len,
+                num_draft_tokens=self.speculative_num_draft_tokens,
+                device=self.device,
+                is_read=False,
+            )
+
+    @property
+    def verify_mask(self) -> Optional[VerifyMask]:
+        return self._verify_mask
 
     def _multi_ctas_kv_counter_for(self, num_query_rows: int) -> Optional[torch.Tensor]:
         # A prefill batch wider than TRTLLM_MLA_MAX_BATCH_SIZE takes a temporary;
