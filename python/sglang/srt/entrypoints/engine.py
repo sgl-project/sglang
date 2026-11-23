@@ -1630,16 +1630,17 @@ class Engine(EngineScoreMixin, EngineBase):
                 and self.tokenizer_manager._subprocess_watchdog is not None
             ):
                 self.tokenizer_manager._subprocess_watchdog.stop()
-
-            # Gracefully stop weight cache daemons *before* the blanket
-            # kill_process_tree below, so their SIGTERM handlers can unlink the
-            # .sock/.ready files instead of being SIGKILLed and leaving stale state.
-            daemon_procs = getattr(self, "_weight_cache_daemon_procs", None)
-            if daemon_procs:
-                self._terminate_weight_cache_daemons(daemon_procs)
-                self._weight_cache_daemon_procs = []
-
-            kill_process_tree(os.getpid(), include_parent=False, wait_timeout=60)
+            try:
+                # Same as the server's SIGTERM path: SIGKILLing a scheduler skips
+                # its userspace release, which is how GPU memory survives.
+                # Pipeline-parallel event loops do not honor ShutdownReq yet.
+                if (
+                    isinstance(self.tokenizer_manager, TokenizerManager)
+                    and get_parallel().pp_size == 1
+                ):
+                    self.tokenizer_manager.shutdown_schedulers()
+            finally:
+                self._reap_subprocesses()
         finally:
             if isinstance(self.tokenizer_manager, TokenizerManager):
                 mm_processor = getattr(self.tokenizer_manager, "mm_processor", None)
@@ -1648,6 +1649,18 @@ class Engine(EngineScoreMixin, EngineBase):
                 self.tokenizer_manager.cuda_vmm_feature_transport.shutdown()
         if record_error is not None:
             raise record_error
+
+    def _reap_subprocesses(self) -> None:
+        try:
+            # Gracefully stop weight cache daemons *before* the blanket
+            # kill_process_tree below, so their SIGTERM handlers can unlink the
+            # .sock/.ready files instead of being SIGKILLed and leaving stale state.
+            daemon_procs = getattr(self, "_weight_cache_daemon_procs", None)
+            if daemon_procs:
+                self._terminate_weight_cache_daemons(daemon_procs)
+                self._weight_cache_daemon_procs = []
+        finally:
+            kill_process_tree(os.getpid(), include_parent=False, wait_timeout=60)
 
     def __enter__(self):
         return self
