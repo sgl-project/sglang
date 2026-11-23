@@ -7,6 +7,12 @@ from sglang.test.ci.ci_register import register_cpu_ci
 register_cpu_ci(est_time=1, suite="base-a-test-cpu")
 
 
+def uncached_gpu_arch_name(monkeypatch) -> object:
+    gpu_arch_name = toolchain.gpu_arch_name.__wrapped__
+    monkeypatch.setattr(toolchain, "gpu_arch_name", gpu_arch_name)
+    return gpu_arch_name
+
+
 def test_musa_arch_flags(monkeypatch):
     monkeypatch.setattr(arch, "is_musa_runtime", lambda: True)
     assert arch.get_default_target_flags() == ["-DUSE_MUSA", "-std=c++20", "-O3"]
@@ -56,6 +62,7 @@ def test_musa_runtime_alias_owner_is_torchada():
 
 
 def test_musa_toolchain_paths_and_flags(monkeypatch):
+    gpu_arch_name = uncached_gpu_arch_name(monkeypatch)
     monkeypatch.setattr(toolchain, "is_musa_runtime", lambda: True)
     monkeypatch.setattr(toolchain, "is_sail_runtime", lambda: False)
     monkeypatch.setattr(
@@ -73,7 +80,7 @@ def test_musa_toolchain_paths_and_flags(monkeypatch):
     )
 
     assert toolchain.device_compiler_path.__wrapped__() == "/opt/musa/bin/mcc"
-    assert toolchain.gpu_arch_name() == "mp_31"
+    assert gpu_arch_name() == "mp_31"
     assert toolchain.target_flags() == ["--offload-arch=mp_31"]
     assert toolchain.base_cuda_flags() == ["-fPIC", "-x", "musa"]
     assert toolchain.base_include_paths() == [
@@ -88,6 +95,7 @@ def test_musa_toolchain_paths_and_flags(monkeypatch):
 
 
 def test_musa_explicit_arch_wins_over_environment_and_cache_tag(monkeypatch):
+    gpu_arch_name = uncached_gpu_arch_name(monkeypatch)
     explicit = arch.CompileArch(4, 0, "a")
     monkeypatch.setenv("MTGPU_TARGET", "mp_31")
     monkeypatch.setattr(toolchain, "is_musa_runtime", lambda: True)
@@ -95,10 +103,12 @@ def test_musa_explicit_arch_wins_over_environment_and_cache_tag(monkeypatch):
     monkeypatch.setattr(cache, "is_hip_runtime", lambda: False)
     monkeypatch.setattr(cache, "is_sail_runtime", lambda: False)
 
-    assert toolchain.gpu_arch_name.__wrapped__(explicit) == "mp_40a"
-    assert toolchain.gpu_arch_name.__wrapped__() == "mp_31"
+    assert gpu_arch_name(explicit) == "mp_40a"
+    assert gpu_arch_name() == "mp_31"
     assert toolchain.target_flags(explicit) == ["--offload-arch=mp_40a"]
+    assert toolchain.target_flags() == ["--offload-arch=mp_31"]
     assert cache._target_tag.__wrapped__(explicit) == "mp_40a"
+    assert cache._target_tag.__wrapped__() == "mp_31"
 
 
 def test_musa_checks_preserve_existing_platform_precedence(monkeypatch):
