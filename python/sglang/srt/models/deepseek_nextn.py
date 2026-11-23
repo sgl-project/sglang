@@ -56,6 +56,18 @@ _is_cuda = is_cuda()
 _is_npu = is_npu()
 
 
+def _request_nextn_moe_fp8(decoder: nn.Module) -> None:
+    """SGLANG_NEXTN_MOE_FP8 (default off): ask the draft layer's BF16 routed experts for an
+    FP8 copy, built at process_weights_after_loading (layers/moe/nextn_moe_fp8.py)."""
+    from sglang.srt.layers.moe import nextn_moe_fp8
+
+    mode = nextn_moe_fp8.nextn_moe_fp8_mode()
+    experts = getattr(getattr(decoder, "mlp", None), "experts", None)
+    if mode is None or experts is None:
+        return
+    setattr(experts, nextn_moe_fp8.REQUEST_ATTR, mode)
+
+
 class DeepseekModelNextN(nn.Module):
     def __init__(
         self,
@@ -135,6 +147,7 @@ class DeepseekModelNextN(nn.Module):
                 alt_stream=self.alt_stream,
                 skip_rope=config.qk_rope_head_dim == 0,
             )
+        _request_nextn_moe_fp8(self.decoder)
 
         self.shared_head = nn.Module()
         self.shared_head.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)

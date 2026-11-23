@@ -1170,6 +1170,11 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
                 layer.w13_weight.device,
             )
 
+        if self.use_flashinfer_trtllm_moe:
+            # SGLANG_NEXTN_MOE_FP8: the draft layer's FP8 copy, from the canonical weights
+            from sglang.srt.layers.moe import nextn_moe_fp8
+
+            nextn_moe_fp8.maybe_build(layer)
         self._maybe_apply_flashinfer_trtllm_bf16_block_layout(layer)
 
         if _is_npu:
@@ -1572,10 +1577,15 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
             )
             return self.runner.run(dispatch_output, quant_info)
         elif self.use_flashinfer_trtllm_moe:
+            from sglang.srt.layers.moe import nextn_moe_fp8
             from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
                 FlashInferTrtllmBf16MoeQuantInfo,
             )
 
+            # SGLANG_NEXTN_MOE_FP8: the draft layer's FP8 copy, when built
+            out = nextn_moe_fp8.run(layer, self.runner, dispatch_output)
+            if out is not None:
+                return out
             quant_info = FlashInferTrtllmBf16MoeQuantInfo(
                 gemm1_weights=layer.w13_weight,
                 gemm2_weights=layer.w2_weight,
