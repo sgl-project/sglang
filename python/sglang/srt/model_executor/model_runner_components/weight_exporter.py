@@ -7,6 +7,7 @@ from typing import Any, Callable, Optional
 import torch
 
 from sglang.srt.platforms import current_platform
+from sglang.srt.runtime_context import get_exec
 from sglang.srt.utils import init_custom_process_group
 from sglang.srt.utils.device import is_npu, is_xpu
 from sglang.srt.utils.network import NetworkAddress
@@ -156,10 +157,16 @@ class WeightExporter:
             prepare_send = getattr(
                 model, "prepare_remote_instance_nccl_send_tensor", None
             )
+            # Workaround for oneCCL < 2022.3.0: sending memory saver's XPU weights,
+            # Level Zero virtual-memory mappings, fails and aborts the seed. Drop once
+            # torch's oneCCL is >= 2022.3.0 (torch 2.16 ships 2022.2.1, still broken).
+            staged = is_xpu() and get_exec().features.enable_memory_saver
             for name, weights in model.named_parameters():
                 send_tensor = (
                     prepare_send(name, weights) if prepare_send is not None else weights
                 )
+                if staged:
+                    send_tensor = send_tensor.clone()
                 torch.distributed.broadcast(
                     send_tensor,
                     src=0,

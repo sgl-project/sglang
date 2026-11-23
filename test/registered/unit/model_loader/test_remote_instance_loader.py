@@ -294,6 +294,106 @@ class TestRemoteInstanceClientAbortsOnSeedRejection(CustomTestCase):
                     sent.assert_called_once_with(lmu.signal.SIGQUIT)
 
 
+def _resolved_load_format(**kwargs):
+    from sglang.srt.arg_groups.model_override_base import resolving_view
+    from sglang.srt.arg_groups.model_path_hook import handle_load_format
+    from sglang.srt.server_args import ServerArgs
+
+    args = ServerArgs(model_path="dummy", enable_memory_saver=True, **kwargs)
+    handle_load_format(args)
+    return resolving_view(args).load_format
+
+
+_CLIENT = dict(
+    load_format="remote_instance",
+    remote_instance_weight_loader_seed_instance_ip="10.0.0.1",
+    remote_instance_weight_loader_seed_instance_service_port=30000,
+)
+
+
+class TestRemoteInstanceMemorySaver(CustomTestCase):
+    def test_transfer_engine_seed_refuses_memory_saver(self):
+        """A seed asked to serve transfer_engine clients under memory saver used to
+        start without that service, so every client failed later."""
+        with self.assertRaisesRegex(
+            ValueError, "cannot be used with --enable-memory-saver"
+        ):
+            _resolved_load_format(
+                remote_instance_weight_loader_start_seed_via_transfer_engine=True
+            )
+
+    def test_transfer_engine_client_keeps_its_disk_fallback(self):
+        """The seed refusal must not catch a client that also passes the seed flag."""
+        load_format = _resolved_load_format(
+            remote_instance_weight_loader_backend="transfer_engine",
+            remote_instance_weight_loader_start_seed_via_transfer_engine=True,
+            **_CLIENT,
+        )
+        self.assertEqual(load_format, "auto")
+
+
+def _receive_over_xccl(*, xpu, memory_saver):
+    """Run the XCCL client receive with a fake broadcast; returns the model and,
+    per broadcast, (ran on the loading thread, received into a parameter)."""
+    import threading
+
+    model = nn.Linear(4, 4)
+    param_ptrs = {p.data.data_ptr() for p in model.parameters()}
+    calls = []
+
+    def broadcast(tensor, src, group):
+        calls.append(
+            (
+                threading.current_thread() is threading.main_thread(),
+                tensor.data_ptr() in param_ptrs,
+            )
+        )
+        tensor.fill_(7.0)
+
+    loader = loader_mod.RemoteInstanceModelLoader(_load_config("nccl"))
+    dist = loader_mod.torch.distributed
+    with (
+        patch.object(loader_mod, "is_xpu", return_value=xpu),
+        patch.object(loader_mod, "get_exec") as get_exec,
+        patch.object(loader_mod.torch.xpu, "set_device"),
+        patch.object(dist, "broadcast", side_effect=broadcast),
+        patch.object(dist.distributed_c10d, "destroy_process_group"),
+        patch.object(loader_mod, "trigger_transferring_weights_request"),
+        patch.object(loader_mod.current_platform, "synchronize"),
+        patch.object(loader_mod.current_platform, "empty_cache"),
+        patch.object(loader_mod, "post_load_weights"),
+    ):
+        get_exec.return_value.features.enable_memory_saver = memory_saver
+        client = MagicMock()
+        client.build_group.return_value = (True, "")
+        loader.load_model_from_remote_instance_by_nccl(
+            model,
+            client,
+            MagicMock(dtype=torch.float32),
+            MagicMock(gpu_id=0),
+        )
+    return model, calls
+
+
+class TestRemoteInstanceXcclMemorySaver(CustomTestCase):
+    def test_xpu_memory_saver_receives_off_thread_into_staging(self):
+        """Under memory saver on XPU the weights are Level Zero virtual-memory
+        mappings, which oneCCL read on the CPU (SIGSEGV): the receive must leave
+        the loading thread, whose allocations go to the memory-saver pool, and
+        must not target a parameter directly."""
+        model, calls = _receive_over_xccl(xpu=True, memory_saver=True)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(set(calls), {(False, False)})
+        for param in model.parameters():
+            self.assertTrue(bool((param.data == 7.0).all()))
+
+    def test_other_configs_receive_into_the_parameters(self):
+        for xpu, memory_saver in ((True, False), (False, True), (False, False)):
+            with self.subTest(xpu=xpu, memory_saver=memory_saver):
+                _, calls = _receive_over_xccl(xpu=xpu, memory_saver=memory_saver)
+                self.assertEqual(set(calls), {(True, True)})
+
+
 class TestRemoteInstanceClientGroupFailure(CustomTestCase):
     def test_failed_group_build_fails_the_load_with_its_reason(self):
         """The loader ignored a failed group build and went on to broadcast,
@@ -303,6 +403,7 @@ class TestRemoteInstanceClientGroupFailure(CustomTestCase):
         client.build_group.return_value = (False, "rendezvous timed out")
         dist = loader_mod.torch.distributed
         with (
+            patch.object(loader_mod, "is_xpu", return_value=False),
             patch.object(loader_mod, "get_exec"),
             patch.object(dist, "broadcast") as broadcast,
             patch.object(loader_mod, "trigger_transferring_weights_request"),
@@ -316,6 +417,57 @@ class TestRemoteInstanceClientGroupFailure(CustomTestCase):
                     MagicMock(gpu_id=0),
                 )
         broadcast.assert_not_called()
+
+
+def _send_over_xccl(*, xpu, memory_saver):
+    """Run the seed's XCCL send with a fake broadcast; returns, per broadcast,
+    whether it was handed a parameter's own storage."""
+    model = nn.Linear(4, 4)
+    param_ptrs = {p.data.data_ptr() for p in model.parameters()}
+    sent = []
+
+    def broadcast(tensor, src, group):
+        sent.append(tensor.data_ptr() in param_ptrs)
+
+    exporter = exporter_mod.WeightExporter(
+        tp_rank=0,
+        tp_size=1,
+        gpu_id=0,
+        get_model_path=lambda: "",
+        get_model=lambda: model,
+    )
+    exporter._weights_send_group["send_weights_10.0.0.2_29500_0"] = MagicMock()
+    dist = exporter_mod.torch.distributed
+    with (
+        patch.object(exporter_mod, "is_xpu", return_value=xpu),
+        patch.object(exporter_mod, "get_exec") as get_exec,
+        patch.object(dist, "is_initialized", return_value=True),
+        patch.object(dist, "broadcast", side_effect=broadcast),
+        patch.object(dist.distributed_c10d, "destroy_process_group"),
+        patch.object(exporter_mod.current_platform, "empty_cache"),
+    ):
+        get_exec.return_value.features.enable_memory_saver = memory_saver
+        ok, message = exporter.send_weights_to_remote_instance(
+            master_address="10.0.0.1",
+            ports="29500",
+            group_name="send_weights_10.0.0.2",
+        )
+    assert ok, message
+    return sent
+
+
+class TestRemoteInstanceXcclSeedMemorySaver(CustomTestCase):
+    def test_xpu_memory_saver_seed_sends_from_staging(self):
+        """Under memory saver on XPU a seed's weights are Level Zero
+        virtual-memory mappings; oneCCL failed the SEND on them and the seed
+        aborted, so the seed must never broadcast a parameter's own storage."""
+        self.assertEqual(_send_over_xccl(xpu=True, memory_saver=True), [False] * 2)
+
+    def test_other_configs_send_the_parameters(self):
+        for xpu, memory_saver in ((True, False), (False, True), (False, False)):
+            with self.subTest(xpu=xpu, memory_saver=memory_saver):
+                sent = _send_over_xccl(xpu=xpu, memory_saver=memory_saver)
+                self.assertEqual(sent, [True] * 2)
 
 
 if __name__ == "__main__":
