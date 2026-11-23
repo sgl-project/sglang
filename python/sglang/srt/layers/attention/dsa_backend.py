@@ -1329,9 +1329,11 @@ class DeepseekSparseAttnBackend(
 
     def init_forward_metadata_in_graph(self, forward_batch: ForwardBatch) -> None:
         bs = forward_batch.batch_size
+        max_bs = envs.SGLANG_OPT_SPEC_STEP_SEAMS_MAX_BS.get()
         if (
             not self._records_replay_metadata_in_graph(forward_batch.forward_mode)
             or bs not in self.decode_cuda_graph_metadata
+            or 0 < max_bs < bs
         ):
             return
 

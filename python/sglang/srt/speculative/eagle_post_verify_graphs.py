@@ -309,6 +309,7 @@ class _PostVerifyGraphs:
         # The host is a round ahead, so the launches cost no GPU time, while a graph
         # costs ~4 us at entry and exit plus the staging launch.
         self._eager = eager
+        self._eager_max_bs = envs.SGLANG_OPT_SPEC_STEP_SEAMS_MAX_BS.get()
         if eager:
             logger.info(
                 "EAGLE post-verify: same body launched eagerly, no graph "
@@ -333,7 +334,9 @@ class _PostVerifyGraphs:
     def run(
         self, *, key: tuple, inputs: dict, make_slot: Callable, sim_max_len: int
     ) -> Optional[tuple]:
-        if self._eager:
+        if self._eager and (
+            self._eager_max_bs <= 0 or inputs["seq_lens"].shape[0] <= self._eager_max_bs
+        ):
             return self._run_eager(
                 inputs=inputs, make_slot=make_slot, sim_max_len=sim_max_len
             )

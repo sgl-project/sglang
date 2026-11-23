@@ -1730,6 +1730,10 @@ class Envs:
     # the layer-0 indexer; scheduler-shared reads then end post-replay). Separate
     # switch, default off: not under the umbrella until measured.
     SGLANG_OPT_DSA_TV_META_IN_GRAPH = EnvBool(False)
+    # Largest batch (requests) the eager post-verify and the in-graph draft-extend /
+    # target-verify metadata apply to; larger batches keep the graph / eager path.
+    # 0: no limit.
+    SGLANG_OPT_SPEC_STEP_SEAMS_MAX_BS = EnvInt(0)
     # Experimental: allow pipeline parallelism x speculative decoding
     # (EAGLE/MTP). Off by default; see the PP+spec RFC for constraints
     # (non-overlap schedule, no DP attention).
