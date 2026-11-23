@@ -2919,7 +2919,6 @@ class DeepseekSparseAttnBackend(
     ) -> torch.Tensor:
 
         causal = not layer.is_cross_attention
-        self._join_replay_metadata()
         metadata = self.forward_metadata
         assert causal, "DSA is causal only"
 
