@@ -641,6 +641,30 @@ class ResponseTemplateRequiredToolTestCase(CustomTestCase):
                         )
 
 
+class InputItemNormalizationTestCase(CustomTestCase):
+    def test_function_call_output_keeps_images(self):
+        normalized = OpenAIServingResponses._normalize_response_message_for_chat(
+            {
+                "type": "function_call_output",
+                "call_id": "call_abc",
+                "output": [
+                    {"type": "input_text", "text": "Screenshot captured."},
+                    {"type": "input_image", "image_url": "data:image/png;base64,AA"},
+                ],
+            }
+        )
+        self.assertEqual(
+            normalized["content"],
+            [
+                {"type": "text", "text": "Screenshot captured."},
+                {
+                    "type": "image_url",
+                    "image_url": {"url": "data:image/png;base64,AA", "detail": "auto"},
+                },
+            ],
+        )
+
+
 class MultimodalRequestTestCase(CustomTestCase):
     def test_multimodal_token_first_specs_route_through_prompt_ids(self):
         """Bug regression: token-first encoders leave prompt == "" with
