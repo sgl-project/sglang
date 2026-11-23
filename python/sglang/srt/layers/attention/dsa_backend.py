@@ -4,6 +4,7 @@ import logging
 from dataclasses import dataclass
 from typing import (
     TYPE_CHECKING,
+    Callable,
     Dict,
     List,
     Literal,
@@ -574,6 +575,27 @@ def _validate_flashmla_sparse_q8_backend(
         )
 
 
+_replay_metadata_streams: dict = {}
+
+
+def _fork_replay_metadata(write: Callable[[], None]) -> torch.cuda.Event:
+    """Run ``write`` (replay-metadata device work) on a side stream forked from the
+    current one; return the event its readers wait on. Under capture this records a
+    parallel branch of the graph."""
+    main = torch.cuda.current_stream()
+    side = _replay_metadata_streams.get(main.device)
+    if side is None:
+        side = _replay_metadata_streams[main.device] = torch.cuda.Stream(
+            device=main.device
+        )
+    side.wait_stream(main)
+    with torch.cuda.stream(side):
+        write()
+    ready = torch.cuda.Event()
+    ready.record(side)
+    return ready
+
+
 class DeepseekSparseAttnBackend(
     DSAMetadataManagementMixin,
     DeepseekSparseAttnBackendKPoolMixin,
@@ -594,6 +616,9 @@ class DeepseekSparseAttnBackend(
     # The qlen x qlen chain mask of SGLANG_OPT_DSA_CHAIN_VERIFY_TREE (never read:
     # sparse MLA masks the verify rows by position); None keeps the FULL_MASK build.
     _verify_mask: Optional[VerifyMask] = None
+    # Event of the forked in-graph replay metadata (SGLANG_OPT_DSA_DE_META_IN_GRAPH)
+    # that the forward's first metadata reader waits on.
+    _replay_metadata_ready: Optional[torch.cuda.Event] = None
 
     def _call_flash_mla_sparse_fwd(self, **kwargs):
         from sglang.kernels.ops.attention.flash_mla_interface import (
@@ -657,6 +682,8 @@ class DeepseekSparseAttnBackend(
         self.max_context_len = model_runner.model_config.context_len
         self._is_draft_worker = model_runner.is_draft_worker
         self._skip_prefill = skip_prefill
+        # (forward mode, bs) whose captured graph records the replay metadata.
+        self._metadata_recorded_in_graph: set = set()
         self._memory_saver_adapter = TorchMemorySaverAdapter.create(
             enable=get_exec().features.enable_memory_saver
             and envs.SGLANG_MEMORY_SAVER_CUDA_GRAPH.get()
@@ -1192,6 +1219,7 @@ class DeepseekSparseAttnBackend(
 
         # Prefill addresses concatenated logical KV, but fused draft decode
         # consumes allocator-local physical slots. Leave prefill's input intact.
+        self._join_replay_metadata()
         metadata = self.forward_metadata
         page_table = metadata.page_table_1_flattened
         if page_table is None:
@@ -1259,6 +1287,16 @@ class DeepseekSparseAttnBackend(
         forward_batch: ForwardBatch,
         in_capture: bool = False,
     ):
+        key = (forward_batch.forward_mode, forward_batch.batch_size)
+        if not in_capture and key in self._metadata_recorded_in_graph:
+            # The captured graph rebuilds the device metadata from its static
+            # seq_lens / req_pool_indices; only the host-side state is left.
+            self.set_dsa_prefill_impl(forward_batch=None)
+            self.forward_metadata = self.decode_cuda_graph_metadata[key[1]]
+            return
+        if in_capture:
+            self._metadata_recorded_in_graph.discard(key)
+            self._replay_metadata_ready = None
         seq_lens_cpu = (
             forward_batch.seq_lens.cpu() if in_capture else forward_batch.seq_lens_cpu
         )
@@ -1286,8 +1324,54 @@ class DeepseekSparseAttnBackend(
         """Refresh custom kernel state after eager or out-of-graph metadata setup."""
         pass
 
+    def init_forward_metadata_in_graph(self, forward_batch: ForwardBatch) -> None:
+        bs = forward_batch.batch_size
+        if (
+            not self._records_replay_metadata_in_graph(forward_batch.forward_mode)
+            or bs not in self.decode_cuda_graph_metadata
+        ):
+            return
+
+        def write_metadata():
+            # The eager replay's device work, from the runner's static buffers.
+            self._apply_cuda_graph_metadata(
+                bs=bs,
+                req_pool_indices=forward_batch.req_pool_indices,
+                seq_lens=forward_batch.seq_lens,
+                seq_lens_cpu=None,
+                forward_mode=forward_batch.forward_mode,
+                spec_info=forward_batch.spec_info,
+                out_cache_loc=forward_batch.out_cache_loc,
+            )
+
+        self._replay_metadata_ready = _fork_replay_metadata(write_metadata)
+        if torch.cuda.is_current_stream_capturing():
+            self._metadata_recorded_in_graph.add((forward_batch.forward_mode, bs))
+
+    def _records_replay_metadata_in_graph(self, forward_mode: ForwardMode) -> bool:
+        """SGLANG_OPT_DSA_DE_META_IN_GRAPH: the draft-extend graph records its replay
+        metadata on a branch beside the draft front (bounded grids: bs-only shapes)."""
+        return (
+            self.dsa_meta_bounded
+            and envs.SGLANG_OPT_DSA_DE_META_IN_GRAPH.get()
+            and self.dsa_decode_impl != "flashmla_kv"
+            and forward_mode.is_draft_extend_v2()
+        )
+
+    def join_forward_metadata(self) -> None:
+        self._join_replay_metadata()
+
+    def _join_replay_metadata(self) -> None:
+        """Order the current stream after the forked replay metadata; every reader
+        of forward_metadata calls this first."""
+        ready = self._replay_metadata_ready
+        if ready is not None:
+            torch.cuda.current_stream().wait_event(ready)
+            self._replay_metadata_ready = None
+
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         """Init the metadata for a forward pass."""
+        self._replay_metadata_ready = None
         batch_size = forward_batch.batch_size
         device = forward_batch.seq_lens.device
 
@@ -2416,6 +2500,7 @@ class DeepseekSparseAttnBackend(
     ) -> torch.Tensor:
 
         causal = not layer.is_cross_attention
+        self._join_replay_metadata()
         metadata = self.forward_metadata
         assert causal, "DSA is causal only"
 
@@ -2821,6 +2906,7 @@ class DeepseekSparseAttnBackend(
     ) -> torch.Tensor:
 
         causal = not layer.is_cross_attention
+        self._join_replay_metadata()
         metadata = self.forward_metadata
         assert causal, "DSA is causal only"
 
@@ -4565,6 +4651,7 @@ class DeepseekSparseAttnBackend(
     def get_indexer_metadata(
         self, layer_id: int, forward_batch: ForwardBatch
     ) -> DSAIndexerMetadata:
+        self._join_replay_metadata()
         force_unfused = not self.use_fused_topk or (
             self.hisparse_coordinator is not None
             and (

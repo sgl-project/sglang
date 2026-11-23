@@ -1721,6 +1721,11 @@ class Envs:
     # plan buffer: no temporary and no copy launch (the copy is all a small batch,
     # whose planner writes nothing, ever launched).
     SGLANG_OPT_DSA_TOPK_PLAN_IN_PLACE = EnvBool(SGLANG_OPT_SPEC_STEP_SEAMS.get)
+    # The DSA draft-extend graph records its replay metadata (bounded metadata kernel,
+    # DeepGEMM schedule, top-k plan) on a branch forked at the graph head and joined by
+    # the first metadata reader, beside the draft front; the replay installs only the
+    # host state. Needs SGLANG_DSA_BOUNDED_REPLAY_METADATA.
+    SGLANG_OPT_DSA_DE_META_IN_GRAPH = EnvBool(SGLANG_OPT_SPEC_STEP_SEAMS.get)
     # Experimental: allow pipeline parallelism x speculative decoding
     # (EAGLE/MTP). Off by default; see the PP+spec RFC for constraints
     # (non-overlap schedule, no DP attention).
