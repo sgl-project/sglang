@@ -57,7 +57,10 @@ from sglang.srt.configs.model_config import (
     get_dsa_index_kpool,
 )
 from sglang.srt.environ import envs
-from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
+from sglang.srt.layers.attention.base_attn_backend import (
+    AttentionBackend,
+    SharedReadEnds,
+)
 from sglang.srt.layers.attention.dsa.dsa_backend_kpool import (
     DeepseekSparseAttnBackendKPoolMixin,
     _KPoolForwardInputs,
@@ -1349,14 +1352,24 @@ class DeepseekSparseAttnBackend(
             self._metadata_recorded_in_graph.add((forward_batch.forward_mode, bs))
 
     def _records_replay_metadata_in_graph(self, forward_mode: ForwardMode) -> bool:
-        """SGLANG_OPT_DSA_DE_META_IN_GRAPH: the draft-extend graph records its replay
-        metadata on a branch beside the draft front (bounded grids: bs-only shapes)."""
-        return (
-            self.dsa_meta_bounded
-            and envs.SGLANG_OPT_DSA_DE_META_IN_GRAPH.get()
-            and self.dsa_decode_impl != "flashmla_kv"
-            and forward_mode.is_draft_extend_v2()
-        )
+        """Whether this mode's graph records its replay metadata on a branch beside the
+        graph front (bounded grids: bs-only shapes): draft extend with
+        SGLANG_OPT_DSA_DE_META_IN_GRAPH, target verify with
+        SGLANG_OPT_DSA_TV_META_IN_GRAPH."""
+        if not self.dsa_meta_bounded or self.dsa_decode_impl == "flashmla_kv":
+            return False
+        if forward_mode.is_draft_extend_v2():
+            return envs.SGLANG_OPT_DSA_DE_META_IN_GRAPH.get()
+        if forward_mode.is_target_verify():
+            return envs.SGLANG_OPT_DSA_TV_META_IN_GRAPH.get()
+        return False
+
+    def shared_read_ends(self, fm: ForwardMode) -> SharedReadEnds:
+        # A forked verify metadata branch may read req_to_token after the graph-head
+        # marker; only a post-replay event covers it.
+        if fm.is_target_verify() and self._records_replay_metadata_in_graph(fm):
+            return SharedReadEnds.POST_REPLAY
+        return super().shared_read_ends(fm)
 
     def join_forward_metadata(self) -> None:
         self._join_replay_metadata()

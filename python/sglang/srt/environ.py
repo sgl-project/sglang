@@ -1726,6 +1726,10 @@ class Envs:
     # the first metadata reader, beside the draft front; the replay installs only the
     # host state. Needs SGLANG_DSA_BOUNDED_REPLAY_METADATA.
     SGLANG_OPT_DSA_DE_META_IN_GRAPH = EnvBool(SGLANG_OPT_SPEC_STEP_SEAMS.get)
+    # The same for the DSA target-verify graph (joined at the first metadata reader,
+    # the layer-0 indexer; scheduler-shared reads then end post-replay). Separate
+    # switch, default off: not under the umbrella until measured.
+    SGLANG_OPT_DSA_TV_META_IN_GRAPH = EnvBool(False)
     # Experimental: allow pipeline parallelism x speculative decoding
     # (EAGLE/MTP). Off by default; see the PP+spec RFC for constraints
     # (non-overlap schedule, no DP attention).
