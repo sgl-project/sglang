@@ -395,6 +395,9 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         self.captured_req_width = model_runner.decode_num_tokens_per_req(
             num_draft_tokens=self.speculative_num_draft_tokens
         )
+        # Number of token rows represented by the graph that actually replayed.
+        # Compact ragged verify uses the token bucket, not bs * width.
+        self._last_replay_num_tokens: Optional[int] = None
         if model_runner.spec_algorithm.is_speculative():
             if self.model_runner.is_draft_worker:
                 # Draft workers can use TARGET_VERIFY mode.
@@ -1708,6 +1711,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             )
 
         attention_variant = self._resolve_attention_variant(forward_batch, bs)
+        self._last_replay_num_tokens = padded_num_tokens
         glue_key = self._glue_key(
             bs, str(forward_batch.forward_mode), attention_variant
         )
