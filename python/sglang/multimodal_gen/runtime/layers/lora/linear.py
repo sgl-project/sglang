@@ -179,6 +179,7 @@ class BaseLayerWithLoRA(nn.Module):
         # Only a merged layer needs a restore target. Even a detached view here
         # would keep the old storage alive when offload rebinds the parameter.
         self.cpu_weight: torch.Tensor | None = None
+        self._base_is_view: bool = False
         # indicates adapter weights don't contain this layer
         # (which shouldn't normally happen, but we want to separate it from the case of erroneous merging)
         # Default to True to prevent using uninitialized weights; set to False when weights are loaded
@@ -193,6 +194,7 @@ class BaseLayerWithLoRA(nn.Module):
         self.lora_B = None
         self.lora_output_offset = None
         self.has_lora_output_offset = False
+        self._has_preserved_base_snapshot: bool = False
         self._fused_lora_cache: tuple[tuple, torch.Tensor, torch.Tensor] | None = None
 
     @property
@@ -484,6 +486,12 @@ class BaseLayerWithLoRA(nn.Module):
                           If False, append to existing list (for multi-LoRA support).
             output_offset: Optional constant output term paired with this adapter
         """
+        if merge_weights and self._has_preserved_base_snapshot:
+            raise RuntimeError(
+                "Cannot merge LoRA weights onto a layer with a preserved pre-commit "
+                "base snapshot; call restore_committed_base() first."
+            )
+
         lora_A_param = torch.nn.Parameter(
             A
         )  # share storage with weights in the pipeline
@@ -718,12 +726,23 @@ class BaseLayerWithLoRA(nn.Module):
         unmerge snapshot is the untouched base view — zero-copy, because
         nothing wrote the base storage.
         """
+        if self._has_preserved_base_snapshot:
+            raise RuntimeError(
+                "Cannot install merged weights onto a layer with a preserved pre-commit "
+                "base snapshot; call restore_committed_base() first."
+            )
         self.weight.data = merged
         self.merged = True
         self.cpu_weight = base_view.detach()
+        self._base_is_view = True
 
     @torch.no_grad()
     def merge_lora_weights(self, strength: float | None = None) -> None:
+        if not self.disable_lora and self._has_preserved_base_snapshot:
+            raise RuntimeError(
+                "Cannot merge LoRA weights onto a layer with a preserved pre-commit "
+                "base snapshot; call restore_committed_base() first."
+            )
         if strength is not None:
             self.strength = strength
             if self.lora_weights_list:
@@ -772,6 +791,7 @@ class BaseLayerWithLoRA(nn.Module):
             src, _ = self._materialized_weight_src()
         if self.cpu_weight is None:
             self.cpu_weight = src.detach().to("cpu", copy=True)
+            self._base_is_view = False
 
         if isinstance(self.base_layer.weight, DTensor):
             mesh = self.base_layer.weight.data.device_mesh
@@ -861,6 +881,7 @@ class BaseLayerWithLoRA(nn.Module):
 
         self._restore_base_weight()
         self.cpu_weight = None
+        self._base_is_view = False
 
     def _restore_base_weight(self) -> None:
         assert self.cpu_weight is not None
@@ -880,11 +901,23 @@ class BaseLayerWithLoRA(nn.Module):
 
         self.merged = False
 
-    @torch.no_grad()
-    def commit_merged_as_base(self) -> None:
-        """Promote the currently merged weights to the permanent base.
+    @property
+    def has_preserved_base_snapshot(self) -> bool:
+        return self._has_preserved_base_snapshot
 
-        Drop the old restore target. A future merge will snapshot this new base.
+    @torch.no_grad()
+    def commit_merged_as_base(self, *, preserve_base_snapshot: bool = False) -> None:
+        """Promote the currently merged weights to the base.
+
+        Resets adapter bookkeeping (``merged=False``) so a later dynamic
+        ``set_lora_weights`` adds its delta on top of the merged weights instead
+        of unmerging them.
+
+        When ``preserve_base_snapshot`` is False (default), drops the old
+        restore target so a future merge snapshots this new base. When True,
+        keeps the existing pre-merge ``cpu_weight`` snapshot intact so
+        ``restore_committed_base`` can later recover the exact original base
+        weights without extra host memory or reverse-merge rounding drift.
         """
         if not self.merged:
             return
@@ -893,16 +926,34 @@ class BaseLayerWithLoRA(nn.Module):
                 "A LoRA with a constant output offset cannot be committed as a "
                 "weight-only base."
             )
-        self.cpu_weight = None
+        if preserve_base_snapshot:
+            assert self.cpu_weight is not None
+            if self._base_is_view:
+                self.cpu_weight = self.cpu_weight.to("cpu", copy=True)
+                self._base_is_view = False
+            self._has_preserved_base_snapshot = True
+        else:
+            self.cpu_weight = None
+            self._base_is_view = False
+            self._has_preserved_base_snapshot = False
         self.merged = False
         self.disable_lora = True
-        self.lora_weights_list = []
-        self.lora_A = None
-        self.lora_B = None
-        self.lora_output_offset = None
-        self.has_lora_output_offset = False
-        self.lora_path = None
-        self.strength = 1.0
+        self.clear_lora_weights()
+        self._fused_lora_cache = None
+
+    @torch.no_grad()
+    def restore_committed_base(self) -> None:
+        """Restore the pre-commit base weights preserved by ``commit_merged_as_base``."""
+        if not self._has_preserved_base_snapshot:
+            return
+        self._restore_base_weight()
+        self.cpu_weight = None
+        self._base_is_view = False
+        self._has_preserved_base_snapshot = False
+        self.merged = False
+        self.disable_lora = True
+        self.clear_lora_weights()
+        self._fused_lora_cache = None
 
 
 class ColumnParallelLinearWithLoRA(BaseLayerWithLoRA):
