@@ -136,11 +136,6 @@ class PDRouter:
             self.prefill_policy, self.decode_policy, self._args
         )
 
-    @property
-    def load_aware(self) -> bool:
-        # 新版两种 Decode 策略均读取负载，不能仅检查 Prefill 策略。
-        return True
-
     @staticmethod
     def _pool(urls, count: int, worker_type: str) -> _InstancePool:
         if count < 1:
@@ -265,7 +260,12 @@ class PDDisaggBenchmarkRunner(BaseBenchmarkRunner):
     ) -> tuple[list, float]:
         """Merge both passes and attribute Decode transfer wait to TTFT."""
         prefill_gen = list(prefill_stat["gen_token_latencies"])
-        decode_gen = list(decode_stat["gen_token_latencies"])
+        # 唯一的 token 已由 Prefill 生成，Decode 的 handoff 只贡献等待时间。
+        decode_gen = (
+            []
+            if decode_stat.get("output_length") == 1
+            else list(decode_stat["gen_token_latencies"])
+        )
         merged = prefill_gen + decode_gen
         created = decode_stat["created_time"]
         queue_end = decode_stat["queue_end"]
@@ -430,15 +430,17 @@ class PDDisaggBenchmarkRunner(BaseBenchmarkRunner):
         config = replace(benchmark_config, ignore_request_timestamp=False)
         arrivals = [req.custom_params.get("created_time", 0) for req in dataset]
         end_times = self.router.end_times
-        rounds = (
-            self.routing_rounds if end_times is None and self.router.load_aware else 1
-        )
+        rounds = self.routing_rounds if end_times is None else 1
         for round_index in range(rounds):
             if round_index:
                 end_times = {
                     rid: {
                         "prefill": stat["last_event_time"],
-                        "decode": self.decode_stats[rid]["last_event_time"],
+                        # 单 token 请求在 prebuilt 路径结束，仍需计入 KV 等待。
+                        "decode": max(
+                            self.decode_stats[rid]["last_event_time"],
+                            self.decode_stats[rid]["queue_end"],
+                        ),
                     }
                     for rid, stat in self.prefill_stats.items()
                     if rid in self.decode_stats

@@ -43,6 +43,7 @@ RUN cargo install cargo-chef --locked --version ^0.1
 WORKDIR /work/sgl-router
 COPY sgl-router/Cargo.toml sgl-router/Cargo.lock ./
 COPY sgl-router/sgl-kv-indexer/Cargo.toml sgl-kv-indexer/Cargo.toml
+COPY sgl-router/bindings/python/Cargo.toml bindings/python/Cargo.toml
 # sglang-processor is a path dependency that inherits from the rust/ workspace manifest.
 COPY rust/Cargo.toml /work/rust/Cargo.toml
 COPY rust/sglang-api-types /work/rust/sglang-api-types
@@ -50,15 +51,16 @@ COPY rust/sglang-runtime-v1-types /work/rust/sglang-runtime-v1-types
 COPY rust/sglang-processor/Cargo.toml /work/rust/sglang-processor/Cargo.toml
 # Stub a minimal src tree so cargo can see the workspace targets, then
 # prepare the chef recipe.
-RUN mkdir -p src sgl-kv-indexer/src/bin /work/rust/sglang-processor/src \
+RUN mkdir -p src sgl-kv-indexer/src/bin bindings/python/src /work/rust/sglang-processor/src \
     && touch /work/rust/sglang-processor/src/lib.rs \
     && echo "fn main() {}" > src/main.rs \
     && echo "" > src/lib.rs \
+    && echo "" > bindings/python/src/lib.rs \
     && echo "" > sgl-kv-indexer/src/lib.rs \
     && echo "fn main() {}" > sgl-kv-indexer/src/bin/kv-indexer-server.rs \
     && echo "fn main() {}" > sgl-kv-indexer/src/bin/kv-indexer-bridge.rs \
     && cargo chef prepare --recipe-path recipe.json \
-    && rm -rf src sgl-kv-indexer/src
+    && rm -rf src sgl-kv-indexer/src bindings/python/src
 
 ######################## STAGE 2 — builder ##############################
 FROM rust:${RUST_VERSION}-${DEBIAN_VERSION} AS builder
@@ -101,6 +103,7 @@ RUN cargo chef cook --locked --release --recipe-path recipe.json \
 # Now bring in the real sources and the manifests they need.
 COPY sgl-router/Cargo.toml sgl-router/Cargo.lock ./
 COPY sgl-router/src ./src
+COPY sgl-router/bindings/python bindings/python
 COPY sgl-router/sgl-kv-indexer/Cargo.toml sgl-kv-indexer/Cargo.toml
 COPY sgl-router/sgl-kv-indexer/build.rs sgl-kv-indexer/build.rs
 COPY sgl-router/sgl-kv-indexer/proto sgl-kv-indexer/proto

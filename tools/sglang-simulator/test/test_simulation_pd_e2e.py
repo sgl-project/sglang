@@ -100,14 +100,14 @@ def _server_args(mode: str, index: int):
     )
 
 
-def _dataset(count: int) -> SimpleDataset:
+def _dataset(count: int, output_length: int) -> SimpleDataset:
     return SimpleDataset(
         reqs=[
             GenericRequest(
                 token_ids=[999] * SHARED_PREFIX
                 + [1000 + i] * (INPUT_LENGTH - SHARED_PREFIX),
                 input_length=INPUT_LENGTH,
-                output_length=2,
+                output_length=output_length,
                 custom_params={"created_time": i / 10},
             )
             for i in range(count)
@@ -116,18 +116,18 @@ def _dataset(count: int) -> SimpleDataset:
 
 
 @pytest.mark.parametrize(
-    ("num_prefill", "num_decode", "expected_waves"),
+    ("num_prefill", "num_decode", "output_length", "expected_waves"),
     [
         # The second request hits the first one's prefix.
-        (1, 1, [COLD, WARM]),
+        (1, 1, 1, [COLD, WARM]),
         # Round robin sends requests 0 and 2 to prefill 0 and 1 and 3 to
         # prefill 1, so only the later request on each instance hits a prefix.
         # Prefill 1 first sees a request at 0.1 s, not at 0.
-        (2, 2, [COLD, COLD, WARM, WARM]),
+        (2, 2, 2, [COLD, COLD, WARM, WARM]),
     ],
 )
 def test_pd_disagg_runs_every_instance(
-    sim_config, tmp_path, num_prefill, num_decode, expected_waves
+    sim_config, tmp_path, num_prefill, num_decode, output_length, expected_waves
 ):
     from benchmark.simulator.pd_bench_runner import PDDisaggBenchmarkRunner, PDRouter
 
@@ -141,10 +141,9 @@ def test_pd_disagg_runs_every_instance(
             prefill_urls=[f"http://node-{i}:30000" for i in range(num_prefill)],
             decode_urls=[f"http://node-{i}:30001" for i in range(num_decode)],
         ),
-        routing_rounds=1,
     )
     try:
-        dataset = _dataset(count)
+        dataset = _dataset(count, output_length)
         arrivals = [req.custom_params["created_time"] for req in dataset]
 
         metrics = runner.benchmark(
@@ -165,6 +164,7 @@ def test_pd_disagg_runs_every_instance(
         ] == expected_waves
         for index, (req, arrival) in enumerate(zip(dataset, arrivals)):
             rid = req.extra_args["rid"]
+            assert len(combined[rid]["gen_token_latencies"]) == output_length
             assert (
                 combined[rid]["prefill_instance"],
                 combined[rid]["decode_instance"],

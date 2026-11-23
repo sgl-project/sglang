@@ -469,6 +469,18 @@ class C_SchedulerHook(BaseHook):
             )
 
             account_new_batch(self, new_batch, self.running_batch)
+            if new_batch is not None:
+                for req in new_batch.reqs:
+                    req_stats = request_stats_manager.get_req_stats(req.rid)
+                    # 单 token 请求随后直接结束，没有 forward 回调记录服务延迟。
+                    if (
+                        req_stats.output_length == 1
+                        and not req_stats.gen_token_latencies
+                    ):
+                        req_stats.last_event_time = req_stats.queue_end
+                        req_stats.gen_token_latencies.append(
+                            req_stats.queue_end - req_stats.created_time
+                        )
             logger.debug(
                 f"Get new prebuilt batch: global iteration={StateManager.get_iteration()}, "
                 f"new batch={new_batch.batch_size() if new_batch is not None else 0}, "

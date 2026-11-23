@@ -121,6 +121,7 @@ jobs:
           python3 -m pytest -q tools/sglang-simulator/test/test_kv_waves.py
           python3 -m pytest -q tools/sglang-simulator/test/test_simulation_pd_transport.py
           python3 -m pytest -q tools/sglang-simulator/test/test_pd_router.py
+          python3 -m pytest -q tools/sglang-simulator/test/test_pd_bench_runner.py
 
       - name: Run PD CPU end-to-end tests
         timeout-minutes: 15
