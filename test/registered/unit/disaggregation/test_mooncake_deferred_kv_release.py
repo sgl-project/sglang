@@ -182,6 +182,26 @@ class TestMooncakeAbortNotification(
         manager.send_kvcache.assert_called_once()
         manager.conclude_failure.assert_called_once()
 
+    def test_refresh_failure_blocks_writes_without_poisoning_the_room(self):
+        for failure in (-200, RuntimeError("peer unavailable")):
+            with self.subTest(failure=failure):
+                manager = _manager()
+                self._prepare_worker(manager)
+                info = manager.decode_kv_args_table["decode-session-0"]
+                info.requires_session_refresh = True
+                info.mooncake_session_id = "decode-session-0"
+                manager.engine = MagicMock()
+                manager.engine.refresh_session.side_effect = [failure, 0]
+                self._run_worker(manager, _chunk())
+                manager.send_kvcache.assert_not_called()
+                manager.send_aux.assert_not_called()
+                self.assertNotIn(ROOM, manager._deferred_ack_poisoned_rooms)
+                self.assertTrue(info.requires_session_refresh)
+                self.assertIsNone(manager._refresh_peer_registration(info))
+                self.assertIsNone(manager._refresh_peer_registration(info))
+                self.assertFalse(info.requires_session_refresh)
+                self.assertEqual(manager.engine.refresh_session.call_count, 2)
+
     def test_failed_send_never_acks_drained(self):
         # batch_transfer_sync can return -1 with the batch still writing, so a
         # failed send must leave decode to its release timeout, whether the

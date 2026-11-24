@@ -4046,9 +4046,18 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                     f"ack from prefill; releasing anyway."
                 )
             outcome = "drained" if drained else "timeout"
+            kv_manager = None
             try:
+                if self.enable_staging:
+                    kv_manager = decode_req.kv_receiver.kv_mgr
+                    mark_unsafe = getattr(kv_manager, "mark_staging_unsafe", None)
+                    if not drained and mark_unsafe is not None:
+                        mark_unsafe(f"staging drain ACK timed out for room {room}")
                 self._do_release(decode_req, idx)
             except Exception as error:
+                mark_unsafe = getattr(kv_manager, "mark_staging_unsafe", None)
+                if mark_unsafe is not None:
+                    mark_unsafe(f"staging release failed for room {room}: {error}")
                 # Isolate a failed release so the rest still run.
                 self.scheduler.request_retirer.abandon(decode_req.req, error)
                 outcome = "error"

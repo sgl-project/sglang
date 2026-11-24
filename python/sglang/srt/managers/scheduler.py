@@ -7193,6 +7193,10 @@ def run_scheduler_process(
             # Graceful path only: on the exception path the GPU may be wedged
             # and the synchronize() in destroy() could itself hang.
             if scheduler.gracefully_exit:
+                try:
+                    role_switch.close_disaggregation(scheduler)
+                except Exception:
+                    logger.exception("PD role-switch resource cleanup failed")
                 scheduler.release_host_resources()
                 close_custom_all_reduce()
                 # Last: anything above may still need a working communicator.

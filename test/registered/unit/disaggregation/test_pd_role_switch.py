@@ -122,6 +122,31 @@ class TestHandlePdRoleSwitch(unittest.TestCase):
         self.assertIn("enable-pd-role-switch", out.message)
         s.teardown_disaggregation.assert_not_called()
 
+    def test_staging_preflight_rejects_busy_or_unsafe_handoff(self):
+        s = self._scheduler(DisaggregationMode.DECODE)
+        manager = SimpleNamespace(
+            supports_role_switch=True,
+            enable_staging=True,
+            engine=SimpleNamespace(supports_session_refresh=True),
+            check_staging_role_switch_ready=MagicMock(),
+            _staging_unsafe_reason=None,
+        )
+        s.disagg_decode_prealloc_queue = SimpleNamespace(kv_manager=manager)
+        for reason, unsafe, safe in (
+            ("staging allocations are still active", None, True),
+            ("staging drain ACK timed out", "staging drain ACK timed out", False),
+        ):
+            with self.subTest(reason=reason):
+                manager.check_staging_role_switch_ready.return_value = reason
+                manager._staging_unsafe_reason = unsafe
+                out = Scheduler.handle_pd_role_switch(
+                    s, PdRoleSwitchReqInput(new_role="prefill", prepare_only=True)
+                )
+                self.assertFalse(out.success)
+                self.assertEqual(out.safe_to_restore, safe)
+                self.assertIn(reason, out.message)
+                s.teardown_disaggregation.assert_not_called()
+
     def test_rejected_on_invalid_role(self):
         s = self._scheduler(DisaggregationMode.PREFILL)
         out = Scheduler.handle_pd_role_switch(s, PdRoleSwitchReqInput(new_role="both"))
@@ -529,6 +554,23 @@ class TestMooncakeTeardownNoThreadLeak(unittest.TestCase):
         self.assertEqual(m.transfer_queues, [])
         self.assertEqual(m.executors, [])
         m.request_status.close.assert_called_once_with()
+
+        # Prefill has staging buffers but no decode-side staging handler.
+        m.enable_staging = True
+        m._staging_unsafe_reason = None
+        m._staging_outstanding = {}
+        buffer, socket = MagicMock(), MagicMock()
+        m._staging_ctx = SimpleNamespace(
+            buffers=[buffer], prefetch_sockets={"peer": socket}
+        )
+        m._role_staging_ptrs = [123]
+        m.engine.batch_deregister.return_value = 0
+        m._release_staging_for_role_switch()
+        buffer._gather_stream.synchronize.assert_called_once_with()
+        socket.close.assert_called_once_with(linger=0)
+        m.engine.batch_deregister.assert_called_once_with([123])
+        self.assertIsNone(m._staging_ctx)
+        self.assertEqual(m._role_staging_ptrs, [])
 
 
 @unittest.skipUnless(_HAS_MOONCAKE, "mooncake not importable in this environment")

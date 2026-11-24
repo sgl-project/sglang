@@ -194,6 +194,7 @@ class KVArgsRegisterInfo:
     staging_total_size: int = 0
     dst_aux_item_lens: Optional[List[int]] = None
     staging: Optional[StagingRegisterInfo] = None
+    requires_session_refresh: bool = False
 
     @classmethod
     def from_zmq(cls, msg: List[bytes]):
@@ -247,6 +248,7 @@ class KVArgsRegisterInfo:
                 else []
             ),
             dst_draft_rows_dcp_collapsed=(len(msg) > 21 and msg[21] == b"1"),
+            requires_session_refresh=(len(msg) > 23 and msg[23] == b"1"),
             # Note: always put the staging field at the final
             staging=StagingRegisterInfo.from_zmq_fields(msg, 15, slot_ids_index=19),
         )
@@ -297,6 +299,20 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         )
         super().__init__(args, disaggregation_mode, server_args, is_mla_backend)
         self.init_engine()
+        self._role_switch_enabled = (
+            server_args.enable_pd_role_switch
+            and server_args.disaggregation_transfer_backend == "mooncake"
+        )
+        self._staging_unsafe_reason = None
+        if self._role_switch_enabled:
+            if not getattr(self.engine, "supports_session_refresh", False):
+                raise RuntimeError(
+                    "Mooncake PD role switching requires refresh_session support; "
+                    "install Mooncake with PR #5194 (classic TE)"
+                )
+            if envs.SGLANG_DISAGG_STAGING_BUFFER.get() and is_mla_backend:
+                raise ValueError("Staging role switching does not support MLA")
+        self._role_staging_ptrs: List[int] = []
         self.register_buffer_to_engine()
         self.enable_staging = envs.SGLANG_DISAGG_STAGING_BUFFER.get()
         self.max_transfer_batch_indices = (
@@ -373,6 +389,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 check_mooncake_custom_mem_pool_enabled()
             )
             self._staging_ctx = PrefillStagingContext() if self.enable_staging else None
+            self._staging_prefetch_endpoints = {}
             if self.enable_staging:
                 self._init_staging_buffers(len(self.transfer_queues))
             for i, (queue, executor) in enumerate(
@@ -468,6 +485,75 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             with self.connection_lock:
                 self.connection_pool.clear()
 
+    def mark_staging_unsafe(self, reason: str) -> None:
+        if getattr(self, "_role_switch_enabled", False) and self.enable_staging:
+            if self._staging_unsafe_reason is None:
+                self._staging_unsafe_reason = reason
+                logger.error("Staging role switching requires restart: %s", reason)
+
+    def check_staging_role_switch_ready(self) -> Optional[str]:
+        if not self.enable_staging:
+            return None
+        if self._staging_unsafe_reason is not None:
+            return self._staging_unsafe_reason
+        if any(self._staging_outstanding.values()):
+            return "staging transfers are still active"
+        if any(not queue.empty() for queue in getattr(self, "transfer_queues", [])):
+            return "staging transfer queues are not empty"
+        ctx = self._staging_ctx
+        if self.disaggregation_mode == DisaggregationMode.DECODE:
+            if ctx.room_receivers or ctx.room_bootstrap:
+                return "staging rooms are still active"
+            handler = self._staging_handler
+            if handler is not None:
+                with handler._staging_lifecycle:
+                    if (
+                        handler._room_to_receiver
+                        or handler._closing_rooms
+                        or handler._inflight_submits
+                        or handler._pending_scatters
+                    ):
+                        return "staging rooms or scatters are still active"
+            with ctx.allocator.lock:
+                if ctx.allocator.allocations or ctx.allocator.alloc_order:
+                    return "staging allocations are still active"
+        return None
+
+    def _release_staging_for_role_switch(self) -> None:
+        if reason := self.check_staging_role_switch_ready():
+            raise RuntimeError(reason)
+        ctx = self._staging_ctx
+        if self.disaggregation_mode == DisaggregationMode.DECODE:
+            allocator = ctx.allocator
+            if allocator._scatter_stream is not None:
+                allocator._scatter_stream.synchronize()
+            # Old WATERMARK messages may still be queued at a fixed prefill.
+            # Keep only logical progress; the next ring starts empty at offset 0.
+            self.engine._pd_staging_progress = (
+                max(allocator.round, allocator.watermark_round) + 1,
+                allocator.next_alloc_id,
+            )
+        else:
+            for buf in ctx.buffers:
+                if buf._gather_stream is not None:
+                    buf._gather_stream.synchronize()
+            for sock in ctx.prefetch_sockets.values():
+                sock.close(linger=0)
+            ctx.prefetch_sockets.clear()
+        if self._role_staging_ptrs:
+            ret = self.engine.batch_deregister(list(self._role_staging_ptrs))
+            if ret != 0:
+                raise RuntimeError(
+                    f"Mooncake staging deregistration failed (ret={ret})"
+                )
+        if getattr(self, "_staging_handler", None) is not None:
+            self._staging_handler._wm_subscribers.clear()
+            self._staging_handler.staging_allocator = None
+            self._staging_handler = None
+        self._staging_ctx = None
+        self.kv_buffer_tensors = None
+        self._role_staging_ptrs.clear()
+
     def teardown(self) -> None:
         """Stop worker threads and release transport resources so this
         KVManager can be discarded during a P<->D role switch.
@@ -513,6 +599,14 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         # thread-safe, so don't close server_socket while a worker may poll it.
         for t in self._worker_threads:
             t.join(timeout=3.0)
+        if getattr(self, "_role_switch_enabled", False) and self.enable_staging:
+            try:
+                if any(t.is_alive() for t in self._worker_threads):
+                    raise RuntimeError("Mooncake staging worker did not stop")
+                self._release_staging_for_role_switch()
+            except Exception as exc:
+                self.mark_staging_unsafe(str(exc))
+                raise
         self._worker_threads = []
 
         # Drop the queues so their buffered tasks/senders are released too.
@@ -585,17 +679,23 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
 
     def _register_staging_memory(self, ptr: int, size: int) -> None:
         self.engine.batch_register([ptr], [size])
+        if getattr(self, "_role_switch_enabled", False):
+            self._role_staging_ptrs.append(ptr)
 
     def _init_staging_buffers(self, count: int):
+        from sglang.srt.disaggregation.common.staging_buffer import staging_grid_tokens
         from sglang.srt.disaggregation.common.staging_handler import (
             init_staging_buffers,
         )
 
+        chunk_size = get_schedule().chunked_prefill_size
+        if getattr(self, "_role_switch_enabled", False):
+            chunk_size = staging_grid_tokens(chunk_size, self.kv_args.page_size)
         self._staging_ctx.buffers = init_staging_buffers(
             self._register_staging_memory,
             self.kv_args,
             count,
-            get_schedule().chunked_prefill_size,
+            chunk_size,
             device_type=get_device().device,
         )
         self.kv_buffer_tensors = None
@@ -610,6 +710,17 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             self.kv_args,
             device_type=get_device().device,
         )
+        if getattr(self, "_role_switch_enabled", False):
+            allocator = self._staging_ctx.allocator
+            allocator.round, allocator.next_alloc_id = getattr(
+                self.engine, "_pd_staging_progress", (0, 0)
+            )
+            allocator.watermark_round = allocator.round
+            logger.info(
+                "Mooncake staging ring initialized: round=%d next_alloc_id=%d",
+                allocator.round,
+                allocator.next_alloc_id,
+            )
         self.kv_buffer_tensors = None
 
     def _try_create_staging_strategy(self, staging_buffer):
@@ -704,6 +815,17 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         )
         if not needs_staging:
             return
+
+        # The fixed prefill can outlive a rebuilt decode manager. Close stale
+        # sockets here on their owning scheduler thread, not the bootstrap thread.
+        for session_id, tinfo in room_infos.items():
+            ep = NetworkAddress(tinfo.endpoint, tinfo.dst_port).to_tcp()
+            old_ep = self._staging_prefetch_endpoints.get(session_id)
+            if old_ep is not None and old_ep != ep:
+                sock = self._staging_ctx.prefetch_sockets.pop(old_ep, None)
+                if sock is not None:
+                    sock.close(linger=0)
+            self._staging_prefetch_endpoints[session_id] = ep
 
         from sglang.srt.disaggregation.common.staging_handler import (
             prefetch_staging_reqs,
@@ -2825,6 +2947,20 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         ]
         return self._await_transfer_futures(futures)
 
+    def _refresh_peer_registration(self, info: KVArgsRegisterInfo) -> Optional[str]:
+        if getattr(info, "requires_session_refresh", False) is not True:
+            return None
+        try:
+            ret = self.engine.refresh_session(info.mooncake_session_id)
+            reason = None if ret == 0 else f"refresh_session returned {ret}"
+        except Exception as exc:
+            reason = f"refresh_session failed: {exc}"
+        if reason is not None:
+            logger.warning("Mooncake peer %s: %s", info.mooncake_session_id, reason)
+            return reason
+        info.requires_session_refresh = False
+        return None
+
     def _poison_unsettled_send(self, room: int) -> None:
         """Keep the drain ack from firing after a submitted transfer failed.
 
@@ -2832,6 +2968,10 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         still running (freeBatchID refuses a busy batch and the handle is
         dropped), so a failed send may still be writing decode's pages; decode
         falls back to its release timeout instead."""
+        if getattr(self, "_role_switch_enabled", False):
+            self.mark_staging_unsafe(
+                f"Mooncake write did not prove drain for room {room}"
+            )
         if self.enable_deferred_decode_kv_release:
             self.poison_deferred_ack_room(room)
 
@@ -2956,6 +3096,22 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                         target_rank_registration_info: KVArgsRegisterInfo = (
                             self.decode_kv_args_table[req.mooncake_session_id]
                         )
+                        if getattr(
+                            target_rank_registration_info,
+                            "requires_session_refresh",
+                            False,
+                        ) is True and (
+                            refresh_error := self._refresh_peer_registration(
+                                target_rank_registration_info
+                            )
+                        ):
+                            # No RDMA was submitted; preserve the drain ACK and
+                            # retry the refresh on the next request.
+                            self.conclude_failure(
+                                bootstrap_room=kv_chunk.room,
+                                failure_reason=refresh_error,
+                            )
+                            break
                         try:
                             self.validate_aux_buffers(
                                 target_rank_registration_info.dst_aux_ptrs,
@@ -3265,6 +3421,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
 
             except Exception as e:
                 # NOTE(shangming): Remove this when we make sure the transfer thread is bug-free
+                if getattr(self, "_role_switch_enabled", False):
+                    self.mark_staging_unsafe(f"Mooncake transfer worker failed: {e}")
                 if kv_chunk is not None:
                     self.poison_deferred_ack_room(kv_chunk.room)
                     # The worker stops: fail its room so that no page move
@@ -3649,7 +3807,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             for layer_id in (staging_slots.get("slot_layer_ids") or [])
         )
 
-        return [
+        message = [
             "None".encode("ascii"),
             self.local_ip.encode("ascii"),
             str(self.rank_port).encode("ascii"),
@@ -3683,6 +3841,10 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             ),
             b"1" if self.kv_args.draft_rows_dcp_collapsed else b"0",
         ]
+        if getattr(self, "_role_switch_enabled", False):
+            # Slot 22 is reserved for num_draft_entries on newer peers.
+            message.extend([b"", b"1"])
+        return message
 
     def build_receiver_metadata_message(
         self,

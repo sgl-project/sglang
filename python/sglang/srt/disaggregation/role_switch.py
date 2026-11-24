@@ -89,6 +89,11 @@ def handle_pd_role_switch(
             safe_to_restore=True,
         )
 
+    km = _current_kv_manager(scheduler)
+    if km is not None and getattr(km, "enable_staging", False):
+        if reason := km.check_staging_role_switch_ready():
+            return _fail(reason, safe_to_restore=km._staging_unsafe_reason is None)
+
     required_graph_gb = recv_req.decode_cuda_graph_memory_gb
     # Same condition ensure_decode_cuda_graphs skips on, so the check cannot be
     # bypassed while the capture still runs.
@@ -225,7 +230,13 @@ def _reject_reason(scheduler: Scheduler, new_role: str) -> Optional[Tuple[str, b
             ),
         ),
         (
-            getattr(km, "enable_staging", False),
+            getattr(km, "enable_staging", False)
+            and not (
+                get_disagg().disaggregation_transfer_backend == "mooncake"
+                and getattr(
+                    getattr(km, "engine", None), "supports_session_refresh", False
+                )
+            ),
             True,
             lambda: (
                 "staging buffer (SGLANG_DISAGG_STAGING_BUFFER) is not "
@@ -248,6 +259,17 @@ def _current_kv_manager(scheduler: Scheduler):
     else:
         q = None
     return getattr(q, "kv_manager", None) if q is not None else None
+
+
+def close_disaggregation(scheduler: Scheduler) -> None:
+    """Stop Mooncake workers and release their buffers on graceful exit."""
+    if (
+        get_disagg().enable_pd_role_switch
+        and get_disagg().disaggregation_transfer_backend == "mooncake"
+    ):
+        km = _current_kv_manager(scheduler)
+        if km is not None:
+            km.teardown()
 
 
 def teardown_disaggregation(scheduler: Scheduler) -> None:

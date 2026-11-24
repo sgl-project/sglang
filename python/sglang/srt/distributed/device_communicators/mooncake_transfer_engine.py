@@ -306,6 +306,25 @@ class MooncakeTransferEngine(KVTransferEngine):
     def get_session_id(self):
         return self.session_id
 
+    @property
+    def supports_session_refresh(self) -> bool:
+        return callable(getattr(self.engine, "refresh_session", None)) and not any(
+            name in os.environ for name in ("MC_USE_TENT", "MC_USE_TEV1")
+        )
+
+    def refresh_session(self, peer_session_id: str) -> int:
+        """Refresh before a peer write, priming a first peer if not cached yet."""
+        if not self.supports_session_refresh:
+            raise RuntimeError(
+                "Mooncake role switching requires the classic TE refresh_session API"
+            )
+        ret = self.engine.refresh_session(peer_session_id)
+        if ret != 0 and self.engine.get_first_buffer_address(peer_session_id):
+            # Strict refresh does not open an uncached peer. Do not treat the
+            # address lookup as success: the subsequent refresh must succeed.
+            ret = self.engine.refresh_session(peer_session_id)
+        return ret
+
     def send_probe(self, peer_session_id: str) -> int:
         return self.engine.send_probe(peer_session_id)
 
