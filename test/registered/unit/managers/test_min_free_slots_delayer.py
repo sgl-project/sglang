@@ -1,5 +1,6 @@
 import unittest
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
@@ -8,7 +9,10 @@ maybe_stub_sgl_kernel()
 
 from sglang.srt import runtime_context as rc
 from sglang.srt.managers.io_struct import SetInternalStateReq
-from sglang.srt.managers.min_free_slots_delayer import resolve_min_free_slots
+from sglang.srt.managers.min_free_slots_delayer import (
+    MinFreeSlotsDelayer,
+    resolve_min_free_slots,
+)
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.internal_state import (
     SchedulerInternalStateController,
@@ -55,6 +59,46 @@ class TestResolveMinFreeSlots(CustomTestCase):
         )
         self.assertTrue(out.updated)
         self.assertEqual(scheduler.min_free_slots_delayer._min_free_slots, 4)
+
+
+class _PastDelayGate(Exception):
+    pass
+
+
+class TestSchedulerDelayGate(CustomTestCase):
+    """The min-free-slots delay holds a prefill only while more requests wait
+    than there are free slots."""
+
+    def _held(self, *, running, allocatable, waiting):
+        s = Scheduler.__new__(Scheduler)
+        s.grammar_manager = SimpleNamespace(has_waiting_grammars=lambda: False)
+        s.enable_priority_preemption = False
+        s.is_hybrid_swa = False
+        s.waiting_queue = [object()] * waiting
+        s.chunked_reqs = []
+        s.min_free_slots_delayer = MinFreeSlotsDelayer(min_free_slots=16)
+        # The gate reads the free slots once; the next read is past the gate.
+        s.get_num_allocatable_reqs = Mock(side_effect=[allocatable, _PastDelayGate])
+        running_batch = SimpleNamespace(
+            reqs=[object()] * running, batch_is_full=False, is_empty=lambda: False
+        )
+        try:
+            new_batch, _ = s._get_new_batch_prefill_raw(None, running_batch)
+        except _PastDelayGate:
+            return False
+        self.assertIsNone(new_batch)
+        return True
+
+    def test_admits_waiting_requests_that_fit(self):
+        self.assertFalse(self._held(running=63, allocatable=1, waiting=1))
+        self.assertFalse(self._held(running=59, allocatable=5, waiting=5))
+
+    def test_admits_at_threshold(self):
+        self.assertFalse(self._held(running=40, allocatable=16, waiting=40))
+
+    def test_holds_waiting_requests_that_do_not_fit(self):
+        self.assertTrue(self._held(running=60, allocatable=4, waiting=40))
+        self.assertTrue(self._held(running=60, allocatable=4, waiting=5))
 
 
 if __name__ == "__main__":
