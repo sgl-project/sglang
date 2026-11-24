@@ -1,10 +1,10 @@
 import contextlib
+import gc
 import logging
 import time
 from typing import Callable, List, Optional
 
 import torch
-
 from sglang.kernels.ops.speculative.topk1 import (
     draft_topk1_argmax_only,
     draft_topk1_postprocess,
@@ -247,6 +247,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
 
         # Alias for better readability
         self.draft_runner = self.draft_worker.model_runner
+        self._embed_bound_early = False
         self._init_dsa_index_share_state()
         # Eager draft-extend seed buffer (graph paths use their own static ones).
         self.dsa_extend_topk_buf: Optional[torch.Tensor] = None
@@ -257,13 +258,21 @@ class EagleDraftWorker(EagleDraftWorkerBase):
 
         self.target_embed_and_head_shared = False
         self._maybe_share_embed_before_pool_sizing()
+        # Reclaim transient draft weight allocations (e.g. freed embed_tokens
+        # and LlamaDecoderLayer.__init__'s overwritten qkv/mlp modules) strictly
+        # before Scheduler.init_target_memory_pool() profiles free VRAM (#42510).
+        gc.collect()
+        if torch.cuda.is_available():
+            current_platform.empty_cache()
 
     def _maybe_share_embed_before_pool_sizing(self):
-        """Under embedding replication the draft loads its own full embedding table on
-        every rank. Share the target's now, so that copy is freed before the scheduler
-        sizes the KV pool instead of after."""
+        """Share the target's input embedding before the scheduler sizes the KV
+        pool so transient draft embedding copies are freed prior to VRAM
+        profiling (#42510)."""
         if envs.SGLANG_ENABLE_EMBED_REPLICATION.get():
             self._share_target_embed_and_head()
+        else:
+            self._maybe_share_embed_early()
 
     def _share_target_embed_and_head(self):
         self.init_token_map()
@@ -403,10 +412,90 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         else:
             self.hot_token_id = None
 
+    @staticmethod
+    def _resolve_compatible_target_embed(target_model, draft_model):
+        """Return target input embedding weight iff strictly safe to alias early."""
+        from sglang.srt.layers.utils.common import PPMissingLayer
+        from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
+        from sglang.srt.lora.layers import unwrap_lora_layer
+
+        target_inner = getattr(target_model, "model", None)
+        draft_inner = getattr(draft_model, "model", None)
+        target_mod = getattr(target_inner, "embed_tokens", None)
+        draft_mod = getattr(draft_inner, "embed_tokens", None)
+        if (
+            target_mod is None
+            or draft_mod is None
+            or isinstance(target_mod, PPMissingLayer)
+            or isinstance(draft_mod, PPMissingLayer)
+        ):
+            return None
+
+        target_mod = unwrap_lora_layer(target_mod)
+        draft_mod = unwrap_lora_layer(draft_mod)
+        target_w = getattr(target_mod, "weight", None)
+        draft_w = getattr(draft_mod, "weight", None)
+        if not isinstance(target_w, torch.Tensor) or not isinstance(
+            draft_w, torch.Tensor
+        ):
+            return None
+        if (
+            target_w.shape != draft_w.shape
+            or target_w.dtype != draft_w.dtype
+            or target_w.device != draft_w.device
+        ):
+            return None
+        if isinstance(target_mod, VocabParallelEmbedding) and isinstance(
+            draft_mod, VocabParallelEmbedding
+        ):
+            for attr in (
+                "tp_size",
+                "shard_indices",
+                "org_vocab_size_padded",
+                "num_embeddings_padded",
+                "num_embeddings_per_partition",
+                "use_attn_tp_group",
+            ):
+                if getattr(target_mod, attr, None) != getattr(draft_mod, attr, None):
+                    return None
+            if type(getattr(target_mod, "quant_method", None)) is not type(
+                getattr(draft_mod, "quant_method", None)
+            ):
+                return None
+        return target_w
+
+    def _maybe_share_embed_early(self) -> None:
+        """Bind target embed_tokens before target KV profiling for untied EAGLE-3
+        checkpoints that omit embed_tokens on disk (#42510)."""
+        if not self.speculative_algorithm.is_eagle3():
+            return
+        draft_model = self.draft_runner.model
+        if getattr(getattr(draft_model, "config", None), "tie_word_embeddings", False):
+            return
+        if getattr(draft_model, "_loaded_embed_tokens", None) is not False:
+            return
+        if not hasattr(draft_model, "set_embed"):
+            return
+        target_embed = self._resolve_compatible_target_embed(
+            self.target_worker.model_runner.model, draft_model
+        )
+        if target_embed is None:
+            return
+        draft_model.set_embed(target_embed)
+        if (
+            getattr(
+                getattr(getattr(draft_model, "model", None), "embed_tokens", None),
+                "weight",
+                None,
+            )
+            is target_embed
+        ):
+            self._embed_bound_early = True
+
     def init_lm_head(self):
         from sglang.srt.lora.layers import unwrap_lora_layer
 
-        embed, head = self._resolve_shared_embed_and_head()
+        draft_model = self.draft_runner.model
         target_lm_head = unwrap_lora_layer(
             getattr(self.target_worker.model_runner.model, "lm_head", None)
         )
@@ -415,37 +504,76 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             if (
                 target_lm_head is not None
                 and self.hot_token_id is None
-                and getattr(self.draft_runner.model, "hot_token_id", None) is None
-                and hasattr(self.draft_runner.model, "set_lm_head_from_target")
+                and getattr(draft_model, "hot_token_id", None) is None
+                and hasattr(draft_model, "set_lm_head_from_target")
             ):
-                self.draft_runner.model.set_lm_head_from_target(target_lm_head)
+                draft_model.set_lm_head_from_target(target_lm_head)
 
         if self.speculative_algorithm.is_eagle3():
+            has_embed_provenance = hasattr(draft_model, "_loaded_embed_tokens")
+            loaded_embed_provenance = getattr(draft_model, "_loaded_embed_tokens", None)
+            # Only bind target embed_tokens when provenance proves it was omitted
+            # on disk (False) or when the model class does not track provenance.
+            # Explicit on-disk embeddings (True, including tied lm_head-only
+            # checkpoints) and loaders bypassing load_weights() such as
+            # SHARDED_STATE (None on a provenance-tracking model) stay private.
+            skip_embed_bind = getattr(self, "_embed_bound_early", False) or (
+                has_embed_provenance and loaded_embed_provenance is not False
+            )
+            needs_target_head = bool(
+                getattr(draft_model, "load_lm_head_from_target", False)
+            )
+
+            embed = None
+            head = None
+            if not skip_embed_bind or needs_target_head:
+                embed, head = self._resolve_shared_embed_and_head()
+
             # most cases EAGLE3 models don't share lm_head
             # but some models (e.g. nvidia/gpt-oss-120b-Eagle3) shares
-            if (
-                hasattr(self.draft_runner.model, "load_lm_head_from_target")
-                and self.draft_runner.model.load_lm_head_from_target
-            ):
-                self.draft_runner.model.set_embed_and_head(embed, head)
+            if needs_target_head:
+                if skip_embed_bind:
+                    if head is not None and hasattr(draft_model, "lm_head"):
+                        del draft_model.lm_head.weight
+                        draft_model.lm_head.weight = head
+                        gc.collect()
+                        if torch.cuda.is_available():
+                            current_platform.empty_cache()
+                            current_platform.synchronize()
+                else:
+                    draft_model.set_embed_and_head(embed, head)
                 maybe_share_target_lm_head()
-            else:
-                self.draft_runner.model.set_embed(embed)
+            elif not skip_embed_bind:
+                draft_model.set_embed(embed)
 
             # grab hot token ids
-            if self.draft_runner.model.hot_token_id is not None:
-                self.hot_token_id = self.draft_runner.model.hot_token_id.to(
-                    embed.device
-                )
+            if draft_model.hot_token_id is not None:
+                if embed is not None:
+                    target_device = embed.device
+                else:
+                    draft_embed_w = getattr(
+                        getattr(
+                            getattr(draft_model, "model", None), "embed_tokens", None
+                        ),
+                        "weight",
+                        None,
+                    )
+                    target_device = (
+                        draft_embed_w.device
+                        if isinstance(draft_embed_w, torch.Tensor)
+                        else self.device
+                    )
+                self.hot_token_id = draft_model.hot_token_id.to(target_device)
 
         else:
+            embed, head = self._resolve_shared_embed_and_head()
             if self.hot_token_id is not None and head is not None:
                 head = head.clone()
                 self.hot_token_id = self.hot_token_id.to(head.device)
                 head.data = head.data[self.hot_token_id]
 
             # Share the embedding and lm_head
-            self.draft_runner.model.set_embed_and_head(embed, head)
+            draft_model.set_embed_and_head(embed, head)
             maybe_share_target_lm_head()
 
     def _resolve_shared_embed_and_head(self):

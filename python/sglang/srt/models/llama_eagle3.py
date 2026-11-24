@@ -25,9 +25,6 @@ import copy
 from typing import Iterable, Optional, Tuple
 
 import torch
-from torch import nn
-from transformers import LlamaConfig
-
 from sglang.srt.layers.layer_boundary import layer_stack
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.linear import QKVParallelLinear
@@ -41,6 +38,8 @@ from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTe
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.llama import LlamaDecoderLayer, LlamaForCausalLM, LlamaMLP
 from sglang.srt.runtime_context import get_parallel
+from torch import nn
+from transformers import LlamaConfig
 
 
 class LlamaDecoderLayer(LlamaDecoderLayer):
@@ -321,9 +320,25 @@ class LlamaForCausalLMEagle3(LlamaForCausalLM):
 
         self.capture_aux_hidden_states = True
         self.hot_token_id = None
+        self._loaded_embed_tokens: Optional[bool] = None
+        self._embed_aliased_from_target: bool = False
+
+    def set_embed(self, embed):
+        super().set_embed(embed)
+        if self.model.embed_tokens.weight is embed:
+            self._embed_aliased_from_target = True
+
+    def set_embed_and_head(self, embed, head):
+        super().set_embed_and_head(embed, head)
+        if self.model.embed_tokens.weight is embed:
+            self._embed_aliased_from_target = True
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]) -> None:
-        params_dict = dict(self.named_parameters())
+        # Keep duplicate parameter aliases (e.g. tied lm_head.weight ->
+        # model.embed_tokens.weight) so lm_head-only tied checkpoints load
+        # cleanly and record _loaded_embed_tokens = True.
+        params_dict = dict(self.named_parameters(remove_duplicate=False))
+        loaded_embed_tokens = False
         # Define the parameter mapping for stacked parameters
         stacked_params_mapping = [
             # (param_name, shard_name, shard_id)
@@ -372,10 +387,28 @@ class LlamaForCausalLMEagle3(LlamaForCausalLM):
                 param_name = name if name in params_dict else f"model.{name}"
                 if param_name in params_dict:
                     param = params_dict[param_name]
+                    if (
+                        param is self.model.embed_tokens.weight
+                        and self._embed_aliased_from_target
+                    ):
+                        raise RuntimeError(
+                            "Refusing to overwrite draft embed_tokens.weight "
+                            "in-place because it is aliased to the target "
+                            "model's embedding parameter; updating it via "
+                            "draft-only load_weights would mutate the target "
+                            "model and invalidate captured CUDA graphs."
+                        )
                     weight_loader = getattr(
                         param, "weight_loader", default_weight_loader
                     )
                     weight_loader(param, loaded_weight)
+                    if param is self.model.embed_tokens.weight:
+                        loaded_embed_tokens = True
+
+        if self._loaded_embed_tokens is None:
+            self._loaded_embed_tokens = loaded_embed_tokens
+        elif loaded_embed_tokens:
+            self._loaded_embed_tokens = True
 
     @staticmethod
     def sliding_layer_window_size(config) -> Optional[int]:
