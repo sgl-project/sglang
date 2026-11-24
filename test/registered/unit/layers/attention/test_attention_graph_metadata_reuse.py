@@ -10,7 +10,9 @@ import torch
 from sglang.srt.layers.attention import flashinfer_mla_backend as mla
 from sglang.srt.layers.attention import trtllm_mla_backend as trtllm_mla
 from sglang.srt.layers.attention.flashinfer_backend import FlashInferAttnBackend
+from sglang.srt.layers.attention.hybrid_attn_backend import HybridAttnBackend
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=15, suite="base-a-test-cpu")
@@ -194,6 +196,51 @@ class TestTRTLLMMLAGraphMetadata(unittest.TestCase):
             backend.forward_decode_metadata.seq_lens_k.data_ptr(),
             captured[0].data_ptr(),
         )
+
+
+class _FakeChildBackend:
+    def __init__(self, name):
+        self.name = name
+        # Real backends always carry this (AttentionBackend class attribute).
+        self.needs_cpu_seq_lens = True
+        self.forward_metadata = None
+
+    def init_forward_metadata(self, forward_batch):
+        self.forward_metadata = (self.name, forward_batch.forward_mode)
+
+
+class TestHybridBackendForwardMetadata(unittest.TestCase):
+    def test_forward_metadata_follows_the_serving_child(self):
+        """Model code reads get_attn_backend().forward_metadata and the idle path
+        resets it. Behind a prefill/decode split both must reach the child that
+        served the forward, not an attribute on the wrapper."""
+        override = get_context().override_server_args(
+            speculative_attention_mode="prefill"
+        )
+        override.install()
+        try:
+            runner = SimpleNamespace(
+                model_config=SimpleNamespace(context_len=2048),
+                kv_cache_dtype=None,
+                token_to_kv_pool=object(),
+                req_to_token_pool=object(),
+                runner_ids=None,
+            )
+            prefill = _FakeChildBackend("prefill")
+            decode = _FakeChildBackend("decode")
+            split = HybridAttnBackend(
+                model_runner=runner, prefill_backend=prefill, decode_backend=decode
+            )
+
+            split.init_forward_metadata(SimpleNamespace(forward_mode=ForwardMode.EXTEND))
+            self.assertEqual(split.forward_metadata, ("prefill", ForwardMode.EXTEND))
+            split.init_forward_metadata(SimpleNamespace(forward_mode=ForwardMode.DECODE))
+            self.assertEqual(split.forward_metadata, ("decode", ForwardMode.DECODE))
+
+            split.forward_metadata = None
+            self.assertIsNone(decode.forward_metadata)
+        finally:
+            override.restore()
 
 
 if __name__ == "__main__":
