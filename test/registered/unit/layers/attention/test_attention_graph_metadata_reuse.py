@@ -211,9 +211,11 @@ class _FakeChildBackend:
 
 class TestHybridBackendForwardMetadata(unittest.TestCase):
     def test_forward_metadata_follows_the_serving_child(self):
-        """Model code reads get_attn_backend().forward_metadata and the idle path
-        resets it. Behind a prefill/decode split both must reach the child that
-        served the forward, not an attribute on the wrapper."""
+        """Model code reads get_attn_backend().forward_metadata, the idle path resets
+        it, and a metadata glue replay restores it without re-running init. Behind a
+        prefill/decode split all three must reach the child that served the forward:
+        a decode replay after an EXTEND used to write the saved decode metadata into
+        the prefill child."""
         override = get_context().override_server_args(
             speculative_attention_mode="prefill"
         )
@@ -236,9 +238,15 @@ class TestHybridBackendForwardMetadata(unittest.TestCase):
             self.assertEqual(split.forward_metadata, ("prefill", ForwardMode.EXTEND))
             split.init_forward_metadata(SimpleNamespace(forward_mode=ForwardMode.DECODE))
             self.assertEqual(split.forward_metadata, ("decode", ForwardMode.DECODE))
+            snapshot = split.snapshot_forward_metadata()
 
             split.forward_metadata = None
             self.assertIsNone(decode.forward_metadata)
+
+            split.init_forward_metadata(SimpleNamespace(forward_mode=ForwardMode.EXTEND))
+            split.restore_forward_metadata(snapshot)
+            self.assertEqual(split.forward_metadata, ("decode", ForwardMode.DECODE))
+            self.assertEqual(prefill.forward_metadata, ("prefill", ForwardMode.EXTEND))
         finally:
             override.restore()
 
