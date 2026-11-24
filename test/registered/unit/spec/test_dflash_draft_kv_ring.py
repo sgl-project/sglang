@@ -83,7 +83,7 @@ class TestResolveDraftKVRing(CustomTestCase):
                 self.assertTrue(self._resolve(args))
 
     def test_on_under_pd(self):
-        for backend in ("mooncake", "nixl"):
+        for backend in ("mooncake", "nixl", "mori"):
             with self.subTest(backend=backend), _switch():
                 args = _args(
                     disaggregation_mode="decode",
