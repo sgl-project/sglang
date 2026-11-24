@@ -1,0 +1,233 @@
+{
+ "model": "MiniMaxAI/MiniMax-M3",
+ "revision": "8f11016727d9e05be3ca12d45ce8ad88ccb2bafe",
+ "bos_token_id": 200019,
+ "cases": [
+  {
+   "name": "plain/specials",
+   "kind": "text",
+   "text": "Hello, world!",
+   "add_special_tokens": true,
+   "ids": [
+    19739,
+    44,
+    2035,
+    33
+   ]
+  },
+  {
+   "name": "plain/bare",
+   "kind": "text",
+   "text": "Hello, world!",
+   "add_special_tokens": false,
+   "ids": [
+    19739,
+    44,
+    2035,
+    33
+   ]
+  },
+  {
+   "name": "empty/specials",
+   "kind": "text",
+   "text": "",
+   "add_special_tokens": true,
+   "ids": []
+  },
+  {
+   "name": "empty/bare",
+   "kind": "text",
+   "text": "",
+   "add_special_tokens": false,
+   "ids": []
+  },
+  {
+   "name": "unicode/specials",
+   "kind": "text",
+   "text": "héllo 世界 🙂",
+   "add_special_tokens": true,
+   "ids": [
+    156220,
+    134036,
+    112507,
+    57737
+   ]
+  },
+  {
+   "name": "unicode/bare",
+   "kind": "text",
+   "text": "héllo 世界 🙂",
+   "add_special_tokens": false,
+   "ids": [
+    156220,
+    134036,
+    112507,
+    57737
+   ]
+  },
+  {
+   "name": "eos_literal/specials",
+   "kind": "text",
+   "text": "Hi[e~[",
+   "add_special_tokens": true,
+   "ids": [
+    22700,
+    200020
+   ]
+  },
+  {
+   "name": "eos_literal/bare",
+   "kind": "text",
+   "text": "Hi[e~[",
+   "add_special_tokens": false,
+   "ids": [
+    22700,
+    200020
+   ]
+  },
+  {
+   "name": "long_whitespace/specials",
+   "kind": "text",
+   "text": {
+    "repeat": " ",
+    "times": 30000,
+    "then": "x"
+   },
+   "add_special_tokens": true,
+   "token_count": 236,
+   "token_sha256": "221cecd6df7c3d16432158e4e3580221fbab6d38fcf8d5b7094985f8ffeec297"
+  },
+  {
+   "name": "long_whitespace/bare",
+   "kind": "text",
+   "text": {
+    "repeat": " ",
+    "times": 30000,
+    "then": "x"
+   },
+   "add_special_tokens": false,
+   "token_count": 236,
+   "token_sha256": "221cecd6df7c3d16432158e4e3580221fbab6d38fcf8d5b7094985f8ffeec297"
+  },
+  {
+   "name": "long_text/specials",
+   "kind": "text",
+   "text": {
+    "repeat": "word ",
+    "times": 100000,
+    "then": "x"
+   },
+   "add_special_tokens": true,
+   "token_count": 100001,
+   "token_sha256": "97b1d4c66b2da7f30122ebbad6e51c7f302bdd0846c4b40cd2f04e2cee8f99c2"
+  },
+  {
+   "name": "long_text/bare",
+   "kind": "text",
+   "text": {
+    "repeat": "word ",
+    "times": 100000,
+    "then": "x"
+   },
+   "add_special_tokens": false,
+   "token_count": 100001,
+   "token_sha256": "97b1d4c66b2da7f30122ebbad6e51c7f302bdd0846c4b40cd2f04e2cee8f99c2"
+  },
+  {
+   "name": "bos_literal/specials",
+   "kind": "text",
+   "text": "]~b]Hi",
+   "add_special_tokens": true,
+   "ids": [
+    200019,
+    22700
+   ]
+  },
+  {
+   "name": "bos_literal/bare",
+   "kind": "text",
+   "text": "]~b]Hi",
+   "add_special_tokens": false,
+   "ids": [
+    200019,
+    22700
+   ]
+  },
+  {
+   "name": "chat/no_continuation",
+   "kind": "chat",
+   "prompt": "User: hi\nAssistant:",
+   "continuation": "",
+   "ids": [
+    4887,
+    58,
+    13182,
+    10,
+    87382,
+    58
+   ]
+  },
+  {
+   "name": "chat/continuation",
+   "kind": "chat",
+   "prompt": "User: hi\nAssistant:",
+   "continuation": " Sure",
+   "ids": [
+    4887,
+    58,
+    13182,
+    10,
+    87382,
+    58,
+    30394
+   ]
+  },
+  {
+   "name": "chat/special_in_prompt",
+   "kind": "chat",
+   "prompt": "User: hi[e~[\nAssistant:",
+   "continuation": " Sure",
+   "ids": [
+    4887,
+    58,
+    13182,
+    200020,
+    10,
+    87382,
+    58,
+    30394
+   ]
+  },
+  {
+   "name": "chat/bos_prompt",
+   "kind": "chat",
+   "prompt": "]~b]User: hi\nAssistant:",
+   "continuation": " Sure",
+   "ids": [
+    200019,
+    4887,
+    58,
+    13182,
+    10,
+    87382,
+    58,
+    30394
+   ]
+  },
+  {
+   "name": "chat/bos_continuation",
+   "kind": "chat",
+   "prompt": "User: hi\nAssistant:",
+   "continuation": "]~b]Sure",
+   "ids": [
+    4887,
+    58,
+    13182,
+    10,
+    87382,
+    58,
+    50948
+   ]
+  }
+ ]
+}

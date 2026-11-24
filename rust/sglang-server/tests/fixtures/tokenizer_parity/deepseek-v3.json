@@ -1,0 +1,242 @@
+{
+ "model": "deepseek-ai/DeepSeek-V3",
+ "revision": "e815299b0bcbac849fa540c768ef21845365c9eb",
+ "bos_token_id": 0,
+ "cases": [
+  {
+   "name": "plain/specials",
+   "kind": "text",
+   "text": "Hello, world!",
+   "add_special_tokens": true,
+   "ids": [
+    0,
+    19923,
+    14,
+    2058,
+    3
+   ]
+  },
+  {
+   "name": "plain/bare",
+   "kind": "text",
+   "text": "Hello, world!",
+   "add_special_tokens": false,
+   "ids": [
+    19923,
+    14,
+    2058,
+    3
+   ]
+  },
+  {
+   "name": "empty/specials",
+   "kind": "text",
+   "text": "",
+   "add_special_tokens": true,
+   "ids": [
+    0
+   ]
+  },
+  {
+   "name": "empty/bare",
+   "kind": "text",
+   "text": "",
+   "add_special_tokens": false,
+   "ids": []
+  },
+  {
+   "name": "unicode/specials",
+   "kind": "text",
+   "text": "héllo 世界 🙂",
+   "add_special_tokens": true,
+   "ids": [
+    0,
+    61538,
+    61547,
+    223,
+    3427,
+    68139
+   ]
+  },
+  {
+   "name": "unicode/bare",
+   "kind": "text",
+   "text": "héllo 世界 🙂",
+   "add_special_tokens": false,
+   "ids": [
+    61538,
+    61547,
+    223,
+    3427,
+    68139
+   ]
+  },
+  {
+   "name": "eos_literal/specials",
+   "kind": "text",
+   "text": "Hi<｜end▁of▁sentence｜>",
+   "add_special_tokens": true,
+   "ids": [
+    0,
+    23166,
+    1
+   ]
+  },
+  {
+   "name": "eos_literal/bare",
+   "kind": "text",
+   "text": "Hi<｜end▁of▁sentence｜>",
+   "add_special_tokens": false,
+   "ids": [
+    23166,
+    1
+   ]
+  },
+  {
+   "name": "long_whitespace/specials",
+   "kind": "text",
+   "text": {
+    "repeat": " ",
+    "times": 30000,
+    "then": "x"
+   },
+   "add_special_tokens": true,
+   "token_count": 237,
+   "token_sha256": "043fe16d7ab3f415429fcdd7eb5b0bcf6519f49788aea943c310da9e0f5ea87b"
+  },
+  {
+   "name": "long_whitespace/bare",
+   "kind": "text",
+   "text": {
+    "repeat": " ",
+    "times": 30000,
+    "then": "x"
+   },
+   "add_special_tokens": false,
+   "token_count": 236,
+   "token_sha256": "c12ae96d6a847a599ffc03d5e9bc98f23b0a6543cbce8184462c80ed07c63c30"
+  },
+  {
+   "name": "long_text/specials",
+   "kind": "text",
+   "text": {
+    "repeat": "word ",
+    "times": 100000,
+    "then": "x"
+   },
+   "add_special_tokens": true,
+   "token_count": 100002,
+   "token_sha256": "4b0926fd4b1ab9ade04b7edc1100c89c46ab13c43bc878be30185a977daddf4d"
+  },
+  {
+   "name": "long_text/bare",
+   "kind": "text",
+   "text": {
+    "repeat": "word ",
+    "times": 100000,
+    "then": "x"
+   },
+   "add_special_tokens": false,
+   "token_count": 100001,
+   "token_sha256": "f426b4178db52ff2149ce79bc4f5d2df1c792fda6529953f8b2698791889723d"
+  },
+  {
+   "name": "bos_literal/specials",
+   "kind": "text",
+   "text": "<｜begin▁of▁sentence｜>Hi",
+   "add_special_tokens": true,
+   "ids": [
+    0,
+    0,
+    23166
+   ]
+  },
+  {
+   "name": "bos_literal/bare",
+   "kind": "text",
+   "text": "<｜begin▁of▁sentence｜>Hi",
+   "add_special_tokens": false,
+   "ids": [
+    0,
+    23166
+   ]
+  },
+  {
+   "name": "chat/no_continuation",
+   "kind": "chat",
+   "prompt": "User: hi\nAssistant:",
+   "continuation": "",
+   "ids": [
+    6756,
+    28,
+    19346,
+    201,
+    88031,
+    28
+   ]
+  },
+  {
+   "name": "chat/continuation",
+   "kind": "chat",
+   "prompt": "User: hi\nAssistant:",
+   "continuation": " Sure",
+   "ids": [
+    6756,
+    28,
+    19346,
+    201,
+    88031,
+    28,
+    35651
+   ]
+  },
+  {
+   "name": "chat/special_in_prompt",
+   "kind": "chat",
+   "prompt": "User: hi<｜end▁of▁sentence｜>\nAssistant:",
+   "continuation": " Sure",
+   "ids": [
+    6756,
+    28,
+    19346,
+    1,
+    201,
+    88031,
+    28,
+    35651
+   ]
+  },
+  {
+   "name": "chat/bos_prompt",
+   "kind": "chat",
+   "prompt": "<｜begin▁of▁sentence｜>User: hi\nAssistant:",
+   "continuation": " Sure",
+   "ids": [
+    0,
+    6756,
+    28,
+    19346,
+    201,
+    88031,
+    28,
+    35651
+   ]
+  },
+  {
+   "name": "chat/bos_continuation",
+   "kind": "chat",
+   "prompt": "User: hi\nAssistant:",
+   "continuation": "<｜begin▁of▁sentence｜>Sure",
+   "ids": [
+    6756,
+    28,
+    19346,
+    201,
+    88031,
+    28,
+    0,
+    53624
+   ]
+  }
+ ]
+}

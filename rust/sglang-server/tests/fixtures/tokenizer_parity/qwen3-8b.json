@@ -1,0 +1,186 @@
+{
+ "model": "Qwen/Qwen3-8B",
+ "revision": "b968826d9c46dd6066d109eabc6255188de91218",
+ "bos_token_id": null,
+ "cases": [
+  {
+   "name": "plain/specials",
+   "kind": "text",
+   "text": "Hello, world!",
+   "add_special_tokens": true,
+   "ids": [
+    9707,
+    11,
+    1879,
+    0
+   ]
+  },
+  {
+   "name": "plain/bare",
+   "kind": "text",
+   "text": "Hello, world!",
+   "add_special_tokens": false,
+   "ids": [
+    9707,
+    11,
+    1879,
+    0
+   ]
+  },
+  {
+   "name": "empty/specials",
+   "kind": "text",
+   "text": "",
+   "add_special_tokens": true,
+   "ids": []
+  },
+  {
+   "name": "empty/bare",
+   "kind": "text",
+   "text": "",
+   "add_special_tokens": false,
+   "ids": []
+  },
+  {
+   "name": "unicode/specials",
+   "kind": "text",
+   "text": "héllo 世界 🙂",
+   "add_special_tokens": true,
+   "ids": [
+    71,
+    18503,
+    385,
+    220,
+    99489,
+    27484
+   ]
+  },
+  {
+   "name": "unicode/bare",
+   "kind": "text",
+   "text": "héllo 世界 🙂",
+   "add_special_tokens": false,
+   "ids": [
+    71,
+    18503,
+    385,
+    220,
+    99489,
+    27484
+   ]
+  },
+  {
+   "name": "eos_literal/specials",
+   "kind": "text",
+   "text": "Hi<|im_end|>",
+   "add_special_tokens": true,
+   "ids": [
+    13048,
+    151645
+   ]
+  },
+  {
+   "name": "eos_literal/bare",
+   "kind": "text",
+   "text": "Hi<|im_end|>",
+   "add_special_tokens": false,
+   "ids": [
+    13048,
+    151645
+   ]
+  },
+  {
+   "name": "long_whitespace/specials",
+   "kind": "text",
+   "text": {
+    "repeat": " ",
+    "times": 30000,
+    "then": "x"
+   },
+   "add_special_tokens": true,
+   "token_count": 236,
+   "token_sha256": "cc126f67b380832d286037f76a2536f1c96c51ab68d30b13d6eca09e8807b40b"
+  },
+  {
+   "name": "long_whitespace/bare",
+   "kind": "text",
+   "text": {
+    "repeat": " ",
+    "times": 30000,
+    "then": "x"
+   },
+   "add_special_tokens": false,
+   "token_count": 236,
+   "token_sha256": "cc126f67b380832d286037f76a2536f1c96c51ab68d30b13d6eca09e8807b40b"
+  },
+  {
+   "name": "long_text/specials",
+   "kind": "text",
+   "text": {
+    "repeat": "word ",
+    "times": 100000,
+    "then": "x"
+   },
+   "add_special_tokens": true,
+   "token_count": 100001,
+   "token_sha256": "839bc6f76707e99faf23923098dc9453da1756bbe0de23b6366fd5616e83d8bc"
+  },
+  {
+   "name": "long_text/bare",
+   "kind": "text",
+   "text": {
+    "repeat": "word ",
+    "times": 100000,
+    "then": "x"
+   },
+   "add_special_tokens": false,
+   "token_count": 100001,
+   "token_sha256": "839bc6f76707e99faf23923098dc9453da1756bbe0de23b6366fd5616e83d8bc"
+  },
+  {
+   "name": "chat/no_continuation",
+   "kind": "chat",
+   "prompt": "User: hi\nAssistant:",
+   "continuation": "",
+   "ids": [
+    1474,
+    25,
+    15588,
+    198,
+    71703,
+    25
+   ]
+  },
+  {
+   "name": "chat/continuation",
+   "kind": "chat",
+   "prompt": "User: hi\nAssistant:",
+   "continuation": " Sure",
+   "ids": [
+    1474,
+    25,
+    15588,
+    198,
+    71703,
+    25,
+    22555
+   ]
+  },
+  {
+   "name": "chat/special_in_prompt",
+   "kind": "chat",
+   "prompt": "User: hi<|im_end|>\nAssistant:",
+   "continuation": " Sure",
+   "ids": [
+    1474,
+    25,
+    15588,
+    151645,
+    198,
+    71703,
+    25,
+    22555
+   ]
+  }
+ ]
+}

@@ -208,12 +208,13 @@ struct BuiltinMmProcessor {
 
 /// The server's tokenizer as `Qwen3VLProcessor` uses it for timestamps:
 /// `tokenizer.encode(text, add_special_tokens=False)`.
-struct TimestampText(Arc<sglang_processor::DynamoTokenizer>);
+struct TimestampText(Arc<sglang_processor::SglangTokenizer>);
 
 impl dynamo::TextEncoder for TimestampText {
     fn encode(&self, text: &str) -> sglang_processor::dynamo_multimodal::Result<Vec<i32>> {
-        use sglang_processor::TextTokenizer;
         (self.0.encode(text, false))
+            // Vocab ids fit in i32.
+            .map(|ids| ids.into_iter().map(|id| id as i32).collect())
             .map_err(|e| sglang_processor::dynamo_multimodal::MmError::internal(e.to_string()))
     }
 }
@@ -364,7 +365,7 @@ pub struct MmContext {
 impl MmContext {
     pub fn new(
         spec: MmSpec,
-        tokenizer: Option<Arc<sglang_processor::DynamoTokenizer>>,
+        tokenizer: Option<Arc<sglang_processor::SglangTokenizer>>,
     ) -> Result<Self, String> {
         let takes_video = spec.video.is_some();
         let pipeline = sglang_processor::MmProcessor::from_spec(spec.pipeline, spec.video)
@@ -609,7 +610,7 @@ pub struct MmWiring {
     /// Intake's limits, for the pool's [`MmContext::with_limits`].
     pub limits: Limits,
     /// The server's tokenizer, for the built-in pipeline's video timestamps.
-    pub tokenizer: Option<Arc<sglang_processor::DynamoTokenizer>>,
+    pub tokenizer: Option<Arc<sglang_processor::SglangTokenizer>>,
 }
 
 /// One MM worker, spawned via `Runtime::start_mm_workers` (which owns the

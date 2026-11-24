@@ -1,0 +1,237 @@
+{
+ "model": "moonshotai/Kimi-K3",
+ "revision": "f831ab66814297da540d832a5235f8e904f29d06",
+ "bos_token_id": 163584,
+ "cases": [
+  {
+   "name": "plain/specials",
+   "kind": "text",
+   "text": "Hello, world!",
+   "add_special_tokens": true,
+   "ids": [
+    19180,
+    11,
+    2695,
+    0
+   ]
+  },
+  {
+   "name": "plain/bare",
+   "kind": "text",
+   "text": "Hello, world!",
+   "add_special_tokens": false,
+   "ids": [
+    19180,
+    11,
+    2695,
+    0
+   ]
+  },
+  {
+   "name": "empty/specials",
+   "kind": "text",
+   "text": "",
+   "add_special_tokens": true,
+   "ids": []
+  },
+  {
+   "name": "empty/bare",
+   "kind": "text",
+   "text": "",
+   "add_special_tokens": false,
+   "ids": []
+  },
+  {
+   "name": "unicode/specials",
+   "kind": "text",
+   "text": "héllo 世界 🙂",
+   "add_special_tokens": true,
+   "ids": [
+    71,
+    41825,
+    773,
+    220,
+    2243,
+    56774
+   ]
+  },
+  {
+   "name": "unicode/bare",
+   "kind": "text",
+   "text": "héllo 世界 🙂",
+   "add_special_tokens": false,
+   "ids": [
+    71,
+    41825,
+    773,
+    220,
+    2243,
+    56774
+   ]
+  },
+  {
+   "name": "eos_literal/specials",
+   "kind": "text",
+   "text": "Hi[EOS]",
+   "add_special_tokens": true,
+   "ids": [
+    18699,
+    163585
+   ]
+  },
+  {
+   "name": "eos_literal/bare",
+   "kind": "text",
+   "text": "Hi[EOS]",
+   "add_special_tokens": false,
+   "ids": [
+    18699,
+    163585
+   ]
+  },
+  {
+   "name": "long_whitespace/specials",
+   "kind": "text",
+   "text": {
+    "repeat": " ",
+    "times": 30000,
+    "then": "x"
+   },
+   "add_special_tokens": true,
+   "token_count": 121,
+   "token_sha256": "f9851dd53d37545f7f6b1db9117553ce7843a8f3a529993b1a39319c07e6ef25"
+  },
+  {
+   "name": "long_whitespace/bare",
+   "kind": "text",
+   "text": {
+    "repeat": " ",
+    "times": 30000,
+    "then": "x"
+   },
+   "add_special_tokens": false,
+   "token_count": 121,
+   "token_sha256": "f9851dd53d37545f7f6b1db9117553ce7843a8f3a529993b1a39319c07e6ef25"
+  },
+  {
+   "name": "long_text/specials",
+   "kind": "text",
+   "text": {
+    "repeat": "word ",
+    "times": 100000,
+    "then": "x"
+   },
+   "add_special_tokens": true,
+   "token_count": 100002,
+   "token_sha256": "e30ce79bd6c0a93a14199c4e302757c8d16fea1caa028cbf600676914647642e"
+  },
+  {
+   "name": "long_text/bare",
+   "kind": "text",
+   "text": {
+    "repeat": "word ",
+    "times": 100000,
+    "then": "x"
+   },
+   "add_special_tokens": false,
+   "token_count": 100002,
+   "token_sha256": "e30ce79bd6c0a93a14199c4e302757c8d16fea1caa028cbf600676914647642e"
+  },
+  {
+   "name": "bos_literal/specials",
+   "kind": "text",
+   "text": "[BOS]Hi",
+   "add_special_tokens": true,
+   "ids": [
+    163584,
+    18699
+   ]
+  },
+  {
+   "name": "bos_literal/bare",
+   "kind": "text",
+   "text": "[BOS]Hi",
+   "add_special_tokens": false,
+   "ids": [
+    163584,
+    18699
+   ]
+  },
+  {
+   "name": "chat/no_continuation",
+   "kind": "chat",
+   "prompt": "User: hi\nAssistant:",
+   "continuation": "",
+   "ids": [
+    3479,
+    25,
+    20910,
+    198,
+    70746,
+    25
+   ]
+  },
+  {
+   "name": "chat/continuation",
+   "kind": "chat",
+   "prompt": "User: hi\nAssistant:",
+   "continuation": " Sure",
+   "ids": [
+    3479,
+    25,
+    20910,
+    198,
+    70746,
+    25,
+    33237
+   ]
+  },
+  {
+   "name": "chat/special_in_prompt",
+   "kind": "chat",
+   "prompt": "User: hi[EOS]\nAssistant:",
+   "continuation": " Sure",
+   "ids": [
+    3479,
+    25,
+    20910,
+    163585,
+    198,
+    70746,
+    25,
+    33237
+   ]
+  },
+  {
+   "name": "chat/bos_prompt",
+   "kind": "chat",
+   "prompt": "[BOS]User: hi\nAssistant:",
+   "continuation": " Sure",
+   "ids": [
+    163584,
+    3479,
+    25,
+    20910,
+    198,
+    70746,
+    25,
+    33237
+   ]
+  },
+  {
+   "name": "chat/bos_continuation",
+   "kind": "chat",
+   "prompt": "User: hi\nAssistant:",
+   "continuation": "[BOS]Sure",
+   "ids": [
+    3479,
+    25,
+    20910,
+    198,
+    70746,
+    25,
+    60118
+   ]
+  }
+ ]
+}

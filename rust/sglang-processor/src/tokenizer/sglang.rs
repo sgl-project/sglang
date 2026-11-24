@@ -15,10 +15,23 @@ use dynamo_tokenizers::{
 use serde_json::{Value, json};
 
 use crate::ProcessorError as Error;
+use crate::model_files::{resolve_model_file, resolve_tokenizer_file};
 use crate::token_pieces::TokenPieces;
 
 fn tokenize_error(error: impl Display) -> Error {
     Error::Tokenize(error.to_string())
+}
+
+fn encode_ids(tokenizer: &dyn traits::Tokenizer, text: &str) -> Result<Vec<u32>, Error> {
+    Ok(tokenizer
+        .encode(text)
+        .map_err(tokenize_error)?
+        .token_ids()
+        .to_vec())
+}
+
+fn read_json(file: &str) -> Option<Value> {
+    serde_json::from_str(&std::fs::read_to_string(file).ok()?).ok()
 }
 
 /// Tokenizer classes whose BOS SGLang restores from `add_bos_token`
@@ -94,15 +107,12 @@ impl PromptAffixes {
             )));
         }
         let plain = create_tokenizer_from_file(tokenizer_file).map_err(tokenize_error)?;
-        let ids = |t: &dyn traits::Tokenizer, text: &str| -> Result<Vec<u32>, Error> {
-            Ok(t.encode(text).map_err(tokenize_error)?.token_ids().to_vec())
-        };
         let special = |key: &str| -> Result<Option<u32>, Error> {
             let config = &tokenizer_config[key];
             let Some(token) = config.as_str().or(config["content"].as_str()) else {
                 return Ok(None);
             };
-            match ids(plain.as_ref(), token)?.as_slice() {
+            match encode_ids(plain.as_ref(), token)?.as_slice() {
                 [id] => Ok(Some(*id)),
                 _ => Err(tokenize_error(format!(
                     "{key} {token:?} is not a single token"
@@ -130,13 +140,27 @@ impl PromptAffixes {
                 eos,
             });
         }
+        Ok(Self {
+            eos,
+            ..Self::from_post_processor(tokenizer_file)?
+        })
+    }
+
+    /// What the `tokenizer.json` post-processor adds around a text: SGLang's
+    /// affixes for every class outside [`BOS_FLAG_CLASSES`], and the closest
+    /// approximation for those [`Self::derive`] refuses.
+    pub fn from_post_processor(tokenizer_file: &str) -> Result<Self, Error> {
+        if !tokenizer_file.ends_with(".json") {
+            return Ok(Self::default());
+        }
         let options = TokenizerOptions {
             add_special_tokens: true,
         };
+        let plain = create_tokenizer_from_file(tokenizer_file).map_err(tokenize_error)?;
         let with_specials = create_tokenizer_from_file_with_options(tokenizer_file, options)
             .map_err(tokenize_error)?;
-        let full = ids(with_specials.as_ref(), "a")?;
-        let bare = ids(plain.as_ref(), "a")?;
+        let full = encode_ids(with_specials.as_ref(), "a")?;
+        let bare = encode_ids(plain.as_ref(), "a")?;
         if bare.is_empty() {
             return Err(tokenize_error("the tokenizer drops the probe text"));
         }
@@ -147,7 +171,7 @@ impl PromptAffixes {
         Ok(Self {
             prefix: full[..start].to_vec(),
             suffix: full[start + bare.len()..].to_vec(),
-            eos,
+            eos: None,
         })
     }
 
@@ -172,6 +196,42 @@ pub struct SglangTokenizer {
 }
 
 impl SglangTokenizer {
+    /// Load the tokenizer at `path` (a tokenizer file, a model dir, or an HF Hub
+    /// repo id resolved from the local cache; no network) with its configs.
+    ///
+    /// Where SGLang's special tokens cannot be reproduced exactly, this falls
+    /// back to the post-processor's, since a server has no engine to defer to.
+    pub fn load(path: &str, revision: Option<&str>) -> Result<Self, String> {
+        let file = resolve_tokenizer_file(path, revision).ok_or_else(|| {
+            format!(
+                "no supported tokenizer file found for '{path}' \
+                 (expected tokenizer.json, tiktoken.model, or *.tiktoken)"
+            )
+        })?;
+        let inner = Tokenizer::from_file(&file)
+            .map_err(|e| format!("tokenizer load failed ({file}): {e}"))?;
+        let config = |name| resolve_model_file(path, revision, name).and_then(|f| read_json(&f));
+        let tokenizer_config = config("tokenizer_config.json").unwrap_or_default();
+        let model_config = config("config.json").unwrap_or_default();
+        let affixes =
+            PromptAffixes::derive(&file, &tokenizer_config, &model_config).or_else(|error| {
+                tracing::warn!(%path, %error,
+                    "special tokens follow the tokenizer.json post-processor, not SGLang's rule");
+                PromptAffixes::from_post_processor(&file)
+            });
+        let mut tokenizer = Self::new(inner, &file).with_bos_token(&tokenizer_config);
+        if let Some(tokenizer_json) = config("tokenizer.json") {
+            tokenizer = tokenizer.with_token_pieces(&tokenizer_json);
+        }
+        match affixes {
+            Ok(affixes) => tokenizer = tokenizer.with_prompt_affixes(affixes),
+            Err(error) => tracing::error!(%path, %error,
+                "special tokens unknown; encoding with them fails"),
+        }
+        tracing::info!(%path, "loaded tokenizer");
+        Ok(tokenizer)
+    }
+
     /// `tokenizer_file` is the file `inner` was loaded from; its kind picks the chunking.
     pub fn new(inner: Tokenizer, tokenizer_file: &str) -> Self {
         Self {
@@ -203,12 +263,14 @@ impl SglangTokenizer {
         self
     }
 
-    /// Tiktoken has no vocab lookup, so the token must encode to one id.
+    /// Tiktoken has no vocab lookup, so the token is encoded as a special,
+    /// which must give one id.
     fn token_id(&self, token: &str) -> Option<u32> {
         if let Ok(Some(id)) = self.inner.token_to_id(token) {
             return Some(id);
         }
-        match self.inner.encode(token).ok()?.token_ids() {
+        let special = [EncodeSegment::new(token, true)];
+        match self.inner.encode_segments(&special).ok()?.token_ids() {
             &[id] => Some(id),
             _ => None,
         }
@@ -362,38 +424,6 @@ fn kimi_chunks<'a>(segment: &EncodeSegment<'a>) -> Vec<EncodeSegment<'a>> {
     chunks
 }
 
-/// Lets `sglang-server`'s tokenizer pool run on this type unchanged.
-impl super::TextTokenizer for SglangTokenizer {
-    fn encode(&self, text: &str, add_special_tokens: bool) -> Result<Vec<i32>, Error> {
-        SglangTokenizer::encode(self, text, add_special_tokens).map(widen)
-    }
-
-    fn bos_token_id(&self) -> Option<i32> {
-        self.bos.and_then(|id| i32::try_from(id).ok())
-    }
-
-    fn encode_chat(
-        &self,
-        prompt: &[EncodeSegment<'_>],
-        continuation: &str,
-    ) -> Result<Vec<i32>, Error> {
-        SglangTokenizer::encode_chat(self, prompt, continuation).map(widen)
-    }
-
-    fn encode_segments(
-        &self,
-        segments: &[EncodeSegment<'_>],
-        add_special_tokens: bool,
-    ) -> Result<Vec<i32>, Error> {
-        SglangTokenizer::encode_segments(self, segments, add_special_tokens).map(widen)
-    }
-}
-
-/// Vocab ids are non-negative and fit in i32.
-fn widen(ids: Vec<u32>) -> Vec<i32> {
-    ids.into_iter().map(|id| id as i32).collect()
-}
-
 #[cfg(feature = "openai")]
 impl crate::openai::OpenAiTokenizer for SglangTokenizer {
     fn decode(&self, ids: &[u32]) -> Option<String> {
@@ -435,6 +465,12 @@ mod tests {
 
         fn affixes(&self, config: &Value, model: &Value) -> Result<PromptAffixes, Error> {
             PromptAffixes::derive(&self.file(), config, model)
+        }
+
+        /// The tokenizer as a server loads it, next to `config` as its `tokenizer_config.json`.
+        fn load(&self, config: &Value) -> SglangTokenizer {
+            std::fs::write(self.0.join("tokenizer_config.json"), config.to_string()).unwrap();
+            SglangTokenizer::load(self.0.to_str().unwrap(), None).unwrap()
         }
     }
 
@@ -581,5 +617,61 @@ mod tests {
         assert!(!tokenizer.knows_special_tokens());
         assert!(tokenizer.encode("a", true).is_err());
         assert!(tokenizer.encode("a", false).is_ok());
+    }
+
+    /// DeepSeek-V3's shape: a Llama class whose post-processor adds no BOS.
+    #[test]
+    fn bos_follows_add_bos_token_over_the_post_processor() {
+        let config = json!({"tokenizer_class": "LlamaTokenizerFast", "bos_token": "<|endoftext|>"});
+        let tokenizer = TinyTokenizer::new("bos-flag", Value::Null, Value::Null).load(&config);
+        let bare = tokenizer.encode("a", false).unwrap();
+        assert_eq!(
+            tokenizer.encode("a", true).unwrap(),
+            [&[256], bare.as_slice()].concat()
+        );
+    }
+
+    #[test]
+    fn refused_affixes_fall_back_to_the_post_processor() {
+        let replaced = json!({"type": "Lowercase"});
+        let config = json!({"tokenizer_class": "LlamaTokenizerFast", "add_bos_token": false});
+        let tokenizer = TinyTokenizer::new("fallback", replaced, template()).load(&config);
+        let bare = tokenizer.encode("a", false).unwrap();
+        assert_eq!(
+            tokenizer.encode("a", true).unwrap(),
+            [&[256], bare.as_slice()].concat()
+        );
+    }
+
+    /// With a configured, auto-added `<s>`, the template encodes without it and the
+    /// continuation loses one leading BOS, as on Python.
+    #[test]
+    fn chat_encode_drops_one_configured_bos() {
+        let dir = std::env::temp_dir().join(format!("processor-bos-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tokenizer = json!({
+            "added_tokens": [{"id": 0, "content": "<s>", "single_word": false, "lstrip": false,
+                "rstrip": false, "normalized": false, "special": true}],
+            "pre_tokenizer": {"type": "Whitespace"},
+            "post_processor": {"type": "TemplateProcessing",
+                "single": [{"SpecialToken": {"id": "<s>", "type_id": 0}},
+                    {"Sequence": {"id": "A", "type_id": 0}}],
+                "pair": [{"Sequence": {"id": "A", "type_id": 0}}],
+                "special_tokens": {"<s>": {"id": "<s>", "ids": [0], "tokens": ["<s>"]}}},
+            "model": {"type": "WordLevel", "unk_token": "[UNK]",
+                "vocab": {"<s>": 0, "[UNK]": 1, "Hi": 2, "It": 3}},
+        });
+        let file = dir.join("tokenizer.json");
+        std::fs::write(&file, tokenizer.to_string()).unwrap();
+        std::fs::write(dir.join("tokenizer_config.json"), r#"{"bos_token": "<s>"}"#).unwrap();
+        let tokenizer = SglangTokenizer::load(file.to_str().unwrap(), None).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(tokenizer.bos_token_id(), Some(0));
+
+        let prompt = [EncodeSegment::control("Hi")];
+        let encode_chat = |continuation| tokenizer.encode_chat(&prompt, continuation);
+        assert_eq!(encode_chat("It").unwrap(), vec![2, 3]);
+        // Only one BOS is dropped, as Python's: the auto-added one here.
+        assert_eq!(encode_chat("<s><s>It").unwrap(), vec![2, 0, 0, 3]);
     }
 }

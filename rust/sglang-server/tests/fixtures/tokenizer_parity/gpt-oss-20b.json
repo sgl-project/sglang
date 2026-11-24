@@ -1,0 +1,233 @@
+{
+ "model": "openai/gpt-oss-20b",
+ "revision": "6cee5e81ee83917806bbde320786a8fb61efebee",
+ "bos_token_id": 199998,
+ "cases": [
+  {
+   "name": "plain/specials",
+   "kind": "text",
+   "text": "Hello, world!",
+   "add_special_tokens": true,
+   "ids": [
+    13225,
+    11,
+    2375,
+    0
+   ]
+  },
+  {
+   "name": "plain/bare",
+   "kind": "text",
+   "text": "Hello, world!",
+   "add_special_tokens": false,
+   "ids": [
+    13225,
+    11,
+    2375,
+    0
+   ]
+  },
+  {
+   "name": "empty/specials",
+   "kind": "text",
+   "text": "",
+   "add_special_tokens": true,
+   "ids": []
+  },
+  {
+   "name": "empty/bare",
+   "kind": "text",
+   "text": "",
+   "add_special_tokens": false,
+   "ids": []
+  },
+  {
+   "name": "unicode/specials",
+   "kind": "text",
+   "text": "héllo 世界 🙂",
+   "add_special_tokens": true,
+   "ids": [
+    79163,
+    72807,
+    185558,
+    26192
+   ]
+  },
+  {
+   "name": "unicode/bare",
+   "kind": "text",
+   "text": "héllo 世界 🙂",
+   "add_special_tokens": false,
+   "ids": [
+    79163,
+    72807,
+    185558,
+    26192
+   ]
+  },
+  {
+   "name": "eos_literal/specials",
+   "kind": "text",
+   "text": "Hi<|return|>",
+   "add_special_tokens": true,
+   "ids": [
+    12194,
+    200002
+   ]
+  },
+  {
+   "name": "eos_literal/bare",
+   "kind": "text",
+   "text": "Hi<|return|>",
+   "add_special_tokens": false,
+   "ids": [
+    12194,
+    200002
+   ]
+  },
+  {
+   "name": "long_whitespace/specials",
+   "kind": "text",
+   "text": {
+    "repeat": " ",
+    "times": 30000,
+    "then": "x"
+   },
+   "add_special_tokens": true,
+   "token_count": 236,
+   "token_sha256": "e8fc589f03681355d2d1d3e56c0d33570f3979c01e5f56f226f057a47f056d27"
+  },
+  {
+   "name": "long_whitespace/bare",
+   "kind": "text",
+   "text": {
+    "repeat": " ",
+    "times": 30000,
+    "then": "x"
+   },
+   "add_special_tokens": false,
+   "token_count": 236,
+   "token_sha256": "e8fc589f03681355d2d1d3e56c0d33570f3979c01e5f56f226f057a47f056d27"
+  },
+  {
+   "name": "long_text/specials",
+   "kind": "text",
+   "text": {
+    "repeat": "word ",
+    "times": 100000,
+    "then": "x"
+   },
+   "add_special_tokens": true,
+   "token_count": 100001,
+   "token_sha256": "934cbf3118a7ddf1f9c49f32f1a9654c74755d325d62274254bd210d92ceeffe"
+  },
+  {
+   "name": "long_text/bare",
+   "kind": "text",
+   "text": {
+    "repeat": "word ",
+    "times": 100000,
+    "then": "x"
+   },
+   "add_special_tokens": false,
+   "token_count": 100001,
+   "token_sha256": "934cbf3118a7ddf1f9c49f32f1a9654c74755d325d62274254bd210d92ceeffe"
+  },
+  {
+   "name": "bos_literal/specials",
+   "kind": "text",
+   "text": "<|startoftext|>Hi",
+   "add_special_tokens": true,
+   "ids": [
+    199998,
+    12194
+   ]
+  },
+  {
+   "name": "bos_literal/bare",
+   "kind": "text",
+   "text": "<|startoftext|>Hi",
+   "add_special_tokens": false,
+   "ids": [
+    199998,
+    12194
+   ]
+  },
+  {
+   "name": "chat/no_continuation",
+   "kind": "chat",
+   "prompt": "User: hi\nAssistant:",
+   "continuation": "",
+   "ids": [
+    1844,
+    25,
+    5911,
+    198,
+    91655,
+    25
+   ]
+  },
+  {
+   "name": "chat/continuation",
+   "kind": "chat",
+   "prompt": "User: hi\nAssistant:",
+   "continuation": " Sure",
+   "ids": [
+    1844,
+    25,
+    5911,
+    198,
+    91655,
+    25,
+    35091
+   ]
+  },
+  {
+   "name": "chat/special_in_prompt",
+   "kind": "chat",
+   "prompt": "User: hi<|return|>\nAssistant:",
+   "continuation": " Sure",
+   "ids": [
+    1844,
+    25,
+    5911,
+    200002,
+    198,
+    91655,
+    25,
+    35091
+   ]
+  },
+  {
+   "name": "chat/bos_prompt",
+   "kind": "chat",
+   "prompt": "<|startoftext|>User: hi\nAssistant:",
+   "continuation": " Sure",
+   "ids": [
+    199998,
+    1844,
+    25,
+    5911,
+    198,
+    91655,
+    25,
+    35091
+   ]
+  },
+  {
+   "name": "chat/bos_continuation",
+   "kind": "chat",
+   "prompt": "User: hi\nAssistant:",
+   "continuation": "<|startoftext|>Sure",
+   "ids": [
+    1844,
+    25,
+    5911,
+    198,
+    91655,
+    25,
+    62915
+   ]
+  }
+ ]
+}
