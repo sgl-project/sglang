@@ -1613,6 +1613,11 @@ class Envs:
     # equal torch.topk's; the default on every platform), 2 exact with the same
     # selected set on every run.
     SGLANG_TOPK_V2_MODE = EnvInt(1)
+    # Small-batch (decode) top-k v2 kernel: rows longer than this many scores
+    # (2048..16384) take its cluster path, one share of the row per rank,
+    # instead of one CTA, which is issue-bound on its SM. 0 keeps the stock rule
+    # (cluster above 24576). Same selected set; compiled in once per process.
+    SGLANG_TOPK_V2_SB_FLOOR = EnvInt(0)
 
     # ===================================================================
     # Kernel selection and fused backends
