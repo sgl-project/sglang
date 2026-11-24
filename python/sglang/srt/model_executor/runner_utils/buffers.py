@@ -80,8 +80,16 @@ def allocate_pp_proxy_tensors(
     pp_proxy_residual_num_blocks: Optional[int] = None,
     pp_proxy_dspark_hidden_size: int = 0,
     include_hidden_states: bool = True,
+    pp_proxy_dtypes: Optional[Dict[str, torch.dtype]] = None,
 ) -> Dict[str, torch.Tensor]:
     """Allocate the stable buffers consumed by an incoming PP proxy."""
+    if pp_proxy_dtypes is not None:
+        # A model can specify its own set of [tokens, hidden] streams, each
+        # with the same precision as the tensors sent by the previous stage.
+        return {
+            name: torch.zeros((max_hidden_tokens, hidden_size), dtype=stream_dtype)
+            for name, stream_dtype in pp_proxy_dtypes.items()
+        }
     is_mhc = hc_hidden_size is not None
     pp_hidden_size = hc_hidden_size if is_mhc else hidden_size
     pp_proxy_tensors: Dict[str, torch.Tensor] = {}
@@ -160,6 +168,7 @@ class DecodeInputBuffers(ForwardInputBuffers):
         pp_proxy_topk_size: Optional[int] = None,
         pp_proxy_residual_num_blocks: Optional[int] = None,
         pp_proxy_dspark_hidden_size: int = 0,
+        pp_proxy_dtypes: Optional[Dict[str, torch.dtype]] = None,
         aux_hidden_states_width: int = 0,
         input_embeds_hidden_size: Optional[int] = None,
     ) -> DecodeInputBuffers:
@@ -207,6 +216,7 @@ class DecodeInputBuffers(ForwardInputBuffers):
                     pp_proxy_topk_size=pp_proxy_topk_size,
                     pp_proxy_residual_num_blocks=pp_proxy_residual_num_blocks,
                     pp_proxy_dspark_hidden_size=pp_proxy_dspark_hidden_size,
+                    pp_proxy_dtypes=pp_proxy_dtypes,
                 )
                 if pp_size > 1
                 else None
@@ -316,6 +326,7 @@ class PrefillInputBuffers(ForwardInputBuffers):
         pp_proxy_topk_size: Optional[int] = None,
         pp_proxy_residual_num_blocks: Optional[int] = None,
         pp_proxy_dspark_hidden_size: int = 0,
+        pp_proxy_dtypes: Optional[Dict[str, torch.dtype]] = None,
         input_embeds_dtype: Optional[torch.dtype] = None,
         max_proxy_tokens: Optional[int] = None,
         pp_proxy_include_hidden_states: bool = True,
@@ -374,6 +385,7 @@ class PrefillInputBuffers(ForwardInputBuffers):
                     pp_proxy_topk_size=pp_proxy_topk_size,
                     pp_proxy_residual_num_blocks=pp_proxy_residual_num_blocks,
                     pp_proxy_dspark_hidden_size=pp_proxy_dspark_hidden_size,
+                    pp_proxy_dtypes=pp_proxy_dtypes,
                     include_hidden_states=pp_proxy_include_hidden_states,
                 )
                 if pp_size > 1 and not is_first_pp_rank
