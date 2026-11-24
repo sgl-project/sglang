@@ -338,6 +338,13 @@ if _is_npu:
     )
 
 
+def _resolved_prefill_is_intel_xpu(backend) -> bool:
+    # The runner's resolved prefill backend, not the base
+    # --linear-attn-backend leaf: --linear-attn-prefill-backend overrides
+    # win either way. Only intel_xpu was validated on XPU against the views.
+    return backend.linear_attn_backends.prefill.is_intel_xpu()
+
+
 class Qwen3_5GatedDeltaNet(nn.Module):
     def __init__(
         self,
@@ -994,11 +1001,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             hidden_states
         )
 
-        use_xpu_prefill_views = (
-            _is_xpu
-            and get_exec().mamba.linear_attn_backend == "intel_xpu"
-            and forward_batch.logical_forward_mode.is_extend_without_speculative()
-        )
+        use_xpu_prefill_views = False
         use_strided_prefill_z = False
         packed_verify = False
         if forward_batch.forward_mode.is_target_verify():
@@ -1007,6 +1010,15 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             backend = get_attn_backend()
             backend = getattr(backend, "linear_attn_backend", backend)
             packed_verify = getattr(backend, "supports_packed_verify", False)
+        elif (
+            _is_xpu
+            and forward_batch.logical_forward_mode.is_extend_without_speculative()
+        ):
+            from sglang.srt.model_executor.forward_context import get_attn_backend
+
+            backend = get_attn_backend()
+            backend = getattr(backend, "linear_attn_backend", backend)
+            use_xpu_prefill_views = _resolved_prefill_is_intel_xpu(backend)
         use_fused_proj_conv = (
             _gdn_decode_fused_proj_conv
             and (forward_batch.forward_mode.is_decode() or packed_verify)
