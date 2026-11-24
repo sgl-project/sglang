@@ -368,6 +368,16 @@ def check_dcp_l3_extra_pool(entry: Any, anchor: Any) -> None:
     )
 
 
+def check_hf3fs_dcp_l3_extra_pool(entry: Any, anchor: Any) -> None:
+    """Apply PR 1's hf3fs-only sidecar capability set to every registration."""
+    if entry.host_pool is not anchor and entry.name != PoolName.INDEXER:
+        # KDA restore and draft layouts remain fail-closed.
+        raise NotImplementedError(
+            "hf3fs DCP storage currently supports only the "
+            f"INDEXER sidecar pool; got {entry.name}."
+        )
+
+
 class HiCacheController:
     def __init__(
         self,
@@ -735,15 +745,7 @@ class HiCacheController:
                     check_dcp_l3_extra_pool(entry, self.storage_host_pool)
                 if storage_backend == "hf3fs":
                     for entry in self.mem_pool_host.entries:
-                        if (
-                            entry.host_pool is not self.storage_host_pool
-                            and entry.name != PoolName.INDEXER
-                        ):
-                            # KDA restore and draft layouts remain fail-closed.
-                            raise NotImplementedError(
-                                "hf3fs DCP storage currently supports only the "
-                                f"INDEXER sidecar pool; got {entry.name}."
-                            )
+                        check_hf3fs_dcp_l3_extra_pool(entry, self.storage_host_pool)
             if self.storage_host_pool.layout not in (
                 "layer_first",
                 "page_first",

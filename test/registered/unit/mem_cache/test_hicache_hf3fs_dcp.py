@@ -22,9 +22,14 @@ from sglang.srt.mem_cache.hicache_storage import (
     PoolTransfer,
     l3_page_span,
 )
-from sglang.srt.mem_cache.memory_pool import MLATokenToKVPool
+from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
+    HybridCacheController,
+)
+from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool, MLATokenToKVPool
+from sglang.srt.mem_cache.pool_host import HostPoolGroup, PoolEntry
 from sglang.srt.mem_cache.pool_host.dsa import DSAIndexerPoolHost
 from sglang.srt.mem_cache.pool_host.mamba import MambaPoolHost
+from sglang.srt.mem_cache.pool_host.mha import MHATokenToKVPoolHost
 from sglang.srt.mem_cache.pool_host.mla import MLATokenToKVPoolHost
 from sglang.srt.mem_cache.storage.hf3fs.mini_3fs_metadata_server import (
     Hf3fsLocalMetadataClient,
@@ -95,6 +100,36 @@ def _make_mla_host(dcp_rank=0, dcp_size=2, layout="layer_first"):
     )
 
 
+def _make_mha_host(layout="layer_first"):
+    device = MHATokenToKVPool(
+        size=64,
+        page_size=PHYSICAL_PAGE,
+        dtype=torch.bfloat16,
+        head_num=2,
+        head_dim=2,
+        layer_num=1,
+        device="cpu",
+        enable_memory_saver=False,
+        enable_alt_stream=False,
+    )
+    return MHATokenToKVPoolHost(
+        device.get_device_pool_infos()[0].buffer_info,
+        host_to_device_ratio=1.0,
+        host_size=0,
+        page_size=PHYSICAL_PAGE,
+        layout=layout,
+        pin_memory=False,
+        device="cpu",
+        device_capacity_tokens=(
+            device.size
+            if device.host_capacity_tokens is None
+            else device.host_capacity_tokens
+        ),
+        start_layer=device.start_layer,
+        end_layer=device.end_layer,
+    )
+
+
 def _make_indexer(anchor, *, replicated=False):
     pool = DSAIndexerPoolHost.__new__(DSAIndexerPoolHost)
     pool.page_size = anchor.page_size
@@ -140,10 +175,12 @@ class TestHf3fsDcpBase(CustomTestCase):
         self.addCleanup(self.tmp_obj.cleanup)
 
     def _store(self, config, pool, metadata, *, entries=2, file_path=None):
-        bytes_per_page = (
-            pool.get_dummy_flat_data_page().numel()
-            * pool.get_dummy_flat_data_page().element_size()
-        )
+        # Match StorageBackendFactory's production byte geometry. Page-first
+        # non-MLA transfers register K and V as separate K-sized components.
+        if pool.layout in ("page_first", "page_first_direct"):
+            bytes_per_page = pool.get_ksize_per_token() * pool.page_size
+        else:
+            bytes_per_page = pool.get_size_per_token() * pool.page_size
         if file_path is None:
             file_path = (
                 os.path.join(self.tmp, "hicache")
@@ -255,6 +292,72 @@ class TestHf3fsDcpAttach(TestHf3fsDcpBase):
             with self.subTest(name=name), self.assertRaises(NotImplementedError):
                 self._attach(anchor, [SimpleNamespace(name=name, host_pool=pool)])
 
+    @staticmethod
+    def _dynamic_controller(anchor):
+        group = HostPoolGroup(
+            [
+                PoolEntry(
+                    name=PoolName.KV,
+                    host_pool=anchor,
+                    device_pool=SimpleNamespace(),
+                    layer_mapper=lambda layer: layer,
+                    is_primary_index_anchor=True,
+                )
+            ]
+        )
+        controller = HybridCacheController.__new__(HybridCacheController)
+        controller.mem_pool_host = group
+        controller.storage_host_pool = anchor
+        controller.enable_storage = True
+        controller.storage_backend = mock.Mock()
+        controller.storage_backend_type = "hf3fs"
+        controller.extra_host_mem_release_queues = {}
+        return controller
+
+    @staticmethod
+    def _dynamic_entry(name, pool):
+        return PoolEntry(
+            name=name,
+            host_pool=pool,
+            device_pool=SimpleNamespace(),
+            layer_mapper=lambda layer: layer,
+        )
+
+    def _assert_dynamic_hf3fs_dcp_rejects(self, name, pool):
+        anchor = _make_mla_host(0, 2)
+        self.addCleanup(anchor.destroy)
+        controller = self._dynamic_controller(anchor)
+        entry = self._dynamic_entry(name, pool)
+        with self.assertRaisesRegex(
+            NotImplementedError, "only the INDEXER sidecar pool"
+        ):
+            controller.register_host_pool_entry(entry)
+        self.assertNotIn(name, controller.mem_pool_host.entry_map)
+        controller.storage_backend.register_mem_host_pool_v2.assert_not_called()
+
+    def test_dynamic_hf3fs_dcp_registration_rejects_mamba(self):
+        pool = MambaPoolHost.__new__(MambaPoolHost)
+        pool.can_use_write_back_jit = False
+        self._assert_dynamic_hf3fs_dcp_rejects(PoolName.MAMBA, pool)
+
+    def test_dynamic_hf3fs_dcp_registration_rejects_draft(self):
+        pool = _make_mla_host(0, 2)
+        self.addCleanup(pool.destroy)
+        self._assert_dynamic_hf3fs_dcp_rejects(PoolName.DRAFT, pool)
+
+    def test_dynamic_hf3fs_dcp_registration_accepts_indexer(self):
+        anchor = _make_mla_host(0, 2)
+        self.addCleanup(anchor.destroy)
+        controller = self._dynamic_controller(anchor)
+        indexer = _make_indexer(anchor, replicated=True)
+        indexer.can_use_write_back_jit = False
+        entry = self._dynamic_entry(PoolName.INDEXER, indexer)
+        controller.register_host_pool_entry(entry)
+        self.assertIs(controller.mem_pool_host.get_pool(PoolName.INDEXER), indexer)
+        controller.storage_backend.register_mem_host_pool_v2.assert_called_once_with(
+            indexer, PoolName.INDEXER
+        )
+
     def test_generic_dcp_guards_remain_fail_closed(self):
         anchor = _make_mla_host(0, 2)
         self.addCleanup(anchor.destroy)
@@ -316,34 +419,52 @@ class TestHf3fsDcpStorage(TestHf3fsDcpBase):
         )
         torch.testing.assert_close(_payloads(target, [1])[0], expected, rtol=0, atol=0)
 
-    def test_dcp1_non_mla_keeps_tp_rank_and_round_trip(self):
+    def _assert_dcp1_mha_round_trip(self, layout):
         config = replace(
             _config(0, dcp_size=1, tp_size=2),
             tp_rank=1,
             is_mla_model=False,
+            is_page_first_layout=layout == "page_first",
         )
         metadata = Hf3fsLocalMetadataClient()
-        source = _make_mla_host(0, 1)
+        pages = [1, 2]
+        keys = ["legacy-mha-one", "legacy-mha-two"]
+        source = _make_mha_host(layout)
         self.addCleanup(source.destroy)
-        expected = _payloads(source, [1])[0]
+        expected = _payloads(source, pages)
         writer = self._store(config, source, metadata)
         self.assertEqual((writer.tp_rank, writer.rank), (1, 1))
         self.assertFalse(writer.skip_backup)
         self.assertIn("1:kv", metadata._metadata)
         self.assertEqual(
-            writer.batch_set_v1(["legacy-mha"], _page_indices(source, [1])),
-            [True],
+            writer.mha_zero_copy,
+            layout in ("page_first", "page_first_direct"),
+        )
+        results_per_key = 2 if writer.mha_zero_copy else 1
+        self.assertEqual(
+            writer.batch_set_v1(keys, _page_indices(source, pages)),
+            [True] * (len(keys) * results_per_key),
         )
 
-        target = _make_mla_host(0, 1)
+        target = _make_mha_host(layout)
         self.addCleanup(target.destroy)
         target.kv_buffer.zero_()
         reader = self._store(config, target, metadata)
         self.assertEqual(
-            reader.batch_get_v1(["legacy-mha"], _page_indices(target, [1])),
-            [True],
+            reader.batch_get_v1(keys, _page_indices(target, pages)),
+            [True] * len(keys),
         )
-        torch.testing.assert_close(_payloads(target, [1])[0], expected, rtol=0, atol=0)
+        for actual, wanted in zip(_payloads(target, pages), expected, strict=True):
+            torch.testing.assert_close(actual, wanted, rtol=0, atol=0)
+
+    def test_dcp1_non_mla_keeps_tp_rank_and_round_trip(self):
+        self._assert_dcp1_mha_round_trip("layer_first")
+
+    def test_dcp1_mha_page_first_zero_copy_round_trip(self):
+        self._assert_dcp1_mha_round_trip("page_first")
+
+    def test_dcp1_mha_page_first_direct_zero_copy_round_trip(self):
+        self._assert_dcp1_mha_round_trip("page_first_direct")
 
     def test_canonical_shards_and_first_group_writers(self):
         metadata = Hf3fsLocalMetadataClient()

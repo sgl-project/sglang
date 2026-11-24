@@ -648,14 +648,23 @@ class HiCacheHF3FS(HiCacheStorage):
         return storage_metrics
 
     def register_mem_pool_host(self, mem_pool_host: HostKVCache):
-        page = mem_pool_host.get_dummy_flat_data_page()
-        self._validate_page_bytes(page, self.bytes_per_page)
-        super().register_mem_pool_host(mem_pool_host)
-        self.is_zero_copy = self.mem_pool_host.layout in [
+        is_zero_copy = mem_pool_host.layout in [
             "page_first",
             "page_first_direct",
         ]
-        self.mha_zero_copy = self.is_zero_copy and not self.is_mla_model
+        mha_zero_copy = is_zero_copy and not self.is_mla_model
+        if mha_zero_copy:
+            # Page-first MHA registers K and V separately with K-sized pages;
+            # its dummy flat page contains both components and is twice as large.
+            page = mem_pool_host.get_data_page(0, flat=False)
+            for component in self._get_mha_zero_copy_values([page]):
+                self._validate_page_bytes(component, self.bytes_per_page)
+        else:
+            page = mem_pool_host.get_dummy_flat_data_page()
+            self._validate_page_bytes(page, self.bytes_per_page)
+        super().register_mem_pool_host(mem_pool_host)
+        self.is_zero_copy = is_zero_copy
+        self.mha_zero_copy = mha_zero_copy
 
         logger.info(f"{self.is_zero_copy=}, layout={self.mem_pool_host.layout}")
 

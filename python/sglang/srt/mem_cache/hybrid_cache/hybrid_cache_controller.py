@@ -28,6 +28,7 @@ from sglang.srt.managers.cache_controller import (
 )
 from sglang.srt.managers.cache_controller import (
     check_dcp_l3_extra_pool,
+    check_hf3fs_dcp_l3_extra_pool,
 )
 from sglang.srt.mem_cache.allocator.page_interleave import PageInterleavePoolAllocator
 from sglang.srt.mem_cache.base_prefix_cache import CacheRequestHandle
@@ -557,8 +558,10 @@ class HybridCacheController(BaseHiCacheController):
         storage_attached = self.enable_storage and self.storage_backend is not None
         if storage_attached and getattr(self.storage_host_pool, "dcp_size", 1) > 1:
             # Sidecars added after attach (e.g. the DFLASH draft) miss the
-            # attach-time DCP check.
+            # attach-time DCP checks.
             check_dcp_l3_extra_pool(entry, self.storage_host_pool)
+            if self.storage_backend_type == "hf3fs":
+                check_hf3fs_dcp_l3_extra_pool(entry, self.storage_host_pool)
         self.mem_pool_host.add_entry(entry)
         if not entry.is_primary_index_anchor:
             self.extra_host_mem_release_queues.setdefault(entry.name, Queue())
