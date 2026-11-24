@@ -21,6 +21,7 @@ from sglang.srt.mem_cache.hicache_storage import (
     PoolName,
     PoolTransfer,
     PoolTransferResult,
+    l3_page_span,
 )
 from sglang.srt.mem_cache.pool_host import HostKVCache
 from sglang.srt.mem_cache.storage.hf3fs.hf3fs_client import Hf3fsClient
@@ -34,7 +35,7 @@ class Hf3fsMetadataInterface(ABC):
 
     @abstractmethod
     def initialize(
-        self, rank: int, num_pages: int, namespace: PoolName = PoolName.KV
+        self, rank: int, num_pages: int, namespace: str = PoolName.KV
     ) -> None:
         """Initialize the metadata service with specified number of pages."""
         pass
@@ -44,7 +45,7 @@ class Hf3fsMetadataInterface(ABC):
         self,
         rank: int,
         keys: List[Tuple[str, str]],
-        namespace: PoolName = PoolName.KV,
+        namespace: str = PoolName.KV,
     ) -> List[Tuple[bool, int]]:
         """
         Reserve and allocate page indices for the specified keys.
@@ -63,7 +64,7 @@ class Hf3fsMetadataInterface(ABC):
         rank: int,
         written_keys_to_confirm: List[Tuple[str, int]],
         pages_to_release: List[int],
-        namespace: PoolName = PoolName.KV,
+        namespace: str = PoolName.KV,
     ) -> None:
         """
         Confirm that key-value pairs have been successfully written to storage.
@@ -77,7 +78,7 @@ class Hf3fsMetadataInterface(ABC):
 
     @abstractmethod
     def get_page_indices(
-        self, rank: int, keys: List[str], namespace: PoolName = PoolName.KV
+        self, rank: int, keys: List[str], namespace: str = PoolName.KV
     ) -> List[Optional[int]]:
         """
         Get page indices for the specified keys.
@@ -93,20 +94,20 @@ class Hf3fsMetadataInterface(ABC):
 
     @abstractmethod
     def delete_keys(
-        self, rank: int, keys: List[str], namespace: PoolName = PoolName.KV
+        self, rank: int, keys: List[str], namespace: str = PoolName.KV
     ) -> None:
         """Delete specified keys and their associated pages."""
         pass
 
     @abstractmethod
     def exists(
-        self, rank: int, keys: List[str], namespace: PoolName = PoolName.KV
+        self, rank: int, keys: List[str], namespace: str = PoolName.KV
     ) -> List[bool]:
         """Check if the specified keys exist."""
         pass
 
     @abstractmethod
-    def clear(self, rank: int, namespace: PoolName = PoolName.KV) -> None:
+    def clear(self, rank: int, namespace: str = PoolName.KV) -> None:
         """Clear all key-value pairs and page allocations for the specified rank."""
         pass
 
@@ -176,7 +177,7 @@ class _PoolStorageCtx:
     pool_name: str
     bytes_per_page: int
     num_pages: int
-    namespace: PoolName
+    namespace: str
     clients: List[Hf3fsClient]
     gb_per_page: float
 
@@ -202,6 +203,7 @@ class HiCacheHF3FS(HiCacheStorage):
         use_mock_client: bool = False,
         enable_storage_metrics: bool = False,
         tp_size: int = 1,
+        storage_config: Optional[HiCacheStorageConfig] = None,
     ):
         self.rank = rank
         self.tp_rank = rank
@@ -222,7 +224,30 @@ class HiCacheHF3FS(HiCacheStorage):
         self.numel = self.bytes_per_page // self.dtype.itemsize
         self.num_pages = self.file_size // self.bytes_per_page
         self.skip_backup = False
-        if self.is_mla_model and self.rank != 0:
+        self.namespace: str = PoolName.KV
+        self._dcp_topology = None
+        self._dcp_shard = None
+        if storage_config is not None and storage_config.dcp_size > 1:
+            if not self.is_mla_model:
+                raise ValueError("hf3fs DCP storage requires an MLA host pool.")
+            # The process rank remains attention-local; only equivalent DCP
+            # shards in different TP groups share file and metadata identity.
+            self.rank = storage_config.dcp_rank
+            self.skip_backup = not storage_config.is_storage_writer
+            model_name = "-".join((storage_config.model_name or "").split("/"))
+            self._dcp_topology = (
+                f"{model_name}_tp{storage_config.tp_size}_dcp{storage_config.dcp_size}"
+                f"_page{storage_config.logical_page_size}_pp{storage_config.pp_size}"
+                f"_cp{storage_config.attn_cp_size}"
+            )
+            self._dcp_shard = (
+                f"dcp{storage_config.dcp_rank}_pp{storage_config.pp_rank}"
+                f"_cp{storage_config.attn_cp_rank}"
+            )
+            self.file_path = f"{file_path}.{self._dcp_topology}.{self._dcp_shard}.bin"
+            self.namespace = f"{PoolName.KV}:{self._dcp_topology}:{self._dcp_shard}"
+        elif self.is_mla_model and self.rank != 0:
+            # Preserve the legacy DCP-1 MLA layout byte-for-byte.
             self.skip_backup = True
             self.rank = 0
 
@@ -252,7 +277,9 @@ class HiCacheHF3FS(HiCacheStorage):
             max_workers=self.numjobs, thread_name_prefix=f"HiCacheHF3FS-Rank{self.rank}"
         )
 
-        self.metadata_client.initialize(self.rank, self.num_pages)
+        self.metadata_client.initialize(
+            self.rank, self.num_pages, namespace=self.namespace
+        )
         self.lock = threading.RLock()
         self._pool_storage_ctx: dict = {}
 
@@ -362,10 +389,16 @@ class HiCacheHF3FS(HiCacheStorage):
             metadata_client = Hf3fsLocalMetadataClient()
 
         rank_for_path = 0 if is_mla_model else rank
+        use_dcp_identity = storage_config is not None and storage_config.dcp_size > 1
+        file_path = (
+            config["file_path_prefix"]
+            if use_dcp_identity
+            else f"{config['file_path_prefix']}.{rank_for_path}.bin"
+        )
         return HiCacheHF3FS(
             rank=rank,
-            # Let all ranks use the same file path for MLA model
-            file_path=f"{config['file_path_prefix']}.{rank_for_path}.bin",
+            # DCP derives the canonical shard path from HiCacheStorageConfig.
+            file_path=file_path,
             file_size=int(config["file_size"]),
             numjobs=int(config["numjobs"]),
             bytes_per_page=bytes_per_page,
@@ -378,14 +411,50 @@ class HiCacheHF3FS(HiCacheStorage):
             use_mock_client=use_mock_client,
             enable_storage_metrics=storage_config.enable_storage_metrics,
             tp_size=storage_config.tp_size,
+            storage_config=storage_config,
         )
+
+    @staticmethod
+    def _validate_page_bytes(page: torch.Tensor, expected: int) -> None:
+        actual = page.numel() * page.element_size()
+        if actual != expected:
+            raise ValueError(
+                f"hf3fs page byte count mismatch: expected {expected}, got {actual}."
+            )
+
+    @staticmethod
+    def _page_starts(host_pool, keys, host_indices) -> List[Any]:
+        span = l3_page_span(host_pool)
+        if span <= 0:
+            raise ValueError(f"hf3fs logical page span must be positive, got {span}.")
+        expected = len(keys) * span
+        if host_indices is None:
+            if expected:
+                raise ValueError(
+                    f"hf3fs host_indices length mismatch: expected {expected}, got 0."
+                )
+            return []
+        actual = len(host_indices)
+        if actual != expected:
+            raise ValueError(
+                f"hf3fs host_indices length mismatch: expected {expected} "
+                f"for {len(keys)} keys with span {span}, got {actual}."
+            )
+        return [host_indices[i * span] for i in range(len(keys))]
+
+    def _pool_namespace(self, pool_name) -> str:
+        if self._dcp_topology is None:
+            return pool_name
+        return f"{pool_name}:{self._dcp_topology}:{self._dcp_shard}"
 
     def _batch_get(
         self,
         keys: List[str],
         values: List[torch.Tensor],
     ) -> List[bool]:
-        page_indices = self.metadata_client.get_page_indices(self.rank, keys)
+        page_indices = self.metadata_client.get_page_indices(
+            self.rank, keys, namespace=self.namespace
+        )
         if len(page_indices) != len(keys):
             logger.error(
                 f"[Rank {self.rank}] HiCacheHF3FS get: page_indices length {len(page_indices)} mismatch keys length {len(keys)}."
@@ -399,6 +468,8 @@ class HiCacheHF3FS(HiCacheStorage):
 
         for target_location in values:
             assert target_location.is_contiguous()
+            self._validate_page_bytes(target_location, self.bytes_per_page)
+        # Only hit positions have file offsets; keep their targets aligned.
         file_results = [values[j] for j in batch_indices]
 
         start_time = time.perf_counter()
@@ -445,7 +516,7 @@ class HiCacheHF3FS(HiCacheStorage):
         # Todo: Add prefix block's hash key
         key_with_prefix = [(key, "") for key in keys]
         indices = self.metadata_client.reserve_and_allocate_page_indices(
-            self.rank, key_with_prefix
+            self.rank, key_with_prefix, namespace=self.namespace
         )
         if len(indices) != len(keys):
             logger.error(
@@ -454,7 +525,10 @@ class HiCacheHF3FS(HiCacheStorage):
             # free allocated pages
             if indices:
                 self.metadata_client.confirm_write(
-                    self.rank, [], [index[1] for index in indices]
+                    self.rank,
+                    [],
+                    [index[1] for index in indices],
+                    namespace=self.namespace,
                 )
             return [False] * len(keys)
         batch_indices, file_offsets, file_values = [], [], []
@@ -467,6 +541,7 @@ class HiCacheHF3FS(HiCacheStorage):
             batch_indices.append(i)
             file_offsets.append(page_index * self.bytes_per_page)
             assert value.is_contiguous()
+            self._validate_page_bytes(value, self.bytes_per_page)
             file_values.append(value)
 
         start_time = time.perf_counter()
@@ -508,16 +583,19 @@ class HiCacheHF3FS(HiCacheStorage):
 
         if len(written_keys_to_confirm) > 0 or len(pages_to_release) > 0:
             self.metadata_client.confirm_write(
-                self.rank, written_keys_to_confirm, pages_to_release
+                self.rank,
+                written_keys_to_confirm,
+                pages_to_release,
+                namespace=self.namespace,
             )
 
         return results
 
     def delete(self, key: str) -> None:
-        self.metadata_client.delete_keys(self.rank, [key])
+        self.metadata_client.delete_keys(self.rank, [key], namespace=self.namespace)
 
     def exists(self, key: str) -> bool:
-        result = self.metadata_client.exists(self.rank, [key])
+        result = self.metadata_client.exists(self.rank, [key], namespace=self.namespace)
         return result[0] if result else False
 
     def batch_exists(
@@ -528,7 +606,7 @@ class HiCacheHF3FS(HiCacheStorage):
             keys = self._get_mha_zero_copy_keys(keys)
             factor = 2
 
-        results = self.metadata_client.exists(self.rank, keys)
+        results = self.metadata_client.exists(self.rank, keys, namespace=self.namespace)
 
         i = 0
         while i < len(keys) and results[i]:
@@ -538,7 +616,7 @@ class HiCacheHF3FS(HiCacheStorage):
 
     def clear(self) -> None:
         try:
-            self.metadata_client.clear(self.rank)
+            self.metadata_client.clear(self.rank, namespace=self.namespace)
             for ctx in getattr(self, "_pool_storage_ctx", {}).values():
                 self.metadata_client.clear(self.rank, namespace=ctx.namespace)
             logger.info(f"Cleared HiCacheHF3FS for rank {self.rank}")
@@ -570,6 +648,8 @@ class HiCacheHF3FS(HiCacheStorage):
         return storage_metrics
 
     def register_mem_pool_host(self, mem_pool_host: HostKVCache):
+        page = mem_pool_host.get_dummy_flat_data_page()
+        self._validate_page_bytes(page, self.bytes_per_page)
         super().register_mem_pool_host(mem_pool_host)
         self.is_zero_copy = self.mem_pool_host.layout in [
             "page_first",
@@ -584,11 +664,13 @@ class HiCacheHF3FS(HiCacheStorage):
             return
         super().register_mem_host_pool_v2(host_pool, host_pool_name)
 
-        pool_page_size = getattr(host_pool, "page_size", 1) or 1
-        pool_bytes_per_page = host_pool.get_ksize_per_token() * pool_page_size
+        # A replicated index-K key packs several physical pages. Size from the
+        # actual flat payload rather than one physical page's token geometry.
+        page = host_pool.get_dummy_flat_data_page()
+        pool_bytes_per_page = page.numel() * page.element_size()
         pool_num_pages = self.file_size // pool_bytes_per_page
         pool_file_path = f"{self.file_path}.{host_pool_name}"
-        namespace = host_pool_name  # e.g. PoolName.MAMBA, PoolName.INDEXER
+        namespace = self._pool_namespace(host_pool_name)
 
         pool_clients = [
             create_hf3fs_client(
@@ -635,14 +717,13 @@ class HiCacheHF3FS(HiCacheStorage):
         return _values
 
     def _batch_get_preprocess(self, keys, host_indices):
-        page_num = len(host_indices) // self.mem_pool_host.page_size
+        starts = self._page_starts(self.mem_pool_host, keys, host_indices)
+        page_num = len(keys)
         # host_indices to kv_buffer
         flat = not self.is_zero_copy
         values = (
             [
-                self.mem_pool_host.get_data_page(
-                    host_indices[i * self.mem_pool_host.page_size], flat=flat
-                )
+                self.mem_pool_host.get_data_page(starts[i], flat=flat)
                 for i in range(page_num)
             ]
             if self.is_zero_copy
@@ -658,7 +739,10 @@ class HiCacheHF3FS(HiCacheStorage):
         return keys, values
 
     def _batch_get_postprocess(self, host_indices, values, results):
-        page_num = len(host_indices) // self.mem_pool_host.page_size
+        span = l3_page_span(self.mem_pool_host)
+        if span <= 0:
+            raise ValueError(f"hf3fs logical page span must be positive, got {span}.")
+        page_num = len(host_indices) // span
 
         if self.is_zero_copy:
             if not self.is_mla_model:
@@ -672,7 +756,7 @@ class HiCacheHF3FS(HiCacheStorage):
             if not results[i]:
                 break
             self.mem_pool_host.set_from_flat_data_page(
-                host_indices[i * self.mem_pool_host.page_size], values[i]
+                host_indices[i * span], values[i]
             )
 
         return results
@@ -733,7 +817,7 @@ class HiCacheHF3FS(HiCacheStorage):
         host_pool = self.registered_pools[pool_name]
         keys = transfer.keys
         host_indices = transfer.host_indices
-        page_size = getattr(host_pool, "page_size", 1) or 1
+        starts = self._page_starts(host_pool, keys, host_indices)
         page_num = len(keys)
 
         component_keys = [self._pool_component_key(key, pool_name) for key in keys]
@@ -746,7 +830,9 @@ class HiCacheHF3FS(HiCacheStorage):
             if page_index is not None:
                 batch_indices.append(i)
                 file_offsets.append(page_index * ctx.bytes_per_page)
-                values.append(host_pool.get_dummy_flat_data_page())
+                value = host_pool.get_dummy_flat_data_page()
+                self._validate_page_bytes(value, ctx.bytes_per_page)
+                values.append(value)
 
         if not batch_indices:
             return [False] * page_num
@@ -775,7 +861,7 @@ class HiCacheHF3FS(HiCacheStorage):
             zip(batch_indices, read_results)
         ):
             if read_result == ctx.bytes_per_page:
-                host_idx = host_indices[batch_idx * page_size].item()
+                host_idx = starts[batch_idx].item()
                 host_pool.set_from_flat_data_page(host_idx, values[idx])
                 results[batch_idx] = True
             else:
@@ -797,7 +883,7 @@ class HiCacheHF3FS(HiCacheStorage):
         host_pool = self.registered_pools[pool_name]
         keys = transfer.keys
         host_indices = transfer.host_indices
-        page_size = getattr(host_pool, "page_size", 1) or 1
+        starts = self._page_starts(host_pool, keys, host_indices)
         page_num = len(keys)
 
         component_keys = [self._pool_component_key(key, pool_name) for key in keys]
@@ -822,9 +908,10 @@ class HiCacheHF3FS(HiCacheStorage):
                 continue
             batch_indices.append(i)
             file_offsets.append(page_index * ctx.bytes_per_page)
-            host_idx = host_indices[i * page_size].item()
+            host_idx = starts[i].item()
             data = host_pool.get_data_page(host_idx, flat=True)
             assert data.is_contiguous()
+            self._validate_page_bytes(data, ctx.bytes_per_page)
             file_values.append(data)
 
         start_time = time.perf_counter()
@@ -902,13 +989,12 @@ class HiCacheHF3FS(HiCacheStorage):
         return self._batch_get_postprocess(host_indices, values, results)
 
     def _batch_set_preprocess(self, keys, host_indices):
-        page_num = len(host_indices) // self.mem_pool_host.page_size
+        starts = self._page_starts(self.mem_pool_host, keys, host_indices)
+        page_num = len(keys)
         # host_indices to kv_buffer
         flat = not self.is_zero_copy
         values = [
-            self.mem_pool_host.get_data_page(
-                host_indices[i * self.mem_pool_host.page_size], flat=flat
-            )
+            self.mem_pool_host.get_data_page(starts[i], flat=flat)
             for i in range(page_num)
         ]
 
