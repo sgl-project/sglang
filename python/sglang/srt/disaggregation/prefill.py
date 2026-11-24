@@ -116,6 +116,9 @@ from sglang.srt.mem_cache.common import (
 )
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
+from sglang.srt.mem_cache.kv_cache_configurator.pool_sizing import (
+    dflash_pd_window_draft_reach,
+)
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.observability.req_time_stats import set_schedule_time_batch
@@ -125,6 +128,7 @@ from sglang.srt.observability.scheduler_stage_metrics import (
     SchedulerStageMetricsRecorder,
     scheduler_stage_method,
 )
+from sglang.srt.rocm_muse_spark.kv_head_groups import build_kv_head_groups
 from sglang.srt.runtime_context import (
     get_device,
     get_disagg,
@@ -868,7 +872,30 @@ class PrefillBootstrapQueue:
             empty_draft_kv_ring=get_spec().speculative_dflash_draft_kv_ring,
             corrector_context=self.corrector_context,
             empty_corrector_context=self.corrector_on_wire,
+            # Keep the draft window's wire position on stages without a draft.
+            empty_draft_window=self.draft_token_to_kv_pool is None
+            and not get_spec().speculative_dflash_draft_kv_ring
+            and dflash_pd_window_draft_reach() is not None,
         )
+
+        kv_args.kv_head_groups = build_kv_head_groups(
+            kv_args,
+            token_to_kv_pool=self.token_to_kv_pool,
+            draft_kv_pool=draft_kv_pool,
+            draft_window_pool=(
+                self.draft_token_to_kv_pool
+                if getattr(self.draft_token_to_kv_pool, "follows_target_swa_ids", False)
+                else None
+            ),
+            model_config=self.scheduler.model_config,
+        )
+        if (
+            kv_args.kv_head_groups is not None
+            and self.transfer_backend != TransferBackend.MORI
+        ):
+            raise NotImplementedError(
+                "SGLANG_ROCM_MUSE_PP_KV_GROUPS needs --disaggregation-transfer-backend mori"
+            )
 
         kv_manager_class = get_kv_class(self.transfer_backend, KVClassType.MANAGER)
         kv_manager = kv_manager_class(

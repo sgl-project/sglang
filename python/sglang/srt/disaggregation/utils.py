@@ -2106,6 +2106,7 @@ def setup_state_kv_args(
     empty_draft_kv_ring: bool = False,
     corrector_context: Optional[CorrectorContext] = None,
     empty_corrector_context: bool = False,
+    empty_draft_window: bool = False,
 ) -> None:
     """Register the storage's state entries in its wire order, and the flags
     peers read from its token KV layout. ``window_tails`` gives the tail each
@@ -2160,6 +2161,8 @@ def setup_state_kv_args(
         )
         if state_type == StateType.SWA:
             kv_args.swa_kv_cache_layout = region.kv_layout
+    if empty_draft_window:
+        append_state_component(kv_args, StateType.SWA, [], [], [])
     if isinstance(storage, StaticKVStorage):
         storage.reject_untransferred_kv_scales(
             draft_token_to_kv_pool=draft_token_to_kv_pool
@@ -2310,9 +2313,11 @@ def get_spec_kv_layout(kv_args: KVArgs) -> Optional[dict]:
     if not kv_args.num_draft_entries:
         return None
     # No block size: prefill writes draft KV per token, unlike DSV4.1's SWA ring.
+    # A stage with grouped KV heads holds one entry per head group for each entry of its decode.
+    head_groups = kv_args.kv_head_groups.count if kv_args.kv_head_groups else 1
     return {
         "algorithm": algorithm.name,
-        "num_draft_entries": kv_args.num_draft_entries,
+        "num_draft_entries": kv_args.num_draft_entries // head_groups,
     }
 
 
