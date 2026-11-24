@@ -1642,6 +1642,52 @@ def _handle_eagle_family(server_args: ServerArgs) -> None:
         )
 
 
+def _handle_depth(server_args: ServerArgs) -> None:
+    cfg = resolving_view(server_args)
+
+    if cfg.speculative_draft_depth is None:
+        raise ValueError(
+            "DEPTH speculative decoding requires --speculative-draft-depth: the "
+            "number of recurrence iterations the drafter runs, which must be "
+            "smaller than the target's full recurrence depth. There is no draft "
+            "checkpoint -- the drafter is the target itself."
+        )
+    if int(cfg.speculative_draft_depth) <= 0:
+        raise ValueError("--speculative-draft-depth must be positive.")
+
+    # The worker drives the target once per draft step plus once to verify, and
+    # bounds the recurrence with mutable module state (set_draft_depth). Both
+    # overlap scheduling and graph capture would replay a stale bound, so this
+    # runs synchronously and eager.
+    declare_resolution(
+        server_args,
+        "_handle_depth",
+        disable_overlap_schedule=True,
+        enable_mixed_chunk=False,
+        disable_cuda_graph=True,
+    )
+    # A chain, not a tree: one candidate per step. topk == 1 also makes
+    # get_alloc_len_per_decode short-circuit to exactly num_draft_tokens slots,
+    # which is what the chain writes and verifies.
+    declare_resolution(server_args, "_handle_depth", speculative_eagle_topk=1)
+
+    cfg = resolving_view(server_args)
+    if cfg.speculative_num_steps is None:
+        declare_resolution(server_args, "_handle_depth", speculative_num_steps=4)
+        logger.warning(
+            "speculative_num_steps is set to 4 by default for DEPTH speculative "
+            "decoding. Override with --speculative-num-steps."
+        )
+    cfg = resolving_view(server_args)
+    # Node 0 is the anchor (the token the target sampled last round) and nodes
+    # 1..k are the drafts, so the verify width is k + 1.
+    declare_resolution(
+        server_args,
+        "_handle_depth",
+        speculative_num_draft_tokens=int(cfg.speculative_num_steps) + 1,
+    )
+
+
 def _handle_ngram(server_args: ServerArgs) -> None:
     cfg = resolving_view(server_args)
     if cfg.device not in ("cuda", "cpu", "xpu"):
