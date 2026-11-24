@@ -14,7 +14,11 @@ from sglang.srt.sampling import sampling_params_pool
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.sampling.sampling_params_pool import SamplingParamsPool
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.scheduler_test_utils import FakeReq, release_only_retirer
+from sglang.test.scheduler_test_utils import (
+    FakeReq,
+    idle_sampling_params_pool,
+    release_only_retirer,
+)
 from sglang.test.test_utils import CustomTestCase, enter_scope
 
 register_cpu_ci(est_time=13, suite="base-a-test-cpu")
@@ -135,6 +139,43 @@ class TestTakeOutWithoutRelease(CustomTestCase):
 
         self.assertIsNone(req.owner_list)
         self.assertEqual(req.exit_via, "release")
+
+
+class TestHiSparseRelease(CustomTestCase):
+    def _release(self, calls, defer):
+        retirer = request_retirer.RequestRetirer(
+            tree_cache=MagicMock(),
+            beam_coordinator=SimpleNamespace(retire_group=lambda req: None),
+            hisparse_coordinator=SimpleNamespace(
+                release_request=lambda req: calls.append("hisparse")
+            ),
+            uocr_runtime=None,
+            sampling_params_pool=idle_sampling_params_pool(),
+            send_abort_output=None,
+            stream_output=None,
+            defer_hisparse_release=defer,
+        )
+        with patch.object(
+            request_retirer,
+            "release_kv_cache",
+            side_effect=lambda req, cache, *, checkpoint: calls.append("row"),
+        ):
+            retirer.release(_req(FINISH_LENGTH(length=0), calls), checkpoint=False)
+
+    def test_a_deferred_release_frees_the_row_when_hisparse_runs_it(self):
+        # Paged residency: the launched forward may still use the request's
+        # pages, so nothing is freed in this call.
+        calls = []
+        deferred = []
+        self._release(calls, lambda req, release: deferred.append(release) or True)
+        self.assertEqual(calls, [])
+        deferred[0]()
+        self.assertEqual(calls, ["row"])
+
+    def test_a_release_that_is_not_deferred_clears_hisparse_before_the_row(self):
+        calls = []
+        self._release(calls, lambda req, release: False)
+        self.assertEqual(calls, ["hisparse", "row"])
 
 
 if __name__ == "__main__":
