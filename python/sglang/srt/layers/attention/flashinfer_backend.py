@@ -18,10 +18,9 @@ import logging
 from dataclasses import dataclass
 from enum import Enum, auto
 from functools import partial
-from typing import TYPE_CHECKING, Callable, List, Optional, Union
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple, Union
 
 import torch
-
 from sglang.kernels.kernel_api_logging import debug_kernel_api
 from sglang.kernels.ops.attention.kv_indices import spec_kv_index_token_blocks
 from sglang.kernels.ops.attention.utils import (
@@ -94,7 +93,6 @@ if is_flashinfer_available():
         fast_decode_plan,
     )
     from flashinfer.cascade import merge_state
-
     from sglang.kernels.ops.attention.merge_state import merge_state_triton
 
     # FlashInfer's MergeState CUDA kernel uses blockDim = (head_dim/vec_size, num_heads).
@@ -192,6 +190,175 @@ FULL_CG_PREFILL_WORKSPACE_MARGIN = 1.25
 global_override_indptr_cpu = None
 # The same for a multi-step draft step's window read rail.
 global_override_window_indptr_cpu = None
+
+# FlashInfer (0.7.2+) allocates an 8 MiB GPU _int_workspace_buffer (which
+# PyTorch's CUDACachingAllocator packs into 20 MiB kLargeBuffer segments) and
+# an 8 MiB pinned host staging buffer in every wrapper constructor. Sharing one
+# GPU int workspace and a 3-slot pinned host staging ring per
+# (device, domain, slot_key, wrapper_idx) across all captured batch sizes and
+# mutually exclusive adaptive states eliminates per-bs/per-state duplication
+# while preventing host-side plan() calls from overwriting an in-flight async
+# H2D DMA from an earlier step under overlap scheduling.
+_FLASHINFER_INT_WORKSPACE_BYTES = 8 * 1024 * 1024
+_PINNED_STAGING_RING_SIZE = 3
+_WARNED_GLUE_OPT_OUT = False
+_WARNED_CAPTURE_FALLBACK = False
+
+
+def _should_share_int_workspace() -> bool:
+    """Return True when shared FlashInfer int workspaces are safe to enable.
+
+    When an incompatible capture path such as MetadataGlueGraph is enabled (or
+    a CUDA stream is already capturing during wrapper construction), cleanly
+    opt out to standard per-wrapper allocation with a one-time warning instead
+    of failing during capture.
+    """
+    global _WARNED_GLUE_OPT_OUT
+    if envs.SGLANG_ENABLE_METADATA_GLUE_GRAPH.get():
+        if not _WARNED_GLUE_OPT_OUT:
+            _WARNED_GLUE_OPT_OUT = True
+            logger.warning(
+                "SGLANG_ENABLE_METADATA_GLUE_GRAPH is enabled; opting out of "
+                "shared FlashInfer int workspaces and falling back to standard "
+                "per-wrapper workspace allocation."
+            )
+        return False
+    if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+        if not _WARNED_GLUE_OPT_OUT:
+            _WARNED_GLUE_OPT_OUT = True
+            logger.warning(
+                "CUDA stream capture is active during FlashInfer wrapper setup; "
+                "opting out of shared int workspaces and falling back to "
+                "standard per-wrapper allocation."
+            )
+        return False
+    return True
+
+
+class _PinnedStagingRing:
+    """Fixed-size ring of pinned CPU staging buffers with per-slot CUDA events."""
+
+    def __init__(
+        self,
+        *,
+        ring_size: int = _PINNED_STAGING_RING_SIZE,
+        num_bytes: int = _FLASHINFER_INT_WORKSPACE_BYTES,
+        pin_memory: bool = True,
+    ):
+        self.ring_size = ring_size
+        self.buffers: List[torch.Tensor] = [
+            torch.empty(
+                (num_bytes,),
+                dtype=torch.uint8,
+                device="cpu",
+                pin_memory=pin_memory,
+            )
+            for _ in range(ring_size)
+        ]
+        self.events: List[Optional[Any]] = [None] * ring_size
+        self.cursor: int = 0
+        self.sync_count: int = 0
+
+    def current_buffer(self) -> torch.Tensor:
+        return self.buffers[self.cursor]
+
+
+def _get_shared_int_workspace_and_ring(
+    *,
+    device: torch.device,
+    domain: str,
+    slot_key: str,
+    wrapper_idx: int,
+    num_bytes: int = _FLASHINFER_INT_WORKSPACE_BYTES,
+) -> Tuple[torch.Tensor, _PinnedStagingRing]:
+    """Return process-shared (GPU int workspace, 3-slot CPU pinned staging ring)
+    for a single logical execution slot, backed by RuntimeContext get_buffer()."""
+    try:
+        pool: Dict[
+            Tuple[str, str, str, int], Tuple[torch.Tensor, _PinnedStagingRing]
+        ] = get_buffer("flashinfer_int_workspace_pool", dict)
+    except ValueError:
+        pool = {}
+
+    key = (str(device), domain, slot_key, wrapper_idx)
+    entry = pool.get(key)
+    if entry is None:
+        int_ws = torch.empty((num_bytes,), dtype=torch.uint8, device=device)
+        use_pin_memory = device.type == "cuda" and torch.cuda.is_available()
+        ring = _PinnedStagingRing(
+            ring_size=_PINNED_STAGING_RING_SIZE,
+            num_bytes=num_bytes,
+            pin_memory=use_pin_memory,
+        )
+        entry = (int_ws, ring)
+        pool[key] = entry
+    return entry
+
+
+def _plan_with_pinned_staging_fence(wrapper: Any, plan_fn: Callable, *args, **kwargs):
+    """Run a FlashInfer planner with a 3-slot pinned host staging ring + CUDA
+    copy-completion event fence.
+
+    Prevents host-side plan() from overwriting a shared pinned staging buffer
+    while an earlier CUDA-graph/stream async H2D copy is still in flight. GPU
+    _int_workspace_buffer pointers are never rotated at replay time (CUDA
+    graphs capture their fixed device addresses). During CPU-only runs, ring
+    rotation and CUDA event calls are bypassed. If called unexpectedly during
+    CUDA stream capture, gracefully detaches the wrapper from ring rotation
+    with a one-time warning rather than raising or calling invalid capture-time
+    CUDA event APIs.
+    """
+    global _WARNED_CAPTURE_FALLBACK
+    ring: Optional[_PinnedStagingRing] = getattr(
+        wrapper, "_sglang_pinned_staging_ring", None
+    )
+    if ring is None or not torch.cuda.is_available():
+        return plan_fn(*args, **kwargs)
+    if torch.cuda.is_current_stream_capturing():
+        if not _WARNED_CAPTURE_FALLBACK:
+            _WARNED_CAPTURE_FALLBACK = True
+            logger.warning(
+                "FlashInfer host-backed planning invoked during CUDA stream "
+                "capture; detaching wrapper from shared pinned staging ring "
+                "for graceful fallback."
+            )
+        # Detach this wrapper cleanly without invoking CUDA APIs during capture.
+        # If multiple ring slots exist, pop the bound slot so subsequent eager
+        # plans on other wrappers cannot overwrite the captured staging buffer.
+        if len(ring.buffers) > 1:
+            slot = ring.cursor % len(ring.buffers)
+            wrapper._pin_memory_int_workspace_buffer = ring.buffers.pop(slot)
+            ring.events.pop(slot)
+            ring.ring_size = len(ring.buffers)
+            ring.cursor = slot % ring.ring_size
+        wrapper._sglang_pinned_staging_ring = None
+        return plan_fn(*args, **kwargs)
+
+    slot = ring.cursor % ring.ring_size
+    ring.cursor = (slot + 1) % ring.ring_size
+    prev_event = ring.events[slot]
+    if prev_event is not None and not prev_event.query():
+        prev_event.synchronize()
+        ring.sync_count += 1
+
+    wrapper._pin_memory_int_workspace_buffer = ring.buffers[slot]
+    event = prev_event if prev_event is not None else torch.cuda.Event()
+    ws_buf = getattr(wrapper, "_int_workspace_buffer", None)
+    ws_device = (
+        ws_buf.device
+        if isinstance(ws_buf, torch.Tensor) and ws_buf.device.type == "cuda"
+        else None
+    )
+    try:
+        return plan_fn(*args, **kwargs)
+    finally:
+        stream = (
+            torch.cuda.current_stream(ws_device)
+            if ws_device is not None
+            else torch.cuda.current_stream()
+        )
+        event.record(stream)
+        ring.events[slot] = event
 
 
 def _verify_plan_uniform_q_len(spec_info) -> Optional[int]:
@@ -369,6 +536,7 @@ class FlashInferAttnBackend(AttentionBackend):
         kv_last_page_len_buf: Optional[torch.Tensor] = None,
         init_new_workspace: bool = False,
         window_kv_indptr_buf: Optional[torch.Tensor] = None,
+        draft_step_idx: Optional[int] = None,
     ):
         super().__init__()
         self.prefill_backend = "fa2"
@@ -571,50 +739,93 @@ class FlashInferAttnBackend(AttentionBackend):
             ):
                 fmha_backend = "cutlass"
 
+        self._draft_step_idx: Optional[int] = draft_step_idx
+        self._int_workspace_domain: str = self._resolve_int_workspace_domain(
+            init_new_workspace
+        )
+        self._uses_shared_int_workspace: bool = False
+        self._emptied_cache_before_capture: bool = False
+
         # Sliding/full or decoder/cross-attention layers use separate plans.
         self.prefill_wrappers_ragged = []
         self.prefill_wrappers_paged = []
         self.prefill_wrappers_verify = []
         self.decode_wrappers = []
+        eager_decode_slot = (
+            f"eager_draft_step_{self._draft_step_idx}"
+            if self._draft_step_idx is not None
+            else "eager_decode"
+        )
         for wrapper_id in range(self.num_wrappers):
             if not skip_prefill:
-                self.prefill_wrappers_ragged.append(
-                    BatchPrefillWithRaggedKVCacheWrapper(
-                        self.workspace_buffer,
-                        "NHD",
-                        # FlashInfer fmha_varlen hardcodes use_sliding_window=False;
-                        # use CUTLASS ragged here once it honors window_left.
-                        backend=(
-                            "fa2"
-                            if fmha_backend == "cutlass"
-                            and self.dispatch_reason == WrapperDispatch.SLIDING_WINDOW
-                            and wrapper_id == 0
-                            else fmha_backend
-                        ),
-                    )
-                )
-                self.prefill_wrappers_paged.append(
-                    BatchPrefillWithPagedKVCacheWrapper(
-                        self.workspace_buffer,
-                        "NHD",
-                        backend=self.prefill_backend,
-                    )
-                )
-                self.prefill_wrappers_verify.append(
-                    BatchPrefillWithPagedKVCacheWrapper(
-                        self.workspace_buffer,
-                        "NHD",
-                        backend=self.prefill_backend,
-                    )
-                )
-            self.decode_wrappers.append(
-                BatchDecodeWithPagedKVCacheWrapper(
+                ragged_w = BatchPrefillWithRaggedKVCacheWrapper(
                     self.workspace_buffer,
                     "NHD",
-                    backend=self.decode_backend,
-                    use_tensor_cores=self.decode_use_tensor_cores,
+                    # FlashInfer fmha_varlen hardcodes use_sliding_window=False;
+                    # use CUTLASS ragged here once it honors window_left.
+                    backend=(
+                        "fa2"
+                        if fmha_backend == "cutlass"
+                        and self.dispatch_reason == WrapperDispatch.SLIDING_WINDOW
+                        and wrapper_id == 0
+                        else fmha_backend
+                    ),
                 )
+                self._bind_wrapper_workspace(
+                    ragged_w,
+                    float_workspace_buffer=self.workspace_buffer,
+                    slot_key="eager_prefill_ragged",
+                    wrapper_idx=wrapper_id,
+                )
+                self.prefill_wrappers_ragged.append(ragged_w)
+
+                paged_w = BatchPrefillWithPagedKVCacheWrapper(
+                    self.workspace_buffer,
+                    "NHD",
+                    backend=self.prefill_backend,
+                )
+                self._bind_wrapper_workspace(
+                    paged_w,
+                    float_workspace_buffer=self.workspace_buffer,
+                    slot_key="eager_prefill_paged",
+                    wrapper_idx=wrapper_id,
+                )
+                self.prefill_wrappers_paged.append(paged_w)
+
+                verify_w = BatchPrefillWithPagedKVCacheWrapper(
+                    self.workspace_buffer,
+                    "NHD",
+                    backend=self.prefill_backend,
+                )
+                self._bind_wrapper_workspace(
+                    verify_w,
+                    float_workspace_buffer=self.workspace_buffer,
+                    slot_key="eager_verify",
+                    wrapper_idx=wrapper_id,
+                )
+                self.prefill_wrappers_verify.append(verify_w)
+
+            decode_w = BatchDecodeWithPagedKVCacheWrapper(
+                self.workspace_buffer,
+                "NHD",
+                backend=self.decode_backend,
+                use_tensor_cores=self.decode_use_tensor_cores,
             )
+            self._bind_wrapper_workspace(
+                decode_w,
+                float_workspace_buffer=self.workspace_buffer,
+                slot_key=eager_decode_slot,
+                wrapper_idx=wrapper_id,
+            )
+            self.decode_wrappers.append(decode_w)
+
+        if (
+            self._uses_shared_int_workspace
+            and self._draft_step_idx is None
+            and torch.cuda.is_available()
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            torch.cuda.empty_cache()
 
         # Create indices updater
         self.dllm_graph_ragged_wrappers = self.prefill_wrappers_ragged
@@ -734,7 +945,9 @@ class FlashInferAttnBackend(AttentionBackend):
 
         wrapper = self.prefill_wrappers_paged[0]
         updater = self.indices_updater_prefill
-        wrapper.begin_forward(
+        _plan_with_pinned_staging_fence(
+            wrapper,
+            wrapper.begin_forward,
             qo_indptr,
             paged_kv_indptr,
             paged_kv_indices,
@@ -928,6 +1141,18 @@ class FlashInferAttnBackend(AttentionBackend):
         if in_capture:
             num_tokens = forward_batch.positions.numel()
             self._prepare_cuda_graph_metadata(bs, num_tokens, forward_mode, spec_info)
+            # Hand back the last temporary 20 MiB kLargeBuffer segment from
+            # PyTorch's global caching pool to CUDA once before the private
+            # CUDA-graph mempool allocates for this backend.
+            if (
+                self._uses_shared_int_workspace
+                and not self._emptied_cache_before_capture
+                and self._draft_step_idx is None
+                and torch.cuda.is_available()
+                and not torch.cuda.is_current_stream_capturing()
+            ):
+                torch.cuda.empty_cache()
+                self._emptied_cache_before_capture = True
 
         if forward_mode.is_decode_or_idle():
             self.indices_updater_decode.update(
@@ -1318,9 +1543,61 @@ class FlashInferAttnBackend(AttentionBackend):
             self.cuda_graph_qk_indptr = [x.clone() for x in self.kv_indptr]
             self.cuda_graph_qo_indptr = [x.clone() for x in self.kv_indptr]
 
+    @property
+    def requires_eager_metadata(self) -> bool:
+        """Host-side FlashInfer planning rotates a shared pinned staging ring
+        fenced by per-slot CUDA events and must run eagerly rather than inside
+        a replayable MetadataGlueGraph."""
+        return getattr(self, "_uses_shared_int_workspace", False)
+
+    def _resolve_int_workspace_domain(self, init_new_workspace: bool) -> str:
+        if init_new_workspace:
+            return f"private_{id(self)}"
+        try:
+            if get_exec().overlap.enable_two_batch_overlap:
+                return f"private_{id(self)}"
+        except ValueError:
+            pass
+        return "shared"
+
+    def _bind_wrapper_workspace(
+        self,
+        wrapper: Any,
+        *,
+        float_workspace_buffer: torch.Tensor,
+        slot_key: str,
+        wrapper_idx: int,
+    ) -> None:
+        """Immediately rebind a newly constructed FlashInfer wrapper to the
+        shared 8 MiB GPU int workspace and 3-slot CPU pinned staging ring
+        strictly before first plan() and CUDA Graph capture."""
+        if not hasattr(wrapper, "reset_workspace_buffer"):
+            return
+        if not _should_share_int_workspace():
+            return
+        int_ws, ring = _get_shared_int_workspace_and_ring(
+            device=float_workspace_buffer.device,
+            domain=self._int_workspace_domain,
+            slot_key=slot_key,
+            wrapper_idx=wrapper_idx,
+        )
+        wrapper.reset_workspace_buffer(float_workspace_buffer, int_ws)
+        # FlashInfer's reset_workspace_buffer() unconditionally allocates a
+        # fresh private 8 MiB pinned CPU tensor; always rebind strictly AFTER it.
+        wrapper._pin_memory_int_workspace_buffer = ring.current_buffer()
+        wrapper._sglang_pinned_staging_ring = ring
+        wrapper._sglang_int_workspace_slot_key = slot_key
+        self._uses_shared_int_workspace = True
+
     def _create_decode_wrappers(self, bs: int, num_tokens: int) -> list:
-        return [
-            BatchDecodeWithPagedKVCacheWrapper(
+        slot_key = (
+            f"draft_step_{self._draft_step_idx}"
+            if self._draft_step_idx is not None
+            else "target_decode"
+        )
+        wrappers = []
+        for i in range(self.num_wrappers):
+            w = BatchDecodeWithPagedKVCacheWrapper(
                 self.workspace_buffer,
                 "NHD",
                 backend=self.decode_backend,
@@ -1330,8 +1607,14 @@ class FlashInferAttnBackend(AttentionBackend):
                 paged_kv_indices_buffer=self.cuda_graph_kv_indices[i],
                 paged_kv_last_page_len_buffer=self.kv_last_page_len[:num_tokens],
             )
-            for i in range(self.num_wrappers)
-        ]
+            self._bind_wrapper_workspace(
+                w,
+                float_workspace_buffer=self.workspace_buffer,
+                slot_key=slot_key,
+                wrapper_idx=i,
+            )
+            wrappers.append(w)
+        return wrappers
 
     def get_cuda_graph_decode_wrappers(
         self,
@@ -1350,7 +1633,9 @@ class FlashInferAttnBackend(AttentionBackend):
             wrappers = self.decode_cuda_graph_metadata[bs]
         return wrappers
 
-    def _create_prefill_wrappers(self, bs: int, use_custom_mask: bool = False) -> list:
+    def _create_prefill_wrappers(
+        self, bs: int, use_custom_mask: bool = False, slot_key: str = "target_verify"
+    ) -> list:
         # FlashInfer's prefill wrapper decides mask mode based on whether
         # `custom_mask_buf` is initialized (not whether a custom mask is provided).
         # For cases like DFLASH draft (ENCODER_ONLY / non-causal) we do NOT use a
@@ -1366,19 +1651,24 @@ class FlashInferAttnBackend(AttentionBackend):
                 if use_custom_mask
                 else {}
             )
-            wrappers.append(
-                BatchPrefillWithPagedKVCacheWrapper(
-                    self.workspace_buffer,
-                    "NHD",
-                    use_cuda_graph=True,
-                    backend=self.prefill_backend,
-                    qo_indptr_buf=self.cuda_graph_qo_indptr[i][: bs + 1],
-                    paged_kv_indptr_buf=self.kv_indptr[i][: bs + 1],
-                    paged_kv_indices_buf=self.cuda_graph_kv_indices[i],
-                    paged_kv_last_page_len_buf=self.kv_last_page_len[:bs],
-                    **extra,
-                )
+            w = BatchPrefillWithPagedKVCacheWrapper(
+                self.workspace_buffer,
+                "NHD",
+                use_cuda_graph=True,
+                backend=self.prefill_backend,
+                qo_indptr_buf=self.cuda_graph_qo_indptr[i][: bs + 1],
+                paged_kv_indptr_buf=self.kv_indptr[i][: bs + 1],
+                paged_kv_indices_buf=self.cuda_graph_kv_indices[i],
+                paged_kv_last_page_len_buf=self.kv_last_page_len[:bs],
+                **extra,
             )
+            self._bind_wrapper_workspace(
+                w,
+                float_workspace_buffer=self.workspace_buffer,
+                slot_key=slot_key,
+                wrapper_idx=i,
+            )
+            wrappers.append(w)
         return wrappers
 
     @staticmethod
@@ -1477,8 +1767,9 @@ class FlashInferAttnBackend(AttentionBackend):
             )
             for _ in range(self.num_wrappers)
         ]
-        return [
-            BatchPrefillWithPagedKVCacheWrapper(
+        wrappers = []
+        for i in range(self.num_wrappers):
+            w = BatchPrefillWithPagedKVCacheWrapper(
                 self.full_cg_prefill_workspace_buffer,
                 "NHD",
                 use_cuda_graph=True,
@@ -1488,8 +1779,14 @@ class FlashInferAttnBackend(AttentionBackend):
                 paged_kv_indices_buf=self.full_cg_prefill_kv_indices[i],
                 paged_kv_last_page_len_buf=self.kv_last_page_len[:num_slots],
             )
-            for i in range(self.num_wrappers)
-        ]
+            self._bind_wrapper_workspace(
+                w,
+                float_workspace_buffer=self.full_cg_prefill_workspace_buffer,
+                slot_key="full_cg_prefill",
+                wrapper_idx=i,
+            )
+            wrappers.append(w)
+        return wrappers
 
     def _prepare_cuda_graph_metadata(
         self,
@@ -1514,7 +1811,14 @@ class FlashInferAttnBackend(AttentionBackend):
             )
             prefill_wrappers = self.prefill_cuda_graph_metadata.get(bs)
             if prefill_wrappers is None:
-                prefill_wrappers = self._create_prefill_wrappers(bs, use_custom_mask)
+                slot_key = (
+                    "target_verify"
+                    if forward_mode.is_target_verify()
+                    else "dllm_extend"
+                )
+                prefill_wrappers = self._create_prefill_wrappers(
+                    bs, use_custom_mask, slot_key=slot_key
+                )
                 self.prefill_cuda_graph_metadata[bs] = prefill_wrappers
             self.forward_metadata = PrefillMetadata(
                 prefill_wrappers,
@@ -1531,7 +1835,7 @@ class FlashInferAttnBackend(AttentionBackend):
             prefill_wrappers = self.draft_extend_cuda_graph_metadata.get(bs)
             if prefill_wrappers is None:
                 prefill_wrappers = self._create_prefill_wrappers(
-                    bs, use_custom_mask=False
+                    bs, use_custom_mask=False, slot_key="draft_extend"
                 )
                 self.draft_extend_cuda_graph_metadata[bs] = prefill_wrappers
             self.forward_metadata = PrefillMetadata(prefill_wrappers, False, False)
@@ -2084,7 +2388,9 @@ class FlashInferIndicesUpdaterDecode:
 
         if wrapper_uses_fast_decode_plan:
             # When begin_forward is replaced with fast_decode_plan, pass global_override_indptr_cpu
-            wrapper.begin_forward(
+            _plan_with_pinned_staging_fence(
+                wrapper,
+                wrapper.begin_forward,
                 kv_indptr,
                 kv_indices,
                 self.kv_last_page_len[:bs],
@@ -2107,7 +2413,9 @@ class FlashInferIndicesUpdaterDecode:
             )
         else:
             # When using original begin_forward, don't pass global_override_indptr_cpu
-            wrapper.begin_forward(
+            _plan_with_pinned_staging_fence(
+                wrapper,
+                wrapper.begin_forward,
                 kv_indptr,
                 kv_indices,
                 self.kv_last_page_len[:bs],
@@ -2537,7 +2845,9 @@ class FlashInferIndicesUpdaterPrefill:
 
         # extend part
         if use_ragged:
-            wrapper_ragged.begin_forward(
+            _plan_with_pinned_staging_fence(
+                wrapper_ragged,
+                wrapper_ragged.begin_forward,
                 qo_indptr,
                 qo_indptr,
                 self.num_qo_heads,
@@ -2650,7 +2960,9 @@ class FlashInferIndicesUpdaterPrefill:
         if uniform_q_len is not None:
             paged_plan_kwargs["uniform_q_len"] = uniform_q_len
 
-        wrapper_paged.begin_forward(
+        _plan_with_pinned_staging_fence(
+            wrapper_paged,
+            wrapper_paged.begin_forward,
             qo_indptr,
             kv_indptr,
             kv_indices,
@@ -2763,6 +3075,7 @@ class FlashInferMultiStepDraftBackend:
         )
         self.cuda_graph_window_kv_indices = None
         self.attn_backends: List[FlashInferAttnBackend] = []
+        self._emptied_cache_before_capture: bool = False
         for i in range(self.speculative_num_steps - 1):
             self.attn_backends.append(
                 FlashInferAttnBackend(
@@ -2773,8 +3086,15 @@ class FlashInferMultiStepDraftBackend:
                     window_kv_indptr_buf=(
                         self.window_kv_indptr[i] if self.window_rail else None
                     ),
+                    draft_step_idx=i,
                 )
             )
+        if (
+            any(b._uses_shared_int_workspace for b in self.attn_backends)
+            and torch.cuda.is_available()
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            torch.cuda.empty_cache()
 
         # Cached variables for generate_draft_decode_kv_indices
         self.max_kv_len = self.attn_backends[0].max_kv_len
@@ -3036,6 +3356,19 @@ class FlashInferMultiStepDraftBackend:
             call_fn,
             window_kv_indices_buffer=self.cuda_graph_window_kv_indices,
         )
+        if (
+            in_capture
+            and not self._emptied_cache_before_capture
+            and any(b._uses_shared_int_workspace for b in self.attn_backends)
+            and torch.cuda.is_available()
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            torch.cuda.empty_cache()
+            self._emptied_cache_before_capture = True
+
+    @property
+    def requires_eager_metadata(self) -> bool:
+        return any(b.requires_eager_metadata for b in self.attn_backends)
 
     def init_forward_metadata_in_graph(self, forward_batch: ForwardBatch) -> None:
         for attn_backend in self.attn_backends:
