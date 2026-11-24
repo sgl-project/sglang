@@ -15,6 +15,13 @@
 #include <sgl_kernel/runtime.cuh>
 #include <sgl_kernel/utils.cuh>
 
+// SGL_TOPK_SB_FLOOR: rows longer than this many scores take the small-batch kernel's cluster path (every rank
+// scans a share of the row) instead of one CTA's register / streaming path; 0 keeps the stock rule (cluster above
+// max(16384, static_cluster_floor)). One CTA per row is instruction-issue bound on its SM at decode lengths.
+#ifndef SGL_TOPK_SB_FLOOR
+#define SGL_TOPK_SB_FLOOR 0
+#endif
+
 #include <sgl_kernel/deepseek_v4/topk_impl.cuh>
 
 #if SUPPORT_CLUSTER
@@ -718,10 +725,16 @@ CLUSTER_TOPK_KERNEL void topk_small_batch_cluster_kernel(const __grid_constant__
     problem.out = s_topk_indices;  // write into stage buffer in smem first
   }
   // for small batch, we will fuse in the cluster case
-  if (problem.seq_len <= kReg4MaxSeqLen) {
+#if SGL_TOPK_SB_FLOOR
+  static_assert(SGL_TOPK_SB_FLOOR >= kMaxTopK && SGL_TOPK_SB_FLOOR <= kReg4MaxSeqLen);
+  const bool one_cta_row = problem.seq_len <= SGL_TOPK_SB_FLOOR;
+#else
+  constexpr bool one_cta_row = true;
+#endif
+  if (one_cta_row && problem.seq_len <= kReg4MaxSeqLen) {
     if (by != worker_rank) return;
     Register4::forward<kPDL>(problem, &smem);
-  } else if (problem.seq_len <= params.static_cluster_floor) {
+  } else if (one_cta_row && problem.seq_len <= params.static_cluster_floor) {
     if (by != worker_rank) return;
     Streaming::forward<kPDL>(problem, &smem);
   } else {
