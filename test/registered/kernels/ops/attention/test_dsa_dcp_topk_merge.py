@@ -1,9 +1,9 @@
-"""Needs 8 GPUs with NVLink multicast.
+"""Needs 8 GPUs with NVLink multicast or intra-node P2P peer access.
 
 Usage::
 
     python test/registered/kernels/ops/attention/test_dsa_dcp_topk_merge.py
-    python test/registered/kernels/ops/attention/test_dsa_dcp_topk_merge.py -k periodic
+    python test/registered/kernels/ops/attention/test_dsa_dcp_topk_merge.py -k "p2p and periodic"
 """
 
 from __future__ import annotations
@@ -35,7 +35,7 @@ GRAPH_CHECKS, REPLAYS_PER_CHECK = 5, 20  # 3 * 100 calls per row slot > 255 tags
 
 
 @cache_once
-def _init_once() -> Optional[DcpTopKMerge]:
+def _init_dist_once() -> None:
     local_rank = int(os.environ["LOCAL_RANK"])
     world_size = int(os.environ["WORLD_SIZE"])
     torch.cuda.set_device(local_rank)
@@ -47,7 +47,18 @@ def _init_once() -> Optional[DcpTopKMerge]:
     get_parallel().override_permanently(world_group=ps._WORLD)
     atexit.register(dist.destroy_process_group)
     logging.disable(logging.INFO)
-    return DcpTopKMerge.create(ps._WORLD, MAX_ROWS, TOPK, ps._WORLD.rank_in_group)
+
+
+@cache_once
+def _init_merge_once(allow_multicast: bool) -> Optional[DcpTopKMerge]:
+    _init_dist_once()
+    return DcpTopKMerge.create(
+        ps._WORLD,
+        MAX_ROWS,
+        TOPK,
+        ps._WORLD.rank_in_group,
+        allow_multicast=allow_multicast,
+    )
 
 
 def _rows(kind: str, seed: int) -> list[torch.Tensor]:
@@ -175,17 +186,20 @@ class _Case:
         return bad
 
 
+@pytest.mark.parametrize("transport", ["multicast", "p2p"])
 @pytest.mark.parametrize(
     "kind",
     ["random", "ties", "periodic", "periodic2", "periodic3", "signed_zeros", "short"],
 )
 @torch.inference_mode()
-def test_dcp_topk_merge(kind: str) -> None:
-    merge = _init_once()
+def test_dcp_topk_merge(transport: str, kind: str) -> None:
+    merge = _init_merge_once(allow_multicast=(transport == "multicast"))
     world, rank = ps._WORLD.world_size, ps._WORLD.rank_in_group
     if world != 8:
         pytest.skip("the merge needs 8 ranks")
     if merge is None:
+        pytest.skip(f"{transport} transport unavailable")
+    if transport == "multicast" and merge.multicast_ptr == 0:
         pytest.skip("multimem multicast unavailable")
     span = PAGE_SIZE * world
     cases = [_Case(kind, seed, rank, world, span) for seed in SEEDS]
