@@ -188,12 +188,23 @@ class DcpTopKMerge:
     stream, never concurrently, with the same rows in the same order on every
     rank."""
 
-    def __init__(self, group, max_rows: int, topk: int, buffer: torch.Tensor, handle):
+    def __init__(
+        self,
+        group,
+        max_rows: int,
+        topk: int,
+        buffer: torch.Tensor,
+        handle,
+        *,
+        multicast_ptr: Optional[int] = None,
+    ):
         device = group.device
         self.dcp_rank = group.rank_in_group
         self.max_rows = max_rows
         self.buffer = buffer
-        self.multicast_ptr = handle.multicast_ptr
+        self.multicast_ptr = (
+            handle.multicast_ptr if multicast_ptr is None else multicast_ptr
+        )
         self.peer_ptrs = torch.tensor(
             handle.buffer_ptrs, dtype=torch.int64, device=device
         )
@@ -206,10 +217,17 @@ class DcpTopKMerge:
 
     @classmethod
     def create(
-        cls, group, max_rows: int, topk: int, dcp_rank: int
+        cls,
+        group,
+        max_rows: int,
+        topk: int,
+        dcp_rank: int,
+        *,
+        allow_multicast: bool = True,
     ) -> Optional[DcpTopKMerge]:
         """Collective over ``group``. None unless it has 8 ranks (16 with the
-        megakernel), top-k is 2048, and its GPUs share NVLink multicast."""
+        megakernel), top-k is 2048, and its GPUs share NVLink multicast or
+        intra-node P2P peer buffers."""
         import torch.distributed._symmetric_memory as symm_mem
 
         # the certificate counts rank q's keys as positions p % world == q
@@ -242,10 +260,18 @@ class DcpTopKMerge:
         buffer.zero_()
         torch.cuda.synchronize(group.device)
         handle = symm_mem.rendezvous(buffer, group.device_group.group_name)
-        if handle.multicast_ptr == 0:
-            print_info_once("DSA DCP top-k merge off: no multicast")
+        use_multicast = allow_multicast and handle.multicast_ptr != 0
+        if not use_multicast and not all(handle.buffer_ptrs):
+            print_info_once("DSA DCP top-k merge off: no multicast or peer buffers")
             return None
-        return cls(group, max_rows, topk, buffer, handle)
+        return cls(
+            group,
+            max_rows,
+            topk,
+            buffer,
+            handle,
+            multicast_ptr=handle.multicast_ptr if use_multicast else 0,
+        )
 
     def usable(self, rows: int) -> bool:
         return rows <= self.max_rows
