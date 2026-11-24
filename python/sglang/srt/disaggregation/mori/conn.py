@@ -14,6 +14,7 @@ import numpy as np
 import numpy.typing as npt
 import zmq
 
+from sglang.kernels.ops.kvcache.pd_page_head_groups import page_group_chunk_words
 from sglang.srt.disaggregation.base.conn import KVArgs, KVPoll, StateType
 from sglang.srt.disaggregation.common import v1 as common_v1
 from sglang.srt.disaggregation.common.conn import (
@@ -35,6 +36,10 @@ from sglang.srt.disaggregation.common.messages import (
     WireTransfer,
 )
 from sglang.srt.disaggregation.common.negotiation import LEGACY_WIRE, WireVersion
+from sglang.srt.disaggregation.common.page_head_groups import (
+    page_group_plan,
+    reorder_landed_pages,
+)
 from sglang.srt.disaggregation.common.utils import (
     AuxDataCodec,
     FastQueue,
@@ -195,8 +200,19 @@ class MoriKVManager(CommonKVManager):
     # is tagged. Mori has always shipped the failure reason with it.
     kv_status_msg_tag = mori_legacy.GUARD
     kv_status_msg_carries_reason = True
-    supported_versions = {0: (0, 0), 1: (1, 1)}
+    supported_versions = {0: (0, 0), 1: (1, mori_v1.PAGE_HEAD_GROUPS_VER)}
     wire_bodies = mori_v1.BODIES
+
+    @classmethod
+    def _local_versions(cls, mode: DisaggregationMode):
+        # Prefill advertises tv2 unconditionally. A decode opts into whole pages
+        # by negotiating tv2. An old prefill therefore keeps both ends on slices.
+        if (
+            mode == DisaggregationMode.DECODE
+            and not envs.SGLANG_DISAGG_DECODE_PAGE_HEAD_GROUPS.get()
+        ):
+            return {0: (0, 0), 1: (1, 1)}
+        return cls.supported_versions
 
     def __init__(
         self,
@@ -205,6 +221,7 @@ class MoriKVManager(CommonKVManager):
         server_args: ServerArgs,
         is_mla_backend: Optional[bool] = False,
     ):
+        self.supported_versions = self._local_versions(disaggregation_mode)
         super().__init__(args, disaggregation_mode, server_args, is_mla_backend)
         self.init_engine()
         self._local_keys = BufferKeys.for_buffers(
@@ -938,6 +955,25 @@ class MoriKVManager(CommonKVManager):
         )
         return PeerBuffers(remote=remote, keys=keys)
 
+    def _page_group_plan(
+        self,
+        peer_info: KVArgsRegisterInfo,
+        src_pages: np.ndarray,
+        dst_pages: np.ndarray,
+        src_item_len: int,
+        dst_item_len: int,
+    ) -> np.ndarray:
+        groups, remainder = divmod(self.attn_tp_size, peer_info.decode_tp_size)
+        if remainder or dst_item_len != groups * src_item_len:
+            raise RuntimeError(
+                f"Cannot transfer whole pages from attention TP {self.attn_tp_size} "
+                f"({src_item_len} bytes) to TP {peer_info.decode_tp_size} ({dst_item_len} bytes)"
+            )
+        page_group_chunk_words(dst_item_len, self.kv_args.page_size, groups)
+        return page_group_plan(
+            src_pages, dst_pages, src_item_len, groups, self.attn_tp_rank % groups
+        )
+
     def _get_mha_kv_key_slices(
         self,
         dst_keys: Sequence[MoriBufferKey],
@@ -1213,31 +1249,27 @@ class MoriKVManager(CommonKVManager):
             layers_current_pp_stage,
         ) = self._get_mha_kv_key_slices(peer.keys.kv, peer_info.dst_kv_layer_ids)
 
-        if peer_info.decode_tp_size != self.attn_tp_size:
-            tp_cfg = self._build_tp_slice_config(peer_info)
-            slice_plan = self._build_tp_slice_transfer_plan(
-                prefill_kv_indices, dst_kv_indices, tp_cfg
+        if peer_info.decode_tp_size == self.attn_tp_size:
+            layer_plan = self._build_contiguous_transfer_plan(grouped_plan, kv_item_len)
+        elif (
+            peer_info.dst_page_head_groups
+            and self.attn_tp_size > peer_info.decode_tp_size
+        ):
+            if any(size != kv_item_len for size in self.kv_args.kv_item_lens):
+                raise RuntimeError("Whole-page MoRI requires uniform K/V page lengths")
+            layer_plan = self._page_group_plan(
+                peer_info,
+                prefill_kv_indices,
+                dst_kv_indices,
+                kv_item_len,
+                peer_info.dst_kv_item_len,
             )
-            for layer_id in range(layers_current_pp_stage):
-                statuses.extend(
-                    self._submit_batch_transfer_plan(
-                        remote=peer.remote,
-                        src=src_k_keys[layer_id],
-                        dst=dst_k_keys[layer_id],
-                        plan=slice_plan,
-                    )
-                )
-                statuses.extend(
-                    self._submit_batch_transfer_plan(
-                        remote=peer.remote,
-                        src=src_v_keys[layer_id],
-                        dst=dst_v_keys[layer_id],
-                        plan=slice_plan,
-                    )
-                )
-            return statuses
-
-        layer_plan = self._build_contiguous_transfer_plan(grouped_plan, kv_item_len)
+        else:
+            layer_plan = self._build_tp_slice_transfer_plan(
+                prefill_kv_indices,
+                dst_kv_indices,
+                self._build_tp_slice_config(peer_info),
+            )
         for layer_id in range(layers_current_pp_stage):
             statuses.extend(
                 self._submit_batch_transfer_plan(
@@ -1650,11 +1682,20 @@ class MoriKVManager(CommonKVManager):
         src_layer_ids: List[int],
         dst_layer_ids: List[int],
     ) -> List[MoriHandle]:
+        page_grouped = (
+            state_type == StateType.SWA
+            and not (self.is_mla_backend or self.is_hybrid_mla_backend)
+            and peer_info.dst_page_head_groups
+            and self.attn_tp_size > peer_info.decode_tp_size
+        )
+        if page_grouped and self.kv_args.swa_kv_cache_layout not in (None, "nhd"):
+            raise RuntimeError("Whole-page MoRI requires token-major SWA pages")
         # TP mismatch check for non-MLA SWA
         if (
             state_type == "swa"
             and not self.is_mla_backend
             and peer_info.decode_tp_size != self.attn_tp_size
+            and not page_grouped
         ):
             raise RuntimeError(
                 f"PD state transfer does not support TP-mismatched non-MLA SWA models "
@@ -1793,15 +1834,21 @@ class MoriKVManager(CommonKVManager):
                 # descriptor describes an empty allocation. Skipping keeps the
                 # index alignment with the state keys that registration relies on.
                 continue
-
+            if page_grouped:
+                plan = self._page_group_plan(
+                    peer_info,
+                    src_state_indices,
+                    dst_state_indices,
+                    state_item_len,
+                    dst_state_item_lens[j],
+                )
+            else:
+                plan = self._build_contiguous_transfer_plan(
+                    grouped_plan, state_item_len
+                )
             statuses.extend(
                 self._submit_batch_transfer_plan(
-                    remote=remote,
-                    src=src_keys[i],
-                    dst=dst_keys[j],
-                    plan=self._build_contiguous_transfer_plan(
-                        grouped_plan, state_item_len
-                    ),
+                    remote=remote, src=src_keys[i], dst=dst_keys[j], plan=plan
                 )
             )
 
@@ -2005,7 +2052,27 @@ class MoriKVSender(CommonKVSender):
 
 
 class MoriKVReceiver(CommonKVReceiver):
-    pass
+    def _poll(self) -> KVPoll:
+        # CommonKVReceiver caches the terminal status under its lifecycle lock.
+        # Only the first successful poll may transpose these pages in place.
+        concluded = self.conclude_state is not None
+        status = super()._poll()
+        if (
+            not concluded
+            and status == KVPoll.Success
+            and self.wire_version.transport_ver == mori_v1.PAGE_HEAD_GROUPS_VER
+            and not (self.kv_mgr.is_mla_backend or self.kv_mgr.is_hybrid_mla_backend)
+            and self.prefill_info.attn_tp_size > self.kv_mgr.attn_tp_size
+        ):
+            metadata = self._sent_metadata
+            reorder_landed_pages(
+                self.kv_mgr.kv_args,
+                self.prefill_info.attn_tp_size // self.kv_mgr.attn_tp_size,
+                metadata["kv_indices"],
+                metadata["state_indices"],
+                device=f"cuda:{self.kv_mgr.kv_args.gpu_id}",
+            )
+        return status
 
 
 class MoriKVBootstrapServer(CommonKVBootstrapServer):

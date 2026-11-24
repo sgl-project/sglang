@@ -27,8 +27,13 @@ from sglang.srt.disaggregation.mori.peer_info import (
 from sglang.srt.disaggregation.mori.wire.legacy import AuxData
 
 TRANSPORT_VER = 1
+# tv2 keeps the tv1 bodies and export byte-for-byte. Its REGISTER header
+# requests whole pages for MHA when prefill has more attention TP ranks.
+PAGE_HEAD_GROUPS_VER = 2
 
 BODIES = {
+    **common_v1.shared_bodies(PAGE_HEAD_GROUPS_VER),
+    (MsgType.AUX_DATA, PAGE_HEAD_GROUPS_VER): WireAuxData,
     **common_v1.shared_bodies(TRANSPORT_VER),
     (MsgType.AUX_DATA, TRANSPORT_VER): WireAuxData,
 }
@@ -138,6 +143,7 @@ def parse_register(inbound: Inbound) -> KVArgsRegisterInfo:
     return KVArgsRegisterInfo(
         endpoint=register.host,
         dst_port=register.port,
+        dst_page_head_groups=inbound.version.transport_ver == PAGE_HEAD_GROUPS_VER,
         engine_key=EngineDesc.unpack(export.engine_desc).key,
         engine_desc=export.engine_desc,
         dst_kv_mem_descs=kv,

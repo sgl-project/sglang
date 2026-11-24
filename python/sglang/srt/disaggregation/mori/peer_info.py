@@ -56,3 +56,4 @@ class KVArgsRegisterInfo:
     dcp_token_item_lens: Optional[List[int]] = None
     dst_aux_item_lens: Optional[List[int]] = None
     aux_layout_error: Optional[str] = None
+    dst_page_head_groups: bool = False

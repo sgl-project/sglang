@@ -43,7 +43,12 @@ from sglang.srt.disaggregation.common.messages import (
     Watermark,
     WireAuxData,
 )
-from sglang.srt.disaggregation.common.negotiation import LEGACY_WIRE, WireVersion
+from sglang.srt.disaggregation.common.negotiation import (
+    LEGACY_WIRE,
+    WireVersion,
+    negotiate_versions,
+)
+from sglang.srt.disaggregation.common.page_head_groups import page_group_plan
 from sglang.srt.disaggregation.common.staging_buffer import (
     StagingAllocator,
 )
@@ -4934,6 +4939,118 @@ class TestMoriWireHv1Tv1(_MoriTestCase):
         self.assertEqual((info.decode_tp_size, info.decode_tp_rank), (2, 1))
         self.assertEqual((info.dst_dcp_size, info.dst_dcp_rank), (2, 1))
 
+    def _land_kv(self, peer):
+        # Two ranks send one two-token page to decode rank 1. Only the
+        # transport is faked: copy exactly the byte ranges MoRI submitted.
+        sender = self._manager()
+        sender.is_mla_backend = False
+        sender.attn_tp_size = 4
+        sender.kv_args.total_kv_head_num = 4
+        sender.kv_args.kv_item_lens = [32, 32]
+        sender.kv_args.page_size = 2
+        sender._submission_local = SimpleNamespace(statuses=None)
+        sender._peers = {
+            peer.engine_key: SimpleNamespace(remote=None, keys=sender._local_keys)
+        }
+        buffers = {key: bytearray(64) for key in sender._local_keys.kv}
+
+        def write(*, remote, src, dst, ranges):
+            for local, offset, size in ranges.tolist():
+                buffers[dst][offset : offset + size] = source[local : local + size]
+
+        sender.transport.write = write
+        pages = np.array([0], dtype=np.int32)
+        for rank in (2, 3):
+            sender.kv_args.engine_rank = sender.attn_tp_rank = rank
+            source = bytes([rank] * 16 + [rank + 2] * 16)
+            sender.send_kvcache(peer, pages, pages)
+        return [
+            np.frombuffer(buf, np.uint8).reshape(2, 2, 16) for buf in buffers.values()
+        ]
+
+    def test_whole_page_registration_and_landing(self):
+        """A legacy or tv1 prefill writes final-order KV even if decode opts in.
+        Reordering it, or reordering a tv2 page twice, corrupts the next token.
+        """
+        manager = self._manager()
+        decode = _construct_common_kv_manager(
+            self, manager_cls=self.mori_conn.MoriKVManager, transfer_backend="mori"
+        )
+        decode.kv_args.gpu_id = 0
+        decode.attn_tp_size = manager.attn_tp_size
+        current = manager._local_versions(DisaggregationMode.PREFILL)
+        for enabled, remote, expected in (
+            (True, None, LEGACY_WIRE),
+            (True, {1: (1, 1)}, self.HV1_TV1),
+            (False, current, self.HV1_TV1),
+            (True, current, WireVersion(1, 2)),
+        ):
+            with (
+                self.subTest(enabled=enabled, remote=remote),
+                envs.SGLANG_DISAGG_DECODE_PAGE_HEAD_GROUPS.override(enabled),
+            ):
+                version = negotiate_versions(
+                    local=manager._local_versions(DisaggregationMode.DECODE),
+                    remote=remote,
+                )
+                self.assertEqual(version, expected)
+                frames = manager.build_registration_frames(version=version)
+                peer = manager._parse_prefill_inbound(frames)
+                self.assertEqual(peer.dst_page_head_groups, expected.transport_ver == 2)
+                self.assertEqual(peer.dst_aux_item_lens, [64])
+
+                receiver = self.mori_conn.MoriKVReceiver(decode, "prefill:8998", 1)
+                decode.request_status[1] = KVPoll.Success
+                receiver.prefill_info = SimpleNamespace(
+                    attn_tp_size=4,
+                    header_ver=version.header_ver,
+                    transport_ver=version.transport_ver,
+                )
+                receiver._sent_metadata = dict(
+                    kv_indices=np.array([0]), state_indices=None
+                )
+                pages = self._land_kv(peer)
+
+                def transpose(args, groups, indices, state, device):
+                    self.assertEqual(groups, 2)
+                    np.testing.assert_array_equal(indices, [0])
+                    for page in pages:
+                        page[:] = page.swapaxes(0, 1).copy()
+
+                with patch.object(self.mori_conn, "reorder_landed_pages", transpose):
+                    for _ in range(2):
+                        self.assertEqual(receiver.poll(), KVPoll.Success)
+                        for page in pages:
+                            np.testing.assert_array_equal(
+                                page, np.repeat([[2, 3], [4, 5]], 16).reshape(2, 2, 16)
+                            )
+
+    def test_whole_page_rejects_incompatible_lengths(self):
+        peer = self._manager()._registration()
+        peer.dst_page_head_groups = True
+        # The two 32-byte source pages do not fit the decode page.
+        peer.dst_kv_item_len = 32
+        with self.assertRaisesRegex(RuntimeError, "Cannot transfer whole pages"):
+            self._land_kv(peer)
+
+    def test_page_group_plan(self):
+        # Noncontiguous ids and offsets above 4 GiB, with a shorter destination.
+        src = np.array([9, 65537, 11], dtype=np.int32)
+        dst = np.array([32768, 2], dtype=np.int32)
+        plans = np.stack([page_group_plan(src, dst, 65536, 4, g) for g in range(4)])
+        self.assertEqual(plans.dtype, np.uint64)
+        np.testing.assert_array_equal(plans[:, :, 0], [[589824, 4295032832]] * 4)
+        np.testing.assert_array_equal(plans[:, :, 2], 65536)
+        # Four writes cover precisely destination pages 32768 and 2.
+        np.testing.assert_array_equal(
+            plans[:, :, 1].T // 65536,
+            [
+                [131072, 131073, 131074, 131075],
+                [8, 9, 10, 11],
+            ],
+        )
+        self.assertEqual(page_group_plan(src[:0], dst, 65536, 4, 0).shape, (0, 3))
+
     def test_rejected_register_leaves_peer_unregistered(self):
         """A decode whose hv1 REGISTER fails in _add_remote_peer must not enter
         _peer_engines or overwrite an earlier valid mapping, so its hv1
@@ -5229,7 +5346,12 @@ class TestMoriWireHv1Tv1(_MoriTestCase):
         export. Change either with a new Transport Ver."""
         self.assertEqual(
             self.mori_conn.MoriKVManager.wire_bodies,
-            {**common_v1.shared_bodies(1), (MsgType.AUX_DATA, 1): WireAuxData},
+            {
+                **common_v1.shared_bodies(1),
+                (MsgType.AUX_DATA, 1): WireAuxData,
+                **common_v1.shared_bodies(2),
+                (MsgType.AUX_DATA, 2): WireAuxData,
+            },
         )
         self.assertEqual(
             _describe_wire_struct(self.mori_v1.MoriExport),
