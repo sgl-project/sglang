@@ -184,7 +184,7 @@ class TestSchedulerLoadInquirer(unittest.TestCase):
         self.assertEqual(loads.num_total_tokens, 340)
         self.assertEqual(loads.num_active_tokens, 340)
 
-    def test_total_tokens_count_a_just_run_chunk_once(self):
+    def test_load_counts_an_allocated_chunk_once(self):
         """A chunk already allocated in the KV pool is not counted again as unprefilled,
         though prefix_len only reaches it on the next scheduling pass."""
         chunked_req = SimpleNamespace(
@@ -198,6 +198,7 @@ class TestSchedulerLoadInquirer(unittest.TestCase):
         loads = self.get_loads_with_used_tokens(inquirer, 4096)
 
         self.assertEqual(loads.num_total_tokens, 16384)
+        self.assertEqual(loads.num_waiting_uncached_tokens, 12288)
 
     def test_storage_exclusion_requires_per_request_matching(self):
         for prefix_matched, expected in ((True, 60), (False, 65)):
