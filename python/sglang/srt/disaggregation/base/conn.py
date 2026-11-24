@@ -108,6 +108,8 @@ class KVArgs:
     dsa_index_k_token_bytes: Optional[Tuple[int, int]] = None
     ib_device: str
     gpu_id: int
+    # Mooncake role-switch override; None uses the startup environment setting.
+    decode_staging_buffer_size_mb: Optional[int] = None
     kv_head_num: int
     total_kv_head_num: int
     page_size: int

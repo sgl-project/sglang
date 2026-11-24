@@ -491,6 +491,22 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 self._staging_unsafe_reason = reason
                 logger.error("Staging role switching requires restart: %s", reason)
 
+    def staging_size_bytes_for_role(
+        self, new_role: str, decode_size_mb: Optional[int]
+    ) -> int:
+        if new_role == "decode":
+            assert decode_size_mb is not None
+            return decode_size_mb * 1024 * 1024
+        from sglang.srt.disaggregation.common.staging_buffer import staging_grid_tokens
+
+        chunk_size = staging_grid_tokens(
+            get_schedule().chunked_prefill_size, self.kv_args.page_size
+        )
+        chunk_bytes = (chunk_size // self.kv_args.page_size) * sum(
+            self.kv_args.kv_item_lens
+        )
+        return envs.SGLANG_DISAGGREGATION_QUEUE_SIZE.get() * chunk_bytes
+
     def check_staging_role_switch_ready(self) -> Optional[str]:
         if not self.enable_staging:
             return None
@@ -604,6 +620,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 if any(t.is_alive() for t in self._worker_threads):
                     raise RuntimeError("Mooncake staging worker did not stop")
                 self._release_staging_for_role_switch()
+                # Release cached blocks after the old staging storage is gone.
+                torch.get_device_module(get_device().device).empty_cache()
             except Exception as exc:
                 self.mark_staging_unsafe(str(exc))
                 raise
@@ -709,6 +727,11 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             self._register_staging_memory,
             self.kv_args,
             device_type=get_device().device,
+            pool_size_mb=(
+                getattr(self.kv_args, "decode_staging_buffer_size_mb", None)
+                if getattr(self, "_role_switch_enabled", False)
+                else None
+            ),
         )
         if getattr(self, "_role_switch_enabled", False):
             allocator = self._staging_ctx.allocator
@@ -717,9 +740,10 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             )
             allocator.watermark_round = allocator.round
             logger.info(
-                "Mooncake staging ring initialized: round=%d next_alloc_id=%d",
+                "Mooncake staging ring initialized: round=%d next_alloc_id=%d size_mb=%d",
                 allocator.round,
                 allocator.next_alloc_id,
+                allocator.get_total_size() // (1024 * 1024),
             )
         self.kv_buffer_tensors = None
 

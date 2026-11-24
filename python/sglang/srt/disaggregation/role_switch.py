@@ -8,10 +8,12 @@ Kept out of scheduler.py to avoid growing it further.
 from __future__ import annotations
 
 import logging
+import math
 from typing import TYPE_CHECKING, Callable, Optional, Tuple
 
 from sglang.srt.disaggregation.common.conn import CommonKVReceiver
 from sglang.srt.disaggregation.mode import DisaggregationMode
+from sglang.srt.environ import envs
 from sglang.srt.managers.io_struct import PdRoleSwitchReqInput, PdRoleSwitchReqOutput
 from sglang.srt.managers.scheduler_components.request_list import (
     PD_KINDS,
@@ -68,6 +70,25 @@ def handle_pd_role_switch(
     rejection = _reject_reason(scheduler, new_role)
     if rejection is not None:
         return _fail(*rejection)
+    km = _current_kv_manager(scheduler)
+    staging_enabled = km is not None and getattr(km, "enable_staging", False)
+    requested_staging_mb = recv_req.decode_staging_buffer_size_mb
+    if requested_staging_mb is not None:
+        if not staging_enabled or new_role != "decode":
+            return _fail(
+                "decode_staging_buffer_size_mb requires switching to decode with staging enabled",
+                safe_to_restore=True,
+            )
+        if type(requested_staging_mb) is not int or requested_staging_mb <= 0:
+            return _fail(
+                "decode_staging_buffer_size_mb must be a positive integer",
+                safe_to_restore=True,
+            )
+        if new_role == old_role:
+            return _fail(
+                "staging capacity changes require a prefill -> decode transition",
+                safe_to_restore=True,
+            )
     if new_role == old_role:
         return PdRoleSwitchReqOutput(
             success=True,
@@ -89,10 +110,24 @@ def handle_pd_role_switch(
             safe_to_restore=True,
         )
 
-    km = _current_kv_manager(scheduler)
-    if km is not None and getattr(km, "enable_staging", False):
+    if staging_enabled:
         if reason := km.check_staging_role_switch_ready():
             return _fail(reason, safe_to_restore=km._staging_unsafe_reason is None)
+
+    decode_staging_mb = None
+    required_staging_bytes = 0
+    if staging_enabled:
+        if new_role == "decode":
+            decode_staging_mb = requested_staging_mb
+            if decode_staging_mb is None:
+                decode_staging_mb = getattr(
+                    scheduler,
+                    "_pd_decode_staging_buffer_size_mb",
+                    envs.SGLANG_DISAGG_STAGING_POOL_SIZE_MB.get(),
+                )
+        required_staging_bytes = km.staging_size_bytes_for_role(
+            new_role, decode_staging_mb
+        )
 
     required_graph_gb = recv_req.decode_cuda_graph_memory_gb
     # Same condition ensure_decode_cuda_graphs skips on, so the check cannot be
@@ -105,25 +140,38 @@ def handle_pd_role_switch(
             "decode_cuda_graph_memory_gb is required before capturing decode graphs",
             safe_to_restore=True,
         )
-    if will_capture_graphs and required_graph_gb is not None:
-        if required_graph_gb < 0:
-            return _fail(
-                "decode_cuda_graph_memory_gb must be non-negative",
-                safe_to_restore=True,
-            )
+    if will_capture_graphs and (
+        not math.isfinite(required_graph_gb) or required_graph_gb < 0
+    ):
+        return _fail(
+            "decode_cuda_graph_memory_gb must be finite and non-negative",
+            safe_to_restore=True,
+        )
+    if will_capture_graphs or staging_enabled:
+        # Match graph preflight: use currently free memory, without counting
+        # storage that the old manager has not yet released as available.
+        graph_budget_gb = required_graph_gb if will_capture_graphs else 0
+        required_gb = required_staging_bytes / (1024**3) + graph_budget_gb
+        headroom_label = "role-switch GPU" if staging_enabled else "decode CUDA graph"
         try:
             available_graph_gb = get_available_gpu_memory(
                 scheduler.device, get_device().gpu_id
             )
         except Exception as e:
             return _fail(
-                f"failed to check decode CUDA graph headroom: {e}",
+                f"failed to check {headroom_label} headroom: {e}",
                 safe_to_restore=True,
             )
-        if available_graph_gb < required_graph_gb:
+        if available_graph_gb < required_gb:
+            staging_detail = (
+                f"staging={required_staging_bytes / (1024**3):.3f} GB, "
+                f"graphs={graph_budget_gb:.3f} GB, "
+                if staging_enabled
+                else ""
+            )
             return _fail(
-                "insufficient decode CUDA graph headroom: "
-                f"required={required_graph_gb:.3f} GB, "
+                f"insufficient {headroom_label} headroom: {staging_detail}"
+                f"required={required_gb:.3f} GB, "
                 f"available={available_graph_gb:.3f} GB",
                 safe_to_restore=True,
             )
@@ -148,6 +196,8 @@ def handle_pd_role_switch(
             teardown_disaggregation(scheduler)
             scheduler.gc_freezer.on_cache_reset()
             get_context().override("role_switch.flip", disaggregation_mode=new_role)
+            if decode_staging_mb is not None:
+                scheduler._pd_decode_staging_buffer_size_mb = decode_staging_mb
             scheduler.init_disaggregation()
             scheduler._sync_disaggregation_mode_to_subcomponents()
         except Exception as e:

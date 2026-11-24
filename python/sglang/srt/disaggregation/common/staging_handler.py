@@ -865,7 +865,9 @@ def init_staging_buffers(
     return buffers
 
 
-def init_staging_allocator(register_fn, kv_args, *, device_type: str):
+def init_staging_allocator(
+    register_fn, kv_args, *, device_type: str, pool_size_mb: Optional[int] = None
+):
     """Create decode-side staging ring-buffer allocator and register with transport.
 
     ``register_fn`` is called as ``register_fn(ptr, size)`` to hand the region to
@@ -874,7 +876,8 @@ def init_staging_allocator(register_fn, kv_args, *, device_type: str):
     from sglang.srt.disaggregation.common.staging_buffer import StagingAllocator
     from sglang.srt.environ import envs
 
-    pool_size_mb = envs.SGLANG_DISAGG_STAGING_POOL_SIZE_MB.get()
+    if pool_size_mb is None:
+        pool_size_mb = envs.SGLANG_DISAGG_STAGING_POOL_SIZE_MB.get()
     pool_size_bytes = pool_size_mb * 1024 * 1024
     gpu_id = kv_args.gpu_id
     device = f"{_bare_device_type(device_type)}:{gpu_id}"

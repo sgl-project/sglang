@@ -1068,6 +1068,13 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
 
         kv_args.ib_device = get_disagg().disaggregation_ib_device
         kv_args.gpu_id = get_device().gpu_id
+        if (
+            self.transfer_backend == TransferBackend.MOONCAKE
+            and get_disagg().enable_pd_role_switch
+        ):
+            kv_args.decode_staging_buffer_size_mb = getattr(
+                self.scheduler, "_pd_decode_staging_buffer_size_mb", None
+            )
         kv_manager_class = get_kv_class(self.transfer_backend, KVClassType.MANAGER)
         kv_manager = kv_manager_class(
             kv_args,
