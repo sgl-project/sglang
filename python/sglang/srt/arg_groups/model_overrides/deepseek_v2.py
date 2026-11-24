@@ -138,8 +138,8 @@ def _deepseek_family_overrides(server_args: Any, hf_config: Any) -> dict:
                     current_platform.is_sail()
                     and "810E" in current_platform.get_device_name()
                 ):
-                    assert cfg.tp_size <= 8, (
-                        "Context parallel only supports single machine (tp_size <= 8). Cross-machine CP has precision issues."
+                    assert cfg.tp_size <= 16, (
+                        "Context parallelism currently supports up to 16 devices across at most two nodes."
                     )
                 else:
                     assert cfg.tp_size <= 16, (
