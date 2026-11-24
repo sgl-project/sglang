@@ -49,6 +49,7 @@ from sglang.srt.layers.dp_attention import (
     get_dp_global_num_tokens,
     get_global_dp_buffer,
     get_local_dp_buffer,
+    require_mlp_sync,
 )
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.linear import (
@@ -71,6 +72,7 @@ from sglang.srt.layers.moe.ep_moe.layer import get_moe_impl_class
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.layers.moe.topk import TopK, TopKOutputFormat
 from sglang.srt.layers.moe.utils import RoutingMethodType
+from sglang.srt.layers.pooler import EmbeddingPoolerOutput
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.compressed_tensors.utils import should_ignore_layer
 from sglang.srt.layers.quantization.modelopt_quant import ModelOptFp4Config
@@ -85,6 +87,7 @@ from sglang.srt.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.utils import apply_qk_norm
 from sglang.srt.runtime_context import get_exec, get_forward, get_lora, get_parallel
@@ -929,6 +932,35 @@ class BeamModel(nn.Module):
         prefix: str = "",
     ):
         super().__init__()
+        quant_scheme = get_beam_quantization(quant_config)
+        if quant_scheme is None:
+            raise NotImplementedError(
+                "Beam supports BF16, compressed-tensors FP8 (per-channel "
+                "weights and dynamic per-token activations), or ModelOpt "
+                "serialized W4A4 NVFP4"
+            )
+        if get_parallel().moe_dense_tp_size == 1:
+            raise NotImplementedError(
+                "Beam shards dense MLP layers over the full TP group; "
+                "moe_dense_tp_size=1 is not supported"
+            )
+        if (
+            get_exec().moe.enable_eplb
+            or get_exec().moe.init_expert_location != "trivial"
+            or get_exec().moe.ep_num_redundant_experts > 0
+        ):
+            raise NotImplementedError(
+                "Beam has not been validated with expert relocation or "
+                "redundant experts; use trivial expert placement"
+            )
+        if (get_lora().enable_lora or get_lora().lora_paths) and (
+            quant_scheme == "nvfp4"
+            or get_lora().lora_backend not in ("csgmv", "triton")
+        ):
+            raise NotImplementedError(
+                "Beam LoRA supports BF16 or compressed-tensors FP8 with "
+                "--lora-backend csgmv or triton and --moe-runner-backend triton"
+            )
         self.config = config
         self.pp_group = get_parallel().pp_group
         self.embed_tokens = (
@@ -1300,35 +1332,6 @@ class BeamForCausalLM(nn.Module):
         prefix: str = "",
     ):
         super().__init__()
-        quant_scheme = get_beam_quantization(quant_config)
-        if quant_scheme is None:
-            raise NotImplementedError(
-                "Beam supports BF16, compressed-tensors FP8 (per-channel "
-                "weights and dynamic per-token activations), or ModelOpt "
-                "serialized W4A4 NVFP4"
-            )
-        if get_parallel().moe_dense_tp_size == 1:
-            raise NotImplementedError(
-                "Beam shards dense MLP layers over the full TP group; "
-                "moe_dense_tp_size=1 is not supported"
-            )
-        if (
-            get_exec().moe.enable_eplb
-            or get_exec().moe.init_expert_location != "trivial"
-            or get_exec().moe.ep_num_redundant_experts > 0
-        ):
-            raise NotImplementedError(
-                "Beam has not been validated with expert relocation or "
-                "redundant experts; use trivial expert placement"
-            )
-        if (get_lora().enable_lora or get_lora().lora_paths) and (
-            quant_scheme == "nvfp4"
-            or get_lora().lora_backend not in ("csgmv", "triton")
-        ):
-            raise NotImplementedError(
-                "Beam LoRA supports BF16 or compressed-tensors FP8 with "
-                "--lora-backend csgmv or triton and --moe-runner-backend triton"
-            )
         self.config = config
         self.model = BeamModel(config, quant_config, prefix=add_prefix("model", prefix))
         self.start_layer = self.model.start_layer
@@ -1503,4 +1506,100 @@ class BeamForCausalLM(nn.Module):
         return loaded
 
 
-EntryClass = BeamForCausalLM
+class BeamForTokenClassification(nn.Module):
+    """Beam backbone with a linear head that scores every prompt token."""
+
+    packed_modules_mapping = BeamForCausalLM.packed_modules_mapping
+    # Every full checkpoint must carry the trained head; its checkpoint names
+    # are also its parameter names.
+    required_checkpoint_weights = frozenset({"score.weight", "score.bias"})
+
+    def __init__(
+        self,
+        config: BeamConfig,
+        quant_config: Optional[QuantizationConfig] = None,
+        prefix: str = "",
+    ):
+        super().__init__()
+        # Only a lone declaration gets the token-classification serving spec;
+        # the registry builds this class for a mixed one that lists it first.
+        declared = set(config.architectures or ())
+        if declared and declared != {"BeamForTokenClassification"}:
+            raise ValueError(
+                "BeamForTokenClassification requires architectures == "
+                f"['BeamForTokenClassification'], got {config.architectures}"
+            )
+        # MLP-sync layouts pad every prefill, and the embedding output carries
+        # no logits for the sync to trim.
+        parallel = get_parallel()
+        if (
+            parallel.attn_dp_size > 1
+            or parallel.attn_cp_size > 1
+            or parallel.pp_size > 1
+            or require_mlp_sync()
+        ):
+            raise NotImplementedError(
+                "Beam token classification supports tensor parallelism only, "
+                "without attention data or context parallelism, pipeline "
+                "parallelism, --moe-dense-tp-size or a MoE all-to-all backend"
+            )
+        self.config = config
+        self.model = BeamModel(config, quant_config, prefix=add_prefix("model", prefix))
+        self.start_layer = self.model.start_layer
+        self.end_layer = self.model.end_layer
+        self.score = ReplicatedLinear(
+            config.hidden_size,
+            config.num_labels,
+            bias=True,
+            quant_config=quant_config,
+            prefix=add_prefix("score", prefix),
+        )
+
+    def get_input_embeddings(self):
+        return self.model.embed_tokens
+
+    def get_attention_sliding_window_size(self):
+        if "sliding_attention" in self.config.layer_types:
+            return self.config.sliding_window - 1
+        return None
+
+    def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
+        # Same checkpoint layout as the causal LM with score.* in place of lm_head.*.
+        loaded = BeamForCausalLM.load_weights(self, weights)
+        missing = self.required_checkpoint_weights - loaded
+        if missing:
+            raise ValueError(
+                f"Missing trained classifier parameters: {sorted(missing)}"
+            )
+        return loaded
+
+    def load_weights_partial(self, weights: Iterable[Tuple[str, torch.Tensor]]):
+        # Online updates may send the head in any bucket, or not at all.
+        return BeamForCausalLM.load_weights(self, weights)
+
+    @torch.no_grad()
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        forward_batch: ForwardBatch,
+        input_embeds: Optional[torch.Tensor] = None,
+        get_embedding: bool = True,
+    ) -> EmbeddingPoolerOutput:
+        if not get_embedding or forward_batch.forward_mode != ForwardMode.EXTEND:
+            raise ValueError(
+                "Beam token classification runs only as an embedding prefill"
+            )
+        lengths = forward_batch.extend_seq_lens_cpu
+        if any(forward_batch.extend_prefix_lens_cpu):
+            raise ValueError("Beam token classification needs the entire prompt")
+        num_prompt_tokens = sum(lengths)
+        if num_prompt_tokens > input_ids.numel():
+            raise ValueError("Beam token classification received too few input tokens")
+        hidden_states = self.model(input_ids, positions, forward_batch, input_embeds)
+        # Prefill graph replay can append padding after the packed prompts.
+        logits, _ = self.score(hidden_states[:num_prompt_tokens])
+        return EmbeddingPoolerOutput(embeddings=list(logits.split(lengths)))
+
+
+EntryClass = [BeamForCausalLM, BeamForTokenClassification]

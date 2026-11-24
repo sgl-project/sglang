@@ -27,6 +27,7 @@ from contextlib import contextmanager, suppress
 from typing import (
     TYPE_CHECKING,
     Any,
+    Callable,
     Dict,
     Generator,
     Iterable,
@@ -335,6 +336,26 @@ def post_load_weights(model: nn.Module) -> None:
     # `is_nextn=True`, so the loader doesn't need to know.
     if hasattr(model, "post_load_weights"):
         model.post_load_weights()
+
+
+def partial_weights_loader(model: nn.Module) -> Callable:
+    # Online updates may carry any subset of the weights; a model whose
+    # `load_weights` requires a complete checkpoint opts in with `load_weights_partial`.
+    if hasattr(model, "load_weights_partial"):
+        return model.load_weights_partial
+    return model.load_weights
+
+
+def missing_required_checkpoint_weights(
+    loader: DefaultModelLoader, model: nn.Module, model_config: ModelConfig
+) -> List[str]:
+    # A model whose full load needs specific weights opts in with
+    # `required_checkpoint_weights`, so a replacement lacking one is refused unread.
+    if not hasattr(model, "required_checkpoint_weights"):
+        return []
+    source = DefaultModelLoader.Source.init_new(model_config, model)
+    present = loader._checkpoint_weight_names(source)
+    return sorted(model.required_checkpoint_weights - present)
 
 
 def _modules_with_quant_method(model: nn.Module):
@@ -793,6 +814,39 @@ class DefaultModelLoader(BaseModelLoader):
         # Apply the prefix.
         return ((source.prefix + name, tensor) for (name, tensor) in weights_iterator)
 
+    def _checkpoint_weight_names(self, source: Source) -> set[str]:
+        default_iterator = DefaultModelLoader._get_weights_iterator
+        if (
+            "_get_weights_iterator" in vars(self)
+            or type(self)._get_weights_iterator is not default_iterator
+        ):
+            # A replaced iterator may read other files or rename the weights.
+            return {name for name, _ in self._get_weights_iterator(source)}
+        hf_folder, hf_weights_files, use_safetensors = self._prepare_weights(
+            source.model_or_path,
+            source.revision,
+            source.fall_back_to_pt,
+            source.allow_patterns_overrides,
+            source.safetensors_index_file,
+        )
+        # Only the iterator itself reads .bin/.pt names or renames draft MTP layers.
+        if not use_safetensors or self.load_config.draft_model_idx is not None:
+            return {name for name, _ in self._get_weights_iterator(source)}
+        if source.model_config is not None:
+            hf_weights_files = maybe_add_mtp_safetensors(
+                hf_weights_files,
+                hf_folder,
+                "model.safetensors.index.json",
+                source.model_config.hf_config,
+            )
+        from safetensors.torch import safe_open
+
+        names = set()
+        for path in hf_weights_files:
+            with safe_open(path, framework="pt") as f:
+                names.update(source.prefix + name for name in f.keys())
+        return names
+
     @classmethod
     def _filter_mtp_weights(
         cls, weights_iterator, prefix: str, draft_model_idx: int
@@ -1083,7 +1137,7 @@ class DefaultModelLoader(BaseModelLoader):
         DefaultModelLoader.postprocess_weights(model, target_device)
 
     @staticmethod
-    def load_weights_only(model, weights, target_device):
+    def load_weights_only(model, weights, target_device, *, partial=False):
         # Used in tests to verify memory savings when using online quantization.
         if is_cuda_alike():
             peak_memory = torch.cuda.max_memory_allocated()
@@ -1113,7 +1167,10 @@ class DefaultModelLoader(BaseModelLoader):
             )
 
         weights = monokernel_weights_iterator(model=model, weights=weights)
-        model.load_weights(weights)
+        if partial:
+            partial_weights_loader(model)(weights)
+        else:
+            model.load_weights(weights)
         if (is_nvfp4_online or is_modelopt_fp4_online) and target_device.type == "cuda":
             torch.cuda.synchronize()
             torch.cuda.empty_cache()

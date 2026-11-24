@@ -29,6 +29,7 @@ class BCGPrefillPolicy(str, Enum):
     """Whether a model has a validated breakable-CUDA-graph prefill policy."""
 
     DEFAULT = "default"
+    STANDARD = "standard"
     FULL_ENCODER = "full_encoder"
 
 
@@ -92,7 +93,10 @@ class EmbeddingModelSpec:
     def bcg_eligibility(self) -> BCGEligibility:
         if self.bcg_prefill_policy == BCGPrefillPolicy.FULL_ENCODER:
             return BCGEligibility.FULL_ENCODER
-        if self.task == EmbeddingTask.EMBED:
+        if (
+            self.task == EmbeddingTask.EMBED
+            or self.bcg_prefill_policy == BCGPrefillPolicy.STANDARD
+        ):
             return BCGEligibility.STANDARD
         return BCGEligibility.DISABLED
 
@@ -258,6 +262,29 @@ def _embedding_nemotron3_spec() -> EmbeddingModelSpec:
     )
 
 
+def _beam_token_classification_spec() -> EmbeddingModelSpec:
+    return EmbeddingModelSpec(
+        family="beam_token_classification",
+        task=EmbeddingTask.TOKEN_CLASSIFY,
+        execution=EmbeddingExecution.CLASSIFICATION,
+        attention=AttentionPattern.CAUSAL,
+        pooling=PoolingStrategy.MODEL_DEFINED,
+        normalize=False,
+        postprocessor="model_defined",
+        tokenizer_special_tokens="model_default",
+        supports_dimensions=False,
+        supports_token_embeddings=False,
+        supports_multimodal=False,
+        requires_embedding_flag=False,
+        auto_enable_embedding=True,
+        bidirectional_attention=False,
+        bcg_prefill_policy=BCGPrefillPolicy.STANDARD,
+        # The classifier needs all prompt rows from a single prefill.
+        safe_disable_radix_cache=True,
+        safe_disable_chunked_prefill=True,
+    )
+
+
 def _native_embedding_spec(
     family: str, execution: EmbeddingExecution, pooling: PoolingStrategy
 ) -> EmbeddingModelSpec:
@@ -370,6 +397,9 @@ def resolve_embedding_model_spec(
 
     if "EmbeddingNemotron3Model" in architecture_set:
         return _embedding_nemotron3_spec()
+
+    if architecture_set == {"BeamForTokenClassification"}:
+        return _beam_token_classification_spec()
 
     if architecture_set & _CLASSIFICATION_ARCHITECTURES:
         return _classification_spec(

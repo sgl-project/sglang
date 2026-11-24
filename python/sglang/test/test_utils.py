@@ -254,14 +254,16 @@ def _use_cached_default_models(model_repo: str):
     return ""
 
 
+def _port_slot_from_visible_gpus() -> int:
+    first = os.environ.get("CUDA_VISIBLE_DEVICES", "0")[:1]
+    # An empty value, "-1", or a GPU UUID carries no leading index.
+    return int(first) if first.isdecimal() else 0
+
+
 if is_in_ci():
-    DEFAULT_PORT_FOR_SRT_TEST_RUNNER = (
-        10000 + int(os.environ.get("CUDA_VISIBLE_DEVICES", "0")[0]) * 2000
-    )
+    DEFAULT_PORT_FOR_SRT_TEST_RUNNER = 10000 + _port_slot_from_visible_gpus() * 2000
 else:
-    DEFAULT_PORT_FOR_SRT_TEST_RUNNER = (
-        20000 + int(os.environ.get("CUDA_VISIBLE_DEVICES", "0")[0]) * 1000
-    )
+    DEFAULT_PORT_FOR_SRT_TEST_RUNNER = 20000 + _port_slot_from_visible_gpus() * 1000
 DEFAULT_URL_FOR_TEST = f"http://127.0.0.1:{DEFAULT_PORT_FOR_SRT_TEST_RUNNER + 1000}"
 
 if is_in_amd_ci():

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import gc
 import logging
 from dataclasses import dataclass, field
@@ -11,6 +12,8 @@ from sglang.srt.configs.load_config import LoadConfig
 from sglang.srt.model_loader.loader import (
     DefaultModelLoader,
     get_model_loader,
+    missing_required_checkpoint_weights,
+    partial_weights_loader,
     post_load_weights,
 )
 from sglang.srt.model_loader.utils import set_default_torch_dtype
@@ -212,17 +215,37 @@ class WeightUpdater:
         )
 
         target_device = torch.device(self.device)
-        self.model_config.model_path = model_path
+        # Read the new checkpoint through a copy, so a failed load rolls back from
+        # the checkpoint still being served and leaves model_config naming it.
+        new_model_config = copy.copy(self.model_config)
+        new_model_config.model_path = model_path
         # PP stages handle disk updates sequentially, unlike cold startup.
         load_config = LoadConfig(
             load_format=load_format, load_group=get_pp_stage_load_group()
         )
 
         # Only support DefaultModelLoader for now
-        loader = get_model_loader(load_config, self.model_config)
+        loader = get_model_loader(load_config, new_model_config)
         if not isinstance(loader, DefaultModelLoader):
             message = f"Failed to get model loader: {loader}."
             return False, message
+
+        if weight_name_filter is None:
+            # Refuse a checkpoint without a weight the model needs before any live
+            # tensor changes, so earlier online updates stay served.
+            try:
+                missing = missing_required_checkpoint_weights(
+                    loader, self.get_model(), new_model_config
+                )
+            except Exception as e:
+                message = f"Failed to get weights iterator: {e}."
+                return False, message
+            if missing:
+                message = (
+                    f"Failed to update weights: {model_path} lacks required "
+                    f"weights {missing}."
+                )
+                return False, message
 
         def get_weight_iter(config):
             iter = loader._get_weights_iterator(
@@ -241,12 +264,21 @@ class WeightUpdater:
             _discard_pending_weight_halves(model)
             # Expert loaders may copy in parallel; restore before any thread writes.
             DefaultModelLoader.restore_weights_before_loading(model, target_device)
-            loader.load_weights_and_postprocess(model, iter, target_device)
+            if weight_name_filter is not None and hasattr(
+                model, "load_weights_partial"
+            ):
+                # A filtered load replaces a subset, like an online tensor update.
+                DefaultModelLoader.load_weights_only(
+                    model, iter, target_device, partial=True
+                )
+                DefaultModelLoader.postprocess_weights(model, target_device)
+            else:
+                loader.load_weights_and_postprocess(model, iter, target_device)
             return model
 
         with set_default_torch_dtype(self.model_config.dtype):
             try:
-                iter = get_weight_iter(self.model_config)
+                iter = get_weight_iter(new_model_config)
             except Exception as e:
                 message = f"Failed to get weights iterator: {e}."
                 return False, message
@@ -262,6 +294,8 @@ class WeightUpdater:
                 model_load_weights(self.get_model(), iter)
                 return False, message
 
+        # Commit the new config, with any field its loader selection set.
+        vars(self.model_config).update(vars(new_model_config))
         self.update_model_fields(
             model,
             model_path=model_path,
@@ -368,7 +402,7 @@ class WeightUpdater:
         if error is not None:
             return False, error
         try:
-            self.get_model().load_weights(named_tensors)
+            partial_weights_loader(self.get_model())(named_tensors)
         except Exception as e:
             error_msg = (
                 f"Failed to update parameter online: {e}. "
@@ -416,7 +450,7 @@ class WeightUpdater:
             custom_loader = dynamic_import(load_format)
             custom_loader(self.get_model(), named_tensors)
         elif load_format is None:
-            self.get_model().load_weights(named_tensors)
+            partial_weights_loader(self.get_model())(named_tensors)
         else:
             raise NotImplementedError(f"Unknown load_format={load_format}")
         return True, "Success"
@@ -449,7 +483,7 @@ class WeightUpdater:
         reconstructed_tensors = bucket.reconstruct_tensors()
 
         # Load the reconstructed tensors using the standard method
-        self.get_model().load_weights(reconstructed_tensors)
+        partial_weights_loader(self.get_model())(reconstructed_tensors)
 
         return True, "Success"
 
