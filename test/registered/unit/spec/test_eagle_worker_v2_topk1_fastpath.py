@@ -10,7 +10,6 @@ import unittest
 from types import SimpleNamespace
 
 import torch
-
 from sglang.srt.runtime_context import get_context
 from sglang.srt.speculative.eagle_info import EagleVerifyInput
 from sglang.srt.speculative.eagle_utils import organize_draft_results
@@ -177,6 +176,246 @@ class TestEagleWorkerV2BackendFallback(CustomTestCase):
             self.assertIs(dw.draft_runner.attn_backend, candidate_backend)
 
         self.assertIs(dw.draft_runner.attn_backend, initial_backend)
+
+    def test_steps_one_skips_draft_decode_capture_and_keeps_draft_extend_active(self):
+        """At speculative_num_steps == 1, draft_decode capture and inner draft
+        model forwards must NEVER run, while draft_extend CUDA graph capture and
+        replay remain active (including after 1 -> 3 -> 1 adaptive switches)."""
+        import contextlib
+        from unittest.mock import MagicMock, patch
+
+        from sglang.srt.layers.attention.flashinfer_backend import FlashInferAttnBackend
+        from sglang.srt.model_executor.cuda_graph_config import (
+            Backend,
+            CudaGraphConfig,
+            PhaseConfig,
+        )
+        from sglang.srt.model_executor.forward_mode import ForwardMode
+        from sglang.srt.speculative.eagle_info import EagleDraftInput
+
+        dw = object.__new__(EagleDraftWorker)
+        dw.topk = 1
+        dw.device = DEVICE
+        dw.gpu_id = 0
+        dw.speculative_num_steps = 1
+        dw.speculative_num_draft_tokens = 2
+        dw.hot_token_id = None
+        dw.plan_stream = None
+        dw.plan_stream_ctx = contextlib.nullcontext()
+        dw.seed_dsa_topk_from_draft_extend = False
+        dw.index_share_for_mtp_iteration = False
+        dw.tree_mask_mode = None
+        dw.req_to_token_pool = None
+        dw.use_fused_draft_sample = False
+        dw.draft_runtime = SimpleNamespace(
+            note_draft_extend=lambda: None,
+            extend_tokens=lambda *, runner, batch, stock, active: stock(),
+        )
+        dw._specialized_graph_memory_usage = {}
+        dw._specialized_graph_time_usage = {}
+        dw.server_args = _fake_server_args(max_running_requests=8)
+        dw._rebuild_topk1_chain_buffers()
+
+        dw.draft_attn_backend = None
+        dw.draft_extend_attn_backend = object.__new__(FlashInferAttnBackend)
+        dw.draft_runner = SimpleNamespace(
+            canary_manager=None,
+            runner_ids=SimpleNamespace(
+                is_translating=False, needs_read_translate=False
+            ),
+            forward=MagicMock(
+                side_effect=AssertionError("eager draft forward must NOT run")
+            ),
+        )
+        dw.target_worker = SimpleNamespace(
+            device="cuda",
+            model_runner=SimpleNamespace(
+                attn_backend=SimpleNamespace(verify_mask=None, max_context_len=16),
+                runner_ids=None,
+            ),
+        )
+
+        extend_runner_instance = MagicMock()
+        extend_runner_instance.can_run_graph.return_value = True
+        extend_runner_instance.execute.return_value = SimpleNamespace(
+            next_token_logits=torch.zeros((2, 8), device=DEVICE),
+            hidden_states=torch.zeros((2, 4), device=DEVICE),
+        )
+
+        def fail_draft_decode_runner(*_args, **_kwargs):
+            raise AssertionError(
+                "EAGLEDraftCudaGraphRunner must NOT be created for steps=1"
+            )
+
+        import sys
+        import types
+
+        fake_flashmla = types.ModuleType("sglang.srt.layers.attention.flashmla_backend")
+        fake_flashmla.FlashMLABackend = type("FlashMLABackend", (), {})
+        fake_fa = types.ModuleType("sglang.srt.layers.attention.flashattention_backend")
+        fake_fa.FlashAttentionBackend = type("FlashAttentionBackend", (), {})
+        fake_dsa = types.ModuleType("sglang.srt.layers.attention.dsa_backend")
+        fake_dsa.DeepseekSparseAttnBackend = type("DeepseekSparseAttnBackend", (), {})
+        fake_dsv4 = types.ModuleType("sglang.srt.layers.attention.deepseek_v4_backend")
+        fake_dsv4.DeepseekV4AttnBackend = type("DeepseekV4AttnBackend", (), {})
+
+        with (
+            patch.dict(
+                sys.modules,
+                {
+                    "sglang.srt.layers.attention.flashmla_backend": fake_flashmla,
+                    "sglang.srt.layers.attention.flashattention_backend": fake_fa,
+                    "sglang.srt.layers.attention.dsa_backend": fake_dsa,
+                    "sglang.srt.layers.attention.deepseek_v4_backend": fake_dsv4,
+                },
+            ),
+            get_context().override_server_args(
+                cuda_graph_config=CudaGraphConfig(
+                    decode=PhaseConfig(backend=Backend.FULL, bs=[1, 2], max_bs=2),
+                    prefill=PhaseConfig(backend=Backend.DISABLED),
+                ),
+            ),
+            patch("sglang.srt.speculative.eagle_worker_v2._is_cpu", False),
+            patch("sglang.srt.speculative.eagle_worker_v2._is_cuda", True),
+            patch("sglang.srt.speculative.eagle_worker_v2._is_npu", False),
+            patch("sglang.srt.speculative.eagle_worker_v2._is_xpu", False),
+            patch("sglang.srt.speculative.eagle_worker_v2._is_hip", False),
+            patch("sglang.srt.speculative.eagle_worker_v2._is_musa", False),
+            patch(
+                "sglang.srt.speculative.eagle_worker_v2.check_cuda_graph_backend",
+                return_value=False,
+            ),
+            patch(
+                "sglang.srt.speculative.eagle_worker_v2.get_batch_sizes_to_capture",
+                return_value=([1, 2], None),
+            ),
+            patch(
+                "sglang.srt.speculative.eagle_worker_v2.get_available_gpu_memory",
+                return_value=10.0,
+            ),
+            patch(
+                "sglang.srt.speculative.eagle_worker_v2.EAGLEDraftCudaGraphRunner",
+                side_effect=fail_draft_decode_runner,
+            ),
+            patch(
+                "sglang.srt.speculative.eagle_worker_v2.EAGLEDraftExtendCudaGraphRunner",
+                return_value=extend_runner_instance,
+            ) as mock_extend_cls,
+        ):
+            dw._capture_cuda_graphs()
+
+        self.assertIsNone(dw.cuda_graph_runner)
+        self.assertIs(dw.cuda_graph_runner_for_draft_extend, extend_runner_instance)
+        mock_extend_cls.assert_called_once_with(dw)
+
+        # Run draft_forward at steps=1 -> 0 inner draft model forwards
+        bs = 2
+        spec_info = EagleDraftInput(
+            topk_p=torch.ones((bs, 1), dtype=torch.float32, device=DEVICE),
+            topk_index=torch.tensor([[3], [5]], dtype=torch.long, device=DEVICE),
+            hidden_states=torch.zeros((bs, 4), device=DEVICE),
+            bonus_tokens=torch.tensor([1, 2], dtype=torch.long, device=DEVICE),
+        )
+        fb = SimpleNamespace(
+            forward_mode=ForwardMode.DECODE,
+            batch_size=bs,
+            out_cache_loc=torch.zeros((bs,), dtype=torch.long, device=DEVICE),
+            spec_info=spec_info,
+            sampling_info=SimpleNamespace(is_all_greedy=True),
+            draft_step_fold=None,
+        )
+        parent_list, top_scores_index, draft_tokens, draft_probs = dw.draft_forward(
+            fb, greedy=True
+        )
+        self.assertEqual(dw.draft_runner.forward.call_count, 0)
+        self.assertEqual(draft_tokens.tolist(), [[3], [5]])
+        self.assertIsNone(draft_probs)
+
+        # Run _draft_extend_for_decode -> replays draft_extend CUDA graph (0 eager calls)
+        next_draft_input = EagleDraftInput()
+        batch = SimpleNamespace(
+            seq_lens=torch.tensor([4, 5], dtype=torch.int32, device=DEVICE),
+            sampling_info=SimpleNamespace(
+                temperatures=torch.ones((bs, 1), device=DEVICE),
+                top_ks=torch.ones((bs,), dtype=torch.int32, device=DEVICE),
+                sampling_seed=None,
+                sampling_seeds=None,
+            ),
+        )
+        batch_result = SimpleNamespace(
+            prepared_draft_extend_inputs=None,
+            accept_lens=torch.tensor([1, 2], dtype=torch.int64, device=DEVICE),
+            next_token_ids=torch.tensor([7, 8], dtype=torch.int64, device=DEVICE),
+            new_seq_lens=torch.tensor([5, 7], dtype=torch.int32, device=DEVICE),
+            logits_output=SimpleNamespace(
+                hidden_states=torch.zeros((bs * 2, 4), device=DEVICE)
+            ),
+            next_draft_input=next_draft_input,
+        )
+        extend_fb = SimpleNamespace(
+            input_ids=torch.zeros((bs * 2,), dtype=torch.long, device=DEVICE),
+            spec_info=SimpleNamespace(),
+        )
+        with patch(
+            "sglang.srt.speculative.eagle_worker_v2.prepare_for_draft_extend",
+            return_value=extend_fb,
+        ):
+            dw._draft_extend_for_decode(batch, batch_result)
+
+        extend_runner_instance.execute.assert_called_once()
+        self.assertEqual(dw.draft_runner.forward.call_count, 0)
+        self.assertIsNotNone(next_draft_input.topk_index)
+
+        # Exercise actual adaptive steps=1 -> steps=3 -> steps=1 transition via apply_runtime_state
+        from sglang.srt.speculative.adaptive_runtime_state import SpecRuntimeState
+
+        worker = object.__new__(EAGLEWorkerV2)
+        worker.speculative_num_steps = 1
+        worker.speculative_num_draft_tokens = 2
+        worker._draft_worker = dw
+        worker._target_worker = SimpleNamespace(
+            model_runner=SimpleNamespace(
+                attn_backend=object(), decode_cuda_graph_runner=object()
+            )
+        )
+        dw._rebuild_topk1_chain_buffers = MagicMock()
+
+        state_s1 = SpecRuntimeState(
+            speculative_num_steps=1,
+            speculative_num_draft_tokens=2,
+            draft_attn_backend=None,
+            cuda_graph_runner=None,
+            target_attn_backend=object(),
+            target_graph_runner=object(),
+            draft_extend_attn_backend=dw.draft_extend_attn_backend,
+            cuda_graph_runner_for_draft_extend=extend_runner_instance,
+        )
+        s3_draft_graph = MagicMock()
+        s3_extend_graph = MagicMock()
+        state_s3 = SpecRuntimeState(
+            speculative_num_steps=3,
+            speculative_num_draft_tokens=4,
+            draft_attn_backend=MagicMock(),
+            cuda_graph_runner=s3_draft_graph,
+            target_attn_backend=object(),
+            target_graph_runner=object(),
+            draft_extend_attn_backend=MagicMock(),
+            cuda_graph_runner_for_draft_extend=s3_extend_graph,
+        )
+
+        # Switch 1 -> 3
+        worker.apply_runtime_state(state_s3)
+        self.assertEqual(worker.speculative_num_steps, 3)
+        self.assertIs(dw.cuda_graph_runner, s3_draft_graph)
+        self.assertIs(dw.cuda_graph_runner_for_draft_extend, s3_extend_graph)
+
+        # Switch 3 -> 1 and verify draft_forward still skips draft_decode & extend replays
+        worker.apply_runtime_state(state_s1)
+        self.assertEqual(worker.speculative_num_steps, 1)
+        self.assertIsNone(dw.cuda_graph_runner)
+        self.assertIs(dw.cuda_graph_runner_for_draft_extend, extend_runner_instance)
+        dw.draft_forward(fb, greedy=True)
+        self.assertEqual(dw.draft_runner.forward.call_count, 0)
 
 
 if __name__ == "__main__":

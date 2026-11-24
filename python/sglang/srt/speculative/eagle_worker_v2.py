@@ -4,7 +4,6 @@ import time
 from typing import Callable, List, Optional
 
 import torch
-
 from sglang.kernels.ops.speculative.topk1 import (
     draft_topk1_argmax_only,
     draft_topk1_postprocess,
@@ -29,6 +28,7 @@ from sglang.srt.layers.attention.trtllm_mha_backend import TRTLLMHAAttnBackend
 from sglang.srt.layers.attention.trtllm_mla_backend import (
     TRTLLMMLABackend,
 )
+from sglang.srt.layers.dp_attention import get_cuda_graph_batch_size_alignment
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.tp_worker import TpModelWorker
 from sglang.srt.managers.utils import GenerationBatchResult
@@ -37,6 +37,7 @@ from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
     Phase,
     check_cuda_graph_backend,
+    with_phase,
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
@@ -126,7 +127,7 @@ from sglang.srt.utils.async_probe import (
     maybe_detect_nan,
     maybe_detect_oob,
 )
-from sglang.srt.utils.common import fast_topk
+from sglang.srt.utils.common import ceil_align, fast_topk
 from sglang.srt.utils.device import (
     get_available_gpu_memory,
     is_cpu,
@@ -160,6 +161,71 @@ def _select_spec_graph_runner_cls(
     if not current_platform.capabilities.graph_capture:
         return None
     return oot_runner_cls()
+
+
+def _target_verify_gathered_buffer_required(model_runner) -> Optional[bool]:
+    """Mirror DecodeCudaGraphRunner's gathered-buffer requirement when available."""
+    if model_runner is None or not hasattr(model_runner, "model_config"):
+        return None
+    try:
+        mlp_gather, attn_gather = (
+            DecodeCudaGraphRunner.decode_graph_gather_requirements(model_runner)
+        )
+        return bool(mlp_gather or attn_gather)
+    except AttributeError:
+        return None
+
+
+def _filter_capturable_batch_sizes(
+    model_runner,
+    candidate_bs: list[int],
+    *,
+    captured_req_width: int = 1,
+    gathered_buffer_required: Optional[bool] = None,
+) -> list[int]:
+    """Mirror get_batch_sizes_to_capture() filtering without asserting non-empty.
+
+    Applies phase-specific token-alignment and req_to_token_pool request-cap
+    constraints so adaptive states whose pruned bucket list empties under
+    alignment (e.g. [1..7] under 8-way gathered-buffer alignment) can disable
+    graph capture cleanly instead of tripping the runner's non-empty assert.
+    """
+    if not candidate_bs:
+        return []
+
+    capture_bs = list(candidate_bs)
+    req_pool = getattr(model_runner, "req_to_token_pool", None)
+    num_max_requests = getattr(req_pool, "size", None)
+    if num_max_requests is not None:
+        server_args = getattr(model_runner, "server_args", None)
+        if server_args is not None:
+            from sglang.srt.dllm.config import DllmConfig
+
+            dllm_config = DllmConfig.from_server_args(server_args)
+            if (
+                dllm_config is not None
+                and dllm_config.requires_separate_context_encoding
+            ):
+                num_max_requests = min(
+                    num_max_requests, dllm_config.max_running_requests
+                )
+
+    mul_base = get_cuda_graph_batch_size_alignment(
+        gathered_buffer_required=gathered_buffer_required
+    )
+    alignment_width = (
+        1 if get_exec().overlap.enable_two_batch_overlap else captured_req_width
+    )
+
+    if num_max_requests is not None:
+        num_max_requests = ceil_align(num_max_requests, mul_base)
+        if max(capture_bs) > num_max_requests:
+            capture_bs = capture_bs + [num_max_requests]
+
+    capture_bs = [bs for bs in capture_bs if bs * alignment_width % mul_base == 0]
+    if num_max_requests is not None:
+        capture_bs = [bs for bs in capture_bs if bs <= num_max_requests]
+    return sorted(set(bs for bs in capture_bs if bs > 0))
 
 
 def _qsa_index_share_requested(hf_config) -> bool:
@@ -566,6 +632,17 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         }
         # Capture draft
         decode_backend = get_exec().graph.cuda_graph_config.decode.backend
+        legal_draft_bs = _filter_capturable_batch_sizes(
+            self.draft_runner,
+            list(get_exec().graph.cuda_graph_config.decode.bs),
+            captured_req_width=1,
+        )
+        if not legal_draft_bs:
+            logger.info(
+                "Skipping draft CUDA graph capture: no legal decode batch sizes "
+                "remain after alignment/request-cap filtering."
+            )
+            return
         capture_bs, _ = get_batch_sizes_to_capture(self.draft_runner)
         draft_runner_cls = (
             _select_spec_graph_runner_cls(
@@ -1697,6 +1774,16 @@ class EAGLEWorkerV2(BaseSpecWorker):
             speculative_runtime_hooks=self._speculative_runtime_hooks,
         )
 
+    @staticmethod
+    def _resolve_adaptive_cuda_graph_bs() -> Optional[List[int]]:
+        if check_cuda_graph_backend(Phase.DECODE, Backend.DISABLED):
+            return None
+        graph_cfg = get_exec().graph.cuda_graph_config
+        if graph_cfg is not None and graph_cfg.decode.bs is not None:
+            return list(graph_cfg.decode.bs)
+        raw_bs = get_exec().graph.cuda_graph_bs_decode
+        return list(raw_bs) if raw_bs is not None else None
+
     def init_cuda_graphs(self):
         super().init_cuda_graphs()
         # Build adaptive runtime states after target and draft backends exist.
@@ -1714,11 +1801,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
                 )
             )
             self.adaptive_controller.init_states(
-                cuda_graph_bs=(
-                    None
-                    if check_cuda_graph_backend(Phase.DECODE, Backend.DISABLED)
-                    else get_exec().graph.cuda_graph_bs_decode
-                ),
+                cuda_graph_bs=self._resolve_adaptive_cuda_graph_bs(),
             )
 
     def forward_batch_generation(
@@ -2104,16 +2187,31 @@ class EAGLEWorkerV2(BaseSpecWorker):
             # Build target attention backend and CUDA graph runner
             target_model_runner = self._target_worker.model_runner
             backup_init = target_model_runner.init_new_workspace
+            # Adaptive states are mutually exclusive on the single forward_stream
+            # (adaptive_spec_params already forbids TBO), so sharing the global
+            # float workspace avoids allocating 512 MiB per adaptive state.
+            needs_private_workspace = bool(get_exec().overlap.enable_two_batch_overlap)
             try:
                 target_attn_backend = target_model_runner._get_attention_backend(
-                    init_new_workspace=True
+                    init_new_workspace=needs_private_workspace
                 )
             finally:
                 target_model_runner.init_new_workspace = backup_init
 
             target_graph_runner = None
             TargetGraphRunnerCls = None
-            if not check_cuda_graph_backend(Phase.DECODE, Backend.DISABLED):
+            legal_target_bs = _filter_capturable_batch_sizes(
+                target_model_runner,
+                list(get_exec().graph.cuda_graph_config.decode.bs),
+                captured_req_width=speculative_num_draft_tokens,
+                gathered_buffer_required=_target_verify_gathered_buffer_required(
+                    target_model_runner
+                ),
+            )
+            if (
+                not check_cuda_graph_backend(Phase.DECODE, Backend.DISABLED)
+                and legal_target_bs
+            ):
                 # Same runner class as the startup target verify graph on OOT.
                 TargetGraphRunnerCls = _select_spec_graph_runner_cls(
                     builtin_runner_cls=lambda: DecodeCudaGraphRunner,
@@ -2221,6 +2319,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
     ):
         """Temporarily override server_args and worker attributes for graph capture."""
         dw = self._draft_worker
+        orig_cuda_graph_config = get_exec().graph.cuda_graph_config
         backup = (
             self.speculative_num_steps,
             self.speculative_num_draft_tokens,
@@ -2236,30 +2335,69 @@ class EAGLEWorkerV2(BaseSpecWorker):
             get_spec().speculative_num_draft_tokens,
             get_exec().graph.cuda_graph_bs_decode,
             get_exec().graph.disable_cuda_graph,
+            orig_cuda_graph_config,
         )
-
-        self.speculative_num_steps = speculative_num_steps
-        self.speculative_num_draft_tokens = speculative_num_draft_tokens
-        dw.speculative_num_steps = speculative_num_steps
-        dw.speculative_num_draft_tokens = speculative_num_draft_tokens
-        get_context().override(
-            "adaptive_spec.capture_override",
-            speculative_num_steps=speculative_num_steps,
-            speculative_num_draft_tokens=speculative_num_draft_tokens,
-        )
-        if cuda_graph_bs is not None:
-            # BS-aware adaptive spec may prune cuda_graph_bs to an empty list
-            # for steps that no BS range uses (e.g. step=1). Disable graph
-            # capture for those steps; restore in finally so subsequent steps
-            # are not affected.
-            get_context().override(
-                "adaptive_spec.capture_override",
-                cuda_graph_bs_decode=cuda_graph_bs,
-                **({"disable_cuda_graph": True} if not cuda_graph_bs else {}),
-            )
-        dw._rebuild_topk1_chain_buffers()
 
         try:
+            self.speculative_num_steps = speculative_num_steps
+            self.speculative_num_draft_tokens = speculative_num_draft_tokens
+            dw.speculative_num_steps = speculative_num_steps
+            dw.speculative_num_draft_tokens = speculative_num_draft_tokens
+            get_context().override(
+                "adaptive_spec.capture_override",
+                speculative_num_steps=speculative_num_steps,
+                speculative_num_draft_tokens=speculative_num_draft_tokens,
+            )
+            if cuda_graph_bs is not None:
+                # BS-aware adaptive spec prunes cuda_graph_config.decode.bs (and may
+                # prune to [] directly or after phase-specific alignment/request-cap
+                # filtering). Update cuda_graph_config directly via with_phase()
+                # because capture reads cuda_graph_config.decode, not legacy leaves;
+                # restore unconditionally in finally.
+                draft_runner = getattr(dw, "draft_runner", None)
+                target_runner = getattr(
+                    getattr(self, "_target_worker", None), "model_runner", None
+                )
+                legal_draft_bs = _filter_capturable_batch_sizes(
+                    draft_runner,
+                    list(cuda_graph_bs),
+                    captured_req_width=1,
+                )
+                legal_target_bs = _filter_capturable_batch_sizes(
+                    target_runner,
+                    list(cuda_graph_bs),
+                    captured_req_width=speculative_num_draft_tokens,
+                    gathered_buffer_required=_target_verify_gathered_buffer_required(
+                        target_runner
+                    ),
+                )
+                effective_bs = sorted(set(legal_draft_bs) | set(legal_target_bs))
+                override_fields = dict(
+                    cuda_graph_bs_decode=list(effective_bs),
+                    **({"disable_cuda_graph": True} if not effective_bs else {}),
+                )
+                if orig_cuda_graph_config is not None:
+                    if effective_bs:
+                        override_fields["cuda_graph_config"] = with_phase(
+                            orig_cuda_graph_config,
+                            Phase.DECODE,
+                            bs=list(effective_bs),
+                            max_bs=max(effective_bs),
+                        )
+                    else:
+                        override_fields["cuda_graph_config"] = with_phase(
+                            orig_cuda_graph_config,
+                            Phase.DECODE,
+                            backend=Backend.DISABLED,
+                            bs=[],
+                            max_bs=0,
+                        )
+                get_context().override(
+                    "adaptive_spec.capture_override",
+                    **override_fields,
+                )
+            dw._rebuild_topk1_chain_buffers()
+
             yield
         finally:
             (
@@ -2280,6 +2418,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
                 speculative_num_draft_tokens=backup[11],
                 cuda_graph_bs_decode=backup[12],
                 disable_cuda_graph=backup[13],
+                cuda_graph_config=backup[14],
             )
             dw._rebuild_topk1_chain_buffers()
 
