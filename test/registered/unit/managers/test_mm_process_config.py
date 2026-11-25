@@ -1,4 +1,5 @@
 import os
+import sys
 import threading
 import unittest
 from types import SimpleNamespace
@@ -311,10 +312,7 @@ class TestBaseProcessorConfigExtraction(CustomTestCase):
                 [256],
             ),
             ((96, 96), {"do_resize": False}, [9]),
-            ((96, 96), {"do_resize": False, "merge_size": 1}, [9]),
-            ((256, 256), {"merge_size": 1}, [64]),
-            ((256, 256), {"merge_size": 4}, [64]),
-            ((300, 300), {"merge_size": 4}, [100]),
+            ((256, 256), {"merge_size": 2}, [64]),
         ):
             with self.subTest(size_wh=size_wh, image_config=image_config):
                 image = Image.new("RGB", size_wh)
@@ -338,27 +336,122 @@ class TestBaseProcessorConfigExtraction(CustomTestCase):
                 )
                 self.assertEqual(ts_proc.resolve_image_token_counts([image]), expected)
 
+        square = Image.new("RGB", (256, 256))
+        for bad_config in (
+            {"merge_size": 1},
+            {"merge_size": 4},
+            {"do_resize": False, "merge_size": 1},
+        ):
+            with self.subTest(bad_config=bad_config):
+                with self.assertRaisesRegex(ValueError, "spatial_merge_size"):
+                    resolve_hf_image_token_counts(
+                        qwen_proc, [square], bad_config, spatial_merge_size=2
+                    )
+                ts_bad = object.__new__(TokenSpaceSGLangProcessor)
+                ts_bad._core = SimpleNamespace(
+                    _processor=qwen_proc,
+                    strategy=SimpleNamespace(
+                        image_config=bad_config,
+                        mm_token_expansion_params={"spatial_merge_size": 2},
+                    ),
+                )
+                with self.assertRaisesRegex(ValueError, "spatial_merge_size"):
+                    ts_bad.resolve_image_token_counts([square])
+
+        mismatched_img_proc = Qwen2VLImageProcessor(
+            patch_size=16,
+            merge_size=4,
+            size={"shortest_edge": 65536, "longest_edge": 1638400},
+        )
+        mismatched_proc = object.__new__(Qwen3VLProcessor)
+        mismatched_proc.image_processor = mismatched_img_proc
+        with self.assertRaisesRegex(ValueError, "spatial_merge_size"):
+            resolve_hf_image_token_counts(
+                mismatched_proc, [square], {}, spatial_merge_size=2
+            )
+        from sglang.srt.multimodal.multimodal_processor_mixin import (
+            MultimodalProcessorMixin,
+        )
+        from sglang.srt.multimodal.processors.processor_config import (
+            MultimodalProcessorConfig,
+        )
+
+        for init_proc, init_cfg in (
+            (qwen_proc, {"image": {"merge_size": 4}}),
+            (mismatched_proc, {}),
+        ):
+            with self.subTest(startup_cfg=init_cfg):
+                mixin = MultimodalProcessorMixin()
+                with self.assertRaisesRegex(ValueError, "spatial_merge_size"):
+                    mixin._initialize_processor(
+                        SimpleNamespace(
+                            vision_config=SimpleNamespace(spatial_merge_size=2)
+                        ),
+                        init_proc,
+                        processor_config=MultimodalProcessorConfig(
+                            mm_process_config=init_cfg
+                        ),
+                    )
+
         saved_defaults = dict(Gemma4ProcessorKwargs._defaults.get("images_kwargs", {}))
+        saved_defaults_id = id(Gemma4ProcessorKwargs._defaults["images_kwargs"])
+        gemma_img = Image.new("RGB", (256, 256))
+        g_cfg = object.__new__(Gemma4Processor)
+        g_cfg.image_processor = Gemma4ImageProcessor()
+        g_native = object.__new__(Gemma4Processor)
+        g_native.image_processor = Gemma4ImageProcessor()
+
+        entered = threading.Event()
+        resume = threading.Event()
+        cfg_counts = {}
+
+        def _trace_num_tokens(frame, event, arg):
+            if (
+                event == "line"
+                and frame.f_code.co_name == "_get_num_multimodal_tokens"
+                and "max_patches" in frame.f_locals
+            ):
+                entered.set()
+                resume.wait(timeout=5.0)
+                sys.settrace(None)
+            return _trace_num_tokens
+
+        def _run_cfg():
+            sys.settrace(_trace_num_tokens)
+            try:
+                cfg_counts["value"] = resolve_hf_image_token_counts(
+                    g_cfg, [gemma_img], {"max_soft_tokens": 70}
+                )
+            finally:
+                sys.settrace(None)
+                entered.set()
+
+        worker = threading.Thread(target=_run_cfg)
+        worker.start()
+        self.assertTrue(entered.wait(timeout=5.0))
         try:
-            gemma_img = Image.new("RGB", (256, 256))
-            g1 = object.__new__(Gemma4Processor)
-            g1.image_processor = Gemma4ImageProcessor()
-            g2 = object.__new__(Gemma4Processor)
-            g2.image_processor = Gemma4ImageProcessor()
-            g3 = object.__new__(Gemma4Processor)
-            g3.image_processor = Gemma4ImageProcessor()
-            self.assertEqual(resolve_hf_image_token_counts(g1, [gemma_img], {}), [256])
-            self.assertEqual(
-                resolve_hf_image_token_counts(g2, [gemma_img], {"max_soft_tokens": 70}),
-                [64],
+            native_during = [
+                int(c)
+                for c in g_native._get_num_multimodal_tokens(
+                    image_sizes=[(256, 256)]
+                ).num_image_tokens
+            ]
+            defaults_during = dict(
+                Gemma4ProcessorKwargs._defaults.get("images_kwargs", {})
             )
-            self.assertEqual(resolve_hf_image_token_counts(g3, [gemma_img], {}), [256])
-            self.assertEqual(
-                Gemma4ProcessorKwargs._defaults.get("images_kwargs", {}),
-                saved_defaults,
-            )
+            defaults_id_during = id(Gemma4ProcessorKwargs._defaults["images_kwargs"])
         finally:
-            Gemma4ProcessorKwargs._defaults["images_kwargs"] = saved_defaults
+            resume.set()
+            worker.join(timeout=5.0)
+
+        self.assertEqual(cfg_counts["value"], [64])
+        self.assertEqual(native_during, [256])
+        self.assertEqual(defaults_during, saved_defaults)
+        self.assertEqual(defaults_id_during, saved_defaults_id)
+        self.assertEqual(
+            resolve_hf_image_token_counts(g_native, [gemma_img], {}), [256]
+        )
+        self.assertEqual(g_cfg.image_processor.max_soft_tokens, 280)
 
 
 class TestMultimodalFeatureTransportRuntime(CustomTestCase):

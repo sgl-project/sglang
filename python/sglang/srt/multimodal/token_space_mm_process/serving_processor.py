@@ -13,6 +13,7 @@ from sglang.srt.multimodal.processors.processor_config import MultimodalProcesso
 from sglang.srt.multimodal.serving_preprocessing import (
     apply_npu_image_preprocess_patches,
     fast_image_processor_device,
+    normalize_spatial_merge_size,
     preprocessing_competes_with_the_scheduler,
     resolve_auto_mm_processor_worker_num,
     resolve_hf_image_token_counts,
@@ -288,23 +289,13 @@ class TokenSpaceSGLangProcessor:
     def resolve_image_token_counts(self, images: list) -> list[int]:
         """Per-image expanded token counts, from the HF processor's own helper."""
         strategy = self._core.strategy
-        expansion_params = getattr(strategy, "mm_token_expansion_params", None)
-        spatial_merge_size = (
-            expansion_params.get("spatial_merge_size")
-            if isinstance(expansion_params, dict)
-            else None
-        )
-        if (
-            not isinstance(spatial_merge_size, int)
-            or isinstance(spatial_merge_size, bool)
-            or spatial_merge_size <= 0
-        ):
-            spatial_merge_size = None
         return resolve_hf_image_token_counts(
             self._core._processor,
             images,
-            getattr(strategy, "image_config", None),
-            spatial_merge_size=spatial_merge_size,
+            strategy.image_config,
+            spatial_merge_size=normalize_spatial_merge_size(
+                strategy.mm_token_expansion_params.get("spatial_merge_size")
+            ),
         )
 
     def clear_preprocess_cache(self) -> None:

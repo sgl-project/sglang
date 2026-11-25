@@ -2609,9 +2609,7 @@ class Qwen3_5ForConditionalGeneration(Qwen3VLForConditionalGeneration):
             )
         )
         readout = state_dict.get("weight")
-        expected_width = getattr(
-            self.lm_head, "embedding_dim", self.lm_head.weight.shape[1]
-        )
+        expected_width = self.lm_head.embedding_dim
         if (
             readout is None
             or readout.ndim != 2

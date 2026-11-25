@@ -1,6 +1,6 @@
 """Where serving runs media preprocessing, and how many tokens an image takes."""
 
-import threading
+import copy
 from typing import List, Optional
 
 import torch
@@ -12,7 +12,6 @@ from sglang.srt.utils import is_cpu, is_npu, is_xpu
 _is_cpu = is_cpu()
 _is_npu = is_npu()
 _is_xpu = is_xpu()
-_HF_TOKEN_COUNT_LOCK = threading.Lock()
 
 
 def preprocessing_competes_with_the_scheduler(
@@ -122,27 +121,99 @@ def apply_npu_image_preprocess_patches(processor) -> None:
         npu_apply_glm46v_image_preprocess_patch()
 
 
+def normalize_spatial_merge_size(value) -> Optional[int]:
+    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+        return value
+    return None
+
+
+def get_vision_spatial_merge_size(hf_config) -> Optional[int]:
+    vision_config = getattr(hf_config, "vision_config", None)
+    if vision_config is None:
+        thinker_config = getattr(hf_config, "thinker_config", None)
+        vision_config = getattr(thinker_config, "vision_config", None)
+    return normalize_spatial_merge_size(
+        getattr(vision_config, "spatial_merge_size", None)
+    )
+
+
+def validate_image_merge_size(
+    processor,
+    image_config: Optional[dict],
+    spatial_merge_size: Optional[int],
+) -> Optional[int]:
+    """Ensure effective image merge_size matches the model's fixed spatial_merge_size."""
+    model_merge_size = normalize_spatial_merge_size(spatial_merge_size)
+    if model_merge_size is None:
+        return None
+    image_processor = getattr(processor, "image_processor", None)
+    if image_config and "merge_size" in image_config:
+        effective_merge_size = image_config["merge_size"]
+        source = "mm_process_config['image']['merge_size']"
+    else:
+        effective_merge_size = getattr(image_processor, "merge_size", None)
+        if effective_merge_size is None:
+            return model_merge_size
+        if normalize_spatial_merge_size(
+            effective_merge_size
+        ) is None and not isinstance(effective_merge_size, (int, bool, float, str)):
+            return model_merge_size
+        source = "image_processor.merge_size"
+    if (
+        isinstance(effective_merge_size, bool)
+        or effective_merge_size != model_merge_size
+    ):
+        raise ValueError(
+            f"{source} ({effective_merge_size!r}) must match "
+            f"model spatial_merge_size ({model_merge_size})"
+        )
+    return model_merge_size
+
+
+def _apply_local_image_config(processor, token_kwargs: dict):
+    image_processor = getattr(processor, "image_processor", None)
+    if not isinstance(image_processor, BaseImageProcessor):
+        return None
+    local_processor = copy.copy(processor)
+    local_image_processor = copy.copy(image_processor)
+    existing_size = getattr(local_image_processor, "size", None)
+    if existing_size is not None and (
+        isinstance(existing_size, dict) or hasattr(existing_size, "__setitem__")
+    ):
+        size_copy = copy.copy(existing_size)
+        size_changed = False
+        raw_size = token_kwargs.get("size")
+        if isinstance(raw_size, dict):
+            for key, value in raw_size.items():
+                size_copy[key] = value
+            if "shortest_edge" not in raw_size and "min_pixels" in raw_size:
+                size_copy["shortest_edge"] = raw_size["min_pixels"]
+            if "longest_edge" not in raw_size and "max_pixels" in raw_size:
+                size_copy["longest_edge"] = raw_size["max_pixels"]
+            size_changed = True
+        if "min_pixels" in token_kwargs:
+            size_copy["shortest_edge"] = token_kwargs["min_pixels"]
+            size_changed = True
+        if "max_pixels" in token_kwargs:
+            size_copy["longest_edge"] = token_kwargs["max_pixels"]
+            size_changed = True
+        if size_changed:
+            local_image_processor.size = size_copy
+    for key, value in token_kwargs.items():
+        if key == "size" and isinstance(value, dict) and existing_size is not None:
+            continue
+        setattr(local_image_processor, key, value)
+    local_processor.image_processor = local_image_processor
+    return local_processor
+
+
 def _call_num_multimodal_tokens(processor, image_sizes, token_kwargs):
-    fn = processor._get_num_multimodal_tokens
-    globs = getattr(fn, "__globals__", None) or {}
-    defaults_holders = [
-        obj._defaults
-        for obj in globs.values()
-        if isinstance(obj, type)
-        and isinstance(getattr(obj, "_defaults", None), dict)
-        and isinstance(obj._defaults.get("images_kwargs"), dict)
-    ]
-    if not defaults_holders:
-        return fn(image_sizes=image_sizes, **token_kwargs)
-    with _HF_TOKEN_COUNT_LOCK:
-        saved = [(d, d["images_kwargs"]) for d in defaults_holders]
-        try:
-            for d, orig in saved:
-                d["images_kwargs"] = dict(orig)
-            return fn(image_sizes=image_sizes, **token_kwargs)
-        finally:
-            for d, orig in saved:
-                d["images_kwargs"] = orig
+    if not token_kwargs:
+        return processor._get_num_multimodal_tokens(image_sizes=image_sizes)
+    local_processor = _apply_local_image_config(processor, token_kwargs)
+    if local_processor is not None:
+        return local_processor._get_num_multimodal_tokens(image_sizes=image_sizes)
+    return processor._get_num_multimodal_tokens(image_sizes=image_sizes, **token_kwargs)
 
 
 def resolve_hf_image_token_counts(
@@ -163,24 +234,13 @@ def resolve_hf_image_token_counts(
     ]
     image_processor = getattr(processor, "image_processor", None)
     if spatial_merge_size is None:
-        model_merge_size = getattr(image_processor, "merge_size", None)
-        if (
-            isinstance(model_merge_size, int)
-            and not isinstance(model_merge_size, bool)
-            and model_merge_size > 0
-        ):
-            spatial_merge_size = model_merge_size
+        spatial_merge_size = normalize_spatial_merge_size(
+            getattr(image_processor, "merge_size", None)
+        )
+    spatial_merge_size = validate_image_merge_size(
+        processor, image_config, spatial_merge_size
+    )
     token_kwargs = dict(image_config) if image_config else {}
-    size = token_kwargs.get("size")
-    if isinstance(size, dict):
-        if "min_pixels" not in token_kwargs:
-            min_pixels = size.get("shortest_edge", size.get("min_pixels"))
-            if min_pixels is not None:
-                token_kwargs["min_pixels"] = min_pixels
-        if "max_pixels" not in token_kwargs:
-            max_pixels = size.get("longest_edge", size.get("max_pixels"))
-            if max_pixels is not None:
-                token_kwargs["max_pixels"] = max_pixels
     if token_kwargs.get("do_resize") is False:
         patch_size = token_kwargs.get(
             "patch_size", getattr(image_processor, "patch_size", None)
@@ -193,15 +253,4 @@ def resolve_hf_image_token_counts(
                 for height, width in image_sizes
             ]
     mm_tokens = _call_num_multimodal_tokens(processor, image_sizes, token_kwargs)
-    if (
-        spatial_merge_size
-        and "merge_size" in token_kwargs
-        and token_kwargs["merge_size"] != spatial_merge_size
-        and hasattr(image_processor, "get_number_of_image_patches")
-        and getattr(mm_tokens, "num_image_patches", None) is not None
-    ):
-        return [
-            int(patches) // (spatial_merge_size**2)
-            for patches in mm_tokens.num_image_patches
-        ]
     return [int(count) for count in mm_tokens.num_image_tokens]

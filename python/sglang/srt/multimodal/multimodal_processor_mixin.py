@@ -15,6 +15,10 @@ from sglang.srt.multimodal.media_io import (
 )
 from sglang.srt.multimodal.modality import Modality, MultimodalInputFormat
 from sglang.srt.multimodal.processors.executor import MultimodalProcessorExecutor
+from sglang.srt.multimodal.serving_preprocessing import (
+    get_vision_spatial_merge_size,
+    validate_image_merge_size,
+)
 from sglang.srt.utils import logger
 
 
@@ -69,6 +73,11 @@ class MultimodalProcessorMixin:
         self.image_config = mm_process_config.get("image", {})
         self.video_config = mm_process_config.get("video", {})
         self.audio_config = mm_process_config.get("audio", {})
+        validate_image_merge_size(
+            self._processor,
+            self.image_config,
+            get_vision_spatial_merge_size(self.hf_config),
+        )
 
         # name of the feature filed
         # TODO: pass from processors
