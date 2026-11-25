@@ -282,6 +282,98 @@ def test_batched_colliding_hashes_with_different_lengths_are_not_deduplicated():
     encoder.assert_called_once()
 
 
+def _multi_span_encoder(items):
+    return torch.cat(
+        [
+            torch.randn(
+                sum(end - start + 1 for start, end in item.offsets),
+                HIDDEN,
+                generator=torch.Generator().manual_seed(item.hash),
+            )
+            for item in items
+        ]
+    )
+
+
+def _embed_one_video_per_request(encoder, items):
+    embedding, _ = mm_schedule._get_chunked_prefill_embedding(
+        encoder,
+        items,
+        list(range(len(items) + 1)),
+        [0] * len(items),
+        [TOTAL_LEN] * len(items),
+        [item.offsets for item in items],
+        torch.zeros(len(items) * TOTAL_LEN, dtype=torch.long),
+    )
+    return embedding
+
+
+@pytest.mark.parametrize("case", ["cuda", "hip", "evs", "low_memory", "vit_graph"])
+def test_cross_request_multi_span_batching(monkeypatch, case):
+    """Batch multi-span items unless the backend or free memory rules it out."""
+    monkeypatch.setattr(mm_schedule, "_is_hip", case == "hip")
+    if case == "low_memory":
+        monkeypatch.setattr(
+            mm_schedule,
+            "_full_path_encoder_free_bytes",
+            lambda _: 1 << 30,
+            raising=False,
+        )
+    mm_schedule.init_mm_embedding_cache(1 << 30)
+    items = [
+        MultimodalDataItem(
+            modality=Modality.VIDEO,
+            hash=2000 + i,
+            feature=torch.zeros(1),
+            offsets=ITEM_OFFSETS[:2],
+        )
+        for i in range(2)
+    ]
+    calls = []
+
+    class Model:
+        evs_enabled = case == "evs"
+
+        def get_video_feature(self, batch):
+            if case == "low_memory" and len(batch) > 1:
+                raise torch.cuda.OutOfMemoryError("test encoder cannot batch")
+            calls.append(batch)
+            return _multi_span_encoder(batch)
+
+    with mm_schedule.envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.override(case == "vit_graph"):
+        embedding = _embed_one_video_per_request(Model().get_video_feature, items)
+
+    torch.testing.assert_close(embedding, _multi_span_encoder(items), rtol=0, atol=0)
+    assert calls == ([items] if case == "cuda" else [[item] for item in items])
+
+
+@pytest.mark.parametrize("hashes", [(1, 2, 1), (1, 1)])
+def test_repeated_video_is_encoded_once_without_a_cache(hashes):
+    mm_schedule.init_mm_embedding_cache(0)
+    items = [_media_item(hash_) for hash_ in hashes]
+    encoder = Mock(side_effect=_encoder_tensor)
+
+    embedding = _embed_one_video_per_request(encoder, items)
+
+    assert torch.equal(embedding, _encoder_tensor(items))
+    encoder.assert_called_once_with(items[: len(set(hashes))])
+
+
+def test_batching_leaves_the_cache_order_alone():
+    """A hit must not be promoted before the misses ahead of it are inserted:
+    they would evict the entries the rest of the batch reads."""
+    a, b, x = (_media_item(hash_) for hash_ in (1, 2, 3))
+    mm_schedule.init_mm_embedding_cache(2 * VIDEO_TOKENS * HIDDEN * 4)
+    for item in (b, a):
+        _embed_one_video_per_request(_encoder_tensor, [item])
+    encoder = Mock(side_effect=_encoder_tensor)
+
+    embedding = _embed_one_video_per_request(encoder, [x, a, b])
+
+    assert torch.equal(embedding, _encoder_tensor([x, a, b]))
+    assert [call.args[0] for call in encoder.call_args_list] == [[x], [b]]
+
+
 @pytest.mark.parametrize("per_request", [False, True])
 def test_multi_offset_audio_item_is_chunked_and_cached_per_item(
     monkeypatch, per_request

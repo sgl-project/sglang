@@ -951,6 +951,12 @@ def _batch_encode_per_image_misses(
     return hash_to_embedding
 
 
+def _full_path_encoder_free_bytes(device: torch.device) -> Optional[int]:
+    if device.type != "cuda":
+        return None
+    return torch.cuda.mem_get_info(device)[0]
+
+
 def _batch_encode_full_path_misses(
     data_embedding_func: DataEmbeddingFunc,
     full_path_requests: List[PerImageRequestInfo],
@@ -958,10 +964,20 @@ def _batch_encode_full_path_misses(
 ) -> Dict[int, torch.Tensor]:
     """One encoder call for the uncached full-path requests, keyed by req_idx."""
     owner = getattr(data_embedding_func, "__self__", None)
-    # EVS prunes one video per call; HIP/XPU keep per-request encoding.
-    if _is_hip or _is_xpu or getattr(owner, "evs_enabled", False):
+    if (
+        len(full_path_requests) < 2
+        # EVS prunes one video per call; HIP/XPU keep per-request encoding.
+        or _is_hip
+        or _is_xpu
+        or getattr(owner, "evs_enabled", False)
+        # The ViT graph runner keeps a graph for every batch layout.
+        or envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.get()
+        # Free memory differs by rank, but ranks must make the same encoder calls.
+        or (device.type == "cuda" and get_parallel().tp_size != 1)
+    ):
         return {}
-    misses, seen = [], set()
+    # Requests with the same items and token count share one encoder output.
+    misses: Dict[Tuple[Hashable, int], List[PerImageRequestInfo]] = {}
     for req in full_path_requests:
         if req.owner in _prefill_rows:
             rows_key = _rows_key(
@@ -969,21 +985,31 @@ def _batch_encode_full_path_misses(
             )
             if _find_prefill_rows(rows_key, req.extend_prefix_len) is not None:
                 continue
-        # A repeated request is left to the cache, as the per-image path dedups.
-        key = tuple(item.cache_key for item in req.items)
-        if key not in seen and embedding_cache.get(list(key)) is None:
-            misses.append(req)
-        seen.add(key)
-    if len(misses) < 2:
+        items_hash = MultiModalStaticCache.combine_hashes(
+            [item.cache_key for item in req.items]
+        )
+        # Promoting hits out of turn would change which entries the misses evict.
+        if embedding_cache.peek(items_hash) is None:
+            token_count = sum(end - start + 1 for start, end in req.items_offset)
+            misses.setdefault((items_hash, token_count), []).append(req)
+    if sum(map(len, misses.values())) < 2:
         return {}
-    items = [item for req in misses for item in req.items]
+    sizes = [token_count for _, token_count in misses]
+    free_bytes = _full_path_encoder_free_bytes(device)
+    # Budget vision activations by output tokens and leave headroom for preprocessing.
+    if free_bytes is not None and free_bytes < (2 << 30) + sum(sizes) * (256 << 10):
+        return {}
+    items = [item for reqs in misses.values() for item in reqs[0].items]
     _move_items_to_device(items, device, data_embedding_func)
     embedding = _flatten_embedding_result(data_embedding_func(items))
     embedding = embedding.reshape(-1, embedding.shape[-1])
-    sizes = [sum(end - start + 1 for start, end in req.items_offset) for req in misses]
     if embedding.shape[0] != sum(sizes):
         return {}
-    return {req.req_idx: emb for req, emb in zip(misses, embedding.split(sizes))}
+    return {
+        req.req_idx: emb
+        for reqs, emb in zip(misses.values(), embedding.split(sizes))
+        for req in reqs
+    }
 
 
 def _get_chunked_embedding_by_item(
