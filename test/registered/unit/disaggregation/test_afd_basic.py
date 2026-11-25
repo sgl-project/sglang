@@ -78,6 +78,15 @@ from sglang.test.test_utils import CustomTestCase
 register_cpu_ci(est_time=30, suite="base-a-test-cpu")
 
 
+class TestAFDBalanceSummary(CustomTestCase):
+    def test_wavefront_wait_excludes_other_child_work(self):
+        from sglang.srt.afd.balance import summarize_waits
+
+        # A's cycle starts at the previous layer's last child, not its first.
+        self.assertEqual(summarize_waits([[0, 15, 18], [10, 25, 30]], "A"), (8, 20))
+        self.assertEqual(summarize_waits([[0, 4, 10], [12, 14, 20]], "F"), (6, 20))
+
+
 class TestAFDDPMetadata(unittest.TestCase):
     def setUp(self):
         override = get_context().override_server_args(
@@ -1108,6 +1117,50 @@ class TestAFDDeferredCombine(CustomTestCase):
 
 
 class TestAFDFFNExecutor(unittest.TestCase):
+    def test_serial_direct_balance_includes_synchronous_dispatch(self):
+        """MB1 dispatch already waits for input before returning its handle."""
+        from sglang.srt.afd.balance import AFDBalanceStats, summarize_waits
+
+        clock = 1000
+
+        def advance(duration, result=None):
+            nonlocal clock
+            clock += duration
+            return result
+
+        stats = AFDBalanceStats.__new__(AFDBalanceStats)
+        stats.layer = 0
+        stats.timestamps = torch.zeros((1, 3), dtype=torch.int64)
+        dispatch_output = SimpleNamespace(wait=lambda: None)
+        combine_output = SimpleNamespace(wait=lambda: None)
+        executor = AFDFFNExecutor.__new__(AFDFFNExecutor)
+        executor._balance_stats = stats
+        executor._layers = [
+            SimpleNamespace(
+                layer_id=3, hidden_size=4, top_k=2, routed_scaling_factor=None
+            )
+        ]
+        executor._dtype = torch.float32
+        executor._device = torch.device("cpu")
+        executor._direct_deepep_lanes = [
+            SimpleNamespace(
+                dispatch=lambda *a, **kw: advance(100, dispatch_output),
+                combine=lambda *a, **kw: advance(10, combine_output),
+            )
+        ]
+        executor._compute = SimpleNamespace(run_direct_deepep=lambda *a: advance(20))
+        with (
+            patch("sglang.srt.afd.ffn.executor.set_is_extend_in_batch"),
+            patch(
+                "sglang.srt.afd.balance.record_timestamp",
+                side_effect=lambda output, index: output.view(-1).__setitem__(
+                    index, clock
+                ),
+            ),
+        ):
+            executor._run_direct_deepep_step_impl((4,), do_cpu_sync=False)
+        self.assertEqual(summarize_waits(stats.timestamps.tolist(), "F"), (100, 120))
+
     def test_direct_pipeline_follows_child_lane_order(self):
         layers = [
             SimpleNamespace(
@@ -1120,6 +1173,7 @@ class TestAFDFFNExecutor(unittest.TestCase):
         events = []
         lanes = tuple(_FakeDirectLane(lane_id, events) for lane_id in range(3))
         executor = AFDFFNExecutor.__new__(AFDFFNExecutor)
+        executor._balance_stats = None
         executor._direct_deepep_lanes = lanes
         executor._layers = layers
         executor._dtype = torch.float32

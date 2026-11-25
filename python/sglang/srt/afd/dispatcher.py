@@ -15,6 +15,7 @@ import torch
 from sglang.srt.afd.comm.base import AFDCommBackend
 from sglang.srt.afd.direct_deepep import AFDDirectDeepEPDispatchOutput
 from sglang.srt.afd.direct_megamoe import AFDDirectMegaMoEDispatchOutput
+from sglang.srt.environ import envs
 from sglang.srt.model_executor.forward_batch_info import ForwardMode
 
 if TYPE_CHECKING:
@@ -365,6 +366,13 @@ class AFDDispatcher:
             )
         )
         self._padding_topk_id = -1 if scattered else 0
+        self.balance_stats = None
+        if envs.SGLANG_LOG_AFD_BALANCE.get():
+            from sglang.srt.afd.balance import AFDBalanceStats
+
+            self.balance_stats = AFDBalanceStats(
+                "A", device, num_slots, len(self._layers)
+            )
         self._num_slots = num_slots
         self._compute_num_sms = compute_num_sms
         self._pool = (
@@ -621,6 +629,10 @@ class AFDDispatcher:
         self._current_batch_uses_paired_communication_graph = False
         self._next_dispatch_index = 0
         self._next_combine_index = 0
+        # A one-MoE-layer model has no preceding combine to start its cycle.
+        if self.balance_stats is not None and self.balance_stats.layer == 0:
+            for lane in range(len(child_wire_capacities)):
+                self.balance_stats.mark(0, lane, 0)
         return step_id
 
     def run_inactive_direct_step(
@@ -804,6 +816,20 @@ class AFDDispatcher:
         self,
         layer_id: int,
         work: AFDDispatchWorkHandle,
+    ) -> torch.Tensor:
+        if self.balance_stats is None:
+            return self._combine_decode_graph_wave(layer_id, work)
+        layer = next(
+            i for i, item in enumerate(self._layers) if item.layer_id == layer_id
+        )
+        self.balance_stats.mark(layer, 0, 1)
+        output = self._combine_decode_graph_wave(layer_id, work)
+        self.balance_stats.mark(layer, 0, 2)
+        self.balance_stats.mark(layer + 1, 0, 0)
+        return output
+
+    def _combine_decode_graph_wave(
+        self, layer_id: int, work: AFDDispatchWorkHandle
     ) -> torch.Tensor:
         if isinstance(work, AFDDirectMegaMoEDispatchOutput):
             assert self._direct_megamoe is not None
@@ -1065,6 +1091,21 @@ class AFDDispatcher:
             self._direct_megamoe.launch_combine(self._active_handles[0])
 
     def combine(self, handle: AFDDispatchWorkHandle) -> torch.Tensor:
+        stats = self.balance_stats
+        if (
+            stats is None
+            or self._forward_mode is None
+            or not is_afd_fixed_shape_mode(self._forward_mode)
+        ):
+            return self._combine(handle)
+        layer, lane = divmod(self._next_combine_index, len(self._child_wire_capacities))
+        stats.mark(layer, lane, 1)
+        output = self._combine(handle)
+        stats.mark(layer, lane, 2)
+        stats.mark(layer + 1, lane, 0)
+        return output
+
+    def _combine(self, handle: AFDDispatchWorkHandle) -> torch.Tensor:
         if self._forward_mode is None:
             raise RuntimeError("AFD combine called without an active forward mode")
         if not self._active_handles or self._active_handles[0] is not handle:

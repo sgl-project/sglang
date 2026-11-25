@@ -28,6 +28,7 @@ from sglang.srt.afd.dispatcher import (
 from sglang.srt.afd.ffn.compute import AFDFFNCompute, _AFDFFNDecodeStepGraph
 from sglang.srt.afd.layers import AFDMoELayer
 from sglang.srt.distributed.parallel_state import graph_capture
+from sglang.srt.environ import envs
 from sglang.srt.layers.compute_sm import compute_sm_budget
 from sglang.srt.layers.dp_attention import set_is_extend_in_batch
 from sglang.srt.model_executor.forward_batch_info import ForwardMode
@@ -100,6 +101,13 @@ class AFDFFNExecutor:
         )
         self._decode_step_graph: _AFDFFNDecodeStepGraph | None = None
         self._decode_num_microbatches = handshake.peer.decode_num_microbatches
+        self._balance_stats = None
+        if envs.SGLANG_LOG_AFD_BALANCE.get():
+            from sglang.srt.afd.balance import AFDBalanceStats
+
+            self._balance_stats = AFDBalanceStats(
+                "F", self._device, self._decode_num_microbatches, len(self._layers)
+            )
         self._cohort_graph_child_plans: frozenset[tuple[int, ...]] = frozenset()
         self._max_scattered_source_count = 0
         staged_overlap = self._decode_num_microbatches > 1 and not direct_backend
@@ -645,6 +653,8 @@ class AFDFFNExecutor:
                 capacity=work_capacity,
                 input_tokens=wire_capacity,
             )
+            if self._balance_stats is not None:
+                self._balance_stats.mark(layer_index, 0, 0)
             if self._decode_transport is not None:
                 self._decode_transport.launch_wait_request()
                 if source_count > 1:
@@ -663,6 +673,8 @@ class AFDFFNExecutor:
                     work.topk_ids,
                     work.topk_weights,
                 )
+            if self._balance_stats is not None:
+                self._balance_stats.mark(layer_index, 0, 1)
             input_capacity = compute_capacity if direct_nccl_io else wire_capacity
             output = self._compute.run_integrated_layer(
                 layer_index,
@@ -673,6 +685,8 @@ class AFDFFNExecutor:
                 compute_capacity,
                 stage_inputs=not direct_nccl_io,
             )
+            if self._balance_stats is not None:
+                self._balance_stats.mark(layer_index, 0, 2)
             if self._decode_transport is not None:
                 if source_count == 1:
                     peer_global_rank, capacity, _ = source_segments[0]
@@ -785,6 +799,19 @@ class AFDFFNExecutor:
         return helper
 
     def run_step(self, msg: AFDSyncMsg) -> None:
+        self._run_step(msg)
+        if (
+            self._balance_stats is not None
+            and is_afd_fixed_shape_mode(ForwardMode(msg.forward_mode))
+            and sum(msg.tokens_per_rank) > 0
+        ):
+            self._balance_stats.collect(
+                ForwardMode(msg.forward_mode).name,
+                sum(msg.tokens_per_rank),
+                len(msg.effective_child_wire_capacities),
+            )
+
+    def _run_step(self, msg: AFDSyncMsg) -> None:
         dp_capacity = self._dp_capacity(msg)
         total_tokens = sum(msg.tokens_per_rank)
         forward_mode = ForwardMode(msg.forward_mode)
@@ -961,7 +988,14 @@ class AFDFFNExecutor:
     ) -> None:
         set_is_extend_in_batch(False)
         assert self._direct_megamoe is not None
-        self._direct_megamoe.run_eg(wire_capacities)
+        self._direct_megamoe.run_eg(
+            wire_capacities,
+            balance_timestamps=(
+                self._balance_stats.timestamps[: len(wire_capacities)]
+                if self._balance_stats is not None
+                else None
+            ),
+        )
 
     def _run_direct_deepep_graph_step(
         self,
@@ -1018,17 +1052,24 @@ class AFDFFNExecutor:
             device=self._device,
         )
         set_is_extend_in_batch(False)
-        dispatches = [
-            self._direct_deepep_lanes[child_index].dispatch(
-                first.layer_id,
+
+        def dispatch_input(layer_index, child_index):
+            # MB1 dispatch inserts the compute-stream wait itself; its returned
+            # handle has no completion event left for wait() to observe.
+            if self._balance_stats is not None and not async_with_compute_stream:
+                self._balance_stats.mark(layer_index, child_index, 0)
+            return self._direct_deepep_lanes[child_index].dispatch(
+                self._layers[layer_index].layer_id,
                 hidden_states,
                 topk_ids,
                 topk_weights,
-                num_max_dispatch_tokens_per_rank=wire_capacity,
+                num_max_dispatch_tokens_per_rank=wire_capacities[child_index],
                 do_cpu_sync=do_cpu_sync,
                 async_with_compute_stream=async_with_compute_stream,
             )
-            for child_index, wire_capacity in enumerate(wire_capacities)
+
+        dispatches = [
+            dispatch_input(0, child_index) for child_index in range(num_children)
         ]
         final_combines = []
         for layer_index in range(len(self._layers)):
@@ -1036,11 +1077,17 @@ class AFDFFNExecutor:
             layer_combines = []
             next_dispatches = []
             for child_index, dispatch_output in enumerate(dispatches):
+                if self._balance_stats is not None and async_with_compute_stream:
+                    self._balance_stats.mark(layer_index, child_index, 0)
                 dispatch_output.wait()
+                if self._balance_stats is not None:
+                    self._balance_stats.mark(layer_index, child_index, 1)
                 expert_output = self._compute.run_direct_deepep(
                     layer_index,
                     dispatch_output,
                 )
+                if self._balance_stats is not None:
+                    self._balance_stats.mark(layer_index, child_index, 2)
                 layer_combines.append(
                     self._direct_deepep_lanes[child_index].combine(
                         expert_output,
@@ -1055,33 +1102,13 @@ class AFDFFNExecutor:
                     # Refill this lane behind its combine on the same communication
                     # stream. Waiting for other children's compute would delay the
                     # next request even when this lane's A-side result is ready.
-                    next_dispatches.append(
-                        self._direct_deepep_lanes[child_index].dispatch(
-                            self._layers[layer_index + 1].layer_id,
-                            hidden_states,
-                            topk_ids,
-                            topk_weights,
-                            num_max_dispatch_tokens_per_rank=wire_capacities[
-                                child_index
-                            ],
-                            do_cpu_sync=do_cpu_sync,
-                            async_with_compute_stream=async_with_compute_stream,
-                        )
-                    )
+                    next_dispatches.append(dispatch_input(layer_index + 1, child_index))
             if layer_index + 1 == len(self._layers):
                 final_combines = layer_combines
             elif not prefetch_next_layer:
                 next_dispatches = [
-                    self._direct_deepep_lanes[child_index].dispatch(
-                        self._layers[layer_index + 1].layer_id,
-                        hidden_states,
-                        topk_ids,
-                        topk_weights,
-                        num_max_dispatch_tokens_per_rank=wire_capacity,
-                        do_cpu_sync=do_cpu_sync,
-                        async_with_compute_stream=async_with_compute_stream,
-                    )
-                    for child_index, wire_capacity in enumerate(wire_capacities)
+                    dispatch_input(layer_index + 1, child_index)
+                    for child_index in range(num_children)
                 ]
             dispatches = next_dispatches
 
@@ -1126,9 +1153,13 @@ class AFDFFNExecutor:
                     device=self._device,
                 )
 
+            if self._balance_stats is not None:
+                self._balance_stats.mark(layer_index, 0, 0)
             self._recv_source_inputs(
                 source_segments, hidden_states, topk_ids, topk_weights
             )
+            if self._balance_stats is not None:
+                self._balance_stats.mark(layer_index, 0, 1)
 
             output = self._compute.run(
                 layer_index,
@@ -1138,6 +1169,8 @@ class AFDFFNExecutor:
                 router_logits,
                 allow_graph=allow_compute_graph,
             )
+            if self._balance_stats is not None:
+                self._balance_stats.mark(layer_index, 0, 2)
             if work is not None and not self._scattered:
                 work.output.copy_(output)
                 output = work.output
@@ -1250,7 +1283,11 @@ class AFDFFNExecutor:
                 work_index = layer_index * num_children + child_index
                 work = slot_work[child_index]
                 child = children[child_index]
+                if self._balance_stats is not None:
+                    self._balance_stats.mark(layer_index, child_index, 0)
                 compute_stream.wait_event(self._request_ready[child.slot_id])
+                if self._balance_stats is not None:
+                    self._balance_stats.mark(layer_index, child_index, 1)
                 if child_compute_capacities is None:
                     if work.router_logits is None:
                         raise RuntimeError("AFD ffn slot has no router logits buffer")
@@ -1279,6 +1316,8 @@ class AFDFFNExecutor:
                         defer_output_scaling=True,
                         stage_inputs=not direct_input,
                     )
+                if self._balance_stats is not None:
+                    self._balance_stats.mark(layer_index, child_index, 2)
                 self._response_ready[child.slot_id].record(compute_stream)
                 # Keep allocator-owned compute output alive until response
                 # staging on the response stream has consumed it.
@@ -1397,7 +1436,11 @@ class AFDFFNExecutor:
                     device=self._device,
                 )
 
+            if self._balance_stats is not None:
+                self._balance_stats.mark(layer_index, 0, 0)
             self._decode_transport.wait_request()
+            if self._balance_stats is not None:
+                self._balance_stats.mark(layer_index, 0, 1)
             if len(source_segments) > 1:
                 self._copy_decode_inputs(
                     layer.layer_id,
@@ -1417,6 +1460,8 @@ class AFDFFNExecutor:
                 allow_graph=self._decode_step_graph is None,
             )
 
+            if self._balance_stats is not None:
+                self._balance_stats.mark(layer_index, 0, 2)
             if len(source_segments) == 1:
                 peer_global_rank, capacity, _ = source_segments[0]
                 assert work is not None

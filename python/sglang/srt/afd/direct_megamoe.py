@@ -573,7 +573,9 @@ class AFDDirectMegaMoEAdapter:
         )
         return dispatch_output.hidden_states
 
-    def run_eg(self, wire_capacities: Sequence[int]) -> None:
+    def run_eg(
+        self, wire_capacities: tuple[int, ...], *, balance_timestamps=None
+    ) -> None:
         if self._role is not AFDRole.FFN:
             raise RuntimeError("AFD Direct MegaMoE EG requires an ffn rank")
         assert self._weight_descs is not None
@@ -582,6 +584,8 @@ class AFDDirectMegaMoEAdapter:
         activation_kwargs = (
             {"activation": self._activation} if self._activation != "swiglu" else {}
         )
+        if balance_timestamps is not None:
+            activation_kwargs["balance_timestamps"] = balance_timestamps
         self._component.mega_moe_m2n_eg(
             self._weight_descs,
             self._buffers[: len(wire_capacities)],
