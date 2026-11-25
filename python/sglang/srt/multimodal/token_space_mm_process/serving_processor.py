@@ -287,10 +287,24 @@ class TokenSpaceSGLangProcessor:
 
     def resolve_image_token_counts(self, images: list) -> list[int]:
         """Per-image expanded token counts, from the HF processor's own helper."""
+        strategy = self._core.strategy
+        expansion_params = getattr(strategy, "mm_token_expansion_params", None)
+        spatial_merge_size = (
+            expansion_params.get("spatial_merge_size")
+            if isinstance(expansion_params, dict)
+            else None
+        )
+        if (
+            not isinstance(spatial_merge_size, int)
+            or isinstance(spatial_merge_size, bool)
+            or spatial_merge_size <= 0
+        ):
+            spatial_merge_size = None
         return resolve_hf_image_token_counts(
             self._core._processor,
             images,
-            getattr(self._core.strategy, "image_config", None),
+            getattr(strategy, "image_config", None),
+            spatial_merge_size=spatial_merge_size,
         )
 
     def clear_preprocess_cache(self) -> None:

@@ -777,6 +777,13 @@ class TestPplxInlineReadout(unittest.IsolatedAsyncioTestCase):
         aliased_codes.model_config.decision_config["token_ids"] = [
             aliased_codes.model_config.decision_config["token_ids"][0]
         ] * 3
+        swapped_codes = PplxReadoutManager(self.tokenizer)
+        tids = swapped_codes.model_config.decision_config["token_ids"]
+        swapped_codes.model_config.decision_config["token_ids"] = [
+            tids[1],
+            tids[0],
+            tids[2],
+        ]
         default_manager = PplxReadoutManager(self.tokenizer)
         cases = (
             (default_manager, {"questions": one_level}, "at least two levels"),
@@ -790,6 +797,7 @@ class TestPplxInlineReadout(unittest.IsolatedAsyncioTestCase):
             (custom_template, {}, "custom chat templates"),
             (stripped_manager, {}, "checkpoint system prompt"),
             (aliased_codes, {}, "does not encode the answer codes"),
+            (swapped_codes, {}, "does not encode the answer codes"),
         )
         for manager, fields, message in cases:
             with self.subTest(message=message):
@@ -797,6 +805,20 @@ class TestPplxInlineReadout(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(response.status_code, 400)
                 self.assertIn(message, json.loads(response.body)["message"])
                 self.assertEqual(manager.requests, [])
+
+        concurrent_manager = PplxReadoutManager(self.tokenizer)
+        handler = _handler(concurrent_manager)
+        request = SystemOneRequest(**PPLX_INLINE_READOUT_REQUEST)
+        with mock.patch.object(
+            systemone_serving,
+            "_check_readout_codes",
+            wraps=systemone_serving._check_readout_codes,
+        ) as check_codes:
+            responses = await asyncio.gather(
+                *(handler.handle_request(request, None) for _ in range(4))
+            )
+        self.assertTrue(all(r.status_code == 200 for r in responses))
+        self.assertEqual(check_codes.call_count, 1)
 
 
 if __name__ == "__main__":

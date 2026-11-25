@@ -447,6 +447,67 @@ class TestDecisionCheckpointConfig(CustomTestCase):
                 with self.assertRaisesRegex(ValueError, "is not supported"):
                     load_decision_config(checkpoint, None)
 
+    def test_decision_readout_weight_and_vocab_validation(self):
+        import torch
+        from safetensors.torch import save_file
+
+        from sglang.srt.models.qwen3_5 import Qwen3_5ForConditionalGeneration
+        from sglang.srt.runtime_context import get_context
+
+        with TemporaryDirectory() as checkpoint:
+            self._checkpoint(
+                checkpoint,
+                format_version=2,
+                attention_mode="noncausal_full_attention",
+                codes=["A", "B"],
+                token_ids=[32, 248320],
+            )
+            with self.assertRaisesRegex(ValueError, "token_ids must be in"):
+                ModelConfig(model_path=checkpoint)
+
+        for token_ids, weight_shape, error_re in (
+            ([10, 11], (1, 16), "weight shape"),
+            ([10, 64], (2, 16), "token_ids must be in"),
+            ([10, 11], (2, 16), None),
+        ):
+            with self.subTest(
+                token_ids=token_ids, weight_shape=weight_shape
+            ), TemporaryDirectory() as checkpoint:
+                self._checkpoint(
+                    checkpoint,
+                    format_version=2,
+                    attention_mode="noncausal_full_attention",
+                    codes=["A", "B"],
+                    token_ids=token_ids,
+                )
+                save_file(
+                    {"weight": torch.ones(*weight_shape)},
+                    os.path.join(checkpoint, "readout.safetensors"),
+                )
+                override = get_context().override_server_args(
+                    model_path=checkpoint, revision=None
+                )
+                override.install()
+                self.addCleanup(override.restore)
+                model = object.__new__(Qwen3_5ForConditionalGeneration)
+                loaded = {}
+
+                def fake_loader(param, tensor):
+                    loaded["head"] = tensor
+
+                model.lm_head = SimpleNamespace(
+                    org_vocab_size=64,
+                    embedding_dim=16,
+                    weight=torch.zeros(64, 16),
+                    weight_loader=fake_loader,
+                )
+                if error_re is not None:
+                    with self.assertRaisesRegex(ValueError, error_re):
+                        model._load_decision_readout()
+                else:
+                    model._load_decision_readout()
+                    self.assertEqual(tuple(loaded["head"].shape), (64, 16))
+
 
 class TestAudioUnderstandableFlag(CustomTestCase):
     """is_audio_understandable_model must key on the value, not attribute

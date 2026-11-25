@@ -1,5 +1,6 @@
 """Where serving runs media preprocessing, and how many tokens an image takes."""
 
+import threading
 from typing import List, Optional
 
 import torch
@@ -11,6 +12,7 @@ from sglang.srt.utils import is_cpu, is_npu, is_xpu
 _is_cpu = is_cpu()
 _is_npu = is_npu()
 _is_xpu = is_xpu()
+_HF_TOKEN_COUNT_LOCK = threading.Lock()
 
 
 def preprocessing_competes_with_the_scheduler(
@@ -120,8 +122,34 @@ def apply_npu_image_preprocess_patches(processor) -> None:
         npu_apply_glm46v_image_preprocess_patch()
 
 
+def _call_num_multimodal_tokens(processor, image_sizes, token_kwargs):
+    fn = processor._get_num_multimodal_tokens
+    globs = getattr(fn, "__globals__", None) or {}
+    defaults_holders = [
+        obj._defaults
+        for obj in globs.values()
+        if isinstance(obj, type)
+        and isinstance(getattr(obj, "_defaults", None), dict)
+        and isinstance(obj._defaults.get("images_kwargs"), dict)
+    ]
+    if not defaults_holders:
+        return fn(image_sizes=image_sizes, **token_kwargs)
+    with _HF_TOKEN_COUNT_LOCK:
+        saved = [(d, d["images_kwargs"]) for d in defaults_holders]
+        try:
+            for d, orig in saved:
+                d["images_kwargs"] = dict(orig)
+            return fn(image_sizes=image_sizes, **token_kwargs)
+        finally:
+            for d, orig in saved:
+                d["images_kwargs"] = orig
+
+
 def resolve_hf_image_token_counts(
-    processor, images: List, image_config: Optional[dict] = None
+    processor,
+    images: List,
+    image_config: Optional[dict] = None,
+    spatial_merge_size: Optional[int] = None,
 ) -> List[int]:
     """Per-image token counts from the HF processor's own helper."""
     assert images is not None
@@ -133,12 +161,16 @@ def resolve_hf_image_token_counts(
         )
         for image in images
     ]
-    if not image_config:
-        num_image_tokens = processor._get_num_multimodal_tokens(
-            image_sizes=image_sizes
-        ).num_image_tokens
-        return [int(count) for count in num_image_tokens]
-    token_kwargs = dict(image_config)
+    image_processor = getattr(processor, "image_processor", None)
+    if spatial_merge_size is None:
+        model_merge_size = getattr(image_processor, "merge_size", None)
+        if (
+            isinstance(model_merge_size, int)
+            and not isinstance(model_merge_size, bool)
+            and model_merge_size > 0
+        ):
+            spatial_merge_size = model_merge_size
+    token_kwargs = dict(image_config) if image_config else {}
     size = token_kwargs.get("size")
     if isinstance(size, dict):
         if "min_pixels" not in token_kwargs:
@@ -150,19 +182,26 @@ def resolve_hf_image_token_counts(
             if max_pixels is not None:
                 token_kwargs["max_pixels"] = max_pixels
     if token_kwargs.get("do_resize") is False:
-        image_processor = getattr(processor, "image_processor", None)
         patch_size = token_kwargs.get(
             "patch_size", getattr(image_processor, "patch_size", None)
         )
-        merge_size = token_kwargs.get(
-            "merge_size", getattr(image_processor, "merge_size", None)
-        )
-        if patch_size and merge_size:
+        if patch_size and spatial_merge_size:
             return [
-                (height // patch_size) * (width // patch_size) // (merge_size**2)
+                (height // patch_size)
+                * (width // patch_size)
+                // (spatial_merge_size**2)
                 for height, width in image_sizes
             ]
-    num_image_tokens = processor._get_num_multimodal_tokens(
-        image_sizes=image_sizes, **token_kwargs
-    ).num_image_tokens
-    return [int(count) for count in num_image_tokens]
+    mm_tokens = _call_num_multimodal_tokens(processor, image_sizes, token_kwargs)
+    if (
+        spatial_merge_size
+        and "merge_size" in token_kwargs
+        and token_kwargs["merge_size"] != spatial_merge_size
+        and hasattr(image_processor, "get_number_of_image_patches")
+        and getattr(mm_tokens, "num_image_patches", None) is not None
+    ):
+        return [
+            int(patches) // (spatial_merge_size**2)
+            for patches in mm_tokens.num_image_patches
+        ]
+    return [int(count) for count in mm_tokens.num_image_tokens]

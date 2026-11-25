@@ -861,6 +861,18 @@ class ModelConfig:
         if self.hf_config.architectures == ["Qwen3_5Model"]:
             self.decision_config = load_decision_config(self.model_path, revision)
             if self.decision_config is not None:
+                vocab_size = getattr(self.hf_text_config, "vocab_size", None)
+                if (
+                    isinstance(vocab_size, int)
+                    and not isinstance(vocab_size, bool)
+                    and any(
+                        tid >= vocab_size for tid in self.decision_config["token_ids"]
+                    )
+                ):
+                    raise ValueError(
+                        f"decision_config.json token_ids must be in [0, {vocab_size}) "
+                        "and is not supported"
+                    )
                 # A bare backbone whose readout the loader places in the LM head.
                 self.hf_config.architectures = ["Qwen3_5ForConditionalGeneration"]
                 # A tied LM head is the embedding table, which the readout would overwrite.

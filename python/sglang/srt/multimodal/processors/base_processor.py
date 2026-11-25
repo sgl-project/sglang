@@ -1322,7 +1322,20 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
         does not implement it (e.g. Kimi) override this method.
 
         """
-        return resolve_hf_image_token_counts(self._processor, images, self.image_config)
+        vision_config = getattr(getattr(self, "hf_config", None), "vision_config", None)
+        spatial_merge_size = getattr(vision_config, "spatial_merge_size", None)
+        if (
+            not isinstance(spatial_merge_size, int)
+            or isinstance(spatial_merge_size, bool)
+            or spatial_merge_size <= 0
+        ):
+            spatial_merge_size = None
+        return resolve_hf_image_token_counts(
+            self._processor,
+            images,
+            self.image_config,
+            spatial_merge_size=spatial_merge_size,
+        )
 
     @staticmethod
     def _expand_input_ids(

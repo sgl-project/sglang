@@ -208,13 +208,19 @@ class SystemOneServing(OpenAIServingDecisions):
             tuple(all_token_ids),
         )
         if getattr(self, "_validated_readout_codes", None) != code_key:
-            await asyncio.to_thread(
-                _check_readout_codes,
-                tokenizer_manager.tokenizer,
-                codes,
-                all_token_ids,
-            )
-            self._validated_readout_codes = code_key
+            lock = getattr(self, "_readout_code_lock", None)
+            if lock is None:
+                lock = asyncio.Lock()
+                self._readout_code_lock = lock
+            async with lock:
+                if getattr(self, "_validated_readout_codes", None) != code_key:
+                    await asyncio.to_thread(
+                        _check_readout_codes,
+                        tokenizer_manager.tokenizer,
+                        codes,
+                        all_token_ids,
+                    )
+                    self._validated_readout_codes = code_key
         input_ids, positions = await asyncio.to_thread(
             encode_pplx_inline_readout,
             tokenizer_manager.tokenizer,

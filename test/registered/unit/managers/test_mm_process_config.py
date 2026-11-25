@@ -277,36 +277,88 @@ class TestBaseProcessorConfigExtraction(CustomTestCase):
         self.assertEqual(proc.mm_io_worker_num, 6)
 
     def test_resolve_image_token_counts_honors_image_config(self):
+        from PIL import Image
+        from transformers.models.gemma4.image_processing_gemma4 import (
+            Gemma4ImageProcessor,
+        )
+        from transformers.models.gemma4.processing_gemma4 import (
+            Gemma4Processor,
+            Gemma4ProcessorKwargs,
+        )
+        from transformers.models.qwen2_vl.image_processing_qwen2_vl import (
+            Qwen2VLImageProcessor,
+        )
+        from transformers.models.qwen3_vl.processing_qwen3_vl import Qwen3VLProcessor
+
+        from sglang.srt.multimodal.serving_preprocessing import (
+            resolve_hf_image_token_counts,
+        )
         from sglang.srt.multimodal.token_space_mm_process.serving_processor import (
             TokenSpaceSGLangProcessor,
         )
 
-        class FakeProcessor:
-            image_processor = SimpleNamespace(patch_size=16, merge_size=2)
-
-            @staticmethod
-            def _get_num_multimodal_tokens(image_sizes=None, **kwargs):
-                min_pixels = kwargs.get("min_pixels", 65536)
-                counts = [
-                    max(h * w, min_pixels) // (16 * 16 * 4) for h, w in image_sizes
-                ]
-                return SimpleNamespace(num_image_tokens=counts)
-
-        image = SimpleNamespace(height=96, width=96)
-        for image_config, expected in (
-            ({"size": {"shortest_edge": 262144, "longest_edge": 1638400}}, [256]),
-            ({"do_resize": False}, [9]),
+        qwen_img_proc = Qwen2VLImageProcessor(
+            patch_size=16,
+            merge_size=2,
+            size={"shortest_edge": 65536, "longest_edge": 1638400},
+        )
+        qwen_proc = object.__new__(Qwen3VLProcessor)
+        qwen_proc.image_processor = qwen_img_proc
+        for size_wh, image_config, expected in (
+            (
+                (96, 96),
+                {"size": {"shortest_edge": 262144, "longest_edge": 1638400}},
+                [256],
+            ),
+            ((96, 96), {"do_resize": False}, [9]),
+            ((96, 96), {"do_resize": False, "merge_size": 1}, [9]),
+            ((256, 256), {"merge_size": 1}, [64]),
+            ((256, 256), {"merge_size": 4}, [64]),
+            ((300, 300), {"merge_size": 4}, [100]),
         ):
-            with self.subTest(image_config=image_config):
+            with self.subTest(size_wh=size_wh, image_config=image_config):
+                image = Image.new("RGB", size_wh)
+                grid = qwen_img_proc(
+                    images=[image], return_tensors="pt", **image_config
+                )["image_grid_thw"][0].tolist()
+                self.assertEqual([grid[0] * grid[1] * grid[2] // 4], expected)
                 proc = self._make_processor({"image": image_config})
-                proc._processor = FakeProcessor()
+                proc._processor = qwen_proc
+                proc.hf_config = SimpleNamespace(
+                    vision_config=SimpleNamespace(spatial_merge_size=2)
+                )
                 self.assertEqual(proc.resolve_image_token_counts([image]), expected)
                 ts_proc = object.__new__(TokenSpaceSGLangProcessor)
                 ts_proc._core = SimpleNamespace(
-                    _processor=FakeProcessor(),
-                    strategy=SimpleNamespace(image_config=image_config),
+                    _processor=qwen_proc,
+                    strategy=SimpleNamespace(
+                        image_config=image_config,
+                        mm_token_expansion_params={"spatial_merge_size": 2},
+                    ),
                 )
                 self.assertEqual(ts_proc.resolve_image_token_counts([image]), expected)
+
+        saved_defaults = dict(Gemma4ProcessorKwargs._defaults.get("images_kwargs", {}))
+        try:
+            gemma_img = Image.new("RGB", (256, 256))
+            g1 = object.__new__(Gemma4Processor)
+            g1.image_processor = Gemma4ImageProcessor()
+            g2 = object.__new__(Gemma4Processor)
+            g2.image_processor = Gemma4ImageProcessor()
+            g3 = object.__new__(Gemma4Processor)
+            g3.image_processor = Gemma4ImageProcessor()
+            self.assertEqual(resolve_hf_image_token_counts(g1, [gemma_img], {}), [256])
+            self.assertEqual(
+                resolve_hf_image_token_counts(g2, [gemma_img], {"max_soft_tokens": 70}),
+                [64],
+            )
+            self.assertEqual(resolve_hf_image_token_counts(g3, [gemma_img], {}), [256])
+            self.assertEqual(
+                Gemma4ProcessorKwargs._defaults.get("images_kwargs", {}),
+                saved_defaults,
+            )
+        finally:
+            Gemma4ProcessorKwargs._defaults["images_kwargs"] = saved_defaults
 
 
 class TestMultimodalFeatureTransportRuntime(CustomTestCase):
