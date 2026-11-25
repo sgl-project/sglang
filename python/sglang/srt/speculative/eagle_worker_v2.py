@@ -934,6 +934,17 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 spec_info.hidden_states = hidden_states
                 topk1_sink = None
                 if use_topk1_sink:
+                    # The forward reads this step's slots in place (no eager input copy):
+                    # give them a unit stride. At one row the permuted per-step view keeps
+                    # the steps stride on its size-1 dim (contiguous to torch, not to a
+                    # kernel that checks the stride); the value is unchanged.
+                    step_loc = forward_batch.out_cache_loc
+                    if step_loc.dim() == 1 and step_loc.stride(0) != 1:
+                        forward_batch.out_cache_loc = (
+                            step_loc.as_strided((1,), (1,))
+                            if step_loc.numel() == 1
+                            else step_loc.clone(memory_format=torch.contiguous_format)
+                        )
                     topk1_sink = DraftTopk1Sink(
                         topk_p=torch.empty(
                             (topk_index.shape[0], 1),
