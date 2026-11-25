@@ -1496,7 +1496,9 @@ class FlashInferAttnBackend(AttentionBackend):
                 prefill_wrappers = self._create_prefill_wrappers(bs, use_custom_mask)
                 self.prefill_cuda_graph_metadata[bs] = prefill_wrappers
             self.forward_metadata = PrefillMetadata(
-                prefill_wrappers, forward_mode.is_dllm_extend(), False
+                prefill_wrappers,
+                forward_mode.is_dllm_extend() and not self.use_paged,
+                False,
             )
         elif forward_mode.is_draft_extend_v2():
             # Draft-extend: causal paged prefill over the full sequence (no mask).
