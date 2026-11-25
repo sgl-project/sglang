@@ -4258,6 +4258,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "sglang-kv-events"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "pyo3",
+ "thiserror 2.0.19",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "zeromq",
+]
+
+[[package]]
 name = "sglang-mm"
 version = "0.1.0"
 dependencies = [
