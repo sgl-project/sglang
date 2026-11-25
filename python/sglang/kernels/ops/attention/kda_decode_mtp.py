@@ -515,8 +515,10 @@ def kda_decode_mtp_kernel(
                             if cutlass.const_expr(CACHE_RING):
                                 for i in range(VEC_SIZE):
                                     k_idx = i * WARP_SIZE + in_warp_tid
+                                    # Ring element type: the SSM dtype
+                                    # (FP32 by default) or BF16.
                                     ring_rawk[ring_slot, i_hv, i_t, k_idx] = (
-                                        cutlass.BFloat16(r_k[i])
+                                        ring_rawk.element_type(r_k[i])
                                     )
                             sum_k = 0.0
                             for i in range(VEC_SIZE):
@@ -669,7 +671,9 @@ def kda_decode_mtp_kernel(
                         cutlass.Float32(1.0) + cute.math.exp(-gate_raw, fastmath=True)
                     )
                 if cutlass.const_expr(CACHE_RING):
-                    ring_rawv[ring_slot, i_hv, _t, _v_idx] = cutlass.BFloat16(_vconv)
+                    ring_rawv[ring_slot, i_hv, _t, _v_idx] = ring_rawv.element_type(
+                        _vconv
+                    )
                 for _w in cutlass.range_constexpr(KERNEL_WIDTH - 1):
                     intermediate_conv_v[scratch_row, _t, head_off + _v_idx, _w] = (
                         cutlass.BFloat16(_win[_t + 1 + _w])
@@ -1192,14 +1196,17 @@ def fused_kda_decode_mtp_dspark(
                 f"expected ReplaySSM ring layouts [slots, H={H}, L>={1 + num_spec}, "
                 f"{TILE_K}] / [slots, H, L]"
             )
+        # rawv/rawk follow the SSM state dtype (MambaPool): fp32 by default,
+        # bf16 under --mamba-ssm-dtype bfloat16. The store casts in-kernel.
         if (
-            replayssm_rawv.dtype != torch.bfloat16
-            or replayssm_rawk.dtype != torch.bfloat16
+            replayssm_rawv.dtype not in (torch.float32, torch.bfloat16)
+            or replayssm_rawk.dtype != replayssm_rawv.dtype
             or replayssm_g.dtype != torch.float32
             or replayssm_beta.dtype != torch.float32
         ):
             raise ValueError(
-                "expected ReplaySSM ring dtypes rawv/rawk=bf16, g/beta=fp32"
+                "expected matching fp32/bf16 ReplaySSM rawv/rawk rings and "
+                "fp32 g/beta rings"
             )
         if intermediate_ssm is None:
             # Dead-branch placeholder: CACHE_RING skips every ht snapshot

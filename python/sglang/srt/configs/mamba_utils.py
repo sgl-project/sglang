@@ -128,20 +128,22 @@ class BaseLinearStateParams(ABC):
         """ReplaySSM spec-verify scratch bytes across all layers.
 
         GDN keeps compact d/k/g plus low parts for the activation-dtype d/k
-        rings. KDA keeps its raw-input fold window and d/k rings.
+        rings. KDA keeps its raw-input fold window and d/k rings, all in the
+        SSM state dtype (MambaPool), independent of the conv dtype.
         """
         hv, v_dim, k_dim = self.shape.temporal
         h_k = self.shape.num_k_heads_per_tp
         conv_b = self.dtype.conv.itemsize
         fp32_b = 4
         if self.is_kda:
+            ssm_b = self.dtype.temporal.itemsize
             per_layer = (
-                hv * record_len * v_dim * conv_b  # rawv
-                + h_k * record_len * k_dim * conv_b  # rawk
+                hv * record_len * v_dim * ssm_b  # rawv
+                + h_k * record_len * k_dim * ssm_b  # rawk
                 + hv * record_len * fp32_b  # beta
                 + hv * record_len * k_dim * fp32_b  # vector g
-                + hv * record_len * v_dim * conv_b  # d
-                + h_k * record_len * k_dim * conv_b  # k
+                + hv * record_len * v_dim * ssm_b  # d
+                + h_k * record_len * k_dim * ssm_b  # k
             )
         else:
             per_layer = (

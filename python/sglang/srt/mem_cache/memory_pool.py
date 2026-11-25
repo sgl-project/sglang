@@ -812,9 +812,15 @@ class MambaPool:
                 num_slots = (
                     spec_state_size + 1 if self.replayssm_request_ring else size + 1
                 )
-                # Decode records follow the SSM dtype. Spec-verify compact d/k
-                # records follow the activation dtype; g stays fp32.
-                ring_dtype = conv_dtype if enable_linear_replayssm_spec else ssm_dtype
+                # Decode records and every KDA record follow the SSM dtype
+                # (--mamba-ssm-dtype); the conv state keeps its own dtype. GDN
+                # spec-verify compact d/k records follow the activation dtype.
+                # g stays fp32.
+                ring_dtype = (
+                    conv_dtype
+                    if enable_linear_replayssm_spec and not cache_params.is_kda
+                    else ssm_dtype
+                )
                 # Fold-every-commit: one verify window, no chunked (d, k)
                 # records. KDA is the exception on both counts: its window
                 # stays L-sized (the fused verify ring-write drops
@@ -875,12 +881,12 @@ class MambaPool:
                             )
                     replayssm_rawv = torch.zeros(
                         size=(num_mamba_layers, num_slots, hv, record_len, v_dim),
-                        dtype=conv_dtype,
+                        dtype=ssm_dtype,
                         device=device,
                     )
                     replayssm_rawk = torch.zeros(
                         size=(num_mamba_layers, num_slots, h_k, record_len, k_dim),
-                        dtype=conv_dtype,
+                        dtype=ssm_dtype,
                         device=device,
                     )
                     replayssm_beta = torch.zeros(
@@ -1054,7 +1060,10 @@ class MambaPool:
                 logger.info(
                     f"GDN ReplaySSM ring buffers allocated "
                     f"(record_len={record_len}, fold={self.replayssm_spec_fold}, "
-                    f"slots={num_slots}, request_ring={self.replayssm_request_ring}): "
+                    f"slots={num_slots}, request_ring={self.replayssm_request_ring}, "
+                    f"record_dtype={ring_dtype}, "
+                    f"raw_dtype={replayssm_rawv.dtype if replayssm_rawv is not None else None}, "
+                    f"conv_dtype={conv_dtype}, ssm_dtype={ssm_dtype}): "
                     f"d={get_tensor_size_bytes(replayssm_d) / GB if replayssm_d is not None else 0.0:.3f}GB, "
                     f"k={get_tensor_size_bytes(replayssm_k) / GB if replayssm_k is not None else 0.0:.3f}GB, "
                     f"g={get_tensor_size_bytes(replayssm_g) / GB:.3f}GB "

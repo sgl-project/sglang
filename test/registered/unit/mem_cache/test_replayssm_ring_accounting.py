@@ -29,8 +29,9 @@ from sglang.test.test_utils import CustomTestCase
 register_cpu_ci(est_time=12, suite="base-a-test-cpu")
 
 # temporal = (hv=4, v_dim=8, k_dim=8), num_k_heads_per_tp = 4, record_len = 8,
-# 2 layers. conv bf16 (2B), fp32 gate/beta (4B). Ring tensors (per slot, per
-# layer):
+# 2 layers. GDN records follow the conv dtype (bf16, 2B); KDA records follow
+# the SSM dtype (fp32 here, 4B). Gate/beta stay fp32 (4B). Ring tensors (per
+# slot, per layer):
 # GDN stores compact d/k plus scalar g. KDA stores raw v/k, vector g, beta,
 # and its existing d/k rings.
 DTYPE = Mamba2StateDType(conv=torch.bfloat16, temporal=torch.float32)
@@ -38,11 +39,11 @@ RL = 8
 LAYERS = [0, 1]
 
 
-def _kda_params():
+def _kda_params(dtype=DTYPE):
     shape = KimiLinearStateShape.create(
         tp_world_size=1, num_heads=4, head_dim=8, num_k_heads=4, head_k_dim=8
     )
-    return KimiLinearCacheParams(shape=shape, dtype=DTYPE, layers=LAYERS)
+    return KimiLinearCacheParams(shape=shape, dtype=dtype, layers=LAYERS)
 
 
 def _gdn_params(temporal_dtype=torch.float32):
@@ -77,12 +78,18 @@ class TestReplaySSMRingAccounting(CustomTestCase):
         )
 
     def test_kda_fold(self):
-        # rawv 512 + rawk 512 + g(per-K, 4*8*8*4) 1024 + beta 128
-        # + d 512 + k 512 (KDA keeps the chunked rings under spec) = 3200
-        self.assertEqual(
-            _kda_params().replayssm_ring_bytes_per_req(record_len=RL),
-            3200 * len(LAYERS),
-        )
+        # rawv/rawk/d/k (KDA keeps the chunked d/k rings under spec): four
+        # 4*8*8-element rings in the SSM dtype; per-K g (4*8*8*4) 1024 and
+        # beta 128 bytes are fp32 regardless. fp32 SSM: 4*1024 + 1152 = 5248;
+        # bf16 SSM: 4*512 + 1152 = 3200. The conv dtype does not enter.
+        for ssm, expected in [(torch.float32, 5248), (torch.bfloat16, 3200)]:
+            for conv in (torch.float32, torch.bfloat16):
+                with self.subTest(ssm=ssm, conv=conv):
+                    dtype = Mamba2StateDType(conv=conv, temporal=ssm)
+                    self.assertEqual(
+                        _kda_params(dtype).replayssm_ring_bytes_per_req(record_len=RL),
+                        expected * len(LAYERS),
+                    )
 
     def test_kda_host_only_ring_follows_requests(self):
         per_req = _kda_params().replayssm_ring_bytes_per_req(record_len=RL)

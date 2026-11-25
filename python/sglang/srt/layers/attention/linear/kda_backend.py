@@ -1764,7 +1764,8 @@ class KDAAttnBackend(MambaAttnBackendBase):
         """Whether the per-layer ReplaySSM rings fit the fused ring-write.
 
         Layouts follow memory_pool.py's KDA spec rings: rawv [slots, HV, L, V]
-        and rawk [slots, H, L, K] in the activation dtype, g [slots, HV, L, K]
+        and rawk [slots, H, L, K] in the SSM state dtype (fp32 by default, or
+        the activation dtype under --mamba-ssm-dtype bfloat16), g [slots, HV, L, K]
         fp32 (per-K KDA gate), beta [slots, HV, L] fp32. The kernel uses
         stride(0) as the slot pitch and assumes packed inner dims; anything
         else falls back to the unfused path, which handles it.
@@ -1791,8 +1792,8 @@ class KDAAttnBackend(MambaAttnBackendBase):
         ):
             return False
         if (
-            replayssm_rawv.dtype != mixed_qkv.dtype
-            or replayssm_rawk.dtype != mixed_qkv.dtype
+            replayssm_rawv.dtype not in (torch.float32, mixed_qkv.dtype)
+            or replayssm_rawk.dtype != replayssm_rawv.dtype
             or replayssm_g.dtype != torch.float32
             or replayssm_beta.dtype != torch.float32
         ):
