@@ -9,7 +9,7 @@ keeps raw FP8 unless it is itself a DSA model.
 
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import PropertyMock, patch
 
 import torch
 
@@ -50,7 +50,10 @@ def _resolve(**kwargs):
 
 class TestNvfp4DsMlaDtype(CustomTestCase):
     def test_target_resolves_to_e4m3_not_the_fp4_recipe(self):
-        self.assertEqual(_resolve(), ("nvfp4_ds_mla", torch.float8_e4m3fn))
+        self.assertEqual(
+            _resolve(model_config=SimpleNamespace(hf_config=SimpleNamespace(dsa=True))),
+            ("nvfp4_ds_mla", torch.float8_e4m3fn),
+        )
         # The FP4 pool branches key off this registry; nvfp4_ds_mla must miss it.
         self.assertIsNone(resolve_kv_cache_quant("nvfp4_ds_mla"))
         self.assertTrue(kv_cache_dtype.is_fp8_family_kv_cache_dtype("nvfp4_ds_mla"))
@@ -72,9 +75,19 @@ class TestNvfp4DsMlaDtype(CustomTestCase):
                     (expected, torch.float8_e4m3fn),
                 )
 
+    def test_non_dsa_target_rejected(self):
+        """Only a DSA MLA pool stores the records; a non-DSA target must fail at
+        startup rather than run a plain FP8 cache under the nvfp4_ds_mla label."""
+        non_dsa = SimpleNamespace(hf_config=SimpleNamespace(dsa=False))
+        for model_config in (non_dsa, None):
+            with self.subTest(model_config=model_config):
+                with self.assertRaisesRegex(ValueError, "requires a DSA model"):
+                    _resolve(model_config=model_config)
+
 
 class TestNvfp4DsMlaRowWidth(CustomTestCase):
-    """calculate_mla_kv_cache_dim sizes the pool from the local role only."""
+    """calculate_mla_kv_cache_dim sizes the pool from the local role and the
+    runner's own KV label."""
 
     @staticmethod
     def _dim(*, kv_dtype, mode, prefill, decode):
@@ -89,10 +102,6 @@ class TestNvfp4DsMlaRowWidth(CustomTestCase):
         with (
             patch.object(kv_cache_configurator, "is_deepseek_dsa", return_value=True),
             patch("sglang.srt.configs.model_config.is_deepseek_dsa", return_value=True),
-            patch(
-                "sglang.srt.runtime_context.get_model",
-                return_value=SimpleNamespace(kv_cache_dtype=kv_dtype),
-            ),
             patch.object(kv_cache_configurator, "get_exec", return_value=exec_),
             patch.object(
                 kv_cache_configurator,
@@ -101,7 +110,9 @@ class TestNvfp4DsMlaRowWidth(CustomTestCase):
             ),
         ):
             return kv_cache_configurator.calculate_mla_kv_cache_dim(
-                model_config=model_config, kv_cache_dtype=torch.float8_e4m3fn
+                model_config=model_config,
+                kv_cache_dtype=torch.float8_e4m3fn,
+                kv_cache_dtype_str=kv_dtype,
             )
 
     def test_local_role_layout(self):
@@ -248,6 +259,94 @@ class TestDcpKvGeometryMismatchMessage(CustomTestCase):
         message = str(ctx.exception)
         self.assertIn("src 352 B/token, nvfp4_ds_mla", message)
         self.assertIn("dst 576 B/token, fp8_e4m3 raw rows", message)
+
+
+class TestNvfp4DsMlaDsaPoolBuild(CustomTestCase):
+    """The DSA pool build passes the row width and the NVFP4 flag from the same
+    runner label, so a DSA draft labelled fp8_e4m3 (an explicit
+    --speculative-draft-kv-cache-dtype under an nvfp4_ds_mla target) gets raw
+    FP8 rows and no NVFP4 flag."""
+
+    @staticmethod
+    def _build(*, label, is_draft_worker):
+        built = {}
+
+        class _RecordingPool:
+            def __init__(self, size, **kwargs):
+                built.update(kwargs)
+
+        configurator = kv_cache_configurator.KVCacheConfigurator.__new__(
+            kv_cache_configurator.KVCacheConfigurator
+        )
+        configurator.is_draft_worker = is_draft_worker
+        configurator.kv_cache_dtype = torch.float8_e4m3fn
+        configurator.kv_cache_dtype_str = label
+        configurator.kv_shard_rank = None
+        configurator.device = "cpu"
+        configurator.model_config = SimpleNamespace(
+            hf_config=SimpleNamespace(), kv_lora_rank=512, qk_rope_head_dim=64
+        )
+        configurator.layer_info = SimpleNamespace(
+            start_layer=0, end_layer=1, num_effective_layers=1
+        )
+        exec_ = SimpleNamespace(
+            kernel=SimpleNamespace(
+                dsa_prefill_backend="prims_ts",
+                dsa_decode_backend="prims_ts",
+                enable_fp4_indexer=False,
+            ),
+            features=SimpleNamespace(enable_memory_saver=False),
+        )
+        kcc = kv_cache_configurator
+        with (
+            patch.object(
+                kcc.KVCacheConfigurator,
+                "loc_space_scale",
+                new_callable=PropertyMock,
+                return_value=1,
+            ),
+            patch.object(
+                kcc.KVCacheConfigurator,
+                "pool_page_size",
+                new_callable=PropertyMock,
+                return_value=64,
+            ),
+            patch(
+                "sglang.srt.layers.cp.utils.get_glm_dsa_cp_layer_shard_info",
+                return_value=(None, None),
+            ),
+            patch.object(
+                kcc, "get_memory", return_value=SimpleNamespace(enable_hisparse=False)
+            ),
+            patch.object(kcc, "get_exec", return_value=exec_),
+            patch.object(
+                kcc,
+                "get_disagg",
+                return_value=SimpleNamespace(disaggregation_mode="null"),
+            ),
+            patch.object(kcc, "is_deepseek_dsa", return_value=True),
+            patch("sglang.srt.configs.model_config.is_deepseek_dsa", return_value=True),
+            patch.object(kcc, "_should_elide_dsa_index_k", return_value=False),
+            patch.object(kcc, "get_dsa_index_head_dim", return_value=128),
+            patch.object(kcc, "get_dsa_index_kpool", return_value=1),
+            patch.object(kcc, "get_dsa_index_kpool_compress", return_value=1),
+            patch.object(kcc, "max_speculative_num_draft_tokens", return_value=0),
+            patch.object(kcc, "is_kimi_k31", return_value=True),
+        ):
+            configurator._build_dsa_kv_pool(
+                max_total_num_tokens=64,
+                max_running_requests=8,
+                dsa_pool_class=_RecordingPool,
+            )
+        return built
+
+    def test_draft_label_sets_rows_and_flag_together(self):
+        draft = self._build(label="fp8_e4m3", is_draft_worker=True)
+        self.assertEqual(draft["kv_cache_dim"], 576)
+        self.assertNotIn("nvfp4_ds_mla", draft)
+        target = self._build(label="nvfp4_ds_mla", is_draft_worker=False)
+        self.assertEqual(target["kv_cache_dim"], 352)
+        self.assertTrue(target["nvfp4_ds_mla"])
 
 
 if __name__ == "__main__":

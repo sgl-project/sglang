@@ -138,7 +138,9 @@ class TestMlaKvCacheDim(CustomTestCase):
 
     def _dim(self, dtype):
         return calculate_mla_kv_cache_dim(
-            model_config=self.model_config, kv_cache_dtype=dtype
+            model_config=self.model_config,
+            kv_cache_dtype=dtype,
+            kv_cache_dtype_str=None,
         )
 
     def test_packed_row_width_follows_the_dtype(self):
