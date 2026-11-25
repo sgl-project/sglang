@@ -978,6 +978,7 @@ def extend_attention_fwd(
     identity_kv_indices: bool = False,
     bf16_dot: bool = False,
     block_boundaries=None,
+    dflash_block_dp: bool = False,
 ):
     """
     q_extend, k_extend, v_extend, o_extend: contiguous tensors
@@ -997,6 +998,8 @@ def extend_attention_fwd(
     prefix or zero-prefix kernel). No effect on a BF16 cache.
     ``block_boundaries``: [num_seqs, 2] int32, absolute (state end, question end),
     (-1, -1) = causal; ignored with a custom mask or ``is_causal=False``.
+    ``dflash_block_dp``: attention DP, where a rank holds all 8 KV heads of a DFlash
+    draft: its block runs on the split-KV kernel too.
     """
     Lq, Lk, Lv = (
         q_extend.shape[-1],
@@ -1017,7 +1020,9 @@ def extend_attention_fwd(
         (_is_gfx95 or _is_gfx1250)
         and 1 <= batch_size <= 64
         and Lq == Lk == Lv == 128
-        and k_extend.shape[1] in (1, 2)
+        and (
+            k_extend.shape[1] in (1, 2) or (dflash_block_dp and k_extend.shape[1] == 8)
+        )
         and head_num == 8 * k_extend.shape[1]
         and max_len_extend == 8
         and q_extend.shape[0] == batch_size * 8
@@ -1062,7 +1067,9 @@ def extend_attention_fwd(
             kscale=k_scale,
             vscale=v_scale,
             softmax_scale=sm_scale,
-            splits=8 if k_extend.shape[1] == 2 or wide else 16,
+            # per (request, KV head): 16 at 1 KV head; 8 from 2, where a DP rank's 8 KV heads launch what a TP4
+            # rank does with four times the requests
+            splits=8 if k_extend.shape[1] >= 2 or wide else 16,
             pv_bf16=True,
             out=o_extend,
             window_left=sliding_window_size,

@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Dict, Optional
 import torch
 
 from sglang.kernels.ops.attention.mla_window_indices import mla_window_sparse_indices
-from sglang.srt.runtime_context import get_exec
+from sglang.srt.runtime_context import get_exec, get_parallel
 from sglang.srt.utils import is_gfx95_supported
 from sglang.srt.utils.aiter import use_aiter
 
@@ -35,6 +35,8 @@ def init_draft_backend(backend: TritonAttnBackend, model_runner: ModelRunner) ->
     # DFLASH and DSPARK drafts never run forward_decode, so they skip decode partials;
     # under DCP those hold all heads, ~14.5 GiB a rank for K3.1's MLA5 draft.
     backend.runs_decode = not algorithm.is_dflash_family()
+    # Attention DP: the rank holds all the draft's KV heads; its DFlash block keeps the split-KV kernel.
+    backend.draft_block_dp = algorithm.is_dflash() and get_parallel().attn_dp_enabled
     # The monokernel's DFLASH MLA draft verifies on its own tuning of the
     # grouped-head kernel (a sliding window, two heads a tile); nothing else does.
     if (

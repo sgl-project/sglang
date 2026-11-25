@@ -2628,6 +2628,11 @@ class Envs:
     # ===================================================================
     # Muse Spark Hopper (SM90) kernels; off: the stock paths.
     SGLANG_MUSE_SPARK_HOPPER_KERNELS = EnvBool(True)
+    # Attention-DP rank (attention TP1): the decode / verify QKV + gate projection [18432, 8192] on its FP8 weight
+    # copy (the FP8 small-M GEMM, as the TP4 QKV), and the O projection [8192, 8192] on the BF16 row-major small-M
+    # GEMM. Off: hipBLASLt / aiter on the BF16 weights.
+    SGLANG_ROCM_MUSE_DP_QKV_FP8 = EnvBool(False)
+    SGLANG_ROCM_MUSE_DP_O_ROWMAJOR = EnvBool(False)
     # FP8 Q (per-tensor dynamic scale) for full-layer extend of >= 256 tokens.
     SGLANG_ROCM_MUSE_EXTEND_FP8_Q = EnvBool(True)
     # Target verify full layers on FP8 Q / K MFMA and FP8 P (the prefill FP8 path's numerics); =0 keeps exact BF16.
