@@ -628,6 +628,7 @@ class TestTailBreakCaptureGate(CustomTestCase):
                         context=lambda batch: nullcontext(),
                         **passed,
                     )
+                    tail_layers._last_run_replayed = outputs is not None
                     return None if outputs is None else (outputs[0], None, [])
 
                 eager_out = (torch.zeros(3, 1), None, [])
@@ -637,6 +638,7 @@ class TestTailBreakCaptureGate(CustomTestCase):
                     run=run,
                     _run_layers_eagerly=Mock(return_value=eager_out),
                     _log_uncaptured_break=Mock(),
+                    _last_run_replayed=False,
                     _write_bridge=Mock(),
                 )
                 backend = SimpleNamespace(
@@ -668,6 +670,7 @@ class TestTailBreakCaptureGate(CustomTestCase):
                     capture.assert_not_called()
                     self.assertIs(outputs[0], eager_out[0])
                     tail_layers._log_uncaptured_break.assert_called_once_with(3)
+                    self.assertIs(batch.tail_cuda_graph_replayed, False)
 
 
 class TestDecoderReplayTailBridge(CustomTestCase):
