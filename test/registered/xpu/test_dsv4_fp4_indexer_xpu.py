@@ -249,6 +249,31 @@ def test_xpu_candidate_prefill_and_decode(monkeypatch):
         assert sorted(out[1].cpu().tolist()) == [-1, 128, 129]
 
 
+def test_xpu_candidate_blocks_ignore_logits_past_length():
+    """The XPU indexer leaves logits past each row's length unset (no masking
+    pass); candidate selection must not pick from them, even when they hold
+    huge values or NaN."""
+    from sglang.kernels.ops.attention.dsv4.candidate_blocks import (
+        select_candidate_block_ids,
+    )
+
+    g = torch.Generator().manual_seed(0)
+    rows, width, block_size, topk_blocks = 6, 77, 8, 3
+    lengths = torch.tensor([[0], [1], [8], [9], [40], [77]])
+    scores = torch.randn(rows, width, generator=g)
+    past = torch.arange(width)[None, :] >= lengths
+    masked = scores.masked_fill(past, -torch.inf)
+    for garbage in (1e30, float("nan")):
+        unset = scores.masked_fill(past, garbage)
+        got = select_candidate_block_ids(
+            unset.to(DEVICE), lengths.to(DEVICE), topk_blocks, block_size
+        )
+        want = select_candidate_block_ids(masked, lengths, topk_blocks, block_size)
+        assert [set(r) - {-1} for r in got.cpu().tolist()] == [
+            set(r) - {-1} for r in want.tolist()
+        ], garbage
+
+
 def test_compute_q_fp4_allocations_accepted_by_kernel():
     from sglang.srt.layers.attention.dsv4.indexer import C4Indexer
 

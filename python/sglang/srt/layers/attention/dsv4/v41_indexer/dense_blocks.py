@@ -291,13 +291,10 @@ class DenseBlocksBackend:
                 None,
                 max_len,
                 clean_logits=False,
+                # Every consumer below reads only positions < chunk_lengths.
+                zero_invalid_logits=False,
             )
             if result is not None:
-                visible = (
-                    torch.arange(max_len, device=q.device)[None, :]
-                    < chunk_lengths[:, None]
-                )
-                scores = scores.masked_fill(~visible, -torch.inf)
                 result[start:end] = select_candidate_block_ids(
                     scores, chunk_lengths[:, None], self.topk_blocks, self.block_size
                 )

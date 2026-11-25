@@ -4237,9 +4237,12 @@ class DeepseekV4AttnBackend(
                     loc=slots,
                     cache_k=layer.indexer.index_keys(latent, freqs),
                 )
-        if pool.get_extra_key_layout(layer.layer_id).is_fp4:
+        extra_layout = pool.get_extra_key_layout(layer.layer_id)
+        if extra_layout.is_fp4 or (_is_xpu and extra_layout is KVLayout.V41_NEW):
             # The fp4 cache stores e2m1 codes: the kernel rotates the tail and
-            # rounds once, with no fake quantization in between.
+            # rounds once, with no fake quantization in between. XPU's V41_NEW
+            # store does RoPE + the FP4 fake quantization + MXFP8 in one Triton
+            # launch instead of _rope_fq4's torch ops plus the store.
             pool.set_extra_key_buffer_fused(
                 layer_id=layer.layer_id, loc=slots, cache_k=latent, freqs_cis=freqs
             )

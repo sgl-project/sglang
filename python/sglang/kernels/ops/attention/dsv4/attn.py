@@ -94,14 +94,32 @@ def fused_store_cache(
     :param freqs_cis: V4.1 layouts only. ``[num_tokens, 32]`` complex or
         ``[num_tokens, 64]`` fp32 (real / imag interleaved); rotates the 64-dim
         RoPE tail in-kernel, so ``input`` must then be the un-rotated latent.
+        On XPU only for ``V41_NEW`` compressed KV: the Triton store then also
+        applies the FP4 fake quantization of ``_rope_fq4(..., compressed_kv=True)``
+        before the MXFP8 store.
     """
     layout = KVLayout.parse(layout)
     if _is_xpu and type == "flashmla":
+        if layout is KVLayout.V41_NEW:
+            # sgl-kernel-xpu stores the block-split V41 only.
+            from sglang.kernels.ops.attention.dsv4.store_v41_triton import (
+                store_cache_v41_triton,
+            )
+
+            store_cache_v41_triton(
+                input,
+                cache,
+                indices,
+                page_size=page_size,
+                layout=layout,
+                freqs=freqs_cis,
+            )
+            return
+        # In-kernel RoPE only serves the fp4 layout, which XPU does not support.
+        assert freqs_cis is None, "in-kernel RoPE is not supported on XPU"
         from sgl_kernel import fused_store_cache_flashmla
 
-        # Byte-exact port of the V4 / V41 FlashMLA stores; in-kernel RoPE only
-        # serves the fp4 layout, which XPU does not support.
-        assert freqs_cis is None, "in-kernel RoPE is not supported on XPU"
+        # Byte-exact port of the V4 / V41 FlashMLA stores.
         fused_store_cache_flashmla(input, cache, indices, page_size, layout.value)
     elif is_hip_runtime() and layout is KVLayout.V4:
         assert freqs_cis is None, "the V4 store receives already-rotated inputs"

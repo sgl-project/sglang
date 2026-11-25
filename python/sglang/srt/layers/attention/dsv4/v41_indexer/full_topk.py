@@ -121,6 +121,8 @@ class FullTopKIndexer:
                 None,
                 max_seq_len,
                 clean_logits=False,
+                # topk_transform* reads only positions < seq_lens_chunk.
+                zero_invalid_logits=False,
             )
             page_out = (
                 out_page_indices[start:end] if out_page_indices is not None else None

@@ -519,9 +519,11 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
         return
 
     enabled = (
-        (get_platform().is_cuda or get_platform().is_hip)
-        # Both PD roles run it on CUDA; ROCm PD decode has not been validated with it.
+        # XPU runs the tail eagerly: DecoderReplayTail captures graphs on CUDA only.
+        (get_platform().is_cuda or get_platform().is_hip or get_platform().is_xpu)
+        # Both PD roles run it on CUDA; ROCm PD decode and XPU PD have not been validated with it.
         and (cfg.disaggregation_mode != "decode" or get_platform().is_cuda)
+        and (cfg.disaggregation_mode == "null" or not get_platform().is_xpu)
         and not (cfg.enable_prefill_cp or cfg.attn_cp_size != 1 or cfg.dcp_size != 1)
         # Returning every hidden state runs every prompt row: nothing to trim.
         and not cfg.enable_return_hidden_states

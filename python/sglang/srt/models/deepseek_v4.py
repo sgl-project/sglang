@@ -339,6 +339,16 @@ DEEPSEEK_V4_STACKED_PARAMS_MAPPING: List[Tuple[str, str, int]] = [
 ]
 
 
+@functools.cache
+def _xpu_attention_takes_native_heads() -> bool:
+    """deepklox's sparse MLA prefill and decode take any TP-local query head count
+    (h_q > 1), so XPU skips the 64-head pad, as vLLM XPU does; sgl-kernel-xpu's own
+    kernels keep the padded shape."""
+    from sgl_kernel.deepklox_flag import use_deepklox_api
+
+    return use_deepklox_api()
+
+
 def _is_fused_mhc_post_pre_enabled_xpu() -> bool:
     if _is_xpu:
         return envs.SGLANG_OPT_FUSE_MHC_POST_PRE.get()
@@ -1315,6 +1325,9 @@ class MqaAttentionBase(nn.Module):
         if self.attn_tp_size == 1 or (
             self.is_dsv41 and getattr(attn_backend, "supports_unpadded_dsv41_q", False)
         ):
+            return self.n_local_heads
+
+        if _is_xpu and _xpu_attention_takes_native_heads():
             return self.n_local_heads
 
         if get_platform().is_sm120:

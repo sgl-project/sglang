@@ -1,9 +1,13 @@
 """The DeepSeek-V4 / V4.1 FlashMLA KV cache paths on XPU.
 
-The stores are sgl-kernel-xpu's ``fused_store_cache_flashmla`` and
-``fused_k_norm_rope_flashmla`` and the V4.1 dequant runs the Triton kernels on
-Triton-XPU; they are checked byte for byte against the pure-torch quantizers the
-CUDA tests use. Also covers the V4.1 query RoPE and the XPU KV layout selection.
+The V4 / V41 stores are sgl-kernel-xpu's ``fused_store_cache_flashmla`` and
+``fused_k_norm_rope_flashmla``; the interleaved V41_NEW store (the layout deepklox
+reads) of already rotated rows or, for compressed KV, of the un-rotated latent with
+RoPE + FP4 fake quantization in the same launch, and the V4.1 dequant run Triton
+kernels on Triton-XPU; they are checked byte for byte against the pure-torch quantizers the
+CUDA tests use. The V41_NEW RMSNorm + RoPE + store is deepklox's fused KV insert
+behind sgl-kernel-xpu's ``fused_k_norm_rope_flashmla`` (``USE_DEEPKLOX=1``). Also
+covers the V4.1 query RoPE and the XPU KV layout selection.
 """
 
 import unittest
@@ -22,6 +26,7 @@ from sglang.kernels.ops.attention.dsv4.norm_rope import (
     fused_q_norm_rope,
 )
 from sglang.srt.environ import envs
+from sglang.srt.layers.attention.dsv4.dsv41_sparse import _rope_fq4
 from sglang.srt.mem_cache import deepseek_v4_memory_pool as pool
 from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_xpu_ci
@@ -42,6 +47,14 @@ STORE_SHAPES = ((64, 9, 333), (2, 40, 37))
 
 def _xpu_available() -> bool:
     return hasattr(torch, "xpu") and torch.xpu.is_available()
+
+
+def _deepklox_enabled() -> bool:
+    try:
+        from sgl_kernel.deepklox_flag import use_deepklox_api
+    except ImportError:
+        return False
+    return use_deepklox_api()
 
 
 def random_rows(n: int, g: torch.Generator) -> torch.Tensor:
@@ -84,6 +97,20 @@ def rope_tail(x: torch.Tensor, freqs: torch.Tensor) -> torch.Tensor:
 def bits(t: torch.Tensor) -> torch.Tensor:
     """bf16 as int16, so that -0.0 compares exactly."""
     return t.contiguous().view(torch.int16)
+
+
+def quantize_v41_new(k: torch.Tensor, page_bytes=None) -> torch.Tensor:
+    """The V41 oracle's bytes in the interleaved V41_NEW arrangement."""
+    page_size = k.shape[1]
+    pages = tq.interleave_pages(tq.quantize_k_cache_v41(k), page_size, 512, 16)
+    assert page_bytes is None or page_bytes == pages.shape[1]
+    return pages
+
+
+def dequantize_v41_new(pages: torch.Tensor, page_size: int) -> torch.Tensor:
+    return tq.dequantize_k_cache_v41(
+        tq.deinterleave_pages(pages, page_size, 512, 16), page_size
+    )
 
 
 @unittest.skipUnless(_xpu_available(), "needs an Intel XPU")
@@ -136,6 +163,64 @@ class TestDSV4KVStoreXPU(CustomTestCase):
 
         self._check_store(KVLayout.V41, reference)
 
+    def test_store_v41_new(self):
+        """The interleaved store puts each token's scales right after its data, the
+        arrangement deepklox reads; same bytes as the V41 oracle, re-arranged."""
+
+        def reference(x, locs, page_size, num_pages, page_bytes):
+            full = torch.zeros(num_pages * page_size, 512, device=DEVICE, dtype=x.dtype)
+            full[locs.long()] = x
+            return quantize_v41_new(
+                full.view(num_pages, page_size, 512), page_bytes=page_bytes
+            )
+
+        self._check_store(KVLayout.V41_NEW, reference)
+
+    def test_store_v41_new_rope_fake_quant(self):
+        """Compressed KV with freqs: the one Triton launch (RoPE + FP4 fake quant +
+        MXFP8 store) writes the bytes of _rope_fq4(compressed_kv=True) + the store."""
+        g = torch.Generator(device=DEVICE).manual_seed(7)
+        layout = KVLayout.V41_NEW
+        for page_size, num_pages, n in STORE_SHAPES:
+            with self.subTest(page_size=page_size):
+                # Post-RMSNorm magnitudes; no subnormals (the reference and the
+                # kernel may flush those differently).
+                x = (torch.randn(n, 512, generator=g, device=DEVICE) * 2).to(
+                    torch.bfloat16
+                )
+                x[0, :16] = 0
+                x[1, 16:32] = -0.0
+                freqs = random_freqs(n, g)
+                locs = torch.randperm(
+                    num_pages * page_size, generator=g, device=DEVICE
+                )[:n].to(torch.int32)
+                locs[3] = -1
+                ref = torch.zeros(
+                    num_pages,
+                    layout.page_bytes(page_size),
+                    dtype=torch.uint8,
+                    device=DEVICE,
+                )
+                got = torch.zeros_like(ref)
+                fused_store_cache(
+                    _rope_fq4(x, freqs, 64, compressed_kv=True),
+                    ref,
+                    locs,
+                    page_size=page_size,
+                    type="flashmla",
+                    layout=layout,
+                )
+                fused_store_cache(
+                    x,
+                    got,
+                    locs,
+                    page_size=page_size,
+                    type="flashmla",
+                    layout=layout,
+                    freqs_cis=freqs,
+                )
+                self.assertTrue(torch.equal(got, ref))
+
     def test_store_v4(self):
         def reference(x, locs, page_size, num_pages, page_bytes):
             ref = torch.zeros(num_pages, page_bytes, dtype=torch.uint8, device=DEVICE)
@@ -149,8 +234,11 @@ class TestDSV4KVStoreXPU(CustomTestCase):
     def test_store_rejects_unsupported_layouts(self):
         x = torch.zeros(1, 512, dtype=torch.bfloat16, device=DEVICE)
         locs = torch.zeros(1, dtype=torch.int32, device=DEVICE)
-        for layout in (KVLayout.V41_FP4, KVLayout.V41_NEW):
-            with self.subTest(layout=layout.name), self.assertRaises(RuntimeError):
+        for layout in (KVLayout.V41_FP4, KVLayout.V41_FP4_NEW):
+            with (
+                self.subTest(layout=layout.name),
+                self.assertRaises((RuntimeError, AssertionError)),
+            ):
                 cache = torch.zeros(
                     1, layout.page_bytes(64), dtype=torch.uint8, device=DEVICE
                 )
@@ -163,6 +251,7 @@ class TestDSV4KVStoreXPU(CustomTestCase):
 class TestDSV41KVDequantXPU(CustomTestCase):
     CASES = {
         KVLayout.V41: (tq.quantize_k_cache_v41, tq.dequantize_k_cache_v41),
+        KVLayout.V41_NEW: (quantize_v41_new, dequantize_v41_new),
         KVLayout.V41_FP4: (
             tq.quantize_k_cache_v41_fp4,
             tq.dequantize_k_cache_v41_fp4,
@@ -285,12 +374,54 @@ class TestDSV41NormRopeXPU(CustomTestCase):
                     got.float(), ref.float(), rtol=0.13, atol=0.06
                 )
 
+    @unittest.skipUnless(_deepklox_enabled(), "V41_NEW needs USE_DEEPKLOX=1")
+    def test_k_norm_rope_store_v41_new_matches_v41(self):
+        """The V41_NEW path (RMSNorm, then deepklox's fused RoPE + MXFP8 + insert)
+        writes the bytes of sgl-kernel-xpu's fused V41 kernel, re-arranged per
+        token. deepklox clamps the scale as ``max(amax, 1e-4) / 448`` rather than
+        ``max(amax / 448, 1e-4)``; the two differ only for 32-value blocks with
+        amax < 0.0448 (none in these rows), and both decode consistently."""
+        g = torch.Generator(device=DEVICE).manual_seed(6)
+        page_size, num_pages, n = 256, 20, 4097
+        freqs = random_freqs(1024, g)
+        pos = torch.randint(0, 1024, (n,), generator=g, device=DEVICE)
+        locs = torch.randperm(num_pages * page_size, generator=g, device=DEVICE)[:n].to(
+            torch.int32
+        )
+        locs[7] = -1
+        x = (torch.randn(n, 512, generator=g, device=DEVICE) * 3).to(torch.bfloat16)
+        w = (torch.randn(512, generator=g, device=DEVICE) * 0.3 + 1).to(torch.bfloat16)
+        caches = {}
+        for layout in (KVLayout.V41, KVLayout.V41_NEW):
+            caches[layout] = torch.zeros(
+                num_pages,
+                layout.page_bytes(page_size),
+                dtype=torch.uint8,
+                device=DEVICE,
+            )
+            fused_k_norm_rope_flashmla(
+                x, w, 1e-6, freqs, pos, locs, caches[layout], page_size, layout=layout
+            )
+        split = tq.deinterleave_pages(caches[KVLayout.V41_NEW], page_size, 512, 16)
+        block = caches[KVLayout.V41][:, : page_size * 528]
+        # fp32 RMSNorm summation order may move a value on a rounding boundary by
+        # one code.
+        self.assertGreater((split == block).float().mean().item(), 0.999)
+        valid = locs[locs >= 0]
+        got = dequantize_k_cache_paged_dsv4(
+            caches[KVLayout.V41_NEW], valid, page_size, layout=KVLayout.V41_NEW
+        )
+        ref = dequantize_k_cache_paged_dsv4(
+            caches[KVLayout.V41], valid, page_size, layout=KVLayout.V41
+        )
+        torch.testing.assert_close(got.float(), ref.float(), rtol=0.13, atol=0.06)
+
     def test_k_norm_rope_rejects_unsupported_layouts(self):
         g = torch.Generator(device=DEVICE).manual_seed(4)
         x = torch.zeros(1, 512, dtype=torch.bfloat16, device=DEVICE)
         pos = torch.zeros(1, dtype=torch.int64, device=DEVICE)
         locs = torch.zeros(1, dtype=torch.int32, device=DEVICE)
-        for layout in (KVLayout.V41_FP4, KVLayout.V41_NEW):
+        for layout in (KVLayout.V41_FP4, KVLayout.V41_FP4_NEW):
             with self.subTest(layout=layout.name), self.assertRaises(AssertionError):
                 cache = torch.zeros(
                     1, layout.page_bytes(64), dtype=torch.uint8, device=DEVICE
@@ -334,25 +465,36 @@ class TestDSV41NormRopeXPU(CustomTestCase):
 
 
 class TestDSV4KVLayoutSelectionXPU(CustomTestCase):
-    def _select(self, mode, option="auto"):
+    def _select(self, mode, option="auto", deepklox=True):
         exec_ = SimpleNamespace(kernel=SimpleNamespace(dsv4_attn_backend="flashmla"))
         with (
             mock.patch.object(pool, "_is_xpu", True),
             mock.patch.object(pool, "get_exec", return_value=exec_),
+            mock.patch.object(pool, "_xpu_uses_deepklox", return_value=deepklox),
             envs.SGLANG_DSV4_KV_LAYOUT.override(mode),
             envs.SGLANG_DSV4_COMPRESSED_KV_LAYOUT.override(option),
         ):
             return pool.select_dsv4_kv_layout()
 
     def test_select(self):
+        """deepklox's sparse MLA decode reads the interleaved V4.1 layout only, so the
+        block-split v41 would decode garbage silently and must be rejected."""
         self.assertEqual(self._select("auto"), (KVLayout.V4, None))
         self.assertEqual(self._select("v4"), (KVLayout.V4, None))
-        self.assertEqual(self._select("v41"), (KVLayout.V41, "fp8"))
-        self.assertEqual(self._select("v41", "fp8"), (KVLayout.V41, "fp8"))
-        with self.assertRaises(AssertionError):
-            self._select("v41", "fp4")
-        with self.assertRaises(AssertionError):
-            self._select("v41_new")
+        self.assertEqual(self._select("v41_new"), (KVLayout.V41_NEW, "fp8"))
+        self.assertEqual(self._select("v41_new", "fp8"), (KVLayout.V41_NEW, "fp8"))
+        self.assertEqual(self._select("v4", deepklox=False), (KVLayout.V4, None))
+        for mode, option, deepklox in (
+            ("v41", "auto", True),
+            ("v41_new", "fp4", True),
+            # sgl-kernel-xpu's own decode reads 584 B V4 only.
+            ("v41_new", "auto", False),
+        ):
+            with (
+                self.subTest(mode=mode, option=option, deepklox=deepklox),
+                self.assertRaises(AssertionError),
+            ):
+                self._select(mode, option, deepklox=deepklox)
 
     def _make_pool(self, ratios, kv_source_layers, kv_layout):
         page_size = 256
@@ -387,12 +529,13 @@ class TestDSV4KVLayoutSelectionXPU(CustomTestCase):
     @unittest.skipUnless(_xpu_available(), "needs an Intel XPU")
     def test_c4_c128_pool_rejects_v41(self):
         """The XPU C4 / C128 compressor writes V4 only, so such a pool rejects V4.1
-        up front; the ratio 1 / 2 caches of DSV4.1 pair V41 with V41."""
+        up front; the ratio 1 / 2 caches of DSV4.1 follow the interleaved main
+        cache, as deepklox reads extra_k_cache in the same arrangement."""
         with self.assertRaises(ValueError):
-            self._make_pool([0, 4, 128], [], KVLayout.V41)
-        dsv41 = self._make_pool([0, 0, 2, 1, 1], [2, 3], KVLayout.V41)
+            self._make_pool([0, 4, 128], [], KVLayout.V41_NEW)
+        dsv41 = self._make_pool([0, 0, 2, 1, 1], [2, 3], KVLayout.V41_NEW)
         for ratio in (1, 2):
-            self.assertIs(dsv41.kv_pools[ratio].kv_layout, KVLayout.V41)
+            self.assertIs(dsv41.kv_pools[ratio].kv_layout, KVLayout.V41_NEW)
 
 
 if __name__ == "__main__":

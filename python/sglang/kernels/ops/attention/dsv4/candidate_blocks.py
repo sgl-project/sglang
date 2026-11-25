@@ -200,15 +200,17 @@ def _xpu_candidate_block_scores(
     blocks = tl.program_id(1) * TILE + tl.arange(0, TILE)
     offsets = tl.arange(0, BLOCK_ELEMENTS)
     positions = blocks[:, None] * BLOCK_SIZE + offsets[None, :]
+    length = tl.load(LENGTHS + row)
+    # Logits at positions >= length are never read: callers may leave them unset.
     scores = tl.load(
         LOGITS + row * SCORE_ROW_STRIDE + positions * SCORE_COL_STRIDE,
         (blocks[:, None] < NUM_BLOCKS)
         & (offsets[None, :] < BLOCK_SIZE)
-        & (positions < WIDTH),
+        & (positions < WIDTH)
+        & (positions < length),
         -float("inf"),
     ).to(tl.float32)
     maxima = tl.max(scores, axis=1)
-    length = tl.load(LENGTHS + row)
     maxima = tl.where(
         (length > 0) & (blocks == (length - 1) // BLOCK_SIZE), float("inf"), maxima
     )
@@ -225,7 +227,8 @@ def select_candidate_block_ids(
     """Per row the ids of the ``topk_blocks`` blocks with the largest score, the
     block of position ``compress_lens - 1`` always kept: int32
     ``[rows, min(topk_blocks, blocks)]``, unordered, ``-1`` past the finite blocks.
-    ``logits`` must be ``-inf`` past each row's causal length."""
+    ``logits`` must be ``-inf`` past each row's causal length; on XPU those
+    positions are ignored, so they may hold anything."""
     width = logits.size(-1)
     if logits.device.type == "xpu":
         from sgl_kernel import topk_among_blocks as xpu_topk_among_blocks

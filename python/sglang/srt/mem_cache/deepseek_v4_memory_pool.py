@@ -220,6 +220,12 @@ def resolve_compressed_kv_layout(
     return encoding.with_interleaved(kv_layout.is_interleaved)
 
 
+def _xpu_uses_deepklox() -> bool:
+    from sgl_kernel.deepklox_flag import use_deepklox_api
+
+    return use_deepklox_api()
+
+
 def select_dsv4_kv_layout() -> Tuple[KVLayout, Optional[str]]:
     """The (main-cache layout, compressed-cache option) for a new DeepSeek-V4
     family pool; the V4.1 layouts exist only in SM100 / SM103 FlashMLA or gfx950
@@ -237,16 +243,24 @@ def select_dsv4_kv_layout() -> Tuple[KVLayout, Optional[str]]:
         return KVLayout.V4, None if option == "auto" else option
     assert mode in ("v41", "v41_new", "auto"), f"unknown SGLANG_DSV4_KV_LAYOUT={mode!r}"
     if _is_xpu:
-        # XPU writes and reads the block-split fp8 V4.1 layout (528 B/token) only,
-        # so the compressed caches stay fp8 too; auto keeps V4. A pool with C4 /
-        # C128 caches rejects V4.1 on XPU (DeepSeekV4TokenToKVPool).
+        # XPU decodes V4.1 through deepklox's sparse MLA (sgl-kernel-xpu's reads 584 B
+        # V4 only), and deepklox reads the interleaved fp8 V4.1 layout only; the
+        # compressed caches stay fp8. auto keeps V4. A pool with C4 / C128 caches
+        # rejects V4.1 on XPU (DeepSeekV4TokenToKVPool).
         if mode == "auto":
             return KVLayout.V4, None
-        assert mode == "v41", "the interleaved V4.1 KV layout is not supported on XPU"
+        assert mode == "v41_new", (
+            "on XPU the V4.1 KV cache must be interleaved for deepklox: set "
+            "SGLANG_DSV4_KV_LAYOUT=v41_new (or v4)"
+        )
         assert option in ("auto", "fp8"), (
             "the fp4 compressed KV layout is not supported on XPU"
         )
-        return KVLayout.V41, "fp8"
+        assert _xpu_uses_deepklox(), (
+            "the V4.1 KV layout on XPU needs USE_DEEPKLOX=1; sgl-kernel-xpu's "
+            "sparse MLA decode reads the 584 B V4 layout only (SGLANG_DSV4_KV_LAYOUT=v4)"
+        )
+        return KVLayout.V41_NEW, "fp8"
     is_sm100 = current_arch().is_sm(10)
     if _is_hip:
         supported = (
@@ -2510,12 +2524,17 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
     ) -> None:
         """Write ``cache_k`` ``[n, 512]`` bf16 into the layer's compressed cache.
         For an fp4 (``V41_FP4``) cache pass the *un-quantized* latent, plus
-        ``freqs_cis`` if it is not rotated yet: the kernel rounds to e2m1 once."""
+        ``freqs_cis`` if it is not rotated yet: the kernel rounds to e2m1 once.
+        On XPU the ``V41_NEW`` cache also takes the un-rotated latent plus
+        ``freqs_cis``: one Triton launch does RoPE, the FP4 fake quantization and
+        the MXFP8 store (what ``_rope_fq4`` + the store do in three steps)."""
         _, compress_layer_id, compress_kv_pool = self.layer_mapping[layer_id]
         assert compress_kv_pool is not None
         if freqs_cis is not None:
-            assert compress_kv_pool.kv_layout.is_fp4, (
-                "in-kernel RoPE is for the fp4 cache; fp8 caches take the finished value"
+            layout = compress_kv_pool.kv_layout
+            assert layout.is_fp4 or (_is_xpu and layout is KVLayout.V41_NEW), (
+                "in-kernel RoPE is for the fp4 cache (and XPU's V41_NEW); other "
+                "fp8 caches take the finished value"
             )
         return compress_kv_pool.set_key_buffer_fused(
             compress_layer_id, loc, cache_k, freqs_cis
