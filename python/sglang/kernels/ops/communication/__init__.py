@@ -11,8 +11,9 @@ from sglang.kernels.spec import CapabilityRequirement, KernelBackend, KernelSpec
 __all__ = []
 
 
-# Kernels introduced with Kimi-K3, inventoried by logical operator group.
+# Communication kernels and stream diagnostics.
 for _mod, _fn in [
+    ("timestamp", "record_timestamp"),
     ("all_reduce_residual", "all_reduce_push_res"),
     ("all_reduce_residual", "all_reduce_push_norm"),
     ("all_reduce_residual", "finalize_all_reduce_push_norm"),

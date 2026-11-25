@@ -1798,6 +1798,10 @@ class ModelRunner:
                     split_forward_count,
                 )
         output.expert_distribution_metrics = recorder_outputs.get("metrics")
+        if envs.SGLANG_LOG_AFD_BALANCE.get() and not self.is_draft_worker:
+            from sglang.srt.afd.balance import collect_attn_balance
+
+            collect_attn_balance(forward_batch)
 
         no_copy_to_cpu = not get_schedule().disable_overlap_schedule
         if (
