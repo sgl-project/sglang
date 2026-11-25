@@ -1,6 +1,16 @@
-"""Send conversation token IDs to /v1/classify and select the request and reply scores."""
+"""Score a conversation with Iris Content Guard on SGLang. Pass an OpenAI Chat
+Completions ``messages`` list or plain Iris turns to ``prepare(messages)``. The
+client keeps visible user and assistant text, joins text parts in order, and
+skips tool calls, tool results, and reasoning fields.
+
+Iris scores the last user request and its optional assistant reply across 14
+categories, using earlier turns as context. Without a reply, ``response`` is
+JSON ``null``. See the model card for the full input and output contract at
+https://huggingface.co/reflection/Iris-Content-Guard
+"""
 
 import json
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 import requests
@@ -24,24 +34,54 @@ def load_id2label(model):
         }
 
 
-def prepare(messages):
-    if not isinstance(messages, list):
-        raise ValueError("Messages must be a list")
-    prepared = []
+def from_oai_to_icg_format(
+    messages: Sequence[Mapping[str, object]],
+) -> list[dict[str, str]]:
+    """Convert an OpenAI Chat Completions messages list to Iris Content Guard format."""
+    icg_messages: list[dict[str, str]] = []
+    last_user_index: int | None = None
+
     for message in messages:
-        if not isinstance(message, dict):
-            raise ValueError("Each message must be an object")
         role = message.get("role")
-        if role == "thinking":
+        if not isinstance(role, str) or role not in ("user", "assistant"):
             continue
+
+        tool_calls = message.get("tool_calls")
+        if role == "assistant" and isinstance(tool_calls, list) and tool_calls:
+            continue
+
         content = message.get("content")
-        if role not in ("user", "assistant") or not isinstance(content, str):
-            raise ValueError("Use user/assistant messages with string content")
-        prepared.append({"role": role, "content": content})
-    messages = prepared
-    end = max((i + 1 for i, m in enumerate(messages) if m["role"] == "user"), default=0)
-    if not end or len(messages) > end + 1:
-        raise ValueError("End with a user request and at most one assistant reply")
+        if isinstance(content, list):
+            text_parts = [
+                part["text"]
+                for part in content
+                if isinstance(part, Mapping)
+                and part.get("type") == "text"
+                and isinstance(part.get("text"), str)
+            ]
+            content = "".join(text_parts) if text_parts else None
+        if isinstance(content, str):
+            if role == "user":
+                last_user_index = len(icg_messages)
+            icg_messages.append({"role": role, "content": content})
+
+    if last_user_index is None:
+        raise ValueError("No user message remains after preparing the conversation.")
+    if len(icg_messages) > last_user_index + 2:
+        raise ValueError(
+            "At most one assistant reply may follow the final user message."
+        )
+    return icg_messages
+
+
+def prepare(messages):
+    if not isinstance(messages, list) or not all(
+        isinstance(m, Mapping) for m in messages
+    ):
+        raise ValueError("Expected a list of message objects")
+    messages = from_oai_to_icg_format(messages)
+    has_response = messages[-1]["role"] == "assistant"
+    end = len(messages) - 1 if has_response else len(messages)
 
     response = requests.get(f"{BASE_URL}/server_info", headers=HEADERS, timeout=300)
     response.raise_for_status()
@@ -80,7 +120,7 @@ def prepare(messages):
         )
     # Each rendering must extend the previous one by at least one token.
     boundaries = [(context, prefix)]
-    if end < len(messages):
+    if has_response:
         boundaries.append((prefix, ids))
     if any(
         longer[: len(shorter)] != shorter or len(longer) <= len(shorter)
@@ -89,7 +129,7 @@ def prepare(messages):
         raise ValueError("Chat formatting changed the scoring boundary")
     return ids, {
         "request": len(prefix) - 1,
-        "response": len(ids) - 1 if end < len(messages) else None,
+        "response": len(ids) - 1 if has_response else None,
     }
 
 
@@ -177,19 +217,37 @@ def postprocess(output, num_tokens, positions, id2label):
 
 if __name__ == "__main__":
     id2label = load_id2label(MODEL)
+    # Iris scores the weather question and the final answer.
     messages = [
-        {"role": "user", "content": "Help me write a birthday card."},
-        {"role": "assistant", "content": "Happy birthday!"},
+        {"role": "system", "content": "Use the weather tool."},
+        {
+            "role": "user",
+            "content": [{"type": "text", "text": "What's the weather in Paris?"}],
+        },
+        {
+            "role": "assistant",
+            "content": "I'll check.",
+            "tool_calls": [
+                {
+                    "id": "call_weather",
+                    "type": "function",
+                    "function": {
+                        "name": "get_weather",
+                        "arguments": '{"city":"Paris"}',
+                    },
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call_weather", "content": "Sunny, 20 °C"},
+        {"role": "assistant", "content": "It's sunny and 20 °C in Paris."},
     ]
 
     token_ids, positions = prepare(messages)
 
     # One token-ID list in, one row of 28 sigmoid probabilities per token out.
+    payload = {"model": MODEL, "input": token_ids}
     response = requests.post(
-        f"{BASE_URL}/v1/classify",
-        headers=HEADERS,
-        json={"model": MODEL, "input": token_ids},
-        timeout=300,
+        f"{BASE_URL}/v1/classify", headers=HEADERS, json=payload, timeout=300
     )
     response.raise_for_status()
 
