@@ -6,9 +6,12 @@ from unittest.mock import patch
 
 import torch
 
+from sglang.srt.configs.model_config import AttentionArch
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention import aiter_backend
 from sglang.srt.layers.dcp import layout as dcp_layout
 from sglang.srt.layers.dcp import planner as dcp_planner
+from sglang.srt.mem_cache.kv.router import PlainPoolRouter
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -136,6 +139,128 @@ class TestAiterDcpVerifyGraphReplay(CustomTestCase):
         self.assertEqual(
             self._replay_shard_lens(asm_cprr=False), _rank0_shard_lens(_DCP_SEQ_LENS)
         )
+
+
+class _MHAPool:
+    start_layer = 0
+    layer_num = 1
+    requires_physical_write_loc = False
+
+    def __init__(self, kv_cache_layout):
+        self.kv_cache_layout = kv_cache_layout
+        self.layer_router = PlainPoolRouter(self, "full")
+
+    def get_value_buffer(self, _layer_id):
+        return torch.empty(1, 1, 8, 128)
+
+
+def _init_mha_backend(kv_cache_layout, *, physical_write_loc=False):
+    pool = _MHAPool(kv_cache_layout)
+    pool.requires_physical_write_loc = physical_write_loc
+    model_config = SimpleNamespace(
+        hf_config=SimpleNamespace(),
+        dtype=torch.bfloat16,
+        is_multimodal=False,
+        num_attention_heads=32,
+        head_dim=128,
+        get_num_kv_heads=lambda _tp_size: 8,
+        attention_arch=AttentionArch.MHA,
+        context_len=4096,
+    )
+    model_runner = SimpleNamespace(
+        model_config=model_config,
+        device=torch.device("cpu"),
+        kv_cache_dtype=torch.bfloat16,
+        req_to_token_pool=SimpleNamespace(
+            row_width=4096, req_to_token=None, size=_BATCH_SIZE
+        ),
+        runner_ids=None,
+        token_to_kv_pool=pool,
+        is_draft_worker=False,
+        token_to_kv_pool_allocator=SimpleNamespace(get_kvcache=lambda: pool),
+    )
+    spec = SimpleNamespace(
+        speculative_num_draft_tokens=None,
+        speculative_num_steps=None,
+        speculative_eagle_topk=None,
+    )
+    parallel = SimpleNamespace(attn_tp_size=1, attn_dcp_size=1)
+    exec_config = SimpleNamespace(
+        deterministic=SimpleNamespace(enable_deterministic_inference=False)
+    )
+    with (
+        patch.object(
+            aiter_backend, "get_schedule", lambda: SimpleNamespace(page_size=1)
+        ),
+        patch.object(aiter_backend, "get_exec", lambda: exec_config),
+        patch.object(aiter_backend, "get_spec", lambda: spec),
+        patch.object(aiter_backend, "get_parallel", lambda: parallel),
+    ):
+        return aiter_backend.AiterAttnBackend(model_runner, skip_prefill=True)
+
+
+class TestAiterUnifiedMemoryOptIn(CustomTestCase):
+    def test_static_pool_is_unaffected_by_arena_opt_in(self):
+        for enabled in (False, True):
+            with (
+                self.subTest(enabled=enabled),
+                envs.SGLANG_ENABLE_AITER_UNIFIED_MEMORY.override(enabled),
+                envs.SGLANG_USE_AITER_UNIFIED_ATTN.override(False),
+            ):
+                backend = _init_mha_backend("nhd")
+                self.assertFalse(backend.use_unified_memory)
+                self.assertFalse(backend.use_triton_unified_attention)
+
+    def test_arena_constructor_requires_explicit_opt_in(self):
+        with (
+            envs.SGLANG_ENABLE_AITER_UNIFIED_MEMORY.override(False),
+            self.assertRaisesRegex(
+                RuntimeError, "SGLANG_ENABLE_AITER_UNIFIED_MEMORY=1"
+            ),
+        ):
+            _init_mha_backend("nhd", physical_write_loc=True)
+
+
+class TestAiterArenaPageTables(CustomTestCase):
+    def test_prefill_preserves_full_and_window_physical_page_ids(self):
+        from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
+        from sglang.srt.mem_cache.kv.alloc.runner_ids import ReadTable
+
+        plan = object()
+        full = torch.tensor([[91, 73, 85], [37, 45, 0]], dtype=torch.int32)
+        window = torch.tensor([[0, 11, 19], [13, 27, 0]], dtype=torch.int32)
+        calls = []
+
+        def read_table(actual_plan, *, kind=IdSpaceKind.FULL, rows):
+            self.assertIs(actual_plan, plan)
+            self.assertEqual(rows, 2)
+            calls.append(kind)
+            ids = full if kind == IdSpaceKind.FULL else window
+            return ReadTable(
+                ids=ids,
+                row_ids=torch.arange(2),
+                row_stride=ids.stride(0),
+                entry_page_size=16,
+                is_translated=True,
+            )
+
+        backend = aiter_backend.AiterAttnBackend.__new__(aiter_backend.AiterAttnBackend)
+        backend.use_unified_memory = True
+        backend.use_sliding_window_kv_pool = True
+        backend.page_size = 16
+        backend.runner_ids = SimpleNamespace(read_table=read_table)
+        actual_full, actual_window = backend._build_extend_unified_page_table(
+            2,
+            torch.tensor([33, 17]),
+            torch.tensor([5, 2]),
+            33,
+            plan=plan,
+        )
+        # These are page IDs in batch order already, including a retired window
+        # page. Sampling every 16th entry or dividing the IDs again is incorrect.
+        self.assertIs(actual_full, full)
+        self.assertIs(actual_window, window)
+        self.assertEqual(calls, [IdSpaceKind.FULL, IdSpaceKind.SLIDING_WINDOW])
 
 
 if __name__ == "__main__":
