@@ -1066,7 +1066,7 @@ class DeepseekMLAForwardMixin:
                     # reduction. Exchange the narrower projected partials.
                     if (
                         self.dcp_v_preproject
-                        and self.use_dsa
+                        and (self.use_dsa or _is_sail)
                         and (
                             # gfx950: the unprojected xGMI exchange bottlenecks decode
                             attn_output.shape[0] >= (32 if _is_gfx95_supported else 512)

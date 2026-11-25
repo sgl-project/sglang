@@ -64,6 +64,7 @@ def _setup() -> ps.GroupCoordinator:
         torch.device(f"cuda:{local_rank}"),
         max_pull_size=0,
         max_push_size=MAX_ROWS * (H // world_size) * pc.SLOT_BYTES_PER_ROW,
+        max_push_blocks=pc.max_active_blocks(world_size, local_rank),
     )
     assert not comm.disabled
     pc.register_comm(lambda: comm.obj, world_size=comm.world_size)
@@ -138,6 +139,69 @@ def test_cuda_graph_replay():
         v.copy_(torch.randn(v.shape, device="cuda", generator=g).to(torch.bfloat16))
         graph.replay()
         torch.testing.assert_close(out, _reference(coord, v, lse), rtol=2e-2, atol=2e-2)
+
+
+def test_changing_batch_skewed_replay():
+    """Back-to-back calls with changing batch sizes (e.g. B=26 -> B=120, H=96,
+    DCP=8) launch different block counts, leaving tail blocks on the prior
+    phase. With rank skew and no intervening collectives, fixed capacity-derived
+    payload/LSE regions must prevent any cross-phase byte overlap."""
+    coord = _setup()
+    n, rank = coord.world_size, coord.rank_in_group
+    g = torch.Generator(device="cuda").manual_seed(97 + rank)
+    batches = (26, 120)
+    vs = {
+        b: torch.randn(b, H, pc.HEAD_DIM, device="cuda", generator=g).to(torch.bfloat16)
+        for b in batches
+    }
+    lses = {b: torch.randn(b, H, device="cuda", generator=g) * 4 for b in batches}
+    skew_buf = torch.eye(512, device="cuda", dtype=torch.bfloat16)
+
+    stream = torch.cuda.Stream()
+    with torch.cuda.stream(stream):
+        for b in batches:
+            pc.dcp_push_combine(n, vs[b], lses[b])
+    torch.cuda.synchronize()
+    graphs = {}
+    outs = {}
+    for b in batches:
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            outs[b] = pc.dcp_push_combine(n, vs[b], lses[b])
+        graphs[b] = graph
+
+    seq = (26, 120, 26, 120, 120, 26, 120)
+    for round_idx in range(4):
+        steps = []
+        for step, b in enumerate(seq):
+            v_step = (
+                torch.randn(b, H, pc.HEAD_DIM, device="cuda", generator=g) * (rank + 1)
+            ).to(torch.bfloat16)
+            lse_step = torch.randn(b, H, device="cuda", generator=g) * 4
+            if step % 2 == 0:
+                lse_step[::3, rank] = float("inf")
+            steps.append((b, v_step, lse_step))
+        actual = [
+            torch.empty((b, H // n * pc.HEAD_DIM), device="cuda", dtype=torch.bfloat16)
+            for b, _, _ in steps
+        ]
+        dist.barrier()
+        # Delay a subset of ranks on the device stream with no intervening
+        # collectives between back-to-back replays so fast ranks enter B=120
+        # while slow ranks are still consuming B=26.
+        if (rank + round_idx) % 2 == 1:
+            for _ in range(12):
+                skew_buf = skew_buf @ skew_buf
+        for idx, (b, v_step, lse_step) in enumerate(steps):
+            vs[b].copy_(v_step)
+            lses[b].copy_(lse_step)
+            graphs[b].replay()
+            actual[idx].copy_(outs[b])
+        # Verify all outputs after the unbarriered sequence completes.
+        for out, (_, v_step, lse_step) in zip(actual, steps):
+            ref = _reference(coord, v_step, lse_step)
+            assert torch.isfinite(out).all()
+            torch.testing.assert_close(out, ref, rtol=2e-2, atol=2e-2)
 
 
 if __name__ == "__main__":
