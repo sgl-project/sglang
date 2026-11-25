@@ -276,6 +276,38 @@ class TestBaseProcessorConfigExtraction(CustomTestCase):
             proc = self._make_processor({}, mm_io_worker_num=6)
         self.assertEqual(proc.mm_io_worker_num, 6)
 
+    def test_resolve_image_token_counts_honors_image_config(self):
+        from sglang.srt.multimodal.token_space_mm_process.serving_processor import (
+            TokenSpaceSGLangProcessor,
+        )
+
+        class FakeProcessor:
+            image_processor = SimpleNamespace(patch_size=16, merge_size=2)
+
+            @staticmethod
+            def _get_num_multimodal_tokens(image_sizes=None, **kwargs):
+                min_pixels = kwargs.get("min_pixels", 65536)
+                counts = [
+                    max(h * w, min_pixels) // (16 * 16 * 4) for h, w in image_sizes
+                ]
+                return SimpleNamespace(num_image_tokens=counts)
+
+        image = SimpleNamespace(height=96, width=96)
+        for image_config, expected in (
+            ({"size": {"shortest_edge": 262144, "longest_edge": 1638400}}, [256]),
+            ({"do_resize": False}, [9]),
+        ):
+            with self.subTest(image_config=image_config):
+                proc = self._make_processor({"image": image_config})
+                proc._processor = FakeProcessor()
+                self.assertEqual(proc.resolve_image_token_counts([image]), expected)
+                ts_proc = object.__new__(TokenSpaceSGLangProcessor)
+                ts_proc._core = SimpleNamespace(
+                    _processor=FakeProcessor(),
+                    strategy=SimpleNamespace(image_config=image_config),
+                )
+                self.assertEqual(ts_proc.resolve_image_token_counts([image]), expected)
+
 
 class TestMultimodalFeatureTransportRuntime(CustomTestCase):
     def _server_args(self, mm_feature_transport):

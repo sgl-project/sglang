@@ -392,6 +392,26 @@ def load_decision_config(model_path: str, revision: Optional[str]) -> Optional[d
             f"decision_config.json temperature {temperature!r} is not supported, "
             "must be a positive finite number"
         )
+    codes = config.get("codes")
+    token_ids = config.get("token_ids")
+    if (
+        not isinstance(codes, list)
+        or not isinstance(token_ids, list)
+        or not codes
+        or len(codes) != len(token_ids)
+        or not all(isinstance(code, str) and code for code in codes)
+        or not all(
+            not isinstance(tid, bool) and isinstance(tid, int) and tid >= 0
+            for tid in token_ids
+        )
+        or len(set(codes)) != len(codes)
+        or len(set(token_ids)) != len(token_ids)
+    ):
+        raise ValueError(
+            "decision_config.json codes and token_ids configuration is not "
+            "supported, must be equal-length non-empty lists of unique codes "
+            "and token ids"
+        )
     if config["format_version"] == 2:
         joint_path = cached_file(
             model_path,
@@ -410,6 +430,12 @@ def load_decision_config(model_path: str, revision: Optional[str]) -> Optional[d
         if not isinstance(joint, dict):
             raise ValueError(
                 "joint_config.json must be a JSON object and is not supported"
+            )
+        extra_keys = sorted(set(joint) - set(_JOINT_PROTOCOL))
+        if extra_keys:
+            raise ValueError(
+                f"joint_config.json key {extra_keys[0]!r} is not supported, "
+                f"only {sorted(_JOINT_PROTOCOL)!r} are"
             )
         for key, expected in _JOINT_PROTOCOL.items():
             actual = joint.get(key)

@@ -40,7 +40,7 @@ def pplx_options(view: QuestionView) -> List[Any]:
             name if detail is None else f"{name}: {describe(detail)}"
             for name, detail in zip(view.names, view.details)
         ]
-    return list(view.details)
+    return view.details
 
 
 def encode_pplx_inline_readout(

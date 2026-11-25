@@ -434,8 +434,11 @@ class TestDecisionCheckpointConfig(CustomTestCase):
             ({"temperature": -1.0}, "default"),
             ({"temperature": float("nan")}, "default"),
             ({"temperature": True}, "default"),
+            ({"codes": ["A", "B"], "token_ids": [32, 32]}, "default"),
+            ({"codes": ["A", "B"], "token_ids": [32]}, "default"),
             (v2, None),
             (v2, {**self._JOINT_CONFIG, "readout_offset": 1}),
+            (v2, {**self._JOINT_CONFIG, "extra": True}),
         ):
             with self.subTest(
                 decision=decision, joint=joint

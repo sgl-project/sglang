@@ -287,7 +287,11 @@ class TokenSpaceSGLangProcessor:
 
     def resolve_image_token_counts(self, images: list) -> list[int]:
         """Per-image expanded token counts, from the HF processor's own helper."""
-        return resolve_hf_image_token_counts(self._core._processor, images)
+        return resolve_hf_image_token_counts(
+            self._core._processor,
+            images,
+            getattr(self._core.strategy, "image_config", None),
+        )
 
     def clear_preprocess_cache(self) -> None:
         """No preprocess cache to clear; token-space output is never cached."""

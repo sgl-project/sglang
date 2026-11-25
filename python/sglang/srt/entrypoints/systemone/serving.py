@@ -7,7 +7,7 @@ import dataclasses
 import math
 import string
 from io import BytesIO
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 from urllib.parse import unquote, urlparse
 
 import orjson
@@ -200,12 +200,27 @@ class SystemOneServing(OpenAIServingDecisions):
             adapted_request.image_data, image_token_counts = await self._read_images(
                 adapted_request.image_data
             )
+        codes = self.decision_config["codes"]
+        all_token_ids = self.decision_config["token_ids"]
+        code_key = (
+            id(tokenizer_manager.tokenizer),
+            tuple(codes),
+            tuple(all_token_ids),
+        )
+        if getattr(self, "_validated_readout_codes", None) != code_key:
+            await asyncio.to_thread(
+                _check_readout_codes,
+                tokenizer_manager.tokenizer,
+                codes,
+                all_token_ids,
+            )
+            self._validated_readout_codes = code_key
         input_ids, positions = await asyncio.to_thread(
             encode_pplx_inline_readout,
             tokenizer_manager.tokenizer,
             request,
             views,
-            self.decision_config["codes"],
+            codes,
             image_token_counts,
         )
         length = len(input_ids) + sum(count - 1 for count in image_token_counts)
@@ -219,9 +234,7 @@ class SystemOneServing(OpenAIServingDecisions):
                 f"the prompt has {length} tokens, which exceeds the maximum length "
                 f"of {max_length} tokens"
             )
-        token_ids = self.decision_config["token_ids"][
-            : max(len(view.names) for view in views)
-        ]
+        token_ids = all_token_ids[: max(len(view.names) for view in views)]
         adapted_request.input_ids = input_ids
         adapted_request.token_ids_logprob = token_ids
         adapted_request.return_logprob = True
@@ -239,11 +252,9 @@ class SystemOneServing(OpenAIServingDecisions):
         for question_id, view, readout in zip(request.questions, views, readouts):
             logprobs = {token: logprob for logprob, token, _ in readout}
             order = pplx_prompt_order(view)
-            logits = [
-                logprobs[token] / temperature for token in token_ids[: len(order)]
-            ]
-            top = max(logits)
-            weights = [math.exp(logit - top) for logit in logits]
+            scores = [logprobs[token] for token in token_ids[: len(order)]]
+            top = max(scores)
+            weights = [math.exp((score - top) / temperature) for score in scores]
             total = math.fsum(weights)
             probabilities = [0.0] * len(order)
             for weight, name_index in zip(weights, order):
@@ -643,6 +654,26 @@ def _answer(
         probabilities=probabilities_by_name,
         x_label_mass=mass,
     )
+
+
+def _check_readout_codes(
+    tokenizer: Any, codes: Sequence[str], token_ids: Sequence[int]
+) -> None:
+    if (
+        not codes
+        or len(codes) != len(token_ids)
+        or len(set(codes)) != len(codes)
+        or len(set(token_ids)) != len(token_ids)
+        or any(
+            isinstance(token_id, bool)
+            or tokenizer.encode(code, add_special_tokens=False) != [token_id]
+            for code, token_id in zip(codes, token_ids)
+        )
+    ):
+        raise ValueError(
+            "the served tokenizer does not encode the answer codes as "
+            "the token ids of the checkpoint readout"
+        )
 
 
 def _decider_question(

@@ -1322,7 +1322,7 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
         does not implement it (e.g. Kimi) override this method.
 
         """
-        return resolve_hf_image_token_counts(self._processor, images)
+        return resolve_hf_image_token_counts(self._processor, images, self.image_config)
 
     @staticmethod
     def _expand_input_ids(

@@ -728,6 +728,14 @@ class TestPplxInlineReadout(unittest.IsolatedAsyncioTestCase):
             for name, probability in zip(names, probabilities):
                 self.assertAlmostEqual(got[name], probability)
         self.assertNotIn("x_label_mass", answers["team"])
+        tiny_temp = PplxReadoutManager(self.tokenizer)
+        tiny_temp.model_config.decision_config["temperature"] = math.nextafter(0.0, 1.0)
+        tiny_response = await self._answer(tiny_temp)
+        self.assertEqual(tiny_response.status_code, 200)
+        self.assertEqual(
+            json.loads(tiny_response.body)["answers"]["team"]["probabilities"],
+            {"billing": 1.0, "sales": 0.0},
+        )
 
     async def test_readout_positions_follow_the_expanded_images(self):
         """Each image placeholder expands to its token count, which moves every marker."""
@@ -765,6 +773,10 @@ class TestPplxInlineReadout(unittest.IsolatedAsyncioTestCase):
             "{{ c['text'] }}{% endif %}{% endfor %}{% endif %}{% endfor %}"
         )
         stripped_manager = PplxReadoutManager(stripped_system)
+        aliased_codes = PplxReadoutManager(self.tokenizer)
+        aliased_codes.model_config.decision_config["token_ids"] = [
+            aliased_codes.model_config.decision_config["token_ids"][0]
+        ] * 3
         default_manager = PplxReadoutManager(self.tokenizer)
         cases = (
             (default_manager, {"questions": one_level}, "at least two levels"),
@@ -777,6 +789,7 @@ class TestPplxInlineReadout(unittest.IsolatedAsyncioTestCase):
             (embedding_server, {}, "requires a generation model"),
             (custom_template, {}, "custom chat templates"),
             (stripped_manager, {}, "checkpoint system prompt"),
+            (aliased_codes, {}, "does not encode the answer codes"),
         )
         for manager, fields, message in cases:
             with self.subTest(message=message):

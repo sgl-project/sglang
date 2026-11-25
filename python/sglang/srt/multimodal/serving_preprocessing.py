@@ -120,7 +120,9 @@ def apply_npu_image_preprocess_patches(processor) -> None:
         npu_apply_glm46v_image_preprocess_patch()
 
 
-def resolve_hf_image_token_counts(processor, images: List) -> List[int]:
+def resolve_hf_image_token_counts(
+    processor, images: List, image_config: Optional[dict] = None
+) -> List[int]:
     """Per-image token counts from the HF processor's own helper."""
     assert images is not None
     image_sizes = [
@@ -131,7 +133,36 @@ def resolve_hf_image_token_counts(processor, images: List) -> List[int]:
         )
         for image in images
     ]
+    if not image_config:
+        num_image_tokens = processor._get_num_multimodal_tokens(
+            image_sizes=image_sizes
+        ).num_image_tokens
+        return [int(count) for count in num_image_tokens]
+    token_kwargs = dict(image_config)
+    size = token_kwargs.get("size")
+    if isinstance(size, dict):
+        if "min_pixels" not in token_kwargs:
+            min_pixels = size.get("shortest_edge", size.get("min_pixels"))
+            if min_pixels is not None:
+                token_kwargs["min_pixels"] = min_pixels
+        if "max_pixels" not in token_kwargs:
+            max_pixels = size.get("longest_edge", size.get("max_pixels"))
+            if max_pixels is not None:
+                token_kwargs["max_pixels"] = max_pixels
+    if token_kwargs.get("do_resize") is False:
+        image_processor = getattr(processor, "image_processor", None)
+        patch_size = token_kwargs.get(
+            "patch_size", getattr(image_processor, "patch_size", None)
+        )
+        merge_size = token_kwargs.get(
+            "merge_size", getattr(image_processor, "merge_size", None)
+        )
+        if patch_size and merge_size:
+            return [
+                (height // patch_size) * (width // patch_size) // (merge_size**2)
+                for height, width in image_sizes
+            ]
     num_image_tokens = processor._get_num_multimodal_tokens(
-        image_sizes=image_sizes
+        image_sizes=image_sizes, **token_kwargs
     ).num_image_tokens
     return [int(count) for count in num_image_tokens]
