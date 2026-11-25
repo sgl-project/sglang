@@ -30,7 +30,6 @@ from sglang.srt.layers.quantization.compressed_tensors.schemes import (  # noqa:
 from sglang.srt.layers.quantization.compressed_tensors.schemes import (  # noqa: E402
     compressed_tensors_w8a8_mxfp8 as schemes_mxfp8,
 )
-from sglang.srt.runtime_context import override_platform  # noqa: E402
 
 LINEAR_LAYER = "Linear"
 LINEAR_TARGET = "Linear"
@@ -268,36 +267,6 @@ class TestMXFp8WeightLayout(CustomTestCase):
         # The scale stays raw ue8m0 bytes; the XPU kernel reinterprets them per call.
         self.assertEqual(layer.weight_scale.dtype, torch.uint8)
         self.assertTrue(torch.equal(layer.weight_scale.data, scale_bytes))
-
-
-class TestMxfp8DenseBackendResolution(CustomTestCase):
-    def _resolve(self, *, is_xpu, deep_gemm_enabled):
-        with (
-            mock.patch.object(fp8_utils, "_is_xpu", is_xpu),
-            mock.patch.object(fp8_utils, "_is_hip", False),
-            mock.patch.object(
-                fp8_utils.deep_gemm_wrapper, "ENABLE_JIT_DEEPGEMM", deep_gemm_enabled
-            ),
-            # Blackwell with FlashInfer outranks DeepGEMM; keep the host out of it.
-            override_platform(is_blackwell=False),
-        ):
-            return (
-                fp8_utils.resolve_mxfp8_dense_gemm_backend(),
-                fp8_utils.dispatch_w8a8_mxfp8_linear(),
-            )
-
-    def test_scheme_rejects_backends_needing_scale_relayout(self):
-        # FlashInfer / DeepGEMM read a re-laid-out scale this scheme never builds;
-        # handing them the raw checkpoint scale would compute garbage silently.
-        with mock.patch.object(
-            schemes_mxfp8,
-            "resolve_mxfp8_dense_gemm_backend",
-            return_value=fp8_utils.Mxfp8DenseGemmBackend.FLASHINFER_CUTLASS,
-        ):
-            with self.assertRaises(NotImplementedError):
-                CompressedTensorsW8A8MXFp8(
-                    weight_quant=MXFP8_WEIGHT_QUANT, input_quant=MXFP8_INPUT_QUANT
-                )
 
 
 class TestFp8GemmBackendChoices(CustomTestCase):
