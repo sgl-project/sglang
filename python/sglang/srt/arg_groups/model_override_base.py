@@ -403,6 +403,128 @@ def flashinfer_fa2_serves_head_dims(model_config) -> bool:
     )
 
 
+# Limits of the paged MHA kernels behind intel_xpu, from sgl-kernel-xpu v0.6.0:
+# the generated paged prefill/decode head-dim sets (src/FMHAPrefillXe20.cmake,
+# src/FMHADecodeXe20.cmake), the decode dispatch's q_group_size check, and the
+# sink assert in the generated decode kernels.
+_INTEL_XPU_PAGED_ATTENTION_HEAD_SIZES = (64, 80, 96, 128, 192, 256, 512)
+_INTEL_XPU_MAX_Q_GROUP_SIZE = 16
+_INTEL_XPU_SINK_HEAD_SIZE = 64
+
+
+def _standalone_hf_quant_config(model_config) -> dict:
+    """The checkpoint's hf_quant_config.json, which ModelConfig reads but drops.
+
+    ModelConfig._parse_quant_hf_config already downloaded this file to the HF
+    cache (or read it in place), then kept only the quant method, so
+    hf_quant_config stays empty for checkpoints that declare quantization
+    nowhere else. get_quant_config reads the same file at load time, where its
+    kv_cache_quant_algo does reach configure_kv_cache_dtype. Only the local or
+    cached copy is read, so this pass never downloads.
+    """
+    import json
+    import os
+
+    path = model_config.model_path
+    if os.path.isdir(path):
+        candidate = os.path.join(path, "hf_quant_config.json")
+    else:
+        from huggingface_hub import try_to_load_from_cache
+
+        candidate = try_to_load_from_cache(
+            path, "hf_quant_config.json", revision=model_config.revision
+        )
+        # A miss is None, a known-absent file a sentinel object.
+        if not isinstance(candidate, str):
+            return {}
+    try:
+        with open(candidate) as f:
+            loaded = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    return loaded if isinstance(loaded, dict) else {}
+
+
+def _checkpoint_requests_fp8_kv_cache(model_config) -> bool:
+    """Whether the checkpoint makes --kv-cache-dtype auto resolve to an fp8 pool.
+
+    configure_kv_cache_dtype reads kv_cache_quant_algo off the quant config;
+    compressed-tensors derives that "FP8" from a kv_cache_scheme instead, so any
+    scheme counts here rather than restating the five clauses of
+    CompressedTensorsKVCacheMethod.is_supported_scheme.
+    """
+    from sglang.srt.configs.model_config import unwrap_modelopt_quantization_config
+
+    for raw in (
+        model_config.hf_quant_config,
+        _standalone_hf_quant_config(model_config),
+    ):
+        quant_config = unwrap_modelopt_quantization_config(raw or {})
+        algo = quant_config.get("kv_cache_quant_algo")
+        if isinstance(algo, str) and algo.upper() == "FP8":
+            return True
+        if isinstance(quant_config.get("kv_cache_scheme"), dict):
+            return True
+    return False
+
+
+def _intel_xpu_kv_cache_is_unquantized(cfg: Any, model_config) -> bool:
+    """Whether the KV pool lands in the compute dtype, which intel_xpu requires.
+
+    forward_extend hardcodes k_descale/v_descale to None and passes q uncast, so
+    the kernel's quantized-KV branch is unreachable from prefill and raises on an
+    fp8 pool. Mirrors configure_kv_cache_dtype: "auto" keeps the model dtype, and
+    an explicit bf16 pool needs a bf16 model to stay a no-op cast. A checkpoint
+    that calibrated fp8 KV scales is refused either way, since its quant method
+    still populates layer.k_scale.
+    """
+    import torch
+
+    if _checkpoint_requests_fp8_kv_cache(model_config):
+        return False
+    if cfg.kv_cache_dtype == "auto":
+        return True
+    return (
+        cfg.kv_cache_dtype in ("bf16", "bfloat16")
+        and model_config.dtype == torch.bfloat16
+    )
+
+
+def intel_xpu_serves_model(cfg: Any, model_config) -> bool:
+    """Whether the intel_xpu MHA kernels serve this model and KV-cache config.
+
+    Each clause is a kernel limit that an unguarded default would hit at the
+    first forward (or, for asymmetric K/V, silently corrupt), so the default
+    stays on triton instead. An explicit --attention-backend intel_xpu is not
+    routed through here and still reaches the kernel.
+    """
+    if not _intel_xpu_kv_cache_is_unquantized(cfg, model_config):
+        return False
+    # SplitDecodeKernelRunner::initialize sizes V/O from params.d instead of
+    # params.dv, writing out of bounds when the two differ.
+    if model_config.has_asymmetric_kv:
+        return False
+    head_dims = {qk for qk, _vo in _attn_head_dim_pairs(model_config)}
+    if not head_dims.issubset(_INTEL_XPU_PAGED_ATTENTION_HEAD_SIZES):
+        return False
+    if model_config.has_attention_sinks and head_dims != {_INTEL_XPU_SINK_HEAD_SIZE}:
+        return False
+    kv_heads = model_config.get_num_kv_heads(cfg.tp_size)
+    q_heads = model_config.get_num_attention_heads(cfg.tp_size)
+    if kv_heads and q_heads // kv_heads > _INTEL_XPU_MAX_Q_GROUP_SIZE:
+        return False
+    # The hybrid-Mamba strategy resolves before this pass; its no_buffer arm
+    # makes _intel_xpu_page_constraint force page_size 1, which the XPU graph
+    # path rejects. extra_buffer pages normally and stays eligible.
+    if (
+        cfg.page_size is None
+        and cfg.uses_mamba_radix_cache
+        and cfg.mamba_radix_cache_strategy == "no_buffer"
+    ):
+        return False
+    return True
+
+
 def get_default_attn_backend(server_args: Any, use_mla_backend: bool, model_config):
     """
     Auto select the fastest attention backend.
@@ -456,6 +578,14 @@ def get_default_attn_backend(server_args: Any, use_mla_backend: bool, model_conf
             return _sm100_mha_backend(model_config)
         elif get_platform().is_hip:
             return "aiter"
+        elif (
+            get_platform().is_xpu
+            and cfg.speculative_algorithm is None
+            and intel_xpu_serves_model(cfg, model_config)
+        ):
+            # Spec decode keeps triton: intel_xpu moves page_size to 128, which
+            # eagle topk > 1 rejects, and topk is only resolved after this pass.
+            return "intel_xpu"
         elif is_mps():
             return "torch_native"
         else:

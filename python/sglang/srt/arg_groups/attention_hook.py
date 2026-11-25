@@ -8,6 +8,7 @@ import os
 from typing import Any
 
 from sglang.srt.arg_groups.model_override_base import (
+    _INTEL_XPU_MAX_Q_GROUP_SIZE,
     attention_backends_of,
     mamba_extra_buffer_of,
     model_config_of,
@@ -50,10 +51,6 @@ from sglang.srt.utils.common import (
 logger = logging.getLogger(__name__)
 
 
-# Largest GQA group DISPATCH_DECODE instantiates in sgl-kernel-xpu flash_attention.cpp.
-XPU_DECODE_MAX_Q_GROUP_SIZE = 16
-
-
 def _check_xpu_dcp(server_args: Any, model_config: Any) -> None:
     from sglang.srt.configs.model_config import is_qwen3_5
 
@@ -89,10 +86,10 @@ def _check_xpu_dcp(server_args: Any, model_config: Any) -> None:
     q_heads = max(1, model_config.get_max_num_attention_heads() // attn_tp_size)
     kv_heads = max(1, model_config.get_num_kv_heads(attn_tp_size, dcp_size))
     q_group = q_heads * dcp_size // kv_heads
-    if q_group > XPU_DECODE_MAX_Q_GROUP_SIZE:
+    if q_group > _INTEL_XPU_MAX_Q_GROUP_SIZE:
         raise ValueError(
             f"--dcp-size {dcp_size} gives the intel_xpu decode kernel a GQA group of "
-            f"{q_group}, above the {XPU_DECODE_MAX_Q_GROUP_SIZE} it is built for. Use "
+            f"{q_group}, above the {_INTEL_XPU_MAX_Q_GROUP_SIZE} it is built for. Use "
             "a smaller --dcp-size or a larger --tp-size."
         )
 

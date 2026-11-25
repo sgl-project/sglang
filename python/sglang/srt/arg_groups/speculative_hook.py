@@ -10,6 +10,7 @@ from sglang.srt.arg_groups.choices import (
     DRAFT_ATTENTION_BACKEND_CHOICES,
 )
 from sglang.srt.arg_groups.model_override_base import (
+    _INTEL_XPU_PAGED_ATTENTION_HEAD_SIZES,
     attention_backends_of,
     dspark_dp_a2a_backends,
     model_config_of,
@@ -1318,11 +1319,6 @@ def _check_oot_speculative_algorithm(algorithm: str, device: str) -> None:
             f"{algorithm} speculative decoding is not supported by "
             f"{type(current_platform).__name__} on device {device!r}."
         )
-
-
-# Head sizes the paged prefill/decode kernels behind intel_xpu accept (sgl-kernel-xpu
-# src/sycl/flash_attention.cpp); any other head size raises on the first draft forward.
-_INTEL_XPU_PAGED_ATTENTION_HEAD_SIZES = (64, 96, 128, 192, 256, 512)
 
 
 def _fall_back_xpu_draft_attention_for_head_size(server_args: ServerArgs) -> None:

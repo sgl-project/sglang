@@ -15,11 +15,14 @@ from types import SimpleNamespace
 from typing import Optional
 from unittest.mock import patch
 
+import torch
+
 from sglang.srt.arg_groups import model_override_base as base_module
 from sglang.srt.arg_groups.arg_utils import A, Arg, resolvable_fields
 from sglang.srt.arg_groups.model_override_base import register_model_override
 from sglang.srt.arg_groups.model_overrides import qwen3_vl as qwen3_vl_module
 from sglang.srt.arg_groups.overrides import (
+    _attention_backend_default,
     collect_model_override_declarations,
     resolution_result,
     validate_declarations,
@@ -1060,6 +1063,333 @@ class TestSm100DefaultAttnBackendHeadDims(CustomTestCase):
 
     def test_asymmetric_kv_still_uses_fa4(self):
         self.assertEqual(self._default(_sm100_head_dim_model_config(192, 128)), "fa4")
+
+
+class TestDefaultAttentionBackendOnXpu(CustomTestCase):
+    """XPU MHA defaults to intel_xpu only where the kernels serve the config.
+
+    The MHA chain had no is_xpu branch, so an XPU server that named no backend
+    fell through to triton and every accuracy run omitting --attention-backend
+    measured triton on Intel hardware. Defaulting to intel_xpu unconditionally
+    then crashed on configs triton serves, so each case below pins one kernel
+    limit that must keep the default on triton.
+    """
+
+    # Unnamed facts fall through to the real device, so every case pins the
+    # whole chain ahead of the is_xpu branch.
+    XPU = dict(
+        is_sail=False,
+        is_hopper_with_cuda_12_3=False,
+        is_sm100=False,
+        is_hip=False,
+        is_mlu=False,
+        is_xpu=True,
+        has_flashinfer=False,
+    )
+
+    @staticmethod
+    def _model_config(
+        head_dim=128,
+        v_head_dim=None,
+        *,
+        q_heads=32,
+        kv_heads=8,
+        sinks=False,
+        dtype=torch.bfloat16,
+        hf_quant_config=None,
+        model_path="sglang-test/not-a-real-repo",
+    ):
+        v_head_dim = head_dim if v_head_dim is None else v_head_dim
+        return SimpleNamespace(
+            hf_config=SimpleNamespace(architectures=["LlamaForCausalLM"]),
+            head_dim=head_dim,
+            v_head_dim=v_head_dim,
+            swa_head_dim=head_dim,
+            swa_v_head_dim=v_head_dim,
+            has_asymmetric_kv=head_dim != v_head_dim,
+            has_attention_sinks=sinks,
+            dtype=dtype,
+            hf_quant_config={} if hf_quant_config is None else hf_quant_config,
+            # The standalone-hf_quant_config.json probe reads these; the default
+            # is a repo id that is neither a directory nor in the HF cache.
+            model_path=model_path,
+            revision=None,
+            get_num_attention_heads=lambda _tp: q_heads,
+            get_num_kv_heads=lambda _tp: kv_heads,
+        )
+
+    def _default(
+        self,
+        *,
+        use_mla=False,
+        spec_algorithm=None,
+        kv_cache_dtype="auto",
+        page_size=None,
+        uses_mamba_radix_cache=False,
+        mamba_radix_cache_strategy="auto",
+        model_config=None,
+        **facts,
+    ):
+        server_args = SimpleNamespace(
+            speculative_algorithm=spec_algorithm,
+            speculative_eagle_topk=None,
+            kv_cache_dtype=kv_cache_dtype,
+            tp_size=1,
+            page_size=page_size,
+            uses_mamba_radix_cache=uses_mamba_radix_cache,
+            mamba_radix_cache_strategy=mamba_radix_cache_strategy,
+        )
+        with override_platform(**{**self.XPU, **facts}):
+            return base_module.get_default_attn_backend(
+                server_args,
+                use_mla_backend=use_mla,
+                model_config=model_config or self._model_config(),
+            )
+
+    def test_xpu_mha_selects_intel_xpu(self):
+        self.assertEqual(self._default(), "intel_xpu")
+
+    def test_xpu_mla_keeps_triton(self):
+        # sgl_kernel's mla_decode has no page_size 1 path.
+        self.assertEqual(self._default(use_mla=True), "triton")
+
+    def test_xpu_spec_decode_keeps_triton(self):
+        # intel_xpu moves page_size to 128, which eagle topk > 1 rejects, and
+        # topk is only resolved after this pass.
+        self.assertEqual(self._default(spec_algorithm="EAGLE"), "triton")
+
+    def test_quantized_kv_cache_keeps_triton(self):
+        # forward_extend hardcodes k_descale/v_descale to None, so the kernel
+        # raises "fp8 KV cache prefill requires k_descale and v_descale".
+        for dtype in ("fp8_e4m3", "fp8_e5m2", "mxfp8", "nvfp4", "int8"):
+            with self.subTest(dtype):
+                self.assertEqual(self._default(kv_cache_dtype=dtype), "triton")
+
+    def test_checkpoint_fp8_kv_cache_under_auto_keeps_triton(self):
+        # --kv-cache-dtype auto still resolves to an fp8 pool when the
+        # checkpoint asks for one, which configure_kv_cache_dtype reads off
+        # kv_cache_quant_algo (or a compressed-tensors kv_cache_scheme).
+        quant_configs = {
+            "modelopt flat": {"quant_method": "modelopt", "kv_cache_quant_algo": "FP8"},
+            "modelopt lowercase": {"kv_cache_quant_algo": "fp8"},
+            "modelopt nested": {"quantization": {"kv_cache_quant_algo": "FP8"}},
+            "compressed-tensors scheme": {
+                "kv_cache_scheme": {
+                    "type": "float",
+                    "num_bits": 8,
+                    "strategy": "tensor",
+                }
+            },
+        }
+        for name, hf_quant_config in quant_configs.items():
+            with self.subTest(name):
+                self.assertEqual(
+                    self._default(
+                        model_config=self._model_config(hf_quant_config=hf_quant_config)
+                    ),
+                    "triton",
+                )
+
+    def test_standalone_hf_quant_config_fp8_kv_keeps_triton(self):
+        # ModelConfig reads hf_quant_config.json and keeps only the quant
+        # method, so a checkpoint declaring FP8 KV nowhere else leaves
+        # hf_quant_config empty while get_quant_config still resolves an fp8
+        # pool from that file at load time.
+        cases = {
+            "nested quantization block": {
+                "producer": {"name": "modelopt"},
+                "quantization": {"quant_algo": "FP8", "kv_cache_quant_algo": "FP8"},
+            },
+            "flat": {"quant_algo": "FP8", "kv_cache_quant_algo": "FP8"},
+        }
+        for name, payload in cases.items():
+            with self.subTest(name), tempfile.TemporaryDirectory() as model_dir:
+                with open(os.path.join(model_dir, "hf_quant_config.json"), "w") as f:
+                    json.dump(payload, f)
+                self.assertEqual(
+                    self._default(
+                        model_config=self._model_config(model_path=model_dir)
+                    ),
+                    "triton",
+                )
+        # The same directory without the file stays eligible, so the probe is
+        # reading the file rather than rejecting every local path.
+        with tempfile.TemporaryDirectory() as model_dir:
+            self.assertEqual(
+                self._default(model_config=self._model_config(model_path=model_dir)),
+                "intel_xpu",
+            )
+        # Weight-only FP8 in that file leaves the KV pool alone.
+        with tempfile.TemporaryDirectory() as model_dir:
+            with open(os.path.join(model_dir, "hf_quant_config.json"), "w") as f:
+                json.dump({"quantization": {"quant_algo": "FP8"}}, f)
+            self.assertEqual(
+                self._default(model_config=self._model_config(model_path=model_dir)),
+                "intel_xpu",
+            )
+
+    def test_unquantized_kv_cache_under_auto_stays_eligible(self):
+        # Weight-only quantization leaves the KV pool in the compute dtype.
+        for name, hf_quant_config in {
+            "no quant config": {},
+            "weight-only fp8": {"quant_method": "fp8"},
+            "kv_cache_quant_algo auto": {"kv_cache_quant_algo": "auto"},
+        }.items():
+            with self.subTest(name):
+                self.assertEqual(
+                    self._default(
+                        model_config=self._model_config(hf_quant_config=hf_quant_config)
+                    ),
+                    "intel_xpu",
+                )
+
+    def test_bf16_kv_cache_matching_model_dtype_stays_eligible(self):
+        # An explicit bf16 pool on a bf16 model is the compute dtype, so the
+        # decode cast is a no-op and layer.k_scale stays None.
+        self.assertEqual(
+            self._default(
+                kv_cache_dtype="bf16",
+                model_config=self._model_config(dtype=torch.bfloat16),
+            ),
+            "intel_xpu",
+        )
+        self.assertEqual(
+            self._default(
+                kv_cache_dtype="bfloat16",
+                model_config=self._model_config(dtype=torch.bfloat16),
+            ),
+            "intel_xpu",
+        )
+        # A bf16 pool under a fp16 model is a real dtype conversion.
+        self.assertEqual(
+            self._default(
+                kv_cache_dtype="bf16",
+                model_config=self._model_config(dtype=torch.float16),
+            ),
+            "triton",
+        )
+
+    def test_paged_head_dim_set_matches_the_kernel_dispatch(self):
+        # Copied from sgl-kernel-xpu v0.6.0: FMHA_PREFILL_PAGED_HEAD_DIMS in
+        # src/FMHAPrefillXe20.cmake and FMHA_DECODE_PAGED_HEAD_DIMS in
+        # src/FMHADecodeXe20.cmake generate this set, and the paged-prefill
+        # TORCH_CHECK in src/sycl/flash_attentionXe20.cpp repeats it.
+        self.assertEqual(
+            base_module._INTEL_XPU_PAGED_ATTENTION_HEAD_SIZES,
+            (64, 80, 96, 128, 192, 256, 512),
+        )
+
+    def test_head_dim_outside_the_kernel_set_keeps_triton(self):
+        for head_dim in base_module._INTEL_XPU_PAGED_ATTENTION_HEAD_SIZES:
+            with self.subTest(f"served {head_dim}"):
+                self.assertEqual(
+                    self._default(model_config=self._model_config(head_dim)),
+                    "intel_xpu",
+                )
+        # The paged-prefill dispatch raises "Unsupported head size" for these.
+        for head_dim in (32, 112, 160):
+            with self.subTest(f"unserved {head_dim}"):
+                self.assertEqual(
+                    self._default(model_config=self._model_config(head_dim)), "triton"
+                )
+
+    def test_wide_gqa_keeps_triton(self):
+        # The decode dispatch accepts q_group_size 1..16.
+        limit = base_module._INTEL_XPU_MAX_Q_GROUP_SIZE
+        self.assertEqual(
+            self._default(model_config=self._model_config(q_heads=limit, kv_heads=1)),
+            "intel_xpu",
+        )
+        self.assertEqual(
+            self._default(
+                model_config=self._model_config(q_heads=limit * 2, kv_heads=1)
+            ),
+            "triton",
+        )
+
+    def test_asymmetric_kv_keeps_triton(self):
+        # SplitDecodeKernelRunner::initialize sizes V/O from params.d, not
+        # params.dv, so (192, 128) writes out of bounds instead of raising.
+        self.assertEqual(
+            self._default(model_config=self._model_config(192, 128)), "triton"
+        )
+
+    def test_attention_sinks_outside_head_dim_64_keep_triton(self):
+        # The generated decode kernels assert head_size == 64 for sinks.
+        self.assertEqual(
+            self._default(model_config=self._model_config(64, sinks=True)), "intel_xpu"
+        )
+        for head_dim in (128, 256):
+            with self.subTest(head_dim):
+                self.assertEqual(
+                    self._default(
+                        model_config=self._model_config(head_dim, sinks=True)
+                    ),
+                    "triton",
+                )
+
+    def test_hybrid_mamba_no_buffer_keeps_triton(self):
+        # no_buffer resolves before this pass and makes
+        # _intel_xpu_page_constraint force page_size 1, which the XPU graph
+        # path rejects; extra_buffer pages normally and stays eligible.
+        self.assertEqual(
+            self._default(
+                uses_mamba_radix_cache=True, mamba_radix_cache_strategy="no_buffer"
+            ),
+            "triton",
+        )
+        self.assertEqual(
+            self._default(
+                uses_mamba_radix_cache=True, mamba_radix_cache_strategy="extra_buffer"
+            ),
+            "intel_xpu",
+        )
+        # An explicit page size is never rewritten to 1, so it stays eligible.
+        self.assertEqual(
+            self._default(
+                page_size=128,
+                uses_mamba_radix_cache=True,
+                mamba_radix_cache_strategy="no_buffer",
+            ),
+            "intel_xpu",
+        )
+
+    def test_explicit_backend_is_not_overridden(self):
+        # The eligibility guard only picks a default; an explicit intel_xpu
+        # still reaches the kernel even for a config the guard would skip.
+        view = SimpleNamespace(
+            attention_backend="intel_xpu",
+            prefill_attention_backend=None,
+            decode_attention_backend=None,
+        )
+        self.assertEqual(_attention_backend_default(view), {})
+
+    def test_other_vendors_unchanged(self):
+        cases = {
+            "amd": (dict(is_xpu=False, is_hip=True), "aiter"),
+            "hopper": (dict(is_xpu=False, is_hopper_with_cuda_12_3=True), "fa3"),
+            "cuda with flashinfer": (
+                dict(is_xpu=False, has_flashinfer=True),
+                "flashinfer",
+            ),
+            "cuda without flashinfer": (dict(is_xpu=False), "triton"),
+        }
+        for label, (facts, expected) in cases.items():
+            with self.subTest(label):
+                self.assertEqual(self._default(**facts), expected)
+
+    def test_unsupported_config_is_ignored_off_xpu(self):
+        # The guard must not touch another vendor's selection.
+        unserved = self._model_config(32)
+        self.assertEqual(
+            self._default(
+                is_xpu=False,
+                is_hip=True,
+                kv_cache_dtype="fp8_e4m3",
+                model_config=unserved,
+            ),
+            "aiter",
+        )
 
 
 if __name__ == "__main__":
