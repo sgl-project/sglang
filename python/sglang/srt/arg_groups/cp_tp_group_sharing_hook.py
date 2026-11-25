@@ -70,7 +70,15 @@ def resolve_cp_tp_group_sharing(server_args: Any, model: Any) -> None:
                     "Kimi-K3.1 CP-TP group sharing only supports "
                     "--speculative-algorithm DFLASH."
                 )
-        elif arch != "Glm5NextForConditionalGeneration":
+        elif (
+            arch == "Qwen4ExpForConditionalGeneration"
+            and cfg.speculative_algorithm.upper() == "DFLASH"
+        ):
+            raise ValueError("Qwen4 CP-TP group sharing supports native MTP only.")
+        elif arch not in (
+            "Glm5NextForConditionalGeneration",
+            "Qwen4ExpForConditionalGeneration",
+        ):
             raise ValueError(
                 "--speculative-algorithm is not supported with CP-TP group sharing."
             )
@@ -96,12 +104,12 @@ def resolve_cp_tp_group_sharing(server_args: Any, model: Any) -> None:
             "ep-size > 1": view.ep_size > 1,
             "moe-a2a-backend": view.moe_a2a_backend != "none",
             "enable-waterfill": cfg.enable_waterfill,
-            "pp-size > 1": cfg.pp_size > 1,
             # Prefill only: a decode node serves plain TP.
             "disaggregation-mode decode": cfg.disaggregation_mode == "decode",
         }
         if is_kimi_linear:
             unsupported |= {
+                "pp-size > 1": cfg.pp_size > 1,
                 "attn-dp-size > 1": view.attn_dp_size > 1,
                 "disaggregation-mode != null": cfg.disaggregation_mode != "null",
             }
