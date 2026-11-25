@@ -15,6 +15,10 @@ from sglang.srt.layers.amx_utils import (
     _amx_process_weight_after_loading,
 )
 from sglang.srt.layers.moe import MoeRunner, MoeRunnerBackend, MoeRunnerConfig
+from sglang.srt.layers.moe.mega_moe_sm80 import (
+    SM80_INT8_MMA_TYPE,
+    build_sm80_mega_moe_experts_weights,
+)
 from sglang.srt.layers.moe.moe_runner.deep_gemm import DeepGemmMoeQuantInfo
 from sglang.srt.layers.moe.moe_runner.triton import TritonMoeQuantInfo
 from sglang.srt.layers.moe.utils import get_moe_runner_backend
@@ -30,6 +34,7 @@ from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.srt.layers.utils.common import set_weight_attrs
 from sglang.srt.utils import (
     cpu_has_amx_support,
+    get_device_sm,
     is_cpu,
     is_cuda,
     is_host_cpu_arm64,
@@ -141,6 +146,14 @@ class W8A8Int8Config(QuantizationConfig):
                 dict.fromkeys(hf_to_sglang_mapper.apply_list(self.ignore))
             )
             self.quant_description["ignore"] = self.ignore
+
+    def can_fuse_shared_expert_at(self, prefix: str) -> bool:
+        # FusedMoE always uses W8A8, so every shared projection must be INT8.
+        # Check both fused module names and individual checkpoint projections.
+        return not should_ignore_layer(prefix, ignore=self.ignore) and not any(
+            should_ignore_layer(f"{prefix}.{projection}", ignore=self.ignore)
+            for projection in ("gate_up_proj", "gate_proj", "up_proj", "down_proj")
+        )
 
     def get_quant_method(
         self,
@@ -382,6 +395,21 @@ class W8A8Int8MoEMethod(FusedMoEMethodBase):
         layer.register_parameter("w2_input_scale", w2_input_scale)
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        from sglang.srt.layers.moe.utils import get_moe_a2a_backend
+
+        if _is_sail and get_device_sm() == 80 and get_moe_a2a_backend().is_megamoe():
+            from sglang.srt.runtime_context import get_model
+
+            if get_model().load_format != "dummy" and not getattr(
+                layer.w13_weight, "_sm80_int8_checkpoint_validated", False
+            ):
+                raise ValueError(
+                    "PPU SM80 INT8 MegaMoE requires a loader that validates "
+                    "checkpoint expert weights and channel scales before packing."
+                )
+            build_sm80_mega_moe_experts_weights(layer)
+            return
+
         if _is_cpu_amx_available:
             _amx_process_weight_after_loading(layer, ["w13_weight", "w2_weight"])
         else:
@@ -453,6 +481,9 @@ class W8A8Int8MoEMethod(FusedMoEMethodBase):
         layer: torch.nn.Module,
         dispatch_output: StandardDispatchOutput,
     ) -> torch.Tensor:
+        if getattr(layer, "_mega_moe_mma_type", None) == SM80_INT8_MMA_TYPE:
+            raise RuntimeError("Prepared INT8 MegaMoE weights require the MegaMoE path")
+
         from sglang.srt.layers.moe.token_dispatcher import StandardCombineInput
         from sglang.srt.layers.moe.token_dispatcher.deepep import (
             DeepEPLLDispatchOutput,

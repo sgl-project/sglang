@@ -112,6 +112,7 @@ from sglang.srt.layers.linear import (
 from sglang.srt.layers.logits_processor import LogitsMetadata, LogitsProcessor
 from sglang.srt.layers.moe import get_moe_a2a_backend
 from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
+from sglang.srt.layers.moe.mega_moe_sm80 import validate_sm80_int8_expert_tensor
 from sglang.srt.layers.moe.utils import (
     get_num_fused_shared_experts,
     should_skip_post_experts_all_reduce,
@@ -135,7 +136,10 @@ from sglang.srt.layers.quantization.mxfp8_input import (
     zero_deepgemm_mxfp8_scale_rows,
 )
 from sglang.srt.layers.quantization.w8a8_fp8 import W8A8Fp8LinearMethod
-from sglang.srt.layers.quantization.w8a8_int8 import W8A8Int8LinearMethod
+from sglang.srt.layers.quantization.w8a8_int8 import (
+    W8A8Int8Config,
+    W8A8Int8LinearMethod,
+)
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.rotary_embedding import get_rope_wrapper
 from sglang.srt.layers.utils import PPMissingLayer, get_layer_id
@@ -5466,6 +5470,16 @@ class DeepseekV4ForCausalLM(
             )
         if not get_exec().moe.enforce_shared_experts_fusion:
             return "Config does not support fused shared expert(s)."
+        if isinstance(quant_config, W8A8Int8Config) and any(
+            not quant_config.can_fuse_shared_expert_at(
+                f"model.layers.{layer_id}.mlp.shared_experts"
+            )
+            for layer_id in range(
+                hf_config.num_hidden_layers
+                + (getattr(hf_config, "num_nextn_predict_layers", None) or 0)
+            )
+        ):
+            return "W8A8 INT8 cannot fuse shared experts excluded from quantization."
         if hf_config.n_shared_experts != 1:
             raise ValueError(
                 "DeepSeek V4 shared-experts fusion expects exactly one shared "
@@ -5945,6 +5959,25 @@ class DeepseekV4ForCausalLM(
             ckpt_up_proj_name="up_proj",
             num_experts=self.config.n_routed_experts + self.num_fused_shared_experts,
         )
+        int8_expert_shards = {}
+        if (
+            _is_sail
+            and get_device_sm() == 80
+            and isinstance(self.quant_config, W8A8Int8Config)
+            and get_moe_a2a_backend().is_megamoe()
+        ):
+            int8_expert_shards = {
+                name: set()
+                for name in params_dict
+                if name.endswith(
+                    (
+                        ".experts.w13_weight",
+                        ".experts.w2_weight",
+                        ".experts.w13_weight_scale",
+                        ".experts.w2_weight_scale",
+                    )
+                )
+            }
 
         if is_wint4afp8_or_wint4a16_config(self.quant_config):
             expert_params_mapping += FusedMoE.make_expert_input_scale_params_mapping(
@@ -6118,6 +6151,22 @@ class DeepseekV4ForCausalLM(
                                 continue
                             param = params_dict[resolved_name]
                             weight_loader = param.weight_loader
+                            if resolved_name in int8_expert_shards:
+                                weight_shape = (
+                                    self.config.moe_intermediate_size,
+                                    self.config.hidden_size,
+                                )
+                                if shard_id == "w2":
+                                    weight_shape = weight_shape[::-1]
+                                loaded_weight = validate_sm80_int8_expert_tensor(
+                                    name,
+                                    loaded_weight,
+                                    weight_shape,
+                                    is_scale=resolved_name.endswith("_scale"),
+                                )
+                                int8_expert_shards[resolved_name].add(
+                                    (expert_id, shard_id)
+                                )
                             maybe_executor_submit(
                                 executor=executor,
                                 futures=futures,
@@ -6270,6 +6319,18 @@ class DeepseekV4ForCausalLM(
 
             for future in concurrent.futures.as_completed(futures):
                 future.result()
+
+        num_experts = self.config.n_routed_experts + self.num_fused_shared_experts
+        for name, shards in int8_expert_shards.items():
+            expected = num_experts * (2 if ".experts.w13_" in name else 1)
+            if len(shards) != expected:
+                raise ValueError(
+                    f"PPU SM80 INT8 MegaMoE checkpoint is missing expert shards "
+                    f"for {name}: loaded {len(shards)} of {expected}."
+                )
+        for name in int8_expert_shards:
+            if name.endswith(".experts.w13_weight"):
+                params_dict[name]._sm80_int8_checkpoint_validated = True
 
         assert len(cache_compressor_weight) == 0
         assert len(cache_wqkv_a_weight) == 0, cache_wqkv_a_weight.keys()
