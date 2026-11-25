@@ -29,7 +29,7 @@ use crate::message::ids::Rid;
 use crate::message::request::GenerationPolicy;
 use crate::message::request::{GenerateRequest, into_requests};
 use crate::message::response::{CustomizedInfo, RequestStats};
-use crate::message::wire::{ClientMaxNewTokens, merge_preferred_sampling};
+use crate::message::wire::{ClientMaxNewTokens, clear_remaining_context, merge_preferred_sampling};
 use crate::utils::{
     environ,
     response::{error_response, error_value, sse_error_response, sse_response},
@@ -856,10 +856,11 @@ pub(super) fn generate_requests(
     let sampling_logprobs_mode = body.get("sampling_logprobs_mode").cloned();
     // The schema (sglang_api_types) is the contract: decode errors carry
     // serde's field-level text, as Python's 400s do.
-    let body: api::GenerateRequest = match serde_json::from_value(body) {
+    let mut body: api::GenerateRequest = match serde_json::from_value(body) {
         Ok(body) => body,
         Err(error) => return Err((StatusCode::BAD_REQUEST, error.to_string(), false)),
     };
+    clear_remaining_context(body.sampling_params.as_mut());
     let stream = body.stream.unwrap_or(false);
     // Fan `text`/`input_ids`/`sampling_params` (scalar or list) into per-request
     // payloads. `is_batch` = list form -> the response is a JSON array.
@@ -2069,6 +2070,32 @@ mod tests {
         assert!(
             worst < Duration::from_millis(200),
             "the ticker stalled {worst:?}"
+        );
+    }
+
+    /// `use_remaining_context` reads as an explicit null, past the preferred value
+    /// and a limit the client sent, object by object.
+    #[tokio::test]
+    async fn use_remaining_context_reads_as_an_explicit_null() {
+        use crate::message::config::{PreferredSamplingParams, ServerArgs};
+        let server_args = ServerArgs {
+            preferred_sampling_params: Some(PreferredSamplingParams(
+                serde_json::json!({"max_new_tokens": 4096}),
+            )),
+            ..Default::default()
+        };
+        let body = serde_json::json!({
+            "input_ids": [[1], [2], [3]],
+            "sampling_params": [
+                {"use_remaining_context": true},
+                {"use_remaining_context": true, "max_new_tokens": 8},
+                {"use_remaining_context": false},
+            ],
+        });
+        let submitted = submitted_max_new_tokens(server_args, body, 3).await;
+        assert_eq!(
+            submitted,
+            vec![(None, true), (None, false), (Some(4096), true)]
         );
     }
 
