@@ -1,4 +1,4 @@
-"""Kimi-K3.1 CP-TP group sharing gates for integrated and PD prefill."""
+"""CP-TP group sharing gates for integrated and PD prefill."""
 
 import unittest
 from types import SimpleNamespace
@@ -15,6 +15,9 @@ register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 _K31 = SimpleNamespace(
     hf_config=SimpleNamespace(architectures=["KimiK31ForConditionalGeneration"])
 )
+_QWEN_EXP = SimpleNamespace(
+    hf_config=SimpleNamespace(architectures=["Qwen4ExpForConditionalGeneration"])
+)
 
 
 def _args(**kwargs):
@@ -28,20 +31,24 @@ def _args(**kwargs):
     return ServerArgs(**(base | kwargs))
 
 
+def _resolve(args, model):
+    hook = cp_tp_group_sharing_hook
+    with (
+        patch.object(
+            hook,
+            "mambaish_config",
+            return_value=SimpleNamespace(linear_attn_config={"num_heads": 64}),
+        ),
+        patch.object(hook, "with_phase"),
+        patch.object(hook, "declare_resolution") as declare,
+    ):
+        resolve_cp_tp_group_sharing(args, model)
+    return declare
+
+
 class TestKimiK31CpTpGroupSharing(CustomTestCase):
     def _resolve(self, args):
-        hook = cp_tp_group_sharing_hook
-        with (
-            patch.object(
-                hook,
-                "mambaish_config",
-                return_value=SimpleNamespace(linear_attn_config={"num_heads": 64}),
-            ),
-            patch.object(hook, "with_phase"),
-            patch.object(hook, "declare_resolution") as declare,
-        ):
-            resolve_cp_tp_group_sharing(args, _K31)
-        return declare
+        return _resolve(args, _K31)
 
     def test_pd_prefill_with_dflash(self):
         declare = self._resolve(
@@ -62,6 +69,43 @@ class TestKimiK31CpTpGroupSharing(CustomTestCase):
             self._resolve(
                 _args(disaggregation_mode="prefill", speculative_algorithm="EAGLE")
             )
+
+
+class TestQwenExpCpTpGroupSharing(CustomTestCase):
+    def test_pp_cp_pd_prefill_with_native_mtp(self):
+        args = _args(
+            tp_size=4,
+            attn_cp_size=4,
+            pp_size=4,
+            cp_strategy="zigzag",
+            disaggregation_mode="prefill",
+            moe_a2a_backend="none",
+            speculative_algorithm="NEXTN",
+            speculative_eagle_topk=1,
+        )
+        declare = _resolve(args, _QWEN_EXP)
+        self.assertTrue(declare.call_args.kwargs["enable_cp_tp_group_sharing"])
+
+    def test_qwen_cp_rejects_dflash(self):
+        with self.assertRaisesRegex(ValueError, "native MTP only"):
+            _resolve(
+                _args(cp_strategy="zigzag", speculative_algorithm="DFLASH"),
+                _QWEN_EXP,
+            )
+
+    def test_kimi_linear_keeps_speculation_restriction(self):
+        model = SimpleNamespace(
+            hf_config=SimpleNamespace(architectures=["KimiLinearForCausalLM"])
+        )
+        with self.assertRaisesRegex(ValueError, "not supported"):
+            _resolve(_args(cp_strategy="zigzag", speculative_algorithm="NEXTN"), model)
+
+    def test_kimi_linear_keeps_pipeline_restriction(self):
+        model = SimpleNamespace(
+            hf_config=SimpleNamespace(architectures=["KimiLinearForCausalLM"])
+        )
+        with self.assertRaisesRegex(ValueError, "pp-size > 1"):
+            _resolve(_args(cp_strategy="zigzag", pp_size=2), model)
 
 
 if __name__ == "__main__":
