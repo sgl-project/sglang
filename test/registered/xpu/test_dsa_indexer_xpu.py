@@ -146,6 +146,9 @@ class MockModelRunner:
         self.config = cfg
         self.dtype = cfg["dtype"]
         self.kv_cache_dtype = cfg["kv_cache_dtype"]
+        self.kv_cache_dtype_str = (
+            "fp8_e4m3" if self.kv_cache_dtype == torch.float8_e4m3fn else "auto"
+        )
         self.is_hybrid_swa = False
         self.is_draft_worker = False
 

@@ -27,6 +27,7 @@ from sglang.srt.managers.cache_controller import storage_model_name
 from sglang.srt.mem_cache.hicache_storage import HiCacheFile, HiCacheStorageConfig
 from sglang.srt.mem_cache.memory_pool_host import LogicalHostPool
 from sglang.srt.mem_cache.pool_host.base import HostKVCache
+from sglang.srt.mem_cache.pool_host.mla import MLAHostAllocation, MLATokenToKVPoolHost
 from sglang.srt.mem_cache.pool_host.unified import UnifiedPageEnvelopeHostPool
 from sglang.test.test_utils import CustomTestCase
 
@@ -68,6 +69,38 @@ class TestStorageModelName(CustomTestCase):
             storage_model_name(None, UnifiedPageEnvelopeHostPool, torch.bfloat16),
             f"{tag}-dtype_bfloat16",
         )
+
+    def test_nvfp4_ds_mla_pages_are_keyed_apart_from_raw_fp8(self):
+        """352 B nvfp4_ds_mla and 576 B raw FP8 MLA rows share float8_e4m3fn,
+        so only the host pool's format tag keeps their pages apart."""
+
+        def mla_host(kv_cache_dim):
+            return MLATokenToKVPoolHost(
+                MLAHostAllocation(
+                    dtype=torch.float8_e4m3fn,
+                    kv_lora_rank=512,
+                    qk_rope_head_dim=64,
+                    kv_cache_dim=kv_cache_dim,
+                    size_per_token=kv_cache_dim,
+                ),
+                device_capacity_tokens=128,
+                start_layer=0,
+                end_layer=1,
+                target_layer_num=1,
+                host_to_device_ratio=2,
+                host_size=0,
+                page_size=64,
+                layout="page_first",
+                pin_memory=False,
+            )
+
+        fp8 = storage_model_name("org/model", mla_host(576), torch.float8_e4m3fn)
+        nvfp4 = storage_model_name("org/model", mla_host(352), torch.float8_e4m3fn)
+        # Raw FP8 keys stay as they were, so existing stores keep hitting.
+        self.assertEqual(
+            fp8, storage_model_name("org/model", HostKVCache, torch.float8_e4m3fn)
+        )
+        self.assertEqual(nvfp4, fp8.replace("org/model-", "org/model-nvfp4_ds_mla-"))
 
     def test_untagged_page_misses_under_the_unified_name(self):
         root = tempfile.mkdtemp()

@@ -25,6 +25,7 @@ from sglang.kernels.ops.kvcache.hicache import (
 from sglang.kernels.ops.kvcache.hicache import (
     transfer_hicache_one_layer_mla_page_unified_lf as jit_transfer_hicache_one_layer_mla_page_unified_lf,
 )
+from sglang.kernels.ops.kvcache.mla_buffer import NVFP4_DS_MLA_ROW_BYTES
 from sglang.srt.layers.dcp.layout import maybe_dcp_kernel_indices
 from sglang.srt.mem_cache.device_pool_info import MLABufferInfo, MLASplitBuffers
 from sglang.srt.mem_cache.pool_host._kvcacheio import (
@@ -146,6 +147,13 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
             else self.kv_lora_rank + self.qk_rope_head_dim
         )
         self.dsa_kv_cache_store_fp8 = buffer_info.packed_fp8
+        # nvfp4_ds_mla rows (the only 352 B D576 row) share float8_e4m3fn with raw
+        # FP8 rows; storage keys must name the format or each reads the other's pages.
+        if self.kv_cache_dim == NVFP4_DS_MLA_ROW_BYTES and (
+            self.kv_lora_rank,
+            self.qk_rope_head_dim,
+        ) == (512, 64):
+            self.storage_format_tag = "nvfp4_ds_mla"
         self.target_layer_num = target_layer_num
         self.layer_num = target_layer_num + (
             buffer_info.draft_layer_num if self._is_dummy else len(draft_buffer_infos)

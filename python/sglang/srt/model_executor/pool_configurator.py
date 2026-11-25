@@ -156,9 +156,13 @@ def _dflash_draft_cell_size(kvc: KVCacheConfigurator) -> int:
     return int(cell_size) * kvc.dflash_draft_loc_space_scale
 
 
-def _eagle_draft_kv_cache_dtype(kvc: KVCacheConfigurator) -> torch.dtype:
-    """KV dtype a private EAGLE/MTP draft pool resolves: the target's, unless
-    --speculative-draft-kv-cache-dtype gives the draft its own."""
+def _eagle_draft_kv_cache_dtype(
+    kvc: KVCacheConfigurator,
+) -> tuple[Optional[str], torch.dtype]:
+    """(label, dtype) of the KV a private EAGLE/MTP draft pool resolves: the
+    target's, unless --speculative-draft-kv-cache-dtype gives the draft its own.
+    The label decides the row layout (e.g. nvfp4_ds_mla vs fp8_e4m3 rows, both
+    stored as float8_e4m3fn)."""
     from sglang.srt.mem_cache.kv_cache_configurator import _draft_quant_config
     from sglang.srt.mem_cache.kv_cache_dtype import (
         configure_kv_cache_dtype,
@@ -168,7 +172,7 @@ def _eagle_draft_kv_cache_dtype(kvc: KVCacheConfigurator) -> torch.dtype:
     draft_flag = get_spec().speculative_draft_kv_cache_dtype
     # Inherited as it is, but for the INT8 record a draft may not read.
     if draft_flag is None and kvc.kv_cache_dtype != torch.int8:
-        return kvc.kv_cache_dtype
+        return kvc.kv_cache_dtype_str, kvc.kv_cache_dtype
     draft_backend = get_spec().speculative_draft_attention_backend
     aux_draft_model_config = kvc.spec_aux_config.draft_model_config
     # An EAGLE/MTP draft without its own checkpoint config reuses the target's.
@@ -178,9 +182,9 @@ def _eagle_draft_kv_cache_dtype(kvc: KVCacheConfigurator) -> torch.dtype:
             draft_model_config=draft_model_config,
             draft_attention_backend=draft_backend,
         ):
-            return kvc.kv_cache_dtype
-        return kvc.model_dtype
-    _, draft_kv_cache_dtype = configure_kv_cache_dtype(
+            return kvc.kv_cache_dtype_str, kvc.kv_cache_dtype
+        return "auto", kvc.model_dtype
+    draft_kv_cache_dtype_str, draft_kv_cache_dtype = configure_kv_cache_dtype(
         server_args_kv_cache_dtype=draft_flag,
         quant_config=(
             _draft_quant_config(aux_draft_model_config)
@@ -194,7 +198,7 @@ def _eagle_draft_kv_cache_dtype(kvc: KVCacheConfigurator) -> torch.dtype:
         speculative_draft_kv_cache_dtype=draft_flag,
         model_config=draft_model_config,
     )
-    return draft_kv_cache_dtype
+    return draft_kv_cache_dtype_str, draft_kv_cache_dtype
 
 
 def dflash_draft_kv_follows_target_swa(kvc: KVCacheConfigurator) -> bool:
@@ -438,13 +442,18 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                     # address space that KVCacheConfigurator allocates below.
                     draft_loc_space_scale = parse_hisparse_config().host_to_device_ratio
                 if is_deepseek_dsa(kvc.model_config.hf_config):
-                    draft_kv_cache_dtype = _eagle_draft_kv_cache_dtype(kvc)
+                    draft_kv_cache_dtype_str, draft_kv_cache_dtype = (
+                        _eagle_draft_kv_cache_dtype(kvc)
+                    )
                     if (
                         self._fused_sparse_kv
                         or draft_kv_cache_dtype != kvc.kv_cache_dtype
+                        or draft_kv_cache_dtype_str != kvc.kv_cache_dtype_str
                     ):
                         # Size full draft rows when the target stores only
-                        # index-K or the KV dtypes differ.
+                        # index-K or the KV dtype or label differs (the label
+                        # decides the row width: nvfp4_ds_mla and fp8_e4m3 both
+                        # store float8_e4m3fn).
                         from sglang.srt.mem_cache.kv_cache_configurator import (
                             calculate_mla_kv_cache_dim,
                         )
@@ -453,6 +462,7 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                             calculate_mla_kv_cache_dim(
                                 model_config=kvc.model_config,
                                 kv_cache_dtype=draft_kv_cache_dtype,
+                                kv_cache_dtype_str=draft_kv_cache_dtype_str,
                             )
                             * torch._utils._element_size(draft_kv_cache_dtype)
                             * draft_num_layers
@@ -607,6 +617,7 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                 calculate_mla_kv_cache_dim(
                     model_config=model_config,
                     kv_cache_dtype=kv_cache_dtype,
+                    kv_cache_dtype_str=kvc.kv_cache_dtype_str,
                 )
                 * kv_size
             )
@@ -1057,6 +1068,7 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
                 calculate_mla_kv_cache_dim(
                     model_config=model_config,
                     kv_cache_dtype=kv_cache_dtype,
+                    kv_cache_dtype_str=kvc.kv_cache_dtype_str,
                 )
                 * kv_size
             )
