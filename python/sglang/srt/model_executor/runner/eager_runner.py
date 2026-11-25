@@ -181,6 +181,7 @@ class EagerRunner(BaseRunner):
         if (
             forward_batch.forward_mode.is_decode()
             and get_forward().draft_topk1_sink is not None
+            and envs.SGLANG_SPEC_DRAFT_INPUT_NO_COPY.get()
             and torch.cuda.is_current_stream_capturing()
         ):
             # SGLANG_SPEC_DRAFT_TOPK1_SINK: an EAGLE draft-decode step (inside the draft
