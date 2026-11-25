@@ -57,27 +57,6 @@ _ds2_stub = ModuleType("sglang.srt.models.deepseek_v2")
 _ds2_stub._is_hip = False
 sys.modules.setdefault("sglang.srt.models.deepseek_v2", _ds2_stub)
 
-# Stub eagle_utils with a faithful per_step_draft_out_cache_loc.
-_eagle_stub = ModuleType("sglang.srt.speculative.eagle_utils")
-
-
-def _per_step_draft_out_cache_loc(out_cache_loc, batch_size, topk, num_steps):
-    expected = batch_size * topk * num_steps
-    assert out_cache_loc.shape[0] == expected, (
-        f"out_cache_loc.shape[0]={out_cache_loc.shape[0]} != "
-        f"batch_size * topk * num_steps = {batch_size}*{topk}*{num_steps}={expected}"
-    )
-    return (
-        out_cache_loc.view(batch_size, topk, num_steps)
-        .permute(2, 0, 1)
-        .reshape(num_steps, -1)
-    )
-
-
-_eagle_stub.per_step_draft_out_cache_loc = _per_step_draft_out_cache_loc
-sys.modules.setdefault("sglang.srt.speculative", ModuleType("sglang.srt.speculative"))
-sys.modules.setdefault("sglang.srt.speculative.eagle_utils", _eagle_stub)
-
 from sglang.srt.disaggregation.base.conn import StateType
 from sglang.srt.hardware_backend.npu.attention.ascend_dsv4_backend import (
     C4IndexerAscendBackendMixin,
@@ -805,11 +784,13 @@ class TestSparseAttentionMetadata(unittest.TestCase):
             backend._dsv4_head_dim = 512
             backend._dsv4_has_c4 = False
             backend._dsv4_has_c128 = False
+            backend.token_to_kv_pool = SimpleNamespace(swa_valid_from=None)
 
             forward_batch = SimpleNamespace(
                 spec_info=SimpleNamespace(draft_token_num=2),
                 seq_lens=seqused_kv,
                 out_cache_loc=torch.zeros(4, dtype=torch.int64),
+                req_pool_indices=torch.tensor([0, 1], dtype=torch.int64),
             )
             backend._init_dspark_sparse_metadata(forward_batch)
             backend._kernel_metadata_from_parts(

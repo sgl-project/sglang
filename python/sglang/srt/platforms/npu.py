@@ -88,3 +88,10 @@ class NPUSRTPlatform(NPUDeviceMixin, SRTPlatform):
         )
 
         destroy_mega_moe_buffers()
+
+    def request_window_nbytes(self, **kwargs) -> int:
+        from sglang.srt.hardware_backend.npu.dsv4.npu_request_window import (
+            request_window_nbytes,
+        )
+
+        return request_window_nbytes(**kwargs)

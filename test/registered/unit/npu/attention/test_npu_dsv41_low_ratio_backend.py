@@ -81,11 +81,17 @@ from sglang.srt.hardware_backend.npu.dsv4.dsv4_memory_pool import (
     DSV4NPUTokenToKVPool,
     DSV41NPUSingleKVPool,
 )
+from sglang.srt.hardware_backend.npu.dsv4.npu_request_window import (
+    NPURequestWindow,
+    NPURequestWindowController,
+    NPURequestWindowSpec,
+)
 from sglang.srt.mem_cache.cache_init_params import CacheInitParams
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
     DSV41_INDEX_PAGE_SIZE,
     get_dsv4_indexer_bytes_per_token,
 )
+from sglang.srt.mem_cache.dsv41_request_window import WindowLayout
 from sglang.srt.mem_cache.registry import create_unified_radix_cache
 from sglang.srt.mem_cache.unified_cache.components import ComponentType
 
@@ -634,6 +640,163 @@ class TestCompact1d(unittest.TestCase):
 
 
 class TestWindowIndices(unittest.TestCase):
+    def test_request_window_prefill_layout_checks_counts_and_floors(self):
+        slots = torch.tensor([1, 2, 3])
+        positions = torch.cat((torch.arange(3, 5), torch.arange(30, 50)))
+        for dtype in (torch.bfloat16, torch.float8_e4m3fn):
+            spec = NPURequestWindowSpec.create(
+                num_slots=4,
+                layers=1,
+                page_size=4,
+                capacity=16,
+                workspace_rows=128,
+                row_dim=4,
+                row_dtype=dtype,
+            )
+            state = torch.empty((1, spec.state_rows, 4), dtype=dtype)
+            workspace = torch.empty((spec.workspace_rows, 4), dtype=dtype)
+            state.view(torch.uint8).zero_()
+            workspace.view(torch.uint8).zero_()
+            window = NPURequestWindow(
+                spec,
+                state=state,
+                workspace=workspace,
+                tags=torch.full((1, spec.tag_rows), -1, dtype=torch.int64),
+            )
+            for counts in ([2, 20, 0], [2, 0, 20]):
+                for floors in ((0, 0), (2, 29), (5, 35)):
+                    with self.subTest(dtype=dtype, counts=counts, floors=floors):
+                        floor = torch.tensor([floors[0]] * 2 + [floors[1]] * 20)
+                        layout = window.build_layout(
+                            slots,
+                            positions,
+                            extend_lens_cpu=counts,
+                            window=8,
+                            floor=floor,
+                        )
+                        self.assertIsInstance(layout, WindowLayout)
+                        self.assertEqual(layout.kv_lens[counts.index(0)].item(), 0)
+                        logical_positions = torch.cat((layout.history_pos, layout.pos))
+                        for row, position in enumerate(positions.tolist()):
+                            group = 0 if row < 2 else 1
+                            indices = layout.indices[row, : layout.lengths[row]].long()
+                            visible = logical_positions[indices]
+                            expected = list(
+                                range(max(0, floors[group], position - 7), position + 1)
+                            )
+                            self.assertEqual(sorted(visible.tolist()), expected)
+                        self.assertEqual(layout.commit_dst.unique().numel(), 18)
+                        valid = layout.history_valid
+                        src = layout.history_src[valid]
+                        byte_state = state.view(torch.uint8)[0]
+                        width = byte_state.shape[-1]
+                        history = (
+                            layout.history_pos[valid].byte()[:, None].expand(-1, width)
+                        )
+                        byte_state.index_copy_(0, src, history)
+                        window.tags[0].index_copy_(0, src, layout.history_pos[valid])
+                        window.activate(layout)
+                        staged = window.buffer(0).view(torch.uint8)
+                        staged.index_copy_(
+                            0,
+                            layout.write_loc.long(),
+                            positions.byte()[:, None].expand(-1, width),
+                        )
+                        window.commit(0)
+                        self.assertTrue(
+                            torch.equal(
+                                window.tags[0, layout.commit_dst], layout.commit_tags
+                            )
+                        )
+                        self.assertTrue(
+                            torch.equal(
+                                byte_state[layout.commit_dst],
+                                layout.commit_tags.byte()[:, None].expand(-1, width),
+                            )
+                        )
+
+            counts = [3, 3, 3]
+            live = torch.tensor([True] * 3 + [False] * 6)
+            layout = window.build_layout(
+                torch.tensor([1, 0, 0]),
+                torch.cat((torch.arange(8, 11), torch.zeros(6, dtype=torch.int64))),
+                extend_lens_cpu=counts,
+                window=8,
+                live=live,
+                graph=True,
+            )
+            self.assertEqual(layout.lengths.tolist(), [8, 8, 8, 0, 0, 0, 0, 0, 0])
+            self.assertTrue(torch.equal(layout.commit_mask, live))
+            self.assertTrue((layout.write_loc[~live] == 127).all())
+            self.assertTrue((layout.commit_dst[~live] == window.sink_row).all())
+            pointers = {
+                name: getattr(layout, name).data_ptr()
+                for name in layout.__struct_fields__
+                if torch.is_tensor(getattr(layout, name))
+            }
+            refreshed = window.build_layout(
+                torch.tensor([2, 3, 0]),
+                torch.cat(
+                    (
+                        torch.arange(20, 23),
+                        torch.arange(40, 43),
+                        torch.zeros(3, dtype=torch.int64),
+                    )
+                ),
+                extend_lens_cpu=counts,
+                window=8,
+                live=torch.tensor([True] * 6 + [False] * 3),
+                graph=True,
+            )
+            layout.copy_(refreshed)
+            for name, address in pointers.items():
+                self.assertEqual(getattr(layout, name).data_ptr(), address)
+                self.assertTrue(
+                    torch.equal(getattr(layout, name), getattr(refreshed, name))
+                )
+            self.assertEqual(layout.req.tolist(), [2] * 3 + [3] * 3 + [0] * 3)
+
+            controller = NPURequestWindowController(
+                window=window,
+                page_size=4,
+                sliding_window=8,
+                device=torch.device("cpu"),
+                graph_metadata=lambda: {},
+                graph_tokens_per_req=3,
+            )
+            for mode, width in (
+                (dsv4_backend.ForwardMode.DECODE, 1),
+                (dsv4_backend.ForwardMode.TARGET_VERIFY, 3),
+            ):
+                fb = SimpleNamespace(
+                    forward_mode=mode,
+                    batch_size=3,
+                    spec_info=SimpleNamespace(draft_token_num=width),
+                    req_pool_indices_cpu=torch.tensor([1, 0, 0]),
+                    positions=torch.arange(10, 10 + 3 * width),
+                    out_cache_loc=torch.tensor([4] * width + [0] * (2 * width)),
+                    seq_lens_cpu=torch.tensor([10 + width, 0, 0]),
+                )
+                fm = SimpleNamespace()
+                controller.init_forward(fm, fb)
+                self.assertIs(window.layout, fm.request_window_layout)
+                self.assertIs(fm.swa_loc, window.layout.write_loc)
+                self.assertTrue((fm.swa_loc[width:] == 127).all())
+                self.assertTrue((window.layout.lengths[width:] == 0).all())
+
+        for bad_counts in ([2, 19, 0], [2, 21, 0]):
+            with (
+                self.subTest(counts=bad_counts),
+                self.assertRaisesRegex(ValueError, "rows for"),
+            ):
+                window.build_layout(
+                    slots, positions, extend_lens_cpu=bad_counts, window=8
+                )
+        with self.assertRaisesRegex(ValueError, "request slots"):
+            window.build_layout(
+                slots[:2], positions, extend_lens_cpu=[2, 20, 0], window=8
+            )
+
     def test_causal_window_is_left_clamped_and_none_padded(self):
         backend = _low_ratio_backend(window=4)
         batch = _batch(
@@ -1827,7 +1990,10 @@ class TestV41PoolWriteDispatch(unittest.TestCase):
     def test_swa_buffer_routes_a_v41_pool_to_the_fp8_writer(self):
         pool = _dsv41_llm_pool(544, torch.float8_e4m3fn, NPUDSV4KVLayout.V41_SWA_FP8)
         ns = SimpleNamespace(
-            swa_kv_pool=pool, _swa_local_layer_id=lambda layer_id: layer_id
+            swa_kv_pool=pool,
+            _swa_local_layer_id=lambda layer_id: layer_id,
+            request_window=None,
+            swa_req_ring_size=None,
         )
         writer = MagicMock()
         ns._write_dsv41_packed_kv = writer
@@ -1840,6 +2006,59 @@ class TestV41PoolWriteDispatch(unittest.TestCase):
             cache=cache,
             layout=NPUDSV4KVLayout.V41_SWA_FP8,
         )
+
+    def test_fused_swa_writer_routes_dead_rows_by_storage(self):
+        for storage in ("paged", "draft_ring", "workspace"):
+            with self.subTest(storage=storage):
+                buffer = torch.full((3, 4, 1, 4), 7, dtype=torch.bfloat16)
+                rows = buffer.view(12, 4)
+                pool = object.__new__(DSV4NPUTokenToKVPool)
+                pool.swa_kv_pool = SimpleNamespace(
+                    size=8,
+                    layout=NPUDSV4KVLayout.V4_BF16,
+                    kv_buffer=[buffer],
+                )
+                pool.swa_req_ring_size = 4 if storage == "draft_ring" else None
+                pool.request_window = None
+                pool._swa_local_layer_id = lambda layer_id: 0
+                pool._window_kv_layout = lambda: NPUDSV4KVLayout.V41_BF16
+                if storage == "workspace":
+                    pool.request_window = SimpleNamespace(
+                        buffer=lambda layer_id: rows,
+                    )
+                cache = torch.tensor([[3] * 4, [9] * 4], dtype=torch.bfloat16)
+                rope = dsv4_backend.Dsv4NpuRoPE
+                with (
+                    patch.object(
+                        dsv4_memory_pool.torch_npu,
+                        "npu_rms_norm",
+                        return_value=(cache, None),
+                    ),
+                    patch.object(
+                        rope,
+                        "for_freqs",
+                        return_value=SimpleNamespace(
+                            get_cos_sin=MagicMock(return_value=(None, None))
+                        ),
+                    ),
+                    patch.object(rope, "apply_rotary_mul_inplace"),
+                ):
+                    pool.set_swa_key_buffer_radix_fused_norm_rope(
+                        layer_id=0,
+                        swa_loc=torch.tensor([-1, 4]),
+                        kv=cache,
+                        kv_weight=torch.ones(4),
+                        eps=1e-6,
+                        freqs_cis=torch.empty(1, 2),
+                        positions=torch.tensor([0, 1]),
+                    )
+                torch.testing.assert_close(rows[4], cache[1])
+                if storage == "paged":
+                    torch.testing.assert_close(rows[0], cache[0])
+                else:
+                    sink = {"draft_ring": 8, "workspace": 11}[storage]
+                    self.assertTrue((rows[sink] == 0).all())
+                    self.assertTrue((rows[0] == 7).all())
 
 
 def _metadata_recorder(shape):

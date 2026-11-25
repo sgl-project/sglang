@@ -1320,9 +1320,14 @@ class TestSWAPoolFloor(CustomTestCase):
                 dflash_draft_num_layers=40, dspark_num_stages=3
             ),
         )
-        with patch(
-            "sglang.srt.model_executor.pool_configurator.uses_draft_swa_ring",
-            return_value=draft_ring,
+        from sglang.srt.platforms.interface import SRTPlatform
+
+        with (
+            patch("sglang.srt.platforms.current_platform", SRTPlatform()),
+            patch(
+                "sglang.srt.model_executor.pool_configurator.uses_draft_swa_ring",
+                return_value=draft_ring,
+            ),
         ):
             return DSV4PoolConfigurator(kvc)
 

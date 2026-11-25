@@ -335,10 +335,11 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
     if cfg.enable_encoder_swa_bounded_replay:
         incompatible = (
             (
-                "hardware other than CUDA or gfx950",
+                "hardware other than CUDA, gfx950 or NPU",
                 not (
                     get_platform().is_cuda
                     or (get_platform().is_hip and is_gfx95_supported())
+                    or get_platform().is_npu
                 ),
             ),
             (
@@ -445,7 +446,11 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
                 cfg.attn_dp_size == cfg.tp_size
                 and cfg.attn_cp_size == 1
                 and (
-                    (get_platform().is_hip and cfg.moe_a2a_backend == "none")
+                    (
+                        get_platform().is_npu
+                        and cfg.moe_a2a_backend in ("none", "deepep", "ascend_ops")
+                    )
+                    or (get_platform().is_hip and cfg.moe_a2a_backend == "none")
                     or (
                         get_platform().is_cuda
                         and cfg.moe_a2a_backend in ("none", "megamoe")
