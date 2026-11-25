@@ -63,7 +63,6 @@ import torch
 
 from sglang.srt.beam_search.batch_tail import beam_decode_budget
 from sglang.srt.dllm.config import DllmConfig
-from sglang.srt.managers.mm_cache_proof import is_mm_page_proof_namespace
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.schedule_batch import (
     ScheduleBatch,
@@ -597,6 +596,10 @@ class SchedulePolicy:
     ) -> Set[int]:
         temporary_deprioritized: Set[int] = set()
         self.waiting_queue_radix_tree.reset()
+        # The waiting tree matches raw tokens, but the serving cache reuses whole pages.
+        min_defer_prefix_len = ceil_align(
+            IN_BATCH_PREFIX_CACHING_DEPRIORITIZE_THRESHOLD, self.tree_cache.page_size
+        )
 
         # In-batch prefix caching: of the requests with almost nothing cached that
         # share a prefix, only one runs, so the shared prefix is computed once.
@@ -605,12 +608,8 @@ class SchedulePolicy:
             prefix_ids = r.origin_input_ids + r.output_ids
             match_kv_cache(r, self.tree_cache, prefix_ids)
             if r.prefix_len <= IN_BATCH_PREFIX_CACHING_CHECK_THRESHOLD:
-                threshold = IN_BATCH_PREFIX_CACHING_DEPRIORITIZE_THRESHOLD
-                if is_mm_page_proof_namespace(r.cache_salt):
-                    # the temporary tree compares single tokens, so require an
-                    # entire cache page before counting a media match
-                    threshold = ceil_align(threshold, self.tree_cache.page_size)
-                candidates.append((r, prefix_ids[:threshold], threshold))
+                key_ids = prefix_ids[:min_defer_prefix_len]
+                candidates.append((r, key_ids))
 
         if policy == CacheAwarePolicy.SHORTEST_PREFILL_FIRST:
             # The first of a shared-prefix group runs: make it the shortest, or a
@@ -624,7 +623,7 @@ class SchedulePolicy:
                 )
             )
 
-        for r, key_ids, threshold in candidates:
+        for r, key_ids in candidates:
             key = RadixKey.from_req(r, key_ids)
             match_result = self.waiting_queue_radix_tree.match_prefix(
                 MatchPrefixParams(key=key)
@@ -633,7 +632,7 @@ class SchedulePolicy:
                 match_result = zero_match_result(
                     self.waiting_queue_radix_tree, match_result, extra_key=r.extra_key
                 )
-            if match_result.device_prefix_len >= threshold:
+            if match_result.device_prefix_len >= min_defer_prefix_len:
                 temporary_deprioritized.add(r.rid)
             else:
                 # Insert with a dummy key
