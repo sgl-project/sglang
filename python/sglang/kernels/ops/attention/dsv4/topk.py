@@ -303,21 +303,27 @@ def topk_transform_candidates_v2(
 ) -> None:
     """Ragged top-k emitting candidates for a distributed top-k merge.
 
-    Row ``i`` selects the top-k of ``scores[i, ks : ks + seq_lens[i]]`` (``ks
-    = row_starts[i]``, 0 when omitted) exactly as :func:`topk_transform_ragged_v2`
-    does, and writes ``out_candidates[i]`` (``[topk, 2]`` int32) = (fp32 score
-    bits, ``position * dcp_size + dcp_rank``) per selected position, ``(0, -1)``
+    Accepts float32 or bfloat16 ``scores``. Row ``i`` selects the top-k of
+    ``scores[i, ks : ks + seq_lens[i]]`` (``ks = row_starts[i]``, 0 when
+    omitted) exactly as :func:`topk_transform_ragged_v2` does, and writes
+    ``out_candidates[i]`` (``[topk, 2]`` int32) = (fp32 score bits,
+    ``position * dcp_size + dcp_rank``) per selected position, ``(0, -1)``
     padded: local position ``l`` of rank ``dcp_rank`` is global position
     ``l * dcp_size + dcp_rank`` under decode context parallelism.
 
     ``cluster_size`` None picks one from the row count (rows starting at
     column 0 only); 0 keeps one block per row.
 
-    NOTE: ``scores`` is written in place as for the ragged entry point.
+    NOTE: float32 ``scores`` is written in place as for the ragged entry point;
+    bfloat16 ``scores`` is read-only and needs no row-stride padding.
     """
     if cluster_size is None:
         rows = seq_lens.shape[0]
-        cluster_size = 0 if row_starts is not None else _candidates_cluster_size(rows)
+        cluster_size = (
+            0
+            if row_starts is not None or scores.dtype == torch.bfloat16
+            else _candidates_cluster_size(rows)
+        )
     _jit_topk_v2_module(deterministic).topk_transform_candidates(
         scores,
         seq_lens,

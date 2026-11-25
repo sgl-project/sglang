@@ -33,7 +33,6 @@ import os
 import subprocess
 import sys
 import tempfile
-from unittest.mock import patch
 
 import pytest
 import torch
@@ -971,14 +970,12 @@ def test_topk_v2_candidates_match_ragged(seq: int, with_row_starts: bool) -> Non
 @pytest.mark.skipif(is_hip(), reason="CUDA candidate epilogue")
 @torch.inference_mode()
 def test_ppu_bf16_logits_candidate_graph_replay() -> None:
-    """PPU BF16 paged logits must reach the FP32-only candidate kernel aligned."""
+    """BF16 paged logits must run natively in the candidate kernel under graph replay."""
     topk, rows, width, world, rank = 2048, 2, 2051, 8, 3
     logits = torch.empty(rows, 2064, device="cuda", dtype=torch.bfloat16)[:, :width]
     lengths = torch.tensor([width, 0], device="cuda", dtype=torch.int32)
     rng = torch.Generator(device="cuda").manual_seed(23)
-    # Exercise PPU dispatch with the real FP32 kernel and graph on CUDA CI.
     with (
-        patch.object(dsa_dcp_sharded, "is_sail", return_value=True),
         published_topology(tp_size=world, dcp_size=world),
         get_parallel().override(attn_dcp_rank=rank),
     ):
@@ -990,14 +987,80 @@ def test_ppu_bf16_logits_candidate_graph_replay() -> None:
             candidates = dsa_dcp_sharded._local_candidates(logits, lengths, topk)
         for _ in range(2):
             logits.normal_(generator=rng)
+            before = logits.clone()
             order = torch.argsort(logits[0], descending=True, stable=True)[:topk]
             graph.replay()
+            assert torch.equal(logits, before)
             sorted_positions, permutation = candidates[0, :, 1].sort()
             expected = order.sort().values
             assert torch.equal(sorted_positions, expected * world + rank)
             scores = candidates[0, permutation, 0].view(torch.float32)
             assert torch.equal(scores, logits[0, expected].float())
             assert bool((candidates[1, :, 1] == -1).all())
+
+
+@pytest.mark.skipif(is_hip(), reason="CUDA candidate epilogue")
+@pytest.mark.parametrize("seq", [100, 2048, 5000, 12000, 24000, 40000])
+@pytest.mark.parametrize("with_row_starts", [False, True])
+@torch.inference_mode()
+def test_topk_v2_candidates_bf16(seq: int, with_row_starts: bool) -> None:
+    """Native bf16 candidate top-k handles unaligned strides/starts, wide range,
+    and stable ties without mutating the input buffer."""
+    k, batch, world, rank = 2048, 5, 8, 5
+    g = torch.Generator(device="cuda").manual_seed(seq + 101)
+    # Deliberately unaligned row stride (not a multiple of 4 or 8).
+    width = seq + 19
+    scores = torch.randn(batch, width, generator=g, device="cuda").to(torch.bfloat16)
+    # Row 0: normal + ties + values beyond fp16 max; Row 1: overflow ties (> k)
+    # including -0.0/+0.0; Row 2: shorter window with -inf ties;
+    # Row 3: saturated top bin (4095) with > k values including +inf; Row 4: empty.
+    scores[0, :3] = torch.tensor([1e5, -1e5, 7e4], device="cuda", dtype=torch.bfloat16)
+    scores[0, 7:400] = scores[0, 7:8]
+    scores[1].zero_()
+    scores[1, ::2] = torch.tensor(-0.0, device="cuda", dtype=torch.bfloat16)
+    scores[1, 17] = 1.0
+    scores[2].fill_(float("-inf"))
+    scores[2, 5:10] = 2.0
+    scores[3].fill_(2e5)
+    scores[3, 10:25] = float("inf")
+    before = scores.clone()
+    seq_lens = torch.tensor(
+        [seq, seq, max(seq // 3, 1), seq, 0], dtype=torch.int32, device="cuda"
+    )
+    starts = (
+        torch.tensor([0, 3, 13, 1, 5], dtype=torch.int32, device="cuda")
+        if with_row_starts
+        else None
+    )
+    cand = torch.full((batch, k, 2), -2, dtype=torch.int32, device="cuda")
+    topk_transform_candidates_v2(
+        scores,
+        seq_lens,
+        out_candidates=cand,
+        dcp_size=world,
+        dcp_rank=rank,
+        row_starts=starts,
+        deterministic=True,
+    )
+    assert torch.equal(scores, before), "bf16 candidates must not mutate scores"
+    for row in range(batch):
+        length = int(seq_lens[row])
+        start = 0 if starts is None else int(starts[row])
+        window = scores[row, start : start + length]
+        expected_n = min(length, k)
+        expected = (
+            torch.argsort(window.float(), descending=True, stable=True)[:expected_n]
+            .sort()
+            .values
+        )
+        pos = cand[row, :, 1].long()
+        valid = pos >= 0
+        assert int(valid.sum()) == expected_n
+        assert torch.equal(pos[valid].sort().values, expected * world + rank)
+        local = (pos[valid] - rank) // world
+        want_bits = window[local].float().view(torch.int32)
+        assert torch.equal(cand[row, valid, 0], want_bits)
+        assert bool((cand[row, ~valid, 0] == 0).all())
 
 
 def _candidate_sets(scores, seq_lens, k, dcp_size, dcp_rank, **kwargs):
