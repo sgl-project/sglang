@@ -883,6 +883,9 @@ class Envs:
     SGLANG_CHUNKED_PREFIX_CACHE_THRESHOLD = EnvInt(8192)
     SGLANG_MAX_KV_CHUNK_CAPACITY = EnvInt(128 * 1024)
     SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS = EnvBool(True)
+    # UMBP direct linker with one TP rank per pipeline stage.
+    SGLANG_UNIFIED_CACHE_LINKER_PP = EnvBool(False)
+    UMBP_PP_EXISTS_KEYS_PER_CALL = EnvInt(4096)
     # Hybrid SWA prefix cache: tokens between interior resume points published
     # inside each checkpointed prompt span (a multiple of the page size); a later
     # prompt that diverges inside a chunk resumes from the nearest one. 0 = off.

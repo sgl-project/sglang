@@ -8,6 +8,7 @@ from typing import Any
 
 from sglang.srt.arg_groups.model_override_base import resolving_view, use_mla_backend
 from sglang.srt.arg_groups.overrides import declare_resolution
+from sglang.srt.environ import envs
 from sglang.srt.runtime_context import attn_dp_enabled_of, get_platform
 
 logger = logging.getLogger(__name__)
@@ -55,10 +56,17 @@ def handle_hicache(server_args: Any):
                     "--enable-unified-cache-external-linker with --pp-size > 1 "
                     "does not support DP attention."
                 )
-            if cfg.unified_cache_external_linker_backend != "mooncake":
+            backend = cfg.unified_cache_external_linker_backend
+            if backend == "mori":
+                if not envs.SGLANG_UNIFIED_CACHE_LINKER_PP.get() or cfg.tp_size != 1:
+                    raise ValueError(
+                        "The Mori linker with --pp-size > 1 requires --tp-size 1 "
+                        "and SGLANG_UNIFIED_CACHE_LINKER_PP=1."
+                    )
+            elif backend != "mooncake":
                 raise ValueError(
                     "--enable-unified-cache-external-linker with --pp-size > 1 "
-                    "requires the Mooncake backend."
+                    "requires the Mooncake or Mori backend."
                 )
         if cfg.disable_radix_cache or cfg.radix_cache_backend is not None:
             raise ValueError(
