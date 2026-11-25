@@ -1077,10 +1077,11 @@ class VisionIntelXPUAttention(nn.Module):
         q: torch.Tensor,
         k: torch.Tensor,
         v: torch.Tensor,
-        cu_seqlens: torch.Tensor | SingletonCache | None,
+        cu_seqlens: torch.Tensor | SingletonCache | list | None,
         bsz: int,
         seq_len: int,
         softmax_scale: Optional[float] = None,
+        forward_metadata: Optional[VisionAttentionMetadata] = None,
         **kwargs,
     ) -> torch.Tensor:
         r"""
@@ -1093,10 +1094,26 @@ class VisionIntelXPUAttention(nn.Module):
         s_aux = kwargs.get("s_aux", None)
 
         cu_seqlens_source = cu_seqlens
-        cu_seqlens = resolve_seqlens(cu_seqlens_source, bsz, seq_len, device=q.device)
-        cu_seqlens = cu_seqlens.to(dtype=torch.int32).to(q.device)
-        max_seqlen = resolve_max_seqlen(cu_seqlens_source, cu_seqlens)
+        if forward_metadata is not None:
+            cu_seqlens = forward_metadata.cu_seqlens
+            max_seqlen = forward_metadata.max_seqlen
+        elif isinstance(cu_seqlens_source, (list, tuple)):
+            # ViT graph runners pass [cu_seqlens, max_seqlen]; models without
+            # a runner keep passing tensors even when the graph env var is set.
+            cu_seqlens, max_seqlen = cu_seqlens_source[0], cu_seqlens_source[1]
+        else:
+            cu_seqlens = resolve_seqlens(
+                cu_seqlens_source, bsz, seq_len, device=q.device
+            )
+            cu_seqlens = cu_seqlens.to(dtype=torch.int32).to(q.device)
+            if isinstance(cu_seqlens_source, SingletonCache):
+                max_seqlen = resolve_max_seqlen(cu_seqlens_source, cu_seqlens)
+            else:
+                max_seqlen = resolve_precomputed_max_seqlen(
+                    cu_seqlens, kwargs.get("max_seqlen")
+                )
 
+        output = kwargs.get("output_ws", None)
         fa_kwargs = dict(
             cu_seqlens_q=cu_seqlens,
             cu_seqlens_k=cu_seqlens,
@@ -1105,6 +1122,8 @@ class VisionIntelXPUAttention(nn.Module):
             softmax_scale=softmax_scale,
             window_size=window_size,
         )
+        if output is not None:
+            fa_kwargs["out"] = output
         if s_aux is not None:
             fa_kwargs["sinks"] = s_aux
         output = flash_attn_varlen_func(q, k, v, **fa_kwargs)
