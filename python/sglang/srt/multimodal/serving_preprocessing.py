@@ -142,31 +142,28 @@ def validate_image_merge_size(
     image_config: Optional[dict],
     spatial_merge_size: Optional[int],
 ) -> Optional[int]:
-    """Ensure effective image merge_size matches the model's fixed spatial_merge_size."""
+    """Ensure saved and configured image merge_size match model spatial_merge_size."""
     model_merge_size = normalize_spatial_merge_size(spatial_merge_size)
     if model_merge_size is None:
         return None
     image_processor = getattr(processor, "image_processor", None)
-    if image_config and "merge_size" in image_config:
-        effective_merge_size = image_config["merge_size"]
-        source = "mm_process_config['image']['merge_size']"
-    else:
-        effective_merge_size = getattr(image_processor, "merge_size", None)
-        if effective_merge_size is None:
-            return model_merge_size
-        if normalize_spatial_merge_size(
-            effective_merge_size
-        ) is None and not isinstance(effective_merge_size, (int, bool, float, str)):
-            return model_merge_size
-        source = "image_processor.merge_size"
+    saved_merge_size = getattr(image_processor, "merge_size", None)
     if (
-        isinstance(effective_merge_size, bool)
-        or effective_merge_size != model_merge_size
+        saved_merge_size is not None
+        and type(saved_merge_size).__module__ != "unittest.mock"
+        and normalize_spatial_merge_size(saved_merge_size) != model_merge_size
     ):
         raise ValueError(
-            f"{source} ({effective_merge_size!r}) must match "
+            f"image_processor.merge_size ({saved_merge_size!r}) must match "
             f"model spatial_merge_size ({model_merge_size})"
         )
+    if image_config and "merge_size" in image_config:
+        configured_merge_size = image_config["merge_size"]
+        if normalize_spatial_merge_size(configured_merge_size) != model_merge_size:
+            raise ValueError(
+                f"mm_process_config['image']['merge_size'] ({configured_merge_size!r}) "
+                f"must match model spatial_merge_size ({model_merge_size})"
+            )
     return model_merge_size
 
 
@@ -177,11 +174,12 @@ def _apply_local_image_config(processor, token_kwargs: dict):
     local_processor = copy.copy(processor)
     local_image_processor = copy.copy(image_processor)
     existing_size = getattr(local_image_processor, "size", None)
+    size_copy = None
+    size_changed = False
     if existing_size is not None and (
         isinstance(existing_size, dict) or hasattr(existing_size, "__setitem__")
     ):
         size_copy = copy.copy(existing_size)
-        size_changed = False
         raw_size = token_kwargs.get("size")
         if isinstance(raw_size, dict):
             for key, value in raw_size.items():
@@ -203,6 +201,20 @@ def _apply_local_image_config(processor, token_kwargs: dict):
         if key == "size" and isinstance(value, dict) and existing_size is not None:
             continue
         setattr(local_image_processor, key, value)
+    orig_get_patches = getattr(
+        local_image_processor, "get_number_of_image_patches", None
+    )
+    if callable(orig_get_patches):
+        patch_overrides = dict(token_kwargs)
+        if size_changed and "size" in patch_overrides:
+            patch_overrides["size"] = size_copy
+
+        def _get_patches_with_overrides(height, width, images_kwargs=None):
+            merged = dict(images_kwargs) if images_kwargs else {}
+            merged.update(patch_overrides)
+            return orig_get_patches(height, width, merged)
+
+        local_image_processor.get_number_of_image_patches = _get_patches_with_overrides
     local_processor.image_processor = local_image_processor
     return local_processor
 

@@ -340,6 +340,7 @@ class TestBaseProcessorConfigExtraction(CustomTestCase):
         for bad_config in (
             {"merge_size": 1},
             {"merge_size": 4},
+            {"merge_size": 2.0},
             {"do_resize": False, "merge_size": 1},
         ):
             with self.subTest(bad_config=bad_config):
@@ -365,10 +366,12 @@ class TestBaseProcessorConfigExtraction(CustomTestCase):
         )
         mismatched_proc = object.__new__(Qwen3VLProcessor)
         mismatched_proc.image_processor = mismatched_img_proc
-        with self.assertRaisesRegex(ValueError, "spatial_merge_size"):
-            resolve_hf_image_token_counts(
-                mismatched_proc, [square], {}, spatial_merge_size=2
-            )
+        for override_cfg in ({}, {"merge_size": 2}):
+            with self.subTest(mismatched_override=override_cfg):
+                with self.assertRaisesRegex(ValueError, "spatial_merge_size"):
+                    resolve_hf_image_token_counts(
+                        mismatched_proc, [square], override_cfg, spatial_merge_size=2
+                    )
         from sglang.srt.multimodal.multimodal_processor_mixin import (
             MultimodalProcessorMixin,
         )
@@ -376,11 +379,19 @@ class TestBaseProcessorConfigExtraction(CustomTestCase):
             MultimodalProcessorConfig,
         )
 
-        for init_proc, init_cfg in (
+        bad_saved_procs = [
+            SimpleNamespace(image_processor=SimpleNamespace(merge_size=bad_val))
+            for bad_val in (2.0, [2], {"value": 2})
+        ]
+        startup_cases = [
             (qwen_proc, {"image": {"merge_size": 4}}),
+            (qwen_proc, {"image": {"merge_size": 2.0}}),
             (mismatched_proc, {}),
-        ):
-            with self.subTest(startup_cfg=init_cfg):
+            (mismatched_proc, {"image": {"merge_size": 2}}),
+            *((p, {}) for p in bad_saved_procs),
+        ]
+        for init_proc, init_cfg in startup_cases:
+            with self.subTest(startup_cfg=init_cfg, saved=init_proc.image_processor.merge_size):
                 mixin = MultimodalProcessorMixin()
                 with self.assertRaisesRegex(ValueError, "spatial_merge_size"):
                     mixin._initialize_processor(
@@ -393,6 +404,40 @@ class TestBaseProcessorConfigExtraction(CustomTestCase):
                         ),
                     )
 
+        from transformers.models.got_ocr2.image_processing_got_ocr2 import (
+            GotOcr2ImageProcessor,
+        )
+        from transformers.models.internvl.processing_internvl import (
+            InternVLProcessor,
+            InternVLProcessorKwargs,
+        )
+
+        internvl_defaults = dict(
+            InternVLProcessorKwargs._defaults.get("images_kwargs", {})
+        )
+        internvl_defaults_id = id(InternVLProcessorKwargs._defaults["images_kwargs"])
+        internvl_proc = object.__new__(InternVLProcessor)
+        internvl_proc.image_processor = GotOcr2ImageProcessor()
+        internvl_proc.image_seq_length = 256
+        wide_img = Image.new("RGB", (224, 896))
+        self.assertEqual(
+            resolve_hf_image_token_counts(internvl_proc, [wide_img], {}), [1282]
+        )
+        self.assertEqual(
+            resolve_hf_image_token_counts(
+                internvl_proc, [wide_img], {"crop_to_patches": False}
+            ),
+            [258],
+        )
+        self.assertEqual(
+            dict(InternVLProcessorKwargs._defaults.get("images_kwargs", {})),
+            internvl_defaults,
+        )
+        self.assertEqual(
+            id(InternVLProcessorKwargs._defaults["images_kwargs"]),
+            internvl_defaults_id,
+        )
+
         saved_defaults = dict(Gemma4ProcessorKwargs._defaults.get("images_kwargs", {}))
         saved_defaults_id = id(Gemma4ProcessorKwargs._defaults["images_kwargs"])
         gemma_img = Image.new("RGB", (256, 256))
@@ -401,7 +446,8 @@ class TestBaseProcessorConfigExtraction(CustomTestCase):
         g_native = object.__new__(Gemma4Processor)
         g_native.image_processor = Gemma4ImageProcessor()
 
-        entered = threading.Event()
+        paused = threading.Event()
+        ready = threading.Event()
         resume = threading.Event()
         cfg_counts = {}
 
@@ -411,7 +457,8 @@ class TestBaseProcessorConfigExtraction(CustomTestCase):
                 and frame.f_code.co_name == "_get_num_multimodal_tokens"
                 and "max_patches" in frame.f_locals
             ):
-                entered.set()
+                paused.set()
+                ready.set()
                 resume.wait(timeout=5.0)
                 sys.settrace(None)
             return _trace_num_tokens
@@ -424,11 +471,12 @@ class TestBaseProcessorConfigExtraction(CustomTestCase):
                 )
             finally:
                 sys.settrace(None)
-                entered.set()
+                ready.set()
 
         worker = threading.Thread(target=_run_cfg)
         worker.start()
-        self.assertTrue(entered.wait(timeout=5.0))
+        self.assertTrue(ready.wait(timeout=5.0))
+        self.assertTrue(paused.is_set())
         try:
             native_during = [
                 int(c)

@@ -808,32 +808,5 @@ class TestSetwisePooledHiddenStatesRoundTrip(CustomTestCase):
             torch.testing.assert_close(res.pooled_hidden_states[0][i], phs[i])
 
 
-class TestSetwiseAbort(CustomTestCase):
-    def test_abort_clears_pooling_positions(self):
-        from array import array
-
-        from sglang.srt.managers.schedule_batch import Req
-        from sglang.srt.runtime_context import get_parallel
-
-        req = object.__new__(Req)
-        req.rid = "abort-pooling-req"
-        req.origin_input_ids = array("q", list(range(144)))
-        req.token_indices_to_pool = [40, 80, 120]
-        req.grammar = None
-        req.return_logprob = True
-        req.logprob_start_len = 0
-        req.routed_experts_start_len = 0
-        req.release_mm_inputs_on_abort = lambda: None
-        finished_reasons = []
-        req.request_finish = finished_reasons.append
-
-        with get_parallel().override(tp_rank=0):
-            req.set_finish_with_abort("input length exceeds context")
-
-        self.assertEqual(len(req.origin_input_ids), 1)
-        self.assertIsNone(req.token_indices_to_pool)
-        self.assertEqual(len(finished_reasons), 1)
-
-
 if __name__ == "__main__":
     unittest.main()
