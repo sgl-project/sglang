@@ -15,6 +15,7 @@ from sglang.srt.observability.trace import (
     TraceReqContext,
     TraceSliceContext,
     get_global_trace_level,
+    get_request_trace_level,
     set_global_trace_level,
     trace_set_thread_info,
 )
@@ -45,6 +46,26 @@ class TestTraceFunctions(unittest.TestCase):
             get_resources().trace_level = orig
 
         # Should not register anything
+
+
+@unittest.skipUnless(_has_otel, "opentelemetry not installed")
+class TestRequestTraceLevel(unittest.TestCase):
+    def test_caller_tracestate_sets_the_level_else_the_global(self):
+        from sglang.srt.runtime_context import get_resources
+
+        traceparent = f"00-{'1' * 32}-{'1' * 16}-01"
+        self.addCleanup(
+            setattr, get_resources(), "trace_level", get_resources().trace_level
+        )
+        set_global_trace_level(1)
+        self.assertEqual(
+            get_request_trace_level(
+                {"traceparent": traceparent, "tracestate": "sglang=3"}
+            ),
+            3,
+        )
+        self.assertEqual(get_request_trace_level({"traceparent": traceparent}), 1)
+        self.assertEqual(get_request_trace_level(None), 1)
 
 
 @unittest.skipUnless(_has_otel, "opentelemetry not installed")
