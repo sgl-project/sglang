@@ -71,6 +71,10 @@ if TYPE_CHECKING:
     from sglang.srt.model_executor.model_runner import ModelRunner
 
 
+# SGLANG_SPEC_DRAFT_INPUT_NO_COPY: logged once per process at the first skipped copy
+_draft_no_copy_logged = False
+
+
 class EagerRunner(BaseRunner):
     def __init__(self, model_runner: ModelRunner, *, run_warmup: bool = True) -> None:
         super().__init__(model_runner)
@@ -184,9 +188,17 @@ class EagerRunner(BaseRunner):
             and envs.SGLANG_SPEC_DRAFT_INPUT_NO_COPY.get()
             and torch.cuda.is_current_stream_capturing()
         ):
-            # SGLANG_SPEC_DRAFT_TOPK1_SINK: an EAGLE draft-decode step (inside the draft
-            # graph): its inputs are the loop's own tensors (the previous step's top-1,
-            # the advanced positions), read in place instead of copied per step.
+            # SGLANG_SPEC_DRAFT_INPUT_NO_COPY (with the top-1 sink): an EAGLE draft-decode
+            # step (inside the draft graph): its inputs are the loop's own tensors (the
+            # previous step's top-1, the advanced positions), read in place instead of
+            # copied per step.
+            global _draft_no_copy_logged
+            if not _draft_no_copy_logged:
+                _draft_no_copy_logged = True
+                logger.info(
+                    "SGLANG_SPEC_DRAFT_INPUT_NO_COPY: the draft-decode steps read their "
+                    "inputs in place (no eager input copy in the draft graph)"
+                )
             return replace(forward_batch)
         raw_bs = forward_batch.batch_size
         if forward_batch.input_ids is not None:
