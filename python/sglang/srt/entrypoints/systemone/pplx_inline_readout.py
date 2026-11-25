@@ -32,7 +32,7 @@ def pplx_prompt_order(view: QuestionView) -> List[int]:
     return [1, 0] if view.kind == "yes_no" else list(range(len(view.names)))
 
 
-def _options(view: QuestionView) -> List[Any]:
+def pplx_options(view: QuestionView) -> List[Any]:
     if view.kind == "yes_no":
         return [view.details[1] or "No / false", view.details[0] or "Yes / true"]
     if view.kind == "choice":
@@ -68,7 +68,7 @@ def encode_pplx_inline_readout(
 
     parts = ["State:\n" + text(request.state)]
     for index, (question_id, view) in enumerate(zip(request.questions, views)):
-        options = _options(view)
+        options = pplx_options(view)
         if view.kind == "score" and len(options) < 2:
             raise ValueError(
                 f"question {question_id!r}: a score needs at least two levels"
@@ -99,6 +99,10 @@ def encode_pplx_inline_readout(
         add_generation_prompt=True,
         enable_thinking=False,
     )
+    if SYSTEM_PROMPT not in prompt.split("State:\n", 1)[0]:
+        raise ValueError(
+            "the chat template did not render the checkpoint system prompt"
+        )
     input_ids = tokenizer.encode(prompt, add_special_tokens=False)
     markers = [i for i, token in enumerate(input_ids) if token == marker_ids[0]]
     if len(markers) != len(views):

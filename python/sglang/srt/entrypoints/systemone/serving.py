@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
-import json
 import math
 import string
 from io import BytesIO
@@ -35,7 +34,9 @@ from sglang.srt.entrypoints.systemone.joint_schema import (
 )
 from sglang.srt.entrypoints.systemone.kev import encode_kev
 from sglang.srt.entrypoints.systemone.pplx_inline_readout import (
+    describe,
     encode_pplx_inline_readout,
+    pplx_options,
     pplx_prompt_order,
 )
 from sglang.srt.entrypoints.systemone.protocol import (
@@ -102,6 +103,19 @@ class SystemOneServing(OpenAIServingDecisions):
     ) -> Optional[str]:
         """A Clef, Kev, or pplx-decider v1.2 checkpoint renders its own prompt."""
         route = self.route
+        if self._pplx_inline_readout:
+            if not self.tokenizer_manager.is_generation:
+                return f"{route} requires a generation model"
+            if (
+                self.template_manager.chat_template_name is not None
+                or self.tokenizer_manager.config_value("chat_template") is not None
+                or self.tokenizer_manager.config_value("hf_chat_template_name")
+                is not None
+            ):
+                return (
+                    f"{route} renders the prompt this checkpoint's decision readout "
+                    "was trained with, which does not support custom chat templates"
+                )
         if self.tokenizer_manager.tokenizer is None:
             return f"{route} requires the server tokenizer"
         _, adapter = self._parse_model_parameter(request.model)
@@ -186,7 +200,8 @@ class SystemOneServing(OpenAIServingDecisions):
             adapted_request.image_data, image_token_counts = await self._read_images(
                 adapted_request.image_data
             )
-        input_ids, positions = encode_pplx_inline_readout(
+        input_ids, positions = await asyncio.to_thread(
+            encode_pplx_inline_readout,
             tokenizer_manager.tokenizer,
             request,
             views,
@@ -194,13 +209,15 @@ class SystemOneServing(OpenAIServingDecisions):
             image_token_counts,
         )
         length = len(input_ids) + sum(count - 1 for count in image_token_counts)
-        if (
-            length + tokenizer_manager.num_reserved_tokens
-            >= tokenizer_manager.context_len
-        ):
+        max_length = (
+            tokenizer_manager.context_len - tokenizer_manager.num_reserved_tokens - 1
+        )
+        if tokenizer_manager.max_req_input_len is not None:
+            max_length = min(max_length, tokenizer_manager.max_req_input_len - 1)
+        if length > max_length:
             raise ValueError(
-                f"the prompt has {length} tokens, which exceeds the context length "
-                f"of {tokenizer_manager.context_len} tokens"
+                f"the prompt has {length} tokens, which exceeds the maximum length "
+                f"of {max_length} tokens"
             )
         token_ids = self.decision_config["token_ids"][
             : max(len(view.names) for view in views)
@@ -464,7 +481,7 @@ class SystemOneServing(OpenAIServingDecisions):
         """Prompt and code ids for each question, as the decision checkpoint was trained."""
         codes = self.decision_config["codes"]
         code_ids = dict(zip(codes, self.decision_config["token_ids"]))
-        text = _describe(request.state)
+        text = describe(request.state)
         chat_template_kwargs = self._chat_template_kwargs(request.chat_template_kwargs)
         for question_id, view in zip(request.questions, views):
             try:
@@ -628,30 +645,15 @@ def _answer(
     )
 
 
-def _describe(value: Any) -> str:
-    return value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
-
-
 def _decider_question(
     text: str, view: QuestionView, codes: List[str]
 ) -> Tuple[List[str], str]:
     """Codes in view order, and the user message of the checkpoint's decision_messages."""
-    if view.kind == "yes_no":
-        # The checkpoint lists false first, while the view lists yes first.
-        labels = [codes[1], codes[0]]
-        options = [view.details[1] or "No / false", view.details[0] or "Yes / true"]
-    else:
-        labels = codes[: len(view.names)]
-        options = view.details
-        if view.kind == "choice":
-            options = [
-                name if detail is None else f"{name}: {_describe(detail)}"
-                for name, detail in zip(view.names, view.details)
-            ]
+    labels = [codes[1], codes[0]] if view.kind == "yes_no" else codes[: len(view.names)]
     lines = "\n".join(
-        f"{code}: {_describe(option)}" for code, option in zip(codes, options)
+        f"{code}: {describe(option)}" for code, option in zip(codes, pplx_options(view))
     )
-    question = _describe(view.question or "Choose the best matching option.")
+    question = describe(view.question or "Choose the best matching option.")
     return labels, (
         f"State:\n{text}\n\nQuestion:\n{question}\n\nOptions:\n{lines}"
         "\n\nReturn only the letter code of the best option."

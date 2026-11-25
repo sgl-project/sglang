@@ -336,6 +336,16 @@ def is_dspark_draft(config) -> bool:
 # The decision_config.json attention mode whose full-attention layers read the whole prompt.
 NONCAUSAL_FULL_ATTENTION = "noncausal_full_attention"
 
+_JOINT_PROTOCOL = {
+    "version": 3,
+    "template": "joint-question-inline-readout-v1",
+    "marker": "<|fim_suffix|>",
+    "readout_offset": 0,
+    "max_questions": None,
+    "max_length": None,
+    "usage": "nonpadding_joint_sequence_including_template_and_image_positions",
+}
+
 
 @lru_cache
 def load_decision_config(model_path: str, revision: Optional[str]) -> Optional[dict]:
@@ -361,11 +371,57 @@ def load_decision_config(model_path: str, revision: Optional[str]) -> Optional[d
         raise ValueError(
             f"decision_config.json attention_mode {attention_mode!r} is not supported"
         )
+    if config["format_version"] == 2 and attention_mode != NONCAUSAL_FULL_ATTENTION:
+        raise ValueError(
+            f"decision_config.json attention_mode {attention_mode!r} is not supported "
+            f"for format_version 2, only {NONCAUSAL_FULL_ATTENTION!r} is"
+        )
     pooling = config.get("pooling", "last")
     if pooling != "last":
         raise ValueError(
             f"decision_config.json pooling {pooling!r} is not supported, only 'last' is"
         )
+    temperature = config.get("temperature")
+    if (
+        isinstance(temperature, bool)
+        or not isinstance(temperature, (int, float))
+        or not math.isfinite(temperature)
+        or temperature <= 0
+    ):
+        raise ValueError(
+            f"decision_config.json temperature {temperature!r} is not supported, "
+            "must be a positive finite number"
+        )
+    if config["format_version"] == 2:
+        joint_path = cached_file(
+            model_path,
+            "joint_config.json",
+            revision=revision,
+            _raise_exceptions_for_missing_entries=False,
+            _raise_exceptions_for_connection_errors=False,
+        )
+        if joint_path is None:
+            raise ValueError(
+                "decision_config.json format_version 2 without joint_config.json "
+                "is not supported"
+            )
+        with open(joint_path) as f:
+            joint = json.load(f)
+        if not isinstance(joint, dict):
+            raise ValueError(
+                "joint_config.json must be a JSON object and is not supported"
+            )
+        for key, expected in _JOINT_PROTOCOL.items():
+            actual = joint.get(key)
+            if (
+                key not in joint
+                or type(actual) is not type(expected)
+                or actual != expected
+            ):
+                raise ValueError(
+                    f"joint_config.json {key} {actual!r} is not supported, "
+                    f"only {expected!r} is"
+                )
     return config
 
 

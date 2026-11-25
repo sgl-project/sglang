@@ -5,9 +5,11 @@ checkpoints: the joint prompt and the readout positions after its images."""
 
 import asyncio
 import base64
+import copy
 import json
 import math
 import random
+import threading
 import unittest
 from io import BytesIO
 from types import SimpleNamespace
@@ -21,6 +23,7 @@ from transformers import AutoTokenizer
 from sglang.srt.entrypoints import http_server
 from sglang.srt.entrypoints.openai.protocol import DecisionRequest
 from sglang.srt.entrypoints.openai.serving_decisions import OpenAIServingDecisions
+from sglang.srt.entrypoints.systemone import serving as systemone_serving
 from sglang.srt.entrypoints.systemone.joint_schema import encode_joint_schema
 from sglang.srt.entrypoints.systemone.kev import encode_kev
 from sglang.srt.entrypoints.systemone.pplx_inline_readout import MARKER
@@ -682,8 +685,21 @@ class TestPplxInlineReadout(unittest.IsolatedAsyncioTestCase):
 
     async def test_prompt_is_the_trained_inline_readout_prompt(self):
         manager = PplxReadoutManager(self.tokenizer)
-        response = await self._answer(manager)
+        loop_thread = threading.get_ident()
+        encode_threads = []
+        encode = systemone_serving.encode_pplx_inline_readout
+
+        def traced_encode(*args):
+            encode_threads.append(threading.get_ident())
+            return encode(*args)
+
+        with mock.patch.object(
+            systemone_serving, "encode_pplx_inline_readout", side_effect=traced_encode
+        ):
+            response = await self._answer(manager)
         self.assertEqual(response.status_code, 200)
+        self.assertEqual(len(encode_threads), 1)
+        self.assertNotEqual(encode_threads[0], loop_thread)
         (scored,) = manager.requests
         self.assertEqual(
             self.tokenizer.decode(scored.input_ids), PPLX_INLINE_READOUT_PROMPT
@@ -733,17 +749,41 @@ class TestPplxInlineReadout(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(scored.token_indices_to_pool, [m + 4 for m in markers])
 
     async def test_refusals(self):
-        manager = PplxReadoutManager(self.tokenizer)
         one_level = {"mood": {"type": "score", "criteria": ["Calm"]}}
-        for fields, message in (
-            ({"questions": one_level}, "at least two levels"),
-            ({"chat_template_kwargs": {"enable_thinking": False}}, "decision readout"),
-        ):
+        over_scheduler_limit = PplxReadoutManager(self.tokenizer)
+        over_scheduler_limit.max_req_input_len = 100
+        embedding_server = PplxReadoutManager(self.tokenizer)
+        embedding_server.is_generation = False
+        custom_template = PplxReadoutManager(self.tokenizer)
+        custom_template.config_value = lambda name: (
+            "/tmp/custom.jinja" if name == "chat_template" else None
+        )
+        stripped_system = copy.deepcopy(self.tokenizer)
+        stripped_system.chat_template = (
+            "{% for m in messages %}{% if m['role'] == 'user' %}"
+            "{% for c in m['content'] %}{% if c['type'] == 'text' %}"
+            "{{ c['text'] }}{% endif %}{% endfor %}{% endif %}{% endfor %}"
+        )
+        stripped_manager = PplxReadoutManager(stripped_system)
+        default_manager = PplxReadoutManager(self.tokenizer)
+        cases = (
+            (default_manager, {"questions": one_level}, "at least two levels"),
+            (
+                default_manager,
+                {"chat_template_kwargs": {"enable_thinking": False}},
+                "decision readout",
+            ),
+            (over_scheduler_limit, {}, "exceeds the maximum length"),
+            (embedding_server, {}, "requires a generation model"),
+            (custom_template, {}, "custom chat templates"),
+            (stripped_manager, {}, "checkpoint system prompt"),
+        )
+        for manager, fields, message in cases:
             with self.subTest(message=message):
                 response = await self._answer(manager, **fields)
                 self.assertEqual(response.status_code, 400)
                 self.assertIn(message, json.loads(response.body)["message"])
-        self.assertEqual(manager.requests, [])
+                self.assertEqual(manager.requests, [])
 
 
 if __name__ == "__main__":
