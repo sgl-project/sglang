@@ -103,7 +103,9 @@ class RowBucketGraphRunner:
         """
         if not self._warm:
             chunk = get_schedule().chunked_prefill_size
-            self._warm = num_tokens >= (chunk if chunk and chunk > 0 else 8192)
+            self._warm = num_tokens >= (
+                chunk if chunk and chunk > 0 else get_schedule().max_prefill_tokens
+            )
         return self._warm
 
     @property

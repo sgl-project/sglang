@@ -104,6 +104,7 @@ from sglang.srt.model_executor.forward_context import (
     get_token_to_kv_pool,
 )
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
+from sglang.srt.model_executor.model_interfaces import ModelForwardPreparation
 from sglang.srt.model_executor.runner.base_cuda_graph_runner import (
     BaseCudaGraphRunner,
     freeze_gc,
@@ -398,6 +399,8 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
     + replay mechanics; this runner handles dummy ForwardBatch construction,
     buffer population, attention metadata init, and output slicing.
     """
+
+    _rank_barrier_shapes: frozenset[int] = frozenset()
 
     _use_draft_input_embeds = False
     _fa4_prefill = False
@@ -2067,9 +2070,8 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
 
     def _prepare_model_for_capture_batch(self, forward_batch: ForwardBatch) -> None:
         # Recapture can follow decode replay, which may change model-owned storage.
-        prepare = getattr(self.model_runner.model, "prepare_for_forward", None)
-        if prepare is not None:
-            prepare(forward_batch)
+        if isinstance(self.model_runner.model, ModelForwardPreparation):
+            self.model_runner.model.prepare_for_forward(forward_batch)
 
     def capture_one_shape(self, size: int, *, prefix_num_chunks: int = 0) -> None:
         """Per-shape capture: build dummy ForwardBatch + run_once,
