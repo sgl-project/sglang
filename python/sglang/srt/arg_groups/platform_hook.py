@@ -400,6 +400,60 @@ def _sail_flashmla_fp8_kv_cache_fallback(view: Any) -> dict:
         return {}
 
     prefill_backend, decode_backend = attention_backends_of(view)
+    # Sparse FlashMLA prefill + FlashMLA KV decode: the sparse kernel only
+    # consumes bf16, and the framework dequantizes the fp8 prefix KV
+    # (dequantize_k_cache_paged_dsa) in front of it while the pool itself is
+    # still written as fp8 (quantize on write). The capacity win survives
+    # and the decode phase uses the fp8-capable KV kernel, so this
+    # combination is supported and must not be forced back to
+    # compute-dtype KV.
+    # Four restrictions keep the exemption to what is actually validated:
+    #  * Both phases really run DSA. The sub-backend flags below only pick
+    #    kernels inside the DSA backend; with a non-DSA phase (e.g.
+    #    --attention-backend triton --prefill-attention-backend dsa) the
+    #    decode would run a kernel that asserts the fp8 DSA store is off
+    #    (MLATokenToKVPool.set_kv_buffer), so it must still fall back.
+    #  * device_sm == 89. Above SM89 the k-pool tail route can hand the
+    #    sparse prefill to another kernel (_resolve_kpool_tail_backend maps
+    #    sm_10x to trtllm and sm_9x to fa3), which is a different,
+    #    unvalidated path for an fp8-stored pool.
+    #  * --enable-mixed-chunk off. A mixed batch is not an EXTEND batch, so
+    #    get_topk_transform_method() keeps it on PAGED top-k and the fp8
+    #    prefix dequant -- which only lives in the RAGGED branch -- never
+    #    runs; the bf16-only sparse kernel would be handed the fp8 pool.
+    #  * --enable-hisparse off. The HiSparse backend whitelist is keyed on
+    #    the KV dtype (flashmla_sparse is only allowed for compute-dtype
+    #    KV), and that validation runs after this pass, so keeping fp8 here
+    #    would turn a working HiSparse deployment into a startup error.
+    # The Q8KV8 sparse prefill backend casts q and KV to fp8 per call and
+    # reads a bf16 or fp8_e4m3 pool by design (see
+    # _validate_flashmla_sparse_q8_backend), so it shares the sparse path
+    # above and must stay exempt too: otherwise an explicit
+    # --kv-cache-dtype fp8_e4m3 --dsa-prefill-backend flashmla_sparse_q8
+    # is still downgraded to auto whenever the decode backend is a
+    # flashmla one, which is how the 0.5.21 line runs fp8 KV + q8.
+    # PD-multiplexing prefills run SPLIT_PREFILL batches, which bypass the
+    # RAGGED dequant path this exemption was validated on (same shape as
+    # mixed-chunk), so it stays out. The packed-fp8 quantize/dequant
+    # kernels also only support a 64-wide rope layout, so configurations
+    # with any other qk_rope_head_dim (e.g. 128) keep the bf16 fallback
+    # instead of crashing on the first KV write.
+    if (
+        view.kv_cache_dtype == "fp8_e4m3"
+        and get_platform().device_sm == 89
+        and (prefill_backend, decode_backend) == ("dsa", "dsa")
+        and not getattr(view, "enable_mixed_chunk", False)
+        and not getattr(view, "enable_hisparse", False)
+        and not getattr(view, "enable_pdmux", False)
+        and getattr(model_config_of(view).hf_config, "qk_rope_head_dim", None) == 64
+        and view.dsa_prefill_backend in ("flashmla_sparse", "flashmla_sparse_q8")
+        and view.dsa_decode_backend == "flashmla_kv"
+        # The draft-flashmla incompatibility below stays in force: SailFlashMLA
+        # rejects fp8 KV, so an exempt target pair must not keep fp8 when the
+        # EAGLE/NextN draft runs flashmla on the inherited pool.
+        and getattr(view, "speculative_draft_attention_backend", None) != "flashmla"
+    ):
+        return {}
     incompatible = []
     if "flashmla" in (prefill_backend, decode_backend):
         incompatible.append("flashmla")
