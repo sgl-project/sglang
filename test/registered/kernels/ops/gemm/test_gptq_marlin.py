@@ -15,11 +15,15 @@ from sglang.test.test_marlin_utils import (
 )
 
 register_cuda_ci(est_time=13, stage="base-b-kernel-unit", runner_config="1-gpu-small")
+# the large-batch tile selection has an SM90-only branch
+register_cuda_ci(est_time=13, stage="base-b-kernel-unit", runner_config="1-gpu-large")
 
 MNK_FACTORS = [
     (1, 1, 1),
     (1, 4, 8),
     (13, 17, 67),
+    # one pass of <= 64 rows over few column tiles: the 128x64 large-batch tile
+    (48, 16, 8),
     (257, 13, 11),
 ]
 
