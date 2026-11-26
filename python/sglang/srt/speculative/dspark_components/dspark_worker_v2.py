@@ -545,7 +545,8 @@ class DSparkWorkerV2(BaseSpecWorker):
             and getattr(self.draft_model, "folds_static_verify_commit", False)
         )
         static_epilogue_supported = (
-            dsv41_static
+            (static_mode and _is_npu)
+            or dsv41_static
             or self._static_epilogue_needs_draft_fold
             or self._enable_ring_static_epilogue
         )
