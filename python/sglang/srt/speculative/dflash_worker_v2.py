@@ -86,6 +86,11 @@ from sglang.srt.speculative.dflash_draft_ring import (
     draft_kv_ring_rows_per_req_from_config,
 )
 from sglang.srt.speculative.dflash_draft_window_ring import DFlashDraftWindowRing
+from sglang.srt.speculative.dflash_fused_aux_store import (
+    FusedAuxStore,
+    r5b_check_rounds,
+    r5b_parts,
+)
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
 from sglang.srt.speculative.dflash_round_graphs import DFlashRoundGraphs
@@ -516,6 +521,13 @@ class DFlashWorkerV2(BaseSpecWorker):
     # The split aux append (_aux_project_decode / _aux_store_decode): its static
     # inputs, and this round's projection until its store.
     _aux_split_bufs: Optional[dict] = None
+    # R5-B (dflash_fused_aux_store.py): the store's fused kernels per store key, the
+    # reasons it declined (logged once each), and the parity checks still to run.
+    _r5b_fused: Optional[dict] = None
+    _r5b_declined: Optional[set] = None
+    _r5b_store_on: bool = False
+    _r5b_check_left: int = 0
+    _r5b_check_stats: Optional[list] = None
     _aux_projected: Optional[tuple] = None
     corrector = None
     _use_round_graph: bool = False
@@ -3216,63 +3228,188 @@ class DFlashWorkerV2(BaseSpecWorker):
             inputs.append(corrector_req_pool_indices[:bs])
             statics.append(rpi_buf)
         key = ("store", rows, bs, corrector, has_ring, id(kv))
+        fused = self._r5b_store_kernel(
+            key=key,
+            kv=kv,
+            context=context if corrector else None,
+            rows=rows,
+            bs=bs,
+            has_ring=has_ring,
+        )
+        check = fused is not None and self._r5b_check_left > 0
+        ref_key = key
+        if fused is not None:
+            key = ("store_fused",) + key[1:]
         entry = self._aux_graphs.get(key)
         if entry is None or not (
             self._batched_small_copy and try_small_copy(statics, inputs)
         ):
             for dst, src in zip(statics, inputs):
                 dst.copy_(src)
-        if entry is None:
-            pool = self.draft_model_runner.token_to_kv_pool
-            ring_pool = self.draft_window_ring.pool if has_ring else None
-            current = torch.cuda.current_stream(self.device)
-
-            def store():
-                with (
-                    torch.inference_mode(),
-                    draft_tp_context(self.draft_parallel_layout),
-                ):
-                    if corrector:
-                        locs = self.corrector_context.verify_locs(
-                            rpi_buf, pos_buf.view(bs, -1), commit_buf
-                        )
-                        self.corrector_context.write(locs, context)
-                    for layer, (k_nope, k_pe) in zip(self.draft_model.layers, kv):
-                        layer.self_attn.store_context_kv(
-                            pool=pool,
-                            k_nope=k_nope,
-                            k_pe=k_pe,
-                            cache_loc=loc_buf,
-                            cache_loc_2d=loc_buf.view(bs, block),
-                            commit_lens=commit_buf,
-                            ring_pool=ring_pool,
-                            ring_cache_loc_2d=(
-                                ring_buf.view(bs, block) if has_ring else None
-                            ),
-                        )
-
-            # Behind this round's projection (on the aux stream) and the accept.
-            capture = self._aux_capture_stream
-            capture.wait_stream(current)
-            capture.wait_stream(self._aux_side_stream())
-            # Warm-up before capture: rewriting only the committed rows is idempotent.
-            with torch.cuda.stream(capture):
-                store()
-            current.wait_stream(capture)
-            graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph, pool=self._aux_pool, stream=capture):
-                store()
-            current.wait_stream(capture)
-            entry = graph
-            self._aux_graphs[key] = entry
-            logger.info(
-                "DFLASH aux store CUDA graph captured rows=%d corrector=%s "
-                "window_ring=%s",
-                rows,
-                corrector,
-                has_ring,
+        if check:
+            # Parity check (SGLANG_DFLASH_R5B_CHECK): SGLang's writers, then the
+            # fused kernel over the same rows; every touched row must match.
+            self._r5b_check_left -= 1
+            ref_entry = self._aux_graphs.get(ref_key)
+            if ref_entry is None:
+                ref_entry = self._capture_aux_store(
+                    ref_key, None, statics, pos_buf, kv, context, rows, bs, block,
+                    corrector, has_ring,
+                )
+            snap = dict(
+                loc=loc_buf,
+                ring_loc=ring_buf if has_ring else None,
+                corrector_rpi=rpi_buf if corrector else None,
+                positions=pos_buf,
             )
+        if entry is None:
+            entry = self._capture_aux_store(
+                key, fused, statics, pos_buf, kv, context, rows, bs, block,
+                corrector, has_ring,
+            )
+        if check:
+            self._r5b_parity_check(ref_entry, entry, fused, snap)
         self._replay_aux_overlapped(entry)
+
+    def _r5b_store_kernel(
+        self, *, key, kv, context, rows: int, bs: int, has_ring: bool
+    ) -> Optional[FusedAuxStore]:
+        """R5-B's fused store for this store graph's key, or None (switched off,
+        or the layout declined: SGLang's writers, as v11mk)."""
+        if self._r5b_fused is None:
+            # The switch is read once per worker (every rank reads the same env).
+            self._r5b_fused = {}
+            self._r5b_declined = set()
+            self._r5b_store_on = "store" in r5b_parts()
+            self._r5b_check_left = r5b_check_rounds() if self._r5b_store_on else 0
+            self._r5b_check_stats = []
+        if not self._r5b_store_on:
+            return None
+        if key in self._r5b_fused:
+            return self._r5b_fused[key]
+        fused, why = FusedAuxStore.build(
+            attns=[layer.self_attn.attn_mqa for layer in self.draft_model.layers],
+            kv=kv,
+            pool=self.draft_model_runner.token_to_kv_pool,
+            ring_pool=self.draft_window_ring.pool if has_ring else None,
+            corrector_context=self.corrector_context if context is not None else None,
+            context=context,
+            rows=rows,
+            bs=bs,
+        )
+        self._r5b_fused[key] = fused
+        if get_parallel().tp_rank == 0:
+            if fused is None:
+                if why not in self._r5b_declined:
+                    self._r5b_declined.add(why)
+                    logger.warning(
+                        "DFLASH R5-B fused aux store declined (SGLang's writers "
+                        "store this round): %s",
+                        why,
+                    )
+            else:
+                logger.info("DFLASH R5-B fused aux store: %s", fused.describe())
+        return fused
+
+    def _capture_aux_store(
+        self, key, fused, statics, pos_buf, kv, context, rows, bs, block, corrector,
+        has_ring,
+    ):
+        """Captures one store graph over the static inputs: SGLang's per-layer
+        writers (and the corrector's window), or R5-B's fused kernel."""
+        loc_buf, commit_buf = statics[0], statics[1]
+        rest = list(statics[2:])
+        ring_buf = rest.pop(0) if has_ring else None
+        rpi_buf = rest.pop(0) if corrector else None
+        pool = self.draft_model_runner.token_to_kv_pool
+        ring_pool = self.draft_window_ring.pool if has_ring else None
+        current = torch.cuda.current_stream(self.device)
+
+        def store():
+            if fused is not None:
+                fused.launch(
+                    loc=loc_buf,
+                    commit_lens=commit_buf,
+                    ring_loc=ring_buf,
+                    corrector_rpi=rpi_buf,
+                    positions=pos_buf,
+                )
+                return
+            with (
+                torch.inference_mode(),
+                draft_tp_context(self.draft_parallel_layout),
+            ):
+                if corrector:
+                    locs = self.corrector_context.verify_locs(
+                        rpi_buf, pos_buf.view(bs, -1), commit_buf
+                    )
+                    self.corrector_context.write(locs, context)
+                for layer, (k_nope, k_pe) in zip(self.draft_model.layers, kv):
+                    layer.self_attn.store_context_kv(
+                        pool=pool,
+                        k_nope=k_nope,
+                        k_pe=k_pe,
+                        cache_loc=loc_buf,
+                        cache_loc_2d=loc_buf.view(bs, block),
+                        commit_lens=commit_buf,
+                        ring_pool=ring_pool,
+                        ring_cache_loc_2d=(
+                            ring_buf.view(bs, block) if has_ring else None
+                        ),
+                    )
+
+        # Behind this round's projection (on the aux stream) and the accept.
+        capture = self._aux_capture_stream
+        capture.wait_stream(current)
+        capture.wait_stream(self._aux_side_stream())
+        # Warm-up before capture: rewriting only the committed rows is idempotent.
+        with torch.cuda.stream(capture):
+            store()
+        current.wait_stream(capture)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, pool=self._aux_pool, stream=capture):
+            store()
+        current.wait_stream(capture)
+        entry = graph
+        self._aux_graphs[key] = entry
+        logger.info(
+            "DFLASH aux store CUDA graph captured rows=%d corrector=%s "
+            "window_ring=%s fused=%s",
+            rows,
+            corrector,
+            has_ring,
+            fused is not None,
+        )
+        return entry
+
+    def _r5b_parity_check(self, ref_graph, fused_graph, fused, snap) -> None:
+        """Replays SGLang's store graph, then the fused one, on the aux stream, and
+        compares every row either may touch (synchronizes; check rounds only)."""
+        stream = self._aux_side_stream()
+        current = torch.cuda.current_stream(self.device)
+        stream.wait_stream(current)
+        with torch.cuda.stream(stream):
+            ref_graph.replay()
+            a = fused.snapshot(**snap)
+            fused_graph.replay()
+            b = fused.snapshot(**snap)
+        stream.synchronize()
+        bad = [int((x != y).any(dim=-1).sum()) for x, y in zip(a, b)]
+        rows = sum(int(x.shape[0]) for x in a)
+        self._r5b_check_stats.append(sum(bad))
+        n = len(self._r5b_check_stats)
+        if sum(bad) or n <= 2 or self._r5b_check_left == 0:
+            logger.info(
+                "DFLASH R5-B parity check %d (tp rank %d): %d of %d touched rows differ "
+                "(per target %s); total mismatching rows over %d checks: %d",
+                n,
+                get_parallel().tp_rank,
+                sum(bad),
+                rows,
+                bad,
+                n,
+                sum(self._r5b_check_stats),
+            )
 
     def _append_target_hidden_sequential(
         self,

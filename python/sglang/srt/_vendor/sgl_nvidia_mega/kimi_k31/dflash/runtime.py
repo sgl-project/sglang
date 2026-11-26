@@ -278,6 +278,20 @@ logger = logging.getLogger(__name__)
 #   R4D: the verify's (and the draft's) forward metadata planned on a plan stream
 #        beside the round's earlier phases, instead of eagerly between them.
 ROUND_LEVERS = ("R4C", "R4D")
+# R5-B (round 5): "store" (SGLang's fused aux store kernel, dflash_fused_aux_store.py)
+# and "early" (this runtime: the split aux store launched right after the accept,
+# beside the KDA commit, instead of after it). "1" = both, "0" = v11mk's round; one
+# switch for SGLang's and this runtime's parts.
+R5B_PARTS = ("store", "early")
+
+
+def _r5b_parts() -> frozenset:
+    value = os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_R5B", "1").strip().lower()
+    if value in ("0", "false", "off", "no", ""):
+        return frozenset()
+    if value in ("1", "true", "on", "yes"):
+        return frozenset(R5B_PARTS)
+    return frozenset(p.strip() for p in value.replace("+", ",").split(",") if p.strip())
 
 
 def _lever(name: str) -> bool:
@@ -404,6 +418,7 @@ class K31DFlashRuntime:
         self._plan_stream = None
         self._planned_prev = None
         self._plan_parts = _plan_mode()
+        self._r5b = _r5b_parts()
         # Why no round runs here; draft_sampler clears it once it picks the phases.
         self._stock_reason = (
             "no draft cuda graph (the worker asks for the draft sampler only when it "
@@ -683,10 +698,11 @@ class K31DFlashRuntime:
             )
             logger.info(
                 "DFLASH round levers: R4C aux split around the accept=%s, R4D plan "
-                "stream=%s (switches %s)",
+                "stream=%s (switches %s); R5B %s",
                 self._aux_project is not None,
                 sorted(self._plan_parts) if self._plan_stream is not None else False,
                 " ".join(f"{k}={int(v)}" for k, v in self._levers.items()),
+                sorted(self._r5b) if self._r5b else "off",
             )
         if corrector_why and self._target_tp_rank == 0:
             logger.info(
@@ -871,15 +887,25 @@ class K31DFlashRuntime:
         _, commit_lens, bonus, out_tokens, new_seq_lens = self._accept(
             batch, block, logits_output, sampling_info, selector_sample, bs=bs
         )
+        aux_done = None
+        early = aux_split and "early" in self._r5b
+        if early:
+            # R5-B: the split aux's store needs only the accept's commit lengths; on
+            # the aux stream from here it runs beside the KDA commit, and the next
+            # round's draft no longer waits behind it.
+            aux_done = self._append_aux(
+                block, logits_output, commit_lens, bs=bs, split=True
+            )
         new_seq_lens = self._commit(
             batch, block, seq_lens_pre_verify, commit_lens, new_seq_lens
         )
         # Before the aux: the next round's host reads the lengths without waiting on it.
         if on_publish is not None:
             on_publish(new_seq_lens)
-        aux_done = self._append_aux(
-            block, logits_output, commit_lens, bs=bs, split=aux_split
-        )
+        if not early:
+            aux_done = self._append_aux(
+                block, logits_output, commit_lens, bs=bs, split=aux_split
+            )
         return self._result(
             target_out, out_tokens, commit_lens, bonus, new_seq_lens, aux_done
         )
