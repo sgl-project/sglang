@@ -12,6 +12,9 @@ from sglang.kernels.ops.attention.inkling2_attn import (
     pad_head_groups,
 )
 from sglang.kernels.ops.attention.inkling2_attn_prologue import attention_prologue
+from sglang.kernels.ops.attention.score_mod import (
+    relative_bias_score_mod as triton_relative_bias_score_mod,
+)
 from sglang.kernels.ops.communication.inkling2_comm import (
     all_reduce,
     oneshot_all_reduce,
@@ -45,6 +48,7 @@ from sglang.srt.models.inkling_common.attn import (
     get_inkling_relative_attention_score_mod,
     serving_attention_backend,
 )
+from sglang.srt.models.inkling_common.inkling2_arch import supports_fa4
 from sglang.srt.models.inkling_common.inkling2_sconv import ShortConvolution
 from sglang.srt.models.inkling_common.sconv import SconvType
 from sglang.srt.runtime_context import (
@@ -332,6 +336,10 @@ class Inkling2Attention(nn.Module):
             for cache_layer_id in cache_layer_ids
         ]
         self.attn = attention[0] if len(attention) == 1 else nn.ModuleList(attention)
+        # FA4-only fast paths (compact decode, padded GQA decode and the fused
+        # prologue) need Hopper or newer; pre-Hopper devices take the Triton
+        # backend with an explicit score mod instead.
+        self._fa4 = supports_fa4()
         # FA4 packs GQA heads only for group sizes dividing 128, so decode pads
         # each KV group with zero query heads up to the next power of two.
         group = self.num_tp_heads // self.num_tp_kv_heads
@@ -339,7 +347,8 @@ class Inkling2Attention(nn.Module):
         kv_heads = self.num_tp_kv_heads
         pad_rows = kv_heads * (self.padded_group - group)
         self.fused_decode_prologue = (
-            self.head_dim == 128
+            self._fa4
+            and self.head_dim == 128
             and self.d_rel == 16
             and self.rel_extent % 128 == 0
             and kv_heads & (kv_heads - 1) == 0
@@ -376,7 +385,7 @@ class Inkling2Attention(nn.Module):
                 )
                 for cache_layer_id in cache_layer_ids
             )
-            if group > 1 and 128 % group
+            if self._fa4 and group > 1 and 128 % group
             else None
         )
         self.verify_wave_splits = not get_platform().is_sm90
@@ -698,11 +707,15 @@ class Inkling2Attention(nn.Module):
             )
 
     def _forward(self, hidden_states, positions, forward_batch, *, attn, attn_padded):
-        assert serving_attention_backend(forward_batch) == (
-            "triton" if self.hip else "fa4"
-        ), "Inkling2 requires FA4 attention (Triton on ROCm)"
+        backend = serving_attention_backend(forward_batch)
+        assert backend in ("fa4", "triton"), (
+            f"Inkling2 requires the fa4 or triton attention backend, got {backend!r}"
+        )
         mxfp8 = get_model().kv_cache_dtype == "mxfp8"
         fa4_mxfp8 = mxfp8 and not mxfp8_kv_via_bf16(platform=get_platform())
+        assert not (mxfp8 and backend != "fa4"), (
+            "MXFP8 KV cache requires the FA4 attention backend"
+        )
         sources = (
             AttentionSources(hidden_states, hidden_states, hidden_states)
             if isinstance(hidden_states, torch.Tensor)
@@ -793,7 +806,14 @@ class Inkling2Attention(nn.Module):
                 q_descale=quantized_q.scale.view(torch.float8_e8m0fnu),
             )
         else:
-            attention_kwargs = dict(rel_bias=rel_bias, **bias_kwargs)
+            attention_kwargs = (
+                dict(rel_bias=rel_bias, **bias_kwargs)
+                if self._fa4
+                else dict(
+                    score_mod=triton_relative_bias_score_mod,
+                    aux_tensors=[rel_bias],
+                )
+            )
         if compact:
             output = attn(
                 q,

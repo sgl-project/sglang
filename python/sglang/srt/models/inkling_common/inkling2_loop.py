@@ -4,6 +4,7 @@ import torch
 from torch import nn
 
 from sglang.kernels.ops.elementwise.inkling2_loop import message_controllers
+from sglang.srt.models.inkling_common.inkling2_arch import supports_fa4
 from sglang.srt.runtime_context import get_platform
 
 CONTROLLER_MODULES = ("attn", "k", "v", "mlp")
@@ -58,8 +59,12 @@ class LoopMessageBank:
     ) -> torch.Tensor:
         if get_platform().is_hip:
             from sglang.kernels.ops.layernorm.inkling2_norm_hip import attn_res
-        else:
+        elif supports_fa4():
             from sglang.kernels.ops.attention.inkling2_attn_res import attn_res
+        else:
+            from sglang.kernels.ops.attention.inkling2_attn_res_ref import (
+                attn_res_ref as attn_res,
+            )
 
         rows = _SIDE_ROWS[side]
         messages = attn_res(
