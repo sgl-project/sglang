@@ -222,6 +222,19 @@ class Memory(msgspec.Struct):
             ),
         ),
     ] = 8
+    enable_hicache_write_back_device_anchor_lookup: A[
+        bool,
+        Arg(
+            help=(
+                "With --hicache-write-policy write_back and a storage backend "
+                "in --hicache-host-memory-mode cache, also issue the storage "
+                "lookup when the matched prefix ends on a node with no host "
+                "copy. write_back backs up only evicted nodes, so the rest of "
+                "the prompt can be in storage while its prefix is still on the "
+                "device; without this flag that part is recomputed."
+            ),
+        ),
+    ] = False
 
     hicache_storage_key_scheme: A[
         str,

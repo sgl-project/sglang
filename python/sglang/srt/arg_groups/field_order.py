@@ -609,5 +609,6 @@ POSITIONAL_FIELD_ORDER = (
     "allowed_local_media_paths",
     "disaggregation_decode_radix_cache_prompt_only",
     "checkpoint_prepare_on_startup",
+    "enable_hicache_write_back_device_anchor_lookup",
 )
 # fmt: on
