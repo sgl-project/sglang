@@ -47,6 +47,7 @@ def _flashinfer_a2a_topology_is_supported(
     attn_dp_size: int,
     attn_dp_enabled: bool,
     enable_layernorm_sp: bool,
+    allow_attn_tp: bool = False,
 ) -> bool:
     """Return whether FlashInfer A2A has a rank-uniform source geometry.
 
@@ -54,8 +55,13 @@ def _flashinfer_a2a_topology_is_supported(
     sequence parallelism instead assigns one uniform sequence shard to every
     TP/EP rank, so its dedicated dispatch/combine lifecycle can safely use the
     same TP4/EP4 or TP8/EP8 process group without enabling DP attention.
+    With attention TP > 1 inside DP attention (``allow_attn_tp``), each EP
+    source sends ``ceil(max DP group tokens / attn_tp_size)`` rows, which is
+    rank-uniform as well; it is opt-in until validated on hardware.
     """
     if attn_dp_enabled and attn_dp_size == tp_size:
+        return True
+    if allow_attn_tp and attn_dp_enabled and tp_size % attn_dp_size == 0:
         return True
     return (
         architecture == "MuseSparkForConditionalGeneration"
@@ -570,10 +576,12 @@ def handle_a2a_moe(server_args: Any):
             attn_dp_size=cfg.attn_dp_size,
             attn_dp_enabled=attn_dp_enabled_of(cfg),
             enable_layernorm_sp=view.enable_layernorm_sp,
+            allow_attn_tp=envs.SGLANG_ENABLE_FLASHINFER_A2A_ATTN_TP.get(),
         ), (
             "Flashinfer MoE A2A requires --attn-dp-size equal to --tp-size, "
             "except for Muse Spark TP4/EP4 or TP8/EP8 prefill "
-            "sequence parallelism."
+            "sequence parallelism, or attention TP > 1 with "
+            "SGLANG_ENABLE_FLASHINFER_A2A_ATTN_TP=1."
         )
         if cfg.deepep_mode != "auto":
             logger.warning("--deepep-mode is ignored for Flashinfer MoE A2A")

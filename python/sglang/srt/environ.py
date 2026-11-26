@@ -1435,6 +1435,9 @@ class Envs:
     # Per-rank dispatch capacity of the FlashInfer MoE A2A dispatcher. Unset
     # sizes it from the per-rank prefill chunk, with a 4096 floor.
     SGLANG_FLASHINFER_NUM_MAX_DISPATCH_TOKENS_PER_RANK = EnvInt(None)
+    # Let the FlashInfer MoE A2A run with attention TP > 1 inside DP attention
+    # (--attn-dp-size below --tp-size); off keeps the attn-dp == tp requirement.
+    SGLANG_ENABLE_FLASHINFER_A2A_ATTN_TP = EnvBool(False)
     # FlashInfer MegaMOE (generic moe_ep.MoEEpMegaLayer backend). Sizes the
     # per-rank symmetric workspace; must be >= the largest padded per-rank batch
     # (derived from cuda_graph_max_bs / chunked_prefill_size when unset).

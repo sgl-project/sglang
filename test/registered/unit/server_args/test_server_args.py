@@ -2331,6 +2331,8 @@ class TestFlashinferA2ADispatchType(CustomTestCase):
         quantization=None,
         dispatch_type=None,
         runner_backend="flashinfer_trtllm_routed",
+        attn_dp_size=4,
+        tp_size=4,
     ):
         server_args = ServerArgs(
             model_path="dummy",
@@ -2338,8 +2340,8 @@ class TestFlashinferA2ADispatchType(CustomTestCase):
             moe_a2a_backend="flashinfer_nvlink_one_sided",
             moe_runner_backend=runner_backend,
             flashinfer_a2a_dispatch_type=dispatch_type,
-            attn_dp_size=4,
-            tp_size=4,
+            attn_dp_size=attn_dp_size,
+            tp_size=tp_size,
         )
         server_args._model_config = SimpleNamespace(
             nvfp4_moe_meta=None,
@@ -2362,6 +2364,18 @@ class TestFlashinferA2ADispatchType(CustomTestCase):
         self.assertEqual(
             resolution_result(server_args, "flashinfer_a2a_dispatch_type"), "mxfp8"
         )
+
+    def test_attention_tp_inside_dp_attention_needs_the_opt_in(self):
+        """Attention TP 2 (tp 8, attn-dp 4) is refused by default and accepted
+        with SGLANG_ENABLE_FLASHINFER_A2A_ATTN_TP."""
+        with self.assertRaises(AssertionError):
+            handle_a2a_moe(
+                self._make_args(quantization="modelopt_fp4", attn_dp_size=4, tp_size=8)
+            )
+        with envs.SGLANG_ENABLE_FLASHINFER_A2A_ATTN_TP.override(True):
+            handle_a2a_moe(
+                self._make_args(quantization="modelopt_fp4", attn_dp_size=4, tp_size=8)
+            )
 
     def test_auto_resolves_modelopt_fp4_to_nvfp4(self):
         server_args = self._make_args(quantization="modelopt_fp4", dispatch_type="auto")
