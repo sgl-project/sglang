@@ -766,6 +766,10 @@ class TestPplxInlineReadout(unittest.IsolatedAsyncioTestCase):
         custom_template.config_value = lambda name: (
             "/tmp/custom.jinja" if name == "chat_template" else None
         )
+        spec_manager = PplxReadoutManager(self.tokenizer)
+        spec_manager.config_value = lambda name: (
+            "NGRAM" if name == "speculative_algorithm" else None
+        )
         stripped_system = copy.deepcopy(self.tokenizer)
         stripped_system.chat_template = (
             "{% for m in messages %}{% if m['role'] == 'user' %}"
@@ -794,6 +798,7 @@ class TestPplxInlineReadout(unittest.IsolatedAsyncioTestCase):
             ),
             (over_scheduler_limit, {}, "exceeds the maximum length"),
             (embedding_server, {}, "requires a generation model"),
+            (spec_manager, {}, "speculative"),
             (custom_template, {}, "custom chat templates"),
             (stripped_manager, {}, "checkpoint system prompt"),
             (aliased_codes, {}, "does not encode the answer codes"),

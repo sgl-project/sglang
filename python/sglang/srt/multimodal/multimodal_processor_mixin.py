@@ -46,6 +46,7 @@ class MultimodalProcessorMixin:
     # `process_and_combine_mm_data` -- resolves that clone instead of
     # `self._processor`, so isolation does not depend on the subclass.
     supports_mm_processor_concurrency = True
+    require_saved_image_merge_size = True
     video_preprocessing_device = None
     precompute_hash_before_cpu_transfer = False
     keep_mm_features_on_device = False
@@ -77,6 +78,7 @@ class MultimodalProcessorMixin:
             self._processor,
             self.image_config,
             get_vision_spatial_merge_size(self.hf_config),
+            require_saved_merge_size=self.require_saved_image_merge_size,
         )
 
         # name of the feature filed

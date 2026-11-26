@@ -147,27 +147,31 @@ def validate_image_merge_size(
     processor,
     image_config: Optional[dict],
     spatial_merge_size: Optional[int],
+    *,
+    require_saved_merge_size: bool = True,
 ) -> Optional[int]:
     """Ensure saved and configured image merge_size match model spatial_merge_size."""
     model_merge_size = normalize_spatial_merge_size(spatial_merge_size)
     if model_merge_size is None:
         return None
-    image_processor = getattr(processor, "image_processor", None)
-    saved_merge_size = getattr(image_processor, "merge_size", _MISSING)
-    if (
-        saved_merge_size is not _MISSING
-        and normalize_spatial_merge_size(saved_merge_size) != model_merge_size
-    ):
-        raise ValueError(
-            f"image_processor.merge_size ({saved_merge_size!r}) must match "
-            f"model spatial_merge_size ({model_merge_size})"
-        )
-    if image_config and "merge_size" in image_config:
+    has_configured = bool(image_config and "merge_size" in image_config)
+    if has_configured:
         configured_merge_size = image_config["merge_size"]
         if normalize_spatial_merge_size(configured_merge_size) != model_merge_size:
             raise ValueError(
                 f"mm_process_config['image']['merge_size'] ({configured_merge_size!r}) "
                 f"must match model spatial_merge_size ({model_merge_size})"
+            )
+    if require_saved_merge_size or not has_configured:
+        image_processor = getattr(processor, "image_processor", None)
+        saved_merge_size = getattr(image_processor, "merge_size", _MISSING)
+        if (
+            saved_merge_size is not _MISSING
+            and normalize_spatial_merge_size(saved_merge_size) != model_merge_size
+        ):
+            raise ValueError(
+                f"image_processor.merge_size ({saved_merge_size!r}) must match "
+                f"model spatial_merge_size ({model_merge_size})"
             )
     return model_merge_size
 
@@ -271,6 +275,8 @@ def resolve_hf_image_token_counts(
     images: List,
     image_config: Optional[dict] = None,
     spatial_merge_size: Optional[int] = None,
+    *,
+    require_saved_merge_size: bool = True,
 ) -> List[int]:
     """Per-image token counts from the HF processor's own helper."""
     assert images is not None
@@ -288,15 +294,21 @@ def resolve_hf_image_token_counts(
             getattr(image_processor, "merge_size", None)
         )
     spatial_merge_size = validate_image_merge_size(
-        processor, image_config, spatial_merge_size
+        processor,
+        image_config,
+        spatial_merge_size,
+        require_saved_merge_size=require_saved_merge_size,
     )
     token_kwargs = dict(image_config) if image_config else {}
     effective_do_resize = token_kwargs.get(
         "do_resize", getattr(image_processor, "do_resize", None)
     )
-    if effective_do_resize is False:
-        patch_size = token_kwargs.get(
-            "patch_size", getattr(image_processor, "patch_size", None)
+    if effective_do_resize is False and any(
+        cls.__name__.startswith("Qwen2VLImageProcessor")
+        for cls in type(image_processor).__mro__
+    ):
+        patch_size = normalize_spatial_merge_size(
+            token_kwargs.get("patch_size", getattr(image_processor, "patch_size", None))
         )
         if patch_size and spatial_merge_size:
             return [

@@ -388,6 +388,7 @@ class TestBaseProcessorConfigExtraction(CustomTestCase):
             (qwen_proc, {"image": {"merge_size": 2.0}}),
             (mismatched_proc, {}),
             (mismatched_proc, {"image": {"merge_size": 2}}),
+            (bad_saved_procs[0], {"image": {"merge_size": 2}}),
             *((p, {}) for p in bad_saved_procs),
         ]
         for init_proc, init_cfg in startup_cases:
@@ -405,6 +406,76 @@ class TestBaseProcessorConfigExtraction(CustomTestCase):
                             mm_process_config=init_cfg
                         ),
                     )
+
+        from sglang.srt.multimodal.token_space_mm_process.models.qwen_vl import (
+            QwenTokenSpaceProcessStrategy,
+        )
+        from sglang.srt.multimodal.token_space_mm_process.processor import (
+            TokenSpaceProcessor,
+        )
+
+        ts_hf_cfg = SimpleNamespace(
+            vision_config=SimpleNamespace(spatial_merge_size=2, temporal_patch_size=2),
+            image_token_id=151655,
+            video_token_id=151656,
+            vision_start_token_id=151652,
+            vision_end_token_id=151653,
+            model_type="qwen3_vl",
+        )
+        ts_cls = TokenSpaceProcessor.for_strategy(QwenTokenSpaceProcessStrategy)
+        for saved_val in (None, 4):
+            with self.subTest(token_space_saved_merge_size=saved_val):
+                ts_hf_proc = object.__new__(Qwen3VLProcessor)
+                ts_hf_proc.image_processor = Qwen2VLImageProcessor(
+                    patch_size=16,
+                    merge_size=saved_val,
+                    size={"shortest_edge": 65536, "longest_edge": 1638400},
+                )
+                ts_hf_proc.tokenizer = SimpleNamespace(encode=lambda _text: [])
+                ts_core = ts_cls(
+                    ts_hf_cfg,
+                    ts_hf_proc,
+                    processor_config=MultimodalProcessorConfig(
+                        mm_process_config={"image": {"merge_size": 2}}
+                    ),
+                )
+                try:
+                    ts_serving = object.__new__(TokenSpaceSGLangProcessor)
+                    ts_serving._core = ts_core
+                    self.assertEqual(
+                        ts_serving.resolve_image_token_counts([square]), [64]
+                    )
+                finally:
+                    ts_core.shutdown()
+                with self.assertRaisesRegex(ValueError, "spatial_merge_size"):
+                    ts_cls(
+                        ts_hf_cfg,
+                        ts_hf_proc,
+                        processor_config=MultimodalProcessorConfig(
+                            mm_process_config={}
+                        ),
+                    )
+
+        from transformers import LightOnOcrProcessor, PixtralImageProcessor
+
+        for lo_saved, lo_cfg in ((False, {}), (True, {"do_resize": False})):
+            with self.subTest(lighton_do_resize=lo_saved, lighton_cfg=lo_cfg):
+                lo_proc = object.__new__(LightOnOcrProcessor)
+                lo_proc.image_processor = PixtralImageProcessor(
+                    patch_size={"height": 14, "width": 14},
+                    size={"longest_edge": 1540},
+                    do_resize=lo_saved,
+                )
+                lo_proc.effective_patch_size = 28
+                self.assertEqual(
+                    resolve_hf_image_token_counts(
+                        lo_proc,
+                        [Image.new("RGB", (84, 56))],
+                        lo_cfg,
+                        spatial_merge_size=2,
+                    ),
+                    [6],
+                )
 
         noresize_proc = object.__new__(Qwen3VLProcessor)
         noresize_proc.image_processor = Qwen2VLImageProcessor(

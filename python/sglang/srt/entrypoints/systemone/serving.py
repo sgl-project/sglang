@@ -106,6 +106,11 @@ class SystemOneServing(OpenAIServingDecisions):
         if self._pplx_inline_readout:
             if not self.tokenizer_manager.is_generation:
                 return f"{route} requires a generation model"
+            if self.tokenizer_manager.config_value("speculative_algorithm") is not None:
+                return (
+                    f"{route} inline decision readout does not support speculative "
+                    "decoding"
+                )
             if (
                 self.template_manager.chat_template_name is not None
                 or self.tokenizer_manager.config_value("chat_template") is not None

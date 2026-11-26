@@ -509,6 +509,18 @@ class TestDecisionCheckpointConfig(CustomTestCase):
                 else:
                     model._load_decision_readout()
                     self.assertEqual(tuple(loaded["head"].shape), (64, 16))
+                    encoder_only = object.__new__(Qwen3_5ForConditionalGeneration)
+                    encoder_only.config = SimpleNamespace(tie_word_embeddings=False)
+                    encoder_only.pp_group = SimpleNamespace(is_last_rank=True)
+                    encoder_only.lm_head = None
+                    encoder_only.pooler = None
+                    encoder_only.named_parameters = lambda remove_duplicate=False: []
+                    self.assertEqual(
+                        encoder_only.load_weights(
+                            [("language_model.embed_tokens.weight", torch.zeros(2, 2))]
+                        ),
+                        set(),
+                    )
 
 
 class TestAudioUnderstandableFlag(CustomTestCase):

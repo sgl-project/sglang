@@ -2568,7 +2568,7 @@ class Qwen3_5ForConditionalGeneration(Qwen3VLForConditionalGeneration):
                     )
                     weight_loader(param_lm_head, loaded_weight)
             loaded_params.add(name)
-        if bare_backbone and self.pp_group.is_last_rank:
+        if bare_backbone and self.pp_group.is_last_rank and self.lm_head is not None:
             self._load_decision_readout()
             loaded_params.add("lm_head.weight")
         if isinstance(self.pooler, JointSchemaPooler):

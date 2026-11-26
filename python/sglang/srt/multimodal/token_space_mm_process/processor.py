@@ -28,6 +28,7 @@ class TokenSpaceProcessor(MultimodalProcessorMixin):
     """
 
     strategy_class = None
+    require_saved_image_merge_size = False
 
     @classmethod
     @functools.cache
