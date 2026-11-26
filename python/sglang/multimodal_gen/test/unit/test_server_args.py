@@ -2873,6 +2873,22 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
                         args.residency_mode("transformer"), LAYERWISE_OFFLOAD
                     )
 
+    def test_auto_ltx2_streams_a_dit_that_does_not_fit_the_card(self):
+        """Flagless, every LTX-2 request OOMed with 40 or 24 GiB free."""
+        for memory_gb in (40, 24):
+            with self.subTest(memory_gb=memory_gb):
+                args = self._from_dict_with_pipeline_config(
+                    LTX2PipelineConfig(),
+                    memory_gb=memory_gb,
+                    dit_parameter_count=19_000_000_000,
+                    kwargs={
+                        "model_path": "Lightricks/LTX-2",
+                        "performance_mode": "auto",
+                    },
+                )
+
+                self.assertEqual(args.residency_mode("transformer"), LAYERWISE_OFFLOAD)
+
     def test_auto_sizes_the_dit_at_the_precision_it_loads_in(self):
         # 16B parameters fit a 48 GB card in BF16 but not in FP32
         for pipeline_config, kwargs in (
