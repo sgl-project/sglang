@@ -47,6 +47,7 @@ mp.set_start_method("spawn", force=True)
 
 register_cuda_ci(est_time=126, stage="extra-a", runner_config="2-gpu-large")
 register_amd_ci(est_time=190, stage="extra-a", runner_config="2-gpu-large-amd")
+# backend-specific: torch.xpu allocator snapshot and Mooncake TENT, reached only on XPU
 register_xpu_ci(est_time=300, suite="nightly-kernel-main-test-2-gpu-xpu", nightly=True)
 
 
