@@ -9,13 +9,15 @@ from unittest.mock import Mock, patch
 
 import torch
 
+from sglang.srt.configs.load_config import LoadConfig
 from sglang.srt.model_loader.loader import PreshardedModelLoader
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
-class TestPreshardedPackedNZ(unittest.TestCase):
+class TestPreshardedPackedNZ(CustomTestCase):
     def test_hash_dump_and_restore_keep_bits_views_and_extra_aliases(self):
         source = torch.tensor(
             [[-(2**31), -1], [0, 42], [2**31 - 1, 256]], dtype=torch.int32
@@ -39,9 +41,14 @@ class TestPreshardedPackedNZ(unittest.TestCase):
                 raise AssertionError("direct packed int32 restore")
             return original_copy(tensor, other, *args, **kwargs)
 
-        loader = object.__new__(PreshardedModelLoader)
-        loader._verify_on_load = True
-        loader._hash_num_threads = 1
+        loader = PreshardedModelLoader(
+            LoadConfig(
+                model_loader_extra_config={
+                    "verify_on_load": True,
+                    "hash_num_threads": 1,
+                }
+            )
+        )
         ordinary_hash = loader._hash_tensor(source)
         file = {
             "writer_rank": 0,
@@ -118,8 +125,7 @@ class TestPreshardedPackedNZ(unittest.TestCase):
             self.assertEqual(torch.count_nonzero(target[:, 1::2]).item(), 0)
 
     def test_incompatible_packed_extra_is_rejected_before_writing(self):
-        loader = object.__new__(PreshardedModelLoader)
-        loader._verify_on_load = False
+        loader = PreshardedModelLoader(LoadConfig())
         module = torch.nn.Module()
         original = torch.tensor([42], dtype=torch.int32)
         module.register_buffer("extra", original)
