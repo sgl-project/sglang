@@ -727,6 +727,120 @@ class TestXpuDensePrefillThreshold(_XpuDsaTestBase):
         finally:
             self.backend.hisparse_coordinator = original
 
+    def test_dcp_always_takes_the_sparse_route(self):
+        original = self.backend.attn_dcp_size
+        self.backend.attn_dcp_size = 2
+        try:
+            self.assertFalse(self._eligible(self._batch(ForwardMode.EXTEND, [16])))
+            self.assertFalse(self._eligible(None))
+        finally:
+            self.backend.attn_dcp_size = original
+
+
+@unittest.skipIf(not torch.xpu.is_available(), "XPU is required")
+class TestXpuDsaDcpPartial(CustomTestCase):
+    """dsa_backend_xpu.forward_dcp_partial: merged rank partials equal the
+    unsharded sparse attention."""
+
+    NUM_SLOTS = 4096
+    TOPK = 512
+
+    @classmethod
+    def setUpClass(cls):
+        cls.global_pool = _randn_bf16((cls.NUM_SLOTS, 1, HEAD_DIM), 77)
+
+    def _rank_partial(self, dcp_size, rank, q_all, table):
+        from sglang.srt.layers.attention.dsa import dsa_backend_xpu
+        from sglang.srt.layers.attention.dsa.dsa_dcp import DcpPageTableCache
+
+        # The owner rule: global slot s lives on rank s % dcp at row s // dcp.
+        local_pool = self.global_pool[rank::dcp_size].contiguous()
+        backend = type(
+            "Backend",
+            (),
+            {
+                "attn_dcp_size": dcp_size,
+                "attn_dcp_rank": rank,
+                "forward_metadata": object(),
+                "_dcp_page_table_cache": DcpPageTableCache(),
+            },
+        )()
+        layer = type(
+            "RadixAttention",
+            (),
+            {"layer_id": 0, "scaling": SM_SCALE, "v_head_dim": KV_LORA_RANK},
+        )()
+        return dsa_backend_xpu.forward_dcp_partial(
+            backend, layer, local_pool, q_all, table, topk_indices=None
+        )
+
+    def _table(self, counts, seed):
+        gen = torch.Generator(device="xpu").manual_seed(seed)
+        table = torch.full(
+            (len(counts), self.TOPK), -1, device="xpu", dtype=torch.int32
+        )
+        for row, count in enumerate(counts):
+            picks = torch.randperm(self.NUM_SLOTS, generator=gen, device="xpu")
+            table[row, :count] = picks[:count].to(torch.int32)
+        return table
+
+    def _assert_merge_matches(self, dcp_size, heads):
+        # Row 3 selects nothing; row 6 selects only slots rank 0 owns.
+        counts = [self.TOPK, 64, 1, 0, 33, 7, 0]
+        table = self._table(counts, seed=dcp_size)
+        rank0_slots = torch.arange(0, 40 * dcp_size, dcp_size, device="xpu")
+        table[6, :40] = rank0_slots.to(torch.int32)
+        q_all = _randn_bf16((len(counts), heads, HEAD_DIM), 100 + dcp_size)
+
+        parts = [
+            self._rank_partial(dcp_size, rank, q_all, table) for rank in range(dcp_size)
+        ]
+        for rank, (out, lse) in enumerate(parts):
+            self.assertEqual(out.shape, (len(counts), heads, KV_LORA_RANK))
+            self.assertEqual(lse.shape, (len(counts), heads))
+            self.assertTrue(torch.isfinite(out).all())
+            self.assertFalse(torch.isnan(lse).any())
+            self.assertFalse(torch.isposinf(lse).any(), "an empty row must weigh 0")
+            self.assertTrue(torch.isneginf(lse[3]).all())
+            if rank > 0:
+                self.assertTrue(torch.isneginf(lse[6]).all())
+
+        # The model owns this merge and reads DSA partials as base 2.
+        from sglang.srt.layers.dcp.layout import is_mla_dcp_lse_base_on_e
+
+        self.assertFalse(is_mla_dcp_lse_base_on_e("dsa"))
+        lses = torch.stack([lse.to(torch.float64) for _, lse in parts])
+        global_lse = torch.logsumexp(lses * math.log(2), dim=0)
+        merged = torch.zeros_like(parts[0][0], dtype=torch.float64)
+        for out, lse in parts:
+            weight = torch.exp(lse.to(torch.float64) * math.log(2) - global_lse)
+            weight = torch.nan_to_num(weight, nan=0.0)
+            merged += out.to(torch.float64) * weight.unsqueeze(-1)
+
+        expected, expected_lse, nonempty = _reference_sparse_attention(
+            q_all, self.global_pool, table
+        )
+        torch.testing.assert_close(
+            merged[nonempty], expected[nonempty], atol=BF16_ATOL, rtol=BF16_RTOL
+        )
+        torch.testing.assert_close(
+            global_lse[nonempty], expected_lse[nonempty], atol=1e-3, rtol=1e-3
+        )
+        self.assertTrue((merged[~nonempty] == 0).all())
+
+    def test_merged_partials_match_unsharded_attention(self):
+        # heads is the all-gathered count; 12 exercises the pad under DCP.
+        for dcp_size, heads in ((2, 8), (4, 16), (2, 12)):
+            with self.subTest(dcp_size=dcp_size, heads=heads):
+                self._assert_merge_matches(dcp_size, heads)
+
+    def test_empty_batch_returns_empty_partial(self):
+        q_all = _randn_bf16((0, 8, HEAD_DIM), 5)
+        table = torch.empty((0, self.TOPK), device="xpu", dtype=torch.int32)
+        out, lse = self._rank_partial(2, 0, q_all, table)
+        self.assertEqual(out.shape, (0, 8, KV_LORA_RANK))
+        self.assertEqual(lse.shape, (0, 8))
+
 
 if __name__ == "__main__":
     unittest.main()

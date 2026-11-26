@@ -3329,6 +3329,7 @@ class DeepseekSparseAttnBackend(
                 q_rope=q_rope,
                 q_all=q_all,
                 page_table_1=page_table_1,
+                topk_indices=shared_topk_indices,
             )
         else:
             raise ValueError(
@@ -3549,6 +3550,7 @@ class DeepseekSparseAttnBackend(
                 q_rope=q_rope,
                 q_all=q_all,
                 page_table_1=page_table_1,
+                topk_indices=shared_topk_indices,
             )
         else:
             assert False, f"Unsupported {dsa_impl = }"

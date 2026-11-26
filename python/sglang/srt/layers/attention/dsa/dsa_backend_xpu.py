@@ -4,16 +4,21 @@ The sparse route calls sgl-kernel-xpu's ``flash_mla_sparse_fwd`` directly on the
 KV pool, so prefill, decode and the HiSparse prefill all share one kernel call.
 The dense route stays for prefill batches whose KV fits inside the indexer's
 top-k, where full causal attention computes the same function for less time.
+
+Under DCP every batch takes the sparse route: each rank attends the slots it
+owns of the global top-k and hands the model a partial plus its LSE to merge.
 """
 
 from __future__ import annotations
 
+import math
 from typing import TYPE_CHECKING, Optional
 
 import torch
 
 from sglang.kernels.ops.attention.utils import concat_mla_absorb_q_general
 from sglang.srt.environ import envs
+from sglang.srt.layers.attention.dsa.dsa_dcp import localize_dcp_page_table
 
 if TYPE_CHECKING:
     from sglang.srt.layers.attention.dsa_backend import (
@@ -31,6 +36,10 @@ _Q_HEAD_GRANULARITY = 8
 # The only d_v the sparse and dense MLA kernels are instantiated for.
 _SUPPORTED_V_HEAD_DIM = 512
 
+# flash_mla_sparse_fwd reports a natural-log LSE; the DCP merge of DSA partials
+# reads base 2 (is_mla_dcp_lse_base_on_e).
+_LOG2_E = 1.0 / math.log(2.0)
+
 
 def dense_prefill_eligible(
     backend: DeepseekSparseAttnBackend, forward_batch: Optional[ForwardBatch]
@@ -45,6 +54,10 @@ def dense_prefill_eligible(
     if backend.hisparse_coordinator is not None:
         # HiSparse keeps only the swapped-in top-k rows in the device buffer, so
         # the dense route's page-indexed block table cannot address them.
+        return False
+    if backend.attn_dcp_size > 1:
+        # A rank holds only its shard of the KV, and the cross-rank merge is
+        # defined over owned top-k slots.
         return False
     if (
         forward_batch is None
@@ -86,12 +99,6 @@ def forward_sparse(
     (page size 1), which is exactly the kernel's index contract, so no gather,
     no masking pass and no per-row valid count is needed.
     """
-    from sgl_kernel.attention import flash_mla_sparse_fwd
-
-    assert v_head_dim == _SUPPORTED_V_HEAD_DIM, (
-        f"intel_xpu sparse MLA needs v_head_dim {_SUPPORTED_V_HEAD_DIM}, got {v_head_dim}"
-    )
-
     if topk_length is not None and topk_length.shape[0] != q_all.shape[0]:
         # Padding helpers normally keep metadata rows aligned with q rows;
         # fall back to full-width compute if they ever diverge.
@@ -105,8 +112,26 @@ def forward_sparse(
         # own row; topk_length is seqlens clipped to index_topk, not to width.
         topk_length = topk_length.clamp(max=page_table_1.shape[-1])
 
+    o, _ = _sparse_fwd(q_all, kv_cache, page_table_1, sm_scale, v_head_dim, topk_length)
+    return o
+
+
+def _sparse_fwd(
+    q_all: torch.Tensor,
+    kv_cache: torch.Tensor,
+    page_table_1: torch.Tensor,
+    sm_scale: float,
+    v_head_dim: int,
+    topk_length: Optional[torch.Tensor],
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The kernel call with q-head padding: output and natural-log LSE."""
+    from sgl_kernel.attention import flash_mla_sparse_fwd
+
+    assert v_head_dim == _SUPPORTED_V_HEAD_DIM, (
+        f"intel_xpu sparse MLA needs v_head_dim {_SUPPORTED_V_HEAD_DIM}, got {v_head_dim}"
+    )
     q_input, num_heads = _pad_q_heads(q_all)
-    o, _, _ = flash_mla_sparse_fwd(
+    o, _, lse = flash_mla_sparse_fwd(
         q=q_input,
         kv=kv_cache,
         indices=page_table_1.unsqueeze(1),
@@ -114,7 +139,48 @@ def forward_sparse(
         d_v=v_head_dim,
         topk_length=topk_length,
     )
-    return o[:, :num_heads, :] if num_heads != q_input.shape[1] else o
+    if num_heads != q_input.shape[1]:
+        o, lse = o[:, :num_heads, :], lse[:, :num_heads]
+    return o, lse
+
+
+def forward_dcp_partial(
+    backend: DeepseekSparseAttnBackend,
+    layer: RadixAttention,
+    kv_cache: torch.Tensor,
+    q_all: torch.Tensor,
+    page_table_1: torch.Tensor,
+    topk_indices: Optional[torch.Tensor],
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """This rank's partial over the top-k slots it owns, and its base-2 LSE.
+
+    The index-K cache is replicated, so every rank selects the same global
+    top-k; the owner rule then leaves each rank a disjoint share of it. q
+    already carries the whole group's heads, gathered by the model, which also
+    owns the merge.
+    """
+    rows, heads = q_all.shape[0], q_all.shape[1]
+    if rows == 0:
+        return (
+            q_all.new_empty((0, heads, layer.v_head_dim)),
+            q_all.new_empty((0, heads), dtype=torch.float32),
+        )
+    local_page_table, owned_counts = localize_dcp_page_table(
+        backend._dcp_page_table_cache,
+        metadata=backend.forward_metadata,
+        layer_id=layer.layer_id,
+        topk_indices=topk_indices,
+        page_table=page_table_1[:rows].contiguous(),
+        dcp_size=backend.attn_dcp_size,
+        dcp_rank=backend.attn_dcp_rank,
+    )
+    o, lse = _sparse_fwd(
+        q_all, kv_cache, local_page_table, layer.scaling, layer.v_head_dim, owned_counts
+    )
+    # The kernel gives a row with no owned slot zero output but a +inf LSE,
+    # which would hand that rank the whole merge instead of none of it.
+    lse = (lse * _LOG2_E).masked_fill_((owned_counts == 0).unsqueeze(-1), -math.inf)
+    return o, lse
 
 
 def forward_dense_prefill(
@@ -174,7 +240,8 @@ def forward_extend(
     q_rope: torch.Tensor,
     q_all: Optional[torch.Tensor],
     page_table_1: Optional[torch.Tensor],
-) -> torch.Tensor:
+    topk_indices: Optional[torch.Tensor] = None,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     if backend.xpu_dense_prefill_eligible:
         return forward_dense_prefill(
             backend,
@@ -188,6 +255,10 @@ def forward_extend(
     assert page_table_1 is not None, "intel_xpu sparse prefill needs a top-k page table"
     if q_all is None:
         q_all = concat_mla_absorb_q_general(q_nope, q_rope)
+    if backend.attn_dcp_size > 1:
+        return forward_dcp_partial(
+            backend, layer, kv_cache, q_all, page_table_1, topk_indices
+        )
     return forward_sparse(
         backend,
         q_all=q_all,
@@ -208,9 +279,14 @@ def forward_decode(
     q_rope: torch.Tensor,
     q_all: Optional[torch.Tensor],
     page_table_1: torch.Tensor,
-) -> torch.Tensor:
+    topk_indices: Optional[torch.Tensor] = None,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     if q_all is None:
         q_all = concat_mla_absorb_q_general(q_nope, q_rope)
+    if backend.attn_dcp_size > 1:
+        return forward_dcp_partial(
+            backend, layer, kv_cache, q_all, page_table_1, topk_indices
+        )
     return forward_sparse(
         backend,
         q_all=q_all,
