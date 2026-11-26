@@ -44,6 +44,8 @@ from sglang.srt.runtime_context import (
     get_schedule,
     get_spec,
 )
+from sglang.srt.speculative.dflash_draft_ring import DFlashDraftKVRing
+from sglang.srt.speculative.dflash_draft_window_ring import DFlashDraftWindowRing
 from sglang.srt.speculative.domino_corrector import (
     CorrectorContext,
     TransformerCorrector,
@@ -119,6 +121,19 @@ BINDINGS: dict[str, WorkerMember] = {
     "corrector_context": WorkerMember(
         "corrector_context", (CorrectorContext, type(None))
     ),
+    # builds SGLang's corrector sampler (its token table, window, head and buffers),
+    # for a runtime whose own sampler runs the rollout on them; keyword max_bs
+    "corrector_sampler": WorkerMember("_build_corrector_sampler", Callable),
+    # the draft KV ring (set by alloc_memory_pool): a round that binds it writes the
+    # draft forward's and the aux's block rows at its locations
+    "draft_kv_ring": WorkerMember("draft_kv_ring", (DFlashDraftKVRing, type(None))),
+    # the rank-local draft window ring (set by alloc_memory_pool): a round that binds it
+    # fills each new request slot's window (fill_new_requests, a DCP collective) and
+    # writes the draft forward's block rows at its block_locs, which the aux also
+    # writes beside the draft pool's (append_target_hidden_decode's ring_cache_loc)
+    "draft_window_ring": WorkerMember(
+        "draft_window_ring", (DFlashDraftWindowRing, type(None))
+    ),
     # set by init_attention_backends
     "need_mamba_verify_commit": WorkerMember("_need_mamba_verify_commit", bool),
     # the stock round's helpers
@@ -144,7 +159,21 @@ BINDINGS: dict[str, WorkerMember] = {
     "update_target_mamba_state_after_verify": WorkerMember(
         "_update_target_mamba_state_after_verify", Callable
     ),
+    # the aux append split around the accept: the projection on the aux side stream
+    # right after the verify (False: not served, append in one piece), and the
+    # committed rows' write after the accept (aux_done as for the one-piece append)
+    "aux_project": WorkerMember("_aux_project_decode", Callable),
+    "aux_store": WorkerMember("_aux_store_decode", Callable),
 }
+
+
+# A runtime that binds both serves a corrector draft: it runs SGLang's corrector
+# proposal and writes the committed rows' context into the corrector's window.
+CORRECTOR_BINDINGS = frozenset({"corrector", "corrector_context"})
+# A runtime that binds it serves a draft that attends rank-local over the window ring
+# (dflash_draft_attends_rank_local): it fills the ring and writes the draft block's
+# and the aux's rows there.
+WINDOW_RING_BINDINGS = frozenset({"draft_window_ring"})
 
 
 class DFlashBinding:
@@ -157,6 +186,10 @@ class DFlashBinding:
             raise RuntimeError(f"{FLAG}: the DFLASH binding has no name {unknown}")
         self._worker = worker
         self._names = names
+
+    @property
+    def names(self) -> frozenset[str]:
+        return self._names
 
     def pull(self, name: str) -> Any:
         if name not in self._names:
@@ -192,6 +225,10 @@ GUARDS: dict[str, Callable[[DFlashWorkerV2], Any]] = {
     "block_size": lambda w: int(w.block_size),
     "compact_draft_cache": lambda w: w.use_compact_draft_cache,
     "draft_kv_ring": lambda w: w.draft_kv_ring is not None,
+    # decided from the setup, before alloc_memory_pool allocates the ring
+    "draft_window_ring": lambda w: (
+        w.draft_model_runner is not None and w._draft_attends_rank_local()
+    ),
     "selector_draft": lambda w: w.selector is not None,
     "selector_sampling": lambda w: w._selector_sampling_enabled,
     "lilicorr": lambda w: w.lilicorr is not None,
@@ -265,9 +302,14 @@ def bind_dflash_runtime(
 
     runtime_cls = pkgutil.resolve_name(path)
     binding = DFlashBinding(worker, frozenset(runtime_cls.bindings))
-    # A runtime's round proposes with its own head and never fills the corrector's
-    # window, so it serves a corrector draft only when it says so.
-    unmet = DFlashGuard({"corrector": False, **runtime_cls.guards}).unmet(worker)
+    # A runtime that binds neither the corrector nor its window cannot fill the
+    # window, so it serves a corrector draft only when its guards say so; one that
+    # does not bind the window ring writes none of its rows, so it serves no draft
+    # that attends rank-local over it.
+    defaults = {} if CORRECTOR_BINDINGS <= binding.names else {"corrector": False}
+    if not WINDOW_RING_BINDINGS <= binding.names:
+        defaults["draft_window_ring"] = False
+    unmet = DFlashGuard({**defaults, **runtime_cls.guards}).unmet(worker)
     if unmet:
         if tp0:
             logger.warning(

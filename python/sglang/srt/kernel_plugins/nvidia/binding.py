@@ -1527,7 +1527,12 @@ def megakernel_can_run_graph(
     installed = _installed(model)
     if installed is None or not _decode_entry_kind(installed.built):
         return True
-    return installed.tensor_entry.can_run_graph(installed.built, forward_batch)
+    if installed.tensor_entry.can_run_graph(installed.built, forward_batch):
+        return True
+    # A target-verify batch size the megakernel does not cover was captured with
+    # SGLang's own forward (the entry's plan returned None at capture), so replay that
+    # graph instead of running the verify eagerly.
+    return forward_batch.forward_mode.is_target_verify()
 
 
 def configure_megakernel_aux(model: torch.nn.Module, layer_ids: Any) -> None:

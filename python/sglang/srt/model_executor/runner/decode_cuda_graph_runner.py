@@ -583,10 +583,13 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             aux_hidden_states_width=self.model_runner.get_aux_hidden_states_width(),
         )
         # The early verify metadata writes these slots beside the draft graph, which
-        # must not share their storage through the process-wide pool.
-        self.buffers.share_buffers(
-            exclude=STAGED_SLOTS if self._wants_early_verify_metadata() else ()
-        )
+        # must not share their storage through the process-wide pool. A runner whose
+        # forwards overlap another runner's input fills (private_graph_inputs: a draft
+        # graph replaying while its round plans the verify) shares none.
+        exclude = STAGED_SLOTS if self._wants_early_verify_metadata() else ()
+        if getattr(model_runner, "private_graph_inputs", False):
+            exclude = frozenset(f.name for f in dataclasses.fields(self.buffers))
+        self.buffers.share_buffers(exclude=exclude)
         # FB-shared slot registry adopting DecodeInputBuffers storage (same
         # physical tensors, stable data_ptr for capture vs replay). Provides
         # the unified fill_from / slot access surface for capture/replay.
