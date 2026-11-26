@@ -950,6 +950,9 @@ class Envs:
     # to consumption so eviction cannot waste the fetch. Cap = fraction of
     # the pool the pins may hold; 0 disables pinning.
     SGLANG_HICACHE_BUFFER_ANCHOR_LOCK_CAP = EnvFloat(0.5)
+    # Admit cache-mode L3 with write_back on the optimistic prefill path, and with
+    # it under the deferred decode allocation policies, which require that path.
+    SGLANG_ENABLE_OPTIMISTIC_PREFILL_L3_WRITE_BACK = EnvBool(False)
     # Buffer mode: store only the SWA window ending at each node (what a
     # prefetch ending there restores) instead of every SWA page.
     SGLANG_ENABLE_HICACHE_SWA_TAIL_ONLY_BACKUP = EnvBool(False)

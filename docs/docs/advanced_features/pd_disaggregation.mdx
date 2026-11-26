@@ -97,7 +97,10 @@ for transfer.
 Neither policy supports staging buffers, runtime PD role switching,
 encoder disaggregation, decoupled speculation, HiSparse, decode radix cache, decode
 HiCache, or non-DSA auxiliary state pools. Prefill HiCache is limited to L2 with
-`write_back` and no storage backend. Unsupported configurations fail validation.
+`write_back` and no storage backend; with
+`SGLANG_ENABLE_OPTIMISTIC_PREFILL_L3_WRITE_BACK=1` it may also use a storage
+backend with `--hicache-host-memory-mode cache` and `write_back`. Unsupported
+configurations fail validation.
 
 All communicating workers must use the same revision and enable the same policy. This
 version of the decode worker rejects policy or peer-layout mismatches before

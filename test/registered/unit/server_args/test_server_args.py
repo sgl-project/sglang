@@ -3098,6 +3098,35 @@ class TestHiCacheArgs(CustomTestCase):
                     resolution_result(args, "optimistic_prefill_attempts"), expected
                 )
 
+    def test_optimistic_prefill_l3_write_back_needs_the_opt_in(self):
+        common = {
+            "enable_hierarchical_cache": True,
+            "disaggregation_mode": "prefill",
+            "optimistic_prefill_attempts": 3,
+            "hicache_storage_backend": "file",
+        }
+        cases = [
+            ("cache", "write_back", False, 0),
+            ("cache", "write_back", True, 3),
+            ("cache", "write_through", True, 0),
+            ("buffer_only", "write_back", True, 0),
+        ]
+        for mode, policy, opted_in, expected in cases:
+            with self.subTest(mode=mode, policy=policy, opted_in=opted_in):
+                args = ServerArgs(
+                    model_path="dummy",
+                    hicache_host_memory_mode=mode,
+                    hicache_write_policy=policy,
+                    **common,
+                )
+                with envs.SGLANG_ENABLE_OPTIMISTIC_PREFILL_L3_WRITE_BACK.override(
+                    opted_in
+                ):
+                    serving_hook.handle_other_validations(args)
+                self.assertEqual(
+                    resolution_result(args, "optimistic_prefill_attempts"), expected
+                )
+
     def test_hicache_io_backend_and_mem_layout_compatibility(self):
         cases = [
             {

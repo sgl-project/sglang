@@ -406,6 +406,36 @@ def handle_environment_variables(server_args: Any):
             envs.SGLANG_OPT_FP8_WO_A_GEMM.set(False)
 
 
+def _l3_write_back_opted_in(cfg: Any) -> bool:
+    return (
+        cfg.hicache_storage_backend is not None
+        and cfg.hicache_host_memory_mode == "cache"
+        and cfg.hicache_write_policy == "write_back"
+        and envs.SGLANG_ENABLE_OPTIMISTIC_PREFILL_L3_WRITE_BACK.get()
+    )
+
+
+def _log_l3_write_back_opt_in(server_args: Any) -> None:
+    if not envs.SGLANG_ENABLE_OPTIMISTIC_PREFILL_L3_WRITE_BACK.get():
+        return
+    cfg = resolving_view(server_args)
+    if (
+        cfg.disaggregation_mode == "prefill"
+        and cfg.enable_hierarchical_cache
+        and cfg.optimistic_prefill_attempts > 0
+        and _l3_write_back_opted_in(cfg)
+    ):
+        logger.info(
+            "SGLANG_ENABLE_OPTIMISTIC_PREFILL_L3_WRITE_BACK: engaged (optimistic "
+            "prefill keeps cache-mode L3 write_back)"
+        )
+    else:
+        logger.warning(
+            "SGLANG_ENABLE_OPTIMISTIC_PREFILL_L3_WRITE_BACK: set but inactive (needs "
+            "a prefill worker with optimistic prefill and cache-mode L3 write_back)"
+        )
+
+
 def handle_other_validations(server_args: Any):
     cfg = resolving_view(server_args)
     if cfg.default_chat_template_kwargs is not None and not isinstance(
@@ -442,16 +472,19 @@ def handle_other_validations(server_args: Any):
                 and cfg.hicache_host_memory_mode == "buffer_only"
                 and cfg.hicache_write_policy == "write_through"
             )
+            or _l3_write_back_opted_in(cfg)
         ):
             logger.warning(
                 "Optimistic prefill supports L2 write-back/write-through or "
-                "L3 buffer-only write-through hierarchical cache"
+                "L3 buffer-only write-through hierarchical cache (and L3 "
+                "write-back with SGLANG_ENABLE_OPTIMISTIC_PREFILL_L3_WRITE_BACK)"
             )
             declare_resolution(
                 server_args,
                 "_handle_other_validations",
                 optimistic_prefill_attempts=0,
             )
+    _log_l3_write_back_opt_in(server_args)
 
     if (
         cfg.disaggregation_decode_allocation_policy

@@ -42,6 +42,7 @@ from sglang.srt.disaggregation.prefill import (
 from sglang.srt.disaggregation.utils import poll_and_all_reduce_prefill_pp_sections
 from sglang.srt.distributed.communication_tags import P2PTag
 from sglang.srt.distributed.pp_sync_window import PPSyncSendWindow
+from sglang.srt.environ import envs
 from sglang.srt.managers.schedule_batch import NextBatchPlan, Req
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.pause_state import PauseState
@@ -119,6 +120,37 @@ class TestAllocationConfiguration(CustomTestCase):
                 self.assertEqual(
                     resolving_view(args).optimistic_prefill_attempts, attempts
                 )
+
+    def test_prefill_l3_write_back_needs_the_opt_in(self):
+        cases = [
+            ("cache", False, False),
+            ("cache", True, True),
+            ("buffer_only", True, False),
+        ]
+        for policy in ("prefill_complete", "just_in_time"):
+            for mode, opted_in, accepted in cases:
+                with self.subTest(policy=policy, mode=mode, opted_in=opted_in):
+                    args = ServerArgs(
+                        model_path="dummy",
+                        disaggregation_mode="prefill",
+                        disaggregation_decode_allocation_policy=policy,
+                        enable_hierarchical_cache=True,
+                        hicache_storage_backend="file",
+                        hicache_host_memory_mode=mode,
+                        hicache_write_policy="write_back",
+                    )
+                    with envs.SGLANG_ENABLE_OPTIMISTIC_PREFILL_L3_WRITE_BACK.override(
+                        opted_in
+                    ):
+                        if not accepted:
+                            with self.assertRaisesRegex(ValueError, policy):
+                                handle_pd_disaggregation(args)
+                            continue
+                        handle_pd_disaggregation(args)
+                        handle_other_validations(args)
+                    self.assertEqual(
+                        resolving_view(args).optimistic_prefill_attempts, 1
+                    )
 
     def test_unsupported_modes_fail_explicitly(self):
         combinations = [
