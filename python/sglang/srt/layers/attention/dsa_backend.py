@@ -737,6 +737,28 @@ def _validate_unified_pool_backend(
         )
 
 
+def _validate_flashmla_sparse_fp8_kv_backend(
+    *,
+    prefill_impl: str,
+    kv_cache_store_fp8: bool,
+    qk_rope_head_dim: int,
+) -> None:
+    # Sparse FlashMLA prefill reads the fp8 pool through the framework dequant
+    # (dequantize_k_cache_paged_dsa), which packs the rope half into the row
+    # (kv_lora_rank + qk_rope_head_dim). A NoPE / zero-RoPE model has no rope
+    # half to dequantize into, and the fp8 packed layout for that case is not
+    # supported by the kernel side yet, so refuse it at launch instead of
+    # failing inside the first prefix extend. Mirrors the flashmla_sparse_q8
+    # refusal above.
+    if prefill_impl == "flashmla_sparse" and kv_cache_store_fp8:
+        if qk_rope_head_dim == 0:
+            raise ValueError(
+                "--dsa-prefill-backend flashmla_sparse does not support an "
+                "fp8_e4m3 KV cache for NoPE MLA models (qk_rope_head_dim=0) yet; "
+                "use --kv-cache-dtype bfloat16."
+            )
+
+
 class DeepseekSparseAttnBackend(
     DSAMetadataManagementMixin,
     DeepseekSparseAttnBackendKPoolMixin,
@@ -1104,6 +1126,16 @@ class DeepseekSparseAttnBackend(
             return_indexer_topk=get_exec().features.enable_return_indexer_topk,
             hisparse_enabled=self.hisparse_coordinator is not None,
         )
+        # This launch rejection is PPU-specific: the sail build is the only
+        # configuration where the packed-fp8 sparse path was validated, and
+        # non-sail platforms keep their pre-existing behavior (CUDA paths
+        # untouched).
+        if _is_sail:
+            _validate_flashmla_sparse_fp8_kv_backend(
+                prefill_impl=self.dsa_prefill_impl,
+                kv_cache_store_fp8=self.dsa_kv_cache_store_fp8,
+                qk_rope_head_dim=self.qk_rope_head_dim,
+            )
 
         if self.dsa_prefill_impl == "triton_sparse_mla":
             _validate_triton_sparse_mla_backend(

@@ -5159,7 +5159,15 @@ class TestKimiK31DsaBackends(CustomTestCase):
                             supported = (
                                 sm >= 89
                                 and dtype == "fp8_e4m3"
-                                and prefill == decode == "flashmla_kv"
+                                and (
+                                    prefill == decode == "flashmla_kv"
+                                    or (
+                                        sm == 89
+                                        and attention == "dsa"
+                                        and prefill == "flashmla_sparse"
+                                        and decode == "flashmla_kv"
+                                    )
+                                )
                             )
                             fallback = (
                                 sail
@@ -5193,6 +5201,13 @@ class TestKimiK31DsaBackends(CustomTestCase):
                                     platform_hook,
                                     "attention_backends_of",
                                     return_value=(attention, attention),
+                                ),
+                                patch.object(
+                                    platform_hook,
+                                    "model_config_of",
+                                    return_value=SimpleNamespace(
+                                        hf_config=SimpleNamespace(qk_rope_head_dim=64)
+                                    ),
                                 ),
                             ):
                                 self.assertEqual(

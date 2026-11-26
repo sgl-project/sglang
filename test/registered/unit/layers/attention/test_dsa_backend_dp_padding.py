@@ -55,6 +55,9 @@ class TestDSABackendDPPadding(CustomTestCase):
             speculative_draft_attention_backend=None,
             dsa_decode_backend="flashmla_kv",
             dsa_prefill_backend="flashmla_kv",
+            _model_config=SimpleNamespace(
+                hf_config=SimpleNamespace(qk_rope_head_dim=64)
+            ),
         )
         with (
             patch.object(
@@ -72,7 +75,7 @@ class TestDSABackendDPPadding(CustomTestCase):
             view.dsa_prefill_backend = "flashmla_sparse"
             self.assertEqual(
                 platform_hook._sail_flashmla_fp8_kv_cache_fallback(view),
-                {"kv_cache_dtype": "auto"},
+                {},
             )
 
     def test_dcp_gather_preserves_complete_token_rows(self):
