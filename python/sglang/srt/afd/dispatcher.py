@@ -371,7 +371,7 @@ class AFDDispatcher:
             from sglang.srt.afd.balance import AFDBalanceStats
 
             self.balance_stats = AFDBalanceStats(
-                "A", device, num_slots, len(self._layers)
+                "A", device, num_slots, len(self._layers), rank=comm.config.global_rank
             )
         self._num_slots = num_slots
         self._compute_num_sms = compute_num_sms
@@ -629,10 +629,6 @@ class AFDDispatcher:
         self._current_batch_uses_paired_communication_graph = False
         self._next_dispatch_index = 0
         self._next_combine_index = 0
-        # A one-MoE-layer model has no preceding combine to start its cycle.
-        if self.balance_stats is not None and self.balance_stats.layer == 0:
-            for lane in range(len(child_wire_capacities)):
-                self.balance_stats.mark(0, lane, 0)
         return step_id
 
     def run_inactive_direct_step(
@@ -822,10 +818,9 @@ class AFDDispatcher:
         layer = next(
             i for i, item in enumerate(self._layers) if item.layer_id == layer_id
         )
-        self.balance_stats.mark(layer, 0, 1)
+        self.balance_stats.mark(layer, 0, 0)
         output = self._combine_decode_graph_wave(layer_id, work)
-        self.balance_stats.mark(layer, 0, 2)
-        self.balance_stats.mark(layer + 1, 0, 0)
+        self.balance_stats.mark(layer, 0, 1)
         return output
 
     def _combine_decode_graph_wave(
@@ -1099,10 +1094,9 @@ class AFDDispatcher:
         ):
             return self._combine(handle)
         layer, lane = divmod(self._next_combine_index, len(self._child_wire_capacities))
-        stats.mark(layer, lane, 1)
+        stats.mark(layer, lane, 0)
         output = self._combine(handle)
-        stats.mark(layer, lane, 2)
-        stats.mark(layer + 1, lane, 0)
+        stats.mark(layer, lane, 1)
         return output
 
     def _combine(self, handle: AFDDispatchWorkHandle) -> torch.Tensor:

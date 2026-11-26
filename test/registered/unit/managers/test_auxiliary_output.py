@@ -522,6 +522,7 @@ def test_pdmux_split_prefill_schedules_auxiliary_output_copy():
     scheduler.scripted_scheduler_hook = None
     scheduler.profiler_manager = SimpleNamespace(_profile_batch_predicate=Mock())
     scheduler.forward_sleep_time = None
+    scheduler._afd_iteration_stats = None
     scheduler.disaggregation_mode = None
     scheduler.is_generation = True
     scheduler.enable_overlap = False

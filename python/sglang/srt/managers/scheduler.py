@@ -1857,6 +1857,7 @@ class Scheduler(
     def maybe_init_afd(self):
         self._afd_sync_sender = None
         self._afd_attn_coordinator = None
+        self._afd_iteration_stats = None
         self.afd_handshake = None
         if get_disagg().afd_role != "attn":
             return
@@ -1865,6 +1866,16 @@ class Scheduler(
 
         self.device_module = torch.get_device_module(self.tp_worker.device)
         self.afd_handshake, self._afd_sync_sender = init_afd_attn(self)
+        if envs.SGLANG_LOG_AFD_BALANCE.get():
+            from sglang.srt.afd.iteration_stats import AFDIterationStats
+
+            self._afd_iteration_stats = AFDIterationStats(
+                self.afd_handshake.session_id,
+                get_parallel().tp_rank,
+                self.spec_algorithm.name,
+                get_parallel().pp_rank,
+                get_parallel().pp_size,
+            )
 
     def _afd_pre_run_batch(self, batch: ScheduleBatch) -> None:
         if get_disagg().afd_role != "attn":
@@ -4472,6 +4483,14 @@ class Scheduler(
             for req in batch.reqs:
                 self.maybe_send_cached_prefix_chunk(req)
 
+        if self._afd_iteration_stats is not None:
+            self._afd_iteration_stats.begin(
+                batch.forward_mode,
+                self.forward_stream
+                if self.enable_overlap
+                else self.device_module.current_stream(),
+            )
+
         # Run forward
         if self.is_generation:
             if self.enable_overlap:
@@ -4739,6 +4758,9 @@ class Scheduler(
                     pooled_hidden_states=pooler_output.pooled_hidden_states,
                     can_run_cuda_graph=can_run_cuda_graph,
                 )
+
+        if self._afd_iteration_stats is not None:
+            self._afd_iteration_stats.end()
 
         self._maybe_report_active_ranks()
 
