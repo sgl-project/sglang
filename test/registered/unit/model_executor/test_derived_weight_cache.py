@@ -45,6 +45,23 @@ class TestDerivedWeightCache(unittest.TestCase):
             )
         self.assertTrue(torch.equal(model[0].weight, original))
 
+    def test_dspine_direct_update_rejects_before_writing_weights(self):
+        from sglang.srt.models.dspine import DSpineDraftModel
+
+        model = DSpineDraftModel.__new__(DSpineDraftModel)
+        torch.nn.Module.__init__(model)
+        model.projection = torch.nn.Linear(2, 2, bias=False)
+        previous = model.projection.weight.detach().clone()
+        updater = SimpleNamespace(get_model=lambda: model)
+        success, reason = WeightUpdater.update_weights_from_tensor(
+            updater,
+            [("projection.weight", torch.zeros_like(previous))],
+            load_format="direct",
+        )
+        self.assertFalse(success)
+        self.assertIn("DSPINE direct weight updates", reason)
+        torch.testing.assert_close(model.projection.weight, previous, atol=0, rtol=0)
+
 
 if __name__ == "__main__":
     unittest.main()
