@@ -381,7 +381,7 @@ class TestBaseProcessorConfigExtraction(CustomTestCase):
 
         bad_saved_procs = [
             SimpleNamespace(image_processor=SimpleNamespace(merge_size=bad_val))
-            for bad_val in (2.0, [2], {"value": 2})
+            for bad_val in (None, 2.0, [2], {"value": 2})
         ]
         startup_cases = [
             (qwen_proc, {"image": {"merge_size": 4}}),
@@ -391,7 +391,9 @@ class TestBaseProcessorConfigExtraction(CustomTestCase):
             *((p, {}) for p in bad_saved_procs),
         ]
         for init_proc, init_cfg in startup_cases:
-            with self.subTest(startup_cfg=init_cfg, saved=init_proc.image_processor.merge_size):
+            with self.subTest(
+                startup_cfg=init_cfg, saved=init_proc.image_processor.merge_size
+            ):
                 mixin = MultimodalProcessorMixin()
                 with self.assertRaisesRegex(ValueError, "spatial_merge_size"):
                     mixin._initialize_processor(
@@ -403,6 +405,55 @@ class TestBaseProcessorConfigExtraction(CustomTestCase):
                             mm_process_config=init_cfg
                         ),
                     )
+
+        noresize_proc = object.__new__(Qwen3VLProcessor)
+        noresize_proc.image_processor = Qwen2VLImageProcessor(
+            patch_size=16,
+            merge_size=2,
+            do_resize=False,
+            size={"shortest_edge": 65536, "longest_edge": 1638400},
+        )
+        small_img = Image.new("RGB", (96, 96))
+        self.assertEqual(
+            resolve_hf_image_token_counts(
+                noresize_proc, [small_img], {}, spatial_merge_size=2
+            ),
+            [9],
+        )
+        self.assertEqual(
+            resolve_hf_image_token_counts(
+                noresize_proc, [small_img], {"do_resize": True}, spatial_merge_size=2
+            ),
+            [64],
+        )
+
+        import gc
+
+        old_thresh = gc.get_threshold()
+        gc.collect()
+        gc.set_threshold(0)
+        try:
+            base_live = sum(
+                1 for o in gc.get_objects() if type(o) is Qwen2VLImageProcessor
+            )
+            for _ in range(8):
+                self.assertEqual(
+                    resolve_hf_image_token_counts(
+                        qwen_proc,
+                        [small_img],
+                        {"size": {"shortest_edge": 262144, "longest_edge": 1638400}},
+                        spatial_merge_size=2,
+                    ),
+                    [256],
+                )
+            self.assertEqual(
+                sum(1 for o in gc.get_objects() if type(o) is Qwen2VLImageProcessor)
+                - base_live,
+                0,
+            )
+        finally:
+            gc.set_threshold(*old_thresh)
+            gc.collect()
 
         from transformers.models.got_ocr2.image_processing_got_ocr2 import (
             GotOcr2ImageProcessor,
@@ -422,6 +473,10 @@ class TestBaseProcessorConfigExtraction(CustomTestCase):
         wide_img = Image.new("RGB", (224, 896))
         self.assertEqual(
             resolve_hf_image_token_counts(internvl_proc, [wide_img], {}), [1282]
+        )
+        self.assertEqual(
+            resolve_hf_image_token_counts(internvl_proc, [wide_img], {"size": 384}),
+            [1282],
         )
         self.assertEqual(
             resolve_hf_image_token_counts(

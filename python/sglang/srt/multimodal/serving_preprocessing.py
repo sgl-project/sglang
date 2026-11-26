@@ -1,10 +1,13 @@
 """Where serving runs media preprocessing, and how many tokens an image takes."""
 
 import copy
+import weakref
 from typing import List, Optional
 
 import torch
 from transformers import BaseImageProcessor
+from transformers.image_processing_utils import get_size_dict
+from transformers.image_utils import SizeDict
 
 from sglang.srt import platforms
 from sglang.srt.utils import is_cpu, is_npu, is_xpu
@@ -137,6 +140,9 @@ def get_vision_spatial_merge_size(hf_config) -> Optional[int]:
     )
 
 
+_MISSING = object()
+
+
 def validate_image_merge_size(
     processor,
     image_config: Optional[dict],
@@ -147,10 +153,9 @@ def validate_image_merge_size(
     if model_merge_size is None:
         return None
     image_processor = getattr(processor, "image_processor", None)
-    saved_merge_size = getattr(image_processor, "merge_size", None)
+    saved_merge_size = getattr(image_processor, "merge_size", _MISSING)
     if (
-        saved_merge_size is not None
-        and type(saved_merge_size).__module__ != "unittest.mock"
+        saved_merge_size is not _MISSING
         and normalize_spatial_merge_size(saved_merge_size) != model_merge_size
     ):
         raise ValueError(
@@ -167,6 +172,43 @@ def validate_image_merge_size(
     return model_merge_size
 
 
+def _normalize_local_size(image_processor, raw_size, existing_size, token_kwargs):
+    size_copy = None
+    if raw_size is not None:
+        if isinstance(raw_size, (dict, SizeDict)):
+            if existing_size is not None and (
+                isinstance(existing_size, dict) or hasattr(existing_size, "__setitem__")
+            ):
+                size_copy = copy.copy(existing_size)
+                for key, value in raw_size.items():
+                    size_copy[key] = value
+            else:
+                size_copy = copy.copy(raw_size)
+            if "shortest_edge" not in raw_size and "min_pixels" in raw_size:
+                size_copy["shortest_edge"] = raw_size["min_pixels"]
+            if "longest_edge" not in raw_size and "max_pixels" in raw_size:
+                size_copy["longest_edge"] = raw_size["max_pixels"]
+        else:
+            default_to_square = getattr(image_processor, "default_to_square", True)
+            size_dict = get_size_dict(raw_size, default_to_square=default_to_square)
+            size_copy = (
+                SizeDict(**size_dict)
+                if isinstance(existing_size, SizeDict)
+                else size_dict
+            )
+    elif existing_size is not None and (
+        isinstance(existing_size, dict) or hasattr(existing_size, "__setitem__")
+    ):
+        if "min_pixels" in token_kwargs or "max_pixels" in token_kwargs:
+            size_copy = copy.copy(existing_size)
+    if size_copy is not None:
+        if "min_pixels" in token_kwargs:
+            size_copy["shortest_edge"] = token_kwargs["min_pixels"]
+        if "max_pixels" in token_kwargs:
+            size_copy["longest_edge"] = token_kwargs["max_pixels"]
+    return size_copy
+
+
 def _apply_local_image_config(processor, token_kwargs: dict):
     image_processor = getattr(processor, "image_processor", None)
     if not isinstance(image_processor, BaseImageProcessor):
@@ -174,45 +216,36 @@ def _apply_local_image_config(processor, token_kwargs: dict):
     local_processor = copy.copy(processor)
     local_image_processor = copy.copy(image_processor)
     existing_size = getattr(local_image_processor, "size", None)
-    size_copy = None
-    size_changed = False
-    if existing_size is not None and (
-        isinstance(existing_size, dict) or hasattr(existing_size, "__setitem__")
-    ):
-        size_copy = copy.copy(existing_size)
-        raw_size = token_kwargs.get("size")
-        if isinstance(raw_size, dict):
-            for key, value in raw_size.items():
-                size_copy[key] = value
-            if "shortest_edge" not in raw_size and "min_pixels" in raw_size:
-                size_copy["shortest_edge"] = raw_size["min_pixels"]
-            if "longest_edge" not in raw_size and "max_pixels" in raw_size:
-                size_copy["longest_edge"] = raw_size["max_pixels"]
-            size_changed = True
-        if "min_pixels" in token_kwargs:
-            size_copy["shortest_edge"] = token_kwargs["min_pixels"]
-            size_changed = True
-        if "max_pixels" in token_kwargs:
-            size_copy["longest_edge"] = token_kwargs["max_pixels"]
-            size_changed = True
-        if size_changed:
-            local_image_processor.size = size_copy
+    size_copy = _normalize_local_size(
+        local_image_processor,
+        token_kwargs.get("size"),
+        existing_size,
+        token_kwargs,
+    )
+    if size_copy is not None:
+        local_image_processor.size = size_copy
     for key, value in token_kwargs.items():
-        if key == "size" and isinstance(value, dict) and existing_size is not None:
+        if key == "size" and size_copy is not None:
             continue
         setattr(local_image_processor, key, value)
-    orig_get_patches = getattr(
-        local_image_processor, "get_number_of_image_patches", None
+    has_custom_get_patches = "get_number_of_image_patches" in image_processor.__dict__
+    orig_get_patches = (
+        image_processor.__dict__["get_number_of_image_patches"]
+        if has_custom_get_patches
+        else getattr(type(image_processor), "get_number_of_image_patches", None)
     )
     if callable(orig_get_patches):
         patch_overrides = dict(token_kwargs)
-        if size_changed and "size" in patch_overrides:
+        if size_copy is not None and "size" in patch_overrides:
             patch_overrides["size"] = size_copy
+        local_ip_ref = weakref.ref(local_image_processor)
 
         def _get_patches_with_overrides(height, width, images_kwargs=None):
             merged = dict(images_kwargs) if images_kwargs else {}
             merged.update(patch_overrides)
-            return orig_get_patches(height, width, merged)
+            if has_custom_get_patches:
+                return orig_get_patches(height, width, merged)
+            return orig_get_patches(local_ip_ref(), height, width, merged)
 
         local_image_processor.get_number_of_image_patches = _get_patches_with_overrides
     local_processor.image_processor = local_image_processor
@@ -224,7 +257,12 @@ def _call_num_multimodal_tokens(processor, image_sizes, token_kwargs):
         return processor._get_num_multimodal_tokens(image_sizes=image_sizes)
     local_processor = _apply_local_image_config(processor, token_kwargs)
     if local_processor is not None:
-        return local_processor._get_num_multimodal_tokens(image_sizes=image_sizes)
+        try:
+            return local_processor._get_num_multimodal_tokens(image_sizes=image_sizes)
+        finally:
+            local_processor.image_processor.__dict__.pop(
+                "get_number_of_image_patches", None
+            )
     return processor._get_num_multimodal_tokens(image_sizes=image_sizes, **token_kwargs)
 
 
@@ -253,7 +291,10 @@ def resolve_hf_image_token_counts(
         processor, image_config, spatial_merge_size
     )
     token_kwargs = dict(image_config) if image_config else {}
-    if token_kwargs.get("do_resize") is False:
+    effective_do_resize = token_kwargs.get(
+        "do_resize", getattr(image_processor, "do_resize", None)
+    )
+    if effective_do_resize is False:
         patch_size = token_kwargs.get(
             "patch_size", getattr(image_processor, "patch_size", None)
         )

@@ -440,9 +440,10 @@ class TestDecisionCheckpointConfig(CustomTestCase):
             (v2, {**self._JOINT_CONFIG, "readout_offset": 1}),
             (v2, {**self._JOINT_CONFIG, "extra": True}),
         ):
-            with self.subTest(
-                decision=decision, joint=joint
-            ), TemporaryDirectory() as checkpoint:
+            with (
+                self.subTest(decision=decision, joint=joint),
+                TemporaryDirectory() as checkpoint,
+            ):
                 self._checkpoint(checkpoint, joint=joint, **decision)
                 with self.assertRaisesRegex(ValueError, "is not supported"):
                     load_decision_config(checkpoint, None)
@@ -470,9 +471,10 @@ class TestDecisionCheckpointConfig(CustomTestCase):
             ([10, 64], (2, 16), "token_ids must be in"),
             ([10, 11], (2, 16), None),
         ):
-            with self.subTest(
-                token_ids=token_ids, weight_shape=weight_shape
-            ), TemporaryDirectory() as checkpoint:
+            with (
+                self.subTest(token_ids=token_ids, weight_shape=weight_shape),
+                TemporaryDirectory() as checkpoint,
+            ):
                 self._checkpoint(
                     checkpoint,
                     format_version=2,
