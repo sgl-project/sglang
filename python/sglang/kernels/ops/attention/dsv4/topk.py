@@ -13,7 +13,7 @@ from sglang.kernels.jit.utils import (
     make_cpp_args,
 )
 from sglang.srt.environ import envs
-from sglang.srt.utils import is_xpu
+from sglang.srt.utils import is_sail, is_xpu
 
 from .candidate_table import CANDIDATE_BLOCK_SIZE
 from .utils import make_name
@@ -48,6 +48,10 @@ def _jit_topk_v2_module(deterministic: bool = False, bf16_scores: bool = False):
     # on CUDA, ptxas schedules kernels in parallel to speed up compilation
     if arch.cuda is not None:
         extra_cuda_cflags.append("-Xptxas=--split-compile=0")
+    # A no-SIMT build must not collide with the default module: the JIT cache
+    # key does not include compile flags, so the key carries a nosimt suffix too.
+    if envs.SGLANG_DSA_TOPK_NO_SIMT.get() and is_sail():
+        extra_cuda_cflags.append("--no-simt")
     # Enable each cluster path only when its occupancy probe reports capacity.
     if arch.cuda is not None and arch.cuda.supports_cluster:
         for cluster_size, occupancy in ((8, 2), (16, 1)):
@@ -77,7 +81,9 @@ def _jit_topk_v2_module(deterministic: bool = False, bf16_scores: bool = False):
     return load_jit(
         make_name("topk_v2"),
         *args,
-        f"mode{mode}" + ("_bf16" if bf16_scores else ""),
+        f"mode{mode}"
+        + ("_bf16" if bf16_scores else "")
+        + ("_nosimt" if envs.SGLANG_DSA_TOPK_NO_SIMT.get() and is_sail() else ""),
         extra_cuda_cflags=extra_cuda_cflags,
         cuda_files=["deepseek_v4/topk_v2.cuh"],
         cuda_wrappers=wrappers,
@@ -133,14 +139,19 @@ def _jit_topk_prefill_module(topk: int):
 
 @cache_once
 def _jit_topk_prefill_bf16_module(topk: int):
+    module_args = [make_name("topk_prefill_bf16"), str(topk)]
+    extra_cuda_cflags = [f"-DSGL_TOPK={topk}"]
+    if envs.SGLANG_DSA_TOPK_NO_SIMT.get() and is_sail():
+        # Keep this build separate from the default JIT module.
+        module_args.append("nosimt")
+        extra_cuda_cflags.append("--no-simt")
     return load_jit(
-        make_name("topk_prefill_bf16"),
-        str(topk),
+        *module_args,
         cuda_files=["deepseek_v4/topk_prefill_bf16.cuh"],
         cuda_wrappers=[
             ("top_k_per_row_prefill_bf16", "TopKPrefillBF16Kernel::transform"),
         ],
-        extra_cuda_cflags=[f"-DSGL_TOPK={topk}"],
+        extra_cuda_cflags=extra_cuda_cflags,
     )
 
 
