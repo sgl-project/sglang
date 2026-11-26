@@ -351,7 +351,11 @@ from sglang.srt.managers.utils import (
 from sglang.srt.mem_cache import kv_cache_builder
 from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
 from sglang.srt.mem_cache.capacity import shares_memory
-from sglang.srt.mem_cache.common import checkpoint_kv_cache, storage_prefetch_end
+from sglang.srt.mem_cache.common import (
+    checkpoint_kv_cache,
+    storage_lookup_anchor_usable,
+    storage_prefetch_end,
+)
 from sglang.srt.mem_cache.events import KvEventLoraNames
 from sglang.srt.mem_cache.kv.alloc.demand import window_retirement
 from sglang.srt.mem_cache.kv.alloc.forward_steps import (
@@ -3829,9 +3833,7 @@ class Scheduler(
             # Buffer mode host-backups nothing, so match_prefix anchors at
             # root; re-anchor on the deepest device node. The anchor is only
             # read for hash/extra-key context here (never locked), so a device
-            # node serves. Cache mode keeps the is_backuped gate below: its
-            # write-through prefix is contiguous from root, so an unbacked
-            # anchor means a guaranteed storage miss.
+            # node serves.
             if (
                 buffer_mode
                 and tree_cache.is_root(last_host_node)
@@ -3842,13 +3844,16 @@ class Scheduler(
             matched_len = req.prefix_len + req.host_hit_length
             req.storage_prefetch_last_match_len = matched_len
 
-            if (
-                tree_cache.is_backuped(last_host_node)
-                or tree_cache.is_root(last_host_node)
-                or (
-                    buffer_mode
-                    and tree_cache.get_last_hash_value(last_host_node) is not None
-                )
+            if storage_lookup_anchor_usable(
+                is_root=tree_cache.is_root(last_host_node),
+                is_backuped=tree_cache.is_backuped(last_host_node),
+                has_hash_value=tree_cache.get_last_hash_value(last_host_node)
+                is not None,
+                buffer_mode=buffer_mode,
+                write_back_device_anchor=(
+                    get_memory().hicache_write_policy == "write_back"
+                    and envs.SGLANG_ENABLE_HICACHE_WRITE_BACK_DEVICE_ANCHOR_LOOKUP.get()
+                ),
             ):
                 match_end = storage_prefetch_end(
                     tree_cache,

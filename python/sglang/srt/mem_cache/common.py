@@ -171,6 +171,26 @@ def storage_prefetch_end(
     return len(_req_radix_key(tree_cache, req, token_ids, max_prefix_len))
 
 
+def storage_lookup_anchor_usable(
+    *,
+    is_root: bool,
+    is_backuped: bool,
+    has_hash_value: bool,
+    buffer_mode: bool,
+    write_back_device_anchor: bool,
+) -> bool:
+    """Whether an L3 lookup chained from a match anchor can hit.
+
+    Under write-through the backed-up prefix is contiguous from root, so an
+    anchor that is not backed up means a guaranteed storage miss. Buffer mode
+    backs up nothing on host, and write_back backs up only evicted nodes; in
+    both, an anchor's page-hash chain can still head pages that storage holds.
+    """
+    if is_root or is_backuped:
+        return True
+    return (buffer_mode or write_back_device_anchor) and has_hash_value
+
+
 def touch_waiting_prefix(req: Req, tree_cache: BasePrefixCache) -> None:
     tree_cache.touch_prefix(
         _req_radix_key(tree_cache, req, req.origin_input_ids + req.output_ids)

@@ -9,7 +9,11 @@ already-transferred span is dropped.
 import unittest
 from array import array
 from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
+import sglang.srt.managers.scheduler as scheduler_module
+from sglang.srt.environ import envs
+from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.mem_cache.common import storage_prefetch_end
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -49,6 +53,56 @@ class TestStoragePrefetchEnd(unittest.TestCase):
         req = _req(8216)
         end = storage_prefetch_end(cache, req, len(req.full_untruncated_fill_ids) - 1)
         self.assertEqual(end // 256 * 256, 8192 - 256)
+
+
+class TestStorageLookupFromUnbackedDeviceAnchor(unittest.TestCase):
+    """Cache-mode admission issues the L3 lookup from a device anchor that has
+    no host copy only under write_back with the opt-in; write-through drops a
+    refill under such an anchor, so the lookup would only waste the fetch."""
+
+    def _issues_lookup(self, *, write_policy, opted_in, has_hash_value=True):
+        cache = MagicMock()
+        cache.is_root.return_value = False
+        cache.is_backuped.return_value = False
+        cache.get_last_hash_value.return_value = "h" if has_hash_value else None
+        cache.hicache_storage_pass_prefix_keys = False
+        req = MagicMock(prefix_len=4, host_hit_length=0)
+        req.full_untruncated_fill_ids = array("q", range(8))
+        scheduler = SimpleNamespace(
+            enable_unified_cache_external_linker=False,
+            enable_hicache_storage=True,
+            enable_lmcache=False,
+            tree_cache=cache,
+        )
+        memory = SimpleNamespace(
+            hicache_host_memory_mode="cache", hicache_write_policy=write_policy
+        )
+        flag = envs.SGLANG_ENABLE_HICACHE_WRITE_BACK_DEVICE_ANCHOR_LOOKUP
+        with (
+            patch.object(scheduler_module, "get_memory", return_value=memory),
+            patch.object(scheduler_module, "storage_prefetch_end", return_value=8),
+            flag.override(opted_in),
+        ):
+            Scheduler._prefetch_kvcache(scheduler, req)
+        return cache.prefetch_from_storage.called
+
+    def test_write_back_opt_in_issues_the_lookup(self):
+        self.assertTrue(self._issues_lookup(write_policy="write_back", opted_in=True))
+
+    def test_without_the_opt_in_no_lookup(self):
+        self.assertFalse(self._issues_lookup(write_policy="write_back", opted_in=False))
+
+    def test_write_through_never_looks_up(self):
+        self.assertFalse(
+            self._issues_lookup(write_policy="write_through", opted_in=True)
+        )
+
+    def test_anchor_without_a_hash_chain_never_looks_up(self):
+        self.assertFalse(
+            self._issues_lookup(
+                write_policy="write_back", opted_in=True, has_hash_value=False
+            )
+        )
 
 
 if __name__ == "__main__":

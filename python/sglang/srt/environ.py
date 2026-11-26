@@ -953,6 +953,10 @@ class Envs:
     # Admit cache-mode L3 with write_back on the optimistic prefill path, and with
     # it under the deferred decode allocation policies, which require that path.
     SGLANG_ENABLE_OPTIMISTIC_PREFILL_L3_WRITE_BACK = EnvBool(False)
+    # Cache mode with write_back: issue the L3 lookup from a device anchor that is
+    # not backed up; write_back backs up only evicted nodes, so the anchor's
+    # evicted continuation can still be in storage under the same hash chain.
+    SGLANG_ENABLE_HICACHE_WRITE_BACK_DEVICE_ANCHOR_LOOKUP = EnvBool(False)
     # Buffer mode: store only the SWA window ending at each node (what a
     # prefetch ending there restores) instead of every SWA page.
     SGLANG_ENABLE_HICACHE_SWA_TAIL_ONLY_BACKUP = EnvBool(False)

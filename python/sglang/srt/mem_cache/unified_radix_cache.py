@@ -138,6 +138,7 @@ from sglang.srt.runtime_context import (
 from sglang.srt.session.streaming_session import StreamingSession, is_virtual_node
 from sglang.srt.utils.common import ceil_align
 from sglang.srt.utils.device import get_device_module
+from sglang.srt.utils.log_utils import log_info_on_rank0
 from sglang.srt.utils.poll_timer import PollTimer
 
 if TYPE_CHECKING:
@@ -647,6 +648,21 @@ class UnifiedRadixCache(BasePrefixCache):
             self.cache_controller is not None
             and self.cache_controller.write_policy == "write_back"
         )
+        if envs.SGLANG_ENABLE_HICACHE_WRITE_BACK_DEVICE_ANCHOR_LOOKUP.get():
+            engaged = (
+                self.is_write_back
+                and self.host_memory_mode == "cache"
+                and get_memory().hicache_storage_backend is not None
+            )
+            log_info_on_rank0(
+                logger,
+                "SGLANG_ENABLE_HICACHE_WRITE_BACK_DEVICE_ANCHOR_LOOKUP: "
+                + (
+                    "engaged (L3 lookups may start at a device anchor without a host copy)"
+                    if engaged
+                    else "set but inactive (needs cache-mode write_back with a storage backend)"
+                ),
+            )
         # Pre-seed the logical dropped-tokens series.
         if self.metrics_collector is not None and self.cache_controller is not None:
             reasons = ["host_pressure"]
