@@ -456,6 +456,11 @@ def load_model_with_memory_saver(
         torch.npu.empty_cache()
     monkey_patch_vllm_parallel_state(reverse=True)
 
+    if not is_draft_worker:
+        from sglang.srt.models.training_free_loop import install_training_free_loop
+
+        install_training_free_loop(model, get_model().training_free_loop)
+
     return LoadedModel(
         loader=loader,
         model=model,

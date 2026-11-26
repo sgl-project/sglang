@@ -159,6 +159,24 @@ class Model(msgspec.Struct):
         str,
         "A dictionary in JSON string format used to override default model configurations.",
     ] = "{}"
+    training_free_loop: A[
+        str,
+        Arg(
+            help=(
+                "Training-free looped transformer (arXiv:2605.23872) as a JSON "
+                "object: iterate decoder layers [start, end) k times at inference. "
+                'Example: \'{"start":12,"end":15,"k":2,"mode":"block",'
+                '"anchor_beta":0.35,"decode_mode":"full"}\'. mode is "block" '
+                '(the whole window per iteration) or "layer" (each layer k times); '
+                'decode_mode is "full" (default; every decode step loops too) or '
+                '"bypass" (prefill only). Every iteration attends to its own K/V, '
+                "then one more window pass writes the entry the cache keeps: "
+                'cache_strategy is "first" (default; iteration k=1\'s K/V), '
+                '"last" (the window output\'s) or "last_iteration" (experimental: '
+                "no rewrite, so the last iteration's K/V stays). Default: off."
+            )
+        ),
+    ] = "{}"
     inkling2_loop_num_passes: A[
         Optional[int],
         Arg(

@@ -1378,6 +1378,12 @@ Combining `--enable-response-store` with `--disaggregation-mode=prefill` or `dec
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Type: str</td>
     </tr>
         <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--training-free-loop`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Training-free looped transformer (arXiv:2605.23872) as a JSON object: iterate decoder layers [start, end) k times at inference, without model changes. Keys: start, end, k, mode ("block": the whole window per iteration; "layer": each layer k times), anchor_beta, decode_mode ("full", the default: every decode step loops too; "bypass": prefill only), cache_strategy (every iteration attends to its own K/V, then one more window pass writes the entry the cache keeps: "first", the default, iteration k=1's K/V; "last", the window output's; "last_iteration", experimental: no rewrite, so the last iteration's K/V stays). Example: `{"start":12,"end":15,"k":2,"anchor_beta":0.35,"decode_mode":"full"}`.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`{}`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Type: JSON string</td>
+    </tr>
+        <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--inkling2-loop-num-passes`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Number of loop passes for an inkling2_loop checkpoint with loop_config.is_varloop=true. Default: the checkpoint's num_passes.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`None`</td>
