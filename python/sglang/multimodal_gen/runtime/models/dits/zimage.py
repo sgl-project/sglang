@@ -478,7 +478,6 @@ class ZImageAttention(nn.Module):
             if not try_native_qk_norm:
                 q = q.contiguous()
                 k = k.contiguous()
-            v = v.contiguous()
         else:
             q, _ = self.to_q(hidden_states)
             k, _ = self.to_k(hidden_states)
@@ -560,6 +559,10 @@ class ZImageAttention(nn.Module):
                 )
                 for slot, tensor in enumerate((q, k, v))
             )
+        else:
+            # Head padding copies V out of the fused QKV slice; without it,
+            # attention gets a contiguous V.
+            v = v.contiguous()
 
         hidden_states = self.attn(
             q,
