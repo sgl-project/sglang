@@ -612,5 +612,6 @@ POSITIONAL_FIELD_ORDER = (
     "max_running_requests_cap",
     "mm_preprocessing_device",
     "_allow_legacy_dspine",
+    "enable_hicache_write_back_device_anchor_lookup",
 )
 # fmt: on
