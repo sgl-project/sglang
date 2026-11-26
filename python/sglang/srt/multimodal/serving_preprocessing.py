@@ -141,6 +141,7 @@ def get_vision_spatial_merge_size(hf_config) -> Optional[int]:
 
 
 _MISSING = object()
+_IMAGE_TOKEN_SENTINEL = "\x00sglang_image_token\x00"
 
 
 def validate_image_merge_size(
@@ -270,6 +271,39 @@ def _call_num_multimodal_tokens(processor, image_sizes, token_kwargs):
     return processor._get_num_multimodal_tokens(image_sizes=image_sizes, **token_kwargs)
 
 
+def _resolve_no_resize_image_token_counts(
+    processor,
+    images: List,
+    token_kwargs: dict,
+    spatial_merge_size: Optional[int],
+) -> Optional[List[int]]:
+    image_processor = getattr(processor, "image_processor", None)
+    replace_fn = getattr(processor, "replace_image_token", None)
+    if not isinstance(image_processor, BaseImageProcessor) or not callable(replace_fn):
+        return None
+    if not images:
+        return []
+    processor_kwargs = dict(token_kwargs)
+    processor_kwargs["return_tensors"] = "pt"
+    image_inputs = image_processor(images=images, **processor_kwargs)
+    local_processor = copy.copy(processor)
+    local_processor.image_token = _IMAGE_TOKEN_SENTINEL
+    if spatial_merge_size is not None and hasattr(image_processor, "merge_size"):
+        local_image_processor = copy.copy(image_processor)
+        local_image_processor.merge_size = spatial_merge_size
+        local_processor.image_processor = local_image_processor
+    counts: List[int] = []
+    for idx in range(len(images)):
+        rendered = local_processor.replace_image_token(image_inputs, idx)
+        if not isinstance(rendered, str):
+            return None
+        count = rendered.count(_IMAGE_TOKEN_SENTINEL)
+        if rendered != _IMAGE_TOKEN_SENTINEL * count:
+            return None
+        counts.append(count)
+    return counts
+
+
 def resolve_hf_image_token_counts(
     processor,
     images: List,
@@ -303,19 +337,11 @@ def resolve_hf_image_token_counts(
     effective_do_resize = token_kwargs.get(
         "do_resize", getattr(image_processor, "do_resize", None)
     )
-    if effective_do_resize is False and any(
-        cls.__name__.startswith("Qwen2VLImageProcessor")
-        for cls in type(image_processor).__mro__
-    ):
-        patch_size = normalize_spatial_merge_size(
-            token_kwargs.get("patch_size", getattr(image_processor, "patch_size", None))
+    if effective_do_resize is False:
+        no_resize_counts = _resolve_no_resize_image_token_counts(
+            processor, images, token_kwargs, spatial_merge_size
         )
-        if patch_size and spatial_merge_size:
-            return [
-                (height // patch_size)
-                * (width // patch_size)
-                // (spatial_merge_size**2)
-                for height, width in image_sizes
-            ]
+        if no_resize_counts is not None:
+            return no_resize_counts
     mm_tokens = _call_num_multimodal_tokens(processor, image_sizes, token_kwargs)
     return [int(count) for count in mm_tokens.num_image_tokens]

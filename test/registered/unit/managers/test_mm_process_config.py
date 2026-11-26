@@ -456,26 +456,120 @@ class TestBaseProcessorConfigExtraction(CustomTestCase):
                         ),
                     )
 
-        from transformers import LightOnOcrProcessor, PixtralImageProcessor
+        from tokenizers import Tokenizer
+        from tokenizers.models import BPE
+        from transformers import (
+            Glm4vImageProcessor,
+            Glm4vProcessor,
+            LightOnOcrProcessor,
+            PixtralImageProcessor,
+            PixtralProcessor,
+        )
 
-        for lo_saved, lo_cfg in ((False, {}), (True, {"do_resize": False})):
-            with self.subTest(lighton_do_resize=lo_saved, lighton_cfg=lo_cfg):
-                lo_proc = object.__new__(LightOnOcrProcessor)
-                lo_proc.image_processor = PixtralImageProcessor(
-                    patch_size={"height": 14, "width": 14},
-                    size={"longest_edge": 1540},
-                    do_resize=lo_saved,
+        from sglang.srt.multimodal.processors.base_processor import (
+            BaseMultimodalProcessor,
+            BaseMultiModalProcessorOutput,
+            MultimodalSpecialTokens,
+        )
+
+        bpe_tok = Tokenizer(
+            BPE({"?": 0, "X": 2, "a": 5, "b": 6, "ab": 7}, [("a", "b")], unk_token="?")
+        )
+
+        class _NoResizeProbe(BaseMultimodalProcessor):
+            async def process_mm_data_async(self, *args, **kwargs):
+                raise AssertionError("unused")
+
+            def _process_and_collect_mm_items(self, input_text, images, **kwargs):
+                batch = self._processor.image_processor(
+                    images=images, return_tensors="pt", **self.image_config
                 )
-                lo_proc.effective_patch_size = 28
+                rendered = self._processor.replace_image_token(batch, 0)
+                return (
+                    [],
+                    torch.tensor(bpe_tok.encode(input_text.replace("X", rendered)).ids),
+                    batch,
+                )
+
+            def _finalize_mm_items(self, items, **kwargs):
+                return items
+
+        def _lo_ip(saved):
+            return PixtralImageProcessor(
+                patch_size={"height": 14, "width": 14},
+                size={"longest_edge": 1540},
+                do_resize=saved,
+            )
+
+        def _glm_ip(saved):
+            return Glm4vImageProcessor(patch_size=14, merge_size=2, do_resize=saved)
+
+        for family, proc_cls, ip_fn, wh, saved, cfg, expected in (
+            ("lighton", LightOnOcrProcessor, _lo_ip, (84, 56), False, {}, [6]),
+            (
+                "lighton",
+                LightOnOcrProcessor,
+                _lo_ip,
+                (168, 168),
+                True,
+                {"do_resize": False, "size": {"longest_edge": 112}},
+                [36],
+            ),
+            ("lighton", LightOnOcrProcessor, _lo_ip, (1568, 56), False, {}, [112]),
+            ("glm4v", Glm4vProcessor, _glm_ip, (28, 28), False, {}, [1]),
+            (
+                "glm4v",
+                Glm4vProcessor,
+                _glm_ip,
+                (112, 112),
+                True,
+                {
+                    "do_resize": False,
+                    "size": {"shortest_edge": 50176, "longest_edge": 11760000},
+                },
+                [16],
+            ),
+        ):
+            with self.subTest(no_resize_family=family, wh=wh, saved=saved, cfg=cfg):
+                hf_proc = object.__new__(proc_cls)
+                hf_proc.image_processor = ip_fn(saved)
+                hf_proc.image_token = "X"
+                hf_proc.effective_patch_size = 28
+                img = Image.new("RGB", wh)
                 self.assertEqual(
                     resolve_hf_image_token_counts(
-                        lo_proc,
-                        [Image.new("RGB", (84, 56))],
-                        lo_cfg,
-                        spatial_merge_size=2,
+                        hf_proc, [img], cfg, spatial_merge_size=2
                     ),
-                    [6],
+                    expected,
                 )
+                probe = object.__new__(_NoResizeProbe)
+                probe._processor = hf_proc
+                probe._tokenizer = bpe_tok
+                probe.hf_config = SimpleNamespace(
+                    vision_config=SimpleNamespace(spatial_merge_size=2)
+                )
+                probe.image_config = cfg
+                _, combined_ids, _ = probe.process_and_combine_mm_data(
+                    BaseMultiModalProcessorOutput(
+                        input_text="abX", input_ids=[5, 6, 2], images=[img]
+                    ),
+                    MultimodalSpecialTokens(image_token_id=2),
+                )
+                self.assertEqual(combined_ids.tolist()[:2], [5, 6])
+                self.assertEqual(combined_ids.tolist().count(2), expected[0])
+
+        pix_proc = object.__new__(PixtralProcessor)
+        pix_proc.image_processor = _lo_ip(False)
+        pix_proc.patch_size = 14
+        pix_proc.spatial_merge_size = 2
+        pix_proc.image_break_token = "<break>"
+        pix_proc.image_end_token = "<end>"
+        self.assertEqual(
+            resolve_hf_image_token_counts(
+                pix_proc, [Image.new("RGB", (84, 56))], {}, spatial_merge_size=2
+            ),
+            [8],
+        )
 
         noresize_proc = object.__new__(Qwen3VLProcessor)
         noresize_proc.image_processor = Qwen2VLImageProcessor(
