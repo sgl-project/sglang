@@ -221,7 +221,7 @@ class CommitKvProj:
     ) -> list[torch.Tensor]:
         if (
             isinstance(main_x, Mxfp8SwizzledInput)
-            or main_x.is_cuda
+            or inputs_on_triton_device(main_x)
             and _fused_commit_kv_proj_supported(wkv_linears=wkv_linears)
         ):
             return cls.triton(
