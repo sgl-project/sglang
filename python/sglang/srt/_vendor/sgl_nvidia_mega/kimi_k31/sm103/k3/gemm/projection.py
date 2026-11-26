@@ -190,6 +190,12 @@ _CPASYNC_MODE = os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_CPASYNC_SPLITK", "1")
 CPASYNC = _CPASYNC_MODE != "0"
 CPASYNC_COSCHEDULE = _CPASYNC_MODE == "2"
 CPASYNC_ROWS = {"mla": 8, "kda": 8 if CPASYNC_COSCHEDULE else 5}
+# Development knobs for the in-engine A/B: KDA row cap (0 = KDA keeps SplitKGemm), weight ring units staged before the
+# wait (4-6 x 32 KB per SM) and the L2 prefetch of the rest (in the engine both also load HBM while AttnRes runs).
+if "SGLANG_NVIDIA_MEGAKERNEL_CPASYNC_KDA_ROWS" in os.environ:
+    CPASYNC_ROWS["kda"] = int(os.environ["SGLANG_NVIDIA_MEGAKERNEL_CPASYNC_KDA_ROWS"])
+CPASYNC_RING = int(os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_CPASYNC_RING", "6"))
+CPASYNC_L2_PREFETCH = os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_CPASYNC_L2PF", "1") != "0"
 # AttnRes runs one 7-CTA cluster per row; without the carveout, the CTAs the scheduler places on its SMs start after it,
 # so the last 7 x rows CTAs take half a share of the weight rows.
 CPASYNC_LATE_CTAS_PER_ROW = 0 if CPASYNC_COSCHEDULE else 7
@@ -228,6 +234,8 @@ class PreparedProjection:
             and torch.cuda.get_device_capability(weight.device) == (10, 3)
         ):
             self.cpasync_kind, self.cpasync_rows = cpasync, CPASYNC_ROWS[cpasync]
+            if self.cpasync_rows <= 0:
+                self.cpasync_rows = 0
 
     def prepare(self):
         arch, dtype = architecture(self.device), self.output_dtype
@@ -240,7 +248,10 @@ class PreparedProjection:
                 from .cpasync_splitk import CpAsyncSplitK
 
                 self.cpasync = CpAsyncSplitK(
-                    self.weight, ring=6, l2_prefetch=True, late_weight=CPASYNC_LATE_WEIGHT
+                    self.weight,
+                    ring=CPASYNC_RING,
+                    l2_prefetch=CPASYNC_L2_PREFETCH,
+                    late_weight=CPASYNC_LATE_WEIGHT,
                 )
                 # JIT load and kernel attributes before any graph capture
                 for batch in sorted(b for b in self.policies if b <= self.cpasync_rows):
@@ -251,10 +262,13 @@ class PreparedProjection:
                 if key not in _CPASYNC_LOGGED:
                     _CPASYNC_LOGGED.add(key)
                     logger.info(
-                        "NVIDIA megakernel: %s projection [%d, %d] runs the cp.async warp split-K GEMM at <= %d rows",
+                        "NVIDIA megakernel: %s projection [%d, %d] runs the cp.async warp split-K GEMM at <= %d rows "
+                        "(ring %d, L2 prefetch %s)",
                         self.cpasync_kind,
                         *self.weight.shape,
                         self.cpasync_rows,
+                        CPASYNC_RING,
+                        CPASYNC_L2_PREFETCH,
                     )
         return self
 

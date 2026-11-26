@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""``index_front.cuh`` of sgl-nvidia-mega 727fd0b (sgl_nvidia_mega/kimi_k31/sm103/dsa/index_front.cuh), verbatim, as a
+"""``index_front.cuh`` of sgl-nvidia-mega 5e20386 (sgl_nvidia_mega/kimi_k31/sm103/dsa/index_front.cuh), verbatim, as a
 Python string: SGLang's Python source overlay carries only .py files, so the JIT header ships as text and
 ``_cuh.materialize`` writes it, content-addressed, under SGLang's JIT cache before ``load_jit`` compiles it.
 Vendored in ARIA R4-MV's layout (tasks 4dcca787, fc69eb7c); see ``sglang.srt._vendor.sgl_nvidia_mega``."""
