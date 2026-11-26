@@ -606,7 +606,16 @@ _REGISTRY: dict[str, str] = {}
 
 
 def register(*, architecture: str, path: str) -> None:
-    """Register a module:attribute spec path from the plugin entry point."""
+    """Register a module:attribute spec path from the plugin entry point.
+
+    A path under a package SGLang vendors (``sglang.srt._vendor.sgl_nvidia_mega``: the Kimi K3.1 megakernel) is
+    registered as the vendored copy's path, so the installed plugin's entry point serves SGLang's copy."""
+    from sglang.srt._vendor.sgl_nvidia_mega import EXTRA_SPECS, redirect
+
+    path = redirect(path)
+    # The vendored package's architectures the installed plugin predates, at their vendored paths.
+    for extra_architecture, extra_path in EXTRA_SPECS:
+        _REGISTRY.setdefault(extra_architecture, extra_path)
     if _REGISTRY.get(architecture, path) != path:
         raise ValueError(
             f"a megakernel spec for {architecture} is already registered: "
