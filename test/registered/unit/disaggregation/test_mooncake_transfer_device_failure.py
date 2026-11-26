@@ -10,6 +10,7 @@ from unittest.mock import Mock, patch
 from sglang.srt.disaggregation.mooncake import conn
 from sglang.srt.platforms import current_platform
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=4, suite="base-a-test-cpu")
 
@@ -19,7 +20,7 @@ class RoomStates(dict):
         return [self[room], self[room]]
 
 
-class TestMooncakeTransferDeviceFailure(unittest.TestCase):
+class TestMooncakeTransferDeviceFailure(CustomTestCase):
     @contextmanager
     def manager(self, set_device):
         # Keep the real threads, lazy executor initialization and polling. The
@@ -96,7 +97,12 @@ class TestMooncakeTransferDeviceFailure(unittest.TestCase):
                 manager.executors[0].shutdown(wait=True, cancel_futures=True)
 
     def check_sender(self, manager, error=None):
-        sender = conn.MooncakeKVSender.__new__(conn.MooncakeKVSender)
+        class SenderPoll:
+            poll = conn.MooncakeKVSender.poll
+            poll_pp_consensus = conn.MooncakeKVSender.poll_pp_consensus
+            _poll_with_status = conn.MooncakeKVSender._poll_with_status
+
+        sender = SenderPoll()
         sender.kv_mgr = manager
         sender.bootstrap_room = 7
         sender.conclude_state = None
