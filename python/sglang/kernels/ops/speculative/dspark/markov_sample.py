@@ -11,7 +11,7 @@ import triton.language as tl
 from triton.language.extra import libdevice
 
 from sglang.kernels.arch import current_arch
-from sglang.kernels.ops.speculative.dspark.dispatch import inputs_on_triton_device
+from sglang.kernels.ops.speculative.dispatch import inputs_on_triton_device
 from sglang.srt.utils import is_hip, is_npu
 
 _is_hip = is_hip()
