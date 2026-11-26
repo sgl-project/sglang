@@ -178,15 +178,16 @@ def weight_map(weight, rows):
     return tensor_maps([spec], weight.device)
 
 
-# The verify's MLA [qkv-a | gate (| wk | weights_proj)] and KDA in_proj projections at <= CPASYNC rows run the cp.async
-# warp split-K GEMM (cpasync_splitk.py: one CTA per SM, up to 192 KB of weights per SM staged before the PDL wait, the
-# rest prefetched to L2) instead of SplitKGemm. GB300 microbench (after AttnRes ends, cold L2): MLA 3840 9.3-10.2 ->
-# 5.8-7.0 us at 1-8 rows; KDA 6288 12.8 -> 9.1-10.3 us at 1-5 rows, ~0 at 8 (HBM-bound after the wait), so KDA
-# stops at 5. Not bitwise vs SplitKGemm (another FP32 summation order; one BF16 rounding).
-# SGLANG_NVIDIA_MEGAKERNEL_CPASYNC_SPLITK=0 keeps SplitKGemm (development A/B switch). "2" (co-scheduled): AttnRes, the
-# projections' PDL producer, prefers a 100 % shared-memory carveout so every GEMM CTA can start beside it and stage its
-# weights before the wait (microbench: KDA at 8 rows 13.1 -> 10.6 us); KDA then runs it up to 8 rows, no late CTAs.
-_CPASYNC_MODE = os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_CPASYNC_SPLITK", "1")
+# Opt-in (SGLANG_NVIDIA_MEGAKERNEL_CPASYNC_SPLITK=1): the verify's MLA [qkv-a | gate (| wk | weights_proj)] and KDA
+# in_proj projections at <= CPASYNC rows run the cp.async warp split-K GEMM (cpasync_splitk.py: one CTA per SM, up to
+# 192 KB of weights per SM staged before the PDL wait, the rest prefetched to L2) instead of SplitKGemm. GB300
+# microbench (after AttnRes ends, cold L2): MLA 3840 9.3-10.2 -> 5.8-7.0 us at 1-8 rows; KDA 6288 12.8 -> 9.1-10.3 us at
+# 1-5 rows. In serving the MLA projection does end 3.3 us earlier after AttnRes, but the staging slows AttnRes itself
+# (+0.9 us before MLA, +1.7 us before KDA layers) and the KDA in_proj stays HBM-bound, so the step does not improve
+# (K4 b=1 +0.2 ms, K7 b=1 +0.03 ms vs SplitKGemm): off by default. Not bitwise vs SplitKGemm (another FP32 summation
+# order; one BF16 rounding). "2" (co-scheduled): AttnRes prefers a 100 % shared-memory carveout so every GEMM CTA can
+# start beside it (microbench: KDA at 8 rows 13.1 -> 10.6 us); KDA then runs it up to 8 rows, no late CTAs.
+_CPASYNC_MODE = os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_CPASYNC_SPLITK", "0")
 CPASYNC = _CPASYNC_MODE != "0"
 CPASYNC_COSCHEDULE = _CPASYNC_MODE == "2"
 CPASYNC_ROWS = {"mla": 8, "kda": 8 if CPASYNC_COSCHEDULE else 5}

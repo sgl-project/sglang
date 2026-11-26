@@ -21,9 +21,10 @@ FOLD_INDEX_PROJECTION = os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_INDEX_FRONT", "
 FRONT_ON_MAIN = os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_INDEX_FRONT", "1") == "2"
 FOLDED_ROW_ALIGN = 64  # the projection's M tile: no partial weight tile
 # Verify widths (rows) up to which the folded projection and the index front run; wider widths project the
-# [qkv-a | gate] rows only and run the separate index chain. 64 = every MK verify width (the front replaces the
-# index-K writer, the gate GEMM and the index query chain there too). Development A/B knob (16 = v8mk-vl's cap).
-FRONT_MAX_ROWS = int(os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_INDEX_FRONT_ROWS", "64"))
+# [qkv-a | gate] rows only and run the separate index chain. 16: in serving (GB300 TP8/DCP8, ~100k context, golden AL,
+# within-job A/B vs v11mk) the front gains 0.06-0.13 ms per step at 5-16 rows, is neutral at 20-32 and costs 0.14-0.22 ms
+# at 40-64 rows (there it runs 18 us beside the MLA query, against 10 us alone). Development A/B knob.
+FRONT_MAX_ROWS = int(os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_INDEX_FRONT_ROWS", "16"))
 # The sparse verify's index score as the MK IndexerScore (sm103/dsa/index_score: one PDL kernel launched behind the
 # index query on its stream, staging the settled index-K pages before its wait) instead of DeepGEMM's
 # fp8_paged_mqa_logits, for verify widths up to INDEX_SCORE_ROWS with <= 8 rows per request. Off by default: on GB300
