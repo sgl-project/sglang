@@ -9,8 +9,10 @@ information based on model paths or other identifiers.
 
 import dataclasses
 import importlib
+import importlib.util
 import os
 import pkgutil
+import re
 from functools import lru_cache
 from typing import (
     TYPE_CHECKING,
@@ -78,6 +80,59 @@ _BUILTIN_PIPELINES_DISCOVERED = False
 _PIPELINE_CONFIG_REGISTRY: Dict[str, Tuple[Type[PipelineConfig], Type[Any]]] = {}
 
 
+_BUILTIN_PIPELINES_PACKAGE = "sglang.multimodal_gen.runtime.pipelines"
+
+
+def _builtin_pipeline_modules() -> List[str]:
+    package = importlib.import_module(_BUILTIN_PIPELINES_PACKAGE)
+    return [
+        module_name
+        for _, module_name, ispkg in pkgutil.walk_packages(
+            package.__path__, package.__name__ + "."
+        )
+        if not ispkg
+    ]
+
+
+def _register_pipeline_module(module_name: str) -> None:
+    try:
+        pipeline_module = importlib.import_module(module_name)
+    except Exception as exc:
+        logger.warning(
+            "Skipping pipeline module %s during discovery due to import failure: %s",
+            module_name,
+            exc,
+        )
+        logger.debug(
+            "Pipeline import failure details for %s",
+            module_name,
+            exc_info=True,
+        )
+        return
+    if not hasattr(pipeline_module, "EntryClass"):
+        return
+    entry_cls = pipeline_module.EntryClass
+    entry_cls_list = [entry_cls] if not isinstance(entry_cls, list) else entry_cls
+
+    for cls in entry_cls_list:
+        if not issubclass(cls, ComposedPipelineBase):
+            continue
+        if _PIPELINE_REGISTRY.get(cls.pipeline_name, cls) is not cls:
+            logger.warning(
+                f"Duplicate pipeline name '{cls.pipeline_name}' found. Overwriting."
+            )
+        _PIPELINE_REGISTRY[cls.pipeline_name] = cls
+
+        # Special handling for ComfyUI Pipelines:
+        # Auto-register config classes if Pipeline class has them defined
+        # since comfyui get model from a single weight file, so we need to register the config classes here
+        if hasattr(cls, "pipeline_config_cls") and hasattr(cls, "sampling_params_cls"):
+            _PIPELINE_CONFIG_REGISTRY[cls.pipeline_name] = (
+                cls.pipeline_config_cls,
+                cls.sampling_params_cls,
+            )
+
+
 def _discover_and_register_pipelines():
     """
     Automatically discover and register all ComposedPipelineBase subclasses.
@@ -90,56 +145,47 @@ def _discover_and_register_pipelines():
         return
 
     with defer_full_gc_for_imports():
-        package_name = "sglang.multimodal_gen.runtime.pipelines"
-        package = importlib.import_module(package_name)
+        module_names = _builtin_pipeline_modules()
         _BUILTIN_PIPELINES_DISCOVERED = True
-
-        for _, module_name, ispkg in pkgutil.walk_packages(
-            package.__path__, package.__name__ + "."
-        ):
-            if not ispkg:
-                try:
-                    pipeline_module = importlib.import_module(module_name)
-                except Exception as exc:
-                    logger.warning(
-                        "Skipping pipeline module %s during discovery due to import failure: %s",
-                        module_name,
-                        exc,
-                    )
-                    logger.debug(
-                        "Pipeline import failure details for %s",
-                        module_name,
-                        exc_info=True,
-                    )
-                    continue
-                if hasattr(pipeline_module, "EntryClass"):
-                    entry_cls = pipeline_module.EntryClass
-                    entry_cls_list = (
-                        [entry_cls] if not isinstance(entry_cls, list) else entry_cls
-                    )
-
-                    for cls in entry_cls_list:
-                        if not issubclass(cls, ComposedPipelineBase):
-                            continue
-                        if cls.pipeline_name in _PIPELINE_REGISTRY:
-                            logger.warning(
-                                f"Duplicate pipeline name '{cls.pipeline_name}' found. Overwriting."
-                            )
-                        _PIPELINE_REGISTRY[cls.pipeline_name] = cls
-
-                        # Special handling for ComfyUI Pipelines:
-                        # Auto-register config classes if Pipeline class has them defined
-                        # since comfyui get model from a single weight file, so we need to register the config classes here
-                        if hasattr(cls, "pipeline_config_cls") and hasattr(
-                            cls, "sampling_params_cls"
-                        ):
-                            _PIPELINE_CONFIG_REGISTRY[cls.pipeline_name] = (
-                                cls.pipeline_config_cls,
-                                cls.sampling_params_cls,
-                            )
+        for module_name in module_names:
+            _register_pipeline_module(module_name)
     logger.debug(
         f"Registering pipelines complete, {len(_PIPELINE_REGISTRY)} pipelines registered"
     )
+
+
+@lru_cache(maxsize=None)
+def _builtin_pipeline_module(pipeline_class_name: str) -> Optional[str]:
+    """The builtin module whose source declares ``pipeline_class_name``.
+
+    Every pipeline module imports its models and stages, so a server reads the
+    sources to find the one pipeline it serves instead of importing them all.
+    """
+    declaration = re.compile(
+        r"""\bpipeline_name\s*(?::[^=\n]+)?=\s*["']"""
+        + re.escape(pipeline_class_name)
+        + r"""["']"""
+    )
+    for module_name in _builtin_pipeline_modules():
+        with open(importlib.util.find_spec(module_name).origin, encoding="utf-8") as f:
+            if declaration.search(f.read()):
+                return module_name
+    return None
+
+
+def _ensure_pipeline_registered(pipeline_class_name: str) -> None:
+    """Register one pipeline, importing only the builtin module that declares it.
+    A name no builtin source declares falls back to discovering every pipeline."""
+    load_external_model_package()
+    if pipeline_class_name in _PIPELINE_REGISTRY:
+        return
+    if not _BUILTIN_PIPELINES_DISCOVERED:
+        module_name = _builtin_pipeline_module(pipeline_class_name)
+        if module_name is not None:
+            with defer_full_gc_for_imports():
+                _register_pipeline_module(module_name)
+    if pipeline_class_name not in _PIPELINE_REGISTRY:
+        _discover_and_register_pipelines()
 
 
 def _ensure_registry_initialized() -> None:
@@ -153,8 +199,7 @@ def get_pipeline_config_classes(
     """
     Get the configuration classes for a pipeline.
     """
-    # Ensure pipelines are discovered first
-    _ensure_registry_initialized()
+    _ensure_pipeline_registered(pipeline_class_name)
     return _PIPELINE_CONFIG_REGISTRY.get(pipeline_class_name)
 
 
@@ -162,7 +207,7 @@ def get_pipeline_class(
     pipeline_class_name: str,
 ) -> Type[ComposedPipelineBase] | None:
     """Get a registered pipeline class by name."""
-    _ensure_registry_initialized()
+    _ensure_pipeline_registered(pipeline_class_name)
     return _PIPELINE_REGISTRY.get(pipeline_class_name)
 
 
