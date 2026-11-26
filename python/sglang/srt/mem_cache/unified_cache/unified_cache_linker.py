@@ -327,6 +327,14 @@ class UnifiedCacheLinker(ABC):
         """
         return 0
 
+    def lookup_longest(self, rid: str, transfers: list[PoolTransfer]) -> int | None:
+        """Optional local fast path for a layer-wise lookup.
+
+        Return the longest leased prefix in pages (zero for a miss), or None
+        on every rank to use the full-set lookup directly.
+        """
+        return None
+
     @abstractmethod
     def lookup(self, rid: str, transfers: list[PoolTransfer]) -> list[int]:
         """Return every prefix length (in pages) that is fully restorable.
@@ -642,6 +650,17 @@ class UnifiedCacheLinkerWrapper:
             return result
 
         # Tail-relative: page 0 of `tail_hashes` is the first uncached page.
+        local = self.cache_linker.lookup_longest(req.rid, lookup_transfers)
+        if local is not None:
+            # A shorter maximum may land in another rank's gap. On disagreement
+            # use the full intersection below, bounding retries even on skew.
+            bounds = torch.tensor([local, -local], dtype=torch.int)
+            self.cache._all_reduce_attn_groups(bounds, torch.distributed.ReduceOp.MIN)
+            shortest, neg_longest = bounds.tolist()
+            if not shortest or shortest == -neg_longest:
+                self._record_lookup(len(tail_hashes) * page, shortest * page)
+                return self._apply_prepared_match(prepared, shortest)
+
         restorable = self.cache_linker.lookup(rid=req.rid, transfers=lookup_transfers)
         hit_pages, longest_pages = self._sync_restorable_prefix(
             restorable, num_pages=len(tail_hashes), device_hit_pages=0

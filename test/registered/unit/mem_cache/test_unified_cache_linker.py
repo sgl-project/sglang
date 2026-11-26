@@ -644,6 +644,25 @@ class TestLinkerDevicePrefetch(CustomTestCase):
         assert len(backend.prefetch_futures) == 1
         assert allocator.available_size() == available - 6
 
+    def test_disagreeing_window_maxima_need_a_common_boundary(self):
+        cache, backend, req, _ = self._fixture(swa=True, load_mode="layer_wise")
+        # The local rank has boundaries 1 and 3, the peer has 1 and 2.
+        # Taking the MIN of their maxima would restore a missing local window.
+        backend.restorable = [1, 3]
+
+        def peer_restores(value, op):
+            if value.numel() == 2:
+                value[0] = min(int(value[0]), 2)
+            elif value.numel() > 2:
+                value[3] = 0
+
+        backend.lookup_longest = lambda rid, transfers: max(backend.restorable)
+        cache._all_reduce_attn_groups = peer_restores
+        match = cache.match_prefix(
+            MatchPrefixParams(key=RadixKey(req.origin_input_ids[:-1]), req=req)
+        )
+        assert match.host_hit_length == cache.page_size
+
     def test_layer_wise_hit_needs_this_rank_to_hold_the_agreed_prefix(self):
         """A layer-wise hit agreed below this rank's longest hit is kept only if this rank can lease it; agreeing ranks pay no extra collective."""
         for peer_pages, relookup, hit_tokens, reduced_sizes in (
