@@ -12,7 +12,6 @@ from sglang.test.test_utils import CustomTestCase
 
 register_xpu_ci(est_time=15, suite="nightly-kernel-main-test-1-gpu-xpu", nightly=True)
 
-# Measured 4.5x (14 vs 62 us per call) on Arc Pro B60; margin absorbs runner noise.
 MIN_SPEEDUP_OVER_TORCH = 1.5
 
 

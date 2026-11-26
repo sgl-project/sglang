@@ -39,12 +39,9 @@ register_xpu_ci(
 )
 
 
-def _xpu_graph_records_xccl_all_reduce() -> bool:
-    # oneCCL before 2022.1.2 runs an XCCL all-reduce only at XPU graph capture, so TP
-    # ranks diverge on replay (https://github.com/sgl-project/sglang/issues/45034);
-    # torch 2.14.0+xpu pins oneccl==2022.1.1.
+def _oneccl_at_least(version: str) -> bool:
     try:
-        return Version(importlib.metadata.version("oneccl")) >= Version("2022.1.2")
+        return Version(importlib.metadata.version("oneccl")) >= Version(version)
     except importlib.metadata.PackageNotFoundError:
         return False
 
@@ -78,8 +75,8 @@ class TestBasicSanityDSparkXpuIntelXpu(_dspark_base._DSparkSanityMixin, CustomTe
 
 
 @unittest.skipUnless(
-    is_xpu() and _xpu_graph_records_xccl_all_reduce(),
-    "XPU decode graph with --tp 2 needs oneccl>=2022.1.2 (#45034)",
+    is_xpu() and _oneccl_at_least("2022.1.2"),
+    "XPU decode graph with --tp 2 needs oneccl>=2022.1.2",
 )
 class TestBasicSanityDSparkXpuIntelXpuDecodeGraph(TestBasicSanityDSparkXpuIntelXpu):
     extra_launch_args = TestBasicSanityDSparkXpuIntelXpu.extra_launch_args + [
