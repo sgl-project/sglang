@@ -619,5 +619,6 @@ POSITIONAL_FIELD_ORDER = (
     "disaggregation_decode_late_dp_placement",
     "pp_transport_backend",
     "pp_copy_engine_slot_mb",
+    "enable_hicache_write_back_device_anchor_lookup",
 )
 # fmt: on
