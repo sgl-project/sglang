@@ -31,6 +31,7 @@ from sglang.srt.disaggregation.utils import is_abort_failure_reason
 from sglang.srt.environ import envs
 from sglang.srt.managers.req_types import FINISH_ABORT
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.mooncake_utils import attach_mooncake_transport
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
@@ -156,27 +157,25 @@ class TestMooncakeAbortNotification(
         manager.pp_size = manager.attn_cp_size = 1
         manager._staging_outstanding = defaultdict(int)
         manager.session_lock = threading.Lock()
-        manager.session_failures = defaultdict(int)
-        manager.failed_session_probes = {}
-        manager.failed_sessions = set()
-        manager.state_layout_rejections = {}
+        manager.peer_failures = defaultdict(int)
+        manager.failed_peer_probes = {}
+        manager.failed_peers = set()
+        manager.fan_in_rejections = {}
         manager.req_to_decode_prefix_len = {}
         manager.kv_args = MagicMock(
             kv_data_ptrs=[0x1000], aux_data_ptrs=[0] * 8, aux_item_lens=[64] * 8
         )
         manager._get_dsa_cache_transfer_skip_flags = lambda info: (False, False)
-        manager.decode_kv_args_table = {}
+        peers = attach_mooncake_transport(
+            manager,
+            MagicMock(),
+            peer_aux=[0] * 8,
+            sessions=tuple(f"{DECODE_IP}:{DECODE_PORT + i}" for i in range(num_dsts)),
+        )
         manager.transfer_infos = {ROOM: {}}
         for i in range(num_dsts):
-            session = f"decode-session-{i}"
-            manager.decode_kv_args_table[session] = MagicMock(
-                requires_dcp_relayout=False,
-                dst_tp_rank=0,
-                dst_attn_tp_size=1,
-                dst_aux_ptrs=[0] * 8,
-                dst_aux_item_lens=None,
-            )
-            manager.transfer_infos[ROOM][(DECODE_IP, DECODE_PORT + i)] = TransferInfo(
+            session = f"{DECODE_IP}:{DECODE_PORT + i}"
+            manager.transfer_infos[ROOM][peers[session]] = TransferInfo(
                 room=ROOM,
                 endpoint=DECODE_IP,
                 dst_port=DECODE_PORT + i,
@@ -275,7 +274,9 @@ class TestMooncakeAbortNotification(
                     manager.send_aux.side_effect = self._abort_on_call(manager)
                 else:
                     manager.send_aux.return_value = -1
-                    manager.failed_sessions.add("decode-session-1")
+                    manager.failed_peers.add(
+                        manager._peers[f"{DECODE_IP}:{DECODE_PORT + 1}"]
+                    )
 
                 self._run_worker(manager, _last_chunk())
                 self._dispatch_abort(manager)
@@ -296,8 +297,6 @@ class TestMooncakeLastChunkWithoutAux(CustomTestCase):
         manager.transfer_queues = [MagicMock()]
         manager.send_record = MagicMock()
         manager.note_send_enqueued = MagicMock()
-        (info,) = manager.transfer_infos[ROOM].values()
-        manager.transfer_infos[ROOM] = {f"{DECODE_IP}:{DECODE_PORT}": info}
         manager.add_transfer_request(
             ROOM,
             np.array([1], dtype=np.int32),
@@ -309,7 +308,6 @@ class TestMooncakeLastChunkWithoutAux(CustomTestCase):
         chunk = manager.transfer_queues[0].put.call_args.args[0]
         self.assertIsNone(chunk.prefill_aux_index)
 
-        manager.transfer_infos[ROOM] = {(DECODE_IP, DECODE_PORT): info}
         queue = MagicMock()
         queue.get.side_effect = [chunk, None]
         manager.transfer_worker(queue, MagicMock())
@@ -370,8 +368,6 @@ class TestMooncakeLastChunkWithoutAux(CustomTestCase):
                 manager.transfer_queues = [MagicMock()]
                 manager.send_record = MagicMock()
                 manager.note_send_enqueued = MagicMock()
-                (info,) = manager.transfer_infos[ROOM].values()
-                manager.transfer_infos[ROOM] = {f"{DECODE_IP}:{DECODE_PORT}": info}
                 manager.add_transfer_request(
                     ROOM,
                     np.array([1], dtype=np.int32),
@@ -383,7 +379,6 @@ class TestMooncakeLastChunkWithoutAux(CustomTestCase):
                 chunk = manager.transfer_queues[0].put.call_args.args[0]
                 self.assertEqual(chunk.prefill_aux_index, 3)
 
-                manager.transfer_infos[ROOM] = {(DECODE_IP, DECODE_PORT): info}
                 manager.kv_shard_state_peer_only = True
                 manager._is_request_peer = MagicMock(return_value=is_peer)
                 queue = MagicMock()

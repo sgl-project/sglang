@@ -11,6 +11,7 @@ from sglang.srt.disaggregation.ascend import conn as mod
 from sglang.srt.disaggregation.ascend.conn import AscendKVManager
 from sglang.srt.disaggregation.base.conn import StateType
 from sglang.test.ci.ci_register import register_npu_ci
+from sglang.test.mooncake_utils import peer_layout
 from sglang.test.test_utils import CustomTestCase
 
 register_npu_ci(est_time=8, suite="extra-a-test-npu")
@@ -155,6 +156,11 @@ class TestSendKvcache(CustomTestCase):
     """Drive ``send_kvcache`` so its three transfer closures execute."""
 
     def _manager(self, *, custom_mem_pool=False):
+        peer = SimpleNamespace(
+            session_id="sess",
+            keys=SimpleNamespace(kv=["peer-0", "peer-1"]),
+            layout=peer_layout(),
+        )
         manager = _manager(
             is_hybrid_mla_backend=False,
             pp_size=1,
@@ -164,9 +170,7 @@ class TestSendKvcache(CustomTestCase):
                 kv_data_ptrs=[0x1000, 0x2000], kv_item_lens=[16, 16]
             ),
             _local_keys=SimpleNamespace(kv=["local-0", "local-1"]),
-            _peers={
-                "sess": SimpleNamespace(keys=SimpleNamespace(kv=["peer-0", "peer-1"]))
-            },
+            _peers={"sess": peer},
         )
         manager._validate_envelope_kv_layout = lambda *args, **kwargs: None
         return manager
@@ -174,9 +178,8 @@ class TestSendKvcache(CustomTestCase):
     def _send(self, manager, executor=None):
         indices = np.array([0, 1, 2], dtype=np.int32)
         return manager.send_kvcache(
-            mooncake_session_id="sess",
+            peer=manager._peers["sess"],
             prefill_kv_indices=indices,
-            dst_kv_ptrs=[0x3000, 0x4000],
             dst_kv_indices=np.array([5, 6, 7], dtype=np.int32),
             executor=executor,
         )
@@ -189,8 +192,8 @@ class TestSendKvcache(CustomTestCase):
 
         self.assertEqual(status, 0)
         transfers.assert_called_once()
-        session, copies = transfers.call_args.args
-        self.assertEqual(session, "sess")
+        peer, copies = transfers.call_args.args
+        self.assertIs(peer, manager._peers["sess"])
         self.assertEqual([copy.src for copy in copies], ["local-0", "local-1"])
         self.assertEqual([copy.dst for copy in copies], ["peer-0", "peer-1"])
         # One contiguous group [start, start, len] scaled by the item length.
@@ -206,7 +209,8 @@ class TestSendKvcache(CustomTestCase):
         self.assertEqual(status, 0)
         self.assertEqual(transfers.call_count, 2)
         for call in transfers.call_args_list:
-            _session, copies = call.args
+            peer, copies = call.args
+            self.assertIs(peer, manager._peers["sess"])
             self.assertEqual(len(copies), 1)
 
     def test_device_kv_indices_are_rejected(self):
@@ -215,9 +219,8 @@ class TestSendKvcache(CustomTestCase):
 
         with self.assertRaisesRegex(NotImplementedError, "HiSparse"):
             manager.send_kvcache(
-                mooncake_session_id="sess",
+                peer=manager._peers["sess"],
                 prefill_kv_indices=indices,
-                dst_kv_ptrs=[0x3000],
                 dst_kv_indices=indices,
                 executor=MagicMock(),
                 dst_device_kv_indices=indices,

@@ -16,6 +16,7 @@ from sglang.srt.disaggregation.mooncake.conn import (
     MooncakeKVReceiver,
     MooncakeKVSender,
 )
+from sglang.srt.disaggregation.mooncake.peer import MooncakePeer
 from sglang.srt.disaggregation.transport.base import Copy
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils.network import get_local_ip_auto
@@ -114,24 +115,24 @@ class AscendKVManager(MooncakeKVManager):
 
     def send_kvcache(
         self,
-        mooncake_session_id: str,
+        peer: MooncakePeer,
         prefill_kv_indices: npt.NDArray[np.int32],
-        dst_kv_ptrs: list[int],
         dst_kv_indices: npt.NDArray[np.int32],
         executor: concurrent.futures.ThreadPoolExecutor,
-        dst_layer_ids: Optional[List[int]] = None,
         dst_device_kv_indices: Optional[npt.NDArray[np.int32]] = None,
-        dst_kv_item_len: Optional[int] = None,
-        dst_attn_tp_size: Optional[int] = None,
-        dst_num_draft_entries: Optional[int] = None,
     ):
+        layout = peer.layout
+        dst_layer_ids = layout.kv_layer_ids
+        dst_kv_item_len = layout.kv_item_len
+        dst_attn_tp_size = layout.attn_tp_size
         if dst_device_kv_indices is not None:
             raise NotImplementedError(
                 "Ascend PD transfer does not support HiSparse "
                 "destination device KV indices"
             )
+        num_dst_kv_entries = len(peer.keys.kv)
         self._validate_envelope_kv_layout(
-            dst_kv_ptrs, dst_kv_item_len, dst_attn_tp_size
+            num_dst_kv_entries, dst_kv_item_len, dst_attn_tp_size
         )
         # Hybrid MLA prefill stages expose PP-local entries, while a PP=1
         # decode peer registers all model layers. Pair only this layout by
@@ -140,7 +141,7 @@ class AscendKVManager(MooncakeKVManager):
             self.pp_size > 1 or get_parallel().enable_dsa_cache_layer_split
         ):
             return self._send_kvcache_generic(
-                mooncake_session_id=mooncake_session_id,
+                peer=peer,
                 item_lens=self.kv_args.kv_item_lens,
                 prefill_data_indices=prefill_kv_indices,
                 dst_data_indices=dst_kv_indices,
@@ -148,7 +149,7 @@ class AscendKVManager(MooncakeKVManager):
                 src_layer_ids=self.kv_args.kv_layer_ids,
                 dst_layer_ids=dst_layer_ids,
                 src_keys=self._local_keys.kv,
-                dst_keys=self._peers[mooncake_session_id].keys.kv,
+                dst_keys=peer.keys.kv,
             )
 
         # Group by indices
@@ -157,7 +158,7 @@ class AscendKVManager(MooncakeKVManager):
         )
 
         src_entries = list(range(len(self.kv_args.kv_data_ptrs)))
-        dst_entries = list(range(len(dst_kv_ptrs)))
+        dst_entries = list(range(num_dst_kv_entries))
         # Layer-split prefill reports owned-only entries while
         # a non-split decode peer registers every layer; the entry-count
         # mismatch routes into the group-aware dst remap below, same slicing
@@ -209,7 +210,7 @@ class AscendKVManager(MooncakeKVManager):
 
         kv_units = group_units(prefill_kv_blocks, dst_kv_blocks)
         local_kv_keys = self._local_keys.kv
-        peer_kv_keys = self._peers[mooncake_session_id].keys.kv
+        peer_kv_keys = peer.keys.kv
 
         def make_layer_copy(src_entry: int, dst_entry: int, item_len: int) -> Copy:
             return Copy(
@@ -221,13 +222,13 @@ class AscendKVManager(MooncakeKVManager):
         # Worker function for processing a single layer
         def process_layer(src_entry: int, dst_entry: int, item_len: int) -> int:
             return self._transfer_copies(
-                mooncake_session_id, [make_layer_copy(src_entry, dst_entry, item_len)]
+                peer, [make_layer_copy(src_entry, dst_entry, item_len)]
             )
 
         # Worker function for processing all layers in a batch
         def process_layers(layers_params: List[Tuple[int, int, int]]) -> int:
             return self._transfer_copies(
-                mooncake_session_id,
+                peer,
                 [make_layer_copy(*params) for params in layers_params],
             )
 

@@ -869,18 +869,17 @@ class TestLocalResultBootstrap(CustomTestCase):
             MooncakeKVManager.decode_pulls_last_pp_stage, manager
         )
         manager.is_mla_backend = False
-        manager.decode_kv_args_table = {
-            "decode": SimpleNamespace(dst_kv_layer_ids=list(range(8)))
-        }
-        info = SimpleNamespace(is_dummy=False, mooncake_session_id="decode")
-        # An MLA decode rank paired with another prefill TP rank takes neither KV
-        # nor aux from this one; it is skipped before its registration is read.
-        dummy = SimpleNamespace(is_dummy=True, mooncake_session_id="other")
-        manager.transfer_infos = {7: {"decode": info, "other": dummy}}
+        peer = mock.Mock()
+        peer.layout.kv_layer_ids = list(range(8))
+        info = SimpleNamespace(is_dummy=False)
+        # A dummy rank takes neither KV nor aux from this stage.
+        dummy = SimpleNamespace(is_dummy=True)
+        manager.transfer_infos = {7: {peer: info, mock.Mock(): dummy}}
         self.assertTrue(pulls_last(7, range(4, 8)))
-        manager.decode_kv_args_table["decode"].dst_kv_layer_ids = list(range(4))
+        peer.layout.kv_layer_ids = list(range(4))
         self.assertFalse(pulls_last(7, range(4, 8)))
-        manager.decode_kv_args_table.clear()
+        peer.layout.kv_layer_ids = []
+        peer.keys.kv = ()
         self.assertFalse(pulls_last(7, range(4, 8)))
         manager.transfer_infos.clear()
         self.assertFalse(pulls_last(7, range(4, 8)))
