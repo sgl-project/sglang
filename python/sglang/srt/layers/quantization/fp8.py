@@ -1853,6 +1853,28 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             and self.block_quant
             and not self.is_fp4_expert
         )
+        # Dense FP8 survives on pre-Ada GPUs through the weight-only Marlin
+        # fallback, and the Marlin MoE runners keep the experts in Marlin tiles
+        # too (W8A16 through lora_marlin, W4A16 for FP4 experts). Every other
+        # runner quantizes the activations as well and reduces with an FP8
+        # ``tl.dot`` that cannot be compiled without native FP8 tensor cores, so
+        # it only fails later, after weight loading and CUDA-graph capture.
+        marlin_w8a16 = self.use_marlin
+        marlin_w4a16 = self.is_fp4_expert and (
+            self._configured_runner_backend.is_marlin()
+        )
+        if (
+            _is_cuda
+            and not cutlass_fp8_supported()
+            and not (marlin_w8a16 or marlin_w4a16)
+        ):
+            major, minor = get_device_capability()
+            raise ValueError(
+                "FP8 MoE requires a GPU with native FP8 tensor cores "
+                f"(SM89+ with CUDA 12.4+, or SM90+ with CUDA 12.0+), but this "
+                f"device is SM{major}{minor}. Use a BF16 checkpoint, or a "
+                "W4A16 / INT8 MoE checkpoint, instead."
+            )
         if self._configured_runner_backend.is_cutlass():
             assert cutlass_fp8_supported(), (
                 "cutlass_fp8 MoE requires CUDA 12.0+ with SM90 or CUDA 12.4+ with SM89"

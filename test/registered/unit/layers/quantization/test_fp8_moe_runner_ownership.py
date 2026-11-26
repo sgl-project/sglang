@@ -20,6 +20,7 @@ from sglang.srt.layers.moe.utils import (
     MoeRunnerBackend,
     get_moe_padding_size,
 )
+from sglang.srt.layers.quantization import fp8 as fp8_module
 from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8MoEMethod
 from sglang.srt.runtime_context import get_flags
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -28,6 +29,20 @@ from sglang.test.test_utils import CustomTestCase
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 _ACTIVATION_PARAMS = ("gemm1_alpha", "gemm1_beta", "gemm1_clamp_limit")
+
+# Fp8MoEMethod rejects devices without native FP8 tensor cores. These tests only
+# cover runner ownership, so advertise support whatever the suite runs on.
+_cutlass_fp8_supported = patch.object(
+    fp8_module, "cutlass_fp8_supported", return_value=True
+)
+
+
+def setUpModule():
+    _cutlass_fp8_supported.start()
+
+
+def tearDownModule():
+    _cutlass_fp8_supported.stop()
 
 
 class TestFp8MoERunnerOwnership(CustomTestCase):
