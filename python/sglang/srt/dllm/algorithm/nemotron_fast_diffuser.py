@@ -75,20 +75,34 @@ class NemotronFastDiffuser(DllmAlgorithm):
             return "NemotronFastDiffuser supports greedy decoding without penalties, grammars, custom processors, logprobs or hidden states. Use temperature=0"
         return None
 
-    def __init__(self, config):
-        super().__init__(config)
-        options = config.algorithm_config
+    @staticmethod
+    def validate_algorithm_config(options):
+        if not isinstance(options, dict):
+            raise ValueError("The dLLM algorithm config must be a YAML mapping")
         unknown = options.keys() - {"block_size", "threshold"}
         if unknown:
-            raise ValueError(f"Unknown NemotronFastDiffuser options: {sorted(unknown)}")
-        self.threshold = options.get("threshold", 0.9)
+            raise ValueError(
+                f"Unknown NemotronFastDiffuser options: {sorted(str(k) for k in unknown)}"
+            )
+        threshold = options.get("threshold", 0.9)
         if (
-            isinstance(self.threshold, bool)
-            or not isinstance(self.threshold, (int, float))
-            or not math.isfinite(self.threshold)
-            or not 0 <= self.threshold <= 1
+            isinstance(threshold, bool)
+            or not isinstance(threshold, (int, float))
+            or not 0 <= threshold <= 1
+            or not math.isfinite(threshold)
         ):
             raise ValueError("threshold must be between 0 and 1")
+        return threshold
+
+    def __init__(self, config):
+        super().__init__(config)
+        self.threshold = self.validate_algorithm_config(config.algorithm_config)
+        if (
+            isinstance(self.mask_id, bool)
+            or not isinstance(self.mask_id, int)
+            or self.mask_id < 0
+        ):
+            raise ValueError("NemotronFastDiffuser mask_id must be an integer >= 0")
         if (
             isinstance(self.block_size, bool)
             or not isinstance(self.block_size, int)

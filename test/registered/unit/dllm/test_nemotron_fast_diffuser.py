@@ -1,6 +1,8 @@
+import tempfile
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import torch
 
@@ -46,6 +48,274 @@ class TestNemotronFastDiffuser(CustomTestCase):
             }
         )
 
+    def _config_args(
+        self,
+        *,
+        vocab_size=512,
+        mask_token_id=100,
+        dllm_algorithm_config=None,
+        max_prefill_tokens=16384,
+        context_len=4096,
+        max_total_tokens=None,
+    ):
+        model_config = SimpleNamespace(
+            vocab_size=vocab_size,
+            context_len=context_len,
+            hf_config=SimpleNamespace(
+                architectures=["NemotronLabsDiffusionModel"],
+                block_size=32,
+                mask_token_id=mask_token_id,
+            ),
+        )
+        args = SimpleNamespace(
+            dllm_algorithm="NemotronFastDiffuser",
+            model_path="dummy",
+            revision=None,
+            max_running_requests=1,
+            max_prefill_tokens=max_prefill_tokens,
+            max_total_tokens=max_total_tokens,
+            dllm_algorithm_config=dllm_algorithm_config,
+            dllm_fdfo=True,
+        )
+        return model_config, args
+
+    def _request(self, **overrides):
+        sampling = SimpleNamespace(
+            top_k=1,
+            frequency_penalty=0,
+            presence_penalty=0,
+            repetition_penalty=1,
+            min_new_tokens=0,
+            min_p=0,
+            logit_bias=None,
+            json_schema=None,
+            regex=None,
+            ebnf=None,
+            structural_tag=None,
+        )
+        return SimpleNamespace(
+            **{
+                "sampling_params": sampling,
+                "custom_logit_processor": None,
+                "return_logprob": False,
+                "return_sampling_mask": False,
+                "return_hidden_states": False,
+                "grammar": None,
+                **overrides,
+            }
+        )
+
+    def test_config_rejects_invalid_mask_token_id_and_block_size(self):
+        model_config, args = self._config_args(vocab_size=1, mask_token_id=0)
+        with patch(
+            "sglang.srt.dllm.config.ModelConfig.from_server_args",
+            return_value=model_config,
+        ):
+            with self.assertRaisesRegex(ValueError, "non-mask token"):
+                DllmConfig.from_server_args(args)
+        for mask_token_id, valid in (
+            (-1, False),
+            (512, False),
+            (True, False),
+            (None, False),
+            (0, True),
+            (511, True),
+        ):
+            with self.subTest(mask_token_id=mask_token_id):
+                model_config, args = self._config_args(mask_token_id=mask_token_id)
+                with patch(
+                    "sglang.srt.dllm.config.ModelConfig.from_server_args",
+                    return_value=model_config,
+                ):
+                    if valid:
+                        config = DllmConfig.from_server_args(args)
+                        self.assertEqual(config.mask_id, mask_token_id)
+                    else:
+                        with self.assertRaisesRegex(ValueError, "mask_token_id"):
+                            DllmConfig.from_server_args(args)
+        for (
+            yaml_text,
+            max_prefill_tokens,
+            context_len,
+            max_total_tokens,
+            expected,
+            err_pattern,
+        ) in (
+            ("", 16384, 4096, None, 32, None),
+            ("false\n", 16384, 4096, None, None, "YAML mapping"),
+            ("0\n", 16384, 4096, None, None, "YAML mapping"),
+            ("[]\n", 16384, 4096, None, None, "YAML mapping"),
+            ('""\n', 16384, 4096, None, None, "YAML mapping"),
+            ('block_size: "32"\n', 16384, 4096, None, None, "block_size"),
+            ("block_size: null\n", 16384, 4096, None, None, "block_size"),
+            ("block_size: true\n", 16384, 4096, None, None, "block_size"),
+            ("block_size: 1\n", 16384, 4096, None, None, "block_size"),
+            ("block_size: 33\n", 32, 4096, None, None, "max_prefill_tokens"),
+            ("block_size: 32\n", 31, 4096, None, None, "max_prefill_tokens"),
+            ("block_size: 32\n", 16384, 32, 1024, None, "context_len"),
+            ("block_size: 32\n", 16384, 39, 1024, None, "context_len"),
+            ("block_size: 32\n", 16384, 64, 32, None, "max_total_tokens"),
+            ("block_size: 32\n", 16384, 64, 39, None, "max_total_tokens"),
+            ("block_size: 32\n", 32, 40, 40, 32, None),
+            ("block_size: 2\n", 16384, 4096, None, 2, None),
+            ("threshold: 0.9\n", 16384, 4096, None, 32, None),
+            (
+                "threshold: 2\n",
+                16384,
+                4096,
+                None,
+                None,
+                "threshold must be between 0 and 1",
+            ),
+            (
+                f"threshold: {10**400}\n",
+                16384,
+                4096,
+                None,
+                None,
+                "threshold must be between 0 and 1",
+            ),
+            (
+                "threshold: true\n",
+                16384,
+                4096,
+                None,
+                None,
+                "threshold must be between 0 and 1",
+            ),
+            (
+                "threshold: .nan\n",
+                16384,
+                4096,
+                None,
+                None,
+                "threshold must be between 0 and 1",
+            ),
+            (
+                "3: 1\nextra: 2\n",
+                16384,
+                4096,
+                None,
+                None,
+                "Unknown NemotronFastDiffuser options",
+            ),
+        ):
+            with (
+                self.subTest(
+                    yaml_text=yaml_text.strip(),
+                    max_prefill_tokens=max_prefill_tokens,
+                    context_len=context_len,
+                    max_total_tokens=max_total_tokens,
+                ),
+                tempfile.TemporaryDirectory() as tmpdir,
+            ):
+                cfg_path = Path(tmpdir) / "algo.yaml"
+                cfg_path.write_text(yaml_text)
+                model_config, args = self._config_args(
+                    dllm_algorithm_config=str(cfg_path),
+                    max_prefill_tokens=max_prefill_tokens,
+                    context_len=context_len,
+                    max_total_tokens=max_total_tokens,
+                )
+                with patch(
+                    "sglang.srt.dllm.config.ModelConfig.from_server_args",
+                    return_value=model_config,
+                ):
+                    if expected is not None:
+                        config = DllmConfig.from_server_args(args)
+                        self.assertEqual(config.block_size, expected)
+                    else:
+                        with self.assertRaisesRegex(ValueError, err_pattern):
+                            DllmConfig.from_server_args(args)
+        nemotron_cfg = DllmConfig(
+            algorithm="NemotronFastDiffuser",
+            algorithm_config={},
+            block_size=32,
+            mask_id=100,
+            max_running_requests=1,
+            first_done_first_out_mode=True,
+            requires_separate_context_encoding=True,
+        )
+        other_dllm_cfg = DllmConfig(
+            algorithm="LowConfidence",
+            algorithm_config={},
+            block_size=32,
+            mask_id=100,
+            max_running_requests=1,
+            first_done_first_out_mode=False,
+            requires_separate_context_encoding=False,
+        )
+        for dllm_cfg, max_req_len, max_req_input_len, should_pass in (
+            (nemotron_cfg, 31, -6, False),
+            (nemotron_cfg, 38, 1, False),
+            (nemotron_cfg, 39, 2, True),
+            (other_dllm_cfg, 38, 1, True),
+            (None, 31, 1, True),
+        ):
+            with self.subTest(
+                algorithm=None if dllm_cfg is None else dllm_cfg.algorithm,
+                max_req_input_len=max_req_input_len,
+            ):
+                sched = SimpleNamespace(
+                    server_args=SimpleNamespace(),
+                    max_req_len=max_req_len,
+                    max_req_input_len=max_req_input_len,
+                    _abort_dllm_req=lambda req: None,
+                )
+                with (
+                    patch(
+                        "sglang.srt.dllm.mixin.scheduler.get_exec",
+                        return_value=SimpleNamespace(
+                            dllm=SimpleNamespace(
+                                dllm_algorithm=(
+                                    None if dllm_cfg is None else dllm_cfg.algorithm
+                                )
+                            )
+                        ),
+                    ),
+                    patch(
+                        "sglang.srt.dllm.mixin.scheduler.DllmConfig.from_server_args",
+                        return_value=dllm_cfg,
+                    ),
+                ):
+                    if should_pass:
+                        SchedulerDllmMixin.init_diffusion_llm(sched)
+                        self.assertIs(sched.dllm_config, dllm_cfg)
+                    else:
+                        with self.assertRaisesRegex(ValueError, "prompt headroom"):
+                            SchedulerDllmMixin.init_diffusion_llm(sched)
+        for bad_mask_id in (-1, True):
+            with self.subTest(direct_mask_id=bad_mask_id):
+                with self.assertRaisesRegex(ValueError, "mask_id"):
+                    NemotronFastDiffuser(
+                        DllmConfig(
+                            algorithm="NemotronFastDiffuser",
+                            algorithm_config={},
+                            block_size=4,
+                            mask_id=bad_mask_id,
+                            max_running_requests=1,
+                            first_done_first_out_mode=True,
+                            requires_separate_context_encoding=True,
+                        )
+                    )
+        for bad_opts, err_pattern in (
+            ({"threshold": 10**400}, "threshold must be between 0 and 1"),
+            ({3: 1, "extra": 2}, "Unknown NemotronFastDiffuser options"),
+        ):
+            with self.subTest(bad_opts=repr(bad_opts)):
+                with self.assertRaisesRegex(ValueError, err_pattern):
+                    NemotronFastDiffuser(
+                        DllmConfig(
+                            algorithm="NemotronFastDiffuser",
+                            algorithm_config=bad_opts,
+                            block_size=4,
+                            mask_id=0,
+                            max_running_requests=1,
+                            first_done_first_out_mode=True,
+                            requires_separate_context_encoding=True,
+                        )
+                    )
+
     def test_launch_rejects_attention_dp(self):
         with self.assertRaisesRegex(ValueError, "attention DP"):
             NemotronFastDiffuser.configure_server_args(
@@ -75,28 +345,10 @@ class TestNemotronFastDiffuser(CustomTestCase):
                 self.assertEqual(resolved.chunked_prefill_size, -1)
 
     def test_requests_for_hidden_states_are_rejected(self):
-        sampling = SimpleNamespace(
-            top_k=1,
-            frequency_penalty=0,
-            presence_penalty=0,
-            repetition_penalty=1,
-            min_new_tokens=0,
-            min_p=0,
-            logit_bias=None,
-            json_schema=None,
-            regex=None,
-            ebnf=None,
-            structural_tag=None,
-        )
         for hidden_states in (False, True):
-            request = SimpleNamespace(
-                sampling_params=sampling,
-                custom_logit_processor=None,
-                return_logprob=False,
-                return_sampling_mask=False,
-                return_hidden_states=hidden_states,
+            error = NemotronFastDiffuser.validate_request(
+                self._request(return_hidden_states=hidden_states)
             )
-            error = NemotronFastDiffuser.validate_request(request)
             self.assertEqual(error is not None, hidden_states)
 
     def test_mask_predictions_still_resolve_the_block(self):
