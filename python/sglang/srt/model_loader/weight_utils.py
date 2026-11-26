@@ -73,7 +73,7 @@ from sglang.srt.model_loader.ci_weight_validation import (
     ci_download_with_validation_and_retry,
     ci_validate_and_cleanup_local_snapshot,
 )
-from sglang.srt.model_loader.utils import _is_moe_model
+from sglang.srt.model_loader.utils import is_moe_model
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_parallel, get_spec
 from sglang.srt.utils import (
@@ -439,7 +439,7 @@ def get_quant_config(
     )
     if getattr(quant_config, "is_nvfp4_online", False):
         quant_config.set_quantize_dense_linears(
-            not _is_moe_model(model_config, model_config.hf_config.architectures)
+            not is_moe_model(model_config, model_config.hf_config.architectures)
         )
     return quant_config
 
