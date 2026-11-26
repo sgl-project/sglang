@@ -294,7 +294,7 @@ class TritonGDNKernel(LinearAttnKernelBase):
         if self.supports_track_state_snapshot:
             track_args = {
                 "track_state": kwargs.get("track_state"),
-                "track_chunk_idx": kwargs.get("track_chunk_idx"),
+                "track_chunk_idx": track_chunk_idx,
             }
         num_state_checkpoints = kwargs.get("num_state_checkpoints") or 0
         # Remember geometry so uses_state_checkpoints stops advertising packed
@@ -365,9 +365,10 @@ class TritonGDNKernel(LinearAttnKernelBase):
             int8_args = {
                 "initial_state_scale": initial_state_scale,
                 "has_initial_state": has_initial_state,
-                "track_chunk_idx": track_chunk_idx,
                 "track_state_indices": track_state_indices,
             }
+            if "track_chunk_idx" not in track_args:
+                int8_args["track_chunk_idx"] = track_chunk_idx
         return chunk_gated_delta_rule(
             q=q,
             k=k,
