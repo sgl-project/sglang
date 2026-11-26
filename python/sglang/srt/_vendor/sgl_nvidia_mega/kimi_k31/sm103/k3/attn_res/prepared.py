@@ -98,9 +98,17 @@ class PreparedAttnRes:
 
     def _compile(self, slots, cap, aux=False, mixture=False):
         arch = architecture(self.device)
-        return compile_consumer(
+        code = compile_consumer(
             *self.key, slots, cap, arch, self.deadline_ns, aux, mixture
         )
+        from ..gemm.projection import CPASYNC_COSCHEDULE
+
+        if CPASYNC_COSCHEDULE:
+            # the cp.async split-K projection behind it stages weights on the same SMs (gemm/projection.py)
+            from ..common.host import prepare_shared_carveout
+
+            code = prepare_shared_carveout(code, self.device.index, 100)
+        return code
 
     @classmethod
     def for_target(cls, target, *, deadline_ns, final=False, has_delta=True):

@@ -183,12 +183,17 @@ def weight_map(weight, rows):
 # rest prefetched to L2) instead of SplitKGemm. GB300 microbench (after AttnRes ends, cold L2): MLA 3840 9.3-10.2 ->
 # 5.8-7.0 us at 1-8 rows; KDA 6288 12.8 -> 9.1-10.3 us at 1-5 rows, ~0 at 8 (HBM-bound after the wait), so KDA
 # stops at 5. Not bitwise vs SplitKGemm (another FP32 summation order; one BF16 rounding).
-# SGLANG_NVIDIA_MEGAKERNEL_CPASYNC_SPLITK=0 keeps SplitKGemm (development A/B switch).
-CPASYNC = os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_CPASYNC_SPLITK", "1") != "0"
-CPASYNC_ROWS = {"mla": 8, "kda": 5}
-# AttnRes (the projection's PDL producer) runs one 7-CTA cluster per row; the CTAs the scheduler places on its SMs start
-# after it, so the last 7 x rows CTAs take half a share of the weight rows.
-CPASYNC_LATE_CTAS_PER_ROW, CPASYNC_LATE_WEIGHT = 7, 4
+# SGLANG_NVIDIA_MEGAKERNEL_CPASYNC_SPLITK=0 keeps SplitKGemm (development A/B switch). "2" (co-scheduled): AttnRes, the
+# projections' PDL producer, prefers a 100 % shared-memory carveout so every GEMM CTA can start beside it and stage its
+# weights before the wait (microbench: KDA at 8 rows 13.1 -> 10.6 us); KDA then runs it up to 8 rows, no late CTAs.
+_CPASYNC_MODE = os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_CPASYNC_SPLITK", "1")
+CPASYNC = _CPASYNC_MODE != "0"
+CPASYNC_COSCHEDULE = _CPASYNC_MODE == "2"
+CPASYNC_ROWS = {"mla": 8, "kda": 8 if CPASYNC_COSCHEDULE else 5}
+# AttnRes runs one 7-CTA cluster per row; without the carveout, the CTAs the scheduler places on its SMs start after it,
+# so the last 7 x rows CTAs take half a share of the weight rows.
+CPASYNC_LATE_CTAS_PER_ROW = 0 if CPASYNC_COSCHEDULE else 7
+CPASYNC_LATE_WEIGHT = 4
 _CPASYNC_LOGGED: set = set()
 
 
