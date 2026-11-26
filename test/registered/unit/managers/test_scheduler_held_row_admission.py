@@ -372,10 +372,6 @@ class TestBoundedV2SkippedAdmission(TestHeldRowAdmission):
                 )
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class TestAdmissionRetryAsRatioDecays(CustomTestCase):
     """A batch closed by NO_TOKEN reopens while the new token ratio decays (#52821)."""
 
@@ -418,3 +414,7 @@ class TestAdmissionRetryAsRatioDecays(CustomTestCase):
         self._decay(s, batch, 1)
         self.assertEqual(s.new_token_ratio_tracker.current, 0.1)
         self.assertFalse(batch.batch_is_full)
+
+
+if __name__ == "__main__":
+    unittest.main()
