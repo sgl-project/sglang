@@ -307,6 +307,18 @@ def _load_into_mem_pool(pool, uid, adapter):
 
 
 class TestStagePool(CustomTestCase):
+    def test_embedding_buffers_only_allocate_their_own_target(self):
+        """Targeting both vocabulary modules allocates only one A/B pair each."""
+        pool = _stage_pool(layers=range(NUM_LAYERS), embed_tokens=True, lm_head=True)
+        for buffer_name, target in (
+            ("embedding_A_buffer", "embed_tokens"),
+            ("embedding_B_buffer", "embed_tokens"),
+            ("lm_head_A_buffer", "lm_head"),
+            ("lm_head_B_buffer", "lm_head"),
+        ):
+            with self.subTest(buffer_name=buffer_name):
+                self.assertEqual(set(getattr(pool, buffer_name)), {target})
+
     def test_each_stage_allocates_and_loads_only_its_part(self):
         first = _stage_pool(layers=[0, 1], embed_tokens=True)
         last = _stage_pool(layers=[2, 3], lm_head=True, added_tokens_size=1)
