@@ -10,24 +10,29 @@ from sglang.srt.hardware_backend.npu.memory_pool_npu import (
     NPUMLATokenToKVPool,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
-def copy_chunks(pool, buffers, indices):
-    if isinstance(pool, NPUMLATokenToKVPool):
+class CopySettings:
+    cpu_offloading_chunk_size = 3
+    dcp_size = 1
+    _copy_indices_for_buffer = NPUMLATokenToKVPool._copy_indices_for_buffer
+
+
+def copy_chunks(pool_type, buffers, indices):
+    settings = CopySettings()
+    if pool_type is NPUMLATokenToKVPool:
         # Preserve MLA's rank-local/global-index selection in the production path.
-        pool.dcp_size = 1
-        return pool._chunk_copy_npu_to_cpu(
-            buffers, indices, [[False] * len(layer) for layer in buffers]
+        return pool_type._chunk_copy_npu_to_cpu(
+            settings, buffers, indices, [[False] * len(layer) for layer in buffers]
         )
-    return pool._chunk_copy_npu_to_cpu(buffers, indices)
+    return pool_type._chunk_copy_npu_to_cpu(settings, buffers, indices)
 
 
-class TestNpuCpuRetractionHostOom(unittest.TestCase):
+class TestNpuCpuRetractionHostOom(CustomTestCase):
     def _copy(self, pool_type, failure):
-        pool = object.__new__(pool_type)
-        pool.cpu_offloading_chunk_size = 3
         data = torch.arange(64, dtype=torch.int32).reshape(16, 1, 4)
         empty = torch.empty((16, 1, 0), dtype=torch.bfloat16)
         indices = torch.tensor([1, 5, 9, 12, 14])
@@ -44,7 +49,7 @@ class TestNpuCpuRetractionHostOom(unittest.TestCase):
 
         with patch.object(torch.Tensor, "to", transfer):
             result = copy_chunks(
-                pool, [[data, empty, None], [data + 100, empty, None]], indices
+                pool_type, [[data, empty, None], [data + 100, empty, None]], indices
             )
         for layer, base in zip(result, (data, data + 100), strict=True):
             torch.testing.assert_close(torch.cat([x[0] for x in layer]), base[indices])
@@ -63,24 +68,24 @@ class TestNpuCpuRetractionHostOom(unittest.TestCase):
             self._copy(NPUMLATokenToKVPool, RuntimeError("transfer failed"))
 
     def test_device_indexing_oom_does_not_retry(self):
-        pool = object.__new__(NPUMLATokenToKVPool)
-        pool.cpu_offloading_chunk_size = 3
         with patch.object(
             torch.Tensor,
             "__getitem__",
             side_effect=torch.OutOfMemoryError("device allocation"),
         ):
             with self.assertRaisesRegex(torch.OutOfMemoryError, "device allocation"):
-                copy_chunks(pool, [[torch.empty((8, 4))]], torch.tensor([1]))
+                copy_chunks(
+                    NPUMLATokenToKVPool, [[torch.empty((8, 4))]], torch.tensor([1])
+                )
 
     def test_pageable_oom_propagates(self):
-        pool = object.__new__(NPUMLATokenToKVPool)
-        pool.cpu_offloading_chunk_size = 3
         with patch.object(
             torch.Tensor, "to", side_effect=torch.OutOfMemoryError("host exhausted")
         ) as copy:
             with self.assertRaisesRegex(torch.OutOfMemoryError, "host exhausted"):
-                copy_chunks(pool, [[torch.empty((8, 4))]], torch.tensor([1]))
+                copy_chunks(
+                    NPUMLATokenToKVPool, [[torch.empty((8, 4))]], torch.tensor([1])
+                )
         self.assertEqual(copy.call_count, 2)
         self.assertEqual(copy.call_args_list[1].kwargs, {"non_blocking": False})
 
