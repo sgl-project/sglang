@@ -3,14 +3,14 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import maybe_stub_sgl_kernel
+from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
 
 from sglang.srt.managers import scheduler as scheduler_module
 from sglang.srt.managers.schedule_batch import ScheduleBatch
-from sglang.srt.managers.schedule_policy import AddReqResult
 from sglang.srt.managers.scheduler import Scheduler
+from sglang.srt.managers.scheduler_components.prefill_admission import AddReqResult
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
     ListKind,
@@ -22,9 +22,24 @@ register_cpu_ci(est_time=4, suite="base-a-test-cpu")
 TRACE_LOG = "sglang.srt.managers.scheduler_components.prefill_admission_trace"
 
 
-class TestPrefillAdmissionTrace(unittest.TestCase):
+class AdmissionScheduler:
+    """Run the admission and launch paths without initializing a worker."""
+
+    _dp_admission_scan_seq = 0
+    log_schedule_decisions = False
+    _maybe_log_schedule_decision = Scheduler._maybe_log_schedule_decision
+    chunked_req = Scheduler.chunked_req
+    _ack_waiting_health_checks = Scheduler._ack_waiting_health_checks
+    _trace_dp_round = Scheduler._trace_dp_round
+    get_new_batch_prefill = Scheduler.get_new_batch_prefill
+    _get_new_batch_prefill_raw = Scheduler._get_new_batch_prefill_raw
+    get_max_running_requests = Scheduler.get_max_running_requests
+    _on_step_launch = Scheduler._on_step_launch
+
+
+class TestPrefillAdmissionTrace(CustomTestCase):
     def scheduler(self, *requests):
-        s = Scheduler.__new__(Scheduler)
+        s = AdmissionScheduler()
         s.dp_round_trace = True
         s.disagg_prefill_transfer_queue = []
         s.request_retirer = Mock()
@@ -65,7 +80,15 @@ class TestPrefillAdmissionTrace(unittest.TestCase):
         self.assertEqual(s._dp_admission_scan_seq, 2)
 
     def test_prefetch_skip_then_pass_budget_does_not_count_unvisited_rows(self):
-        reqs = [Mock(beam_group=None, token_indices_to_pool=None) for _ in range(3)]
+        reqs = [
+            Mock(
+                beam_group=None,
+                token_indices_to_pool=None,
+                bidir_prefix_len=-1,
+                input_embeds=None,
+            )
+            for _ in range(3)
+        ]
         for req in reqs:
             req.time_stats.wait_queue_entry_time = 0.0
         s = self.scheduler(*reqs)
@@ -73,12 +96,12 @@ class TestPrefillAdmissionTrace(unittest.TestCase):
         s.get_num_allocatable_reqs = lambda *args, **kwargs: 4
         s.processed_tokens_counter = 0
         s.disagg_prefill_bootstrap_queue = None
-        s.policy = Mock(
-            _bounded_active=False,
+        s.schedule_planner = Mock(
+            bounded_lpm_active=False,
             calc_priority=lambda waiting, *args, **kwargs: list(waiting),
         )
         s.chunked_prefill_size = 2048
-        s.policy.prefill_token_budget.return_value = None
+        s.schedule_planner.chunked_req_limit.return_value = None
         s.tp_worker = Mock()
         adder = Mock(can_run_list=[], preempt_list=[])
         adder.budget_state.side_effect = (AddReqResult.CONTINUE, AddReqResult.OTHER)
@@ -98,7 +121,9 @@ class TestPrefillAdmissionTrace(unittest.TestCase):
             patch.object(
                 scheduler_module,
                 "get_schedule",
-                return_value=Mock(prefill_max_requests=None),
+                return_value=Mock(
+                    prefill_max_requests=None, max_running_requests_cap=None
+                ),
             ),
             self.assertLogs(TRACE_LOG) as records,
         ):
