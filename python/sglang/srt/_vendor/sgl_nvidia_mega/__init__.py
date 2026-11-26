@@ -148,7 +148,7 @@ package's module layout and the mailboxes it pushes into.
 """
 
 UPSTREAM_REPO = "sgl-project/sgl-nvidia-mega"
-UPSTREAM_COMMIT = "d85b5f19da9358516ab6da55d4a884d06d4925d3"
+UPSTREAM_COMMIT = "727fd0ba78494767eabcc58cbf3e150e93c0faa2"
 UPSTREAM_PACKAGE = "sgl_nvidia_mega.kimi_k31"
 # The image's installed sgl-nvidia-mega (untouched): image v2 ships 4a94929.
 IMAGE_MEGA_COMMIT = "4a94929124640780dcef06388da2e9a62bd0f2c5"
@@ -195,7 +195,7 @@ UPSTREAM_SHA256 = {
     "sgl_nvidia_mega/kimi_k31/dsa/prepared.py": "3672b9d3923e9a4bf262bf892db851ed5b269c69b9ecf308a49f618a6d414edf",
     "sgl_nvidia_mega/kimi_k31/dsa/scratch.py": "ca68a210cb33a8c0d8517aa42a92bbe6008a5f86b6389ee6e30797af71d1ef60",
     "sgl_nvidia_mega/kimi_k31/dsa/split.py": "6f1e8424729a620d790396bb42d240b3bbfb0532ead25318bd60c0d9721c0f14",
-    "sgl_nvidia_mega/kimi_k31/dsa/verify.py": "c15a3bc2ab498bf4b6677c56019b5e61591cf95f6dd3046eafe3d36fb4cd06c5",
+    "sgl_nvidia_mega/kimi_k31/dsa/verify.py": "0837adb399f9e36f31d553f7ef5e11ea7026f2e47699cb9dee809f4dd8abe386",
     "sgl_nvidia_mega/kimi_k31/dsa_binding.py": "1905cf7047947be06ccd8049507719cebc26793ffb307a6920d56a3416dc87d2",
     "sgl_nvidia_mega/kimi_k31/dsa_executor.py": "30f23442b912cc4cef94569a3ab3a6b482488b3e55d3c0afd5421bd941d90774",
     "sgl_nvidia_mega/kimi_k31/dsa_spec.py": "d94bf33b8dae9399e4197c25f81219e1a767be5e0ab7814281f614fdd1831c3d",

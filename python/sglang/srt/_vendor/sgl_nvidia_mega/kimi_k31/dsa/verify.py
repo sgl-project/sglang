@@ -241,7 +241,7 @@ class VerifySelection:
     Under DCP: the stock DCP selection, or with ``exchange`` (dsa.exchange.DcpTopKExchange) its push and
     merge kernels, which select the same set."""
 
-    def __init__(self, device, rows, split=None, *, scratch=None, exchange=None):
+    def __init__(self, device, rows, split=None, *, scratch=None, exchange=None, score=None):
         self.rows = rows
         self.selected = row_buffer(
             scratch, "selection.selected", rows, (2048,), torch.int32, device
@@ -253,14 +253,8 @@ class VerifySelection:
             exchange if exchange is not None and exchange.usable(rows) else None
         )
         self.exchange_out = None
-        # The MK index score (sm103/dsa/index_score) in place of DeepGEMM's paged MQA logits, or None.
-        self.score = None
-        from ..verify_binding import INDEX_SCORE, INDEX_SCORE_ROWS
-
-        if INDEX_SCORE and rows <= INDEX_SCORE_ROWS:
-            from ..sm103.dsa.index_score import IndexerScore
-
-            self.score = IndexerScore(device)
+        # The MK index score (sm103/dsa/index_score.IndexerScore) in place of DeepGEMM's paged MQA logits, or None.
+        self.score = score
         if self.exchange is not None:
             # (widened slots, local rows, counts): the merge's outputs, reused by every step
             self.exchange_out = (
@@ -429,8 +423,15 @@ class PreparedSparseVerifyMla:
         self.hidden = (
             None  # the layer input; set by the index-K writer for the fused query
         )
+        from ..verify_binding import INDEX_SCORE, INDEX_SCORE_ROWS
+
+        score = None
+        if INDEX_SCORE and rows <= INDEX_SCORE_ROWS:  # opt-in (development switch)
+            from ..sm103.dsa.index_score import IndexerScore
+
+            score = IndexerScore(base.device)
         self.selection = VerifySelection(
-            base.device, rows, split=split, scratch=scratch, exchange=exchange
+            base.device, rows, split=split, scratch=scratch, exchange=exchange, score=score
         )
         self.mla = SparseMla(
             base.device, max_context, rows, heads=base.heads, scratch=scratch
