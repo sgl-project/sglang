@@ -75,21 +75,23 @@ class TestComputeHiCacheSourceBreakdown(CustomTestCase):
             SchedulerOutputStreamer,
         )
 
-        owner = SchedulerOutputStreamer.__new__(SchedulerOutputStreamer)
-        owner.enable_hicache_storage = lambda: False
+        owner = SimpleNamespace(enable_hicache_storage=lambda: False)
         req = SimpleNamespace(
             cached_tokens_device=2, cached_tokens_host=8, cached_tokens_storage=0
         )
-        details = owner.get_cached_tokens_details(req)
+        details = SchedulerOutputStreamer.get_cached_tokens_details(owner, req)
         self.assertEqual(details, {"device": 2, "host": 8})
         req.cached_tokens_host_write_back, req.cached_tokens_host_prefetch = 3, 5
-        details = owner.get_cached_tokens_details(req)
+        details = SchedulerOutputStreamer.get_cached_tokens_details(owner, req)
         encoded = cached_tokens_details_from_dict(details).model_dump()
         self.assertEqual(
             encoded, {"device": 2, "host": 8, "host_write_back": 3, "host_prefetch": 5}
         )
         req.cached_tokens_host_prefetch = 4
-        self.assertNotIn("host_prefetch", owner.get_cached_tokens_details(req))
+        self.assertNotIn(
+            "host_prefetch",
+            SchedulerOutputStreamer.get_cached_tokens_details(owner, req),
+        )
 
     def test_unknown_attribution_is_published_as_zero_zero(self):
         self.assertEqual(
