@@ -771,10 +771,13 @@ class UnifiedRadixCache(BasePrefixCache):
             step = self.tree_core.begin_insert(params)
             while True:
                 self._apply_cache_actions(step.actions)
-                if step.result is not None:
+                result = step.result
+                if result is not None:
                     # Walk actions flow through the steps; the result is action-free.
-                    assert not step.result.cache_actions
-                    return step.result
+                    assert not result.cache_actions
+                    if self.linker is not None and not result.rotation_tail_declined:
+                        self.linker.publish_inserted_kv(result.last_device_node)
+                    return result
                 step = self.tree_core.resume_insert()
         finally:
             # Drain still-pending actions so frees reach the allocator on abort.
@@ -1206,15 +1209,10 @@ class UnifiedRadixCache(BasePrefixCache):
 
         for ct in self.tree_components:
             request_cnt = request_by_type[ct]
-            # An allocation-driven FULL request names the allocator's
-            # shortfall, not what the walk must free: an allocator can hide
-            # headroom behind a clamp (a reserve it refills before raw
-            # allocation sees a page again) or page rounding, so freeing
-            # exactly the shortfall can leave its target unmet. Such a walk
-            # runs to the target; the check after every victim still stops it
-            # at the first sufficient one.
+            # FULL reserves and peer-pinned state can delay reuse after an
+            # eviction. For allocation requests, stop once the pool has room.
             to_target = (
-                ct == self.slot_id(TREE_TOKEN)
+                ct in (self.slot_id(TREE_TOKEN), self.slot_id(TREE_STATE))
                 and request_cnt > 0
                 and demand is not None
                 and ct in demand
@@ -1226,7 +1224,8 @@ class UnifiedRadixCache(BasePrefixCache):
             walk_quota = request_cnt
             if to_target:
                 walk_quota = max(
-                    request_cnt, tracker[ct] + self.tree_core.full_evictable_size()
+                    request_cnt,
+                    tracker[ct] + self.tree_core.component_evictable_size(ct),
                 )
             self._evict_device_walk(
                 ct,
@@ -4832,8 +4831,18 @@ class UnifiedRadixCache(BasePrefixCache):
             return 0
         return self.tree_core.component_evictable_size(component)
 
-    def mamba_evictable_size(self) -> int:
-        return self.tree_core.mamba_evictable_size()
+    @property
+    def has_pinned_device_slots(self) -> bool:
+        """Whether an attached external linker may pin resident device slots."""
+        return (
+            self.linker is not None and self.linker.cache_linker.publishes_inserted_kv
+        )
+
+    def mamba_evictable_size(self, include_pinned: bool = True) -> int:
+        evictable = self.tree_core.mamba_evictable_size()
+        if not include_pinned and self.linker is not None:
+            evictable -= self.linker.cache_linker.pinned_slots(PoolName.MAMBA)
+        return max(0, evictable)
 
     def window_protected_size(self, sub_pool: str) -> int:
         try:

@@ -28,10 +28,12 @@ from __future__ import annotations
 import logging
 import time
 from abc import ABC, abstractmethod
+from collections import deque
 from collections.abc import Callable, Sequence
 from concurrent.futures import Future
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
+from itertools import islice
 from typing import TYPE_CHECKING, NamedTuple, Optional
 
 import torch
@@ -43,6 +45,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     MatchResult,
 )
 from sglang.srt.mem_cache.hicache_storage import (
+    PoolHitPolicy,
     PoolName,
     PoolTransfer,
 )
@@ -64,6 +67,10 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 device_module = get_device_module()
+
+# Legal terminal pages for a single source, or (covered, terminal) rows per source.
+PrefetchLookupResult = list[int] | tuple[list[int], ...]
+PrefetchSubmitFn = Callable[[list[PoolTransfer]], Future[bool] | None]
 
 # The token and state components the linker stores, besides the tree's window
 # slots (which it finds by family, whatever ids the tree gives them).
@@ -167,6 +174,16 @@ class TransferReady(NamedTuple):
             stream.wait_event(event)
 
 
+class LookupCoverage(NamedTuple):
+    """1-based page availability for tiered or mixed-source prefetch."""
+
+    # Pages where every ALL_PAGES pool (e.g. Full KV, indexer) exists in this tier.
+    available_pages: list[int]
+    # Subset of available_pages where every TRAILING_PAGES pool (e.g. Mamba, SWA)
+    # also ends cleanly, so a restore may legally stop at that page.
+    valid_end_pages: list[int]
+
+
 class UnifiedCacheLinker(ABC):
     """External KV store reached directly from the device pools.
 
@@ -180,7 +197,10 @@ class UnifiedCacheLinker(ABC):
     layer_done_counter: object
     pools: dict[PoolName, object]
     load_mode = "layer_wise"
+    supported_load_modes: tuple[str, ...] = ("layer_wise", "prefetch")
     prefetch_policy = "timeout"
+    publishes_inserted_kv = False
+    supports_peer_hint = False
     # None when the current stream is the only one using the pages.
     forward_stream: Optional[torch.cuda.Stream] = None
 
@@ -203,9 +223,31 @@ class UnifiedCacheLinker(ABC):
         """Read all layers; the future completes after all device writes stop."""
         return None
 
+    def pinned_slots(self, pool: PoolName) -> int:
+        """Number of source slots currently protected by external readers."""
+        return 0
+
+    def select_prefetch_path(
+        self,
+        result: PrefetchLookupResult,
+        num_pages: int,
+        prefetch_size: Callable[[PoolName], int],
+        reduce: Callable,
+    ) -> tuple[int, PrefetchSubmitFn] | None:
+        """Choose a restorable prefix and submitter across TP ranks before allocation.
+
+        Return ``None`` to use the standard single-source path, or ``(pages, submit)``
+        where ``pages == 0`` skips prefetch.
+        """
+        return None
+
+    def publish_inserted_kv(self, transfers: list[PoolTransfer]) -> Future[None] | None:
+        """Publish tree-owned GPU rows for peer sharing."""
+        return None
+
     def submit_lookup(
         self, rid: str, transfers: list[PoolTransfer]
-    ) -> Future[list[int]] | None:
+    ) -> Future[PrefetchLookupResult] | None:
         """Submit a non-blocking lookup."""
         logger.warning_once(
             "External linker %s.%s is using the default submit_lookup() "
@@ -231,6 +273,30 @@ class UnifiedCacheLinker(ABC):
 
         Local to this rank; the tree intersects the sets across ranks.
         """
+
+    def lookup_coverage(
+        self,
+        transfers: list[PoolTransfer],
+        hashes: list[str],
+        rid: str = "",
+    ) -> LookupCoverage:
+        """Report per-page availability and legal stop boundaries for mixed prefetch.
+
+        Unlike :meth:`lookup`, which stops at the first missing page from page 1,
+        backends with per-page existence checks (e.g. Mooncake) override this so a
+        tiered linker can fill a prefix from a faster tier (e.g. peer L1) and
+        stitch a contiguous suffix from this tier even when page 1 is missing here.
+
+        The default implementation falls back to :meth:`lookup` (contiguous prefix
+        from page 1 only).
+        """
+        limit = len(hashes)
+        valid_ends = sorted(
+            {page for page in self.lookup(rid, transfers) if 0 < page <= limit}
+        )
+        if not valid_ends:
+            return LookupCoverage([], [])
+        return LookupCoverage(list(range(1, valid_ends[-1] + 1)), valid_ends)
 
     @abstractmethod
     def load(self, rid: str, transfers: list[PoolTransfer]) -> bool:
@@ -298,7 +364,7 @@ class _ExternalCachePrefetch:
     device_hit_len: int
     anchor_node_id: NodeId
     anchor_lock: DecLockRefParams
-    lookup_future: Future[list[int]] | None
+    lookup_future: Future[PrefetchLookupResult] | None
     component_transfers: list[tuple[TreeComponent, PoolTransfer]]
     load_future: Future[bool] | None = None
     timeout_s: float = 0.0
@@ -339,6 +405,11 @@ class UnifiedCacheLinkerWrapper:
         self.cache = cache
         self.cache_linker = cache_linker
         self.load_mode = cache_linker.load_mode
+        if self.load_mode not in cache_linker.supported_load_modes:
+            raise ValueError(
+                f"{type(cache_linker).__name__} does not support load_mode={self.load_mode!r}; "
+                f"supported: {cache_linker.supported_load_modes}."
+            )
         if self.load_mode == "prefetch" and cache.pp_size > 1:
             raise ValueError("External linker prefetch currently requires PP=1.")
         self._windows = tuple(cache.components[slot] for slot in windows)
@@ -364,6 +435,9 @@ class UnifiedCacheLinkerWrapper:
         self.inflight_load_index = -1
         # Offloads in flight, each holding a lock on its node until it lands.
         self.pending_offloads: list[_PendingOffload] = []
+        self.pending_publications: deque[
+            tuple[NodeId, DecLockRefParams, Future | None]
+        ] = deque()
         # Page-aligned radix-key prefix excluded from offload during an insert.
         self.offload_skip_prefix_len = 0
 
@@ -475,7 +549,16 @@ class UnifiedCacheLinkerWrapper:
         anchor_node_id = req.last_node
         anchor_lock = self.cache.inc_lock_ref(anchor_node_id).to_dec_params()
         try:
-            lookup_future = self.cache_linker.submit_lookup(req.rid, lookups)
+            params = getattr(req, "sampling_params", None)
+            peer_hint = (getattr(params, "custom_params", None) or {}).get(
+                "supernode_peer"
+            )
+            if self.cache_linker.supports_peer_hint and isinstance(peer_hint, str):
+                lookup_future = self.cache_linker.submit_lookup(
+                    req.rid, lookups, peer_hint=peer_hint
+                )
+            else:
+                lookup_future = self.cache_linker.submit_lookup(req.rid, lookups)
         except Exception:
             logger.warning(
                 "External linker prefetch lookup submission failed", exc_info=True
@@ -551,34 +634,29 @@ class UnifiedCacheLinkerWrapper:
         )
 
     def check_prefetch_events(self) -> None:
-        if not self.prefetches:
+        has_publications = bool(self.pending_publications)
+        lookup_pending = []
+        load_pending = []
+        for request, state in self.prefetches.items():
+            if state.lookup_future is not None:
+                lookup_pending.append((request, state))
+            else:
+                load_pending.append((request, state))
+        if not has_publications and not lookup_pending and not load_pending:
             return
-        lookup_pending = [
-            (request, state)
-            for request, state in self.prefetches.items()
-            if state.lookup_future is not None
-        ]
-        if lookup_pending:
-            ready = torch.tensor(
-                [state.lookup_future.done() for _, state in lookup_pending],
-                dtype=torch.int,
-            )
-            self.cache._all_reduce_attn_groups(ready, torch.distributed.ReduceOp.MIN)
-            for (request, _), done in zip(lookup_pending, ready.tolist()):
-                if done:
-                    self._finish_prefetch_lookup(request)
 
-        if not self.prefetches:
-            return
-        pending = [
-            (request, state)
-            for request, state in self.prefetches.items()
-            if state.lookup_future is None
-        ]
-        if not pending:
-            return
-        progress = []
-        for _, state in pending:
+        # Pack publication, lookup, and load readiness into one MIN all-reduce.
+        packed: list[int] = []
+        if has_publications:
+            completed = 0
+            for _, _, future in self.pending_publications:
+                if future is not None and not future.done():
+                    break
+                completed += 1
+            packed.append(completed)
+        for _, state in lookup_pending:
+            packed.append(int(state.lookup_future.done()))
+        for _, state in load_pending:
             future = state.load_future
             done = future is None or future.done()
             landed = False
@@ -587,14 +665,30 @@ class UnifiedCacheLinkerWrapper:
                     landed = future.result() is True
             except Exception:
                 logger.warning("External linker prefetch failed", exc_info=True)
-            progress.append([done, landed and not state.discard])
+            packed.extend((int(done), int(landed and not state.discard)))
+
         # Keep the same operation order on every rank, including discarded
         # reads. Local cancellation must not change collective participation.
-        verdicts = torch.tensor(progress, dtype=torch.int)
-        self.cache._all_reduce_attn_groups(verdicts, torch.distributed.ReduceOp.MIN)
-        for (request, _), (done, landed) in zip(pending, verdicts.tolist()):
+        synced = torch.tensor(packed, dtype=torch.int, device="cpu")
+        self.cache._all_reduce_attn_groups(synced, torch.distributed.ReduceOp.MIN)
+
+        values = iter(synced.tolist())
+        pub_done = next(values) if has_publications else 0
+        lookup_ready = list(islice(values, len(lookup_pending)))
+        load_verdicts = list(zip(values, values, strict=True))
+
+        # Finish publications and completed loads before starting new ones so
+        # unlocked/published slots are available to lookups entering allocation.
+        if has_publications:
+            self._finish_publications(pub_done)
+        for (request, _), (done, landed) in zip(
+            load_pending, load_verdicts, strict=True
+        ):
             if done:
                 self._finish_prefetch(request, publish=bool(landed))
+        for (request, _), done in zip(lookup_pending, lookup_ready, strict=True):
+            if done:
+                self._finish_prefetch_lookup(request)
 
     def _finish_prefetch_lookup(self, request: CacheRequestHandle) -> None:
         state = self.prefetches.get(request)
@@ -612,9 +706,21 @@ class UnifiedCacheLinkerWrapper:
         if state.discard:
             restorable = []
 
-        pages = self._sync_restorable_prefix(
-            restorable, num_pages=len(state.hashes), device_hit_pages=0
+        num_pages = len(state.hashes)
+        plan = self.cache_linker.select_prefetch_path(
+            restorable,
+            num_pages,
+            self.prefetch_size,
+            self.cache._all_reduce_attn_groups,
         )
+        if plan is None:
+            assert isinstance(restorable, list)
+            pages = self._sync_restorable_prefix(
+                restorable, num_pages=num_pages, device_hit_pages=0
+            )
+            submit = self.cache_linker.prefetch
+        else:
+            pages, submit = plan
         self._record_lookup(
             len(state.hashes) * self.cache.page_size,
             pages * self.cache.page_size,
@@ -635,18 +741,27 @@ class UnifiedCacheLinkerWrapper:
                     break
                 state.component_transfers.append((component, transfer))
             if len(state.component_transfers) == len(self._components):
-                state.load_future = self.cache_linker.prefetch(
+                state.load_future = submit(
                     [transfer for _, transfer in state.component_transfers]
                 )
         except Exception:
             logger.warning("External linker prefetch submission failed", exc_info=True)
             if self.metrics is not None:
                 self.metrics.increment_linker_failures("load")
-        accepted = torch.tensor([state.load_future is not None], dtype=torch.int)
+        accepted = torch.tensor(
+            [
+                state.load_future is not None,
+                state.load_future is None or state.load_future.done(),
+            ],
+            dtype=torch.int,
+        )
         self.cache._all_reduce_attn_groups(accepted, torch.distributed.ReduceOp.MIN)
-        if not accepted.item():
+        all_accepted, all_done = accepted.tolist()
+        if not all_accepted:
             state.stop_reason = "rejected"
             self._cancel_prefetch(request)
+            if all_done:
+                self._finish_prefetch(request, publish=False)
 
     def _finish_prefetch(self, request: CacheRequestHandle, *, publish: bool) -> None:
         state = self.prefetches.pop(request, None)
@@ -865,6 +980,67 @@ class UnifiedCacheLinkerWrapper:
 
     # ---- offload: device -> remote, driven by the write-through chain ----
 
+    def publish_inserted_kv(self, node_id: NodeId | None) -> None:
+        if not self.cache_linker.publishes_inserted_kv or node_id is None:
+            return
+        transfers = self._build_publish_transfers(node_id)
+        if not transfers:
+            return
+        lock = self.cache.inc_lock_ref(node_id).to_dec_params()
+        try:
+            future = self.cache_linker.publish_inserted_kv(transfers)
+        except BaseException:
+            self.cache.dec_lock_ref(node_id, lock)
+            raise
+        # Keep FIFO alignment across ranks even when a local publication is a no-op.
+        self.pending_publications.append((node_id, lock, future))
+
+    def _finish_publications(self, count: int) -> None:
+        for _ in range(count):
+            node_id, lock, _ = self.pending_publications.popleft()
+            self.cache.dec_lock_ref(node_id, lock)
+
+    def _build_publish_transfers(self, node_id: NodeId) -> list[PoolTransfer]:
+        """Build transfers for publishing a node's resident device slots.
+
+        Used only by linkers with ``publishes_inserted_kv`` (e.g. peer-to-peer
+        device sharing).
+        """
+        tree = self.cache.tree_core
+        hashes = tree.get_hash_values(node_id)
+        if not hashes:
+            return []
+        page = self.cache.page_size
+        transfers: list[PoolTransfer] = []
+        for component in self._components:
+            ct = component.component_type
+            value = tree.get_component_device_value(node_id, ct)
+            if value is None:
+                continue
+
+            hit_policy = PoolHitPolicy.TRAILING_PAGES
+            if ct == ComponentType.FULL:
+                name, indices, keys = PoolName.KV, value.to(torch.int64), list(hashes)
+                hit_policy = PoolHitPolicy.ALL_PAGES
+            elif ct == ComponentType.MAMBA:
+                name, indices, keys = PoolName.MAMBA, value, [hashes[-1]]
+            elif component in self._windows and (num_pages := len(value) // page) > 0:
+                name = component.pool_name
+                indices = value[-num_pages * page :].to(torch.int64)
+                keys = list(hashes[-num_pages:])
+            else:
+                continue
+
+            transfers.append(
+                PoolTransfer(
+                    name=name,
+                    device_indices=indices,
+                    keys=keys,
+                    hit_policy=hit_policy,
+                )
+            )
+        return transfers
+
     def offload_nodes(self, node_ids: Sequence[NodeId]) -> None:
         """Persist a write-through chain, skipping nodes already in the store."""
         for node_id in node_ids:
@@ -1051,6 +1227,7 @@ class UnifiedCacheLinkerWrapper:
         self.inflight_load_rids.clear()
         self.private_load_indices.clear()
         self.inflight_load_index = -1
+        self._finish_publications(len(self.pending_publications))
         for pending in self.pending_offloads:
             self.cache.tree_core.finish_external_linker_offload(
                 pending.publish_node_ids, pending.lock_node_id, False

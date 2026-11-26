@@ -2075,6 +2075,9 @@ class PrefillAdder:
             ):
                 return AddReqResult.OTHER
 
+            if not self.memory_budget.prepare_state_slots(state_slots):
+                return AddReqResult.NO_TOKEN
+
             # Reserve sharded scratch before any load-back is queued: a load
             # must be consumed by this batch, whose prefix gather waits on it.
             if self.kv_shard_scratch_spec is not None:
