@@ -340,5 +340,90 @@ class TestResolveNextnMxfp4QuantConfig(CustomTestCase):
                 self.assertTrue(resolved.is_checkpoint_mxfp4_serialized)
 
 
+class TestResolveNextnMxfp4QuantConfigBase(CustomTestCase):
+    """Direct coverage for the base NextN class added by this PR.
+
+    The GLM-subclass suite above drives _resolve_nextn_quant_config through
+    the subclass override only; the DeepseekV3ForCausalLMNextN mxfp4 branch
+    (layer-prefix derivation, special-name escape from the decoder block,
+    caller isolation, non-mxfp4 pass-through) had no direct case.
+    """
+
+    def _base(self):
+        from sglang.srt.models.deepseek_nextn import DeepseekV3ForCausalLMNextN
+
+        return DeepseekV3ForCausalLMNextN
+
+    def _config(self, layer):
+        from sglang.srt.layers.quantization.mxfp4 import Mxfp4Config
+
+        return Mxfp4Config(
+            is_checkpoint_mxfp4_serialized=True,
+            fp8_channelwise_layers=[
+                f"model.layers.{layer}.mlp.shared_experts.gate_proj",
+                f"model.layers.{layer}.self_attn.q_a_proj",
+            ],
+            ignored_layers=[
+                f"model.layers.{layer}.eh_proj",
+                f"model.layers.{layer}.shared_head.norm",
+                f"model.layers.{layer}.mlp.gate",
+            ],
+            packed_modules_mapping=self._base().packed_modules_mapping,
+        )
+
+    def _resolve(self, cfg, layers):
+        model = self._base().__new__(self._base())
+        return model._resolve_nextn_quant_config(
+            SimpleNamespace(num_hidden_layers=layers), cfg
+        )
+
+    def test_standalone_draft_maps_layer0_under_decoder(self):
+        resolved = self._resolve(self._config(0), 1)
+        self.assertEqual(
+            resolved.fp8_channelwise_layers,
+            [
+                "model.decoder.mlp.shared_experts.gate_proj",
+                "model.decoder.self_attn.q_a_proj",
+            ],
+        )
+        # eh_proj/shared_head.norm live outside the decoder block in the
+        # loader; mlp.gate keeps the decoder prefix.
+        self.assertEqual(
+            resolved.ignored_layers,
+            [
+                "model.eh_proj",
+                "model.shared_head.norm",
+                "model.decoder.mlp.gate",
+            ],
+        )
+
+    def test_embedded_draft_maps_the_target_next_layer_id(self):
+        resolved = self._resolve(self._config(61), 61)
+        self.assertIn(
+            "model.decoder.mlp.shared_experts.gate_proj",
+            resolved.fp8_channelwise_layers,
+        )
+        self.assertIn("model.eh_proj", resolved.ignored_layers)
+        self.assertNotIn(
+            "model.layers.61.mlp.shared_experts.gate_proj",
+            resolved.fp8_channelwise_layers,
+        )
+
+    def test_target_quant_config_is_not_mutated(self):
+        cfg = self._config(61)
+        before = deepcopy(vars(cfg))
+        self._resolve(cfg, 61)
+        self.assertEqual(vars(cfg), before)
+
+    def test_non_mxfp4_configs_pass_through_untouched(self):
+        class _Other:
+            def get_name(self):
+                return "gptq"
+
+        marker = _Other()
+        self.assertIs(self._resolve(marker, 61), marker)
+        self.assertIsNone(self._resolve(None, 61))
+
+
 if __name__ == "__main__":
     unittest.main()
