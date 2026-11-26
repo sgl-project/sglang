@@ -106,7 +106,11 @@ class AFDFFNExecutor:
             from sglang.srt.afd.balance import AFDBalanceStats
 
             self._balance_stats = AFDBalanceStats(
-                "F", self._device, self._decode_num_microbatches, len(self._layers)
+                "F",
+                self._device,
+                self._decode_num_microbatches,
+                len(self._layers),
+                rank=self._comm.config.global_rank,
             )
         self._cohort_graph_child_plans: frozenset[tuple[int, ...]] = frozenset()
         self._max_scattered_source_count = 0
@@ -685,8 +689,6 @@ class AFDFFNExecutor:
                 compute_capacity,
                 stage_inputs=not direct_nccl_io,
             )
-            if self._balance_stats is not None:
-                self._balance_stats.mark(layer_index, 0, 2)
             if self._decode_transport is not None:
                 if source_count == 1:
                     peer_global_rank, capacity, _ = source_segments[0]
@@ -799,13 +801,16 @@ class AFDFFNExecutor:
         return helper
 
     def run_step(self, msg: AFDSyncMsg) -> None:
-        self._run_step(msg)
-        if (
+        measure = (
             self._balance_stats is not None
             and is_afd_fixed_shape_mode(ForwardMode(msg.forward_mode))
             and sum(msg.tokens_per_rank) > 0
-        ):
-            self._balance_stats.collect(
+        )
+        if measure:
+            self._balance_stats.begin_forward()
+        self._run_step(msg)
+        if measure:
+            self._balance_stats.end_forward(
                 ForwardMode(msg.forward_mode).name,
                 sum(msg.tokens_per_rank),
                 len(msg.effective_child_wire_capacities),
@@ -1086,8 +1091,6 @@ class AFDFFNExecutor:
                     layer_index,
                     dispatch_output,
                 )
-                if self._balance_stats is not None:
-                    self._balance_stats.mark(layer_index, child_index, 2)
                 layer_combines.append(
                     self._direct_deepep_lanes[child_index].combine(
                         expert_output,
@@ -1153,12 +1156,12 @@ class AFDFFNExecutor:
                     device=self._device,
                 )
 
-            if self._balance_stats is not None:
+            if fixed_shape and self._balance_stats is not None:
                 self._balance_stats.mark(layer_index, 0, 0)
             self._recv_source_inputs(
                 source_segments, hidden_states, topk_ids, topk_weights
             )
-            if self._balance_stats is not None:
+            if fixed_shape and self._balance_stats is not None:
                 self._balance_stats.mark(layer_index, 0, 1)
 
             output = self._compute.run(
@@ -1169,8 +1172,6 @@ class AFDFFNExecutor:
                 router_logits,
                 allow_graph=allow_compute_graph,
             )
-            if self._balance_stats is not None:
-                self._balance_stats.mark(layer_index, 0, 2)
             if work is not None and not self._scattered:
                 work.output.copy_(output)
                 output = work.output
@@ -1316,8 +1317,6 @@ class AFDFFNExecutor:
                         defer_output_scaling=True,
                         stage_inputs=not direct_input,
                     )
-                if self._balance_stats is not None:
-                    self._balance_stats.mark(layer_index, child_index, 2)
                 self._response_ready[child.slot_id].record(compute_stream)
                 # Keep allocator-owned compute output alive until response
                 # staging on the response stream has consumed it.
@@ -1460,8 +1459,6 @@ class AFDFFNExecutor:
                 allow_graph=self._decode_step_graph is None,
             )
 
-            if self._balance_stats is not None:
-                self._balance_stats.mark(layer_index, 0, 2)
             if len(source_segments) == 1:
                 peer_global_rank, capacity, _ = source_segments[0]
                 assert work is not None

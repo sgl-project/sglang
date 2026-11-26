@@ -1798,10 +1798,6 @@ class ModelRunner:
                     split_forward_count,
                 )
         output.expert_distribution_metrics = recorder_outputs.get("metrics")
-        if envs.SGLANG_LOG_AFD_BALANCE.get() and not self.is_draft_worker:
-            from sglang.srt.afd.balance import collect_attn_balance
-
-            collect_attn_balance(forward_batch)
 
         no_copy_to_cpu = not get_schedule().disable_overlap_schedule
         if (
@@ -1916,6 +1912,12 @@ class ModelRunner:
             if self.afd_control_callback is not None:
                 can_run_graph = self.afd_control_callback(can_run_graph)
 
+            balance_stats = None
+            if envs.SGLANG_LOG_AFD_BALANCE.get() and not self.is_draft_worker:
+                from sglang.srt.afd.balance import begin_attn_balance, end_attn_balance
+
+                balance_stats = begin_attn_balance(forward_batch)
+
             if (
                 forward_batch.forward_mode.is_decode()
                 and self.hisparse_coordinator is not None
@@ -1930,6 +1932,8 @@ class ModelRunner:
                     forward_batch,
                     pp_proxy_tensors=pp_proxy_tensors,
                 )
+                if balance_stats is not None:
+                    end_attn_balance(balance_stats, forward_batch)
                 return ModelRunnerOutput(logits_output=ret, can_run_graph=can_run_graph)
 
             # DP / MLP-sync padding + attn-tp normalization. Only the decode
@@ -1992,6 +1996,8 @@ class ModelRunner:
             ):
                 forward_batch.post_forward_mlp_sync_batch(ret)
 
+            if balance_stats is not None:
+                end_attn_balance(balance_stats, forward_batch)
             return ModelRunnerOutput(logits_output=ret, can_run_graph=can_run_graph)
 
     def _preprocess_logits(

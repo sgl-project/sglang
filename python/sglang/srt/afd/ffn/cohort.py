@@ -12,8 +12,10 @@ import torch
 from sglang.srt.afd.afd_sync import AFDSyncMsg
 from sglang.srt.afd.ffn.executor import AFDFFNExecutor, _PreparedDecodeChild
 from sglang.srt.distributed.parallel_state import graph_capture
+from sglang.srt.environ import envs
 from sglang.srt.layers.compute_sm import compute_sm_budget
 from sglang.srt.layers.dp_attention import set_is_extend_in_batch
+from sglang.srt.model_executor.forward_batch_info import ForwardMode
 from sglang.srt.model_executor.runner.base_cuda_graph_runner import freeze_gc
 from sglang.srt.model_executor.runner_backend.full_cuda_graph_backend import (
     FullCudaGraphBackend,
@@ -53,6 +55,18 @@ class AFDFFNCohortExecutor:
                 self._compute._deepep_dispatch_limit,
             )
         first = self._executors[0]
+        self._balance_stats = None
+        if envs.SGLANG_LOG_AFD_BALANCE.get():
+            from sglang.srt.afd.balance import AFDBalanceStats
+
+            self._balance_stats = AFDBalanceStats(
+                "F",
+                first._device,
+                max(executor._decode_num_microbatches for executor in self._executors),
+                len(self._compute.layers),
+                rank=first._comm.config.global_rank,
+                scope="cohort_forward",
+            )
         self._nccl_overlap_depth = max(
             (
                 executor._decode_num_microbatches
@@ -267,6 +281,23 @@ class AFDFFNCohortExecutor:
         )
 
     def run_step(
+        self,
+        members: Sequence[tuple[int, AFDSyncMsg]],
+    ) -> str:
+        stats = self._balance_stats
+        if stats is not None:
+            stats.begin_forward()
+        result = self._run_step(members)
+        if stats is not None:
+            first_msg = members[0][1]
+            stats.end_forward(
+                ForwardMode(first_msg.forward_mode).name,
+                sum(sum(msg.tokens_per_rank) for _, msg in members),
+                len(first_msg.effective_child_wire_capacities),
+            )
+        return result
+
+    def _run_step(
         self,
         members: Sequence[tuple[int, AFDSyncMsg]],
     ) -> str:
@@ -529,7 +560,11 @@ class AFDFFNCohortExecutor:
             for child_index, prepared in enumerate(prepared_by_child):
                 buffers = self._buffer_slots[child_index][schema]
                 num_tokens = total_tokens[child_index]
+                if self._balance_stats is not None:
+                    self._balance_stats.mark(layer_index, child_index, 0)
                 compute_stream.wait_event(self._request_ready[child_index])
+                if self._balance_stats is not None:
+                    self._balance_stats.mark(layer_index, child_index, 1)
                 output = self._run_prepared_child_compute(
                     layer_index,
                     buffers,
@@ -580,12 +615,16 @@ class AFDFFNCohortExecutor:
                 buffers = self._buffers[
                     (layer.hidden_size, layer.top_k, layer.num_experts)
                 ]
+                if self._balance_stats is not None:
+                    self._balance_stats.mark(layer_index, child_index, 0)
                 num_tokens = self._recv_prepared_child(
                     layer.layer_id,
                     prepared,
                     buffers,
                     capture_transport=capture_transport,
                 )
+                if self._balance_stats is not None:
+                    self._balance_stats.mark(layer_index, child_index, 1)
 
                 integrated_compute_capacity = (
                     None

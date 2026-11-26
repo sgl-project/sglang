@@ -79,12 +79,72 @@ register_cpu_ci(est_time=30, suite="base-a-test-cpu")
 
 
 class TestAFDBalanceSummary(CustomTestCase):
-    def test_wavefront_wait_excludes_other_child_work(self):
+    def test_all_layers_use_the_whole_forward_window(self):
         from sglang.srt.afd.balance import summarize_waits
 
-        # A's cycle starts at the previous layer's last child, not its first.
-        self.assertEqual(summarize_waits([[0, 15, 18], [10, 25, 30]], "A"), (8, 20))
-        self.assertEqual(summarize_waits([[0, 4, 10], [12, 14, 20]], "F"), (6, 20))
+        # Different layers and interleaved lanes contribute to one serial stream.
+        rows = [[[10, 15], [40, 70]], [[20, 22], [80, 84]]]
+        self.assertEqual(summarize_waits(rows, 1, 101), (41, 100))
+
+    def test_incomplete_or_overlapping_coverage_is_rejected(self):
+        from sglang.srt.afd.balance import summarize_waits
+
+        for rows in ([[[0, 0], [40, 70]]], [[[10, 50], [40, 70]]]):
+            with self.subTest(rows=rows), self.assertRaises(AssertionError):
+                summarize_waits(rows, 1, 101)
+
+    def test_sparse_boundaries_preserve_gap_and_pending_snapshot(self):
+        from sglang.srt.afd.balance import AFDBalanceStats
+
+        clock = 0
+        boundaries = []
+
+        def record(output, index, *, start_window=False):
+            if start_window:
+                output[index + 2] = clock - output[index + 1]
+            output.view(-1)[index] = clock
+            if index >= 2:
+                boundaries.append((index, clock))
+
+        event = Mock()
+        with (
+            patch("sglang.srt.afd.balance.torch.cuda.Event", return_value=event),
+            patch(
+                "sglang.srt.afd.balance.torch.empty_like",
+                return_value=torch.empty(5, dtype=torch.int64),
+            ),
+            patch("sglang.srt.afd.balance.record_timestamp", side_effect=record),
+        ):
+            stats = AFDBalanceStats("A", "cpu", 1, 1, rank=0)
+            stats._log_interval = float("inf")
+            for step in range(1, 98):
+                # Keep sample 32 pending through step 64 while device rows change.
+                event.query.return_value = step >= 65
+                clock = step * 1000
+                stats.begin_forward()
+                clock += 10
+                stats.mark(0, 0, 0)
+                clock += 30
+                stats.mark(0, 0, 1)
+                clock += 60
+                mode, tokens = ("DECODE", 16) if step <= 64 else ("TARGET_VERIFY", 48)
+                stats.end_forward(mode, tokens, 1)
+
+        self.assertEqual(stats._totals[("DECODE", 1)], [1, 30, 100, 900, 16])
+        self.assertEqual(stats._totals[("TARGET_VERIFY", 1)], [1, 30, 100, 900, 48])
+        self.assertIsNone(stats._pending)
+        self.assertEqual(
+            boundaries,
+            [
+                (3, 31100),
+                (2, 32000),
+                (3, 32100),
+                (3, 63100),
+                (3, 95100),
+                (2, 96000),
+                (3, 96100),
+            ],
+        )
 
 
 class TestAFDDPMetadata(unittest.TestCase):
@@ -1129,8 +1189,8 @@ class TestAFDFFNExecutor(unittest.TestCase):
             return result
 
         stats = AFDBalanceStats.__new__(AFDBalanceStats)
-        stats.layer = 0
-        stats.timestamps = torch.zeros((1, 3), dtype=torch.int64)
+        stats._num_layers = 1
+        stats.timestamps = torch.zeros((1, 1, 2), dtype=torch.int64)
         dispatch_output = SimpleNamespace(wait=lambda: None)
         combine_output = SimpleNamespace(wait=lambda: None)
         executor = AFDFFNExecutor.__new__(AFDFFNExecutor)
@@ -1159,7 +1219,9 @@ class TestAFDFFNExecutor(unittest.TestCase):
             ),
         ):
             executor._run_direct_deepep_step_impl((4,), do_cpu_sync=False)
-        self.assertEqual(summarize_waits(stats.timestamps.tolist(), "F"), (100, 120))
+        self.assertEqual(
+            summarize_waits(stats.timestamps.tolist(), 1000, clock), (100, 130)
+        )
 
     def test_direct_pipeline_follows_child_lane_order(self):
         layers = [
