@@ -12,7 +12,7 @@ from sglang.kernels.ops.sampling import argmax as sampling_argmax
 from sglang.kernels.ops.speculative.dflash import (
     compute_dflash_correct_drafts_and_bonus,
 )
-from sglang.kernels.ops.speculative.dspark.dispatch import inputs_on_triton_device
+from sglang.kernels.ops.speculative.dispatch import inputs_on_triton_device
 from sglang.srt.environ import envs
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
 from sglang.srt.speculative.dflash_utils import (

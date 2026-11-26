@@ -13,7 +13,7 @@ from sglang.kernels.ops.gemm import (
     low_latency_mxfp8_supported,
 )
 from sglang.kernels.ops.quantization.mxfp8_input import Mxfp8SwizzledInput
-from sglang.kernels.ops.speculative.dspark.dispatch import inputs_on_triton_device
+from sglang.kernels.ops.speculative.dispatch import inputs_on_triton_device
 from sglang.srt.utils import is_npu
 
 _is_npu = is_npu()
