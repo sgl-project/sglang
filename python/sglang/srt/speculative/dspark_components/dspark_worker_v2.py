@@ -1495,7 +1495,11 @@ class DSparkWorkerV2(BaseSpecWorker):
             else None
         )
         if in_graph is not None:
-            return in_graph
+            # A view of block_accept_lens_buf would be overwritten by the next
+            # graph replay before the delayed D2H copy reads it; hand out a copy.
+            # Do not clone inside read_block_accept_lens: it is also the out=
+            # target of the in-graph writers.
+            return in_graph.clone()
         # Both truncations added back: the cutoff's cap_trim_lens, and the
         # first-row-only cut, which shortens accept_lens but not num_correct_drafts.
         return accept.num_correct_drafts + 1 + accept.cap_trim_lens
