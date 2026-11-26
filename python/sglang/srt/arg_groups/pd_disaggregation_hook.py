@@ -270,12 +270,12 @@ def _validate_deferred_allocation(server_args: ServerArgs) -> None:
     if (
         cfg.disaggregation_mode == "prefill"
         and cfg.enable_hierarchical_cache
-        and (
-            cfg.hicache_storage_backend is not None
-            or cfg.hicache_write_policy != "write_back"
+        and not (
+            cfg.hicache_write_policy == "write_back"
+            and cfg.hicache_host_memory_mode == "cache"
         )
     ):
-        unsupported.append("prefill HiCache other than L2 write_back")
+        unsupported.append("prefill HiCache other than cache-mode write_back")
     if envs.SGLANG_DISAGG_STAGING_BUFFER.get():
         unsupported.append("staging buffers")
     if envs.SGLANG_RUST_SERVER.get():
