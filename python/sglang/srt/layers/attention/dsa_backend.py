@@ -154,6 +154,9 @@ _IS_GFX95 = is_gfx95_supported()
 if _IS_GFX95:
     from sglang.srt.layers.attention.dsa import dsa_backend_hip
 
+if is_xpu():
+    from sglang.srt.layers.attention.dsa import dsa_backend_xpu
+
 if TYPE_CHECKING:
     from flash_mla.flash_mla_interface import FlashMLASchedMeta
 
@@ -1142,6 +1145,8 @@ class DeepseekSparseAttnBackend(
 
         if _is_xpu:
             self.device_capability = (0, 0)
+            # Per-batch, set by set_dsa_prefill_impl before any forward.
+            self.xpu_dense_prefill_eligible = True
         else:
             self.device_capability = torch.cuda.get_device_capability()
         self.device_sm_major = self.device_capability[0]
@@ -3027,6 +3032,8 @@ class DeepseekSparseAttnBackend(
                 "(DLLM_EXTEND under --dllm-algorithm)."
             )
 
+        # RAGGED leaves it unset: those impls consume topk_indices instead.
+        page_table_1 = None
         if self.use_fused_topk and not dcp_gathered:
             if topk_indices is not None:
                 topk_indices = self._pad_topk_indices(topk_indices, q_nope.shape[0])
@@ -3312,24 +3319,16 @@ class DeepseekSparseAttnBackend(
                 layer=layer,
             )
         elif dsa_impl == "intel_xpu":
-            if self.hisparse_coordinator is not None:
-                if q_all is None:
-                    q_all = concat_mla_absorb_q_general(q_nope, q_rope)
-                return self._forward_intel_xpu_sparse_prefill(
-                    q_all=q_all,
-                    kv_cache=kv_cache,
-                    page_table_1=page_table_1,
-                    sm_scale=layer.scaling,
-                    v_head_dim=layer.v_head_dim,
-                    topk_length=metadata.dsa_cache_seqlens_int32,
-                )
-            return self._forward_intel_xpu_dense_prefill(
+            return dsa_backend_xpu.forward_extend(
+                self,
+                layer=layer,
+                forward_batch=forward_batch,
+                metadata=metadata,
+                kv_cache=kv_cache,
                 q_nope=q_nope,
                 q_rope=q_rope,
-                kv_cache=kv_cache,
-                v_head_dim=layer.v_head_dim,
-                sm_scale=layer.scaling,
-                metadata=metadata,
+                q_all=q_all,
+                page_table_1=page_table_1,
             )
         else:
             raise ValueError(
@@ -3540,16 +3539,17 @@ class DeepseekSparseAttnBackend(
                 metadata=metadata,
                 bs=forward_batch.batch_size,
             )
-        elif self.dsa_decode_impl == "intel_xpu":
-            return self._forward_intel_xpu_sparse_decode(
+        elif dsa_impl == "intel_xpu":
+            return dsa_backend_xpu.forward_decode(
+                self,
+                layer=layer,
+                metadata=metadata,
+                kv_cache=kv_cache,
                 q_nope=q_nope,
                 q_rope=q_rope,
-                kv_cache=kv_cache,
+                q_all=q_all,
                 page_table_1=page_table_1,
-                sm_scale=layer.scaling,
-                v_head_dim=layer.v_head_dim,
             )
-
         else:
             assert False, f"Unsupported {dsa_impl = }"
 
@@ -4560,157 +4560,6 @@ class DeepseekSparseAttnBackend(
         )
         return out.view(rows, heads, v_head_dim), lse
 
-    def _forward_intel_xpu_sparse_decode(
-        self,
-        q_nope: torch.Tensor,
-        q_rope: torch.Tensor,
-        kv_cache: torch.Tensor,
-        page_table_1: torch.Tensor,
-        sm_scale: float,
-        v_head_dim: int,
-    ) -> torch.Tensor:
-        """Sparse decode for XPU using flash_mla_decode with gathered KV.
-
-        Gathers the sparse KV tokens selected by the indexer into a contiguous
-        buffer organized as virtual pages, then runs flash_mla_decode on it.
-        """
-        from sgl_kernel import flash_mla_decode, flash_mla_get_workspace_size
-
-        B = q_nope.shape[0]
-        TOPK = page_table_1.shape[1]
-        D_ckv = kv_cache.shape[-1]
-        GATHER_PAGE_SIZE = 16
-        assert TOPK % GATHER_PAGE_SIZE == 0, (
-            f"TOPK {TOPK} must be a multiple of GATHER_PAGE_SIZE {GATHER_PAGE_SIZE}"
-        )
-        NUM_PAGES = TOPK // GATHER_PAGE_SIZE
-
-        # Count valid tokens per batch (non -1 entries)
-        valid_counts = (page_table_1 >= 0).sum(dim=1).to(torch.int32)
-
-        # Gather KV tokens: replace -1 with 0 for safe indexing, zero-fill after
-        safe_indices = page_table_1.clamp(min=0)
-        # kv_cache is [total_tokens, D_ckv], index with flat indices
-        gathered_kv = kv_cache[safe_indices.view(-1)].view(B, TOPK, D_ckv)
-        # Zero out invalid entries
-        invalid_mask = page_table_1 < 0  # [B, TOPK]
-        gathered_kv[invalid_mask] = 0
-
-        # Reshape to pages: [B * NUM_PAGES, GATHER_PAGE_SIZE, D_ckv]
-        gathered_kv_paged = gathered_kv.view(B * NUM_PAGES, GATHER_PAGE_SIZE, D_ckv)
-
-        # Identity page table: batch i → pages [i*NUM_PAGES, ..., (i+1)*NUM_PAGES-1]
-        identity_page_table = torch.arange(
-            B * NUM_PAGES, device=q_nope.device, dtype=torch.int32
-        ).view(B, NUM_PAGES)
-
-        # Workspace
-        ws_size = flash_mla_get_workspace_size(
-            TOPK, B, q_nope.shape[1], GATHER_PAGE_SIZE
-        )
-        if self.workspace_buffer is None:
-            self.workspace_buffer = torch.empty(
-                ws_size, device=q_nope.device, dtype=torch.uint8
-            )
-        elif self.workspace_buffer.numel() < ws_size:
-            self.workspace_buffer.resize_(ws_size)
-
-        o = flash_mla_decode(
-            q_nope,
-            q_rope,
-            gathered_kv_paged,
-            valid_counts,
-            identity_page_table,
-            self.workspace_buffer,
-            sm_scale,
-        )
-        return o
-
-    def _forward_intel_xpu_dense_prefill(
-        self,
-        q_nope: torch.Tensor,
-        q_rope: torch.Tensor,
-        kv_cache: torch.Tensor,
-        v_head_dim: int,
-        sm_scale: float,
-        metadata: DSAMetadata,
-    ) -> torch.Tensor:
-        """Dense prefill for XPU using flash_mla_prefill.
-
-        Runs full causal MLA attention over all KV positions (no sparse top-K
-        selection).  This is the XPU equivalent of the CUDA flashmla_kv /
-        flashmla_sparse prefill paths.
-        """
-        from sgl_kernel import flash_mla_prefill, flash_mla_prefill_get_workspace_size
-
-        D_ckv = kv_cache.shape[-1]
-        # kv_cache: (N_tokens, 1, D_ckv) from MLATokenToKVPool → (N_pages, page_size, D_ckv)
-        kv_paged = kv_cache.view(-1, self.physical_page_size, D_ckv)
-
-        block_table = metadata.real_page_table  # (B, max_pages), page-indexed int32
-        seq_lens_k = metadata.cache_seqlens_int32  # (B,) total KV lengths
-        cu_seqlens_q = metadata.cu_seqlens_q  # (B+1,) cumulative Q lengths
-        max_seqlen_q = metadata.max_seq_len_q
-
-        max_seq_len_k = int(seq_lens_k.max().item())
-        ws_size = flash_mla_prefill_get_workspace_size(
-            max_seq_len_k, seq_lens_k.shape[0]
-        )
-        if self.workspace_buffer is None:
-            self.workspace_buffer = torch.empty(
-                ws_size, device=q_nope.device, dtype=torch.uint8
-            )
-        elif self.workspace_buffer.numel() < ws_size:
-            self.workspace_buffer.resize_(ws_size)
-
-        return flash_mla_prefill(
-            q_nope,
-            q_rope,
-            kv_paged,
-            cu_seqlens_q,
-            seq_lens_k,
-            max_seqlen_q,
-            block_table,
-            self.workspace_buffer,
-            sm_scale,
-            causal=True,
-            num_kv_splits=1,
-        )
-
-    def _forward_intel_xpu_sparse_prefill(
-        self,
-        q_all: torch.Tensor,
-        kv_cache: torch.Tensor,
-        page_table_1: torch.Tensor,
-        sm_scale: float,
-        v_head_dim: int,
-        topk_length: Optional[torch.Tensor] = None,
-    ) -> torch.Tensor:
-        """Sparse prefill for XPU over HiSparse-translated slots.
-
-        HiSparse holds only the swapped-in top-k rows in the device buffer, so
-        the dense path's page-indexed block table cannot address them: it is
-        built from logical locations and diverges from the device slots as soon
-        as a request takes a logical-only page. This consumes the translated
-        top-k slot list instead, which is what the swap-in actually filled.
-        """
-        from sgl_kernel.attention import flash_mla_sparse_fwd
-
-        if topk_length is not None and topk_length.shape[0] != q_all.shape[0]:
-            # Padding helpers normally keep metadata rows aligned with q rows;
-            # fall back to full-width compute if they ever diverge.
-            topk_length = None
-
-        o, _, _ = flash_mla_sparse_fwd(
-            q=q_all,
-            kv=kv_cache,
-            indices=page_table_1.unsqueeze(1),
-            sm_scale=sm_scale,
-            d_v=v_head_dim,
-            topk_length=topk_length,
-        )
-        return o
-
     def _forward_aiter(
         self,
         q_all: torch.Tensor,
@@ -5367,6 +5216,11 @@ class DeepseekSparseAttnBackend(
             )
         else:
             self.use_mha = False  # Decode/verify always use MLA
+
+        if _is_xpu:
+            self.xpu_dense_prefill_eligible = dsa_backend_xpu.dense_prefill_eligible(
+                self, forward_batch
+            )
 
         # Set MLA implementation only if not using MHA
         if not self.use_mha and self.enable_auto_select_prefill_impl:
