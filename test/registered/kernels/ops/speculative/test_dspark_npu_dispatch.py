@@ -19,7 +19,7 @@ except ImportError:
     pass
 
 from sglang.kernels.ops.sampling import argmax as sampling_argmax
-from sglang.kernels.ops.speculative.dspark.dispatch import inputs_on_triton_device
+from sglang.kernels.ops.speculative.dispatch import inputs_on_triton_device
 from sglang.kernels.ops.speculative.dspark.dspark_accept import (
     AcceptGreedy,
     SoftmaxTemp,

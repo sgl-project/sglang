@@ -16,7 +16,7 @@ import torch.nn.functional as F
 import triton
 import triton.language as tl
 
-from sglang.kernels.ops.speculative.dspark.dispatch import inputs_on_triton_device
+from sglang.kernels.ops.speculative.dispatch import inputs_on_triton_device
 
 MAX_LOG_ODDS = 40.0
 BIN_LOW, BIN_HIGH, NUM_BINS = -8.0, 24.0, 128
