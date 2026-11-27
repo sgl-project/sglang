@@ -150,8 +150,8 @@ class DecodeReadinessPacer:
         handshake = req.disagg_kv_sender.decode_handshake()
         if handshake is None:
             return
-        if handshake.endpoint not in self._decode_peers:
-            self._decode_peers.add(handshake.endpoint)
+        if not self._decode_peers.issuperset(handshake.endpoints):
+            self._decode_peers.update(handshake.endpoints)
             return
         # Any PP stage's readiness admits a room. Decode registering after this
         # stage finished may be admitted by another stage's earlier message,

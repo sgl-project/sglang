@@ -2,7 +2,13 @@
 
 The transfer backend still owns the destination-pointer handshake and abort
 draining. This table only joins a completed optimistic prefill with decode's
-control endpoint. It performs no I/O, including while holding its lock.
+control endpoints. It performs no I/O, including while holding its lock.
+
+A room's receivers are the decode ranks that each hold a replica of the
+request's KV from this prefill rank: one, or every attention-TP rank of a
+decode DP group whose attention TP exceeds prefill's (MLA). Decode allocates
+only once all of them poll readiness, so readiness goes out once all have
+registered, and a failure reaches every receiver registered so far.
 """
 
 from __future__ import annotations
@@ -13,39 +19,54 @@ from dataclasses import dataclass
 
 import msgspec
 
-BootstrapNotification = tuple[tuple[str, int], bool] | None
+Endpoint = tuple[str, int]
+BootstrapNotification = tuple[tuple[Endpoint, ...], bool] | None
 
 
 class DecodeHandshake(msgspec.Struct, frozen=True):
-    endpoint: tuple[str, int]
+    endpoints: tuple[Endpoint, ...]
     # From the readiness message to decode's destination; a wait for decode's
     # registration is not part of it.
     seconds: float
-    # time.monotonic() of decode's first registration of the room.
+    # time.monotonic() of the registration that completed the room's receivers.
     registered_at: float
 
 
 @dataclass
 class BootstrapRoom:
     owner: object | None = None
-    endpoint: tuple[str, int] | None = None
+    endpoints: tuple[Endpoint, ...] = ()
+    # Receivers decode announced with its first registration of the room.
+    expected: int = 1
     ready: bool = False
     ready_notified: bool = False
     failed: bool = False
     expires_at: float = 0.0
-    # time.monotonic() of decode's first registration, of the readiness message,
-    # sent once both the source is ready and decode has registered, and of
-    # decode's destination.
+    # time.monotonic() of the registration that completed the receivers, of the
+    # readiness message, sent once both the source is ready and all receivers
+    # have registered, and of decode's destination.
     registered_at: float | None = None
     ready_notified_at: float | None = None
     destination_at: float | None = None
     # The transfer succeeded and decode has been told; the owner has not
     # released the room yet.
     concluded: bool = False
-    # Decode's registration of the room's next request, which arrived while
+    # Decode's registrations of the room's next request, which arrived while
     # this one was concluded but not released.
-    next_endpoint: tuple[str, int] | None = None
+    next_endpoints: tuple[Endpoint, ...] = ()
+    next_expected: int = 1
     next_registered_at: float | None = None
+
+    @property
+    def registered(self) -> bool:
+        return len(self.endpoints) == self.expected
+
+
+def _admits(
+    endpoints: tuple[Endpoint, ...], expected: int, announced: int
+) -> bool:
+    """Whether a new receiver announcing `announced` receivers can join."""
+    return not endpoints or (len(endpoints) < expected and announced == expected)
 
 
 class DeferredBootstrap:
@@ -70,16 +91,17 @@ class DeferredBootstrap:
 
     @staticmethod
     def _notification(state: BootstrapRoom) -> BootstrapNotification:
-        if state.endpoint is not None:
-            if state.failed:
-                return state.endpoint, True
-            if state.ready and not state.ready_notified:
-                # One readiness message per transfer and PP stage, sent before
-                # that stage's Success; so none can trail the room's Success
-                # and accidentally admit the next transfer using this room.
-                state.ready_notified = True
-                state.ready_notified_at = time.monotonic()
-                return state.endpoint, False
+        if not state.endpoints:
+            return None
+        if state.failed:
+            return state.endpoints, True
+        if state.ready and state.registered and not state.ready_notified:
+            # One readiness message per transfer and PP stage, sent before
+            # that stage's Success; so none can trail the room's Success
+            # and accidentally admit the next transfer using this room.
+            state.ready_notified = True
+            state.ready_notified_at = time.monotonic()
+            return state.endpoints, False
         return None
 
     def open(self, room: int, owner: object) -> BootstrapRoom | None:
@@ -90,24 +112,43 @@ class DeferredBootstrap:
             state.owner = owner
             return state
 
-    def register(self, room: int, endpoint: tuple[str, int]) -> BootstrapNotification:
+    def register(
+        self, room: int, endpoint: Endpoint, expected: int = 1
+    ) -> BootstrapNotification:
+        """Register one of the `expected` decode receivers of the room."""
         with self.lock:
             state = self._room(room)
             if state.concluded:
                 # Decode heard Success, so this registers the room's next
                 # request; it applies once this one is released.
-                if state.next_endpoint is None:
-                    state.next_endpoint = endpoint
-                    state.next_registered_at = time.monotonic()
+                self._register_next(state, endpoint, expected)
                 return None
-            if state.endpoint is not None and state.endpoint != endpoint:
-                # A room identifies one request, not a reusable allocation slot.
-                # Reject another receiver without replacing the first endpoint.
-                return endpoint, True
-            if state.endpoint is None:
-                state.registered_at = time.monotonic()
-            state.endpoint = endpoint
+            if endpoint not in state.endpoints:
+                if not _admits(state.endpoints, state.expected, expected):
+                    # A room identifies one request, not a reusable allocation
+                    # slot. Reject another receiver without replacing any.
+                    return (endpoint,), True
+                if not state.endpoints:
+                    state.expected = expected
+                state.endpoints = state.endpoints + (endpoint,)
+                if state.registered:
+                    state.registered_at = time.monotonic()
+            if state.failed:
+                # The receivers registered before the failure were told then.
+                return (endpoint,), True
             return self._notification(state)
+
+    @staticmethod
+    def _register_next(state: BootstrapRoom, endpoint: Endpoint, expected: int) -> None:
+        if endpoint in state.next_endpoints or not _admits(
+            state.next_endpoints, state.next_expected, expected
+        ):
+            return
+        if not state.next_endpoints:
+            state.next_expected = expected
+        state.next_endpoints = state.next_endpoints + (endpoint,)
+        if len(state.next_endpoints) == state.next_expected:
+            state.next_registered_at = time.monotonic()
 
     def complete(self, room: int, owner: object) -> BootstrapNotification:
         with self.lock:
@@ -146,14 +187,14 @@ class DeferredBootstrap:
             if (
                 state is None
                 or state.owner is not owner
-                or state.endpoint is None
+                or not state.registered
                 or state.registered_at is None
                 or state.ready_notified_at is None
                 or state.destination_at is None
             ):
                 return None
             return DecodeHandshake(
-                endpoint=state.endpoint,
+                endpoints=state.endpoints,
                 seconds=state.destination_at - state.ready_notified_at,
                 registered_at=state.registered_at,
             )
@@ -181,13 +222,14 @@ class DeferredBootstrap:
             if state is None or state.owner is not owner:
                 return None
             if not state.failed and (success or state.concluded):
-                # The transfer worker already told decode. A registration of the
-                # room's next request that arrived since starts that room.
-                if state.next_endpoint is None:
+                # The transfer worker already told decode. Registrations of the
+                # room's next request that arrived since start that room.
+                if not state.next_endpoints:
                     del self.rooms[room]
                 else:
                     self.rooms[room] = BootstrapRoom(
-                        endpoint=state.next_endpoint,
+                        endpoints=state.next_endpoints,
+                        expected=state.next_expected,
                         registered_at=state.next_registered_at,
                         expires_at=time.monotonic() + self.timeout,
                     )

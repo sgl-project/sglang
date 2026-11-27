@@ -10,6 +10,7 @@ from sglang.srt.arg_groups.model_override_base import (
     model_config_of,
     resolved_view,
     resolving_view,
+    use_mla_backend,
 )
 from sglang.srt.arg_groups.overrides import declare_resolution
 from sglang.srt.environ import envs
@@ -223,10 +224,16 @@ def _validate_deferred_allocation(server_args: ServerArgs) -> None:
         unsupported.append("decode pipeline parallelism")
     # Compared as a product, not divided: the validators that reject
     # non-positive or non-dividing widths run after this hook.
-    if cfg.tp_size != cfg.attn_dp_size * cfg.attn_cp_size:
+    attn_width = cfg.attn_dp_size * cfg.attn_cp_size
+    if cfg.tp_size != attn_width and not (
+        attn_width > 0
+        and cfg.tp_size % attn_width == 0
+        and _attn_tp_ranks_are_kv_replicas(server_args)
+    ):
         unsupported.append(
             "attention tensor parallelism other than one "
-            "(tp_size must equal attn_dp_size * attn_cp_size)"
+            "(tp_size must equal attn_dp_size * attn_cp_size) "
+            "outside an MLA decode"
         )
     if cfg.decoupled_spec_role != "null":
         unsupported.append("decoupled speculation")
@@ -270,6 +277,17 @@ def _validate_deferred_allocation(server_args: ServerArgs) -> None:
             f"{cfg.disaggregation_decode_allocation_policy} does not yet support "
             + ", ".join(unsupported)
         )
+
+
+def _attn_tp_ranks_are_kv_replicas(server_args: ServerArgs) -> bool:
+    """Each attention-TP rank of an MLA decode receives a whole KV copy, so
+    prefill registers every rank as a receiver of the request."""
+    cfg = resolving_view(server_args)
+    return (
+        cfg.disaggregation_mode == "decode"
+        and cfg.attn_cp_size == 1
+        and use_mla_backend(server_args)
+    )
 
 
 def _alias_bootstrap_port_to_api_port(server_args: ServerArgs) -> None:

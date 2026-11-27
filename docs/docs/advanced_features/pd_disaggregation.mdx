@@ -71,7 +71,10 @@ under `prefill_complete`; the two policies have the same requirements.
 These policies require Mooncake (RDMA or `mooncake_tcp`), the Python bootstrap
 registry, attention TP/CP sizes of one, and a decode pipeline size of one;
 prefill may use pipeline parallelism. Attention DP
-is allowed when each DP rank has attention TP size one. Prefill automatically
+is allowed when each DP rank has attention TP size one. An MLA decode may use
+attention TP above one against a prefill with attention TP one: each
+attention-TP rank receives a KV copy, and prefill signals readiness once all of
+them have registered. Prefill automatically
 resolves `--optimistic-prefill-attempts` from zero to one; configurations that
 disable optimistic prefill after model validation are rejected.
 Chunked prefill does not yield just because decode has not admitted the request.

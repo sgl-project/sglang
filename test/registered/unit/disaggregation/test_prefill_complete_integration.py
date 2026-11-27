@@ -152,6 +152,31 @@ class TestAllocationConfiguration(CustomTestCase):
                         resolving_view(args).optimistic_prefill_attempts, 1
                     )
 
+    def test_attention_tp_above_one_only_on_an_mla_decode(self):
+        for mode, mla, accepted in (
+            ("decode", True, True),
+            ("decode", False, False),
+            ("prefill", True, False),
+        ):
+            for policy in ("prefill_complete", "just_in_time"):
+                with self.subTest(mode=mode, mla=mla, policy=policy):
+                    args = ServerArgs(
+                        model_path="dummy",
+                        disaggregation_mode=mode,
+                        disaggregation_decode_allocation_policy=policy,
+                        tp_size=16,
+                        attn_dp_size=4,
+                    )
+                    with patch(
+                        "sglang.srt.arg_groups.pd_disaggregation_hook.use_mla_backend",
+                        return_value=mla,
+                    ):
+                        if accepted:
+                            handle_pd_disaggregation(args)
+                            continue
+                        with self.assertRaisesRegex(ValueError, "attention tensor"):
+                            handle_pd_disaggregation(args)
+
     def test_unsupported_modes_fail_explicitly(self):
         combinations = [
             {"disaggregation_mode": "null"},
@@ -245,11 +270,11 @@ class TestAllocationIntegration(CustomTestCase):
             endpoint, msg = self.wire.popleft()
             ip, port = endpoint.removeprefix("tcp://").split(":")
             mgr = self.endpoints[(ip, int(port))]
-            if mgr is not self.decode:
+            if mgr.deferred_bootstrap is not None:
                 mgr._handle_bootstrap_message(msg)
                 continue
-            room, status, rank, reason = self.decode.parse_kv_status_message(msg)
-            self.decode.apply_prefill_status(
+            room, status, rank, reason = mgr.parse_kv_status_message(msg)
+            mgr.apply_prefill_status(
                 bootstrap_room=room,
                 status=status,
                 prefill_rank=rank,
@@ -279,13 +304,17 @@ class TestAllocationIntegration(CustomTestCase):
     def sender(self, room=1):
         return MooncakeKVSender(self.prefill, "prefill:8998", room)
 
-    def receiver(self, room=1, policy="prefill_complete", stages=None):
+    def receiver(
+        self, room=1, policy="prefill_complete", stages=None, decode=None, replicas=1
+    ):
+        """replicas: decode attention-TP ranks that each receive the room's KV."""
         stages = stages or [self.prefill]
-        receiver = MooncakeKVReceiver(self.decode, "prefill:8998", room)
+        decode = decode or self.decode
+        receiver = MooncakeKVReceiver(decode, "prefill:8998", room)
         receiver.bootstrap_infos = [
             {"rank_ip": mgr.local_ip, "rank_port": mgr.rank_port} for mgr in stages
         ]
-        self.decode.prefill_info_table = {
+        decode.prefill_info_table = {
             receiver.bootstrap_addr: PrefillServerInfo(
                 attn_tp_size=1,
                 attn_cp_size=1,
@@ -299,7 +328,7 @@ class TestAllocationIntegration(CustomTestCase):
                 target_tp_ranks=[0],
                 target_cp_ranks=[0],
                 target_pp_ranks=list(range(len(stages))),
-                required_dst_info_num=1,
+                required_dst_info_num=replicas,
                 required_prefill_response_num=len(stages),
             )
         }
@@ -324,6 +353,53 @@ class TestAllocationIntegration(CustomTestCase):
         sender.signal_decode_readiness()
         self.flush()
         self.assertEqual(receiver.poll(), KVPoll.WaitingForInput)
+
+    def test_single_receiver_registration_wire_is_unchanged(self):
+        self.receiver()
+        self.assertEqual(
+            [msg for _, msg in self.wire], [[b"BOOTSTRAP", b"1", b"decode", b"2"]]
+        )
+
+    def replica_decodes(self):
+        decodes = [self.decode, self.manager("decode", 3)]
+        self.endpoints[("decode", 3)] = decodes[1]
+        return decodes
+
+    def test_replica_receivers_are_admitted_only_together(self):
+        for readiness_first in (True, False):
+            with self.subTest(readiness_first=readiness_first):
+                room = 1 if readiness_first else 2
+                decodes = self.replica_decodes()
+                sender = self.sender(room)
+                if readiness_first:
+                    sender.signal_decode_readiness()
+                first = self.receiver(room, decode=decodes[0], replicas=2)
+                self.assertEqual(self.wire[-1][1][4:], [b"2"])
+                self.flush()
+                if not readiness_first:
+                    sender.signal_decode_readiness()
+                    self.flush()
+                # Readiness waits for the other replica's registration.
+                self.assertEqual(first.poll(), KVPoll.Bootstrapping)
+                second = self.receiver(room, decode=decodes[1], replicas=2)
+                self.flush()
+                self.assertEqual(first.poll(), KVPoll.WaitingForInput)
+                self.assertEqual(second.poll(), KVPoll.WaitingForInput)
+
+    def test_replica_failure_reaches_registered_and_late_receivers(self):
+        decodes = self.replica_decodes()
+        sender = self.sender()
+        first = self.receiver(decode=decodes[0], replicas=2)
+        self.flush()
+        sender.signal_decode_readiness()
+        self.flush()
+        self.prefill.update_status(1, KVPoll.Failed)
+        self.flush()
+        self.assertEqual(first.poll(), KVPoll.Failed)
+        second = self.receiver(decode=decodes[1], replicas=2)
+        self.flush()
+        self.assertEqual(second.poll(), KVPoll.Failed)
+        self.assertEqual(sender.poll(), KVPoll.Failed)
 
     def test_handshake_runs_from_readiness_message_to_first_destination(self):
         """just_in_time estimates the handshake from these transport timestamps,
@@ -362,7 +438,7 @@ class TestAllocationIntegration(CustomTestCase):
                     self.assertEqual(
                         sender.decode_handshake(),
                         DecodeHandshake(
-                            endpoint=("decode", 2),
+                            endpoints=(("decode", 2),),
                             seconds=handshake,
                             registered_at=0.0 if registered_first else 10.5,
                         ),
@@ -1937,7 +2013,7 @@ def _paced_req(
     *,
     input_len,
     handshake=None,
-    endpoint=("decode", 1),
+    endpoints=(("decode", 1),),
     pending=True,
     registered_at=0.0,
 ):
@@ -1946,7 +2022,7 @@ def _paced_req(
         None
         if handshake is None
         else DecodeHandshake(
-            endpoint=endpoint, seconds=handshake, registered_at=registered_at
+            endpoints=endpoints, seconds=handshake, registered_at=registered_at
         )
     )
     return SimpleNamespace(
@@ -2051,6 +2127,21 @@ class TestDecodeReadinessPacer(CustomTestCase):
                     req.disagg_kv_sender.signal_decode_readiness.call_count,
                     0 if chunk is None else 1,
                 )
+
+    def test_a_new_replica_receiver_skips_the_handshake_sample(self):
+        # Each receiver's first handshake also sets up its connections.
+        known = (("decode", 1), ("decode", 2))
+        for rid, seconds, endpoints in (
+            ("a", 100.0, known),
+            ("b", 100.0, (("decode", 2), ("decode", 3))),
+            ("c", 1.0, known + (("decode", 3),)),
+        ):
+            self.pacer.on_bootstrap_done(
+                _paced_req(rid, input_len=1, handshake=seconds, endpoints=endpoints)
+            )
+        self.prime(handshakes=[], interval=1.0, lead=2.0)
+        req = _paced_req("long", input_len=10 * PACED_CHUNK)
+        self.assertIsNone(self.rounds_until_signal(req, interval=1.0))
 
     def test_signals_before_first_forward_without_estimates_or_short_prefill(self):
         with self.subTest("no estimates yet"):

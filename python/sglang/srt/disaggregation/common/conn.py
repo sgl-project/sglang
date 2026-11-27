@@ -550,6 +550,12 @@ class CommonKVManager(BaseKVManager):
                     "Deferred decode allocation currently supports "
                     "full-attention and DSA KV pools only"
                 )
+            if self.attn_tp_size > 1 and not self.is_mla_backend:
+                # Attention-TP ranks are replica receivers only under MLA.
+                raise ValueError(
+                    "Deferred decode allocation supports attention TP > 1 "
+                    "only on an MLA decode"
+                )
             if disaggregation_mode == DisaggregationMode.PREFILL:
                 self.deferred_bootstrap = DeferredBootstrap(
                     envs.SGLANG_DISAGGREGATION_WAITING_TIMEOUT.get()
@@ -966,11 +972,11 @@ class CommonKVManager(BaseKVManager):
     def _notify_bootstrap(self, room: int, notification: BootstrapNotification) -> None:
         if notification is None:
             return
-        endpoint, failed = notification
+        endpoints, failed = notification
         # Use the normal status channel; readiness does not authorize writes.
         # No room-table lock is held while sending to a potentially dead peer.
         self.send_kv_status_message(
-            targets=[endpoint],
+            targets=list(endpoints),
             bootstrap_room=room,
             status=KVPoll.Failed if failed else KVPoll.WaitingForInput,
             failure_reason="Prefill bootstrap failed" if failed else None,
@@ -984,12 +990,17 @@ class CommonKVManager(BaseKVManager):
         try:
             room = int(msg[1])
             endpoint = (msg[2].decode("ascii"), int(msg[3]))
+            # Optional fifth field of BOOTSTRAP: the room's decode receivers;
+            # a single receiver omits it.
+            expected = int(msg[4]) if msg[0] == b"BOOTSTRAP" and len(msg) > 4 else 1
+            if expected < 1:
+                raise ValueError(expected)
         except (IndexError, ValueError, UnicodeDecodeError):
             logger.warning("Dropping malformed bootstrap control message")
             return True
         if msg[0] == b"BOOTSTRAP":
             self._notify_bootstrap(
-                room, self.deferred_bootstrap.register(room, endpoint)
+                room, self.deferred_bootstrap.register(room, endpoint, expected)
             )
             return True
         # Retain cancellation even if it beats source creation. Let the backend
@@ -2977,18 +2988,20 @@ class CommonKVReceiver(BaseKVReceiver):
             self.kv_mgr.update_status(self.bootstrap_room, KVPoll.WaitingForInput)
             return
         self._prefill_wait_start = time.time()
+        registration = [
+            b"BOOTSTRAP",
+            str(self.bootstrap_room).encode("ascii"),
+            self.kv_mgr.local_ip.encode("ascii"),
+            str(self.kv_mgr.rank_port).encode("ascii"),
+        ]
+        if self.required_dst_info_num > 1:
+            # Every decode rank holding a replica registers; prefill waits for all.
+            registration.append(str(self.required_dst_info_num).encode("ascii"))
         try:
             for info in self.bootstrap_infos:
                 sock, lock = self._connect_to_bootstrap_server(info)
                 with lock:
-                    sock.send_multipart(
-                        [
-                            b"BOOTSTRAP",
-                            str(self.bootstrap_room).encode("ascii"),
-                            self.kv_mgr.local_ip.encode("ascii"),
-                            str(self.kv_mgr.rank_port).encode("ascii"),
-                        ]
-                    )
+                    sock.send_multipart(registration)
         except zmq.ZMQError:
             self.abort()
 
