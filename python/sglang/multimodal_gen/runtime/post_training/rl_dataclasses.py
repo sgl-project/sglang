@@ -19,10 +19,10 @@ class RolloutDebugTensors:
 
 @dataclass
 class RolloutDenoisingEnv:
-    image_kwargs: dict[str, Any] | None = None
+    """The conditional and the unconditional CFG branch's loop-invariant DiT forward kwargs."""
+
     pos_cond_kwargs: dict[str, Any] | None = None
     neg_cond_kwargs: dict[str, Any] | None = None
-    guidance: torch.Tensor | None = None
 
 
 @dataclass
@@ -160,11 +160,6 @@ def _cat_envs(
     if any(env is None for env in envs):
         return None
     return RolloutDenoisingEnv(
-        image_kwargs=(
-            _tensor_tree_cat([env.image_kwargs for env in envs])
-            if all(env.image_kwargs is not None for env in envs)
-            else None
-        ),
         pos_cond_kwargs=(
             _tensor_tree_cat([env.pos_cond_kwargs for env in envs])
             if all(env.pos_cond_kwargs is not None for env in envs)
@@ -175,7 +170,6 @@ def _cat_envs(
             if all(env.neg_cond_kwargs is not None for env in envs)
             else None
         ),
-        guidance=_cat_per_output([env.guidance for env in envs]),
     )
 
 
@@ -186,11 +180,6 @@ def _slice_env(
     if env is None:
         return None
     return RolloutDenoisingEnv(
-        image_kwargs=(
-            _tensor_tree_slice(env.image_kwargs, start, end)
-            if env.image_kwargs is not None
-            else None
-        ),
         pos_cond_kwargs=(
             _tensor_tree_slice(env.pos_cond_kwargs, start, end)
             if env.pos_cond_kwargs is not None
@@ -201,7 +190,6 @@ def _slice_env(
             if env.neg_cond_kwargs is not None
             else None
         ),
-        guidance=_slice_dim(env.guidance, start, end),
     )
 
 

@@ -31,8 +31,8 @@ def _per_output_trajectory(
                 "freqs_complex": (torch.full((5, 2), tag), torch.full((6, 2), tag)),
                 "txt_seq_lens": [3],
                 "img_shapes": [[(1, 2, 2)]],
+                "guidance": torch.full((1,), tag),
             },
-            guidance=torch.full((1,), tag),
         )
     return RolloutTrajectoryData(
         streams={
@@ -200,7 +200,7 @@ class TestMultiOutputRolloutTrajectory(unittest.TestCase):
             env.pos_cond_kwargs["encoder_hidden_states"][:, 0].tolist(),
             [1.0, 2.0, 3.0],
         )
-        self.assertEqual(env.guidance.tolist(), [1.0, 2.0, 3.0])
+        self.assertEqual(env.pos_cond_kwargs["guidance"].tolist(), [1.0, 2.0, 3.0])
 
     def test_select_output_index_slices_its_own_conditioning_env(self):
         merged = concat_rollout_trajectory_data(
@@ -219,7 +219,10 @@ class TestMultiOutputRolloutTrajectory(unittest.TestCase):
         ]
         self.assertEqual(values, [1.0, 2.0, 3.0])
         self.assertEqual(
-            [entry.denoising_env.guidance.item() for entry in selected],
+            [
+                entry.denoising_env.pos_cond_kwargs["guidance"].item()
+                for entry in selected
+            ],
             [1.0, 2.0, 3.0],
         )
 
