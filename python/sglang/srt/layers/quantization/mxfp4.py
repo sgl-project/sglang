@@ -1913,8 +1913,10 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             and get_platform().is_sail
             and moe_runner_config.silu_clamp_mode == "post"
         ):
-            if not get_moe_a2a_backend().is_none():
-                raise ValueError("SAIL MXFP4 post-SiLU MoE requires standard dispatch")
+            if not (get_moe_a2a_backend().is_none() or self.use_mega_moe):
+                raise ValueError(
+                    "SAIL MXFP4 post-SiLU MoE requires standard dispatch or MegaMoE"
+                )
             if (
                 moe_runner_config.activation != "silu"
                 or not moe_runner_config.is_gated
@@ -1936,6 +1938,9 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                 or self.use_deepgemm_mxfp4_w4a16_valu
             ):
                 raise ValueError("SAIL MXFP4 post-SiLU MoE requires W4A4")
+            if self.use_mega_moe:
+                # Step5 calls the local MegaMoE forward with the prepared weights.
+                return
 
         if self.use_mega_moe and moe_runner_backend.is_flashinfer_mxfp4():
             # MegaMoE uses this method for weight preparation only and calls
