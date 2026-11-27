@@ -1,4 +1,4 @@
-"""NVFP4 and MXFP8 expert GEMMs on Hopper through the Marlin MoE kernel (weight-only
+"""NVFP4 and MXFP8 expert GEMMs through the Marlin MoE kernel on SM80+ (weight-only
 dequantization, BF16 MMA). Activations are fake-quantized to their quantized values
 (NVFP4 without the per-row outer scale). For NVFP4 the Marlin global scale is 1, so
 the BF16 output is the rounded raw accumulator and the outer scales are applied by
@@ -10,6 +10,7 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import load_jit
 from sglang.kernels.ops.moe.inkling2_fake_quant import (
     ROW_LOOP_MIN_ROWS,
@@ -18,7 +19,8 @@ from sglang.kernels.ops.moe.inkling2_fake_quant import (
 )
 from sglang.kernels.ops.moe.inkling2_moe import (
     _capped_swiglu,
-    _mxfp8_block,
+    _e4m3_round,
+    _mxfp8_scaled,
     _rcp_rn,
 )
 from sglang.kernels.ops.moe.moe_wna16_marlin import moe_wna16_marlin_gemm
@@ -244,9 +246,14 @@ def _gemv_module(nvfp4, n, k, splits, warps):
 
 
 def uses_gemv(marlin, tokens, num_local):
-    """Whether gemv() beats gemm() for this many tokens (rows per expert <= tokens)."""
+    """Whether gemv() beats gemm() for this many tokens (rows per expert <= tokens).
+    gemv() sums its K splits across a thread block cluster, so it needs SM90+."""
     nvfp4 = marlin[2] is not None
-    return num_local <= GEMV_MAX_EXPERTS and tokens <= (8 if nvfp4 else 2)
+    return (
+        current_arch().cuda.supports_cluster
+        and num_local <= GEMV_MAX_EXPERTS
+        and tokens <= (8 if nvfp4 else 2)
+    )
 
 
 def _gemv_config(tokens, width, nvfp4=False, num_local=None):
@@ -643,8 +650,8 @@ def _swiglu_fake_quantize_mxfp8(
     gate, up = gate.to(tl.float32), up.to(tl.float32)
     y = _capped_swiglu(gate, up, tl.load(Gammas + row), GATE_CAP, UP_CAP)
     y = y.to(tl.bfloat16).to(tl.float32)
-    values, exponent = _mxfp8_block(tl.reshape(y, (BLOCK // 32, 32)))
-    q = values.to(tl.float32) * _ue8m0(exponent)[:, None]
+    values, exponent = _mxfp8_scaled(tl.reshape(y, (BLOCK // 32, 32)))
+    q = _e4m3_round(values) * _ue8m0(exponent)[:, None]
     tl.store(Y + row * N + cols, tl.reshape(q, (BLOCK,)).to(tl.bfloat16), mask)
 
 

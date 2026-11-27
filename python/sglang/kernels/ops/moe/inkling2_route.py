@@ -3,7 +3,12 @@ import triton
 import triton.language as tl
 from triton.language.extra import libdevice
 
-from sglang.kernels.jit.utils import cache_once, is_arch_support_pdl, load_jit
+from sglang.kernels.jit.utils import (
+    cache_once,
+    is_arch_support_pdl,
+    load_jit,
+    make_cpp_args,
+)
 from sglang.kernels.ops.moe.gate_topk import fpval_to_key, key_to_indx
 from sglang.srt.utils import is_hip
 
@@ -261,10 +266,12 @@ def _metadata(
 
 @cache_once
 def _route_module():
+    args = make_cpp_args(PDL)
     return load_jit(
         "inkling2_route",
+        *args,
         cuda_files=["inkling2/route.cuh"],
-        cuda_wrappers=[("route_metadata", "inkling2_route::route_metadata")],
+        cuda_wrappers=[("route_metadata", f"inkling2_route::route_metadata<{args}>")],
     )
 
 
