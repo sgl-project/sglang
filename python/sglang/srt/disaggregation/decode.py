@@ -186,6 +186,7 @@ logger = logging.getLogger(__name__)
 _is_npu = is_npu()
 
 if TYPE_CHECKING:
+    from sglang.srt.disaggregation.late_dp_placement import DecodeLatePlacement
     from sglang.srt.managers.io_struct import AbortReq
     from sglang.srt.managers.req import Req
     from sglang.srt.managers.scheduler import Scheduler
@@ -473,6 +474,8 @@ class DecodeRequest:
     awaiting_prefill_dp_rank: bool = False
     # Failed prefill parallel-info attempts while it waited.
     prefill_info_attempts: int = 0
+    # Late DP placement: prefill signaled readiness; hand it back, do not reserve.
+    ready_to_place: bool = False
     host_staged: bool = False
     # Queued for transfer but its destination not yet sent to any prefill rank.
     awaiting_publish: bool = False
@@ -523,6 +526,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
     corrector_on_wire: bool = False
 
     _defer_publish: bool = False
+    # Late DP placement (disaggregation/late_dp_placement.py); None when off.
+    late_placement: Optional[DecodeLatePlacement] = None
 
     # Destinations published, and those starting past a cached prefix
     # (decode_prefix_len > 0) with their prefix tokens: /server_info reports
@@ -550,8 +555,10 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         draft_kv_ring: Optional[DFlashDraftKVRing],
         corrector_context: Optional[CorrectorContext] = None,
         corrector_on_wire: bool = False,
+        late_placement: Optional[DecodeLatePlacement] = None,
     ):
         parallel = get_parallel()
+        self.late_placement = late_placement
         self.req_to_token_pool = req_to_token_pool
         self.token_to_kv_pool_allocator = token_to_kv_pool_allocator
         self.token_to_kv_pool = token_to_kv_pool_allocator.get_kvcache()
@@ -629,6 +636,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 "(e.g. GQA, MHA). MLA models should not set this flag."
             )
         self.kv_manager = self._init_kv_manager()
+        if self.late_placement is not None:
+            self.kv_manager.handed_back_rooms = self.late_placement.rooms
         if self.enable_staging:
             self.transfer_queue._init_staging_handler(self.kv_manager)
 
@@ -1494,7 +1503,11 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
 
     def _init_receiver(self, decode_req: DecodeRequest, prefill_dp_rank: int) -> None:
         decode_req.awaiting_prefill_dp_rank = False
-        decode_req.kv_receiver.init(prefill_dp_rank)
+        if self.late_placement is not None and decode_req.req.decode_late_placed:
+            self.late_placement.note_placed_here(decode_req.req.bootstrap_room)
+            decode_req.kv_receiver.init(prefill_dp_rank, skip_bootstrap=True)
+        else:
+            decode_req.kv_receiver.init(prefill_dp_rank)
         if (
             defers_decode_allocation()
             and decode_req.kv_receiver.conclude_state != KVPoll.Failed
@@ -1504,6 +1517,20 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             # source ready. Keep the existing leader election and error path.
             if decode_req.is_rebootstrap:
                 self._submit_prefill_recompute(decode_req)
+
+    def _hand_back(self, decode_req: DecodeRequest) -> None:
+        """Release a ready, unreserved request here and let the DP controller place
+        it. Prefill keeps the room bound to this rank's endpoint, so no ABORT."""
+        req = decode_req.req
+        decode_req.kv_receiver.abort_notified = True
+        decode_req.kv_receiver.clear()
+        decode_req.kv_receiver = None
+        self.scheduler.request_retirer.hand_off(req)
+        self.late_placement.hand_back(
+            rid=req.rid,
+            room=req.bootstrap_room,
+            prefill_dp_rank=req.disagg_prefill_dp_rank,
+        )
 
     def _submit_prefill_recompute(self, decode_req: DecodeRequest) -> None:
         # A fake transfer has no prefill; its receiver completes once metadata is sent.
@@ -1546,6 +1573,17 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             if poll == KVPoll.Bootstrapping:
                 pass
             elif poll == KVPoll.WaitingForInput:
+                if (
+                    self.late_placement is not None
+                    and not decode_req.waiting_for_input
+                    and self.late_placement.should_hand_back(
+                        decode_req.req,
+                        is_rebootstrap=decode_req.is_rebootstrap,
+                        is_fake=_is_fake_transfer(decode_req.req),
+                    )
+                ):
+                    decode_req.ready_to_place = True
+                    continue
                 decode_req.waiting_for_input = True
                 decode_req.req.time_stats.set_bootstrap_done_time()
             elif poll == KVPoll.Failed:
@@ -1738,6 +1776,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
 
         self._resolve_pending_reqs()
         self._update_handshake_waiters(None, pp_good_rids, pp_bad_rids)
+        if self.late_placement is not None:
+            self.late_placement.forward_failures()
         rids_to_check = set(pp_good_rids) | set(pp_bad_rids) if is_pp_mode else None
         if not self.queue:
             # Nothing to preallocate: skip the capacity budgets below.
@@ -1795,6 +1835,9 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 decode_req.kv_receiver.clear()
                 decode_req.kv_receiver = None
                 failed_reqs.append(decode_req)
+                indices_to_remove.add(i)
+            elif self.late_placement is not None and decode_req.ready_to_place:
+                self._hand_back(decode_req)
                 indices_to_remove.add(i)
 
         # HiSparse physical constraint: max requests by device buffer capacity.
