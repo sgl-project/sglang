@@ -21,17 +21,42 @@ FOLD_INDEX_PROJECTION = os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_INDEX_FRONT", "
 FRONT_ON_MAIN = os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_INDEX_FRONT", "1") == "2"
 FOLDED_ROW_ALIGN = 64  # the projection's M tile: no partial weight tile
 # Verify widths (rows) up to which the folded projection and the index front run; wider widths project the
-# [qkv-a | gate] rows only and run the separate index chain. 16: in serving (GB300 TP8/DCP8, ~100k context, golden AL,
-# within-job A/B vs v11mk) the front gains 0.06-0.13 ms per step at 5-16 rows, is neutral at 20-32 and costs 0.14-0.22 ms
-# at 40-64 rows (there it runs 18 us beside the MLA query, against 10 us alone). Development A/B knob.
-FRONT_MAX_ROWS = int(os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_INDEX_FRONT_ROWS", "16"))
+# [qkv-a | gate] rows only and run the separate index chain. With FusedIndexFront alone, 16: in serving (GB300 TP8/DCP8,
+# ~100k context, golden AL, within-job A/B vs v11mk) the front gains 0.06-0.13 ms per step at 5-16 rows, is neutral at
+# 20-32 and costs 0.14-0.22 ms at 40-64 rows (there it runs 18 us beside the MLA query, against 10 us alone). 32 (v13mk):
+# 17-32 rows run SmallIndexFront (below), whose chain to the tcgen05 score ends 3-6 us per MLA layer before
+# FusedIndexFront's at 20-32 rows (single-GPU stamps, eca5566c). "16" restores the FusedIndexFront-only range (A/B knob).
+FRONT_MAX_ROWS = int(os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_INDEX_FRONT_ROWS", "32"))
+# Which front kernel a folded width runs: FusedIndexFront (256 CTAs) or SmallIndexFront (sm103/dsa/index_front_s: 64
+# CTAs, wq_b streamed through a cp.async ring, leaving the other SMs to the MLA query and the score; 1-32 rows).
+# SGLANG_NVIDIA_MEGAKERNEL_INDEX_FRONT_SMALL: "2" (default) SmallIndexFront above FUSED_FRONT_MAX_ROWS rows only, so
+# every width FusedIndexFront served before keeps it; "1" SmallIndexFront at every folded width <= 32 (at 5 rows beside
+# the real MailboxMlaQuery it was not faster with the mma.sync score, 13.6 vs 13.0 us); "0" FusedIndexFront everywhere.
+FRONT_SMALL_MODE = os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_INDEX_FRONT_SMALL", "2")
+FRONT_SMALL = FRONT_SMALL_MODE == "1"
+FUSED_FRONT_MAX_ROWS = 16
+
+
+def small_front(rows: int, max_rows: int = 32) -> bool:
+    """Whether the folded index front of a ``rows``-row verify width runs as SmallIndexFront (``max_rows``: its cap)."""
+    if FRONT_SMALL_MODE == "1":
+        return rows <= max_rows
+    if FRONT_SMALL_MODE == "2":
+        return FUSED_FRONT_MAX_ROWS < rows <= max_rows
+    return False
 # The sparse verify's index score as the MK IndexerScore (sm103/dsa/index_score: one PDL kernel launched behind the
 # index query on its stream, staging the settled index-K pages before its wait) instead of DeepGEMM's
 # fp8_paged_mqa_logits, for verify widths up to INDEX_SCORE_ROWS with <= 8 rows per request. Off by default: on GB300
 # it matches DeepGEMM's logits (rel <= 3e-7, top-2048 sets identical) but runs slower at every width (5 rows: 6.9 vs
 # 5.3 us alone, +9.7 vs +5.8 us behind the front; legacy mma.sync vs DeepGEMM's tcgen05, and the front's CTAs hold
-# the SMs its pre-wait staging needs). SGLANG_NVIDIA_MEGAKERNEL_INDEX_SCORE=1 turns it on (development A/B switch).
-INDEX_SCORE = os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_INDEX_SCORE", "0") == "1"
+# the SMs its pre-wait staging needs). SGLANG_NVIDIA_MEGAKERNEL_INDEX_SCORE=1 selects it (development A/B switch).
+INDEX_SCORE = os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_INDEX_SCORE", "2") == "1"
+# "2" (default): the tcgen05 IndexerScore (sm103/dsa/index_score_tc: DeepGEMM's FP8 paged MQA logits bit for bit, one Q
+# block per request, PDL with the settled index-K pages staged before its wait) for verify widths up to INDEX_SCORE_ROWS
+# with 1-8 rows per request, built for every served block (dsa/verify.VERIFY_SCORE_WIDTHS). On by default: bitwise
+# DeepGEMM's logits, and alone 3.4 vs 5.3 us at 5 rows, 4.9 vs 7.0 us at 20 rows on GB300. "0" keeps DeepGEMM's
+# fp8_paged_mqa_logits (A/B switch).
+INDEX_SCORE_TC = os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_INDEX_SCORE", "2") == "2"
 INDEX_SCORE_ROWS = int(os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_INDEX_SCORE_ROWS", "64"))
 
 

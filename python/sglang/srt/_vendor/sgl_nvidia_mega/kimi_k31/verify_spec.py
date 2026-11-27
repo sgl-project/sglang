@@ -12,7 +12,7 @@ from sglang.srt._vendor.sgl_nvidia_mega.kimi_k31.k3.spec import _deadline_ns
 
 from .dflash.protocol import RUNTIME
 from .verify_binding import KdaVerifyWeights
-from .verify_contract import supported_query_width, verify_keys
+from .verify_contract import SERVED_BLOCKS, supported_query_width, verify_keys
 from .verify_executor import K31VerifyExecutor
 from .verify_indexer import IndexKeyWeights, PreparedVerifyIndexKey
 
@@ -30,7 +30,7 @@ def config_disable_reasons(cfg, hf_config):
         reasons.append("K31 verify requires DFLASH")
     q = int(cfg.speculative_num_draft_tokens or 0)
     if not supported_query_width(q):
-        reasons.append("K31 verify requires Q5, Q8 or Q16")
+        reasons.append("K31 verify requires Q5, Q6, Q8 or Q16")
     if not cfg.enable_linear_replayssm_spec:
         reasons.append("K31 verify requires KDA ReplaySSM spec rings")
     if cfg.enable_linear_replayssm:
@@ -49,15 +49,15 @@ def config_disable_reasons(cfg, hf_config):
     prefill_cp = bool(getattr(cfg, "enable_prefill_cp", False))
     if dcp > 1 or cp > 1 or prefill_cp:
         # Sparse verify's context-parallel path: index-K / latent KV token-strided over the
-        # whole TP group, Q5/Q8 rows (dsa/verify.py PreparedSparseVerifyMla).
+        # whole TP group, Q5/Q6/Q8 rows (dsa/verify.py PreparedSparseVerifyMla).
         if not (
             dcp == int(cfg.tp_size)
             and dcp in DCP_SIZES
-            and q in (5, 8)
+            and q in SERVED_BLOCKS
             and cp == 1
             and not prefill_cp
         ):
-            reasons.append("K31 verify supports DCP8/TP8 or DCP16/TP16 at Q5 or Q8")
+            reasons.append("K31 verify supports DCP8/TP8 or DCP16/TP16 at Q5, Q6 or Q8")
     reasons += _disaggregation_reasons(cfg)
     return reasons
 
@@ -192,7 +192,7 @@ class BuiltK31Verify:
 
         self.query_width = int(weights.query_width)
         if not supported_query_width(self.query_width):
-            raise ValueError("K31 verify requires Q5, Q8 or Q16")
+            raise ValueError("K31 verify requires Q5, Q6, Q8 or Q16")
         self.keys = verify_keys(self.query_width, weights.request_batches)
         self.request_batches = tuple(b for b, _, _ in self.keys)
         self.widths = tuple(r for _, _, r in self.keys)
@@ -368,14 +368,24 @@ class BuiltK31Verify:
     ):
         """Build draft.sampled.SampledAccept (its multicast boxes and kernels) for a target head of
         ``vocab_size`` over TP shards of ``shard_width`` columns and the selector's ``topk`` (16 / 32),
-        at block 5 for Q5, otherwise legacy block 8 (Q8 / Q16). True when built; False (building nothing) at TP 1
-        or for a selector K or shard width its kernels do not serve. Collective: every rank, in the same order."""
+        at block 5 for Q5, otherwise legacy block 8 (Q8 / Q16). True when built; False (building nothing) at TP 1,
+        at a block its kernels are not built for (Q6), or for a selector K or shard width they do not serve.
+        Collective: every rank, in the same order."""
         from sglang.srt.runtime_context import get_parallel
 
-        from .sm103.draft.sampled import SLICE, TOPKS, SampledAccept
+        from .sm103.draft.sampled import BLOCKS, SLICE, TOPKS, SampledAccept
 
         parallel = get_parallel()
         if int(parallel.tp_size) < 2:
+            return False
+        block = 5 if self.query_width == 5 else 8
+        if self.query_width != 16 and self.query_width not in BLOCKS:
+            # Rank-uniform (the server's draft tokens): its kernels hold blocks BLOCKS only.
+            logger.info(
+                "NVIDIA megakernel: sampled accept off (block %d; it serves blocks %s)",
+                self.query_width,
+                BLOCKS,
+            )
             return False
         # Rank-uniform: the selector and the head shard are the same on every rank.
         if int(topk) not in TOPKS or int(shard_width) % SLICE:
@@ -398,7 +408,7 @@ class BuiltK31Verify:
             softcap=softcap,
             seed=int(seed),
             deadline_ns=self._sampled_deadline_ns,
-            block=5 if self.query_width == 5 else 8,
+            block=block,
             topk=int(topk),
         )
         return True

@@ -356,6 +356,70 @@ def compile_wait(rows, gathered, q_heads, device, deadline_ns=0):
         )
 
 
+def merge_rows(heads, batch, sms):
+    """Rows per merging CTA of the pushed DcpSparseValue where PUSHED_MERGE has no entry:
+    the fewest of 2, 4 and 8 whose grid (``heads`` x ceil(batch / R)) leaves a sixth of the
+    ``sms`` SMs to the o-proj launched under it (PDL), else 16. Fewer rows per CTA shorten
+    each CTA's serial merge (a 16-row CTA merges two 8-row halves)."""
+    for rows in (2, 4, 8):
+        if heads * -(-batch // rows) <= sms - sms // 6:
+            return rows
+    return 16
+
+
+# The pushed DcpSparseValue's (rows per merging CTA, early trigger) per verify width, by
+# heads per rank (12: TP8 + DCP8). Early: the merge releases the o-proj before its PDL wait,
+# so the o-proj stages its weights under the decode where SMs are free. GB300 (152 SMs),
+# one-GPU chain microbenchmark per MLA layer (16 layers, L2 flushed): the pushing decode
+# (TcsDecode / TcsDecodePair) -> DcpSparseValue (owner of 12 heads, the 7 other sources
+# prefilled) -> the o-proj producer; us from the decode's start to the o-proj's end, mean of
+# 2-9 runs, against the 16-row CTAs (R16): 5 rows 20.15 -> 19.08, 8 19.51 -> 18.80, 10 21.49
+# -> 19.10, 15 22.40 -> 19.71, 16 22.14 -> 19.95, 20 23.78 -> 21.39, 24 23.72 -> 21.52, 25
+# 23.92 -> 21.76, 30 24.30 -> 22.23, 32 24.23 -> 22.46, 35 26.50 -> 23.18, 40 25.60 -> 24.11,
+# 45 25.81 -> 23.94, 48 25.90 -> 24.03, 50 25.99 -> 24.11, 55 26.11 -> 24.26, 56 25.87 ->
+# 24.26, 60 27.65 -> 24.77, 64 27.91 -> 24.58. Fewer, full CTAs (8 rows: every thread
+# merges) leave SMs to the o-proj; R 2 / 4 win where the decode's own CTAs leave few.
+# Q6 (K5) widths, same bench (2 passes, 15 trials), R16 -> this table (merge_rows' fallback): 6 20.35 -> 19.39
+# (20.16), 12 21.89 -> 19.20 (20.48), 18 23.65 -> 21.31 (21.73), 36 27.65 -> 23.29 (23.71), 42 25.70 -> 23.74
+# (23.93), 54 25.76 -> 24.19 (24.25); 24 / 30 / 48 / 60 keep their Q5 / Q8 entries (best or within 0.1 us).
+PUSHED_MERGE = {
+    12: {
+        5: (2, True),
+        6: (2, True),
+        8: (4, True),
+        10: (4, True),
+        12: (4, True),
+        15: (8, True),
+        16: (8, True),
+        18: (8, False),
+        20: (8, False),
+        24: (8, False),
+        25: (4, True),
+        30: (4, False),
+        32: (4, True),
+        35: (4, False),
+        36: (4, True),
+        40: (8, False),
+        42: (8, True),
+        45: (8, True),
+        48: (8, True),
+        50: (8, True),
+        54: (8, True),
+        55: (8, True),
+        56: (8, True),
+        60: (8, True),
+        64: (8, True),
+    }
+}
+
+
+def pushed_merge(heads, batch, sms):
+    """(rows per merging CTA, early trigger) of the pushed DcpSparseValue: PUSHED_MERGE's
+    entry, else merge_rows without the early trigger."""
+    tactic = PUSHED_MERGE.get(heads, {}).get(batch)
+    return tactic if tactic is not None else (merge_rows(heads, batch, sms), False)
+
+
 class DcpSparseValue:
     """The DCP tail of one K3.1 sparse verify layer, one 512-thread CTA per (head, 16 rows)
     plus push-only CTAs (z > 0). Every rank pushes its local partial rows (+ base-2 LSE) of
@@ -371,8 +435,12 @@ class DcpSparseValue:
 
     ``pushed``: the decode before it (sm103/dsa/tcs_decode.TcsDecode) already pushed every
     rank's rows and LSEs into the owners' mailboxes and re-armed the q mailbox, so this
-    kernel only merges (one CTA per (head, 16 rows), no push-only CTAs) and releases its
-    dependent right after its PDL wait; the merge and W_UV are unchanged."""
+    kernel only merges, one CTA per (head, ``rows_per_cta`` rows) (pushed_merge; no push-only
+    CTAs), and releases its dependent right after its PDL wait, or before it
+    (``early_trigger``: nothing here waits on the dependent, which reads the output only after
+    its own wait). A row's merge, W_UV and gate are the same operations in the same order
+    whatever CTA takes it (the MMA's output rows depend on their own input rows only), so
+    results are bitwise those of the 16-row CTAs."""
 
     def __init__(
         self, heads, size, batch, q, q_heads, sms=148, deadline_ns=0, pushed=False
@@ -392,9 +460,12 @@ class DcpSparseValue:
         # 4 16 B chunks per thread (DcpValue's rule).
         pushers = min(max(1, sms // merge), -(-chunks // (merge * 512 * 4)))
         self.pushed = pushed
+        self.rows_per_cta, self.early_trigger = 16, False
         if pushed:
             pushers = 1
-        self.grid = (heads, tiles, pushers)
+            self.rows_per_cta, self.early_trigger = pushed_merge(heads, batch, sms)
+            self.tiles = -(-batch // self.rows_per_cta)
+        self.grid = (heads, self.tiles, pushers)
 
     @cute.jit
     def __call__(self, *args):
@@ -416,12 +487,16 @@ class DcpSparseValue:
             load_words(at(w_uv, head, 32 * c + 8 * quarter, v), count=4)
             for c in range(16)
         ]
+        early: cutlass.Constexpr = self.pushed and self.early_trigger
+        if cutlass.const_expr(early):
+            cute.arch.griddepcontrol_launch_dependents()
         cute.arch.griddepcontrol_wait()
         if cutlass.const_expr(not self.pushed):
             self.push_rows(args, head, tile, pusher, tid)
             cute.arch.fence_acq_rel_gpu()  # the q mailbox re-arm lands before this rank's later stores
         # The o-proj is released after the pushes, so its weight preload never delays them.
-        cute.arch.griddepcontrol_launch_dependents()
+        if cutlass.const_expr(not early):
+            cute.arch.griddepcontrol_launch_dependents()
         if pusher == 0:
             self.merge(args, latent, scales, wb, tid)
             cute.arch.fence_acq_rel_gpu()  # the partial / LSE re-arms land before later stores
@@ -472,17 +547,18 @@ class DcpSparseValue:
         head, tile, _ = cute.arch.block_idx()
         lane, warp = tid % 32, tid // 32
         group, quarter = lane // 4, lane % 4
-        t0 = tile * 16
+        R: cutlass.Constexpr = self.rows_per_cta  # this CTA's rows t0 .. t0 + R - 1
+        t0 = tile * R
         col = head * 128 + 32 * (warp // 4) + 8 * (warp % 4) + 2 * quarter
         gates = []
         for r in cutlass.range_constexpr(2):
             word = Uint32(0)
-            if t0 + group + 8 * r < B:
+            if (group + 8 * r < R) & (t0 + group + 8 * r < B):
                 word = load_words(
                     at(gate, t0 + group + 8 * r, col), count=1, mutable=True
                 )[0]
             gates.append(unpack_bf16(word))
-        if t0 + warp < B:  # warp r: the source weights of row t0 + r
+        if (warp < R) & (t0 + warp < B):  # warp r: the source weights of row t0 + r
             lse = Float32(EMPTY_LSE)
             if lane < D:
                 source = at(lbox, lane, t0 + warp, head)
@@ -510,11 +586,12 @@ class DcpSparseValue:
                 scales[warp, lane] = scale
         cute.arch.sync_threads()
         chunk = tid % 64
-        for half in cutlass.range_constexpr(2):  # rows r and r + 8, 16 B chunk
+        # rows r and r + 8 (R > 8), 16 B chunk; MMA rows past R are never stored
+        for half in cutlass.range_constexpr(-(-R // 8)):
             r = tid // 64 + 8 * half
             merged = zeros(8, Float32)
             total = Float32(0)
-            if t0 + r < B:
+            if (r < R) & (t0 + r < B):
                 for s0 in cutlass.range_constexpr(0, D, 8):  # 8 polls in flight
                     sources = [
                         at(box, s, t0 + r, head, 8 * chunk)
@@ -554,7 +631,7 @@ class DcpSparseValue:
         acc = [parts[0, k] + parts[1, k] for k in range(4)]
         for r in cutlass.range_constexpr(2):
             t = t0 + group + 8 * r
-            if t < B:
+            if (group + 8 * r < R) & (t < B):
                 # Padded rows may hold a NaN gate; keep inactive rows zero.
                 lo, hi = Float32(0), Float32(0)
                 if lengths[t // self.q] > 0:

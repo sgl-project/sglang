@@ -1144,9 +1144,60 @@ def compile_rollout(width, heads, layers, slots, emb, window, pool, sampled, voc
     return cute.compile(k, *per_round, *weights, cutlass.Float32(1e-5), times, make_fake_stream())
 
 
+# The 16-CTA rollout (``corrector_cluster16``) serves draft graphs of up to this many
+# requests: one non-portable 16-CTA cluster per request, all co-resident on a GB300 (148
+# SMs); larger batches would run a second wave of clusters and keep R4-F's 8-CTA kernel.
+MAX_BS16 = 7
+
+# Selective dispatch: the (corrected slots, draft-graph batch) pairs at which the 16-CTA
+# rollout runs; every other pair keeps R4-F's kernel. The kernel saves ~100 us (K7) /
+# ~57 us (K4) per round at every batch in isolation, but in serving the step gain is not
+# uniform: decode-only A/B vs v12mk-r2 (golden AL, b4a953f1) K7 b1 -0.054, b2 -0.149,
+# b4 -0.054 ms; K4 b1 -0.063, b2 -0.036, b4 +0.059 ms. K5 (5 slots) from the v13mk 2 x 2
+# screening A/B (69befac4, golden AL, 2 lanes): b1 -0.017, b2 -0.060, b3 +0.039, b4 -0.112 ms.
+# Static and keyed only on the slot count and the graph's batch size: deterministic, the
+# same on every rank, and fixed at capture.
+ROLLOUT16_BATCHES = {
+    4: (1, 2),
+    5: (1, 2, 4),
+    7: (1, 2, 3, 4),
+}
+# A/B switch: "0" R4-F everywhere, "all" the 16-CTA kernel at every batch <= MAX_BS16
+# (b4a953f1's dispatch), or a table "K:b,b-b;K:..." replacing ROLLOUT16_BATCHES.
+ROLLOUT16_ENV = "SGLANG_NVIDIA_MEGAKERNEL_ROLLOUT16"
+
+
+def _batches(spec: str) -> tuple[int, ...]:
+    out = []
+    for part in filter(None, (s.strip() for s in spec.split(","))):
+        lo, _, hi = part.partition("-")
+        out.extend(range(int(lo), int(hi or lo) + 1))
+    return tuple(out)
+
+
+def rollout16_batches(slots: int, env=None) -> frozenset[int]:
+    """The draft-graph batch sizes at which the 16-CTA rollout serves ``slots`` corrected
+    slots (ROLLOUT16_BATCHES unless ``SGLANG_NVIDIA_MEGAKERNEL_ROLLOUT16`` overrides it),
+    clipped to 1..MAX_BS16."""
+    value = (os.environ if env is None else env).get(ROLLOUT16_ENV, "").strip()
+    if value == "0":
+        return frozenset()
+    if value == "all":
+        table = {int(slots): tuple(range(1, MAX_BS16 + 1))}
+    elif value:
+        table = {}
+        for entry in filter(None, (s.strip() for s in value.split(";"))):
+            k, _, spec = entry.partition(":")
+            table[int(k)] = _batches(spec)
+    else:
+        table = ROLLOUT16_BATCHES
+    return frozenset(b for b in table.get(int(slots), ()) if 1 <= b <= MAX_BS16)
+
+
 class ClusterRollout:
-    """The rollout on the cluster kernel (one 8-CTA cluster per request); the weights
-    rearranged output-major from SGLang's ``_RolloutPlan``."""
+    """The rollout on the cluster kernel (one 8-CTA cluster per request, or one 16-CTA
+    cluster per request at the batches of ``rollout16_batches``, all <= ``MAX_BS16``); the
+    weights rearranged output-major from SGLang's ``_RolloutPlan``."""
 
     @staticmethod
     def refusals(*, width, heads, head_dim, slots, pool, window, emb, max_bs, sms) -> list[str]:
@@ -1208,12 +1259,33 @@ class ClusterRollout:
         self.times = torch.zeros((1024,), dtype=torch.int64, device=dev)
         self._shape = (w, w // corrector.head_dim, len(blocks), self.slots, int(embed_proj[0].weight.shape[0]),
                        int(corrector.context_window), self.pool, self.sampled, int(token_inputs.shape[0]))
+        # R6-H04: the 16-CTA kernel (weights streamed through a shared-memory ring ahead of
+        # use, mbarrier exchanges) for batches of up to MAX_BS16 requests where its lane maps
+        # fit (``refusals16``); R4-F's kernel serves the rest. Built here, with the scratch of
+        # each request's gathered pool rows.
+        from .corrector_cluster16 import compile_rollout16, refusals16
+
+        self.why16 = refusals16(width=w, heads=w // corrector.head_dim, head_dim=int(corrector.head_dim),
+                                slots=self.slots, pool=self.pool, window=int(corrector.context_window),
+                                emb=int(embed_proj[0].weight.shape[0]), layers=len(blocks))
+        # v13mk: only at the batches of ROLLOUT16_BATCHES for this slot count.
+        self.batches16 = frozenset() if (self.why16 or not self.hidden) else rollout16_batches(self.slots)
+        self.max_bs16 = max(self.batches16, default=0)
+        self.code16 = None
+        if self.max_bs16:
+            self.code16 = compile_rollout16(*self._shape)
+            self.prow = torch.empty((self.max_bs16, self.pool, int(embed_proj[0].weight.shape[0])),
+                                    dtype=torch.bfloat16, device=dev)
 
     def profiled(self):
         """Development: recompile with CTA (0, 0)'s per-phase timestamps in ``times``."""
         self.code = compile_rollout(
             *self._shape, profile=True, hidden=self.hidden, local_query=self.local_query
         )
+        if self.code16 is not None:
+            from .corrector_cluster16 import compile_rollout16
+
+            self.code16 = compile_rollout16(*self._shape, profile=True)
 
     def run(self, *, anchors, hidden_query, hidden_part, context, valid, base,
             candidate_ids, noise, temperatures, greedy, out, q_out) -> None:
@@ -1233,4 +1305,8 @@ class ClusterRollout:
             d(out, 8),
             d(q_out if sampled else self.dummy_q),
         )
+        if bs in self.batches16:
+            self.code16(*args, *self.weights, self.eps, to_cute(self.times, 8), d(self.prow[:bs]),
+                        stream(self.device))
+            return
         self.code(*args, *self.weights, self.eps, to_cute(self.times, 8), stream(self.device))

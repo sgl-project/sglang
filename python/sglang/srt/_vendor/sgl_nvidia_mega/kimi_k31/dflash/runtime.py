@@ -712,6 +712,9 @@ class K31DFlashRuntime:
                     rollout = "mk"
                     if corrector_mk.rollout_max_bs < max(served):
                         rollout = f"mk up to batch {corrector_mk.rollout_max_bs}, else sglang"
+                    b16 = getattr(corrector_mk._rollout, "batches16", None)
+                    if b16 is not None:  # the cluster kernel's selective 16-CTA dispatch
+                        rollout += f" (16-CTA at batch sizes {sorted(b16)})" if b16 else " (16-CTA off)"
                     draft += f" (transformer corrector, rollout={rollout}, pool head={head_on})"
             if self._ring is not None:
                 draft += " (draft KV ring)"

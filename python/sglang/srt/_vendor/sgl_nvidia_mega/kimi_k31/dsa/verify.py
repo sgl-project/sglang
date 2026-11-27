@@ -235,6 +235,10 @@ def dcp_store_args():
     return (size, rank) if size > 1 else ()
 
 
+# Query widths the tcgen05 IndexerScore is compiled for: every served block (verify_contract.SERVED_BLOCKS: Q5, Q6, Q8).
+VERIFY_SCORE_WIDTHS = (5, 6, 8)
+
+
 class VerifySelection:
     """Verify top-k: stock topk_transform_paged_v2 (the stock target-verify method, deterministic=False,
     over the stock per-row plan), so the MK matches stock, also on tie-heavy rows where topk_v2 is inexact.
@@ -280,8 +284,9 @@ class VerifySelection:
             )
 
     def score_serves(self, step):
-        from ..sm103.dsa.index_score import serves
-
+        serves = getattr(self.score, "serves", None)
+        if serves is None:
+            from ..sm103.dsa.index_score import serves
         return serves(step.batch_requests, step.query_width)
 
     def row_table(self, table, q):
@@ -315,7 +320,8 @@ class VerifySelection:
 
         contexts = step.score_contexts if step.dcp_size == 1 else step.local_contexts
         if self.score is not None and self.score_serves(step):
-            # PDL behind the index query on this stream: same logits as DeepGEMM's up to FP32 summation order.
+            # PDL behind the index query on this stream: DeepGEMM's logits (tcgen05: bit for bit; MK IndexerScore: up
+            # to FP32 summation order).
             scores = self.score.run(query, gates, cache, table, contexts)
         else:
             score_fn = deep_gemm.fp8_paged_mqa_logits
@@ -407,11 +413,17 @@ class PreparedSparseVerifyMla:
         if self.front:
             from ..sm103.dsa.index_front import FusedIndexFront
 
-            from ..verify_binding import FRONT_ON_MAIN
+            from ..sm103.dsa.index_front import SMALL_MAX_ROWS, SmallIndexFront
+            from ..verify_binding import FRONT_ON_MAIN, small_front
 
             self.front_on_main = FRONT_ON_MAIN
             key, key_col, gate_col = front
-            self.index_projection = FusedIndexFront(
+            kind = (
+                SmallIndexFront
+                if small_front(rows, SMALL_MAX_ROWS)
+                else FusedIndexFront
+            )
+            self.index_projection = kind(
                 weights, key, rows, key_col=key_col, gate_col=gate_col, scratch=scratch
             )
         elif self.fused_index:
@@ -423,10 +435,15 @@ class PreparedSparseVerifyMla:
         self.hidden = (
             None  # the layer input; set by the index-K writer for the fused query
         )
-        from ..verify_binding import INDEX_SCORE, INDEX_SCORE_ROWS
+        from ..verify_binding import INDEX_SCORE, INDEX_SCORE_ROWS, INDEX_SCORE_TC
 
         score = None
-        if INDEX_SCORE and rows <= INDEX_SCORE_ROWS:  # opt-in (development switch)
+        if INDEX_SCORE_TC and rows <= INDEX_SCORE_ROWS:  # default (SGLANG_NVIDIA_MEGAKERNEL_INDEX_SCORE=0: DeepGEMM)
+            from ..sm103.dsa.index_score_tc import TcIndexerScore
+
+            # Built for the served query widths (Q5, Q6, Q8) before capture; other widths keep DeepGEMM.
+            score = TcIndexerScore(base.device).prepare(VERIFY_SCORE_WIDTHS)
+        elif INDEX_SCORE and rows <= INDEX_SCORE_ROWS:  # opt-in (development switch)
             from ..sm103.dsa.index_score import IndexerScore
 
             score = IndexerScore(base.device)
@@ -1103,9 +1120,11 @@ class BuiltSparseVerify(BuiltK31Verify):
             c.active.fused_index for c in self.sparse_cores.values()
         )
         if front and key not in self._fused_logged:  # engagement tag for A/B runs
+            kinds = sorted({type(c.active.index_projection).__name__ for c in self.sparse_cores.values() if c.active.front})
             logger.info(
-                "NVIDIA megakernel: sparse verify index front FusedIndexFront (folded wk/weights_proj "
+                "NVIDIA megakernel: sparse verify index front %s (folded wk/weights_proj "
                 "projection, in-kernel index-K LayerNorm + FP8 store) Breq=%d Q=%d",
+                "/".join(kinds),
                 *key,
             )
             self._fused_logged.add(key)
@@ -1121,9 +1140,15 @@ class BuiltSparseVerify(BuiltK31Verify):
             for c in self.sparse_cores.values()
         )
         if score and key not in self._score_logged:  # engagement tag for A/B runs
+            kind = next(
+                type(c.active.selection.score).__name__
+                for c in self.sparse_cores.values()
+                if c.active.selection.score is not None
+            )
             logger.info(
-                "NVIDIA megakernel: sparse verify index score IndexerScore (PDL behind the index query, "
+                "NVIDIA megakernel: sparse verify index score %s (PDL behind the index query, "
                 "settled index-K pages staged before its wait) Breq=%d Q=%d",
+                kind,
                 *key,
             )
             self._score_logged.add(key)

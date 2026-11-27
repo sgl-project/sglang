@@ -78,6 +78,23 @@ class FusedIndexFront:
         return self.query.view(torch.float8_e4m3fn), self.gates
 
 
+
+SMALL_MAX_ROWS = 32
+
+
+class SmallIndexFront(FusedIndexFront):
+    """FusedIndexFront's outputs from 64 CTAs (index_front_s.cuh: 2 per index head, wq_b streamed through a cp.async
+    ring, the first half before the PDL wait), for 1-32 rows; leaves the other SMs to the MLA query and the score."""
+
+    def __init__(self, weights, key, rows, *, key_col, gate_col, scratch=None):
+        if not 1 <= rows <= SMALL_MAX_ROWS:
+            raise ValueError("small index front: 1-32 rows")
+        super().__init__(weights, key, rows, key_col=key_col, gate_col=gate_col, scratch=scratch)
+        from .index_front_s import load
+
+        self.module = load()
+
+
 def _cuh_file() -> str:
     """index_front.cuh, written from its vendored string constant (``index_front_cuh``) for load_jit."""
     from . import index_front_cuh
