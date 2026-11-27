@@ -516,15 +516,7 @@ token-split scheme, and larger values reserve more HBM.
 With the NVFP4 hybrid checkpoints (see **NVFP4 Hybrid Checkpoints** above), `--moe-a2a-backend megamoe`
 on SM90 runs the FlashInfer SM90 NVFP4 MegaMoE kernel (`flashinfer.megamoe`, W4A8: NVFP4
 weights, FP8 activations); the expert tensors are repacked for the kernel at load time.
-It needs a FlashInfer build that contains
-[flashinfer-ai/flashinfer#6343](https://github.com/flashinfer-ai/flashinfer/pull/6343) and
-[flashinfer-ai/flashinfer#6517](https://github.com/flashinfer-ai/flashinfer/pull/6517); until a FlashInfer
-release includes them, install the validated `main` revision from source (the kernels are JIT-compiled):
-
-```bash Command
-pip install --no-build-isolation --no-deps \
-  "flashinfer-python @ git+https://github.com/flashinfer-ai/flashinfer@da992ed9919604c5eb6dc255c63f5e89a466452c"
-```
+It needs FlashInfer 0.7.3 or newer (the kernel is JIT-compiled).
 
 Verified end to end with `nvidia/DeepSeek-V4-Flash-NVFP4` on 8x H200; EPLB is not supported on this path.
 
@@ -532,7 +524,7 @@ Verified end to end with `nvidia/DeepSeek-V4-Flash-NVFP4` on 8x H200; EPLB is no
 SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK=4096 \
 sglang serve \
   --model-path nvidia/DeepSeek-V4-Flash-NVFP4 \
-  --tp 8 --dp 8 --enable-dp-attention \
+  --tp 8 --attn-dp-size 8 \
   --moe-a2a-backend megamoe \
   --disable-shared-experts-fusion \
   --chunked-prefill-size 8192
@@ -540,6 +532,11 @@ sglang serve \
 
 All fused and split kernel variants are JIT-compiled at startup, sharded across ranks
 (`SGLANG_FLASHINFER_MEGAMOE_SM90_PREWARM=0` defers compilation to first use).
+
+With a cold DeepGEMM JIT cache, the first launch can fail with a CUDA launch error: rank 0
+pre-compiles DeepGEMM kernels inside the first forward for longer than the 30 s MegaMoE
+barrier timeout. Launch again (the cache is then warm), or set
+`SGLANG_JIT_DEEPGEMM_FAST_WARMUP=1`.
 
 **GB300 PD-Disagg cross-pod MNNVL**
 

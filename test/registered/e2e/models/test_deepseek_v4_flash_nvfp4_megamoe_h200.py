@@ -22,23 +22,10 @@ from sglang.test.test_utils import (
 register_cuda_ci(est_time=900, stage="weekly", runner_config="8-gpu-h200")
 
 
-def _flashinfer_has_sm90_megamoe() -> bool:
-    try:
-        from flashinfer.megamoe import MegaMoESymmBuffer
-    except ImportError:
-        return False
-    return hasattr(MegaMoESymmBuffer, "commit_staged")
-
-
 MODEL = "nvidia/DeepSeek-V4-Flash-NVFP4"
 SERVER_LAUNCH_TIMEOUT = 3600
 
 
-@unittest.skipUnless(
-    _flashinfer_has_sm90_megamoe(),
-    "FlashInfer build lacks flashinfer.megamoe with "
-    "flashinfer-ai/flashinfer#6343 and #6517",
-)
 class TestDSV4FlashNVFP4MegaMoEH200(
     BasicDecodeCorrectnessMixin, GSM8KMixin, CustomTestCase
 ):
@@ -59,9 +46,8 @@ class TestDSV4FlashNVFP4MegaMoEH200(
                 "--trust-remote-code",
                 "--tp",
                 "8",
-                "--dp",
+                "--attn-dp-size",
                 "8",
-                "--enable-dp-attention",
                 "--moe-a2a-backend",
                 "megamoe",
                 "--disable-shared-experts-fusion",
