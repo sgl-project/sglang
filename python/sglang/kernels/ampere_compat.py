@@ -14,6 +14,8 @@ module holds the three things they need on pre-Hopper GPUs:
 Import this module before any Inkling-2 Triton kernel is compiled.
 """
 
+import os
+
 import torch
 import triton
 import triton.language as tl
@@ -28,6 +30,10 @@ def _capability() -> tuple:
 
 
 IS_SM8X = _capability()[0] < 9
+# PCIe boards without P2P (nvidia-smi topo -p2p r -> CNS) all-reduce through host memory at
+# ~5 GB/s, so communication cost is proportional to bytes. Sending the MoE combine in bf16
+# for prefill-sized batches halves it (the SM90 multicast path already does this above 512 tokens).
+BF16_COMBINE = IS_SM8X and os.environ.get("OFL_BF16_COMBINE", "1") == "1"
 
 # Compile-time switch read by the JIT helpers below (a module-level constexpr). The hardware
 # FP32 -> E4M3 conversion exists from SM89 (Ada), not on SM80/SM86.

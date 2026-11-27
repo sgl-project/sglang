@@ -845,9 +845,11 @@ class Inkling2Experts(nn.Module):
             else:
                 combined = multicast_all_reduce(sums, group)
         else:
-            combined = group.all_reduce(
-                marlin_sm90.source_partial(down, flat, scales, start, num_local, top_k)
-            )
+            sums = marlin_sm90.source_partial(down, flat, scales, start, num_local, top_k)
+            if ampere_compat.BF16_COMBINE and tokens > BF16_COMBINE_MIN_TOKENS:
+                combined = group.all_reduce(sums.to(torch.bfloat16)).float()
+            else:
+                combined = group.all_reduce(sums)
         if not combine:
             return RoutedOutput(combined, self._identity[:tokens], 1)
         return combined.to(x.dtype)
