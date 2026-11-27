@@ -91,6 +91,9 @@ class AiterRunnerInput(RunnerInput):
     output_dtype: Optional[torch.dtype] = None
     # Optional MORI EPv2 combine staging view for fused_moe output.
     output: Optional[torch.Tensor] = None
+    # DeepSeek-V4.1 token-parallel prefill: hidden_states are MXFP8 rows with
+    # their ue8m0 scales in a1_scale, so fused_moe skips its own input quant.
+    dsv4_tp_mxfp8_input: bool = False
 
     @property
     def runner_backend(self) -> MoeRunnerBackend:
@@ -327,7 +330,7 @@ class AiterRunnerCore(MoeRunnerCore):
             # aiter's A8W4 kernels take interleaved gate/up rows only
             if extra.get("gate_mode") == GateMode.INTERLEAVE.value:
                 extra.setdefault("quant_dtype_a", dtypes.fp8)
-        if getattr(runner_input, "dsv4_tp_mxfp8_input", False):
+        if runner_input.dsv4_tp_mxfp8_input:
             from aiter import dtypes as aiter_dtypes
             from aiter.ops.flydsl.moe_common import GateMode as AiterGateMode
 
@@ -428,16 +431,15 @@ def _dsv4_token_parallel_input(
     scale = token_parallel.take_staged_moe_input(hidden_states)
     if scale is None:
         return None
-    runner_input = AiterRunnerInput(
+    return AiterRunnerInput(
         hidden_states=hidden_states,
         topk_ids=topk_ids.to(torch.int32),
         topk_weights=topk_weights,
         quant_type=quant_info.quant_type,
         a1_scale=scale,
         output_dtype=torch.bfloat16,
+        dsv4_tp_mxfp8_input=True,
     )
-    runner_input.dsv4_tp_mxfp8_input = True
-    return runner_input
 
 
 def _is_mori_dispatch_output(dispatch_output: Any) -> bool:
