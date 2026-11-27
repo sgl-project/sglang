@@ -235,6 +235,21 @@ class Memory(msgspec.Struct):
             ),
         ),
     ] = False
+    enable_hicache_exclusive_l3: A[
+        bool,
+        Arg(
+            help=(
+                "With --hicache-write-policy write_back and a storage backend "
+                "in --hicache-host-memory-mode cache, write a page to storage "
+                "when it is about to leave the host tier instead of when it "
+                "enters it, so storage holds what the host evicted and its "
+                "capacity adds to the host's. Pages the host evicts before "
+                "their write lands are dropped. Pair it with "
+                "--enable-hicache-write-back-device-anchor-lookup so a prefix "
+                "still on the device can reach its continuation in storage."
+            ),
+        ),
+    ] = False
 
     hicache_storage_key_scheme: A[
         str,
