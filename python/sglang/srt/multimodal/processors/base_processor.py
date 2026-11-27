@@ -1437,7 +1437,22 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
                     f"expected list[int] input_ids, got {type(base_output.input_ids)}"
                 )
                 try:
-                    counts = self.resolve_image_token_counts(raw_images)
+                    if (
+                        "resolve_image_token_counts" not in self.__dict__
+                        and type(self).resolve_image_token_counts
+                        is _BASE_RESOLVE_IMAGE_TOKEN_COUNTS
+                    ):
+                        counts = resolve_hf_image_token_counts(
+                            processor,
+                            raw_images,
+                            self.image_config,
+                            spatial_merge_size=get_vision_spatial_merge_size(
+                                self.hf_config
+                            ),
+                            processed_inputs=ret,
+                        )
+                    else:
+                        counts = self.resolve_image_token_counts(raw_images)
                     image_placeholder_token_id = mm_tokens.image_token_id
                     if image_placeholder_token_id is None:
                         raise ValueError(
@@ -1605,3 +1620,6 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
             mm_tokens,
             **kwargs,
         )
+
+
+_BASE_RESOLVE_IMAGE_TOKEN_COUNTS = BaseMultimodalProcessor.resolve_image_token_counts

@@ -2,7 +2,8 @@
 
 import copy
 import weakref
-from typing import List, Optional
+from collections.abc import Mapping
+from typing import List, Optional, Tuple
 
 import torch
 from transformers import BaseImageProcessor
@@ -271,21 +272,18 @@ def _call_num_multimodal_tokens(processor, image_sizes, token_kwargs):
     return processor._get_num_multimodal_tokens(image_sizes=image_sizes, **token_kwargs)
 
 
-def _resolve_no_resize_image_token_counts(
+def _count_image_tokens_from_inputs(
     processor,
-    images: List,
-    token_kwargs: dict,
+    image_inputs,
+    num_images: int,
     spatial_merge_size: Optional[int],
 ) -> Optional[List[int]]:
-    image_processor = getattr(processor, "image_processor", None)
     replace_fn = getattr(processor, "replace_image_token", None)
-    if not isinstance(image_processor, BaseImageProcessor) or not callable(replace_fn):
+    if not callable(replace_fn) or not isinstance(image_inputs, Mapping):
         return None
-    if not images:
+    if num_images == 0:
         return []
-    processor_kwargs = dict(token_kwargs)
-    processor_kwargs["return_tensors"] = "pt"
-    image_inputs = image_processor(images=images, **processor_kwargs)
+    image_processor = getattr(processor, "image_processor", None)
     local_processor = copy.copy(processor)
     local_processor.image_token = _IMAGE_TOKEN_SENTINEL
     if spatial_merge_size is not None and hasattr(image_processor, "merge_size"):
@@ -293,8 +291,11 @@ def _resolve_no_resize_image_token_counts(
         local_image_processor.merge_size = spatial_merge_size
         local_processor.image_processor = local_image_processor
     counts: List[int] = []
-    for idx in range(len(images)):
-        rendered = local_processor.replace_image_token(image_inputs, idx)
+    for idx in range(num_images):
+        try:
+            rendered = local_processor.replace_image_token(image_inputs, idx)
+        except (AttributeError, KeyError, IndexError, TypeError, ValueError):
+            return None
         if not isinstance(rendered, str):
             return None
         count = rendered.count(_IMAGE_TOKEN_SENTINEL)
@@ -304,6 +305,34 @@ def _resolve_no_resize_image_token_counts(
     return counts
 
 
+def _build_no_resize_header_inputs(
+    image_processor,
+    image_sizes: List[Tuple[int, int]],
+    token_kwargs: dict,
+    spatial_merge_size: Optional[int],
+) -> Optional[dict]:
+    if not isinstance(image_processor, BaseImageProcessor):
+        return None
+    header_inputs: dict = {"image_sizes": list(image_sizes)}
+    patch_size = token_kwargs.get("patch_size")
+    if patch_size is None:
+        patch_size = getattr(image_processor, "patch_size", None)
+    if (
+        isinstance(patch_size, int)
+        and not isinstance(patch_size, bool)
+        and patch_size > 0
+        and callable(getattr(image_processor, "patchify", None))
+    ):
+        factor = patch_size * (spatial_merge_size or 1)
+        grids = []
+        for height, width in image_sizes:
+            if height <= 0 or width <= 0 or height % factor != 0 or width % factor != 0:
+                return None
+            grids.append([1, height // patch_size, width // patch_size])
+        header_inputs["image_grid_thw"] = torch.tensor(grids, dtype=torch.long)
+    return header_inputs
+
+
 def resolve_hf_image_token_counts(
     processor,
     images: List,
@@ -311,6 +340,7 @@ def resolve_hf_image_token_counts(
     spatial_merge_size: Optional[int] = None,
     *,
     require_saved_merge_size: bool = True,
+    processed_inputs=None,
 ) -> List[int]:
     """Per-image token counts from the HF processor's own helper."""
     assert images is not None
@@ -338,9 +368,16 @@ def resolve_hf_image_token_counts(
         "do_resize", getattr(image_processor, "do_resize", None)
     )
     if effective_do_resize is False:
-        no_resize_counts = _resolve_no_resize_image_token_counts(
-            processor, images, token_kwargs, spatial_merge_size
+        no_resize_counts = _count_image_tokens_from_inputs(
+            processor, processed_inputs, len(images), spatial_merge_size
         )
+        if no_resize_counts is None:
+            header_inputs = _build_no_resize_header_inputs(
+                image_processor, image_sizes, token_kwargs, spatial_merge_size
+            )
+            no_resize_counts = _count_image_tokens_from_inputs(
+                processor, header_inputs, len(images), spatial_merge_size
+            )
         if no_resize_counts is not None:
             return no_resize_counts
     mm_tokens = _call_num_multimodal_tokens(processor, image_sizes, token_kwargs)

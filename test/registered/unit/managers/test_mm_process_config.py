@@ -504,6 +504,20 @@ class TestBaseProcessorConfigExtraction(CustomTestCase):
         def _glm_ip(saved):
             return Glm4vImageProcessor(patch_size=14, merge_size=2, do_resize=saved)
 
+        def _qwen_ip(saved):
+            return Qwen2VLImageProcessor(
+                patch_size=16,
+                merge_size=2,
+                do_resize=saved,
+                size={"shortest_edge": 65536, "longest_edge": 1638400},
+            )
+
+        from transformers.models.clip.image_processing_clip import CLIPImageProcessor
+        from transformers.models.llava.processing_llava import LlavaProcessor
+
+        def _llava_ip(saved):
+            return CLIPImageProcessor(do_resize=saved, do_center_crop=False)
+
         for family, proc_cls, ip_fn, wh, saved, cfg, expected in (
             ("lighton", LightOnOcrProcessor, _lo_ip, (84, 56), False, {}, [6]),
             (
@@ -529,19 +543,39 @@ class TestBaseProcessorConfigExtraction(CustomTestCase):
                 },
                 [16],
             ),
+            (
+                "qwen3vl",
+                Qwen3VLProcessor,
+                _qwen_ip,
+                (256, 256),
+                True,
+                {"do_resize": False},
+                [64],
+            ),
+            ("llava", LlavaProcessor, _llava_ip, (64, 64), False, {}, [16]),
         ):
             with self.subTest(no_resize_family=family, wh=wh, saved=saved, cfg=cfg):
                 hf_proc = object.__new__(proc_cls)
                 hf_proc.image_processor = ip_fn(saved)
                 hf_proc.image_token = "X"
                 hf_proc.effective_patch_size = 28
+                hf_proc.patch_size = 16
+                hf_proc.num_additional_image_tokens = 1
+                hf_proc.vision_feature_select_strategy = "default"
                 img = Image.new("RGB", wh)
-                self.assertEqual(
-                    resolve_hf_image_token_counts(
-                        hf_proc, [img], cfg, spatial_merge_size=2
-                    ),
-                    expected,
-                )
+                if family != "llava":
+                    with patch.object(
+                        hf_proc.image_processor,
+                        "preprocess",
+                        wraps=hf_proc.image_processor.preprocess,
+                    ) as header_preprocess:
+                        self.assertEqual(
+                            resolve_hf_image_token_counts(
+                                hf_proc, [img], cfg, spatial_merge_size=2
+                            ),
+                            expected,
+                        )
+                        self.assertEqual(header_preprocess.call_count, 0)
                 probe = object.__new__(_NoResizeProbe)
                 probe._processor = hf_proc
                 probe._tokenizer = bpe_tok
@@ -549,14 +583,44 @@ class TestBaseProcessorConfigExtraction(CustomTestCase):
                     vision_config=SimpleNamespace(spatial_merge_size=2)
                 )
                 probe.image_config = cfg
-                _, combined_ids, _ = probe.process_and_combine_mm_data(
-                    BaseMultiModalProcessorOutput(
-                        input_text="abX", input_ids=[5, 6, 2], images=[img]
-                    ),
-                    MultimodalSpecialTokens(image_token_id=2),
-                )
+                with patch.object(
+                    hf_proc.image_processor,
+                    "preprocess",
+                    wraps=hf_proc.image_processor.preprocess,
+                ) as combine_preprocess:
+                    _, combined_ids, _ = probe.process_and_combine_mm_data(
+                        BaseMultiModalProcessorOutput(
+                            input_text="abX", input_ids=[5, 6, 2], images=[img]
+                        ),
+                        MultimodalSpecialTokens(image_token_id=2),
+                    )
+                self.assertEqual(combine_preprocess.call_count, 1)
                 self.assertEqual(combined_ids.tolist()[:2], [5, 6])
                 self.assertEqual(combined_ids.tolist().count(2), expected[0])
+
+        import io
+        import random
+
+        trunc_buf = io.BytesIO()
+        Image.frombytes(
+            "RGB", (224, 224), random.Random(0).randbytes(224 * 224 * 3)
+        ).save(trunc_buf, format="PNG")
+        trunc_header = Image.open(io.BytesIO(trunc_buf.getvalue()[:49152]))
+        for family, proc_cls, ip_fn, expected in (
+            ("glm4v-trunc", Glm4vProcessor, _glm_ip, [64]),
+            ("lighton-trunc", LightOnOcrProcessor, _lo_ip, [64]),
+        ):
+            with self.subTest(truncated_header=family):
+                hf_proc = object.__new__(proc_cls)
+                hf_proc.image_processor = ip_fn(False)
+                hf_proc.image_token = "X"
+                hf_proc.effective_patch_size = 28
+                self.assertEqual(
+                    resolve_hf_image_token_counts(
+                        hf_proc, [trunc_header], {}, spatial_merge_size=2
+                    ),
+                    expected,
+                )
 
         pix_proc = object.__new__(PixtralProcessor)
         pix_proc.image_processor = _lo_ip(False)

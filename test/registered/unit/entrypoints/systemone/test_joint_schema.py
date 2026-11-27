@@ -478,6 +478,31 @@ class TestJointSchemaAdmission(CustomTestCase):
                 decoded = [len(call.args[0]) for call in read.call_args_list]
                 if name == "png":
                     self.assertLess(max(decoded), len(payload))
+                    from transformers.models.qwen2_vl.image_processing_qwen2_vl import (
+                        Qwen2VLImageProcessor,
+                    )
+                    from transformers.models.qwen3_vl.processing_qwen3_vl import (
+                        Qwen3VLProcessor,
+                    )
+
+                    from sglang.srt.multimodal.serving_preprocessing import (
+                        resolve_hf_image_token_counts,
+                    )
+
+                    qwen_proc = object.__new__(Qwen3VLProcessor)
+                    qwen_proc.image_processor = Qwen2VLImageProcessor(
+                        patch_size=16, merge_size=2
+                    )
+                    qwen_proc.image_token = "<|image_pad|>"
+                    self.assertEqual(
+                        resolve_hf_image_token_counts(
+                            qwen_proc,
+                            [header],
+                            {"do_resize": False},
+                            spatial_merge_size=2,
+                        ),
+                        [48],
+                    )
                 else:
                     self.assertEqual(decoded[-1], len(payload))
 
