@@ -7,6 +7,8 @@ from typing import Optional
 import cutlass
 import cutlass.cute as cute
 import torch
+from sglang.kernels import ampere_compat
+from sglang.kernels.ops.attention.attn_res_torch import attn_res_torch
 from cutlass import Float32, Int32, Int64, const_expr, range_constexpr
 from cutlass.cute.arch.nvvm_wrappers import warp_reduction
 from cutlass.cute.runtime import make_fake_compact_tensor
@@ -794,6 +796,10 @@ def _compile_attn_res(width, queries, sources, dtype, normalize_values, has_adde
 
 
 def attn_res(blocks, partial_addend, queries, *, normalize_values=False):
+    if ampere_compat.IS_SM8X:
+        return attn_res_torch(
+            blocks, partial_addend, queries, normalize_values=normalize_values
+        )
     base = blocks[0]
     assert base.is_cuda and base.is_contiguous() and base.ndim == 2
     assert queries.dtype == torch.float32 and queries.is_contiguous()
