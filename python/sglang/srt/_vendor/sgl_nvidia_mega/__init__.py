@@ -148,7 +148,7 @@ package's module layout and the mailboxes it pushes into.
 """
 
 UPSTREAM_REPO = "sgl-project/sgl-nvidia-mega"
-UPSTREAM_COMMIT = "fc0044438fcf1b114314b2dbf91d93978817159e"
+UPSTREAM_COMMIT = "6f5aa34f369c954bfb8876281b0d1f4e713611da"
 UPSTREAM_PACKAGE = "sgl_nvidia_mega.kimi_k31"
 # The image's installed sgl-nvidia-mega (untouched): image v2 ships 4a94929.
 IMAGE_MEGA_COMMIT = "4a94929124640780dcef06388da2e9a62bd0f2c5"
@@ -182,7 +182,7 @@ UPSTREAM_SHA256 = {
     "sgl_nvidia_mega/kimi_k31/dflash/corrector.py": "f9ac7edb2e74c255638d7090d497eb5709ba2797e6a3bc5f46c85f0baabbbda7",
     "sgl_nvidia_mega/kimi_k31/dflash/head.py": "1e3c98927196661fbea74b25e4ae77eb7508efcbd06a5b4b2943c5157bfdbcc2",
     "sgl_nvidia_mega/kimi_k31/dflash/protocol.py": "49c0c68dc4045da58339d700c3ccff49fe21e83a2c36e7c53ed785dc33c4922b",
-    "sgl_nvidia_mega/kimi_k31/dflash/runtime.py": "ca1291502218aa6f3d7af824f9183aef5ae4b3a7bdd4359b3d2e5defb4b3b980",
+    "sgl_nvidia_mega/kimi_k31/dflash/runtime.py": "5ad3ee130c5146b68ac92f3391fd83193bef4be1fce08a0870d8ce9a607904e3",
     "sgl_nvidia_mega/kimi_k31/dflash/sampler.py": "48afbd2d7a6419691b31f317412a39c637a244876ad745ced2b7b91a8e7ccb26",
     "sgl_nvidia_mega/kimi_k31/dflash/topp_accept.py": "fb5dee552e5fb8fa92caedeee7a4b20e1b75186b1c14dfc81fd1e466f8e766ed",
     "sgl_nvidia_mega/kimi_k31/draft/__init__.py": "1460290b2f7eedfe7019ddfe3725b96dbc0856073ce197aba0a2f1bd8dded47b",

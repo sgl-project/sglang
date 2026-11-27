@@ -126,6 +126,8 @@ SGLANG_READS = {
         "load_batch",
     ),
     "srt/runtime_context.py": ("get_disagg", "get_exec", "get_parallel", "get_spec"),
+    # the start-up pre-warm's rank sync (_ranks_in_step)
+    "srt/distributed/parallel_state.py": ("tp_group", "world_size", "device_group"),
     "srt/arg_groups/fields/disagg.py": ("disaggregation_mode",),
     "srt/mem_cache/memory_pool.py": ("req_generation",),
     "srt/speculative/domino_corrector.py": (
@@ -1492,7 +1494,8 @@ class K31DFlashRuntime:
         round back.
 
         Changes no request state: the draft and verify graphs (captured at start-up)
-        are not replayed; the block's slots and request indices are 0 and every commit
+        are not replayed (a TP all-reduce stands in for the verify's, which keep the
+        ranks in step for the rank-0 broadcast); the block's slots and request indices are 0 and every commit
         length is 0, so the store writes no row and the KDA commit's slots are padded
         (-1); the top-p kernel's Philox offset is restored. Returns a summary for
         SGLang's log line, or None where no round of a sampled batch runs here.
@@ -1562,6 +1565,8 @@ class K31DFlashRuntime:
         sampler = self._draft_sampler()
         candidate_ids = torch.zeros_like(sampler.candidate_out[:bs])
         q_rows = torch.ones_like(sampler.q_out[:bs])
+        # In place of the verify's collectives (the rank-0 broadcast below needs them).
+        _ranks_in_step(device)
         split = self._project_aux(block, logits_output, bs=bs)
         self._accept(
             None,
@@ -1625,6 +1630,20 @@ class K31DFlashRuntime:
             indexer_topk_output=target_out.indexer_topk_output,
             kv_weight_version_record=target_out.kv_weight_version_record,
         )
+
+
+def _ranks_in_step(device) -> None:
+    """A TP all-reduce on the current stream, before a pre-warm round's phases. A round's
+    verify keeps the ranks within one round of each other; the pre-warm replays no verify,
+    and the rank-0 broadcast's box holds one round, so without this rank 0 could publish
+    the next round's decision before another rank read the last (that rank then waits out
+    the broadcast's deadline)."""
+    group = get_parallel().tp_group
+    if int(group.world_size) < 2:
+        return
+    torch.distributed.all_reduce(
+        torch.zeros(1, dtype=torch.int32, device=device), group=group.device_group
+    )
 
 
 def _require(ok: bool, what: str) -> None:
