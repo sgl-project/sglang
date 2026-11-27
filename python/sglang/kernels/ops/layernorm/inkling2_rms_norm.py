@@ -8,6 +8,7 @@ import torch
 from cutlass import Float32, const_expr
 
 from sglang.kernels.ops.attention.flash_attn.cute.utils import predicate_k
+from sglang.kernels import ampere_compat
 from sglang.kernels.ops.layernorm.inkling2_cute_utils import (
     BASE_ALIGN,
     as_norm_rows,
@@ -120,7 +121,7 @@ class RMSNormFwd:
             grid=[cute.ceil_div(norm_num_rows(mX), tile_mn[0]), 1, 1],
             block=[cute.size(tiled_copy), 1, 1],
             stream=stream,
-            use_pdl=True,
+            use_pdl=not ampere_compat.IS_SM8X,
         )
 
     @cute.kernel
@@ -137,8 +138,9 @@ class RMSNormFwd:
     ) -> None:
         tidx, _, _ = cute.arch.thread_idx()
         bid_m, _, _ = cute.arch.block_idx()
-        cute.arch.griddepcontrol_wait()
-        cute.arch.griddepcontrol_launch_dependents()
+        if cutlass.const_expr(not ampere_compat.IS_SM8X):
+            cute.arch.griddepcontrol_wait()
+            cute.arch.griddepcontrol_launch_dependents()
         tv_layout = tiled_copy.layout_tv_tiled
         smem = cutlass.utils.SmemAllocator()
         sX = smem.allocate_tensor(
