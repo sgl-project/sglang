@@ -102,6 +102,7 @@ def _make_model_runner(
     mr.is_draft_worker = False
     mr.dflash_draft_cell_size_per_token = None
     mr.dflash_draft_loc_space_scale = 1
+    mr.token_metadata_bytes = 0
     mr.num_effective_layers = num_layers
     mr.start_layer = 0
     mr.end_layer = num_layers
@@ -263,6 +264,24 @@ class TestDefaultConfigurator(CustomTestCase):
         available = 10_000_000
         _, _, config = self._run(available, page_size=128)
         self.assertEqual(config.max_total_num_tokens % 128, 0)
+
+    def test_token_metadata_is_charged_once_per_full_slot(self):
+        from sglang.srt.model_executor.pool_configurator import (
+            create_memory_pool_configurator,
+        )
+
+        for hybrid in (False, True):
+            with self.subTest(hybrid=hybrid), mock_cpu_env():
+                mr = _make_model_runner(
+                    self,
+                    is_hybrid_swa=hybrid,
+                    full_attention_layer_ids=list(range(16)),
+                    swa_attention_layer_ids=list(range(16, 32)) if hybrid else [],
+                )
+                baseline = create_memory_pool_configurator(mr)
+                mr.token_metadata_bytes = 16
+                tagged = create_memory_pool_configurator(mr)
+                self.assertEqual(tagged._cell_size, baseline._cell_size + 16)
 
     def test_eight_context_scratch_is_reserved_before_kv_pool_sizing(self):
         page_size = 16

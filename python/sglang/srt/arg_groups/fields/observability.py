@@ -32,6 +32,23 @@ class Observability(msgspec.Struct):
         ),
     ] = None
 
+    activation_monitor_sidecar_endpoint: A[
+        Optional[str], "ZMQ endpoint for asynchronous stateful probe features."
+    ] = None
+    activation_monitor_sidecar_probes: A[
+        Optional[List[dict[str, str]]],
+        Arg(
+            help="JSON list of {name, checkpoint} sidecar feature heads.",
+            type_parser=json_list_type,
+        ),
+    ] = None
+    activation_monitor_sidecar_queue_bytes: A[
+        int, "Maximum bytes retained by the nonblocking probe feature exporter."
+    ] = 64 * 1024 * 1024
+    activation_monitor_sidecar_input_scores: A[
+        bool, "Retain input-token scores and export cached input computation IDs."
+    ] = False
+
     # -------------------------------------------------------------------------
     # Logging, metrics, and tracing
     # -------------------------------------------------------------------------

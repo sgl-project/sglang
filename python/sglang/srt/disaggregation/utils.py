@@ -1925,6 +1925,25 @@ def setup_state_kv_args(
         # A PP stage without the draft keeps empty slots and sends nothing for them.
         append_state_component(kv_args, StateType.DRAFT_RING, [], [], [])
         append_state_component(kv_args, StateType.REQUEST_ROW, [], [], [])
+    origin_pool = getattr(owner_view, "full_kv_pool", owner_view)
+    token_origins = getattr(origin_pool, "token_origins", None)
+    if token_origins is not None:
+        append_state_component(
+            kv_args,
+            StateType.CACHE_ORIGIN,
+            [token_origins.data_ptr()],
+            [token_origins.numel() * token_origins.element_size()],
+            [
+                origin_pool.page_size
+                * token_origins.stride(0)
+                * token_origins.element_size()
+            ],
+        )
+    elif getattr(kv_args, "kv_layout", None) in ORIGIN_KV_LAYOUTS:
+        raise RuntimeError(
+            "PD KV layout carries computation origins, but the transfer storage "
+            "does not expose them"
+        )
     kv_args.state_window_tails = [
         (window_tails or {}).get(sub_pool) if sub_pool is not None else None
         for sub_pool in kv_args.state_sub_pools
@@ -1990,10 +2009,36 @@ def get_spec_kv_layout(kv_args: KVArgs) -> Optional[dict]:
     }
 
 
+# PD KV layouts whose pages carry activation-monitor computation origins.
+ORIGIN_KV_LAYOUTS = frozenset({"mha-nhd-origins-v1", "mha-unified-origins-v1"})
+
+
+def cache_origin_page_indices(allocator, req_to_token, req_idx, prefix_len, seq_len):
+    """The request suffix's origin pages, as physical owner pages.
+
+    Origins follow the owner's physical pages, which a unified pool's request
+    rows reach only through translation; a static pool's ids are physical.
+    """
+    from sglang.srt.mem_cache.common import kv_to_page_indices
+
+    slots = req_to_token[req_idx, prefix_len:seq_len]
+    slots = allocator.translate_kv_indices_for_transfer(slots)
+    return kv_to_page_indices(slots, allocator.page_size)
+
+
 def get_pd_kv_layout(token_to_kv_pool) -> Optional[str]:
     """The KV byte layout both PD roles must share, for pools that have more than one."""
     from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
+    from sglang.srt.mem_cache.kv.routed_cache import RoutedKVCache
 
+    if isinstance(token_to_kv_pool, RoutedKVCache):
+        # Unified pools keep origins as a derived part of the "full" owner.
+        parts = token_to_kv_pool.backing_owner.page_parts.get("full")
+        if parts is not None and "token_origins" in parts.tensors:
+            return "mha-unified-origins-v1"
+    origin_pool = getattr(token_to_kv_pool, "full_kv_pool", token_to_kv_pool)
+    if getattr(origin_pool, "token_origins", None) is not None:
+        return "mha-nhd-origins-v1"
     if isinstance(token_to_kv_pool, DeepSeekV4TokenToKVPool):
         return token_to_kv_pool.pd_kv_layout()
     return None

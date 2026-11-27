@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 import torch
 from safetensors.torch import save_file
+from sglang_activation_monitor_sidecar.features import FeatureProjector
 
 from sglang.srt.activation_monitors.base import MonitorAllocation, TapSpec
 from sglang.srt.activation_monitors.linear import LinearMonitor
@@ -26,7 +27,7 @@ class TestLinearMonitorGraph(CustomTestCase):
             tap: TapSpec(tap, layer, "layer_input", "residual", (5,), torch.bfloat16)
             for layer, tap in ((1, "layer.1.input"), (4, "layer.4.input"))
         }
-        monitors, checkpoints = [], []
+        monitors, checkpoints, projectors = [], [], []
         for index in range(2):
             path = Path(temp.name) / str(index)
             path.mkdir()
@@ -55,7 +56,11 @@ class TestLinearMonitorGraph(CustomTestCase):
             )
             monitors.append(LinearMonitor(f"probe{index}", path))
             checkpoints.append(tensors)
+            projectors.append(FeatureProjector(path, device="cuda"))
         rows = 2051
+        sidecar_scores = [torch.empty(rows, 2, device="cuda") for _ in projectors]
+        for projector in projectors:
+            projector.prepare(rows, {tap: spec.layer_id for tap, spec in taps.items()})
         runtime = MonitorRuntime(
             monitors=monitors,
             tap_specs=taps,
@@ -71,7 +76,11 @@ class TestLinearMonitorGraph(CustomTestCase):
         def forward():
             for tap in reversed(taps):
                 runtime.on_tap(tap, hidden[tap])
+                for projector, scores in zip(projectors, sidecar_scores):
+                    projector.on_tap(tap, hidden[tap], scores)
             runtime.run(rows)
+            for projector, scores in zip(projectors, sidecar_scores):
+                projector.finish(scores)
 
         stream = torch.cuda.Stream()
         stream.wait_stream(torch.cuda.current_stream())
@@ -113,6 +122,9 @@ class TestLinearMonitorGraph(CustomTestCase):
             expected = torch.cat(expected, dim=1)
             valid = (torch.arange(rows) < real_rows)[:, None].expand(-1, 2)
             output = runtime.result(batch)
+            torch.testing.assert_close(
+                torch.cat(sidecar_scores, dim=1), output.scores, rtol=0, atol=0
+            )
             saved.append((output, expected, valid))
             prefill = runtime.result(
                 SimpleNamespace(

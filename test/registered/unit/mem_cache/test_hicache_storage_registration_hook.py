@@ -193,6 +193,14 @@ def _attach(
 
 
 class TestRegistrationBurstOrder(CustomTestCase):
+    def test_attach_rejects_a_backend_that_cannot_preserve_the_host_page(self):
+        pool = _fake_pool("kv")
+        pool.supports_storage_backend = lambda backend: backend == "mooncake"
+        controller = _controller(HiCacheController, pool, pool)
+        with self.assertRaisesRegex(ValueError, "cannot preserve its page format"):
+            controller.attach_storage_backend("file")
+        self.assertFalse(controller.enable_storage)
+
     def test_hint_consumer_on_legacy_reads_is_warned(self):
         """A dynamic backend without interface_v1 reads through batch_get()."""
         for extra_config, warns in (({}, True), ({"interface_v1": 1}, False)):

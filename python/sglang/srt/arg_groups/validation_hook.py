@@ -293,6 +293,17 @@ def check_server_args(server_args: Any):
     if cfg.activation_monitors is not None:
         validate_configuration(cfg)
 
+    if (
+        cfg.activation_monitor_sidecar_probes
+        or cfg.activation_monitor_sidecar_endpoint is not None
+        or cfg.activation_monitor_sidecar_input_scores
+    ):
+        from sglang.srt.activation_monitors.sidecar_binding import (
+            validate_configuration as validate_sidecar_configuration,
+        )
+
+        validate_sidecar_configuration(cfg)
+
     # Check parallel size constraints
     if cfg.ep_join_mode != "scale":
         assert (cfg.tp_size * cfg.pp_size) % cfg.nnodes == 0, (

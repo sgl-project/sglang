@@ -4551,7 +4551,27 @@ class TestGrpcServerArgs(CustomTestCase):
             get_context.return_value.Process.return_value,
             "example.sidecar",
             shutdown_timeout=42.0,
+            failure_policy="terminate",
         )
+
+    def test_optional_sidecar_does_not_install_fatal_watchdog(self):
+        from sglang.srt.entrypoints.sidecar import _parse_sidecar_args
+
+        self.assertEqual(
+            _parse_sidecar_args(
+                ["--sidecar-failure-policy", "ignore", "--port", "8001"]
+            ),
+            (["--port", "8001"], 45.0, "ignore"),
+        )
+        proc = MagicMock(pid=1234)
+        proc.is_alive.return_value = False
+        with patch("sglang.srt.entrypoints.sidecar.SubprocessWatchdog") as watchdog:
+            sidecar = Sidecar(proc, "optional.sidecar", 45.0, failure_policy="ignore")
+            sidecar.start()
+            sidecar.stop()
+        watchdog.assert_not_called()
+        proc.start.assert_called_once_with()
+        proc.join.assert_called_once_with(timeout=0)
 
     def test_sidecar_requires_native_grpc(self):
         sa = self._args(sidecar="example.sidecar")

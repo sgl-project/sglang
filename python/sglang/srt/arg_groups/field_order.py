@@ -589,5 +589,9 @@ POSITIONAL_FIELD_ORDER = (
     "shortest_prefill_budget_min_ratio",
     "shortest_prefill_budget_doubling_chunks",
     "activation_monitors",
+    "activation_monitor_sidecar_endpoint",
+    "activation_monitor_sidecar_probes",
+    "activation_monitor_sidecar_queue_bytes",
+    "activation_monitor_sidecar_input_scores",
 )
 # fmt: on

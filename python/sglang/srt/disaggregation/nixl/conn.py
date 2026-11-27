@@ -99,6 +99,7 @@ _PREPARED_STATE_TYPES = frozenset(
         StateType.BLOCK_SCALE_SWA,
         StateType.MINIMAX_INDEX_K,
         StateType.MINIMAX_DENSE_KV,
+        StateType.CACHE_ORIGIN,
     )
 )
 # Flat per-entry layout on the generic path even on an MHA backend.
@@ -110,6 +111,7 @@ _FLAT_STATE_TYPES = frozenset(
         StateType.QSA_COMPRESSED,
         StateType.MINIMAX_INDEX_K,
         StateType.MINIMAX_DENSE_KV,
+        StateType.CACHE_ORIGIN,
     )
 )
 
@@ -3481,6 +3483,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 StateType.SWA_RING,
                 StateType.DSV4_REQUEST_STATE,
                 StateType.REQUEST_ROW,
+                StateType.CACHE_ORIGIN,
             ):
                 # QSA state is whole on every rank, so it pairs by state TP.
                 src_tp_size = (
@@ -3512,7 +3515,12 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                     dst_data_indices=np.array(dst_indices, dtype=np.int32),
                     dst_gpu_id=dst_gpu_id,
                     state_type=st,
-                    force_flat=st in (StateType.QSA_PENDING, StateType.QSA_COMPRESSED),
+                    force_flat=st
+                    in (
+                        StateType.QSA_PENDING,
+                        StateType.QSA_COMPRESSED,
+                        StateType.CACHE_ORIGIN,
+                    ),
                     src_layer_ids=src_lids,
                     dst_layer_ids=dst_lids,
                     dst_item_lens=dst_lens,

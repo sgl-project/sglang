@@ -1,38 +1,36 @@
 ---
 title: "Activation monitors"
-description: "Compute checkpoint-backed scores from model activations and return them with generated tokens."
+description: "Compute native monitor scores or export activation features to a sidecar."
 ---
 
-Activation monitors reduce selected residual activations on the serving GPU. The
-native `/generate` endpoint and `Engine.generate` can return the resulting scores
-per output token. The caller owns thresholds and any action taken on a score.
+Activation monitors reduce selected residual activations on the serving GPU.
+Choose how you compute and deliver scores:
 
-## Currently Supported
+| Mode | Configuration | Delivery |
+| --- | --- | --- |
+| Native scoring | `--activation-monitors` | Scores accompany tokens in `/generate` and `Engine.generate` |
+| Sidecar scoring | `--activation-monitor-sidecar-probes` and `--activation-monitor-sidecar-endpoint`, plus the score service | Scores arrive through `/v1/monitor_scores/{rid}`, separately from `/generate` |
 
-### Models
+Both modes share activation capture and checkpoint computation primitives. Each
+is enabled independently; enabling export does not enable native scoring. The
+caller owns thresholds and any action taken on a score.
 
-| Model | Status |
-| --- | --- |
-| Beam | ✅ |
-| Qwen3 dense | ✅ |
+## Currently supported
 
 ### Capabilities
 
-| Capability | Status |
-| --- | --- |
-| Stateless monitors | ✅ Linear and MLP |
-| Native generation and streaming scores | ✅ |
-| Eager execution and CUDA graphs | ✅ full decode; full/breakable prefill |
-| Aggregate serving and tensor parallelism | ✅ Replicated residuals |
-| Speculative decoding | ✅ EAGLE, EAGLE3, STANDALONE, DFLASH |
-| Disaggregation | ❌ |
-| Monitor sharding | ❌ |
-| OpenAI-compatible score output | ❌ |
+| Capability | Native scoring | Sidecar scoring |
+| --- | --- | --- |
+| Stateless probes | ✅ | ✅ |
+| Stateful probes | ❌ | ✅ |
+| Eager execution and CUDA graphs | ✅ | ✅ |
+| Aggregate serving and tensor parallelism | ✅ | ✅ |
+| Speculative decoding | ✅ | ✅ |
+| Disaggregation (PD) | ❌ | ✅ Mooncake and NIXL, matching attention-TP sizes |
 
-Requires NVIDIA CUDA, the Python frontend, and model-provided activation taps.
-Unsupported execution configurations fail at startup.
+Supported speculative algorithms are EAGLE, EAGLE3, STANDALONE and DFLASH.
 
-## Configure a monitor
+## Configure a native monitor
 
 ```bash
 python -m sglang.launch_server \
@@ -95,7 +93,7 @@ Its FP32 tensors are `input_norm.weight`, `feature.weight`, `feature.bias`,
 `readout.weight`, and `readout.bias`. Omit `normalization` and `input_norm.weight`
 for a checkpoint trained without normalization.
 
-## Request scores
+## Request native scores
 
 Monitors run on every target forward; the request flag controls score delivery,
 not computation.
@@ -130,11 +128,22 @@ A non-streaming response contains the following shape under
 }
 ```
 
+With `stream: true`, each chunk contains new rows and a zero-based `token_start`;
+output descriptors appear in the first chunk (a later chunk is shown here):
+
+```json
+{
+  "probe": {
+    "token_start": 1,
+    "status": "ok",
+    "scores": [[2.1]]
+  }
+}
+```
+
 Row `k` scores the position that predicts output token `k`, like output-token
-logprobs. Row zero therefore scores the last prompt position. With `stream: true`,
-each chunk contains only new score rows and a zero-based `token_start`; output
-descriptors appear in the first chunk. `Engine.async_generate` supports the same
-behavior. Zero-token output has an empty score list.
+logprobs; row zero scores the last prompt position. `Engine.async_generate` uses
+the same format. Zero-token output has an empty score list.
 
 Speculative decoding returns scores from the accepted target path, including its
 bonus prediction. Rejected candidates and tokens clipped by stopping are omitted.
@@ -148,7 +157,188 @@ Invalid host-side score payloads are logged and discarded without aborting token
 generation; missing rows remain unavailable. GPU execution and monitor-state errors
 retain normal engine error handling.
 
-## Implement another monitor
+## Sidecar feature export
+
+Use a stateless `linear` / `mlp` or stateful `mingru` / `local_attention_mingru`
+checkpoint at `/models/probe`:
+
+```bash
+python -m sglang.launch_server \
+  --model-path "$MODEL_ID" --revision "$MODEL_REVISION" --tp 1 \
+  --activation-monitor-sidecar-probes '[{"name":"probe","checkpoint":"/models/probe"}]' \
+  --activation-monitor-sidecar-endpoint tcp://127.0.0.1:5557
+```
+
+Stateless probes export completed scores from the serving GPU; stateful probes
+export reduced features for the consumer to score. The endpoint is a ZeroMQ consumer address,
+not an HTTP score API. The exporter
+does not wait for scoring or gate token delivery. `return_activation_monitors`
+only requests native scores; it does not retrieve results from the consumer.
+Export buffers are bounded by `--activation-monitor-sidecar-queue-bytes`;
+transport gaps and overflow are reported to the consumer.
+
+Cached tokens carry a 16-byte computation ID shared by all exported probes.
+The ID follows full-token KV through moves, CPU backup, PD and HiCache; recomputing
+the same tokens produces new IDs. This identifies the history used by each
+forward without storing recurrent probe state on the engine. Export and service
+must use the same wire-protocol version.
+
+PD workers export to the same consumer. HiCache L2 and Mooncake L3 preserve these
+IDs with cached KV; recurrent probe state stays in the consumer. LoRA with PD or
+the Rust frontend remains unqualified.
+
+With `--enable-unified-memory`, the IDs belong to the full-attention pages of the
+unified KV arena and move with them. Unified HiCache L2 also carries IDs in
+page envelopes used by DFLASH and MXFP8 KV. These combinations
+remain unsupported with L3 storage; `page_unified` host layout is unsupported.
+
+## Sidecar score service
+
+Start the consumer before the engine, using the same probe names and checkpoints:
+
+```bash
+CUDA_VISIBLE_DEVICES=0 \
+python -m sglang_activation_monitor_sidecar \
+  --monitor probe=/models/probe \
+  --feature-endpoint tcp://127.0.0.1:5557 --host 127.0.0.1 --port 8001 \
+  --device cuda:0
+```
+
+Generation and score delivery are independent; use a unique `rid` to join them
+and omit `return_activation_monitors` for sidecar-only requests:
+
+```bash
+curl http://localhost:30000/generate \
+  -H 'Content-Type: application/json' \
+  -d '{"rid":"probe-example-1","text":"Hello","sampling_params":{"max_new_tokens":2}}'
+```
+
+**Nonstreaming:** `GET /v1/monitor_scores/{rid}?since=0` returns a snapshot; poll
+with its `cursor` as `since` until `complete` is true and `has_more` is false:
+
+```json
+{
+  "rid": "probe-example-1",
+  "scorer_instance_id": "673d99b44d224ccba293a674097e589b",
+  "status": "completed",
+  "complete": true,
+  "reason": null,
+  "offset": 0,
+  "cursor": "5da8d57397cb496a9f156216ea4101f6:2",
+  "invalid_from": null,
+  "output_length": 2,
+  "has_more": false,
+  "monitors": {
+    "probe": {
+      "outputs": [{"name": "risk", "score_type": "logit"}],
+      "scores": [[1.7], [2.1]],
+      "valid": [true, true]
+    }
+  }
+}
+```
+
+**Streaming:** `GET /v1/monitor_scores/{rid}/stream?since=0` sends the same payload
+in `scores` SSE events, followed by `[DONE]`; reconnect with the last `cursor`:
+
+```text
+event: scores
+data: {"rid":"probe-example-1","scorer_instance_id":"673d99b44d224ccba293a674097e589b","status":"completed","complete":true,"reason":null,"offset":0,"cursor":"5da8d57397cb496a9f156216ea4101f6:2","invalid_from":null,"output_length":2,"has_more":false,"monitors":{"probe":{"outputs":[{"name":"risk","score_type":"logit"}],"scores":[[1.7],[2.1]],"valid":[true,true]}}}
+
+data: [DONE]
+```
+
+Rows use native output-token alignment. Check `valid`, `status`, `reason` and
+`invalid_from`: completion can include unavailable scores. Unknown or expired IDs
+return HTTP 404; use a client deadline. `--retain-seconds` controls result retention;
+`--max-score-streams` and `--max-snapshot-operations` bound HTTP concurrency.
+
+Token streaming uses `/generate` with `stream: true`. To withhold tokens until
+scores arrive, buffer a contiguous scored prefix in your client and handle
+unavailable scores and timeouts explicitly.
+
+History and results live in the scorer process. KV computation IDs select the
+matching history; missing or evicted history makes scores unavailable.
+`scorer_instance_id`, also returned by `/health`, changes on restart: undelivered
+scores from the old instance are lost.
+
+#### Input-token scores
+
+Input delivery is off by default. Add `--activation-monitor-sidecar-input-scores`
+to the engine command (both roles for PD). Use the same `rid` supplied to
+`/generate` above (`probe-example-1` in this example). Choose either:
+
+```bash
+# Fetch a snapshot.
+curl 'http://localhost:8001/v1/monitor_scores/probe-example-1?scope=input&since=0&limit=1024'
+
+# Stream updates; -N disables curl's output buffering.
+curl -N 'http://localhost:8001/v1/monitor_scores/probe-example-1/stream?scope=input&since=0&limit=1024'
+```
+
+#### Size the history store
+
+The default history budget is **8 GiB of host RAM**, configurable with
+`--state-store-bytes`. At most half is protected for likely restart snapshots:
+rows before the originating engine's KV page boundaries and successfully reused
+history. The rest uses LRU; unused protected capacity remains available to other
+rows. Set `--state-store-protected-fraction` (default `0.5`) to adjust the maximum,
+or `0` for plain LRU. Engines without page-size metadata retain LRU insertion.
+This changes retention priority, not score computation or engine KV eviction.
+
+Set `--engine-cacheable-tokens` to the engine's GPU KV capacity plus HiCache host
+capacity, counting logical token slots once across TP ranks. The service logs the
+capacity of `--state-store-bytes` in token records and warns if it is too small or
+the engine capacity is unknown. Accounting includes every configured probe and
+packed-record overhead. Update this flag when engine caches change.
+
+Allow headroom: the two stores evict independently, so sufficient capacity does
+not guarantee that all reused KV has scoring history. Alert on increases in
+`store_evictions_total`; monitor `store_bytes` and `store_entries`. Eviction can
+lose history without a restart. This budget excludes active requests, transport
+buffers and CUDA allocations; bound process memory separately.
+
+#### Recover after history loss
+
+Recovery supports one Python engine replica and tokenizer worker (TP and HiCache
+L2 allowed). Close external ingress, including generation health checks, and
+restart the scorer with the same configuration. Keep ingress closed while running:
+
+```bash
+python -m sglang_activation_monitor_sidecar recover \
+  --engine-url http://localhost:30000 \
+  --scorer-url http://localhost:8001 \
+  --previous-instance-id "$PREVIOUS_SCORER_INSTANCE_ID" \
+  --ingress-paused --policy fail-closed --timeout 300
+```
+
+The helper aborts active requests, waits for a new scorer and for local caches to
+flush, then runs cold and warm canaries. Both must produce identical tokens and
+complete, valid, finite scores of the expected width for every configured probe,
+from the same new scorer instance. The cold run must miss the cache and the warm
+run must hit it; the warm-hit check is skipped and reported when radix caching is
+disabled.
+
+Cold/warm scores may differ. The result reports the maximum absolute difference
+per probe; optionally set `--max-score-diff` to enforce a limit in logits. No score
+difference limit applies by default. Use `--policy fail-open` to drain generation
+before aborting. Reopen ingress only after success; on failure, keep it closed.
+API keys use `SGLANG_API_KEY` and `SGLANG_ADMIN_API_KEY`. Pausing and resuming
+generation require the admin key, so start the engine with `--admin-api-key` and
+supply `SGLANG_ADMIN_API_KEY`; with HiCache enabled, the helper also uses it to
+check that no L3 backend is attached.
+
+PD and L3 serving are supported, but this helper cannot coordinate recovery across
+workers: PD needs every participant paused and flushed, and L3 also needs its
+shared KV/computation-ID namespace invalidated or rotated before resuming.
+A local flush or engine restart does not clear L3. For eviction, fix history-store
+capacity or cache reuse before resuming.
+
+With bundled `--sidecar`, the default `terminate` policy exits the engine when
+the scorer dies; restarting both clears their volatile caches. The `ignore`
+policy does not restart the scorer.
+
+## Implement another native monitor
 
 Implement the `ActivationMonitor` protocol in
 `sglang.srt.activation_monitors.base`. Declare named taps and outputs plus an

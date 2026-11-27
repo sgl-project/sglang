@@ -18,6 +18,7 @@ class PageEnvelopeHostLayout(msgspec.Struct, frozen=True, kw_only=True):
     start_layer: int = 0
     end_layer: int = 0
     device_layer_num: int = 1
+    page_parts: tuple[torch.Tensor, ...] = ()
 
     @property
     def size(self):
@@ -60,8 +61,22 @@ class PageEnvelopeHostLayout(msgspec.Struct, frozen=True, kw_only=True):
                 pages=self.buffer,
                 page_size=self.page_size,
                 grow_direction=self.grow_direction,
+                page_parts=self.page_parts,
             ),
         )
+
+
+def page_envelope_parts(arena, name):
+    """Byte views of declared parts, in declaration and layer order."""
+    memory = arena.page_parts.get(name)
+    if memory is None:
+        return ()
+    rows = []
+    for part in memory.parts:
+        tensor = memory.tensors[part.name]
+        for view in tensor.unbind(0) if part.layer_ids else (tensor,):
+            rows.append(view.view(torch.uint8).view(memory.rows, -1))
+    return tuple(rows)
 
 
 def page_envelope_host_layout(arena, name, capacity, page_size):
@@ -74,4 +89,5 @@ def page_envelope_host_layout(arena, name, capacity, page_size):
         registration_bytes=arena.accessible_bytes,
         page_size=page_size,
         capacity=capacity,
+        page_parts=page_envelope_parts(arena, name),
     )

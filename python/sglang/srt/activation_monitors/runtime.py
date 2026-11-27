@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sys
 from collections import defaultdict
 from pathlib import Path
 from typing import TYPE_CHECKING, Mapping, Sequence
@@ -34,6 +35,14 @@ if TYPE_CHECKING:
     from sglang.srt.configs.model_config import ModelConfig
 
 
+def notify_sidecar_lifecycle(reqs, reason=None):
+    # A sidecar binding exists only once its module is imported; skip the
+    # config lookup and import on every output step when no sidecar runs.
+    binding = sys.modules.get("sglang.srt.activation_monitors.sidecar_binding")
+    if binding is not None:
+        binding.notify_lifecycle(reqs, reason)
+
+
 class MonitorRuntime:
     def __init__(
         self,
@@ -43,6 +52,7 @@ class MonitorRuntime:
         model_id: str,
         model_revision: str,
         allocation: MonitorAllocation,
+        sidecar=None,
     ):
         self.monitors = monitors
         self._by_tap = defaultdict(list)
@@ -68,6 +78,10 @@ class MonitorRuntime:
             monitor.allocate(allocation)
             self._columns.append(slice(offset, offset + len(monitor.output_specs)))
             offset += len(monitor.output_specs)
+        self.sidecar = sidecar
+        if self.sidecar is not None:
+            for tap_id in self.sidecar.tap_ids:
+                self._by_tap[tap_id]
         self.tap_ids = tuple(self._by_tap)
         self.descriptors = tuple((m.name, m.output_specs) for m in monitors)
         self._width = offset
@@ -94,12 +108,24 @@ class MonitorRuntime:
             raise RuntimeError("Monitor rows exceed the allocated capacity")
         return self._buffers
 
+    @property
+    def token_metadata_bytes(self) -> int:
+        return 16 if self.sidecar is not None else 0
+
+    def bind_cache(self, kv_pool, request_pool, storage=None, runner_ids=None) -> None:
+        if self.sidecar is not None:
+            self.sidecar.bind_cache(kv_pool, request_pool, storage, runner_ids)
+
     def prepare(self, forward_batch) -> None:
         rows = forward_batch.input_ids.numel()
         self._storage(rows)
         self._real_rows.fill_(rows)
+        if self.sidecar is not None:
+            self.sidecar.prepare(forward_batch)
 
     def on_tap(self, tap_id: str, hidden: torch.Tensor) -> None:
+        if self.sidecar is not None:
+            self.sidecar.on_tap(tap_id, hidden)
         for monitor in self._by_tap.get(tap_id, ()):
             monitor.on_tap(tap_id, hidden)
 
@@ -117,8 +143,20 @@ class MonitorRuntime:
             )
 
     def result(self, forward_batch):
+        output = self._score_result(forward_batch)
+        return (
+            self.sidecar.result(forward_batch, output)
+            if self.sidecar is not None
+            else output
+        )
+
+    def _score_result(self, forward_batch):
         """Delivery opt-out does not skip monitor computation."""
-        if not self._deliver_scores or not forward_batch.return_activation_monitors:
+        if (
+            not self.monitors
+            or not self._deliver_scores
+            or not forward_batch.return_activation_monitors
+        ):
             return None
         rows = forward_batch.input_ids.numel()
         scores, available, _ = self._storage(rows)
@@ -232,7 +270,7 @@ def create_monitor_runtime(
     device: torch.device,
 ) -> MonitorRuntime:
     config = get_observability().activation_monitors
-    monitors = load_monitors(config)
+    monitors = load_monitors(config or [])
     if not isinstance(model, ResidualCaptureModel):
         raise ValueError(f"{type(model).__name__} does not support residual capture")
     tap_specs = residual_tap_specs(model, dtype)
@@ -266,12 +304,18 @@ def create_monitor_runtime(
         tp_rank=get_parallel().attn_tp_rank,
         tp_size=get_parallel().attn_tp_size,
     )
+    sidecar = None
+    if get_observability().activation_monitor_sidecar_probes:
+        from sglang.srt.activation_monitors.sidecar_binding import SidecarBinding
+
+        sidecar = SidecarBinding(allocation, model_config, revision)
     runtime = MonitorRuntime(
         monitors=monitors,
         tap_specs=tap_specs,
         model_id=model_config.model_path,
         model_revision=revision,
         allocation=allocation,
+        sidecar=sidecar,
     )
     model.set_aux_hidden_state_consumer(ResidualProbeCapture(runtime, tap_specs))
     if getattr(model, "_derived_weight_cache_error", None) is None:

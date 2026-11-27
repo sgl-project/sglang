@@ -725,6 +725,11 @@ class ModelRunner:
                 0 if own_state is None else own_state.state_bytes_per_request_row
             ),
             allocate_intermediate_ssm=own_state is None or own_state.keeps_draft_ssm,
+            token_metadata_bytes=(
+                self.activation_monitors.token_metadata_bytes
+                if self.activation_monitors is not None
+                else 0
+            ),
         )
 
     def init_mindspore_runner(self):
@@ -794,7 +799,10 @@ class ModelRunner:
         self.maybe_init_activation_monitors()
 
     def maybe_init_activation_monitors(self):
-        if not get_observability().activation_monitors or self.is_draft_worker:
+        if self.is_draft_worker or not (
+            get_observability().activation_monitors
+            or get_observability().activation_monitor_sidecar_probes
+        ):
             return
         self.activation_monitors = create_monitor_runtime(
             model=self.model,
@@ -1072,6 +1080,13 @@ class ModelRunner:
         """Post-pool component wiring, split out of alloc_memory_pool so forks
         that build bespoke memory pools can reuse it after allocating them."""
         self.init_runner_ids()
+        if self.activation_monitors is not None:
+            self.activation_monitors.bind_cache(
+                self.token_to_kv_pool,
+                self.req_to_token_pool,
+                self.token_to_kv_pool_allocator.storage,
+                self.runner_ids,
+            )
 
         # Must be called AFTER init_memory_pool so the pool object exists for
         # canary to monkey-patch, and BEFORE init_decode_cuda_graph so warmup

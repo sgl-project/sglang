@@ -1,3 +1,4 @@
+import ctypes
 import types
 import unittest
 from dataclasses import replace
@@ -287,6 +288,79 @@ def _make_store(
 
 
 class TestMooncakeGroupSemantics(CustomTestCase):
+    def test_origin_pages_store_and_restore_the_selected_kv_version(self):
+        store, backend = _make_store()
+        host = FakeHostKVCache(objects_per_page=3)
+        host.token_origins = torch.tensor([[11, 1], [11, 2]], dtype=torch.int64)
+        host.k = torch.tensor([101, 102], dtype=torch.int64)
+        host.v = torch.tensor([201, 202], dtype=torch.int64)
+        host.get_hybrid_pool_buffer = lambda: [host.k, host.v, host.token_origins]
+        host.get_page_buffer_meta = lambda indices: (
+            [
+                ptr
+                for i in indices.tolist()
+                for ptr in (
+                    host.k.data_ptr() + i * 8,
+                    host.v.data_ptr() + i * 8,
+                    host.token_origins.data_ptr() + i * 16,
+                )
+            ],
+            [8, 8, 16] * len(indices),
+        )
+        store.register_mem_pool_host(host)
+        objects = {}
+
+        def put(keys, ptrs, sizes, *args):
+            for key, page_ptrs, page_sizes in zip(keys, ptrs, sizes, strict=True):
+                objects[key] = b"".join(
+                    ctypes.string_at(ptr, size)
+                    for ptr, size in zip(page_ptrs, page_sizes, strict=True)
+                )
+            backend.existing_keys.update(keys)
+            return [0] * len(keys)
+
+        def get(keys, ptrs, sizes):
+            for key, page_ptrs, page_sizes in zip(keys, ptrs, sizes, strict=True):
+                if key not in objects:
+                    continue
+                offset = 0
+                for ptr, size in zip(page_ptrs, page_sizes, strict=True):
+                    ctypes.memmove(ptr, objects[key][offset : offset + size], size)
+                    offset += size
+            return [len(objects[key]) if key in objects else -1 for key in keys]
+
+        backend.batch_put_from_multi_buffers = put
+        backend.batch_get_into_multi_buffers = get
+        indices = torch.tensor([0, 1])
+        # A legacy KV page cannot supply an origin record.
+        backend.existing_keys.update(
+            [f"page0_{store.mha_suffix}_k", f"page0_{store.mha_suffix}_v"]
+        )
+        self.assertEqual(store.batch_exists(["page0"]), 0)
+        self.assertEqual(store.batch_set_v1(["page0", "page1"], indices), [True, True])
+        host.k.add_(1000)
+        host.v.add_(1000)
+        host.token_origins[:, 0] = 22
+        # Recomputing the token prefix must not overwrite only the origin.
+        self.assertEqual(store.batch_set_v1(["page0", "page1"], indices), [True, True])
+        self.assertEqual(len(objects), 2)
+        self.assertEqual(store.batch_get_v1(["page0", "page1"], indices), [True, True])
+        self.assertEqual(host.k.tolist(), [101, 102])
+        self.assertEqual(host.v.tolist(), [201, 202])
+        self.assertEqual(host.token_origins.tolist(), [[11, 1], [11, 2]])
+        # A partial hit restores KV and its origin to the new page together;
+        # the missing page must remain untouched.
+        self.assertEqual(store.batch_exists(["page0", "missing"]), 1)
+        host.k.fill_(-1)
+        host.v.fill_(-1)
+        host.token_origins.fill_(-1)
+        self.assertEqual(
+            store.batch_get_v1(["page0", "missing"], indices.flip(0)), [True, False]
+        )
+        self.assertEqual(host.k.tolist(), [-1, 101])
+        self.assertEqual(host.v.tolist(), [-1, 201])
+        self.assertEqual(host.token_origins.tolist(), [[-1, -1], [11, 1]])
+
     def test_c128_query_restores_only_complete_block_boundaries(self):
         for pages, endpoints, expected in (
             (0, (), []),

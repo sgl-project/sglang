@@ -620,6 +620,7 @@ class MHAView(MHAKVView):
     def host_layout(self):
         from sglang.srt.mem_cache.kv.layout.page import page_envelope_host_layout
 
+        token_origins = getattr(self, "token_origins", None)
         if self._has_draft_parts or self.is_mxfp8:
             return page_envelope_host_layout(
                 self._arena,
@@ -638,6 +639,7 @@ class MHAView(MHAKVView):
             start_layer=self.start_layer,
             end_layer=self.end_layer,
             write_back_staging=self.hicache_write_back_staging,
+            token_origins=token_origins,
         )
 
     def get_device_pool_infos(self) -> "tuple[DevicePoolInfo, ...]":
@@ -690,6 +692,7 @@ class MHAView(MHAKVView):
 
     def _page_envelope_info(self) -> "Optional[PageEnvelopeBufferInfo]":
         from sglang.srt.mem_cache.device_pool_info import PageEnvelopeBufferInfo
+        from sglang.srt.mem_cache.kv.layout.page import page_envelope_parts
 
         return PageEnvelopeBufferInfo(
             allocation=self._arena.raw,
@@ -697,6 +700,7 @@ class MHAView(MHAKVView):
             pages=self.get_page_envelope_buffer(),
             page_size=self.page_size,
             grow_direction=self.grow_direction,
+            page_parts=page_envelope_parts(self._arena, self._sub_pool_name),
         )
 
     def get_contiguous_buf_infos(self):
@@ -834,6 +838,8 @@ class MHAHostLayout(msgspec.Struct, frozen=True, kw_only=True):
     start_layer: int
     end_layer: int
     write_back_staging: object = None
+    # Activation-monitor computation origins, one row per physical slot.
+    token_origins: object = None
 
     @property
     def device_layer_num(self) -> int:
@@ -874,4 +880,5 @@ class MHAHostLayout(msgspec.Struct, frozen=True, kw_only=True):
             write_back_staging=self.write_back_staging,
             page_unified_layout=page_layout,
             head_group_num=1 if page_layout is None else page_layout.head_group_num,
+            token_origins=self.token_origins,
         )

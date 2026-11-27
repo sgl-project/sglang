@@ -696,6 +696,14 @@ class HiCacheController:
         """
         if self.enable_storage:
             raise RuntimeError("Storage backend already attached.")
+        supports_backend = getattr(
+            self.storage_host_pool, "supports_storage_backend", None
+        )
+        if supports_backend is not None and not supports_backend(storage_backend):
+            raise ValueError(
+                f"{type(self.storage_host_pool).__name__} cannot preserve its page format "
+                f"with storage backend {storage_backend!r}"
+            )
         key_scheme = get_memory().hicache_storage_key_scheme
         if key_scheme != "unified" and self.storage_host_pool.layout == "page_unified":
             raise ValueError(

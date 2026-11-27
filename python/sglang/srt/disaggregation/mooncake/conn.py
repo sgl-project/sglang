@@ -110,6 +110,7 @@ _REPLICATED_STATE_TYPES = frozenset(
         StateType.QSA_COMPRESSED,
         StateType.DRAFT_RING,
         StateType.REQUEST_ROW,
+        StateType.CACHE_ORIGIN,
     }
 )
 
@@ -2490,6 +2491,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             StateType.DRAFT_RING,
             StateType.DSV4_REQUEST_STATE,
             StateType.REQUEST_ROW,
+            StateType.CACHE_ORIGIN,
             StateType.BLOCK_SCALE,
             StateType.BLOCK_SCALE_SWA,
         )
@@ -2503,6 +2505,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             StateType.DRAFT_RING,
             StateType.DSV4_REQUEST_STATE,
             StateType.REQUEST_ROW,
+            StateType.CACHE_ORIGIN,
         )
 
     def _prepare_sharded_dsa_indices(self, src_indices, dst_indices):

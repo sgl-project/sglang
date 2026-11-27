@@ -215,6 +215,10 @@ class KVStorage:
         if factor != 1:
             from sglang.srt.mem_cache.kv.layout.page import page_envelope_host_layout
 
+            if getattr(self.view(name), "token_origins", None) is not None:
+                raise ValueError(
+                    "Page-envelope HiCache does not carry computation origins"
+                )
             view = self.view(name)
             capacity = (
                 view.size

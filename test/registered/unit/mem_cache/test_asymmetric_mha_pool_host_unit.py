@@ -6,6 +6,7 @@ from unittest import mock
 
 import torch
 
+from sglang.srt.mem_cache.device_pool_info import KVBufferLayout
 from sglang.srt.mem_cache.pool_host.mha import (
     AsymmetricMHATokenToKVPoolHost,
     MHATokenToKVPoolHost,
@@ -85,6 +86,27 @@ def _make_device_pool(host: AsymmetricMHATokenToKVPoolHost) -> SimpleNamespace:
 
 
 class TestAsymmetricMHATokenToKVPoolHost(CustomTestCase):
+    def test_origins_reject_host_paths_that_do_not_transfer_them(self):
+        for pool_cls, layout in (
+            (AsymmetricMHATokenToKVPoolHost, KVBufferLayout.NHD),
+            (MHATokenToKVPoolHost, KVBufferLayout.HND),
+        ):
+            with self.subTest(pool=pool_cls.__name__, layout=layout):
+                with self.assertRaisesRegex(ValueError, "origins require"):
+                    pool_cls(
+                        buffer_info=SimpleNamespace(
+                            buffers=SimpleNamespace(layout=layout)
+                        ),
+                        host_to_device_ratio=2,
+                        host_size=0,
+                        page_size=2,
+                        layout="page_first",
+                        device_capacity_tokens=8,
+                        start_layer=0,
+                        end_layer=1,
+                        token_origins=torch.zeros((10, 2), dtype=torch.int64),
+                    )
+
     def test_factory_selects_asymmetric_pool_for_mismatched_kv_dims(self):
         from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
 

@@ -228,6 +228,12 @@ class PageEnvelopeBufferInfo(msgspec.Struct, frozen=True, kw_only=True):
     pages: torch.Tensor
     page_size: int
     grow_direction: str
+    # Separately allocated rows that follow the same physical page indices.
+    page_parts: tuple[torch.Tensor, ...] = ()
+
+    @property
+    def host_page_bytes(self) -> int:
+        return self.pages.shape[1] + sum(part.shape[1] for part in self.page_parts)
 
     def validate(self) -> None:
         if (
@@ -250,6 +256,17 @@ class PageEnvelopeBufferInfo(msgspec.Struct, frozen=True, kw_only=True):
             or self.grow_direction not in {"up", "down"}
         ):
             raise ValueError("Invalid zero-anchored page-envelope view or geometry")
+        for part in self.page_parts:
+            if (
+                part.dtype != torch.uint8
+                or part.ndim != 2
+                or not part.is_contiguous()
+                or part.device != self.pages.device
+                or part.shape[0] != self.pages.shape[0]
+                or part.shape[1] == 0
+                or part.shape[1] % self.page_size
+            ):
+                raise ValueError("Page-envelope parts require one byte row per page")
 
 
 class MHABufferInfo(msgspec.Struct, frozen=True, kw_only=True):

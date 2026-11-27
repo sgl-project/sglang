@@ -19,6 +19,7 @@ import torch
 import zmq
 
 from sglang.srt.activation_monitors.output import MonitorOutputChunk
+from sglang.srt.activation_monitors.runtime import notify_sidecar_lifecycle
 from sglang.srt.beam_search.output import (
     beam_completion_tokens,
     pack_beam_search_output,
@@ -307,6 +308,7 @@ class SchedulerOutputStreamer:
                 self.get_request_stats if self.rust_server is not None else None
             ),
         )
+        notify_sidecar_lifecycle(reqs)
         for req in reqs:
             if req is skip_req:
                 continue

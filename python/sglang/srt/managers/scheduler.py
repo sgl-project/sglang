@@ -38,6 +38,7 @@ from typing import (
     Union,
 )
 
+from sglang.srt.activation_monitors.runtime import notify_sidecar_lifecycle
 from sglang.srt.runtime_context import (
     SpawnRanks,
     attention_backends,
@@ -5272,6 +5273,7 @@ class Scheduler(
             retracted_reqs, new_token_ratio, reqs_to_abort = batch.retract_decode(
                 self.request_retirer
             )
+            notify_sidecar_lifecycle(retracted_reqs, "retracted")
             new_available_tokens = self.token_to_kv_pool_allocator.available_size()
             new_token_gained = new_available_tokens - old_available_tokens
             mamba_num_gained = (

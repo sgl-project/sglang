@@ -9,6 +9,8 @@ from sglang.kernels.ops.kvcache.hicache import (
     transfer_hicache_one_layer_mla_page_unified_lf,
     transfer_hicache_one_layer_page_unified_lf,
 )
+from sglang.srt.mem_cache.kv.decl import TensorPartDecl
+from sglang.srt.mem_cache.kv.memory.fixed import FixedMemory
 from sglang.srt.mem_cache.l2_transfer import L2Transfer, L2TransferEngine
 from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool, MLATokenToKVPool
 from sglang.srt.mem_cache.pool_host.common import (
@@ -47,8 +49,9 @@ STAGED_WRITE_BACK_PAGE_COUNTS = [1, 63, 64, 65, 67, 128, 129]
 
 @pytest.mark.parametrize("direction", ["d2h", "h2d"])
 @pytest.mark.parametrize("backend", ["direct", "kernel"])
+@pytest.mark.parametrize("page_parts", [False, True])
 @pytest.mark.skipif(not is_cuda(), reason="Uses a delayed CUDA producer stream")
-def test_unified_l2_waits_for_index_producer(direction, backend):
+def test_unified_l2_waits_for_index_producer(direction, backend, page_parts):
     publish(ServerArgs(model_path="dummy"), role="tokenizer")
     bundle = build_test_unified_pools(
         device=DEVICE,
@@ -70,6 +73,12 @@ def test_unified_l2_waits_for_index_producer(direction, backend):
         lazy_compaction=True,
     )
     device_pool = bundle.token_to_kv_pool.layer_router.view("full")
+    if page_parts:
+        bundle.arena.page_parts["full"] = FixedMemory(
+            [TensorPartDecl(name="token_origins", shape=(2,), dtype=torch.int64)],
+            rows=device_pool.get_page_envelope_buffer().shape[0],
+            device=DEVICE,
+        )
     host_pool = UnifiedPageEnvelopeHostPool(
         device_pool,
         1.0,
@@ -100,9 +109,13 @@ def test_unified_l2_waits_for_index_producer(direction, backend):
             [transfer], transfer_layer_id_max=1
         ).finish_event.synchronize()
         device_pages.zero_()
+        for part in host_pool._device_page_parts[1:]:
+            part.zero_()
         physical_pages = allocator.translate_kv_indices_for_transfer(virtual_indices)
         first_page, last_page = int(physical_pages[0]), int(physical_pages[-1])
         device_pages[last_page].fill_(77)
+        for part in host_pool._device_page_parts[1:]:
+            part[last_page].fill_(77)
         host_pool.get_data_page(int(host_indices[0])).fill_(33)
         producer.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(producer):
@@ -122,6 +135,9 @@ def test_unified_l2_waits_for_index_producer(direction, backend):
         else:
             assert torch.all(device_pages[last_page] == 33)
             assert torch.all(device_pages[first_page] == 0)
+            for part in host_pool._device_page_parts[1:]:
+                assert torch.all(part[last_page] == 33)
+                assert torch.all(part[first_page] == 0)
     finally:
         producer.synchronize()
         host_pool.destroy()
