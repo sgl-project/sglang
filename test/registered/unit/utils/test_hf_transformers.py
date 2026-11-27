@@ -4,11 +4,15 @@ Tests cover the pure utility functions (compat patches, config helpers,
 context length, GGUF detection, etc.) that don't require actual model files.
 """
 
+import contextlib
 import copy
+import fcntl
 import inspect
 import io
 import json
+import os
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -17,7 +21,7 @@ from unittest.mock import MagicMock, patch
 import numpy as np
 import torch
 from PIL import Image
-from transformers import PretrainedConfig
+from transformers import PretrainedConfig, dynamic_module_utils
 from transformers.image_processing_backends import PilBackend
 from transformers.image_processing_utils import BaseImageProcessor
 
@@ -885,6 +889,83 @@ class TestLayerTypesValidationPatch(CustomTestCase):
                 layer_types=self._SLIDING * 5,
                 mlp_layer_types=self._SLIDING * 5,
             )
+
+
+# ---------------------------------------------------------------------------
+# compat: _patch_remote_code_cache_lock
+# ---------------------------------------------------------------------------
+
+
+class TestRemoteCodeCacheLockPatch(CustomTestCase):
+    """Ranks that load one cold ``HF_MODULES_CACHE`` at once must not copy the
+    remote code concurrently: a rank could import a module another rank is
+    still writing. The copy holds an exclusive flock that other processes see."""
+
+    def _wrap(self, fake, cache_dir):
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(
+            patch.object(dynamic_module_utils, "get_cached_module_file", fake)
+        )
+        stack.enter_context(
+            patch.object(dynamic_module_utils, "HF_MODULES_CACHE", cache_dir)
+        )
+        hf_transformers_patches._patch_remote_code_cache_lock()
+        return dynamic_module_utils.get_cached_module_file
+
+    @staticmethod
+    def _lock_held_elsewhere(cache_dir):
+        """Whether another open file description, as in another process,
+        would block on the cache lock."""
+        path = os.path.join(
+            cache_dir, hf_transformers_patches._REMOTE_CODE_CACHE_LOCK_FILE
+        )
+        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o666)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        finally:
+            os.close(fd)
+        return False
+
+    def _tmpdir(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        return tmp.name
+
+    def test_copy_holds_the_lock_and_reenters_for_relative_imports(self):
+        cache_dir = self._tmpdir()
+        observed = []
+
+        def fake_get_cached_module_file(module_file, *, nested=False):
+            observed.append((module_file, self._lock_held_elsewhere(cache_dir)))
+            if not nested:
+                # transformers recurses for a hub module's relative imports.
+                wrapped(f"dep_of_{module_file}", nested=True)
+            return f"cached/{module_file}"
+
+        wrapped = self._wrap(fake_get_cached_module_file, cache_dir)
+        result = []
+        worker = threading.Thread(
+            target=lambda: result.append(wrapped("modeling.py")), daemon=True
+        )
+        worker.start()
+        worker.join(timeout=30)
+
+        self.assertFalse(worker.is_alive(), "nested call deadlocked on the lock")
+        self.assertEqual(result, ["cached/modeling.py"])
+        self.assertEqual(
+            observed, [("modeling.py", True), ("dep_of_modeling.py", True)]
+        )
+        self.assertFalse(self._lock_held_elsewhere(cache_dir))
+
+    def test_copies_unlocked_when_the_lock_file_cannot_be_created(self):
+        not_a_dir = os.path.join(self._tmpdir(), "file")
+        Path(not_a_dir).touch()
+        wrapped = self._wrap(lambda module_file: f"cached/{module_file}", not_a_dir)
+
+        self.assertEqual(wrapped("modeling.py"), "cached/modeling.py")
 
 
 if __name__ == "__main__":
