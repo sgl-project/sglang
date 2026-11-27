@@ -138,6 +138,12 @@ logger = logging.getLogger(__name__)
 # below the duration of any prefill forward, so it adds no visible latency.
 PREFILL_INPUT_POLL_INTERVAL_S = 0.0001
 
+# Pacing of the regular prefill loop's transfer polls while a forward runs. Each
+# pass runs two CPU collectives (forward readiness, transfer status); 1 ms keeps
+# a finished transfer's release within about a millisecond of its completion at
+# a negligible CPU and GIL cost next to a prefill forward.
+PREFILL_TRANSFER_POLL_INTERVAL_S = 0.001
+
 _is_npu = is_npu()
 
 
@@ -871,7 +877,17 @@ class SchedulerDisaggregationPrefillMixin:
 
     @torch.no_grad()
     def event_loop_normal_disagg_prefill(self: Scheduler) -> None:
-        """A normal scheduler loop for prefill worker in disaggregation mode."""
+        """A normal scheduler loop for prefill worker in disaggregation mode.
+
+        While a forward runs, finished KV transfers are retired (see
+        `_retire_transfers_during_forward`), so a request's output finishes as
+        soon as its KV reaches the decode side rather than after the next forward.
+        """
+        forward_done_status = torch.empty(1, dtype=torch.int32, device="cpu")
+        logger.info(
+            "PD prefill regular loop: finished KV transfers retire while a "
+            "forward runs (disagg prefill wait-poll)"
+        )
         while True:
             if self.gracefully_exit:
                 break
@@ -900,6 +916,7 @@ class SchedulerDisaggregationPrefillMixin:
                 if self.enable_staging:
                     self.maybe_prefetch_staging_for_batch(batch)
                 result = self.run_batch(batch)
+                self._retire_transfers_during_forward(result, forward_done_status)
                 self.process_batch_result(batch, result)
             else:
                 self._sched_idled = True
@@ -910,6 +927,56 @@ class SchedulerDisaggregationPrefillMixin:
             # Update last_batch
             self.last_batch = batch
             self.invariant_checker.run(CheckPhase.BUSY, batch)
+
+    def _forward_done_event(self: Scheduler, result: GenerationBatchResult):
+        """The event that `process_batch_result` waits on, or one marking the forward.
+
+        Returns None when the result is not submitted yet (delayed sampling).
+        """
+        if result.delay_sample_func is not None:
+            return None
+        if result.copy_done is not None:
+            return result.copy_done
+        # Nothing to copy yet: the forward is the work the result processing
+        # waits for. The event only paces the polls below; the result
+        # processing keeps its own synchronization.
+        event = self.device_module.Event()
+        event.record()
+        return event
+
+    def _retire_transfers_during_forward(
+        self: Scheduler,
+        result: GenerationBatchResult,
+        forward_done_status: torch.Tensor,
+    ) -> None:
+        """Poll in-flight KV transfers until the launched forward finishes.
+
+        The regular loop otherwise polls once per step, after the blocking result
+        processing. A transfer that completes early in a long forward (a prefill
+        chunk takes hundreds of milliseconds) was retired only after it, which
+        delays the request's finished output, and with it the client stream that
+        waits for both the prefill and the decode response, by up to one forward.
+
+        Every pass first reduces the forward's readiness over the shard, so all
+        ranks run the same transfer polls (collectives) and leave together, as
+        in the overlap loop's result wait. The transfer queue is identical on a
+        shard's ranks, and a request is retired only once its poll reduces to
+        Success on all of them, as after the forward.
+        """
+        if not self.disagg_prefill_transfer_queue:
+            return
+        event = self._forward_done_event(result)
+        if event is None:
+            return
+        while self.disagg_prefill_transfer_queue:
+            local_state = 2 if event.query() else 1
+            if (
+                self._reduce_result_wait_state(local_state, forward_done_status)
+                == 2
+            ):
+                return
+            self.process_disagg_prefill_transfer_queue()
+            time.sleep(PREFILL_TRANSFER_POLL_INTERVAL_S)
 
     def _supports_result_wait_polling(self: Scheduler) -> bool:
         """Whether the overlap loop can wait for a result without blocking.
@@ -1132,14 +1199,24 @@ class SchedulerDisaggregationPrefillMixin:
         ):
             # 1: copy unfinished; 2: copy finished locally.
             state = 2 if batch_result.copy_done.query() else 1
+        state = self._reduce_result_wait_state(state, batch_result_completion_status)
+        if state == 0:
+            # Every rank must submit delayed sampling before entering this wait.
+            raise RuntimeError("Prefill result copy must be submitted before polling")
+        return state == 2
+
+    def _reduce_result_wait_state(
+        self: Scheduler, state: int, status: torch.Tensor
+    ) -> int:
+        """The minimum of a result wait's local state over every rank that polls with it."""
         if self.dp_tp_group.world_size > 1:
-            batch_result_completion_status.fill_(state)
+            status.fill_(state)
             torch.distributed.all_reduce(
-                batch_result_completion_status,
+                status,
                 op=torch.distributed.ReduceOp.MIN,
                 group=self.dp_tp_cpu_group,
             )
-            state = batch_result_completion_status.item()
+            state = status.item()
         parallel = get_parallel()
         if parallel.attn_dp_enabled and parallel.attn_cp_size > 1:
             # The wait's transfer poll also reduces over attention-CP peers, which
@@ -1147,10 +1224,7 @@ class SchedulerDisaggregationPrefillMixin:
             (state,) = all_reduce_flags(
                 [state], self.attn_cp_cpu_group, torch.distributed.ReduceOp.MIN
             )
-        if state == 0:
-            # Every rank must submit delayed sampling before entering this wait.
-            raise RuntimeError("Prefill result copy must be submitted before polling")
-        return state == 2
+        return state
 
     def process_batch_result_disagg_prefill(
         self: Scheduler,
