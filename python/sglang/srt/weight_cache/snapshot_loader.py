@@ -11,6 +11,7 @@ under the prepared identity.
 from __future__ import annotations
 
 import dataclasses
+import enum
 import hashlib
 import logging
 import time
@@ -105,11 +106,51 @@ class Pending:
     retry_after: float
 
 
+class WeightsOrigin(enum.Enum):
+    """Where one rank's weights came from."""
+
+    RAW = "raw"  # loaded from the checkpoint
+    SNAPSHOT = "snapshot"  # every storage copied from a snapshot
+    ZERO_COPY = "zero_copy"  # some storage maps memory that another process holds
+
+
+def shares_weights(loader: Optional[BaseModelLoader]) -> bool:
+    """Whether the weights that ``loader`` loaded or published are shared.
+
+    Shared weights are read-only: nothing may write them in place (weight updates,
+    EPLB rebalancing, releasing or restoring weight memory).
+    """
+    return isinstance(loader, SnapshotLoader) and loader.has_shared_weights
+
+
+# Revision of the ballots below. It is in the agree value of the pre-load and of
+# the first publish vote, so ranks of different revisions stop at that vote; a
+# payload of another revision, or one that does not decode, fails every rank.
+_BALLOT_REVISION = 1
+
+
+def _ballot_values(ballots: list[Ballot], *types: type) -> list[list[Any]]:
+    """Decode each ballot's payload as [_BALLOT_REVISION, *values of ``types``]."""
+    decoded = []
+    for ballot in ballots:
+        value = msgspec.msgpack.decode(ballot.payload)
+        if (
+            not isinstance(value, list)
+            or len(value) != 1 + len(types)
+            or type(value[0]) is not int
+            or value[0] != _BALLOT_REVISION
+            or not all(type(v) is t for v, t in zip(value[1:], types))
+        ):
+            raise RuntimeError(f"A rank voted an unknown ballot payload: {value!r}")
+        decoded.append(value[1:])
+    return decoded
+
+
 def _vote_or_close(
     *, loader: BaseModelLoader, group: Optional[GroupCoordinator], ballot: Ballot
-) -> None:
+) -> list[Ballot]:
     try:
-        vote(group=group, ballot=ballot)
+        return vote(group=group, ballot=ballot)
     except BaseException:
         try:
             loader.close()
@@ -154,7 +195,9 @@ def pre_load_check(
             if isinstance(loader, SnapshotLoader):
                 loader._preflight(model_config=model_config, manifest=manifest)
         version = manifest.version if manifest is not None else None
-        agree = msgspec.msgpack.encode((spec.digest(include_rank=False), version))
+        agree = msgspec.msgpack.encode(
+            (spec.digest(include_rank=False), version, _BALLOT_REVISION)
+        )
     except Exception as e:  # every rank must learn it before any rank moves on
         error = repr(e)
     _vote_or_close(loader=loader, group=group, ballot=Ballot(error=error, agree=agree))
@@ -206,6 +249,12 @@ class SnapshotLoader(BaseModelLoader):
             tuple[weakref.ReferenceType[nn.Module], tuple[Any, Any]]
         ] = None
         self._publish_rejection: Optional[str] = None
+        # Set by load_model; WeightsOrigin of this rank's weights.
+        self.origin: Optional[WeightsOrigin] = None
+        # Set by load_model (some rank of the load maps an owner's memory) and by
+        # publish_snapshot (some owner rank shared a storage; conservative, as a
+        # transport may copy). See shares_weights.
+        self.has_shared_weights = False
 
     @abstractmethod
     def _find(
@@ -268,20 +317,35 @@ class SnapshotLoader(BaseModelLoader):
         if not self._ready_for_load:
             raise RuntimeError("Run a fresh pre_load_check before load_model")
         self._ready_for_load = False
+        self.origin, self.has_shared_weights = None, False
 
         group = self._prepared_group
-        error, model = None, None
+        error, model, origin = None, None, None
         try:
             if self._manifest is None:
                 model = self._load_raw(
                     model_config=model_config, device_config=device_config
                 )
+                origin = WeightsOrigin.RAW
             else:
-                model = self._load_snapshot(device_config=device_config)
+                model, origin = self._load_snapshot(device_config=device_config)
         except Exception as e:
             error = repr(e)
-        _vote_or_close(loader=self, group=group, ballot=Ballot(error=error))
+        maps = msgspec.msgpack.encode(
+            (_BALLOT_REVISION, origin is WeightsOrigin.ZERO_COPY)
+        )
+        ballots = _vote_or_close(
+            loader=self, group=group, ballot=Ballot(error=error, payload=maps)
+        )
         assert model is not None
+        try:
+            results = _ballot_values(ballots, bool)
+        except Exception:
+            self.close()  # nothing exports or publishes a load not agreed on
+            raise
+        self.origin = origin
+        # Writers run on every rank, so one rank's mapping makes the load's shared.
+        self.has_shared_weights = any(maps for (maps,) in results)
         return model
 
     def close(self) -> None:
@@ -365,11 +429,17 @@ class SnapshotLoader(BaseModelLoader):
                     )
                 group_tag = spec.digest(include_rank=False)
                 tag = spec.digest()
-                agree = group_tag.encode()
-                payload = hashlib.sha256(exported.attestation).digest()
-                if leader:
-                    # Isolate concurrent publications of identical weights.
-                    payload += uuid.uuid4().bytes
+                agree = msgspec.msgpack.encode((group_tag, _BALLOT_REVISION))
+                payload = msgspec.msgpack.encode(
+                    (
+                        _BALLOT_REVISION,
+                        bool(exported.shared),  # whether this rank shares a storage
+                        # What mints the version; the leader's nonce isolates
+                        # concurrent publications of identical weights.
+                        hashlib.sha256(exported.attestation).digest(),
+                        uuid.uuid4().bytes if leader else b"",
+                    )
+                )
                 # A transport may consume these storages even if it fails partway.
                 storages_meta = {
                     name: StorageMeta(
@@ -393,6 +463,15 @@ class SnapshotLoader(BaseModelLoader):
             ballots = vote(
                 group=group, ballot=Ballot(error=error, agree=agree, payload=payload)
             )
+            # Read-only on every owner rank before any version can be visible, and
+            # for good, even if publication fails: readers may already map it.
+            values = _ballot_values(ballots, bool, bytes, bytes)
+            # The leader's nonce (rank 0) keeps two publications of the same
+            # bytes apart, so the version must not be minted without it.
+            if any(len(h) != 32 for _, h, _ in values) or len(values[0][2]) != 16:
+                raise RuntimeError("A publish ballot has a malformed version input")
+            shared = [s for s, _, _ in values]
+            self.has_shared_weights = any(shared)
             error = None
             try:
                 assert spec is not None
@@ -470,7 +549,9 @@ class SnapshotLoader(BaseModelLoader):
             constructed = validator.record_construction(skeleton)
         self._prepared_snapshot = (skeleton, constructed)
 
-    def _load_snapshot(self, *, device_config: DeviceConfig) -> nn.Module:
+    def _load_snapshot(
+        self, *, device_config: DeviceConfig
+    ) -> tuple[nn.Module, WeightsOrigin]:
         manifest, transport = self._manifest, self._transport
         prepared, self._prepared_snapshot = self._prepared_snapshot, None
         if manifest is None or transport is None or prepared is None:
@@ -478,7 +559,10 @@ class SnapshotLoader(BaseModelLoader):
         skeleton, constructed = prepared
         storages = transport.fetch(manifest=manifest, device=device_config.device)
         _LOADED_SNAPSHOT_MAPPINGS.append((transport, tuple(storages.values())))
-        self._transport = None
+        self._transport = None  # pinned for the process lifetime from here on
+        origin = (
+            WeightsOrigin.ZERO_COPY if transport.zero_copy else WeightsOrigin.SNAPSHOT
+        )
         model = load_diff.install(
             skeleton=skeleton, manifest=manifest, storages=storages
         ).eval()
@@ -488,7 +572,7 @@ class SnapshotLoader(BaseModelLoader):
             attestation=manifest.attestation,
             constructed=constructed,
         )
-        return model
+        return model, origin
 
     def _build_skeleton(self, model_config: ModelConfig) -> nn.Module:
         quant_config = _get_quantization_config(model_config, self.load_config)

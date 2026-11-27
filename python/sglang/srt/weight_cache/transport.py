@@ -159,6 +159,14 @@ class WeightTransport(ABC):
     def close(self) -> None:
         """Withdraw what publish or fetch set up. Idempotent."""
 
+    @property
+    @abstractmethod
+    def zero_copy(self) -> bool:
+        """Reader, after fetch: whether any storage maps memory another process holds.
+
+        Such weights must not be written in place.
+        """
+
 
 class WeightCacheTransportBackend(ABC):
     name: str

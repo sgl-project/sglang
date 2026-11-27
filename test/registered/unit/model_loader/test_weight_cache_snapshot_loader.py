@@ -91,6 +91,8 @@ class _TinyModel(nn.Module):
 class _MemoryTransport(WeightTransport):
     """Copies bytes in memory; publish consumes its input, as vmm_fd does."""
 
+    zero_copy = False
+
     def __init__(self, fetch_error=None):
         self.published, self.closed, self.fetch_error = {}, False, fetch_error
         self.fetches = 0
@@ -179,7 +181,7 @@ def _manifest(*, tp_rank=0, version="v1", storages=None):
     )
 
 
-def _vote_failing_at(failing_call=None):
+def _vote_failing_at(failing_call=None, peer_payload=None):
     """Two ranks; raises on an error ballot, or for a peer at ``failing_call``."""
     calls = []
 
@@ -189,7 +191,9 @@ def _vote_failing_at(failing_call=None):
             raise RuntimeError(ballot.error)
         if len(calls) == failing_call:
             raise RuntimeError(f"rank 1 failed at vote {failing_call}")
-        return [ballot, ballot]
+        if peer_payload is None:
+            return [ballot, ballot]
+        return [ballot, Ballot(payload=peer_payload)]
 
     vote.calls = calls
     return vote
@@ -298,6 +302,9 @@ class TestSnapshotLoader(CustomTestCase):
         )
         self.assertEqual(list(source.staged.values()), [(manifest, transport)])
         self.assertEqual(list(source.commits.values()), [manifest.version])
+        # Loaded raw, then shared with readers: read-only from now on.
+        self.assertIs(source.origin, snapshot_loader.WeightsOrigin.RAW)
+        self.assertTrue(snapshot_loader.shares_weights(source))
 
     def test_reader_finds_owner_snapshot_under_the_pre_load_spec(self):
         owner = _Source(LoadConfig(), owner=True)
@@ -376,8 +383,12 @@ class TestSnapshotLoader(CustomTestCase):
         self.assertTrue(transport.closed)
 
     def test_every_rank_mints_the_version_from_all_attestations(self):
-        gathered = [Ballot(payload=b"rank0"), Ballot(payload=b"rank1")]
-        changed = [Ballot(payload=b"rank0"), Ballot(payload=b"changed")]
+        def ballot(attestation_hash, nonce=b""):
+            payload = (1, True, bytes([attestation_hash]) * 32, nonce)
+            return Ballot(payload=msgspec.msgpack.encode(payload))
+
+        gathered = [ballot(0, bytes(16)), ballot(1)]
+        changed = [ballot(0, bytes(16)), ballot(2)]
         versions = []
         for rank, attestation, ballots in (
             (0, b"a0", gathered),
@@ -396,6 +407,26 @@ class TestSnapshotLoader(CustomTestCase):
             versions.append(manifest.version)
         self.assertEqual(versions[0], versions[1])
         self.assertNotEqual(versions[0], versions[2])
+
+    def test_every_owner_is_read_only_before_the_snapshot_is_visible(self):
+        source, seen = _Source(LoadConfig(), owner=True), []
+        announce = source._announce
+
+        def watched_announce(*, tag, version):
+            seen.append(snapshot_loader.shares_weights(source))
+            announce(tag=tag, version=version)
+
+        source._announce = watched_announce
+
+        # This rank publishes a private buffer only; its peer shares a storage.
+        def private(*, model, constructed):
+            return {"buf": torch.zeros(4, dtype=torch.uint8)}, b"tables"
+
+        peer = msgspec.msgpack.encode((1, True, bytes(32), b""))
+        with self._owner_parts(export=private, vote=_vote_failing_at(None, peer)):
+            self._publish(source, _MemoryTransport())
+        self.assertEqual(seen, [True])
+        self.assertTrue(snapshot_loader.shares_weights(source))
 
     def test_owner_failure_on_any_rank_leaves_nothing_findable(self):
         def export(*, model, constructed):
@@ -500,12 +531,17 @@ class TestSnapshotLoader(CustomTestCase):
         install_error=None,
         validate_error=None,
         failing_vote=None,
+        zero_copy=False,
+        peer_maps=False,
     ):
         manifest = _manifest(storages={"proj": StorageMeta(nbytes=16, device="cpu")})
         self.transport = _MemoryTransport(fetch_error=fetch_error)
+        self.transport.zero_copy = zero_copy
         self.transport.published = {"proj": torch.zeros(16, dtype=torch.uint8)}
         self.source = _Source(LoadConfig(), found=(manifest, self.transport))
-        self.vote = _vote_failing_at(failing_vote)
+        self.vote = _vote_failing_at(
+            failing_vote, msgspec.msgpack.encode((1, True)) if peer_maps else None
+        )
         model_config = _model_config()
 
         def install(*, skeleton, manifest, storages, dry_run=False):
@@ -558,6 +594,75 @@ class TestSnapshotLoader(CustomTestCase):
         self.source.close()
         self.assertFalse(self.transport.closed)
         torch.testing.assert_close(model.proj.weight, torch.zeros(2, 2))
+
+    def test_weights_are_shared_while_any_rank_maps_them(self):
+        origin = snapshot_loader.WeightsOrigin
+        for name, zero_copy, peer_maps, expected_origin, shared in (
+            ("every rank copies", False, False, origin.SNAPSHOT, False),
+            ("this rank maps", True, False, origin.ZERO_COPY, True),
+            ("a peer maps", False, True, origin.SNAPSHOT, True),
+        ):
+            with self.subTest(name):
+                self._read(zero_copy=zero_copy, peer_maps=peer_maps)
+                self.assertIs(self.source.origin, expected_origin)
+                self.assertEqual(snapshot_loader.shares_weights(self.source), shared)
+        self.assertFalse(snapshot_loader.shares_weights(None))
+
+    def test_an_unknown_ballot_payload_stops_the_load_and_its_publication(self):
+        source, transport = _Source(LoadConfig(), owner=True), _MemoryTransport()
+        loaded = []
+        with (
+            self._owner_parts(),
+            _topology(),
+            mock.patch.object(snapshot_loader, "vote", _vote_failing_at(None, b"\xc1")),
+            mock.patch.object(
+                _TinyModel,
+                "post_load_weights",
+                autospec=True,
+                side_effect=loaded.append,
+            ),
+        ):
+            _pre_load(source, _model_config())
+            with self.assertRaises(Exception):
+                source.load_model(model_config=_model_config(), device_config=_CPU)
+            # The raw model this owner loaded cannot be exported or published.
+            exported = source.export_snapshot(model=loaded[-1])
+            self.assertIsNotNone(exported.error)
+            with self.assertRaises(RuntimeError):
+                source.publish_snapshot(
+                    exported=exported, transport=transport, group=_GROUP
+                )
+        self.assertFalse(transport.published)
+        self.assertFalse(source.commits)
+
+    def test_a_ballot_must_match_its_revision_and_types(self):
+        values = snapshot_loader._ballot_values
+        for payload in ((True, True), (1.0, True), (1, 1), (2, True), (1,)):
+            with self.subTest(payload), self.assertRaises(RuntimeError):
+                values([Ballot(payload=msgspec.msgpack.encode(payload))], bool)
+        good = Ballot(payload=msgspec.msgpack.encode((1, False)))
+        self.assertEqual(values([good], bool), [[False]])
+
+    def test_a_publish_ballot_needs_a_full_hash_and_the_leaders_nonce(self):
+        for name, payload in (
+            ("short hash", (1, True, b"h", bytes(16))),
+            ("no leader nonce", (1, True, bytes(32), b"")),
+        ):
+            with self.subTest(name):
+                source = _Source(LoadConfig(), owner=True)
+                peer = msgspec.msgpack.encode((1, False, bytes(32), b""))
+                vote = _vote_failing_at(None, peer)
+
+                def leader_ballots(*, group, ballot, vote=vote, payload=payload):
+                    ballots = vote(group=group, ballot=ballot)
+                    if len(vote.calls) == 1:  # the first publish vote
+                        return [Ballot(payload=msgspec.msgpack.encode(payload))]
+                    return ballots
+
+                with self._owner_parts(vote=leader_ballots):
+                    with self.assertRaisesRegex(RuntimeError, "malformed version"):
+                        self._publish(source, _MemoryTransport())
+                self.assertFalse(source.commits)
 
     def test_reader_preflight_failure_votes_before_fetch(self):
         for failures, error in (
@@ -656,7 +761,8 @@ class TestSnapshotLoader(CustomTestCase):
         self.assertEqual(ballots[0].agree, ballots[1].agree)
         self.assertIn("daemon socket refused", ballots[2].error)
         # Rank 1 accepted its own manifest: the same load as rank 0, at version v1.
-        group, version = msgspec.msgpack.decode(ballots[3].agree)
+        group, version, revision = msgspec.msgpack.decode(ballots[3].agree)
+        self.assertEqual(revision, 1)
         self.assertEqual(group, msgspec.msgpack.decode(ballots[0].agree)[0])
         self.assertEqual(version, "v1")
         self.assertNotEqual(ballots[4].agree, ballots[0].agree)
