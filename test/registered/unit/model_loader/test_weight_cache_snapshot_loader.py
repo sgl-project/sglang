@@ -15,6 +15,7 @@ from transformers import PretrainedConfig
 import sglang.srt.model_loader.loader as loader_mod
 from sglang.srt.configs.device_config import DeviceConfig
 from sglang.srt.configs.load_config import _DEFAULT_LOAD_GROUP, LoadConfig, LoadFormat
+from sglang.srt.model_loader.utils import on_model_constructed
 from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.srt.weight_cache import load_diff, schema, snapshot_loader, validator
 from sglang.srt.weight_cache.config import build_load_spec
@@ -574,6 +575,26 @@ class TestSnapshotLoader(CustomTestCase):
         self.assertIsNotNone(vote.calls[-1].error)
         self.assertFalse(source.staged)
         self.assertFalse(source.commits)
+
+    def test_a_model_declares_the_structure_its_loading_adds(self):
+        class FusingModel(_TinyModel):
+            def prepare_snapshot_structure(self):
+                self.fused = nn.Linear(2, 2, bias=False)
+
+        recorded = []
+        with (
+            mock.patch.object(
+                loader_mod, "get_model_architecture", return_value=(FusingModel, "Tiny")
+            ),
+            _topology(),
+            on_model_constructed(lambda m: recorded.append(hasattr(m, "fused"))),
+        ):
+            owner = loader_mod._initialize_model(_model_config(), LoadConfig())
+            with torch.device("meta"):
+                skeleton = loader_mod._initialize_model(_model_config(), LoadConfig())
+        self.assertFalse(owner.fused.weight.is_meta)
+        self.assertTrue(skeleton.fused.weight.is_meta)
+        self.assertEqual(recorded, [True, True])  # present before both records
 
     def test_reader_raw_load_records_nothing(self):
         def record(model):

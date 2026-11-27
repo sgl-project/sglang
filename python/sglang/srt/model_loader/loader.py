@@ -335,6 +335,13 @@ def _initialize_model(
 
     with get_model().override(shared_experts=shared_experts):
         model = model_class(**kwargs)
+        # Optional: modules and attributes that loading would otherwise add, as
+        # placeholders the checkpoint load fills. It runs on meta too, before
+        # anything records construction, so a weight cache reader's skeleton
+        # has them; it must be deterministic and leave global state alone.
+        prepare = getattr(model, "prepare_snapshot_structure", None)
+        if prepare is not None:
+            prepare()
         check_stage_producers(model)
     model.shared_experts_config = shared_experts
     notify_model_constructed(model)
