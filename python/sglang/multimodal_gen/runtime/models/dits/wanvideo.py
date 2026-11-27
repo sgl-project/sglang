@@ -31,6 +31,9 @@ from sglang.multimodal_gen.runtime.distributed import (
 from sglang.multimodal_gen.runtime.distributed.pipeline_parallel import (
     run_stage_blocks,
 )
+from sglang.multimodal_gen.runtime.distributed.parallel_state import (
+    get_ring_parallel_world_size,
+)
 from sglang.multimodal_gen.runtime.layers.attention import (
     MinimalA2AAttnOp,
     UlyssesAttention_VSA,
@@ -64,6 +67,7 @@ from sglang.multimodal_gen.runtime.layers.rotary_embedding import (
     RotaryEmbedding,
     apply_flashinfer_rope_qk_inplace,
 )
+from sglang.multimodal_gen.runtime.layers.usp import ulysses_exchange_qkv_rownorm_rope
 from sglang.multimodal_gen.runtime.layers.visual_embedding import (
     ModulateProjection,
     PatchEmbed,
@@ -86,10 +90,14 @@ from sglang.multimodal_gen.runtime.platforms.aiter import USE_AITER
 from sglang.multimodal_gen.runtime.server_args import get_global_server_args
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.srt.layers.utils.common import add_prefix
+from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
+    is_in_breakable_cuda_graph,
+)
 from sglang.srt.utils import is_device_stream_capturing
 
 logger = init_logger(__name__)
 _is_cuda = current_platform.is_cuda()
+_is_rocm = current_platform.is_rocm()
 
 if _is_cuda:
     from sglang.kernels.ops.diffusion import (
@@ -863,6 +871,51 @@ class WanTransformerBlock(nn.Module):
             fill_all,
         )
 
+    def _attend_rocm_exchanged(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        rope_cos_sin_cache: torch.Tensor | None,
+    ) -> torch.Tensor | None:
+        """Self-attention whose Q/K RMSNorm + RoPE run inside the Ulysses pack on
+        ROCm at the lossless tier; None, with q/k/v untouched, when it cannot."""
+        if not (
+            _is_rocm
+            and rope_cos_sin_cache is not None
+            and request_allows_lossless()
+            and type(self.attn1) is USPAttention
+            and self.attn1.sp_attention_mode == "ulysses"
+            and not self.attn1.skip_sequence_parallel
+            and get_ring_parallel_world_size() == 1
+            and self.qk_norm == "rms_norm_across_heads"
+            and not self.tp_rmsnorm
+            and not self.use_offline_qk_rotation
+            and type(self.norm_q) is RMSNorm
+            and type(self.norm_k) is RMSNorm
+            and self.norm_q.variance_epsilon == self.norm_k.variance_epsilon
+            and not torch.compiler.is_compiling()
+            and not torch.cuda.is_current_stream_capturing()
+            and not is_in_breakable_cuda_graph()
+        ):
+            return None
+        batch_size = query.shape[0]
+        heads_shape = (-1, self.local_num_heads, self.dim_head)
+        exchanged = ulysses_exchange_qkv_rownorm_rope(
+            *(
+                x.reshape(batch_size, -1, x.shape[-1]).view(heads_shape)
+                for x in (query, key, value)
+            ),
+            self.norm_q.weight,
+            self.norm_k.weight,
+            rope_cos_sin_cache,
+            self.norm_q.variance_epsilon,
+            batch_size=batch_size,
+        )
+        if exchanged is None:
+            return None
+        return self.attn1(*exchanged, qkv_pre_all_to_all=True)
+
     def _qk_block_tables(
         self, blocks, block_cols: int, hidden: int
     ) -> tuple[torch.Tensor, torch.Tensor] | None:
@@ -1036,7 +1089,9 @@ class WanTransformerBlock(nn.Module):
                 hidden_states, ff_output, ff_gate, shift_msa, scale_msa
             )
         query, key, value = self._project_qkv(norm_hidden_states)
-        attn_output = self._attend_qk_filled(query, key, value, rope_cos_sin_cache)
+        attn_output = self._attend_rocm_exchanged(query, key, value, rope_cos_sin_cache)
+        if attn_output is None:
+            attn_output = self._attend_qk_filled(query, key, value, rope_cos_sin_cache)
         if attn_output is None:
             attn_output = self._self_attention(
                 query,
@@ -1775,7 +1830,7 @@ class WanTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
             if timestep_proj.dim() == 3:
                 timestep_proj = timestep_proj.float()
             rope_cos_sin_cache = None
-            if _is_cuda and freqs_cis is not None:
+            if (_is_cuda or _is_rocm) and freqs_cis is not None:
                 cos, sin = freqs_cis
                 rope_cos_sin_cache = torch.cat(
                     [

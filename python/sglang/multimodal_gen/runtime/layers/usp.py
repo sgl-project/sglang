@@ -11,8 +11,10 @@ from torch.distributed.tensor.experimental._attention import _cp_options
 
 from sglang.kernels.ops.diffusion import (
     can_use_pack_qkv_norm_rope,
+    can_use_pack_qkv_rownorm_rope,
     pack_qkv_destination_major,
     pack_qkv_norm_rope_destination_major,
+    pack_qkv_rownorm_rope_destination_major,
     usp_merge_heads,
 )
 from sglang.multimodal_gen.runtime.distributed.device_communicators import (
@@ -693,6 +695,69 @@ def ulysses_exchange_qkv_norm_rope(
             first.device,
         ),
     )
+    return _exchange_packed_qkv(
+        packed,
+        batch_size=batch_size,
+    )
+
+
+def ulysses_exchange_qkv_rownorm_rope(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    q_weight: torch.Tensor,
+    k_weight: torch.Tensor,
+    rope: torch.Tensor,
+    eps: float,
+    *,
+    batch_size: int = 1,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+    """``ulysses_exchange_qkv_norm_rope`` with the RMSNorm spanning all heads.
+
+    Arguments are as in ``pack_qkv_rownorm_rope_destination_major``, with the
+    rows covering ``batch_size`` sequences batch-major; returns None when the
+    fused pack cannot serve the call.
+    """
+    world_size = get_ulysses_parallel_world_size()
+    if world_size <= 1 or not can_use_pack_qkv_rownorm_rope(
+        q, k, v, q_weight, k_weight, rope, world_size
+    ):
+        return None
+    rows, heads, head_size = q.shape
+    if rows % batch_size != 0:
+        return None
+    packed = pack_qkv_rownorm_rope_destination_major(
+        q,
+        k,
+        v,
+        q_weight,
+        k_weight,
+        rope,
+        eps,
+        world_size,
+        out=_a2a_staging_buffer(
+            "usp_packed_qkv_src",
+            (world_size, rows, heads // world_size, 3 * head_size),
+            q.dtype,
+            q.device,
+        ),
+    )
+    return _exchange_packed_qkv(
+        packed,
+        batch_size=batch_size,
+    )
+
+
+def _exchange_packed_qkv(
+    packed: torch.Tensor, *, batch_size: int
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """All-to-all of a destination-major ``[world, rows, h_local, 3 * d]`` pack.
+
+    Returns ``[b, s_global, h_local, d]`` Q/K/V, ``rows`` covering ``batch_size``
+    sequences batch-major.
+    """
+    world_size, rows, h_local, packed_width = packed.shape
+    head_size = packed_width // 3
     packed = _usp_all_to_all_single(packed, role="usp_packed_qkv_recv")
     s_local = rows // batch_size
     if batch_size == 1:

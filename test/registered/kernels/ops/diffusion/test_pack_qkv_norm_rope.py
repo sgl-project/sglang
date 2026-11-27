@@ -6,8 +6,10 @@ import torch
 
 from sglang.kernels.ops.diffusion.layout.ulysses_qkv_triton import (
     can_use_pack_qkv_norm_rope,
+    can_use_pack_qkv_rownorm_rope,
     pack_qkv_destination_major,
     pack_qkv_norm_rope_destination_major,
+    pack_qkv_rownorm_rope_destination_major,
 )
 from sglang.multimodal_gen.test.quality_tier_admission import (
     assert_error_no_worse_than_reference,
@@ -219,6 +221,56 @@ def test_pack_pads_heads_with_zeros(rows, heads, world):
     local = padded // world
     pad_slots = actual[-1, :, local - (padded - heads) :]
     assert torch.count_nonzero(pad_slots) == 0
+
+
+def _rownorm_rope(x, weight, cos, sin, eps, dtype, round_norm):
+    """RMSNorm over the whole row, then interleaved RoPE per head, in ``dtype``."""
+    rows, heads, d = x.shape
+    flat = x.reshape(rows, heads * d).to(dtype)
+    normed = flat * torch.rsqrt(flat.pow(2).mean(-1, keepdim=True) + eps)
+    normed = (normed * weight.to(dtype)).reshape(rows, heads, d)
+    if round_norm:
+        normed = normed.to(x.dtype).to(dtype)
+    re, im = normed.unflatten(-1, (-1, 2)).unbind(-1)
+    c, s = cos.to(dtype)[:, None], sin.to(dtype)[:, None]
+    return torch.stack([re * c - im * s, re * s + im * c], -1).flatten(-2)
+
+
+@pytest.mark.parametrize("rows,heads,world", [(1890, 40, 8), (6, 4, 2)])
+def test_rownorm_pack_matches_norm_across_heads_then_rope(rows, heads, world):
+    torch.manual_seed(0)
+    q, k, v, _, _ = _projection_segment(rows, heads, "randn")
+    q_weight = torch.rand(heads * 128, device="cuda") + 0.5
+    k_weight = torch.rand(heads * 128, device="cuda") + 0.5
+    angle = torch.rand(rows, 64, device="cuda") * 6.28
+    cos, sin = angle.cos(), angle.sin()
+    eps = 1e-6
+    assert can_use_pack_qkv_rownorm_rope(
+        q, k, v, q_weight, k_weight, torch.cat([cos, sin], -1), world
+    )
+
+    actual = pack_qkv_rownorm_rope_destination_major(
+        q, k, v, q_weight, k_weight, torch.cat([cos, sin], -1), eps, world
+    )
+
+    def pack(fn):
+        packed_q, packed_k = fn(q, q_weight), fn(k, k_weight)
+        return pack_qkv_destination_major(
+            packed_q, packed_k, v.to(packed_q.dtype), world
+        )
+
+    # The ROCm path rounds after the norm and after the RoPE; the fused pack
+    # rounds once.
+    base = pack(
+        lambda x, w: _rownorm_rope(x, w, cos, sin, eps, torch.float32, True).to(x.dtype)
+    )
+    ref = pack(lambda x, w: _rownorm_rope(x, w, cos, sin, eps, torch.float64, False))
+    assert torch.equal(actual[..., 256:], base[..., 256:])
+    assert_error_no_worse_than_reference(
+        reference_fp64=ref[..., :256],
+        baseline=base[..., :256],
+        candidate=actual[..., :256],
+    )
 
 
 def test_pack_rejects_unsupported_inputs():

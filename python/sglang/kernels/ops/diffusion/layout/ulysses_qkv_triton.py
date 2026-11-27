@@ -394,7 +394,167 @@ def pack_qkv_norm_rope_destination_major(
     return out
 
 
+@triton.jit(do_not_specialize=["rows"])
+def _pack_qkv_rownorm_rope_kernel(
+    output_ptr,
+    q_ptr,
+    k_ptr,
+    v_ptr,
+    q_weight_ptr,
+    k_weight_ptr,
+    rope_ptr,
+    rows,
+    local_heads,
+    stride_q_row,
+    stride_k_row,
+    stride_v_row,
+    eps,
+    HEADS: tl.constexpr,
+    HEADS_PAD: tl.constexpr,
+    HEAD_SIZE: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    heads = tl.arange(0, HEADS_PAD)
+    cols = tl.arange(0, HEAD_SIZE)
+    pairs = tl.arange(0, HEAD_SIZE // 2)
+    mask = (heads < HEADS)[:, None]
+    offset = heads[:, None] * HEAD_SIZE + cols[None, :]
+    dtype = output_ptr.dtype.element_ty
+
+    # [cos | sin] row of the rotation table, shared by every head.
+    cos = tl.load(rope_ptr + row * HEAD_SIZE + pairs)[None, :]
+    sin = tl.load(rope_ptr + row * HEAD_SIZE + HEAD_SIZE // 2 + pairs)[None, :]
+
+    destination = heads // local_heads
+    local_head = heads % local_heads
+    base = ((destination * rows + row) * local_heads + local_head) * (3 * HEAD_SIZE)
+    out = output_ptr + base[:, None] + cols[None, :]
+
+    for part in tl.static_range(2):
+        x_ptr = q_ptr if part == 0 else k_ptr
+        weight_ptr = q_weight_ptr if part == 0 else k_weight_ptr
+        stride = stride_q_row if part == 0 else stride_k_row
+        x = tl.load(x_ptr + row * stride + offset, mask=mask, other=0.0).to(tl.float32)
+        # One RMS over every head of the row, kept in fp32 until the rotated output.
+        rstd = tl.rsqrt(
+            tl.sum(tl.sum(x * x, axis=1), axis=0) / (HEADS * HEAD_SIZE) + eps
+        )
+        weight = tl.load(weight_ptr + offset, mask=mask, other=0.0).to(tl.float32)
+        x = x * (rstd * weight)
+        x_re, x_im = tl.split(tl.reshape(x, (HEADS_PAD, HEAD_SIZE // 2, 2)))
+        x = tl.reshape(
+            tl.join(x_re * cos - x_im * sin, x_re * sin + x_im * cos),
+            (HEADS_PAD, HEAD_SIZE),
+        )
+        tl.store(out + part * HEAD_SIZE, x.to(dtype), mask=mask)
+
+    v = tl.load(v_ptr + row * stride_v_row + offset, mask=mask, other=0.0)
+    tl.store(out + 2 * HEAD_SIZE, v, mask=mask)
+
+
+def can_use_pack_qkv_rownorm_rope(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    q_weight: torch.Tensor,
+    k_weight: torch.Tensor,
+    rope: torch.Tensor,
+    world_size: int,
+) -> bool:
+    """Whether ``pack_qkv_rownorm_rope_destination_major`` serves these inputs."""
+    if q.dim() != 3 or q.device.type != "cuda" or not (q.shape == k.shape == v.shape):
+        return False
+    rows, heads, head_size = q.shape
+    hidden = heads * head_size
+    return (
+        q.dtype in (torch.float16, torch.bfloat16)
+        and head_size == _NORM_ROPE_HEAD_SIZE
+        and rows > 0
+        and world_size >= 1
+        and heads % world_size == 0
+        and all(
+            t.dtype == q.dtype
+            and t.device == q.device
+            and t.stride(-1) == 1
+            and t.stride(-2) == head_size
+            for t in (k, v)
+        )
+        and q.stride(-1) == 1
+        and q.stride(-2) == head_size
+        and all(
+            w.shape == (hidden,)
+            and w.dtype in (q.dtype, torch.float32)
+            and w.device == q.device
+            and w.is_contiguous()
+            for w in (q_weight, k_weight)
+        )
+        and rope.dtype == torch.float32
+        and rope.device == q.device
+        and rope.is_contiguous()
+        and rope.shape == (rows, head_size)
+    )
+
+
+def pack_qkv_rownorm_rope_destination_major(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    q_weight: torch.Tensor,
+    k_weight: torch.Tensor,
+    rope: torch.Tensor,
+    eps: float,
+    world_size: int,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """RMSNorm across all heads + interleaved RoPE on Q/K, packed with V.
+
+    Q/K/V are ``[rows, heads, 128]`` views with unit head-dim stride and heads
+    128 apart (e.g. slices of a fused QKV projection); ``q_weight``/``k_weight``
+    are ``[heads * 128]``, the norm spanning the whole row as in Wan's
+    ``rms_norm_across_heads``. ``rope`` is ``[rows, 128]`` holding the 64 cos
+    values and then the 64 sin values. Q/K stay in fp32 from the norm to the
+    rotated output; the output layout matches ``pack_qkv_destination_major``.
+    """
+    if not can_use_pack_qkv_rownorm_rope(q, k, v, q_weight, k_weight, rope, world_size):
+        raise ValueError("invalid input for pack_qkv_rownorm_rope_destination_major")
+    rows, heads, head_size = q.shape
+    local_heads = heads // world_size
+    expected_shape = (world_size, rows, local_heads, 3 * head_size)
+    if out is None:
+        out = torch.empty(expected_shape, dtype=q.dtype, device=q.device)
+    elif not (
+        out.shape == expected_shape
+        and out.is_contiguous()
+        and out.dtype == q.dtype
+        and out.device == q.device
+    ):
+        raise ValueError("out must be a contiguous tensor with the expected shape")
+    with torch.get_device_module().device(q.device):
+        _pack_qkv_rownorm_rope_kernel[(rows,)](
+            out,
+            q,
+            k,
+            v,
+            q_weight,
+            k_weight,
+            rope,
+            rows,
+            local_heads,
+            q.stride(0),
+            k.stride(0),
+            v.stride(0),
+            eps,
+            HEADS=heads,
+            HEADS_PAD=triton.next_power_of_2(heads),
+            HEAD_SIZE=head_size,
+            num_warps=8,
+        )
+    return out
+
+
 __all__ = [
+    "can_use_pack_qkv_rownorm_rope",
+    "pack_qkv_rownorm_rope_destination_major",
     "can_use_pack_qkv_norm_rope",
     "pack_qkv_destination_major",
     "pack_qkv_norm_rope_destination_major",
