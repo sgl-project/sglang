@@ -362,12 +362,6 @@ def _init_parallel_groups(
         tp_size=tp_size,
     )
 
-    if backend == "nccl" and server_args.enable_hi_engram:
-        from sglang.srt.mem_cache.engram.remote_utils import configure_remote_nccl
-
-        # NCCL caches NICs process-wide, including those used by model groups.
-        configure_remote_nccl(server_args.hi_engram_config, gpu_id)
-
     init_distributed_environment(
         backend=backend,
         world_size=world_size,
