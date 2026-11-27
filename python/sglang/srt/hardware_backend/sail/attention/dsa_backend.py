@@ -45,6 +45,9 @@ class SailDSAFlashMLAMetadata(DSAFlashMLAMetadata):
 class SailDeepseekSparseAttnBackend(DeepseekSparseAttnBackend):
     """DSA backend running on the SAIL FlashMLA build."""
 
+    # Its FlashMLA schedule metadata is unverified on padded verify graph rows.
+    supports_padded_verify_graph_rows = False
+
     def _call_flash_mla_sparse_fwd(self, **kwargs):
         return flash_mla_sparse_fwd(**kwargs)
 

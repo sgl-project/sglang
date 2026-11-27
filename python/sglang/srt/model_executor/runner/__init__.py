@@ -28,6 +28,7 @@ from sglang.srt.model_executor.runner.base_cuda_graph_runner import (  # noqa: F
     BaseCudaGraphRunner,
     freeze_gc,
     get_batch_sizes_to_capture,
+    max_decode_graph_num_tokens,
 )
 from sglang.srt.model_executor.runner.base_runner import BaseRunner  # noqa: F401
 from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (
