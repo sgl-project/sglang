@@ -223,7 +223,7 @@ class NomasCameraAttention(nn.Module):
         self.register_buffer("freqs_cos", cos, persistent=False)
         self.register_buffer("freqs_sin", sin, persistent=False)
 
-    def project_single_key(self, camera, frame):
+    def _project_single_key(self, camera, frame):
         b, frames = camera.shape[:2]
         v = self.keyboard_attn_kv(self.keyboard_embed(camera))
         v = v.view(b, frames, 2, 16, 64)[:, :, 1]
@@ -236,7 +236,7 @@ class NomasCameraAttention(nn.Module):
         if self.chunk_size == 1:
             # Softmax over a single key is exactly 1, so each token reads its frame's value.
             frame = (torch.arange(n, device=x.device) + token_offset) // spatial_tokens
-            out = self.project_single_key(camera, frame)
+            out = self._project_single_key(camera, frame)
         else:
             q = self.img_attn_q(x).view(b, n, 16, 64)
             k, v = (
@@ -426,13 +426,15 @@ class NomasTransformer3DModel(BaseDiT, LayerwiseOffloadableModuleMixin):
         self._check_camera(camera, mask, t, latent.dtype)
         spatial = h * w
         frame = torch.arange(t * spatial, device=latent.device) // spatial
+        gate = mask.float()[:, None, None] if mask is not None else None
         residuals = []
         for layer in self.action_modules:
-            # Preserve the ordinary GEMM shape and retain one copy per latent frame.
-            full = layer.project_single_key(camera, frame)
-            values = full[:, ::spatial].clone(memory_format=torch.contiguous_format)
-            if mask is not None:
-                values = values * mask.float()[:, None, None]
+            # Keep the ordinary GEMM shape, but retain only one row per latent frame.
+            values = layer._project_single_key(camera, frame)[:, ::spatial].clone(
+                memory_format=torch.contiguous_format
+            )
+            if gate is not None:
+                values = values * gate
             residuals.append(values)
         return residuals
 

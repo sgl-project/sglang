@@ -730,6 +730,7 @@ def test_segment_context_reuse_matches_rebuilding_every_prediction(monkeypatch, 
 
     def rebuild(*args, **kwargs):
         kwargs.pop("_context", None)
+        kwargs.pop("_camera_residuals", None)
         return predict(*args, **kwargs)
 
     monkeypatch.setattr(model, "predict", rebuild)
@@ -1117,6 +1118,32 @@ def test_camera_chunk_of_one_reads_each_frames_value_without_attention(monkeypat
         atol=1e-6,
         rtol=1e-6,
     )
+
+
+@torch.inference_mode()
+def test_camera_residuals_are_rebuilt_for_each_segment():
+    from msgspec.structs import replace
+
+    model = tiny_model()
+    first = condition()
+    second = replace(
+        first, camera_embedding=-first.camera_embedding, camera_has_mask=None
+    )
+
+    def run():
+        session = NomasLatentSession(model, cache_capacity=32, seed=7, steps=3)
+        cached = session.generate_segment((2, 2, 2), first)
+        final = session.generate_segment((2, 2, 2), second, cache_segment=False)
+        return cached, final
+
+    with patch.object(model, "prepare_camera_residuals", return_value=None):
+        expected = run()
+    projection = model.action_modules[0].proj_keyboard
+    with patch.object(projection, "forward", wraps=projection.forward) as calls:
+        actual = run()
+    assert calls.call_count == 2
+    for result, reference in zip(actual, expected, strict=True):
+        torch.testing.assert_close(result, reference, rtol=0, atol=0)
 
 
 def test_action_windows_and_camera_gate_follow_upstream():
