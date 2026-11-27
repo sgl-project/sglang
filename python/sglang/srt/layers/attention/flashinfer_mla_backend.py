@@ -1237,9 +1237,10 @@ class FlashInferMLAMultiStepDraftBackend:
             get_cuda_graph_max_batch_size(model_runner.req_to_token_pool.size)
             * self.topk
         )
+        draft_steps = max(0, self.speculative_num_steps - 1)
         self.kv_indptr = torch.zeros(
             (
-                self.speculative_num_steps,
+                draft_steps,
                 max_bs + 1,
             ),
             dtype=torch.int32,
@@ -1276,6 +1277,9 @@ class FlashInferMLAMultiStepDraftBackend:
         *,
         seq_lens_cpu: Optional[torch.Tensor] = None,
     ):
+        draft_steps = max(0, self.speculative_num_steps - 1)
+        if draft_steps == 0:
+            return
         num_seqs = forward_batch.batch_size
         bs = self.topk * num_seqs
         seq_lens_sum = forward_batch.seq_lens_sum
@@ -1296,9 +1300,7 @@ class FlashInferMLAMultiStepDraftBackend:
             req_pool_indices=forward_batch.req_pool_indices,
             bs=num_seqs,
         )
-        self.generate_draft_decode_kv_indices[
-            (self.speculative_num_steps, num_seqs, self.topk)
-        ](
+        self.generate_draft_decode_kv_indices[(draft_steps, num_seqs, self.topk)](
             src.row_ids,
             src.ids,
             forward_batch.seq_lens,
@@ -1309,12 +1311,13 @@ class FlashInferMLAMultiStepDraftBackend:
             kv_indices_buffer.shape[1],
             self.kv_indptr.shape[1],
             next_power_of_2(num_seqs),
-            next_power_of_2(self.speculative_num_steps),
+            next_power_of_2(draft_steps),
             next_power_of_2(bs),
             self.page_size,
             ENTRY_PAGE_SIZE=src.entry_page_size,
             v2p=src.v2p,
             TRANSLATE=src.v2p is not None,
+            DRAFT_STRIDE=self.speculative_num_steps,
         )
 
         assert forward_batch.spec_info is not None
@@ -1358,7 +1361,7 @@ class FlashInferMLAMultiStepDraftBackend:
             forward_batch.batch_size, self.topk, self.max_kv_len
         )
         kv_indices = torch.zeros(
-            (self.speculative_num_steps, kv_indices_width),
+            (max(0, self.speculative_num_steps - 1), kv_indices_width),
             dtype=torch.int32,
             device="cuda",
         )
@@ -1381,7 +1384,7 @@ class FlashInferMLAMultiStepDraftBackend:
             max_bs, self.topk, self.max_kv_len
         )
         self.cuda_graph_kv_indices = torch.zeros(
-            (self.speculative_num_steps, kv_indices_width),
+            (max(0, self.speculative_num_steps - 1), kv_indices_width),
             dtype=torch.int32,
             device="cuda",
         )

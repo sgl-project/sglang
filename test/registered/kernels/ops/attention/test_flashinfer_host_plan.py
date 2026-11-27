@@ -3,6 +3,7 @@
 import unittest
 from functools import partial
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import flashinfer
 import torch
@@ -12,6 +13,7 @@ from sglang.kernels.ops.speculative.cache_locs import generate_draft_decode_kv_i
 from sglang.kernels.ops.speculative.pack_verify_mask import pack_verify_mask_into
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention import flashinfer_backend as backend
+from sglang.srt.layers.attention import flashinfer_mla_backend as mla_backend
 from sglang.srt.layers.attention.flashinfer_backend import (
     FlashInferIndicesUpdaterPrefill,
     fast_prefill_plan,
@@ -50,11 +52,12 @@ class TestFlashInferDraftHostIndptr(CustomTestCase):
         obj.page_size = page_size
         obj.req_to_token_pool = SimpleNamespace(req_to_token=pool, row_width=pool_len)
         obj.max_kv_len = pool_len
+        rows = max(1, steps - 1)
         obj.kv_indptr = torch.zeros(
-            (steps, n * topk + 1), device="cuda", dtype=torch.int32
+            (rows, n * topk + 1), device="cuda", dtype=torch.int32
         )
         indices = torch.full(
-            (steps, n * topk * pool_len), -17, device="cuda", dtype=torch.int32
+            (rows, n * topk * pool_len), -17, device="cuda", dtype=torch.int32
         )
         host = torch.tensor(lengths, dtype=torch.int64)
         seq = host.cuda()
@@ -175,6 +178,89 @@ class TestFlashInferDraftHostIndptr(CustomTestCase):
                 self.assertIs(backend.global_override_indptr_cpu, sentinel)
         finally:
             backend.global_override_indptr_cpu = previous
+
+    def test_trimmed_draft_buffer_shapes(self):
+        steps, topk, max_bs, max_kv_len = 4, 4, 8, 256
+        for swa_window in (None, 32):
+            runner = SimpleNamespace(
+                page_size=1,
+                req_to_token_pool=SimpleNamespace(size=64),
+                device="cuda",
+                sliding_window_size=swa_window,
+                runner_ids=SimpleNamespace(),
+                server_args=SimpleNamespace(),
+            )
+            calls = []
+            with (
+                patch.object(
+                    backend,
+                    "FlashInferAttnBackend",
+                    side_effect=lambda *a, **kw: SimpleNamespace(
+                        max_kv_len=max_kv_len,
+                        init_cuda_graph_state=lambda mbs, mnt, **ckw: calls.append(ckw),
+                    ),
+                ),
+                patch.object(
+                    backend, "resolve_draft_decode_window", return_value=(0, 0)
+                ),
+                patch.object(
+                    backend, "get_cuda_graph_max_batch_size", return_value=max_bs
+                ),
+            ):
+                draft = backend.FlashInferMultiStepDraftBackend(runner, topk, steps)
+            draft.init_cuda_graph_state(max_bs, max_bs * steps)
+            self.assertEqual(draft.kv_indptr.shape, (steps - 1, max_bs + 1))
+            self.assertEqual(draft.cuda_graph_kv_indices.shape[0], steps - 1)
+            self.assertEqual(len(calls), steps - 1)
+            for i, ckw in enumerate(calls):
+                self.assertEqual(
+                    ckw["kv_indices_buf"].data_ptr(),
+                    draft.cuda_graph_kv_indices[i].data_ptr(),
+                )
+                if swa_window is not None:
+                    self.assertEqual(
+                        draft.window_kv_indptr.shape, (steps - 1, max_bs + 1)
+                    )
+                    self.assertEqual(
+                        draft.cuda_graph_window_kv_indices.shape[0], steps - 1
+                    )
+                    self.assertEqual(
+                        ckw["window_kv_indices_buf"].data_ptr(),
+                        draft.cuda_graph_window_kv_indices[i].data_ptr(),
+                    )
+
+        mla_calls = []
+        runner = SimpleNamespace(
+            req_to_token_pool=SimpleNamespace(size=64),
+            device="cuda",
+            runner_ids=SimpleNamespace(),
+        )
+        with (
+            patch.object(
+                mla_backend, "get_schedule", return_value=SimpleNamespace(page_size=1)
+            ),
+            patch.object(
+                mla_backend,
+                "FlashInferMLAAttnBackend",
+                side_effect=lambda *a, **kw: SimpleNamespace(
+                    max_kv_len=max_kv_len,
+                    init_cuda_graph_state=lambda mbs, mnt, **ckw: mla_calls.append(ckw),
+                ),
+            ),
+            patch.object(
+                mla_backend, "get_cuda_graph_max_batch_size", return_value=max_bs
+            ),
+        ):
+            mla_draft = mla_backend.FlashInferMLAMultiStepDraftBackend(runner, 1, steps)
+        mla_draft.init_cuda_graph_state(max_bs, max_bs * steps)
+        self.assertEqual(mla_draft.kv_indptr.shape, (steps - 1, max_bs + 1))
+        self.assertEqual(mla_draft.cuda_graph_kv_indices.shape[0], steps - 1)
+        self.assertEqual(len(mla_calls), steps - 1)
+        for i, ckw in enumerate(mla_calls):
+            self.assertEqual(
+                ckw["kv_indices_buf"].data_ptr(),
+                mla_draft.cuda_graph_kv_indices[i].data_ptr(),
+            )
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
