@@ -1824,6 +1824,7 @@ class TritonAttnBackend(AttentionBackend):
         sinks=None,
         score_mod=None,
         aux_tensors=None,
+        return_lse=False,
     ):
         if (
             k is not None
@@ -2064,6 +2065,13 @@ class TritonAttnBackend(AttentionBackend):
         ):
             return o
 
+        lse = (
+            torch.empty(
+                (q.shape[0], layer.tp_q_head_num), dtype=torch.float32, device=q.device
+            )
+            if return_lse
+            else None
+        )
         self._forward_extend_kernel(
             layer,
             q.view(-1, layer.tp_q_head_num, layer.qk_head_dim),
@@ -2092,8 +2100,9 @@ class TritonAttnBackend(AttentionBackend):
             aux_tensors=aux_tensors,
             extend_seq_lens_cpu=forward_batch.extend_seq_lens_cpu,
             bf16_dot=self.draft_bf16_dot,
+            lse_extend=lse,
         )
-        return o
+        return (o, lse) if return_lse else o
 
     def _forward_extend_kernel(self, layer, *args, **kwargs):
         if self.dllm_attention is not None:
@@ -2484,6 +2493,7 @@ class TritonAttnBackend(AttentionBackend):
         sinks=None,
         score_mod=None,
         aux_tensors=None,
+        return_lse=False,
     ):
         # During torch.compile, there is a bug in rotary_emb that causes the
         # output value to have a 3D tensor shape. This reshapes the output correctly.
@@ -2651,6 +2661,15 @@ class TritonAttnBackend(AttentionBackend):
             o = cp_lse_ag_out_rs_mha(o_for_decode, local_lse, group)
             return o.reshape(-1, layer.tp_q_head_num * layer.v_head_dim).to(q.dtype)
 
+        lse = (
+            torch.empty(
+                (q.numel() // (layer.tp_q_head_num * layer.qk_head_dim), layer.tp_q_head_num),
+                dtype=torch.float32,
+                device=q.device,
+            )
+            if return_lse
+            else None
+        )
         self.decode_attention_fwd(
             q.view(-1, layer.tp_q_head_num, layer.qk_head_dim),
             self.kv_layers.read(layer.layer_id).key(),
@@ -2680,8 +2699,9 @@ class TritonAttnBackend(AttentionBackend):
             lean_locks=self.forward_metadata.lean_locks,
             uneven_batch=self.forward_metadata.uneven_batch,
             stop_at_request_splits=self.enable_deterministic,
+            lse_out=lse,
         )
-        return o
+        return (o, lse) if return_lse else o
 
 
 class TritonMultiStepDraftBackend:
