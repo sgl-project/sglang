@@ -43,6 +43,8 @@ _HANDSHAKE_WINDOW = 64
 _HANDSHAKE_QUANTILE = 0.9
 # Arbitrary; short enough to follow load changes within a few requests.
 _TIMING_WINDOW = 16
+# Arbitrary; one line a minute follows load phases without flooding the log.
+_STATS_LOG_INTERVAL_S = 60.0
 
 
 class _WindowQuantile:
@@ -68,6 +70,10 @@ class _Progress(msgspec.Struct):
     scheduled_at: float
     unscheduled_chunks: int
     signaled: bool = False
+
+
+def _format_seconds(value: Optional[float]) -> str:
+    return "n/a" if value is None else f"{value:.3f}s"
 
 
 def _is_live(req: Req) -> bool:
@@ -101,6 +107,8 @@ class DecodeReadinessPacer:
         # Under PP: when this stage finished each request still awaiting decode.
         self._pipelined = pipelined
         self._finished: Dict[str, Tuple[Req, float]] = {}
+        self._stats_logged_at: Optional[float] = None
+        self._handshakes_since_log = 0
 
     def on_round(self, reqs: Sequence[Req]) -> None:
         """Take one scheduling round's prefill batch, before it launches."""
@@ -159,6 +167,30 @@ class DecodeReadinessPacer:
         if finished is not None and handshake.registered_at > finished[1]:
             return
         self._handshake.observe(handshake.seconds)
+        self._handshakes_since_log += 1
+        self._maybe_log_stats()
+
+    def _maybe_log_stats(self) -> None:
+        """Once per interval: the estimates that set when readiness is signaled. The
+        handshake includes any wait for a decode slot after readiness."""
+        now = self._clock()
+        if self._stats_logged_at is None:
+            self._stats_logged_at = now
+            return
+        if now - self._stats_logged_at < _STATS_LOG_INTERVAL_S:
+            return
+        logger.info(
+            "just_in_time pacer: %d handshakes in %.0fs; handshake p%d %s, "
+            "round %s, lead %s",
+            self._handshakes_since_log,
+            now - self._stats_logged_at,
+            round(_HANDSHAKE_QUANTILE * 100),
+            _format_seconds(self._handshake.value),
+            _format_seconds(self._round_interval.value),
+            _format_seconds(self._lead.value),
+        )
+        self._stats_logged_at = now
+        self._handshakes_since_log = 0
 
     def _is_due(self, progress: _Progress, now: float) -> bool:
         handshake = self._handshake.value

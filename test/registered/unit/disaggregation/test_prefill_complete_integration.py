@@ -2128,6 +2128,23 @@ class TestDecodeReadinessPacer(CustomTestCase):
                     0 if chunk is None else 1,
                 )
 
+    def test_logs_its_estimates_once_per_interval(self):
+        logger_name = "sglang.srt.disaggregation.decode_readiness"
+        reqs = [_paced_req(f"h{i}", input_len=1, handshake=0.5) for i in range(4)]
+        # The first handshake with an endpoint is connection setup, not a sample.
+        self.pacer.on_bootstrap_done(reqs[0])
+        self.pacer.on_bootstrap_done(reqs[1])
+        self.clock.now += 30.0
+        with self.assertNoLogs(logger_name, level="INFO"):
+            self.pacer.on_bootstrap_done(reqs[2])
+        self.clock.now += 31.0
+        with self.assertLogs(logger_name, level="INFO") as logs:
+            self.pacer.on_bootstrap_done(reqs[3])
+        self.assertIn(
+            "3 handshakes in 61s; handshake p90 0.500s, round n/a, lead n/a",
+            logs.output[0],
+        )
+
     def test_a_new_replica_receiver_skips_the_handshake_sample(self):
         # Each receiver's first handshake also sets up its connections.
         known = (("decode", 1), ("decode", 2))
