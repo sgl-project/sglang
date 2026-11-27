@@ -465,12 +465,16 @@ class DecoderReplayTail:
         self._last_run_replayed = False
         # CP graphs are startup-only; non-CP capture still needs rank agreement.
         may_capture = self._startup_capture or (not cp_tail and may_capture)
-        if cp_tail and not may_capture and not self.runner.can_replay(
-            key=key,
-            live=live,
-            forward_batch=forward_batch,
-            bucket_from=None if dp_rows is None else max(dp_rows),
-            global_num_rows=global_num_rows,
+        if (
+            cp_tail
+            and not may_capture
+            and not self.runner.can_replay(
+                key=key,
+                live=live,
+                forward_batch=forward_batch,
+                bucket_from=None if dp_rows is None else max(dp_rows),
+                global_num_rows=global_num_rows,
+            )
         ):
             return self._run_layers_eagerly(
                 state=state,
@@ -881,21 +885,33 @@ def _unpadded_batch(forward_batch: ForwardBatch) -> ForwardBatch:
     bs, num_tokens = len(extend_lens), int(sum(extend_lens))
     view = copy.copy(forward_batch)
     view.batch_size = bs
-    for name in (
-        "req_pool_indices",
-        "seq_lens",
-        "seq_lens_cpu",
-        "extend_seq_lens",
-        "extend_prefix_lens",
-        "extend_start_loc",
-    ):
-        value = getattr(forward_batch, name, None)
-        if value is not None:
-            setattr(view, name, value[:bs])
-    for name in ("positions", "out_cache_loc", "input_ids"):
-        value = getattr(forward_batch, name, None)
-        if value is not None:
-            setattr(view, name, value[:num_tokens])
+    view.req_pool_indices = forward_batch.req_pool_indices[:bs]
+    view.seq_lens = forward_batch.seq_lens[:bs]
+    view.seq_lens_cpu = (
+        None if forward_batch.seq_lens_cpu is None else forward_batch.seq_lens_cpu[:bs]
+    )
+    view.extend_seq_lens = (
+        None
+        if forward_batch.extend_seq_lens is None
+        else forward_batch.extend_seq_lens[:bs]
+    )
+    view.extend_prefix_lens = (
+        None
+        if forward_batch.extend_prefix_lens is None
+        else forward_batch.extend_prefix_lens[:bs]
+    )
+    view.extend_start_loc = (
+        None
+        if forward_batch.extend_start_loc is None
+        else forward_batch.extend_start_loc[:bs]
+    )
+    view.positions = (
+        None
+        if forward_batch.positions is None
+        else forward_batch.positions[:num_tokens]
+    )
+    view.out_cache_loc = forward_batch.out_cache_loc[:num_tokens]
+    view.input_ids = forward_batch.input_ids[:num_tokens]
     return view
 
 
@@ -1081,6 +1097,12 @@ def _cp_tail_layers_in_prefill_graph(
         backend.exit_late_layer_tail(saved, forward_batch)
 
 
-bcg_cp_tail_layers_in_prefill_graph = eager_on_graph(True)(
-    _cp_tail_layers_in_prefill_graph
+def _cp_tail_layers_on_capture(*args, **kwargs) -> None:
+    # Capture records the bridge without running its exit/finally cleanup.
+    # Later decode and verify captures must not inherit the compressor skip.
+    get_attn_backend().tail_source_kv_layer_id = None
+
+
+bcg_cp_tail_layers_in_prefill_graph = eager_on_graph(
+    _cp_tail_layers_in_prefill_graph, on_capture=_cp_tail_layers_on_capture
 )
