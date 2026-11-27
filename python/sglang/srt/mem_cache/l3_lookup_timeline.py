@@ -47,7 +47,8 @@ class LookupStamps(msgspec.Struct):
     reduced_at: Optional[float] = None
     reduced_tokens: int = 0
     drained_at: Optional[float] = None
-    # "allocated" (a hit's transfer started) or "revoked".
+    # "allocated" (a hit's transfer started), "revoked", or "settled" (a miss
+    # PP0's own query decided; SGLANG_ENABLE_HICACHE_L3_SETTLE_MISS_AT_PP0).
     drained_outcome: str = ""
     completed_at: Optional[float] = None
     completed_tokens: int = 0
@@ -58,6 +59,8 @@ class LookupStamps(msgspec.Struct):
 
     @property
     def verdict(self) -> str:
+        if self.drained_outcome == "settled":
+            return "settled-miss"
         return "hit" if self.completed_at is not None else "miss"
 
     def line(self, rid: str) -> str:

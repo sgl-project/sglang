@@ -90,6 +90,7 @@ from sglang.srt.mem_cache.kv.plan import (
     TREE_WINDOW,
 )
 from sglang.srt.mem_cache.l3_lookup_timeline import L3LookupTimeline
+from sglang.srt.mem_cache.l3_settle import SettleWindow
 from sglang.srt.mem_cache.layer_wait_stats import LayerWaitStats
 from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
 from sglang.srt.mem_cache.radix_cache import RadixKey
@@ -247,6 +248,10 @@ class UnifiedRadixCache(BasePrefixCache):
     _layer_wait_stats: Optional[LayerWaitStats] = None
     # L3 lookup timelines (SGLANG_LOG_HICACHE_L3_LOOKUP_TIMELINE), on PP0 TP rank 0.
     _l3_timeline: Optional[L3LookupTimeline] = None
+    # PP0 miss settling (SGLANG_ENABLE_HICACHE_L3_SETTLE_MISS_AT_PP0), on every rank.
+    _settle: Optional[SettleWindow] = None
+    # The settle window this tick's ready-count exchange relayed.
+    _settle_relayed: Optional[list[int]] = None
 
     def __init__(
         self,
@@ -557,6 +562,11 @@ class UnifiedRadixCache(BasePrefixCache):
         self._backup_requested_tokens: dict[int, int] = {}
         if self._exclusive_l3 is not None:
             self._exclusive_l3.reset()
+        if self._settle is not None:
+            # The controller restarts its issue numbering in the reset below.
+            self._settle.reset()
+            self._prefetch_handles_by_seq.clear()
+            self._settled_prefetch_seqs.clear()
         if self.buffer_pipeline is not None:
             self.buffer_pipeline.reset()
             # The dropped writes' content no longer reaches a storage ack.
@@ -725,6 +735,38 @@ class UnifiedRadixCache(BasePrefixCache):
             self._init_layer_wait_stats()
         if envs.SGLANG_LOG_HICACHE_L3_LOOKUP_TIMELINE.get():
             self._init_l3_lookup_timeline()
+        if envs.SGLANG_ENABLE_HICACHE_L3_SETTLE_MISS_AT_PP0.get():
+            self._init_l3_settle()
+
+    def _init_l3_settle(self) -> None:
+        cc = self.cache_controller
+        if cc is None or not (self.enable_storage and cc.settle_miss_at_pp0):
+            logger.warning(
+                "SGLANG_ENABLE_HICACHE_L3_SETTLE_MISS_AT_PP0: set but inactive "
+                "(needs a storage backend with --hicache-host-memory-mode cache "
+                "and pipeline parallelism)"
+            )
+            return
+        self._settle = SettleWindow()
+        # Lookups still registered, by issue number; settled ones awaiting
+        # their drain.
+        self._prefetch_handles_by_seq: dict[int, CacheRequestHandle] = {}
+        self._settled_prefetch_seqs: set[int] = set()
+        cc.keeps_local_hits = cc.query_ahead
+        log_info_on_rank0(
+            logger,
+            "SGLANG_ENABLE_HICACHE_L3_SETTLE_MISS_AT_PP0: engaged (every stage "
+            "admits a lookup that PP0's own query misses at the next tick, with no "
+            f"re-issue; window {self._settle.width} lookups per tick; PP0 queries "
+            "ahead of the cross-stage reduce)",
+        )
+
+    def _disengage_l3_settle(self) -> None:
+        if self._settle is None:
+            return
+        self._settle = None
+        self.cache_controller.keeps_local_hits = False
+        logger.warning("HiCache L3 miss settling at PP0 off: storage detached.")
 
     def _init_l3_lookup_timeline(self) -> None:
         if not (self.enable_storage and self.host_memory_mode == "cache"):
@@ -3088,6 +3130,8 @@ class UnifiedRadixCache(BasePrefixCache):
             self._l3_timeline.on_issue(
                 req_id, now=time.perf_counter(), requested_tokens=prefetch_length
             )
+        if self._settle is not None:
+            self._prefetch_handles_by_seq[operation.prefetch_seq] = request
         if buffer_mode:
             # The query reads no tree state; pinning across it would hold the
             # anchor cap for a storage round trip, so the pin waits for IO commit.
@@ -4164,6 +4208,13 @@ class UnifiedRadixCache(BasePrefixCache):
                         break
                     parked.popleft()
             for operation in _drain_queue(cc.prefetch_hit_queue, n_storage_hit):
+                if self._settle is not None:
+                    # Every drained lookup leaves the issue-number map; a settled
+                    # one was already revoked and only gets counted.
+                    self._prefetch_handles_by_seq.pop(operation.prefetch_seq, None)
+                    if operation.prefetch_seq in self._settled_prefetch_seqs:
+                        self._account_settled_lookup(operation)
+                        continue
                 # A lookup its handle has since replaced leaves the timeline alone.
                 noted = self._l3_timeline is not None and self._is_current_lookup(
                     operation
@@ -4579,6 +4630,7 @@ class UnifiedRadixCache(BasePrefixCache):
         ok, message = self._storage_attachment.detach()
         if ok:
             self._disengage_exclusive_l3("the storage backend was detached")
+            self._disengage_l3_settle()
         return ok, message
 
     def shutdown(self) -> None:
@@ -4653,11 +4705,14 @@ class UnifiedRadixCache(BasePrefixCache):
                 )
                 mins = [min(col) for col in zip(*rows)]
                 return mins[0], mins[1], tuple(mins[2:-2]), extra_pool_names
+        # Settle engages only with PP, so never on the shared-memory path above.
+        settle_slots = self._settle_window_slots() if self._settle is not None else []
         ready_counts = torch.tensor(
             [
                 write_acks,
                 load_acks,
                 *storage_queue_sizes,
+                *settle_slots,
                 digest,
                 -digest,
             ],
@@ -4674,12 +4729,83 @@ class UnifiedRadixCache(BasePrefixCache):
             "write_back duplicate-reclaim victims or live storage prefetches "
             "diverged across PP/TP ranks"
         )
+        if settle_slots:
+            self._settle_relayed = count_values[-2 - len(settle_slots) : -2]
+            count_values = count_values[: -2 - len(settle_slots)] + count_values[-2:]
         return (
             count_values[0],
             count_values[1],
             tuple(count_values[2:-2]),
             extra_pool_names,
         )
+
+    def _settle_window_slots(self) -> list[int]:
+        """This rank's part of the settle window: PP0's own query results from
+        the window base on; other stages' slots are overwritten by the relay."""
+        if self.pp_rank != 0:
+            return self._settle.slots([], overflow=False, threshold=0)
+        own_hits, overflow = self.cache_controller.take_local_hits(
+            base=self._settle.base, width=self._settle.width
+        )
+        return self._settle.slots(
+            own_hits, overflow=overflow, threshold=self.prefetch_threshold
+        )
+
+    def _apply_settle_window(self) -> None:
+        """Settle, on every rank alike, the lookups the relayed window flags."""
+        relayed, self._settle_relayed = self._settle_relayed, None
+        for seq in self._settle.apply(relayed):
+            self._settle_prefetch_miss(seq)
+        if self.pp_rank == 0:
+            self.cache_controller.drop_local_hits_below(self._settle.base)
+
+    def _settle_prefetch_miss(self, seq: int) -> None:
+        handle = self._prefetch_handles_by_seq.pop(seq, None)
+        info = None if handle is None else self.ongoing_prefetch.get(handle)
+        if info is None or info.operation.prefetch_seq != seq:
+            # Already drained or revoked, or the handle moved on to a new lookup.
+            return
+        operation = info.operation
+        self._settled_prefetch_seqs.add(seq)
+        self._settle.counts.settled += 1
+        self._settle.counts.settled_tokens += len(info.prefetch_key)
+        if self._l3_timeline is not None:
+            self._l3_timeline.on_drain(
+                handle.rid,
+                now=time.perf_counter(),
+                outcome="settled",
+                local=operation.local_query,
+                reduced=None,
+            )
+        self.storage_prefetch_retries.cancel(handle.rid)
+        self.revoke_pending_prefetch(handle)
+
+    def _account_settled_lookup(self, operation) -> None:
+        """The drain of a settled lookup: today's below-threshold accounting
+        of its reduced count."""
+        self._settled_prefetch_seqs.discard(operation.prefetch_seq)
+        self._invalidate_absent_from_hit_query(operation)
+        self._account_prefetch_outcome(operation, revoked=True)
+        hit_tokens = operation.storage_hit_count
+        if (
+            hit_tokens > 0
+            and self.enable_storage_metrics
+            and self.storage_metrics_collector is not None
+        ):
+            collector = self.storage_metrics_collector
+            collector.log_storage_prefetch_hit_tokens(hit_tokens)
+            collector.log_storage_prefetch_unfulfilled_tokens(
+                hit_tokens, "below_threshold"
+            )
+
+    def _report_settle_summary(self) -> None:
+        # TP rank 0 of every PP stage: each stage settles the same lookups.
+        counts = self._settle.counts
+        counts.query_ahead_failures = self.cache_controller.query_ahead_failures
+        if self._logs_stage_summaries and self._settle.take_summary(
+            now=time.perf_counter()
+        ):
+            logger.info(counts.summary(stage=self.pp_rank))
 
     def _shm_count_exchange(self) -> Optional[ShmTagExchange]:
         # Only the single-group, single-stage layout; anything else keeps the gloo reduce.
@@ -4995,6 +5121,9 @@ class UnifiedRadixCache(BasePrefixCache):
             storage_queue_sizes,
             extra_pool_names,
         ) = self._sync_hicache_ready_counts()
+        if self._settle is not None:
+            # Before the drains below and this step's admission.
+            self._apply_settle_window()
         self.writing_check(finish_count=write_finish_count)
         self.loading_check(finish_count=load_finish_count)
 
@@ -5027,6 +5156,8 @@ class UnifiedRadixCache(BasePrefixCache):
             )
             if summary is not None:
                 logger.info(summary)
+        if self._settle is not None:
+            self._report_settle_summary()
         if self.enable_storage_metrics and self.storage_metrics_collector is not None:
             storage_metrics = self.cache_controller.storage_backend.get_stats()
             if storage_metrics is None:

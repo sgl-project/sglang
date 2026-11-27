@@ -1,9 +1,13 @@
 """Exclusive HiCache L3 under write_back (SGLANG_ENABLE_HICACHE_EXCLUSIVE_L3):
 no L3 write at host insert, the oldest host-only pages written ahead of host
-eviction, and every page leaving host either written or counted lost.
-CPU only: the tree (both cores), the controller, its storage threads and the
-file backend are real; the D2H copy engine is faked (no device streams)."""
+eviction, and every page leaving host either written or counted lost. On the
+same fixture: the L3 lookup timeline and settling PP0's own L3 misses
+(SGLANG_ENABLE_HICACHE_L3_SETTLE_MISS_AT_PP0), the latter across two gloo
+pipeline stages. CPU only: the tree (both cores), the controller, its storage
+threads and the file backend are real; the D2H copy engine is faked (no
+device streams)."""
 
+import collections
 import contextlib
 import dataclasses
 import json
@@ -38,7 +42,11 @@ from sglang.srt.mem_cache.hicache_storage import (
     PoolName,
     PoolTransfer,
 )
+from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
+    HybridCacheController,
+)
 from sglang.srt.mem_cache.l2_transfer import TransferCompletion
+from sglang.srt.mem_cache.l3_settle import SETTLE_WINDOW, SettleCounts, SettleWindow
 from sglang.srt.mem_cache.layer_wait_stats import LayerWaitCounts, LayerWaitKind
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
@@ -162,6 +170,25 @@ class _KeyedBackend(HiCacheStorageFailureInjector):
         return self._backend.batch_set(keys, values, target_locations, target_sizes)
 
 
+class _HidingBackend(HiCacheStorageFailureInjector):
+    """The real backend, whose existence query of a chain reports at most
+    ``caps[first key]`` pages (``caps_once``: on the first query only); with
+    ``hold``, every query waits for it to be set."""
+
+    def __init__(self, backend, *, caps=(), caps_once=(), hold=None):
+        super().__init__(backend, 0.0, 0.0)
+        self._caps = dict(caps)
+        self._caps_once = dict(caps_once)
+        self._hold = hold
+
+    def batch_exists(self, keys, extra_info=None):
+        if self._hold is not None:
+            self._hold.wait()
+        pages = self._backend.batch_exists(keys, extra_info)
+        cap = self._caps_once.pop(keys[0], self._caps.get(keys[0], pages))
+        return min(pages, cap)
+
+
 def _seq(i: int, pages: int = 2) -> list[int]:
     return list(range(1000 * (i + 1), 1000 * (i + 1) + pages * _PAGE))
 
@@ -203,17 +230,33 @@ def _build_cache(
     max_inflight_tokens: int = 1 << 20,
     layer_waits: bool = False,
     lookup_timeline: bool = False,
+    settle: bool = False,
+    query_ahead: bool = False,
+    prefetch_threshold: int = _PAGE,
+    pp_rank: int = 0,
+    pp_size: int = 1,
 ):
     """A FULL-only cache on ``tree_core_backend`` with the file L3 backend in
     ``storage_dir``, a staged L2 engine, mocked metrics and spied storage
-    writes. Returns the cache, its device allocator and the write spy."""
+    writes. Returns the cache, its device allocator and the write spy.
+    ``pp_size`` > 1 makes it stage ``pp_rank`` of the gloo world;
+    ``query_ahead`` runs the query-ahead thread without pipeline stages."""
     import sglang.srt.mem_cache.hybrid_cache.hybrid_pool_assembler as assembler
 
     with mock.patch.object(_fixtures, "get_device", return_value="cpu"):
         cache, allocator, _ = build_fixture(_CFG)
-    if tree_core_backend == "rust":
-        # The production binding: the inspection build needs cargo.
-        params = dataclasses.replace(cache.cache_init_params, tree_core_backend="rust")
+    params = cache.cache_init_params
+    if pp_size > 1:
+        params = dataclasses.replace(
+            params,
+            pp_cache_group=torch.distributed.group.WORLD,
+            pp_rank=pp_rank,
+            pp_size=pp_size,
+        )
+    if tree_core_backend == "rust" or pp_size > 1:
+        # Rebuilt on these params; rust is the production binding (the
+        # inspection build needs cargo).
+        params = dataclasses.replace(params, tree_core_backend=tree_core_backend)
         cache = UnifiedRadixCache(params=params)
         cache.cache_init_params = params
     assert cache._tree_core_backend == tree_core_backend
@@ -233,8 +276,14 @@ def _build_cache(
         mock.patch.object(assembler, "get_mha_host_pool_cls", side_effect=unpinned_cls)
     )
     cleanup.enter_context(
-        get_parallel().override(tp_rank=0, tp_size=1, pp_rank=0, pp_size=1)
+        get_parallel().override(tp_rank=0, tp_size=1, pp_rank=pp_rank, pp_size=pp_size)
     )
+    if query_ahead:
+        cleanup.enter_context(
+            mock.patch.object(
+                HybridCacheController, "_resolve_settle_miss_at_pp0", return_value=True
+            )
+        )
     cleanup.enter_context(
         envs.SGLANG_HICACHE_FILE_BACKEND_STORAGE_DIR.override(storage_dir)
     )
@@ -245,7 +294,9 @@ def _build_cache(
         hicache_mem_layout="page_first_direct",
         hicache_write_policy=write_policy,
         hicache_storage_backend="file",
-        hicache_storage_backend_extra_config=json.dumps({"prefetch_threshold": _PAGE}),
+        hicache_storage_backend_extra_config=json.dumps(
+            {"prefetch_threshold": prefetch_threshold}
+        ),
         hicache_storage_prefetch_policy="wait_complete",
         hicache_host_memory_mode="cache",
     )
@@ -259,6 +310,7 @@ def _build_cache(
         ),
         envs.SGLANG_LOG_HICACHE_LAYER_WAITS.override(layer_waits),
         envs.SGLANG_LOG_HICACHE_L3_LOOKUP_TIMELINE.override(lookup_timeline),
+        envs.SGLANG_ENABLE_HICACHE_L3_SETTLE_MISS_AT_PP0.override(settle),
     ):
         cache.init_hicache(server_args, cache.cache_init_params)
     cleanup.callback(drop_hicache_atexit_pin, cache)
@@ -350,6 +402,335 @@ def _two_stage_verdict(rank, rendezvous_dir, tree_core_backend):
         torch.distributed.destroy_process_group()
 
 
+def _ready_count_length(cc) -> int:
+    """The per-tick ready-count exchange without settle slots: write and load
+    acks, four storage queue sizes plus one per extra host pool, the digest
+    pair."""
+    return 2 + 4 + len(cc.extra_host_mem_release_queues) + 2
+
+
+class _Stage:
+    """One of two pipeline stages in a gloo world. Ticks, lookups and admission
+    polls run in the same order on both stages, as the scheduler runs them,
+    and every tick loop ends by consensus, so both stages tick equally often.
+    Records each settle as (tick, rid), revokes by rid, the ready-count
+    exchange lengths and the cache's log lines."""
+
+    def __init__(
+        self, cleanup, *, rank, rendezvous_dir, name, tree_core_backend, **build
+    ):
+        self.rank = rank
+        self.ticks = 0
+        self.lines = []
+        handler = logging.Handler()
+        handler.emit = lambda record: self.lines.append(record.getMessage())
+        for logger_name in (_CACHE_LOGGER, "sglang.srt.managers.cache_controller"):
+            logger = logging.getLogger(logger_name)
+            logger.setLevel(logging.INFO)
+            logger.addHandler(handler)
+            cleanup.callback(logger.removeHandler, handler)
+        storage_dir = os.path.join(rendezvous_dir, f"{name}-stage{rank}")
+        os.makedirs(storage_dir)
+        self.cache, self.allocator, _ = _build_cache(
+            cleanup,
+            tree_core_backend=tree_core_backend,
+            storage_dir=storage_dir,
+            prefetch_threshold=2 * _PAGE,
+            pp_rank=rank,
+            pp_size=2,
+            **build,
+        )
+        self.cc = self.cache.cache_controller
+        self.settled = []
+        self.revokes = collections.Counter()
+        self.exchange_lengths = set()
+        self._spy()
+
+    def _spy(self):
+        cache = self.cache
+        settle_miss = cache._settle_prefetch_miss
+        revoke = cache.revoke_pending_prefetch
+        sync_counts = cache._sync_hicache_ready_counts
+        all_reduce = cache._all_reduce
+        syncing = []
+
+        def spy_settle_miss(seq):
+            handle = cache._prefetch_handles_by_seq.get(seq)
+            settled = cache._settle.counts.settled
+            settle_miss(seq)
+            if cache._settle.counts.settled > settled:
+                self.settled.append((self.ticks, handle.rid))
+
+        def spy_revoke(handle):
+            self.revokes[handle.rid] += 1
+            revoke(handle)
+
+        def spy_sync_counts():
+            syncing.append(True)
+            try:
+                return sync_counts()
+            finally:
+                syncing.pop()
+
+        def spy_all_reduce(data, tp_reduce_op):
+            if syncing:
+                self.exchange_lengths.add(data.numel())
+            all_reduce(data, tp_reduce_op)
+
+        cache._settle_prefetch_miss = spy_settle_miss
+        cache.revoke_pending_prefetch = spy_revoke
+        cache._sync_hicache_ready_counts = spy_sync_counts
+        cache._all_reduce = spy_all_reduce
+
+    def tick_until(self, predicate, limit: int = 3000):
+        """Tick until ``predicate`` holds on both stages."""
+        for _ in range(limit):
+            self.ticks += 1
+            self.cache.check_hicache_events()
+            done = torch.tensor([int(bool(predicate()))])
+            torch.distributed.all_reduce(done, op=torch.distributed.ReduceOp.MIN)
+            if done.item():
+                return
+            time.sleep(0.005)
+        raise AssertionError(f"stage {self.rank}: the ticks did not converge")
+
+    def store_in_l3(self, count: int) -> list[str]:
+        """Write sequences [0, count) to this stage's L3 and evict them from
+        device and host; returns the first key of each one's chain."""
+        nodes = [
+            _insert(self.cache, self.allocator, _seq(i))
+            for i in range(_DEVICE_SEQS + count)
+        ]
+        chains = [self.cache.tree_core.get_hash_values(n) for n in nodes[:count]]
+        self.tick_until(lambda: not self.cache.ongoing_backup)
+        self.cache.evict_host(count * _SEQ)
+        for chain in chains:
+            assert self.cc.storage_backend.batch_exists(chain) == 2, chain
+        return [chain[0] for chain in chains]
+
+    def issue(self, tokens) -> CacheRequestHandle:
+        handle = CacheRequestHandle(f"lookup-{tokens[0]}", 0)
+        self.cache.prefetch_from_storage(
+            handle, self.cache.root_node_handle(), array("q", tokens), None, None
+        )
+        return handle
+
+    def poll(self, handle) -> bool:
+        """One scheduler admission poll of ``handle``."""
+        ready = self.cache.check_prefetch_progress(handle)
+        self.cache.note_storage_prefetch_poll(handle, ready=ready, queued_at=None)
+        return ready
+
+    def admit(self, handles) -> list[tuple[int, str]]:
+        """Poll ``handles`` every tick until both stages admitted them all;
+        returns (tick, rid) of each admission."""
+        pending, admitted = list(handles), []
+
+        def poll_pending():
+            for handle in list(pending):
+                if self.poll(handle):
+                    pending.remove(handle)
+                    admitted.append((self.ticks, handle.rid))
+            return not pending
+
+        self.tick_until(poll_pending)
+        return admitted
+
+    def drain_all(self):
+        """Tick until every lookup was drained (the settled ones included)."""
+        self.tick_until(lambda: not self.cache._prefetch_handles_by_seq)
+
+    def assert_same_on_both_stages(self, value):
+        values = [None, None]
+        torch.distributed.all_gather_object(values, value)
+        assert values[0] == values[1], values
+
+
+def _pp_flag_off(stage):
+    """Flag off: no query-ahead thread, the ready-count exchange keeps its
+    layout, no settle log line, and a miss takes today's revoke and re-issue
+    at its drain."""
+    cache, cc = stage.cache, stage.cc
+    assert cache._settle is None and not cc.query_ahead
+    assert cc.prefetch_query_thread is None
+    assert all(t.name != "hicache-prefetch-query" for t in threading.enumerate())
+    handle = stage.issue(_seq(50))
+    stage.admit([handle])
+    assert stage.exchange_lengths == {_ready_count_length(cc)}, stage.exchange_lengths
+    assert stage.revokes == {handle.rid: 1}, stage.revokes
+    assert handle.rid in cache.storage_prefetch_retries._pending
+    settle_lines = [
+        line
+        for line in stage.lines
+        if "HiCache L3 settle" in line or "SETTLE_MISS_AT_PP0" in line
+    ]
+    assert not settle_lines, settle_lines
+
+
+def _pp_mixed_lookups(stage):
+    """Six lookups whose own hits differ by stage, under a two-page threshold.
+    Every stage settles exactly those PP0's own query misses or finds below
+    the threshold, in the same tick, with no re-issue; a PP0 hit that stage 1
+    misses or finds short is revoked and re-issued at its drain (the MIN);
+    a hit on both loads. Every lookup is still reduced and counted as today."""
+    cache, cc = stage.cache, stage.cc
+    assert cc.query_ahead == (stage.rank == 0)
+    assert any(
+        "SGLANG_ENABLE_HICACHE_L3_SETTLE_MISS_AT_PP0: engaged" in line
+        for line in stage.lines
+    ), stage.lines
+    first = stage.store_in_l3(5)
+    caps = ({first[2]: 0, first[3]: 1}, {first[1]: 0, first[4]: 1})[stage.rank]
+    cc.storage_backend = _HidingBackend(cc.storage_backend, caps=caps)
+    handles = [
+        stage.issue(tokens)
+        for tokens in (_seq(0), _seq(50), _seq(1), _seq(2), _seq(3), _seq(4))
+    ]
+    hit, absent, pp1_miss, pp0_miss, pp0_short, pp1_short = handles
+    admitted = stage.admit(handles)
+    stage.drain_all()
+    stage.assert_same_on_both_stages(admitted)
+    stage.assert_same_on_both_stages(stage.settled)
+    settled = sorted(rid for _, rid in stage.settled)
+    assert settled == sorted(h.rid for h in (absent, pp0_miss, pp0_short)), settled
+    assert stage.revokes == {h.rid: 1 for h in handles[1:]}, stage.revokes
+    assert sorted(cache.storage_prefetch_retries._pending) == sorted(
+        [pp1_miss.rid, pp1_short.rid]
+    )
+    assert cache.pop_prefetch_loaded_tokens(hit) == _SEQ
+    stats = cache.prefetch_outcome_stats_snapshot()
+    outcomes = (
+        stats["l3_demand_requests"],
+        stats["revoked_full_miss"],
+        stats["revoked_insufficient"],
+    )
+    assert outcomes == (6, 3, 2), stats
+    assert cache._settle.counts == SettleCounts(settled=3, settled_tokens=3 * _SEQ)
+    assert stage.exchange_lengths == {_ready_count_length(cc) + 2 + SETTLE_WINDOW}
+    assert any(
+        line.startswith(f"HiCache L3 settle stage {stage.rank}: settled ")
+        for line in stage.lines
+    ), stage.lines
+
+
+def _pp_window_overflow(stage):
+    """A one-lookup window, PP0 three queries ahead at the first tick, and
+    stage 1 held in its own first query so that nothing is reduced or drained
+    meanwhile: the window carries one lookup per tick, so the misses settle
+    on the first and third ticks on both stages, both stages count the two
+    overflows, and the hit between them settles nothing and loads once
+    stage 1 resumes."""
+    cache, cc = stage.cache, stage.cc
+    stage.store_in_l3(1)
+    hold = threading.Event()
+    if stage.rank == 1:
+        cc.storage_backend = _HidingBackend(cc.storage_backend, hold=hold)
+    cache._settle = SettleWindow(width=1)
+    handles = [stage.issue(tokens) for tokens in (_seq(50), _seq(0), _seq(51))]
+    if stage.rank == 0:
+        deadline = time.time() + 20
+        while len(cc.take_local_hits(base=0, width=3)[0]) < 3:
+            assert time.time() < deadline, "PP0 did not query ahead"
+            time.sleep(0.005)
+    torch.distributed.barrier()
+    start = stage.ticks
+    stage.tick_until(lambda: len(stage.settled) == 2)
+    hold.set()
+    stage.admit(handles)
+    stage.drain_all()
+    stage.assert_same_on_both_stages(stage.settled)
+    expected = [(start + 1, handles[0].rid), (start + 3, handles[2].rid)]
+    assert stage.settled == expected, (start, stage.settled)
+    assert cache._settle.counts.window_overflows == 2, cache._settle.counts
+    assert cache.pop_prefetch_loaded_tokens(handles[1]) == _SEQ
+
+
+def _pp_settled_handle_requery(stage):
+    """Both flags. PP0 settles a lookup while stage 1 is still in its query;
+    the same handle then re-queries the same tokens (a device-hit-loss
+    re-issue) and hits. The settled lookup's drain, after the re-query was
+    issued, is skipped: it neither revokes the re-query nor settles twice.
+    PP0's timeline reads settled-miss for it."""
+    cache, cc = stage.cache, stage.cc
+    first = stage.store_in_l3(1)[0]
+    hold = threading.Event()
+    if stage.rank == 0:
+        cc.storage_backend = _HidingBackend(cc.storage_backend, caps_once={first: 0})
+    else:
+        cc.storage_backend = _HidingBackend(cc.storage_backend, hold=hold)
+    handle = stage.issue(_seq(0))
+    assert not stage.poll(handle)
+    stage.tick_until(lambda: handle not in cache.ongoing_prefetch)
+    assert stage.poll(handle)
+    # Not reduced yet: stage 1 is still in its own query.
+    assert cache._settled_prefetch_seqs == {0}, cache._settled_prefetch_seqs
+    stage.issue(_seq(0))
+    hold.set()
+    stage.admit([handle])
+    stage.drain_all()
+    assert cache.pop_prefetch_loaded_tokens(handle) == _SEQ
+    assert stage.revokes == {handle.rid: 1}, stage.revokes
+    assert [rid for _, rid in stage.settled] == [handle.rid], stage.settled
+    stage.assert_same_on_both_stages(stage.settled)
+    stats = cache.prefetch_outcome_stats_snapshot()
+    assert (stats["l3_demand_requests"], stats["revoked_full_miss"]) == (2, 1), stats
+    if stage.rank == 0:
+        lines = [x for x in stage.lines if x.startswith("HiCache L3 lookup rid=")]
+        stamp = r"[+-]\d+\.\dms"
+        settled_line = (
+            rf"HiCache L3 lookup rid={handle.rid} verdict=settled-miss "
+            rf"requested={_SEQ} local={stamp}/0 reduced=- "
+            rf"drained={stamp}/settled completed=- queued=- "
+            rf"first_blocked={stamp} admitted={stamp} blocked_polls=1 reissues=0"
+        )
+        assert len(lines) == 2 and re.fullmatch(settled_line, lines[0]), lines
+        assert " verdict=hit " in lines[1], lines
+
+
+def _pp_settle_without_exclusive_l3(stage):
+    """Exclusive L3 off: a PP0 miss settles the same way."""
+    assert stage.cache._exclusive_l3 is None
+    handle = stage.issue(_seq(50))
+    stage.admit([handle])
+    stage.drain_all()
+    assert [rid for _, rid in stage.settled] == [handle.rid], stage.settled
+    stage.assert_same_on_both_stages(stage.settled)
+    assert handle.rid not in stage.cache.storage_prefetch_retries._pending
+
+
+_PP_SETTLE_SCENARIOS = (
+    (_pp_flag_off, {}),
+    (_pp_mixed_lookups, {"settle": True}),
+    (_pp_window_overflow, {"settle": True}),
+    (_pp_settled_handle_requery, {"settle": True, "lookup_timeline": True}),
+    (_pp_settle_without_exclusive_l3, {"settle": True, "exclusive": False}),
+)
+
+
+def _pp_settle_stages(rank, rendezvous_dir, tree_core_backend):
+    torch.distributed.init_process_group(
+        "gloo",
+        init_method=f"file://{rendezvous_dir}/gloo",
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=120),
+    )
+    try:
+        for scenario, build in _PP_SETTLE_SCENARIOS:
+            with contextlib.ExitStack() as cleanup:
+                stage = _Stage(
+                    cleanup,
+                    rank=rank,
+                    rendezvous_dir=rendezvous_dir,
+                    name=scenario.__name__,
+                    tree_core_backend=tree_core_backend,
+                    **build,
+                )
+                scenario(stage)
+    finally:
+        torch.distributed.destroy_process_group()
+
+
 class _ExclusiveL3Suite:
     tree_core_backend: str
 
@@ -362,6 +743,8 @@ class _ExclusiveL3Suite:
         max_inflight_tokens: int = 1 << 20,
         layer_waits: bool = False,
         lookup_timeline: bool = False,
+        settle: bool = False,
+        query_ahead: bool = False,
     ):
         cleanup = contextlib.ExitStack()
         self.addCleanup(cleanup.close)
@@ -377,6 +760,8 @@ class _ExclusiveL3Suite:
             max_inflight_tokens=max_inflight_tokens,
             layer_waits=layer_waits,
             lookup_timeline=lookup_timeline,
+            settle=settle,
+            query_ahead=query_ahead,
         )
         self.cache, self.cc = cache, cache.cache_controller
         self.engine = self.cc.l2_transfer_engine
@@ -760,6 +1145,116 @@ class _ExclusiveL3Suite:
         self.assertIsNone(operation.local_query)
         self.assertIsNone(operation.reduced_query)
 
+    def test_settle_without_pipeline_stages_is_inactive(self):
+        """The flag needs PP: a single stage says why it is inactive, starts
+        no query-ahead thread, and a miss takes today's revoke and re-issue."""
+        with self.assertLogs(_CACHE_LOGGER, level="WARNING") as logs:
+            self._build(settle=True)
+        self.assertIn(
+            "SGLANG_ENABLE_HICACHE_L3_SETTLE_MISS_AT_PP0: set but inactive",
+            "\n".join(logs.output),
+        )
+        self.assertIsNone(self.cache._settle)
+        self.assertIsNone(self.cc.prefetch_query_thread)
+        handle = self._issue_lookup(_seq(50))
+        _tick_until(self.cache, lambda: self.cache.check_prefetch_progress(handle))
+        self.assertIn(handle.rid, self.cache.storage_prefetch_retries._pending)
+
+    def test_a_failed_query_ahead_answers_a_miss_and_takes_todays_path(self):
+        """PP0's query-ahead thread survives a raising query: the lookup still
+        reaches its reduce, with no hits and no own result (so the window does
+        not settle it), takes today's revoke and re-issue, and the re-issue
+        hits."""
+        self._build(query_ahead=True)
+        self.assertTrue(self.cc.prefetch_query_thread.is_alive())
+        self._insert_seqs(_DEVICE_SEQS + 1)
+        self._settle_writes()
+        self.cache.evict_host(_SEQ)
+        self.cc.keeps_local_hits = True
+        query = self.cc._storage_hit_query
+        calls = []
+
+        def query_failing_once(operation):
+            calls.append(operation)
+            if len(calls) == 1:
+                raise RuntimeError("injected storage query failure")
+            return query(operation)
+
+        self.cc._storage_hit_query = query_failing_once
+        handle = self._issue_lookup(_seq(0))
+        seq = self.cache.ongoing_prefetch[handle].operation.prefetch_seq
+        _tick_until(self.cache, lambda: self.cache.check_prefetch_progress(handle))
+        self.assertEqual(self.cache.pop_prefetch_loaded_tokens(handle), 0)
+        self.assertIn(handle.rid, self.cache.storage_prefetch_retries._pending)
+        self.assertEqual(self.cc.query_ahead_failures, 1)
+        self.assertEqual(self.cc.take_local_hits(base=seq, width=1), ([None], False))
+        retry = self._issue_lookup(_seq(0), attempt=1)
+        _tick_until(self.cache, lambda: self.cache.check_prefetch_progress(retry))
+        self.assertEqual(self.cache.pop_prefetch_loaded_tokens(retry), _SEQ)
+
+    def test_a_stop_reduces_every_lookup_queued_behind_the_query_ahead(self):
+        """At a stop the lookups still queued are answered as misses without a
+        backend call, and every one still takes its reduce (which the other
+        ranks wait in) before both threads exit."""
+        self._build(query_ahead=True)
+        entered, release = threading.Event(), threading.Event()
+        query = self.cc._storage_hit_query
+        calls = []
+
+        def gated_query(operation):
+            calls.append(operation)
+            entered.set()
+            release.wait(timeout=30)
+            return query(operation)
+
+        self.cc._storage_hit_query = gated_query
+        operations = [
+            self.cache.ongoing_prefetch[self._issue_lookup(_seq(50 + i))].operation
+            for i in range(3)
+        ]
+        self.assertTrue(entered.wait(timeout=10))
+        threading.Timer(0.2, release.set).start()
+        self.cc._stop_storage_threads()
+        reduced = []
+        while not self.cc.prefetch_hit_queue.empty():
+            reduced.append(self.cc.prefetch_hit_queue.get())
+        self.assertEqual(reduced, operations)
+        self.assertEqual(calls, operations[:1])
+        self.assertIsNone(self.cc.prefetch_query_thread)
+        self.assertIsNone(self.cc.prefetch_thread)
+
+    def test_a_dead_query_ahead_thread_is_reported_and_stops_without_a_hang(self):
+        """An exception escaping the query-ahead loop makes it a dead storage
+        worker (the next tick raises), and the stop still ends the reduce
+        thread behind it instead of waiting for operations that never come."""
+        self._build(query_ahead=True)
+        query_thread = self.cc.prefetch_query_thread
+
+        def failing_dequeue(operation):
+            raise RuntimeError("injected query-ahead failure")
+
+        self.cc._on_prefetch_dequeue = failing_dequeue
+        self._issue_lookup(_seq(50))
+        query_thread.join(timeout=20)
+        self.assertFalse(query_thread.is_alive())
+        self.assertEqual(self.cc.dead_storage_workers(), ["hicache-prefetch-query"])
+        started = time.monotonic()
+        with self.assertRaisesRegex(RuntimeError, "hicache-prefetch-query"):
+            self.cc._stop_storage_threads()
+        # Far below the join bound: the reduce thread did not wait it out.
+        self.assertLess(time.monotonic() - started, 10.0)
+        self.assertFalse(self.cc.prefetch_thread.is_alive())
+        self.cc._storage_worker_failures.clear()
+
+    def test_pp_stages_settle_pp0_misses_in_the_same_tick(self):
+        with tempfile.TemporaryDirectory(prefix="hicache-l3-settle-pp-") as d:
+            torch.multiprocessing.spawn(
+                _pp_settle_stages,
+                args=(d, self.tree_core_backend),
+                nprocs=2,
+                join=True,
+            )
+
     def test_flag_off_writes_each_page_to_l3_at_host_insert(self):
         self._build(exclusive=False)
         self.assertIsNone(self.tracker)
@@ -988,6 +1483,39 @@ class TestExclusiveL3TrackerPageStates(CustomTestCase):
         tracker.record_lost(4)
         self.assertFalse(tracker.take_summary(now=30.0))
         self.assertTrue(tracker.take_summary(now=60.0))
+
+
+class TestL3SettleWindow(CustomTestCase):
+    def test_any_pp0_rank_miss_settles_and_progress_waits_for_every_rank(self):
+        """The exchange MIN-reduces the slots over PP0's TP ranks: one rank's
+        own miss or below-threshold hit settles a lookup (the reduced hit is
+        at most that rank's own), a lookup not every rank has queried waits,
+        and a hit at the threshold or a failed query settles nothing."""
+        window = SettleWindow(width=4)
+        rank_a = window.slots([8, 0, 4, None], overflow=False, threshold=4)
+        rank_b = window.slots([8, 8, 3], overflow=False, threshold=4)
+        self.assertEqual(window.apply([min(p) for p in zip(rank_a, rank_b)]), [1, 2])
+        self.assertEqual(window.base, 3)
+        rank_a = window.slots([None], overflow=False, threshold=4)
+        rank_b = window.slots([4, 0], overflow=False, threshold=4)
+        self.assertEqual(window.apply([min(p) for p in zip(rank_a, rank_b)]), [])
+        self.assertEqual(window.base, 4)
+
+    def test_summary_reports_cumulative_counts_once_a_period(self):
+        window = SettleWindow()
+        self.assertFalse(window.take_summary(now=0.0))
+        window.counts = SettleCounts(
+            settled=2, settled_tokens=16, window_overflows=1, query_ahead_failures=3
+        )
+        self.assertEqual(
+            window.counts.summary(stage=1),
+            "HiCache L3 settle stage 1: settled 2 (16 tokens), window overflows "
+            "1, query-ahead failures 3",
+        )
+        self.assertTrue(window.take_summary(now=0.0))
+        window.counts.settled += 1
+        self.assertFalse(window.take_summary(now=30.0))
+        self.assertTrue(window.take_summary(now=60.0))
 
 
 if __name__ == "__main__":
