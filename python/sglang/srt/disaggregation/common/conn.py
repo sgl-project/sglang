@@ -9,6 +9,7 @@ import time
 from collections import defaultdict
 from contextlib import nullcontext
 from typing import (
+    TYPE_CHECKING,
     Dict,
     List,
     Literal,
@@ -79,6 +80,9 @@ from sglang.srt.disaggregation.common.negotiation import (
 )
 from sglang.srt.disaggregation.common.utils import TransferKVChunk
 from sglang.srt.disaggregation.mode import DisaggregationMode
+
+if TYPE_CHECKING:
+    from sglang.srt.disaggregation.late_dp_placement import HandedBackRooms
 from sglang.srt.disaggregation.pp_consensus_store import PPConsensusStore
 from sglang.srt.disaggregation.utils import (
     ABORT_REASON_DECODE,
@@ -269,6 +273,9 @@ class CommonKVManager(BaseKVManager):
     _peer_wire_versions: Optional[Dict[Tuple[str, int], WireVersion]] = None
     defer_decode_allocation: bool = False
     deferred_bootstrap: Optional[DeferredBootstrap] = None
+    # Decode with late DP placement: rooms this rank handed back to the DP
+    # controller (see disaggregation/late_dp_placement.py).
+    handed_back_rooms: Optional[HandedBackRooms] = None
     _staging_ctx = None
     _status_lock = threading.Lock()
 
@@ -1440,6 +1447,16 @@ class CommonKVManager(BaseKVManager):
     ) -> None:
         """Decode-side handling of one prefill rank's bootstrap/transfer status."""
         if bootstrap_room not in self.request_status:
+            if (
+                status == KVPoll.Failed
+                and self.handed_back_rooms is not None
+                and self.handed_back_rooms.note_failure(
+                    room=bootstrap_room, reason=failure_reason
+                )
+            ):
+                # Prefill failed a room this rank handed to another DP rank; the
+                # scheduler forwards it to the rank that holds the request now.
+                return
             # The room concluded and was cleared. Recording a failure now would
             # leave an entry that a later request reusing this bootstrap_room
             # would pick up as its own root cause.
@@ -3204,7 +3221,10 @@ class CommonKVReceiver(BaseKVReceiver):
         self.kv_mgr.prefill_response_tracker.setdefault(self.bootstrap_room, set())
         self.kv_mgr.update_status(self.bootstrap_room, KVPoll.Bootstrapping)
 
-    def init(self, prefill_dp_rank: int):
+    def init(self, prefill_dp_rank: int, *, skip_bootstrap: bool = False):
+        """``skip_bootstrap``: prefill already signaled this room's readiness to
+        another DP rank of this server, which bound the room to its endpoint (late
+        DP placement); reserve at once, as under the early policy."""
         if self.conclude_state == KVPoll.Failed:
             return
         if self.bootstrap_addr not in self.kv_mgr.prefill_info_table:
@@ -3270,7 +3290,7 @@ class CommonKVReceiver(BaseKVReceiver):
         self._setup_bootstrap_infos()
         if self.conclude_state == KVPoll.Failed:
             return
-        if policy == "early":
+        if policy == "early" or skip_bootstrap:
             self.kv_mgr.update_status(self.bootstrap_room, KVPoll.WaitingForInput)
             return
         self._prefill_wait_start = time.time()
