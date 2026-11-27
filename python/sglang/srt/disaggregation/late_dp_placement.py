@@ -48,6 +48,7 @@ from sglang.srt.runtime_context import get_disagg, get_parallel
 from sglang.srt.utils.network import get_zmq_socket
 
 if TYPE_CHECKING:
+    from sglang.srt.managers.load_snapshot import LoadSnapshot
     from sglang.srt.managers.schedule_batch import Req
 
 logger = logging.getLogger(__name__)
@@ -57,6 +58,33 @@ _LOAD_AWARE_METHODS = frozenset({"total_requests", "total_tokens"})
 
 # Arbitrary; often enough to follow load changes within a screen window.
 _STATS_INTERVAL_S = 60.0
+
+# Share of a rank's KV capacity kept free of placements; arbitrary, it covers running
+# requests' growth and decode's per-request reservation between snapshots.
+_KV_HEADROOM_FRAC = 0.02
+
+
+def _unready_prealloc_reqs(load: LoadSnapshot) -> int:
+    # Rooms still waiting for readiness: this broker places them later, so they are
+    # not this rank's load yet. Ready ones (placed here, awaiting KV allocation) are.
+    if load.disaggregation is None:
+        return 0
+    ready = load.queues.prealloc_ready if load.queues is not None else 0
+    return max(0, load.disaggregation.decode_prealloc_queue_reqs - ready)
+
+
+def _prompt_tokens(req: TokenizedGenerateReqInput) -> int:
+    return len(req.input_ids) if req.input_ids is not None else 0
+
+
+def _kv_free_tokens(load: LoadSnapshot) -> Optional[int]:
+    # Allocated KV plus ready prealloc requests (placed here, awaiting allocation);
+    # unready registrations are left out, as this broker places them later.
+    if load.max_total_num_tokens <= 0:
+        return None
+    committed = load.num_used_tokens + load.num_prealloc_ready_tokens
+    headroom = int(_KV_HEADROOM_FRAC * load.max_total_num_tokens)
+    return load.max_total_num_tokens - headroom - committed
 
 
 def _quantile(sorted_values: Sequence[float], q: float) -> float:
@@ -261,7 +289,8 @@ class LatePlacementBroker:
 
     A handed-back request waits in a FIFO hold queue until some active rank is below
     its cap (its snapshot's max_running_requests; 0 = unknown, no cap) and then goes
-    to the least-loaded such rank. Holding here instead of in one rank's queue binds
+    to the least-loaded such rank with free KV for its prompt (a rank with few but
+    long requests can be full). Holding here instead of in one rank's queue binds
     the request to whichever rank frees a slot first; prefill keeps the KV meanwhile,
     as it would while the request queued on a rank."""
 
@@ -269,13 +298,20 @@ class LatePlacementBroker:
         self.num_dp_ranks = num_dp_ranks
         self._pending: Dict[str, _Pending] = {}
         self._held: collections.deque[str] = collections.deque()
-        # Per rank: running + post-transfer waiting + transfer-queue requests from
+        # Per rank: running + waiting + transfer-queue + ready prealloc requests from
         # its latest snapshot, plus this broker's placements since that snapshot.
         self._load = [0] * num_dp_ranks
         self._cap = [0] * num_dp_ranks
+        # Per rank: KV tokens a placement may still take (None = capacity unknown),
+        # from its latest snapshot minus this broker's placements since.
+        self._kv_free: List[Optional[int]] = [None] * num_dp_ranks
         self._snapshot_ts = [0.0] * num_dp_ranks
         # Hold seconds of the placements since the last stats line.
         self._hold_s: List[float] = []
+        # Placements since the last stats line that skipped a less-loaded rank
+        # without KV room, and those for which no rank had room.
+        self._kv_skipped = 0
+        self._kv_unfit = 0
         self._next_stats = time.monotonic() + _STATS_INTERVAL_S
 
     def remember(self, req: TokenizedGenerateReqInput) -> None:
@@ -290,7 +326,7 @@ class LatePlacementBroker:
             if abort.matches(rid):
                 pending.aborted = True
 
-    def update_loads(self, loads: Sequence[object]) -> None:
+    def update_loads(self, loads: Sequence[LoadSnapshot]) -> None:
         for load in loads:
             rank = load.dp_rank
             if (
@@ -299,16 +335,13 @@ class LatePlacementBroker:
             ):
                 continue
             self._snapshot_ts[rank] = load.timestamp
-            prealloc = (
-                load.disaggregation.decode_prealloc_queue_reqs
-                if load.disaggregation is not None
-                else 0
-            )
-            # The prealloc queue holds mostly rooms still waiting for readiness,
-            # which this broker places later; they are not this rank's load yet.
             self._load[rank] = max(
-                0, load.num_running_reqs + load.num_waiting_reqs - prealloc
+                0,
+                load.num_running_reqs
+                + load.num_waiting_reqs
+                - _unready_prealloc_reqs(load),
             )
+            self._kv_free[rank] = _kv_free_tokens(load)
             if self._cap[rank] != load.max_running_requests:
                 logger.info(
                     "Late DP placement: DP rank %d cap %d (max_running_requests)",
@@ -320,11 +353,30 @@ class LatePlacementBroker:
     def choose_rank(self, active_ranks: Sequence[int]) -> int:
         return min(active_ranks, key=lambda r: (self._load[r], r))
 
-    def _rank_with_room(self, active_ranks: Sequence[int]) -> Optional[int]:
-        free = [
+    def _rank_with_room(
+        self, active_ranks: Sequence[int], kv_tokens: int
+    ) -> Optional[int]:
+        """The least-loaded rank below its cap with KV room for the request; else,
+        below its cap, the one with the most free KV (the request waits there for
+        memory, as it would without late placement); None when all are at the cap."""
+        below_cap = [
             r for r in active_ranks if self._cap[r] <= 0 or self._load[r] < self._cap[r]
         ]
-        return min(free, key=lambda r: (self._load[r], r)) if free else None
+        if not below_cap:
+            return None
+        least_loaded = min(below_cap, key=lambda r: (self._load[r], r))
+        fits = [r for r in below_cap if self._kv_fits(r, kv_tokens)]
+        if not fits:
+            self._kv_unfit += 1
+            return max(below_cap, key=lambda r: (self._kv_free[r], -r))
+        rank = min(fits, key=lambda r: (self._load[r], r))
+        if rank != least_loaded:
+            self._kv_skipped += 1
+        return rank
+
+    def _kv_fits(self, rank: int, kv_tokens: int) -> bool:
+        free = self._kv_free[rank]
+        return free is None or kv_tokens <= free
 
     def has_held(self) -> bool:
         return bool(self._held)
@@ -337,11 +389,17 @@ class LatePlacementBroker:
             self._held.remove(rid)
             actions += self._place(rid, self.choose_rank(active_ranks))
         while self._held:
-            rank = self._rank_with_room(active_ranks)
+            rank = self._rank_with_room(active_ranks, self._kv_tokens(self._held[0]))
             if rank is None:
                 break
             actions += self._place(self._held.popleft(), rank)
         return actions
+
+    def _kv_tokens(self, rid: str) -> int:
+        pending = self._pending.get(rid)
+        if pending is None or pending.req is None:
+            return 0
+        return _prompt_tokens(pending.req)
 
     def _ends_at_once(self, rid: str) -> bool:
         pending = self._pending.get(rid)
@@ -373,11 +431,17 @@ class LatePlacementBroker:
             return
         self._next_stats = now + _STATS_INTERVAL_S
         hold, self._hold_s = sorted(self._hold_s), []
+        kv_skipped, kv_unfit = self._kv_skipped, self._kv_unfit
+        self._kv_skipped = self._kv_unfit = 0
         if not hold and not self._held:
             return
         logger.info(
-            "Late DP placement: %d placed, hold s p50 %.3f p90 %.3f max %.3f; held now %d",
+            "Late DP placement: %d placed (%d skipped a less-loaded rank without KV "
+            "room, %d found no rank with room), hold s p50 %.3f p90 %.3f max %.3f; "
+            "held now %d",
             len(hold),
+            kv_skipped,
+            kv_unfit,
             _quantile(hold, 0.5),
             _quantile(hold, 0.9),
             _quantile(hold, 1.0),
@@ -412,6 +476,8 @@ class LatePlacementBroker:
         pending.held = False
         pending.placed_rank = rank
         self._load[rank] += 1
+        if self._kv_free[rank] is not None:
+            self._kv_free[rank] -= _prompt_tokens(req)
         actions = [PlacementAction(rank=rank, obj=req)]
         if pending.aborted or pending.failure_reason is not None:
             # The client's abort reached every rank while the request was between
