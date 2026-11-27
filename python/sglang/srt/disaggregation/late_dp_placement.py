@@ -26,6 +26,7 @@ module binds the rank when the KV is about to arrive instead:
 
 from __future__ import annotations
 
+import collections
 import logging
 import threading
 import time
@@ -150,13 +151,19 @@ class HandedBackRooms:
 
 class DecodeLatePlacement:
     """A decode DP rank's side: hands requests back at readiness and forwards
-    the bootstrap failures of handed-back rooms to the DP controller."""
+    the bootstrap failures of handed-back rooms to the DP controller.
 
-    def __init__(self, *, address: str, dp_rank: int) -> None:
+    Every attention-TP rank of the group releases the request and keeps the room's
+    tombstone (prefill notifies each registered replica receiver); only the group's
+    attention-TP rank 0 (``is_sender``) messages the controller, once per request."""
+
+    def __init__(self, *, address: str, dp_rank: int, is_sender: bool) -> None:
         self.dp_rank = dp_rank
         self.rooms = HandedBackRooms()
-        self._context = zmq.Context(1)
-        self._socket = get_zmq_socket(self._context, zmq.PUSH, address, False)
+        self._socket = None
+        if is_sender:
+            self._context = zmq.Context(1)
+            self._socket = get_zmq_socket(self._context, zmq.PUSH, address, False)
 
     @staticmethod
     def should_hand_back(req: Req, *, is_rebootstrap: bool, is_fake: bool) -> bool:
@@ -167,6 +174,8 @@ class DecodeLatePlacement:
 
     def hand_back(self, *, rid: str, room: int, prefill_dp_rank: Optional[int]) -> None:
         self.rooms.add(room=room, rid=rid)
+        if self._socket is None:
+            return
         sock_send(
             self._socket,
             DecodePlacementReq(
@@ -183,6 +192,8 @@ class DecodeLatePlacement:
 
     def forward_failures(self) -> None:
         for room, rid, reason in self.rooms.take_failures():
+            if self._socket is None:
+                continue
             sock_send(
                 self._socket,
                 DecodePlacementReq(
@@ -199,7 +210,12 @@ def maybe_create_decode_late_placement(address: str) -> Optional[DecodeLatePlace
         return None
     if late_dp_placement_inactive_reason() is not None:
         return None
-    return DecodeLatePlacement(address=address, dp_rank=get_parallel().attn_dp_rank)
+    parallel = get_parallel()
+    return DecodeLatePlacement(
+        address=address,
+        dp_rank=parallel.attn_dp_rank,
+        is_sender=parallel.attn_tp_rank == 0,
+    )
 
 
 # ----------------------------------------------------------------------------
@@ -212,6 +228,11 @@ class _Pending(msgspec.Struct):
     req: Optional[TokenizedGenerateReqInput]
     expires_at: float
     aborted: bool = False
+    # Handed back and waiting in the hold queue for a rank below its cap.
+    held: bool = False
+    prefill_dp_rank: Optional[int] = None
+    # A bootstrap failure that arrived while held: placed at once, then aborted.
+    failure_reason: Optional[str] = None
     # The rank it was placed on, once placed; kept to route a late failure.
     placed_rank: Optional[int] = None
 
@@ -225,14 +246,22 @@ class PlacementAction(msgspec.Struct, frozen=True):
 
 class LatePlacementBroker:
     """The controller's book of requests awaiting or done with placement, and its
-    choice of rank. Pure bookkeeping: the controller performs the sends."""
+    choice of rank. Pure bookkeeping: the controller performs the sends.
+
+    A handed-back request waits in a FIFO hold queue until some active rank is below
+    its cap (its snapshot's max_running_requests; 0 = unknown, no cap) and then goes
+    to the least-loaded such rank. Holding here instead of in one rank's queue binds
+    the request to whichever rank frees a slot first; prefill keeps the KV meanwhile,
+    as it would while the request queued on a rank."""
 
     def __init__(self, num_dp_ranks: int) -> None:
         self.num_dp_ranks = num_dp_ranks
         self._pending: Dict[str, _Pending] = {}
+        self._held: collections.deque[str] = collections.deque()
         # Per rank: running + post-transfer waiting + transfer-queue requests from
         # its latest snapshot, plus this broker's placements since that snapshot.
         self._load = [0] * num_dp_ranks
+        self._cap = [0] * num_dp_ranks
         self._snapshot_ts = [0.0] * num_dp_ranks
 
     def remember(self, req: TokenizedGenerateReqInput) -> None:
@@ -266,9 +295,37 @@ class LatePlacementBroker:
             self._load[rank] = max(
                 0, load.num_running_reqs + load.num_waiting_reqs - prealloc
             )
+            self._cap[rank] = load.max_running_requests
 
     def choose_rank(self, active_ranks: Sequence[int]) -> int:
         return min(active_ranks, key=lambda r: (self._load[r], r))
+
+    def _rank_with_room(self, active_ranks: Sequence[int]) -> Optional[int]:
+        free = [
+            r for r in active_ranks if self._cap[r] <= 0 or self._load[r] < self._cap[r]
+        ]
+        return min(free, key=lambda r: (self._load[r], r)) if free else None
+
+    def has_held(self) -> bool:
+        return bool(self._held)
+
+    def drain(self, active_ranks: Sequence[int]) -> List[PlacementAction]:
+        """Place held requests: aborted or failed ones at once (they only abort),
+        the rest in FIFO order while some rank is below its cap."""
+        actions: List[PlacementAction] = []
+        for rid in [r for r in self._held if self._ends_at_once(r)]:
+            self._held.remove(rid)
+            actions += self._place(rid, self.choose_rank(active_ranks))
+        while self._held:
+            rank = self._rank_with_room(active_ranks)
+            if rank is None:
+                break
+            actions += self._place(self._held.popleft(), rank)
+        return actions
+
+    def _ends_at_once(self, rid: str) -> bool:
+        pending = self._pending.get(rid)
+        return pending is None or pending.aborted or pending.failure_reason is not None
 
     def on_placement_msg(
         self, msg: DecodePlacementReq, active_ranks: Sequence[int]
@@ -279,11 +336,14 @@ class LatePlacementBroker:
             return []
         if msg.failure_reason is not None:
             return self._on_failure(msg, pending)
-        if pending.placed_rank is not None:
+        if pending.placed_rank is not None or pending.held:
             # A duplicate hand-back would reserve the room twice.
             logger.warning("Late DP placement: rid %s handed back twice", msg.rid)
             return []
-        return self._place(msg, pending, active_ranks)
+        pending.held = True
+        pending.prefill_dp_rank = msg.prefill_dp_rank
+        self._held.append(msg.rid)
+        return self.drain(active_ranks)
 
     def num_pending(self) -> int:
         return len(self._pending)
@@ -296,26 +356,33 @@ class LatePlacementBroker:
                 rid: p for rid, p in self._pending.items() if p.expires_at > now
             }
 
-    def _place(
-        self, msg: DecodePlacementReq, pending: _Pending, active_ranks: Sequence[int]
-    ) -> List[PlacementAction]:
-        rank = self.choose_rank(active_ranks)
+    def _place(self, rid: str, rank: int) -> List[PlacementAction]:
+        pending = self._pending.get(rid)
+        if pending is None:  # expired while held
+            return []
         req = pending.req
         assert req is not None
         req.decode_late_placed = True
         req.routed_dp_rank = None
-        if msg.prefill_dp_rank is not None:
-            req.disagg_prefill_dp_rank = msg.prefill_dp_rank
+        if pending.prefill_dp_rank is not None:
+            req.disagg_prefill_dp_rank = pending.prefill_dp_rank
         if req.time_stats is not None and not isinstance(req.time_stats, PickleWrapper):
             req.time_stats = wrap_as_pickle(req.time_stats)
+        pending.held = False
         pending.placed_rank = rank
         self._load[rank] += 1
         actions = [PlacementAction(rank=rank, obj=req)]
-        if pending.aborted:
+        if pending.aborted or pending.failure_reason is not None:
             # The client's abort reached every rank while the request was between
-            # ranks; the placed rank aborts it, which also tells prefill.
-            actions.append(PlacementAction(rank=rank, obj=AbortReq(rid=msg.rid)))
-            self._pending.pop(msg.rid, None)
+            # ranks, or prefill failed the room while it was held; the placed rank
+            # aborts it, which also tells prefill.
+            actions.append(
+                PlacementAction(
+                    rank=rank,
+                    obj=AbortReq(rid=rid, abort_message=pending.failure_reason),
+                )
+            )
+            self._pending.pop(rid, None)
         else:
             pending.req = None
         return actions
@@ -323,6 +390,10 @@ class LatePlacementBroker:
     def _on_failure(
         self, msg: DecodePlacementReq, pending: _Pending
     ) -> List[PlacementAction]:
+        if pending.held:
+            # Still in the hold queue: the next drain places and aborts it.
+            pending.failure_reason = msg.failure_reason
+            return []
         self._pending.pop(msg.rid, None)
         if pending.placed_rank is None:
             # The hand-back for this rid has not arrived yet: the home rank sends
