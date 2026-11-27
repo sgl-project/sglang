@@ -10,6 +10,9 @@ from sglang.kernels.plugin_kernels.nvidia.spec import Step
 from sglang.srt.kernel_plugins.nvidia.kimi_k31_verify_binding import (
     K31VerifyHostBinding,
 )
+from sglang.srt.kernel_plugins.nvidia.kimi_k31_verify_prep import (
+    prepare_sparse_verify_view,
+)
 from sglang.srt.layers.attention.linear.utils import (
     select_verify_intermediate_state_indices,
 )
@@ -147,19 +150,17 @@ class K31SparseVerifyHostBinding(K31VerifyHostBinding):
         b = int(forward_batch.batch_size)
         q = step.rows // b
         slots = metadata.mamba_cache_indices[:b]
+        # A callable mask: evaluated (one kernel) only when stable rows are on.
         scratch = select_verify_intermediate_state_indices(
             linear.verify_intermediate_state_indices,
             forward_batch.req_pool_indices,
-            slots >= 0,
+            lambda: slots >= 0,
             linear.req_to_token_pool.size,
         )[:b]
         if self.aux is None:
             raise RuntimeError(
                 "K31 verify aux capture was not configured before graph warmup"
             )
-        kda = KdaVerifyStep(
-            slots, scratch, (slots >= 0).to(torch.int32), b, q, step.rows
-        )
         label = get_capture_attention_variant() or self.graph_policy.select(
             forward_batch
         )
@@ -168,9 +169,37 @@ class K31SparseVerifyHostBinding(K31VerifyHostBinding):
         # The stock page table repeats each request q times; keep one row per request.
         pages = full.real_page_table.shape[1]
         table = self.request_page_table[: b * pages].view(b, pages)
-        table.copy_(full.real_page_table[: step.rows : q])
-        dcp = {}
         size, rank = _attn_dcp()
+        # The valid flags, request page table, score contexts and DCP-local write
+        # slots in one launch (the same values as the torch ops below).
+        fused = prepare_sparse_verify_view(
+            slots=slots,
+            real_page_table=full.real_page_table,
+            table=table,
+            cache_seqlens=full.cache_seqlens_int32,
+            write_slots=forward_batch.out_cache_loc,
+            b=b,
+            q=q,
+            dcp_size=size,
+            dcp_rank=rank,
+        )
+        if fused is None:
+            valid = (slots >= 0).to(torch.int32)
+            table.copy_(full.real_page_table[: step.rows : q])
+            score_contexts = (
+                full.cache_seqlens_int32[:b].view(b, 1).expand(b, q).contiguous()
+            )
+            local_slots = (
+                localize_dcp_indices(
+                    forward_batch.out_cache_loc[: step.rows], size, rank
+                )
+                if size > 1
+                else None
+            )
+        else:
+            valid, score_contexts, local_slots = fused
+        kda = KdaVerifyStep(slots, scratch, valid, b, q, step.rows)
+        dcp = {}
         if size > 1:
             # The page tables are already rank-local; contexts are this rank's [b, q]
             # share, and a written token's latent row lives on its owning rank only.
@@ -178,9 +207,7 @@ class K31SparseVerifyHostBinding(K31VerifyHostBinding):
                 dcp_size=size,
                 dcp_rank=rank,
                 local_contexts=full.paged_mqa_ctx_lens_2d.reshape(b, q).contiguous(),
-                local_slots=localize_dcp_indices(
-                    forward_batch.out_cache_loc[: step.rows], size, rank
-                ),
+                local_slots=local_slots,
             )
         view = SparseVerifyStep(
             table,
@@ -192,10 +219,7 @@ class K31SparseVerifyHostBinding(K31VerifyHostBinding):
             q,
             step.rows,
             causal_lengths=full.dsa_seqlens_expanded[: step.rows],
-            score_contexts=full.cache_seqlens_int32[:b]
-            .view(b, 1)
-            .expand(b, q)
-            .contiguous(),
+            score_contexts=score_contexts,
             score_schedule=full.paged_mqa_schedule_metadata,
             topk_plan=full.topk_v2_plan,
             sparse=int(label in ("sparse", "split")),
