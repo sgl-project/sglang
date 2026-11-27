@@ -19,9 +19,12 @@ class Ballot(msgspec.Struct, frozen=True, kw_only=True):
     payload: bytes = b""  # gathered and returned as is
 
 
-def vote(*, group: GroupCoordinator, ballot: Ballot) -> list[Ballot]:
+def vote(*, group: Optional[GroupCoordinator], ballot: Ballot) -> list[Ballot]:
     """A barrier, then one gather of every rank's ballot, in rank order.
 
+    ``group`` is every rank of the load (see snapshot_loader.resolve_load_group);
+    None is a rank that decides alone, which gets ``[ballot]`` after the same
+    checks.
     Raises the same report, naming each failing rank, on every rank if any ballot
     has an error or the agree values differ.
     """

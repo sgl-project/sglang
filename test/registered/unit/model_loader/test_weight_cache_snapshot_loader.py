@@ -14,7 +14,7 @@ from transformers import PretrainedConfig
 
 import sglang.srt.model_loader.loader as loader_mod
 from sglang.srt.configs.device_config import DeviceConfig
-from sglang.srt.configs.load_config import LoadConfig, LoadFormat
+from sglang.srt.configs.load_config import _DEFAULT_LOAD_GROUP, LoadConfig, LoadFormat
 from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.srt.weight_cache import load_diff, schema, snapshot_loader, validator
 from sglang.srt.weight_cache.config import build_load_spec
@@ -27,7 +27,7 @@ from sglang.test.test_utils import CustomTestCase
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 _CPU = DeviceConfig("cpu")
-_GROUP = SimpleNamespace(rank_in_group=0)
+_GROUP = SimpleNamespace(rank_in_group=0, world_size=2)
 
 
 def _model_config():
@@ -361,7 +361,7 @@ class TestSnapshotLoader(CustomTestCase):
         source = _Source(LoadConfig(), owner=True)
         model_config = _model_config()
         transport = _MemoryTransport()
-        other_group = SimpleNamespace(rank_in_group=0)
+        other_group = SimpleNamespace(rank_in_group=0, world_size=2)
         groups = []
         gather = _vote_failing_at()
 
@@ -395,7 +395,7 @@ class TestSnapshotLoader(CustomTestCase):
             (1, b"a1", gathered),
             (0, b"a0", changed),
         ):
-            group = SimpleNamespace(rank_in_group=rank)
+            group = SimpleNamespace(rank_in_group=rank, world_size=2)
             source = _Source(LoadConfig(), owner=True)
             with self._owner_parts(
                 attest=lambda **kwargs: attestation,
@@ -427,6 +427,65 @@ class TestSnapshotLoader(CustomTestCase):
             self._publish(source, _MemoryTransport())
         self.assertEqual(seen, [True])
         self.assertTrue(snapshot_loader.shares_weights(source))
+
+    def test_independent_publications_keep_their_own_commit_markers(self):
+        staged, commits = {}, {}
+        with self._owner_parts():
+            for rank in (0, 1):  # two shards that each decide alone
+                source = _Source(
+                    LoadConfig(), owner=True, staged=staged, commits=commits
+                )
+                source.publish_transport = transport = _MemoryTransport()
+                with _topology(tp_rank=rank):
+                    _pre_load(source, _model_config(), group=None)
+                    model = source.load_model(
+                        model_config=_model_config(), device_config=_CPU
+                    )
+                    source.publish_snapshot(
+                        exported=source.export_snapshot(model=model),
+                        transport=transport,
+                        group=None,
+                    )
+            self.assertEqual(len(commits), 2)
+            for rank in (0, 1):
+                reader = _Source(LoadConfig(), staged=staged, commits=commits)
+                with _topology(tp_rank=rank):
+                    manifest = _pre_load(reader, _model_config(), group=None)
+                self.assertEqual(manifest.spec_digest, _spec_digest(rank))
+
+    def test_a_one_rank_load_finds_its_marker_however_it_votes(self):
+        world_of_one = SimpleNamespace(rank_in_group=0, world_size=1)
+        for owner_group, reader_group in ((world_of_one, None), (None, world_of_one)):
+            with self.subTest(owner=owner_group, reader=reader_group):
+                staged, commits = {}, {}
+                source = _Source(
+                    LoadConfig(), owner=True, staged=staged, commits=commits
+                )
+                source.publish_transport = transport = _MemoryTransport()
+                with self._owner_parts(), _topology(tp_size=1):
+                    _pre_load(source, _model_config(), group=owner_group)
+                    model = source.load_model(
+                        model_config=_model_config(), device_config=_CPU
+                    )
+                    source.publish_snapshot(
+                        exported=source.export_snapshot(model=model),
+                        transport=transport,
+                        group=owner_group,
+                    )
+                    reader = _Source(LoadConfig(), staged=staged, commits=commits)
+                    self.assertIsNotNone(
+                        _pre_load(reader, _model_config(), group=reader_group)
+                    )
+
+    def test_an_ordinary_loader_has_no_snapshot(self):
+        for group in (None, _GROUP):
+            with (
+                self.subTest(group=group),
+                _topology(),
+                mock.patch.object(snapshot_loader, "vote", _vote_failing_at()),
+            ):
+                loader = loader_mod.DefaultModelLoader(LoadConfig())
+                self.assertIsNone(_pre_load(loader, _model_config(), group=group))
 
     def test_owner_failure_on_any_rank_leaves_nothing_findable(self):
         def export(*, model, constructed):
@@ -902,6 +961,24 @@ class TestSnapshotLoader(CustomTestCase):
         self.assertFalse([n for n in check_imports if "load_diff" in n])
         self.assertFalse([n for n in diff_imports if "validator" in n])
         self.assertFalse(_imported_names(schema))
+
+
+class TestLoadGroup(CustomTestCase):
+    def test_the_default_is_every_rank_of_a_distributed_run(self):
+        world, stage = SimpleNamespace(world_size=4), SimpleNamespace(world_size=2)
+        parallel = SimpleNamespace(world_group=world)
+        with (
+            mock.patch.object(snapshot_loader, "get_parallel", return_value=parallel),
+            mock.patch.object(torch.distributed, "is_initialized", return_value=True),
+        ):
+            self.assertIs(
+                snapshot_loader.resolve_load_group(_DEFAULT_LOAD_GROUP), world
+            )
+            # A stage-local load and a single-rank load keep their group.
+            self.assertIs(snapshot_loader.resolve_load_group(stage), stage)
+            self.assertIsNone(snapshot_loader.resolve_load_group(None))
+        with mock.patch.object(torch.distributed, "is_initialized", return_value=False):
+            self.assertIsNone(snapshot_loader.resolve_load_group(_DEFAULT_LOAD_GROUP))
 
 
 if __name__ == "__main__":

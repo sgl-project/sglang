@@ -25,7 +25,7 @@ import torch
 from torch import nn
 from torch.overrides import TorchFunctionMode
 
-from sglang.srt.configs.load_config import LoadFormat
+from sglang.srt.configs.load_config import _DEFAULT_LOAD_GROUP, LoadFormat, LoadGroup
 from sglang.srt.model_loader.loader import (
     BaseModelLoader,
     _get_quantization_config,
@@ -35,6 +35,7 @@ from sglang.srt.model_loader.loader import (
 )
 from sglang.srt.model_loader.utils import on_model_constructed, set_default_torch_dtype
 from sglang.srt.platforms import current_platform
+from sglang.srt.runtime_context import get_parallel
 from sglang.srt.weight_cache import load_diff, validator
 from sglang.srt.weight_cache.config import build_load_spec
 from sglang.srt.weight_cache.coordinator import Ballot, vote
@@ -123,6 +124,24 @@ def shares_weights(loader: Optional[BaseModelLoader]) -> bool:
     return isinstance(loader, SnapshotLoader) and loader.has_shared_weights
 
 
+def resolve_load_group(load_group: LoadGroup) -> Optional[GroupCoordinator]:
+    """The ranks that vote on one load, from ``LoadConfig.load_group``.
+
+    Pass the result to pre_load_check, and the same object to publish_snapshot.
+    The default is every rank of a distributed run: each TP and PP rank, across
+    nodes (EP and DP groups are subsets of those ranks and add none). A single
+    process has no group (None), and an explicit None, as for collective
+    loading, means each rank loads alone. A model that loads on one PP stage
+    only, such as a draft, passes get_pp_stage_load_group(), taken before the
+    draft's contexts change the parallel topology.
+    """
+    if load_group is _DEFAULT_LOAD_GROUP:
+        return (
+            get_parallel().world_group if torch.distributed.is_initialized() else None
+        )
+    return load_group
+
+
 # Revision of the ballots below. It is in the agree value of the pre-load and of
 # the first publish vote, so ranks of different revisions stop at that vote; a
 # payload of another revision, or one that does not decode, fails every rank.
@@ -144,6 +163,19 @@ def _ballot_values(ballots: list[Ballot], *types: type) -> list[list[Any]]:
             raise RuntimeError(f"A rank voted an unknown ballot payload: {value!r}")
         decoded.append(value[1:])
     return decoded
+
+
+def _shares_marker(group: Optional[GroupCoordinator]) -> bool:
+    """Whether the shards of a load share one commit marker: only a load that votes
+    in a group of several ranks. A load without a group, or with a group of one,
+    keeps a marker per shard, so that ranks publishing alone do not overwrite
+    each other's, and a one-rank load finds its marker whichever way it votes."""
+    return group is not None and group.world_size > 1
+
+
+def _group_tag(spec: LoadSpec, *, shared: bool) -> str:
+    """The key of a publication's commit marker (see _shares_marker)."""
+    return spec.digest(include_rank=False) if shared else spec.digest()
 
 
 def _vote_or_close(
@@ -170,7 +202,10 @@ def pre_load_check(
     """Look up and preflight a hit, then vote before fetching or loading raw.
 
     After it returns, every rank loads the same snapshot version, or every rank
-    loads raw. An owner publishes under the identity built here.
+    loads raw. An owner publishes under the identity built here. ``group`` is
+    every rank that loads this model, and only those (resolve_load_group), the
+    same on every one of them: a vote cannot repair a group the ranks disagree
+    on. None is a load that each rank decides alone.
     """
     manifest, error = None, None
     agree = b""
@@ -183,7 +218,14 @@ def pre_load_check(
         )
         raw_only = snapshot_support(spec)
         if raw_only is None:
-            manifest = loader.lookup(spec=spec, device_config=device_config)
+            if isinstance(loader, SnapshotLoader):
+                manifest = loader.lookup(
+                    spec=spec,
+                    device_config=device_config,
+                    shared_marker=_shares_marker(group),
+                )
+            else:
+                manifest = loader.lookup(spec=spec, device_config=device_config)
         else:
             loader.close()  # drop any earlier lookup: every rank loads raw
         if manifest is not None:
@@ -290,10 +332,15 @@ class SnapshotLoader(BaseModelLoader):
         """Owner: discard this rank's private staging. Idempotent."""
 
     def lookup(
-        self, *, spec: LoadSpec, device_config: DeviceConfig
+        self,
+        *,
+        spec: LoadSpec,
+        device_config: DeviceConfig,
+        shared_marker: bool = True,
     ) -> Optional[SnapshotManifest]:
+        """Find this rank's snapshot; ``shared_marker`` as from _shares_marker."""
         self.close()
-        tag, group_tag = spec.digest(), spec.digest(include_rank=False)
+        tag, group_tag = spec.digest(), _group_tag(spec, shared=shared_marker)
         deadline = time.monotonic() + self._max_pending_wait
         while isinstance(
             found := self._find(
@@ -427,7 +474,7 @@ class SnapshotLoader(BaseModelLoader):
                     raise RuntimeError(
                         "The export belongs to a different prepared load"
                     )
-                group_tag = spec.digest(include_rank=False)
+                group_tag = _group_tag(spec, shared=_shares_marker(group))
                 tag = spec.digest()
                 agree = msgspec.msgpack.encode((group_tag, _BALLOT_REVISION))
                 payload = msgspec.msgpack.encode(
