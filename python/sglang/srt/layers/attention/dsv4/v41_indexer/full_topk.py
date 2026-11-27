@@ -33,6 +33,9 @@ from .scoring import (
 from .types import (
     DecodeInputs,
     PrefillInputs,
+    gather_row_buffers,
+    request_row_segments,
+    shard_row_buffers,
 )
 
 if TYPE_CHECKING:
@@ -186,29 +189,31 @@ class FullTopKIndexer:
             page_size=page_size,
         )
 
-        row_start = 0
-        for request_idx, request_rows in enumerate(inputs.rows_per_request):
-            row_end = row_start + request_rows
-            if request_rows:
-                request_table = page_tables[request_idx : request_idx + 1]
-                self._xpu_logits_and_topk(
-                    q_fp4[row_start:row_end].unsqueeze(1),
-                    q_scales[row_start:row_end].unsqueeze(1),
-                    weights[row_start:row_end],
-                    seq_lens[row_start:row_end],
-                    k_cache,
-                    request_table.expand(request_rows, -1),
-                    max_seq_len,
-                    page_size,
-                    (
-                        inputs.out_page_indices[row_start:row_end]
-                        if inputs.out_page_indices is not None
-                        else None
-                    ),
-                    inputs.out_raw_indices[row_start:row_end],
-                )
-            row_start = row_end
-        assert row_start == inputs.x.shape[0]
+        num_rows = inputs.x.shape[0]
+        assert sum(inputs.rows_per_request) == num_rows
+        # With a row shard this rank scores its share and the selections are
+        # all-gathered; buffer rows are relative to the share's first row.
+        shard = inputs.row_shard
+        rows = slice(0, num_rows) if shard is None else shard.local_rows(num_rows)
+        outputs = [inputs.out_page_indices, inputs.out_raw_indices]
+        page_out, raw_out = shard_row_buffers(shard, num_rows, outputs)
+        for request_idx, start, end in request_row_segments(
+            inputs.rows_per_request, rows
+        ):
+            local = slice(start - rows.start, end - rows.start)
+            self._xpu_logits_and_topk(
+                q_fp4[start:end].unsqueeze(1),
+                q_scales[start:end].unsqueeze(1),
+                weights[start:end],
+                seq_lens[start:end],
+                k_cache,
+                page_tables[request_idx : request_idx + 1].expand(end - start, -1),
+                max_seq_len,
+                page_size,
+                page_out[local] if page_out is not None else None,
+                raw_out[local],
+            )
+        gather_row_buffers(shard, num_rows, outputs, [page_out, raw_out])
 
     def _xpu_topk_decode(self, inputs: DecodeInputs) -> None:
         inputs.reset_outputs()

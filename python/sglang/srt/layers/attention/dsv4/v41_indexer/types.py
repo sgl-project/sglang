@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Dict, List, Optional, Protocol, Tuple, TypeVar
+from typing import TYPE_CHECKING, Dict, Iterator, List, Optional, Protocol, Tuple, TypeVar
 
 import msgspec
 import torch
@@ -64,6 +64,47 @@ class RowShard(msgspec.Struct, frozen=True, kw_only=True):
         gathered = local.new_empty((self.world * local.shape[0], *local.shape[1:]))
         self.group.all_gather_into_tensor(gathered, local.contiguous())
         return gathered[:num_rows]
+
+
+def shard_row_buffers(
+    shard: Optional[RowShard], num_rows: int, outputs: List[Optional[torch.Tensor]]
+) -> List[Optional[torch.Tensor]]:
+    """What a backend writes its rows into: the outputs themselves without a
+    shard, else a ``-1`` filled ``[rows_per_rank, ...]`` buffer per output."""
+    if shard is None:
+        return outputs
+    per = shard.rows_per_rank(num_rows)
+    return [
+        None if out is None else out.new_full((per, *out.shape[1:]), -1)
+        for out in outputs
+    ]
+
+
+def gather_row_buffers(
+    shard: Optional[RowShard],
+    num_rows: int,
+    outputs: List[Optional[torch.Tensor]],
+    buffers: List[Optional[torch.Tensor]],
+) -> None:
+    """Every rank's ``shard_row_buffers`` rows into ``outputs[:num_rows]``."""
+    if shard is None:
+        return
+    for out, buf in zip(outputs, buffers):
+        if out is not None:
+            out[:num_rows].copy_(shard.gather(buf, num_rows))
+
+
+def request_row_segments(
+    rows_per_request: List[int], rows: slice
+) -> Iterator[Tuple[int, int, int]]:
+    """``(request, start, end)`` for each request's run of rows inside ``rows``
+    (a step-1 slice of the flattened rows), in row order."""
+    start = 0
+    for request, count in enumerate(rows_per_request):
+        lo, hi = max(start, rows.start), min(start + count, rows.stop)
+        if lo < hi:
+            yield request, lo, hi
+        start += count
 
 
 class PrefillInputs(msgspec.Struct, frozen=True, kw_only=True):

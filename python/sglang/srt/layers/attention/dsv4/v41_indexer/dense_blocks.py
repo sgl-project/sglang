@@ -46,7 +46,10 @@ from .types import (
     CandidateMetadata,
     DecodeInputs,
     PrefillInputs,
+    gather_row_buffers,
     get_tail_row_indices,
+    request_row_segments,
+    shard_row_buffers,
 )
 
 if TYPE_CHECKING:
@@ -393,32 +396,38 @@ class DenseBlocksBackend:
             layer_id=inputs.layer_id,
             page_size=page_size,
         )
-        start = 0
-        for request, request_rows in enumerate(inputs.rows_per_request):
-            end = start + request_rows
-            if request_rows:
-                published_chunk = None if published is None else blocks[start:end]
-                result = self._xpu_paged_rows(
-                    q[start:end].unsqueeze(1),
-                    scales[start:end].unsqueeze(1),
-                    weights[start:end],
-                    lengths[start:end],
-                    cache,
-                    pages[request : request + 1].expand(request_rows, -1),
-                    max_len,
-                    page_size,
-                    (
-                        inputs.out_page_indices[start:end]
-                        if inputs.out_page_indices is not None
-                        else None
-                    ),
-                    inputs.out_raw_indices[start:end],
-                    published_chunk,
-                )
-                if published is None:
-                    blocks[start:end].copy_(result)
-            start = end
-        assert start == rows
+        assert sum(inputs.rows_per_request) == rows
+        # With a row shard this rank scores its share and the selections (and a
+        # publish's blocks) are all-gathered; buffer rows are relative to the
+        # share's first row.
+        shard = inputs.row_shard
+        local_rows = slice(0, rows) if shard is None else shard.local_rows(rows)
+        outputs = [inputs.out_page_indices, inputs.out_raw_indices]
+        if published is None:
+            outputs.append(blocks)
+        buffers = shard_row_buffers(shard, rows, outputs)
+        page_out, raw_out = buffers[0], buffers[1]
+        block_out = buffers[2] if published is None else None
+        for request, start, end in request_row_segments(
+            inputs.rows_per_request, local_rows
+        ):
+            local = slice(start - local_rows.start, end - local_rows.start)
+            result = self._xpu_paged_rows(
+                q[start:end].unsqueeze(1),
+                scales[start:end].unsqueeze(1),
+                weights[start:end],
+                lengths[start:end],
+                cache,
+                pages[request : request + 1].expand(end - start, -1),
+                max_len,
+                page_size,
+                page_out[local] if page_out is not None else None,
+                raw_out[local],
+                None if published is None else blocks[start:end],
+            )
+            if published is None:
+                block_out[local].copy_(result)
+        gather_row_buffers(shard, rows, outputs, buffers)
         if published is None:
             return BlockIds(blocks=blocks, rows_per_request=inputs.rows_per_request)
         return None
