@@ -36,22 +36,6 @@ def is_sm90_fi_nvfp4_mega_moe_available(experts) -> bool:
     return experts._mega_moe_sm90_fi_nvfp4
 
 
-def _require_flashinfer_megamoe() -> None:
-    try:
-        from flashinfer.megamoe import MegaMoESymmBuffer
-    except ImportError as e:
-        raise RuntimeError(
-            "--moe-a2a-backend megamoe on SM90 with NVFP4 experts needs a FlashInfer "
-            "build with flashinfer.megamoe (flashinfer-ai/flashinfer#6343 and #6517); "
-            "the installed FlashInfer does not provide it."
-        ) from e
-    if not hasattr(MegaMoESymmBuffer, "commit_staged"):
-        raise RuntimeError(
-            "SM90 NVFP4 MegaMoE needs FlashInfer with flashinfer-ai/flashinfer#6517 "
-            "(MegaMoESymmBuffer.prewarm / commit_staged)."
-        )
-
-
 # ---------------------------------------------------------------------------
 # Weights: ModelOpt NVFP4 checkpoint -> flashinfer.megamoe input
 # ---------------------------------------------------------------------------
@@ -119,7 +103,6 @@ def build_sm90_fi_nvfp4_mega_moe_experts_weights(experts) -> None:
             "SM90 NVFP4 MegaMoE (--moe-a2a-backend megamoe) does not support EPLB; "
             "disable --enable-eplb."
         )
-    _require_flashinfer_megamoe()
     l1_w, l2_w, l1_g, l2_g = convert_nvfp4_experts_for_fi(
         experts.w13_weight.data,
         experts.w13_weight_scale.data,
@@ -149,9 +132,20 @@ def build_sm90_fi_nvfp4_mega_moe_experts_weights(experts) -> None:
 # ---------------------------------------------------------------------------
 
 
-def _get_fi_symm_buffer(
-    group, *, num_experts, cap, top_k, hidden, intermediate, activation_clamp
+def get_sm90_fi_nvfp4_symm_buffer(
+    group,
+    *,
+    num_experts: int,
+    cap: int,
+    top_k: int,
+    hidden: int,
+    intermediate: int,
+    activation_clamp: Optional[float],
 ):
+    if activation_clamp is None:
+        # The kernel always clamps SwiGLU; there is no unclamped variant.
+        raise ValueError("SM90 NVFP4 MegaMoE needs the model's swiglu_limit")
+    activation_clamp = float(activation_clamp)
     key = (id(group), num_experts, cap, top_k, hidden, intermediate, activation_clamp)
     buf = _FI_SYMM_BUFFERS.get(key)
     if buf is None:
@@ -202,29 +196,14 @@ def run_sm90_fi_nvfp4_mega_routed(
     topk_weights: torch.Tensor,
     num_tokens: int,
     *,
-    ep_group,
-    num_max_tokens_per_rank: int,
+    buf,
     hidden_size: int,
-    intermediate_size: int,
     top_k: int,
-    activation_clamp: Optional[float],
     routed_scaling_factor: float,
 ) -> torch.Tensor:
     import deep_gemm
     import flashinfer.megamoe as fm
 
-    if activation_clamp is None:
-        # The kernel always clamps SwiGLU; there is no unclamped variant.
-        raise ValueError("SM90 NVFP4 MegaMoE needs the model's swiglu_limit")
-    buf = _get_fi_symm_buffer(
-        ep_group,
-        num_experts=experts.num_experts,
-        cap=num_max_tokens_per_rank,
-        top_k=top_k,
-        hidden=hidden_size,
-        intermediate=intermediate_size,
-        activation_clamp=float(activation_clamp),
-    )
     m = _rank_invariant_tokens(num_tokens)
     if m == 0:
         return hidden_states.new_empty((0, hidden_size))
