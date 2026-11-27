@@ -934,6 +934,9 @@ class Envs:
     SGLANG_HICACHE_HF3FS_CONFIG_PATH = EnvStr(None)
     SGLANG_HICACHE_DECODE_OFFLOAD_STRIDE = EnvInt(None)
     SGLANG_HICACHE_SKIP_HOST_DUPLICATE_RECLAIM = EnvBool(False)
+    # Per-node --hicache-size from measured host headroom, e.g. "760:185,735:180":
+    # GiB threshold -> GB per rank, highest match wins, else --hicache-size.
+    SGLANG_HICACHE_SIZE_BY_HEADROOM = EnvStr(None)
     # gfx950: override --hicache-ratio for Mamba states in ratio mode; a cached KV
     # prefix cannot be reused after its host state is evicted.
     SGLANG_HICACHE_MAMBA_HOST_RATIO = EnvFloat(None)

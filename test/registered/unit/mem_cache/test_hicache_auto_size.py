@@ -5,6 +5,7 @@ from unittest.mock import Mock, patch
 import torch
 
 from sglang.srt.arg_groups.overrides import resolution_result
+from sglang.srt.environ import envs
 from sglang.srt.mem_cache import hicache_auto_size as sizing
 from sglang.srt.mem_cache.base_swa_memory_pool import BaseSWAKVPool
 from sglang.srt.mem_cache.cache_init_params import CacheInitParams
@@ -223,6 +224,84 @@ class TestHiCacheAutoSize(CustomTestCase):
         self.assertIsNone(
             resolution_result(explicit, "hicache_host_memory_fraction", 0.8)
         )
+
+
+class TestHiCacheSizeByHeadroom(CustomTestCase):
+    def test_spec_picks_the_highest_reached_threshold(self):
+        entries = sizing.parse_hicache_size_by_headroom("735:180, 760:185,0:170")
+        self.assertEqual(entries, ((760.0, 185), (735.0, 180), (0.0, 170)))
+        for headroom, size in ((800.0, 185), (760.0, 185), (745.5, 180), (712.0, 170)):
+            self.assertEqual(
+                sizing.hicache_size_for_headroom(
+                    headroom_gib=headroom, entries=entries, default_size=150
+                ),
+                size,
+            )
+        self.assertEqual(
+            sizing.hicache_size_for_headroom(
+                headroom_gib=700.0,
+                entries=sizing.parse_hicache_size_by_headroom("760:185,735:180"),
+                default_size=170,
+            ),
+            170,
+        )
+
+    def test_malformed_spec_fails_naming_the_variable(self):
+        for spec in ("760", "760:x", "-1:170", "760:0", "", "760:185,"):
+            with self.subTest(spec=spec):
+                with self.assertRaisesRegex(
+                    ValueError, "SGLANG_HICACHE_SIZE_BY_HEADROOM"
+                ):
+                    sizing.parse_hicache_size_by_headroom(spec)
+
+    def _run_explicit_size(self, *, hicache_size, spec, headroom_gib):
+        """Enter auto-sizing for an explicit --hicache-size and return the
+        resolved size plus the headroom probe."""
+        params = Mock(
+            token_to_kv_pool_allocator=Mock(
+                get_kvcache=Mock(return_value=SimpleNamespace(device="cpu"))
+            )
+        )
+        probe = Mock(return_value=int(headroom_gib * 1024**3))
+        with (
+            get_context().override_server_args(
+                enable_hierarchical_cache=True,
+                hicache_size=hicache_size,
+                hicache_host_memory_fraction=None,
+            ),
+            envs.SGLANG_HICACHE_SIZE_BY_HEADROOM.override(spec),
+            patch.object(base, "ranks_per_host", return_value=4),
+            patch.object(base, "available_host_memory_bytes", return_value=1 << 40),
+            patch.object(sizing, "host_memory_headroom_bytes", probe),
+            sizing.auto_size_hicache(params, None, enabled=True),
+        ):
+            return get_memory().hicache_size, probe
+
+    def test_headroom_class_overrides_the_explicit_size(self):
+        size, probe = self._run_explicit_size(
+            hicache_size=170, spec="760:185,735:180", headroom_gib=812.5
+        )
+        self.assertEqual(size, 185)
+        probe.assert_called_once()
+        size, _ = self._run_explicit_size(
+            hicache_size=170, spec="760:185,735:180", headroom_gib=740.0
+        )
+        self.assertEqual(size, 180)
+        size, _ = self._run_explicit_size(
+            hicache_size=170, spec="760:185,735:180", headroom_gib=711.5
+        )
+        self.assertEqual(size, 170)
+
+    def test_unset_spec_keeps_the_explicit_size_without_probing(self):
+        size, probe = self._run_explicit_size(
+            hicache_size=170, spec=None, headroom_gib=812.5
+        )
+        self.assertEqual(size, 170)
+        probe.assert_not_called()
+
+    def test_spec_requires_an_explicit_size(self):
+        with self.assertRaisesRegex(ValueError, "explicit --hicache-size"):
+            self._run_explicit_size(hicache_size=0, spec="760:185", headroom_gib=812.5)
 
 
 if __name__ == "__main__":
