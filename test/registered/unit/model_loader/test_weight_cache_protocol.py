@@ -19,6 +19,7 @@ in any of these branches before it reaches the expensive GPU path.
 """
 
 import contextlib
+import inspect
 import os
 import socket
 import struct
@@ -1251,6 +1252,98 @@ class TestSharedWeightsRefuseInPlaceWriters(CustomTestCase):
             reasons[mode] = manager._rebalance_disabled_reason
         self.assertIsNone(reasons["off"])
         self.assertIn("weight cache", reasons["client"])
+
+
+class TestOwnerPreparesTheConfigLikeTheEngine(CustomTestCase):
+    def _prepare(self, architectures, *, ple=False, is_draft_worker=False):
+        from sglang.srt.model_executor.model_runner_components import load_model_utils
+
+        model_config = SimpleNamespace(
+            hf_config=SimpleNamespace(architectures=architectures),
+            hf_text_config=SimpleNamespace(),
+        )
+        offload = SimpleNamespace(
+            ple_offload_embedding=ple,
+            ple_offload_backend="memory",
+            ple_offload_dir="/tables",
+        )
+        with mock.patch.object(
+            load_model_utils, "get_exec", return_value=SimpleNamespace(offload=offload)
+        ):
+            load_model_utils.prepare_model_config_for_construction(
+                model_config, is_draft_worker=is_draft_worker, device="cpu"
+            )
+        return vars(model_config.hf_text_config)
+
+    def test_the_launch_settings_reach_the_hf_config(self):
+        qwen4_exp = ["Qwen4ExpForConditionalGeneration"]
+        self.assertEqual(
+            self._prepare(qwen4_exp),
+            {
+                "ple_offload_embedding": False,
+                "ple_offload_backend": "memory",
+                "ple_offload_dir": "/tables",
+            },
+        )
+        self.assertEqual(self._prepare(["LlamaForCausalLM"]), {})
+        self.assertEqual(self._prepare(qwen4_exp, is_draft_worker=True), {})
+        with self.assertRaisesRegex(ValueError, "only supports"):
+            self._prepare(["LlamaForCausalLM"], ple=True)
+
+    def test_the_daemon_refuses_only_a_host_ple_table(self):
+        from sglang.srt.models.qwen4_exp import Qwen4ExpForConditionalGeneration
+        from sglang.srt.weight_cache import daemon
+
+        class Renamed(Qwen4ExpForConditionalGeneration):  # the native constructor
+            pass
+
+        class External(torch.nn.Module):  # registered under the Qwen4-Exp name
+            pass
+
+        qwen4_exp, llama = Qwen4ExpForConditionalGeneration, torch.nn.Module
+
+        def builds(resolved, *, offload, layers):
+            model_config = SimpleNamespace(
+                # Both listed; the resolver picks one of them.
+                hf_config=SimpleNamespace(
+                    architectures=["LlamaForCausalLM", qwen4_exp.__name__]
+                ),
+                hf_text_config=SimpleNamespace(ple_layer_ids=layers),
+            )
+            exec_ = SimpleNamespace(
+                offload=SimpleNamespace(ple_offload_embedding=offload)
+            )
+            with (
+                mock.patch.object(daemon, "get_exec", return_value=exec_),
+                mock.patch(
+                    "sglang.srt.model_loader.utils.get_model_architecture",
+                    return_value=(resolved, resolved.__name__),
+                ),
+            ):
+                return daemon._builds_host_ple_table(model_config)
+
+        self.assertTrue(builds(qwen4_exp, offload=True, layers=[1]))
+        self.assertFalse(builds(qwen4_exp, offload=True, layers=[]))
+        self.assertFalse(builds(qwen4_exp, offload=False, layers=[1]))
+        # A config that lists Qwen4-Exp but resolves to another class builds none.
+        self.assertFalse(builds(llama, offload=True, layers=[1]))
+        # The class decides, not the name it is registered under.
+        self.assertTrue(builds(Renamed, offload=True, layers=[1]))
+        External.__name__ = qwen4_exp.__name__
+        self.assertFalse(builds(External, offload=True, layers=[1]))
+
+    def test_the_engine_and_the_daemon_prepare_before_identifying(self):
+        from sglang.srt.model_executor.model_runner_components import load_model_utils
+
+        call = "prepare_model_config_for_construction("
+        engine = inspect.getsource(load_model_utils.load_model_with_memory_saver)
+        self.assertLess(engine.index(call), engine.index("load_model("))
+        daemon = inspect.getsource(WeightCacheDaemon)
+        self.assertLess(daemon.index(call), daemon.index("build_load_spec("))
+        # It refuses a host-memory PLE table after preparing, before identifying.
+        refusal = daemon.index("_builds_host_ple_table(model_config)")
+        self.assertLess(daemon.index(call), refusal)
+        self.assertLess(refusal, daemon.index("build_load_spec("))
 
 
 if __name__ == "__main__":
