@@ -49,7 +49,10 @@ from sglang.srt.arg_groups.engram_config import (
     cols_per_rank,
 )
 from sglang.srt.configs.model_config import _quant_config_to_dict
-from sglang.srt.distributed import tensor_model_parallel_all_reduce
+from sglang.srt.distributed import (
+    tensor_model_parallel_all_gather,
+    tensor_model_parallel_all_reduce,
+)
 from sglang.srt.distributed.device_communicators.cuda_wrapper import (
     find_loaded_library,
 )
@@ -120,6 +123,12 @@ def _e8m0_to_float(raw: torch.Tensor) -> torch.Tensor:
     exps = raw.to(torch.int32)
     # E == 0 is 2**-127, a subnormal, not what zero exponent bits bitcast to.
     return (exps << 23).view(torch.float32).masked_fill(exps == 0, 2.0**-127)
+
+
+def _gather_gate_kernels(t: torch.Tensor) -> bool:
+    """Where the device-table gather and the gate run their Triton kernels: also
+    on XPU. The hash kernels stay behind _cuda_kernels."""
+    return _cuda_kernels(t) or t.is_xpu
 
 
 def _is_prime(n: int) -> bool:
@@ -1442,6 +1451,13 @@ class EngramEmbedding(nn.Module):
             num_embeddings, column_bounds, tp_rank, self.tp_size
         )
         self.rows = row_end - self.row_start
+        # The hash columns whose rows this rank holds, when shard_range split on
+        # column boundaries; None for the equal-row split.
+        self.column_shard: Optional[tuple[int, int]] = None
+        n_cols = len(column_bounds) - 1
+        if n_cols % self.tp_size == 0:
+            per_rank = n_cols // self.tp_size
+            self.column_shard = (tp_rank * per_rank, (tp_rank + 1) * per_rank)
         self._sort_host_reads = False
         self.peer: Optional[_PeerShards] = None
         self.lookup = config.lookup
@@ -1683,10 +1699,33 @@ class EngramEmbedding(nn.Module):
         per-rank host shards zero unowned rows and the all-reduce reassembles."""
         if indices.shape[0] == 0:
             return self.new_rows(indices)
+        if self._gathers_columns(indices):
+            return self._column_lookup(indices)
         values = self._owned_rows(indices)
         if self.tp_size > 1:
             values = self._reduce_owned_rows(values)
         return values
+
+    def _gathers_columns(self, indices: torch.Tensor) -> bool:
+        """XPU with a column-aligned device shard: look up only this rank's hash
+        columns and all-gather them, half the traffic of zero-fill + all-reduce."""
+        return (
+            indices.is_xpu
+            and self.tp_size > 1
+            and self.column_shard is not None
+            and self.host_table is None
+            and self.npu_host_table is None
+            and self.peer is None
+            and indices.dim() == 2
+        )
+
+    def _column_lookup(self, indices: torch.Tensor) -> torch.Tensor:
+        """[T, n_cols] ids -> [T, n_cols, dim]. Every id of this rank's columns
+        lies in its row shard, so nothing is zero-filled; a -0.0 row value stays
+        -0.0, where the all-reduce sum would make it +0.0."""
+        start, end = self.column_shard
+        local = self._owned_rows(indices[:, start:end])
+        return tensor_model_parallel_all_gather(local, dim=1)
 
     def _reduce_owned_rows(self, values: torch.Tensor) -> torch.Tensor:
         if _is_hip and values.is_cuda:
@@ -1709,7 +1748,7 @@ class EngramEmbedding(nn.Module):
             return self.new_rows(indices).zero_()
         if self.npu_host_table is not None:
             return self.npu_host_table.lookup(indices, self.row_start)
-        if self.host_table is None and not _cuda_kernels(indices):
+        if self.host_table is None and not _gather_gate_kernels(indices):
             local = indices - self.row_start
             owned = (local >= 0) & (local < self.rows)
             local = local.masked_fill(~owned, 0)
@@ -1899,7 +1938,7 @@ def engram_gate(
     # caller bug that ``fused_engram_gate`` asserts on, not a reason to fall back.
     if (
         gate_basis is None
-        and _cuda_kernels(x)
+        and _gather_gate_kernels(x)
         and x.ndim == 3
         and x.dtype == kv.dtype
         and x.dtype in (torch.bfloat16, torch.float32)

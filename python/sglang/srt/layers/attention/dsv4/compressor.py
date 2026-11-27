@@ -21,6 +21,7 @@ from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang.srt.runtime_context import get_exec
 from sglang.srt.utils import is_hip, is_npu
 from sglang.srt.utils.aiter import use_aiter
+from sglang.srt.utils.device import get_device_module
 
 _is_hip = is_hip()
 _is_npu = is_npu()
@@ -156,7 +157,7 @@ class Compressor(BaseFusedOp):
             kv_score = cp_materialize_global_token_order(
                 kv_score,
                 forward_batch,
-                torch.cuda.current_stream(),
+                get_device_module().current_stream(),
             )
         return kv_score
 

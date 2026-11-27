@@ -52,6 +52,7 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context
     is_in_breakable_cuda_graph,
 )
 from sglang.srt.runtime_context import get_parallel
+from sglang.srt.utils.common import get_device_module
 
 
 def attn_cp_interleave_gather(hidden_states: torch.Tensor):
@@ -359,7 +360,7 @@ class InterleaveCPStrategy(ContextParallelStrategy):
 
     def materialize_full_indexer_k_cache(self, key: Any, forward_batch) -> Any:
         return self.gather_kv_cache(
-            key.contiguous(), forward_batch, torch.cuda.current_stream()
+            key.contiguous(), forward_batch, get_device_module().current_stream()
         )
 
     def run_attention(
@@ -382,7 +383,7 @@ class InterleaveCPStrategy(ContextParallelStrategy):
         # Pack → gather in raw bytes to avoid dtype issues with FP8
         kv = torch.cat((k, k_rope), dim=-1).view(torch.uint8)
         kv = self.gather_kv_cache(
-            kv.contiguous(), forward_batch, torch.cuda.current_stream()
+            kv.contiguous(), forward_batch, get_device_module().current_stream()
         ).view(kv_dtype)
         return kv.split((kv_lora_rank, qk_rope_head_dim), dim=-1)
 
@@ -408,7 +409,9 @@ class InterleaveCPStrategy(ContextParallelStrategy):
         kv_lora_rank = k_nope.shape[-1]
         latent_cache = torch.cat([k_nope, k_rope], dim=-1).squeeze(1)
         full_latent = self.gather_kv_cache(
-            latent_cache.contiguous(), forward_batch, torch.cuda.current_stream()
+            latent_cache.contiguous(),
+            forward_batch,
+            get_device_module().current_stream(),
         )
         k_nope = full_latent[..., :kv_lora_rank].unsqueeze(1)
         k_rope = full_latent[..., kv_lora_rank:].unsqueeze(1)

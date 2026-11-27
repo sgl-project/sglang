@@ -242,6 +242,7 @@ from sglang.srt.utils import (
     log_info_on_rank0,
 )
 from sglang.srt.utils.aiter import use_aiter, use_aiter_bpreshuffle_gfx95
+from sglang.srt.utils.device import get_device_module
 from sglang.srt.utils.custom_op import register_custom_op
 
 _use_aiter_bpreshuffle_gfx95 = use_aiter_bpreshuffle_gfx95()
@@ -631,23 +632,33 @@ def _apply_wo_a_xpu_mxfp8(
     weight: torch.Tensor,
     scale_t: torch.Tensor,
     o_lora_rank: int,
+    *,
+    freqs_cis: torch.Tensor,
+    positions: torch.Tensor,
+    head_dim: int,
+    rope_dim: int,
 ) -> torch.Tensor:
-    """Apply the MXFP8 wo_a absorb GEMM one attention group at a time."""
-    from sglang.srt.layers.quantization.fp8_utils import xpu_mxfp8_quantize
+    """Inverse RoPE + the MXFP8 wo_a absorb GEMM, one attention group at a time.
+
+    ``o`` [T, G, K] still carries the RoPE'd tails: one Triton launch rotates them
+    back and quantizes every group into contiguous operands."""
+    from sglang.kernels.ops.attention.dsv4.wo_a_xpu import (
+        inv_rope_mxfp8_quantize_grouped,
+    )
 
     num_tokens, num_groups, hidden_size = o.shape
+    codes, scales = inv_rope_mxfp8_quantize_grouped(
+        o, freqs_cis, positions, head_dim=head_dim, rope_dim=rope_dim
+    )
     grouped_weight = weight.view(num_groups, o_lora_rank, hidden_size)
     output = torch.empty(
         num_tokens, num_groups, o_lora_rank, device=o.device, dtype=torch.bfloat16
     )
     for group_index in range(num_groups):
-        quantized_o, o_scale = xpu_mxfp8_quantize(
-            o[:, group_index, :].contiguous()
-        )
         output[:, group_index, :] = torch._scaled_mm(
-            quantized_o,
+            codes[group_index],
             grouped_weight[group_index].t(),
-            o_scale,
+            scales[group_index],
             scale_t[group_index],
             out_dtype=torch.bfloat16,
         )
@@ -2609,7 +2620,7 @@ class MQALayer(MqaAttentionBase):
                 kv = cp_materialize_global_token_order(
                     kv.contiguous(),
                     forward_batch,
-                    torch.cuda.current_stream(),
+                    get_device_module().current_stream(),
                 )
                 attn_backend.store_cache(
                     layer_id=self.layer_id,
@@ -2683,14 +2694,14 @@ class MQALayer(MqaAttentionBase):
                     kv = cp_materialize_global_token_order(
                         kv.contiguous(),
                         forward_batch,
-                        torch.cuda.current_stream(),
+                        get_device_module().current_stream(),
                     )
             elif use_cp and not self.is_dsv41:
                 kv = self._compute_kv_bf16(x_linear, positions, qkv_a=qkv_a)
                 kv = cp_materialize_global_token_order(
                     kv.contiguous(),
                     forward_batch,
-                    torch.cuda.current_stream(),
+                    get_device_module().current_stream(),
                 )
                 attn_backend.store_cache(
                     layer_id=self.layer_id,
@@ -2706,7 +2717,7 @@ class MQALayer(MqaAttentionBase):
                 kv = cp_materialize_global_token_order(
                     kv.contiguous(),
                     forward_batch,
-                    torch.cuda.current_stream(),
+                    get_device_module().current_stream(),
                 )
                 tail = attn_backend.forward_metadata.late_layer_tail
                 global_positions = (
@@ -3056,7 +3067,7 @@ class MQALayer(MqaAttentionBase):
         if unified_fp8_prefill and is_cp_active(forward_batch):
             # kv is the packed noPE half the fused prefill store left on the kv slot.
             kv, k_rope = _materialize_cp_unified_fp8_kv(
-                kv, k_rope, forward_batch, torch.cuda.current_stream()
+                kv, k_rope, forward_batch, get_device_module().current_stream()
             )
 
         if self.use_mega_attention:
@@ -3228,8 +3239,12 @@ class MQALayer(MqaAttentionBase):
                     sin4,
                     qk_nope_dim=self.qk_nope_head_dim,
                 )
-            elif inv_rope is None and not fuse_rope_wo_a and not fuse_rope_quant:
-                # The fused path folds this in; it must not run twice.
+            elif (
+                inv_rope is None
+                and not (fuse_rope_wo_a or self.use_xpu_mxfp8_wo_a)
+                and not fuse_rope_quant
+            ):
+                # The fused paths fold this in; it must not run twice.
                 fused_rope_inplace(
                     o[..., -self.qk_rope_head_dim :],
                     None,
@@ -3268,7 +3283,14 @@ class MQALayer(MqaAttentionBase):
                 )
             elif self.use_xpu_mxfp8_wo_a:
                 o = _apply_wo_a_xpu_mxfp8(
-                    o, self.wo_a.weight, self.wo_a_scale_t, self.o_lora_rank
+                    o,
+                    self.wo_a.weight,
+                    self.wo_a_scale_t,
+                    self.o_lora_rank,
+                    freqs_cis=self.freqs_cis,
+                    positions=positions,
+                    head_dim=self.head_dim,
+                    rope_dim=self.qk_rope_head_dim,
                 )
             elif self.wo_a_fp8 and _wo_a_fp8_mxscale is not None:
                 # ROCm gfx950/gfx1250: same fp8 absorb GEMM as the DeepGEMM path below,

@@ -160,7 +160,7 @@ from sglang.srt.speculative.ragged_verify import (
     read_ragged_verify_mode,
 )
 from sglang.srt.utils import ceil_align, is_cuda, is_xpu
-from sglang.srt.utils.device import async_h2d
+from sglang.srt.utils.device import async_h2d, get_device_module
 
 if TYPE_CHECKING:
     from flash_mla.flash_mla_interface import FlashMLASchedMeta
@@ -3102,7 +3102,8 @@ class DeepseekV4AttnBackend(
         cp_sparse_prefill = (
             cp_active
             and self.is_dsv41
-            and get_platform().is_sm90
+            # XPU's prefill already runs this sparse kernel (deepklox) on full rows.
+            and (get_platform().is_sm90 or _is_xpu)
             and not self.mega_attn
             and self.token_to_kv_pool.request_window is None
             and isinstance(
@@ -3780,7 +3781,7 @@ class DeepseekV4AttnBackend(
         num_local = sum(q_lens_cpu)
         if run_compressor and layer.compressor is not None:
             x_global = cp_materialize_global_token_order(
-                x.contiguous(), forward_batch, torch.cuda.current_stream()
+                x.contiguous(), forward_batch, get_device_module().current_stream()
             )[:total]
             self._low_ratio_compress_torch(layer, x_global, req_global, pos_global)
         if run_indexer and layer.indexer is not None:
