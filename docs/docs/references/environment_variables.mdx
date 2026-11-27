@@ -792,7 +792,7 @@ SGLang supports various environment variables that can be used to configure its 
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_DSV4_TOKEN_PARALLEL_PREFILL</code></td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>DeepSeek-V4.1 on gfx950 with pure TP and decoder SWA bounded replay: each rank keeps 1/tp of a prefill's tokens through the per-token work that TP otherwise repeats on every rank (Mega-mHC seams, input projections, router, MXFP8 MoE-input quantization). Attention heads and experts stay TP-sharded. Every gather is exact; the two reduce-scatters per layer use the INT4 FlyDSL engine. Eager extend batches only; other batches keep the normal path.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>DeepSeek-V4.1 on gfx950 with pure TP and decoder SWA bounded replay: each rank keeps 1/tp of a prefill's tokens through the per-token work that TP otherwise repeats on every rank (Mega-mHC seams, input projections, router, MXFP8 MoE-input quantization). Attention heads and experts stay TP-sharded. Every gather is exact; the two reduce-scatters per layer use AITER's INT4 FlyDSL engine, which needs ROCm/aiter#7444 (start-up fails without it). Eager extend batches only; other batches keep the normal path.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>false</code></td>
     </tr>
     <tr>

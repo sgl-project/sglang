@@ -13,7 +13,7 @@ Attention heads and MoE experts stay TP-sharded and run on all rows:
   projections and the indexer head weights run on the local rows and their
   narrow outputs are all-gathered; the full [T, hidden] attention input is never
   gathered.
-- wo_b output: INT4 reduce-scatter (AITER #7444 at 3c77ea12e, side-loaded).
+- wo_b output: INT4 reduce-scatter (AITER's FlyQuickAllReduce, ROCm/aiter#7444).
 - MoE input: the attention-to-FFN Mega-mHC seam emits MXFP8 on the local rows
   (the bits fused_moe would compute); router and top-k run on the local
   rows; the MXFP8 rows, scales and top-k are all-gathered bit-exactly; experts
@@ -244,15 +244,15 @@ class Collectives:
 class SglangCollectives(Collectives):
     """SGLang's TP group: GroupCoordinator.all_gather_into_tensor (AITER custom IPC
     all-gather when it fits, else RCCL; exact either way) and, for the
-    reduce-scatter, AITER #7444's INT4 FlyDSL engine."""
+    reduce-scatter, AITER's INT4 FlyDSL engine (ROCm/aiter#7444)."""
 
-    name = "fly7444"
+    name = "aiter-int4"
 
     def __init__(self, group):
         self.group = group
         self.world = group.world_size
         self.rank = group.rank_in_group
-        self._engine = _fly7444_engine(group)
+        self._engine = _int4_reduce_scatter_engine(group)
 
     def all_gather(self, out: torch.Tensor, inp: torch.Tensor) -> None:
         self.group.all_gather_into_tensor(
@@ -263,39 +263,47 @@ class SglangCollectives(Collectives):
         self._engine.reduce_scatter(inp, out)
 
 
-_FLY7444 = None
+def require_int4_reduce_scatter() -> None:
+    """Fail at start-up when the installed AITER lacks the INT4 reduce-scatter
+    the switch needs."""
+    try:
+        from aiter.ops.flydsl.quick_allreduce import FlyQuickAllReduce
+
+        FlyQuickAllReduce.reduce_scatter
+    except (ImportError, AttributeError) as e:
+        raise RuntimeError(
+            "SGLANG_DSV4_TOKEN_PARALLEL_PREFILL=1 needs the INT4 reduce-scatter of "
+            "ROCm/aiter#7444 (FlyQuickAllReduce.reduce_scatter), which the "
+            "installed AITER does not have"
+        ) from e
 
 
-def _fly7444_engine(group):
-    """One #7444 QuickAllReduceInt4 per process for the reduce-scatters, separate
-    from the INT4 all-reduce engine. Built on first use (a collective over the
-    TP CPU group); the first reduce_scatter runs compile_sp (also a collective)."""
-    global _FLY7444
-    if _FLY7444 is None:
-        import inspect
+_INT4_RS_ENGINE = None
 
-        from sglang.srt.models.deepseek_common.amd.fly7444.quick_allreduce_int4 import (
-            QuickAllReduceInt4,
-        )
 
-        kw = {}
-        if "inbox_memory" in inspect.signature(QuickAllReduceInt4).parameters:
-            kw["inbox_memory"] = "uncached"
+def _int4_reduce_scatter_engine(group):
+    """One FlyQuickAllReduce per process for the reduce-scatters, separate from
+    the INT4 all-reduce engine. Built on first use (a collective over the TP CPU
+    group); the first reduce_scatter runs compile_sp (also a collective)."""
+    global _INT4_RS_ENGINE
+    if _INT4_RS_ENGINE is None:
+        from aiter.ops.flydsl.quick_allreduce import FlyQuickAllReduce
+
         t0 = time.time()
-        _FLY7444 = QuickAllReduceInt4(
+        # reduce_scatter runs on the uncached inbox only.
+        _INT4_RS_ENGINE = FlyQuickAllReduce(
             group=group.cpu_group,
             device=torch.device("cuda", torch.cuda.current_device()),
             rank=group.rank_in_group,
             world_size=group.world_size,
-            **kw,
+            inbox_memory="uncached",
         )
         _log_once(
-            "fly7444",
-            "INT4 reduce-scatter: AITER #7444 3c77ea12e engine built in %.1f s (inbox %s)",
+            "int4-rs",
+            "INT4 reduce-scatter: AITER engine built in %.1f s",
             time.time() - t0,
-            kw.get("inbox_memory", "default"),
         )
-    return _FLY7444
+    return _INT4_RS_ENGINE
 
 
 # ---------------------------------------------------------------------------
