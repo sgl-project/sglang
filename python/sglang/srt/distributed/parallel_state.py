@@ -530,6 +530,18 @@ class GroupCoordinator:
                 )
             except Exception as e:
                 logger.warning(f"Setup FlashInfer PCIe-IPC allreduce failed with {e}.")
+        # Two ranks on one node without GPU peer access: all-reduce and the logits
+        # all-gather through pinned host memory instead of NCCL's host ring.
+        from sglang.srt.distributed.device_communicators.pinned_host_all_reduce import (
+            create_pinned_host_comms,
+        )
+
+        self.pinned_host_comm, self.pinned_host_ag_comm = create_pinned_host_comms(
+            group_name=group_name,
+            world_size=self.world_size,
+            cpu_group=self.cpu_group,
+            device=self.device,
+        )
         if use_custom_allreduce and self.world_size > 1:
             # Initialize a custom fast all-reduce implementation.
             try:
@@ -1010,6 +1022,10 @@ class GroupCoordinator:
             and self.ca_comm.should_custom_ar(input_)
         ):
             return "ca"
+        if self.pinned_host_comm is not None and self.pinned_host_comm.should_use(
+            input_
+        ):
+            return "pinned_host"
         # After ``ca``: the PCIe-IPC kernels are for hosts where no fabric-specific
         # backend applies. They do not probe for NVLink, so on a host that has it
         # this ordering is what keeps the faster backend in front of them.
@@ -1106,6 +1122,8 @@ class GroupCoordinator:
             out = pymscclpp_comm.all_reduce(input_)
         elif outplace_all_reduce_method == "pcie_ipc":
             return self.pcie_ipc_comm.pcie_ipc_all_reduce(input_)
+        elif outplace_all_reduce_method == "pinned_host":
+            return self.pinned_host_comm.all_reduce(input_)
         elif outplace_all_reduce_method == "pynccl":
             with pynccl_comm.change_state(enable=True):
                 out = pynccl_comm.outplace_all_reduce(input_)
@@ -1475,6 +1493,11 @@ class GroupCoordinator:
                 return torch.ops.sgl_kernel.shm_allgather(input_, dim)
             else:
                 all_gather_single(output_tensor, input_, group=self.device_group)
+        elif (
+            self.pinned_host_ag_comm is not None
+            and self.pinned_host_ag_comm.should_use(input_)
+        ):
+            self.pinned_host_ag_comm.all_gather_into(output_tensor, input_)
         else:
             self.all_gather_into_tensor(output_tensor, input_)
 

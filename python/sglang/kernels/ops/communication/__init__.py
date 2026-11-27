@@ -128,3 +128,16 @@ for _fn in ("all_gather_matmul", "matmul_reduce_scatter"):
         )
     )
 del _fn
+
+# Two-rank collectives through pinned, device-mapped host memory (GPUs without peer
+# access); the communicator lives in srt/distributed/device_communicators.
+for _fn in ("all_reduce", "all_gather", "sum_halves"):
+    register_kernel(
+        KernelSpec(
+            op=f"communication.pinned_host_{_fn}",
+            backend=KernelBackend.JIT,
+            target=f"sglang.kernels.ops.communication.pinned_host_all_reduce:{_fn}",
+            capabilities=CUDA_ONLY,
+        )
+    )
+del _fn
