@@ -35,6 +35,7 @@ from sglang.srt.layers.cp.interleave import (
     InterleaveCPStrategy,
 )
 from sglang.srt.layers.moe import utils as moe_utils
+from sglang.srt.layers.moe.utils import MoeA2ABackend
 from sglang.srt.model_executor.forward_batch_info import (
     ForwardBatch,
     compute_local_num_token_non_padded,

@@ -13,6 +13,7 @@ from torch.fx.experimental.proxy_tensor import make_fx
 from sglang.srt.arg_groups import deepseek_v4_hook
 from sglang.srt.arg_groups.overrides import resolution_result
 from sglang.srt.environ import envs
+from sglang.srt.layers.attention import deepseek_v4_backend as backend_module
 from sglang.srt.layers.attention.deepseek_v4_backend import (
     DeepseekV4AttnBackend,
     LateLayerTail,
@@ -29,8 +30,16 @@ from sglang.srt.model_executor.cuda_graph_config import (
     PhaseConfig,
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
+from sglang.srt.model_executor.model_interfaces import (
+    CPOutputPostprocessing,
+    DecoderTailGraphCapture,
+)
 from sglang.srt.model_executor.runner import eager_runner, prefill_cuda_graph_runner
+from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.breakable_cuda_graph import (
+    use_breakable_capture_recorder,
+)
 from sglang.srt.model_executor.runner_utils import capture_mode
 from sglang.srt.model_executor.runner_utils.prefill_graph import (
     is_in_prefill_graph_scope,
@@ -62,6 +71,16 @@ def make_model(capture=True, bounded=True):
     model.lm_head = object()
     model.logits_processor = mock.Mock(return_value=SimpleNamespace())
     return model
+
+
+class _CPPostprocessingModel(SimpleNamespace, CPOutputPostprocessing):
+    def postprocess_cp_output(self, output, forward_batch):
+        return self.postprocess(output, forward_batch)
+
+
+class _TailCaptureModel(SimpleNamespace, DecoderTailGraphCapture):
+    def capture_decoder_tail_graphs(self, model_runner, eager_runner, prefill_runner):
+        return self.capture(model_runner, eager_runner, prefill_runner)
 
 
 def make_batch():
@@ -372,12 +391,12 @@ class TestEagerCpOutputHook(CustomTestCase):
     def test_middle_pp_stage_preserves_proxy_with_aux_capture(self):
         """An intermediate PP stage returns its proxy without output processing."""
         proxy = object()
-        model = SimpleNamespace(
+        model = _CPPostprocessingModel(
             prepare_cp_inputs=lambda *_args, **_kwargs: (None, None, {}),
             model=mock.Mock(spec=[], return_value=proxy),
             pp_group=SimpleNamespace(is_last_rank=False),
             capture_aux_hidden_states=True,
-            postprocess_cp_output=mock.Mock(side_effect=AssertionError("PP hook")),
+            postprocess=mock.Mock(side_effect=AssertionError("PP hook")),
         )
         runner = SimpleNamespace(model_runner=SimpleNamespace(model=model))
 
@@ -393,11 +412,11 @@ class TestEagerCpOutputHook(CustomTestCase):
 
     def test_model_hook_receives_raw_output_before_generic_gather(self):
         raw, result = object(), object()
-        model = SimpleNamespace(
+        model = _CPPostprocessingModel(
             prepare_cp_inputs=lambda *_args, **_kwargs: (None, None, {}),
             model=mock.Mock(spec=[], return_value=raw),
             pp_group=SimpleNamespace(is_last_rank=True),
-            postprocess_cp_output=mock.Mock(return_value=result),
+            postprocess=mock.Mock(return_value=result),
         )
         runner = SimpleNamespace(model_runner=SimpleNamespace(model=model))
         batch = make_batch()
@@ -412,8 +431,39 @@ class TestEagerCpOutputHook(CustomTestCase):
         ):
             actual = eager_runner.EagerRunner._execute_extend_cp(runner, batch, {})
         self.assertIs(actual, result)
-        model.postprocess_cp_output.assert_called_once_with(raw, batch)
+        model.postprocess.assert_called_once_with(raw, batch)
         generic.assert_not_called()
+
+    def test_undeclared_eager_cp_output_hook_keeps_generic_logits(self):
+        batch = make_batch()
+        raw = torch.ones(6, 3)
+        expected = object()
+        model = SimpleNamespace(
+            prepare_cp_inputs=lambda *_args, **_kwargs: (None, None, {}),
+            model=mock.Mock(spec=[], return_value=raw),
+            pp_group=SimpleNamespace(is_last_rank=True),
+            capture_aux_hidden_states=False,
+            postprocess_cp_output=mock.Mock(side_effect=AssertionError("unowned hook")),
+            lm_head=object(),
+            logits_processor=mock.Mock(return_value=expected),
+        )
+        runner = SimpleNamespace(model_runner=SimpleNamespace(model=model))
+
+        @contextlib.contextmanager
+        def shard(*_args):
+            yield None, None, None
+
+        with (
+            mock.patch.object(eager_runner, "cp_shard_model_inputs", shard),
+            mock.patch.object(
+                eager_runner, "cp_gather_after_forward", side_effect=lambda x, *_: x
+            ),
+            mock.patch.object(torch.cuda, "current_stream", return_value=None),
+        ):
+            actual = eager_runner.EagerRunner._execute_extend_cp(runner, batch, {})
+        self.assertIs(actual, expected)
+        self.assertIs(model.logits_processor.call_args.args[3], batch)
+        model.postprocess_cp_output.assert_not_called()
 
 
 class TestCpBoundedReplayConfiguration(CustomTestCase):
@@ -1231,9 +1281,9 @@ class TestCpBoundedBCGBridge(CustomTestCase):
     def test_bcg_delegates_model_output_before_full_row_trimming(self):
         raw = torch.arange(128)
         batch = make_batch()
-        model = SimpleNamespace(
+        model = _CPPostprocessingModel(
             pp_group=SimpleNamespace(is_last_rank=True),
-            postprocess_cp_output=lambda value, fb: (
+            postprocess=lambda value, fb: (
                 value[-1].item(),
                 len(fb.input_ids),
             ),
@@ -1319,6 +1369,155 @@ class TestCPTailKVStore(CustomTestCase):
                 torch.testing.assert_close(cache, expected)
 
 
+class TestTailGraphCaptureState(CustomTestCase):
+    def test_cp_capture_clears_source_layer_without_running_eager_breaks(self):
+        """Recording the CP bridge must not poison later decode/verify captures."""
+
+        class CaptureOnlyRecorder:
+            def __init__(self):
+                self.calls = []
+
+            def end_current_segment(self):
+                pass
+
+            def begin_next_segment(self):
+                pass
+
+            def retain_for_replay(self, value):
+                return value
+
+            def register_eager_call(self, call):
+                # Real capture records the body; its finally does not execute.
+                self.calls.append(call)
+
+        backend = DeepseekV4AttnBackend.__new__(DeepseekV4AttnBackend)
+        backend.tail_source_kv_layer_id = None
+        recorder = CaptureOnlyRecorder()
+        with (
+            forward_context(ForwardContext(attn_backend=backend)),
+            use_breakable_capture_recorder(recorder),
+        ):
+            deepseek_v4.bcg_deepseek_v4_write_tail_source_kv(
+                SimpleNamespace(layer_id=20), object(), object()
+            )
+            self.assertEqual(backend.tail_source_kv_layer_id, 20)
+            deepseek_v4_replay_tail.bcg_cp_tail_layers_in_prefill_graph(
+                None, None, True, 20, (True, False), None, [], object()
+            )
+        self.assertEqual(len(recorder.calls), 2)
+        self.assertIsNone(backend.tail_source_kv_layer_id)
+
+    def test_tail_startup_restores_source_layer_on_success_and_error(self):
+        """Startup scopes must restore the compressor selector with metadata."""
+        for raises in (False, True):
+            with self.subTest(raises=raises):
+                backend = DeepseekV4AttnBackend.__new__(DeepseekV4AttnBackend)
+                original = (object(), object(), object(), 7)
+                (
+                    backend.forward_metadata,
+                    backend.tail_forward_metadata,
+                    backend.prefill_graph_replay_batch,
+                    backend.tail_source_kv_layer_id,
+                ) = original
+                expected_error = (
+                    self.assertRaisesRegex(RuntimeError, "capture failed")
+                    if raises
+                    else contextlib.nullcontext()
+                )
+                with expected_error:
+                    with backend.preserve_tail_graph_state():
+                        backend.forward_metadata = object()
+                        backend.tail_forward_metadata = object()
+                        backend.prefill_graph_replay_batch = object()
+                        backend.tail_source_kv_layer_id = 20
+                        if raises:
+                            raise RuntimeError("capture failed")
+                self.assertEqual(
+                    (
+                        backend.forward_metadata,
+                        backend.tail_forward_metadata,
+                        backend.prefill_graph_replay_batch,
+                        backend.tail_source_kv_layer_id,
+                    ),
+                    original,
+                )
+
+    def test_decode_and_verify_in_graph_drop_prefill_tail_state(self):
+        """A full metadata object must not retain the prefill compressor skip."""
+        for mode in (ForwardMode.DECODE, ForwardMode.IDLE, ForwardMode.TARGET_VERIFY):
+            with self.subTest(mode=mode):
+                backend = DeepseekV4AttnBackend.__new__(DeepseekV4AttnBackend)
+                backend.forward_metadata = object()
+                backend._early_verify_metadata_ids = set()
+                backend.tail_forward_metadata = object()
+                backend.tail_source_kv_layer_id = 20
+                backend.init_forward_metadata_in_graph(
+                    SimpleNamespace(forward_mode=mode)
+                )
+                self.assertIsNone(backend.tail_source_kv_layer_id)
+                self.assertIsNone(backend.tail_forward_metadata)
+
+    def test_early_verify_clears_tail_state_before_metadata_replan(self):
+        """The early-verify return must not bypass host-state cleanup."""
+        backend = DeepseekV4AttnBackend.__new__(DeepseekV4AttnBackend)
+        backend.forward_metadata = object()
+        backend._early_verify_metadata_ids = {id(backend.forward_metadata)}
+        backend.tail_forward_metadata = object()
+        backend.tail_source_kv_layer_id = 20
+        observed = []
+        with mock.patch.object(
+            backend_module,
+            "_replan_topk_in_graph",
+            side_effect=lambda metadata: observed.append(
+                (backend.tail_source_kv_layer_id, backend.tail_forward_metadata)
+            ),
+        ):
+            backend.init_forward_metadata_in_graph(
+                SimpleNamespace(forward_mode=ForwardMode.TARGET_VERIFY)
+            )
+        self.assertEqual(observed, [(None, None)])
+
+    def test_decode_and_verify_out_graph_clear_state_before_build(self):
+        """Out-of-graph setup must clear the skip before constructing metadata."""
+        for mode in (ForwardMode.DECODE, ForwardMode.IDLE, ForwardMode.TARGET_VERIFY):
+            with self.subTest(mode=mode):
+                backend = DeepseekV4AttnBackend.__new__(DeepseekV4AttnBackend)
+                backend.tail_forward_metadata = object()
+                backend.tail_source_kv_layer_id = 20
+                backend.needs_cpu_seq_lens = False
+                backend.max_kv_len = 128
+                backend.cuda_int32_kwargs = {"device": "cpu", "dtype": torch.int32}
+                backend.online_c128_mtp = SimpleNamespace(
+                    prepare_forward=lambda *a: None
+                )
+                backend.is_dspark_draft = True
+                backend.speculative_num_draft_tokens = 2
+                backend.cuda_graph_metadata_of_bucket_and_bs = {
+                    bucket: {} for bucket in backend_module._GraphBucket
+                }
+                observed = []
+
+                def build(**kwargs):
+                    observed.append(
+                        (backend.tail_source_kv_layer_id, backend.tail_forward_metadata)
+                    )
+                    return object()
+
+                backend.init_forward_metadata_decode = build
+                backend.init_forward_metadata_dspark_draft_block = build
+                backend.replay_cuda_graph_metadata_from = lambda **kwargs: None
+                batch = SimpleNamespace(
+                    forward_mode=mode,
+                    batch_size=1,
+                    req_pool_indices=torch.tensor([0]),
+                    seq_lens=torch.tensor([1]),
+                    positions=torch.tensor([0]),
+                    out_cache_loc=torch.tensor([0]),
+                )
+                backend.init_forward_metadata_out_graph(batch, in_capture=True)
+                self.assertEqual(observed, [(None, None)])
+
+
 class TestTailGraphStartup(CustomTestCase):
     """Serving must replay startup graphs without recording new CUDA work."""
 
@@ -1357,6 +1556,7 @@ class TestTailGraphStartup(CustomTestCase):
             forward_metadata=object(),
             tail_forward_metadata=object(),
             prefill_graph_replay_batch=None,
+            tail_source_kv_layer_id=None,
         )
         backend.preserve_tail_graph_state = (
             DeepseekV4AttnBackend.preserve_tail_graph_state.__get__(backend)
@@ -1991,7 +2191,7 @@ class TestTailGraphStartup(CustomTestCase):
                         forward_batch=batch,
                         body=lambda tensors, batch: tensors,
                         context=lambda batch: contextlib.nullcontext(),
-                        allow_capture=False,
+                        may_capture=False,
                     )
                 )
             self.assertEqual(f.records, [])
@@ -2031,6 +2231,7 @@ class TestTailGraphStartup(CustomTestCase):
             "dspark_draft",
             "draft_with_body",
             "standalone_target",
+            "undeclared_hook",
             "deferred_target",
         ):
             with self.subTest(case=case):
@@ -2045,6 +2246,12 @@ class TestTailGraphStartup(CustomTestCase):
                     if case == "draft_with_body"
                     else torch.nn.Module()
                 )
+                if case == "undeclared_hook":
+                    model = SimpleNamespace(
+                        capture_decoder_tail_graphs=mock.Mock(
+                            side_effect=AssertionError("unowned tail capture")
+                        )
+                    )
                 draft = case in ("dspark_draft", "draft_with_body")
                 phase = "draft_prefill" if draft else "prefill"
                 eager, prefill_runner = object(), object()
@@ -2099,7 +2306,7 @@ class TestTailGraphStartup(CustomTestCase):
             capture_at_startup=lambda *args: order.append("tail") or (0.5, 5.0)
         )
         model_runner = SimpleNamespace(
-            model=SimpleNamespace(capture_decoder_tail_graphs=tail.capture_at_startup),
+            model=_TailCaptureModel(capture=tail.capture_at_startup),
             is_draft_worker=False,
             maybe_init_uocr_greedy_graph=lambda: None,
         )
