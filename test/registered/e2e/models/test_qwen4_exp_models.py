@@ -3,17 +3,17 @@ MTP's verify widths never exercise the QSA sparse-decode path."""
 
 import unittest
 
-from sglang.srt.utils import kill_process_tree
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.kits.eval_accuracy_kit import GSM8KMixin
 from sglang.test.test_utils import (
     DEFAULT_URL_FOR_TEST,
     CustomTestCase,
     popen_launch_server,
+    terminate_and_kill_process_tree,
     try_cached_model,
 )
 
-register_cuda_ci(est_time=706, stage="extra-b", runner_config="4-gpu-b200")
+register_cuda_ci(est_time=1420, stage="extra-b", runner_config="4-gpu-b200")
 
 MODEL = "nvidia/Qwen3.8-Flash-Next-NVFP4"
 
@@ -39,7 +39,8 @@ BASE_ARGS = [
 
 
 class _Qwen4ExpServer:
-    speculative_args: list[str] = []
+    server_args: list[str] = []
+    server_env: dict[str, str] | None = None
     model = try_cached_model(MODEL)
     base_url = DEFAULT_URL_FOR_TEST
     gsm8k_backend = "sgl_eval"
@@ -55,17 +56,46 @@ class _Qwen4ExpServer:
             cls.model,
             cls.base_url,
             timeout=SERVER_LAUNCH_TIMEOUT,
-            other_args=BASE_ARGS + cls.speculative_args,
+            other_args=BASE_ARGS + cls.server_args,
+            env=cls.server_env,
         )
 
     @classmethod
     def tearDownClass(cls):
         if hasattr(cls, "process") and cls.process:
-            kill_process_tree(cls.process.pid)
+            terminate_and_kill_process_tree(cls.process)
 
 
 class TestQwen4ExpBase(_Qwen4ExpServer, GSM8KMixin, CustomTestCase):
     """Normal autoregressive serving."""
+
+
+class TestQwen4ExpPLENVLink(_Qwen4ExpServer, GSM8KMixin, CustomTestCase):
+    """Serve PLE shards over NVLink in two attention-TP groups of two GPUs."""
+
+    server_env = {"SGLANG_USE_ATTN_TP_NGRAM": "1"}
+    server_args = [
+        "--enable-ple-nvlink",
+        "--attn-dp-size",
+        "2",
+        "--ep-size",
+        "4",
+        "--no-ple-offload-embedding",
+    ]
+
+
+class TestQwen4ExpPLENVLinkFullTP(_Qwen4ExpServer, GSM8KMixin, CustomTestCase):
+    """Share one PLE table across TP4 while serving two attention-DP groups."""
+
+    server_env = {"SGLANG_USE_ATTN_TP_NGRAM": "0"}
+    server_args = [
+        "--enable-ple-nvlink",
+        "--attn-dp-size",
+        "2",
+        "--ep-size",
+        "4",
+        "--no-ple-offload-embedding",
+    ]
 
 
 class TestQwen4ExpMTP(_Qwen4ExpServer, GSM8KMixin, CustomTestCase):
@@ -74,7 +104,7 @@ class TestQwen4ExpMTP(_Qwen4ExpServer, GSM8KMixin, CustomTestCase):
     # GSM8K accept length measured at 3.02-3.03 (max 4.0 with 3 steps);
     # 2.9 leaves noise margin while still failing on a real drop.
     gsm8k_accept_length_thres = 2.9
-    speculative_args = [
+    server_args = [
         "--speculative-algorithm",
         "NEXTN",
         "--speculative-num-steps",

@@ -67,6 +67,7 @@ from sglang.srt.layers.quantization.unquant import UnquantizedEmbeddingMethod
 from sglang.srt.layers.utils import PPMissingLayer, get_layer_id
 from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from sglang.srt.mem_cache.engram.embedding import HiCacheVocabParallelEmbedding
+from sglang.srt.mem_cache.engram.peer_embedding import PeerVocabParallelEmbedding
 from sglang.srt.mem_cache.ple_state_pool import NGRAM_PART, SHORT_CONV_PART
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_executor.forward_context import (
@@ -692,6 +693,7 @@ class Qwen4ExpNGramEmbedding(nn.Module):
             (total_vocab_size + self.make_ngram_vocab_size_divisible_by - 1)
             // self.make_ngram_vocab_size_divisible_by
         ) * self.make_ngram_vocab_size_divisible_by
+        peer_lookup = get_memory().enable_ple_nvlink
         self.use_attn_tp_ngram = _use_attn_tp_ngram()
         self.gather_dp_tokens = (
             is_dp_attention_enabled()
@@ -701,7 +703,19 @@ class Qwen4ExpNGramEmbedding(nn.Module):
         ngram_prefix = f"{prefix}.ngram_embedding" if prefix else "ngram_embedding"
         offload_embedding = bool(config.ple_offload_embedding)
         if get_memory().enable_hi_engram:
+            if peer_lookup:
+                raise ValueError(
+                    "Select either --enable-ple-nvlink or --enable-hi-engram"
+                )
             embedding_cls = HiCacheVocabParallelEmbedding
+        elif peer_lookup:
+            parallel = get_parallel()
+            if not _is_cuda or parallel.attn_tp_size < 2 or parallel.attn_cp_size != 1:
+                raise ValueError(
+                    "Qwen PLE NVLink lookup requires CUDA with attention TP > 1 and attention CP = 1"
+                )
+            embedding_cls = PeerVocabParallelEmbedding
+            offload_embedding = False
         else:
             embedding_cls = VocabParallelEmbedding
         # Offload only needs this embedding's metadata: build it on meta so the
@@ -1252,7 +1266,12 @@ class Qwen4ExpPLELayer(nn.Module):
         )
         nn.init.zeros_(self.conv1d.weight)
         self._prefetch_stream = (
-            torch.get_device_module().Stream() if config.ple_offload_embedding else None
+            torch.get_device_module().Stream()
+            if config.ple_offload_embedding
+            or isinstance(
+                self.ple_embedding.ngram_embedding, PeerVocabParallelEmbedding
+            )
+            else None
         )
         self._graph_prefetch_buffers = {}
         self._eager_prefetch_buffer = None
@@ -2722,12 +2741,13 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
                 loaded_weight.dtype == torch.float8_e4m3fn
                 and emb.weight.dtype != torch.float8_e4m3fn
             ):
-                if isinstance(emb, Qwen4ExpPinnedHostEmbedding):
-                    # offload gathers from pinned host memory; a swapped-in
-                    # pageable tensor would fault in the Triton kernel.
+                if isinstance(
+                    emb, (Qwen4ExpPinnedHostEmbedding, PeerVocabParallelEmbedding)
+                ):
+                    # The table must retain its pinned or symmetric allocation.
                     raise ValueError(
                         "fp8 PLE auto-switch is unsupported with "
-                        "ple_offload_embedding; set "
+                        "ple_offload_embedding or NVLink lookup; set "
                         'text_config.ple_embedding_dtype="float8_e4m3fn" instead'
                     )
                 logger.info(
@@ -2976,7 +2996,13 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
             if isinstance(module, Qwen3_5GatedDeltaNet):
                 module.finalize_fused_in_proj()
 
+        self.post_load_weights()
         return loaded_params
+
+    def post_load_weights(self) -> None:
+        for module in self.modules():
+            if isinstance(module, PeerVocabParallelEmbedding):
+                module.finish_loading()
 
     def precompile_kernels_after_loading(self) -> None:
         from sglang.srt.layers.quantization.unquant import precompile_splitk_tactics
