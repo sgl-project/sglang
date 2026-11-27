@@ -476,6 +476,11 @@ class HybridCacheController(BaseHiCacheController):
         self._register_thread_trace_info("Prefetch")
         super().prefetch_thread_func()
 
+    def prefetch_query_ahead_func(self) -> None:
+        """Run the inherited query-ahead loop with hybrid caller attribution."""
+        self._register_thread_trace_info("Prefetch")
+        super().prefetch_query_ahead_func()
+
     def prefetch_io_aux_func(self) -> None:
         """Run the inherited transfer loop with hybrid caller attribution."""
         self._register_thread_trace_info("Prefetch")
@@ -1382,6 +1387,7 @@ class HybridCacheController(BaseHiCacheController):
             storage_read_metadata=storage_read_metadata,
             kv_event_metadata_builder=kv_event_metadata_builder,
         )
+        operation.prefetch_seq = self.take_prefetch_seq()
         self.prefetch_queue.put(operation)
         return operation
 

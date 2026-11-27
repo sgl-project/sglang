@@ -250,6 +250,19 @@ class Memory(msgspec.Struct):
             ),
         ),
     ] = False
+    enable_hicache_l3_settle_miss_at_pp0: A[
+        bool,
+        Arg(
+            help=(
+                "With a storage backend in --hicache-host-memory-mode cache and "
+                "pipeline parallelism, admit a request at the next scheduler "
+                "step as a storage miss once pipeline stage 0's own storage "
+                "query finds fewer hit tokens than the prefetch threshold, "
+                "instead of waiting for every stage's query. Stage 0 then runs "
+                "its storage queries on a separate thread."
+            ),
+        ),
+    ] = False
 
     hicache_storage_key_scheme: A[
         str,
