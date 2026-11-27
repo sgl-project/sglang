@@ -112,21 +112,25 @@ class StorageMeta(msgspec.Struct, frozen=True, kw_only=True):
     # A reader may map "shared_ro" storages read-only; it copies "private" ones.
     sharing: Literal["shared_ro", "private"] = "private"
     # Content digest a copying transport checks after fetch; None if not computed.
+    # It names its algorithm, for example "blake3:<hex>".
     digest: Optional[str] = None
 
 
 class SnapshotManifest(msgspec.Struct, frozen=True, kw_only=True):
     """What an owner published for one rank; each part reads only its own fields."""
 
-    # Minted by the owners' publish vote; equal on every rank of one publish.
+    # Minted by the owners' publish vote; equal on every rank of one publish. It
+    # tells two publishes of the same weights apart and names no format.
     version: str
     # LoadSpec.digest() of the rank it was published for; a reader checks it.
     spec_digest: str
     # Filled by load-diff, moved by the transport, digested by the validator.
     storages: dict[str, StorageMeta]
-    # Tensors, changed values and the expert map; only load-diff decodes it.
+    # Tensors, changed values and the expert map; only load-diff decodes it. It
+    # names its own format, which load_diff.preflight checks before any fetch.
     load_diff: bytes
     # The owner's raw load as the validator described it; only the validator reads it.
+    # It names its own format, which validator.preflight checks before any fetch.
     attestation: bytes
     # Where the bytes are; only the transport reads it.
     source: dict[str, Any]

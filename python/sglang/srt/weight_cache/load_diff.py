@@ -27,7 +27,10 @@ def export(
 
 
 def preflight(*, skeleton: nn.Module, manifest: SnapshotManifest) -> None:
-    """Check whether this manifest installs on the skeleton without moving bytes."""
+    """Check whether this manifest installs on the skeleton without moving bytes.
+
+    The install refuses a ``load_diff`` whose format it does not read.
+    """
     storages = {
         name: torch.empty(meta.nbytes, dtype=torch.uint8, device="meta")
         for name, meta in manifest.storages.items()

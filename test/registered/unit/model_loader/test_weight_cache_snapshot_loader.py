@@ -243,6 +243,7 @@ class TestSnapshotLoader(CustomTestCase):
                 validator,
                 record_construction=lambda m: ("check", id(m), m.post_processed),
                 attest=parts["attest"],
+                preflight=lambda **kwargs: None,
             ),
             mock.patch.multiple(
                 snapshot_loader,
@@ -592,6 +593,7 @@ class TestSnapshotLoader(CustomTestCase):
         failing_vote=None,
         zero_copy=False,
         peer_maps=False,
+        attestation_error=None,
     ):
         manifest = _manifest(storages={"proj": StorageMeta(nbytes=16, device="cpu")})
         self.transport = _MemoryTransport(fetch_error=fetch_error)
@@ -625,6 +627,10 @@ class TestSnapshotLoader(CustomTestCase):
                 raise install_error
             return skeleton
 
+        def check_format(*, attestation):
+            if attestation_error is not None:
+                raise attestation_error
+
         def validate(*, model, storages, attestation, constructed):
             if validate_error is not None:
                 raise validate_error
@@ -638,6 +644,7 @@ class TestSnapshotLoader(CustomTestCase):
                 validator,
                 record_construction=lambda m: ("check", m.proj.weight.is_meta),
                 validate=validate,
+                preflight=check_format,
             ),
             mock.patch.object(load_diff, "install", install),
         ):
@@ -722,6 +729,21 @@ class TestSnapshotLoader(CustomTestCase):
                     with self.assertRaisesRegex(RuntimeError, "malformed version"):
                         self._publish(source, _MemoryTransport())
                 self.assertFalse(source.commits)
+
+    def test_an_unknown_attestation_format_stops_every_rank_before_fetch(self):
+        with (
+            mock.patch.object(
+                _Source,
+                "_build_skeleton",
+                autospec=True,
+                side_effect=snapshot_loader.SnapshotLoader._build_skeleton,
+            ) as build,
+            self.assertRaisesRegex(RuntimeError, "attestation format 9"),
+        ):
+            self._read(attestation_error=ValueError("attestation format 9"))
+        build.assert_not_called()  # stopped before the skeleton was built
+        self.assertEqual(self.transport.fetches, 0)
+        self.assertEqual(len(self.vote.calls), 1)
 
     def test_reader_preflight_failure_votes_before_fetch(self):
         for failures, error in (
@@ -810,6 +832,7 @@ class TestSnapshotLoader(CustomTestCase):
                 snapshot_loader, "vote", lambda *, group, ballot: ballots.append(ballot)
             ),
             mock.patch.object(load_diff, "preflight"),
+            mock.patch.object(validator, "preflight"),
             mock.patch.object(validator, "record_construction"),
         ):
             for loader, rank, size in cases:
@@ -832,6 +855,7 @@ class TestSnapshotLoader(CustomTestCase):
         with (
             _topology(tp_rank=1),
             mock.patch.object(load_diff, "preflight"),
+            mock.patch.object(validator, "preflight"),
             mock.patch.object(validator, "record_construction"),
             mock.patch.object(snapshot_loader, "vote", vote := _vote_failing_at(1)),
         ):

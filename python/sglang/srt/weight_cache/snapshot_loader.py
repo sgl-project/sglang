@@ -308,7 +308,8 @@ class SnapshotLoader(BaseModelLoader):
         still publishing, and raise if the source cannot serve this load (every
         rank stops; none loads raw). Return only the version selected by the
         shared commit marker under ``group_tag``. This is read-only and must
-        finish within a bounded time.
+        finish within a bounded time. A source that asks another process
+        checks that process's protocol version before it accepts any handle.
         """
 
     @abstractmethod
@@ -590,6 +591,10 @@ class SnapshotLoader(BaseModelLoader):
     def _preflight(
         self, *, model_config: ModelConfig, manifest: SnapshotManifest
     ) -> None:
+        # Formats first: on this rank an unknown attestation format stops before
+        # the skeleton is built, and load_diff.preflight refuses its own before
+        # fetch; the vote then stops every rank.
+        validator.preflight(attestation=manifest.attestation)
         with _PreflightDeviceGuard():
             skeleton = self._build_skeleton(model_config)
             load_diff.preflight(skeleton=skeleton, manifest=manifest)
