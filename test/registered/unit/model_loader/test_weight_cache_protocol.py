@@ -383,6 +383,22 @@ class TestLoadSpec(CustomTestCase):
         for revision, expected in ((None, "/m"), ("v2", "/m@v2")):
             with get_context().override_server_args(model_path="/m", revision=revision):
                 self.assertEqual(path_checkpoint_id(), expected)
+        with get_context().override_server_args(
+            model_path="/m",
+            revision="v2",
+            speculative_draft_model_path="/d",
+            speculative_draft_model_revision="r1",
+        ):
+            self.assertEqual(path_checkpoint_id(role="draft"), "/d@r1")
+            self.assertEqual(path_checkpoint_id(role="target"), "/m@v2")
+        # A STANDALONE draft of the target's own checkpoint names no path.
+        with get_context().override_server_args(
+            model_path="/m",
+            revision="v2",
+            speculative_draft_model_path=None,
+            speculative_draft_model_revision=None,
+        ):
+            self.assertEqual(path_checkpoint_id(role="draft"), "/m@v2")
 
     def test_a_draft_is_another_load_than_its_target(self):
         # One checkpoint and one config, as for a standalone draft of the

@@ -364,6 +364,18 @@ class SnapshotLoader(BaseModelLoader):
     A snapshot is installed without post-processing. After a miss, load_model
     uses the configured fallback loader. An owner records construction when
     loading from a supported checkpoint format. One object serves one load.
+
+    An engine with a draft model makes two loads, each with its own object, spec
+    (LoadSpec.role) and snapshot: the target first (pre_load_check, load_model,
+    and on an owner export_snapshot and publish_snapshot), then the draft. Each
+    validates against its own raw load, before any wiring, and publishes on its
+    own. After the draft's load the worker wires what the draft borrows as it
+    does after a raw load, before graph capture: a STANDALONE draft borrows
+    nothing, an EAGLE draft may take the target's LM head and a token map.
+    Wiring is never published, and a wiring failure must stop the whole
+    startup, not only the draft's ranks. Drafts stay on raw loads for now: the
+    launcher refuses the weight cache with speculative decoding, and LoadSpec
+    records the target's MoE backends, not the draft's.
     """
 
     def __init__(

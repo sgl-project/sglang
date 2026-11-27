@@ -6,7 +6,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Literal, Optional
 
 from sglang.srt.distributed.utils import get_pp_layer_partition
 from sglang.srt.layers import dp_attention
@@ -18,7 +18,7 @@ from sglang.srt.layers.quantization.fp8_utils import get_fp8_gemm_runner_backend
 from sglang.srt.layers.quantization.unquant import get_bf16_gemm_backend
 from sglang.srt.model_loader.loader import PreshardedModelLoader
 from sglang.srt.model_loader.utils import get_model_architecture
-from sglang.srt.runtime_context import get_exec, get_model, get_parallel
+from sglang.srt.runtime_context import get_exec, get_model, get_parallel, get_spec
 
 from .protocol import compute_env_stamp, hash_quant_config, resolve_cache_quantization
 from .schema import LoadSpec
@@ -44,12 +44,17 @@ def _hf_config_hash(hf_config: PretrainedConfig) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
-def path_checkpoint_id() -> str:
+def path_checkpoint_id(*, role: Literal["target", "draft"] = "target") -> str:
     """The cache daemon's checkpoint ID: the requested model path and revision.
 
-    ModelConfig may swap in a base model (Kev adapters), so read the request.
+    ModelConfig may swap in a base model (Kev adapters), so read the request. A
+    draft reads its own path and revision, each falling back to the target's, as
+    ModelConfig.from_server_args does for the draft worker.
     """
     path, revision = get_model().model_path, get_model().revision
+    if role == "draft":
+        path = get_spec().speculative_draft_model_path or path
+        revision = get_spec().speculative_draft_model_revision or revision
     if os.path.isdir(path):
         path = os.path.realpath(path)  # one directory, however it is named
     return f"{path}@{revision}" if revision else path
