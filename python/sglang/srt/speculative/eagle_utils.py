@@ -4,7 +4,7 @@ import copy
 import logging
 import math
 from contextlib import contextmanager
-from functools import partial
+from functools import cache, partial
 from importlib import import_module
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Callable, List, Optional, Tuple
@@ -21,6 +21,7 @@ from sglang.kernels.ops.speculative.spec_tree import (
 from sglang.kernels.ops.speculative.verify_sampling import (
     chain_speculative_sampling_triton,
     tree_speculative_sampling_target_only,
+    tree_speculative_sampling_target_only_multi_cta,
 )
 from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.dsv4.dsv4_common_hooks import (
@@ -30,6 +31,7 @@ from sglang.srt.layers.sampling_renorm import (
     min_p_renorm_prob,
     top_k_renorm_prob,
     top_p_renorm_prob,
+    top_p_renorm_prob_multi_cta,
 )
 from sglang.srt.mem_cache.allocation import alloc_for_spec_decode
 from sglang.srt.mem_cache.allocation_sizing import spec_decode_alloc_lens
@@ -51,6 +53,7 @@ from sglang.srt.utils import (
 )
 from sglang.srt.utils.async_probe import maybe_detect_nan, maybe_detect_oob
 from sglang.srt.utils.device import is_pin_memory_available
+from sglang.srt.utils.log_utils import log_info_on_rank0
 
 if TYPE_CHECKING:
     from sglang.srt.constrained.base_grammar_backend import GrammarMask
@@ -69,6 +72,7 @@ _is_xpu = is_xpu()
 _is_cpu = is_cpu()
 _COMPACT_VERIFY_SAMPLING = envs.SGLANG_OPT_SPEC_COMPACT_VERIFY_SAMPLING.get()
 _PACKED_VERIFY_BCAST = envs.SGLANG_OPT_SPEC_PACKED_VERIFY_BCAST.get()
+_MULTI_CTA_SAMPLING = _is_cuda and envs.SGLANG_OPT_SPEC_MULTI_CTA_SAMPLING.get()
 
 # The binding defaults probe this explicit capability once instead of relying on
 # exception handling in the hot path.  Runtime itself remains independent of the
@@ -688,6 +692,15 @@ def _can_use_sparse_uno_tree_target_sampling(
     )
 
 
+@cache
+def _log_multi_cta_tree_sampling_engaged() -> None:
+    log_info_on_rank0(
+        logger,
+        "SGLANG_OPT_SPEC_MULTI_CTA_SAMPLING: sampled verify runs the multi-CTA tree "
+        "final sample (tree_speculative_sampling_target_only_multi_cta).",
+    )
+
+
 def _apply_joint_top_k_top_p(
     probs: torch.Tensor,
     sampling_info: SamplingBatchInfo,
@@ -1164,6 +1177,9 @@ def _tree_accept(
             sampling_fn = chain_speculative_sampling_triton
             if get_spec().speculative_use_block_verification:
                 sampling_fn = partial(sampling_fn, block_verification=True)
+        elif _MULTI_CTA_SAMPLING:
+            _log_multi_cta_tree_sampling_engaged()
+            sampling_fn = tree_speculative_sampling_target_only_multi_cta
         else:
             sampling_fn = tree_speculative_sampling_target_only
 
@@ -1178,7 +1194,7 @@ def _tree_accept(
             sampling_info,
             verify_input.draft_token_num,
             top_k_renorm_prob,
-            top_p_renorm_prob,
+            (top_p_renorm_prob_multi_cta if _MULTI_CTA_SAMPLING else top_p_renorm_prob),
         )
         if sampling_info.need_min_p_sampling:
             target_probs = min_p_renorm_prob(

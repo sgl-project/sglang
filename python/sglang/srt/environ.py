@@ -1889,6 +1889,9 @@ class Envs:
     # Target verify graphs also capture batch sizes whose bs * draft tokens is not a
     # multiple of the attention-TP alignment, padding the token rows up to one.
     SGLANG_OPT_SPEC_PAD_VERIFY_GRAPH_ROWS = EnvBool(False)
+    # CUDA sampled verify: the deterministic AIR top-p apply step and the tree final sample
+    # run over many CTAs per row instead of one, bit-identical to the one-CTA kernels.
+    SGLANG_OPT_SPEC_MULTI_CTA_SAMPLING = EnvBool(False)
     # The scheduler's per-pass TP syncs (request broadcast size, HiCache ready counts)
     # through a shared-memory table when the group shares a host (shm_tag_exchange.py).
     SGLANG_OPT_SCHEDULER_SHM_SYNC = EnvBool(

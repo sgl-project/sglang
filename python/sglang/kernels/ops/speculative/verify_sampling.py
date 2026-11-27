@@ -24,6 +24,7 @@ else:
     if is_cuda():
         from sglang.kernels.ops.speculative.sampling import (
             tree_speculative_sampling_target_only,
+            tree_speculative_sampling_target_only_multi_cta,
         )
     elif is_hip() and is_gfx95_supported():
         # Triton port of the CUDA kernel above, same operands and results.
@@ -42,4 +43,11 @@ else:
     else:
         tree_speculative_sampling_target_only = None
 
-__all__ = ["chain_speculative_sampling_triton", "tree_speculative_sampling_target_only"]
+if not is_cuda():
+    tree_speculative_sampling_target_only_multi_cta = None
+
+__all__ = [
+    "chain_speculative_sampling_triton",
+    "tree_speculative_sampling_target_only",
+    "tree_speculative_sampling_target_only_multi_cta",
+]

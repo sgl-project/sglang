@@ -19,13 +19,18 @@ contract (a name is ``None`` where the platform has no kernel).
 
 from __future__ import annotations
 
+import functools
 import inspect
+import logging
 from typing import Optional, Union
 
 import torch
 
 from sglang.kernels.ops.sampling import renorm as _platform
 from sglang.srt.runtime_context import get_exec, get_parallel
+from sglang.srt.utils.log_utils import log_info_on_rank0
+
+logger = logging.getLogger(__name__)
 
 try:
     import flashinfer.sampling as _flashinfer_sampling
@@ -81,6 +86,41 @@ def _top_p_renorm_prob(
     return _platform.top_p_renorm_prob(probs, top_p)
 
 
+# FlashInfer's air_top_p::NUM_BUCKETS; top_p_renorm_probs runs AIR top-p only on
+# rows at least this long.
+_AIR_TOP_P_MIN_VOCAB = 2048
+
+
+@functools.cache
+def _log_multi_cta_top_p_engaged() -> None:
+    log_info_on_rank0(
+        logger,
+        "SGLANG_OPT_SPEC_MULTI_CTA_SAMPLING: deterministic AIR top-p renorm runs its "
+        "apply step on many CTAs per row (air_top_p_renorm_multi_cta).",
+    )
+
+
+def top_p_renorm_prob_multi_cta(
+    probs: torch.Tensor,
+    top_p: Union[torch.Tensor, float],
+    deterministic: Optional[bool] = None,
+) -> torch.Tensor:
+    """``top_p_renorm_prob``, bit for bit. Where it would run FlashInfer's deterministic
+    AIR top-p, the apply step runs on many CTAs per row instead of one."""
+    if deterministic is None:
+        deterministic = renorm_deterministic()
+    if (
+        deterministic
+        and _FI_TOP_P_DETERMINISTIC
+        and probs.is_cuda
+        and probs.dtype == torch.float32
+        and probs.shape[-1] >= _AIR_TOP_P_MIN_VOCAB
+    ):
+        _log_multi_cta_top_p_engaged()
+        return _platform.air_top_p_renorm_multi_cta(probs, top_p, deterministic=True)
+    return _top_p_renorm_prob(probs, top_p, deterministic)
+
+
 def _top_k_renorm_prob(
     probs: torch.Tensor,
     top_k: Union[torch.Tensor, int],
@@ -114,4 +154,5 @@ __all__ = [
     "renorm_deterministic",
     "top_k_renorm_prob",
     "top_p_renorm_prob",
+    "top_p_renorm_prob_multi_cta",
 ]

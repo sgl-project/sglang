@@ -75,6 +75,14 @@ register_kernel(
 )
 register_kernel(
     KernelSpec(
+        op="sampling.air_top_p_renorm_multi_cta",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.sampling.top_p_renorm_multi_cta:air_top_p_renorm_multi_cta",
+        capabilities=CUDA_ONLY,
+    )
+)
+register_kernel(
+    KernelSpec(
         op="sampling.accumulate_penalty_counts",
         backend=KernelBackend.JIT,
         target="sglang.kernels.ops.sampling.penalty_counts:accumulate_penalty_counts",

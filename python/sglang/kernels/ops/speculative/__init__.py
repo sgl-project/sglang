@@ -75,6 +75,15 @@ register_kernel(
 
 register_kernel(
     KernelSpec(
+        op="speculative.tree_speculative_sampling_target_only_multi_cta",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.speculative.sampling:tree_speculative_sampling_target_only_multi_cta",
+        capabilities=CUDA_ONLY,
+    )
+)
+
+register_kernel(
+    KernelSpec(
         op="speculative.div_argmax",
         backend=KernelBackend.TRITON,
         target="sglang.kernels.ops.speculative.row_argmax:div_argmax",
