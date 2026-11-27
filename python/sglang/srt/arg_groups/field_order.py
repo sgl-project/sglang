@@ -613,5 +613,6 @@ POSITIONAL_FIELD_ORDER = (
     "mm_preprocessing_device",
     "_allow_legacy_dspine",
     "enable_hicache_write_back_device_anchor_lookup",
+    "enable_hicache_exclusive_l3",
 )
 # fmt: on

@@ -2372,6 +2372,12 @@ Combining `--enable-response-store` with `--disaggregation-mode=prefill` or `dec
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>bool flag (set to enable)</td>
     </tr>
         <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--enable-hicache-exclusive-l3`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>With <code>--hicache-write-policy write_back</code> and a storage backend in <code>--hicache-host-memory-mode cache</code>, write a page to storage when it is about to leave the host tier instead of when it enters it, so storage holds what the host evicted and its capacity adds to the host's. Once host use passes 90% of the host pool, the oldest host-only pages are written in the background; host eviction frees written pages and drops unwritten ones, counted in <code>sglang:hicache_dropped_tokens_total</code> with reason <code>exclusive_l3_unstored</code>. Pair it with <code>--enable-hicache-write-back-device-anchor-lookup</code> so a prefix still on the device can reach its continuation in storage.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`False`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>bool flag (set to enable)</td>
+    </tr>
+        <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--hicache-storage-backend-extra-config`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>A dictionary in JSON string format, or a string starting with a `@` followed by a config file in JSON/YAML/TOML format, containing extra configuration for the storage backend.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`None`</td>
