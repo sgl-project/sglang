@@ -109,6 +109,118 @@ def test_pack_matches_eager_norm_rope_then_pack(
         )
 
 
+@pytest.mark.parametrize("rows,heads,world", [(2160, 30, 8), (5, 3, 2)])
+def test_pack_reads_cos_then_sin_table(rows, heads, world):
+    torch.manual_seed(0)
+    segments = [_projection_segment(rows, heads, "randn")]
+    padded = heads + (-heads % world)
+    angle = torch.rand(rows, 64, device="cuda") * 6.28
+    interleaved = torch.view_as_real(
+        torch.polar(torch.ones_like(angle), angle)
+    ).contiguous()
+    halves = torch.cat([interleaved[..., 0], interleaved[..., 1]], dim=-1)
+    assert can_use_pack_qkv_norm_rope(segments, halves, world, padded)
+    expected = pack_qkv_norm_rope_destination_major(
+        segments, interleaved, 1e-6, world, padded_heads=padded
+    )
+    actual = pack_qkv_norm_rope_destination_major(
+        segments, halves, 1e-6, world, padded_heads=padded
+    )
+    # The two table layouts compile to different contractions of the rotation,
+    # so Q/K may differ by a rounding step.
+    assert torch.equal(actual[..., 256:], expected[..., 256:])
+    torch.testing.assert_close(
+        actual[..., :256], expected[..., :256], atol=1.6e-2, rtol=1e-1
+    )
+
+
+@pytest.mark.parametrize("rows,heads,world", [(2048, 30, 8), (6, 3, 2)])
+def test_pack_unrounded_norm_matches_fused_qknorm_rope(rows, heads, world):
+    from sglang.kernels.ops.diffusion.rope.qknorm_rope_jit import (
+        fused_inplace_qknorm_rope,
+    )
+
+    torch.manual_seed(0)
+    q, k, v, q_weight, k_weight = _projection_segment(rows, heads, "randn")
+    q_weight, k_weight = q_weight * 8, k_weight * 8
+    padded = heads + (-heads % world)
+    angle = torch.rand(rows, 64, device="cuda") * 6.28
+    cos_sin = torch.cat([angle.cos(), angle.sin()], dim=-1)
+    eps = 1e-5
+
+    actual = pack_qkv_norm_rope_destination_major(
+        [(q, k, v, q_weight, k_weight)],
+        cos_sin,
+        eps,
+        world,
+        padded_heads=padded,
+        round_norm_before_rope=False,
+    )
+
+    ref_q, ref_k = q.contiguous(), k.contiguous()
+    fused_inplace_qknorm_rope(
+        ref_q,
+        ref_k,
+        q_weight,
+        k_weight,
+        cos_sin,
+        torch.arange(rows, device="cuda"),
+        is_neox=False,
+        eps=eps,
+    )
+
+    def pad(x):
+        return torch.cat([x, x.new_zeros(rows, padded - heads, 128)], dim=1)
+
+    expected = pack_qkv_destination_major(
+        pad(ref_q), pad(ref_k), pad(v.contiguous()), world
+    )
+    assert torch.equal(actual[..., 256:], expected[..., 256:])
+    # Same rounding points; only the reduction order and rsqrt differ, so
+    # few elements move, by one rounding step.
+    diff = (actual[..., :256].float() - expected[..., :256].float()).abs()
+    assert (diff > 0).float().mean() < 0.02
+    torch.testing.assert_close(
+        actual[..., :256], expected[..., :256], atol=0.25, rtol=1e-2
+    )
+
+
+@pytest.mark.parametrize("rows,heads,world", [(1080, 30, 8), (5, 3, 2)])
+def test_pack_pads_heads_with_zeros(rows, heads, world):
+    torch.manual_seed(0)
+    q, k, v, q_weight, k_weight = _projection_segment(rows, heads, "randn")
+    padded = heads + (-heads % world)
+    angle = torch.rand(rows, 64, device="cuda") * 6.28
+    rope = torch.polar(torch.ones_like(angle), angle)
+    rope_real = torch.view_as_real(rope).contiguous()
+    eps = 1e-6
+    segments = [(q, k, v, q_weight, k_weight)]
+    assert not can_use_pack_qkv_norm_rope(segments, rope_real, world)
+    assert can_use_pack_qkv_norm_rope(segments, rope_real, world, padded)
+
+    actual = pack_qkv_norm_rope_destination_major(
+        segments, rope_real, eps, world, padded_heads=padded
+    )
+
+    def pad(x):
+        return torch.cat([x, x.new_zeros(rows, padded - heads, 128)], dim=1)
+
+    expected = pack_qkv_destination_major(
+        pad(_eager_heads(q.contiguous(), q_weight, rope, eps)),
+        pad(_eager_heads(k.contiguous(), k_weight, rope, eps)),
+        pad(v.contiguous()),
+        world,
+    )
+    assert torch.equal(actual[..., 256:], expected[..., 256:])
+    torch.testing.assert_close(
+        actual[..., :256], expected[..., :256], atol=3e-2, rtol=2e-2
+    )
+    # The padding heads are the last local heads of the last rank.
+    local = padded // world
+    pad_slots = actual[-1, :, local - (padded - heads) :]
+    assert torch.count_nonzero(pad_slots) == 0
+
+
 def test_pack_rejects_unsupported_inputs():
     torch.manual_seed(0)
     q, k, v, q_weight, k_weight = _projection_segment(6, 8, "randn")
@@ -127,6 +239,8 @@ def test_pack_rejects_unsupported_inputs():
     assert not can_use_pack_qkv_norm_rope(
         [(q.float(), k, v, q_weight, k_weight)], rope, 4
     )
+    # padding cannot drop heads
+    assert not can_use_pack_qkv_norm_rope([(q, k, v, q_weight, k_weight)], rope, 2, 6)
 
 
 if __name__ == "__main__":
