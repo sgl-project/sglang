@@ -69,7 +69,13 @@ from sglang.srt.model_executor.forward_batch_info import (
     enable_num_token_non_padded,
 )
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
-from sglang.srt.runtime_context import get_disagg, get_exec, get_parallel, get_spec
+from sglang.srt.runtime_context import (
+    get_disagg,
+    get_exec,
+    get_parallel,
+    get_schedule,
+    get_spec,
+)
 from sglang.srt.sampling.sampling_batch_info import adjusts_logits
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
 from sglang.srt.speculative.dflash_utils import apply_dflash_simulated_acceptance
@@ -120,6 +126,7 @@ SGLANG_READS = {
     "srt/model_executor/model_runner.py": (
         "capture_head_hooks",
         "decode_cuda_graph_runner",
+        "token_to_kv_pool_allocator",
     ),
     "srt/model_executor/runner/decode_cuda_graph_runner.py": (
         "can_run_graph",
@@ -129,10 +136,13 @@ SGLANG_READS = {
         "get_disagg",
         "get_exec",
         "get_parallel",
+        "get_schedule",
         "get_spec",
-        "tp_group",  # the start-up pre-warm's rank sync (_ranks_in_step)
     ),
+    # the start-up pre-warm: its rank sync (_ranks_in_step) and the tree page (_tree_page)
+    "srt/arg_groups/fields/parallel.py": ("tp_group", "dcp_enabled"),
     "srt/distributed/parallel_state.py": ("world_size", "device_group"),
+    "srt/mem_cache/allocator/base.py": ("page_size",),
     "srt/arg_groups/fields/disagg.py": ("disaggregation_mode",),
     "srt/mem_cache/memory_pool.py": ("req_generation",),
     "srt/speculative/domino_corrector.py": (
@@ -1588,11 +1598,22 @@ class K31DFlashRuntime:
         kda = self._recurrent_commit and self._kda_on_megakernel
         if kda:
             _require(
-                self._kda.prewarm(bs), "the KDA commit declined its start-up launch"
+                self._kda.prewarm(bs, tree_page=self._tree_page()),
+                "the KDA commit declined its start-up launch",
             )
         if split and not early:
             self._store_split_aux(block, block.verify_out_cache_loc, commit_lens)
         return {"split_aux": split, "kda": kda}
+
+    def _tree_page(self) -> int:
+        """The page the radix tree allocates on, which keys the KDA commit's track
+        interval (a round passes ``batch.tree_cache.page_size``): under DCP the KV
+        allocator's widened page, else the server's (SGLang's kv_cache_builder pages
+        the tree so; the tree is built after the pre-warm)."""
+        if get_parallel().dcp_enabled:
+            runner = self._target_worker.model_runner
+            return int(runner.token_to_kv_pool_allocator.page_size)
+        return int(get_schedule().page_size)
 
     def _prewarm_logits(self, rows: int) -> torch.Tensor:
         """Zero verify logits as the verify hands them to the accept: this rank's

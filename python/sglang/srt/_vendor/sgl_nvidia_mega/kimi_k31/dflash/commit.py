@@ -14,7 +14,7 @@ from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
     HybridLinearAttnBackend,
 )
 from sglang.srt.layers.attention.linear.utils import pp_spec_stable_rows_enabled
-from sglang.srt.runtime_context import get_schedule, mamba_track_grid
+from sglang.srt.runtime_context import mamba_track_grid
 
 if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import ScheduleBatch
@@ -44,8 +44,7 @@ SGLANG_READS = {
         "replayssm_beta",
     ),
     "srt/layers/attention/mamba/mamba2_metadata.py": ("working", "track"),
-    "srt/runtime_context.py": ("mamba_track_grid", "get_schedule"),
-    "srt/arg_groups/fields/*.py": ("page_size",),
+    "srt/runtime_context.py": ("mamba_track_grid",),
     "srt/managers/schedule_batch.py": (
         "ScheduleBatch",
         "mamba_track_indices",
@@ -100,11 +99,12 @@ class KdaCommit:
         self._kda_confirmed = used
         return used
 
-    def prewarm(self, bs: int) -> bool:
+    def prewarm(self, bs: int, *, tree_page: int) -> bool:
         """At start-up: the commit kernel's compile and one launch for ``bs`` requests
         that writes nothing (every slot padded, -1, and every commit length 0), so the
-        first round of a request does not compile it. False where the megakernel does
-        not commit here."""
+        first round of a request does not compile it. ``tree_page`` is the page the
+        rounds' radix tree allocates on (it keys the compile through the track
+        interval). False where the megakernel does not commit here."""
         if self._megakernel_kda is None:
             return False
         state = self._kda_state()
@@ -115,8 +115,7 @@ class KdaCommit:
             **self._kda_state_tensors(state[1]),
             slots=padded,
             track_slots=padded,
-            # The round's tree cache pages at the server's page size.
-            track_interval=mamba_track_grid(get_schedule().page_size),
+            track_interval=mamba_track_grid(tree_page),
             commit_lens=torch.zeros(bs, dtype=torch.int32, device=self.device),
             prefix_lens=torch.zeros(bs, dtype=torch.int64, device=self.device),
         )
