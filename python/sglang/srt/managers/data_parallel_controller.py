@@ -338,14 +338,20 @@ class DataParallelController:
             try:
                 msg = sock_recv(self.recv_from_decode_ranks, flags=zmq.NOBLOCK)
             except zmq.ZMQError:
-                return
+                break
             assert isinstance(msg, DecodePlacementReq), type(msg)
             self.refresh_load_budget()
-            actions = self.late_placement.on_placement_msg(
-                msg, self._routable_workers()
+            self._send_placements(
+                self.late_placement.on_placement_msg(msg, self._routable_workers())
             )
-            for action in actions:
-                self._send_to_worker(action.rank, action.obj)
+        if self.late_placement.has_held():
+            # Held requests wait for a rank below its cap; fresh snapshots free slots.
+            self.refresh_load_budget()
+            self._send_placements(self.late_placement.drain(self._routable_workers()))
+
+    def _send_placements(self, actions) -> None:
+        for action in actions:
+            self._send_to_worker(action.rank, action.obj)
 
     def send_to_all_workers(self, obj):
         for i, worker in enumerate(self.workers):
