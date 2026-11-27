@@ -354,10 +354,99 @@ class TestAllocationIntegration(CustomTestCase):
 
     def hand_back(self, receiver, room):
         """What a decode rank does at readiness under late DP placement."""
-        self.decode.handed_back_rooms = HandedBackRooms()
-        self.decode.handed_back_rooms.add(room=room, rid=f"rid-{room}")
+        mgr = receiver.kv_mgr
+        if mgr.handed_back_rooms is None:
+            mgr.handed_back_rooms = HandedBackRooms()
+        mgr.handed_back_rooms.add(room=room, rid=f"rid-{room}")
         receiver.abort_notified = True
         receiver.clear()
+
+    def decode_group(self, first_port, size=4):
+        """The decode managers of one DP group of attention TP `size`."""
+        group = [self.manager("decode", first_port + i) for i in range(size)]
+        for mgr in group:
+            self.endpoints[("decode", mgr.rank_port)] = mgr
+        return group
+
+    def ready_group(self, room, group):
+        sender = self.sender(room)
+        home = [self.receiver(room, decode=mgr, replicas=len(group)) for mgr in group]
+        self.flush()
+        sender.signal_decode_readiness()
+        self.flush()
+        for receiver in home:
+            self.assertEqual(receiver.poll(), KVPoll.WaitingForInput)
+        return sender, home
+
+    def test_late_placement_moves_an_attention_tp_group(self):
+        """MID: every attention-TP rank of the home group registered the room. All four
+        hand it back without an ABORT (one would make prefill cancel the room), all four
+        ranks of the placed group skip BOOTSTRAP (a fifth endpoint would be rejected),
+        and the transfer's Success reaches the placed group."""
+        home_group, placed_group = self.decode_group(10), self.decode_group(20)
+        _, home = self.ready_group(1, home_group)
+        for receiver in home:
+            self.hand_back(receiver, 1)
+        self.assertEqual(list(self.wire), [])
+        placed = [
+            self.receiver(1, decode=mgr, replicas=4, skip_bootstrap=True)
+            for mgr in placed_group
+        ]
+        self.assertEqual(list(self.wire), [])
+        self.assertFalse(self.prefill.deferred_bootstrap.rooms[1].failed)
+        self.prefill.transfer_infos[1] = {
+            f"s{mgr.rank_port}": SimpleNamespace(
+                is_dummy=False, endpoint=mgr.local_ip, dst_port=mgr.rank_port
+            )
+            for mgr in placed_group
+        }
+        self.prefill.conclude_transfer(bootstrap_room=1, status=KVPoll.Success)
+        self.flush()
+        self.assertEqual([r.poll() for r in placed], [KVPoll.Success] * 4)
+
+    def test_failure_after_group_hand_back_reaches_the_right_ranks(self):
+        """Before the placed group's destinations land, a bootstrap failure is only
+        sent to the home group's registered endpoints, whose tombstones keep it for the
+        controller (the forward is the placed group's only notice); after they land, a
+        transfer failure reaches the placed group itself."""
+        for destinations_landed in (False, True):
+            with self.subTest(destinations_landed=destinations_landed):
+                room = 2 if destinations_landed else 1
+                base = 30 if destinations_landed else 10
+                home_group = self.decode_group(base)
+                placed_group = self.decode_group(base + 10)
+                _, home = self.ready_group(room, home_group)
+                for receiver in home:
+                    self.hand_back(receiver, room)
+                placed = [
+                    self.receiver(room, decode=mgr, replicas=4, skip_bootstrap=True)
+                    for mgr in placed_group
+                ]
+                if destinations_landed:
+                    self.prefill.transfer_infos[room] = {
+                        f"s{mgr.rank_port}": SimpleNamespace(
+                            is_dummy=False,
+                            endpoint=mgr.local_ip,
+                            dst_port=mgr.rank_port,
+                        )
+                        for mgr in placed_group
+                    }
+                    self.prefill.conclude_failure(
+                        bootstrap_room=room, failure_reason="transfer broke"
+                    )
+                else:
+                    self.prefill.update_status(room, KVPoll.Failed)
+                self.flush()
+                if destinations_landed:
+                    self.assertEqual([r.poll() for r in placed], [KVPoll.Failed] * 4)
+                else:
+                    kept = [m.handed_back_rooms.take_failures() for m in home_group]
+                    self.assertEqual(
+                        kept, [[(room, f"rid-{room}", "Prefill bootstrap failed")]] * 4
+                    )
+                    self.assertEqual(
+                        [r.poll() for r in placed], [KVPoll.WaitingForInput] * 4
+                    )
 
     def test_late_placement_moves_the_room_without_a_second_bootstrap(self):
         """A room handed back at readiness and placed on another decode rank (or
@@ -414,7 +503,7 @@ class TestAllocationIntegration(CustomTestCase):
             self.prefill.update_status(1, KVPoll.WaitingForInput)
             self.assertEqual(
                 sender.decode_handshake(),
-                DecodeHandshake(endpoint=DECODE, seconds=0.5, registered_at=0.0),
+                DecodeHandshake(endpoints=(DECODE,), seconds=0.5, registered_at=0.0),
             )
 
     def test_bootstrap_failure_after_hand_back_is_kept_for_forwarding(self):
