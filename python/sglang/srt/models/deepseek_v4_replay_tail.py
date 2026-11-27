@@ -464,12 +464,16 @@ class DecoderReplayTail:
         self._last_run_replayed = False
         # CP graphs are startup-only; non-CP capture still needs rank agreement.
         may_capture = self._startup_capture or (not cp_tail and may_capture)
-        if cp_tail and not may_capture and not self.runner.can_replay(
-            key=key,
-            live=live,
-            forward_batch=forward_batch,
-            bucket_from=None if dp_rows is None else max(dp_rows),
-            global_num_rows=global_num_rows,
+        if (
+            cp_tail
+            and not may_capture
+            and not self.runner.can_replay(
+                key=key,
+                live=live,
+                forward_batch=forward_batch,
+                bucket_from=None if dp_rows is None else max(dp_rows),
+                global_num_rows=global_num_rows,
+            )
         ):
             return self._run_layers_eagerly(
                 state=state,
@@ -1080,6 +1084,12 @@ def _cp_tail_layers_in_prefill_graph(
         backend.exit_late_layer_tail(saved, forward_batch)
 
 
-bcg_cp_tail_layers_in_prefill_graph = eager_on_graph(True)(
-    _cp_tail_layers_in_prefill_graph
+def _cp_tail_layers_on_capture(*args, **kwargs) -> None:
+    # Capture records the bridge without running its exit/finally cleanup.
+    # Later decode and verify captures must not inherit the compressor skip.
+    get_attn_backend().tail_source_kv_layer_id = None
+
+
+bcg_cp_tail_layers_in_prefill_graph = eager_on_graph(
+    _cp_tail_layers_in_prefill_graph, on_capture=_cp_tail_layers_on_capture
 )
