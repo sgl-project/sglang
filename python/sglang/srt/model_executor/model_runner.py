@@ -99,6 +99,7 @@ from sglang.srt.layers.cp.utils import (
 from sglang.srt.layers.dp_attention import get_dp_tp_group, require_gathered_buffer
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.layers.moe.mega_moe import allocate_mega_moe_buffers
+from sglang.srt.layers.moe.utils import get_moe_a2a_backend
 from sglang.srt.layers.offloader import (
     create_offloader,
     get_offloader,
@@ -511,6 +512,19 @@ class ModelRunner:
 
         # Init mindspore running environment when model impl is "mindspore"
         self.init_mindspore_runner()
+
+        # [ARIA] DeepGEMM #525 MegaMoE fences: re-root DeepGEMM's JIT on a fenced include tree before
+        # its first kernel compile in this process (MegaMoE a2a backend only).
+        if (
+            deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM
+            and envs.SGLANG_DG_MEGAMOE_525_FENCES.get()
+            and get_moe_a2a_backend().is_megamoe()
+        ):
+            from sglang.srt.layers.moe.deep_gemm_megamoe_fences import (
+                enable_megamoe_525_fences,
+            )
+
+            enable_megamoe_525_fences()
 
         # Update deep gemm configure
         if deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM:

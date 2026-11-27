@@ -1713,6 +1713,10 @@ class Envs:
     SGLANG_OPT_DEEPGEMM_MEGA_MOE_RESERVED_SMS = EnvInt(2)
     SGLANG_OPT_DEEPGEMM_MEGA_GATE = EnvBool(False)
     SGLANG_OPT_DEEPGEMM_MEGA_MOE_LOCALIZE = EnvBool(False)
+    # [ARIA] With --moe-a2a-backend megamoe, re-root DeepGEMM's JIT on a private include tree that
+    # carries DeepGEMM #525's acquire -> TMA fences (sgl-deep-gemm 0.2.9 lacks them); see
+    # layers/moe/deep_gemm_megamoe_fences.py. Set 0 to compile the installed headers unchanged.
+    SGLANG_DG_MEGAMOE_525_FENCES = EnvBool(True)
 
     # ===================================================================
     # Top-k kernels
