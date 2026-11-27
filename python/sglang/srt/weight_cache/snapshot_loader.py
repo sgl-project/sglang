@@ -544,7 +544,9 @@ class SnapshotLoader(BaseModelLoader):
                     "Only a model that this owner loaded directly from a checkpoint can publish"
                 )
             diff_record, check_record = constructed[1]
-            storages, payload = load_diff.export(model=model, constructed=diff_record)
+            storages, payload = load_diff.export(
+                model=model, constructed=diff_record, spec=self._prepared_spec
+            )
             attestation = validator.attest(
                 model=model, storages=storages, constructed=check_record
             )

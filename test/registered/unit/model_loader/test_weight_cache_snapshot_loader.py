@@ -233,7 +233,7 @@ class TestSnapshotLoader(CustomTestCase):
     @contextlib.contextmanager
     def _owner_parts(self, **fakes):
         parts = {
-            "export": lambda *, model, constructed: (
+            "export": lambda *, model, constructed, spec: (
                 {"proj": model.proj.weight.data.view(torch.uint8)},
                 b"tables",
             ),
@@ -429,7 +429,7 @@ class TestSnapshotLoader(CustomTestCase):
         source._announce = watched_announce
 
         # This rank publishes a private buffer only; its peer shares a storage.
-        def private(*, model, constructed):
+        def private(*, model, constructed, spec):
             return {"buf": torch.zeros(4, dtype=torch.uint8)}, b"tables"
 
         peer = msgspec.msgpack.encode((1, True, bytes(32), b""))
@@ -498,14 +498,14 @@ class TestSnapshotLoader(CustomTestCase):
                 self.assertIsNone(_pre_load(loader, _model_config(), group=group))
 
     def test_owner_failure_on_any_rank_leaves_nothing_findable(self):
-        def export(*, model, constructed):
+        def export(*, model, constructed, spec):
             raise ValueError("unsupported tensor")
 
         cases = {
             "own export fails": (dict(export=export), "unsupported tensor", 1),
             # After D1 and E1: sorting the storages into shared and private.
             "own export cannot be classified": (
-                dict(export=lambda *, model, constructed: ({"proj": None}, b"")),
+                dict(export=lambda *, model, constructed, spec: ({"proj": None}, b"")),
                 "untyped_storage",
                 1,
             ),
@@ -913,7 +913,7 @@ class TestSnapshotLoader(CustomTestCase):
         self.assertIn("checkpoint", vote.calls[0].error)
 
     def test_only_parameter_storages_are_shared(self):
-        def export(*, model, constructed):
+        def export(*, model, constructed, spec):
             weight = model.proj.weight.data.view(torch.uint8)
             return {
                 "proj": weight,

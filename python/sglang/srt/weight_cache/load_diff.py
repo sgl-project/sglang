@@ -11,7 +11,7 @@ from typing import Any
 import torch
 from torch import nn
 
-from sglang.srt.weight_cache.schema import SnapshotManifest
+from sglang.srt.weight_cache.schema import LoadSpec, SnapshotManifest
 
 
 def record_construction(model: nn.Module) -> Any:
@@ -20,9 +20,12 @@ def record_construction(model: nn.Module) -> Any:
 
 
 def export(
-    *, model: nn.Module, constructed: Any
+    *, model: nn.Module, constructed: Any, spec: LoadSpec
 ) -> tuple[dict[str, torch.Tensor], bytes]:
     """Owner: every storage the loaded model holds, and the manifest's ``load_diff``.
+
+    ``spec`` is the load being published. Its role decides what this export may
+    carry: a draft's load_diff never describes the target's expert map.
 
     A process-local field (schema.process_local_fields) contributes no storage:
     for each such tensor, its dtype, shape, device kind and every place that
