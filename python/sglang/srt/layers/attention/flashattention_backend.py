@@ -252,6 +252,10 @@ class FlashAttentionBackend(AttentionBackend):
         # The worker fetches the tree-mask scratch from the target backend
         # only; draft-side instances must not allocate it.
         self.is_draft_runner = model_runner.is_draft_worker
+        spec_alg = getattr(model_runner, "spec_algorithm", None)
+        self._draft_runs_target_verify = bool(
+            spec_alg is not None and (spec_alg.is_dflash() or spec_alg.is_dspark())
+        )
 
         self.use_sliding_window_kv_pool = self.kv_layers.routes_to(
             IdSpaceKind.SLIDING_WINDOW
@@ -2837,15 +2841,31 @@ class FlashAttentionBackend(AttentionBackend):
             return o, decode_lse
         return o
 
-    def init_cuda_graph_state(self, max_bs: int, max_num_tokens: int):
+    def init_cuda_graph_state(
+        self, max_bs: int, max_num_tokens: int, *, draft_decode_only: bool = False
+    ):
         """Initialize CUDA graph state for the attention backend.
 
         Args:
             max_bs (int): Maximum batch size to support in CUDA graphs
+            max_num_tokens (int): Maximum number of tokens in CUDA graphs
+            draft_decode_only (bool): True for multi-step draft decode backends
+                that only execute speculative draft decode steps.
 
         This creates fixed-size tensors that will be reused during CUDA graph replay
         to avoid memory allocations.
         """
+        is_draft_runner = getattr(self, "is_draft_runner", False)
+        draft_runs_target_verify = getattr(self, "_draft_runs_target_verify", False)
+        needs_target_verify = not is_draft_runner or draft_runs_target_verify
+        needs_draft_decode = is_draft_runner and not draft_runs_target_verify
+        needs_draft_extend = needs_draft_decode and not draft_decode_only
+
+        def alloc_page_table() -> torch.Tensor:
+            return torch.zeros(
+                max_bs, self.max_num_pages, dtype=torch.int32, device=self.device
+            )
+
         # This is being used by normal decode and draft decode when topk == 1
         self.decode_cuda_graph_metadata = {
             "cache_seqlens": torch.zeros(max_bs, dtype=torch.int32, device=self.device),
@@ -2855,19 +2875,20 @@ class FlashAttentionBackend(AttentionBackend):
             "cu_seqlens_k": torch.zeros(
                 max_bs + 1, dtype=torch.int32, device=self.device
             ),
-            "page_table": torch.zeros(
-                max_bs,
-                self.max_num_pages,
-                dtype=torch.int32,
-                device=self.device,
-            ),
             "strided_indices": torch.arange(
                 0, self.max_kv_len, self.page_size, device=self.device
             ),
         }
-        # Pre-allocate scheduler_metadata buffer for CUDA graph
+        if not draft_decode_only:
+            self.decode_cuda_graph_metadata["page_table"] = alloc_page_table()
+
+        # Pre-allocate scheduler_metadata buffer for normal CUDA-graph decode.
         # Size: 1 (semaphore) + round_up(max_bs, 4) * 4 (causal decode vectors)
-        if self._get_scheduler_metadata is not None and not self.use_mla:
+        if (
+            not draft_decode_only
+            and self._get_scheduler_metadata is not None
+            and not self.use_mla
+        ):
             b_rounded = ((max_bs + 3) // 4) * 4
             self._sched_meta_buf = torch.zeros(
                 1 + b_rounded * 4, dtype=torch.int32, device=self.device
@@ -2875,18 +2896,16 @@ class FlashAttentionBackend(AttentionBackend):
         else:
             self._sched_meta_buf = None
 
-        if self.local_attn_builder is not None:
+        if not draft_decode_only and self.local_attn_builder is not None:
             self.decode_cuda_graph_local_attn_metadata = (
                 self.local_attn_builder.alloc_cuda_graph_buffers(max_bs)
             )
+        else:
+            self.decode_cuda_graph_local_attn_metadata = None
 
         if self.use_sliding_window_kv_pool:
-            self.decode_cuda_graph_metadata["swa_page_table"] = torch.zeros(
-                max_bs,
-                self.max_num_pages,
-                dtype=torch.int32,
-                device=self.device,
-            )
+            if not (draft_decode_only and self.topk > 1):
+                self.decode_cuda_graph_metadata["swa_page_table"] = alloc_page_table()
             # SWA write-target buffer; metadata binds a [:num_tokens] view,
             # refilled from the live out_cache_loc before each replay.
             self.cuda_graph_swa_out_cache_loc = torch.zeros(
@@ -2896,7 +2915,7 @@ class FlashAttentionBackend(AttentionBackend):
             )
 
         # This is used by draft decode's first half of metadata when topk > 1
-        if self.topk > 1:
+        if self.topk > 1 and needs_draft_decode:
             self.draft_decode_metadata_topk_normal = {
                 "cache_seqlens": torch.zeros(
                     max_bs, dtype=torch.int32, device=self.device
@@ -2911,12 +2930,7 @@ class FlashAttentionBackend(AttentionBackend):
                 "cu_seqlens_k": torch.zeros(
                     max_bs + 1, dtype=torch.int32, device=self.device
                 ),
-                "page_table": torch.zeros(
-                    max_bs,
-                    self.max_kv_len,
-                    dtype=torch.int32,
-                    device=self.device,
-                ),
+                "page_table": alloc_page_table(),
             }
 
             # This is used by draft decode's second half of metadata when topk > 1
@@ -2948,18 +2962,18 @@ class FlashAttentionBackend(AttentionBackend):
                     device=self.device,
                 ),
             }
+        else:
+            self.draft_decode_metadata_topk_normal = {}
+            self.draft_decode_metadata_topk_expand = {}
 
         if (
             self.speculative_num_draft_tokens is not None
             and self.speculative_num_draft_tokens > 0
         ):
-            # "page_table_draft_decode" will be set only when spec decoding enabled to save memory
-            self.decode_cuda_graph_metadata["page_table_draft_decode"] = torch.zeros(
-                max_bs,
-                self.max_num_pages,
-                dtype=torch.int32,
-                device=self.device,
-            )
+            if needs_draft_decode and self.topk <= 1:
+                self.decode_cuda_graph_metadata["page_table_draft_decode"] = (
+                    alloc_page_table()
+                )
 
             self.target_verify_metadata = {
                 "cache_seqlens": torch.zeros(
@@ -2975,12 +2989,6 @@ class FlashAttentionBackend(AttentionBackend):
                 "cu_seqlens_k": torch.zeros(
                     max_bs + 1, dtype=torch.int32, device=self.device
                 ),
-                "page_table": torch.zeros(
-                    max_bs,
-                    self.max_num_pages,
-                    dtype=torch.int32,
-                    device=self.device,
-                ),
                 "strided_indices": torch.arange(
                     0,
                     self.max_kv_len,
@@ -2988,6 +2996,10 @@ class FlashAttentionBackend(AttentionBackend):
                     device=self.device,
                 ),
             }
+            if needs_target_verify and self.topk <= 1:
+                self.target_verify_metadata["page_table"] = alloc_page_table()
+                if self.use_sliding_window_kv_pool:
+                    self.target_verify_metadata["swa_page_table"] = alloc_page_table()
 
             # topk<=1 never extracts the mask; both metadata paths gate on topk > 1.
             self._verify_mask = maybe_create_verify_mask(
@@ -3000,47 +3012,33 @@ class FlashAttentionBackend(AttentionBackend):
                 is_read=self.topk > 1,
             )
 
-            self.draft_extend_metadata = {
-                "cache_seqlens": torch.zeros(
-                    max_bs, dtype=torch.int32, device=self.device
-                ),
-                "cu_seqlens_q": torch.zeros(
-                    max_bs + 1,
-                    dtype=torch.int32,
-                    device=self.device,
-                ),
-                "cu_seqlens_k": torch.zeros(
-                    max_bs + 1, dtype=torch.int32, device=self.device
-                ),
-                "page_table": torch.zeros(
-                    max_bs,
-                    self.max_num_pages,
-                    dtype=torch.int32,
-                    device=self.device,
-                ),
-                "strided_indices": torch.arange(
-                    0,
-                    self.max_kv_len,
-                    self.page_size,
-                    device=self.device,
-                ),
-            }
+            if needs_draft_extend:
+                self.draft_extend_metadata = {
+                    "cache_seqlens": torch.zeros(
+                        max_bs, dtype=torch.int32, device=self.device
+                    ),
+                    "cu_seqlens_q": torch.zeros(
+                        max_bs + 1,
+                        dtype=torch.int32,
+                        device=self.device,
+                    ),
+                    "cu_seqlens_k": torch.zeros(
+                        max_bs + 1, dtype=torch.int32, device=self.device
+                    ),
+                    "page_table": alloc_page_table(),
+                    "strided_indices": torch.arange(
+                        0,
+                        self.max_kv_len,
+                        self.page_size,
+                        device=self.device,
+                    ),
+                }
+                if self.use_sliding_window_kv_pool:
+                    self.draft_extend_metadata["swa_page_table"] = alloc_page_table()
+            else:
+                self.draft_extend_metadata = {}
 
-            if self.use_sliding_window_kv_pool:
-                self.target_verify_metadata["swa_page_table"] = torch.zeros(
-                    max_bs,
-                    self.max_num_pages,
-                    dtype=torch.int32,
-                    device=self.device,
-                )
-                self.draft_extend_metadata["swa_page_table"] = torch.zeros(
-                    max_bs,
-                    self.max_num_pages,
-                    dtype=torch.int32,
-                    device=self.device,
-                )
-
-        if self.topk > 1:
+        if self.topk > 1 and needs_target_verify:
             self.target_verify_metadata_topk_normal = {
                 "cache_seqlens": torch.zeros(
                     max_bs, dtype=torch.int32, device=self.device
@@ -3055,12 +3053,7 @@ class FlashAttentionBackend(AttentionBackend):
                 "cu_seqlens_k": torch.zeros(
                     max_bs + 1, dtype=torch.int32, device=self.device
                 ),
-                "page_table": torch.zeros(
-                    max_bs,
-                    self.max_kv_len,
-                    dtype=torch.int32,
-                    device=self.device,
-                ),
+                "page_table": alloc_page_table(),
             }
 
             self.target_verify_metadata_topk_expand = {
@@ -3115,6 +3108,11 @@ class FlashAttentionBackend(AttentionBackend):
                         device=self.device,
                     ),
                 }
+        else:
+            self.target_verify_metadata_topk_normal = {}
+            self.target_verify_metadata_topk_expand = {}
+            if self.has_swa:
+                self.target_verify_metadata_topk_swa = {}
 
         # Only allocate encoder metadata for encoder-decoder models
         if self.is_encoder_decoder:
@@ -3896,7 +3894,9 @@ class FlashAttentionMultiStepBackend:
 
     def init_cuda_graph_state(self, max_bs: int, max_num_tokens: int):
         for i in range(self.speculative_num_steps - 1):
-            self.attn_backends[i].init_cuda_graph_state(max_bs, max_num_tokens)
+            self.attn_backends[i].init_cuda_graph_state(
+                max_bs, max_num_tokens, draft_decode_only=True
+            )
 
     def init_forward_metadata_out_graph(
         self,
