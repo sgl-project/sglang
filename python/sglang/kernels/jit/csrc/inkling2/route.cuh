@@ -76,6 +76,7 @@ __device__ __forceinline__ unsigned same_lanes(int expert) {
 // Stable counting sort: each 32-id chunk ranks its ids per expert and records
 // per-expert chunk counts in counts[chunk][expert]; a prefix over chunks per
 // expert and a scan over experts give every id its sorted position.
+template <bool kUsePDL>
 __global__ void __launch_bounds__(kThreads) route_metadata_kernel(
     int const* __restrict__ ids,
     float const* __restrict__ weights,
@@ -106,8 +107,8 @@ __global__ void __launch_bounds__(kThreads) route_metadata_kernel(
   int const lane = threadIdx.x % 32, warp = threadIdx.x / 32;
   for (int i = threadIdx.x; i < chunks * stride / 8; i += kThreads)
     reinterpret_cast<uint4*>(chunk_counts)[i] = make_uint4(0, 0, 0, 0);
-  asm volatile("griddepcontrol.wait;" ::: "memory");
-  asm volatile("griddepcontrol.launch_dependents;");
+  device::PDLWaitPrimary<kUsePDL>();
+  device::PDLTriggerSecondary<kUsePDL>();
   int expert[kRounds], rank[kRounds];
   float weight[kRounds];
 #pragma unroll
@@ -197,6 +198,7 @@ __global__ void __launch_bounds__(kThreads) route_metadata_kernel(
   }
 }
 
+template <bool kUsePDL>
 void route_metadata(
     tvm::ffi::TensorView ids,
     tvm::ffi::TensorView weights,
@@ -215,13 +217,13 @@ void route_metadata(
   host::RuntimeCheck(n <= kMaxIds && start + num_local <= num_experts, "Unsupported route metadata shape");
   host::RuntimeCheck(num_local < kThreads && num_experts < 1023, "Unsupported route metadata shape");
   size_t const smem = Layout(n, int(num_experts), num_local).bytes;
-  auto kernel = route_metadata_kernel;
+  auto kernel = route_metadata_kernel<kUsePDL>;
   if (smem > 48 * 1024)
     host::RuntimeCheck(
         cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, int(smem)) == cudaSuccess,
         "Cannot set route metadata shared memory");
   host::LaunchKernel(1, kThreads, ids.device(), smem)
-      .enable_pdl(true)(
+      .enable_pdl(kUsePDL)(
           kernel,
           static_cast<int const*>(ids.data_ptr()),
           static_cast<float const*>(weights.data_ptr()),
