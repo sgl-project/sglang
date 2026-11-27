@@ -22,4 +22,6 @@ def attn_res_torch(blocks, partial_addend, queries, *, normalize_values=False, e
     probs = torch.softmax(dots * rinv[:, None, :], dim=0)
     if normalize_values:
         probs = probs * rinv[:, None, :]
-    return tuple(torch.einsum("nqt,ntw->qtw", probs, sources).unbind(0))
+    # Contiguous (Q, T, W) so each query row is a contiguous slice at a constant stride,
+    # exactly like the CuTe kernel output (the loop-message kernels rely on that).
+    return tuple(torch.einsum("nqt,ntw->qtw", probs, sources).contiguous().unbind(0))
