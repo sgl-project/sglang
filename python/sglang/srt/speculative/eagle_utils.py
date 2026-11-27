@@ -31,6 +31,7 @@ from sglang.srt.layers.sampling_renorm import (
     request_top_p_renorm,
     top_k_renorm_prob,
     top_p_renorm_prob,
+    top_p_renorm_prob_multi_cta,
 )
 from sglang.srt.mem_cache.allocation import alloc_for_spec_decode
 from sglang.srt.mem_cache.allocation_sizing import decode_alloc_targets
@@ -749,6 +750,14 @@ def _sparse_rejection_target_probs(
     return target_probs.scatter_(1, token_ids, probs)
 
 
+def _verify_top_p_renorm_prob(
+    probs: torch.Tensor, top_ps: torch.Tensor
+) -> torch.Tensor:
+    if _is_cuda and get_spec().speculative_multi_cta_top_p:
+        return top_p_renorm_prob_multi_cta(probs, top_ps)
+    return top_p_renorm_prob(probs, top_ps)
+
+
 def _apply_joint_top_k_top_p(
     probs: torch.Tensor,
     sampling_info: SamplingBatchInfo,
@@ -1198,7 +1207,7 @@ def _tree_accept(
                     target_probs,
                     sampling_info,
                     verify_input.draft_token_num,
-                    top_p_renorm_prob,
+                    _verify_top_p_renorm_prob,
                 )
                 target_probs = _apply_top_k(
                     target_probs,
