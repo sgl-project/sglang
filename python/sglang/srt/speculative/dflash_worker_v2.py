@@ -1421,7 +1421,9 @@ class DFlashWorkerV2(BaseSpecWorker):
     def prewarm_after_kv_sizing(self) -> None:
         """Run, for every decode graph batch size, the first-use work of a stock
         decode round: capture its aux graph, which keeps the final KV pool
-        addresses, and compile and size the greedy and sampled accepts.
+        addresses, and compile and size the greedy and sampled accepts; then a
+        bound runtime's own pre-warm (``DFlashRuntime.prewarm``), which runs a
+        sampled round of its phases past the verify for each size.
 
         Changes no request state: there is no batch, every commit length is 0
         (prefix writers skip such rows or send them to the reserved slot 0), and
@@ -1497,15 +1499,37 @@ class DFlashWorkerV2(BaseSpecWorker):
                         ),
                     )
                     self._join_aux()
+            # A bound runtime's round (a megakernel's) composes other phases than the
+            # stock round above: it runs a sampled round of each batch size past the
+            # verify, so that its first-use work does not land on the first request.
+            runtime_prewarm = getattr(self._runtime, "prewarm", None)
+            runtime_summary, runtime_s = None, 0.0
+            if runtime_prewarm is not None:
+                runtime_tic = time.perf_counter()
+                runtime_summary = runtime_prewarm(
+                    max_bs=max_bs,
+                    sampling_info=self._rehearsal_sampling_info,
+                    target_hidden=lambda rows: torch.zeros(
+                        (rows, width), dtype=self.model_runner.dtype, device=device
+                    ),
+                    draft_input=draft_input,
+                )
+                self._join_aux()
+                runtime_s = time.perf_counter() - runtime_tic
             torch.get_device_module(device).synchronize()
         self._accept_bonus_buffer_slot, self._selector_sample = saved
         if sim_rng is not None:
             sim_rng.set_state(sim_rng_state)
         logger.info(
-            "DFLASH decode pre-warm: bs 1..%d, %d aux graphs, %.2f s",
+            "DFLASH decode pre-warm: bs 1..%d, %d aux graphs, %.2f s%s",
             max_bs,
             len(self._aux_graphs),
             time.perf_counter() - tic,
+            (
+                f"; runtime: {runtime_summary} in {runtime_s:.2f} s"
+                if runtime_summary is not None
+                else ""
+            ),
         )
 
     def _stage_draft_sampler(self, *, bs: int, sampling_info) -> None:

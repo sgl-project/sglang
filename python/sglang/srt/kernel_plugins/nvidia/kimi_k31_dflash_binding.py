@@ -90,6 +90,21 @@ class DFlashRuntime(Protocol):
         result's ``side_stream_done`` after appending there itself."""
 
 
+    # Optional, a fourth phase: a runtime that defines it is called once at the end of
+    # the worker's prewarm_after_kv_sizing (the KV pools sized, every graph captured,
+    # before the server reports ready), under the worker's forked RNG:
+    #
+    #   def prewarm(self, *, max_bs, sampling_info, target_hidden, draft_input)
+    #       -> Optional[str]
+    #
+    # It runs the first-use work of its own round (graph captures, compiles, first
+    # launches) for every batch size up to ``max_bs``, changing no request state, and
+    # returns a summary for the pre-warm log line (None: nothing ran). The worker hands
+    # it ``sampling_info(bs)``, a sampled batch (temperature 1, top-p 0.95);
+    # ``target_hidden(rows)``, a zero verify hidden-state block in the verify's layout;
+    # and an idle ``draft_input``. Collective: every rank, the same sizes in order.
+
+
 # ---- Binding: the worker state a runtime may read.
 
 

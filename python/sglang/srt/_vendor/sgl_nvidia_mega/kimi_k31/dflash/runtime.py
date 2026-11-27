@@ -330,6 +330,17 @@ class _DraftBlock(NamedTuple):
     draft_input: Any  # batch.spec_info at the round's start; the verify replaces it
 
 
+class _PrewarmVerifyOutput:
+    """The verify output a start-up round's phases read (``prewarm``); the accept
+    replaces the logits with the gathered ones, as with the verify's."""
+
+    __slots__ = ("next_token_logits", "hidden_states")
+
+    def __init__(self, *, next_token_logits, hidden_states) -> None:
+        self.next_token_logits = next_token_logits
+        self.hidden_states = hidden_states
+
+
 class K31DFlashRuntime:
     """One per DFlash worker, over the target's ``BuiltK31Verify``."""
 
@@ -404,6 +415,8 @@ class K31DFlashRuntime:
         self._aux = None
         self._kda = None
         self._recurrent_commit = False
+        # Whether the recurrent-state commit is the megakernel's (set by draft_sampler).
+        self._kda_on_megakernel = False
         self._round_bs = frozenset()
         self._aux_rows = frozenset()
         self._stock_aux = None
@@ -655,9 +668,10 @@ class K31DFlashRuntime:
             and torch.device(self.device).type == "cuda"
         ):
             self._plan_stream = torch.cuda.Stream(device=self.device, priority=-128)
+        self._kda_on_megakernel = bool(kda_mk or not self._stock)
         self._commit_state = (
             self._commit_on_megakernel
-            if kda_mk or not self._stock
+            if self._kda_on_megakernel
             else pull("update_target_mamba_state_after_verify")
         )
         self._stock_reason = reason
@@ -1401,21 +1415,7 @@ class K31DFlashRuntime:
             else block.iteration_ids.write_ids(runner_ids)
         )
         if split:
-            # The projection already ran (_project_aux): write the committed rows (and
-            # the window ring's, at its locations), and the corrector's window at
-            # SGLang's round's locations (in its graph).
-            corrector = {}
-            if block.window_ring_locs is not None:
-                corrector["ring_cache_loc"] = block.window_ring_locs
-            if self._corrector is not None:
-                corrector["corrector_req_pool_indices"] = block.req_pool_indices
-            self._aux_store(
-                cache_loc=cache_loc,
-                cache_loc_2d=cache_loc.view(block.verify_out_cache_loc_2d.shape),
-                commit_lens=commit_lens,
-                **corrector,
-            )
-            return self._binding.pull("aux_done")
+            return self._store_split_aux(block, cache_loc, commit_lens)
         if bs * block_size not in self._aux_rows:
             # An SGLang without the corrector takes no corrector_locs, one without the
             # window ring no ring_cache_loc (none binds them).
@@ -1454,6 +1454,153 @@ class K31DFlashRuntime:
             commit_lens=commit_lens,
         )
         return None
+
+    def _store_split_aux(self, block: _DraftBlock, cache_loc, commit_lens):
+        """The split aux's store (_project_aux ran): the committed rows (and the window
+        ring's, at its locations), and the corrector's window at SGLang's round's
+        locations (in its graph). Returns SGLang's side-stream event."""
+        corrector = {}
+        if block.window_ring_locs is not None:
+            corrector["ring_cache_loc"] = block.window_ring_locs
+        if self._corrector is not None:
+            corrector["corrector_req_pool_indices"] = block.req_pool_indices
+        self._aux_store(
+            cache_loc=cache_loc,
+            cache_loc_2d=cache_loc.view(block.verify_out_cache_loc_2d.shape),
+            commit_lens=commit_lens,
+            **corrector,
+        )
+        return self._binding.pull("aux_done")
+
+    # ---- start-up
+
+    def prewarm(
+        self, *, max_bs: int, sampling_info, target_hidden, draft_input
+    ) -> Optional[str]:
+        """SGLang's start-up pre-warm (after the KV pools are sized and the graphs are
+        captured, before the server reports ready): a sampled round's phases past the
+        verify, for every round batch size up to ``max_bs``, largest first, so their
+        first-use work (graph captures, JIT compiles, first launches) lands here and
+        not on the first request of each size. That is SGLang's split aux projection
+        and store graphs, the gathered sampled accept (the top-p kernel), the rank-0
+        broadcast and the KDA commit.
+
+        ``sampling_info(bs)`` is a sampled batch of ``bs`` requests (SGLang's rehearsal:
+        temperature 1, top-p 0.95); ``target_hidden(rows)`` a zero verify hidden-state
+        block of ``rows`` rows in the verify's layout (the aux's input); ``draft_input``
+        an idle draft input, for SGLang's sampled accept where the top-p kernel hands a
+        round back.
+
+        Changes no request state: the draft and verify graphs (captured at start-up)
+        are not replayed; the block's slots and request indices are 0 and every commit
+        length is 0, so the store writes no row and the KDA commit's slots are padded
+        (-1); the top-p kernel's Philox offset is restored. Returns a summary for
+        SGLang's log line, or None where no round of a sampled batch runs here.
+        Collective: every rank runs the same sizes in the same order."""
+        if self._stock_reason is not None or not self._stock:
+            return None
+        sizes = sorted((bs for bs in self._round_bs if bs <= int(max_bs)), reverse=True)
+        # A sampled batch on a draft that proposes no q goes to SGLang (_unserved).
+        if not sizes or not self._proposes_q():
+            return None
+        topp = self._topp_accept
+        rng = None if topp is None else topp.rng_state()
+        done = []
+        for bs in sizes:
+            done.append(
+                self._prewarm_round(bs, sampling_info(bs), target_hidden, draft_input)
+            )
+        self._join_aux()
+        if rng is not None:
+            topp.set_rng_state(rng)
+        split = sum(1 for d in done if d["split_aux"])
+        return (
+            f"sampled rounds at bs {sizes[-1]}..{sizes[0]} (accept="
+            f"{'topp' if topp is not None else 'sglang'}, split aux at {split} sizes, "
+            f"kda_commit={'mk' if any(d['kda'] for d in done) else '-'})"
+        )
+
+    def _prewarm_round(
+        self, bs: int, sampling_info, target_hidden, draft_input
+    ) -> dict:
+        """One sampled round of ``bs`` requests past the verify, as _round runs it
+        (project, accept, store, commit), on a zero block."""
+        block_size = int(self.block_size)
+        rows = bs * block_size
+        device = self.device
+
+        def zeros(*shape):
+            return torch.zeros(shape, dtype=torch.int64, device=device)
+
+        positions = zeros(rows)
+        req_pool_indices = zeros(bs)  # int64, as ScheduleBatch's
+        block = _DraftBlock(
+            prefix_lens=zeros(bs),
+            req_pool_indices=req_pool_indices,
+            block_ids=zeros(bs, block_size),
+            positions=positions,
+            verify_out_cache_loc=zeros(rows),
+            verify_out_cache_loc_2d=zeros(bs, block_size),
+            draft_tokens=zeros(bs, block_size),
+            iteration_ids=None,
+            ring_locs=None,
+            # The ring's own locations (and dtype, which keys SGLang's store inputs).
+            window_ring_locs=(
+                None
+                if self._window_ring is None
+                else self._window_ring.block_locs(req_pool_indices, positions, block_size)
+            ),
+            forward_batch=None,
+            draft_input=draft_input,
+        )
+        logits_output = _PrewarmVerifyOutput(
+            next_token_logits=self._prewarm_logits(rows),
+            hidden_states=target_hidden(rows),
+        )
+        # The draft graph's candidates and q, in its output buffers' layout: candidate 0
+        # with q 1, so the accept stops at the first draft.
+        sampler = self._draft_sampler()
+        candidate_ids = torch.zeros_like(sampler.candidate_out[:bs])
+        q_rows = torch.ones_like(sampler.q_out[:bs])
+        split = self._project_aux(block, logits_output, bs=bs)
+        self._accept(
+            None,
+            block,
+            logits_output,
+            sampling_info,
+            (candidate_ids, q_rows),
+            bs=bs,
+        )
+        commit_lens = torch.zeros(bs, dtype=torch.int32, device=device)
+        early = split and "early" in self._r5b
+        if early:
+            self._store_split_aux(block, block.verify_out_cache_loc, commit_lens)
+        kda = self._recurrent_commit and self._kda_on_megakernel
+        if kda:
+            _require(
+                self._kda.prewarm(bs), "the KDA commit declined its start-up launch"
+            )
+        if split and not early:
+            self._store_split_aux(block, block.verify_out_cache_loc, commit_lens)
+        return {"split_aux": split, "kda": kda}
+
+    def _prewarm_logits(self, rows: int) -> torch.Tensor:
+        """Zero verify logits as the verify hands them to the accept: this rank's
+        vocab shard where the plain gather is deferred, else the gathered FP32 rows."""
+        target_lp = self._target_logits_processor
+        if target_lp.defer_plain_gather and not target_lp.final_logit_softcapping:
+            lm_head = unwrap_lora_layer(self._target_model.lm_head)
+            fp32 = getattr(target_lp, "use_fp32_lm_head", False) or getattr(
+                target_lp, "use_fp32_lm_head_output", False
+            )
+            return torch.zeros(
+                (rows, int(lm_head.num_embeddings_per_partition)),
+                dtype=torch.float32 if fp32 else lm_head.weight.dtype,
+                device=self.device,
+            )
+        return torch.zeros(
+            (rows, int(target_lp.vocab_size)), dtype=torch.float32, device=self.device
+        )
 
     def _result(
         self, target_out, out_tokens, commit_lens, bonus, new_seq_lens, aux_done

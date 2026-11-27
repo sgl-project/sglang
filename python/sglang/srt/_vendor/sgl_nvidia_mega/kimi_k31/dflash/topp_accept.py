@@ -193,6 +193,15 @@ class TopPAcceptPhase:
                 )
         return False
 
+    def rng_state(self) -> torch.Tensor:
+        """The kernel's Philox offset (a device copy): a caller that launches it outside
+        serving (the start-up pre-warm) restores it, so serving draws what it would
+        have drawn without that launch."""
+        return self.kernel.counters[1:2].clone()
+
+    def set_rng_state(self, state: torch.Tensor) -> None:
+        self.kernel.counters[1:2].copy_(state)
+
     def run(self, *, logits, sampling_info, candidates, candidate_ids, q_rows):
         """(accept_len int32 [bs], bonus int64 [bs]): this rank's decision on the gathered logits (the
         rank-0 broadcast after it makes every rank's rank 0's)."""
