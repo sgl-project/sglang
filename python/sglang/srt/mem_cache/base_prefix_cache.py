@@ -800,6 +800,13 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
     def discard_storage_prefetch_accounting(self, handle: CacheRequestHandle) -> None:
         """Forget storage-hit lifecycle state without emitting a result."""
 
+    def note_storage_prefetch_poll(
+        self, handle: CacheRequestHandle, *, ready: bool, queued_at: Optional[float]
+    ) -> None:
+        """Observe one admission poll of the request's storage prefetch (``ready``
+        as check_prefetch_progress returned it; ``queued_at`` the perf_counter
+        time it entered the waiting queue, None if unknown)."""
+
     def waiting_storage_span(
         self, request: CacheRequestHandle
     ) -> Optional[tuple[int, int]]:

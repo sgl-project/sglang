@@ -89,6 +89,7 @@ from sglang.srt.mem_cache.kv.plan import (
     TREE_TOKEN,
     TREE_WINDOW,
 )
+from sglang.srt.mem_cache.l3_lookup_timeline import L3LookupTimeline
 from sglang.srt.mem_cache.layer_wait_stats import LayerWaitStats
 from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
 from sglang.srt.mem_cache.radix_cache import RadixKey
@@ -244,6 +245,8 @@ class UnifiedRadixCache(BasePrefixCache):
     _logs_stage_summaries: bool = False
     # Per-layer wait coverage of layered load-backs (SGLANG_LOG_HICACHE_LAYER_WAITS).
     _layer_wait_stats: Optional[LayerWaitStats] = None
+    # L3 lookup timelines (SGLANG_LOG_HICACHE_L3_LOOKUP_TIMELINE), on PP0 TP rank 0.
+    _l3_timeline: Optional[L3LookupTimeline] = None
 
     def __init__(
         self,
@@ -720,6 +723,25 @@ class UnifiedRadixCache(BasePrefixCache):
             and self.cache_controller is not None
         ):
             self._init_layer_wait_stats()
+        if envs.SGLANG_LOG_HICACHE_L3_LOOKUP_TIMELINE.get():
+            self._init_l3_lookup_timeline()
+
+    def _init_l3_lookup_timeline(self) -> None:
+        if not (self.enable_storage and self.host_memory_mode == "cache"):
+            logger.warning(
+                "SGLANG_LOG_HICACHE_L3_LOOKUP_TIMELINE: set but inactive (needs a "
+                "storage backend with --hicache-host-memory-mode cache)"
+            )
+            return
+        # PP0 issues every lookup first and admits behind it; TP rank 0 logs.
+        if self.pp_rank != 0 or not self._logs_stage_summaries:
+            return
+        self._l3_timeline = L3LookupTimeline()
+        self.cache_controller.lookup_timeline_stamps = True
+        logger.info(
+            "SGLANG_LOG_HICACHE_L3_LOOKUP_TIMELINE: engaged (one line per L3 "
+            "lookup request at admission, and a summary at most once a minute)"
+        )
 
     def _init_layer_wait_stats(self) -> None:
         counter = self.cache_controller.layer_done_counter
@@ -3062,6 +3084,10 @@ class UnifiedRadixCache(BasePrefixCache):
             anchor_lock_params,
             comp_xfers,
         )
+        if self._l3_timeline is not None:
+            self._l3_timeline.on_issue(
+                req_id, now=time.perf_counter(), requested_tokens=prefetch_length
+            )
         if buffer_mode:
             # The query reads no tree state; pinning across it would hold the
             # anchor cap for a storage round trip, so the pin waits for IO commit.
@@ -4082,6 +4108,53 @@ class UnifiedRadixCache(BasePrefixCache):
             cc.prefetch_buffer.put(operation)
             return True
 
+        def _drain_storage_hit(operation):
+            self._invalidate_absent_from_hit_query(operation)
+            request = operation.handle
+            hit_tokens = operation.storage_hit_count
+            info = self.ongoing_prefetch.get(request)
+            if info is None:
+                if hit_tokens > 0:
+                    self.discard_storage_prefetch_accounting(request)
+                return
+            if hit_tokens > 0:
+                self._record_storage_prefetch_hit(request, hit_tokens)
+            if operation.is_terminated():
+                # A storage miss can retry; a policy deadline cannot.
+                if hit_tokens > 0:
+                    reason = None
+                    if operation.deadline_expired:
+                        reason = "deadline"
+                    elif hit_tokens < self.prefetch_threshold:
+                        reason = "below_threshold"
+                    self._finish_storage_prefetch(
+                        request, fulfilled_tokens=0, reason=reason
+                    )
+                # The published (rank-agreed) hit count is the L3 verdict;
+                # without this, store misses never reach l3_miss_tokens.
+                self._account_prefetch_outcome(operation, revoked=True)
+                if not operation.deadline_expired:
+                    self.storage_prefetch_retries.poll_miss(request.rid)
+                self.revoke_pending_prefetch(request)
+                return
+            if hit_tokens < self.prefetch_threshold:
+                # Below-threshold hits are not worth the transfer.
+                self._account_prefetch_outcome(operation, revoked=True)
+                self._finish_storage_prefetch(
+                    request, fulfilled_tokens=0, reason="below_threshold"
+                )
+                self.storage_prefetch_retries.poll_miss(request.rid)
+                self.revoke_pending_prefetch(request)
+                return
+            self._account_prefetch_outcome(operation, revoked=False)
+            # A parked hit keeps its turn: a newer hit must not take the
+            # staging or anchor budget the parked head is waiting for.
+            parked_ahead = buffer_mode and bool(self.buffer_pipeline.pending_hit_allocs)
+            if parked_ahead or not _try_alloc_storage_hit(operation):
+                # Counted once at first parking, not per retry tick.
+                self._prefetch_outcome_stats["declined_rate_limited"] += 1
+                self.buffer_pipeline.pending_hit_allocs.append(operation)
+
         def _drain_and_alloc_storage_hit():
             # Parked hits first, in line order (buffer only).
             if buffer_mode:
@@ -4091,53 +4164,13 @@ class UnifiedRadixCache(BasePrefixCache):
                         break
                     parked.popleft()
             for operation in _drain_queue(cc.prefetch_hit_queue, n_storage_hit):
-                self._invalidate_absent_from_hit_query(operation)
-                request = operation.handle
-                hit_tokens = operation.storage_hit_count
-                info = self.ongoing_prefetch.get(request)
-                if info is None:
-                    if hit_tokens > 0:
-                        self.discard_storage_prefetch_accounting(request)
-                    continue
-                if hit_tokens > 0:
-                    self._record_storage_prefetch_hit(request, hit_tokens)
-                if operation.is_terminated():
-                    # A storage miss can retry; a policy deadline cannot.
-                    if hit_tokens > 0:
-                        reason = None
-                        if operation.deadline_expired:
-                            reason = "deadline"
-                        elif hit_tokens < self.prefetch_threshold:
-                            reason = "below_threshold"
-                        self._finish_storage_prefetch(
-                            request, fulfilled_tokens=0, reason=reason
-                        )
-                    # The published (rank-agreed) hit count is the L3 verdict;
-                    # without this, store misses never reach l3_miss_tokens.
-                    self._account_prefetch_outcome(operation, revoked=True)
-                    if not operation.deadline_expired:
-                        self.storage_prefetch_retries.poll_miss(request.rid)
-                    self.revoke_pending_prefetch(request)
-                    continue
-                if hit_tokens < self.prefetch_threshold:
-                    # Below-threshold hits are not worth the transfer.
-                    self._account_prefetch_outcome(operation, revoked=True)
-                    self._finish_storage_prefetch(
-                        request, fulfilled_tokens=0, reason="below_threshold"
-                    )
-                    self.storage_prefetch_retries.poll_miss(request.rid)
-                    self.revoke_pending_prefetch(request)
-                    continue
-                self._account_prefetch_outcome(operation, revoked=False)
-                # A parked hit keeps its turn: a newer hit must not take the
-                # staging or anchor budget the parked head is waiting for.
-                parked_ahead = buffer_mode and bool(
-                    self.buffer_pipeline.pending_hit_allocs
+                # A lookup its handle has since replaced leaves the timeline alone.
+                noted = self._l3_timeline is not None and self._is_current_lookup(
+                    operation
                 )
-                if parked_ahead or not _try_alloc_storage_hit(operation):
-                    # Counted once at first parking, not per retry tick.
-                    self._prefetch_outcome_stats["declined_rate_limited"] += 1
-                    self.buffer_pipeline.pending_hit_allocs.append(operation)
+                _drain_storage_hit(operation)
+                if noted:
+                    self._note_lookup_drain(operation)
 
         def _drain_ack_prefetch():
             for ack in _drain_queue(cc.ack_prefetch_queue, n_ack_prefetch):
@@ -4156,6 +4189,12 @@ class UnifiedRadixCache(BasePrefixCache):
                         operation.pool_transfers_done = True
                 if ack.completed_req:
                     if is_current:
+                        if self._l3_timeline is not None:
+                            self._l3_timeline.on_complete(
+                                operation.handle.rid,
+                                now=time.perf_counter(),
+                                tokens=operation.completed_tokens,
+                            )
                         # check_prefetch_progress() is not called for this rid yet.
                         # Let us insert the prefetch result into the radix tree.
                         self._handle_prefetch_result(operation)
@@ -4411,6 +4450,36 @@ class UnifiedRadixCache(BasePrefixCache):
         tracker = self._exclusive_l3
         if self._logs_stage_summaries and tracker.take_summary(now=time.monotonic()):
             logger.info(tracker.counters.summary(stage=self.pp_rank))
+
+    def _is_current_lookup(self, operation) -> bool:
+        info = self.ongoing_prefetch.get(operation.handle)
+        return info is not None and info.operation is operation
+
+    def _note_lookup_drain(self, operation) -> None:
+        info = self.ongoing_prefetch.get(operation.handle)
+        allocated = (
+            info is not None
+            and info.operation is operation
+            and info.host_indices is not None
+        )
+        self._l3_timeline.on_drain(
+            operation.handle.rid,
+            now=time.perf_counter(),
+            outcome="allocated" if allocated else "revoked",
+            local=operation.local_query,
+            reduced=operation.reduced_query,
+        )
+
+    def note_storage_prefetch_poll(
+        self, handle: CacheRequestHandle, *, ready: bool, queued_at: Optional[float]
+    ) -> None:
+        if self._l3_timeline is None:
+            return
+        line = self._l3_timeline.on_poll(
+            handle.rid, now=time.perf_counter(), ready=ready, queued_at=queued_at
+        )
+        if line is not None:
+            logger.info(line)
 
     def _report_layer_wait_summary(self) -> None:
         # TP rank 0 of every PP stage: each stage loads and reads its own layers.
@@ -4952,6 +5021,12 @@ class UnifiedRadixCache(BasePrefixCache):
             self.buffer_pipeline.flush_pending_writes()
         if self._layer_wait_stats is not None:
             self._report_layer_wait_summary()
+        if self._l3_timeline is not None:
+            summary = self._l3_timeline.take_summary(
+                now=time.perf_counter(), stage=self.pp_rank
+            )
+            if summary is not None:
+                logger.info(summary)
         if self.enable_storage_metrics and self.storage_metrics_collector is not None:
             storage_metrics = self.cache_controller.storage_backend.get_stats()
             if storage_metrics is None:

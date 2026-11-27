@@ -277,6 +277,11 @@ class StorageOperation:
         # Monotonic; read by the scheduler thread in _drain_backup to time the
         # enqueue-to-ack span of L2->L3 writes.
         self.enqueue_time = time.perf_counter()
+        # (perf_counter time, hit tokens) of this rank's own hit query and of
+        # its rank-reduced result, stamped by the prefetch thread when the L3
+        # lookup timeline is logged.
+        self.local_query: Optional[tuple[float, int]] = None
+        self.reduced_query: Optional[tuple[float, int]] = None
 
         self.id = StorageOperation.counter
         StorageOperation.counter += 1
@@ -376,6 +381,10 @@ def check_dcp_l3_extra_pool(entry: Any, anchor: Any) -> None:
 
 
 class HiCacheController:
+    # Whether the prefetch thread stamps its hit query and reduce on each
+    # operation (SGLANG_LOG_HICACHE_L3_LOOKUP_TIMELINE); set by the cache.
+    lookup_timeline_stamps = False
+
     def __init__(
         self,
         token_to_kv_pool_allocator: BaseTokenToKVPoolAllocator,
@@ -1638,9 +1647,13 @@ class HiCacheController:
                 )
                 hash_value, storage_hit_count = [], 0
 
+            if self.lookup_timeline_stamps:
+                operation.local_query = (time.perf_counter(), storage_hit_count)
             storage_hit_count = self._sync_prefetch_hit_query(
                 operation, storage_hit_count
             )
+            if self.lookup_timeline_stamps:
+                operation.reduced_query = (time.perf_counter(), storage_hit_count)
 
             # Record the TP-synced hit count; the scheduler thread decides
             # at drain time whether to revoke (below threshold) or allocate.

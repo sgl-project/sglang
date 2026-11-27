@@ -4870,6 +4870,11 @@ class Scheduler(
                     req.cache_request_handle
                 )
                 req.time_stats.observe_storage_prefetch_ready(prefetch_done)
+                self.tree_cache.note_storage_prefetch_poll(
+                    req.cache_request_handle,
+                    ready=prefetch_done,
+                    queued_at=req.time_stats.wait_queue_entry_time or None,
+                )
                 if not prefetch_done:
                     # skip staging requests that are ongoing prefetch
                     if bounded_active:

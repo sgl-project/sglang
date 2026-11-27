@@ -9,6 +9,7 @@ import dataclasses
 import json
 import logging
 import os
+import re
 import shutil
 import tempfile
 import threading
@@ -21,6 +22,7 @@ from unittest import mock
 import torch
 
 import sglang.srt.mem_cache.exclusive_l3 as exclusive_l3
+import sglang.srt.mem_cache.unified_radix_cache as urc_module
 import sglang.test.kits.unified_radix_cache.fixtures as _fixtures
 from sglang.kernels.ops.attention.fla.chunk_delta_h import CHUNK_SIZE as FLA_CHUNK_SIZE
 from sglang.srt.environ import envs
@@ -200,6 +202,7 @@ def _build_cache(
     watermark: float = 0.05,
     max_inflight_tokens: int = 1 << 20,
     layer_waits: bool = False,
+    lookup_timeline: bool = False,
 ):
     """A FULL-only cache on ``tree_core_backend`` with the file L3 backend in
     ``storage_dir``, a staged L2 engine, mocked metrics and spied storage
@@ -255,6 +258,7 @@ def _build_cache(
             max_inflight_tokens
         ),
         envs.SGLANG_LOG_HICACHE_LAYER_WAITS.override(layer_waits),
+        envs.SGLANG_LOG_HICACHE_L3_LOOKUP_TIMELINE.override(lookup_timeline),
     ):
         cache.init_hicache(server_args, cache.cache_init_params)
     cleanup.callback(drop_hicache_atexit_pin, cache)
@@ -357,6 +361,7 @@ class _ExclusiveL3Suite:
         watermark: float = 0.05,
         max_inflight_tokens: int = 1 << 20,
         layer_waits: bool = False,
+        lookup_timeline: bool = False,
     ):
         cleanup = contextlib.ExitStack()
         self.addCleanup(cleanup.close)
@@ -371,6 +376,7 @@ class _ExclusiveL3Suite:
             watermark=watermark,
             max_inflight_tokens=max_inflight_tokens,
             layer_waits=layer_waits,
+            lookup_timeline=lookup_timeline,
         )
         self.cache, self.cc = cache, cache.cache_controller
         self.engine = self.cc.l2_transfer_engine
@@ -613,6 +619,146 @@ class _ExclusiveL3Suite:
             counts,
             LayerWaitCounts(layered_steps=1, barrier_waits=1, barrier_only_steps=1),
         )
+
+    def _issue_lookup(self, tokens, attempt=0):
+        handle = CacheRequestHandle(f"lookup-{tokens[0]}", attempt)
+        self.cache.prefetch_from_storage(
+            handle, self.cache.root_node_handle(), array("q", tokens), None, None
+        )
+        return handle
+
+    def _poll(self, handle, queued_at):
+        """One scheduler admission poll of ``handle``."""
+        ready = self.cache.check_prefetch_progress(handle)
+        self.cache.note_storage_prefetch_poll(handle, ready=ready, queued_at=queued_at)
+        return ready
+
+    def _poll_until_admitted(self, handle, queued_at):
+        """A blocked poll, the ticks that settle the lookup, then the admitting
+        poll; returns the timeline line it logged."""
+        self.assertFalse(self._poll(handle, queued_at))
+        _tick_until(self.cache, lambda: handle not in self.cache.ongoing_prefetch)
+        with mock.patch.object(urc_module.logger, "info") as info:
+            self.assertTrue(self._poll(handle, queued_at))
+        lines = [
+            c.args[0]
+            for c in info.call_args_list
+            if c.args[0].startswith("HiCache L3 lookup rid=")
+        ]
+        self.assertEqual(len(lines), 1, info.call_args_list)
+        return lines[0]
+
+    def _assert_timeline(
+        self,
+        line,
+        *,
+        rid,
+        verdict,
+        local,
+        reduced,
+        drained,
+        completed,
+        blocked_polls,
+        reissues,
+    ):
+        """The exact line, with every stamp after the one before it."""
+        stamp = r"[+-]\d+\.\dms"
+        completed_field = rf"({stamp})/{completed}" if completed is not None else "(-)"
+        pattern = (
+            rf"HiCache L3 lookup rid={rid} verdict={verdict} requested={_SEQ} "
+            rf"local=({stamp})/{local} reduced=({stamp})/{reduced} "
+            rf"drained=({stamp})/{drained} completed={completed_field} "
+            rf"queued=({stamp}) first_blocked=({stamp}) admitted=({stamp}) "
+            rf"blocked_polls={blocked_polls} reissues={reissues}"
+        )
+        match = re.fullmatch(pattern, line)
+        self.assertIsNotNone(match, line)
+        times = [float(t[:-2]) for t in match.groups() if t != "-"]
+        steps = times[:4] if completed is not None else times[:3]
+        self.assertEqual(steps, sorted(steps))
+        self.assertLessEqual(steps[-1], times[-1])
+        return match
+
+    def test_timeline_line_for_a_miss(self):
+        self._build(lookup_timeline=True)
+        handle = self._issue_lookup(_seq(50))
+        line = self._poll_until_admitted(handle, queued_at=time.perf_counter())
+        self._assert_timeline(
+            line,
+            rid=handle.rid,
+            verdict="miss",
+            local=0,
+            reduced=0,
+            drained="revoked",
+            completed=None,
+            blocked_polls=1,
+            reissues=0,
+        )
+        with mock.patch.object(urc_module.logger, "info") as info:
+            self.cache.check_hicache_events()
+        summary = (
+            r"HiCache L3 lookup summary stage 0: lookups 1, reduce wait p50 "
+            r"\d+\.\dms p90 \d+\.\dms, gate wait p50 \d+\.\dms p90 \d+\.\dms"
+        )
+        self.assertTrue(
+            any(re.fullmatch(summary, c.args[0]) for c in info.call_args_list),
+            info.call_args_list,
+        )
+
+    def test_timeline_line_for_a_hit(self):
+        self._build(lookup_timeline=True)
+        self._insert_seqs(_DEVICE_SEQS + 1)
+        self._settle_writes()
+        self.cache.evict_host(_SEQ)
+        handle = self._issue_lookup(_seq(0))
+        line = self._poll_until_admitted(handle, queued_at=time.perf_counter())
+        self._assert_timeline(
+            line,
+            rid=handle.rid,
+            verdict="hit",
+            local=_SEQ,
+            reduced=_SEQ,
+            drained="allocated",
+            completed=_SEQ,
+            blocked_polls=1,
+            reissues=0,
+        )
+
+    def test_timeline_line_for_a_reissued_miss(self):
+        self._build(lookup_timeline=True)
+        handle = self._issue_lookup(_seq(50))
+        queued_at = time.perf_counter()
+        self.assertFalse(self._poll(handle, queued_at))
+        _tick_until(self.cache, lambda: handle not in self.cache.ongoing_prefetch)
+        # The scheduler re-issues a polled miss for the same request.
+        self._issue_lookup(_seq(50))
+        line = self._poll_until_admitted(handle, queued_at)
+        self._assert_timeline(
+            line,
+            rid=handle.rid,
+            verdict="miss",
+            local=0,
+            reduced=0,
+            drained="revoked",
+            completed=None,
+            blocked_polls=2,
+            reissues=1,
+        )
+
+    def test_timeline_off_logs_nothing_and_stamps_nothing(self):
+        self._build()
+        self.assertIsNone(self.cache._l3_timeline)
+        self.assertFalse(self.cc.lookup_timeline_stamps)
+        handle = self._issue_lookup(_seq(50))
+        operation = self.cache.ongoing_prefetch[handle].operation
+        with mock.patch.object(urc_module.logger, "info") as info:
+            self.assertFalse(self._poll(handle, time.perf_counter()))
+            _tick_until(self.cache, lambda: self._poll(handle, None))
+        self.assertFalse(
+            any("HiCache L3 lookup" in str(c.args) for c in info.call_args_list)
+        )
+        self.assertIsNone(operation.local_query)
+        self.assertIsNone(operation.reduced_query)
 
     def test_flag_off_writes_each_page_to_l3_at_host_insert(self):
         self._build(exclusive=False)

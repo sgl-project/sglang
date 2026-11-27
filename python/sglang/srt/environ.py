@@ -974,6 +974,9 @@ class Envs:
     # Log, per pipeline stage, how the forward's per-layer waits covered the
     # layers of steps that read a layered HiCache load-back.
     SGLANG_LOG_HICACHE_LAYER_WAITS = EnvBool(False)
+    # Log, on PP0 TP rank 0, one timeline line per request that issued an L3
+    # lookup: own query, cross-rank reduce, drain, completion, admission polls.
+    SGLANG_LOG_HICACHE_L3_LOOKUP_TIMELINE = EnvBool(False)
     # Buffer mode: store only the SWA window ending at each node (what a
     # prefetch ending there restores) instead of every SWA page.
     SGLANG_ENABLE_HICACHE_SWA_TAIL_ONLY_BACKUP = EnvBool(False)
