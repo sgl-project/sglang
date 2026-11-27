@@ -47,6 +47,9 @@ class Inkling2MTPVerifyExecutor(TargetVerifyExecutor):
             )
 
 
+from sglang.kernels import ampere_compat  # noqa: E402
+
+
 class Inkling2MTPWorker(DSparkWorkerV2):
     def __init__(self, *args, **kwargs):
         if get_disagg().disaggregation_mode != "null":
@@ -63,9 +66,10 @@ class Inkling2MTPWorker(DSparkWorkerV2):
     def init_attention_backends(self):
         super().init_attention_backends()
         draft_runner = self.draft_model_runner
+        allowed = ("fa4", "triton") if ampere_compat.IS_SM8X else ("fa4",)
         if (
-            draft_runner.prefill_attention_backend_str != "fa4"
-            or draft_runner.decode_attention_backend_str != "fa4"
+            draft_runner.prefill_attention_backend_str not in allowed
+            or draft_runner.decode_attention_backend_str not in allowed
         ):
             raise ValueError("Inkling2 MTP requires FA4 draft attention")
         draft_pool = draft_runner.token_to_kv_pool
