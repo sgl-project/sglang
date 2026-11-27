@@ -4,12 +4,19 @@ import unittest
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
+from sglang.srt.layers.moe.mega_moe import forward_mega_moe_local_experts
 from sglang.srt.layers.moe.topk import StandardTopKOutput
-from sglang.srt.layers.moe.utils import MoeRunnerBackend
+from sglang.srt.layers.moe.utils import MoeA2ABackend, MoeRunnerBackend
 from sglang.srt.layers.quantization.mxfp4 import Mxfp4Config
 from sglang.srt.model_loader.loader import DefaultModelLoader
-from sglang.srt.runtime_context import get_context, get_flags, get_platform
+from sglang.srt.runtime_context import (
+    get_context,
+    get_flags,
+    get_parallel,
+    get_platform,
+)
 from sglang.test.layer_ut_utils import init_single_process_dist
 from sglang.test.test_utils import CustomTestCase
 
@@ -37,17 +44,29 @@ class TestStep5Mxfp4Moe(CustomTestCase):
         # before SiLU would quantize sigmoid(1.0) to 0.75.
         self._assert_clamped_experts(1.0, [224, 128, 0])
 
-    def _assert_clamped_experts(self, limit, expected_values):
+    def test_megamoe_preserves_post_silu_clamp_and_dropped_routes(self):
+        for limit, expected in ((7.0, [10752, 6144, 0]), (1.0, [224, 128, 0])):
+            with self.subTest(limit=limit):
+                self._assert_clamped_experts(
+                    limit, expected, MoeA2ABackend.MEGAMOE, hidden_size=1024
+                )
+
+    def _assert_clamped_experts(
+        self, limit, expected_values, backend=MoeA2ABackend.NONE, hidden_size=128
+    ):
         with (
             get_context().override_server_args(model_path="dummy"),
-            get_flags().moe.override(runner_backend=MoeRunnerBackend.DEEP_GEMM),
+            get_flags().moe.override(
+                runner_backend=MoeRunnerBackend.DEEP_GEMM, a2a_backend=backend
+            ),
+            envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.override(16),
             torch.device("cuda"),
             torch.inference_mode(),
         ):
             model = torch.nn.Module()
             model.experts = FusedMoE(
                 num_experts=2,
-                hidden_size=128,
+                hidden_size=hidden_size,
                 intermediate_size=128,
                 layer_id=3,
                 top_k=2,
@@ -76,10 +95,21 @@ class TestStep5Mxfp4Moe(CustomTestCase):
                 topk_ids=torch.tensor([[0, 1], [-1, 1], [-1, -1]], dtype=torch.int32),
                 router_logits=torch.empty((3, 2)),
             )
-            inputs = torch.ones((3, 128), dtype=torch.bfloat16)
+            inputs = torch.ones((3, hidden_size), dtype=torch.bfloat16)
             expected = torch.tensor(expected_values, dtype=torch.bfloat16)
+            if backend.is_megamoe():
+                actual = forward_mega_moe_local_experts(
+                    experts,
+                    inputs,
+                    topk.topk_ids,
+                    topk.topk_weights,
+                    group=get_parallel().moe_tp_group.device_group,
+                    activation_clamp=limit,
+                )
+            else:
+                actual = experts(inputs, topk)
             torch.testing.assert_close(
-                experts(inputs, topk),
+                actual,
                 expected[:, None].expand_as(inputs),
                 rtol=0,
                 atol=0,

@@ -1126,6 +1126,13 @@ def forward_mega_moe_local_experts(
     num_local = experts._num_local_routed
     expert_offset = experts._expert_storage_rank * num_local
     mma_type = _mega_moe_mma_type(experts)
+    activation = (
+        "swiglu_step"
+        if _is_sail
+        and mma_type == "mxf4xmxf4"
+        and experts.moe_runner_config.silu_clamp_mode == "post"
+        else "swiglu"
+    )
     cap = envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.get()
     if cap <= 0:
         raise ValueError("MegaMoE local experts require a positive token capacity")
@@ -1151,6 +1158,7 @@ def forward_mega_moe_local_experts(
         hidden=hidden_size,
         intermediate_hidden=experts.intermediate_size_per_partition,
         mma_type=mma_type,
+        activation=activation,
     )
     if is_sail() or _device_sm == 90:
         # Use the PPU/SM90 dispatch ABI and filter IDs by the actual storage shard.
@@ -1168,6 +1176,7 @@ def forward_mega_moe_local_experts(
             top_k=topk_ids.shape[1],
             num_tokens=num_tokens,
             activation_clamp=activation_clamp,
+            activation=activation,
             buf=buf,
         )
     mega_moe_pre_dispatch(
