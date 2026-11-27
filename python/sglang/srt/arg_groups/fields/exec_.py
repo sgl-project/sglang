@@ -1333,6 +1333,8 @@ class ExecOffload(msgspec.Struct):
             "'timeout_seconds' (default 1800) and 'executor' (mte by default; "
             "aicpu for A5 cross-node URMA). MemFabric assigns ranks and "
             "discovers contributors. Omit 'pool' to use a node-local pool. "
+            "With placement 'cpu', 'table_path' backs the tables with "
+            "a file or dev-dax device (a DAX/CXL region) instead of anonymous memory. "
             "See docs/advanced_features/engram.",
             type_parser=json.loads,
         ),
