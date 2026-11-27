@@ -11,7 +11,7 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.jit.utils import load_jit
-from sglang.kernels.ops.moe.inkling2_experts_sm90 import (
+from sglang.kernels.ops.moe.inkling2_fake_quant import (
     ROW_LOOP_MIN_ROWS,
     _nvfp4_values,
     _ue8m0,

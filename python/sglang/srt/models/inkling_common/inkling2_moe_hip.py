@@ -4,10 +4,10 @@ and its fused decode routing."""
 import torch
 
 from sglang.kernels.ops.communication.inkling2_comm import all_reduce
-from sglang.kernels.ops.gemm import inkling2_marlin_sm90 as marlin_sm90
+from sglang.kernels.ops.gemm import inkling2_marlin as marlin
 from sglang.kernels.ops.gemm.inkling2_linear import linear_k_group_partials
 from sglang.kernels.ops.moe import inkling2_experts_hip as experts_hip
-from sglang.kernels.ops.moe import inkling2_experts_sm90 as experts_sm90
+from sglang.kernels.ops.moe import inkling2_fake_quant as fake_quant
 from sglang.kernels.ops.moe.inkling2_route_hip import (
     ROUTE_FUSED_MAX_TOKENS,
     ROUTE_QUANT_MAX_IDS,
@@ -94,9 +94,9 @@ def forward_experts(experts, x, weights, ids, combine, route=None, quantized=Non
     if quantized is not None:
         xq, x_amax = quantized
     elif nvfp4:
-        xq, x_amax = experts_sm90.fake_quantize(x.contiguous(), act_dtype)
+        xq, x_amax = fake_quant.fake_quantize(x.contiguous(), act_dtype)
     else:
-        xq = experts_sm90.fake_quantize_mxfp8(x.contiguous())
+        xq = fake_quant.fake_quantize_mxfp8(x.contiguous())
     # the SwiGLU and combine kernels sum the GEMMs' split-K partials in split order
     acc = experts_hip.expert_gemm(
         xq,
@@ -111,7 +111,7 @@ def forward_experts(experts, x, weights, ids, combine, route=None, quantized=Non
         mfma_order=experts.in_mfma_order("w13"),
     )
     if nvfp4:
-        hidden, hidden_amax = marlin_sm90.swiglu_fake_quantize(
+        hidden, hidden_amax = marlin.swiglu_fake_quantize(
             acc,
             flat,
             gammas,
@@ -124,7 +124,7 @@ def forward_experts(experts, x, weights, ids, combine, route=None, quantized=Non
         )
         scales = (hidden_amax, experts.w2_amax, experts.w2_outer_scale_denominator)
     else:
-        hidden = marlin_sm90.swiglu_fake_quantize_mxfp8(
+        hidden = marlin.swiglu_fake_quantize_mxfp8(
             acc, flat, gammas, start, num_local, caps
         )
         scales = (None, None, None)
@@ -140,7 +140,7 @@ def forward_experts(experts, x, weights, ids, combine, route=None, quantized=Non
         num_experts=experts.num_global_experts,
         mfma_order=experts.in_mfma_order("w2"),
     )
-    sums = marlin_sm90.source_partial(
+    sums = marlin.source_partial(
         down, flat, scales, start, num_local, top_k, round_bf16=not nvfp4
     )
     if experts.ep_size > 1:

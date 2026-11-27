@@ -29,7 +29,7 @@ def _metadata(tokens, generator):
 
 
 def _nvfp4_marlin(k=K):
-    from sglang.kernels.ops.gemm import inkling2_marlin_sm90 as m
+    from sglang.kernels.ops.gemm import inkling2_marlin as m
 
     weight = torch.randint(
         0, 256, (EXPERTS, N, k // 2), dtype=torch.uint8, device="cuda"
@@ -41,7 +41,7 @@ def _nvfp4_marlin(k=K):
 
 
 def _mxfp8_marlin():
-    from sglang.kernels.ops.gemm import inkling2_marlin_sm90 as m
+    from sglang.kernels.ops.gemm import inkling2_marlin as m
 
     weight = torch.randn(EXPERTS, N, K, device="cuda").to(torch.float8_e4m3fn)
     scales = torch.randint(
@@ -53,7 +53,7 @@ def _mxfp8_marlin():
 @unittest.skipIf(not _is_sm90(), "Marlin MoE GEMV requires an SM90 GPU")
 class TestMarlinMoeGemv(unittest.TestCase):
     def _check_matches_gemm(self, marlin, tokens, k=K):
-        from sglang.kernels.ops.gemm import inkling2_marlin_sm90 as m
+        from sglang.kernels.ops.gemm import inkling2_marlin as m
 
         generator = torch.Generator().manual_seed(tokens)
         counts, offsets, dst2src = _metadata(tokens, generator)
@@ -86,7 +86,7 @@ class TestMarlinMoeGemv(unittest.TestCase):
             self._check_matches_gemm(marlin, tokens)
 
     def test_rejects_bad_inputs(self):
-        from sglang.kernels.ops.gemm import inkling2_marlin_sm90 as m
+        from sglang.kernels.ops.gemm import inkling2_marlin as m
 
         marlin = _nvfp4_marlin()
         metadata = _metadata(2, torch.Generator().manual_seed(0))

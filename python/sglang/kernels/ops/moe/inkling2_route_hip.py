@@ -7,7 +7,7 @@ import triton.language as tl
 from triton.language.extra import libdevice
 
 from sglang.kernels.ops.moe.gate_topk import fpval_to_key, key_to_indx
-from sglang.kernels.ops.moe.inkling2_experts_sm90 import (
+from sglang.kernels.ops.moe.inkling2_fake_quant import (
     _fake_quantize_mxfp8_chunk,
     _fake_quantize_row_chunk,
 )
@@ -185,7 +185,7 @@ def route_topk_metadata(
     partials followed by route_metadata of their ids for experts [start, start +
     num_local), in one launch; bitwise the two calls. With the tokens' activations
     x and quant "nvfp4" or "mxfp8", other programs of the same launch fake-quantize
-    x as experts_sm90.fake_quantize(x, out_dtype) / fake_quantize_mxfp8(x) do,
+    x as fake_quant.fake_quantize(x, out_dtype) / fake_quantize_mxfp8(x) do,
     bitwise. Returns (weights, ids, route_metadata's tuple, (xq, x_amax) or None);
     x_amax is None for MXFP8."""
     groups, m, n = partials.shape
@@ -331,7 +331,7 @@ def route_metadata_quantize(
     ids, weights, start, num_local, num_experts, block_size_m, x, quant, out_dtype
 ):
     """route_metadata(ids, weights, ...) and the fake quantization of x's rows
-    (experts_sm90.fake_quantize(x, out_dtype) or fake_quantize_mxfp8(x)) in one
+    (fake_quant.fake_quantize(x, out_dtype) or fake_quantize_mxfp8(x)) in one
     launch, bitwise the separate calls, for at most ROUTE_QUANT_MAX_IDS ids.
     Returns (route_metadata's tuple, (xq, x_amax)); x_amax is None for MXFP8."""
     n = ids.numel()
