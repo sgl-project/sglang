@@ -99,6 +99,27 @@ class KdaCommit:
         self._kda_confirmed = used
         return used
 
+    def prewarm(self, bs: int, *, tree_page: int) -> bool:
+        """At start-up: the commit kernel's compile and one launch for ``bs`` requests
+        that writes nothing (every slot padded, -1, and every commit length 0), so the
+        first round of a request does not compile it. ``tree_page`` is the page the
+        rounds' radix tree allocates on (it keys the compile through the track
+        interval). False where the megakernel does not commit here."""
+        if self._megakernel_kda is None:
+            return False
+        state = self._kda_state()
+        if state is None:
+            return False
+        padded = torch.full((bs,), -1, dtype=torch.int32, device=self.device)
+        return self._megakernel_kda.kda_commit(
+            **self._kda_state_tensors(state[1]),
+            slots=padded,
+            track_slots=padded,
+            track_interval=mamba_track_grid(tree_page),
+            commit_lens=torch.zeros(bs, dtype=torch.int32, device=self.device),
+            prefix_lens=torch.zeros(bs, dtype=torch.int64, device=self.device),
+        )
+
     def _kda_commit_kwargs(self, *, batch: ScheduleBatch, bs: int) -> Optional[dict]:
         state = self._kda_state()
         if state is None:
@@ -113,6 +134,15 @@ class KdaCommit:
             else state_slots.track.to(torch.int32)
         )
         return dict(
+            **self._kda_state_tensors(spec_state),
+            slots=state_slots.working.to(torch.int32),
+            track_slots=track,
+            track_interval=mamba_track_grid(batch.tree_cache.page_size),
+        )
+
+    @staticmethod
+    def _kda_state_tensors(spec_state) -> dict:
+        return dict(
             temporal=spec_state.temporal,
             rawk=spec_state.replayssm_rawk,
             rawv=spec_state.replayssm_rawv,
@@ -120,9 +150,6 @@ class KdaCommit:
             beta=spec_state.replayssm_beta,
             conv=spec_state.conv[0],
             window=spec_state.intermediate_conv_window[0],
-            slots=state_slots.working.to(torch.int32),
-            track_slots=track,
-            track_interval=mamba_track_grid(batch.tree_cache.page_size),
         )
 
     def _kda_state(self):
