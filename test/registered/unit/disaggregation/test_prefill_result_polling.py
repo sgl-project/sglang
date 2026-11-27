@@ -18,6 +18,7 @@ from sglang.srt.disaggregation.base import KVPoll
 from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST, DisaggregationMode
 from sglang.srt.disaggregation.prefill import (
     PREFILL_TRANSFER_POLL_INTERVAL_S,
+    PREFILL_TRANSFER_POLL_LAYER_STRIDE,
     SchedulerDisaggregationPrefillMixin,
 )
 from sglang.srt.disaggregation.utils import ReqToMetadataIdxAllocator
@@ -1558,6 +1559,113 @@ class TestPrefillResultPolling(CustomTestCase):
                 _result(delayed=True), status
             )
         self.assertEqual(scheduler.actions, [])
+
+    def test_layer_polls_register_on_every_strided_decoder_layer(self):
+        stride = PREFILL_TRANSFER_POLL_LAYER_STRIDE
+        layers = torch.nn.ModuleList(torch.nn.Identity() for _ in range(2 * stride + 1))
+        scheduler = _Scheduler([], {}, {})
+        scheduler.tp_worker = SimpleNamespace(
+            model_runner=SimpleNamespace(model=SimpleNamespace(model=SimpleNamespace(layers=layers)))
+        )
+        scheduler.layer_transfer_polls_active = False
+        self.assertEqual(scheduler._install_layer_transfer_polls(), 2)
+        # Installed once per scheduler.
+        self.assertEqual(scheduler._install_layer_transfer_polls(), 2)
+        polled = []
+        scheduler.stream_transferred_outputs = lambda: polled.append(True)
+        x = torch.zeros(1)
+        for layer in layers:
+            layer(x)
+        self.assertEqual(polled, [])
+        scheduler.layer_transfer_polls_active = True
+        for index, layer in enumerate(layers):
+            layer(x)
+            self.assertEqual(len(polled), (index + 1) // stride)
+        # A multimodal wrapper keeps the decoder stack under its language model.
+        wrapped = _Scheduler([], {}, {})
+        wrapped.tp_worker = SimpleNamespace(
+            model_runner=SimpleNamespace(
+                model=SimpleNamespace(
+                    language_model=SimpleNamespace(
+                        model=SimpleNamespace(layers=torch.nn.ModuleList(
+                            torch.nn.Identity() for _ in range(stride)
+                        ))
+                    )
+                )
+            )
+        )
+        self.assertEqual(wrapped._install_layer_transfer_polls(), 1)
+        # A model without a decoder layer list gets no polls.
+        bare = _Scheduler([], {}, {})
+        bare.tp_worker = SimpleNamespace(model_runner=SimpleNamespace(model=object()))
+        self.assertEqual(bare._install_layer_transfer_polls(), 0)
+
+    def test_regular_loop_activates_layer_polls_only_while_launching_with_transfers(self):
+        class LaunchScheduler(_Scheduler):
+            def run_batch(self, batch):
+                self.actions.append((self.iteration, "polls_active", self.layer_transfer_polls_active))
+                return super().run_batch(batch)
+
+        for inflight in ([], [FakeReq(rid="transferring")]):
+            with self.subTest(inflight=bool(inflight)):
+                scheduler = LaunchScheduler(
+                    [_batch(1), None], {1: _result(_Event(ready=True))}, {}
+                )
+                scheduler.disagg_prefill_transfer_queue = _sending(inflight)
+                self._run_regular_loop(scheduler)
+                self.assertIn((0, "polls_active", bool(inflight)), scheduler.actions)
+                self.assertFalse(scheduler.layer_transfer_polls_active)
+
+    def test_launch_poll_streams_concluded_transfers_and_retirement_skips_them(self):
+        class TransferScheduler(_Scheduler):
+            process_disagg_prefill_transfer_queue = SchedulerDisaggregationPrefillMixin.process_disagg_prefill_transfer_queue
+
+        scheduler = TransferScheduler([], {}, {})
+        allocator = ReqToMetadataIdxAllocator(4)
+        scheduler.req_to_metadata_buffer_idx_allocator = allocator
+        scheduler.output_streamer = SimpleNamespace(stream_output=Mock())
+        scheduler.request_retirer = leaving_retirer()
+        reqs = {}
+        polls = {"done": KVPoll.Success, "sending": KVPoll.Transferring, "logprob": KVPoll.Success}
+        for rid, state in polls.items():
+            req = Req(rid, "", [1, 2, 3, 4], SamplingParams())
+            req.metadata_buffer_index = allocator.alloc()
+            req.pending_bootstrap = False
+            req.bootstrap_host = FAKE_BOOTSTRAP_HOST
+            req.disagg_kv_sender = SimpleNamespace(poll=Mock(return_value=state), clear=Mock())
+            req.return_logprob = rid == "logprob"
+            reqs[rid] = req
+        scheduler.disagg_prefill_transfer_queue = _sending(list(reqs.values()))
+        stream = scheduler.output_streamer.stream_output
+        release = scheduler.request_retirer.release
+        done = reqs["done"]
+        len_before = done.finished_len
+        with _single_rank_gloo_group(), published_topology():
+            streamed = scheduler.stream_transferred_outputs()
+            # Streamed during the launch, but nothing is released: the pages,
+            # metadata buffer and queue slot stay until the forward is done.
+            self.assertEqual(streamed, [done])
+            stream.assert_called_once_with([done], False, None)
+            self.assertTrue(done.finished())
+            self.assertEqual(done.finished_len, len_before)
+            release.assert_not_called()
+            self.assertEqual(len(scheduler.disagg_prefill_transfer_queue), 3)
+            self.assertNotEqual(done.metadata_buffer_index, -1)
+            # A second launch-time poll does not stream it again.
+            self.assertEqual(scheduler.stream_transferred_outputs(), [])
+            self.assertEqual(stream.call_count, 1)
+
+            retired = scheduler.process_disagg_prefill_transfer_queue()
+        # The regular poll retires both concluded transfers and streams only the
+        # one whose output was not sent yet.
+        self.assertEqual({req.rid for req in retired}, {"done", "logprob"})
+        self.assertEqual(stream.call_count, 2)
+        self.assertEqual(stream.call_args.args[0], [reqs["logprob"]])
+        self.assertEqual(
+            sorted(c.args[0].rid for c in release.call_args_list), ["done", "logprob"]
+        )
+        self.assertEqual(done.metadata_buffer_index, -1)
+        self.assertEqual([req.rid for req in scheduler.disagg_prefill_transfer_queue], ["sending"])
 
     @unittest.skipUnless(dist.is_gloo_available(), "requires Gloo")
     def test_regular_loop_ranks_poll_in_lockstep_and_release_after_success(self):
