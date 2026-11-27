@@ -49,6 +49,12 @@ register_op(
     target="sglang.kernels.ops.sampling.verify_penalties:apply_verify_penalties",
 )
 register_op(
+    "sampling.air_top_p_renorm_multi_cta",
+    KernelBackend.JIT,
+    spec.CUDA_ONLY,
+    module="top_p_renorm_multi_cta",
+)
+register_op(
     "sampling.accumulate_penalty_counts",
     KernelBackend.JIT,
     spec.CUDA_ONLY,
