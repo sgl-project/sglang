@@ -152,6 +152,8 @@ from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
 from sglang.srt.model_executor.model_interfaces import (
     CPBoundedTailLogits,
     CPLogitsInputs,
+    CPOutputPostprocessing,
+    DecoderTailGraphCapture,
     LanguageModelInputPreparation,
 )
 from sglang.srt.model_executor.runner import (
@@ -4876,7 +4878,11 @@ def _v41_vision_a2a_supported() -> bool:
 
 
 class DeepseekV4ForCausalLM(
-    nn.Module, LanguageModelInputPreparation, CPBoundedTailLogits
+    nn.Module,
+    LanguageModelInputPreparation,
+    CPBoundedTailLogits,
+    CPOutputPostprocessing,
+    DecoderTailGraphCapture,
 ):
     supports_cuda_vmm_feature_transport = True
 

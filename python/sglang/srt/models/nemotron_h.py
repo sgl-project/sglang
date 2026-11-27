@@ -71,6 +71,7 @@ from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.model_executor.model_interfaces import ModelForwardPreparation
 from sglang.srt.model_executor.runner import get_is_capture_mode
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
     eager_on_graph,
@@ -912,7 +913,7 @@ class NemotronHModel(nn.Module):
         return hidden_states
 
 
-class NemotronHForCausalLM(nn.Module):
+class NemotronHForCausalLM(nn.Module, ModelForwardPreparation):
     stacked_params_mapping = [
         # (param_name, shard_name, shard_id)
         ("qkv_proj", "q_proj", "q"),

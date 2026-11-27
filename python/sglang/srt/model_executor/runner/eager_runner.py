@@ -45,7 +45,10 @@ from sglang.srt.model_executor.forward_context import (
     get_token_to_kv_pool,
 )
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.srt.model_executor.model_interfaces import prepare_language_model_inputs
+from sglang.srt.model_executor.model_interfaces import (
+    CPOutputPostprocessing,
+    prepare_language_model_inputs,
+)
 from sglang.srt.model_executor.runner.base_runner import BaseRunner
 from sglang.srt.model_executor.runner_utils.shared_read_event import (
     maybe_publish_prefill_shared_read_done,
@@ -404,8 +407,8 @@ class EagerRunner(BaseRunner):
 
         # A model with compact output rows must gather with its output layout and
         # pass matching token indices and lengths to logits/aux-state consumers.
-        if postprocess_cp_output := getattr(model, "postprocess_cp_output", None):
-            return postprocess_cp_output(hidden_states, forward_batch)
+        if isinstance(model, CPOutputPostprocessing):
+            return model.postprocess_cp_output(hidden_states, forward_batch)
 
         aux_hidden_states = None
         if getattr(model, "capture_aux_hidden_states", False):
