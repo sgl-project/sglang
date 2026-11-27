@@ -556,6 +556,17 @@ class CommonKVManager(BaseKVManager):
                     "Deferred decode allocation supports attention TP > 1 "
                     "only on an MLA decode"
                 )
+            if (
+                disaggregation_mode == DisaggregationMode.DECODE
+                and self.attn_tp_size > 1
+                and self.attn_tp_rank == 0
+            ):
+                logger.info(
+                    "Deferred decode allocation %s: each of %d attention-TP "
+                    "ranks registers as a KV replica receiver",
+                    get_disagg().disaggregation_decode_allocation_policy,
+                    self.attn_tp_size,
+                )
             if disaggregation_mode == DisaggregationMode.PREFILL:
                 self.deferred_bootstrap = DeferredBootstrap(
                     envs.SGLANG_DISAGGREGATION_WAITING_TIMEOUT.get()
