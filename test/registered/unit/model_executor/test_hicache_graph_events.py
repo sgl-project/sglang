@@ -7,6 +7,7 @@ from unittest.mock import Mock, call, patch
 import sglang.srt.model_executor.runner_backend_utils.hicache_graph_events as events
 from sglang.srt.mem_cache.kv.decl import STATE_PART
 from sglang.srt.mem_cache.kv.router import KVLayerRouter
+from sglang.srt.mem_cache.layer_wait_stats import LayerWaitKind
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
     breakable_cuda_graph as bcg,
 )
@@ -95,7 +96,10 @@ class TestHiCacheGraphEvents(unittest.TestCase):
         cpu = SimpleNamespace(consumer_index=19, num_layers=6, wait_until=Mock())
         self.pool.layer_transfer_counter = cpu
         self.owner.bind(self.graphs, self.bindings)
-        self.assertEqual(cpu.wait_until.call_args_list, [call(i) for i in range(6)])
+        self.assertEqual(
+            cpu.wait_until.call_args_list,
+            [call(i, kind=LayerWaitKind.BARRIER) for i in range(6)],
+        )
         self.assertEqual(
             self.rt.cudaGraphExecEventWaitNodeSetEvent.call_args_list[-2:],
             [call(20, 30, 100), call(21, 31, 101)],
@@ -135,7 +139,8 @@ class TestHiCacheGraphEvents(unittest.TestCase):
         self.counter.wait_until = Mock()
         events.wait_for_layer_loads(self.pool)
         self.assertEqual(
-            self.counter.wait_until.call_args_list, [call(i) for i in range(6)]
+            self.counter.wait_until.call_args_list,
+            [call(i, kind=LayerWaitKind.BARRIER) for i in range(6)],
         )
 
     def test_conservative_fallback_without_an_active_load(self):
