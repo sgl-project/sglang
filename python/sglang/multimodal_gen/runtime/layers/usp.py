@@ -636,35 +636,56 @@ def _usp_input_all_to_all_qkv(
     return q.contiguous(), k.contiguous(), v.contiguous()
 
 
-def can_exchange_qkv_norm_rope(segments, rope: torch.Tensor) -> bool:
+def can_exchange_qkv_norm_rope(
+    segments,
+    rope: torch.Tensor,
+    *,
+    padded_heads: int | None = None,
+    batch_size: int = 1,
+) -> bool:
     """Whether ``ulysses_exchange_qkv_norm_rope`` can serve these inputs."""
     world_size = get_ulysses_parallel_world_size()
-    return world_size > 1 and can_use_pack_qkv_norm_rope(segments, rope, world_size)
+    return (
+        world_size > 1
+        and rope.shape[0] % batch_size == 0
+        and can_use_pack_qkv_norm_rope(segments, rope, world_size, padded_heads)
+    )
 
 
 def ulysses_exchange_qkv_norm_rope(
     segments,
     rope: torch.Tensor,
     eps: float,
+    *,
+    padded_heads: int | None = None,
+    batch_size: int = 1,
+    round_norm_before_rope: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Ulysses input exchange that applies Q/K RMSNorm + RoPE while packing.
 
-    ``segments`` and ``rope`` are as in ``pack_qkv_norm_rope_destination_major``
-    (batch 1, segments in token order). Returns ``[1, s_global, h_local, 128]``
-    Q/K/V like ``_usp_input_all_to_all_qkv`` on the normalized and rotated
-    inputs. Callers check the inputs with ``can_exchange_qkv_norm_rope`` first.
+    ``segments``, ``rope``, ``padded_heads`` and ``round_norm_before_rope`` are as in
+    ``pack_qkv_norm_rope_destination_major``, with the rows of all segments
+    covering ``batch_size`` sequences batch-major. Returns
+    ``[b, s_global, h_local, 128]`` Q/K/V like ``_usp_input_all_to_all_qkv`` on
+    the normalized and rotated inputs. Callers check the inputs with
+    ``can_exchange_qkv_norm_rope`` first.
     """
-    if not can_exchange_qkv_norm_rope(segments, rope):
+    if not can_exchange_qkv_norm_rope(
+        segments, rope, padded_heads=padded_heads, batch_size=batch_size
+    ):
         raise ValueError("invalid input for ulysses_exchange_qkv_norm_rope")
     world_size = get_ulysses_parallel_world_size()
     first = segments[0][0]
     rows, head_size = rope.shape[0], first.shape[-1]
-    h_local = first.shape[1] // world_size
+    global_heads = first.shape[1] if padded_heads is None else padded_heads
+    h_local = global_heads // world_size
     packed = pack_qkv_norm_rope_destination_major(
         segments,
         rope,
         eps,
         world_size,
+        padded_heads=padded_heads,
+        round_norm_before_rope=round_norm_before_rope,
         out=_a2a_staging_buffer(
             "usp_packed_qkv_src",
             (world_size, rows, h_local, 3 * head_size),
@@ -673,8 +694,17 @@ def ulysses_exchange_qkv_norm_rope(
         ),
     )
     packed = _usp_all_to_all_single(packed, role="usp_packed_qkv_recv")
-    # Rank j's rows arrive at offset j * rows, so this view is sequence-major.
-    packed = packed.view(1, world_size * rows, h_local, 3 * head_size)
+    s_local = rows // batch_size
+    if batch_size == 1:
+        # Rank j's rows arrive at offset j * rows, so this view is sequence-major.
+        packed = packed.view(1, world_size * rows, h_local, 3 * head_size)
+    else:
+        packed = (
+            packed.view(world_size, batch_size, s_local, h_local, 3 * head_size)
+            .permute(1, 0, 2, 3, 4)
+            .contiguous()
+            .view(batch_size, world_size * s_local, h_local, 3 * head_size)
+        )
     q, k, v = packed.split(head_size, dim=-1)
     # Copy out before the staging buffer is recycled by the next collective.
     return q.contiguous(), k.contiguous(), v.contiguous()
