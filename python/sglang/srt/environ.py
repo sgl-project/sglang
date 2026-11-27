@@ -1886,6 +1886,9 @@ class Envs:
     SGLANG_OPT_SPEC_PACKED_VERIFY_BCAST = EnvBool(
         SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get
     )
+    # Target verify graphs also capture batch sizes whose bs * draft tokens is not a
+    # multiple of the attention-TP alignment, padding the token rows up to one.
+    SGLANG_OPT_SPEC_PAD_VERIFY_GRAPH_ROWS = EnvBool(False)
     # The scheduler's per-pass TP syncs (request broadcast size, HiCache ready counts)
     # through a shared-memory table when the group shares a host (shm_tag_exchange.py).
     SGLANG_OPT_SCHEDULER_SHM_SYNC = EnvBool(

@@ -77,6 +77,9 @@ def _topk_lengths(seq_lens: torch.Tensor, window: int) -> torch.Tensor:
 class Ernie5_5MlaAttnBackend(DeepseekSparseAttnBackend):
     """DSA over ``top-k(prefix before the window) + the last window`` tokens."""
 
+    # Its per-shape sparse schedules are unverified on padded verify graph rows.
+    supports_padded_verify_graph_rows = False
+
     def __init__(self, model_runner: ModelRunner, *, window: int, **kwargs):
         self.window = window
         super().__init__(model_runner, **kwargs)

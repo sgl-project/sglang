@@ -209,7 +209,7 @@ from sglang.srt.model_executor.model_runner_components.weight_updater import (
 from sglang.srt.model_executor.pool_configurator import MemoryPoolConfig
 from sglang.srt.model_executor.runner import (
     EagerRunner,
-    get_batch_sizes_to_capture,
+    max_decode_graph_num_tokens,
 )
 from sglang.srt.model_executor.weight_checker import WeightChecker
 from sglang.srt.models.unlimited_ocr_v2_support.greedy_graph import UocrGreedyGraph
@@ -968,12 +968,16 @@ class ModelRunner:
             num_tokens_per_req = self.decode_num_tokens_per_req(
                 num_draft_tokens=draft_tokens
             )
-            capture_bs, _ = get_batch_sizes_to_capture(
-                self,
-                num_tokens_per_req,
-                gathered_buffer_required=any(self.decode_graph_gather_requirements()),
+            max_rows = max(
+                max_rows,
+                max_decode_graph_num_tokens(
+                    self,
+                    num_tokens_per_req,
+                    gathered_buffer_required=any(
+                        self.decode_graph_gather_requirements()
+                    ),
+                ),
             )
-            max_rows = max(max_rows, max(capture_bs) * num_tokens_per_req)
         return max_rows
 
     @property

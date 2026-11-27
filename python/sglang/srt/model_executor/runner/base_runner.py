@@ -427,19 +427,15 @@ class BaseRunner(ABC):
         if get_exec().graph.cuda_graph_config is None:
             return None
         from sglang.srt.model_executor.runner.base_cuda_graph_runner import (
-            get_batch_sizes_to_capture,
+            max_decode_graph_num_tokens,
         )
 
         mr = self.model_runner
-        tokens_per_req = mr.decode_num_tokens_per_req()
-        capture_bs, _ = get_batch_sizes_to_capture(
+        return max_decode_graph_num_tokens(
             mr,
-            tokens_per_req,
+            mr.decode_num_tokens_per_req(),
             gathered_buffer_required=any(mr.decode_graph_gather_requirements()),
         )
-        if not capture_bs:
-            return None
-        return max(capture_bs) * tokens_per_req
 
     def _flashinfer_autotune(self, *, buffers, batch_size):
         """Run flashinfer autotune.

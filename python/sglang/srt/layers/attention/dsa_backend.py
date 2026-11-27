@@ -137,6 +137,7 @@ from sglang.srt.mem_cache.memory_pool import KVWriteLoc
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.utils import (
+    ceil_align,
     is_cuda,
     is_gfx95_supported,
     is_hip,
@@ -781,6 +782,10 @@ class DeepseekSparseAttnBackend(
     # branch of __init__ allocates one.
     _multi_ctas_kv_counter_buffer: Optional[torch.Tensor] = None
     draft_decode_len: int = 0
+    supports_padded_verify_graph_rows: bool = True
+    # Target verify graph metadata covers ceil_align(bs * draft tokens, this) token
+    # rows; the rows past the real ones keep zero length, as pad_dsa_cache_seqlens.
+    verify_graph_row_alignment: int = 1
 
     def _call_flash_mla_sparse_fwd_small_heads(self, *args):
         from sglang.kernels.ops.attention.flash_mla_interface import (
@@ -1522,6 +1527,19 @@ class DeepseekSparseAttnBackend(
 
     def update_verify_buffers_to_fill_after_draft(self, *args, **kwargs):
         return None
+
+    def pad_verify_graph_rows(self, *, row_alignment: int) -> None:
+        self.verify_graph_row_alignment = row_alignment
+
+    def _pad_verify_graph_rows(
+        self, dsa_cache_seqlens: torch.Tensor, *, real_rows: int
+    ) -> torch.Tensor:
+        """Capture: extend the verify graph's per-row lengths with zero-length rows up
+        to its padded token count (mirrors pad_dsa_cache_seqlens)."""
+        pad_rows = ceil_align(real_rows, self.verify_graph_row_alignment) - real_rows
+        if pad_rows == 0:
+            return dsa_cache_seqlens
+        return torch.cat([dsa_cache_seqlens, dsa_cache_seqlens.new_zeros(pad_rows)])
 
     def _with_draft_chain(self, seq_lens: torch.Tensor) -> torch.Tensor:
         # A chain draft step attends to the prefix plus its own earlier drafts.
@@ -2284,6 +2302,10 @@ class DeepseekSparseAttnBackend(
                 dsa_index_topk=self.dsa_index_topk,
                 index_kpool=self.dsa_index_kpool,
             )
+            if forward_mode.is_target_verify():
+                dsa_cache_seqlens_int32 = self._pad_verify_graph_rows(
+                    dsa_cache_seqlens_int32, real_rows=real_rows
+                )
             dsa_extend_seq_lens_list = [1] * bs * self.speculative_num_draft_tokens
 
         # Native-head FlashMLA changes its partition count with the query-row
@@ -2517,7 +2539,10 @@ class DeepseekSparseAttnBackend(
                     self.dsa_index_topk,
                     index_kpool=self.dsa_index_kpool,
                 )
-                metadata.dsa_cache_seqlens_int32.copy_(dsa_cache_seqlens)
+                # A padded verify graph's zero-length tail rows are not rewritten.
+                metadata.dsa_cache_seqlens_int32[: dsa_cache_seqlens.shape[0]].copy_(
+                    dsa_cache_seqlens
+                )
         elif forward_mode.is_draft_extend_v2():
             # V2 draft-extend processes the full padded tree width
             # (speculative_num_draft_tokens) per req -- a static shape, like
@@ -2643,6 +2668,17 @@ class DeepseekSparseAttnBackend(
             metadata.dsa_cu_seqlens_k[1 : 1 + seqlens_expanded_size].copy_(
                 torch.cumsum(dsa_cache_seqlens, dim=0, dtype=torch.int32)
             )
+        graph_pad_rows = (
+            metadata.dsa_cache_seqlens_int32.shape[0] - seqlens_expanded_size
+            if forward_mode.is_target_verify()
+            else 0
+        )
+        if graph_pad_rows > 0:
+            # Padded verify graph: its zero-length tail rows keep the cumsum flat.
+            metadata.dsa_cu_seqlens_k[1 + seqlens_expanded_size :].copy_(
+                metadata.dsa_cu_seqlens_k[seqlens_expanded_size].expand(graph_pad_rows)
+            )
+            dsa_cache_seqlens = metadata.dsa_cache_seqlens_int32
         # NOTE(dark): (dsa-) cu_seqlens_q is always arange, no need to copy
 
         assert self.physical_page_size == metadata.page_size
@@ -2670,7 +2706,7 @@ class DeepseekSparseAttnBackend(
 
         if self.dsa_decode_impl == "flashmla_kv":
             flashmla_metadata = metadata.flashmla_metadata.slice(
-                slice(0, seqlens_expanded_size + 1)
+                slice(0, seqlens_expanded_size + graph_pad_rows + 1)
             )
             flashmla_metadata.copy_(
                 self._compute_flashmla_metadata(

@@ -23,9 +23,9 @@ class _FakeModelRunner:
         return self.initial_width if num_draft_tokens is None else num_draft_tokens
 
 
-def _alignment_8_capture_bs(runner, width, *, gathered_buffer_required):
+def _alignment_8_graph_num_tokens(runner, width, *, gathered_buffer_required):
     assert gathered_buffer_required
-    return ([bs for bs in runner.cuda_graph_bs if bs * width % 8 == 0], [])
+    return max(bs for bs in runner.cuda_graph_bs if bs * width % 8 == 0) * width
 
 
 class TestModelRunnerDecodeRows(unittest.TestCase):
@@ -48,8 +48,8 @@ class TestModelRunnerDecodeRows(unittest.TestCase):
                     return_value=6,
                 ),
                 patch(
-                    "sglang.srt.model_executor.model_runner.get_batch_sizes_to_capture",
-                    side_effect=_alignment_8_capture_bs,
+                    "sglang.srt.model_executor.model_runner.max_decode_graph_num_tokens",
+                    side_effect=_alignment_8_graph_num_tokens,
                 ),
             ):
                 self.assertEqual(runner.max_decode_logits_rows(), 72)

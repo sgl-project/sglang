@@ -91,6 +91,9 @@ from sglang.srt.model_executor.runner.base_cuda_graph_runner import (
     BaseCudaGraphRunner,
     freeze_gc,
     get_batch_sizes_to_capture,
+    get_decode_graph_row_alignment,
+    may_pad_verify_graph_rows,
+    padded_graph_num_tokens,
 )
 from sglang.srt.model_executor.runner.early_verify_metadata import (
     STAGED_SLOTS,
@@ -133,7 +136,11 @@ from sglang.srt.model_executor.runner_utils.pool import (
 from sglang.srt.model_executor.runner_utils.shared_read_event import make_external_event
 from sglang.srt.models.unlimited_ocr_v2_support.decode_graph_io import UOCRDecodeGraphIO
 from sglang.srt.runtime_context import get_exec, get_flags, get_parallel, get_spec
-from sglang.srt.utils import empty_context, get_available_gpu_memory
+from sglang.srt.utils import (
+    empty_context,
+    get_available_gpu_memory,
+    log_info_on_rank0,
+)
 from sglang.srt.utils.device_timer import device_timer_ctx
 from sglang.srt.utils.foundry_adapter import get_foundry_adapter
 
@@ -308,6 +315,9 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
     num_prefilled_input_skips = 0
     # SGLANG_OPT_SKIP_GLUED_REPLAY_VIEW, read in __init__.
     _skip_glued_replay_view = False
+    # Set in __init__: the multiple a graph rounds its token rows up to (padded target
+    # verify graphs); 1 keeps a graph's token rows at bs * captured_req_width.
+    graph_token_row_alignment = 1
 
     def __init__(
         self,
@@ -429,12 +439,18 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             self._resolve_attention_variant = self.attention_graph_variants.select
 
         # --- bucket sizes ---------------------------------------------
+        self.graph_token_row_alignment = self._resolve_graph_token_row_alignment(
+            model_runner
+        )
         self.capture_bs, self.compile_bs = get_batch_sizes_to_capture(
             model_runner,
             self.captured_req_width,
             gathered_buffer_required=self.require_gathered_buffer,
+            pad_token_rows=self.graph_token_row_alignment > 1,
         )
         self.max_bs = max(self.capture_bs)
+        if self.graph_token_row_alignment > 1:
+            self._enable_padded_verify_graph_rows()
         if KTRANSFORMERS_AVAILABLE:
             KTMoEWrapper.set_capture_batch_sizes(self.capture_bs)
         # a target megakernel's verify variants, unless SGLang captures its own
@@ -446,7 +462,10 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             self.attention_graph_variants, self.attention_variant_sizes = (
                 megakernel_verify_variants(
                     model_runner.model,
-                    capture_bs=self.capture_bs,
+                    # A megakernel runs bs * tokens_per_request rows, no pad rows.
+                    capture_bs=[
+                        bs for bs in self.capture_bs if not self._pads_token_rows(bs)
+                    ],
                     tokens_per_request=self.captured_req_width,
                 )
             )
@@ -493,7 +512,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         self.max_num_token = (
             max(self.capture_num_tokens)
             if self.capture_num_tokens is not None
-            else self.max_bs * self.captured_req_width
+            else self._graph_num_tokens(self.max_bs)
         )
         self.attn_backend.init_cuda_graph_state(self.max_bs, self.max_num_token)
 
@@ -834,6 +853,50 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
     def _capture_graph_size(self, *, bs: int, num_tokens: int) -> int:
         return num_tokens if self.ragged_verify_mode else bs
 
+    def _graph_num_tokens(self, bs: int) -> int:
+        """Token rows of the uniform-width graph at bs, pad rows included."""
+        return padded_graph_num_tokens(
+            bs,
+            req_width=self.captured_req_width,
+            row_alignment=self.graph_token_row_alignment,
+        )
+
+    def _pads_token_rows(self, bs: int) -> bool:
+        return (
+            self.graph_token_row_alignment > 1
+            and self._graph_num_tokens(bs) != bs * self.captured_req_width
+        )
+
+    def _resolve_graph_token_row_alignment(self, model_runner: ModelRunner) -> int:
+        """SGLANG_OPT_SPEC_PAD_VERIFY_GRAPH_ROWS: the attention-TP alignment a target
+        verify graph rounds its token rows up to, when it applies; else 1."""
+        if not (
+            self.capture_forward_mode == ForwardMode.TARGET_VERIFY
+            and may_pad_verify_graph_rows(model_runner)
+            and self.require_gathered_buffer
+            and model_runner.lora_manager is None
+            # HiSparse verify views top-k rows as [bs, draft tokens, topk].
+            and model_runner.hisparse_coordinator is None
+            and not ragged_verify_compact_graphs_enabled(model_runner.spec_algorithm)
+            and self.attn_backend.supports_padded_verify_graph_rows
+        ):
+            return 1
+        return get_decode_graph_row_alignment(
+            model_runner, gathered_buffer_required=self.require_gathered_buffer
+        )
+
+    def _enable_padded_verify_graph_rows(self) -> None:
+        # The backend sizes each verify graph's metadata rows the same way.
+        self.attn_backend.pad_verify_graph_rows(
+            row_alignment=self.graph_token_row_alignment
+        )
+        padded_bs = [bs for bs in self.capture_bs if self._pads_token_rows(bs)]
+        log_info_on_rank0(
+            logger,
+            f"SGLANG_OPT_SPEC_PAD_VERIFY_GRAPH_ROWS: verify graphs at bs {padded_bs} "
+            f"pad token rows to a multiple of {self.graph_token_row_alignment}",
+        )
+
     def _global_num_tokens_for_graph(self, num_tokens: int) -> Optional[list[int]]:
         if self.require_mlp_tp_gather:
             return [num_tokens] * self.num_dp_ranks
@@ -1158,7 +1221,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         bs = size
         buffers: DecodeInputBuffers = self.buffers
         if num_tokens is None:
-            num_tokens = bs * self.captured_req_width
+            num_tokens = self._graph_num_tokens(bs)
 
         # Registry-owned FB-shared slots come through the registry (which
         # shares physical storage with self.buffers via source=...); the rest
@@ -1359,6 +1422,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 self.model_runner,
                 self.captured_req_width,
                 gathered_buffer_required=self.require_gathered_buffer,
+                pad_token_rows=self.graph_token_row_alignment > 1,
             )
         profile_context = empty_context()
         # Holds the active torch profiler during capture so the backend can
@@ -1448,7 +1512,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                                 self.backend.prepare_capture_forward(
                                     self.model_runner.model,
                                     enable_compile=bs in self.compile_bs,
-                                    num_tokens=bs * self.captured_req_width,
+                                    num_tokens=self._graph_num_tokens(bs),
                                     tp_group=get_parallel().tp_group,
                                 ) as forward,
                             ):
@@ -1467,7 +1531,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         variant_label: Optional[str] = None,
         attention_variant: Optional[str] = None,
     ):
-        num_tokens = size * self.captured_req_width
+        num_tokens = self._graph_num_tokens(size)
         bs = self._ragged_capture_slots(num_tokens) if self.ragged_verify_mode else size
 
         # Sanity-check: --debug-cuda-graph requires breakable backend.
@@ -1633,7 +1697,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             if self.dllm_input_preparation is not None:
                 slot = self.buffer_registry.get_slot("dllm_input_preparation_state")
                 source = forward_batch.dllm_input_preparation_state
-                padded_tokens = self.bs * self.captured_req_width
+                padded_tokens = self._graph_num_tokens(self.bs)
                 slot.buffer[: self.raw_num_token].copy_(source)
                 slot.reset_padding(self.raw_num_token, padded_tokens)
                 self.buffers.input_ids[self.raw_num_token : padded_tokens].zero_()
@@ -1643,7 +1707,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 self._ragged_graph_size
                 if is_ragged
                 else self._capture_graph_size(
-                    bs=self.bs, num_tokens=self.bs * self.captured_req_width
+                    bs=self.bs, num_tokens=self._graph_num_tokens(self.bs)
                 )
             )
             if is_ragged:
@@ -1721,7 +1785,8 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 bs = self._pad_to_bucket(max_batch_size, self.capture_bs)
             else:
                 bs = self._pad_to_bucket(raw_bs, self.capture_bs)
-            padded_num_tokens = bs * self.captured_req_width
+            # raw_num_token stays at the real rows; the graph's tail rows are padding.
+            padded_num_tokens = self._graph_num_tokens(bs)
             graph_size_key = self._capture_graph_size(
                 bs=bs, num_tokens=padded_num_tokens
             )
@@ -2025,6 +2090,8 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         key = self._glue_key(bs, str(ForwardMode.TARGET_VERIFY), variant)
         if (
             bs not in self.capture_bs
+            # The staging copies leave a padded graph's token tail unset.
+            or self._pads_token_rows(bs)
             or variant not in DSV41_EARLY_VERIFY_VARIANTS
             or positions.shape[0] != num_tokens
             or out_cache_loc is None
@@ -2053,7 +2120,12 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         early = self._early_verify_metadata
         if early is None:
             return False
-        if is_ragged or raw_bs != bs or not self._metadata_glue.is_captured(key):
+        if (
+            is_ragged
+            or raw_bs != bs
+            or self._pads_token_rows(bs)
+            or not self._metadata_glue.is_captured(key)
+        ):
             early.discard()
             return False
         return early.take(key=key, forward_batch=forward_batch)
