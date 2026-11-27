@@ -1,8 +1,8 @@
 """Unit tests for init_rollout_env_if_enabled's conditioning snapshot.
 
-finalize_rollout_if_enabled always overwrites env.pos_cond_kwargs /
-neg_cond_kwargs with the SP-gathered CPU copy before a trainer reads them, so
-init must not pay for a CPU copy of its own that will just be discarded.
+publish_rollout_if_enabled always replaces the recorded pos / neg kwargs with
+the SP-gathered CPU copy before a trainer reads them, so init must not pay for
+a CPU copy of its own that will just be discarded.
 """
 
 import unittest
@@ -22,17 +22,17 @@ from sglang.multimodal_gen.runtime.post_training.rollout_hooks import (
 )
 
 
-def _rollout_batch(*, collect_env: bool, collect_traj: bool = False) -> SimpleNamespace:
+def _rollout_batch(*, collect_env: bool) -> SimpleNamespace:
     return SimpleNamespace(
         rollout=True,
         rollout_return_denoising_env=collect_env,
-        rollout_return_dit_trajectory=collect_traj,
+        _rollout_denoising_env_state=None,
     )
 
 
 class TestInitRolloutEnv(unittest.TestCase):
-    def test_pos_neg_cond_kwargs_are_kept_as_is_not_copied_to_cpu(self):
-        """finalize_rollout_if_enabled always replaces these with its own CPU
+    def test_pos_neg_cond_tensors_are_kept_as_is_not_copied_to_cpu(self):
+        """publish_rollout_if_enabled always replaces these with its own CPU
         copy; init copying them too would be a wasted host sync with no
         effect on the value a trainer ever reads."""
         batch = _rollout_batch(collect_env=True)
@@ -41,37 +41,32 @@ class TestInitRolloutEnv(unittest.TestCase):
 
         init_rollout_env_if_enabled(
             batch=batch,
-            image_kwargs={},
             pos_cond_kwargs=pos,
             neg_cond_kwargs=neg,
-            guidance=None,
+            pipeline_config=SimpleNamespace(),
         )
 
-        env = batch._rollout_denoising_env_state["env"]
-        self.assertIs(env.pos_cond_kwargs, pos)
-        self.assertIs(env.neg_cond_kwargs, neg)
-        self.assertIs(batch._rollout_denoising_env_state["pos_cond_kwargs_src"], pos)
-        self.assertIs(batch._rollout_denoising_env_state["neg_cond_kwargs_src"], neg)
+        env = batch._rollout_denoising_env_state
+        self.assertIs(env.pos_cond_kwargs["prompt_embeds"], pos["prompt_embeds"])
+        self.assertIs(env.neg_cond_kwargs["prompt_embeds"], neg["prompt_embeds"])
 
-    def test_empty_neg_cond_kwargs_stay_none(self):
+    def test_missing_neg_cond_kwargs_stay_none(self):
         batch = _rollout_batch(collect_env=True)
         init_rollout_env_if_enabled(
             batch=batch,
-            image_kwargs={},
             pos_cond_kwargs={"a": torch.zeros(1)},
-            neg_cond_kwargs={},
-            guidance=None,
+            neg_cond_kwargs=None,
+            pipeline_config=SimpleNamespace(),
         )
-        self.assertIsNone(batch._rollout_denoising_env_state["env"].neg_cond_kwargs)
+        self.assertIsNone(batch._rollout_denoising_env_state.neg_cond_kwargs)
 
-    def test_neither_collect_flag_set_skips_state_entirely(self):
-        batch = _rollout_batch(collect_env=False, collect_traj=False)
+    def test_env_not_requested_skips_state_entirely(self):
+        batch = _rollout_batch(collect_env=False)
         init_rollout_env_if_enabled(
             batch=batch,
-            image_kwargs={},
             pos_cond_kwargs={"a": torch.zeros(1)},
-            neg_cond_kwargs={},
-            guidance=None,
+            neg_cond_kwargs=None,
+            pipeline_config=SimpleNamespace(),
         )
         self.assertIsNone(batch._rollout_denoising_env_state)
 
