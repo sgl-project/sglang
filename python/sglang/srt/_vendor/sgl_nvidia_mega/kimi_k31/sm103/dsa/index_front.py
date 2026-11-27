@@ -1,0 +1,86 @@
+# SPDX-License-Identifier: Apache-2.0
+"""K3.1 sparse verify index front over the folded MLA projection, as one PDL kernel (index_front.cuh), for 1-64 rows.
+
+The verify's packed projection carries the indexer's wk and weights_proj rows (verify_spec / SGLang's sparse verify
+binding fold them), so the index key and the head gate arrive in the projection's output row. This kernel then does
+the index key's LayerNorm + FP8 store into the index-K cache and the index query (rmsnorm, wq_b, act_quant, head gate)
+with stock's rounding points. It replaces the index-K writer (mm + LayerNorm + fused_store_index_k_cache), the gate mm,
+and the index query chain (FusedIndexQuery up to 8 rows; rmsnorm + wq_b mm + indexer_q_quant_head_gate above).
+"""
+
+from functools import cache
+from pathlib import Path
+
+import torch
+
+from ...dsa.scratch import row_buffer
+
+# Names read from SGLang. A contract test checks these before GPU use.
+SGLANG_READS = {
+    "kernels/jit/utils/__init__.py": ("load_jit",),
+}
+
+MAX_ROWS = 64
+
+
+@cache
+def _load():
+    import sglang
+    from sglang.kernels.jit.utils import load_jit
+
+    return load_jit(
+        "k31_index_front",
+        cuda_files=[_cuh_file()],
+        cuda_wrappers=[("run", "k31_index_front::Binding::run")],
+        extra_include_paths=[str(Path(sglang.__file__).parent / "kernels/jit/csrc")],
+    )
+
+
+class FusedIndexFront:
+    """(q8 [rows,32,128] FP8, weights [rows,32,1] FP32) from the folded projection row, and the rows' index keys
+    stored into the index-K cache at their (rank-local) slots."""
+
+    def __init__(self, weights, key, rows, *, key_col, gate_col, scratch=None):
+        if weights.query.shape != (4096, 1536) or not 1 <= rows <= MAX_ROWS:
+            raise ValueError("index front: replicated 32x128 heads, 1-64 rows")
+        if key.norm.shape != (128,) or key.norm.dtype != torch.float32:
+            raise ValueError("index front: FP32 affine LayerNorm128 for the index key")
+        self.weights, self.key, self.rows = weights, key, rows
+        self.key_col, self.gate_col = int(key_col), int(gate_col)
+        device = weights.query.device
+        self.query = row_buffer(
+            scratch, "index_front.query", rows, (32, 128), torch.uint8, device
+        )
+        self.gates = row_buffer(
+            scratch, "index_front.gates", rows, (32, 1), torch.float32, device
+        )
+        self.module = _load()
+
+    def run(self, projected, cache, slots):
+        """``cache``: uint8 index-K pages [pages, 64*132]; ``slots``: int64 [rows] (DCP: the rank-local slot, -1 where
+        another rank owns the token)."""
+        w, k = self.weights, self.key
+        self.module.run(
+            projected,
+            w.query_norm,
+            w.query,
+            self.query,
+            self.gates.view(-1, 32),
+            float(w.epsilon),
+            self.key_col,
+            self.gate_col,
+            k.norm,
+            k.bias,
+            float(k.eps),
+            cache,
+            slots,
+        )
+        return self.query.view(torch.float8_e4m3fn), self.gates
+
+
+def _cuh_file() -> str:
+    """index_front.cuh, written from its vendored string constant (``index_front_cuh``) for load_jit."""
+    from . import index_front_cuh
+    from ._cuh import materialize
+
+    return materialize(index_front_cuh)

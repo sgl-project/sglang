@@ -3,11 +3,43 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 
 import torch
 
 from .verify_contract import served_request_batches
+
+# Read by SGLang's sparse verify binding (optional read, False when absent): pack each MLA layer's indexer wk
+# [128, 7168] and weights_proj [32, 7168] after [qkv-a | gate] in the verify projection's one allocation (padded to
+# FOLDED_ROW_ALIGN rows), so one GEMM produces the index key and the head gate (dsa/verify.py's folded index front).
+# SGLANG_NVIDIA_MEGAKERNEL_INDEX_FRONT=0 keeps the unfolded [qkv-a | gate] packing and the separate index chain
+# (development A/B switch).
+FOLD_INDEX_PROJECTION = os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_INDEX_FRONT", "1") != "0"
+# "2": the DCP q-mailbox step runs the index front, scoring and top-k exchange on main right behind the projection (PDL)
+# and the MLA query on the index stream; otherwise the front runs on the index stream beside the MLA query.
+FRONT_ON_MAIN = os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_INDEX_FRONT", "1") == "2"
+FOLDED_ROW_ALIGN = 64  # the projection's M tile: no partial weight tile
+# Verify widths (rows) up to which the folded projection and the index front run; wider widths project the
+# [qkv-a | gate] rows only and run the separate index chain. 64 = every MK verify width (the front replaces the
+# index-K writer, the gate GEMM and the index query chain there too). Development A/B knob (16 = v8mk-vl's cap).
+FRONT_MAX_ROWS = int(os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_INDEX_FRONT_ROWS", "64"))
+# The sparse verify's index score as the MK IndexerScore (sm103/dsa/index_score: one PDL kernel launched behind the
+# index query on its stream, staging the settled index-K pages before its wait) instead of DeepGEMM's
+# fp8_paged_mqa_logits, for verify widths up to INDEX_SCORE_ROWS with <= 8 rows per request. Off by default: on GB300
+# it matches DeepGEMM's logits (rel <= 3e-7, top-2048 sets identical) but runs slower at every width (5 rows: 6.9 vs
+# 5.3 us alone, +9.7 vs +5.8 us behind the front; legacy mma.sync vs DeepGEMM's tcgen05, and the front's CTAs hold
+# the SMs its pre-wait staging needs). SGLANG_NVIDIA_MEGAKERNEL_INDEX_SCORE=1 turns it on (development A/B switch).
+INDEX_SCORE = os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_INDEX_SCORE", "0") == "1"
+INDEX_SCORE_ROWS = int(os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_INDEX_SCORE_ROWS", "64"))
+
+
+def folded_index_layout(mla_rows: int) -> tuple[int, int, int]:
+    """(key row, gate row, packed rows) of the folded [qkv-a | gate | wk | weights_proj | pad] projection after
+    ``mla_rows`` rows of [qkv-a | gate]: (3648, 3776, 3840) at TP8, (2880, 3008, 3072) at TP16."""
+    key, gate = mla_rows, mla_rows + 128
+    rows = gate + 32
+    return key, gate, rows + (-rows % FOLDED_ROW_ALIGN)
 
 
 @dataclass(frozen=True)

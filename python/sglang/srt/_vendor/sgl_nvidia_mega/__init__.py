@@ -11,7 +11,8 @@ binding modules) import this copy directly.
 
 What changed against the upstream files (and nothing else):
 - every ``sgl_nvidia_mega.kimi_k31`` module path became ``sglang.srt._vendor.sgl_nvidia_mega.kimi_k31``;
-- the four JIT headers ``sm103/dsa/{index_q,split_merge,topk_exchange}.cuh`` and ``sm103/draft/topp_accept.cuh`` are
+- the seven JIT headers ``sm103/dsa/{index_front,index_q,index_score,split_merge,topk_exchange}.cuh``,
+  ``sm103/draft/topp_accept.cuh`` and ``sm103/k3/gemm/cpasync_splitk.cuh`` are
   Python string constants (``*_cuh.py`` beside their loaders), written to a content-addressed file by
   ``sm103/dsa/_cuh.py`` for ``load_jit``.
 Tests, docs and the other models' packages are not vendored. The per-file map to upstream commits and PRs is in
@@ -147,7 +148,7 @@ package's module layout and the mailboxes it pushes into.
 """
 
 UPSTREAM_REPO = "sgl-project/sgl-nvidia-mega"
-UPSTREAM_COMMIT = "c78075de9ea9534a54f2b0c022e7f7d79445c3c5"
+UPSTREAM_COMMIT = "4a81f7d16ef934ac4c79f2a4adc3622ddb19f7a9"
 UPSTREAM_PACKAGE = "sgl_nvidia_mega.kimi_k31"
 # The image's installed sgl-nvidia-mega (untouched): image v2 ships 4a94929.
 IMAGE_MEGA_COMMIT = "4a94929124640780dcef06388da2e9a62bd0f2c5"
@@ -194,7 +195,7 @@ UPSTREAM_SHA256 = {
     "sgl_nvidia_mega/kimi_k31/dsa/prepared.py": "3672b9d3923e9a4bf262bf892db851ed5b269c69b9ecf308a49f618a6d414edf",
     "sgl_nvidia_mega/kimi_k31/dsa/scratch.py": "ca68a210cb33a8c0d8517aa42a92bbe6008a5f86b6389ee6e30797af71d1ef60",
     "sgl_nvidia_mega/kimi_k31/dsa/split.py": "6f1e8424729a620d790396bb42d240b3bbfb0532ead25318bd60c0d9721c0f14",
-    "sgl_nvidia_mega/kimi_k31/dsa/verify.py": "a696162178aae35601dc71f53cd459bc000d85a6e10c55df337d29ffa05fb945",
+    "sgl_nvidia_mega/kimi_k31/dsa/verify.py": "c15a3bc2ab498bf4b6677c56019b5e61591cf95f6dd3046eafe3d36fb4cd06c5",
     "sgl_nvidia_mega/kimi_k31/dsa_binding.py": "1905cf7047947be06ccd8049507719cebc26793ffb307a6920d56a3416dc87d2",
     "sgl_nvidia_mega/kimi_k31/dsa_executor.py": "30f23442b912cc4cef94569a3ab3a6b482488b3e55d3c0afd5421bd941d90774",
     "sgl_nvidia_mega/kimi_k31/dsa_spec.py": "d94bf33b8dae9399e4197c25f81219e1a767be5e0ab7814281f614fdd1831c3d",
@@ -204,7 +205,7 @@ UPSTREAM_SHA256 = {
     "sgl_nvidia_mega/kimi_k31/k3/compat.py": "c332357308d903d36cbe8a4834e62b5c7616ae3bf11cf9c8e287b36482a54fc8",
     "sgl_nvidia_mega/kimi_k31/k3/executor.py": "b909db11c57ef27f7ce57e5d0225437169e040bd36a252b7e5ea6ac607ed113e",
     "sgl_nvidia_mega/kimi_k31/k3/projection_storage.py": "2aabdef45654002ea4cd798b3ea8c0f3626eb2d3181a56d23f3fc4c833e5ac24",
-    "sgl_nvidia_mega/kimi_k31/k3/providers.py": "2ac031e5ea2f68b883dea62aefd859299e4c1a9798b0a61383f919b57a327e10",
+    "sgl_nvidia_mega/kimi_k31/k3/providers.py": "a983fdd9499794e79d15037661cc1baea697330930a114389b1428552360811f",
     "sgl_nvidia_mega/kimi_k31/k3/shape_policy.py": "62f83999299adb4633aefb8f4230aa2fe05892c178ab66c6a7c1b6e740d7df24",
     "sgl_nvidia_mega/kimi_k31/k3/spec.py": "acdb02dbe6c27aba9fd31a816089e1b4cb7bb0df160fbe82cd68f1bc2577e9f4",
     "sgl_nvidia_mega/kimi_k31/k3/tensor_adapter.py": "d248c07c4481e59b0d43570fc92cea1e767eb829152876b86378a95594691761",
@@ -228,8 +229,12 @@ UPSTREAM_SHA256 = {
     "sgl_nvidia_mega/kimi_k31/sm103/draft/topp_accept.cuh": "9d8ad871b55816e811e3df78d17aa8ef151fd1f3dffc7897dea5e2e8849f32de",
     "sgl_nvidia_mega/kimi_k31/sm103/draft/topp_accept.py": "3e18a459fb798c18a9a92ed4d1f9699fe726ae2c72d6f4feff5a1faa5edbc5dc",
     "sgl_nvidia_mega/kimi_k31/sm103/dsa/__init__.py": "e3b2c3d8481d1d2ce30e617230192092399a68b3c1261f06f7f3a4427c2e4025",
+    "sgl_nvidia_mega/kimi_k31/sm103/dsa/index_front.cuh": "3a0e3d2324b454ec6f0e788cdbfc88905f0bd620171f84a55fe05244554b3ccd",
+    "sgl_nvidia_mega/kimi_k31/sm103/dsa/index_front.py": "1e3f4c56efd80bba1b6850e7c46ae16d067acfa65d24cbb55957cc3fdd1441ea",
     "sgl_nvidia_mega/kimi_k31/sm103/dsa/index_q.cuh": "5a1821cf3044c03e9a7315ee1ac878494b02a7a539c304d32cd5c24cc702f2ca",
     "sgl_nvidia_mega/kimi_k31/sm103/dsa/index_q.py": "bcc1a7db836e66d51c0e070adad42909fd95471277f376e67cac9e9597cdac48",
+    "sgl_nvidia_mega/kimi_k31/sm103/dsa/index_score.cuh": "8fd5feb5582d5d43fb37cb393bb072916c351b6e057bed40d1c1fcce7b0b184f",
+    "sgl_nvidia_mega/kimi_k31/sm103/dsa/index_score.py": "36f2a59fcd79fe6e457da4b44bcdd74e7e0a7a4fd290f20121bd2b2f76452a38",
     "sgl_nvidia_mega/kimi_k31/sm103/dsa/mailbox.py": "04691ec80e77dbe6a0a450e9f5d77daed5412bd5fd9b689ad2df099ed05539cc",
     "sgl_nvidia_mega/kimi_k31/sm103/dsa/split_merge.cuh": "062ec6307a1156b65af340f7921d261808f39a0dc1f00afa43dbc0804bfc995f",
     "sgl_nvidia_mega/kimi_k31/sm103/dsa/split_merge.py": "c6c02667025beffed5d70440b397aa207ac4527eafc1d5dd66d917d55b57e487",
@@ -251,7 +256,9 @@ UPSTREAM_SHA256 = {
     "sgl_nvidia_mega/kimi_k31/sm103/k3/common/primitives.py": "09bb24edef1f71c3c0cdc31c6bf6fca5d3056b91106a3f5ad96ea1a030f91324",
     "sgl_nvidia_mega/kimi_k31/sm103/k3/common/twoshot.py": "8b13fe8703dd8ecf46dbb02870404a11a1c8c4fcc448c78ddf7844e8f115644b",
     "sgl_nvidia_mega/kimi_k31/sm103/k3/gemm/__init__.py": "bd3762ee4302c67a96afbd65e9ecc48714081f73e79a8a422c2d52d26f7fd7ed",
-    "sgl_nvidia_mega/kimi_k31/sm103/k3/gemm/projection.py": "8d20abe9ec58ac59668cd20cda35540c575c6957ebe5f4815514a94b61cbcbec",
+    "sgl_nvidia_mega/kimi_k31/sm103/k3/gemm/cpasync_splitk.cuh": "aef327df9fdd4faa35008d5f0b2067407561842af6b16e8dcbc3f43ac65df488",
+    "sgl_nvidia_mega/kimi_k31/sm103/k3/gemm/cpasync_splitk.py": "7c6d8f2fb43072dd2fc47df194bc3b994562339a02ad7dc6861a26d25418ddb0",
+    "sgl_nvidia_mega/kimi_k31/sm103/k3/gemm/projection.py": "c7235b916dca10e9ed366d2d9ac9727cb9c696122a293094bde33d7604d79873",
     "sgl_nvidia_mega/kimi_k31/sm103/k3/gemm/splitk.py": "3e122ca4edc662f94b1b0db01808a70e0c07fee681ba058b2a599aa11f7e0e4e",
     "sgl_nvidia_mega/kimi_k31/sm103/k3/gemm/ws_gemm.py": "cf3af436fee65cf55db5cf8912db46a67cb465f243a3587189aa8a26b67d2835",
     "sgl_nvidia_mega/kimi_k31/sm103/k3/kda/__init__.py": "bd3762ee4302c67a96afbd65e9ecc48714081f73e79a8a422c2d52d26f7fd7ed",
@@ -286,11 +293,11 @@ UPSTREAM_SHA256 = {
     "sgl_nvidia_mega/kimi_k31/sm103/k3/oproj/prepared.py": "efd175eeca0ee6eef7c2737ba978a1bbece39b2e7d8558ba4eb0d2c86b89a743",
     "sgl_nvidia_mega/kimi_k31/sm103/k3/oproj/producer.py": "d83b73c406dd8339af613178f54237242110209d6099372b02f81524abd53026",
     "sgl_nvidia_mega/kimi_k31/spec.py": "0d373678d14e5141e093b27604fa33b439c066a5833407f6e36d3a62a266096d",
-    "sgl_nvidia_mega/kimi_k31/verify_binding.py": "2659c87d7724f057efbaaa0212b8ee3cfe4b94c474027e7c981db9e1d1e71546",
+    "sgl_nvidia_mega/kimi_k31/verify_binding.py": "5c1657ca4081e8cd350b0fc07abb809d8e4d9c0abc23df08ca8999a5b304daaa",
     "sgl_nvidia_mega/kimi_k31/verify_contract.py": "2b5040c5fedba9233c7b768b64f1fa307c853d55fa3f9f5dfecd6b04cb9891af",
     "sgl_nvidia_mega/kimi_k31/verify_executor.py": "ca370bf6022a977d03924c14bb40ff96012b8a8b1f4c86e0da61159e90b55104",
     "sgl_nvidia_mega/kimi_k31/verify_indexer.py": "c9120b850fce354710d35a3463eb31ec70c9bd60cb89023a70062d6b6c600df2",
     "sgl_nvidia_mega/kimi_k31/verify_kda.py": "2e01a6d0f7febc2ec587c9390cc639d40df4cb8ee75fec8452fe593636c43cad",
-    "sgl_nvidia_mega/kimi_k31/verify_spec.py": "cb4f07b0dfcad95b8bc4de9df8f29532eab4be656bd93c67f4aa2e8872b99b86",
+    "sgl_nvidia_mega/kimi_k31/verify_spec.py": "b48bd4fbf44047b9134f81ff7a60a6c575a4cf2ec151070c5d56e106751d1c3a",
     "sgl_nvidia_mega/kimi_k31/verify_weights.py": "6a7de45da9477da43c57c413c1d54fc17fa8ec28514c87b3b5e89bdf2929a779",
 }

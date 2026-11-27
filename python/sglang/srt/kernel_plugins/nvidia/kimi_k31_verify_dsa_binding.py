@@ -65,6 +65,13 @@ class K31SparseVerifyGraphVariants:
 
 class K31SparseVerifyHostBinding(K31VerifyHostBinding):
     def weights_view(self, context_length, *, query_width=8):
+        # optional plugin: imported only when the megakernel is installed
+        from sglang.srt._vendor.sgl_nvidia_mega.kimi_k31 import verify_binding
+
+        # The plugin's sparse verify folds the indexer's wk / weights_proj into the projection when it says so.
+        self.fold_index_projection = bool(
+            getattr(verify_binding, "FOLD_INDEX_PROJECTION", False)
+        )
         base = super().weights_view(context_length, query_width=query_width)
         self.request_batches = base.request_batches
         # optional plugin: imported only when the megakernel is installed

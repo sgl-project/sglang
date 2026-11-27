@@ -797,6 +797,7 @@ def build_resources(
                     )
                     for batch in batches
                 },
+                cpasync="mla",
             ).prepare()
             core = (mla_factory or mla_module.PreparedMla)(
                 proxy if mla_factory is None else (proxy, module.indexer),
@@ -836,6 +837,7 @@ def build_resources(
                     )
                     for batch in batches
                 },
+                cpasync="kda",
             ).prepare()
             core = kda_module.PreparedKda(
                 proxy,

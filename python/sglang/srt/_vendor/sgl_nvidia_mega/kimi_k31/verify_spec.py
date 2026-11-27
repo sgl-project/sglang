@@ -83,6 +83,89 @@ def _disaggregation_reasons(cfg):
     return reasons
 
 
+def _row_view_of(tensor, packed, row, shape):
+    """Whether ``tensor`` is the ``shape`` row block of ``packed`` starting at ``row``."""
+    return (
+        tuple(tensor.shape) == shape
+        and tensor.dtype == packed.dtype
+        and tensor.stride() == packed.stride()
+        and tensor.data_ptr()
+        == packed.data_ptr() + row * packed.stride(0) * packed.element_size()
+    )
+
+
+def _projection_layout(weights):
+    """(MLA projection rows, (index-key row, head-gate row) or None) of the host's packed MLA projections: the
+    [qkv-a | gate] packing, or (verify_binding.FOLD_INDEX_PROJECTION) the folded [qkv-a | gate | wk | weights_proj |
+    pad] one, whose wk rows must be the indexer's own Parameter storage."""
+    from sglang.srt._vendor.sgl_nvidia_mega.kimi_k31.k3.projection_storage import mla_pitch, rank_heads
+
+    from .verify_binding import folded_index_layout
+
+    mla = [r for r in weights.layers if r.attention_kind == 0]
+    rows = {int(r.attention[0].shape[0]) for r in mla}
+    if len(rows) != 1:
+        raise ValueError(f"K31 verify MLA projections disagree in rows: {sorted(rows)}")
+    rows = rows.pop()
+    from sglang.srt.runtime_context import get_parallel
+
+    base = mla_pitch(rank_heads(int(get_parallel().tp_size)))
+    if rows == base:
+        return rows, None
+    key, gate, folded = folded_index_layout(base)
+    if rows != folded:
+        raise ValueError(
+            f"K31 verify MLA projection has {rows} rows: [qkv-a | gate] is {base}, folded {folded}"
+        )
+    for record in mla:
+        a = record.attention
+        if not _row_view_of(a[7], a[0], key, (128, 7168)):
+            raise ValueError(
+                f"layer {record.layer_id}: the folded projection's index-key rows are not the indexer's wk"
+            )
+    return rows, (key, gate)
+
+
+class _WidthProjection:
+    """An MLA layer's folded projection for ``front`` widths, and over the packed weight's first ``rows`` rows
+    ([qkv-a | gate], same tactic as the unfolded build) for the other widths, into the same projected rows."""
+
+    def __init__(self, folded, unfolded, rows, front):
+        self.folded, self.unfolded, self.rows, self.front = folded, unfolded, rows, front
+
+    def run(self, x, out):
+        if x.shape[0] in self.front:
+            return self.folded.run(x, out)
+        self.unfolded.run(x, out[:, : self.rows])
+        return out
+
+    def __getattr__(self, name):
+        return getattr(self.folded, name)
+
+
+def _split_projections(resources, rows, front):
+    """Give each folded MLA projection an unfolded companion for the widths outside ``front``."""
+    import sys
+
+    for attention in resources.attention.values():
+        if attention.kind != "mla":
+            continue
+        folded = attention.projection
+        module = sys.modules[type(folded).__module__]
+        wide = [b for b in folded.kernels if b not in front]
+        if not wide:
+            continue
+        weight = folded.weight[:rows]
+        unfolded = module.PreparedProjection(
+            weight,
+            {
+                b: module.projection_tactic("mla", b, weight.device, rows=rows)
+                for b in wide
+            },
+        ).prepare()
+        attention.projection = _WidthProjection(folded, unfolded, rows, front)
+
+
 class BuiltK31Verify:
     tensor_binding_kind = 31
     draft_sampler = None
@@ -120,6 +203,7 @@ class BuiltK31Verify:
             self.widths,
         )
         model = WeightModel(weights)
+        mla_rows, self.folded_index = _projection_layout(weights)
         self.resources = build_resources(
             model,
             context_length=min(2048, weights.context_length),
@@ -128,7 +212,15 @@ class BuiltK31Verify:
             query_widths=(self.query_width,),
             packed_projection_weights=tuple(model.packed),
             batches=self.widths,
+            mla_pitch=mla_rows,
         )
+        # Widths the folded index front serves; the others project [qkv-a | gate] only (bitwise the unfolded path).
+        self.front_widths = frozenset()
+        if self.folded_index is not None:
+            from .verify_binding import FRONT_MAX_ROWS
+
+            self.front_widths = frozenset(w for w in self.widths if w <= FRONT_MAX_ROWS)
+            _split_projections(self.resources, self.folded_index[0], self.front_widths)
         self.indexers = {}
         for layer in self.resources.layers:
             if not hasattr(layer.self_attn, "q_b_proj"):
