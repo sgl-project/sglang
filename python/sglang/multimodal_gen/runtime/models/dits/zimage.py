@@ -111,6 +111,38 @@ def zimage_rmsnorm_tanh_mul_add(
     return residual + torch.tanh(gate) * norm(x)
 
 
+def zimage_rmsnorm_tanh_mul_add_scale(
+    x: torch.Tensor,
+    gate: torch.Tensor,
+    residual: torch.Tensor,
+    norm: ZImageRMSNorm,
+    scale: torch.Tensor,
+    scale_norm: ZImageRMSNorm,
+    enable_fused: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``zimage_rmsnorm_tanh_mul_add`` and ``zimage_rmsnorm_scale`` of its result."""
+    # One kernel applies both norms with a single epsilon.
+    if enable_fused and norm.variance_epsilon == scale_norm.variance_epsilon:
+        from sglang.kernels.ops.diffusion import rmsnorm_tanh_residual
+
+        def weight(m):
+            return m.weight.data.to(device=x.device, dtype=x.dtype).contiguous()
+
+        out = rmsnorm_tanh_residual(
+            x,
+            gate,
+            residual,
+            weight(norm),
+            norm.variance_epsilon,
+            scale_weight=weight(scale_norm),
+            scale=scale,
+        )
+        if out is not None:
+            return out
+    y = zimage_rmsnorm_tanh_mul_add(x, gate, residual, norm, enable_fused)
+    return y, zimage_rmsnorm_scale(y, scale, scale_norm, enable_fused)
+
+
 def zimage_rmsnorm_scale(
     x: torch.Tensor,
     scale: torch.Tensor,
@@ -730,16 +762,14 @@ class ZImageTransformerBlock(nn.Module):
                 x, ffn_in = fused
             else:
                 attn_out = to_out(attn_hidden)[0] if peer_partials else attn_hidden
-                x = self._norm_tanh_mul_add(
+                x, ffn_in = zimage_rmsnorm_tanh_mul_add_scale(
                     attn_out,
                     gate_msa,
                     x,
                     self.attention_norm2,
-                )
-                ffn_in = self._norm_scale(
-                    x,
                     1.0 + scale_mlp,
                     self.ffn_norm1,
+                    self.enable_zimage_native_norm_fusion,
                 )
 
             # FFN block

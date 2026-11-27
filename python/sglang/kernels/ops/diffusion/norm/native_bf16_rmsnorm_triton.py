@@ -18,6 +18,35 @@ def _tanh(x):
 
 
 @triton.jit
+def _store_rmsnorm_scale(
+    z_ptr,
+    y,
+    scale_weight_ptr,
+    scale_ptr,
+    row,
+    batch,
+    scale_row_stride,
+    offsets,
+    mask,
+    dim: tl.constexpr,
+    eps: tl.constexpr,
+):
+    # The expressions of _rmsnorm_scale_kernel, so the same bits.
+    y = tl.where(mask, y, 0.0)
+    square = (y * y).to(tl.bfloat16)
+    mean_square = (tl.sum(square, axis=0) / dim).to(tl.bfloat16)
+    rstd = tl.rsqrt((mean_square + eps).to(tl.bfloat16).to(tl.float32)).to(tl.bfloat16)
+    scale_weight = tl.load(scale_weight_ptr + offsets, mask=mask, other=0.0)
+    scale = tl.load(
+        scale_ptr + batch * scale_row_stride + offsets, mask=mask, other=0.0
+    )
+    z = (((y * rstd).to(tl.bfloat16) * scale_weight).to(tl.bfloat16) * scale).to(
+        tl.bfloat16
+    )
+    tl.store(z_ptr + row * dim + offsets, z, mask=mask)
+
+
+@triton.jit
 def _rmsnorm_scale_kernel(
     y_ptr,
     x_ptr,
@@ -51,17 +80,22 @@ def _rmsnorm_scale_kernel(
 @triton.jit
 def _rmsnorm_tanh_residual_kernel(
     y_ptr,
+    z_ptr,
     x_ptr,
     gate_ptr,
     residual_ptr,
     weight_ptr,
+    scale_weight_ptr,
+    scale_ptr,
     x_row_stride,
     gate_row_stride,
     residual_row_stride,
+    scale_row_stride,
     seq_len,
     dim: tl.constexpr,
     eps: tl.constexpr,
     block_dim: tl.constexpr,
+    with_scale: tl.constexpr,
 ):
     row = tl.program_id(0)
     offsets = tl.arange(0, block_dim)
@@ -82,6 +116,21 @@ def _rmsnorm_tanh_residual_kernel(
     gated = (_tanh(gate.to(tl.float32)).to(tl.bfloat16) * norm).to(tl.bfloat16)
     y = (residual + gated).to(tl.bfloat16)
     tl.store(y_ptr + row * dim + offsets, y, mask=mask)
+
+    if with_scale:
+        _store_rmsnorm_scale(
+            z_ptr,
+            y,
+            scale_weight_ptr,
+            scale_ptr,
+            row,
+            batch,
+            scale_row_stride,
+            offsets,
+            mask,
+            dim,
+            eps,
+        )
 
 
 @triton.jit
@@ -129,20 +178,19 @@ def _sum2_rmsnorm_tanh_residual_kernel(
     tl.store(y_ptr + row * dim + offsets, y, mask=mask)
 
     if with_scale:
-        y = tl.where(mask, y, 0.0)
-        square = (y * y).to(tl.bfloat16)
-        mean_square = (tl.sum(square, axis=0) / dim).to(tl.bfloat16)
-        rstd = tl.rsqrt((mean_square + eps).to(tl.bfloat16).to(tl.float32)).to(
-            tl.bfloat16
+        _store_rmsnorm_scale(
+            z_ptr,
+            y,
+            scale_weight_ptr,
+            scale_ptr,
+            row,
+            batch,
+            scale_row_stride,
+            offsets,
+            mask,
+            dim,
+            eps,
         )
-        scale_weight = tl.load(scale_weight_ptr + offsets, mask=mask, other=0.0)
-        scale = tl.load(
-            scale_ptr + batch * scale_row_stride + offsets, mask=mask, other=0.0
-        )
-        z = (((y * rstd).to(tl.bfloat16) * scale_weight).to(tl.bfloat16) * scale).to(
-            tl.bfloat16
-        )
-        tl.store(z_ptr + row * dim + offsets, z, mask=mask)
 
 
 def _flat_row_stride(x: torch.Tensor) -> int | None:
@@ -177,6 +225,23 @@ def _can_use_operand(
         and _flat_row_stride(x) is not None
         and _flat_row_stride(other) is not None
     )
+
+
+def _scale_row_stride(
+    rows_like: torch.Tensor,
+    scale_weight: torch.Tensor | None,
+    scale: torch.Tensor,
+    gate_rows: int,
+) -> int | None:
+    """Row stride of ``scale`` if it can follow the gated residual, else None."""
+    dim = rows_like.shape[-1]
+    if (
+        scale_weight is None
+        or not _can_use_operand(rows_like, scale_weight, scale)
+        or scale.numel() // dim != gate_rows
+    ):
+        return None
+    return _flat_row_stride(scale)
 
 
 @replay_launches
@@ -226,8 +291,14 @@ def rmsnorm_tanh_residual(
     residual: torch.Tensor,
     weight: torch.Tensor,
     eps: float,
-) -> torch.Tensor | None:
-    """Apply BF16-native gated RMSNorm residual fusion or return ``None``."""
+    scale_weight: torch.Tensor | None = None,
+    scale: torch.Tensor | None = None,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None:
+    """Apply BF16-native gated RMSNorm residual fusion or return ``None``.
+
+    With ``scale``, also returns ``rmsnorm_scale`` of the result under
+    ``scale_weight``, bit-identical to calling it separately.
+    """
     if not _can_use_operand(x, weight, gate):
         return None
     if (
@@ -249,25 +320,41 @@ def rmsnorm_tanh_residual(
     residual_row_stride = _flat_row_stride(residual)
     if x_row_stride is None or gate_row_stride is None or residual_row_stride is None:
         return None
+    with_scale = scale is not None
+    scale_row_stride = 0
+    if with_scale:
+        scale_row_stride = _scale_row_stride(residual, scale_weight, scale, gate_rows)
+        if scale_row_stride is None:
+            return None
 
     out = torch.empty_like(x, memory_format=torch.contiguous_format)
+    scaled = (
+        torch.empty_like(x, memory_format=torch.contiguous_format)
+        if with_scale
+        else out
+    )
     with torch.get_device_module().device(x.device):
         _rmsnorm_tanh_residual_kernel[(x_rows,)](
             out.reshape(-1, dim),
+            scaled.reshape(-1, dim),
             x,
             gate,
             residual,
             weight,
+            scale_weight if with_scale else weight,
+            scale if with_scale else gate,
             x_row_stride,
             gate_row_stride,
             residual_row_stride,
+            scale_row_stride,
             x_rows // gate_rows,
             dim,
             eps,
             block_dim=triton.next_power_of_2(dim),
+            with_scale=with_scale,
             num_warps=8,
         )
-    return out
+    return (out, scaled) if with_scale else out
 
 
 @replay_launches
@@ -311,13 +398,7 @@ def rmsnorm_tanh_residual_sum2(
     with_scale = scale is not None
     scale_row_stride = 0
     if with_scale:
-        if (
-            scale_weight is None
-            or not _can_use_operand(residual, scale_weight, scale)
-            or scale.numel() // dim != gate_rows
-        ):
-            return None
-        scale_row_stride = _flat_row_stride(scale)
+        scale_row_stride = _scale_row_stride(residual, scale_weight, scale, gate_rows)
         if scale_row_stride is None:
             return None
 

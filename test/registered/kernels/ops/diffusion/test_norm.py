@@ -222,6 +222,32 @@ def test_rmsnorm_tanh_residual_matches_native_bf16(shape):
     )
 
 
+@pytest.mark.parametrize("shape", [(1, 1080, 3840), (2, 17, 256)])
+def test_rmsnorm_tanh_residual_scale_equals_separate_kernels(shape):
+    batch, _, dim = shape
+    x = torch.randn(shape, device=DEVICE, dtype=torch.bfloat16)
+    gate = torch.randn(batch, 1, dim, device=DEVICE, dtype=torch.bfloat16)
+    residual = torch.randn(shape, device=DEVICE, dtype=torch.bfloat16)
+    weight = torch.randn(dim, device=DEVICE, dtype=torch.bfloat16)
+    scale_weight = torch.randn(dim, device=DEVICE, dtype=torch.bfloat16)
+    scale = torch.randn(batch, 1, dim, device=DEVICE, dtype=torch.bfloat16)
+
+    fused = rmsnorm_tanh_residual(
+        x, gate, residual, weight, EPS, scale_weight=scale_weight, scale=scale
+    )
+    assert fused is not None
+    expected = rmsnorm_tanh_residual(x, gate, residual, weight, EPS)
+    assert torch.equal(fused[0], expected)
+    assert torch.equal(fused[1], rmsnorm_scale(expected, scale_weight, scale, EPS))
+    # a scale that does not match the gate's batch rows falls back
+    assert (
+        rmsnorm_tanh_residual(
+            x, gate, residual, weight, EPS, scale_weight=scale_weight, scale=x
+        )
+        is None
+    )
+
+
 @pytest.mark.parametrize("on_host", [True, False])
 def test_native_bf16_rmsnorm_rejects_unsupported_inputs(on_host):
     # Host tensors and a hidden size past the kernel limit are both outside
