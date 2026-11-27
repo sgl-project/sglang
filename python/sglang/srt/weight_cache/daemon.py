@@ -71,6 +71,7 @@ from .protocol import (
     get_ready_path,
     get_socket_path,
     load_spec_mismatches,
+    post_load_packing,
     recv_msg,
     resolve_cache_quantization,
     send_msg,
@@ -453,6 +454,13 @@ class WeightCacheDaemon:
             if name not in state_dict_names
         )
         non_persistent_count = len(state_tensors) - len(state_dict_names)
+        # The re-layout of each weight that has one, which a reader compares
+        # with its own; read while the model is still here.
+        packings = {
+            name: packing
+            for name in state_tensors
+            if (packing := post_load_packing(self.model, name)) is not None
+        }
 
         if self.transport_name == VMM_FD_BACKEND:
             # Packing consumes detached storage aliases. The daemon never runs
@@ -470,6 +478,8 @@ class WeightCacheDaemon:
             _TRANSFORMERS_MOE_LAYERS.clear()
             gc.collect()
         self.state_entries = self.transport_backend.prepare_export(state_tensors)
+        for name, packing in packings.items():
+            self.state_entries[name]["packing"] = packing
 
         if self.transport_name == VMM_FD_BACKEND:
             # vmm_fd entries carry no handle blob: a client maps the packed

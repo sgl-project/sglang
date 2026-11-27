@@ -181,6 +181,21 @@ def check_ipc_quant_support(
 # ---------------------------------------------------------------------------
 
 
+def post_load_packing(model: Any, name: str) -> Optional[str]:
+    """The digest of the in-place re-layout process_weights_after_loading gave
+    weight ``name``, when its module's quantization method declares one (see
+    UnquantizedFusedMoEMethod.post_load_weight_packing); None otherwise."""
+    module_name, _, param_name = name.rpartition(".")
+    try:
+        module = model.get_submodule(module_name)
+    except AttributeError:
+        return None
+    packing = getattr(
+        getattr(module, "quant_method", None), "post_load_weight_packing", None
+    )
+    return None if packing is None else packing(module, param_name)
+
+
 MAX_MSG_SIZE = 256 * 1024 * 1024  # 256 MiB
 
 
