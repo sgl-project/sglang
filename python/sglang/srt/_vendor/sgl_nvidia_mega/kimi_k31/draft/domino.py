@@ -160,16 +160,25 @@ class _NoOproj(torch.nn.Module):
         return x, None
 
 
-def chain_widths(widths, block, max_requests=MAX_REQUESTS, tp=None):
+def chain_widths(widths, block, max_requests=MAX_REQUESTS, tp=None, heads=None):
     """The batch widths (rows) the chain builds: ``widths`` rows of whole blocks of up to
-    ``max_requests`` requests, within the mailbox cap and the TP's measured row cap."""
+    ``max_requests`` requests, within the mailbox cap and the TP's measured row cap.
+    With ``heads`` (draft attention heads per rank), also at least the rows the draft's
+    tiled MLA query kernel serves (DraftMlaQuery: TILED_FROM[heads]; 6 rows at TP16's 6
+    heads, so K4's 5-row block at B=1 keeps SGLang's layers, as rows beyond the cap do)."""
     from sglang.srt._vendor.sgl_nvidia_mega.kimi_k31.sm103.draft.layers import MAX_ROWS
+    from sglang.srt._vendor.sgl_nvidia_mega.kimi_k31.sm103.k3.mla.query import (
+        TILED_FROM,
+    )
 
     cap = min(MAX_ROWS, MAX_CHAIN_ROWS.get(tp, MAX_ROWS))
+    floor = TILED_FROM.get(heads, 0) if heads is not None else 0
     return tuple(
         rows
         for rows in widths
-        if rows % block == 0 and rows // block <= max_requests and rows <= cap
+        if rows % block == 0
+        and rows // block <= max_requests
+        and floor <= rows <= cap
     )
 
 
@@ -248,7 +257,12 @@ class DominoDraftLayers:
         group = get_tp_group()
         self.model = model
         block = int(ctx.tokens_per_request)
-        widths = chain_widths(tuple(ctx.widths), block, tp=group.world_size)
+        widths = chain_widths(
+            tuple(ctx.widths),
+            block,
+            tp=group.world_size,
+            heads=int(model.layers[0].self_attn.o_proj.weight.shape[1]) // 128,
+        )
         self.block, self._layers = block, len(model.layers)
         self.device = device = model.norm.weight.device
         reasons = refusal_reasons(model, block)
