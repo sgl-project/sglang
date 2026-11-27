@@ -42,6 +42,7 @@ from sglang.srt.disaggregation.common.utils import (
     TransferKVChunk,
     bind_thread_to_device,
     build_dcp_token_transfer_plan,
+    dcp_dual_peer_mode,
     group_concurrent_contiguous,
     pack_int_lists,
     run_on_device,
@@ -210,6 +211,11 @@ class KVArgsRegisterInfo:
     # the field; a PP>1 sender stage without a draft runner cannot derive the
     # host-backed/device-only boundary from its own registration.
     num_draft_entries: Optional[int] = None
+    # Set by the prefill at registration (CommonKVManager.dcp_dual_peer_roles):
+    # under a DCP s -> n relayout a prefill rank sends this decode rank only
+    # its token rows, only its state + aux, or both.
+    dcp_sends_kv: bool = True
+    dcp_sends_state: bool = True
 
     @classmethod
     def from_zmq(cls, msg: List[bytes]):
@@ -369,6 +375,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     supports_role_switch = True
     # Bootstrap thread defers the ABORT ack until the transfer worker drains.
     supports_deferred_decode_kv_release = True
+    # Prefill DCP s -> decode DCP n relayout with dual KV/state peers.
+    supports_dcp_dual_peer = True
 
     def __init__(
         self,
@@ -1863,6 +1871,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         dst_attn_tp_size: Optional[int] = None,
         draft_rows_collapsed: bool = False,
         dsa_index_k: Optional[_DcpIndexK] = None,
+        src_dcp_size: int = 1,
+        src_dcp_rank: int = 0,
     ) -> int:
         if num_kv_tokens is None:
             raise ValueError("PD DCP transfer requires num_kv_tokens")
@@ -1908,6 +1918,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             decode_prefix_len=decode_prefix_len,
             num_kv_tokens=num_kv_tokens,
             draft_rows_collapsed=draft_rows_collapsed,
+            src_dcp_size=src_dcp_size,
+            src_dcp_rank=src_dcp_rank,
         )
         if plan.empty():
             return 0
@@ -3305,6 +3317,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                         skip_kv, skip_state = self._get_dsa_cache_transfer_skip_flags(
                             target_rank_registration_info
                         )
+                        # DCP s -> n dual peer: token rows from the DCP owner,
+                        # state and aux from the TP head-shard owner.
+                        skip_kv = skip_kv or not target_rank_registration_info.dcp_sends_kv
                         if (
                             len(kv_chunk.prefill_kv_indices) == 0
                             or not self.kv_args.kv_data_ptrs
@@ -3344,6 +3359,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                 dsa_index_k=self.dsa_index_k_dcp_entries(
                                     target_rank_registration_info
                                 ),
+                                src_dcp_size=self.dcp_size,
+                                src_dcp_rank=self.dcp_rank,
                             )
                         elif (
                             self.is_mla_backend
@@ -3421,7 +3438,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                 or self._is_request_peer(
                                     target_rank_registration_info.dst_tp_rank
                                 )
-                            )
+                            ) and target_rank_registration_info.dcp_sends_state
                             if (
                                 kv_chunk.state_indices
                                 and not skip_state
@@ -3670,6 +3687,34 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                         decode_kv_args.dst_dcp_size,
                         decode_kv_args.dst_dcp_rank,
                     )
+                    (
+                        decode_kv_args.dcp_sends_kv,
+                        decode_kv_args.dcp_sends_state,
+                    ) = self.dcp_dual_peer_roles(
+                        dst_attn_tp_size=decode_kv_args.dst_attn_tp_size,
+                        dst_dcp_size=decode_kv_args.dst_dcp_size,
+                        dst_tp_rank=decode_kv_args.dst_tp_rank,
+                        dst_dcp_rank=decode_kv_args.dst_dcp_rank,
+                    )
+                    if dcp_dual_peer_mode(self.dcp_size, decode_kv_args.dst_dcp_size):
+                        self.check_dcp_dual_peer_registration(
+                            decode_kv_args.dst_draft_rows_dcp_collapsed
+                        )
+                        logger.info(
+                            "PD DCP dual-peer relayout: prefill rank %d (DCP%d) "
+                            "registers decode rank %d (TP%d/DCP%d): sends_kv=%s "
+                            "sends_state=%s (kv entries %d, draft %d, states %s)",
+                            self.kv_args.engine_rank,
+                            self.dcp_size,
+                            decode_kv_args.dst_tp_rank,
+                            decode_kv_args.dst_attn_tp_size,
+                            decode_kv_args.dst_dcp_size,
+                            decode_kv_args.dcp_sends_kv,
+                            decode_kv_args.dcp_sends_state,
+                            len(self.kv_args.kv_item_lens),
+                            self.kv_args.num_draft_entries,
+                            [st.value for st in self.kv_args.state_types],
+                        )
                     if decode_kv_args.requires_dcp_relayout:
                         num_entries = len(self.kv_args.kv_item_lens)
                         num_draft = self.kv_args.num_draft_entries
