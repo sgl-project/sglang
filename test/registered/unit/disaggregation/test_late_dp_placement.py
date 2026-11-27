@@ -29,7 +29,11 @@ from sglang.srt.managers.io_struct import (
     DecodePlacementReq,
     TokenizedGenerateReqInput,
 )
-from sglang.srt.managers.load_snapshot import DisaggregationMetrics, LoadSnapshot
+from sglang.srt.managers.load_snapshot import (
+    DisaggregationMetrics,
+    LoadSnapshot,
+    QueueMetrics,
+)
 from sglang.srt.managers.scheduler_components import request_retirer
 from sglang.srt.managers.scheduler_components.request_retirer import RequestRetirer
 from sglang.srt.sampling.sampling_params import SamplingParams
@@ -39,11 +43,11 @@ from sglang.test.test_utils import CustomTestCase
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 
-def _gen_req(rid="r1", routed_dp_rank=0):
+def _gen_req(rid="r1", routed_dp_rank=0, prompt_len=3):
     return TokenizedGenerateReqInput(
         rid=rid,
         input_text="",
-        input_ids=array("q", [1, 2, 3]),
+        input_ids=array("q", [1] * prompt_len),
         input_embeds=None,
         mm_inputs=None,
         token_type_ids=None,
@@ -58,15 +62,31 @@ def _gen_req(rid="r1", routed_dp_rank=0):
     )
 
 
-def _load(rank, *, running, waiting, prealloc, ts=1.0, cap=0):
+def _load(
+    rank,
+    *,
+    running,
+    waiting,
+    prealloc,
+    ts=1.0,
+    cap=0,
+    prealloc_ready=0,
+    kv_capacity=0,
+    kv_used=0,
+):
     return msgspec.structs.replace(
         LoadSnapshot(dp_rank=rank),
         timestamp=ts,
         num_running_reqs=running,
         num_waiting_reqs=waiting,
         max_running_requests=cap,
+        max_total_num_tokens=kv_capacity,
+        num_used_tokens=kv_used,
         disaggregation=DisaggregationMetrics(
             mode="decode", decode_prealloc_queue_reqs=prealloc
+        ),
+        queues=QueueMetrics(
+            waiting=0, grammar=0, paused=0, retracted=0, prealloc_ready=prealloc_ready
         ),
     )
 
@@ -144,6 +164,34 @@ class TestLatePlacementBroker(CustomTestCase):
         self.assertEqual(broker.num_pending(), 0)
 
 
+class TestKvRoom(CustomTestCase):
+    def test_count_placement_skips_ranks_without_kv_room_for_the_prompt(self):
+        """A rank with few but long requests can be out of KV; placing there by count
+        left the request waiting seconds for memory. Placements since the snapshot use
+        up room, and when no rank has room the request goes to the one with the most
+        instead of waiting at the controller."""
+        broker = LatePlacementBroker(2)
+        broker.update_loads(
+            [
+                _load(
+                    0, running=1, waiting=0, prealloc=0, kv_capacity=1000, kv_used=900
+                ),
+                _load(
+                    1, running=3, waiting=0, prealloc=0, kv_capacity=1000, kv_used=200
+                ),
+            ]
+        )
+        ranks = []
+        for rid, prompt_len in (("big", 300), ("small", 50), ("bigger", 500)):
+            broker.remember(_gen_req(rid=rid, prompt_len=prompt_len))
+            (action,) = broker.on_placement_msg(_ready(rid), [0, 1])
+            ranks.append(action.rank)
+        # free after the 2% headroom: rank 0 80, rank 1 780; "big" leaves rank 1 480,
+        # "small" leaves rank 0 30, and "bigger" fits neither.
+        self.assertEqual(ranks, [1, 0, 1])
+        self.assertFalse(broker.has_held())
+
+
 class TestHoldQueue(CustomTestCase):
     """Late placement against a per-rank cap (MID: a DP group's running slots)."""
 
@@ -167,6 +215,30 @@ class TestHoldQueue(CustomTestCase):
         (second,) = broker.drain([0, 1])
         self.assertEqual((second.rank, second.obj.rid), (0, "r2"))
         self.assertFalse(broker.has_held())
+
+    def test_placed_request_awaiting_allocation_keeps_its_rank_at_the_cap(self):
+        """A request placed on a rank waits in its prealloc queue until KV is allocated;
+        counting it as an unready registration put a second request over the cap.
+        Registrations still waiting for readiness stay out of the load."""
+        for prealloc_ready, expected in ((1, []), (0, [0])):
+            broker = LatePlacementBroker(2)
+            broker.update_loads(
+                [
+                    _load(
+                        0,
+                        running=3,
+                        waiting=1,
+                        prealloc=1,
+                        cap=4,
+                        prealloc_ready=prealloc_ready,
+                    ),
+                    _load(1, running=4, waiting=0, prealloc=0, cap=4),
+                ]
+            )
+            broker.remember(_gen_req())
+            actions = broker.on_placement_msg(_ready("r1"), [0, 1])
+            self.assertEqual([a.rank for a in actions], expected)
+            self.assertEqual(broker.has_held(), not expected)
 
     def test_failed_or_aborted_held_request_skips_the_cap_to_abort(self):
         """It only aborts on its rank, which also tells prefill; it must not wait for
