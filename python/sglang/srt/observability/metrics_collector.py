@@ -2732,9 +2732,11 @@ class RadixCacheMetricsCollector(_StatLoggerDIMixin):
             name="sglang:hicache_dropped_tokens_total",
             documentation="The number of logical device KV tokens destroyed "
             "without a host backup. The pool label is always kv; reason is "
-            "host_pressure for write-back failure, or "
+            "host_pressure for write-back failure, "
             "write_through_unbacked_eviction when "
-            "eager write-through did not complete before eviction.",
+            "eager write-through did not complete before eviction, or "
+            "exclusive_l3_unstored for host KV tokens evicted before their L3 "
+            "write landed (SGLANG_ENABLE_HICACHE_EXCLUSIVE_L3).",
             labelnames=list(labels.keys()) + ["reason", "pool"],
         )
 

@@ -957,6 +957,17 @@ class Envs:
     # not backed up; write_back backs up only evicted nodes, so the anchor's
     # evicted continuation can still be in storage under the same hash chain.
     SGLANG_ENABLE_HICACHE_WRITE_BACK_DEVICE_ANCHOR_LOOKUP = EnvBool(False)
+    # Cache mode with write_back: write a page to L3 when it is about to leave
+    # the host tier instead of when it enters it, so L3 capacity adds to host.
+    SGLANG_ENABLE_HICACHE_EXCLUSIVE_L3 = EnvBool(False)
+    # Exclusive L3: host-pool use fraction at which the oldest host-only pages
+    # start going to L3; a write starts only while the stored-and-still-resident
+    # plus in-flight tokens are below 1 - this of the pool. Arbitrary default.
+    SGLANG_HICACHE_EXCLUSIVE_L3_WATERMARK = EnvFloat(0.9)
+    # Exclusive L3: a write starts only while fewer tokens than this are in flight;
+    # it pins its whole node on host, so the count can pass this by less than a node.
+    # Arbitrary default.
+    SGLANG_HICACHE_EXCLUSIVE_L3_MAX_INFLIGHT_TOKENS = EnvInt(65536)
     # Buffer mode: store only the SWA window ending at each node (what a
     # prefetch ending there restores) instead of every SWA page.
     SGLANG_ENABLE_HICACHE_SWA_TAIL_ONLY_BACKUP = EnvBool(False)

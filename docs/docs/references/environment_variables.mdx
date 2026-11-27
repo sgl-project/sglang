@@ -1270,6 +1270,21 @@ SGLang supports various environment variables that can be used to configure its 
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>false</code></td>
     </tr>
     <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_ENABLE_HICACHE_EXCLUSIVE_L3</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>With <code>--hicache-host-memory-mode cache</code>, <code>--hicache-write-policy write_back</code> and a storage backend, write a page to storage when it is about to leave the host tier instead of when it enters it, so storage holds what the host evicted and its capacity adds to the host's. Once host use passes <code>SGLANG_HICACHE_EXCLUSIVE_L3_WATERMARK</code>, the oldest host-only pages are written in the background; host eviction frees written pages and drops unwritten ones, counted as dropped tokens with reason <code>exclusive_l3_unstored</code>. Pair it with <code>SGLANG_ENABLE_HICACHE_WRITE_BACK_DEVICE_ANCHOR_LOOKUP</code> so a prefix still on device can reach its continuation in storage.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>false</code></td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_HICACHE_EXCLUSIVE_L3_WATERMARK</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>With <code>SGLANG_ENABLE_HICACHE_EXCLUSIVE_L3</code>: the host-pool use fraction at which the oldest host-only pages start going to storage. A write starts only while the pages both written and still on host, plus the pages being written, are below one minus this fraction of the host pool. This admits writes; it does not cap that share: each write takes its whole node, and pages that return to host from the device or from storage add to it as well.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>0.9</code></td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_HICACHE_EXCLUSIVE_L3_MAX_INFLIGHT_TOKENS</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>With <code>SGLANG_ENABLE_HICACHE_EXCLUSIVE_L3</code>: a write to storage starts only while fewer than this many tokens are being written. Each write pins its whole node on host until it completes, so the tokens in flight can pass this by less than one node.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>65536</code></td>
+    </tr>
+    <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_HICACHE_NIXL_USE_DIRECT_IO</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Enable <code>O_DIRECT</code> for any file-based NIXL backend (POSIX, GDS, GDS_MT, 3FS) when opening cache files (bypasses the OS page cache, reducing memory pressure and improving throughput on NVMe). Can also be disabled via <code>{'{"use_direct_io": false}'}</code> in <code>--hicache-storage-backend-extra-config</code>. Falls back to buffered I/O with a warning when <code>O_DIRECT</code> is unavailable on the current OS.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>true</code></td>
