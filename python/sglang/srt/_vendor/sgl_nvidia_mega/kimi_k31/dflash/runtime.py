@@ -125,9 +125,14 @@ SGLANG_READS = {
         "can_run_graph",
         "load_batch",
     ),
-    "srt/runtime_context.py": ("get_disagg", "get_exec", "get_parallel", "get_spec"),
-    # the start-up pre-warm's rank sync (_ranks_in_step)
-    "srt/distributed/parallel_state.py": ("tp_group", "world_size", "device_group"),
+    "srt/runtime_context.py": (
+        "get_disagg",
+        "get_exec",
+        "get_parallel",
+        "get_spec",
+        "tp_group",  # the start-up pre-warm's rank sync (_ranks_in_step)
+    ),
+    "srt/distributed/parallel_state.py": ("world_size", "device_group"),
     "srt/arg_groups/fields/disagg.py": ("disaggregation_mode",),
     "srt/mem_cache/memory_pool.py": ("req_generation",),
     "srt/speculative/domino_corrector.py": (
