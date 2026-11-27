@@ -78,6 +78,9 @@ from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
     PPPrefetchDecision,
     PrefetchOperation,
 )
+from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
+    StorageOperation as HybridStorageOperation,
+)
 from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.plan import (
@@ -235,6 +238,8 @@ class UnifiedRadixCache(BasePrefixCache):
     # Exclusive L3 under write_back (SGLANG_ENABLE_HICACHE_EXCLUSIVE_L3); built by
     # init_hicache when the configuration can use it, None otherwise.
     _exclusive_l3: Optional[ExclusiveL3Tracker] = None
+    # Whether this rank logs the exclusive L3 summary (TP rank 0 of its stage).
+    _exclusive_l3_reports: bool = False
 
     def __init__(
         self,
@@ -732,6 +737,10 @@ class UnifiedRadixCache(BasePrefixCache):
             max_inflight_tokens=envs.SGLANG_HICACHE_EXCLUSIVE_L3_MAX_INFLIGHT_TOKENS.get(),
         )
         tracker = self._exclusive_l3
+        self._exclusive_l3_reports = (
+            self.tp_world_size == 1
+            or torch.distributed.get_rank(group=self.tp_group) == 0
+        )
         log_info_on_rank0(
             logger,
             "SGLANG_ENABLE_HICACHE_EXCLUSIVE_L3: engaged (no L3 write at host "
@@ -4152,16 +4161,15 @@ class UnifiedRadixCache(BasePrefixCache):
             # (dropped by reset or detach) or a buffer-mode write of another
             # pool, which carries no KV pages and settles whole.
             requested = [self._backup_requested_tokens_of(op.id) for op in acked]
-            if cc.backup_skip:
-                # Not the KV writer (replicated MLA KV): this rank's
-                # completed_tokens carries no KV evidence, so it vouches for
-                # the whole span; its own rank-sharded sidecars are written
-                # whole or logged by the controller.
-                written = [req or 0 for req in requested]
-            else:
+            written = [
+                self._kv_written_tokens(op, req or 0)
+                for op, req in zip(acked, requested)
+            ]
+            if self._exclusive_l3 is not None:
+                # Exclusive L3 believes a page stored only when its sidecars are.
                 written = [
-                    min(op.completed_tokens, req or 0)
-                    for op, req in zip(acked, requested)
+                    self._sidecar_written_tokens(op, kv_tokens=w)
+                    for op, w in zip(acked, written)
                 ]
             if n_backup is not None:
                 # n_backup is the rank-agreed count, so this tensor has the
@@ -4273,8 +4281,12 @@ class UnifiedRadixCache(BasePrefixCache):
         else:
             self._backup_requested_tokens.pop(operation.id, None)
             entry = self.ongoing_backup.pop(operation.id, None)
-            if self._exclusive_l3 is not None:
-                self._settle_exclusive_l3_write(operation.id, agreed_tokens)
+            if self._exclusive_l3 is not None and requested_tokens is not None:
+                self._settle_exclusive_l3_write(
+                    operation,
+                    requested_tokens=requested_tokens,
+                    agreed_tokens=agreed_tokens,
+                )
             if entry is not None:
                 node_id, lock_params = entry
                 self.dec_host_lock_ref(node_id, lock_params)
@@ -4304,12 +4316,42 @@ class UnifiedRadixCache(BasePrefixCache):
                     requested_tokens - agreed_tokens
                 )
 
+    def _kv_written_tokens(self, operation, requested_tokens: int) -> int:
+        if self.cache_controller.backup_skip:
+            # Not the KV writer (replicated MLA KV): this rank's
+            # completed_tokens carries no KV evidence, so it vouches for the
+            # whole span; its own rank-sharded sidecars are written whole or
+            # logged by the controller.
+            return requested_tokens
+        return min(operation.completed_tokens, requested_tokens)
+
+    def _sidecar_written_tokens(self, operation, *, kv_tokens: int) -> int:
+        """``kv_tokens`` cut at the first page a KV-keyed sidecar pool of the
+        write missed on this rank."""
+        if not isinstance(operation, HybridStorageOperation):
+            return kv_tokens
+        pool_pages = operation.pool_storage_result.extra_pool_hit_pages
+        sidecar_pages = [
+            pool_pages[transfer.name]
+            for transfer in operation.pool_transfers or ()
+            if transfer.indices_from_pool == PoolName.KV and transfer.name in pool_pages
+        ]
+        return min([kv_tokens, *(pages * self.page_size for pages in sidecar_pages)])
+
     def _settle_exclusive_l3_write(
-        self, operation_id: int, written_tokens: int
+        self, operation, *, requested_tokens: int, agreed_tokens: int
     ) -> None:
-        node_id = self._exclusive_l3.on_write_ack(operation_id, written_tokens)
+        tracker = self._exclusive_l3
+        node_id = tracker.on_write_ack(operation.id, agreed_tokens)
         if node_id is None:
             return
+        kv_written = self._kv_written_tokens(operation, requested_tokens)
+        tracker.record_write_outcome(
+            requested=requested_tokens,
+            kv_written=kv_written,
+            written=self._sidecar_written_tokens(operation, kv_tokens=kv_written),
+            agreed=agreed_tokens,
+        )
         # The host-only parent goes next: host eviction reaches it once this
         # node is gone, and a prefix split off this node has no demote of its own.
         (path,) = self.tree_core.collect_path_info([node_id])
@@ -4336,7 +4378,7 @@ class UnifiedRadixCache(BasePrefixCache):
             tracker.on_write_issued(
                 self._write_storage_spec(node_id, spec), node_id, spec.host_value
             )
-        self._report_exclusive_l3_losses()
+        self._report_exclusive_l3_summary()
 
     def _is_host_only(self, node_id: NodeId) -> bool:
         try:
@@ -4345,16 +4387,11 @@ class UnifiedRadixCache(BasePrefixCache):
             # Evicted from host since it was queued.
             return False
 
-    def _report_exclusive_l3_losses(self) -> None:
+    def _report_exclusive_l3_summary(self) -> None:
+        # TP rank 0 of every PP stage: each stage writes and loses its own pages.
         tracker = self._exclusive_l3
-        unreported = tracker.take_loss_report(now=time.monotonic())
-        if unreported:
-            logger.warning(
-                "HiCache exclusive L3: %d host tokens evicted before their L3 "
-                "write landed since the last report (%d in total).",
-                unreported,
-                tracker.lost_tokens_total,
-            )
+        if self._exclusive_l3_reports and tracker.take_summary(now=time.monotonic()):
+            logger.info(tracker.counters.summary(stage=self.pp_rank))
 
     def drain_storage_control_queues(self) -> None:
         cc = self.cache_controller

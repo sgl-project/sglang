@@ -7,16 +7,20 @@ file backend are real; the D2H copy engine is faked (no device streams)."""
 import contextlib
 import dataclasses
 import json
+import logging
+import os
 import shutil
 import tempfile
 import threading
 import time
 import unittest
 from array import array
+from datetime import timedelta
 from unittest import mock
 
 import torch
 
+import sglang.srt.mem_cache.exclusive_l3 as exclusive_l3
 import sglang.test.kits.unified_radix_cache.fixtures as _fixtures
 from sglang.kernels.ops.attention.fla.chunk_delta_h import CHUNK_SIZE as FLA_CHUNK_SIZE
 from sglang.srt.environ import envs
@@ -26,8 +30,12 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     InsertParams,
     MatchPrefixParams,
 )
-from sglang.srt.mem_cache.exclusive_l3 import ExclusiveL3Tracker
-from sglang.srt.mem_cache.hicache_storage import HiCacheStorageFailureInjector
+from sglang.srt.mem_cache.exclusive_l3 import ExclusiveL3Counters, ExclusiveL3Tracker
+from sglang.srt.mem_cache.hicache_storage import (
+    HiCacheStorageFailureInjector,
+    PoolName,
+    PoolTransfer,
+)
 from sglang.srt.mem_cache.l2_transfer import TransferCompletion
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
@@ -181,6 +189,160 @@ def _tick_until(cache, predicate, timeout: float = 20.0):
     raise AssertionError("the HiCache tick did not reach the expected state")
 
 
+def _build_cache(
+    cleanup: contextlib.ExitStack,
+    *,
+    tree_core_backend: str,
+    storage_dir: str,
+    exclusive: bool = True,
+    write_policy: str = "write_back",
+    watermark: float = 0.05,
+    max_inflight_tokens: int = 1 << 20,
+):
+    """A FULL-only cache on ``tree_core_backend`` with the file L3 backend in
+    ``storage_dir``, a staged L2 engine, mocked metrics and spied storage
+    writes. Returns the cache, its device allocator and the write spy."""
+    import sglang.srt.mem_cache.hybrid_cache.hybrid_pool_assembler as assembler
+
+    with mock.patch.object(_fixtures, "get_device", return_value="cpu"):
+        cache, allocator, _ = build_fixture(_CFG)
+    if tree_core_backend == "rust":
+        # The production binding: the inspection build needs cargo.
+        params = dataclasses.replace(cache.cache_init_params, tree_core_backend="rust")
+        cache = UnifiedRadixCache(params=params)
+        cache.cache_init_params = params
+    assert cache._tree_core_backend == tree_core_backend
+
+    pinned_cls = assembler.get_mha_host_pool_cls
+
+    def unpinned_cls(device_pool):
+        host_pool_cls = pinned_cls(device_pool)
+
+        def make(*args, **kwargs):
+            kwargs["pin_memory"] = False
+            return host_pool_cls(*args, **kwargs)
+
+        return make
+
+    cleanup.enter_context(
+        mock.patch.object(assembler, "get_mha_host_pool_cls", side_effect=unpinned_cls)
+    )
+    cleanup.enter_context(
+        get_parallel().override(tp_rank=0, tp_size=1, pp_rank=0, pp_size=1)
+    )
+    cleanup.enter_context(
+        envs.SGLANG_HICACHE_FILE_BACKEND_STORAGE_DIR.override(storage_dir)
+    )
+    server_args = ServerArgs(
+        model_path="dummy",
+        page_size=_PAGE,
+        hicache_io_backend="direct",
+        hicache_mem_layout="page_first_direct",
+        hicache_write_policy=write_policy,
+        hicache_storage_backend="file",
+        hicache_storage_backend_extra_config=json.dumps({"prefetch_threshold": _PAGE}),
+        hicache_storage_prefetch_policy="wait_complete",
+        hicache_host_memory_mode="cache",
+    )
+    server_args._mamba_cache_chunk_size = max(FLA_CHUNK_SIZE, _PAGE)
+    set_global_server_args_for_scheduler(server_args)
+    with (
+        envs.SGLANG_ENABLE_HICACHE_EXCLUSIVE_L3.override(exclusive),
+        envs.SGLANG_HICACHE_EXCLUSIVE_L3_WATERMARK.override(watermark),
+        envs.SGLANG_HICACHE_EXCLUSIVE_L3_MAX_INFLIGHT_TOKENS.override(
+            max_inflight_tokens
+        ),
+    ):
+        cache.init_hicache(server_args, cache.cache_init_params)
+    cleanup.callback(drop_hicache_atexit_pin, cache)
+    cleanup.callback(cache.release_host_resources)
+    cc = cache.cache_controller
+    cleanup.callback(cc._stop_storage_threads)
+    cache.load_back_threshold = 0
+    counter = cc.layer_done_counter
+    counter.events = [
+        _LayerEvents(counter.num_layers) for _ in range(counter.num_counters)
+    ]
+    cc.l2_transfer_engine = _StagedL2Engine(counter)
+    cc.prefetch_capacity_limit = max(cc.prefetch_capacity_limit, cc.mem_pool_host.size)
+    cache.metrics_collector = mock.Mock()
+    writes = mock.Mock(side_effect=cc.write_storage)
+    cc.write_storage = writes
+    return cache, allocator, writes
+
+
+def _two_stage_verdict(rank, rendezvous_dir, tree_core_backend):
+    """Two PP stages run one exclusive L3 write of the same node; stage 1's own
+    write fails. Both believe PP0's verdict (same write order, same beliefs),
+    and stage 1 counts the gap and reports it on its summary line."""
+    torch.distributed.init_process_group(
+        "gloo",
+        init_method=f"file://{rendezvous_dir}/gloo",
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=120),
+    )
+    cleanup = contextlib.ExitStack()
+    try:
+        storage_dir = os.path.join(rendezvous_dir, f"stage{rank}")
+        os.makedirs(storage_dir)
+        cache, allocator, _ = _build_cache(
+            cleanup,
+            tree_core_backend=tree_core_backend,
+            storage_dir=storage_dir,
+            max_inflight_tokens=_SEQ,
+        )
+        cache.pp_rank, cache.pp_size = rank, 2
+        cache.pp_group = torch.distributed.group.WORLD
+        cache.pp_sync_window = 2
+        logger = logging.getLogger(_CACHE_LOGGER)
+        logger.setLevel(logging.INFO)
+        lines = []
+        handler = logging.Handler()
+        handler.emit = lambda record: lines.append(record.getMessage())
+        logger.addHandler(handler)
+        cc = cache.cache_controller
+        tracker = cache._exclusive_l3
+        nodes = [_insert(cache, allocator, _seq(i)) for i in range(_DEVICE_SEQS + 1)]
+        chain0 = cache.tree_core.get_hash_values(nodes[0])
+        if rank == 1:
+            cc.storage_backend = _KeyedBackend(cc.storage_backend, chain0)
+        for _ in range(500):
+            cache.check_hicache_events()
+            acked = tracker.counters.written_tokens + tracker.counters.failed_tokens
+            settled = torch.tensor([int(acked > 0 and not cache.ongoing_backup)])
+            torch.distributed.all_reduce(settled, op=torch.distributed.ReduceOp.MIN)
+            if settled.item():
+                break
+            time.sleep(0.01)
+        else:
+            raise AssertionError("the stages did not settle their writes")
+        host_value = cache.tree_core.build_storage_backup_spec(
+            nodes[0], False
+        ).host_value
+        assert tracker.is_stored(host_value)
+        cache.check_hicache_events()
+        if rank == 0:
+            expected = ExclusiveL3Counters(written_tokens=_SEQ)
+            assert cc.storage_backend.batch_exists(chain0) == 2
+        else:
+            expected = ExclusiveL3Counters(
+                failed_tokens=_SEQ,
+                kv_failures=1,
+                verdict_mismatches=1,
+                verdict_mismatch_tokens=_SEQ,
+            )
+            assert cc.storage_backend.batch_exists(chain0) == 0
+        assert tracker.counters == expected, tracker.counters
+        assert expected.summary(stage=rank) in lines, lines
+        # The beliefs agree, so neither stage counts the eviction as a drop.
+        cache.evict_host(_SEQ)
+        assert tracker.counters.dropped_unstored_tokens == 0
+    finally:
+        cleanup.close()
+        torch.distributed.destroy_process_group()
+
+
 class _ExclusiveL3Suite:
     tree_core_backend: str
 
@@ -192,87 +354,21 @@ class _ExclusiveL3Suite:
         watermark: float = 0.05,
         max_inflight_tokens: int = 1 << 20,
     ):
-        """A FULL-only cache with the file L3 backend; storage writes spied,
-        metrics mocked."""
-        import sglang.srt.mem_cache.hybrid_cache.hybrid_pool_assembler as assembler
-
         cleanup = contextlib.ExitStack()
         self.addCleanup(cleanup.close)
         storage_dir = tempfile.mkdtemp(prefix="hicache-exclusive-l3-")
         self.addCleanup(shutil.rmtree, storage_dir, ignore_errors=True)
-        with mock.patch.object(_fixtures, "get_device", return_value="cpu"):
-            cache, allocator, _ = build_fixture(_CFG)
-        if self.tree_core_backend == "rust":
-            # The production binding: the inspection build needs cargo.
-            params = dataclasses.replace(
-                cache.cache_init_params, tree_core_backend="rust"
-            )
-            cache = UnifiedRadixCache(params=params)
-            cache.cache_init_params = params
-        self.assertEqual(cache._tree_core_backend, self.tree_core_backend)
-
-        pinned_cls = assembler.get_mha_host_pool_cls
-
-        def unpinned_cls(device_pool):
-            host_pool_cls = pinned_cls(device_pool)
-
-            def make(*args, **kwargs):
-                kwargs["pin_memory"] = False
-                return host_pool_cls(*args, **kwargs)
-
-            return make
-
-        cleanup.enter_context(
-            mock.patch.object(
-                assembler, "get_mha_host_pool_cls", side_effect=unpinned_cls
-            )
+        cache, self.allocator, self.writes = _build_cache(
+            cleanup,
+            tree_core_backend=self.tree_core_backend,
+            storage_dir=storage_dir,
+            exclusive=exclusive,
+            write_policy=write_policy,
+            watermark=watermark,
+            max_inflight_tokens=max_inflight_tokens,
         )
-        cleanup.enter_context(
-            get_parallel().override(tp_rank=0, tp_size=1, pp_rank=0, pp_size=1)
-        )
-        cleanup.enter_context(
-            envs.SGLANG_HICACHE_FILE_BACKEND_STORAGE_DIR.override(storage_dir)
-        )
-        server_args = ServerArgs(
-            model_path="dummy",
-            page_size=_PAGE,
-            hicache_io_backend="direct",
-            hicache_mem_layout="page_first_direct",
-            hicache_write_policy=write_policy,
-            hicache_storage_backend="file",
-            hicache_storage_backend_extra_config=json.dumps(
-                {"prefetch_threshold": _PAGE}
-            ),
-            hicache_storage_prefetch_policy="wait_complete",
-            hicache_host_memory_mode="cache",
-        )
-        server_args._mamba_cache_chunk_size = max(FLA_CHUNK_SIZE, _PAGE)
-        set_global_server_args_for_scheduler(server_args)
-        with (
-            envs.SGLANG_ENABLE_HICACHE_EXCLUSIVE_L3.override(exclusive),
-            envs.SGLANG_HICACHE_EXCLUSIVE_L3_WATERMARK.override(watermark),
-            envs.SGLANG_HICACHE_EXCLUSIVE_L3_MAX_INFLIGHT_TOKENS.override(
-                max_inflight_tokens
-            ),
-        ):
-            cache.init_hicache(server_args, cache.cache_init_params)
-        cleanup.callback(drop_hicache_atexit_pin, cache)
-        cleanup.callback(cache.release_host_resources)
-        cc = cache.cache_controller
-        cleanup.callback(cc._stop_storage_threads)
-        cache.load_back_threshold = 0
-        counter = cc.layer_done_counter
-        counter.events = [
-            _LayerEvents(counter.num_layers) for _ in range(counter.num_counters)
-        ]
-        self.engine = cc.l2_transfer_engine = _StagedL2Engine(counter)
-        cc.prefetch_capacity_limit = max(
-            cc.prefetch_capacity_limit, cc.mem_pool_host.size
-        )
-        cache.metrics_collector = mock.Mock()
-        self.writes = mock.Mock(side_effect=cc.write_storage)
-        cc.write_storage = self.writes
-        self.cache, self.allocator, self.cc = cache, allocator, cc
+        self.cache, self.cc = cache, cache.cache_controller
+        self.engine = self.cc.l2_transfer_engine
         self.tracker = cache._exclusive_l3
         return cache
 
@@ -395,6 +491,61 @@ class _ExclusiveL3Suite:
         self.assertEqual(self._stored_pages(chain0), 2)
         # Only the unpinned host node was dropped.
         self.assertEqual(self._lost_tokens(), _SEQ)
+
+    def _fail_sidecar_after(self, chain, stored_pages):
+        """The write of ``chain`` lands its KV pages; a KV-keyed sidecar pool
+        stores only its first ``stored_pages``, as the backend reports it."""
+        original = self.cc._page_backup
+
+        def page_backup(operation):
+            original(operation)
+            if list(operation.hash_value) == list(chain):
+                operation.pool_transfers = [
+                    PoolTransfer(
+                        name=PoolName.INDEXER,
+                        keys=list(chain),
+                        indices_from_pool=PoolName.KV,
+                    )
+                ]
+                operation.pool_storage_result.update_extra_pool_hit_pages(
+                    {PoolName.INDEXER: stored_pages}
+                )
+
+        self.cc._page_backup = page_backup
+
+    def test_a_sidecar_shortfall_is_counted_and_its_pages_stay_unstored(self):
+        self._build(max_inflight_tokens=_SEQ)
+        nodes = self._insert_seqs(_DEVICE_SEQS + 1)
+        chain0 = self.cache.tree_core.get_hash_values(nodes[0])
+        self._fail_sidecar_after(chain0, stored_pages=1)
+        with (
+            mock.patch.object(exclusive_l3, "_SUMMARY_PERIOD_S", 0.0),
+            self.assertLogs(_CACHE_LOGGER, level="INFO") as logs,
+        ):
+            self._settle_writes()
+            self.assertEqual(self._stored_pages(chain0), 2)
+            self.cache.evict_host(_SEQ)
+            self.cache.check_hicache_events()
+        expected = ExclusiveL3Counters(
+            written_tokens=_PAGE,
+            failed_tokens=_PAGE,
+            sidecar_failures=1,
+            dropped_unstored_tokens=_PAGE,
+        )
+        self.assertEqual(self.tracker.counters, expected)
+        self.assertEqual(self._lost_tokens(), _PAGE)
+        self.assertEqual(
+            logs.output[-1], f"INFO:{_CACHE_LOGGER}:{expected.summary(stage=0)}"
+        )
+
+    def test_a_stage_whose_own_write_failed_counts_the_adopted_verdict(self):
+        with tempfile.TemporaryDirectory(prefix="hicache-exclusive-l3-pp-") as d:
+            torch.multiprocessing.spawn(
+                _two_stage_verdict,
+                args=(d, self.tree_core_backend),
+                nprocs=2,
+                join=True,
+            )
 
     def test_flag_off_writes_each_page_to_l3_at_host_insert(self):
         self._build(exclusive=False)
@@ -601,6 +752,29 @@ class TestExclusiveL3TrackerPageStates(CustomTestCase):
         self.assertEqual(tracker.on_free(torch.cat([a, b])), {11: 8})
         self.assertEqual(tracker.stored_host_only_tokens, 0)
         self.assertEqual(tracker.on_free(b), {})
+
+    def test_summary_counts_by_this_stage_and_reports_changes_once_a_period(self):
+        tracker = ExclusiveL3Tracker(
+            host_tokens=64, page_size=4, watermark=0.5, max_inflight_tokens=64
+        )
+        self.assertFalse(tracker.take_summary(now=0.0))
+        tracker.record_write_outcome(requested=8, kv_written=8, written=8, agreed=8)
+        tracker.record_write_outcome(requested=8, kv_written=4, written=4, agreed=4)
+        tracker.record_write_outcome(requested=8, kv_written=8, written=4, agreed=4)
+        # A later stage under PP0's verdict of a whole write it failed.
+        tracker.record_write_outcome(requested=8, kv_written=0, written=0, agreed=8)
+        tracker.record_lost(4)
+        self.assertEqual(
+            tracker.counters.summary(stage=2),
+            "HiCache exclusive L3 stage 2: written 16, write failures 16 "
+            "(kv 2, sidecar 1), dropped unstored 4, adopted-PP0-verdict "
+            "mismatches 1 (8 tokens)",
+        )
+        self.assertTrue(tracker.take_summary(now=0.0))
+        self.assertFalse(tracker.take_summary(now=100.0))
+        tracker.record_lost(4)
+        self.assertFalse(tracker.take_summary(now=30.0))
+        self.assertTrue(tracker.take_summary(now=60.0))
 
 
 if __name__ == "__main__":

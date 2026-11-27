@@ -21,6 +21,11 @@ drives it from the points where a page changes tier:
   counts it lost when its owner left the tree, i.e. the page was evicted
   while host-only rather than reclaimed as a device duplicate.
 
+A write's stored prefix is what every pool of it stored on this rank (KV and
+the sidecar pools whose keys are the KV page hashes), MIN-agreed across ranks
+by the ack drain. A later PP stage adopts PP0's agreed prefix; when its own
+write stored less, it counts the gap instead of believing it.
+
 Correctness never depends on these beliefs. L3 keys are content hash chains,
 a write holds its node's host lock until the ack (so the pages it reads cannot
 be freed or reused), and a lookup stops at the first missing page. A wrong
@@ -38,6 +43,7 @@ from __future__ import annotations
 from collections import Counter, OrderedDict
 from typing import Callable, Optional
 
+import msgspec
 import torch
 
 from sglang.srt.mem_cache.unified_cache.unified_tree_core_interface import NodeId
@@ -50,7 +56,36 @@ _STORED_ON_DEVICE = -3  # acked in L3 and also on device
 
 _DIGEST_MASK = (1 << 42) - 1
 # Arbitrary; the dropped-tokens metric carries every loss as it happens.
-_LOSS_REPORT_PERIOD_S = 60.0
+_SUMMARY_PERIOD_S = 60.0
+
+
+class ExclusiveL3Counters(msgspec.Struct):
+    """One stage's cumulative outcomes of its exclusive L3 writes, in KV tokens
+    except the event counts."""
+
+    # What this stage's own writes stored, every pool included.
+    written_tokens: int = 0
+    # Requested but not stored by this stage's own writes.
+    failed_tokens: int = 0
+    # Writes whose KV pages fell short.
+    kv_failures: int = 0
+    # Writes whose KV pages landed but a KV-derived sidecar pool's fell short.
+    sidecar_failures: int = 0
+    # Host pages evicted while believed not in L3.
+    dropped_unstored_tokens: int = 0
+    # Writes that stored less on this stage than the rank-agreed prefix the
+    # beliefs adopted (a later PP stage's own failure under PP0's verdict).
+    verdict_mismatches: int = 0
+    verdict_mismatch_tokens: int = 0
+
+    def summary(self, *, stage: int) -> str:
+        return (
+            f"HiCache exclusive L3 stage {stage}: written {self.written_tokens}, "
+            f"write failures {self.failed_tokens} (kv {self.kv_failures}, "
+            f"sidecar {self.sidecar_failures}), dropped unstored "
+            f"{self.dropped_unstored_tokens}, adopted-PP0-verdict mismatches "
+            f"{self.verdict_mismatches} ({self.verdict_mismatch_tokens} tokens)"
+        )
 
 
 class ExclusiveL3Tracker:
@@ -81,8 +116,8 @@ class ExclusiveL3Tracker:
         self.inflight_tokens = 0
         # Host-only tokens believed stored: the share of host that L3 duplicates.
         self.stored_host_only_tokens = 0
-        self.lost_tokens_total = 0
-        self._reported_lost_tokens = 0
+        self.counters = ExclusiveL3Counters()
+        self._reported = msgspec.structs.astuple(self.counters)
         self._reported_at = float("-inf")
         self.digest = 0
 
@@ -146,17 +181,33 @@ class ExclusiveL3Tracker:
         }
 
     def record_lost(self, num_tokens: int) -> None:
-        self.lost_tokens_total += num_tokens
+        self.counters.dropped_unstored_tokens += num_tokens
 
-    def take_loss_report(self, *, now: float) -> int:
-        """Tokens lost since the last report, at most one report per period;
-        0 when none is due."""
-        unreported = self.lost_tokens_total - self._reported_lost_tokens
-        if unreported <= 0 or now - self._reported_at < _LOSS_REPORT_PERIOD_S:
-            return 0
-        self._reported_lost_tokens = self.lost_tokens_total
+    def record_write_outcome(
+        self, *, requested: int, kv_written: int, written: int, agreed: int
+    ) -> None:
+        """Count one write by what this stage stored: ``kv_written`` of its KV
+        pages, ``written`` of every pool, against the ``agreed`` prefix the
+        beliefs took. Beliefs stay on ``agreed`` so every stage keeps the same
+        write order; a stage that holds less only counts it."""
+        counters = self.counters
+        counters.written_tokens += written
+        counters.failed_tokens += requested - written
+        counters.kv_failures += int(kv_written < requested)
+        counters.sidecar_failures += int(written < kv_written)
+        if written < agreed:
+            counters.verdict_mismatches += 1
+            counters.verdict_mismatch_tokens += agreed - written
+
+    def take_summary(self, *, now: float) -> bool:
+        """Whether a summary is due: the counters changed since the last one
+        and a period has passed."""
+        snapshot = msgspec.structs.astuple(self.counters)
+        if snapshot == self._reported or now - self._reported_at < _SUMMARY_PERIOD_S:
+            return False
+        self._reported = snapshot
         self._reported_at = now
-        return unreported
+        return True
 
     def is_stored(self, host_value: torch.Tensor) -> bool:
         state = self._page_state[self._pages(host_value)]
