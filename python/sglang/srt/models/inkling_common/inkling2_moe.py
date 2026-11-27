@@ -23,6 +23,7 @@ from sglang.kernels.ops.communication.inkling2_comm import (
     prepare_routed_exchange,
     routed_exchange,
 )
+from sglang.kernels import ampere_compat
 from sglang.kernels.ops.gemm import inkling2_grouped_sm120 as grouped_sm120
 from sglang.kernels.ops.gemm import inkling2_marlin_sm90 as marlin_sm90
 from sglang.kernels.ops.gemm.inkling2_linear import (
@@ -306,8 +307,10 @@ class Inkling2Experts(nn.Module):
         )
         # SM90 lacks block-scaled MMA, and the SM100 kernels need tcgen05: other
         # SM90 and SM120 experts run through Marlin.
-        self.use_marlin = platform.is_sm90 or (
-            platform.is_sm120 and not self.native_sm120
+        self.use_marlin = (
+            platform.is_sm90
+            or ampere_compat.IS_SM8X
+            or (platform.is_sm120 and not self.native_sm120)
         )
 
     def _empty_weight(self, shape, dtype):

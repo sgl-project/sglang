@@ -4,6 +4,7 @@ from collections.abc import Iterable
 import torch
 from torch import nn
 
+from sglang.kernels import ampere_compat  # noqa: F401  (installs the SM8x shims)
 from sglang.kernels.ops.activation.softcap import (
     softcap_inplace_logits as fused_softcap,
 )
