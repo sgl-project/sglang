@@ -38,5 +38,10 @@ def validate(
     attestation: bytes,
     constructed: Any,
 ) -> None:
-    """Reader: raise unless the installed model matches the owner's attestation."""
+    """Reader: raise unless the installed model matches the owner's attestation.
+
+    A process-local field (schema.process_local_fields) matches when it has the
+    owner's dtype, shape and device kind, holds zeros, its places alias one
+    another as on the owner, and it overlaps no fetched storage.
+    """
     raise NotImplementedError("the validator lands with sgl-project/sglang#50943 E1")

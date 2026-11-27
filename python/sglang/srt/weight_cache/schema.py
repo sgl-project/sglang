@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Data contracts of weight caching and snapshot loading.
 
-msgspec types only, importing nothing from sglang: load-diff and the validator
-share this module and nothing else.
+msgspec types and one model convention, importing nothing from sglang:
+load-diff and the validator share this module and nothing else.
 """
 
 from __future__ import annotations
@@ -134,3 +134,29 @@ class SnapshotManifest(msgspec.Struct, frozen=True, kw_only=True):
     attestation: bytes
     # Where the bytes are; only the transport reads it.
     source: dict[str, Any]
+
+
+def process_local_fields(obj: object) -> frozenset[str]:
+    """Tensor attributes of ``obj`` that every process allocates and zeroes itself.
+
+    A module or quantization-method class declares them as
+    ``_process_local_fields: ClassVar[frozenset[str]]``; declarations add up
+    across the MRO. Only plain (unregistered) tensor attributes qualify whose
+    bytes a reader may start as zeros: scratch that a kernel writes on every
+    forward, such as CUTLASS problem sizes, Marlin locks or a cuDNN workspace.
+    They are never published. This only reads the declaration; load-diff and the
+    validator each refuse a declared name that is not such a tensor, or that
+    overlaps a published storage.
+    """
+    fields: frozenset[str] = frozenset()
+    for cls in type(obj).__mro__:
+        fields |= cls.__dict__.get("_process_local_fields", frozenset())
+    registered = fields & (
+        set(getattr(obj, "_parameters", ())) | set(getattr(obj, "_buffers", ()))
+    )
+    if registered:
+        raise ValueError(
+            f"{type(obj).__name__} declares registered tensors process-local: "
+            f"{sorted(registered)}"
+        )
+    return fields

@@ -22,7 +22,14 @@ def record_construction(model: nn.Module) -> Any:
 def export(
     *, model: nn.Module, constructed: Any
 ) -> tuple[dict[str, torch.Tensor], bytes]:
-    """Owner: every storage the loaded model holds, and the manifest's ``load_diff``."""
+    """Owner: every storage the loaded model holds, and the manifest's ``load_diff``.
+
+    A process-local field (schema.process_local_fields) contributes no storage:
+    for each such tensor, its dtype, shape, device kind and every place that
+    holds it. Install allocates one zeroed tensor per reader for it and binds it
+    to all those places, so they still alias each other and no other reader.
+    Export and preflight refuse a field they cannot describe that way.
+    """
     raise NotImplementedError("load-diff lands with sgl-project/sglang#50943 D1")
 
 

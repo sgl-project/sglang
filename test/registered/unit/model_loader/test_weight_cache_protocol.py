@@ -1346,5 +1346,36 @@ class TestOwnerPreparesTheConfigLikeTheEngine(CustomTestCase):
         self.assertLess(refusal, daemon.index("build_load_spec("))
 
 
+class TestProcessLocalFields(CustomTestCase):
+    def test_declarations_add_up_across_the_classes(self):
+        from sglang.srt.weight_cache.schema import process_local_fields
+
+        class Layer(torch.nn.Module):
+            _process_local_fields = frozenset({"workspace"})
+
+        class FusedLayer(Layer):
+            _process_local_fields = frozenset({"locks"})
+
+        class QuantMethod:  # not a module: a quantization method object
+            _process_local_fields = frozenset({"problem_sizes"})
+
+        self.assertEqual(process_local_fields(FusedLayer()), {"workspace", "locks"})
+        self.assertEqual(process_local_fields(QuantMethod()), {"problem_sizes"})
+        self.assertEqual(process_local_fields(torch.nn.Linear(2, 2)), frozenset())
+
+    def test_a_registered_tensor_cannot_be_process_local(self):
+        from sglang.srt.weight_cache.schema import process_local_fields
+
+        class Layer(torch.nn.Module):
+            _process_local_fields = frozenset({"scale"})
+
+            def __init__(self):
+                super().__init__()
+                self.register_buffer("scale", torch.ones(1))
+
+        with self.assertRaisesRegex(ValueError, "scale"):
+            process_local_fields(Layer())
+
+
 if __name__ == "__main__":
     unittest.main()
