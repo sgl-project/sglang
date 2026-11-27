@@ -11,15 +11,15 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.jit.utils import empty_sentinel, is_arch_support_pdl, load_jit
-from sglang.kernels.ops.moe.inkling2_experts_sm90 import (
+from sglang.kernels.ops.moe.inkling2_fake_quant import (
     ROW_LOOP_MIN_ROWS,
     _nvfp4_values,
     _ue8m0,
 )
-from sglang.kernels.ops.moe.inkling2_experts_sm90 import (
+from sglang.kernels.ops.moe.inkling2_fake_quant import (
     fake_quantize as _triton_fake_quantize,
 )
-from sglang.kernels.ops.moe.inkling2_experts_sm90 import (
+from sglang.kernels.ops.moe.inkling2_fake_quant import (
     fake_quantize_mxfp8 as _triton_fake_quantize_mxfp8,
 )
 from sglang.kernels.ops.moe.inkling2_moe import (
@@ -891,7 +891,7 @@ def uses_decode_compact(
 
 def fake_quantize_sm90(x: torch.Tensor, nvfp4: bool):
     """Single-pass Hopper SM90 CUDA activation fake-quantization (NVFP4 or
-    MXFP8) with PDL; falls back to Triton experts_sm90 when ineligible."""
+    MXFP8) with PDL; falls back to the Triton fake-quant kernels when ineligible."""
     rows, width = x.shape
     k_align = 16 if nvfp4 else 32
     use_cuda = (
