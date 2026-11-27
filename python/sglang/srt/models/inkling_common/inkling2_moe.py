@@ -21,7 +21,7 @@ from sglang.kernels.ops.communication.inkling2_comm import (
     routed_exchange,
 )
 from sglang.kernels.ops.gemm import inkling2_grouped_sm120 as grouped_sm120
-from sglang.kernels.ops.gemm import inkling2_marlin_sm90 as marlin_sm90
+from sglang.kernels.ops.gemm import inkling2_marlin as marlin
 from sglang.kernels.ops.gemm.inkling2_linear import (
     linear,
     linear_k_group_partials,
@@ -37,8 +37,8 @@ from sglang.kernels.ops.gemm.inkling2_nvfp4 import (
     routed_expert_matmul,
     routed_swiglu_expert_matmul,
 )
-from sglang.kernels.ops.moe import inkling2_experts_sm90 as experts_sm90
 from sglang.kernels.ops.moe import inkling2_experts_sm120 as experts_sm120
+from sglang.kernels.ops.moe import inkling2_fake_quant as fake_quant
 from sglang.kernels.ops.moe.inkling2_dequant import (
     dequantize_mxfp8_experts,
     dequantize_nvfp4_experts,
@@ -603,11 +603,9 @@ class Inkling2Experts(nn.Module):
                 if not weight.is_cuda or not weight.numel():
                     continue
                 if name in self._nvfp4_scale_shapes:
-                    self._marlin[name] = marlin_sm90.repack(weight.data, scale.data)
+                    self._marlin[name] = marlin.repack(weight.data, scale.data)
                 elif weight.dtype == torch.float8_e4m3fn:
-                    self._marlin[name] = marlin_sm90.repack_mxfp8(
-                        weight.data, scale.data
-                    )
+                    self._marlin[name] = marlin.repack_mxfp8(weight.data, scale.data)
                 else:
                     continue
                 weight.data = weight.data.new_empty((weight.shape[0], 0, 0))
@@ -804,23 +802,23 @@ class Inkling2Experts(nn.Module):
             counts = counts[start : start + num_local]
             offsets = offsets[start : start + num_local + 1]
             dst2src = permutation.to(torch.int32)
-        if marlin_sm90.uses_gemv(self._marlin["w13"], tokens, num_local):
+        if marlin.uses_gemv(self._marlin["w13"], tokens, num_local):
             matmul = partial(
-                marlin_sm90.gemv,
+                marlin.gemv,
                 metadata=(counts, offsets, dst2src),
                 tokens=tokens,
             )
         else:
-            routing = marlin_sm90.route(counts, offsets, n, tokens, dst2src)
-            matmul = partial(marlin_sm90.gemm, routing=routing)
+            routing = marlin.route(counts, offsets, n, tokens, dst2src)
+            matmul = partial(marlin.gemm, routing=routing)
         caps = (self.gate_cap, self.up_cap)
         if nvfp4:
-            xq, x_amax = experts_sm90.fake_quantize(x.contiguous())
+            xq, x_amax = fake_quant.fake_quantize(x.contiguous())
         else:
-            xq = experts_sm90.fake_quantize_mxfp8(x.contiguous())
+            xq = fake_quant.fake_quantize_mxfp8(x.contiguous())
         acc = matmul(xq, self._marlin["w13"], self.output_sizes["w13"], top_k=top_k)
         if nvfp4:
-            hidden, hidden_amax = marlin_sm90.swiglu_fake_quantize(
+            hidden, hidden_amax = marlin.swiglu_fake_quantize(
                 acc,
                 flat,
                 weights.flatten(),
@@ -832,7 +830,7 @@ class Inkling2Experts(nn.Module):
             )
             scales = (hidden_amax, self.w2_amax, self.w2_outer_scale_denominator)
         else:
-            hidden = marlin_sm90.swiglu_fake_quantize_mxfp8(
+            hidden = marlin.swiglu_fake_quantize_mxfp8(
                 acc, flat, weights.flatten(), start, num_local, caps
             )
             scales = (None, None, None)
@@ -847,7 +845,7 @@ class Inkling2Experts(nn.Module):
                 torch.bfloat16 if bf16 else torch.float32,
                 tag="moe" if bf16 else "moe_f32",
             )
-            sums = marlin_sm90.source_partial(
+            sums = marlin.source_partial(
                 down,
                 flat,
                 scales,
@@ -870,7 +868,7 @@ class Inkling2Experts(nn.Module):
                 combined = multicast_all_reduce(sums, group)
         else:
             combined = group.all_reduce(
-                marlin_sm90.source_partial(down, flat, scales, start, num_local, top_k)
+                marlin.source_partial(down, flat, scales, start, num_local, top_k)
             )
         if not combine:
             return RoutedOutput(combined, self._identity[:tokens], 1)

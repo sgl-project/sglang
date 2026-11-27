@@ -60,7 +60,7 @@ def test_expert_gemm(fmt, tokens, nexp, num_experts):
     one token to the large-batch tile (4,096 rows over 384 experts, MTP verify above
     c16); it repeats bitwise."""
     from sglang.kernels.ops.moe import inkling2_experts_hip as experts_hip
-    from sglang.kernels.ops.moe import inkling2_experts_sm90 as experts_sm90
+    from sglang.kernels.ops.moe import inkling2_fake_quant as fake_quant
 
     torch.manual_seed(tokens)
     n, k, top_k, start = 512, 1024, 8, nexp
@@ -76,9 +76,9 @@ def test_expert_gemm(fmt, tokens, nexp, num_experts):
         )
     x = torch.randn(tokens, k, device="cuda", dtype=torch.bfloat16) * 2
     xq = (
-        experts_sm90.fake_quantize(x, experts_hip.activation_dtype(w.dtype))[0]
+        fake_quant.fake_quantize(x, experts_hip.activation_dtype(w.dtype))[0]
         if fmt == "nvfp4"
-        else experts_sm90.fake_quantize_mxfp8(x)
+        else fake_quant.fake_quantize_mxfp8(x)
     )
     ids = torch.stack(
         [torch.randperm(num_experts, device="cuda")[:top_k] for _ in range(tokens)]
@@ -109,9 +109,9 @@ def test_expert_gemm(fmt, tokens, nexp, num_experts):
 def test_consumers_sum_split_k_partials(fmt, tokens):
     """The SwiGLU and combine kernels sum expert_gemm's split-K partials in split order:
     bitwise equal to summing them first, with several splits and with one."""
-    from sglang.kernels.ops.gemm import inkling2_marlin_sm90 as marlin_sm90
+    from sglang.kernels.ops.gemm import inkling2_marlin as marlin
     from sglang.kernels.ops.moe import inkling2_experts_hip as experts_hip
-    from sglang.kernels.ops.moe import inkling2_experts_sm90 as experts_sm90
+    from sglang.kernels.ops.moe import inkling2_fake_quant as fake_quant
 
     torch.manual_seed(tokens)
     nexp, n2, k, top_k, start, caps = 16, 512, 1024, 8, 8, (7.0, 7.0)
@@ -139,9 +139,9 @@ def test_consumers_sum_split_k_partials(fmt, tokens):
     act = experts_hip.activation_dtype(w13.dtype)
     x = torch.randn(tokens, k, device="cuda", dtype=torch.bfloat16) * 2
     if nvfp4:
-        xq, x_amax = experts_sm90.fake_quantize(x, act)
+        xq, x_amax = fake_quant.fake_quantize(x, act)
     else:
-        xq = experts_sm90.fake_quantize_mxfp8(x)
+        xq = fake_quant.fake_quantize_mxfp8(x)
     ids = (
         torch.stack(
             [torch.randperm(2 * nexp, device="cuda")[:top_k] for _ in range(tokens)]
@@ -162,18 +162,18 @@ def test_consumers_sum_split_k_partials(fmt, tokens):
 
         acc = gemm(xq, w13, s13, route, n2, top_k, out_dtype, rows)
         if nvfp4:
-            hidden, h_amax = marlin_sm90.swiglu_fake_quantize(
+            hidden, h_amax = marlin.swiglu_fake_quantize(
                 acc, flat, gammas, (x_amax, w_amax, denominator), start, nexp, top_k,
                 caps, act,
             )  # fmt: skip
             scales = (h_amax, w_amax, denominator)
         else:
-            hidden = marlin_sm90.swiglu_fake_quantize_mxfp8(
+            hidden = marlin.swiglu_fake_quantize_mxfp8(
                 acc, flat, gammas, start, nexp, caps
             )
             h_amax, scales = None, (None, None, None)
         down = gemm(hidden, w2, s2, route, k, 1, out_dtype, rows)
-        sums = marlin_sm90.source_partial(
+        sums = marlin.source_partial(
             down, flat, scales, start, nexp, top_k, round_bf16=not nvfp4
         )
         return hidden, h_amax, sums
@@ -233,7 +233,7 @@ def test_fused_route_matches_separate_kernels(rank, with_bias, local_heavy, toke
 def test_fused_route_quantizes_activations(quant, out_dtype, width, tokens):
     """route_topk_metadata's extra programs fake-quantize the token's activations
     bitwise as fake_quantize / fake_quantize_mxfp8, with the routing unchanged."""
-    from sglang.kernels.ops.moe import inkling2_experts_sm90 as experts_sm90
+    from sglang.kernels.ops.moe import inkling2_fake_quant as fake_quant
     from sglang.kernels.ops.moe.inkling2_route_hip import route_topk_metadata
 
     one = torch.ones((), device="cuda")
@@ -253,10 +253,10 @@ def test_fused_route_quantizes_activations(quant, out_dtype, width, tokens):
             assert torch.equal(a.view(torch.int32), b.view(torch.int32))
         xq, x_amax = fused[3]
         if quant == "nvfp4":
-            ref, ref_amax = experts_sm90.fake_quantize(x, out_dtype)
+            ref, ref_amax = fake_quant.fake_quantize(x, out_dtype)
             assert torch.equal(x_amax.view(torch.int32), ref_amax.view(torch.int32))
         else:
-            ref = experts_sm90.fake_quantize_mxfp8(x)
+            ref = fake_quant.fake_quantize_mxfp8(x)
             assert x_amax is None
         assert xq.dtype == ref.dtype
         assert torch.equal(xq.view(torch.int16), ref.view(torch.int16))
@@ -314,7 +314,7 @@ def test_dynamic_conv_projection_partials():
 def test_route_metadata_quantize_matches_separate(quant, out_dtype, tokens):
     """route_metadata_quantize is bitwise route_metadata followed by the rows' fake
     quantization (fake_quantize / fake_quantize_mxfp8), for 16 to 1024 ids."""
-    from sglang.kernels.ops.moe import inkling2_experts_sm90 as experts_sm90
+    from sglang.kernels.ops.moe import inkling2_fake_quant as fake_quant
     from sglang.kernels.ops.moe.inkling2_route import route_metadata
     from sglang.kernels.ops.moe.inkling2_route_hip import route_metadata_quantize
 
@@ -332,10 +332,10 @@ def test_route_metadata_quantize_matches_separate(quant, out_dtype, tokens):
         for a, b in zip(f_meta, meta):
             assert torch.equal(a.view(torch.int32), b.view(torch.int32))
         if quant == "nvfp4":
-            ref, ref_amax = experts_sm90.fake_quantize(x, out_dtype)
+            ref, ref_amax = fake_quant.fake_quantize(x, out_dtype)
             assert torch.equal(x_amax.view(torch.int32), ref_amax.view(torch.int32))
         else:
-            ref = experts_sm90.fake_quantize_mxfp8(x)
+            ref = fake_quant.fake_quantize_mxfp8(x)
             assert x_amax is None
         assert torch.equal(xq.view(torch.int16), ref.view(torch.int16))
 
@@ -348,7 +348,7 @@ def test_expert_gemm_mfma_order(monkeypatch, fmt, tokens, gather):
     Triton tile on that order, both bitwise the checkpoint layout's partials in
     every default_config band (8-8,192 rows over 64 experts), and run to run."""
     from sglang.kernels.ops.moe import inkling2_experts_hip as experts_hip
-    from sglang.kernels.ops.moe import inkling2_experts_sm90 as experts_sm90
+    from sglang.kernels.ops.moe import inkling2_fake_quant as fake_quant
 
     if not experts_hip.MFMA_ORDER:
         pytest.skip("MFMA-order experts need gfx950 and Gluon")
@@ -371,9 +371,9 @@ def test_expert_gemm_mfma_order(monkeypatch, fmt, tokens, gather):
     rows = tokens * top_k
     x = torch.randn(rows // gather, k, device="cuda", dtype=torch.bfloat16) * 2
     xq = (
-        experts_sm90.fake_quantize(x, experts_hip.activation_dtype(w.dtype))[0]
+        fake_quant.fake_quantize(x, experts_hip.activation_dtype(w.dtype))[0]
         if nvfp4
-        else experts_sm90.fake_quantize_mxfp8(x)
+        else fake_quant.fake_quantize_mxfp8(x)
     )
     ids = torch.stack(
         [torch.randperm(num_experts, device="cuda")[:top_k] for _ in range(tokens)]

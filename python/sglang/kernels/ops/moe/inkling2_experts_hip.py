@@ -14,7 +14,7 @@ import torch
 import triton
 import triton.language as tl
 
-from sglang.kernels.ops.moe.inkling2_experts_sm90 import _ue8m0
+from sglang.kernels.ops.moe.inkling2_fake_quant import _ue8m0
 from sglang.kernels.ops.moe.inkling2_route import ROUTE_MAX_IDS, route_metadata
 from sglang.kernels.ops.moe.inkling_moe import (
     compute_expert_block_metadata,
