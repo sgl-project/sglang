@@ -8,7 +8,10 @@ from sglang.srt.beam_search.fork import free_member_rows
 from sglang.srt.environ import envs
 from sglang.srt.managers.req import Req, RetractionAction
 from sglang.srt.managers.req_types import FINISH_ABORT
-from sglang.srt.managers.scheduler_components.exit_ledger import record_exit
+from sglang.srt.managers.scheduler_components.exit_ledger import (
+    record_exit,
+    record_send,
+)
 from sglang.srt.managers.utils import make_abort_req
 from sglang.srt.mem_cache.base_prefix_cache import CacheRequestOutcome
 from sglang.srt.mem_cache.common import (
@@ -129,6 +132,16 @@ class RequestRetirer:
                 req.session.abort_req(req)
             elif req.finished_reason is not None:
                 req.session.finish_req(req)
+
+    def hand_off(self, req: Req) -> None:
+        """Drop a request another DP rank takes over before it holds any KV here
+        (PD decode late DP placement); it is neither finished nor streamed."""
+        assert not req.kv.holds_kv and not req.kv.holds_mamba, req.rid
+        _leave_owner_list(req)
+        record_exit(req, "hand_off")
+        # The rank that takes it over sends its final output; none is owed here.
+        record_send(req, "hand_off")
+        self.penalty_status_pool.free(req)
 
     def retract(self, req: Req, *, evict_for_req_count: int, offload_kv: bool) -> bool:
         """Release the row, make room for pending decode steps and report resumability."""
