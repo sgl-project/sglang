@@ -453,7 +453,12 @@ struct LaunchKernel {
     (void)enabled;
     m_config.numAttrs = 0;
 #else
-    if (enabled) {
+#if defined(SGL_CUDA_ARCH) && SGL_CUDA_ARCH < 900  // ofl: no PDL before Hopper
+    constexpr bool kPdlOk = false;
+#else
+    constexpr bool kPdlOk = true;
+#endif
+    if (enabled && kPdlOk) {
       auto& attr = m_attrs[m_config.numAttrs++];
       attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
       attr.val.programmaticStreamSerializationAllowed = true;
