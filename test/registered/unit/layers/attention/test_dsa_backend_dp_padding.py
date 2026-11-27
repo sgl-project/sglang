@@ -379,6 +379,86 @@ class TestDSABackendDPPadding(CustomTestCase):
         )
         self.assertEqual(captured["seq_lens"].tolist(), local_counts.tolist())
 
+    def test_trtllm_eager_verify_and_draft_extend_run_the_real_rows(self):
+        """Eager target verify and draft extend under attention TP 4 pad q to a
+        multiple of 4 while their per-token metadata covers bs x 7 real rows; they
+        must run the real rows and zero-fill the padding, not raise."""
+        for mode in (ForwardMode.TARGET_VERIFY, ForwardMode.DRAFT_EXTEND_V2):
+            for bs in range(1, 17):
+                real_rows = bs * 7
+                q_rows = -(-real_rows // 4) * 4
+                with self.subTest(mode=mode.name, bs=bs):
+                    self._check_eager_spec_q_padding(
+                        mode, bs=bs, real_rows=real_rows, q_rows=q_rows
+                    )
+
+    def _check_eager_spec_q_padding(self, mode, *, bs, real_rows, q_rows):
+        metadata = SimpleNamespace(
+            cache_seqlens_int32=torch.full((bs,), 12, dtype=torch.int32),
+            page_table_1=torch.zeros((real_rows, 12), dtype=torch.int32),
+            dsa_extend_seq_lens_list=[7] * bs,
+            cu_seqlens_q=torch.arange(0, real_rows + 1, 7, dtype=torch.int32),
+            max_seq_len_k=12,
+        )
+        backend = _trtllm_backend(metadata, dsa_index_topk=2)
+        layer = SimpleNamespace(
+            layer_id=0, tp_q_head_num=2, head_dim=3, k_scale_float=None, scaling=1.0
+        )
+        captured = {}
+
+        def fake_decode(**kwargs):
+            captured.update(kwargs)
+            return torch.ones(
+                (kwargs["query"].shape[0], 1, 2, 2), dtype=torch.bfloat16
+            )
+
+        def fake_transform(*, topk_indices, output_num_tokens, **_kwargs):
+            captured["page_table_rows"] = output_num_tokens
+            captured["topk_rows"] = topk_indices.shape[0]
+            return torch.zeros((output_num_tokens, 2), dtype=torch.int32)
+
+        flashinfer = ModuleType("flashinfer")
+        flashinfer_decode = ModuleType("flashinfer.decode")
+        flashinfer_decode.trtllm_batch_decode_with_kv_cache_mla = fake_decode
+        flashinfer.decode = flashinfer_decode
+        with (
+            patch.dict(
+                "sys.modules",
+                {"flashinfer": flashinfer, "flashinfer.decode": flashinfer_decode},
+            ),
+            patch(
+                "sglang.srt.layers.attention.dsa_backend.transform_index_page_table_prefill",
+                side_effect=fake_transform,
+            ),
+            patch(
+                "sglang.srt.layers.attention.dsa_backend.dsa_use_prefill_cp",
+                return_value=False,
+            ),
+            patch(
+                "sglang.srt.layers.attention.dsa_backend.grow_multi_ctas_kv_counter_buffer_if_needed",
+                return_value=None,
+            ),
+        ):
+            output = DeepseekSparseAttnBackend._forward_trtllm(
+                backend,
+                q=torch.ones((q_rows, 2, 3)),
+                k=torch.empty((q_rows, 1, 2)),
+                v=torch.empty((q_rows, 1, 2)),
+                layer=layer,
+                forward_batch=SimpleNamespace(forward_mode=mode),
+                seq_lens=torch.full((real_rows,), 12, dtype=torch.int32),
+                save_kv_cache=False,
+                topk_indices=torch.zeros((q_rows, 2), dtype=torch.int32),
+                is_prefill=True,
+            )
+
+        self.assertEqual(captured["query"].shape[0], real_rows)
+        self.assertEqual(captured["page_table_rows"], real_rows)
+        self.assertEqual(captured["topk_rows"], real_rows)
+        self.assertEqual(output.shape, (q_rows, 1, 2, 2))
+        self.assertTrue(torch.all(output[:real_rows] == 1))
+        self.assertTrue(torch.all(output[real_rows:] == 0))
+
     def _check_trtllm_padding(self, *, is_prefill, per_token_seq_lens=False):
         metadata = SimpleNamespace(
             cache_seqlens_int32=torch.tensor([8, 12], dtype=torch.int32),

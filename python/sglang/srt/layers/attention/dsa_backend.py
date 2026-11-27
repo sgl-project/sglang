@@ -282,6 +282,13 @@ def _plan_live_rows(
     return _RowPlan(q_rows, 0, meta_rows - q_rows)
 
 
+def _has_one_metadata_row_per_token(forward_batch: ForwardBatch) -> bool:
+    """Verify and draft extend plan per-token metadata on the real rows, so DP
+    padding of q needs no metadata row, as in decode."""
+    mode = forward_batch.forward_mode
+    return mode.is_target_verify() or mode.is_draft_extend_v2()
+
+
 def _apply_q_row_plan(
     plan: _RowPlan, q: torch.Tensor, indices: Optional[torch.Tensor]
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
@@ -4889,13 +4896,13 @@ class DeepseekSparseAttnBackend(
         seq_lens = metadata.cache_seqlens_int32 if seq_lens is None else seq_lens
         row_plan = _plan_live_rows(q_all.shape[0], seq_lens.shape[0], forward_batch)
         if row_plan.q_pad_rows:
-            if is_prefill:
+            if is_prefill and not _has_one_metadata_row_per_token(forward_batch):
                 raise AssertionError(
                     f"DSA prefill q rows ({q_all.shape[0]}) exceed metadata rows "
                     f"({row_plan.live_rows})"
                 )
-            # Eager decode under DP: run on the metadata-backed rows; the
-            # output is zero-filled back to the physical batch below.
+            # Eager decode, verify or draft extend under DP: run on the
+            # metadata-backed rows; the output is zero-filled back below.
             q_all, topk_indices = _apply_q_row_plan(row_plan, q_all, topk_indices)
 
         if self.use_fused_topk:
@@ -4906,7 +4913,10 @@ class DeepseekSparseAttnBackend(
                 topk_indices=topk_indices,
                 extend_lens_cpu=metadata.dsa_extend_seq_lens_list,
                 page_size=1,
-                output_num_tokens=q.shape[0],
+                # The kernel reads one page-table row per query row it runs.
+                output_num_tokens=(
+                    q_all.shape[0] if row_plan.q_pad_rows else q.shape[0]
+                ),
                 page_table_is_expanded=(
                     forward_batch.forward_mode.is_target_verify()
                     or forward_batch.forward_mode.is_draft_extend_v2()
