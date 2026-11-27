@@ -195,6 +195,71 @@ class TestTRTLLMMLAGraphMetadata(unittest.TestCase):
             captured[0].data_ptr(),
         )
 
+    def test_init_cuda_graph_state_gating_and_multistep_capture(self):
+        for skip_prefill, num_draft_tokens, expect_pad in (
+            (False, 4, True),
+            (True, 4, False),
+            (False, 0, False),
+        ):
+            with self.subTest(
+                skip_prefill=skip_prefill, num_draft_tokens=num_draft_tokens
+            ):
+                backend = trtllm_mla.TRTLLMMLABackend.__new__(
+                    trtllm_mla.TRTLLMMLABackend
+                )
+                backend.device = "cpu"
+                backend.max_kv_len = 1024
+                backend._calc_padded_blocks = lambda _: 16
+                backend.data_type = torch.bfloat16
+                backend.num_q_heads = 16
+                backend.kv_cache_dim = 576
+                backend.is_draft_runner = False
+                backend.skip_prefill = skip_prefill
+                backend.num_draft_tokens = num_draft_tokens
+                backend.decode_cuda_graph_metadata = {"stale": object()}
+
+                backend.init_cuda_graph_state(max_bs=4, max_num_tokens=16)
+                self.assertEqual(backend.decode_cuda_graph_metadata, {})
+                self.assertFalse(hasattr(backend, "cuda_graph_kv_indices"))
+                self.assertEqual(backend.padded_q_buffer is not None, expect_pad)
+                self.assertEqual(backend.unpad_output_buffer is not None, expect_pad)
+
+        multi = trtllm_mla.TRTLLMMLAMultiStepDraftBackend.__new__(
+            trtllm_mla.TRTLLMMLAMultiStepDraftBackend
+        )
+        multi.speculative_num_steps = 4
+        init_calls, capture_lens = [], []
+        multi.attn_backends = [
+            SimpleNamespace(
+                init_cuda_graph_state=lambda mbs, mnt, i=i: init_calls.append(
+                    (i, mbs, mnt)
+                ),
+                init_forward_metadata_out_graph=lambda fb, in_capture=False, i=i: (
+                    capture_lens.append((i, in_capture, fb.seq_lens.clone()))
+                ),
+            )
+            for i in range(3)
+        ]
+        multi.init_cuda_graph_state(max_bs=4, max_num_tokens=4)
+        self.assertFalse(hasattr(multi, "cuda_graph_kv_indices"))
+        self.assertEqual(init_calls, [(0, 4, 4), (1, 4, 4), (2, 4, 4)])
+
+        fb = SimpleNamespace(
+            batch_size=2,
+            seq_lens=torch.tensor([10, 20], dtype=torch.int64),
+            seq_lens_cpu=None,
+        )
+        with patch(
+            "sglang.srt.model_executor.forward_batch_info.build_inner_fb_view",
+            side_effect=lambda batch, **kw: SimpleNamespace(seq_lens=batch.seq_lens),
+        ):
+            multi.init_forward_metadata_out_graph(fb, in_capture=True)
+        self.assertEqual(
+            [(i, cap) for i, cap, _ in capture_lens], [(0, True), (1, True), (2, True)]
+        )
+        for i, _, lens in capture_lens:
+            torch.testing.assert_close(lens, fb.seq_lens + i + 1)
+
 
 if __name__ == "__main__":
     unittest.main()

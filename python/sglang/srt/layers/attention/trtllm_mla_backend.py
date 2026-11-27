@@ -533,43 +533,55 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
         kv_indices_buf: Optional[torch.Tensor] = None,
     ):
         """Initialize CUDA graph state for TRTLLM MLA."""
+        # Recapture replaces graph metadata buffers; discard stale captured entries.
+        self.decode_cuda_graph_metadata = {}
 
         max_blocks_per_seq = self._calc_padded_blocks(self.max_kv_len)
 
         self.decode_cuda_graph_kv_indices = torch.full(
             (max_bs, max_blocks_per_seq), -1, dtype=torch.int32, device=self.device
         )
-        num_tokens_per_req = max_num_tokens // max_bs
+        # padded_q_buffer / unpad_output_buffer are only consumed by extend-capable
+        # speculative runners (forward_extend for ragged verify / draft extend).
+        if not self.skip_prefill and self.num_draft_tokens:
+            num_tokens_per_req = max_num_tokens // max_bs
+            if is_float4_e2m1fn_x2(self.data_type):
+                # Buffer for padded query: (max_bs, max_draft_tokens, num_q_heads, v_head_dim)
+                self.store_dtype = torch.uint8
+                self.padded_q_buffer = torch.zeros(
+                    (
+                        max_bs,
+                        num_tokens_per_req // 2,
+                        self.num_q_heads,
+                        self.kv_cache_dim,
+                    ),
+                    dtype=self.store_dtype,
+                    device=self.device,
+                )
 
-        if is_float4_e2m1fn_x2(self.data_type):
-            # Buffer for padded query: (max_bs, max_draft_tokens, num_q_heads, v_head_dim)
-            self.store_dtype = torch.uint8
-            self.padded_q_buffer = torch.zeros(
-                (max_bs, num_tokens_per_req // 2, self.num_q_heads, self.kv_cache_dim),
-                dtype=self.store_dtype,
-                device=self.device,
-            )
+                # Buffer for unpadded output: (max_num_tokens, num_q_heads, v_head_dim)
+                self.unpad_output_buffer = torch.zeros(
+                    (max_num_tokens // 2, self.num_q_heads, 512),
+                    dtype=self.store_dtype,
+                    device=self.device,
+                )
+            else:
+                # Buffer for padded query: (max_bs, max_draft_tokens, num_q_heads, v_head_dim)
+                self.padded_q_buffer = torch.zeros(
+                    (max_bs, num_tokens_per_req, self.num_q_heads, self.kv_cache_dim),
+                    dtype=self.data_type,
+                    device=self.device,
+                )
 
-            # Buffer for unpadded output: (max_num_tokens, num_q_heads, v_head_dim)
-            self.unpad_output_buffer = torch.zeros(
-                (max_num_tokens // 2, self.num_q_heads, 512),
-                dtype=self.store_dtype,
-                device=self.device,
-            )
+                # Buffer for unpadded output: (max_num_tokens, num_q_heads, v_head_dim)
+                self.unpad_output_buffer = torch.zeros(
+                    (max_num_tokens, self.num_q_heads, 512),
+                    dtype=self.data_type,
+                    device=self.device,
+                )
         else:
-            # Buffer for padded query: (max_bs, max_draft_tokens, num_q_heads, v_head_dim)
-            self.padded_q_buffer = torch.zeros(
-                (max_bs, num_tokens_per_req, self.num_q_heads, self.kv_cache_dim),
-                dtype=self.data_type,
-                device=self.device,
-            )
-
-            # Buffer for unpadded output: (max_num_tokens, num_q_heads, v_head_dim)
-            self.unpad_output_buffer = torch.zeros(
-                (max_num_tokens, self.num_q_heads, 512),
-                dtype=self.data_type,
-                device=self.device,
-            )
+            self.padded_q_buffer = None
+            self.unpad_output_buffer = None
 
         # Target verify never reaches the parent's mask read: it is excluded from
         # every super() dispatch (init_forward_metadata, _out_graph, forward_extend)
@@ -583,8 +595,6 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
             device=self.device,
             is_read=False,
         )
-
-        super().init_cuda_graph_state(max_bs, max_num_tokens, kv_indices_buf)
 
     @property
     def verify_mask(self) -> Optional[VerifyMask]:
@@ -1982,6 +1992,10 @@ class TRTLLMMLAMultiStepDraftBackend(FlashInferMLAMultiStepDraftBackend):
         for i in range(self.speculative_num_steps - 1):
             self.attn_backends[i].init_forward_metadata(forward_batch)
 
+    def init_cuda_graph_state(self, max_bs: int, max_num_tokens: int):
+        for i in range(self.speculative_num_steps - 1):
+            self.attn_backends[i].init_cuda_graph_state(max_bs, max_num_tokens)
+
     def init_forward_metadata_out_graph(
         self,
         forward_batch: ForwardBatch,
@@ -1989,14 +2003,14 @@ class TRTLLMMLAMultiStepDraftBackend(FlashInferMLAMultiStepDraftBackend):
     ):
         from sglang.srt.model_executor.forward_batch_info import build_inner_fb_view
 
-        if in_capture:
-            return super().init_forward_metadata_out_graph(
-                forward_batch, in_capture=in_capture
-            )
         inner_fb = build_inner_fb_view(
             forward_batch,
             bs=forward_batch.batch_size,
             forward_mode=ForwardMode.DECODE,
         )
         for i in range(self.speculative_num_steps - 1):
-            self.attn_backends[i].init_forward_metadata_out_graph(inner_fb)
+            if in_capture:
+                inner_fb.seq_lens = forward_batch.seq_lens + i + 1
+            self.attn_backends[i].init_forward_metadata_out_graph(
+                inner_fb, in_capture=in_capture
+            )
