@@ -46,6 +46,7 @@ from sglang.srt.mem_cache.hicache_storage import (
     PoolName,
     PoolTransfer,
 )
+from sglang.srt.mem_cache.layer_wait_stats import LayerWaitKind
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.unified_cache.components import (
     ComponentType,
@@ -113,7 +114,9 @@ class LayerWiseLoadCounter:
             if not future.done():
                 future.set_exception(error)
 
-    def wait_until(self, threshold: int) -> None:
+    def wait_until(
+        self, threshold: int, *, kind: LayerWaitKind = LayerWaitKind.KV
+    ) -> None:
         index = self.consumer_index
         futures = self.futures.get(index)
         if futures is None:
@@ -162,7 +165,10 @@ class OffsetLayerCounter:
         self.counter = counter
         self.offset = offset
 
-    def wait_until(self, threshold: int) -> None:
+    def wait_until(
+        self, threshold: int, *, kind: LayerWaitKind = LayerWaitKind.KV
+    ) -> None:
+        # It wraps only linker counters, which keep no per-kind wait stats.
         self.counter.wait_until(self.offset + threshold)
 
 

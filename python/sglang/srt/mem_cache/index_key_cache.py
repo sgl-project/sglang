@@ -11,6 +11,7 @@ from sglang.srt.layers.attention.dsa.utils import (
     INDEXER_K_CACHE_PRESHUFFLE_TILE,
     aiter_can_use_preshuffle_paged_mqa,
 )
+from sglang.srt.mem_cache.layer_wait_stats import LayerWaitKind
 
 _use_aiter_preshuffle = aiter_can_use_preshuffle_paged_mqa()
 
@@ -95,7 +96,7 @@ class IndexKeyCache:
     def get_local_buffer(self, layer_id: int) -> torch.Tensor:
         if self.pool.layer_transfer_counter is not None:
             self.pool.layer_transfer_counter.wait_until(
-                layer_id - self.pool.start_layer
+                layer_id - self.pool.start_layer, kind=LayerWaitKind.INDEX_K
             )
         return self._kernel_view(self.buffer[layer_id - self.pool.start_layer])
 

@@ -51,6 +51,7 @@ from sglang.srt.mem_cache.hicache_key_scheme import (
 )
 from sglang.srt.mem_cache.kv.memory.views import KVLayoutView, MLAKVView
 from sglang.srt.mem_cache.l2_transfer import L2Transfer, L2TransferEngine
+from sglang.srt.mem_cache.layer_wait_stats import LayerWaitKind, LayerWaitStats
 from sglang.srt.mem_cache.utils import get_storage_hash_str
 from sglang.srt.runtime_context import get_memory, get_parallel
 from sglang.srt.utils import get_device_module
@@ -106,6 +107,8 @@ class LayerDoneCounter:
         self.events = [LayerLoadingEvent(num_layers) for _ in range(self.num_counters)]
         self.producer_index = -1
         self.consumer_index = -1
+        # Per-layer wait coverage, attached by the cache when it is logged.
+        self.wait_stats: Optional[LayerWaitStats] = None
 
     def update_producer(self):
         self.producer_index = (self.producer_index + 1) % self.num_counters
@@ -116,10 +119,14 @@ class LayerDoneCounter:
 
     def set_consumer(self, index: int):
         self.consumer_index = index
+        if self.wait_stats is not None:
+            self.wait_stats.begin_step(layered=index >= 0)
 
-    def wait_until(self, threshold: int):
+    def wait_until(self, threshold: int, *, kind: LayerWaitKind = LayerWaitKind.KV):
         if self.consumer_index < 0:
             return
+        if self.wait_stats is not None:
+            self.wait_stats.record(kind, threshold)
         self.events[self.consumer_index].wait(threshold)
 
     def reset(self):

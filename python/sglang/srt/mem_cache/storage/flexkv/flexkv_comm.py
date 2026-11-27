@@ -35,6 +35,7 @@ from typing import Any, Dict, List
 import torch
 import torch.distributed as dist
 
+from sglang.srt.mem_cache.layer_wait_stats import LayerWaitKind
 from sglang.srt.runtime_context import get_parallel
 
 logger = logging.getLogger(__name__)
@@ -619,7 +620,9 @@ class FlexKVLayerDoneCounter:
         producer_id = self._task_to_producer.pop(task_id, None)
         self.consumer_index = producer_id if producer_id is not None else -1
 
-    def wait_until(self, threshold: int) -> None:
+    def wait_until(
+        self, threshold: int, *, kind: LayerWaitKind = LayerWaitKind.KV
+    ) -> None:
         if self.consumer_index < 0:
             return
         event = self.events[self.consumer_index]

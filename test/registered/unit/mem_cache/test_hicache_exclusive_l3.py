@@ -37,6 +37,7 @@ from sglang.srt.mem_cache.hicache_storage import (
     PoolTransfer,
 )
 from sglang.srt.mem_cache.l2_transfer import TransferCompletion
+from sglang.srt.mem_cache.layer_wait_stats import LayerWaitCounts, LayerWaitKind
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
@@ -198,6 +199,7 @@ def _build_cache(
     write_policy: str = "write_back",
     watermark: float = 0.05,
     max_inflight_tokens: int = 1 << 20,
+    layer_waits: bool = False,
 ):
     """A FULL-only cache on ``tree_core_backend`` with the file L3 backend in
     ``storage_dir``, a staged L2 engine, mocked metrics and spied storage
@@ -252,6 +254,7 @@ def _build_cache(
         envs.SGLANG_HICACHE_EXCLUSIVE_L3_MAX_INFLIGHT_TOKENS.override(
             max_inflight_tokens
         ),
+        envs.SGLANG_LOG_HICACHE_LAYER_WAITS.override(layer_waits),
     ):
         cache.init_hicache(server_args, cache.cache_init_params)
     cleanup.callback(drop_hicache_atexit_pin, cache)
@@ -353,6 +356,7 @@ class _ExclusiveL3Suite:
         write_policy: str = "write_back",
         watermark: float = 0.05,
         max_inflight_tokens: int = 1 << 20,
+        layer_waits: bool = False,
     ):
         cleanup = contextlib.ExitStack()
         self.addCleanup(cleanup.close)
@@ -366,6 +370,7 @@ class _ExclusiveL3Suite:
             write_policy=write_policy,
             watermark=watermark,
             max_inflight_tokens=max_inflight_tokens,
+            layer_waits=layer_waits,
         )
         self.cache, self.cc = cache, cache.cache_controller
         self.engine = self.cc.l2_transfer_engine
@@ -546,6 +551,68 @@ class _ExclusiveL3Suite:
                 nprocs=2,
                 join=True,
             )
+
+    def _one_layered_step(self, read):
+        """Run ``read(counter, num_layers)`` as one forward step of a batch
+        whose host hit is being loaded back layer by layer; returns the
+        stage's wait counts after the step."""
+        self._build(layer_waits=True)
+        self._insert_seqs(_DEVICE_SEQS + 1)
+        _, consumer_index = self._load_back_for_a_batch(_seq(0))
+        counter = self.cc.layer_done_counter
+        # What the TP worker does for this batch, then for the next one.
+        counter.set_consumer(consumer_index)
+        read(counter, counter.num_layers)
+        counter.set_consumer(-1)
+        self.engine.finish_loads()
+        return counter.wait_stats.counts, counter.num_layers
+
+    def test_a_layered_step_reading_every_layer_waits_on_every_layer(self):
+        def read(counter, num_layers):
+            kv_pool = self.allocator.get_kvcache()
+            for layer in range(num_layers):
+                kv_pool.get_key_buffer(layer)
+                kv_pool.get_value_buffer(layer)
+                # As the DSA index-K accessor (IndexKeyCache.get_local_buffer).
+                counter.wait_until(layer, kind=LayerWaitKind.INDEX_K)
+
+        counts, num_layers = self._one_layered_step(read)
+        expected = LayerWaitCounts(
+            layered_steps=1, kv_waits=num_layers, index_k_waits=num_layers
+        )
+        self.assertEqual(counts, expected)
+        with self.assertLogs(_CACHE_LOGGER, level="INFO") as logs:
+            self.cache.check_hicache_events()
+        line = expected.summary(stage=0, num_layers=num_layers)
+        self.assertIn(f"INFO:{_CACHE_LOGGER}:{line}", logs.output)
+        # A step without a pending load counts nothing.
+        self.allocator.get_kvcache().get_key_buffer(0)
+        self.assertEqual(self.cc.layer_done_counter.wait_stats.counts, expected)
+
+    def test_a_step_waiting_only_on_the_first_layer_counts_unwaited_reads(self):
+        def read(counter, num_layers):
+            # A fused path that waits once, then reads every layer.
+            self.allocator.get_kvcache().get_key_buffer(0)
+
+        counts, num_layers = self._one_layered_step(read)
+        self.assertEqual(
+            counts,
+            LayerWaitCounts(
+                layered_steps=1, kv_waits=1, unwaited_layer_reads=num_layers - 1
+            ),
+        )
+
+    def test_a_barrier_covers_a_replay_that_skips_the_accessors(self):
+        def read(counter, num_layers):
+            # As the prefill graph runner's full-replay barrier
+            # (_wait_for_layer_loads).
+            counter.wait_until(num_layers - 1, kind=LayerWaitKind.BARRIER)
+
+        counts, _ = self._one_layered_step(read)
+        self.assertEqual(
+            counts,
+            LayerWaitCounts(layered_steps=1, barrier_waits=1, barrier_only_steps=1),
+        )
 
     def test_flag_off_writes_each_page_to_l3_at_host_insert(self):
         self._build(exclusive=False)

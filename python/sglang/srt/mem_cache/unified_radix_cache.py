@@ -89,6 +89,7 @@ from sglang.srt.mem_cache.kv.plan import (
     TREE_TOKEN,
     TREE_WINDOW,
 )
+from sglang.srt.mem_cache.layer_wait_stats import LayerWaitStats
 from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.storage_key_binding import storage_key_to_event_hashes
@@ -238,8 +239,11 @@ class UnifiedRadixCache(BasePrefixCache):
     # Exclusive L3 under write_back (SGLANG_ENABLE_HICACHE_EXCLUSIVE_L3); built by
     # init_hicache when the configuration can use it, None otherwise.
     _exclusive_l3: Optional[ExclusiveL3Tracker] = None
-    # Whether this rank logs the exclusive L3 summary (TP rank 0 of its stage).
-    _exclusive_l3_reports: bool = False
+    # Whether this rank logs the per-stage HiCache summaries (TP rank 0 of its
+    # stage); set by init_hicache.
+    _logs_stage_summaries: bool = False
+    # Per-layer wait coverage of layered load-backs (SGLANG_LOG_HICACHE_LAYER_WAITS).
+    _layer_wait_stats: Optional[LayerWaitStats] = None
 
     def __init__(
         self,
@@ -705,8 +709,27 @@ class UnifiedRadixCache(BasePrefixCache):
                 enable_storage_metrics=self._enable_metrics_flag,
                 extra_metric_labels=self.extra_metric_labels,
             )
+        self._logs_stage_summaries = (
+            self.tp_world_size == 1
+            or torch.distributed.get_rank(group=self.tp_group) == 0
+        )
         if envs.SGLANG_ENABLE_HICACHE_EXCLUSIVE_L3.get():
             self._init_exclusive_l3()
+        if (
+            envs.SGLANG_LOG_HICACHE_LAYER_WAITS.get()
+            and self.cache_controller is not None
+        ):
+            self._init_layer_wait_stats()
+
+    def _init_layer_wait_stats(self) -> None:
+        counter = self.cache_controller.layer_done_counter
+        self._layer_wait_stats = counter.wait_stats = LayerWaitStats(counter.num_layers)
+        log_info_on_rank0(
+            logger,
+            "SGLANG_LOG_HICACHE_LAYER_WAITS: engaged (each stage logs the "
+            "per-layer waits of forward steps reading a layered load-back, over "
+            f"{counter.num_layers} layers)",
+        )
 
     def _exclusive_l3_inactive_reason(self) -> Optional[str]:
         if not (self.is_write_back and self.host_memory_mode == "cache"):
@@ -737,10 +760,6 @@ class UnifiedRadixCache(BasePrefixCache):
             max_inflight_tokens=envs.SGLANG_HICACHE_EXCLUSIVE_L3_MAX_INFLIGHT_TOKENS.get(),
         )
         tracker = self._exclusive_l3
-        self._exclusive_l3_reports = (
-            self.tp_world_size == 1
-            or torch.distributed.get_rank(group=self.tp_group) == 0
-        )
         log_info_on_rank0(
             logger,
             "SGLANG_ENABLE_HICACHE_EXCLUSIVE_L3: engaged (no L3 write at host "
@@ -4390,8 +4409,16 @@ class UnifiedRadixCache(BasePrefixCache):
     def _report_exclusive_l3_summary(self) -> None:
         # TP rank 0 of every PP stage: each stage writes and loses its own pages.
         tracker = self._exclusive_l3
-        if self._exclusive_l3_reports and tracker.take_summary(now=time.monotonic()):
+        if self._logs_stage_summaries and tracker.take_summary(now=time.monotonic()):
             logger.info(tracker.counters.summary(stage=self.pp_rank))
+
+    def _report_layer_wait_summary(self) -> None:
+        # TP rank 0 of every PP stage: each stage loads and reads its own layers.
+        stats = self._layer_wait_stats
+        if self._logs_stage_summaries and stats.take_summary(now=time.monotonic()):
+            logger.info(
+                stats.counts.summary(stage=self.pp_rank, num_layers=stats.num_layers)
+            )
 
     def drain_storage_control_queues(self) -> None:
         cc = self.cache_controller
@@ -4923,6 +4950,8 @@ class UnifiedRadixCache(BasePrefixCache):
                 self._write_oldest_host_pages_to_l3()
         if self.buffer_pipeline is not None:
             self.buffer_pipeline.flush_pending_writes()
+        if self._layer_wait_stats is not None:
+            self._report_layer_wait_summary()
         if self.enable_storage_metrics and self.storage_metrics_collector is not None:
             storage_metrics = self.cache_controller.storage_backend.get_stats()
             if storage_metrics is None:

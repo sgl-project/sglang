@@ -40,6 +40,7 @@ from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
 from sglang.srt.layers.cp.utils import get_layer_owner, get_layer_shard_range
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.mem_cache.index_key_cache import IndexKeyCache
+from sglang.srt.mem_cache.layer_wait_stats import LayerWaitKind
 from sglang.srt.mem_cache.memory_pool import (
     DSATokenToKVPool,
     get_tensor_size_bytes,
@@ -83,7 +84,7 @@ class LayerSplitIndexKeyCache(IndexKeyCache):
     def get_buffer(self, layer_id: int) -> torch.Tensor:
         if self.pool.layer_transfer_counter is not None:
             self.pool.layer_transfer_counter.wait_until(
-                layer_id - self.pool.start_layer
+                layer_id - self.pool.start_layer, kind=LayerWaitKind.INDEX_K
             )
         return self.get_broadcastable_buffer(layer_id)
 

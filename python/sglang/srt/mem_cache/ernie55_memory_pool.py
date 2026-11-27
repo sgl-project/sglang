@@ -34,6 +34,7 @@ from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
     ExtraHostRegion,
 )
 from sglang.srt.mem_cache.hicache_storage import PoolName
+from sglang.srt.mem_cache.layer_wait_stats import LayerWaitKind
 from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool
 from sglang.srt.model_executor.pool_configurator import DSV4PoolConfigurator
 from sglang.srt.runtime_context import get_exec, get_spec
@@ -92,8 +93,10 @@ class _StageLocalLayerCounter:
         self._counter = counter
         self._stage_start = stage_start
 
-    def wait_until(self, layer_id: int) -> None:
-        self._counter.wait_until(layer_id - self._stage_start)
+    def wait_until(
+        self, layer_id: int, *, kind: LayerWaitKind = LayerWaitKind.KV
+    ) -> None:
+        self._counter.wait_until(layer_id - self._stage_start, kind=kind)
 
 
 class Ernie5_5TokenToKVPool(DeepSeekV4TokenToKVPool):

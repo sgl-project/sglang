@@ -971,6 +971,9 @@ class Envs:
     # it pins its whole node on host, so the count can pass this by less than a node.
     # Arbitrary default.
     SGLANG_HICACHE_EXCLUSIVE_L3_MAX_INFLIGHT_TOKENS = EnvInt(65536)
+    # Log, per pipeline stage, how the forward's per-layer waits covered the
+    # layers of steps that read a layered HiCache load-back.
+    SGLANG_LOG_HICACHE_LAYER_WAITS = EnvBool(False)
     # Buffer mode: store only the SWA window ending at each node (what a
     # prefetch ending there restores) instead of every SWA page.
     SGLANG_ENABLE_HICACHE_SWA_TAIL_ONLY_BACKUP = EnvBool(False)
