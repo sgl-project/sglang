@@ -319,20 +319,20 @@ class SnapshotLoader(BaseModelLoader):
             attestation = validator.attest(
                 model=model, storages=storages, constructed=check_record
             )
+            params = {p.untyped_storage().data_ptr() for p in model.parameters()}
+            return Exported(
+                storages=storages,
+                shared=frozenset(
+                    name
+                    for name, t in storages.items()
+                    if t.untyped_storage().data_ptr() in params
+                ),
+                spec=self._prepared_spec,
+                load_diff=payload,
+                attestation=attestation,
+            )
         except Exception as e:  # voted on in publish_snapshot, so no rank waits
             return Exported(storages={}, error=repr(e))
-        params = {p.untyped_storage().data_ptr() for p in model.parameters()}
-        return Exported(
-            storages=storages,
-            shared=frozenset(
-                name
-                for name, t in storages.items()
-                if t.untyped_storage().data_ptr() in params
-            ),
-            spec=self._prepared_spec,
-            load_diff=payload,
-            attestation=attestation,
-        )
 
     def publish_snapshot(
         self,

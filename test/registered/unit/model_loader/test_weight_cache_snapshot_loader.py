@@ -403,6 +403,12 @@ class TestSnapshotLoader(CustomTestCase):
 
         cases = {
             "own export fails": (dict(export=export), "unsupported tensor", 1),
+            # After D1 and E1: sorting the storages into shared and private.
+            "own export cannot be classified": (
+                dict(export=lambda *, model, constructed: ({"proj": None}, b"")),
+                "untyped_storage",
+                1,
+            ),
             "peer fails to prepare": (dict(vote=_vote_failing_at(1)), "vote 1", 1),
             "peer fails to stage": (dict(vote=_vote_failing_at(2)), "vote 2", 2),
             "commit fails": (dict(vote=_vote_failing_at(3)), "vote 3", 3),
