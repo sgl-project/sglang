@@ -55,6 +55,16 @@ logger = logging.getLogger(__name__)
 _LOAD_AWARE_METHODS = frozenset({"total_requests", "total_tokens"})
 
 
+# Arbitrary; often enough to follow load changes within a screen window.
+_STATS_INTERVAL_S = 60.0
+
+
+def _quantile(sorted_values: Sequence[float], q: float) -> float:
+    if not sorted_values:
+        return 0.0
+    return sorted_values[int(q * (len(sorted_values) - 1))]
+
+
 def _room_ttl_s() -> float:
     # Prefill's DeferredBootstrap keeps a room this long; no failure for it comes later.
     return (
@@ -230,6 +240,7 @@ class _Pending(msgspec.Struct):
     aborted: bool = False
     # Handed back and waiting in the hold queue for a rank below its cap.
     held: bool = False
+    held_since: float = 0.0
     prefill_dp_rank: Optional[int] = None
     # A bootstrap failure that arrived while held: placed at once, then aborted.
     failure_reason: Optional[str] = None
@@ -263,6 +274,9 @@ class LatePlacementBroker:
         self._load = [0] * num_dp_ranks
         self._cap = [0] * num_dp_ranks
         self._snapshot_ts = [0.0] * num_dp_ranks
+        # Hold seconds of the placements since the last stats line.
+        self._hold_s: List[float] = []
+        self._next_stats = time.monotonic() + _STATS_INTERVAL_S
 
     def remember(self, req: TokenizedGenerateReqInput) -> None:
         if req.rid is None or req.decode_late_placed:
@@ -295,6 +309,12 @@ class LatePlacementBroker:
             self._load[rank] = max(
                 0, load.num_running_reqs + load.num_waiting_reqs - prealloc
             )
+            if self._cap[rank] != load.max_running_requests:
+                logger.info(
+                    "Late DP placement: DP rank %d cap %d (max_running_requests)",
+                    rank,
+                    load.max_running_requests,
+                )
             self._cap[rank] = load.max_running_requests
 
     def choose_rank(self, active_ranks: Sequence[int]) -> int:
@@ -341,9 +361,28 @@ class LatePlacementBroker:
             logger.warning("Late DP placement: rid %s handed back twice", msg.rid)
             return []
         pending.held = True
+        pending.held_since = time.monotonic()
         pending.prefill_dp_rank = msg.prefill_dp_rank
         self._held.append(msg.rid)
         return self.drain(active_ranks)
+
+    def maybe_log_stats(self) -> None:
+        # Hold time adds to prefill's measured handshake (ready -> TransferInfo).
+        now = time.monotonic()
+        if now < self._next_stats:
+            return
+        self._next_stats = now + _STATS_INTERVAL_S
+        hold, self._hold_s = sorted(self._hold_s), []
+        if not hold and not self._held:
+            return
+        logger.info(
+            "Late DP placement: %d placed, hold s p50 %.3f p90 %.3f max %.3f; held now %d",
+            len(hold),
+            _quantile(hold, 0.5),
+            _quantile(hold, 0.9),
+            _quantile(hold, 1.0),
+            len(self._held),
+        )
 
     def num_pending(self) -> int:
         return len(self._pending)
@@ -368,6 +407,8 @@ class LatePlacementBroker:
             req.disagg_prefill_dp_rank = pending.prefill_dp_rank
         if req.time_stats is not None and not isinstance(req.time_stats, PickleWrapper):
             req.time_stats = wrap_as_pickle(req.time_stats)
+        if pending.held:
+            self._hold_s.append(time.monotonic() - pending.held_since)
         pending.held = False
         pending.placed_rank = rank
         self._load[rank] += 1
