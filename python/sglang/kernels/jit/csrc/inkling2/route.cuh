@@ -106,8 +106,12 @@ __global__ void __launch_bounds__(kThreads) route_metadata_kernel(
   int const lane = threadIdx.x % 32, warp = threadIdx.x / 32;
   for (int i = threadIdx.x; i < chunks * stride / 8; i += kThreads)
     reinterpret_cast<uint4*>(chunk_counts)[i] = make_uint4(0, 0, 0, 0);
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900 // ofl: PDL is SM90+
   asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900 // ofl: PDL is SM90+
   asm volatile("griddepcontrol.launch_dependents;");
+#endif
   int expert[kRounds], rank[kRounds];
   float weight[kRounds];
 #pragma unroll

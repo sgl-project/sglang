@@ -76,7 +76,9 @@ __global__ void __launch_bounds__(H / In<T>::kVec / kChunks) routed_rows_kernel(
   };
   float scale = 0.0f;
   if (SCALED && first < last && first >= lo && first < hi) scale = scale_of(first);
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900 // ofl: PDL is SM90+
   asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
   if (OWNED && calls != nullptr) out += (calls[0] & 1) * slot_size;
   for (int row = first; row < last; row += stride) {
     alignas(16) __nv_bfloat16 values[kVec];
@@ -99,7 +101,9 @@ __global__ void __launch_bounds__(H / In<T>::kVec / kChunks) routed_rows_kernel(
     }
     *reinterpret_cast<uint4*>(out + int64_t(row) * H + col) = *reinterpret_cast<uint4*>(values);
   }
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900 // ofl: PDL is SM90+
   asm volatile("griddepcontrol.launch_dependents;");
+#endif
 }
 
 template <int H, typename T, bool SCALED, bool OWNED>
