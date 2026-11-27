@@ -4108,7 +4108,7 @@ class DeepseekV4Model(nn.Module):
             and not getattr(config, "language_model_only", False)
         )
         self.decoder_replay_tail = DecoderReplayTail.maybe_create(self)
-        if _is_hip and envs.SGLANG_DSV4_TOKEN_PARALLEL_PREFILL.get():
+        if _is_gfx95_supported and envs.SGLANG_DSV4_TOKEN_PARALLEL_PREFILL.get():
             token_parallel.require_int4_reduce_scatter()
 
     def get_input_embeddings(self) -> nn.Module:
