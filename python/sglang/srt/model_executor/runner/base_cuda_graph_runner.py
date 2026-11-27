@@ -24,12 +24,14 @@ from typing import TYPE_CHECKING, Any, List, Optional, Sequence, Tuple
 
 from sglang.srt.configs.model_config import is_deepseek_dsa
 from sglang.srt.dllm.config import DllmConfig
+from sglang.srt.environ import envs
 from sglang.srt.layers.cp.cp_decode_attn_tp import can_defer_cp_decode_attn_tp
 from sglang.srt.layers.dp_attention import get_cuda_graph_batch_size_alignment
 from sglang.srt.model_executor.runner.base_runner import BaseRunner
 from sglang.srt.runtime_context import (
     get_exec,
     get_flags,
+    get_parallel,
 )
 from sglang.srt.utils import ceil_align
 
@@ -73,24 +75,10 @@ def freeze_gc(enable_cudagraph_gc: bool):
                 gc.freeze()
 
 
-def get_batch_sizes_to_capture(
-    model_runner: ModelRunner,
-    captured_req_width: int = 1,
-    *,
-    gathered_buffer_required: Optional[bool] = None,
-) -> Tuple[List[int], List[int]]:
-    """Build the (capture_bs, compile_bs) lists for the decode runner.
-
-    Filters cuda_graph_config[decode].bs by attention-tp/cp alignment
-    constraints and clamps to req_to_token_pool.size.
-    """
-
-    capture_bs = list(get_exec().graph.cuda_graph_config.decode.bs)
-    num_max_requests = model_runner.req_to_token_pool.size
-    dllm_config = DllmConfig.from_server_args(model_runner.server_args)
-    if dllm_config is not None and dllm_config.requires_separate_context_encoding:
-        num_max_requests = min(num_max_requests, dllm_config.max_running_requests)
-
+def get_decode_graph_row_alignment(
+    model_runner: ModelRunner, *, gathered_buffer_required: Optional[bool] = None
+) -> int:
+    """The multiple a decode / verify / draft graph's token rows must keep."""
     # These are decode/verify/draft buckets, not CP-prefill buckets. On the
     # full-TP DSA dispatch path their rows are replicated across CP ranks, so
     # padding to CP width only creates dummy requests (e.g. bs=4 for one
@@ -102,9 +90,78 @@ def get_batch_sizes_to_capture(
             is_deepseek_dsa(hf_config)
             and getattr(hf_config, "q_lora_rank", None) is not None
         )
-    mul_base = get_cuda_graph_batch_size_alignment(
+    return get_cuda_graph_batch_size_alignment(
         gathered_buffer_required=gathered_buffer_required,
         include_cp_alignment=not decode_uses_tp_rows,
+    )
+
+
+def may_pad_verify_graph_rows(model_runner: ModelRunner) -> bool:
+    """SGLANG_OPT_SPEC_PAD_VERIFY_GRAPH_ROWS from the facts startup sizing also knows;
+    the target verify runner adds its attention backend and gather requirement."""
+    return (
+        envs.SGLANG_OPT_SPEC_PAD_VERIFY_GRAPH_ROWS.get()
+        and model_runner.spec_algorithm.is_speculative()
+        and not model_runner.is_draft_worker
+        and get_parallel().attn_cp_size == 1
+        and get_parallel().pp_size == 1
+        and not get_exec().overlap.enable_two_batch_overlap
+    )
+
+
+def padded_graph_num_tokens(bs: int, *, req_width: int, row_alignment: int) -> int:
+    """Token rows of a graph at bs; rows past bs * req_width belong to no request."""
+    return ceil_align(bs * req_width, row_alignment)
+
+
+def max_decode_graph_num_tokens(
+    model_runner: ModelRunner,
+    captured_req_width: int,
+    *,
+    gathered_buffer_required: Optional[bool] = None,
+) -> int:
+    """Token rows of the widest decode graph, a padded verify graph's pad rows included."""
+    pad_token_rows = may_pad_verify_graph_rows(model_runner)
+    capture_bs, _ = get_batch_sizes_to_capture(
+        model_runner,
+        captured_req_width,
+        gathered_buffer_required=gathered_buffer_required,
+        pad_token_rows=pad_token_rows,
+    )
+    row_alignment = (
+        get_decode_graph_row_alignment(
+            model_runner, gathered_buffer_required=gathered_buffer_required
+        )
+        if pad_token_rows
+        else 1
+    )
+    return padded_graph_num_tokens(
+        max(capture_bs), req_width=captured_req_width, row_alignment=row_alignment
+    )
+
+
+def get_batch_sizes_to_capture(
+    model_runner: ModelRunner,
+    captured_req_width: int = 1,
+    *,
+    gathered_buffer_required: Optional[bool] = None,
+    pad_token_rows: bool = False,
+) -> Tuple[List[int], List[int]]:
+    """Build the (capture_bs, compile_bs) lists for the decode runner.
+
+    Filters cuda_graph_config[decode].bs by attention-tp/cp alignment
+    constraints and clamps to req_to_token_pool.size. With pad_token_rows the
+    caller rounds each graph's token rows up to the alignment instead.
+    """
+
+    capture_bs = list(get_exec().graph.cuda_graph_config.decode.bs)
+    num_max_requests = model_runner.req_to_token_pool.size
+    dllm_config = DllmConfig.from_server_args(model_runner.server_args)
+    if dllm_config is not None and dllm_config.requires_separate_context_encoding:
+        num_max_requests = min(num_max_requests, dllm_config.max_running_requests)
+
+    mul_base = get_decode_graph_row_alignment(
+        model_runner, gathered_buffer_required=gathered_buffer_required
     )
     # TBO splits each request's rows across two micro-batches, so the
     # alignment constraint applies per request rather than per token row.
@@ -120,7 +177,8 @@ def get_batch_sizes_to_capture(
         capture_bs += [num_max_requests]
 
     # Model input token count = bs * alignment_width; must be a multiple of attn_tp_size.
-    capture_bs = [bs for bs in capture_bs if bs * alignment_width % mul_base == 0]
+    if not pad_token_rows:
+        capture_bs = [bs for bs in capture_bs if bs * alignment_width % mul_base == 0]
     capture_bs = [bs for bs in capture_bs if bs <= num_max_requests]
     capture_bs = list(sorted(set(capture_bs)))
 
