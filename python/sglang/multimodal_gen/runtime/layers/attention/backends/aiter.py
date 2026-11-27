@@ -20,6 +20,9 @@ from sglang.multimodal_gen.runtime.layers.attention.backends.attention_backend i
     AttentionMetadataBuilder,
     trailing_padding_used_len,
 )
+from sglang.multimodal_gen.runtime.managers.forward_context import (
+    request_allows_lossless,
+)
 from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
 from sglang.multimodal_gen.runtime.platforms.aiter import (
     USE_AITER_GFX95,
@@ -254,6 +257,29 @@ def _load_mha_v4():
 
 
 _MHA_V4 = _load_mha_v4()
+
+# MHA v4's BF16 row needs more than 64 keys; its GQA groups are powers of 2.
+_MHA_V4_MIN_KEYS = 65
+_MHA_V4_MAX_GQA_GROUP = 16
+
+
+def _can_use_mha_v4_dense(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> bool:
+    """Whether ``_flash`` serves these BSHD Q/K/V on MHA v4 (BF16, head dim 128)."""
+    if _MHA_V4 is None or not (q.dim() == k.dim() == v.dim() == 4):
+        return False
+    group, uneven = divmod(q.shape[2], k.shape[2])
+    return (
+        q.dtype == k.dtype == v.dtype == torch.bfloat16
+        and q.shape[-1] == k.shape[-1] == v.shape[-1] == 128
+        and q.shape[0] == k.shape[0] == v.shape[0]
+        and k.shape[1:3] == v.shape[1:3]
+        and k.shape[1] >= _MHA_V4_MIN_KEYS
+        and uneven == 0
+        and group <= _MHA_V4_MAX_GQA_GROUP
+        and group & (group - 1) == 0
+        and q.stride(-1) == k.stride(-1) == v.stride(-1) == 1
+    )
+
 
 # fmha v3 and MHA v4 run one 256-row query tile per CU per wave. When the last
 # wave holds only a few tiles (Pika H3 Flex 5 s on 8 GPUs: 7 heads x 148 tiles
@@ -539,7 +565,8 @@ class AITerImpl(AttentionImpl):
         """
         Performs attention using one of:
           - _fmha_fp8_prefill_attention (FP8, SGLANG_DIFFUSION_AITER_FP8_ATTN=1 when eligible)
-          - flash_attn_func (BF16, default or FP8 fallback for unsupported shapes)
+          - MHA v4 (BF16 head dim 128 on gfx950, non-causal, lossless requests)
+          - flash_attn_func (BF16, default or fallback for the cases above)
 
         Args:
             query: Query tensor of shape [batch_size, seq_len, num_heads, head_dim]
@@ -559,9 +586,28 @@ class AITerImpl(AttentionImpl):
             if output is not None:
                 return output
 
+        if self._uses_mha_v4(query, key, value):
+            return self._forward_mha_v4(query, key, value)
         if USE_AITER_GFX1250 or not _AITER_ENABLE_CK:
             return self._forward_bf16_eager(query, key, value)
         return self._forward_bf16(query, key, value)
+
+    def _uses_mha_v4(
+        self, query: torch.Tensor, key: torch.Tensor, value: torch.Tensor
+    ) -> bool:
+        # MHA v4 and fmha v3 round apart, so exact requests keep fmha v3.
+        return (
+            not self.causal
+            and self.dropout_p == 0.0
+            and _can_use_mha_v4_dense(query, key, value)
+            and request_allows_lossless()
+        )
+
+    @torch.compiler.disable
+    def _forward_mha_v4(
+        self, query: torch.Tensor, key: torch.Tensor, value: torch.Tensor
+    ) -> torch.Tensor:
+        return _flash(query, key, value, self.softmax_scale)
 
     def _forward_bf16(
         self,

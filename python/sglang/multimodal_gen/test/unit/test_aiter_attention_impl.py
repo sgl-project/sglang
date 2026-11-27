@@ -162,6 +162,69 @@ def test_tail_rows_with_split_keys_match_one_launch():
     assert torch.equal(out, again)
 
 
+def test_mha_v4_dense_predicate_rejects_shapes_its_kernel_lacks():
+    _impl_cls()
+    from sglang.multimodal_gen.runtime.layers.attention.backends import aiter as backend
+
+    def qkv(*, keys=128, kv_heads=8, head_dim=HEAD_SIZE, dtype=torch.bfloat16):
+        q = torch.empty(1, 256, 8, head_dim, dtype=dtype)
+        kv = torch.empty(1, keys, kv_heads, head_dim, dtype=dtype)
+        return q, kv, kv
+
+    with patch.object(backend, "_MHA_V4", object()):
+        assert backend._can_use_mha_v4_dense(*qkv())
+        assert backend._can_use_mha_v4_dense(*qkv(kv_heads=2))
+        # the BF16 row needs more than 64 keys
+        assert not backend._can_use_mha_v4_dense(*qkv(keys=64))
+        assert not backend._can_use_mha_v4_dense(*qkv(head_dim=64))
+        assert not backend._can_use_mha_v4_dense(*qkv(dtype=torch.float16))
+        q, k, v = qkv(kv_heads=8)
+        # GQA groups must be powers of 2
+        assert not backend._can_use_mha_v4_dense(q[:, :, :6], k[:, :, :2], v[:, :, :2])
+    with patch.object(backend, "_MHA_V4", None):
+        assert not backend._can_use_mha_v4_dense(*qkv())
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a ROCm GPU")
+@pytest.mark.parametrize("keys", [4096, 77])
+def test_dense_bf16_uses_mha_v4_only_for_lossless_requests(keys):
+    """Lossless requests take MHA v4, within BF16 rounding of fmha v3 against
+    fp64; exact requests keep fmha v3's bits."""
+    from types import SimpleNamespace
+
+    from sglang.multimodal_gen.runtime.managers.forward_context import (
+        set_forward_context,
+    )
+    from sglang.multimodal_gen.test.quality_tier_admission import (
+        assert_error_no_worse_than_reference,
+    )
+
+    impl = _build(8, None)
+    from sglang.multimodal_gen.runtime.layers.attention.backends import aiter as backend
+
+    if backend._MHA_V4 is None:
+        pytest.skip("MHA v4 needs gfx950 and the aiter race fix")
+    torch.manual_seed(0)
+    q = torch.randn(1, 1024, 8, HEAD_SIZE, device="cuda", dtype=torch.bfloat16)
+    k = torch.randn(1, keys, 8, HEAD_SIZE, device="cuda", dtype=torch.bfloat16)
+    v = torch.randn(1, keys, 8, HEAD_SIZE, device="cuda", dtype=torch.bfloat16)
+    fmha_v3 = impl._forward_bf16(q, k, v)
+
+    def run(quality):
+        request = SimpleNamespace(sampling_params=SimpleNamespace(quality=quality))
+        with set_forward_context(0, None, forward_batch=request):
+            return impl.forward(q, k, v)
+
+    assert torch.equal(run("exact"), fmha_v3)
+    lossless = run("lossless")
+    reference = torch.nn.functional.scaled_dot_product_attention(
+        *(t.double().transpose(1, 2) for t in (q, k, v)), scale=HEAD_SIZE**-0.5
+    ).transpose(1, 2)
+    assert_error_no_worse_than_reference(
+        reference_fp64=reference, baseline=fmha_v3, candidate=lossless
+    )
+
+
 class TestBF16AttentionUnderCompile(unittest.TestCase):
     """BF16 flash_attn_func must run outside Dynamo when tracing it would skip the DiT.
 
