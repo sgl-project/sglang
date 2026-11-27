@@ -353,7 +353,7 @@ class Inkling2LogitsProcessor(LogitsProcessor):
         self.vocab_size = config.padded_vocab_size
         self.input_logprob_processor.vocab_size = self.vocab_size
         # SM120 has no NVLink multicast: gather over NCCL, never rendezvous symm mem.
-        if get_platform().is_sm120:
+        if get_platform().is_sm120 or ampere_compat.IS_SM8X:
             self._logits_gatherer = MultimemAllGatherer(max_tokens=0, enabled=False)
         self.use_fp32_lm_head = output_dtype == torch.float32
         # FP32 logits: softcap each rank's vocab shard before the gather, and
