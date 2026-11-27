@@ -276,6 +276,80 @@ def test_xpu_candidate_blocks_ignore_logits_past_length():
         ], garbage
 
 
+def test_xpu_sparse_candidate_consumer_matches_dense(monkeypatch):
+    """Scoring only the published blocks must pick the same positions as the dense
+    consumer's top-k among those blocks: padding entries, blocks past a row's valid
+    count and the partial last block's tail (stale slots in the sparse logits) are
+    never picked, and each row lists its picks before its -1 padding."""
+    import sgl_kernel
+
+    from sglang.kernels.ops.attention.dsv4.candidate_blocks import (
+        select_candidate_block_ids,
+    )
+    from sglang.srt.layers.attention.dsv4.v41_indexer import dense_blocks
+
+    g = torch.Generator().manual_seed(0)
+    block_size, topk_blocks, topk, page_size = 8, 5, 16, 128
+    lengths = torch.tensor([0, 1, 7, 13, 40, 41, 77, 200], dtype=torch.int32)
+    rows, width = lengths.numel(), int(lengths.max())
+    # Distinct integers are exact in bf16, so no ties decide the top-k.
+    scores = torch.stack(
+        [torch.randperm(256, generator=g)[:width].float() for _ in range(rows)]
+    ).to(DEVICE)
+    lengths = lengths.to(DEVICE)
+    blocks = select_candidate_block_ids(
+        scores, lengths[:, None], topk_blocks, block_size
+    )
+    pages = torch.stack([torch.randperm(4, generator=g) for _ in range(rows)]).to(
+        DEVICE, torch.int32
+    )
+
+    def sparse_logits(q, cache, weights, lens, tables, ids, size):
+        positions = ids.long()[:, :, None] * size + torch.arange(size, device=DEVICE)
+        positions = positions.flatten(1)
+        logits = scores.gather(1, positions.clamp(0, width - 1)).to(torch.bfloat16)
+        # Stale slots and unwritten entries hold anything, NaN included.
+        stale = (positions >= lens[:, None]) | (positions < 0)
+        return logits.masked_fill(stale, float("nan"))
+
+    monkeypatch.setattr(sgl_kernel, "fp4_paged_sparse_mqa_logits", sparse_logits)
+    backend = dense_blocks.DenseBlocksBackend(
+        token_to_kv_pool=None,
+        req_to_token=None,
+        candidate_topk_blocks=topk_blocks,
+        candidate_block_size=block_size,
+        use_deep_gemm_prefill=False,
+    )
+    out_pages = torch.full((rows, topk), -2, dtype=torch.int32, device=DEVICE)
+    out_raw = torch.full_like(out_pages, -2)
+    backend._xpu_sparse_consume(
+        q=torch.empty((rows, 1), device=DEVICE),
+        scales=torch.empty((rows, 1), device=DEVICE),
+        weights=torch.empty((rows, 1), device=DEVICE),
+        lengths=lengths,
+        cache=torch.empty((1, page_size, 1, 68), dtype=torch.uint8, device=DEVICE),
+        page_table=pages,
+        page_size=page_size,
+        out_pages=out_pages,
+        out_raw=out_raw,
+        published_blocks=blocks,
+        topk=topk,
+    )
+
+    want = sgl_kernel.topk_among_blocks(scores, lengths, blocks, topk, block_size)
+    for row in range(rows):
+        expected = sorted(p for p in want[row].tolist() if p >= 0)
+        raw = out_raw[row].tolist()
+        count = len(expected)
+        assert sorted(raw[:count]) == expected, row
+        assert raw[count:] == [-1] * (topk - count), row
+        slots = [
+            int(pages[row, p // page_size]) * page_size + p % page_size
+            for p in raw[:count]
+        ]
+        assert out_pages[row].tolist() == slots + [-1] * (topk - count), row
+
+
 def test_compute_q_fp4_allocations_accepted_by_kernel():
     from sglang.srt.layers.attention.dsv4.indexer import C4Indexer
 

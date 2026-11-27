@@ -589,6 +589,9 @@ def dsv41_index_page_size() -> int:
 
     if DEEPGEMM_PAGED_SPARSE_MQA_LOGITS:
         return 128
+    # deepklox's paged sparse MQA logits need a page stride of a multiple of 512 B.
+    if _is_xpu and envs.SGLANG_OPT_DSV41_XPU_SPARSE_CANDIDATE_LOGITS.get():
+        return 128
     return 64
 
 

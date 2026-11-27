@@ -40,6 +40,19 @@ if TYPE_CHECKING:
 # TODO: use a per-forward mqa_logits_budget_bytes() budget that also
 # leaves room for candidate block ids and block-selection scratch.
 _DEEP_GEMM_SCORE_BUDGET_BYTES = 2 << 30
+# fp32 logits per XPU chunk; the large one matches the DeepGEMM budget above.
+_XPU_SCORE_BUDGET_BYTES = 64 << 20
+_XPU_LARGE_SCORE_BUDGET_BYTES = 2 << 30
+
+
+def xpu_score_rows_per_chunk(max_len: int) -> int:
+    """Query rows per XPU fp32 logits chunk of width ``max_len``."""
+    budget = (
+        _XPU_LARGE_SCORE_BUDGET_BYTES
+        if envs.SGLANG_OPT_DSV41_LARGE_PREFILL_SCORE_BUDGET.get()
+        else _XPU_SCORE_BUDGET_BYTES
+    )
+    return max(1, budget // max(max_len * 4, 1))
 
 
 class DeepGEMMDecodeData(msgspec.Struct, frozen=True):

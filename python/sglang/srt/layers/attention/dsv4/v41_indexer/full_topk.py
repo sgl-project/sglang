@@ -29,6 +29,7 @@ from .scoring import (
     select_decode,
     sharded_dense_prefill_topk,
     write_prefill,
+    xpu_score_rows_per_chunk,
 )
 from .types import (
     DecodeInputs,
@@ -50,9 +51,6 @@ def _lite_topk_wins(num_rows: int, max_len: int) -> bool:
     # LiteTopK needs rows x keys to fill the GPU: with few rows a CTA per 4 rows scans the whole key range and the
     # dense path wins. Rows of at most 6144 keys make every block dense (no sampling), where LiteTopK wins at any size.
     return (num_rows >= 512 and num_rows * max_len >= 1 << 26) or max_len <= 6144
-
-
-_XPU_MQA_LOGITS_BUDGET_BYTES = 64 << 20
 
 
 class FullTopKIndexer:
@@ -110,7 +108,7 @@ class FullTopKIndexer:
     ) -> None:
         from sgl_kernel import fp4_paged_mqa_logits, topk_transform
 
-        rows_per_chunk = max(1, _XPU_MQA_LOGITS_BUDGET_BYTES // max(max_seq_len * 4, 1))
+        rows_per_chunk = xpu_score_rows_per_chunk(max_seq_len)
         for start in range(0, q_fp4.shape[0], rows_per_chunk):
             end = min(start + rows_per_chunk, q_fp4.shape[0])
             seq_lens_chunk = seq_lens[start:end].to(torch.int32).contiguous()

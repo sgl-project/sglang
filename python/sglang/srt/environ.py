@@ -2460,6 +2460,10 @@ class Envs:
     # Raise the per-rank prefill Indexer score tile limit to 2 GiB.
     SGLANG_OPT_DSV41_LARGE_PREFILL_SCORE_BUDGET = EnvBool(False)
     SGLANG_OPT_DSV41_VERIFY_INDEXER_BF16_K_REUSE = EnvBool(False)
+    # XPU DeepSeek-V4.1 candidate consumers: score only the published candidate blocks
+    # with deepklox's paged sparse MQA logits instead of the whole context. Pages the
+    # ratio-1/2 index-K pool at 128 slots, so the FULL page size must be a multiple of 256.
+    SGLANG_OPT_DSV41_XPU_SPARSE_CANDIDATE_LOGITS = EnvBool(False)
     SGLANG_FP8_PAGED_MQA_LOGITS_TORCH = EnvBool(False)
     SGLANG_OPT_FLASHMLA_SPARSE_PREFILL = EnvBool(True)
     # gfx950 DeepSeek-V4.1 prefill: attend with aiter's OPUS sparse kernel over a bf16

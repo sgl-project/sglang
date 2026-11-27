@@ -41,6 +41,7 @@ from .scoring import (
     select_decode,
     write_decode,
     write_prefill,
+    xpu_score_rows_per_chunk,
 )
 from .types import (
     CandidateMetadata,
@@ -102,6 +103,92 @@ def _xpu_write_candidate_selection(
         )
 
 
+@triton.jit
+def _xpu_sparse_candidate_logits(
+    SPARSE,
+    LENGTHS,
+    BLOCKS,
+    OUT,
+    OUT_LENGTHS,
+    SPARSE_STRIDE,
+    NUM_BLOCKS: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+    BLOCK_SIZE_P2: tl.constexpr,
+    TILE: tl.constexpr,
+):
+    # fp32 copy of the bf16 sparse logits, -inf at every column that is not a token
+    # of the row: entries past the row's valid count or padded with -1 (unwritten or
+    # scoring block 0), and the partial last block's tail (stale index-K slots).
+    row = tl.program_id(0).to(tl.int64)
+    length = tl.load(LENGTHS + row)
+    valid = tl.minimum((length + BLOCK_SIZE - 1) // BLOCK_SIZE, NUM_BLOCKS)
+    if tl.program_id(1) == 0:
+        tl.store(OUT_LENGTHS + row, valid * BLOCK_SIZE)
+    slots = tl.program_id(1) * TILE + tl.arange(0, TILE)
+    in_range = slots < NUM_BLOCKS
+    block = tl.load(BLOCKS + row * NUM_BLOCKS + slots, in_range, -1)
+    offsets = tl.arange(0, BLOCK_SIZE_P2)
+    positions = block[:, None] * BLOCK_SIZE + offsets[None, :]
+    keep = (slots[:, None] < valid) & (block[:, None] >= 0) & (positions < length)
+    columns = slots[:, None] * BLOCK_SIZE + offsets[None, :]
+    in_row = in_range[:, None] & (offsets[None, :] < BLOCK_SIZE)
+    values = tl.load(SPARSE + row * SPARSE_STRIDE + columns, in_row & keep)
+    tl.store(
+        OUT + row * (NUM_BLOCKS * BLOCK_SIZE) + columns,
+        tl.where(keep, values.to(tl.float32), float("-inf")),
+        in_row,
+    )
+
+
+@triton.jit
+def _xpu_write_sparse_selection(
+    COLUMNS,
+    LENGTHS,
+    BLOCKS,
+    PAGE_TABLE,
+    OUT_PAGES,
+    OUT_RAW,
+    TOPK: tl.constexpr,
+    NUM_BLOCKS: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+    PAGE_STRIDE: tl.constexpr,
+    PAGE_SIZE: tl.constexpr,
+    OUT_PAGE_ROW_STRIDE: tl.constexpr,
+    OUT_PAGE_COL_STRIDE: tl.constexpr,
+    OUT_RAW_ROW_STRIDE: tl.constexpr,
+    OUT_RAW_COL_STRIDE: tl.constexpr,
+    WRITE_PAGES: tl.constexpr,
+    WRITE_RAW: tl.constexpr,
+    TOPK_P2: tl.constexpr,
+):
+    # Maps the top-k sparse-logits columns back to request-local positions, drops
+    # the -inf picks a short row makes, and packs the live ones first.
+    row = tl.program_id(0).to(tl.int64)
+    length = tl.load(LENGTHS + row)
+    index = tl.arange(0, TOPK_P2)
+    column = tl.load(COLUMNS + row * TOPK + index, index < TOPK, -1)
+    picked = column >= 0
+    block = tl.load(BLOCKS + row * NUM_BLOCKS + column // BLOCK_SIZE, picked, -1)
+    position = block * BLOCK_SIZE + column % BLOCK_SIZE
+    live = picked & (block >= 0) & (position < length)
+    dest = tl.cumsum(live.to(tl.int32), 0) - 1
+    count = tl.sum(live.to(tl.int32), 0)
+    pad = (index >= count) & (index < TOPK)
+    if WRITE_PAGES:
+        page = tl.load(PAGE_TABLE + row * PAGE_STRIDE + position // PAGE_SIZE, live, 0)
+        pages = OUT_PAGES + row * OUT_PAGE_ROW_STRIDE
+        tl.store(
+            pages + dest * OUT_PAGE_COL_STRIDE,
+            page * PAGE_SIZE + position % PAGE_SIZE,
+            live,
+        )
+        tl.store(pages + index * OUT_PAGE_COL_STRIDE, -1, pad)
+    if WRITE_RAW:
+        raw = OUT_RAW + row * OUT_RAW_ROW_STRIDE
+        tl.store(raw + dest * OUT_RAW_COL_STRIDE, position, live)
+        tl.store(raw + index * OUT_RAW_COL_STRIDE, -1, pad)
+
+
 class BlockIds(CandidateMetadata, msgspec.Struct):
     # [rows, n] int32 block ids of each query row, unordered, -1 padded; n is the
     # largest kept count of the batch, at most topk_blocks. Hopper FP8 prefill
@@ -143,6 +230,14 @@ class DenseBlocksBackend:
         self.use_deep_gemm_consume = use_deep_gemm_consume
         self.use_sm90_deep_gemm_consume = use_sm90_deep_gemm_consume
         self.selector = selector
+        self.xpu_sparse_logits = (
+            is_xpu() and envs.SGLANG_OPT_DSV41_XPU_SPARSE_CANDIDATE_LOGITS.get()
+        )
+        if self.xpu_sparse_logits and candidate_block_size not in (8, 16):
+            raise ValueError(
+                "SGLANG_OPT_DSV41_XPU_SPARSE_CANDIDATE_LOGITS needs a candidate block "
+                f"size of 8 or 16, got {candidate_block_size}"
+            )
 
     def publish_prefill(self, inputs: PrefillInputs):
         if is_xpu():
@@ -280,7 +375,22 @@ class DenseBlocksBackend:
         if rows == 0 or max_len == 0:
             return result
         topk = out_raw.shape[1] if out_raw is not None else out_pages.shape[1]
-        rows_per_chunk = max(1, (64 << 20) // max(max_len * 4, 1))
+        if published_blocks is not None and self.xpu_sparse_logits:
+            self._xpu_sparse_consume(
+                q=q,
+                scales=scales,
+                weights=weights,
+                lengths=lengths,
+                cache=cache,
+                page_table=page_table,
+                page_size=page_size,
+                out_pages=out_pages,
+                out_raw=out_raw,
+                published_blocks=published_blocks,
+                topk=topk,
+            )
+            return result
+        rows_per_chunk = xpu_score_rows_per_chunk(max_len)
         for start in range(0, rows, rows_per_chunk):
             end = min(start + rows_per_chunk, rows)
             chunk_lengths = lengths[start:end].to(torch.int32).contiguous()
@@ -347,6 +457,99 @@ class DenseBlocksBackend:
                     256,
                 )
         return result
+
+    def _xpu_sparse_consume(
+        self,
+        *,
+        q,
+        scales,
+        weights,
+        lengths,
+        cache,
+        page_table,
+        page_size,
+        out_pages,
+        out_raw,
+        published_blocks,
+        topk,
+    ) -> None:
+        """A consumer's top-k over deepklox sparse logits of the published blocks:
+        each row scores at most topk_blocks * block_size tokens, not its context."""
+        from sgl_kernel import fp4_paged_sparse_mqa_logits, topk_transform_ragged
+
+        rows, width = published_blocks.shape
+        if topk == 0 or width == 0:
+            return
+        assert cache.stride(0) % 512 == 0, (
+            "sparse candidate logits need a 512 B index-K page stride (page size 128)"
+        )
+        # deepklox takes a multiple of 4 blocks per row; -1 pads past the valid ones.
+        num_blocks = triton.cdiv(width, 4) * 4
+        blocks = torch.nn.functional.pad(
+            published_blocks.to(torch.int32), (0, num_blocks - width), value=-1
+        ).contiguous()
+        columns = num_blocks * self.block_size
+        # The budget counts fp32 columns; each column also has a bf16 sparse logit.
+        rows_per_chunk = xpu_score_rows_per_chunk(columns + columns // 2)
+        for start in range(0, rows, rows_per_chunk):
+            end = min(start + rows_per_chunk, rows)
+            chunk_rows = end - start
+            chunk_lengths = lengths[start:end].to(torch.int32).contiguous()
+            chunk_pages = page_table[start:end].to(torch.int32).contiguous()
+            chunk_blocks = blocks[start:end]
+            sparse = fp4_paged_sparse_mqa_logits(
+                (q[start:end], scales[start:end]),
+                cache,
+                weights[start:end],
+                chunk_lengths,
+                chunk_pages,
+                chunk_blocks,
+                self.block_size,
+            )
+            logits = torch.empty(
+                (chunk_rows, columns), dtype=torch.float32, device=q.device
+            )
+            logits_lengths = torch.empty_like(chunk_lengths)
+            _xpu_sparse_candidate_logits[(chunk_rows, triton.cdiv(num_blocks, 64))](
+                sparse,
+                chunk_lengths,
+                chunk_blocks,
+                logits,
+                logits_lengths,
+                sparse.stride(0),
+                num_blocks,
+                self.block_size,
+                triton.next_power_of_2(self.block_size),
+                64,
+            )
+            selected = torch.empty(
+                (chunk_rows, topk), dtype=torch.int32, device=q.device
+            )
+            topk_transform_ragged(
+                logits, logits_lengths, selected, torch.zeros_like(chunk_lengths)
+            )
+            page_out = out_pages[start:end] if out_pages is not None else None
+            raw_out = out_raw[start:end] if out_raw is not None else None
+            _xpu_write_sparse_selection[(chunk_rows,)](
+                selected,
+                chunk_lengths,
+                chunk_blocks,
+                chunk_pages,
+                page_out,
+                raw_out,
+                topk,
+                num_blocks,
+                self.block_size,
+                chunk_pages.stride(0),
+                page_size,
+                page_out.stride(0) if page_out is not None else 0,
+                page_out.stride(1) if page_out is not None else 0,
+                raw_out.stride(0) if raw_out is not None else 0,
+                raw_out.stride(1) if raw_out is not None else 0,
+                page_out is not None,
+                raw_out is not None,
+                triton.next_power_of_2(topk),
+            )
 
     def _xpu_publish_prefill(self, inputs: PrefillInputs):
         return self._xpu_prefill_impl(inputs, None)
