@@ -260,7 +260,7 @@ class Inkling2Experts(nn.Module):
         self.gate_cap, self.up_cap = config.mlp_gate_softcap, config.mlp_up_softcap
         platform = get_platform()
         # SM120 has no NVLink multicast.
-        self.multicast_combine = not platform.is_sm120
+        self.multicast_combine = not (platform.is_sm120 or ampere_compat.IS_SM8X)
         self.output_sizes = {"w13": 2 * intermediate, "w2": config.hidden_size}
         self._marlin = {}
         self.max_routed_ids = min(

@@ -298,7 +298,7 @@ class Inkling2Attention(nn.Module):
             -(-config.sliding_window_size // 128) + 1 if is_local else 128
         )
         # SM120 has no NVLink multicast.
-        self.group_all_reduce = get_platform().is_sm120
+        self.group_all_reduce = get_platform().is_sm120 or ampere_compat.IS_SM8X
 
     def _pad_heads(self, x):
         return pad_head_groups(
