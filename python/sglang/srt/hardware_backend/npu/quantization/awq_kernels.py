@@ -4,12 +4,15 @@ from typing import TYPE_CHECKING, Optional
 
 import torch
 import torch.nn.functional as F
-import torch_npu
 
 from sglang.srt.hardware_backend.npu.quantization.moe_methods import (
     NPUWNA16Int4MoEMethod,
 )
 from sglang.srt.layers.quantization.utils import replace_parameter
+from sglang.srt.utils.device import is_npu
+
+if is_npu():
+    from sgl_kernel_npu.operators import matmul as npu_matmul_ops
 
 if TYPE_CHECKING:
     from sglang.srt.layers.quantization.base_config import QuantizationConfig
@@ -160,7 +163,7 @@ class AWQAscendLinearKernel:
             #   out = (x @ qweight_dequantized) + bias
             # where qweight_dequantized = (qweight_unsigned - offset) * scales
             # with group-wise scaling applied.
-            out = torch_npu.npu_weight_quant_batchmatmul(
+            out = npu_matmul_ops.weight_quant_batchmatmul(
                 reshaped_x,
                 qweight,
                 antiquant_scale=scales,

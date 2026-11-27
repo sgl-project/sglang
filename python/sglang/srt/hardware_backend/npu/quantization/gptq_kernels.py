@@ -9,6 +9,11 @@ if TYPE_CHECKING:
 
 import logging
 
+from sglang.srt.utils.device import is_npu
+
+if is_npu():
+    from sgl_kernel_npu.operators import matmul as npu_matmul_ops
+
 logger = logging.getLogger(__name__)
 
 
@@ -112,7 +117,7 @@ class GPTQLinearAscendKernel:
         else:
             out_shape = x.shape[:-1] + (qweight.shape[-1],)
 
-        out = torch.ops.npu.npu_weight_quant_batchmatmul(
+        out = npu_matmul_ops.weight_quant_batchmatmul(
             reshaped_x,
             qweight,
             antiquant_scale=scales,
