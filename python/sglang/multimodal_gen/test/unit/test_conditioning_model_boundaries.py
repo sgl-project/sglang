@@ -11,6 +11,9 @@ from sglang.multimodal_gen.runtime.cache.conditioning import (
     invalidate_conditioning_caches,
 )
 from sglang.multimodal_gen.runtime.models.dits.cosmos3video import Cosmos3LanguageModel
+from sglang.multimodal_gen.runtime.models.encoders.praxis_text_encoder import (
+    PraxisTextEncoder,
+)
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
 from sglang.multimodal_gen.runtime.pipelines_core.stages.realtime.text_encoding import (
     RealtimeTextEncodingStage,
@@ -111,3 +114,49 @@ def test_vla_prefix_respects_disable_and_weight_invalidation(disabled, capacity)
         assert stage.get_cached_context(batch, args, None)[1] is context
         invalidate_conditioning_caches()
         assert stage.get_cached_context(batch, args, None)[1] is None
+
+
+def _praxis_text_encoder():
+    encoder = PraxisTextEncoder.__new__(PraxisTextEncoder)
+    encoder.model = torch.nn.Linear(2, 2).eval()
+    calls = []
+
+    def encode(text):
+        calls.append(text)
+        # (1, 4, 8) fp32: 128 bytes per prompt
+        return torch.full((1, 4, 8), float(len(calls)))
+
+    encoder._encode = encode
+    return encoder, calls
+
+
+def test_praxis_prompt_states_stay_within_the_cache_budget():
+    """Distinct prompts must not pile up past the conditioning cache budget."""
+    encoder, calls = _praxis_text_encoder()
+    cache = ConditioningCache(256)
+    with cache.scope():
+        for index in range(10):
+            encoder.encode(f"task {index}")
+        assert cache.bytes <= 256
+        encoder.encode("task 0")
+    assert len(calls) == 11
+
+
+def test_praxis_prompt_hits_until_text_encoder_weights_change():
+    """A repeated prompt encodes once, until the text encoder weights change."""
+    encoder, calls = _praxis_text_encoder()
+    with ConditioningCache(4096).scope():
+        first = encoder.encode("pick up the cube")
+        for _ in range(3):
+            torch.testing.assert_close(encoder.encode("pick up the cube"), first)
+        assert len(calls) == 1
+        # a LoRA or weight update of another module keeps the prompt states
+        invalidate_conditioning_caches([torch.nn.Linear(2, 2)])
+        encoder.encode("pick up the cube")
+        assert len(calls) == 1
+        invalidate_conditioning_caches([encoder.model])
+        encoder.encode("pick up the cube")
+        assert len(calls) == 2
+        invalidate_conditioning_caches()
+        encoder.encode("pick up the cube")
+        assert len(calls) == 3
