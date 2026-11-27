@@ -831,8 +831,11 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
         """``kv_cache_dtype`` is the main KV dtype the indexer sits next to,
         the runner's by default; a draft with its own dtype passes that."""
         index_head_dim = get_dsa_index_head_dim(kvc.model_config.hf_config)
+        from sglang.srt.platforms import current_platform
+
+        pool_cls = current_platform.get_kv_pool_cls(kind="dsa") or DSATokenToKVPool
         indexer_size_per_token = ceil_div(
-            DSATokenToKVPool.index_bytes_per_token_for(
+            pool_cls.index_bytes_per_token_for(
                 index_head_dim,
                 get_exec().kernel.enable_fp4_indexer
                 or get_exec().kernel.enable_dsa_fp4_indexer,
@@ -840,7 +843,7 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
             get_dsa_index_kpool(kvc.model_config.hf_config),
         )
         element_size = torch._utils._element_size(
-            DSATokenToKVPool.index_k_with_scale_buffer_dtype
+            pool_cls.index_k_with_scale_buffer_dtype
         )
         dtype = kvc.kv_cache_dtype if kv_cache_dtype is None else kv_cache_dtype
         if _is_npu:

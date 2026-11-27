@@ -53,6 +53,39 @@ def handle_mlu_backends(server_args: Any):
     cfg = resolving_view(server_args)
     if cfg.device != "mlu":
         return
+    from sglang.srt.configs.model_config import is_deepseek_dsa
+
+    if is_deepseek_dsa(model_config_of(server_args).hf_config):
+        import torch
+
+        if model_config_of(server_args).dtype != torch.bfloat16:
+            raise NotImplementedError("MLU DSA requires BF16 model dtype.")
+        for option, default in (
+            ("dsa_paged_mqa_logits_backend", "auto"),
+            ("dsa_topk_backend", "sgl-kernel"),
+        ):
+            if getattr(cfg, option) != default:
+                raise ValueError(
+                    f"MLU DSA uses TMO kernels; --{option.replace('_', '-')} "
+                    f"must be {default!r}."
+                )
+        if cfg.attention_backend is None:
+            declare_resolution(
+                server_args, "handle_mlu_backends", attention_backend="mlu"
+            )
+        if cfg.page_size is None:
+            declare_resolution(server_args, "handle_mlu_backends", page_size=64)
+        for option in (
+            "enable_mixed_chunk",
+            "enable_hierarchical_cache",
+            "enable_hisparse",
+        ):
+            if getattr(cfg, option, False):
+                raise NotImplementedError(f"MLU DSA does not support {option} yet.")
+        if cfg.disaggregation_mode != "null":
+            raise NotImplementedError(
+                "MLU DSA disaggregated serving is not supported yet."
+            )
     graph_config = cfg.cuda_graph_config
     if (
         graph_config.decode.backend != Backend.DISABLED
@@ -122,10 +155,18 @@ def handle_mlu_backends(server_args: Any):
 
 
 def handle_mlu_attention_backend_compatibility(server_args: Any):
-    """Validate MLU cache layouts after model and attention defaults resolve."""
+    """Validate MLU attention compatibility after model and backend defaults resolve."""
     cfg = resolving_view(server_args)
     if cfg.device != "mlu":
         return
+    if cfg.enable_prefill_cp:
+        from sglang.srt.configs.model_config import is_deepseek_dsa
+
+        if is_deepseek_dsa(model_config_of(server_args).hf_text_config):
+            raise NotImplementedError(
+                "MLU DSA does not support prefill context parallelism yet "
+                "(--enable-prefill-cp)."
+            )
     for field in (
         "attention_backend",
         "prefill_attention_backend",
@@ -139,6 +180,11 @@ def handle_mlu_attention_backend_compatibility(server_args: Any):
             "MLU prefill and decode share a KV cache memory pool. "
             "Use the same attention backend to ensure compatible layouts."
         )
+    from sglang.srt.configs.model_config import is_deepseek_dsa
+
+    if is_deepseek_dsa(model_config_of(server_args).hf_config):
+        if prefill_backend != "mlu":
+            raise NotImplementedError("MLU DSA requires the mlu attention backend.")
     use_hnd = prefill_backend == "mlu"
     if (
         envs.SGLANG_USE_HND_KVCACHE.is_set()

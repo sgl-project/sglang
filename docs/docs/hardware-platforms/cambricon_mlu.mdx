@@ -138,6 +138,8 @@ sglang serve Qwen/Qwen3-8B \
   --device mlu --attention-backend mlu --port 30000
 ```
 
+For DSA (DeepSeek Sparse Attention), use `--attention-backend mlu` with BF16. The MLU backend selects its DSA implementation from the model configuration; `--dsa-prefill-backend` and `--dsa-decode-backend` do not apply.
+
 ## Send a request
 
 Once the server is ready, send a generation request from another terminal.

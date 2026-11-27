@@ -18,11 +18,12 @@ from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph impo
     get_tc_piecewise_forward_context,
     is_in_tc_piecewise_cuda_graph,
 )
-from sglang.srt.utils import is_cuda, is_gfx1250_supported, is_hip
+from sglang.srt.utils import is_cuda, is_gfx1250_supported, is_hip, is_mlu
 from sglang.srt.utils.custom_op import register_custom_op
 
 _is_cuda = is_cuda()
 _is_hip = is_hip()
+_is_mlu = is_mlu()
 _is_gfx1250_supported = is_gfx1250_supported()
 
 GRAPH_WEIGHTS_PROJ_LORA_ERROR = (
@@ -60,9 +61,66 @@ def pcg_dsa_indexer_prefill_split(
     #
     # A quantized activation tuple (x, x_s[, x_bf16]) cannot cross the custom-op
     # schema, so the call site passes its parts separately.
-    assert _is_cuda or _is_hip, (
-        "Internal error: DSA graph dispatch is only supported on CUDA and ROCm"
+    assert _is_cuda or _is_hip or _is_mlu, (
+        "Internal error: DSA graph dispatch is only supported on CUDA, ROCm, and MLU"
     )
+    forward_context = get_tc_piecewise_forward_context()
+    forward_batch = forward_context.forward_batch
+    indexer = forward_context.dsa_indexers[layer_id]
+    # Empty buffer encodes return_indices=False for graph dispatch.
+    return_indices = topk_result.numel() != 0
+
+    if _is_mlu and (forward_batch.forward_mode.is_idle() or x.numel() == 0):
+        topk_result.fill_(-1)
+        return
+    metadata = get_attn_backend().get_indexer_metadata(layer_id, forward_batch)
+
+    if _is_mlu:
+        num_tokens = metadata.attn_metadata.query_len_sum
+        x = x[:num_tokens]
+        q_lora = q_lora[:num_tokens]
+        positions = positions[:num_tokens].to(dtype=torch.int32).contiguous()
+        skip_logits = indexer._should_skip_logits_computation(forward_batch)
+        if not return_indices or skip_logits:
+            key = indexer._get_k_bf16(x=x, positions=positions)
+        else:
+            query, key, _ = indexer._get_q_k_bf16(
+                q_lora=q_lora,
+                x=x,
+                positions=positions,
+                enable_dual_stream=False,
+                forward_batch=forward_batch,
+            )
+        indexer._store_index_k_cache(
+            forward_batch=forward_batch,
+            layer_id=layer_id,
+            key=key,
+            out_cache_loc=forward_batch.out_cache_loc[:num_tokens]
+            .to(dtype=torch.int32)
+            .contiguous(),
+        )
+        if not return_indices:
+            return
+        if skip_logits:
+            dummy_logits = torch.zeros(
+                (num_tokens, indexer.index_topk), dtype=torch.float32, device=x.device
+            )
+            topk_result[:num_tokens].copy_(
+                metadata.topk_transform(logits=dummy_logits, topk=indexer.index_topk)
+            )
+        else:
+            weights = indexer._project_and_scale_head_gates(x) * indexer.softmax_scale
+            indexer._get_topk_ragged(
+                forward_batch=forward_batch,
+                layer_id=layer_id,
+                q_fp8=query,
+                weights=weights.contiguous().unsqueeze(-1),
+                metadata=metadata,
+                topk_result=topk_result,
+            )
+        topk_result[num_tokens:].fill_(-1)
+        return
+
     if _is_hip and not _is_gfx1250_supported:
         from sglang.kernels.ops.quantization.act_quant_tilelang import act_quant
     else:
@@ -70,15 +128,8 @@ def pcg_dsa_indexer_prefill_split(
     if x_s is not None:
         x = (x, x_s) if x_bf16 is None else (x, x_s, x_bf16)
 
-    forward_context = get_tc_piecewise_forward_context()
-    forward_batch = forward_context.forward_batch
-    indexer = forward_context.dsa_indexers[layer_id]
-    metadata = get_attn_backend().get_indexer_metadata(layer_id, forward_batch)
-
     extend_num_tokens = forward_batch.extend_num_tokens
     in_cp = forward_batch.attn_cp_metadata is not None
-    # Empty buffer encodes return_indices=False for graph dispatch.
-    return_indices = topk_result.numel() != 0
     k_only = not return_indices or (
         indexer._should_skip_logits_computation(forward_batch)
         and not indexer.dsa_enable_prefill_cp

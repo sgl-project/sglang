@@ -107,6 +107,7 @@ from sglang.srt.utils import (
     is_gfx95_supported,
     is_gfx1250_supported,
     is_hip,
+    is_mlu,
     is_npu,
     is_xpu,
     print_info_once,
@@ -146,6 +147,7 @@ def _decline_fused(reason: str) -> None:
 
 _is_npu = is_npu()
 _is_xpu = is_xpu()
+_is_mlu = is_mlu()
 
 if not _is_npu:
     from sglang.kernels.ops.attention.dsa import (
@@ -244,6 +246,10 @@ if _is_cuda:
         _broadcast_indexer_topk_from_rank0_impl(topk_indices)
 
 
+if _is_mlu:
+    import torch_mlu_ops
+
+
 def _broadcast_indexer_topk_from_rank0_impl(topk_indices: torch.Tensor) -> None:
     group = get_parallel().attn_tp_group
     if group.world_size == 1:
@@ -323,6 +329,8 @@ def rotate_activation(x: torch.Tensor) -> torch.Tensor:
         from fast_hadamard_transform import hadamard_transform
     elif _is_xpu:
         from sgl_kernel import hadamard_transform
+    elif _is_mlu:
+        return x @ get_token_to_kv_pool().indexer_hadamard_matrix
     else:
         from sglang.kernels.ops.quantization.hadamard import hadamard_transform
 
@@ -471,7 +479,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                     torch.float32
                     if self.use_aiter_fused_fp8_writer
                     or getattr(config, "index_k_norm_fp32", False)
-                    else (torch.bfloat16 if _use_aiter else torch.float32)
+                    else (torch.bfloat16 if _use_aiter or _is_mlu else torch.float32)
                 ),
                 **k_norm_eps_kwargs,
             )
@@ -801,6 +809,9 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
     def _project_and_scale_head_gates(
         self, x: Union[torch.Tensor, Tuple[torch.Tensor, ...]]
     ):
+        if _is_mlu:
+            # Keep BF16 indexer head-gate preparation eager and scale in FP32.
+            return self._project_head_gates(x) * self.n_heads**-0.5
         if self.bf16_head_gate:
             return self._bf16_head_gate(x)
         return self._project_and_scale_head_gates_fp32(x)
@@ -1294,7 +1305,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
 
             # Rotary may update both inputs in place, so the K-only path must
             # not alias its dummy query with the key.
-            if _is_cuda or _is_hip or _is_xpu:
+            if _is_cuda or _is_hip or _is_xpu or _is_mlu:
                 dummy_q_rope = torch.empty_like(k_rope)
             else:
                 dummy_q_rope = k_rope
@@ -1528,7 +1539,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
     def _mqa_logits(
         self,
         q_fp8: torch.Tensor,
-        kv_fp8: Tuple[torch.Tensor, torch.Tensor],
+        kv_fp8: Tuple[torch.Tensor, Optional[torch.Tensor]],
         weights: torch.Tensor,
         ks: torch.Tensor,
         ke: torch.Tensor,
@@ -1610,6 +1621,8 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 64,
                 128,
             ), f"XPU DSA only supports page_size 64 or 128, got {page_size}"
+        elif _is_mlu:
+            assert page_size in (1, 16, 32, 64, 128)
         else:
             assert page_size == 64, "only support page size 64"
         # NOTE(dark): this support extend/decode/decode+graph
@@ -1619,6 +1632,13 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             block_tables = metadata.get_page_table_64()
 
         max_seq_len = block_tables.shape[1] * page_size
+        assert len(weights.shape) == 3
+        weights = weights.squeeze(2)
+        if _is_mlu and q_fp8.shape[0] == 0:
+            return torch.empty(
+                (0, self.index_topk), dtype=torch.int32, device=q_fp8.device
+            )
+
         kv_cache_fp8 = self._get_index_k_read_buffer(get_token_to_kv_pool(), layer_id)
 
         blocksize = page_size
@@ -1636,6 +1656,13 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         # attn_tp_size > 1 or MAX_LEN padding mode can leave padding in the
         # hidden states; q_offset is the real (unpadded) q length.
         q_offset = sum(metadata.get_dsa_extend_len_cpu())
+        if _is_mlu and q_offset == 0:
+            return torch.full(
+                (q_fp8.shape[0], self.index_topk),
+                -1,
+                dtype=torch.int32,
+                device=q_fp8.device,
+            )
 
         B = metadata.get_seqlens_int32().shape[0]
         next_n = q_offset // B if B > 0 else 0
@@ -1699,11 +1726,13 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         block_kv = page_size
         num_heads_kv = 1
         head_dim_with_sf = self._HEAD_DIM_WITH_SF
+        if _is_mlu:
+            # TMO reads BF16 pages through its byte-packed cache interface.
+            head_dim_with_sf = self.head_dim * kv_cache_fp8.element_size()
+            kv_cache_fp8 = kv_cache_fp8.view(torch.uint8)
         kv_cache_fp8 = kv_cache_fp8.view(
             kv_cache_fp8.shape[0], block_kv, num_heads_kv, head_dim_with_sf
         )
-        assert len(weights.shape) == 3
-        weights = weights.squeeze(2)
 
         if self._hist_topk is not None and dcp_size == 1:
             topk_result = dsa_indexer_hip.hist_topk_paged(
@@ -1771,6 +1800,49 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 q_fp8, kv_cache_fp8, weights, metadata, max_seq_len, block_kv
             )
 
+        if _is_mlu:
+            chunk_schedules = metadata.get_paged_mqa_schedule_chunks(
+                row_count=q_offset,
+                page_size=page_size,
+                head_num=self.n_heads,
+                q_dtype=q_fp8.dtype,
+                get_budget_bytes=self._get_mqa_logits_budget_bytes,
+            )
+            if chunk_schedules is not None:
+                # Select immediately per chunk to bound temporary logits memory.
+                topk_chunks = []
+                for start, end, schedule in chunk_schedules:
+                    logits = torch_mlu_ops.indexer_paged_mqa_logits(
+                        q=q_fp8[start:end, None].contiguous(),
+                        kv_cache=kv_cache_fp8,
+                        weights=weights[start:end].contiguous(),
+                        context_lens=seqlens_32_2d[start:end],
+                        block_table=block_tables[start:end],
+                        schedule_meta=schedule,
+                        max_context_len=max_seq_len,
+                        logits_dtype=torch.float32,
+                        q_scale=None,
+                    )
+                    scores = logits.contiguous().view(end - start, -1)
+                    self._mask_init_and_local_tokens(
+                        logits=scores, lengths=seqlens_32[start:end]
+                    )
+                    topk_chunks.append(
+                        metadata.topk_transform(
+                            logits=scores,
+                            topk=self.index_topk,
+                            query_row_start=start,
+                            ke_offset=seqlens_32[start:end],
+                        )
+                    )
+                    del scores, logits
+                topk_result = torch.cat(topk_chunks, dim=0)
+                if q_offset < q_fp8.shape[0]:
+                    topk_result = torch.nn.functional.pad(
+                        topk_result, (0, 0, 0, q_fp8.shape[0] - q_offset), value=-1
+                    )
+                return topk_result
+
         # verify_shares_index_k's 64-key pages imply AITER's preshuffled layout
         if _use_aiter_gfx95 and dsa_indexer_hip.verify_shares_index_k(
             forward_batch, q_fp8, block_tables, page_size, q_offset, B, next_n, dcp_size
@@ -1812,6 +1884,22 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 preshuffle=_use_aiter_preshuffle,
                 kv_block_size=block_kv,
                 **schedule_kwargs,
+            )
+        elif _is_mlu:
+            logits = (
+                torch_mlu_ops.indexer_paged_mqa_logits(
+                    q=q_fp8[:q_offset, None].contiguous(),
+                    kv_cache=kv_cache_fp8,
+                    weights=weights[:q_offset].contiguous(),
+                    context_lens=seqlens_32_2d[:q_offset],
+                    block_table=block_tables[:q_offset],
+                    schedule_meta=metadata.paged_mqa_schedule_metadata,
+                    max_context_len=max_seq_len,
+                    logits_dtype=torch.float32,
+                    q_scale=None,
+                )
+                .contiguous()
+                .view(q_offset, -1)
             )
         elif _is_xpu:
             logits = sgl_fp8_paged_mqa_logits(
@@ -2031,6 +2119,8 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                     64,
                     128,
                 ), f"XPU DSA requires page_size 64 or 128, got {page_size}"
+            elif _is_mlu:
+                assert page_size in (1, 16, 32, 64, 128)
             else:
                 assert page_size == 64, "only support page size 64"
 
@@ -2087,7 +2177,14 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 seq_len_sum,
                 max_seq_len,
             )
-        if not self.fp4_index_k:
+        seq_lens_expanded = metadata.get_seqlens_expanded()
+        q_offset = ks.shape[0]
+        if _is_mlu and q_offset == 0:
+            return topk_result
+
+        if _is_mlu:
+            kv_fp8 = (k_fp8, k_scale)
+        elif not self.fp4_index_k:
             if _is_fp8_fnuz:
                 k_fp8 = k_fp8.view(torch.float8_e4m3fnuz)
             else:
@@ -2098,9 +2195,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         bf16_logits = use_bf16_indexer_logits()
 
         # Check if we need to chunk to avoid OOM
-        seq_lens_expanded = metadata.get_seqlens_expanded()
         token_to_batch_idx = metadata.get_token_to_batch_idx()
-        q_offset = ks.shape[0]
         k_offset = kv_fp8.num_keys if self.fp4_index_k else k_fp8.shape[0]
         if self.linear_gate is not None:
             # Once, before K-axis chunking.
@@ -2199,6 +2294,18 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                         ke,
                         clean_logits=False,
                     )
+                elif _is_mlu:
+                    logits = torch_mlu_ops.indexer_mqa_logits(
+                        q=q_fp8[:q_offset].contiguous(),
+                        kv=k_fp8,
+                        weights=weights[:q_offset].contiguous(),
+                        cu_seq_len_k_start=ks,
+                        cu_seq_len_k_end=ke,
+                        max_seqlen_k=0,
+                        logits_dtype=torch.float32,
+                        q_scale=None,
+                        kv_scale=k_scale,
+                    )
                 elif _is_xpu:
                     logits = sgl_fp8_mqa_logits(
                         q_fp8[:q_offset],
@@ -2296,6 +2403,18 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                         ks[start:end],
                         ke[start:end],
                         clean_logits=False,
+                    )
+                elif _is_mlu:
+                    logits_chunk = torch_mlu_ops.indexer_mqa_logits(
+                        q=q_fp8[start:end].contiguous(),
+                        kv=k_fp8,
+                        weights=weights[start:end].contiguous(),
+                        cu_seq_len_k_start=ks[start:end],
+                        cu_seq_len_k_end=ke[start:end],
+                        max_seqlen_k=0,
+                        logits_dtype=torch.float32,
+                        q_scale=None,
+                        kv_scale=k_scale,
                     )
                 elif _is_xpu:
                     logits_chunk = sgl_fp8_mqa_logits(
@@ -2689,6 +2808,15 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         act_quant,
         out_cache_loc: torch.Tensor,
     ) -> None:
+        if _is_mlu:
+            pool.set_index_k_scale_buffer(
+                layer_id=layer_id,
+                loc=out_cache_loc,
+                index_k=key,
+                index_k_scale=None,
+            )
+            return
+
         dcp_size, dcp_rank = _index_k_dcp()
         if (
             _is_cuda
@@ -3183,3 +3311,118 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             raise NotImplementedError("DSA indexer only supports CUDA, HIP, and NPU")
         topk_result = _broadcast_indexer_topk_from_rank0(topk_result)
         return maybe_capture_indexer_topk(layer_id, topk_result)
+
+    def forward_mlu(
+        self,
+        x: torch.Tensor,
+        q_lora: torch.Tensor,
+        positions: torch.Tensor,
+        forward_batch,
+        layer_id: int,
+        return_indices: bool = True,
+    ) -> Optional[torch.Tensor]:
+        """Dispatch MLU Indexer execution and broadcast the completed top-k."""
+
+        if is_graph_dsa_split_op_surface(forward_batch):
+            topk_result = torch.full(
+                (x.shape[0], self.index_topk)
+                if return_indices
+                else (0, self.index_topk),
+                -1,
+                dtype=torch.int32,
+                device=x.device,
+            )
+            bcg_dsa_indexer_prefill_split(
+                layer_id=layer_id,
+                x=x,
+                q_lora=q_lora,
+                positions=positions,
+                topk_result=topk_result,
+            )
+            return _broadcast_indexer_topk_from_rank0(
+                topk_result if return_indices else None
+            )
+
+        if forward_batch.forward_mode.is_idle() or x.numel() == 0:
+            # DP-attention idle ranks can still carry dummy token rows. Skip the
+            # indexer before touching metadata, TMO, or their dummy cache slots.
+            if return_indices:
+                return torch.empty(
+                    (0, self.index_topk), dtype=torch.int32, device=q_lora.device
+                )
+            return None
+
+        is_prefill = forward_batch.forward_mode.is_extend_without_speculative()
+        metadata = get_attn_backend().get_indexer_metadata(
+            layer_id=layer_id, forward_batch=forward_batch
+        )
+        if metadata is None:
+            return None
+        mlu_metadata = metadata.attn_metadata
+
+        output_token_count = q_lora.shape[0]
+        if is_prefill:
+            active_token_count = mlu_metadata.query_len_sum
+        else:
+            active_token_count = output_token_count
+
+        positions = positions[:active_token_count].to(dtype=torch.int32).contiguous()
+        x = x[:active_token_count]
+        q_lora = q_lora[:active_token_count]
+        slot_mapping = (
+            forward_batch.out_cache_loc[:active_token_count]
+            .to(dtype=torch.int32)
+            .contiguous()
+        )
+        skip_logits = is_prefill and self._should_skip_logits_computation(forward_batch)
+        skip_query = not return_indices or skip_logits
+        if skip_query:
+            key = self._get_k_bf16(x=x, positions=positions)
+        else:
+            query, key, _ = self._get_q_k_bf16(
+                q_lora=q_lora,
+                x=x,
+                positions=positions,
+                enable_dual_stream=False,
+                forward_batch=forward_batch,
+            )
+
+        self._store_index_k_cache(
+            forward_batch=forward_batch,
+            layer_id=layer_id,
+            key=key,
+            out_cache_loc=slot_mapping,
+        )
+        if not return_indices:
+            return None
+
+        if skip_logits:
+            # Match the shared K-only path: all visible tokens fit in top-k.
+            dummy_logits = torch.zeros(
+                (active_token_count, self.index_topk),
+                dtype=torch.float32,
+                device=q_lora.device,
+            )
+            topk_result = metadata.topk_transform(
+                logits=dummy_logits, topk=self.index_topk
+            )
+        else:
+            weights = self._project_and_scale_head_gates(x) * self.softmax_scale
+            weights = weights.contiguous()
+            if is_prefill:
+                topk_result = self._get_topk_ragged(
+                    forward_batch=forward_batch,
+                    layer_id=layer_id,
+                    q_fp8=query,
+                    weights=weights.unsqueeze(-1),
+                    metadata=metadata,
+                )
+            else:
+                topk_result = self._get_topk_paged(
+                    forward_batch=forward_batch,
+                    layer_id=layer_id,
+                    q_fp8=query,
+                    weights=weights.unsqueeze(-1),
+                    metadata=metadata,
+                )
+        return _broadcast_indexer_topk_from_rank0(topk_result)

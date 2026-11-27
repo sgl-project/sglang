@@ -1,8 +1,8 @@
 """Shared forward metadata for MLU attention backends."""
 
-from dataclasses import dataclass
-from typing import TYPE_CHECKING, TypeVar, overload
+from typing import TYPE_CHECKING, Any, TypeVar, overload
 
+import msgspec
 import torch
 
 from sglang.srt.model_executor.forward_mode import ForwardMode
@@ -11,8 +11,7 @@ if TYPE_CHECKING:
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 
 
-@dataclass
-class ForwardMetadata:
+class ForwardMetadata(msgspec.Struct):
     """Per-forward attention state shared across decoder layers.
 
     Keep one metadata class per backend as it grows, with optional or defaulted
@@ -38,8 +37,8 @@ class ForwardMetadata:
     # Maximum prefill query length; only consumed by extend/mixed attention.
     max_seq_len_q: int = 1
 
-    # Maximum prefill KV length including cached prefixes.
-    # Set to the context limit for decode, where this field is not consumed.
+    # Maximum KV length including cached prefixes.
+    # Dense decode uses the context limit; DSA records the actual batch maximum.
     max_seq_len_kv: int = 0
 
     # Whether the prefill requests can read the current K/V directly.
@@ -69,6 +68,7 @@ def build_forward_metadata(
     max_context_len: int,
     *,
     metadata_cls: type[_MetadataT],
+    **metadata_kwargs: Any,
 ) -> _MetadataT: ...
 
 
@@ -79,14 +79,19 @@ def build_forward_metadata(
     max_context_len: int,
     *,
     metadata_cls: type[ForwardMetadata] = ForwardMetadata,
+    **metadata_kwargs: Any,
 ) -> ForwardMetadata:
-    """Build shared metadata for a non-idle MLU attention batch."""
+    """Prepare common MLU metadata, forwarding extra fields to its subclass."""
     fb = forward_batch
     tables = req_to_token[fb.req_pool_indices, :max_context_len:page_size] // page_size
     seq_lens = fb.seq_lens.to(torch.int32)
+    seq_lens_cpu = metadata_kwargs.get("seq_lens_cpu", fb.seq_lens_cpu)
     if fb.forward_mode.is_decode():
         forward_metadata = metadata_cls(
-            tables, seq_lens, max_seq_len_kv=max_context_len
+            block_tables=tables,
+            seq_lens=seq_lens,
+            max_seq_len_kv=max_context_len,
+            **metadata_kwargs,
         )
     elif fb.forward_mode == ForwardMode.EXTEND or fb.forward_mode.is_mixed():
         prefill_count = fb.batch_size
@@ -115,8 +120,9 @@ def build_forward_metadata(
                 (1, 0),
             ),
             max_seq_len_q=max(query_lens, default=0),
-            max_seq_len_kv=max(fb.seq_lens_cpu[:prefill_count].tolist(), default=0),
+            max_seq_len_kv=max(seq_lens_cpu[:prefill_count].tolist(), default=0),
             is_uncached_prefill=not any(fb.extend_prefix_lens_cpu[:prefill_count]),
+            **metadata_kwargs,
         )
         if fb.forward_mode.is_mixed():
             forward_metadata.mixed_prefill_reqs = prefill_count
