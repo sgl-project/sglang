@@ -58,12 +58,13 @@ def _gen_req(rid="r1", routed_dp_rank=0):
     )
 
 
-def _load(rank, *, running, waiting, prealloc, ts=1.0):
+def _load(rank, *, running, waiting, prealloc, ts=1.0, cap=0):
     return msgspec.structs.replace(
         LoadSnapshot(dp_rank=rank),
         timestamp=ts,
         num_running_reqs=running,
         num_waiting_reqs=waiting,
+        max_running_requests=cap,
         disaggregation=DisaggregationMetrics(
             mode="decode", decode_prealloc_queue_reqs=prealloc
         ),
@@ -141,6 +142,76 @@ class TestLatePlacementBroker(CustomTestCase):
         self.assertIsInstance(actions[0].obj, TokenizedGenerateReqInput)
         self.assertIsInstance(actions[1].obj, AbortReq)
         self.assertEqual(broker.num_pending(), 0)
+
+
+class TestHoldQueue(CustomTestCase):
+    """Late placement against a per-rank cap (MID: a DP group's running slots)."""
+
+    def _full_broker(self):
+        broker = LatePlacementBroker(2)
+        broker.update_loads(
+            [_load(r, running=2, waiting=0, prealloc=0, cap=2) for r in (0, 1)]
+        )
+        for rid in ("r1", "r2"):
+            broker.remember(_gen_req(rid=rid))
+            self.assertEqual(broker.on_placement_msg(_ready(rid), [0, 1]), [])
+        return broker
+
+    def test_held_requests_take_freed_slots_in_arrival_order(self):
+        broker = self._full_broker()
+        self.assertEqual(broker.drain([0, 1]), [])
+        broker.update_loads([_load(1, running=1, waiting=0, prealloc=0, ts=2.0, cap=2)])
+        (first,) = broker.drain([0, 1])
+        self.assertEqual((first.rank, first.obj.rid), (1, "r1"))
+        broker.update_loads([_load(0, running=1, waiting=0, prealloc=0, ts=2.0, cap=2)])
+        (second,) = broker.drain([0, 1])
+        self.assertEqual((second.rank, second.obj.rid), (0, "r2"))
+        self.assertFalse(broker.has_held())
+
+    def test_failed_or_aborted_held_request_skips_the_cap_to_abort(self):
+        """It only aborts on its rank, which also tells prefill; it must not wait for
+        a slot behind requests that will run."""
+        broker = self._full_broker()
+        failed = DecodePlacementReq(
+            rid="r2", bootstrap_room=7, home_dp_rank=0, failure_reason="boom"
+        )
+        self.assertEqual(broker.on_placement_msg(failed, [0, 1]), [])
+        broker.note_abort(AbortReq(rid="r1"))
+        actions = broker.drain([0, 1])
+        by_rid = {}
+        for action in actions:
+            by_rid.setdefault(action.obj.rid, []).append(action)
+        self.assertEqual(set(by_rid), {"r1", "r2"})
+        for rid, reason in (("r1", None), ("r2", "boom")):
+            req, abort = by_rid[rid]
+            self.assertEqual(req.rank, abort.rank)
+            self.assertIsInstance(req.obj, TokenizedGenerateReqInput)
+            self.assertEqual(abort.obj.abort_message, reason)
+        self.assertEqual(broker.num_pending(), 0)
+
+
+class TestGroupSender(CustomTestCase):
+    def test_only_the_group_leader_messages_the_controller(self):
+        """Every attention-TP rank of a group sees readiness and failures for the room;
+        one hand-back and one failure forward per request, all ranks keep the tombstone."""
+        sent = []
+        with (
+            patch.object(late_dp_placement, "get_zmq_socket", return_value=MagicMock()),
+            patch.object(
+                late_dp_placement, "sock_send", side_effect=lambda _s, m: sent.append(m)
+            ),
+        ):
+            ranks = [
+                DecodeLatePlacement(address="tcp://x:1", dp_rank=0, is_sender=r == 0)
+                for r in range(4)
+            ]
+            for rank in ranks:
+                rank.hand_back(rid="r", room=7, prefill_dp_rank=None)
+                self.assertTrue(rank.rooms.note_failure(room=7, reason="boom"))
+                rank.forward_failures()
+        self.assertEqual(
+            [(m.rid, m.failure_reason) for m in sent], [("r", None), ("r", "boom")]
+        )
 
 
 class _Queue(list):
