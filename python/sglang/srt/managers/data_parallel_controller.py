@@ -348,6 +348,7 @@ class DataParallelController:
             # Held requests wait for a rank below its cap; fresh snapshots free slots.
             self.refresh_load_budget()
             self._send_placements(self.late_placement.drain(self._routable_workers()))
+        self.late_placement.maybe_log_stats()
 
     def _send_placements(self, actions) -> None:
         for action in actions:
