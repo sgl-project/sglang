@@ -129,6 +129,9 @@ class SnapshotManifest(msgspec.Struct, frozen=True, kw_only=True):
     # Tensors, changed values and the expert map; only load-diff decodes it. It
     # names its own format, which load_diff.preflight checks before any fetch.
     load_diff: bytes
+    # snapshot_loader.SNAPSHOT_POLICY_DIGEST of the owner: a reader under another
+    # policy refuses the snapshot.
+    policy_digest: bytes
     # The owner's raw load as the validator described it; only the validator reads it.
     # It names its own format, which validator.preflight checks before any fetch.
     attestation: bytes

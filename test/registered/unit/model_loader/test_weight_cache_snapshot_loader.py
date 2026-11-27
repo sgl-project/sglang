@@ -67,6 +67,7 @@ def _pre_load(loader, model_config, *, checkpoint_id="rev1", group=_GROUP):
         checkpoint_id=checkpoint_id,
         device_config=_CPU,
         group=group,
+        settings=snapshot_loader.SnapshotSettings(),
     )
 
 
@@ -176,6 +177,7 @@ def _manifest(*, tp_rank=0, version="v1", storages=None):
         version=version,
         storages={} if storages is None else storages,
         load_diff=b"tables",
+        policy_digest=snapshot_loader.SNAPSHOT_POLICY_DIGEST,
         attestation=b"attestation",
         source={},
     )
@@ -220,6 +222,12 @@ class TestSnapshotLoader(CustomTestCase):
         )
         patcher.start()
         self.addCleanup(patcher.stop)
+        # The stand-in config has no model class: let it stand for a supported one.
+        supported = mock.patch.object(
+            snapshot_loader, "_SNAPSHOT_MODEL_CLASSES", frozenset({""})
+        )
+        supported.start()
+        self.addCleanup(supported.stop)
 
     @contextlib.contextmanager
     def _owner_parts(self, **fakes):
@@ -843,8 +851,13 @@ class TestSnapshotLoader(CustomTestCase):
         self.assertEqual(ballots[0].agree, ballots[1].agree)
         self.assertIn("daemon socket refused", ballots[2].error)
         # Rank 1 accepted its own manifest: the same load as rank 0, at version v1.
-        group, version, revision = msgspec.msgpack.decode(ballots[3].agree)
-        self.assertEqual(revision, 1)
+        group, version, revision, policy, decision = msgspec.msgpack.decode(
+            ballots[3].agree
+        )
+        self.assertEqual(
+            (revision, policy, decision),
+            (1, snapshot_loader.SNAPSHOT_POLICY_DIGEST, "eligible"),
+        )
         self.assertEqual(group, msgspec.msgpack.decode(ballots[0].agree)[0])
         self.assertEqual(version, "v1")
         self.assertNotEqual(ballots[4].agree, ballots[0].agree)
@@ -905,13 +918,130 @@ class TestSnapshotLoader(CustomTestCase):
         self.assertEqual(storages["gpu"].device_uuid, "GPU-0")
 
     def test_snapshot_support_reads_the_spec(self):
-        spec = _spec()
-        self.assertIsNone(snapshot_loader.snapshot_support(spec))
+        spec, settings = _spec(), snapshot_loader.SnapshotSettings()
+        self.assertIsNone(snapshot_loader.snapshot_support(spec, settings=settings))
         for unverified in (
             msgspec.structs.replace(spec, quant_method="fp8"),
             msgspec.structs.replace(spec, enable_eplb=True),
+            msgspec.structs.replace(spec, model_class="models.gemma3n.Gemma3n"),
+            msgspec.structs.replace(spec, role="draft"),
         ):
-            self.assertIsNotNone(snapshot_loader.snapshot_support(unverified))
+            self.assertIsNotNone(
+                snapshot_loader.snapshot_support(unverified, settings=settings)
+            )
+
+    def test_snapshot_support_reads_the_settings(self):
+        support = snapshot_loader.snapshot_support
+        settings = snapshot_loader.SnapshotSettings
+        for name in (
+            "ple_offload_embedding",
+            "elastic_ep",
+            "enable_layernorm_sp",
+            "enable_paged_experts",
+            "kt_cpu_experts",
+            "nvfp4_phase_layout",
+            "fuse_swiglu_interleaved",
+        ):
+            with self.subTest(name):
+                self.assertIsNotNone(
+                    support(_spec(), settings=settings(**{name: True}))
+                )
+
+    def test_snapshot_settings_read_the_launch(self):
+        exec_ = SimpleNamespace(
+            offload=SimpleNamespace(ple_offload_embedding=True),
+            moe=SimpleNamespace(
+                elastic_ep_backend="mooncake",
+                enable_paged_experts=False,
+                kt_weight_path=None,
+            ),
+        )
+        with (
+            mock.patch.object(snapshot_loader, "get_exec", return_value=exec_),
+            mock.patch.object(
+                snapshot_loader,
+                "get_parallel",
+                return_value=SimpleNamespace(enable_layernorm_sp=False),
+            ),
+        ):
+            settings = snapshot_loader.snapshot_settings()
+        self.assertEqual(
+            settings,
+            snapshot_loader.SnapshotSettings(
+                ple_offload_embedding=True,
+                elastic_ep=True,
+                nvfp4_phase_layout=settings.nvfp4_phase_layout,  # environment
+                fuse_swiglu_interleaved=settings.fuse_swiglu_interleaved,
+            ),
+        )
+
+    def test_ranks_that_decide_differently_all_stop(self):
+        source = _Source(LoadConfig())
+        vote = _vote_failing_at()
+        with _topology(), mock.patch.object(snapshot_loader, "vote", vote):
+            _pre_load(source, _model_config())
+            snapshot_loader.pre_load_check(
+                loader=_Source(LoadConfig()),
+                model_config=_model_config(),
+                checkpoint_id="rev1",
+                device_config=_CPU,
+                group=_GROUP,
+                settings=snapshot_loader.SnapshotSettings(elastic_ep=True),
+            )
+        eligible, refused = (msgspec.msgpack.decode(b.agree) for b in vote.calls)
+        self.assertEqual(eligible[:4], refused[:4])
+        self.assertEqual((eligible[4], refused[4]), ("eligible", "raw_only"))
+
+    def test_a_settings_error_reaches_the_vote(self):
+        vote = _vote_failing_at()
+        with (
+            _topology(),
+            mock.patch.object(snapshot_loader, "vote", vote),
+            mock.patch.object(
+                snapshot_loader,
+                "snapshot_settings",
+                side_effect=ValueError("bad SGLANG_OPT_FUSE_SWIGLU_INTERLEAVED"),
+            ),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "SWIGLU"):
+                snapshot_loader.pre_load_check(
+                    loader=_Source(LoadConfig()),
+                    model_config=_model_config(),
+                    checkpoint_id="rev1",
+                    device_config=_CPU,
+                    group=_GROUP,
+                )
+        self.assertEqual(len(vote.calls), 1)  # it voted, so no peer waits
+
+    def test_a_refused_load_asks_the_source_before_going_raw(self):
+        source = _Source(LoadConfig())
+        source._check_raw_fallback = mock.Mock(
+            side_effect=RuntimeError("the daemon holds this GPU's weights")
+        )
+        with (
+            _topology(),
+            mock.patch.object(snapshot_loader, "vote", _vote_failing_at()),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "holds this GPU"):
+                snapshot_loader.pre_load_check(
+                    loader=source,
+                    model_config=_model_config(),
+                    checkpoint_id="rev1",
+                    device_config=_CPU,
+                    group=_GROUP,
+                    settings=snapshot_loader.SnapshotSettings(elastic_ep=True),
+                )
+        source._check_raw_fallback.assert_called_once()
+
+    def test_a_snapshot_under_another_policy_is_refused(self):
+        manifest = msgspec.structs.replace(_manifest(), policy_digest=b"other")
+        source = _Source(LoadConfig(), found=(manifest, _MemoryTransport()))
+        with (
+            _topology(),
+            mock.patch.object(snapshot_loader, "vote", _vote_failing_at()),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "another snapshot policy"):
+                _pre_load(source, _model_config())
 
     def test_an_unverified_load_is_raw_on_every_rank_and_never_publishes(self):
         source, transport = _Source(LoadConfig(), owner=True), _MemoryTransport()

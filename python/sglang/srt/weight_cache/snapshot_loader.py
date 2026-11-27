@@ -26,6 +26,7 @@ from torch import nn
 from torch.overrides import TorchFunctionMode
 
 from sglang.srt.configs.load_config import _DEFAULT_LOAD_GROUP, LoadFormat, LoadGroup
+from sglang.srt.environ import envs
 from sglang.srt.model_loader.loader import (
     BaseModelLoader,
     _get_quantization_config,
@@ -35,7 +36,7 @@ from sglang.srt.model_loader.loader import (
 )
 from sglang.srt.model_loader.utils import on_model_constructed, set_default_torch_dtype
 from sglang.srt.platforms import current_platform
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_exec, get_parallel
 from sglang.srt.weight_cache import load_diff, validator
 from sglang.srt.weight_cache.config import build_load_spec
 from sglang.srt.weight_cache.coordinator import Ballot, vote
@@ -84,12 +85,86 @@ class _PreflightDeviceGuard(TorchFunctionMode):
 _SNAPSHOT_QUANT_METHODS = frozenset({""})  # unquantized
 
 
-def snapshot_support(spec: LoadSpec) -> Optional[str]:
+class SnapshotSettings(msgspec.Struct, frozen=True, kw_only=True):
+    """Launch settings, beyond LoadSpec, that decide whether a load may use a
+    snapshot. The engine and the owner read them with snapshot_settings()."""
+
+    ple_offload_embedding: bool = False
+    elastic_ep: bool = False
+    enable_layernorm_sp: bool = False
+    enable_paged_experts: bool = False
+    kt_cpu_experts: bool = False
+    nvfp4_phase_layout: bool = False
+    fuse_swiglu_interleaved: bool = False
+
+
+def snapshot_settings() -> SnapshotSettings:
+    """The SnapshotSettings of the current launch, from the runtime context."""
+    moe = get_exec().moe
+    return SnapshotSettings(
+        ple_offload_embedding=bool(get_exec().offload.ple_offload_embedding),
+        elastic_ep=moe.elastic_ep_backend is not None,
+        enable_layernorm_sp=bool(get_parallel().enable_layernorm_sp),
+        enable_paged_experts=bool(moe.enable_paged_experts),
+        kt_cpu_experts=moe.kt_weight_path is not None,
+        nvfp4_phase_layout=envs.SGLANG_OPT_SM120_NVFP4_PHASE_LAYOUT.get(),
+        fuse_swiglu_interleaved=envs.SGLANG_OPT_FUSE_SWIGLU_INTERLEAVED.get(),
+    )
+
+
+# Settings under which no snapshot is used yet, with the reason.
+_RAW_ONLY_SETTINGS = (
+    ("ple_offload_embedding", "PLE offload keeps the PLE table in host memory"),
+    ("elastic_ep", "elastic EP moves experts between ranks"),
+    ("enable_layernorm_sp", "layernorm sequence parallelism is not covered"),
+    ("enable_paged_experts", "paged experts keep expert weights outside the model"),
+    ("kt_cpu_experts", "KTransformers keeps experts in host memory"),
+    ("nvfp4_phase_layout", "the SM120 NVFP4 phase layout is not covered"),
+    (
+        "fuse_swiglu_interleaved",
+        # Whether W13 rows get interleaved also depends on LoRA and the
+        # environment, which LoadSpec does not record.
+        "the MoE W13 interleave changes the layout under one LoadSpec",
+    ),
+)
+
+# Model classes (LoadSpec.model_class) a snapshot may carry, each added with its
+# support record: a model may write its weights during inference, or hold state
+# that a snapshot does not carry.
+_SNAPSHOT_MODEL_CLASSES: frozenset[str] = frozenset()
+
+# The policy of snapshot_support, published in every manifest: an owner and a
+# reader under different policies refuse each other. Bump the revision whenever
+# a rule changes its meaning, and list every rule.
+_SNAPSHOT_POLICY = (
+    "sglang-snapshot-policy",
+    1,
+    (
+        "quant-methods:" + ",".join(sorted(_SNAPSHOT_QUANT_METHODS)),
+        "model-classes:" + ",".join(sorted(_SNAPSHOT_MODEL_CLASSES)),
+        "no-draft",
+        "no-eplb",
+        *(f"no-{name}" for name, _ in _RAW_ONLY_SETTINGS),
+    ),
+)
+SNAPSHOT_POLICY_DIGEST = hashlib.sha256(
+    msgspec.msgpack.encode(_SNAPSHOT_POLICY)
+).digest()
+
+
+def snapshot_support(spec: LoadSpec, *, settings: SnapshotSettings) -> Optional[str]:
     """None if this load may use a snapshot, else why every rank loads raw."""
+    if spec.model_class not in _SNAPSHOT_MODEL_CLASSES:
+        return f"no snapshot support record for model class {spec.model_class!r}"
+    if spec.role == "draft":
+        return "a draft loads raw: LoadSpec records the target's MoE backends"
     if spec.quant_method not in _SNAPSHOT_QUANT_METHODS:
         return f"no snapshot parity record for quantization {spec.quant_method!r}"
     if spec.enable_eplb:
         return "EPLB rewrites expert weights in place"
+    for name, reason in _RAW_ONLY_SETTINGS:
+        if getattr(settings, name):
+            return reason
     return None
 
 
@@ -198,6 +273,7 @@ def pre_load_check(
     checkpoint_id: str,
     device_config: DeviceConfig,
     group: Optional[GroupCoordinator],
+    settings: Optional[SnapshotSettings] = None,
 ) -> Optional[SnapshotManifest]:
     """Look up and preflight a hit, then vote before fetching or loading raw.
 
@@ -205,7 +281,10 @@ def pre_load_check(
     loads raw. An owner publishes under the identity built here. ``group`` is
     every rank that loads this model, and only those (resolve_load_group), the
     same on every one of them: a vote cannot repair a group the ranks disagree
-    on. None is a load that each rank decides alone.
+    on. None is a load that each rank decides alone. A load that snapshot_support
+    refuses skips the lookup and loads raw, after the source's
+    _check_raw_fallback. ``settings`` defaults to snapshot_settings(), read here
+    so that an error reading them reaches the vote.
     """
     manifest, error = None, None
     agree = b""
@@ -216,7 +295,9 @@ def pre_load_check(
             device=device_config.device,
             draft_model_idx=loader.load_config.draft_model_idx,
         )
-        raw_only = snapshot_support(spec)
+        if settings is None:
+            settings = snapshot_settings()
+        raw_only = snapshot_support(spec, settings=settings)
         if raw_only is None:
             if isinstance(loader, SnapshotLoader):
                 manifest = loader.lookup(
@@ -228,17 +309,31 @@ def pre_load_check(
                 manifest = loader.lookup(spec=spec, device_config=device_config)
         else:
             loader.close()  # drop any earlier lookup: every rank loads raw
+            if isinstance(loader, SnapshotLoader):
+                loader._check_raw_fallback(spec=spec, device_config=device_config)
         if manifest is not None:
             if manifest.spec_digest != spec.digest():
                 raise ValueError(
                     f"Snapshot was published for LoadSpec {manifest.spec_digest}, "
                     f"expected {spec.digest()}"
                 )
+            if manifest.policy_digest != SNAPSHOT_POLICY_DIGEST:
+                raise ValueError("Snapshot was published under another snapshot policy")
             if isinstance(loader, SnapshotLoader):
                 loader._preflight(model_config=model_config, manifest=manifest)
         version = manifest.version if manifest is not None else None
+        # Ranks that differ in ballot revision, policy or decision (a refused
+        # rank next to an eligible miss would publish where its peer does not)
+        # all stop.
+        decision = "eligible" if raw_only is None else "raw_only"
         agree = msgspec.msgpack.encode(
-            (spec.digest(include_rank=False), version, _BALLOT_REVISION)
+            (
+                spec.digest(include_rank=False),
+                version,
+                _BALLOT_REVISION,
+                SNAPSHOT_POLICY_DIGEST,
+                decision,
+            )
         )
     except Exception as e:  # every rank must learn it before any rank moves on
         error = repr(e)
@@ -309,8 +404,18 @@ class SnapshotLoader(BaseModelLoader):
         rank stops; none loads raw). Return only the version selected by the
         shared commit marker under ``group_tag``. This is read-only and must
         finish within a bounded time. A source that asks another process
-        checks that process's protocol version before it accepts any handle.
+        checks that process's protocol version before it accepts any handle,
+        and no source returns a snapshot of another SNAPSHOT_POLICY_DIGEST to a
+        reader that cannot check it (a versioned handshake, or a namespace per
+        policy).
         """
+
+    def _check_raw_fallback(
+        self, *, spec: LoadSpec, device_config: DeviceConfig
+    ) -> None:
+        """Before a refused load goes raw: raise if this source already holds this
+        GPU's weights for the load, as an external daemon may; a second, raw copy
+        may not fit. A source that cannot hold them has nothing to check."""
 
     @abstractmethod
     def _stage(self, *, tag: str, manifest: SnapshotManifest) -> None:
@@ -477,7 +582,9 @@ class SnapshotLoader(BaseModelLoader):
                     )
                 group_tag = _group_tag(spec, shared=_shares_marker(group))
                 tag = spec.digest()
-                agree = msgspec.msgpack.encode((group_tag, _BALLOT_REVISION))
+                agree = msgspec.msgpack.encode(
+                    (group_tag, _BALLOT_REVISION, SNAPSHOT_POLICY_DIGEST)
+                )
                 payload = msgspec.msgpack.encode(
                     (
                         _BALLOT_REVISION,
@@ -530,6 +637,7 @@ class SnapshotLoader(BaseModelLoader):
                     spec_digest=tag,
                     storages=storages_meta,
                     load_diff=exported.load_diff,
+                    policy_digest=SNAPSHOT_POLICY_DIGEST,
                     attestation=exported.attestation,
                     source=source,
                 )
