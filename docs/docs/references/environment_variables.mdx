@@ -363,6 +363,7 @@ SGLang supports various environment variables that can be used to configure its 
 | `SGLANG_DISAGGREGATION_NIXL_BACKEND_PARAMS` | JSON parameters passed to the NIXL backend. | `{}` |
 | `SGLANG_DISAGGREGATION_ALL_CP_RANKS_TRANSFER` | Have all context-parallel ranks participate in KV transfer. | `false` |
 | `SGLANG_DISAGGREGATION_FORCE_QUERY_PREFILL_DP_RANK` | Force querying the prefill DP rank for routing. | `false` |
+| `SGLANG_DISAGG_DECODE_LATE_DP_PLACEMENT` | PD decode with DP attention: choose each request's DP rank when its prefill signals readiness instead of at admission. The rank that registered the request hands it back to the DP controller, which places it on the rank with the fewest running plus placed-not-yet-running requests; a router's `routed_dp_rank` only picks the registering rank. Needs `--disaggregation-decode-allocation-policy just_in_time` or `prefill_complete`, the mooncake transfer backend, decode pipeline parallel size 1 and `--load-balance-method total_requests` or `total_tokens`; otherwise rank 0 logs it as inactive. Rank 0 logs the engagement. | `false` |
 
 ## Mooncake KV Store & Transfer
 
