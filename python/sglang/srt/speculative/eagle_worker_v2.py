@@ -1736,11 +1736,12 @@ class EAGLEWorkerV2(BaseSpecWorker):
         local_tokens_empty = (
             batch.input_ids is not None and batch.input_ids.numel() == 0
         ) or (batch.seq_lens is not None and batch.seq_lens.numel() == 0)
-        if local_tokens_empty:
-            # With attention DP, a rank can be scheduled with zero local tokens
-            # while other ranks still have work. The prefill/draft path assumes
-            # at least one token (reshape(-1, hidden) and zero-row kernel grids),
-            # so return an empty result instead of entering it.
+        if local_tokens_empty and not batch.forward_mode.is_idle():
+            # With attention DP, a non-IDLE rank can be scheduled with zero local
+            # tokens while other ranks still have work. The prefill/draft path
+            # assumes at least one token (reshape(-1, hidden) and zero-row kernel
+            # grids), so return an empty result instead of entering it. IDLE
+            # batches stay on the decode path so they still join MLP sync.
             new_seq_lens = batch.seq_lens
             capture_mode = (
                 CaptureHiddenMode.NULL
