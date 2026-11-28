@@ -10,19 +10,31 @@ tag: NEW
 
 <Accordion title="Install SGLang">
 
+For B300, GB300, and H200, pull the Beam image.
+
 ```bash Command
 docker pull lmsysorg/sglang:beam
 ```
 
-For host setup, see [Install SGLang with Docker](/docs/get-started/install#method-3-using-docker). The command panel below has a **Python / Docker** toggle, with Python selected by default. The Python output is the bare `sglang serve` command: run it inside a container started from this image. The Docker output wraps the same command in `docker run`.
+For RTX PRO 6000, build the local image used by the command panel. Run this from an SGLang checkout containing SM120 Beam support and [the unified-memory fix for 512K context](https://github.com/sgl-project/sglang/pull/52904).
+
+```bash
+docker build -t sglang:beam-sm120 -f - . <<'EOF'
+FROM lmsysorg/sglang@sha256:2207e32ab09acb8ee120abd9a6ef0dba17c1570d19117f306b08b9e3faf42cc6
+COPY python/sglang /opt/beam-source/sglang
+ENV PYTHONPATH=/opt/beam-source
+EOF
+```
+
+For host setup, see [Install SGLang with Docker](/docs/get-started/install#method-3-using-docker). The command panel below has a **Python / Docker** toggle, with Python selected by default. The Python output is the bare `sglang serve` command: run it inside a container started from the image for your hardware. The Docker output wraps the same command in `docker run`.
 
 </Accordion>
 
 Select your hardware, strategy, and quantization to generate the launch command.
 
 - **Low-Latency** uses TP with the [DFlash2 drafter](https://huggingface.co/reflection/Beam-1.0-501B-A23B-DFlash2) at block size 8.
-- **High-Throughput** disables DFlash2. H200 BF16 uses TP8 with an automatic static memory fraction; the other recipes use TP + DPA. B300 and GB300 NVFP4 also enable EP and FlashInfer MegaMoE.
-- **RTX PRO 6000** serves NVFP4 only, with TP4 and DFlash2 in both strategies; High-Throughput raises the running-request limit to 64. The recipe enables FlashInfer's PCIe-IPC all-reduce, since these GPUs have no NVLink. It stores the KV cache in FP8 with FlashInfer prefill, because TRT-LLM prefill on these GPUs does not read an FP8 KV cache.
+- **High-Throughput** targets aggregate throughput with concurrent requests. The command panel shows the parallelism and speculative decoding settings for your selection.
+- **RTX PRO 6000** serves NVFP4 only, with TP4 and DFlash2 in both strategies; High-Throughput allows 128 running requests. The recipe enables FlashInfer's PCIe-IPC all-reduce, since these GPUs have no NVLink. It stores the KV cache in FP8 with FlashInfer prefill, because TRT-LLM prefill on these GPUs does not read an FP8 KV cache.
 
 import { Deployment } from "/src/snippets/_deployment.jsx";
 import { config } from "/src/snippets/configs/reflection/beam-1.0.jsx";
@@ -32,7 +44,22 @@ import { benchmarks } from "/src/snippets/configs/reflection/beam-1.0-benchmarks
 
 Each GSM8K score covers all 1,319 test problems; the benchmark notes identify the evaluation harness.
 
-NVFP4 requires Blackwell: B300, GB300, or RTX PRO 6000. On four RTX PRO 6000 GPUs, the FP8 KV cache and unified memory let one request use the full 512K-token context. **GB300 BF16 uses two four-GPU nodes**: set the head-node address and node rank in **Env**, then run the command on both nodes with rank 0 on the head and rank 1 on the peer.
+NVFP4 requires Blackwell: B300, GB300, or RTX PRO 6000. On four RTX PRO 6000 GPUs, the TP4 + DFlash2 configuration served a 508K-token prompt with a 512K-token context limit using FP8 KV and unified memory. **GB300 BF16 uses two four-GPU nodes**: set the head-node address and node rank in **Env**, then run the command on both nodes with rank 0 on the head and rank 1 on the peer.
+
+### Choosing a layout at high concurrency
+
+Compare DFlash2 with attention data parallelism and expert parallelism at the concurrency and generation length your service sees. With four RTX PRO 6000 GPUs and 128 concurrent requests, attention DP4 + EP4 gave the highest throughput for 256-token outputs. TP4 with DFlash2 gave the highest throughput for 1,024-token outputs.
+
+| Concurrent requests | Output tokens per request | TP4 | TP4 + DFlash2 | TP4 + attention DP4 + EP4 |
+| ---: | ---: | ---: | ---: | ---: |
+| 32 | 256 | 752 | **866** | 681 |
+| 64 | 256 | 1,003 | **1,106** | 1,020 |
+| 128 | 256 | 1,282 | 1,363 | **1,516** |
+| 128 | 1,024 | 1,846 | **2,001** | 1,793 |
+
+Each value is median aggregate **output tokens/s** on four GPUs. Within each repetition, all layouts served the same 256 prompts sampled from the 893 non-placeholder records in [SPEED-Bench `throughput_1k`](https://huggingface.co/datasets/nvidia/SPEED-Bench), with greedy decoding, fixed output length, and the prefix cache flushed. The 256-token runs used five repetitions per configuration and the 1,024-token runs used two. All three layouts used FP8 KV, PCIe-IPC, and a 128-request limit.
+
+To use the shorter-output layout on RTX PRO 6000, start with the High-Throughput command. Remove its DFlash2 flags, add `--attn-dp-size 4 --enable-dp-lm-head --ep-size 4 --quantization modelopt_fp4`, and use `--mem-fraction-static 0.92`. Each attention-DP rank has its own KV budget. This layout served a single 262,136-token prompt plus eight output tokens at that memory fraction.
 
 ## TPU Support
 

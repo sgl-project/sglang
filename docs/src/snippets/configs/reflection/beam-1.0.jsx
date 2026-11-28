@@ -1,8 +1,8 @@
 export const config = {
   modelName: "Beam 1.0",
-  supportedHardware: ["b300", "gb300", "h200", "rtx-pro-6000"],
+  supportedHardware: ["b300", "gb300", "h200", "rtxpro6000"],
   hardware: [
-    { id: "rtx-pro-6000", label: "RTX PRO 6000", vram: "96GB", vendor: "blackwell" },
+    { id: "rtxpro6000", label: "RTX PRO 6000", vram: "96GB", vendor: "blackwell" },
   ],
   groupHardware: false,
   showPlaygroundLink: false,
@@ -27,12 +27,12 @@ export const config = {
         },
         {
           id: "fp8", label: "FP8",
-          disabled: (sel) => sel.hw === "rtx-pro-6000",
+          disabled: (sel) => sel.hw === "rtxpro6000",
           disableReason: "FP8 weights do not fit in four 96 GB GPUs; use NVFP4 on RTX PRO 6000.",
         },
         {
           id: "bf16", label: "BF16",
-          disabled: (sel) => sel.hw === "rtx-pro-6000",
+          disabled: (sel) => sel.hw === "rtxpro6000",
           disableReason: "BF16 weights do not fit in four 96 GB GPUs; use NVFP4 on RTX PRO 6000.",
         },
       ],
@@ -56,7 +56,7 @@ export const config = {
     b300: "lmsysorg/sglang:beam",
     gb300: "lmsysorg/sglang:beam",
     h200: "lmsysorg/sglang:beam",
-    "rtx-pro-6000": "lmsysorg/sglang:beam",
+    "rtxpro6000": "sglang:beam-sm120",
   },
   github: {
     cookbookModel: "reflection/Beam-1.0-501B-A23B",
@@ -517,7 +517,7 @@ export const config = {
     },
     {
       "match": {
-        "hw": "rtx-pro-6000",
+        "hw": "rtxpro6000",
         "strategy": "low-latency",
         "quant": "nvfp4"
       },
@@ -549,7 +549,7 @@ export const config = {
     },
     {
       "match": {
-        "hw": "rtx-pro-6000",
+        "hw": "rtxpro6000",
         "strategy": "high-throughput",
         "quant": "nvfp4"
       },
@@ -567,10 +567,10 @@ export const config = {
         "--kv-cache-dtype fp8_e4m3",
         "--page-size 64",
         "--context-length 524288",
-        "--mem-fraction-static 0.83",
+        "--mem-fraction-static 0.80",
         "--enable-unified-memory",
-        "--max-running-requests 64",
-        "--cuda-graph-max-bs-decode 64",
+        "--max-running-requests 128",
+        "--cuda-graph-max-bs-decode 128",
         "--speculative-algorithm DFLASH",
         "--speculative-draft-model-path reflection/Beam-1.0-501B-A23B-DFlash2",
         "--speculative-dflash-block-size 8",
