@@ -1,0 +1,99 @@
+---
+title: "Add an out-of-tree speculative algorithm"
+description: "Register a speculative decoding algorithm from a plugin package and use the scheduler and verify hooks it can override."
+---
+
+A speculative algorithm plugin adds a new `--speculative-algorithm` value without changing SGLang. The plugin registers the algorithm by name, returns its worker class, and overrides the hooks below. Every hook defaults to the builtin behavior, so builtin algorithms behave the same whether or not a plugin is installed.
+
+## Register the algorithm
+
+Register the algorithm from a general plugin entry point (group `sglang.srt.plugins`, see [Plugin Type 2: General Plugin](/docs/hardware-platforms/plugin#plugin-type-2-general-plugin)). `load_plugins()` runs it in every SGLang process before server arguments are resolved.
+
+```python
+from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+from sglang.srt.speculative.spec_registry import CustomSpecAlgo
+
+class MySpecAlgo(CustomSpecAlgo):
+    """Override algorithm-level hooks here."""
+
+def register():
+    @SpeculativeAlgorithm.register("MY_SPEC", spec_class=MySpecAlgo)
+    def _factory(server_args):
+        from my_package.worker import MySpecWorker  # a BaseSpecWorker subclass
+
+        return MySpecWorker
+```
+
+Start the server with `--speculative-algorithm MY_SPEC`.
+
+The worker class subclasses `BaseSpecWorker`. Its scheduler-facing methods (`forward_batch_generation`, `note_request_finished`, `on_verify_complete_cpu`, `activate_step_by_batch`) are the worker side of the contract.
+
+An algorithm that keeps EAGLE's draft model, draft KV pool and prefill can subclass `EAGLEWorkerV2` instead. Override `create_draft_worker(self, server_args, gpu_id, nccl_port, target_worker)` to return an `EagleDraftWorker` subclass; `EAGLEWorkerV2.__init__` calls it on the last pipeline stage only. On the draft worker, `init_attention_backend()` creates the draft attention backends and `_capture_cuda_graphs()` captures the draft graphs; both run inside the draft's TP and MoE contexts.
+
+## Join the EAGLE family
+
+The `is_*()` predicates of `CustomSpecAlgo` all default to `False`. An algorithm that answers `is_eagle()` with `True` takes the EAGLE branches of the scheduler and the model runner, and two defaults follow it the way they do for the builtins:
+
+| Default | Follows | Effect |
+|---|---|---|
+| `need_topk()` | `is_eagle() or is_standalone()` | The decode relay carries the draft top-k (`topk_p`, `topk_index`). |
+| `carries_draft_hidden_states()` | `is_eagle()` | The disaggregated prefill-to-decode transfer carries the draft hidden states. |
+| `uses_aux_hidden_states()` | `is_eagle3()` | The target captures the hidden states of the layers the draft's `eagle_config` names and feeds their concatenation to the draft. Override it to return `True` to get only this part of EAGLE-3, without the other `is_eagle3()` branches (token map, LM-head sharing). |
+
+## Algorithm hooks
+
+Override these on the `CustomSpecAlgo` subclass passed as `spec_class`. Builtin algorithms implement the same methods, so the scheduler calls them without type checks.
+
+| Hook | Default | Called |
+|---|---|---|
+| `supports_mm_inputs(self) -> bool` | `True` | By the default `validate_request`, and by the server warmup, which sends a text-only request to a vision model when this is `False`. |
+| `validate_request(self, req, *, has_mm_inputs: bool, enable_overlap: bool) -> Optional[str]` | Rejects multimodal requests when `supports_mm_inputs()` is `False`; otherwise `None` | Once per request on admission. A returned message aborts the request with it. `has_mm_inputs` reports images, audio or video, which `req` does not hold yet. Call `super().validate_request(...)` from an override to keep the multimodal check. |
+| `req_to_token_extra_len(self, page_size: int) -> int` | `0` | When the `req_to_token` pool is sized at startup. The row of each request gets at least this many slots past the context length, so an algorithm that writes draft or verify slots further past `seq_len` than a decode allocation runs ahead cannot spill into the next request's row. It can only raise the default headroom. |
+
+## Verify hooks
+
+These let an algorithm change how the target model runs its verify forward. All default to the builtin behavior.
+
+On the `CustomSpecAlgo` subclass:
+
+| Hook | Default | Called |
+|---|---|---|
+| `create_decode_graph_variants(self, info: DecodeGraphRunnerInfo) -> Optional[DecodeGraphVariants]` | `None`: one graph per batch size at the static width | Once per decode / target-verify CUDA-graph runner, target and draft alike, before it captures. `info` says whether the runner is a draft runner, its capture mode, the widest verify its buffers fit and its device. A `DecodeGraphVariants` (`model_executor/runner/decode_graph_variants.py`) gives the graphs an extra axis, for example one target-verify graph per verify width: `capture_variants(bs)` lists the variants captured at each batch size, `replay_variant(forward_batch)` picks the graph of a step (asked once per step; `None` runs eagerly). A variant may name its own forward mode: a `DECODE` variant captures a plain one-token decode on a speculative runner, so a batch the algorithm does not speculate on still replays a graph. |
+| `create_linear_attn_verify_extension(self, state: LinearAttnStateLayout) -> Optional[LinearAttnVerifyExtension]` | `None`: the backend's kernels | Once per GDN linear-attention backend of a speculative target. A `LinearAttnVerifyExtension` (`layers/attention/linear/verify_extension.py`) replaces the target-verify conv1d (`conv_update`) and the gated delta recurrence (`recurrent_update`) of the verifies it gets a `LinearAttnVerifyLayout` for in `begin_forward(layout, in_graph=...)`: a target verify with tree links, for example a verify over a tree-shaped draft. `reads_strided_inputs()` lets it take views of the input projection instead of split copies. Where `state.can_commit_state` allows it, `commit_state(...)` lets it commit the accepted recurrent state from its own per-step records instead of the backend's snapshots. |
+
+Graph variants need an attention backend whose replay plans every forward from that forward's own shape. A backend declares it with `supports_decode_graph_variants`; the Triton backend, the AITER backend's MHA verify and the GDN backend do. With another backend the runner refuses the variants at startup instead of replaying a graph on another width's metadata. Variants are also refused under compact ragged verify and pipeline parallelism.
+
+On the verify input (a `SpecInput` subclass, for example of `EagleVerifyInput`):
+
+| Hook | Default | Effect |
+|---|---|---|
+| `greedy_tokens_only: bool` | `False` | `True`: the forward needs only each verify row's greedy token. The logits processor then returns `LogitsProcessorOutput.next_token_ids` (the argmax, taken on the vocab-parallel LM-head output without gathering the logits) and `next_token_logits=None`. Where it cannot (DP attention, an attention-TP group, the LM-head all-to-all, logit soft-capping, an added vocabulary) it returns the logits as usual, so read `next_token_ids` first and fall back to the logits. Set it only on an all-greedy batch that needs nothing applied to, or read from, the logits: SGLang's accept code raises `ValueError` when it gets greedy ids for a batch with sampling, logprobs, a grammar, penalties, a logit bias, a watermark or a custom logit processor. A CUDA graph captured with such an input replays it. |
+| `flashinfer_verify_variant(self, bs, num_tokens, *, q_dtype, kv_dtype, head_dim) -> Optional[FlashInferVerifyVariant]` | `None`: the builtin custom-mask attention | Declares a custom FlashInfer attention variant (`FlashInferVerifyVariant(jit_args, mask_buf)`) for the target-verify wrappers of a captured graph. The FlashInfer backend does not capture graph variants yet, so it does not ask for one. |
+
+In a worker that verifies through `run_eagle_verify` (`speculative/eagle_worker_common.py`), for example an `EAGLEWorkerV2` subclass:
+
+| Hook | Default | Called |
+|---|---|---|
+| `run_eagle_verify(..., accept_step: Optional[VerifyAcceptStep])` | `None`: SGLang's sampling and acceptance | Once per verified batch, on the forward stream, right after the target verify forward, as `accept_step(VerifyAcceptInput)`: the verify input, the forward's `next_token_ids` or `next_token_logits` and `hidden_states`, and the batch's `seq_lens`, `req_pool_indices` and `out_cache_loc`. It replaces the acceptance of that batch (the tree walk, the KV move of the accepted path and the move of its hidden-state rows) and returns a `VerifyAcceptResult(next_token_ids, accept_lens, accept_index, new_seq_lens, bonus_tokens, hidden_states)` in the default code's layout. SGLang then commits the linear-attention states of the accepted path and builds the result. Pass it only for the batches the step handles: `run_eagle_verify` raises `ValueError` for a batch that needs grammar, logprobs, non-greedy sampling, penalties, a logit bias, a watermark, a custom logit processor or hierarchical sparse attention. |
+
+## Algorithm configuration
+
+Pass algorithm-specific settings with `--speculative-algorithm-config`. SGLang does not parse the value; your algorithm defines the format, for example a JSON string or a path to a JSON file. SGLang rejects the flag when the selected algorithm is a builtin or none is selected.
+
+Read it during argument resolution from `handle_server_args` or `validate_server_args`, and at runtime from the speculative config:
+
+```python
+import json
+
+from sglang.srt.arg_groups.model_override_base import resolving_view
+from sglang.srt.runtime_context import get_spec
+
+class MySpecAlgo(CustomSpecAlgo):
+    def handle_server_args(self, server_args):
+        raw = resolving_view(server_args).speculative_algorithm_config
+        config = json.loads(raw) if raw else {}
+        ...
+
+# In the worker, after startup:
+raw = get_spec().speculative_algorithm_config
+```
