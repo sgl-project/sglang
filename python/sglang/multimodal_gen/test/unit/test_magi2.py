@@ -1552,5 +1552,54 @@ class TestArchMatchesCheckpoint(unittest.TestCase):
             )
 
 
+class TestStageInvariants(unittest.TestCase):
+    """fps, audio alignment and RoPE constants are written for the preview's
+    strides; other strides must fail at startup instead of decoding wrong."""
+
+    def test_shipped_configs_hold(self):
+        Magi2PipelineConfig().check_stage_invariants()
+
+    def test_changed_strides_are_named(self):
+        cases = {
+            "preview temporal stride": (
+                lambda c: setattr(c.dit_config.arch_config, "vae_stride", (4, 16, 16)),
+                ["MAGI2_PREVIEW_FPS", "AUDIO_TIME_COMPRESSION"],
+            ),
+            "VAE spatial compression": (
+                lambda c: setattr(c.vae_config.arch_config, "scale_factor_spatial", 8),
+                ["spatial vae_stride"],
+            ),
+            "rotary span": (
+                lambda c: setattr(c.refiner_dit_config.arch_config, "rotary_dim", 64),
+                ["rotary_dim"],
+            ),
+        }
+        for name, (change, expected) in cases.items():
+            with self.subTest(change=name):
+                config = Magi2PipelineConfig()
+                change(config)
+                with self.assertRaises(ValueError) as caught:
+                    config.check_stage_invariants()
+                for text in expected:
+                    self.assertIn(text, str(caught.exception))
+
+
+class TestKernelEntryGuards(unittest.TestCase):
+    """Shapes the fused kernels cannot cover fall back or raise before launch."""
+
+    def test_router_falls_back_for_unsupported_head_dim_or_expert_count(self):
+        from sglang.kernels.ops.diffusion.routing.magi2_route_triton import (
+            magi2_route_tokens,
+        )
+
+        for dim, experts in ((32, 16), (64, 24)):
+            with self.subTest(dim=dim, experts=experts):
+                tokens = torch.zeros(4, 2, dim, dtype=torch.bfloat16)
+                gate3 = torch.zeros(3, 2 * experts, dim, dtype=torch.bfloat16)
+                self.assertIsNone(
+                    magi2_route_tokens(tokens, gate3, None, 2, 1.0, True, 1e-12)
+                )
+
+
 if __name__ == "__main__":
     unittest.main()
