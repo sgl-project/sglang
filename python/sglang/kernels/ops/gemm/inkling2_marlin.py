@@ -42,7 +42,9 @@ from sglang.srt.layers.quantization.marlin_utils_fp8 import (
 from sglang.srt.layers.quantization.utils import get_scalar_types
 
 _, _scalar_types = get_scalar_types()
-ROUTE_BLOCKS = 256
+# Expert blocks per _marlin_route program; at 256 the kernel spills registers,
+# measured 207 us per call on A100 vs 3.3 us at 16.
+ROUTE_BLOCKS = 16
 GEMV_MAX_EXPERTS = 128
 # kTileK in marlin_gemv.cuh.
 GEMV_TILE_K = 16
