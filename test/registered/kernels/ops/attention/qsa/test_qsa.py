@@ -305,6 +305,40 @@ def test_qsa_sm121_direct_call_validates_inputs():
 
 
 @pytest.mark.parametrize(
+    ("capability", "shared_mem", "hip", "expected"),
+    [
+        ((8, 9), 101376, False, True),
+        ((8, 6), 101376, False, True),
+        ((8, 0), 167936, False, False),
+        ((9, 0), 232448, False, False),
+        ((12, 1), 101376, False, False),
+        ((9, 4), 65536, True, True),
+    ],
+    ids=["sm89-l20", "sm86", "sm80-a100", "sm90-hopper", "sm121-gb10", "hip"],
+)
+def test_qsa_triton_packed_decode_arch_and_smem_gate(
+    monkeypatch, capability, shared_mem, hip, expected
+):
+    gate = qsa_backend_module._has_insufficient_smem_for_fa4_sm80
+    gate.cache_clear()
+    monkeypatch.setattr(qsa_backend_module, "is_hip", lambda: hip)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _idx=None: capability)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda _idx=None: SimpleNamespace(shared_memory_per_block_optin=shared_mem),
+    )
+
+    try:
+        assert (
+            qsa_backend_module._use_triton_packed_decode(torch.device("cuda", 0))
+            is expected
+        )
+    finally:
+        gate.cache_clear()
+
+
+@pytest.mark.parametrize(
     "num_q_heads,num_kv_heads",
     [(24, 2), (12, 1), (6, 1), (3, 1)],
     ids=["tp1", "tp2", "tp4", "tp8"],
