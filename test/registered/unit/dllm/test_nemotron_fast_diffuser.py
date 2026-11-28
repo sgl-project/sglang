@@ -352,23 +352,395 @@ class TestNemotronFastDiffuser(CustomTestCase):
             self.assertEqual(error is not None, hidden_states)
 
     def test_mask_predictions_still_resolve_the_block(self):
+        for mask_id, seed_id, best_id, mask_logit, best_logit in (
+            (3, 0, 1, 5.0, 1.0),
+            (0, 1, 3, 120.0, 2.0),
+            (2, 0, 3, 120.0, 2.0),
+            (2, 0, 1, 120.0, 2.0),
+            (4, 0, 3, 120.0, 2.0),
+        ):
+            with self.subTest(mask_id=mask_id, best_id=best_id):
+                algorithm = NemotronFastDiffuser(
+                    DllmConfig(
+                        algorithm="NemotronFastDiffuser",
+                        algorithm_config={},
+                        block_size=4,
+                        mask_id=mask_id,
+                        max_running_requests=1,
+                        first_done_first_out_mode=True,
+                        requires_separate_context_encoding=True,
+                    )
+                )
+                batch = SimpleNamespace(
+                    input_ids=torch.tensor([seed_id, mask_id, mask_id, mask_id])
+                )
+                row = torch.zeros(5)
+                row[best_id] = best_logit
+                row[mask_id] = mask_logit
+                logits = row.unsqueeze(0).repeat(4, 1)
+                for _ in range(3):
+                    done = algorithm.step(batch, logits, [{}])
+                self.assertEqual(done, [True])
+                self.assertEqual(
+                    batch.input_ids.tolist(), [seed_id, best_id, best_id, best_id]
+                )
+
         algorithm = NemotronFastDiffuser(
             DllmConfig(
                 algorithm="NemotronFastDiffuser",
                 algorithm_config={},
-                block_size=4,
-                mask_id=3,
+                block_size=3,
+                mask_id=0,
                 max_running_requests=1,
                 first_done_first_out_mode=True,
                 requires_separate_context_encoding=True,
             )
         )
-        batch = SimpleNamespace(input_ids=torch.tensor([0, 3, 3, 3]))
-        logits = torch.tensor([[0.0, 1.0, 0.0, 5.0]]).repeat(4, 1)
-        for _ in range(3):
-            done = algorithm.step(batch, logits, [{}])
-        self.assertEqual(done, [True])
-        self.assertEqual(batch.input_ids.tolist(), [0, 1, 1, 1])
+        near_tie_logits = torch.full((3, 5), -100.0, dtype=torch.float32)
+        near_tie_logits[:, 1] = 0.0
+        near_tie_logits[:, 2] = 2**-25
+        batch = SimpleNamespace(input_ids=torch.tensor([4, 0, 4]))
+        algorithm.step(batch, near_tie_logits, [{}])
+        self.assertEqual(batch.input_ids[1].item(), 2)
+
+        batch = SimpleNamespace(input_ids=torch.tensor([2, 0, 0]))
+        token_order = torch.tensor(
+            [[0.0, 0.0, 10.0], [120.0, 0.0, 2**-20], [120.0, 0.0, 0.0]],
+            dtype=torch.float32,
+        )
+        done = algorithm.step(batch, token_order, [{}])
+        self.assertEqual(done, [False])
+        self.assertEqual(batch.input_ids.tolist(), [2, 2, 0])
+
+        batch = SimpleNamespace(input_ids=torch.tensor([2, 0, 0]))
+        pos_order = torch.tensor(
+            [[0.0, 0.0, 10.0], [120.0, 0.0, -50.0], [120.0, -50.0, 2**-20]],
+            dtype=torch.float32,
+        )
+        done = algorithm.step(batch, pos_order, [{}])
+        self.assertEqual(done, [False])
+        self.assertEqual(batch.input_ids.tolist(), [2, 0, 2])
+
+        for threshold, logits, mask_id, seed_id, expected_ids, expected_done in (
+            (
+                0.0,
+                torch.tensor(
+                    [[10.0, 0.0, 0.0], [0.0, -200.0, 116.0], [0.0, -200.0, 140.0]],
+                    dtype=torch.float32,
+                ),
+                2,
+                1,
+                [1, 0, 0],
+                [True],
+            ),
+            (
+                1e-50,
+                torch.tensor(
+                    [[10.0, 0.0, 0.0], [0.0, -200.0, 116.0], [0.0, -200.0, 140.0]],
+                    dtype=torch.float32,
+                ),
+                2,
+                1,
+                [1, 0, 2],
+                [False],
+            ),
+            (
+                5e-324,
+                torch.tensor(
+                    [[10.0, 0.0, 0.0], [0.0, -200.0, 744.5], [0.0, -200.0, 745.0]],
+                    dtype=torch.float32,
+                ),
+                2,
+                1,
+                [1, 0, 2],
+                [False],
+            ),
+            (
+                0.9,
+                torch.tensor(
+                    [
+                        [25.0, 0.0, -64.0],
+                        [25.0, 0.0, -64.0],
+                        [2.1972246170043945, 0.0, -64.0],
+                    ],
+                    dtype=torch.float32,
+                ),
+                1,
+                2,
+                [2, 0, 0],
+                [True],
+            ),
+            (
+                0.49999999999999994,
+                torch.tensor([[0.0, 0.0, -64.0]], dtype=torch.float32).repeat(3, 1),
+                1,
+                2,
+                [2, 0, 0],
+                [True],
+            ),
+            (
+                0.1,
+                torch.tensor([[0.0] * 10 + [-1000.0]], dtype=torch.float32).repeat(
+                    3, 1
+                ),
+                10,
+                1,
+                [1, 0, 0],
+                [True],
+            ),
+            (
+                1.0,
+                torch.tensor(
+                    [[-100.0, 100.0, -100.0, -100.0]], dtype=torch.float32
+                ).repeat(3, 1),
+                0,
+                2,
+                [2, 1, 1],
+                [True],
+            ),
+            (
+                float.fromhex("0x1.2215f10b80f1bp-17"),
+                torch.full((3, 131072), -0.125, dtype=torch.float32).index_fill(
+                    1, torch.tensor([17]), 0.0
+                ),
+                100,
+                1,
+                [1, 17, 17],
+                [True],
+            ),
+            (
+                float.fromhex("0x1.2215f10b80f1cp-17"),
+                torch.full((3, 131072), -0.125, dtype=torch.float32).index_fill(
+                    1, torch.tensor([17]), 0.0
+                ),
+                100,
+                1,
+                [1, 17, 100],
+                [False],
+            ),
+            (
+                float.fromhex("0x1.1257f03441b1ep-1"),
+                torch.stack(
+                    [
+                        torch.full((128,), -128.0, dtype=torch.float32).index_fill(
+                            0, torch.tensor([17]), 0.0
+                        ),
+                        torch.full((128,), -128.0, dtype=torch.float32)
+                        .index_fill(0, torch.tensor([17]), 0.0)
+                        .index_fill(0, torch.tensor([100]), -0.1435546875),
+                        torch.full((128,), -128.0, dtype=torch.float32).index_fill(
+                            0, torch.tensor([18]), 0.0
+                        ),
+                    ]
+                ),
+                100,
+                1,
+                [1, 17, 18],
+                [True],
+            ),
+            (
+                0.9,
+                torch.stack(
+                    [
+                        torch.full((128,), -128.0, dtype=torch.float32).index_fill(
+                            0, torch.tensor([17]), 0.0
+                        ),
+                        torch.full((128,), -128.0, dtype=torch.float32)
+                        .index_fill(0, torch.tensor([17]), 0.0)
+                        .index_fill(0, torch.tensor([100]), -0.1435546875)
+                        .index_fill(0, torch.tensor([19]), -36.25),
+                        torch.full((128,), -128.0, dtype=torch.float32)
+                        .index_fill(0, torch.tensor([18]), 0.0)
+                        .index_fill(0, torch.tensor([100]), -0.1435546875),
+                    ]
+                ),
+                100,
+                1,
+                [1, 100, 18],
+                [False],
+            ),
+            (
+                0.0,
+                torch.full((3, 4), -torch.inf, dtype=torch.float32).index_fill(
+                    1, torch.tensor([0]), 0.0
+                ),
+                0,
+                2,
+                [2, 1, 1],
+                [True],
+            ),
+            (
+                0.9,
+                torch.full((3, 4), -torch.inf, dtype=torch.float32).index_fill(
+                    1, torch.tensor([0]), 0.0
+                ),
+                0,
+                2,
+                [2, 1, 0],
+                [False],
+            ),
+            (
+                float.fromhex("0x0.33802fd28b3c2p-1022"),
+                torch.full((3, 128), -100.0, dtype=torch.float32)
+                .index_fill(1, torch.tensor([17]), 0.0)
+                .index_fill(1, torch.tensor([100]), 710.0),
+                100,
+                1,
+                [1, 17, 17],
+                [True],
+            ),
+            (
+                float.fromhex("0x0.33802fd28b3c4p-1022"),
+                torch.full((3, 128), -100.0, dtype=torch.float32)
+                .index_fill(1, torch.tensor([17]), 0.0)
+                .index_fill(1, torch.tensor([100]), 710.0),
+                100,
+                1,
+                [1, 17, 100],
+                [False],
+            ),
+        ):
+            with self.subTest(threshold=threshold):
+                thr_algo = NemotronFastDiffuser(
+                    DllmConfig(
+                        algorithm="NemotronFastDiffuser",
+                        algorithm_config={"threshold": threshold},
+                        block_size=3,
+                        mask_id=mask_id,
+                        max_running_requests=1,
+                        first_done_first_out_mode=True,
+                        requires_separate_context_encoding=True,
+                    )
+                )
+                batch = SimpleNamespace(
+                    input_ids=torch.tensor([seed_id, mask_id, mask_id])
+                )
+                done = thr_algo.step(batch, logits, [{}])
+                self.assertEqual(done, expected_done)
+                self.assertEqual(batch.input_ids.tolist(), expected_ids)
+
+        nf_algo = NemotronFastDiffuser(
+            DllmConfig(
+                algorithm="NemotronFastDiffuser",
+                algorithm_config={"threshold": 0.9},
+                block_size=4,
+                mask_id=0,
+                max_running_requests=1,
+                first_done_first_out_mode=True,
+                requires_separate_context_encoding=True,
+            )
+        )
+        for bad_tok, bad_val, first_expected in (
+            (3, float("nan"), 3),
+            (0, float("nan"), 1),
+            (4, float("inf"), 4),
+        ):
+            for bad_first in (False, True):
+                with self.subTest(
+                    bad_tok=bad_tok, bad_val=bad_val, bad_first=bad_first
+                ):
+                    nf_logits = torch.full((4, 16), -10.0, dtype=torch.float32)
+                    nf_logits[0, 8] = 10.0
+                    weak_idx, bad_idx, strong_idx = (
+                        (2, 1, 3) if bad_first else (1, 2, 3)
+                    )
+                    nf_logits[weak_idx, 2] = -2.0
+                    nf_logits[weak_idx, 6] = -2.0
+                    nf_logits[weak_idx, 7] = -2.0
+                    nf_logits[bad_idx, bad_tok] = bad_val
+                    nf_logits[strong_idx, 5] = 0.0
+                    nf_logits[strong_idx, 6] = -1.0
+                    batch = SimpleNamespace(input_ids=torch.tensor([8, 0, 0, 0]))
+                    done = nf_algo.step(batch, nf_logits, [{}])
+                    self.assertEqual(done, [False])
+                    self.assertEqual(
+                        batch.input_ids.tolist(),
+                        [8, first_expected, 0, 0] if bad_first else [8, 0, 0, 5],
+                    )
+
+        perm_vocab = 8192
+        perm_half = (perm_vocab - 2) // 2
+        row_contig = torch.empty(perm_vocab, dtype=torch.float32)
+        row_contig[0], row_contig[1] = 0.0, -0.5
+        row_contig[2 : 2 + perm_half] = -24.0
+        row_contig[2 + perm_half :] = -32.0
+        row_inter = torch.empty(perm_vocab, dtype=torch.float32)
+        row_inter[0], row_inter[1] = 0.0, -0.5
+        row_inter[2::2] = -24.0
+        row_inter[3::2] = -32.0
+        row_clear = torch.full((perm_vocab,), -64.0, dtype=torch.float32)
+        row_clear[1] = 20.0
+        saved_threads = torch.get_num_threads()
+        try:
+            for num_threads in (1, 4):
+                torch.set_num_threads(num_threads)
+                for perm_thr, perm_logits, init_ids, exp_ids in (
+                    (
+                        float.fromhex("0x1.829a02f53e890p-2"),
+                        torch.stack([row_clear, row_contig, row_inter, row_clear]),
+                        [1, 0, 0, 0],
+                        [1, 0, 0, 1],
+                    ),
+                    (
+                        0.9,
+                        torch.stack([row_clear, row_contig, row_inter, row_clear]),
+                        [1, 0, 0, 1],
+                        [1, 1, 0, 1],
+                    ),
+                ):
+                    with self.subTest(perm_thr=perm_thr, num_threads=num_threads):
+                        perm_algo = NemotronFastDiffuser(
+                            DllmConfig(
+                                algorithm="NemotronFastDiffuser",
+                                algorithm_config={"threshold": perm_thr},
+                                block_size=4,
+                                mask_id=0,
+                                max_running_requests=1,
+                                first_done_first_out_mode=True,
+                                requires_separate_context_encoding=True,
+                            )
+                        )
+                        batch = SimpleNamespace(input_ids=torch.tensor(init_ids))
+                        done = perm_algo.step(batch, perm_logits, [{}])
+                        self.assertEqual(done, [False])
+                        self.assertEqual(batch.input_ids.tolist(), exp_ids)
+        finally:
+            torch.set_num_threads(saved_threads)
+
+        import sglang.kernels as kernels
+        import sglang.kernels.ops.sampling as sampling
+
+        spec = kernels.select_kernel("sampling.nemotron_diffusion_step")
+        self.assertIs(spec.backend, kernels.KernelBackend.TRITON)
+        resolved = kernels.get_kernel(
+            "sampling.nemotron_diffusion_step", kernels.KernelBackend.TRITON
+        )
+        self.assertTrue(callable(resolved))
+        self.assertTrue(callable(sampling.nemotron_diffusion_step))
+        self.assertTrue(
+            spec.is_available(
+                kernels.PlatformInfo(
+                    device_type="cuda", cuda_arch_major=9, cuda_arch_minor=0
+                )
+            )
+        )
+        self.assertFalse(spec.is_available(kernels.PlatformInfo(device_type="cpu")))
+
+        from sglang.kernels.ops.sampling.nemotron_diffusion_step_triton import (
+            _choose_split_dd,
+        )
+
+        for v_sz, bs, n_rows, sms, l2, exp_split in (
+            (131072, 1, 32, 132, 60 << 20, 32),
+            (262144, 1, 32, 148, 128 << 20, 64),
+            (32768, 1, 32, 132, 60 << 20, 16),
+            (131072, 1, 1025, 24, 4 << 20, 16),
+            (131072, 1, 8192, 132, 4 << 20, 2),
+        ):
+            with self.subTest(split_dd_case=(v_sz, bs, n_rows, sms, l2)):
+                got = _choose_split_dd(v_sz, bs, n_rows, sms, 32, l2)
+                self.assertEqual(got, exp_split)
+                self.assertLessEqual(40 * n_rows * got, l2 // 4)
 
     def test_context_seeds_survive_scheduler_handoff_and_batched_denoising(self):
         algorithm = NemotronFastDiffuser(
