@@ -30,6 +30,7 @@ from sglang.kernels.jit.utils import cache_once, get_ci_test_range
 from sglang.srt.distributed.device_communicators.triton_symm_mem_ag import (
     all_gather_inner,
     create_state,
+    dp_rows_gather_inner,
 )
 from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_cuda_ci
@@ -161,6 +162,71 @@ def test_symm_mem_all_gather(
         out = gather(x)
         # Pure copy gather: exact bitwise equality.
         torch.testing.assert_close(out, ref, atol=0, rtol=0)
+
+
+DP_ROWS_HIDDEN = 2048
+DP_ROWS_MAX = 64
+
+
+@cache_once
+def _init_dp_rows_state_once():
+    _init_cpu_group_once()
+    coord = ps._WORLD
+    return create_state(
+        group=coord.device_group,
+        rank_in_group=coord.rank_in_group,
+        max_tokens=DP_ROWS_MAX,
+        hidden_size=DP_ROWS_HIDDEN,
+    )
+
+
+@torch.inference_mode()
+def test_dp_rows_gather_matches_all_reduce_gather() -> None:
+    """The multimem DP row gather (SGLANG_OPT_DP_GATHER_MULTIMEM_ROWS) must equal the
+    SUM_LEN gather by all-reduce bit for bit: one writer per DP group, a group with no
+    rows, -0.0 inputs (the sum makes them +0.0), zero rows past the counts, and
+    non-writers' rows never landing."""
+    nccl_group = _init_nccl_group_once()
+    state = _init_dp_rows_state_once()
+    world_size, rank = state.world_size, state.rank_in_group
+    if state.symm_mem_hdl.multicast_ptr == 0:
+        pytest.skip(f"multimem multicast unavailable for world_size={world_size}")
+    device = torch.device(f"cuda:{int(os.environ['LOCAL_RANK'])}")
+    attn_tp, num_dp = 2, world_size // 2
+    dp, writes = rank // attn_tp, rank % attn_tp == 0
+    for step in range(3):
+        counts = [(3 * g + 5 * step + 1) % 7 for g in range(num_dp)]
+        counts[-1] = 0 if step == 1 else counts[-1]
+        starts = [sum(counts[:g]) for g in range(num_dp)]
+        rows = sum(counts) + 3
+        gen = torch.Generator(device=device).manual_seed(100 * step + dp)
+        local = torch.randn(
+            max(counts[dp], 1), DP_ROWS_HIDDEN, generator=gen, device=device
+        ).to(torch.bfloat16)[: counts[dp]]
+        local = local.contiguous()
+        if local.numel():
+            local[0, :4] = -0.0
+        if not writes:
+            local = torch.full_like(local, 7.0)
+        expected = torch.zeros(
+            rows, DP_ROWS_HIDDEN, dtype=torch.bfloat16, device=device
+        )
+        if writes and counts[dp]:
+            expected[starts[dp] : starts[dp] + counts[dp]] = local
+        dist.all_reduce(expected, group=nccl_group)
+        out = torch.full_like(expected, 3.0)
+        counts_gpu = torch.tensor(counts, dtype=torch.int64, device=device)
+        dp_rows_gather_inner(
+            state,
+            out,
+            local if local.numel() else expected[:0],
+            start=torch.tensor(starts[dp], dtype=torch.int64, device=device),
+            num=counts_gpu[dp],
+            counts=counts_gpu,
+            writes=writes,
+        )
+        torch.cuda.synchronize()
+        assert torch.equal(out.view(torch.int16), expected.view(torch.int16)), step
 
 
 if __name__ == "__main__":
