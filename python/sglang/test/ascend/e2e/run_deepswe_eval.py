@@ -95,9 +95,21 @@ _UV_TOOL_INSTALL_REPLACEMENT = (
     f"uv --version && uv tool install --index-url {UV_INDEX_URL} "
     r"mini-swe-agent\1"
 )
-_UV_PATCHES = (
+# The build layer installs `build-essential` (~200MB of compilers) on every
+# task image, but mini-swe-agent's dependency set ships manylinux wheels, so
+# the compilers are never used. Drop them and skip apt entirely when curl/git
+# are already present, which cuts several minutes off every task build.
+_AGENT_BUILD_PATTERN = re.compile(
+    r"apt-get update && apt-get install -y curl build-essential git;"
+)
+_AGENT_BUILD_REPLACEMENT = (
+    "if ! command -v curl >/dev/null 2>&1 || ! command -v git >/dev/null 2>&1; "
+    "then apt-get update && apt-get install -y curl git; fi;"
+)
+_INSTALL_PATCHES = (
     (_UV_INSTALL_PATTERN, _UV_INSTALL_REPLACEMENT),
     (_UV_TOOL_INSTALL_PATTERN, _UV_TOOL_INSTALL_REPLACEMENT),
+    (_AGENT_BUILD_PATTERN, _AGENT_BUILD_REPLACEMENT),
 )
 _PATCH_SUFFIXES = (
     ".py",
@@ -112,7 +124,7 @@ _PATCH_SUFFIXES = (
 
 
 def patch_agent_install():
-    """Replace pier's GitHub uv download with the OBS mirror (idempotent)."""
+    """Point the agent install at reachable mirrors and trim its build (idempotent)."""
     site_packages = glob.glob(
         os.path.join(WORK_DIR, "test_env_evalscope", "lib", "python*", "site-packages")
     )
@@ -128,7 +140,7 @@ def patch_agent_install():
                         with open(path, encoding="utf-8", errors="ignore") as f:
                             text = f.read()
                         new_text = text
-                        for pattern, replacement in _UV_PATCHES:
+                        for pattern, replacement in _INSTALL_PATCHES:
                             new_text = pattern.sub(replacement, new_text)
                         if new_text == text:
                             continue
@@ -137,7 +149,7 @@ def patch_agent_install():
                         patched.append(path)
                     except OSError as e:  # noqa: BLE001 - diagnostics only
                         print(f"WARNING: failed to patch {path}: {e}")
-    print(f"[env] uv install patched in {len(patched)} file(s): {patched}")
+    print(f"[env] agent install patched in {len(patched)} file(s): {patched}")
 
 
 def log_eval_env():
