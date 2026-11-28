@@ -19,6 +19,7 @@ from ..common.policy import batch_table
 from .experts import (
     MAX_CTAS,
     PLAN_BYTES,
+    PREFETCH_ROWS,
     ExpertsGeometry,
     ExpertsGroupKernel,
     ExpertsKernel,
@@ -110,9 +111,10 @@ def compile_experts(
 ):
     """Only code and geometry are cached; no owner tensors or descriptors. ``knobs``:
     (B<=8 stream, pregrouped, steal, B8 plan, warm grouping pass, static walk, dynamic
-    FC2, claimed tile pairs, the static grid whose split cuts claimed FC1 tiles)."""
-    defaults = (streamed(batch), False, False, False, False, False, False, 0, 0)
-    stream, grouped, steal, planned, warm, walk, claims, claimed, cuts = (
+    FC2, claimed tile pairs, the static grid whose split cuts claimed FC1 tiles, ahead:
+    the next weights' trailing L2 prefetch table)."""
+    defaults = (streamed(batch), False, False, False, False, False, False, 0, 0, False)
+    stream, grouped, steal, planned, warm, walk, claims, claimed, cuts, ahead = (
         knobs + defaults[len(knobs) :]
     )
     capacity = 1 << (batch - 1).bit_length()
@@ -132,6 +134,7 @@ def compile_experts(
         dynamic=claims,
         claimed=claimed,
         cut_grid=cuts,
+        prefetch=ahead,
     )
     flat = lambda n, dtype=c.Uint8, align=16: fake((n,), (1,), dtype, align)
     box = (c.Int64(0), c.Int32(0), c.Int32(0)) if publish else ()
@@ -145,6 +148,8 @@ def compile_experts(
     maps = flat(768 if moe.paired else 256, align=64)
     tensors = (x, ids, maps, *scales, flat(moe.workspace_bytes), out)
     scalars = (c.Int32(batch), *map(c.Float32, (4, 25, 0)), *box)
+    if ahead:  # the next weights' (address, bytes) table
+        scalars += (fake((2 * PREFETCH_ROWS,), (1,), c.Int64),)
     with torch.accelerator.device_index(device):
         return cute.compile(moe, *tensors, *scalars, make_fake_stream())
 
@@ -256,11 +261,11 @@ class PersistentExperts:
         scales = (tensor(s.view(torch.uint8)) for s in (s13, s2))
         self.views = (to_cute(self.maps[:256], 64), *scales)
         self.all_maps = to_cute(self.maps, 64)  # TP8 FC2 pairs: maps 0-5
-        self.prepared = {}
+        self.prepared, self.ahead = {}, {}
 
     def prepare(
         self, batch, buffers, out, publish=(), planned=False, twoshot=False, early=False,
-        verify=False, released=False, claimed=None, walk=None,
+        verify=False, released=False, claimed=None, walk=None, ahead=False,
     ):  # fmt: skip
         """``publish``: (multicast, parity, rank) of the WaveMoeTail latent slot to
         publish (``twoshot``: the ``common.twoshot`` push box); ``planned``: B>8 calls
@@ -269,7 +274,10 @@ class PersistentExperts:
         ``verify``: a target-verify deployment (``PREGROUP``); ``released``: the routing
         kernel releases the experts at entry, so grouped batches that group the routes
         themselves warm the grouping up before the dependency wait. ``claimed`` / ``walk``
-        replace the tables' (``claimed_pairs``; (``static``, ``dynamic``)) for tests."""
+        replace the tables' (``claimed_pairs``; (``static``, ``dynamic``)) for tests.
+        ``ahead``: the producers L2-prefetch a [PREFETCH_ROWS, 2] (address, bytes) table
+        (``run``'s ``ahead``) once their last weight stage is issued; the incremental
+        ``stream`` producer only (B4-8 streamed, unclaimed grouped), else ignored."""
         mode = "twoshot" if twoshot else bool(publish)
         grouped = pregrouped(self.tp, batch, verify)
         planned_b8 = planned and plan_b8(self.tp, batch)
@@ -292,6 +300,8 @@ class PersistentExperts:
         walk = (static(batch), dynamic(batch)) if walk is None else walk
         args += (streamed(batch), grouped, steal, planned_b8, warm, *walk)
         args += (claimed, self.cuts.get(batch, args[1]) if claimed else 0)
+        ahead = bool(ahead) and not claimed and (streamed(batch) or batch > 8)
+        args += (ahead,)
         code = compile_experts(
             self.tp, self.experts, *args, activation_floor=self.activation_floor
         )
@@ -314,6 +324,7 @@ class PersistentExperts:
             grouping = compile_group(self.tp, self.experts, *args[:3], release)
             group = grouping, ws, early
         self.prepared[batch] = (out, tensor(out), ws, code, publish, plan, maps, group)
+        self.ahead[batch] = ahead
 
     def group(self, ids):
         """Pregrouped batches prepared ``early``: the unit-table kernel (run it on the
@@ -329,7 +340,9 @@ class PersistentExperts:
     def grid_for(self, batch):
         return self.grids.get(batch, self.grid)
 
-    def run(self, x, ids, weights=None):
+    def run(self, x, ids, weights=None, ahead=None):
+        """``ahead``: the next weights' [PREFETCH_ROWS, 2] (address, bytes) table, for
+        batches prepared ``ahead`` (else unused)."""
         batch = x.shape[0]
         out, output, workspace, code, box, plan, maps, group = self.prepared[batch]
         output = tensor(weights) if box else output
@@ -341,5 +354,10 @@ class PersistentExperts:
         if group is not None and not group[2]:
             self.launch_group(ids, group)
         args = (source, tensor(ids), maps, *self.views[1:], workspace, output)
-        code(*args, c.Int32(batch), *self.scalars, *box, stream(self.device))
+        tail = ()
+        if self.ahead.get(batch):
+            if ahead is None:
+                raise ValueError(f"B{batch} experts were prepared ahead: pass its table")
+            tail = (to_cute(ahead.reshape(-1), 16),)
+        code(*args, c.Int32(batch), *self.scalars, *box, *tail, stream(self.device))
         return out

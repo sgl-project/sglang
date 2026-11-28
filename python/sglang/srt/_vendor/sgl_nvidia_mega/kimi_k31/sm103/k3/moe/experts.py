@@ -36,6 +36,7 @@ from ..common.primitives import (
     mx_rescale,
     pack_fp8,
     pack_pair,
+    prefetch_bulk,
     release_tmem,
     shared_address,
     smem_desc,
@@ -52,6 +53,9 @@ from ..common.twoshot import push
 from .math import routed_situ as situ
 
 shuffle = cute.arch.shuffle_sync
+
+# Rows of the experts' next-weights prefetch table (``ExpertsKernel`` ``prefetch``).
+PREFETCH_ROWS = 8
 
 
 @cute.jit
@@ -380,8 +384,14 @@ class ExpertsKernel(ExpertsGeometry):
         self, tp, capacity, experts, grid, publish=False,
         stream=True, pregrouped=False, steal=False, activation_floor=None,
         planned=False, warm=False, static=False, dynamic=False, claimed=0, cut_grid=0,
+        prefetch=False,
     ):  # fmt: skip
         super().__init__(tp, capacity)
+        # ``prefetch`` (the incremental ``stream`` producer only): a trailing flat
+        # [PREFETCH_ROWS x 2] (address, bytes) Int64 table of the next weights; each CTA's
+        # producer pulls its share into L2 once its last weight stage is issued (the
+        # experts' drain leaves HBM idle). L2 only: no output changes.
+        self.prefetch = prefetch
         # ``claimed`` (grouped TP8): one grid-wide work list, claimed in order from a
         # counter: FC1(A) tiles, FC1(B) tiles, then FC2(A) and FC2(B) items of
         # ``claimed`` tile pairs each. A CTA computes a whole FC1 tile, in the K segments
@@ -420,6 +430,7 @@ class ExpertsKernel(ExpertsGeometry):
         self.pregrouped = pregrouped and self.grouped
         self.steal = steal and self.grouped
         self.streamed = stream or self.grouped
+        assert not prefetch or (self.streamed and not self.claimed), "prefetch: stream()"
         self.paired = fc2_pairs(tp, capacity, self.streamed)
         # ``static``: the MMA warp walks the streamed capacity <= 8 producer's schedule
         # itself (``consume_static``) instead of reading each slot's metadata; the
@@ -1088,10 +1099,13 @@ class ExpertsKernel(ExpertsGeometry):
         cute.arch.mbarrier_arrive(barriers.iterator + slot)
 
     @cute.jit
-    def stream(self, sm, maps, w13_scales, w2_scales, ranges, experts, steal=None):
+    def stream(
+        self, sm, maps, w13_scales, w2_scales, ranges, experts, steal=None, table=None
+    ):
         """Producer lane walking its FC1 then FC2 stages incrementally (no per-stage
         divisions; the expert is re-read only when the unit changes). Grouped expert
-        tables are this CTA's windows; else they hold every distinct expert."""
+        tables are this CTA's windows; else they hold every distinct expert. ``table``:
+        the next weights' L2 prefetch (``prefetch_next``) after the last stage issues."""
         tiles, w13, w2 = (self.tiles, maps.iterator, maps.iterator + 128)
         barriers = view(sm.iterator, self.off_misc, Uint64, 2 * self.stages)
         metadata = view(sm.iterator, self.off_meta, Int32, 4 * self.stages)
@@ -1126,6 +1140,9 @@ class ExpertsKernel(ExpertsGeometry):
         if cutlass.const_expr(self.dynamic):
             work = (ring, slot, phase, issued, maps, experts, ranges, steal[0])
             slot, phase, issued = self.fc2_dynamic(*work)
+            self.end_ring(barriers, metadata, slot, phase, issued)
+            if cutlass.const_expr(table is not None):
+                self.prefetch_next(table)
         for group in cutlass.range_constexpr(2 * (not (self.steal or self.dynamic))):
             lo, hi = (ranges[group, 4], ranges[group, 5])
             unit, tile, index = (lo // self.jobs, lo % self.jobs, lo // self.jobs)
@@ -1151,7 +1168,35 @@ class ExpertsKernel(ExpertsGeometry):
                 if tile == self.jobs:
                     unit, tile, index = (unit + 1, Int32(0), index + 1)
                     expert = experts[index]
-        self.end_ring(barriers, metadata, slot, phase, issued)
+        if cutlass.const_expr(not self.dynamic):
+            if cutlass.const_expr(table is not None):
+                self.prefetch_next(table)
+            self.end_ring(barriers, metadata, slot, phase, issued)
+
+    @cute.jit
+    def prefetch_next(self, table):
+        """This CTA's share of the (address, bytes) rows (``table``: flat Int64
+        [2 x PREFETCH_ROWS]) in 16 KB L2 prefetches, chunks dealt round-robin over the
+        grid in table order (zero rows skipped)."""
+        cta = Int64(thread()[3])
+        workers, phase = Int64(self.grid), Int64(0)
+        for row in cutlass.range(PREFETCH_ROWS, unroll=1):
+            base, nbytes = table[2 * row], table[2 * row + 1]
+            if (base != 0) & (nbytes > 0):
+                chunks = (nbytes + 16383) // 16384
+                index = cta - phase % workers
+                if index < 0:
+                    index += workers
+                while index < chunks:
+                    size = nbytes - index * 16384
+                    if size > 16384:
+                        size = Int64(16384)
+                    size = size & Int64(-16)
+                    if size > 0:
+                        address = (base + index * 16384) & Int64(-16)
+                        prefetch_bulk(address, size.to(Int32))
+                    index += workers
+                phase += chunks
 
     @cute.jit
     def end_ring(self, barriers, metadata, slot, phase, issued):
@@ -2447,6 +2492,9 @@ class ExpertsKernel(ExpertsGeometry):
     @cute.kernel
     def kernel(self, args):
         x, ids, maps, w13_scales, w2_scales, workspace, output, batch, *scalars = args
+        ahead = None  # the next weights' prefetch table (``prefetch``)
+        if cutlass.const_expr(self.prefetch):
+            ahead, scalars = scalars[-1], scalars[:-1]
         tid, warp, lane, cta = thread()
         sm = alloc(cutlass.utils.SmemAllocator(), Uint8, self.smem_bytes, 1024)
         tmem_base = self.initialize(sm, maps, batch)
@@ -2529,9 +2577,9 @@ class ExpertsKernel(ExpertsGeometry):
             elif lane == 0:
                 weights = (sm, maps, w13_scales, w2_scales, ranges, experts)
                 if cutlass.const_expr(self.steal or self.dynamic):
-                    self.stream(*weights, (workspace, generation & 1))
+                    self.stream(*weights, (workspace, generation & 1), ahead)
                 elif cutlass.const_expr(self.streamed):
-                    self.stream(*weights)
+                    self.stream(*weights, None, ahead)
                 else:
                     self.produce(*weights)
         else:

@@ -987,6 +987,19 @@ def build_resources(
             )
         )
 
+    # The routed experts' in-kernel L2 prefetch (``moe.prepared.EXPERTS_AHEAD``): this
+    # layer's MoE-tail up shard, then the next layer's attention projection (its
+    # consumption order starts there; the caps stay below the smallest projection,
+    # MLA 3840 x 7168 BF16, so the core and o-proj weights after it never enter).
+    for position, layer in enumerate(layers):
+        feed = feed_forward.get(int(layer.layer_idx))
+        if not getattr(feed, "ahead", None):
+            continue
+        following: tuple = ()
+        if position + 1 < len(layers):
+            following = (attention[int(layers[position + 1].layer_idx)].projection_weight,)
+        feed.bind_ahead((feed.tail.tail_weights.weight,), following)
+
     before = {
         int(layer.layer_idx): attnres_module.PreparedAttnRes.for_target(
             _layer_proxy(layer),

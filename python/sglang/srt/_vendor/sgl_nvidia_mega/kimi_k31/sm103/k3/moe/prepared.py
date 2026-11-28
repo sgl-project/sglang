@@ -10,6 +10,7 @@ import os
 import torch
 
 from ..common.policy import batch_table
+from .experts import PREFETCH_ROWS
 from .experts_runtime import scratch as expert_scratch
 from .shared import scratch as shared_scratch
 
@@ -66,15 +67,65 @@ logger = logging.getLogger(__name__)
 _ORDER_LOGGED = []
 
 
+# Per TP, rows -> MiB cap of the next weights the routed experts L2-prefetch in-kernel
+# (``ExpertsKernel`` ``prefetch``, vLLM's ``EXPERTS_AHEAD``): this layer's MoE-tail
+# up-projection shard (read right after the experts), then the first cap MiB of the next
+# layer's attention projection (read after the tail and AttnRes). Each CTA's producer
+# issues its share once its last weight stage is issued, in the experts' drain where HBM
+# is idle; no side stream or extra launch. L2 only: bitwise. The incremental producer
+# only (TP8 4-8 rows); claimed batches ignore it. Static: only the verify widths where
+# the serving A/B measured a gain take it, 16 MiB each (8 rows = K7 b1: -0.167 ms;
+# 6 rows = K5 b1). Other widths, TP16 included, run the experts without it.
+EXPERTS_AHEAD = {8: "6:16,8:16", 16: ""}
+_AHEAD_LOGGED = []
+
+
+def ahead_caps(tp):
+    """Rows -> MiB cap of the experts' in-kernel next-weights prefetch."""
+    spec = EXPERTS_AHEAD.get(tp, "")
+    return {b: cap for b, cap in batch_table(spec).items() if cap > 0}
+
+
+def weight_ranges(weights, byte_cap=0):
+    """(address, bytes) of each weight's span in order, the total capped at
+    ``byte_cap`` bytes (0: uncapped)."""
+    ranges, remaining = [], byte_cap
+    for weight in weights:
+        if weight.numel() == 0:
+            continue
+        if weight.data_ptr() % 16:  # the kernels walk 16-byte aligned chunks
+            raise ValueError("L2 prefetch ranges must start 16-byte aligned")
+        span = 1 + sum((n - 1) * s for n, s in zip(weight.shape, weight.stride()))
+        size = span * weight.element_size()
+        if byte_cap:
+            size = min(size, remaining) // 16 * 16
+            remaining -= size
+        if size:
+            ranges.append((weight.data_ptr(), size))
+        if byte_cap and remaining < 16:
+            break
+    return ranges
+
+
 def joins(tp, verify):
     """Per split batch, whether its routed experts wait for the gate/up half (default 1)."""
     return batch_table(JOIN[tp][verify])
 
 
 class PreparedMoE:
-    def __init__(self, front, experts, tail, state, *, prefetch=None, layer_idx=None):
+    def __init__(
+        self, front, experts, tail, state, *, prefetch=None, layer_idx=None, ahead=None
+    ):  # fmt: skip
+        """``ahead``: rows -> MiB cap of the experts' in-kernel next-weights prefetch
+        (``EXPERTS_AHEAD``; None: the table's); ``bind_ahead`` fills the tables."""
         self.front, self.experts, self.tail, self.state = front, experts, tail, state
         self.prefetch, self.layer_idx = prefetch, layer_idx
+        caps = ahead_caps(state.tp) if ahead is None else dict(ahead)
+        self.ahead_caps = {b: c for b, c in caps.items() if b in state.batches}
+        self.ahead = {}  # rows -> the [PREFETCH_ROWS, 2] int64 device table
+        for b in self.ahead_caps:
+            table = torch.zeros((PREFETCH_ROWS, 2), dtype=torch.int64)
+            self.ahead[b] = table.to(state.device)
         self.small_batch = None  # optional small-batch chain
         # Split batches whose routed experts launch beside the shared expert's
         # gate/up half instead of after it.
@@ -106,8 +157,31 @@ class PreparedMoE:
             twoshot = b in tail.twoshots
             experts.prepare(
                 b, buffers, expanded, publish, planned, twoshot, True, front.verify,
-                released=b in front.released,
+                released=b in front.released, ahead=b in self.ahead,
             )  # fmt: skip
+        live = sorted(b for b in self.ahead if experts.ahead.get(b))
+        if live and not _AHEAD_LOGGED:  # once, not per layer
+            _AHEAD_LOGGED.append(True)
+            logger.info(
+                "NVIDIA megakernel: routed experts L2-prefetch the next weights in-kernel "
+                "(ahead) at rows %s, MiB caps %s",
+                live, {b: self.ahead_caps[b] for b in live},
+            )  # fmt: skip
+
+    def bind_ahead(self, first, following):
+        """Fill each ahead batch's table: ``first`` whole (this layer's tail up shard),
+        then ``following`` (the next layer's attention weights in consumption order)
+        capped at the batch's MiB; truncated to PREFETCH_ROWS rows."""
+        for b, cap in self.ahead_caps.items():
+            ranges = weight_ranges(first) + weight_ranges(following, cap * 1024**2)
+            ranges = ranges[:PREFETCH_ROWS]
+            table = torch.zeros((PREFETCH_ROWS, 2), dtype=torch.int64)
+            if ranges:
+                table[: len(ranges)] = torch.tensor(ranges, dtype=torch.int64)
+            self.ahead[b].copy_(table)
+
+    def run_experts(self, latent, ids, weights):
+        return self.experts.run(latent, ids, weights, self.ahead.get(latent.shape[0]))
 
     def run(self, x, out, *, consume=None):
         state, b = self.state, x.shape[0]
@@ -179,7 +253,7 @@ class PreparedMoE:
             state.gate_done.record(state.stream)
         ids, weights, latent = self.front.route(x)
         self.experts.group(ids)
-        expanded = self.experts.run(latent, ids, weights)
+        expanded = self.run_experts(latent, ids, weights)
         if self.prefetch is not None:
             self.prefetch.fork("next_attention", self.layer_idx, b)
         main.wait_event(state.gate_done)
@@ -194,7 +268,7 @@ class PreparedMoE:
         dependency on the experts; the step joins the urgent stream at its end
         (``join_moe``)."""
         main = torch.cuda.current_stream(self.state.device)
-        expanded = self.experts.run(latent, ids, weights)
+        expanded = self.run_experts(latent, ids, weights)
         if self.prefetch is not None:
             self.prefetch.fork("next_attention", self.layer_idx, b)
         if self.front.gated(b):

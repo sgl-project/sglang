@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""``topp_accept.cuh`` of sgl-nvidia-mega 49c980a (sgl_nvidia_mega/kimi_k31/sm103/draft/topp_accept.cuh), verbatim, as a
+"""``topp_accept.cuh`` of sgl-nvidia-mega 7afadd9 (sgl_nvidia_mega/kimi_k31/sm103/draft/topp_accept.cuh), verbatim, as a
 Python string: SGLang's Python source overlay carries only .py files, so the JIT header ships as text and
 ``_cuh.materialize`` writes it, content-addressed, under SGLang's JIT cache before ``load_jit`` compiles it.
 Vendored in ARIA R4-MV's layout (tasks 4dcca787, fc69eb7c); see ``sglang.srt._vendor.sgl_nvidia_mega``."""
