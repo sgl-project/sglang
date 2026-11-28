@@ -94,16 +94,22 @@ _is_gfx95 = is_hip() and is_gfx95_supported()
 _FC_ROW_SPLIT_MIN_TOKENS = 512
 
 
-def _fast_path() -> bool:
-    # Before the config is published (a draft module in a unit test): the stock path.
-    return (
+# The resolved draft fast path, read per step; draft model constructors set it once
+# (_resolve_fast_path). Off until then, e.g. for draft modules in unit tests.
+_FAST_PATH = False
+
+
+def _resolve_fast_path() -> None:
+    global _FAST_PATH
+    # Unpublished config (a draft model built in a unit test): the stock path.
+    _FAST_PATH = (
         get_context().is_config_namespace_published("spec")
         and get_spec().speculative_dflash_draft_fast_path
     )
 
 
 def _gemm_ag(x, w):
-    if not _fast_path():
+    if not _FAST_PATH:
         return None
     c = muse_workspace()
     return gemm_ag(c, x, w) if gemm_ag_supported(c, x, w) else None
@@ -329,7 +335,7 @@ def candidate_topk(
     start = int(lm_head.shard_indices.org_vocab_start_index)
     if (
         vals.element_size() == 2
-        and _fast_path()
+        and _FAST_PATH
         and lm_head.tp_group is get_parallel().tp_group
     ):
         # 16-byte rows (bf16 value, int32 global id): one row gather instead of two all-gathers.
@@ -961,7 +967,7 @@ def _compiled_grouped_conv():
         backend=get_compiler_backend(),
         disable=_is_npu,
         options={"triton.enable_pdl": True}
-        if get_compiler_backend() == "inductor" and _fast_path()
+        if get_compiler_backend() == "inductor" and _FAST_PATH
         else None,
     )
 
@@ -1253,6 +1259,7 @@ class DFlashDraftModel(nn.Module):
 
     def __init__(self, config, quant_config=None, prefix: str = "") -> None:
         super().__init__()
+        _resolve_fast_path()
         self.config = config
 
         hidden_size = int(config.hidden_size)
@@ -1469,13 +1476,13 @@ class DFlashDraftModel(nn.Module):
 
     @property
     def fast_path(self) -> bool:
-        return _fast_path()
+        return _FAST_PATH
 
     @property
     def projects_rows(self) -> bool:
         """Whether the target may project its own context rows with project_target_rows."""
         return (
-            _fast_path()
+            _FAST_PATH
             and type(self).project_target_hidden
             is DFlashDraftModel.project_target_hidden
             and not self.quantizable
@@ -1490,7 +1497,7 @@ class DFlashDraftModel(nn.Module):
         inputs, else column slices gathered by gemm_ag or an all-gather); None if not."""
         parallel = get_parallel()
         if (
-            not _fast_path()
+            not _FAST_PATH
             or self.quantizable
             or self.fc_tp_columns is not None
             # Same conditions as the other TP fc splits: all TP ranks run it together.
