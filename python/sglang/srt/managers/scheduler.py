@@ -1475,6 +1475,9 @@ class Scheduler(
         self.prefill_decode_interval_min_bs = (
             get_schedule().prefill_decode_interval_min_bs
         )
+        self.prefill_decode_interval_max_queue = (
+            get_schedule().prefill_decode_interval_max_queue
+        )
         uses_transformers_backend = (
             get_resolved_model_impl(self.model_config) == ModelImpl.TRANSFORMERS
         )
@@ -1524,11 +1527,16 @@ class Scheduler(
         # A small running batch admits prefill every round so it can grow;
         # the interval only protects decode once the batch is large enough.
         # With nothing decoding there is no decode to protect, and waiting only
-        # idles the GPU between chunks. DP attention keeps the synchronized
-        # cadence because peer ranks may still be decoding.
+        # idles the GPU between chunks. A backlog of max_queue or more waiting
+        # requests already fills the next prefill; deferring it only keeps the
+        # running batch small. DP attention keeps the synchronized cadence
+        # because peer ranks may still be decoding.
         nothing_decodes = running_batch.is_empty() or running_batch.is_prefill_only
+        backlogged = (
+            0 < self.prefill_decode_interval_max_queue <= len(self.waiting_queue)
+        )
         if running_batch.batch_size() < self.prefill_decode_interval_min_bs or (
-            nothing_decodes and not self.require_mlp_sync
+            (nothing_decodes or backlogged) and not self.require_mlp_sync
         ):
             self._prefill_decode_interval_remaining = 0
             return False

@@ -599,5 +599,6 @@ POSITIONAL_FIELD_ORDER = (
     "allow_private_media_hosts",
     "_moe_runner_backend_explicitly_set",
     "_speculative_moe_runner_backend_explicitly_set",
+    "prefill_decode_interval_max_queue",
 )
 # fmt: on

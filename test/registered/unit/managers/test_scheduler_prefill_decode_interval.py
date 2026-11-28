@@ -1,4 +1,4 @@
-"""Tests for gating the prefill/decode interval on the running batch."""
+"""Tests for gating the prefill/decode interval on the running batch and queue."""
 
 import threading
 import unittest
@@ -32,12 +32,19 @@ register_cpu_ci(est_time=12, suite="base-a-test-cpu")
 
 
 def _make_scheduler(
-    *, interval: int, min_bs: int, require_mlp_sync: bool = False
+    *,
+    interval: int,
+    min_bs: int,
+    max_queue: int = 0,
+    waiting: int = 0,
+    require_mlp_sync: bool = False,
 ) -> Scheduler:
     scheduler = Scheduler.__new__(Scheduler)
     scheduler.prefill_decode_interval = interval
     scheduler._prefill_decode_interval_remaining = 0
     scheduler.prefill_decode_interval_min_bs = min_bs
+    scheduler.prefill_decode_interval_max_queue = max_queue
+    scheduler.waiting_queue = [None] * waiting
     scheduler.require_mlp_sync = require_mlp_sync
     return scheduler
 
@@ -89,6 +96,44 @@ class TestPrefillDecodeIntervalNothingDecodes(unittest.TestCase):
         running = _make_running_batch(3, prefill_only=True)
         self.assertTrue(scheduler._should_defer_prefill(running))
         self.assertFalse(scheduler._should_defer_prefill(_make_running_batch(0)))
+
+
+class TestPrefillDecodeIntervalWaitingQueue(unittest.TestCase):
+    # A running batch of 8 decoding requests, at min_bs=0, defers for the whole
+    # interval unless a waiting-queue rule applies.
+
+    def _assert_defers_for_interval(self, scheduler: Scheduler) -> None:
+        _arm(scheduler)
+        for _ in range(scheduler.prefill_decode_interval):
+            self.assertTrue(scheduler._should_defer_prefill(_make_running_batch(8)))
+        self.assertFalse(scheduler._should_defer_prefill(_make_running_batch(8)))
+
+    def test_backlog_reaching_cap_ends_interval(self):
+        # Without the cap, a backlog that already fills the next prefill waits
+        # out the interval while the running batch stays small.
+        scheduler = _make_scheduler(interval=4, min_bs=0, max_queue=16, waiting=15)
+        _arm(scheduler)
+
+        self.assertTrue(scheduler._should_defer_prefill(_make_running_batch(8)))
+        scheduler.waiting_queue.append(None)
+        self.assertFalse(scheduler._should_defer_prefill(_make_running_batch(8)))
+        self.assertEqual(scheduler._prefill_decode_interval_remaining, 0)
+
+    def test_cap_zero_keeps_interval_at_any_queue_length(self):
+        # 0 turns the cap off. Compared as a cap of zero waiting requests, it
+        # would skip every interval and disable --prefill-decode-interval.
+        for waiting in (0, 10_000):
+            with self.subTest(waiting=waiting):
+                scheduler = _make_scheduler(interval=2, min_bs=0, waiting=waiting)
+                self._assert_defers_for_interval(scheduler)
+
+    def test_dp_attention_ignores_cap(self):
+        # Each DP rank sees only its own waiting queue. A rank that skipped the
+        # interval on a local backlog would leave the cadence the ranks share.
+        scheduler = _make_scheduler(
+            interval=2, min_bs=0, max_queue=16, waiting=144, require_mlp_sync=True
+        )
+        self._assert_defers_for_interval(scheduler)
 
 
 class _CpuGroup:
