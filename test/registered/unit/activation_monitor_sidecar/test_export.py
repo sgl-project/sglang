@@ -950,6 +950,7 @@ class TestExport(unittest.TestCase):
             enable_nvidia_megakernel=False,
             enable_amd_monokernel=False,
             disaggregation_mode="prefill",
+            enable_pd_role_switch=False,
             disaggregation_transfer_backend="mooncake",
             enable_unified_memory=False,
             enable_hierarchical_cache=False,

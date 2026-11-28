@@ -98,11 +98,16 @@ def validate_configuration(config):
         ),
         "generation": not config.is_embedding and config.dllm_algorithm is None,
         "speculation": config.speculative_algorithm
-        in (None, "EAGLE", "EAGLE3", "STANDALONE", "DFLASH"),
+        in (None, "EAGLE", "EAGLE3", "STANDALONE", "DFLASH")
+        and not (
+            config.speculative_algorithm == "DFLASH"
+            and envs.SGLANG_RAGGED_VERIFY_MODE.get() not in ("static", "cap-accept")
+        ),
         "execution": not config.enable_two_batch_overlap
         and not config.enable_nvidia_megakernel
         and not config.enable_amd_monokernel,
-        "PD role": config.disaggregation_mode in ("null", "prefill", "decode"),
+        "PD role": config.disaggregation_mode in ("null", "prefill", "decode")
+        and not config.enable_pd_role_switch,
         # Page envelopes carry origins through L2, but not through L3 yet.
         "unified HiCache layout": not (
             config.enable_unified_memory
