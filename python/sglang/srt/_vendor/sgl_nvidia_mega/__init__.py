@@ -148,7 +148,7 @@ package's module layout and the mailboxes it pushes into.
 """
 
 UPSTREAM_REPO = "sgl-project/sgl-nvidia-mega"
-UPSTREAM_COMMIT = "dd5c901fa34bebeca31a7bf0df83d7cc3a26fdfe"
+UPSTREAM_COMMIT = "501555e9843d3cc4ded54f36d2d1dbf9d4d8e163"
 UPSTREAM_PACKAGE = "sgl_nvidia_mega.kimi_k31"
 # The image's installed sgl-nvidia-mega (untouched): image v2 ships 4a94929.
 IMAGE_MEGA_COMMIT = "4a94929124640780dcef06388da2e9a62bd0f2c5"
@@ -278,11 +278,11 @@ UPSTREAM_SHA256 = {
     "sgl_nvidia_mega/kimi_k31/sm103/k3/mla/verify_overlap.py": "7a195436987561672c06f210db00397b86977589f4bc5ad769c2b9634d2d056a",
     "sgl_nvidia_mega/kimi_k31/sm103/k3/moe/__init__.py": "bd3762ee4302c67a96afbd65e9ecc48714081f73e79a8a422c2d52d26f7fd7ed",
     "sgl_nvidia_mega/kimi_k31/sm103/k3/moe/dense.py": "4bef62e1cc8be526120f0cdc0bcb41c3edd29be72b6dc9b0f22d89d747d8efed",
-    "sgl_nvidia_mega/kimi_k31/sm103/k3/moe/experts.py": "6526467cee921e317f2b003a57bb4cdd770d85586c1a3804ee7e313ef14026c1",
-    "sgl_nvidia_mega/kimi_k31/sm103/k3/moe/experts_runtime.py": "9a58fa51847077e2c8ac89e86966eb82735a38cdfa4cf1f77149127e2d162e48",
+    "sgl_nvidia_mega/kimi_k31/sm103/k3/moe/experts.py": "8ddb8d4c9231caeff2b036820ea571295c05222ded7dc15dc4337c8914b82228",
+    "sgl_nvidia_mega/kimi_k31/sm103/k3/moe/experts_runtime.py": "03c8fdaf58fe80a7408f029b5f1a0da984abb94ec59a843424fc15e7871208a5",
     "sgl_nvidia_mega/kimi_k31/sm103/k3/moe/front.py": "e929a2baa568e939d23ffc4765dfe21ab7a081f3c2f35185c5062466a3194b57",
     "sgl_nvidia_mega/kimi_k31/sm103/k3/moe/math.py": "295f8b6c9604bc804d8685c8536a599087d8488d877d120652b7ea5516ff3409",
-    "sgl_nvidia_mega/kimi_k31/sm103/k3/moe/prepared.py": "8a4075f9e2f87ff7afe4d4e43764992dfe22eec497d85a3ebb1b01e935a03734",
+    "sgl_nvidia_mega/kimi_k31/sm103/k3/moe/prepared.py": "ebb661a728f4b9604dbcd91e8ab9e6399271e18f905e8d72ba99535c007b2826",
     "sgl_nvidia_mega/kimi_k31/sm103/k3/moe/projection.py": "9576a06cf36133616360f529a17b77faae26bc444b309ef783c9aafc8621a7f8",
     "sgl_nvidia_mega/kimi_k31/sm103/k3/moe/routing.py": "2654248cb2ea72490aa1e115a93bf419eb5b2891a4fc7575e326df1872c1620c",
     "sgl_nvidia_mega/kimi_k31/sm103/k3/moe/shared.py": "8e033ff2f709a88ae53bfd2dd0c6f2be6c723360078734ac2b0329bc58462516",

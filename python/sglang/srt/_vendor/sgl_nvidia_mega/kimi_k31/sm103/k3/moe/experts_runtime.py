@@ -276,8 +276,9 @@ class PersistentExperts:
         themselves warm the grouping up before the dependency wait. ``claimed`` / ``walk``
         replace the tables' (``claimed_pairs``; (``static``, ``dynamic``)) for tests.
         ``ahead``: the producers L2-prefetch a [PREFETCH_ROWS, 2] (address, bytes) table
-        (``run``'s ``ahead``) once their last weight stage is issued; the incremental
-        ``stream`` producer only (B4-8 streamed, unclaimed grouped), else ignored."""
+        (``run``'s ``ahead``) once their last weight stage is issued: the incremental
+        ``stream`` producer (B4-8 streamed, unclaimed grouped) and the claimed list's
+        (once the list is exhausted); else ignored."""
         mode = "twoshot" if twoshot else bool(publish)
         grouped = pregrouped(self.tp, batch, verify)
         planned_b8 = planned and plan_b8(self.tp, batch)
@@ -300,7 +301,7 @@ class PersistentExperts:
         walk = (static(batch), dynamic(batch)) if walk is None else walk
         args += (streamed(batch), grouped, steal, planned_b8, warm, *walk)
         args += (claimed, self.cuts.get(batch, args[1]) if claimed else 0)
-        ahead = bool(ahead) and not claimed and (streamed(batch) or batch > 8)
+        ahead = bool(ahead) and (streamed(batch) or batch > 8)
         args += (ahead,)
         code = compile_experts(
             self.tp, self.experts, *args, activation_floor=self.activation_floor

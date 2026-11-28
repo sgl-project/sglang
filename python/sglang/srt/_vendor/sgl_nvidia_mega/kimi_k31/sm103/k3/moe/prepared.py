@@ -73,10 +73,11 @@ _ORDER_LOGGED = []
 # layer's attention projection (read after the tail and AttnRes). Each CTA's producer
 # issues its share once its last weight stage is issued, in the experts' drain where HBM
 # is idle; no side stream or extra launch. L2 only: bitwise. The incremental producer
-# only (TP8 4-8 rows); claimed batches ignore it. Static: only the verify widths where
-# the serving A/B measured a gain take it, 16 MiB each (8 rows = K7 b1: -0.167 ms;
-# 6 rows = K5 b1). Other widths, TP16 included, run the experts without it.
-EXPERTS_AHEAD = {8: "6:16,8:16", 16: ""}
+# (TP8 4-8 rows) and the claimed work list (TP8 9-64 rows: once the list is exhausted).
+# Static: 16 MiB at the verify widths of the served K5 / K7 blocks at 1-2 requests:
+# 6 / 8 rows (K5 / K7 b1; serving A/B -0.151 / -0.156 ms) and 12 / 16 rows (K5 / K7 b2,
+# claimed). Other widths, TP16 included, run the experts without it.
+EXPERTS_AHEAD = {8: "6:16,8:16,12:16,16:16", 16: ""}
 _AHEAD_LOGGED = []
 
 

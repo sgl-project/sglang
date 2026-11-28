@@ -387,10 +387,11 @@ class ExpertsKernel(ExpertsGeometry):
         prefetch=False,
     ):  # fmt: skip
         super().__init__(tp, capacity)
-        # ``prefetch`` (the incremental ``stream`` producer only): a trailing flat
-        # [PREFETCH_ROWS x 2] (address, bytes) Int64 table of the next weights; each CTA's
-        # producer pulls its share into L2 once its last weight stage is issued (the
-        # experts' drain leaves HBM idle). L2 only: no output changes.
+        # ``prefetch`` (the incremental ``stream`` producer and the ``claimed`` list's):
+        # a trailing flat [PREFETCH_ROWS x 2] (address, bytes) Int64 table of the next
+        # weights; each CTA's producer pulls its share into L2 once its last weight stage
+        # is issued (the experts' drain leaves HBM idle; on the claimed list, once the
+        # list is exhausted). L2 only: no output changes.
         self.prefetch = prefetch
         # ``claimed`` (grouped TP8): one grid-wide work list, claimed in order from a
         # counter: FC1(A) tiles, FC1(B) tiles, then FC2(A) and FC2(B) items of
@@ -430,7 +431,7 @@ class ExpertsKernel(ExpertsGeometry):
         self.pregrouped = pregrouped and self.grouped
         self.steal = steal and self.grouped
         self.streamed = stream or self.grouped
-        assert not prefetch or (self.streamed and not self.claimed), "prefetch: stream()"
+        assert not prefetch or self.streamed, "prefetch: stream() / stream_claimed()"
         self.paired = fc2_pairs(tp, capacity, self.streamed)
         # ``static``: the MMA warp walks the streamed capacity <= 8 producer's schedule
         # itself (``consume_static``) instead of reading each slot's metadata; the
@@ -1504,11 +1505,15 @@ class ExpertsKernel(ExpertsGeometry):
     @cute.jit
     def stream_claimed(
         self, sm, maps, w13_scales, w2_scales, experts, plan, ids, workspace,
-        batch: Int32, distinct: Int32,
+        batch: Int32, distinct: Int32, table=None,
     ):  # fmt: skip
         """The ``claimed`` producer warp: lane 0 issues the weights, every lane
         cp.asyncs the FC1 stages' x slices. CTA c's first item is c (decoded here),
-        the next ones come decoded from the scheduler warp (``claim_items``)."""
+        the next ones come decoded from the scheduler warp (``claim_items``).
+        ``table``: the next weights' L2 prefetch (``prefetch_next``) once the CTA's
+        last item is issued, the list is exhausted and the end marker is queued (the
+        drain window; issued before the marker it slows the last stages: +0.4-0.7 us
+        per layer at 12 / 16 rows on GB300, against 0.0-0.2 after it)."""
         lane, cta = (thread()[2], thread()[3])
         barriers = view(sm.iterator, self.off_misc, Uint64, 2 * self.stages)
         metadata = view(sm.iterator, self.off_meta, Int32, 4 * self.stages)
@@ -1576,6 +1581,8 @@ class ExpertsKernel(ExpertsGeometry):
         if lane == 0:
             self.push_unit(sm, pushed, Int32(-1))
             self.end_ring(barriers, metadata, slot, phase, issued)
+            if cutlass.const_expr(table is not None):
+                self.prefetch_next(table)
 
     @cute.jit
     def claimed_fc2(self, ring, state, maps, w2_scales, word, unit, lo, hi):
@@ -2573,7 +2580,7 @@ class ExpertsKernel(ExpertsGeometry):
         if warp == 0:
             if cutlass.const_expr(self.claimed):
                 claims = (sm, maps, w13_scales, w2_scales, experts, x, ids, workspace)
-                self.stream_claimed(*claims, batch, distinct)
+                self.stream_claimed(*claims, batch, distinct, ahead)
             elif lane == 0:
                 weights = (sm, maps, w13_scales, w2_scales, ranges, experts)
                 if cutlass.const_expr(self.steal or self.dynamic):
