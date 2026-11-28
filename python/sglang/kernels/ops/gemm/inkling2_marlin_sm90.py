@@ -10,6 +10,7 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels import ampere_compat
 from sglang.kernels.jit.utils import load_jit
 from sglang.kernels.ops.moe.inkling2_experts_sm90 import (
     ROW_LOOP_MIN_ROWS,
@@ -245,6 +246,8 @@ def _gemv_module(nvfp4, n, k, splits, warps):
 
 def uses_gemv(marlin, tokens, num_local):
     """Whether gemv() beats gemm() for this many tokens (rows per expert <= tokens)."""
+    if ampere_compat.IS_SM8X:
+        return False
     nvfp4 = marlin[2] is not None
     return num_local <= GEMV_MAX_EXPERTS and tokens <= (8 if nvfp4 else 2)
 

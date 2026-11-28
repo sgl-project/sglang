@@ -3,6 +3,7 @@ import triton
 import triton.language as tl
 from triton.language.extra import libdevice
 
+from sglang.kernels import ampere_compat
 from sglang.kernels.jit.utils import cache_once, is_arch_support_pdl, load_jit
 from sglang.srt.utils import is_hip
 
@@ -71,7 +72,7 @@ def _mxfp8_block(groups):
     values = tl.minimum(
         tl.maximum(values, -448.0), 448.0, propagate_nan=tl.PropagateNan.ALL
     )
-    return values.to(tl.float8e4nv), exponent
+    return ampere_compat.e4m3(values), exponent
 
 
 @triton.jit

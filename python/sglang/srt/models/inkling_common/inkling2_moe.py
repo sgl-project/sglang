@@ -8,6 +8,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from sglang.kernels import ampere_compat
 from sglang.kernels.ops.activation.inkling2_swiglu_quant_lowm_sm120 import (
     nvfp4_swiglu_quant_bf16_lowm,
 )
@@ -259,7 +260,7 @@ class Inkling2Experts(nn.Module):
         self.gate_cap, self.up_cap = config.mlp_gate_softcap, config.mlp_up_softcap
         platform = get_platform()
         # SM120 has no NVLink multicast.
-        self.multicast_combine = not platform.is_sm120
+        self.multicast_combine = not (platform.is_sm120 or ampere_compat.IS_SM8X)
         self.output_sizes = {"w13": 2 * intermediate, "w2": config.hidden_size}
         self._marlin = {}
         self.max_routed_ids = min(
@@ -306,8 +307,10 @@ class Inkling2Experts(nn.Module):
         )
         # SM90 lacks block-scaled MMA, and the SM100 kernels need tcgen05: other
         # SM90 and SM120 experts run through Marlin.
-        self.use_marlin = platform.is_sm90 or (
-            platform.is_sm120 and not self.native_sm120
+        self.use_marlin = (
+            platform.is_sm90
+            or ampere_compat.IS_SM8X
+            or (platform.is_sm120 and not self.native_sm120)
         )
 
     def _empty_weight(self, shape, dtype):
@@ -842,9 +845,16 @@ class Inkling2Experts(nn.Module):
             else:
                 combined = multicast_all_reduce(sums, group)
         else:
-            combined = group.all_reduce(
-                marlin_sm90.source_partial(down, flat, scales, start, num_local, top_k)
+            sums = marlin_sm90.source_partial(
+                down, flat, scales, start, num_local, top_k
             )
+            if (
+                ampere_compat.BF16_COMBINE
+                and tokens > ampere_compat.BF16_COMBINE_MIN_TOKENS
+            ):
+                combined = group.all_reduce(sums.to(torch.bfloat16)).float()
+            else:
+                combined = group.all_reduce(sums)
         if not combine:
             return RoutedOutput(combined, self._identity[:tokens], 1)
         return combined.to(x.dtype)

@@ -4,6 +4,7 @@ from collections.abc import Iterable
 import torch
 from torch import nn
 
+from sglang.kernels import ampere_compat  # noqa: F401  (installs the SM8x shims)
 from sglang.kernels.ops.activation.softcap import (
     softcap_inplace_logits as fused_softcap,
 )
@@ -337,12 +338,19 @@ class Inkling2DecoderLayer(nn.Module):
 class _Fp32AsBf16Gather:
     """Last-dim all-gather of FP32 rows as bfloat16 pairs (pure data movement)."""
 
-    def __init__(self, gatherer):
+    def __init__(self, gatherer, softcap=None):
         self.gatherer = gatherer
+        self.int16_scale = (
+            32767.0 / softcap if softcap and ampere_compat.LOGITS_INT16 else None
+        )
 
     def __call__(self, x):
         if x.dtype != torch.float32 or x.dim() != 2:
             return self.gatherer(x)
+        if self.int16_scale is not None:
+            q = (x * self.int16_scale).round_().clamp_(-32767, 32767).to(torch.int16)
+            g = self.gatherer(q.view(torch.bfloat16)).view(torch.int16)
+            return g.float() * (1.0 / self.int16_scale)
         return self.gatherer(x.view(torch.bfloat16)).view(torch.float32)
 
 
@@ -352,7 +360,7 @@ class Inkling2LogitsProcessor(LogitsProcessor):
         self.vocab_size = config.padded_vocab_size
         self.input_logprob_processor.vocab_size = self.vocab_size
         # SM120 has no NVLink multicast: gather over NCCL, never rendezvous symm mem.
-        if get_platform().is_sm120:
+        if get_platform().is_sm120 or ampere_compat.IS_SM8X:
             self._logits_gatherer = MultimemAllGatherer(max_tokens=0, enabled=False)
         self.use_fp32_lm_head = output_dtype == torch.float32
         # FP32 logits: softcap each rank's vocab shard before the gather, and
@@ -361,7 +369,9 @@ class Inkling2LogitsProcessor(LogitsProcessor):
         if self.use_fp32_lm_head:
             self.shard_softcap = self.final_logit_softcapping
             self.final_logit_softcapping = None
-            self._logits_gatherer = _Fp32AsBf16Gather(self._logits_gatherer)
+            self._logits_gatherer = _Fp32AsBf16Gather(
+                self._logits_gatherer, self.shard_softcap
+            )
 
     def warm_logits_gather(self, shard_width, device):
         """Prime the logits all-gather (collective) before CUDA graph capture."""
