@@ -462,10 +462,10 @@ def test_worker_folds_a_gate_admitted_quantized_selector_head(monkeypatch):
         _acceptance_estimator=None,
         _runtime=None,
         _target_worker=SimpleNamespace(
-            model_runner=SimpleNamespace(
-                model=SimpleNamespace(lm_head=quant_head),
-                sampling_params_pool=SimpleNamespace(table=object()),
-            )
+            model_runner=SimpleNamespace(model=SimpleNamespace(lm_head=quant_head))
+        ),
+        draft_model_runner=SimpleNamespace(
+            sampling_params_pool=SimpleNamespace(table=object())
         ),
     )
 
