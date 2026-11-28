@@ -16,6 +16,10 @@ from sglang.srt.disaggregation.utils import (
 )
 from sglang.srt.distributed.communication_op import attn_cp_tp_broadcast_pyobj
 from sglang.srt.distributed.parallel_state import P2PWork
+from sglang.srt.distributed.pp_copy_engine import (
+    PPCopyEngineTransport,
+    create_pp_copy_engine_transport,
+)
 from sglang.srt.distributed.pp_sync_window import PPSyncSendWindow
 from sglang.srt.environ import InvariantCheckLevel, envs
 from sglang.srt.layers.attention.linear.utils import pp_spec_stable_rows_enabled
@@ -56,6 +60,8 @@ logger = logging.getLogger(__name__)
 
 # Keeps verdicts apart from the untagged objects the stages exchange.
 _VERDICT_TAG = 1
+# Message key of a copy-engine staging descriptor (pp_copy_engine.py).
+_COPY_ENGINE_KEY = "__copy_engine__"
 
 if TYPE_CHECKING:
     from sglang.srt.managers.io_struct import (
@@ -143,6 +149,11 @@ class SchedulerPPMixin:
     _pp_spec_relay: bool = False
     # Side stream of `_pp_result_done_event`; made on first use.
     _pp_skip_output_stream = None
+    # SGLANG_ENABLE_PP_COPY_ENGINE_TRANSPORT (`_pp_init_copy_engine`): the transport,
+    # and the staging-done event of the last message and of the last proxy message.
+    pp_copy_engine: Optional[PPCopyEngineTransport] = None
+    _pp_copy_engine_last_staged: Optional[torch.Event] = None
+    _pp_copy_engine_proxy_staged: Optional[torch.Event] = None
     # Unified memory under PP with invariant checks: the allocator whose decisions
     # the stages compare, and their digest up to this iteration (`init_pp_loop_state`).
     _pp_checked_allocator: Optional[ChainAllocator] = None
@@ -687,6 +698,7 @@ class SchedulerPPMixin:
             logger.info(
                 "PP tensor communication overlap enabled on a dedicated CUDA stream"
             )
+        self._pp_init_copy_engine()
 
         self._pp_tensor_dict_inbox: Dict[
             str, deque[Tuple[Dict[str, torch.Tensor], Optional[torch.Event]]]
@@ -815,6 +827,95 @@ class SchedulerPPMixin:
         event.record(self.pp_comm_stream)
         return event
 
+    def _pp_init_copy_engine(self: Scheduler) -> None:
+        """Set up the copy-engine PP transport when its flag is on; collective over
+        the PP group, so every rank must take the same branch."""
+        self.pp_copy_engine = None
+        self._pp_copy_engine_last_staged = None
+        self._pp_copy_engine_proxy_staged = None
+        if not envs.SGLANG_ENABLE_PP_COPY_ENGINE_TRANSPORT.get():
+            return
+        on_cuda = torch.cuda.is_available() and str(self.device).startswith("cuda")
+        if not on_cuda or get_parallel().attn_tp_size > 1:
+            # A message is sliced and all-gathered over attention TP on the NCCL path.
+            logger.warning(
+                "SGLANG_ENABLE_PP_COPY_ENGINE_TRANSPORT is set but inactive: "
+                "needs CUDA and attention TP size 1"
+            )
+            return
+        self.pp_copy_engine = create_pp_copy_engine_transport(
+            group=self.pp_group.device_group,
+            rank=self.pp_group.rank_in_group,
+            world_size=self.pp_group.world_size,
+            slot_bytes=envs.SGLANG_PP_COPY_ENGINE_SLOT_MB.get() << 20,
+            device=self.device,
+            device_module=self.device_module,
+            avoid_streams=tuple(
+                stream
+                for stream in (
+                    self.schedule_stream,
+                    self.forward_stream,
+                    self.copy_stream,
+                    self.pp_comm_stream,
+                )
+                if stream is not None
+            ),
+        )
+
+    def _pp_send_dict_by_copy_engine(
+        self: Scheduler,
+        tensor_dict: Dict[str, torch.Tensor],
+        *,
+        ready_event: Optional[torch.Event],
+    ) -> Optional[List[P2PWork]]:
+        """Stage the dict's device tensors for the next rank and send the rest, with
+        the staging descriptor, on the CPU channel; None to use the NCCL path."""
+        tensors = [
+            (key, value)
+            for key, value in tensor_dict.items()
+            if isinstance(value, torch.Tensor) and not value.is_cpu
+        ]
+        if not tensors:
+            return None
+        if ready_event is None:
+            # Without a producer event, stage after everything queued on this stream.
+            ready_event = self.device_module.Event()
+            ready_event.record(self.device_module.current_stream())
+        staged = self.pp_copy_engine.send(tensors, ready_event=ready_event)
+        if staged is None:
+            logger.warning_once(
+                "PP message exceeds a copy-engine staging slot; sending it over NCCL"
+            )
+            return None
+        descriptor, self._pp_copy_engine_last_staged = staged
+        message = {
+            key: value
+            for key, value in tensor_dict.items()
+            if not (isinstance(value, torch.Tensor) and not value.is_cpu)
+        }
+        message[_COPY_ENGINE_KEY] = descriptor
+        return self.pp_group.send_tensor_dict(
+            tensor_dict=message, all_gather_group=None, async_send=True
+        )
+
+    def _pp_hold_pulled_outputs(self: Scheduler, tensor_dict) -> None:
+        """Pulled output tensors come from the receive stream's pool; the copy stream
+        reads them and a middle stage relays them from the send stream."""
+        for value in tensor_dict.values():
+            if isinstance(value, torch.Tensor) and not value.is_cpu:
+                value.record_stream(self.copy_stream)
+                value.record_stream(self.pp_copy_engine.send_stream)
+
+    def _pp_pull_copy_engine_message(
+        self: Scheduler, tensor_dict: Dict[str, torch.Tensor]
+    ) -> torch.Event:
+        """Replace the descriptor of a copy-engine message by its pulled tensors."""
+        tensors, pulled = self.pp_copy_engine.recv(
+            tensor_dict.pop(_COPY_ENGINE_KEY), device=self.device
+        )
+        tensor_dict.update(tensors)
+        return pulled
+
     def _pp_commit_comm_work(
         self: Scheduler,
         work: List[P2PWork],
@@ -835,6 +936,13 @@ class SchedulerPPMixin:
             self.send_proxy_work,
             fence_next_forward=self.send_proxy_requires_forward_fence,
         )
+        if (
+            self.send_proxy_requires_forward_fence
+            and self._pp_copy_engine_proxy_staged is not None
+        ):
+            # The graph's output buffers are free once staged, whatever the next rank does.
+            self.pp_send_done_event = self._pp_copy_engine_proxy_staged
+        self._pp_copy_engine_proxy_staged = None
         self.send_proxy_requires_forward_fence = False
 
     def _pp_wait_forward_dependencies(self: Scheduler) -> None:
@@ -1042,6 +1150,12 @@ class SchedulerPPMixin:
                 "Consider adding msg_type='proxy' or 'output' to avoid recv conflicts."
             )
         tensor_dict["__msg_type__"] = msg_type
+        if self.pp_copy_engine is not None:
+            p2p_work = self._pp_send_dict_by_copy_engine(
+                tensor_dict, ready_event=ready_event
+            )
+            if p2p_work is not None:
+                return p2p_work
         p2p_work = []
         with self.pp_comm_stream_ctx:
             if ready_event is not None:
@@ -1068,6 +1182,7 @@ class SchedulerPPMixin:
     def _pp_send_proxy_to_next_stage(
         self: Scheduler, result: GenerationBatchResult
     ) -> None:
+        self._pp_copy_engine_last_staged = None
         with torch.profiler.record_function("send_proxy_dict_to_next_stage"):
             self.send_proxy_work = self._pp_send_dict_to_next_stage(
                 result.pp_hidden_states_proxy_tensors.tensors,
@@ -1075,6 +1190,7 @@ class SchedulerPPMixin:
                 msg_type="proxy",
                 ready_event=self.launch_event,
             )
+        self._pp_copy_engine_proxy_staged = self._pp_copy_engine_last_staged
         self.send_proxy_requires_forward_fence = result.can_run_cuda_graph
 
     def _pp_recv_typed_dict(
@@ -1099,6 +1215,8 @@ class SchedulerPPMixin:
                     all_gather_group=all_gather_group
                 )
                 recv_event = self._pp_record_comm_event()
+            if _COPY_ENGINE_KEY in tensor_dict:
+                recv_event = self._pp_pull_copy_engine_message(tensor_dict)
             received_kind = tensor_dict.get("__msg_type__", "default")
             if received_kind == expected_kind:
                 if received_kind == "default":
@@ -1665,6 +1783,7 @@ class SchedulerPPMixin:
                         pp_outputs.tensors,
                         async_send=True,
                         msg_type="output",
+                        ready_event=pp_outputs.recv_event,
                     )
         return send_output_work
 
@@ -1747,6 +1866,10 @@ class SchedulerPPMixin:
                         )
                 tensor_dict, output_recv_event = self._pp_recv_dict_from_prev_stage()
                 next_pp_outputs = PPProxyTensors(tensor_dict)
+                if self.pp_copy_engine is not None:
+                    self._pp_hold_pulled_outputs(tensor_dict)
+                    # The relay of these outputs is staged on the copy-engine send stream.
+                    next_pp_outputs.recv_event = output_recv_event
             with self.copy_stream_ctx:
                 self.copy_stream.wait_stream(self.schedule_stream)
                 if output_recv_event is not None:

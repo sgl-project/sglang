@@ -796,6 +796,11 @@ class Envs:
     # Run PP tensor communication on a dedicated stream so asynchronous sends
     # do not fence the next forward through the scheduler stream.
     SGLANG_PP_COMM_OVERLAP = EnvBool(False)
+    # Send PP tensor messages over copy engines and stream memory operations instead of
+    # NCCL, so a receive posted early holds no SM (pp_copy_engine.py). CUDA, attention TP 1.
+    SGLANG_ENABLE_PP_COPY_ENGINE_TRANSPORT = EnvBool(False)
+    # Bytes per copy-engine staging slot (two slots per PP rank); larger messages use NCCL.
+    SGLANG_PP_COPY_ENGINE_SLOT_MB = EnvInt(512)
     # PP rank 0 posts its output recv only after its own forward. Enable it if PP
     # hangs or stalls on kernels that need every SM (e.g. flashinfer MLA).
     SGLANG_ENABLE_PP_OUTPUT_RECV_AFTER_FORWARD = EnvBool(False)

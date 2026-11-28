@@ -2416,6 +2416,8 @@ class PPProxyTensors:
         # Otherwise, dataclass will generate this function by evaluating
         # a string, and we will lose the information about the source file.
         self.tensors = tensors
+        # Set when the tensors arrived on a PP receive stream other than the relay's.
+        self.recv_event: Optional[torch.Event] = None
 
     def __getitem__(self, key: Union[str, slice]):
         if isinstance(key, str):
