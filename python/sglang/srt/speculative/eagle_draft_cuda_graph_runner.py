@@ -248,8 +248,7 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
                 else None
             )
 
-            # Rejection sampling's params, which the graph reads from the batch's
-            # slots of the sampling table (`_read_sampling_params`).
+            # Written in the graph by `_read_sampling_params`.
             self.temperatures = torch.ones((self.max_bs, 1), dtype=torch.float)
             # Real per-request top_k, for the same reason temperatures are
             # carried: the draft proposal cannot tell a greedy request from a
