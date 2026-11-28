@@ -620,6 +620,9 @@ def _use_bf16_tiny_gemv(
         and x.dtype == weight.dtype == torch.bfloat16
         and x.is_contiguous()
         and weight.is_contiguous()
+        # The kernel loads float4; a contiguous view can start mid-vector.
+        and x.data_ptr() % 16 == 0
+        and weight.data_ptr() % 16 == 0
         and _use_hopper_bf16_tiny_gemv(
             x.numel() // x.shape[-1], weight.shape[0], weight.shape[1]
         )
