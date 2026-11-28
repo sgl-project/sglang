@@ -769,6 +769,8 @@ class AiterAttnBackend(AttentionBackend):
     muse_extend_fly_gfx1250: bool = False
     muse_reuse_extend_metadata: bool = False
     muse_reuse_verify_lengths: bool = False
+    # Split-KV target verify of draft trees; set in __init__.
+    use_verify_splitkv_tree: bool = False
 
     @property
     def supports_decode_graph_variants(self) -> bool:
@@ -788,18 +790,30 @@ class AiterAttnBackend(AttentionBackend):
         super().__init__()
         # Lazy import to avoid the initialization of cuda context
         from sglang.kernels.ops.attention.extend_attention import extend_attention_fwd
+        from sglang.kernels.ops.attention.verify_splitkv import verify_splitkv_fwd
 
         self.input_dtype = model_runner.model_config.dtype
 
         self.page_size = get_schedule().page_size
 
         self.extend_attention_fwd = torch.compiler.disable(extend_attention_fwd)
+        self.verify_splitkv_fwd = torch.compiler.disable(verify_splitkv_fwd)
 
         self.device = model_runner.device
         self.is_multimodal = model_runner.model_config.is_multimodal
         self.num_draft_tokens = get_spec().speculative_num_draft_tokens
         self.speculative_num_steps = get_spec().speculative_num_steps
         self.topk = topk
+        # The target verify of a draft tree (topk > 1) runs the Triton extend
+        # kernel, which walks the prefix serially per (request, head). On gfx95
+        # the split-KV verify kernel takes that call; it declines what it does
+        # not serve. The registry builds this backend with the default topk=1,
+        # so the tree width is read from the spec config.
+        self.use_verify_splitkv_tree = (
+            is_gfx95_supported()
+            and envs.SGLANG_ROCM_SPLITKV_VERIFY_TREE.get()
+            and (get_spec().speculative_eagle_topk or self.topk) > 1
+        )
         self.num_head = (
             model_runner.model_config.num_attention_heads // get_parallel().attn_tp_size
         )
@@ -5404,7 +5418,7 @@ class AiterAttnBackend(AttentionBackend):
                 if self.kv_cache_dtype == fp8_dtype and layer.k_scale is not None:
                     k_scale, v_scale = layer.k_scale_float, layer.v_scale_float
 
-                self.extend_attention_fwd(
+                verify_args = (
                     q.view(-1, layer.tp_q_head_num, layer.qk_head_dim),
                     k.contiguous(),
                     v.contiguous(),
@@ -5421,8 +5435,25 @@ class AiterAttnBackend(AttentionBackend):
                     k_scale,
                     v_scale,
                     layer.scaling,
-                    logit_cap=layer.logit_cap,
                 )
+                # Draft tree: split-KV over the prefix, the tree mask on the
+                # draft-draft block. False (nothing written) for a verify it
+                # does not serve.
+                if self.use_verify_splitkv_tree and self.verify_splitkv_fwd(
+                    *verify_args,
+                    logit_cap=layer.logit_cap,
+                    sliding_window_size=(
+                        layer.sliding_window_size
+                        if layer.sliding_window_size is not None
+                        else -1
+                    ),
+                    sinks=sinks,
+                    xai_temperature_len=layer.xai_temperature_len,
+                    tree_mask=True,
+                ):
+                    return o.view(-1, layer.tp_q_head_num * layer.v_head_dim)
+
+                self.extend_attention_fwd(*verify_args, logit_cap=layer.logit_cap)
                 return o.view(-1, layer.tp_q_head_num * layer.v_head_dim)
 
             # draft_extend (EAGLE-v2 KV catch-up): short Q, long paged KV. Route

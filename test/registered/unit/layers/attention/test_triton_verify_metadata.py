@@ -274,6 +274,58 @@ def test_unified_target_verify_uses_resolved_metadata(with_spec_info):
     )
 
 
+@pytest.mark.parametrize("served", (True, False))
+def test_tree_target_verify_asks_split_kv_for_its_tree_mode(served):
+    """A draft tree's target verify runs the split-KV kernel in tree mode on the
+    tree mask, and the extend kernel when that kernel declines the batch."""
+    batch_size = 2
+    backend = _make_extend_backend(batch_size, deterministic=False)
+    backend.use_verify_splitkv_tree = True
+    backend.req_to_token_pool = SimpleNamespace(size=4096)
+    tree_mask = torch.ones(batch_size * 7 * 7, dtype=torch.uint8)
+    tree_indptr = torch.tensor([0, 49, 98])
+    backend.forward_metadata.custom_mask = tree_mask
+    backend.forward_metadata.mask_indptr = tree_indptr
+    split_kv, extend = [], []
+
+    def verify_splitkv_fwd(*args, **kwargs):
+        split_kv.append((args[9], args[11], args[12], kwargs))
+        return served
+
+    backend.verify_splitkv_fwd = verify_splitkv_fwd
+    backend.extend_attention_fwd = lambda *args, **kwargs: extend.append(
+        (args[9], args[11])
+    )
+    forward_batch = SimpleNamespace(
+        batch_size=batch_size,
+        forward_mode=ForwardMode.TARGET_VERIFY,
+        mha_one_shot=False,
+        out_cache_loc=torch.zeros(batch_size * 7, dtype=torch.int64),
+        extend_seq_lens_cpu=None,
+        extend_seq_lens=None,
+        extend_start_loc=None,
+        extend_prefix_lens=None,
+        seq_lens=torch.tensor([32, 64], dtype=torch.int64),
+        spec_info=None,
+    )
+    q = torch.zeros((batch_size * 7, 4))
+
+    backend.forward_extend(
+        q,
+        q,
+        q,
+        _make_layer(sliding_window_size=None),
+        forward_batch,
+        save_kv_cache=False,
+    )
+
+    ((mask, mask_indptr, max_extend_len, options),) = split_kv
+    assert mask is tree_mask and mask_indptr is tree_indptr
+    assert max_extend_len == 7
+    assert options["tree_mask"] is True
+    assert extend == ([] if served else [(tree_mask, tree_indptr)])
+
+
 @pytest.mark.parametrize("deterministic", (False, True))
 @pytest.mark.parametrize("sliding_layers_only", (False, True))
 def test_gemma4_image_mask_layer_scope(deterministic, sliding_layers_only):

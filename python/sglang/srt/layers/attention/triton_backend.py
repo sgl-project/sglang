@@ -188,6 +188,8 @@ class TritonAttnBackend(AttentionBackend):
     # above, so one batch size replays graphs of several widths.
     supports_decode_graph_variants: bool = True
 
+    # Split-KV target verify of draft trees (gfx95, topk > 1); set in __init__.
+    use_verify_splitkv_tree: bool = False
     # Set for gfx950 draft workers by triton_draft_hip.init_draft_backend.
     draft_bf16_dot: bool = False
     # Set for the monokernel's DFLASH MLA draft by triton_draft_hip.init_draft_backend.
@@ -284,6 +286,13 @@ class TritonAttnBackend(AttentionBackend):
         # fallback loops the whole prefix serially per (seq, head), so long-context
         # verify degrades linearly with prefix length.
         self.use_verify_splitkv = (_is_cuda or is_gfx95_supported()) and self.topk == 1
+        # A draft tree (topk > 1) on gfx95: the same split-KV prefix stage, with
+        # the tree mask on the draft-draft block.
+        self.use_verify_splitkv_tree = (
+            is_gfx95_supported()
+            and envs.SGLANG_ROCM_SPLITKV_VERIFY_TREE.get()
+            and self.topk > 1
+        )
         self.use_mla = model_runner.model_config.attention_arch == AttentionArch.MLA
         # The grouped-head verify kernel is tuned for Kimi-K3 MLA and Qwen3.5
         # GQA with exactly one TP-local KV head.
@@ -2024,7 +2033,8 @@ class TritonAttnBackend(AttentionBackend):
         # sliding-window / ragged / topk>1), so we fall through to
         # extend_attention_fwd below. Correctness is never at risk.
         # Route target-verify to the grouped-head kernel when eligible, else the
-        # per-head split-KV kernel.
+        # per-head split-KV kernel; a draft tree (topk > 1, gfx95) runs that
+        # kernel in its tree mode, which applies the custom mask.
         verify_options = {}
         if self.verify_mla_draft_fwd is not None:
             verify_fwd = self.verify_mla_draft_fwd
@@ -2033,6 +2043,9 @@ class TritonAttnBackend(AttentionBackend):
             verify_fwd = self.verify_shared_kv_fwd
         elif self.use_verify_splitkv:
             verify_fwd = self.verify_splitkv_fwd
+        elif self.use_verify_splitkv_tree:
+            verify_fwd = self.verify_splitkv_fwd
+            verify_options = {"tree_mask": True}
         else:
             verify_fwd = None
         if (
