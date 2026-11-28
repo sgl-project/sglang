@@ -12,6 +12,10 @@ import torch
 
 from sglang.kernels.ops.quantization.dsa_quant_k_cache import fp8_ds_mla_row_width
 from sglang.srt.arg_groups.kv_cache_hook import draft_rows_refusal
+from sglang.srt.arg_groups.memory_hook import (
+    GPU_TIER_20_35_GIB_MAX_MIB,
+    GPU_TIER_20_35_GIB_MIN_MIB,
+)
 from sglang.srt.arg_groups.model_override_base import resolving_view
 from sglang.srt.configs.attention_execution import attention_dcp_size
 from sglang.srt.configs.draft_parallel import DraftParallelLayout
@@ -42,6 +46,7 @@ from sglang.srt.configs.model_config import (
 )
 from sglang.srt.distributed.utils import get_pp_indices
 from sglang.srt.environ import envs
+from sglang.srt.layers.dp_attention import get_cuda_graph_batch_size_alignment
 from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
     get_kv_cache_quant_method,
     resolve_kv_cache_quant,
@@ -151,21 +156,46 @@ def _decode_cuda_graph_max_bs() -> Optional[int]:
     return decode.max_bs
 
 
-def _cap_to_decode_graph_range(max_num_reqs: int) -> int:
-    # Larger decode batches run eagerly; when launch-bound, the slower steps
-    # keep the batch above the graph range (sgl-project/sglang#53431).
+def _cap_to_decode_graph_range(
+    max_num_reqs: int, *, is_generation: bool = True, gpu_mem_mib: Optional[int] = None
+) -> int:
+    """Default the running-request limit to the decode CUDA graph range, on the
+    20 to 35 GiB GPU tier only (sgl-project/sglang#53431).
+
+    Larger decode batches run eagerly; when launch-bound, the slower steps keep the
+    batch above the graph range. Other tiers, CPU workers and models that never
+    replay a decode graph keep the KV-derived limit.
+    """
+    if (
+        not is_generation
+        or gpu_mem_mib is None
+        or not GPU_TIER_20_35_GIB_MIN_MIB <= gpu_mem_mib < GPU_TIER_20_35_GIB_MAX_MIB
+    ):
+        return max_num_reqs
     graph_cap = _decode_cuda_graph_max_bs()
-    if graph_cap is None or max_num_reqs <= graph_cap:
+    if graph_cap is None:
+        return max_num_reqs
+    # Capture keeps only batch sizes that are a multiple of this alignment (doubled
+    # under two-batch overlap, times attn_tp for gathered buffers), so a range of 65
+    # replays up to 64. See get_batch_sizes_to_capture.
+    alignment = get_cuda_graph_batch_size_alignment()
+    graph_cap = graph_cap // alignment * alignment
+    if graph_cap <= 0:
+        return max_num_reqs
+    # The scheduler gives each pipeline microbatch max_running_requests // pp_size
+    # rows (scheduler.py, pp_max_micro_batch_size), and a microbatch replays the graph.
+    limit = graph_cap * get_parallel().pp_size
+    if max_num_reqs <= limit:
         return max_num_reqs
     logger.info(
         "max_running_requests defaults to %d (was %d), the largest "
-        "decode CUDA graph batch size, so decode does not fall back "
-        "to eager. Raise --cuda-graph-max-bs-decode to allow more "
+        "decode CUDA graph batch size times the pipeline stages, so decode does "
+        "not fall back to eager. Raise --cuda-graph-max-bs-decode to allow more "
         "running requests, or set --max-running-requests.",
-        graph_cap,
+        limit,
         max_num_reqs,
     )
-    return graph_cap
+    return limit
 
 
 def _should_elide_dsa_index_k(*, is_draft_worker: bool) -> bool:
@@ -3545,7 +3575,11 @@ class KVCacheConfigurator:
         else:
             requested_per_worker = None
             max_num_reqs = min(estimated, token_capacity // 2)
-            max_num_reqs = _cap_to_decode_graph_range(max_num_reqs)
+            max_num_reqs = _cap_to_decode_graph_range(
+                max_num_reqs,
+                is_generation=self.model_config.is_generation,
+                gpu_mem_mib=get_device_memory_capacity(self.device),
+            )
 
         capped_by_mamba = False
         if self.mambaish_config is not None:
