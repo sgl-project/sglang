@@ -386,6 +386,24 @@ def check_dcp_l3_extra_pool(entry: Any, anchor: Any) -> None:
     )
 
 
+class StorageRemoveOperation:
+    """Stored pages to drop (exclusive L3 move on reload). It rides the backup
+    queue, so it lands after the writes queued before it and before any write
+    of the same pages queued after it; it is never acked."""
+
+    __slots__ = ("hash_values", "pool_transfers", "extra_info")
+
+    def __init__(
+        self,
+        hash_values: List[str],
+        pool_transfers: Optional[List[PoolTransfer]],
+        extra_info: Optional[HiCacheStorageExtraInfo],
+    ):
+        self.hash_values = hash_values
+        self.pool_transfers = pool_transfers
+        self.extra_info = extra_info
+
+
 class HiCacheController:
     # Whether the prefetch thread stamps its hit query and reduce on each
     # operation (SGLANG_LOG_HICACHE_L3_LOOKUP_TIMELINE); set by the cache.
@@ -402,6 +420,8 @@ class HiCacheController:
     # Set by the cache while it relays PP0's kept own hits (and drops them).
     keeps_local_hits = False
     query_ahead_failures = 0
+    # Stored objects that page removals found gone or failed to drop.
+    storage_remove_misses = 0
 
     def __init__(
         self,
@@ -1824,6 +1844,29 @@ class HiCacheController:
         self.backup_queue.put(operation)
         return operation.id
 
+    def remove_storage_pages(
+        self,
+        hash_values: List[str],
+        *,
+        pool_transfers: Optional[List[PoolTransfer]] = None,
+        extra_info: Optional[HiCacheStorageExtraInfo] = None,
+    ) -> None:
+        """Queue the removal of stored pages behind the writes already queued."""
+        if hash_values:
+            self.backup_queue.put(
+                StorageRemoveOperation(hash_values, pool_transfers, extra_info)
+            )
+
+    def _remove_storage_pages_or_log(self, operation: StorageRemoveOperation) -> None:
+        try:
+            misses = self.storage_backend.batch_remove_v2(
+                operation.hash_values, operation.pool_transfers, operation.extra_info
+            )
+        except Exception:
+            logger.exception("HiCache storage page removal failed")
+            misses = len(operation.hash_values)
+        self.storage_remove_misses += misses
+
     # todo: deprecate
     def _generic_page_set(self, hash_values, host_indices, extra_info=None) -> bool:
         data = [
@@ -1879,6 +1922,10 @@ class HiCacheController:
             try:
                 operation = self.backup_queue.get(block=True, timeout=1)
                 if operation is None:
+                    continue
+                if isinstance(operation, StorageRemoveOperation):
+                    if not self.backup_skip:
+                        self._remove_storage_pages_or_log(operation)
                     continue
 
                 if not self.backup_skip:

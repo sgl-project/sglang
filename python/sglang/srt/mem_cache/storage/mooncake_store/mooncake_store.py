@@ -2028,6 +2028,58 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                 return i // key_multiplier
         return len(query_keys) // key_multiplier
 
+    # Whether a page removal that missed objects was logged (once per store).
+    _logged_remove_miss = False
+
+    def supports_batch_remove(self) -> bool:
+        return True
+
+    def batch_remove_v2(
+        self,
+        keys: List[str],
+        pool_transfers: Optional[List[PoolTransfer]] = None,
+        extra_info: Optional[HiCacheStorageExtraInfo] = None,
+    ) -> int:
+        # The objects batch_exists / batch_exists_v2 query for these pages.
+        object_keys = []
+        if self.mem_pool_host.kv_buffer is not None:
+            tagged = self._tag_keys(keys)
+            if self.unified_suffixes is not None:
+                object_keys = self._unified_object_keys(tagged)
+            elif self.is_mla_backend:
+                object_keys = [f"{key}_{self.mla_suffix}_k" for key in tagged]
+            else:
+                suffixes = (
+                    self.mha_suffix if self.should_split_heads else [self.mha_suffix]
+                )
+                object_keys = [
+                    f"{key}_{suffix}_{part}"
+                    for key in tagged
+                    for suffix in suffixes
+                    for part in ("k", "v")
+                ]
+        for transfer in pool_transfers or []:
+            component_keys, _ = self._get_hybrid_page_component_keys(keys, transfer)
+            object_keys.extend(self._tag_keys(component_keys))
+        if not object_keys:
+            return 0
+        with self.request_context(**self._request_context_from_extra_info(extra_info)):
+            results = self.store.batch_remove(object_keys)
+        if isinstance(results, int):
+            return 0 if results >= 0 else len(object_keys)
+        # One code per object; a negative code is a failure (absent or leased included).
+        misses = [(key, code) for key, code in zip(object_keys, results) if code < 0]
+        if misses and not self._logged_remove_miss:
+            self._logged_remove_miss = True
+            logger.warning(
+                "HiCache Mooncake page removal: %d of %d objects not removed; "
+                "first %s (code %s)",
+                len(misses),
+                len(object_keys),
+                *misses[0],
+            )
+        return len(misses)
+
     def close(self):
         # MooncakeDistributedStore will automatically call the destructor, so
         # it is unnecessary to close it manually.

@@ -27,6 +27,7 @@ from sglang.srt.managers.cache_controller import (
     StorageOperation as BaseStorageOperation,
 )
 from sglang.srt.managers.cache_controller import (
+    StorageRemoveOperation,
     check_dcp_l3_extra_pool,
 )
 from sglang.srt.mem_cache.allocator.page_interleave import PageInterleavePoolAllocator
@@ -2148,6 +2149,9 @@ class HybridCacheController(BaseHiCacheController):
             try:
                 operation = self.backup_queue.get(block=True, timeout=1)
                 if operation is None:
+                    continue
+                if isinstance(operation, StorageRemoveOperation):
+                    self._remove_storage_pages_or_log(operation)
                     continue
                 self._page_backup_or_log(operation)
                 self.ack_backup_queue.put(operation)

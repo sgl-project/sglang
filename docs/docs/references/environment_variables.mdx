@@ -1290,6 +1290,11 @@ SGLang supports various environment variables that can be used to configure its 
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>65536</code></td>
     </tr>
     <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_ENABLE_HICACHE_EXCLUSIVE_L3_MOVE_ON_RELOAD</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>With <code>SGLANG_ENABLE_HICACHE_EXCLUSIVE_L3</code>: a page reloaded from L3 into host leaves L3 once the host insert lands (the storage writer removes it, in order with its writes) and is written again ahead of host eviction like any host-only page, so L3 holds no copy of host content it reloaded. Needs a backend that supports page removal (Mooncake; the file backend without a size limit).</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>false</code></td>
+    </tr>
+    <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_LOG_HICACHE_LAYER_WAITS</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>With HiCache: count the per-layer KV and DSA index-K waits (and graph-replay barriers) that forward steps issue while a layered load-back is pending, and the layers that no wait covered. TP rank 0 of every pipeline stage logs a cumulative <code>HiCache layered-load waits stage</code> line at most once a minute when it changes. Python counters only; what the forward waits on is unchanged.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>false</code></td>

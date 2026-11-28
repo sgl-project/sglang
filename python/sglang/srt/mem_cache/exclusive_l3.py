@@ -77,15 +77,27 @@ class ExclusiveL3Counters(msgspec.Struct):
     # beliefs adopted (a later PP stage's own failure under PP0's verdict).
     verdict_mismatches: int = 0
     verdict_mismatch_tokens: int = 0
+    # Move on reload: tokens reloaded from L3 whose L3 copy this stage removed,
+    # those whose removal was dropped (the node left the tree or was written
+    # again first), and stored objects the removals could not drop.
+    moved_tokens: int = 0
+    move_cancelled_tokens: int = 0
+    remove_misses: int = 0
 
-    def summary(self, *, stage: int) -> str:
-        return (
+    def summary(self, *, stage: int, moves: bool = False) -> str:
+        line = (
             f"HiCache exclusive L3 stage {stage}: written {self.written_tokens}, "
             f"write failures {self.failed_tokens} (kv {self.kv_failures}, "
             f"sidecar {self.sidecar_failures}), dropped unstored "
             f"{self.dropped_unstored_tokens}, adopted-PP0-verdict mismatches "
             f"{self.verdict_mismatches} ({self.verdict_mismatch_tokens} tokens)"
         )
+        if moves:
+            line += (
+                f", reload moves {self.moved_tokens} (cancelled "
+                f"{self.move_cancelled_tokens}, remove misses {self.remove_misses})"
+            )
+        return line
 
 
 class ExclusiveL3Tracker:

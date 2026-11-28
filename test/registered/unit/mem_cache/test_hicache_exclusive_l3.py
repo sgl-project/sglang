@@ -39,6 +39,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
 )
 from sglang.srt.mem_cache.exclusive_l3 import ExclusiveL3Counters, ExclusiveL3Tracker
 from sglang.srt.mem_cache.hicache_storage import (
+    HiCacheFile,
     HiCacheStorageFailureInjector,
     PoolName,
     PoolTransfer,
@@ -190,6 +191,62 @@ class _HidingBackend(HiCacheStorageFailureInjector):
         return min(pages, cap)
 
 
+class _RemoveSpy(HiCacheStorageFailureInjector):
+    """The real backend, recording each page removal (which raises with
+    ``fail``). With ``hold``, the first page read waits until two lookups have
+    queried and every later read waits for ``hold``."""
+
+    def __init__(self, backend, *, fail=False, hold=None):
+        super().__init__(backend, 0.0, 0.0)
+        self.removed = []
+        self.removed_event = threading.Event()
+        self._fail = fail
+        self._hold = hold
+        self._queried = threading.Event()
+        self._queries = 0
+        self._reads = 0
+
+    def batch_remove_v2(self, keys, pool_transfers=None, extra_info=None):
+        self.removed.append(list(keys))
+        try:
+            if self._fail:
+                raise RuntimeError("injected removal failure")
+            return self._backend.batch_remove_v2(keys, pool_transfers, extra_info)
+        finally:
+            self.removed_event.set()
+
+    def _count_query(self):
+        self._queries += 1
+        if self._queries >= 2:
+            self._queried.set()
+
+    def batch_exists(self, keys, extra_info=None):
+        pages = self._backend.batch_exists(keys, extra_info)
+        self._count_query()
+        return pages
+
+    def batch_exists_v2(self, keys, pool_transfers=None, extra_info=None):
+        result = self._backend.batch_exists_v2(keys, pool_transfers, extra_info)
+        self._count_query()
+        return result
+
+    def _wait_turn(self):
+        if self._hold is None:
+            return
+        self._reads += 1
+        gate = self._queried if self._reads == 1 else self._hold
+        if not gate.wait(timeout=20):
+            raise RuntimeError(f"read {self._reads} was never released")
+
+    def batch_get_v1(self, keys, host_indices, extra_info=None):
+        self._wait_turn()
+        return self._backend.batch_get_v1(keys, host_indices, extra_info)
+
+    def batch_get(self, keys, target_locations=None, target_sizes=None):
+        self._wait_turn()
+        return self._backend.batch_get(keys, target_locations, target_sizes)
+
+
 def _seq(i: int, pages: int = 2) -> list[int]:
     return list(range(1000 * (i + 1), 1000 * (i + 1) + pages * _PAGE))
 
@@ -233,6 +290,8 @@ def _build_cache(
     lookup_timeline: bool = False,
     settle: bool = False,
     query_ahead: bool = False,
+    move_on_reload: bool = False,
+    move_delay_s: float = 0.0,
     prefetch_threshold: int = _PAGE,
     pp_rank: int = 0,
     pp_size: int = 1,
@@ -288,6 +347,10 @@ def _build_cache(
     cleanup.enter_context(
         envs.SGLANG_HICACHE_FILE_BACKEND_STORAGE_DIR.override(storage_dir)
     )
+    # The file backend holds no read leases: a reload's copy may go at once.
+    cleanup.enter_context(
+        mock.patch.object(urc_module, "_L3_READ_LEASE_WAIT_S", move_delay_s)
+    )
     server_args = ServerArgs(
         model_path="dummy",
         page_size=_PAGE,
@@ -312,6 +375,7 @@ def _build_cache(
         envs.SGLANG_LOG_HICACHE_LAYER_WAITS.override(layer_waits),
         envs.SGLANG_LOG_HICACHE_L3_LOOKUP_TIMELINE.override(lookup_timeline),
         envs.SGLANG_ENABLE_HICACHE_L3_SETTLE_MISS_AT_PP0.override(settle),
+        envs.SGLANG_ENABLE_HICACHE_EXCLUSIVE_L3_MOVE_ON_RELOAD.override(move_on_reload),
     ):
         cache.init_hicache(server_args, cache.cache_init_params)
     cleanup.callback(drop_hicache_atexit_pin, cache)
@@ -436,10 +500,9 @@ class _Stage:
             cleanup,
             tree_core_backend=tree_core_backend,
             storage_dir=storage_dir,
-            prefetch_threshold=2 * _PAGE,
             pp_rank=rank,
             pp_size=2,
-            **build,
+            **{"prefetch_threshold": 2 * _PAGE, **build},
         )
         self.cc = self.cache.cache_controller
         self.settled = []
@@ -699,12 +762,47 @@ def _pp_settle_without_exclusive_l3(stage):
     assert handle.rid not in stage.cache.storage_prefetch_retries._pending
 
 
+def _pp_move_on_reload(stage):
+    """Stage 1's own query finds one page of a two-page chain, so both stages
+    load and insert that page alone: each queues the removal of exactly that
+    page from its own L3 once the page is in its host tree, keeps the second
+    page, and the two stages remove the same pages."""
+    cache, cc = stage.cache, stage.cc
+    assert cache._l3_moves_on_reload
+    nodes = [_insert(cache, stage.allocator, _seq(i)) for i in range(_DEVICE_SEQS + 1)]
+    chain = cache.tree_core.get_hash_values(nodes[0])
+    stage.tick_until(lambda: not cache.ongoing_backup)
+    cache.evict_host(_SEQ)
+    backend = cc.storage_backend
+    assert backend.batch_exists(chain) == 2
+    queued = []
+    remove_storage_pages = cc.remove_storage_pages
+
+    def spy_remove_storage_pages(keys, **kwargs):
+        # The scheduler thread queues the removal; the host tree already holds it.
+        queued.append((_match(cache, _seq(0)).host_hit_length, list(keys)))
+        remove_storage_pages(keys, **kwargs)
+
+    cc.remove_storage_pages = spy_remove_storage_pages
+    if stage.rank == 1:
+        cc.storage_backend = _HidingBackend(backend, caps={chain[0]: 1})
+    handle = stage.issue(_seq(0))
+    stage.admit([handle])
+    stage.tick_until(lambda: not backend.exists(chain[0]))
+    assert queued == [(_PAGE, chain[:1])], queued
+    assert cache.pop_prefetch_loaded_tokens(handle) == _PAGE
+    assert backend.exists(chain[1])
+    assert cache._exclusive_l3.counters.moved_tokens == _PAGE
+    stage.assert_same_on_both_stages(queued)
+
+
 _PP_SETTLE_SCENARIOS = (
     (_pp_flag_off, {}),
     (_pp_mixed_lookups, {"settle": True}),
     (_pp_window_overflow, {"settle": True}),
     (_pp_settled_handle_requery, {"settle": True, "lookup_timeline": True}),
     (_pp_settle_without_exclusive_l3, {"settle": True, "exclusive": False}),
+    (_pp_move_on_reload, {"move_on_reload": True, "prefetch_threshold": _PAGE}),
 )
 
 
@@ -746,6 +844,8 @@ class _ExclusiveL3Suite:
         lookup_timeline: bool = False,
         settle: bool = False,
         query_ahead: bool = False,
+        move_on_reload: bool = False,
+        move_delay_s: float = 0.0,
     ):
         cleanup = contextlib.ExitStack()
         self.addCleanup(cleanup.close)
@@ -763,6 +863,8 @@ class _ExclusiveL3Suite:
             lookup_timeline=lookup_timeline,
             settle=settle,
             query_ahead=query_ahead,
+            move_on_reload=move_on_reload,
+            move_delay_s=move_delay_s,
         )
         self.cache, self.cc = cache, cache.cache_controller
         self.engine = self.cc.l2_transfer_engine
@@ -1310,6 +1412,164 @@ class _ExclusiveL3Suite:
         self.assertGreaterEqual(
             self.tracker.stored_host_only_tokens, self.tracker.reserve_tokens
         )
+
+    def _store_seq0_in_l3_only(self, **build) -> list[str]:
+        """Sequence 0 written to L3 and evicted from device and host; returns
+        its hash chain."""
+        self._build(**build)
+        nodes = self._insert_seqs(_DEVICE_SEQS + 2)
+        chain = self.cache.tree_core.get_hash_values(nodes[0])
+        self._settle_writes()
+        self.cache.evict_host(2 * _SEQ)
+        self.assertEqual(_match(self.cache, _seq(0)).host_hit_length, 0)
+        self.assertEqual(self._stored_pages(chain), 2)
+        return chain
+
+    def _pause_writes(self, paused: bool = True):
+        """Hold exclusive L3 writes (no host use reaches the start), so a
+        reloaded page is not written back before the test looks."""
+        tracker = self.tracker
+        if paused:
+            tracker.start_used_tokens = tracker.host_tokens + 1
+        else:
+            tracker.start_used_tokens = tracker.host_tokens - tracker.reserve_tokens
+
+    def test_move_on_reload_removes_the_l3_copy_and_writes_the_page_again(self):
+        chain = self._store_seq0_in_l3_only(move_on_reload=True)
+        spy = self.cc.storage_backend = _RemoveSpy(self.cc.storage_backend)
+        self._pause_writes()
+        self._prefetch(self.cache.root_node_handle(), _seq(0))
+        self.assertEqual(_match(self.cache, _seq(0)).host_hit_length, _SEQ)
+        _tick_until(self.cache, spy.removed_event.is_set)
+        self.assertEqual(spy.removed, [chain])
+        self.assertEqual(self._stored_pages(chain), 0)
+        self.assertEqual(self.tracker.counters.moved_tokens, _SEQ)
+        self.assertEqual(self.tracker.stored_host_only_tokens, 0)
+        # Host-only again, the page is written back ahead of host eviction.
+        self._pause_writes(False)
+        _tick_until(self.cache, lambda: self._stored_pages(chain) == 2)
+        self.cache.evict_host(_SEQ)
+        self.assertEqual(_match(self.cache, _seq(0)).host_hit_length, 0)
+        self.assertEqual(self._lost_tokens(), 0)
+        self._prefetch(self.cache.root_node_handle(), _seq(0))
+        self.assertEqual(_match(self.cache, _seq(0)).host_hit_length, _SEQ)
+
+    def test_a_reload_without_move_keeps_its_l3_copy(self):
+        chain = self._store_seq0_in_l3_only()
+        self.assertFalse(self.cache._l3_moves_on_reload)
+        spy = self.cc.storage_backend = _RemoveSpy(self.cc.storage_backend)
+        self._prefetch(self.cache.root_node_handle(), _seq(0))
+        self._settle_writes()
+        self.assertEqual(spy.removed, [])
+        self.assertEqual(self._stored_pages(chain), 2)
+        self.assertEqual(self.tracker.stored_host_only_tokens, _SEQ)
+        self.assertNotIn("reload moves", self.tracker.counters.summary(stage=0))
+
+    def test_a_lookup_racing_a_removal_reads_a_miss_and_admits_from_host(self):
+        """Two lookups of one chain query before the first reload lands; the
+        second's read comes after the first's removal, finds nothing, and the
+        request is served from the host copy the first inserted."""
+        chain = self._store_seq0_in_l3_only(move_on_reload=True)
+        hold = threading.Event()
+        self.addCleanup(hold.set)
+        spy = self.cc.storage_backend = _RemoveSpy(self.cc.storage_backend, hold=hold)
+        self._pause_writes()
+        first, second = CacheRequestHandle("first", 0), CacheRequestHandle("second", 0)
+        for handle in (first, second):
+            self.cache.prefetch_from_storage(
+                handle, self.cache.root_node_handle(), array("q", _seq(0)), None, None
+            )
+        _tick_until(self.cache, lambda: self.cache.check_prefetch_progress(first))
+        _tick_until(self.cache, spy.removed_event.is_set)
+        self.assertEqual(self._stored_pages(chain), 0)
+        hold.set()
+        _tick_until(self.cache, lambda: self.cache.check_prefetch_progress(second))
+        self.assertEqual(self.cache.pop_prefetch_loaded_tokens(first), _SEQ)
+        self.assertEqual(self.cache.pop_prefetch_loaded_tokens(second), 0)
+        self.assertEqual(_match(self.cache, _seq(0)).host_hit_length, _SEQ)
+        self.assertEqual(self.tracker.counters.moved_tokens, _SEQ)
+        self.assertEqual(self._lost_tokens(), 0)
+
+    def test_a_failed_removal_is_counted_and_the_page_still_written_again(self):
+        chain = self._store_seq0_in_l3_only(move_on_reload=True)
+        spy = self.cc.storage_backend = _RemoveSpy(self.cc.storage_backend, fail=True)
+        self._pause_writes()
+        self._prefetch(self.cache.root_node_handle(), _seq(0))
+        _tick_until(self.cache, lambda: self.cc.storage_remove_misses == 2)
+        self.assertEqual(spy.removed, [chain])
+        self.assertEqual(self._stored_pages(chain), 2)
+        self.assertEqual(self.tracker.stored_host_only_tokens, 0)
+        # Believed unstored, the page is written again; nothing is lost.
+        self._pause_writes(False)
+        _tick_until(self.cache, lambda: self.tracker.stored_host_only_tokens == _SEQ)
+        self.cache.evict_host(_SEQ)
+        self.assertEqual(self._lost_tokens(), 0)
+        self.cache._report_exclusive_l3_summary()
+        self.assertTrue(
+            self.tracker.counters.summary(stage=0, moves=True).endswith(
+                f", reload moves {_SEQ} (cancelled 0, remove misses 2)"
+            )
+        )
+        self.assertEqual(self.cc.dead_storage_workers(), [])
+
+    def _make_parked_moves_due(self):
+        moves = self.cache._l3_pending_moves
+        for i, move in enumerate(moves):
+            moves[i] = move._replace(due=0.0)
+        _tick_until(self.cache, lambda: not self.cache._l3_pending_moves)
+
+    def test_a_reload_that_leaves_the_tree_first_keeps_its_l3_copy(self):
+        """Its L3 copy is then the only one, so the parked removal is dropped
+        and a later lookup still finds the page in L3."""
+        chain = self._store_seq0_in_l3_only(move_on_reload=True, move_delay_s=3600.0)
+        spy = self.cc.storage_backend = _RemoveSpy(self.cc.storage_backend)
+        self._pause_writes()
+        self._prefetch(self.cache.root_node_handle(), _seq(0))
+        self.assertEqual(len(self.cache._l3_pending_moves), 1)
+        self.cache.evict_host(_SEQ)
+        self.assertEqual(_match(self.cache, _seq(0)).host_hit_length, 0)
+        self._make_parked_moves_due()
+        self.assertEqual(spy.removed, [])
+        self.assertEqual(self.tracker.counters.move_cancelled_tokens, _SEQ)
+        self.assertEqual(self.tracker.counters.moved_tokens, 0)
+        self.assertEqual(self._stored_pages(chain), 2)
+        self._prefetch(self.cache.root_node_handle(), _seq(0))
+        self.assertEqual(_match(self.cache, _seq(0)).host_hit_length, _SEQ)
+
+    def test_a_reload_written_again_first_keeps_its_l3_copy(self):
+        """A write of the node before the lease expired makes the L3 copy the
+        stored one, so the parked removal is dropped."""
+        chain = self._store_seq0_in_l3_only(move_on_reload=True, move_delay_s=3600.0)
+        spy = self.cc.storage_backend = _RemoveSpy(self.cc.storage_backend)
+        self._pause_writes()
+        self._prefetch(self.cache.root_node_handle(), _seq(0))
+        self._pause_writes(False)
+        _tick_until(self.cache, lambda: self.tracker.stored_host_only_tokens == _SEQ)
+        self._make_parked_moves_due()
+        self.assertEqual(spy.removed, [])
+        self.assertEqual(self.tracker.counters.move_cancelled_tokens, _SEQ)
+        self.assertEqual(self._stored_pages(chain), 2)
+
+    def test_move_on_reload_needs_exclusive_l3_and_a_backend_that_removes(self):
+        for build, reason in (
+            ({"exclusive": False}, "needs SGLANG_ENABLE_HICACHE_EXCLUSIVE_L3 engaged"),
+            ({}, "HiCacheFile cannot remove pages"),
+        ):
+            with self.subTest(reason=reason), contextlib.ExitStack() as stack:
+                if build == {}:
+                    stack.enter_context(
+                        mock.patch.object(
+                            HiCacheFile, "supports_batch_remove", return_value=False
+                        )
+                    )
+                with self.assertLogs(_CACHE_LOGGER, level="WARNING") as logs:
+                    self._build(move_on_reload=True, **build)
+                self.assertFalse(self.cache._l3_moves_on_reload)
+                self.assertIn(
+                    "SGLANG_ENABLE_HICACHE_EXCLUSIVE_L3_MOVE_ON_RELOAD: set but "
+                    f"inactive ({reason})",
+                    "\n".join(logs.output),
+                )
 
     def test_host_eviction_frees_written_pages_and_l3_serves_them(self):
         self._build()

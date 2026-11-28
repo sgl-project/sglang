@@ -67,6 +67,7 @@ from sglang.srt.mem_cache.capacity import owner_rows_ready
 from sglang.srt.mem_cache.common import RetractionBackup
 from sglang.srt.mem_cache.exclusive_l3 import ExclusiveL3Tracker
 from sglang.srt.mem_cache.hicache_storage import (
+    HiCacheStorageExtraInfo,
     PoolHitPolicy,
     PoolName,
     PoolTransfer,
@@ -197,6 +198,10 @@ COMPONENT_REGISTRY: dict[str, type[TreeComponent]] = {
 logger = logging.getLogger(__name__)
 device_module = get_device_module()
 
+# Exclusive L3 move on reload waits this long after a reload before removing its
+# L3 copy: Mooncake's default kv lease (10 s) guards the read, plus a margin.
+_L3_READ_LEASE_WAIT_S = 11.0
+
 
 class _OngoingWriteThrough(NamedTuple):
     """Tracks an in-flight D→H write-through operation."""
@@ -221,6 +226,17 @@ class _StoragePrefetchWait(msgspec.Struct):
     expired: bool = False
 
 
+class _PendingL3Move(NamedTuple):
+    """A reloaded node whose L3 copy is removed once the read lease expired."""
+
+    due: float
+    node_id: NodeId
+    keys: list[str]
+    pool_transfers: Optional[list[PoolTransfer]]
+    extra_info: HiCacheStorageExtraInfo
+    tokens: int
+
+
 class _OngoingPrefetch(NamedTuple):
     """Tracks an in-flight storage→host prefetch operation."""
 
@@ -241,6 +257,10 @@ class UnifiedRadixCache(BasePrefixCache):
     # Exclusive L3 under write_back (SGLANG_ENABLE_HICACHE_EXCLUSIVE_L3); built by
     # init_hicache when the configuration can use it, None otherwise.
     _exclusive_l3: Optional[ExclusiveL3Tracker] = None
+    # Exclusive L3 move on reload (SGLANG_ENABLE_HICACHE_EXCLUSIVE_L3_MOVE_ON_RELOAD)
+    # and its reloads waiting for their L3 copy's removal, oldest first.
+    _l3_moves_on_reload: bool = False
+    _l3_pending_moves: Optional[deque] = None
     # Whether this rank logs the per-stage HiCache summaries (TP rank 0 of its
     # stage); set by init_hicache.
     _logs_stage_summaries: bool = False
@@ -728,6 +748,8 @@ class UnifiedRadixCache(BasePrefixCache):
         )
         if envs.SGLANG_ENABLE_HICACHE_EXCLUSIVE_L3.get():
             self._init_exclusive_l3()
+        if envs.SGLANG_ENABLE_HICACHE_EXCLUSIVE_L3_MOVE_ON_RELOAD.get():
+            self._init_l3_move_on_reload()
         if (
             envs.SGLANG_LOG_HICACHE_LAYER_WAITS.get()
             and self.cache_controller is not None
@@ -844,10 +866,38 @@ class UnifiedRadixCache(BasePrefixCache):
                 num_tokens=0, reason="exclusive_l3_unstored", pool=PoolName.KV.value
             )
 
+    def _init_l3_move_on_reload(self) -> None:
+        if self._exclusive_l3 is None:
+            reason = "needs SGLANG_ENABLE_HICACHE_EXCLUSIVE_L3 engaged"
+        elif not self.cache_controller.storage_backend.supports_batch_remove():
+            reason = (
+                f"{type(self.cache_controller.storage_backend).__name__} "
+                "cannot remove pages"
+            )
+        else:
+            reason = None
+        if reason is not None:
+            logger.warning(
+                "SGLANG_ENABLE_HICACHE_EXCLUSIVE_L3_MOVE_ON_RELOAD: set but inactive (%s)",
+                reason,
+            )
+            return
+        self._l3_moves_on_reload = True
+        self._l3_pending_moves = deque()
+        log_info_on_rank0(
+            logger,
+            "SGLANG_ENABLE_HICACHE_EXCLUSIVE_L3_MOVE_ON_RELOAD: engaged (a page "
+            "reloaded from L3 is host-only, written again ahead of host eviction, "
+            f"and its L3 copy is removed {_L3_READ_LEASE_WAIT_S:.0f} s after the "
+            "reload unless the page left the tree or was written again)",
+        )
+
     def _disengage_exclusive_l3(self, reason: str) -> None:
         if self._exclusive_l3 is None:
             return
         self._exclusive_l3 = None
+        self._l3_moves_on_reload = False
+        self._l3_pending_moves = None
         logger.warning(
             "HiCache exclusive L3 off: %s; host inserts write to L3 again.", reason
         )
@@ -1375,6 +1425,65 @@ class UnifiedRadixCache(BasePrefixCache):
         # The tree core hands out a node's host slots only in a backup spec.
         spec = self.tree_core.build_storage_backup_spec(node_id, False)
         self._exclusive_l3.on_demote(node_id, spec.host_value)
+
+    def _note_l3_reload(
+        self, operation, insert_result, host_indices, completed_tokens: int
+    ) -> None:
+        """Exclusive L3 beliefs for the pages a prefetch just inserted into host
+        (the rank-agreed span past what host already held). Move on reload makes
+        them host-only, written again ahead of host eviction, and parks their L3
+        copy's removal until the read lease expired; otherwise they stay believed
+        stored."""
+        reloaded = host_indices[insert_result.prefix_len : completed_tokens]
+        node_id = insert_result.inserted_host_node
+        if not self._l3_moves_on_reload or node_id is None or len(reloaded) == 0:
+            self._exclusive_l3.on_prefetch_insert(reloaded)
+            return
+        self._note_host_only(node_id)
+        first = insert_result.prefix_len // self.page_size
+        last = completed_tokens // self.page_size
+        prefix_keys = operation.prefix_keys
+        if prefix_keys is not None:
+            prefix_keys = list(prefix_keys) + list(operation.hash_value[:first])
+        self._l3_pending_moves.append(
+            _PendingL3Move(
+                due=time.monotonic() + _L3_READ_LEASE_WAIT_S,
+                node_id=node_id,
+                keys=list(operation.hash_value[first:last]),
+                pool_transfers=(
+                    operation.pool_transfers
+                    if isinstance(operation, HybridStorageOperation)
+                    else None
+                ),
+                extra_info=HiCacheStorageExtraInfo(prefix_keys=prefix_keys),
+                tokens=len(reloaded),
+            )
+        )
+
+    def _remove_due_l3_copies(self) -> None:
+        """Queue the removal of each due reload's L3 copy behind this stage's
+        pending writes, unless the node left the tree (the copy is then the only
+        one) or was written again meanwhile (the copy is the stored one)."""
+        pending, tracker = self._l3_pending_moves, self._exclusive_l3
+        now = time.monotonic()
+        while pending and pending[0].due <= now:
+            move = pending.popleft()
+            if not self._l3_copy_duplicates_tree(move.node_id):
+                tracker.counters.move_cancelled_tokens += move.tokens
+                continue
+            self.cache_controller.remove_storage_pages(
+                move.keys,
+                pool_transfers=move.pool_transfers,
+                extra_info=move.extra_info,
+            )
+            tracker.counters.moved_tokens += move.tokens
+
+    def _l3_copy_duplicates_tree(self, node_id: NodeId) -> bool:
+        tracker = self._exclusive_l3
+        if not self._tree_has_node(node_id) or tracker.has_write_in_flight(node_id):
+            return False
+        spec = self.tree_core.build_storage_backup_spec(node_id, False)
+        return spec is None or not tracker.is_stored(spec.host_value)
 
     def _drop_subtree_no_host(
         self, node_id: NodeId, tracker: dict[ComponentType, int]
@@ -3482,8 +3591,8 @@ class UnifiedRadixCache(BasePrefixCache):
                 host_indices[: insert_result.prefix_len]
             )
             if self._exclusive_l3 is not None:
-                self._exclusive_l3.on_prefetch_insert(
-                    host_indices[insert_result.prefix_len : completed_tokens]
+                self._note_l3_reload(
+                    operation, insert_result, host_indices, completed_tokens
                 )
             loaded_from_storage = completed_tokens - insert_result.prefix_len
             # Cache mode has only completed L3 -> L2 here. Keep the usable
@@ -4471,6 +4580,8 @@ class UnifiedRadixCache(BasePrefixCache):
         """Exclusive L3: write the oldest host-only nodes ahead of their host
         eviction, without waiting for the writes."""
         tracker = self._exclusive_l3
+        if self._l3_pending_moves:
+            self._remove_due_l3_copies()
         tracker.compact_queue(keep=self._is_host_only)
         host_pool = self.cache_controller.mem_pool_host
         used_tokens = host_pool.logical_size - host_pool.available_size()
@@ -4499,8 +4610,14 @@ class UnifiedRadixCache(BasePrefixCache):
     def _report_exclusive_l3_summary(self) -> None:
         # TP rank 0 of every PP stage: each stage writes and loses its own pages.
         tracker = self._exclusive_l3
+        if self._l3_moves_on_reload:
+            tracker.counters.remove_misses = self.cache_controller.storage_remove_misses
         if self._logs_stage_summaries and tracker.take_summary(now=time.monotonic()):
-            logger.info(tracker.counters.summary(stage=self.pp_rank))
+            logger.info(
+                tracker.counters.summary(
+                    stage=self.pp_rank, moves=self._l3_moves_on_reload
+                )
+            )
 
     def _is_current_lookup(self, operation) -> bool:
         info = self.ongoing_prefetch.get(operation.handle)

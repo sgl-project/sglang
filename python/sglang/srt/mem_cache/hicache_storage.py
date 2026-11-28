@@ -522,6 +522,23 @@ class HiCacheStorage(ABC):
         """
         pass
 
+    def supports_batch_remove(self) -> bool:
+        """Whether batch_remove_v2 drops stored pages."""
+        return False
+
+    def batch_remove_v2(
+        self,
+        keys: List[str],
+        pool_transfers: Optional[List[PoolTransfer]] = None,
+        extra_info: Optional[HiCacheStorageExtraInfo] = None,
+    ) -> int:
+        """Remove the pages ``keys``, every pool component of each (those of
+        ``pool_transfers`` beside KV), as batch_set_v1 / batch_set_v2 stored them.
+        Returns how many stored objects could not be removed; an object that is
+        already gone counts as one. A backend that supports this also returns
+        True from supports_batch_remove."""
+        raise NotImplementedError(f"{type(self).__name__} cannot remove pages")
+
     # TODO: Deprecate
     @abstractmethod
     def batch_get(
@@ -769,6 +786,21 @@ class HiCacheStorageFailureInjector(HiCacheStorage):
         if self._inject_failure(func_name):
             return [False] * len(keys)
         return self._backend.batch_set_v1(keys, host_indices, extra_info)
+
+    def supports_batch_remove(self) -> bool:
+        return self._backend.supports_batch_remove()
+
+    def batch_remove_v2(
+        self,
+        keys: List[str],
+        pool_transfers: Optional[List[PoolTransfer]] = None,
+        extra_info: Optional[HiCacheStorageExtraInfo] = None,
+    ) -> int:
+        func_name = "batch_remove_v2"
+        self._inject_delay(func_name)
+        if self._inject_failure(func_name):
+            return len(keys)
+        return self._backend.batch_remove_v2(keys, pool_transfers, extra_info)
 
     def get(
         self,
@@ -1189,6 +1221,33 @@ class HiCacheFile(HiCacheStorage):
 
     def exists(self, key: str) -> bool:
         return all(self._file_exists(stem) for stem in self._get_component_keys(key))
+
+    def supports_batch_remove(self) -> bool:
+        # A size-limited evictor keeps its own account of the files it wrote.
+        return not self._evictor.enabled
+
+    def batch_remove_v2(
+        self,
+        keys: List[str],
+        pool_transfers: Optional[List[PoolTransfer]] = None,
+        extra_info: Optional[HiCacheStorageExtraInfo] = None,
+    ) -> int:
+        stems = [stem for key in keys for stem in self._get_component_keys(key)]
+        for transfer in pool_transfers or []:
+            stems.extend(
+                stem
+                for key in keys
+                for stem in self._get_component_keys(key, transfer.name)
+            )
+        missed = 0
+        for stem in stems:
+            if self.metadata_cache is not None:
+                self.metadata_cache.remove(stem)
+            try:
+                os.remove(os.path.join(self.file_path, f"{stem}.bin"))
+            except FileNotFoundError:
+                missed += 1
+        return missed
 
     def _file_exists(self, key: str) -> bool:
         # Unified chunks may be shared with a differently sharded deployment,
