@@ -1159,6 +1159,7 @@ class MqaAttentionBase(nn.Module):
         self.use_xpu_mxfp8_wo_a = (
             _is_xpu
             and not fp8
+            and wo_a_keeps_quant_config is not False
             and quant_config is not None
             and quant_config.get_name() == "compressed_tensors"
         )
@@ -6260,6 +6261,9 @@ def _dequant_fp8(weight: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
     assert weight.dtype == torch.float8_e4m3fn, (
         f"expected fp8_e4m3fn, got {weight.dtype}"
     )
+    if scale.dtype == torch.uint8:
+        # compressed-tensors MXFP8 stores the UE8M0 exponents as raw bytes.
+        scale = scale.view(torch.float8_e8m0fnu)
     assert scale.dtype in (
         torch.float8_e8m0fnu,
         torch.float32,

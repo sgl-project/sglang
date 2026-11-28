@@ -1775,7 +1775,11 @@ def biased_topk_xpu(
     num_token_non_padded: Optional[torch.Tensor] = None,
     expert_location_dispatch_info: Optional[ExpertLocationDispatchInfo] = None,
     apply_routed_scaling_factor_on_output: Optional[bool] = False,
+    sqrtsoftplus_log1p: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
+    # The XPU kernel always scores sqrtsoftplus as sqrt(log1p(exp(x))), the
+    # DeepSeek-V4.1 form sqrtsoftplus_log1p asks for.
+    del sqrtsoftplus_log1p
     assert hidden_states.shape[0] == gating_output.shape[0], "Number of tokens mismatch"
 
     num_rows, _ = gating_output.shape
