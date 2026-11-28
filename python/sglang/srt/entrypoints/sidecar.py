@@ -12,10 +12,8 @@
 # limitations under the License.
 """Lifecycle management for an optional local native gRPC sidecar.
 
-The Python server runs the sidecar against its native gRPC server. In
-Rust-server mode the launcher on every node that hosts a Rust listener runs
-one sidecar against the node's first listener, which serves gRPC on
---grpc-port.
+The launcher on every node that hosts a Rust listener runs one sidecar
+against the node's first listener, which serves gRPC on --grpc-port.
 """
 
 import argparse
@@ -31,8 +29,8 @@ from typing import Callable, Iterator
 from sglang.srt.runtime_context import (
     get_serving,
 )
-from sglang.srt.utils.common import kill_itself_when_parent_died, kill_process_tree
 from sglang.srt.utils.network import NetworkAddress
+from sglang.srt.utils.process import kill_itself_when_parent_died, kill_process_tree
 from sglang.srt.utils.watchdog import SubprocessWatchdog
 
 logger = logging.getLogger(__name__)
