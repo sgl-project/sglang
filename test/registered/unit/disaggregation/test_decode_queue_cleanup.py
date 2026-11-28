@@ -244,13 +244,11 @@ class _GateReceiver:
 
 
 def _gated_decode_req(poll, restore_status):
-    return SimpleNamespace(
+    return DecodeRequest(
         req=FakeReq(rid="r", bootstrap_room=7, return_logprob=False),
         kv_receiver=_GateReceiver(poll),
         metadata_buffer_index=3,
         hicache_restore_status=restore_status,
-        pending_metadata=None,
-        pending_receive=None,
     )
 
 
@@ -276,6 +274,30 @@ class TestDecodeHiCacheRestoreGate(CustomTestCase):
             with self.subTest(poll=poll, status=status):
                 gated = HiCacheRestoreGatedKVReceiver(_gated_decode_req(poll, status))
                 self.assertEqual(gated.poll(), expected)
+
+    def test_transfer_pollers_apply_durable_fence_after_enabled_restore(self):
+        req = _gated_decode_req(KVPoll.Success, HiCacheRestoreResult.PENDING)
+        queue = DecodeTransferQueue.__new__(DecodeTransferQueue)
+        queue.queue = decode_queue(ListKind.PD_RECEIVING, [req])
+        queue.scheduler = SimpleNamespace(enable_decode_hicache=False)
+        self.assertIs(queue._pollers()[0], req.kv_receiver)
+
+        queue.scheduler.enable_decode_hicache = True
+        self.assertIsInstance(queue._pollers()[0], HiCacheRestoreGatedKVReceiver)
+
+        queue.durable_fence = MagicMock()
+        queue.durable_fence.poll.return_value = KVPoll.Failed
+        self.assertEqual(queue._pollers()[0].poll(), KVPoll.Transferring)
+        queue.durable_fence.poll.assert_not_called()
+
+        req.hicache_restore_status = HiCacheRestoreResult.READY
+        self.assertEqual(queue._pollers()[0].poll(), KVPoll.Failed)
+        queue.durable_fence.poll.assert_called_once_with(req)
+
+        queue.scheduler.enable_decode_hicache = False
+        req.hicache_restore_status = HiCacheRestoreResult.PENDING
+        self.assertEqual(queue._pollers()[0].poll(), KVPoll.Failed)
+        self.assertEqual(queue.durable_fence.poll.call_count, 2)
 
     @patch("sglang.srt.disaggregation.decode.prepare_abort")
     def test_move_transferred_branches_on_reduced_poll_only(self, mock_prepare_abort):

@@ -24,7 +24,7 @@ def validate_dsv4_storage_namespace(extra_config):
         for name in fields
     ):
         raise ValueError(
-            "Native DeepSeek-V4 Mooncake storage requires dsv4_cache_namespace "
+            "Namespaced native DeepSeek-V4 storage requires dsv4_cache_namespace "
             "with non-empty immutable checkpoint_id and compute_recipe strings."
         )
     return {name: identity[name] for name in fields}
@@ -71,9 +71,7 @@ def dsv4_storage_namespace_descriptor(pool, page_size, extra_config):
             )
         )
     if not pools or len({p["name"] for p in pools}) != len(pools):
-        raise ValueError(
-            "Native DSV4 Mooncake namespace needs unique persistent pools."
-        )
+        raise ValueError("Native DSV4 storage namespace needs unique persistent pools.")
     execution = get_exec()
     parallel, kernel, model = get_parallel(), execution.kernel, get_model()
     features, moe = execution.features, execution.moe
@@ -121,20 +119,27 @@ def dsv4_storage_namespace_descriptor(pool, page_size, extra_config):
     return descriptor
 
 
-def dsv4_mooncake_extra_config(pool, page_size, extra_config):
-    """Return a canonical namespace; repeated preparation does not append tags."""
-    validate_dsv4_mooncake_transport(extra_config)
+def dsv4_namespaced_extra_config(pool, page_size, extra_config):
+    """Derive a shared physical compatibility domain for File and Mooncake."""
     descriptor = dsv4_storage_namespace_descriptor(pool, page_size, extra_config)
     digest = hashlib.sha256(
         json.dumps(descriptor, sort_keys=True, separators=(",", ":")).encode()
     ).hexdigest()
     extra = dict(extra_config)
+    extra["dsv4_cache_namespace"] = dict(descriptor["identity"])
+    extra["dsv4_cache_namespace_descriptor"] = descriptor
+    extra["dsv4_cache_namespace_digest"] = digest
+    return extra
+
+
+def dsv4_mooncake_extra_config(pool, page_size, extra_config):
+    """Return a canonical namespace; repeated preparation does not append tags."""
+    validate_dsv4_mooncake_transport(extra_config)
+    extra = dsv4_namespaced_extra_config(pool, page_size, extra_config)
+    digest = extra["dsv4_cache_namespace_digest"]
     tag = extra.get("extra_backend_tag")
     # Already-resolved admin config can pass this entry again. Only remove this
     # schema's exact generated suffix; the operator's separate domain survives.
     tag = _TAG_SUFFIX.sub("", str(tag)) if tag is not None else ""
     extra["extra_backend_tag"] = f"{tag + '-' if tag else ''}dsv4-v2-{digest}"
-    extra["dsv4_cache_namespace"] = dict(descriptor["identity"])
-    extra["dsv4_cache_namespace_descriptor"] = descriptor
-    extra["dsv4_cache_namespace_digest"] = digest
     return extra

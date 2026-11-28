@@ -212,6 +212,8 @@ from sglang.srt.server_args import (
     ServerArgs,
     redact_server_args_secrets,
 )
+from sglang.srt.session.durable_coordinator import check_durable_weight_update_allowed
+from sglang.srt.session.durable_types import PD_CACHE_MISS
 from sglang.srt.speculative.spec_decoding_metrics import (
     populate_spec_info,
 )
@@ -1844,6 +1846,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 token_indices_to_pool=obj.token_indices_to_pool,
                 encoder_urls=obj.encoder_urls,
                 mm_routing_labels=obj.mm_routing_labels_by_modality(),
+                durable_checkpoint_attempt=obj.durable_checkpoint_attempt,
             )
         elif isinstance(obj, EmbeddingReqInput):
             # Resolve unresolved embed overrides now that input_ids are available
@@ -2219,6 +2222,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         release_task = self._release_lora_once(state)
         if release_task is not None:
             await release_task
+        if finish_reason.get("err_type") == PD_CACHE_MISS:
+            # Preserve the typed internal abort for durable P/D even when its
+            # client requested a nonstreaming response.
+            return out
         if not is_stream:
             if status_code == HTTPStatus.BAD_REQUEST:
                 raise ValueError(finish_reason["message"])
@@ -2656,6 +2663,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         obj: UpdateWeightFromDiskReqInput,
         request: Optional[fastapi.Request] = None,
     ) -> Tuple[bool, str]:
+        check_durable_weight_update_allowed()
         self.auto_create_handle_loop()
 
         if obj.load_format is None:

@@ -174,5 +174,17 @@ def test_tiny_gemm_api(n, k):
     assert torch.equal(out, out2)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_tiny_gemm_singleton_reduction_in_decode_batches():
+    _skip_unsupported()
+    torch.manual_seed(0)
+    weight = torch.randn(32, 5120, dtype=torch.bfloat16, device="cuda")
+    rows = torch.randn(32, 5120, dtype=torch.bfloat16, device="cuda")
+    singleton = torch.cat([tiny_gemm_bf16(row[None], weight) for row in rows])
+    for size in (2, 8, 32):
+        batched = tiny_gemm_bf16(rows[-size:], weight, batch_invariant=True)
+        assert torch.equal(batched, singleton[-size:])
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

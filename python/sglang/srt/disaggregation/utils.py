@@ -1991,11 +1991,11 @@ def get_pd_kv_layout(token_to_kv_pool) -> Optional[str]:
     return None
 
 
-def prepare_abort(req: Req, error_message: str, status_code=None):
+def prepare_abort(req: Req, error_message: str, status_code=None, *, err_type=None):
     from sglang.srt.managers.req_types import FINISH_ABORT
 
     # populate finish metadata and stream output
-    req.finish_outside_step(FINISH_ABORT(error_message, status_code))
+    req.finish_outside_step(FINISH_ABORT(error_message, status_code, err_type))
 
     if req.return_logprob:
         req.logprob.input_token_logprobs_val = []

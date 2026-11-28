@@ -247,7 +247,7 @@ class DeepseekV41Indexer(nn.Module):
         self.weights_proj_hip_max_tokens = rocm_gemv_split_k_max_tokens(
             n=self.n_heads, k=config.hidden_size, weight_dtype=torch.bfloat16
         )
-        # The decode GEMM matches tiny_gemm's reduction order, not cuBLAS's.
+        # Use the singleton Tiny GEMM reduction for small Decode batches.
         self.weights_proj_small_max_m = _tiny_gemm_max_m(
             self.n_heads, config.hidden_size
         )
@@ -280,10 +280,18 @@ class DeepseekV41Indexer(nn.Module):
         q = q.view(q.shape[0], self.n_local_heads, self.index_head_dim)
         return _rope_fq4(q, freqs, self.rope_head_dim, positions=positions)
 
-    def head_weights_raw(self, x: torch.Tensor) -> torch.Tensor:
+    def head_weights_raw(
+        self, x: torch.Tensor, *, prefill: bool = False
+    ) -> torch.Tensor:
         """`weights_proj(x)` before the scale, [tokens, n_heads] bf16."""
-        if 0 < x.shape[0] <= self.weights_proj_small_max_m and x.is_cuda:
-            return tiny_gemm_bf16(x, self.weights_proj.weight)
+        # Keep Prefill tails on the same projection as larger Prefill batches.
+        # A rounding change here can change which compressed keys enter top-k.
+        if (
+            not prefill
+            and 0 < x.shape[0] <= self.weights_proj_small_max_m
+            and x.is_cuda
+        ):
+            return tiny_gemm_bf16(x, self.weights_proj.weight, batch_invariant=True)
         w, _ = self.weights_proj(x)
         return w
 
@@ -291,8 +299,8 @@ class DeepseekV41Indexer(nn.Module):
     def head_weight_scale(self) -> float:
         return self.softmax_scale * self.n_heads**-0.5
 
-    def head_weights(self, x: torch.Tensor) -> torch.Tensor:
-        return self.head_weights_raw(x) * self.head_weight_scale
+    def head_weights(self, x: torch.Tensor, *, prefill: bool = False) -> torch.Tensor:
+        return self.head_weights_raw(x, prefill=prefill) * self.head_weight_scale
 
     def scores(
         self, q: torch.Tensor, k: torch.Tensor, weights: torch.Tensor

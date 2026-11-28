@@ -98,6 +98,7 @@ from sglang.srt.runtime_context import (
     get_serving,
     get_spec,
 )
+from sglang.srt.session.durable_coordinator import check_durable_weight_update_allowed
 from sglang.srt.utils import (
     get_bool_env_var,
     normalize_serialized_named_tensor_payloads,
@@ -483,6 +484,7 @@ class TokenizerControlMixin:
     async def _weight_update_session_replies(
         self: TokenizerManager, communicator, obj
     ) -> list:
+        check_durable_weight_update_allowed()
         self.auto_create_handle_loop()
         async with self.is_pause_cond:
             is_paused = self.is_pause
@@ -517,6 +519,7 @@ class TokenizerControlMixin:
         obj: PluginWeightUpdateReqInput,
         request: Optional[fastapi.Request] = None,
     ) -> PluginWeightUpdateReqOutput:
+        check_durable_weight_update_allowed()
         self.auto_create_handle_loop()
         assert get_parallel().dp_size == 1, (
             "data-parallel replicas are not supported for plugin weight updates"
@@ -542,6 +545,7 @@ class TokenizerControlMixin:
         obj: UpdateWeightsFromDistributedReqInput,
         request: Optional[fastapi.Request] = None,
     ) -> Tuple[bool, str]:
+        check_durable_weight_update_allowed()
         assert get_parallel().dp_size == 1, (
             "data-parallel replicas are not supported for update weights from distributed"
         )
@@ -593,6 +597,7 @@ class TokenizerControlMixin:
         obj: UpdateWeightsFromTensorReqInput,
         request: Optional[fastapi.Request] = None,
     ) -> Tuple[bool, str]:
+        check_durable_weight_update_allowed()
         self.auto_create_handle_loop()
         assert get_parallel().dp_size == 1, (
             "data-parallel replicas are not supported for update weights from tensor"
@@ -629,6 +634,7 @@ class TokenizerControlMixin:
         request: Optional[fastapi.Request] = None,
     ) -> Tuple[bool, str]:
         """Update weights via IPC for checkpoint-engine integration."""
+        check_durable_weight_update_allowed()
         self.auto_create_handle_loop()
         try:
             # For now, we only support single data parallel instance
@@ -1104,6 +1110,7 @@ class TokenizerControlMixin:
     async def update_weight_version(
         self: TokenizerManager, obj: UpdateWeightVersionReqInput
     ) -> None:
+        check_durable_weight_update_allowed()
         self.auto_create_handle_loop()
         await self.update_weight_version_communicator(obj)
         self._update_weight_version_if_provided(obj.new_version)

@@ -23,6 +23,29 @@ class Serving(msgspec.Struct):
     """Namespace ``serving``."""
 
     _NS_PATH = "serving"
+    durable_session_store_socket: A[
+        Optional[str],
+        "Unix socket of the separately managed durable session ledger. Enables "
+        "the versioned /v1/durable API; requires --durable-session-model-identity.",
+    ] = None
+    durable_session_model_identity: A[
+        Optional[str],
+        "Immutable identity of the loaded weights, tokenizer and compute recipe "
+        "for durable replay. Use the same identity only on compatible workers.",
+    ] = None
+    durable_session_tenant_id: A[
+        str, "Tenant scope assigned by this serving deployment to durable API requests."
+    ] = "default"
+    durable_session_checkpoint_dir: A[
+        Optional[str],
+        "Directory for optional native DSV4.1 boundary state artifacts. "
+        "Use the same state and HiCache domains on compatible workers.",
+    ] = None
+    durable_session_prefill_url: A[
+        Optional[str],
+        "Compatible Prefill worker HTTP base URL for durable requests on a "
+        "Decode worker. Uses the configured disaggregation bootstrap port.",
+    ] = None
     enable_response_store: A[
         bool,
         "Enable in-memory Responses storage for retrieval, chaining, and background "

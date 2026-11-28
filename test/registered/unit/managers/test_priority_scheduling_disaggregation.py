@@ -494,7 +494,9 @@ class TestOptimisticPrefillCacheOwnership(unittest.TestCase):
         scheduler.collect_inflight_reqs = MagicMock(return_value=set())
         scheduler.tree_cache = MagicMock()
         scheduler.hisparse_coordinator = None
-        scheduler.init_request_retirer()
+        with patch("sglang.srt.managers.scheduler.get_serving") as serving:
+            serving.return_value.durable_session_checkpoint_dir = None
+            scheduler.init_request_retirer()
 
         with (
             patch("sglang.srt.managers.utils.get_serving") as get_serving,

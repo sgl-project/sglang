@@ -398,6 +398,8 @@ from sglang.srt.rust_server.server import (
 )
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.server_args import PortArgs, ServerArgs
+from sglang.srt.session.checkpoint_publisher import Dsv41CheckpointPublisher
+from sglang.srt.session.checkpoint_restore import Dsv41CheckpointRestorer, RestoreStatus
 from sglang.srt.session.session_controller import SessionController
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 from sglang.srt.speculative.dflash_utils import validate_dflash_request
@@ -2110,6 +2112,13 @@ class Scheduler(
 
     def release_host_resources(self) -> None:
         self.request_receiver.close()
+        transfer_queue = self.disagg_decode_transfer_queue
+        if transfer_queue is not None and transfer_queue.durable_fence is not None:
+            transfer_queue.durable_fence.close()
+        if self.durable_restore is not None:
+            self.durable_restore.close()
+        if self.request_retirer.durable_checkpoints is not None:
+            self.request_retirer.durable_checkpoints.close()
         if self.uocr_runtime is not None:
             self.uocr_runtime.close()
         # Release pinned host buffers in userspace on graceful shutdown; see
@@ -2196,6 +2205,8 @@ class Scheduler(
 
             # Receive requests
             self.ingest_requests()
+            if self.durable_restore is not None:
+                self.durable_restore.reap_cancelled()
             if self.pause_state.paused:
                 self._record_scheduler_state_for_paused_engine()
                 continue
@@ -2843,6 +2854,11 @@ class Scheduler(
                 *(self.running_mbs if get_parallel().pp_size > 1 else ()),
             ),
             get_pp_mbs=lambda: self.mbs if get_parallel().pp_size > 1 else (),
+            get_restore_reservations=lambda: (
+                self.durable_restore.reserved_tokens()
+                if self.durable_restore is not None
+                else (0, {})
+            ),
             # Hisparse pool counters diverge during host backup (see the
             # _get_swa_token_info clamp), and pending deferred KV releases hold
             # pages out of the allocator by design.
@@ -2999,6 +3015,29 @@ class Scheduler(
         )
 
     def init_request_retirer(self) -> None:
+        publisher = (
+            Dsv41CheckpointPublisher.for_cache(
+                self.tree_cache,
+                overlap=self.enable_overlap,
+                speculative=not self.spec_algorithm.is_none(),
+            )
+            if get_serving().durable_session_checkpoint_dir
+            else None
+        )
+        self.durable_restore = (
+            Dsv41CheckpointRestorer(
+                controller=publisher.controller,
+                storage=publisher.storage,
+                window=publisher.window,
+                codec=publisher.codec,
+                client=publisher.client,
+                artifacts=publisher.artifacts,
+                tp_group=self.tp_cpu_group if get_parallel().tp_size > 1 else None,
+            )
+            if publisher is not None
+            and self.disaggregation_mode != DisaggregationMode.DECODE
+            else None
+        )
         self.request_retirer = RequestRetirer(
             tree_cache=self.tree_cache,
             beam_coordinator=self.beam_coordinator,
@@ -3006,6 +3045,8 @@ class Scheduler(
             uocr_runtime=self.uocr_runtime,
             send_abort_output=self.send_abort_output,
             stream_output=self.output_streamer.stream_output,
+            durable_checkpoints=publisher,
+            durable_restore=self.durable_restore,
         )
 
     def maybe_init_decode_offload_manager(self) -> None:
@@ -3335,7 +3376,9 @@ class Scheduler(
         self, recv_req: TokenizedGenerateReqInput, *args, **kwargs
     ) -> Req:
         """Extension point for request-local state, including session requests."""
-        return Req(*args, **kwargs)
+        req = Req(*args, **kwargs)
+        req.durable_checkpoint_attempt = recv_req.durable_checkpoint_attempt
+        return req
 
     def handle_generate_request(
         self,
@@ -3903,7 +3946,8 @@ class Scheduler(
         if self.disaggregation_mode == DisaggregationMode.NULL:
             if self._abort_on_queued_limit(req):
                 return
-            self._prefetch_kvcache(req)
+            if not self._begin_durable_restore(req, is_retracted):
+                self._prefetch_kvcache(req)
             if self.uocr_runtime is None:
                 move([req], self.waiting_queue)
             elif not self.uocr_runtime.enqueue(
@@ -3913,7 +3957,8 @@ class Scheduler(
             req.time_stats.set_wait_queue_entry_time()
             req.arrival_processed_tokens = self.processed_tokens_counter
         elif self.disaggregation_mode == DisaggregationMode.PREFILL:
-            self._prefetch_kvcache(req)
+            if not self._begin_durable_restore(req, is_retracted):
+                self._prefetch_kvcache(req)
             self.disagg_prefill_bootstrap_queue.add(
                 req, self.model_config.num_key_value_heads
             )
@@ -3928,6 +3973,15 @@ class Scheduler(
                 req.time_stats.set_wait_queue_entry_time()
         else:
             raise ValueError(f"Invalid {self.disaggregation_mode=}")
+
+    durable_restore: Optional[Dsv41CheckpointRestorer] = None
+
+    def _begin_durable_restore(self, req: Req, is_retracted: bool) -> bool:
+        return (
+            not is_retracted
+            and self.durable_restore is not None
+            and self.durable_restore.begin(req)
+        )
 
     def _reject_bad_request(self, req: Req, error_msg: str) -> None:
         """Return a validation error as a 400 without running the model."""
@@ -4726,6 +4780,7 @@ class Scheduler(
         )
         # Requests no memory will ever come back for; aborted after the loop.
         unschedulable: List[Req] = []
+        fenced_restores: List[Req] = []
         # Get requests from the waiting queue to a new prefill batch
         bounded_active = self.policy._bounded_active
         candidates = (
@@ -4775,6 +4830,25 @@ class Scheduler(
                     req
                 ):
                     break
+
+            durable_restore = self.durable_restore
+            restore_ready = False
+            if durable_restore is not None and getattr(
+                req, "durable_restore_pending", False
+            ):
+                status = durable_restore.poll(req, self.tree_cache)
+                if status is RestoreStatus.FENCED:
+                    fenced_restores.append(req)
+                    if bounded_active:
+                        self.policy.mark_admission_skipped(req)
+                    continue
+                if status is RestoreStatus.PENDING:
+                    if bounded_active:
+                        self.policy.mark_admission_skipped(req)
+                    continue
+                restore_ready = status is RestoreStatus.READY
+                if not restore_ready:
+                    self._prefetch_kvcache(req)
 
             if (
                 self.enable_hicache_storage
@@ -4828,11 +4902,28 @@ class Scheduler(
                     if bounded_active:
                         self.policy.mark_admission_skipped(req)
                     continue
+            if restore_ready:
+                status = durable_restore.install(req, self.tree_cache)
+                if status is not RestoreStatus.READY:
+                    if status is RestoreStatus.MISS:
+                        self._prefetch_kvcache(req)
+                    if bounded_active:
+                        self.policy.mark_admission_skipped(req)
+                    continue
             res = adder.add_one_req(
                 req,
                 has_chunked_req=(self.chunked_req is not None),
                 truncation_align_size=self.truncation_align_size,
             )
+            if restore_ready and not (
+                adder.can_run_list and adder.can_run_list[-1] is req
+            ):
+                durable_restore.reject_install(req, self.tree_cache)
+                self._prefetch_kvcache(req)
+                if bounded_active:
+                    self.policy.mark_admission_skipped(req)
+                # Reprice the request under ordinary prefill on the next pass.
+                break
 
             if self.enable_lora:
                 running_loras.add(req.lora_id)
@@ -4868,6 +4959,11 @@ class Scheduler(
                     "nothing that holds memory will free it."
                 ),
             )
+
+        for req in fenced_restores:
+            if self.disaggregation_mode == DisaggregationMode.PREFILL:
+                self.release_prefill_sender(req, abort_sender=True)
+            self._abort_unavailable(req, message="The durable writer was fenced.")
 
         if mamba_allocator is not None:
             mamba_allocator.alloc_group_end()
@@ -6151,6 +6247,8 @@ class Scheduler(
 
         if not for_health_check:
             idle &= not self.request_receiver.has_pending()
+            if self.durable_restore is not None:
+                idle &= not self.durable_restore.has_retired_staging()
             if self.uocr_runtime is not None:
                 idle &= not self.uocr_runtime.blocks_flush(
                     ignore_waiting=ignore_waiting
@@ -6254,6 +6352,23 @@ class Scheduler(
                 success=False, message="Hierarchical cache is not enabled."
             )
 
+        publisher = self.request_retirer.durable_checkpoints
+        if publisher is not None and publisher.blocks_storage_detach(
+            self.tp_cpu_group if get_parallel().tp_size > 1 else None
+        ):
+            return DetachHiCacheStorageReqOutput(
+                success=False,
+                message="A durable checkpoint still holds the storage backend.",
+            )
+        if (
+            self.durable_restore is not None
+            and self.durable_restore.blocks_cache_reset()
+        ):
+            return DetachHiCacheStorageReqOutput(
+                success=False,
+                message="A durable checkpoint restore still holds host staging.",
+            )
+
         if not self.is_fully_idle():
             return DetachHiCacheStorageReqOutput(
                 success=False,
@@ -6295,6 +6410,11 @@ class Scheduler(
 
     def flush_cache(self, empty_cache: bool = True):
         """Flush memory pools (e.g., KV cache, Mamba cache) and optionally empty device allocator cache."""
+        if (
+            self.durable_restore is not None
+            and self.durable_restore.blocks_cache_reset()
+        ):
+            return False
         if self.is_fully_idle(ignore_waiting=self.pause_state.paused):
             self.cur_batch_for_debug = None
             self.last_batch = None

@@ -526,9 +526,11 @@ class SchedulerBatchResultProcessor:
                             kv_ops.append(partial(self._prepare_kv_cache_release, req))
                         kv_ops.append(
                             partial(
-                                self.request_retirer.release,
+                                self._retire_completed_target,
                                 req,
                                 checkpoint=discard_finish_reason is None,
+                                lengths=batch.seq_lens_cpu,
+                                idx=i,
                             )
                         )
                         req.time_stats.set_completion_time()
@@ -1640,11 +1642,30 @@ class SchedulerBatchResultProcessor:
                     if get_exec().mamba.enable_mamba_extra_buffer_lazy
                     else True
                 )
-                self.request_retirer.release(req, checkpoint=checkpoint)
+                self._retire_completed_target(
+                    req, checkpoint=checkpoint, lengths=batch.seq_lens_cpu, idx=i
+                )
 
             req.time_stats.set_completion_time()
 
         self._maybe_collect_customized_info(i, req, logits_output, num_new_tokens)
+
+    def _retire_completed_target(
+        self,
+        req: Req,
+        *,
+        checkpoint: bool,
+        lengths: torch.Tensor | None,
+        idx: int,
+    ) -> None:
+        if getattr(req, "durable_checkpoint_attempt", None) is None:
+            self.request_retirer.release(req, checkpoint=checkpoint)
+            return
+        self.request_retirer.release_completed_target(
+            req,
+            checkpoint=checkpoint,
+            materialized_len=int(lengths[idx]) if lengths is not None else None,
+        )
 
     def _mamba_can_cache_finished_req(
         self, req: Req, result: GenerationBatchResult, i: int

@@ -171,6 +171,7 @@ def _index_q_and_weights(
     q_lora: torch.Tensor,
     freqs_cis: torch.Tensor,
     positions: torch.Tensor,
+    prefill: bool,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """fp4 index queries ``[rows, heads, 64]`` int8 with ``[rows, heads]`` packed
     ue8m0 scales, and fp32 head weights ``[rows, heads]``."""
@@ -180,7 +181,7 @@ def _index_q_and_weights(
         q.view(rows, heads, indexer.index_head_dim),
         torch.view_as_real(freqs_cis).flatten(-2),
         positions,
-        indexer.head_weights_raw(x),
+        indexer.head_weights_raw(x, prefill=prefill),
         indexer.head_weight_scale,
     )
     return q_fp4.view(rows, heads, 64), q_sf.view(rows, heads), weights
@@ -198,6 +199,7 @@ def get_deep_gemm_decode_data(
         q_lora=inputs.q_lora,
         freqs_cis=inputs.freqs_cis,
         positions=inputs.positions,
+        prefill=False,
     )
     bs = q_fp4.shape[0]
     q_fp4 = q_fp4.view(bs, 1, indexer.n_local_heads, 64)
@@ -291,6 +293,7 @@ def get_deep_gemm_prefill_data(inputs: PrefillInputs) -> Optional[DeepGEMMPrefil
         q_lora=inputs.q_lora,
         freqs_cis=inputs.freqs_cis,
         positions=inputs.positions,
+        prefill=True,
     )
     return DeepGEMMPrefillData(
         k_slots=inputs.k_slots,
@@ -327,8 +330,11 @@ def topk_ragged(
     out: torch.Tensor,
     offsets: torch.Tensor,
 ) -> None:
-    """Top-k of each row's first ``lens`` columns plus ``offsets`` into ``out``,
-    ``-1`` padded, unordered: DeepSelect for bf16 logits, top-k v2 for fp32."""
+    """Select top-k within each row's first ``lens`` scores.
+
+    Add ``offsets`` to each position and pad with ``-1``. FP32 top-k v2 mode 2
+    writes the chosen positions in increasing order.
+    """
     if logits.dtype == torch.bfloat16:
         from sglang.kernels.ops.attention.deep_select import topk
 
@@ -343,7 +349,16 @@ def topk_ragged(
         return
     from sglang.kernels.ops.attention.dsv4 import topk_transform_ragged_v2
 
-    topk_transform_ragged_v2(logits, lens, out_offsets=offsets, out_indices=out)
+    deterministic = envs.SGLANG_TOPK_V2_MODE.get() == 2
+    topk_transform_ragged_v2(
+        logits, lens, out_offsets=offsets, out_indices=out, deterministic=deterministic
+    )
+    if deterministic:
+        # The kernel stabilizes membership. Sparse attention also depends on
+        # the order in which it reduces the selected KV positions.
+        padding = torch.iinfo(out.dtype).max
+        ordered = out.masked_fill(out < 0, padding).sort(dim=-1).values
+        out.copy_(ordered.masked_fill_(ordered == padding, -1))
 
 
 def select_prefill_block_ids(
@@ -468,7 +483,7 @@ def prefill_requests(
     )
     inputs.reset_outputs()
     q = indexer.queries(inputs.q_lora, inputs.freqs_cis[pos])
-    weights = indexer.head_weights(inputs.x)
+    weights = indexer.head_weights(inputs.x, prefill=True)
     # A compressed position is visible once the query has passed its last token.
     compress_lens = (pos + 1) // ratio
     topk = indexer.index_topk

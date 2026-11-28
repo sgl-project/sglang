@@ -263,6 +263,10 @@ def teardown_disaggregation(scheduler: Scheduler) -> None:
                 km.teardown()
             scheduler.disagg_prefill_bootstrap_queue = None
     elif mode == DisaggregationMode.DECODE:
+        transfer_queue = getattr(scheduler, "disagg_decode_transfer_queue", None)
+        fence = getattr(transfer_queue, "durable_fence", None)
+        if fence is not None:
+            fence.close()
         q = getattr(scheduler, "disagg_decode_prealloc_queue", None)
         if q is not None:
             km = getattr(q, "kv_manager", None)

@@ -26,6 +26,8 @@ if TYPE_CHECKING:
     from sglang.srt.models.unlimited_ocr_v2_support.scheduler_runtime import (
         UocrSchedulerRuntime,
     )
+    from sglang.srt.session.checkpoint_publisher import Dsv41CheckpointPublisher
+    from sglang.srt.session.checkpoint_restore import Dsv41CheckpointRestorer
 
 
 class RequestRetirer:
@@ -44,6 +46,8 @@ class RequestRetirer:
         uocr_runtime: Optional[UocrSchedulerRuntime],
         send_abort_output: Callable[[AbortReq, Req], None],
         stream_output: Callable[..., None],
+        durable_checkpoints: Optional[Dsv41CheckpointPublisher] = None,
+        durable_restore: Optional[Dsv41CheckpointRestorer] = None,
     ):
         self.tree_cache = tree_cache
         self.beam_coordinator = beam_coordinator
@@ -51,6 +55,20 @@ class RequestRetirer:
         self.uocr_runtime = uocr_runtime
         self.send_abort_output = send_abort_output
         self.stream_output = stream_output
+        self.durable_checkpoints = durable_checkpoints
+        self.durable_restore = durable_restore
+
+    def release_completed_target(
+        self, req: Req, *, checkpoint: bool, materialized_len: int | None
+    ) -> None:
+        """Retire a terminal target step after handing off optional staging."""
+        if (
+            checkpoint
+            and materialized_len is not None
+            and self.durable_checkpoints is not None
+        ):
+            self.durable_checkpoints.capture(req, materialized_len)
+        self.release(req, checkpoint=checkpoint)
 
     def abort(
         self,
@@ -90,6 +108,8 @@ class RequestRetirer:
         """Give back what an ended request holds; the caller finishes and streams it."""
         _leave_owner_list(req)
         record_exit(req, "release")
+        if self.durable_restore is not None:
+            self.durable_restore.cancel(req)
         if isinstance(req.finished_reason, FINISH_ABORT):
             self._detach(req)
             # A checkpoint hands the KV to the cache, whose store settles the attempt.

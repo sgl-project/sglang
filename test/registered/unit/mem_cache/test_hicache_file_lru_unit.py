@@ -242,6 +242,67 @@ class TestCapBasedEviction(HiCacheFileLRUTestBase):
         self.assertFalse(b.exists("a"))
 
 
+class TestPersistentBundleCap(HiCacheFileLRUTestBase):
+    def test_manifest_bytes_stay_bounded_across_restart(self):
+        """Evicting old pool pages must also bound the bundle metadata."""
+        cap = 4096
+        names = ("c1", "c2")
+        plan = SimpleNamespace(pool_names=names, fingerprint="c" * 64)
+        config = _make_config(
+            is_mla=True,
+            extra_config={
+                "max_size": cap,
+                "eviction_ratio": 1.0,
+                "dsv4_cache_namespace_digest": "a" * 64,
+            },
+        )
+
+        class HostPages:
+            page_size = 1
+
+            def get_dummy_flat_data_page(self):
+                return _t(512)
+
+            def get_data_page(self, offset, *, flat):
+                return _t(512, fill=offset)
+
+        def open_backend(max_size):
+            backend = HiCacheFile(
+                replace(
+                    config,
+                    extra_config={**config.extra_config, "max_size": max_size},
+                ),
+                file_path=self.tmpdir,
+            )
+            for name in names:
+                backend.register_mem_host_pool_v2(HostPages(), name)
+            backend.configure_persistent_pool_bundle(plan)
+            return backend
+
+        backend = open_backend(0)
+        for index in range(24):
+            key = f"page-{index:02}"
+            transfers = [
+                PoolTransfer(name, host_indices=torch.tensor([index]), keys=[key])
+                for name in names
+            ]
+            self.assertEqual(
+                backend.batch_set_v2(transfers), {name: [True] for name in names}
+            )
+            if index in (7, 15):
+                backend = open_backend(cap)
+            self.assertIsNotNone(backend.describe_persistent_page(key))
+            if index >= 7:
+                footprint = sum(
+                    path.stat().st_size
+                    for path in Path(backend.file_path).iterdir()
+                    if path.is_file()
+                )
+                self.assertLessEqual(footprint, cap)
+
+        self.assertIsNone(backend.describe_persistent_page("page-00"))
+
+
 class TestScanExistingFiles(HiCacheFileLRUTestBase):
     def test_scan_seeds_lru_in_mtime_order(self):
         # Pre-create files, then check older mtimes land at the LRU front.

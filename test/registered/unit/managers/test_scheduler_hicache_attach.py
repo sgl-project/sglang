@@ -35,6 +35,7 @@ class TestSchedulerHiCacheAttach(CustomTestCase):
         scheduler.enable_hierarchical_cache = True
         scheduler.enable_hicache_storage = False
         scheduler.is_fully_idle = lambda: True
+        scheduler.request_retirer = SimpleNamespace(durable_checkpoints=None)
         scheduler.tree_cache = SimpleNamespace(
             attach_storage_backend=lambda **kwargs: (True, "attached"),
             detach_storage_backend=lambda: (True, "detached"),
@@ -76,6 +77,18 @@ class TestSchedulerHiCacheAttach(CustomTestCase):
         self.assertEqual(
             resolution_result(self.server_args, "hicache_storage_backend"), "file"
         )
+
+    def test_detach_waits_for_durable_checkpoint_backend_use(self):
+        scheduler = self._scheduler(hicache_storage_backend="file")
+        scheduler.enable_hicache_storage = True
+        scheduler.request_retirer.durable_checkpoints = SimpleNamespace(
+            blocks_storage_detach=lambda _group: True
+        )
+
+        out = scheduler.detach_hicache_storage_wrapped(DetachHiCacheStorageReqInput())
+
+        self.assertFalse(out.success)
+        self.assertEqual(get_memory().hicache_storage_backend, "file")
 
 
 if __name__ == "__main__":

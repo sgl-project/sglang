@@ -1,13 +1,16 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import os
 import random
+import re
 import threading
 import time
 import uuid
 from abc import ABC, abstractmethod
+from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Iterable, List, Optional, Sequence, Set
@@ -17,6 +20,7 @@ import torch
 from sglang.srt.environ import envs
 
 if TYPE_CHECKING:
+    from sglang.srt.mem_cache.persistent_artifact import Dsv41PageBundleRef
     from sglang.srt.mem_cache.pool_host import HostKVCache
 
 logger = logging.getLogger(__name__)
@@ -396,6 +400,38 @@ class HiCacheStorage(ABC):
     def configure_persistent_pool_bundle(self, plan) -> None:
         """Opt in an actual native persistent-pool plan before storage IO."""
 
+    def persistent_page_domain(self) -> tuple[str, str, str, str] | None:
+        """Report the configured fixed-generation page domain without storage IO."""
+        return None
+
+    def describe_persistent_page(self, key: str) -> Optional[Dsv41PageBundleRef]:
+        """Resolve a published page in an explicit physical compatibility domain."""
+        return None
+
+    def describe_persistent_prefix(
+        self, keys: Sequence[str]
+    ) -> Optional[tuple[Dsv41PageBundleRef, ...]]:
+        """Resolve a complete chain of immutable page references on the IO worker."""
+        refs = []
+        for key in keys:
+            ref = self.describe_persistent_page(key)
+            if ref is None:
+                return None
+            refs.append(ref)
+        return tuple(refs)
+
+    def read_persistent_pages(
+        self,
+        refs: Sequence[Dsv41PageBundleRef],
+        transfers: List[PoolTransfer],
+    ) -> dict[str, List[bool]]:
+        """Read exact generations into private staging owned by the caller.
+
+        Never install staging or begin H2D unless every required result is true
+        and all participating ranks agree. Failed reads may touch staging.
+        """
+        return {transfer.name: [False] * len(refs) for transfer in transfers}
+
     def on_host_pools_registered(self) -> None:
         """The initial host-pool registration burst is over: the anchor pool
         (``register_mem_pool_host``) and every host pool group entry
@@ -676,6 +712,21 @@ class HiCacheStorageFailureInjector(HiCacheStorage):
     def configure_persistent_pool_bundle(self, plan) -> None:
         self._backend.configure_persistent_pool_bundle(plan)
 
+    def persistent_page_domain(self) -> tuple[str, str, str, str] | None:
+        return self._backend.persistent_page_domain()
+
+    def describe_persistent_page(self, key):
+        self._inject_delay("describe_persistent_page")
+        if self._inject_failure("describe_persistent_page"):
+            return None
+        return self._backend.describe_persistent_page(key)
+
+    def read_persistent_pages(self, refs, transfers):
+        self._inject_delay("read_persistent_pages")
+        if self._inject_failure("read_persistent_pages"):
+            return super().read_persistent_pages(refs, transfers)
+        return self._backend.read_persistent_pages(refs, transfers)
+
     def on_host_pools_registered(self) -> None:
         self._backend.on_host_pools_registered()
 
@@ -828,6 +879,7 @@ class HiCacheFile(HiCacheStorage):
     """
 
     _persistent_bundle = None
+    _bundle_staging = None
 
     def _init_config_suffix(self, storage_config: HiCacheStorageConfig) -> None:
         """Derive the per-deployment key suffix from the storage config."""
@@ -923,8 +975,25 @@ class HiCacheFile(HiCacheStorage):
 
         self._init_config_suffix(storage_config)
         self._persistent_bundle = None
+        compatibility = (storage_config.extra_config or {}).get(
+            "dsv4_cache_namespace_digest"
+        )
+        self._bundle_compatibility = compatibility
+        self._bundle_namespace = self.config_suffix
+        if compatibility is not None:
+            if not isinstance(compatibility, str) or not re.fullmatch(
+                r"[0-9a-f]{64}", compatibility
+            ):
+                raise ValueError("Invalid native File storage namespace digest")
+            domain = "dsv4-v2-" + compatibility
+            self.file_path = os.path.join(self.file_path, domain)
+            self._bundle_namespace += "_" + domain
+            os.makedirs(self.file_path, exist_ok=True)
         self._bundle_suffix = (
             "__dsv41b1_" + hashlib.sha256(self.config_suffix.encode()).hexdigest()[:16]
+        )
+        self._owns_bundle_files = (
+            storage_config.is_rank_replicated and storage_config.is_storage_writer
         )
         tp_rank = storage_config.tp_rank
         attn_cp_rank = storage_config.attn_cp_rank
@@ -971,7 +1040,7 @@ class HiCacheFile(HiCacheStorage):
             # Each rank owns its TP-sharded state; selected DCP writers
             # also own their shared MLA shard files.
             owned_suffixes = (self.tp_config_suffix,)
-            if storage_config.is_rank_replicated and storage_config.is_storage_writer:
+            if self._owns_bundle_files:
                 owned_suffixes += (self.config_suffix, self._bundle_suffix)
         self._evictor = LRUFileEvictor(
             self.file_path,
@@ -999,13 +1068,38 @@ class HiCacheFile(HiCacheStorage):
             page_bytes[name] = page.numel() * page.element_size()
             if page_bytes[name] <= 0:
                 raise ValueError("Persistent physical pool pages must not be empty")
+        if self._bundle_compatibility is not None and self._bundle_staging is None:
+            from sglang.srt.mem_cache.storage.file.write_staging import FileWriteStaging
+
+            self._bundle_staging = FileWriteStaging(self.file_path)
+        first_registration = self._persistent_bundle is None
         self._persistent_bundle = bundle
         self._bundle_page_bytes = page_bytes
+        if first_registration and self._owns_bundle_files and self._evictor.enabled:
+            self._track_existing_bundle_manifests()
+
+    def _track_existing_bundle_manifests(self) -> None:
+        entries = []
+        for filename in os.listdir(self.file_path):
+            if not re.fullmatch(r"dsv41b1m_[0-9a-f]{64}\.json", filename):
+                continue
+            path = os.path.join(self.file_path, filename)
+            try:
+                with open(path, "rb") as source:
+                    payload = source.read(16385)
+                if len(payload) > 16384:
+                    continue
+                key = json.loads(payload)["key"]
+            except (OSError, ValueError, TypeError, KeyError):
+                continue
+            if isinstance(key, str) and self._bundle_manifest_path(key) == path:
+                entries.append((self._bundle_suffix, filename))
+        self._evictor.track_bundle_manifests(entries)
 
     def _bundle_object_key(self, key, manifest, name):
         return (
             self._persistent_bundle.object_key(
-                key, self.config_suffix, manifest["generation"], str(name)
+                key, self._bundle_namespace, manifest["generation"], str(name)
             )
             + self._bundle_suffix
         )
@@ -1013,13 +1107,44 @@ class HiCacheFile(HiCacheStorage):
     def _bundle_manifest_path(self, key):
         return os.path.join(
             self.file_path,
-            self._persistent_bundle.manifest_key(key, self.config_suffix) + ".json",
+            self._persistent_bundle.manifest_key(key, self._bundle_namespace) + ".json",
         )
+
+    def persistent_page_domain(self) -> tuple[str, str, str, str] | None:
+        bundle = self._persistent_bundle
+        if bundle is None or not self._bundle_compatibility:
+            return None
+        return (
+            "file",
+            self._bundle_namespace,
+            self._bundle_compatibility,
+            bundle.fingerprint,
+        )
+
+    def describe_persistent_page(self, key):
+        domain = self.persistent_page_domain()
+        if domain is None:
+            return None
+        manifest = self._bundle_manifest(key)
+        if manifest is None:
+            return None
+        backend, namespace, compatibility, _ = domain
+        return self._persistent_bundle.describe(
+            backend, compatibility, namespace, manifest, suffix=self._bundle_suffix
+        )
+
+    def read_persistent_pages(self, refs, transfers):
+        bundle = self._persistent_bundle
+        if bundle is None or not self._bundle_compatibility:
+            return super().read_persistent_pages(refs, transfers)
+        bundle.validate_ref_transfers(refs, transfers)
+        return self._bundle_io_v2(transfers, write=False, refs=refs)
 
     def _bundle_manifest(self, key):
         """Pin one committed generation; legacy objects never prove a hit."""
+        manifest_path = self._bundle_manifest_path(key)
         try:
-            with open(self._bundle_manifest_path(key), "rb") as source:
+            with open(manifest_path, "rb") as source:
                 payload = source.read(16385)
             if len(payload) > 16384:
                 return None
@@ -1035,34 +1160,36 @@ class HiCacheFile(HiCacheStorage):
                 )
                 if os.stat(path).st_size != obj["size"]:
                     return None
+            if self._owns_bundle_files and self._evictor.enabled:
+                self._evictor.touch(
+                    (self._bundle_suffix, os.path.basename(manifest_path)),
+                    manifest_path,
+                )
             return manifest
         except OSError:
             return None
 
-    def _read_bundle_pages(self, key, manifest, rows):
-        pages = {}
+    def _read_bundle_pages(self, key, manifest, rows, pages):
         for name, (pool, _) in rows.items():
-            page = pool.get_dummy_flat_data_page()
+            page = pages.get(name)
+            if page is None:
+                page = pages[name] = pool.get_dummy_flat_data_page()
             obj = manifest["objects"][str(name)]
             if page.numel() * page.element_size() != obj["size"]:
-                return None
+                return False
             if (
                 self._get_file(self._bundle_object_key(key, manifest, name), page)
                 is None
             ):
-                return None
-            raw = page.contiguous().view(torch.uint8).numpy().tobytes()
+                return False
+            raw = page.contiguous().view(torch.uint8).numpy()
             if hashlib.sha256(raw).hexdigest() != obj["sha256"]:
-                return None
-            pages[name] = page
-        return pages
+                return False
+        return True
 
     def _write_bundle_page(self, key, rows):
         current = self._bundle_manifest(key)
-        if (
-            current is not None
-            and self._read_bundle_pages(key, current, rows) is not None
-        ):
+        if current is not None and self._read_bundle_pages(key, current, rows, {}):
             # Keep all pools from the first complete producer together.
             return True
         generation = uuid.uuid4().hex
@@ -1070,42 +1197,66 @@ class HiCacheFile(HiCacheStorage):
         pending = {}
         for name, (pool, offset) in rows.items():
             page = pool.get_data_page(offset, flat=True)
-            raw = page.contiguous().view(torch.uint8).numpy().tobytes()
+            raw = page.contiguous().view(torch.uint8).numpy()
             objects[str(name)] = dict(
-                size=len(raw), sha256=hashlib.sha256(raw).hexdigest()
+                size=raw.nbytes, sha256=hashlib.sha256(raw).hexdigest()
             )
             pending[name] = page
         payload = self._persistent_bundle.encode_manifest(key, generation, objects)
         manifest = self._persistent_bundle.decode_manifest(payload, key)
-        for name, page in pending.items():
-            if not self._set_file(self._bundle_object_key(key, manifest, name), page):
+        manifest_path = self._bundle_manifest_path(key)
+        entry = None
+        if self._evictor.enabled:
+            entry = self._bundle_suffix, os.path.basename(manifest_path)
+            if not self._evictor.reserve(entry, len(payload), key=key):
                 return False
-        # The size cap may have evicted an earlier object while writing another.
-        for name, obj in objects.items():
-            path = os.path.join(
-                self.file_path, self._bundle_object_key(key, manifest, name) + ".bin"
-            )
-            try:
+        published = False
+        try:
+            for name, page in pending.items():
+                if not self._set_file(
+                    self._bundle_object_key(key, manifest, name), page
+                ):
+                    return False
+            # The size cap may evict an earlier object while writing another.
+            for name, obj in objects.items():
+                path = os.path.join(
+                    self.file_path,
+                    self._bundle_object_key(key, manifest, name) + ".bin",
+                )
                 if os.stat(path).st_size != obj["size"]:
                     return False
-            except OSError:
-                return False
-        tmp_path = os.path.join(self.file_path, "." + uuid.uuid4().hex + ".tmp")
-        try:
-            with open(tmp_path, "wb") as target:
-                target.write(payload)
             # Old generations remain immutable for readers that pinned them.
-            os.replace(tmp_path, self._bundle_manifest_path(key))
+            if self._bundle_staging is not None:
+                self._bundle_staging.replace(manifest_path, payload)
+            else:
+                with self._temporary_write_path() as tmp_path:
+                    with open(tmp_path, "wb") as target:
+                        target.write(payload)
+                    os.replace(tmp_path, manifest_path)
+            published = True
             return True
         except OSError:
             return False
         finally:
-            try:
-                os.unlink(tmp_path)
-            except FileNotFoundError:
-                pass
+            if entry is not None:
+                if published:
+                    self._evictor.commit(entry)
+                else:
+                    self._evictor.abort(entry)
 
-    def _bundle_io_v2(self, transfers, *, write):
+    @contextmanager
+    def _temporary_write_path(self):
+        path = os.path.join(self.file_path, f".{uuid.uuid4().hex}.tmp")
+        try:
+            yield path
+        except BaseException:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+            raise
+
+    def _bundle_io_v2(self, transfers, *, write, refs=None):
         names = set(self._persistent_bundle.names)
         members = [transfer for transfer in transfers if str(transfer.name) in names]
         if not members:
@@ -1138,6 +1289,9 @@ class HiCacheFile(HiCacheStorage):
                 )
             )
             return result
+        # Each read owns its scratch pages. Publish a row only after every
+        # pool has been read and verified for that generation.
+        pages = {}
         for index, key in enumerate(keys):
             rows = {
                 transfer.name: (
@@ -1151,15 +1305,24 @@ class HiCacheFile(HiCacheStorage):
             if write:
                 success = self._write_bundle_page(key, rows)
             else:
-                manifest = self._bundle_manifest(key)
-                pages = (
-                    None
-                    if manifest is None
-                    else self._read_bundle_pages(key, manifest, rows)
+                manifest = (
+                    self._bundle_manifest(key)
+                    if refs is None
+                    else (
+                        self._persistent_bundle.resolve_ref(
+                            refs[index],
+                            "file",
+                            self._bundle_compatibility,
+                            self._bundle_namespace,
+                            self._bundle_page_bytes,
+                            suffix=self._bundle_suffix,
+                        )
+                    )
                 )
-                success = pages is not None
+                success = manifest is not None and self._read_bundle_pages(
+                    key, manifest, rows, pages
+                )
                 if success:
-                    # Do not expose a partly restored host page on a short read.
                     for name, page in pages.items():
                         pool, offset = rows[name]
                         pool.set_from_flat_data_page(offset, page)
@@ -1326,7 +1489,6 @@ class HiCacheFile(HiCacheStorage):
             self._evictor.touch(suffixed, tensor_path)
             return True
 
-        tmp_path = None
         reserved = False
         try:
             value_bytes = value.numel() * value.element_size()
@@ -1335,9 +1497,13 @@ class HiCacheFile(HiCacheStorage):
                 return False
             reserved = True
 
-            tmp_path = os.path.join(self.file_path, f".{uuid.uuid4().hex}.tmp")
-            value.contiguous().view(dtype=torch.uint8).numpy().tofile(tmp_path)
-            os.replace(tmp_path, tensor_path)
+            data = value.contiguous().view(dtype=torch.uint8).numpy()
+            if self._bundle_staging is not None:
+                self._bundle_staging.replace(tensor_path, data)
+            else:
+                with self._temporary_write_path() as tmp_path:
+                    data.tofile(tmp_path)
+                    os.replace(tmp_path, tensor_path)
             self._evictor.commit(suffixed)
             if self.metadata_cache is not None:
                 self.metadata_cache.add(suffixed)
@@ -1347,11 +1513,6 @@ class HiCacheFile(HiCacheStorage):
             # Roll back the reservation and clean up any half-written file.
             if reserved:
                 self._evictor.abort(suffixed)
-            if tmp_path is not None:
-                try:
-                    os.remove(tmp_path)
-                except OSError:
-                    pass
             if self.metadata_cache is not None:
                 self.metadata_cache.remove(suffixed)
             return False

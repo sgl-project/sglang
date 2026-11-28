@@ -37,7 +37,7 @@ class TestDSV41FullTopKCP(CustomTestCase):
         indexer = SimpleNamespace(
             index_topk=3,
             queries=lambda q, freqs: q[:, None, :],
-            head_weights=lambda x: x.new_ones((x.shape[0], 1)),
+            head_weights=lambda x, *, prefill=False: x.new_ones((x.shape[0], 1)),
             scores=lambda q, k, weights: q[:, 0, 0, None] * k[None, :, 0],
         )
         req_pool_indices = torch.tensor([5, 2, 7])

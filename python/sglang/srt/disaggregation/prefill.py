@@ -796,6 +796,8 @@ class SchedulerDisaggregationPrefillMixin:
 
             # Receive requests
             self.ingest_requests()
+            if self.durable_restore is not None:
+                self.durable_restore.reap_cancelled()
             if self.pause_state.paused:
                 self._record_scheduler_state_for_paused_engine()
                 continue
@@ -1218,6 +1220,11 @@ class SchedulerDisaggregationPrefillMixin:
                 self.batch_result_processor._maybe_collect_customized_info(
                     i, req, logits_output
                 )
+                publisher = self.request_retirer.durable_checkpoints
+                if publisher is not None and batch.seq_lens_cpu is not None:
+                    # The handoff token is provisional. Publication requires
+                    # Decode to commit the same logical turn boundary.
+                    publisher.capture(req, int(batch.seq_lens_cpu[i]))
                 self.checkpoint_disagg_prefill(req)
                 move(
                     [req],

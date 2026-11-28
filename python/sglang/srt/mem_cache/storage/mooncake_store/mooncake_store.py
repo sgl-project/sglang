@@ -1258,6 +1258,9 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                 raise ValueError("Persistent Mooncake pages must have physical bytes")
         self._persistent_pool_bundle = bundle
         self._persistent_pool_bundle_sizes = sizes
+        self._persistent_pool_bundle_compatibility = (
+            getattr(getattr(self, "storage_config", None), "extra_config", None) or {}
+        ).get("dsv4_cache_namespace_digest")
         self._persistent_pool_bundle_namespace = json.dumps(
             [self.config_prefix, self.mla_suffix], separators=(",", ":")
         )
@@ -1324,6 +1327,40 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             )
             return None
 
+    def persistent_page_domain(self) -> tuple[str, str, str, str] | None:
+        bundle = getattr(self, "_persistent_pool_bundle", None)
+        if bundle is None or not self._persistent_pool_bundle_compatibility:
+            return None
+        return (
+            "mooncake",
+            self._persistent_pool_bundle_namespace,
+            self._persistent_pool_bundle_compatibility,
+            bundle.fingerprint,
+        )
+
+    def describe_persistent_page(self, key):
+        domain = self.persistent_page_domain()
+        if domain is None:
+            return None
+        manifest = self._load_persistent_manifest(key)
+        if manifest is None:
+            return None
+        backend, namespace, compatibility, _ = domain
+        return self._persistent_pool_bundle.describe(
+            backend, compatibility, namespace, manifest
+        )
+
+    def read_persistent_pages(self, refs, transfers):
+        bundle = getattr(self, "_persistent_pool_bundle", None)
+        if bundle is None or not self._persistent_pool_bundle_compatibility:
+            return super().read_persistent_pages(refs, transfers)
+        bundle.validate_ref_transfers(refs, transfers)
+        try:
+            return self._batch_io_v2(transfers, is_set=False, refs=refs)
+        except (OSError, RuntimeError):
+            logger.warning("Persistent Mooncake read failed", exc_info=True)
+            return super().read_persistent_pages(refs, transfers)
+
     def batch_exists_v2(self, keys, pool_transfers=None, extra_info=None):
         if getattr(self, "_persistent_pool_bundle", None) is None:
             return self._batch_exists_v2_legacy(keys, pool_transfers, extra_info)
@@ -1346,7 +1383,7 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             endpoints[-1] if endpoints else 0, hit_count, endpoints
         )
 
-    def _batch_io_v2(self, transfers, is_set, session_id=None):
+    def _batch_io_v2(self, transfers, is_set, session_id=None, refs=None):
         if getattr(self, "_persistent_pool_bundle", None) is None:
             return self._batch_io_v2_legacy(transfers, is_set, session_id)
         required, ordinary = self._split_bundle_transfers(transfers)
@@ -1378,7 +1415,19 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                 raise ValueError("Persistent Mooncake physical page geometry changed")
         success = []
         for index, key in enumerate(keys):
-            manifest = self._load_persistent_manifest(key)
+            manifest = (
+                self._load_persistent_manifest(key)
+                if refs is None
+                else (
+                    bundle.resolve_ref(
+                        refs[index],
+                        "mooncake",
+                        self._persistent_pool_bundle_compatibility,
+                        namespace,
+                        self._persistent_pool_bundle_sizes,
+                    )
+                )
+            )
             if is_set and manifest is not None:
                 success.append(True)
                 continue

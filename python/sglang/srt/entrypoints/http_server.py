@@ -547,6 +547,10 @@ from sglang.srt.runtime_context import (
 elastic_ep_router.route_class = ORJSONRoute
 app.include_router(elastic_ep_router)
 
+from sglang.srt.session.durable_api import create_durable_router
+
+app.include_router(create_durable_router(lambda: get_global_state().tokenizer_manager))
+
 # Outermost, and registered at import so that tokenizer workers get it too.
 add_api_key_middleware(
     app, get_keys=lambda: (get_serving().api_key, get_serving().admin_api_key)

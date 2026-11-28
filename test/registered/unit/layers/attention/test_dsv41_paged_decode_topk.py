@@ -1,4 +1,4 @@
-"""Identical FP4 index scores must retain the same KV set on Hopper decode.
+"""DSV4.1 compressed-key selection must be stable on Hopper.
 
 The C1 candidate path previously changed keys tied at the selection boundary
 between identical calls. Sorting the chosen indices did not fix the changing
@@ -11,9 +11,12 @@ from types import SimpleNamespace
 import torch
 
 from sglang.kernels.ops.attention.dsv4.topk import plan_topk_v2
+from sglang.srt.environ import envs
+from sglang.srt.layers.attention.dsv4.dsv41_sparse import DeepseekV41Indexer
 from sglang.srt.layers.attention.dsv4.v41_indexer.scoring import (
     PagedDecodeScores,
     select_decode,
+    topk_ragged,
 )
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
@@ -56,6 +59,66 @@ def select(scores, lengths, slots, output):
     "Requires Hopper CUDA",
 )
 class TestDSV41PagedDecodeTopK(CustomTestCase):
+    @torch.inference_mode()
+    def test_prefill_head_weights_match_across_batch_sizes(self):
+        # A short Prefill tail used the Decode GEMM and could round differently
+        # from the same tokens in a mixed batch, changing the selected KV set.
+        config = SimpleNamespace(
+            hidden_size=5120,
+            index_n_heads=32,
+            index_head_dim=128,
+            qk_rope_head_dim=64,
+            index_topk=TOPK,
+            kv_source_layer_ids=(),
+            candidate_source_layer_id=20,
+            candidate_topk_blocks=2048,
+            candidate_block_size=8,
+            q_lora_rank=64,
+        )
+        indexer = DeepseekV41Indexer(config, 32, 512, None, "").cuda()
+        generator = torch.Generator(device="cuda").manual_seed(4096)
+        indexer.weights_proj.weight.copy_(
+            torch.randn(
+                (32, 5120), device="cuda", dtype=torch.bfloat16, generator=generator
+            )
+        )
+        hidden = torch.randn(
+            (778, 5120), device="cuda", dtype=torch.bfloat16, generator=generator
+        )
+        batched = indexer.head_weights(hidden, prefill=True)
+        for size in (10, 32):
+            with self.subTest(size=size):
+                short = torch.cat(
+                    [
+                        indexer.head_weights(chunk, prefill=True)
+                        for chunk in hidden[:96].split(size)
+                    ]
+                )
+                torch.testing.assert_close(short, batched[:96], rtol=0, atol=0)
+
+    @torch.inference_mode()
+    def test_deterministic_prefill_keeps_indices_in_position_order(self):
+        lengths = [1024, 512, 17, 0]
+        offsets = [0, 2048, 4096, 6144]
+        width = max(lengths)
+        scores = (torch.arange(width) % 3 == 0).float()
+        scores_list = scores.tolist()
+        expected = []
+        for length, offset in zip(lengths, offsets, strict=True):
+            top = sorted(range(length), key=lambda index: (-scores_list[index], index))
+            chosen = sorted(top[:TOPK])
+            expected.append(
+                [index + offset for index in chosen] + [-1] * (TOPK - len(chosen))
+            )
+
+        logits = scores.expand(len(lengths), -1).contiguous().cuda()
+        lens = torch.tensor(lengths, device="cuda", dtype=torch.int32)
+        offset_tensor = torch.tensor(offsets, device="cuda", dtype=torch.int32)
+        out = torch.empty((len(lengths), TOPK), device="cuda", dtype=torch.int32)
+        with envs.SGLANG_TOPK_V2_MODE.override(2):
+            topk_ragged(logits, lens, out=out, offsets=offset_tensor)
+        self.assertEqual(out.tolist(), expected)
+
     @torch.inference_mode()
     def test_tied_scores_keep_the_same_kv_set(self):
         scores = make_scores(1)

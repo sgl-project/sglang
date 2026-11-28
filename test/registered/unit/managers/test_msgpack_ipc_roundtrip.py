@@ -35,6 +35,7 @@ from sglang.srt.managers.io_struct import (
     RpcReqInput,
     SetInternalStateReq,
     SetInternalStateReqOutput,
+    TokenizedGenerateReqInput,
     UpdateWeightFromDiskReqInput,
     VertexGenerateReqInput,
     flatten_output_ids,
@@ -53,6 +54,8 @@ from sglang.srt.model_executor.weight_checker import (
     ParallelismInfo as PydanticParallelismInfo,
 )
 from sglang.srt.observability.req_time_stats import SchedulerOutputTimeStats
+from sglang.srt.sampling.sampling_params import SamplingParams
+from sglang.srt.session.durable_types import CheckpointAttempt, SessionKey
 from sglang.srt.utils.msgspec_utils import msgspec_to_builtins
 from sglang.srt.utils.weight_versions import WeightVersionSpan
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -173,6 +176,35 @@ NARROWED_BACKUP_KEYS = ("name", "shape", "numel", "dtype", "element_size")
 
 
 class TestMsgpackIpcRoundtrip(CustomTestCase):
+    def test_durable_checkpoint_admission_survives_scheduler_routing(self):
+        attempt = CheckpointAttempt(
+            key=SessionKey("tenant", "session", "incarnation"),
+            branch_id="main",
+            idempotency_key="turn-2",
+            writer_epoch=4,
+            attempt_id="producer",
+            model_identity="immutable",
+            parent_commit_id="turn-1-commit",
+        )
+        req = TokenizedGenerateReqInput(
+            input_text=None,
+            input_ids=array("q", [10, 20]),
+            input_embeds=None,
+            mm_inputs=None,
+            token_type_ids=None,
+            sampling_params=SamplingParams(max_new_tokens=1),
+            return_logprob=False,
+            logprob_start_len=-1,
+            top_logprobs_num=0,
+            token_ids_logprob=None,
+            stream=False,
+            durable_checkpoint_attempt=attempt,
+        )
+        routed = _double_hop(req)
+        self.assertIsInstance(routed, TokenizedGenerateReqInput)
+        self.assertEqual(routed.durable_checkpoint_attempt, attempt)
+        self.assertEqual(routed.input_ids, req.input_ids)
+
     def test_registry_is_empty(self):
         # `getattr(..., ())` is deliberate: the acceptance criterion for Task 4 is
         # that the symbol is *deleted*, so this asserts its absence rather than

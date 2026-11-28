@@ -11,6 +11,8 @@ import json
 import re
 from dataclasses import dataclass
 
+from sglang.srt.mem_cache.persistent_artifact import Dsv41PageBundleRef, Dsv41PageObject
+
 
 @dataclass(frozen=True)
 class Dsv41PoolBundle:
@@ -43,6 +45,80 @@ class Dsv41PoolBundle:
             raise ValueError("Invalid persistent bundle generation or pool")
         return "dsv41b1o_" + self._key(logical_key, namespace, generation, pool)
 
+    def describe(self, backend, compatibility, namespace, manifest, *, suffix=""):
+        return Dsv41PageBundleRef(
+            backend=backend,
+            compatibility=compatibility,
+            namespace=namespace,
+            fingerprint=self.fingerprint,
+            logical_key=manifest["key"],
+            generation=manifest["generation"],
+            objects=tuple(
+                Dsv41PageObject(
+                    pool=pool,
+                    key=self.object_key(
+                        manifest["key"], namespace, manifest["generation"], pool
+                    )
+                    + suffix,
+                    size=manifest["objects"][pool]["size"],
+                    sha256=manifest["objects"][pool]["sha256"],
+                )
+                for pool in self.names
+            ),
+        )
+
+    def resolve_ref(self, ref, backend, compatibility, namespace, sizes, *, suffix=""):
+        """Validate exact object identities without consulting the latest manifest."""
+        if (
+            not compatibility
+            or ref.backend != backend
+            or ref.compatibility != compatibility
+            or ref.fingerprint != self.fingerprint
+            or ref.namespace != namespace
+            or ref.schema != "dsv41-page-bundle-ref-v1"
+            or tuple(obj.pool for obj in ref.objects) != self.names
+        ):
+            return None
+        objects = {
+            obj.pool: dict(size=obj.size, sha256=obj.sha256) for obj in ref.objects
+        }
+        manifest = dict(
+            schema=self.schema,
+            fingerprint=ref.fingerprint,
+            key=ref.logical_key,
+            generation=ref.generation,
+            objects=objects,
+        )
+        if not self._valid_manifest(manifest, ref.logical_key):
+            return None
+        try:
+            if any(obj.size != sizes[obj.pool] for obj in ref.objects):
+                return None
+            if (
+                self.describe(
+                    backend, compatibility, namespace, manifest, suffix=suffix
+                )
+                != ref
+            ):
+                return None
+        except (ValueError, TypeError, KeyError):
+            return None
+        return manifest
+
+    def validate_ref_transfers(self, refs, transfers):
+        keys = [ref.logical_key for ref in refs]
+        if (
+            not keys
+            or tuple(sorted(str(transfer.name) for transfer in transfers)) != self.names
+            or any(
+                transfer.keys != keys or transfer.block_pages or transfer.group_pages
+                for transfer in transfers
+            )
+        ):
+            raise ValueError(
+                "Pinned bundle reads require every pool and the exact page order"
+            )
+
     def encode_manifest(self, logical_key, generation, objects):
         manifest = dict(
             schema=self.schema,
@@ -59,6 +135,12 @@ class Dsv41PoolBundle:
     def decode_manifest(self, payload, logical_key):
         try:
             manifest = json.loads(payload)
+        except (ValueError, TypeError):
+            return None
+        return manifest if self._valid_manifest(manifest, logical_key) else None
+
+    def _valid_manifest(self, manifest, logical_key):
+        try:
             if (
                 set(manifest)
                 != {"schema", "fingerprint", "key", "generation", "objects"}
@@ -68,7 +150,7 @@ class Dsv41PoolBundle:
                 or not re.fullmatch(r"[0-9a-f]{32}", manifest["generation"])
                 or set(manifest["objects"]) != set(self.names)
             ):
-                return None
+                return False
             for obj in manifest["objects"].values():
                 if (
                     set(obj) != {"size", "sha256"}
@@ -76,7 +158,7 @@ class Dsv41PoolBundle:
                     or obj["size"] <= 0
                     or not re.fullmatch(r"[0-9a-f]{64}", obj["sha256"])
                 ):
-                    return None
-            return manifest
+                    return False
+            return True
         except (ValueError, TypeError, KeyError, AttributeError):
-            return None
+            return False

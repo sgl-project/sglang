@@ -389,7 +389,7 @@ def _low_ratio_source_projections(
         # once inside its eager break (_index_q_and_weights), so skip them there.
         indexer = layer.indexer
         put("q", indexer.queries(q_lora[:real], layer.freqs_cis[positions[:real]]))
-        put("w", indexer.head_weights(x[:real]))
+        put("w", indexer.head_weights(x[:real], prefill=True))
 
 
 def _prefill_graph_full_topk(layer, x, q_lora, pos, table):

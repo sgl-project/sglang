@@ -572,6 +572,10 @@ class StaticKVStorage:
     ) -> None:
         self._allocator.set_full_to_swa_mapping(owner_ids, window_ids)
 
+    def unbind_window(self, sub_pool: str, owner_ids: torch.Tensor) -> None:
+        """Clear a staged binding while the caller still owns both allocations."""
+        self._allocator.clear_full_to_swa_mapping(owner_ids)
+
     def rehome_window(
         self, sub_pool: str, kept_ids: torch.Tensor, incoming_ids: torch.Tensor
     ) -> torch.Tensor:

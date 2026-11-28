@@ -256,11 +256,14 @@ def _get_module(
     return _jit_module(n, k, weight_dtype, out_dtype, schedule)
 
 
-def _run(x: torch.Tensor, w: torch.Tensor, out: torch.Tensor) -> None:
+def _run(
+    x: torch.Tensor, w: torch.Tensor, out: torch.Tensor, batch_invariant: bool
+) -> None:
     if x.shape[0] == 0:
         return
     n, k = w.shape
-    use_mma = x.shape[0] >= _mma_min_m(n, k, w.dtype)
+    dispatch_rows = 1 if batch_invariant else x.shape[0]
+    use_mma = dispatch_rows >= _mma_min_m(n, k, w.dtype)
     _get_module(n, k, w.dtype, out.dtype, use_mma).run(x, w, out)
 
 
@@ -269,8 +272,9 @@ def _tiny_gemm_custom_op(
     x: torch.Tensor,
     w: torch.Tensor,
     out: torch.Tensor,
+    batch_invariant: bool,
 ) -> None:
-    _run(x, w, out)
+    _run(x, w, out, batch_invariant)
 
 
 @cache_once
@@ -287,6 +291,7 @@ def tiny_gemm_bf16(
     out: Optional[torch.Tensor] = None,
     *,
     out_dtype: Optional[torch.dtype] = None,
+    batch_invariant: bool = False,
 ) -> torch.Tensor:
     """
     Equal to `torch.nn.functional.linear(x, w)`, accumulated in FP32.
@@ -295,6 +300,7 @@ def tiny_gemm_bf16(
 
     :param x: Shape [m, k], must be bf16_t
     :param w: Shape [n, k], BF16 or FP32; never downcast
+    :param batch_invariant: Use the single-row reduction for every batch size.
     """
     n = w.size(0)
     if out is None:
@@ -302,5 +308,5 @@ def tiny_gemm_bf16(
         out = torch.empty((x.shape[0], n), dtype=out_dtype, device=x.device)
     else:
         assert out_dtype is None or out_dtype == out.dtype
-    _tiny_gemm_custom_op(x, w, out)
+    _tiny_gemm_custom_op(x, w, out, batch_invariant)
     return out

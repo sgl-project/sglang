@@ -472,12 +472,14 @@ class HybridCacheController(BaseHiCacheController):
         from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
         from sglang.srt.runtime_context import get_disagg
 
-        if storage_backend != "mooncake" or not isinstance(
+        if storage_backend not in ("file", "mooncake") or not isinstance(
             self.mem_pool_device, DeepSeekV4TokenToKVPool
         ):
             return False
         if "dsv4_cache_namespace" in (extra_config or {}):
             return True
+        if storage_backend == "file":
+            return False
         disagg = get_disagg()
         pool = self.mem_pool_device
         ratios = pool.compression_ratios
@@ -493,15 +495,19 @@ class HybridCacheController(BaseHiCacheController):
     def _prepare_storage_backend_extra_config(self, storage_backend, extra_config):
         from sglang.srt.mem_cache.dsv4_storage_namespace import (
             dsv4_mooncake_extra_config,
+            dsv4_namespaced_extra_config,
         )
 
         extra = super()._prepare_storage_backend_extra_config(
             storage_backend, extra_config
         )
         if self._uses_dsv4_storage_namespace(storage_backend, extra):
-            extra = dsv4_mooncake_extra_config(
-                self.mem_pool_device, self.page_size, extra
+            prepare = (
+                dsv4_mooncake_extra_config
+                if storage_backend == "mooncake"
+                else dsv4_namespaced_extra_config
             )
+            extra = prepare(self.mem_pool_device, self.page_size, extra)
         return extra
 
     def _register_storage_host_pools(self, host_pools):

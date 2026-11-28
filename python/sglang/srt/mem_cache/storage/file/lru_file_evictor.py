@@ -35,6 +35,11 @@ from sglang.srt.utils.common import human_readable_int
 
 logger = logging.getLogger(__name__)
 
+# Bundle manifests retain their existing names. Their eviction key pairs the
+# storage owner suffix with the physical filename.
+NamedFile = tuple[str, str]
+FileKey = str | NamedFile
+
 
 def _parse_size_to_bytes(value: Any) -> int:
     """Parse a size to bytes via human_readable_int (e.g. '200G', '1Gi', '1048576').
@@ -56,7 +61,7 @@ def _parse_size_to_bytes(value: Any) -> int:
 class LRUFileEvictor:
     """Bounds the on-disk size of a HiCacheFile directory via LRU eviction.
 
-    Tracks one ``.bin`` file per suffixed key (oldest at the front of the LRU),
+    Tracks data files and bundle manifests (oldest at the front of the LRU),
     enforces an optional byte cap and an optional free-space watermark, and
     unlinks the least-recently-used files to stay within those bounds. Eviction
     config comes from ``extra_config`` (per-backend, takes precedence) falling
@@ -80,8 +85,8 @@ class LRUFileEvictor:
         self._on_evict = on_evict
 
         # suffixed_key -> file size in bytes; oldest at front.
-        self._lru: OrderedDict[str, int] = OrderedDict()
-        self._pending_writes: Set[str] = set()
+        self._lru: OrderedDict[FileKey, int] = OrderedDict()
+        self._pending_writes: Set[FileKey] = set()
         self._total_bytes: int = 0
         self._lock = threading.Lock()
 
@@ -142,10 +147,15 @@ class LRUFileEvictor:
         """True when a cap or free-space watermark is set."""
         return self._eviction_enabled
 
-    def _owns(self, suffixed_key: str) -> bool:
-        return suffixed_key.endswith(self._owned_suffixes)
+    def _owns(self, file_key: FileKey) -> bool:
+        owner_key = file_key if isinstance(file_key, str) else file_key[0]
+        return owner_key.endswith(self._owned_suffixes)
 
-    def reserve(self, suffixed_key: str, value_bytes: int, key: str = "") -> bool:
+    def _path(self, file_key: FileKey) -> str:
+        name = f"{file_key}.bin" if isinstance(file_key, str) else file_key[1]
+        return os.path.join(self.file_path, name)
+
+    def reserve(self, suffixed_key: FileKey, value_bytes: int, key: str = "") -> bool:
         """Admit a new write of ``value_bytes``, evicting LRU victims as needed.
 
         On success the key is pre-reserved at MRU and flagged in-flight so a
@@ -172,6 +182,8 @@ class LRUFileEvictor:
             return False
 
         with self._lock:
+            if suffixed_key in self._pending_writes:
+                return False
             # Cap-based eviction: evict, then bail if still over cap.
             if (
                 self.max_size_bytes > 0
@@ -199,29 +211,40 @@ class LRUFileEvictor:
             prev = self._lru.pop(suffixed_key, None)
             if prev is not None:
                 self._total_bytes -= prev
+                if not isinstance(suffixed_key, str):
+                    # Both files exist until the atomic replacement lands.
+                    value_bytes += prev
             self._lru[suffixed_key] = value_bytes
             self._pending_writes.add(suffixed_key)
             self._total_bytes += value_bytes
         return True
 
-    def commit(self, suffixed_key: str) -> None:
-        """Mark a reserved write as durably on disk (clears its in-flight flag)."""
+    def commit(self, suffixed_key: FileKey) -> None:
+        """Mark a write as published and clear its in-flight flag."""
         if not self._eviction_enabled:
             return
         with self._lock:
+            if not isinstance(suffixed_key, str):
+                self._reconcile_manifest_locked(suffixed_key)
             self._pending_writes.discard(suffixed_key)
 
-    def abort(self, suffixed_key: str) -> None:
+    def abort(self, suffixed_key: FileKey) -> None:
         """Release a reservation whose write failed: drop it and refund the bytes."""
         if not self._eviction_enabled:
             return
         with self._lock:
-            cur = self._lru.pop(suffixed_key, None)
+            if isinstance(suffixed_key, str):
+                self._total_bytes -= self._lru.pop(suffixed_key, 0)
+            else:
+                self._reconcile_manifest_locked(suffixed_key)
             self._pending_writes.discard(suffixed_key)
-            if cur is not None:
-                self._total_bytes -= cur
 
-    def touch(self, suffixed_key: str, tensor_path: str) -> None:
+    def _reconcile_manifest_locked(self, key: NamedFile) -> None:
+        # A failed replacement may leave the old file.
+        self._total_bytes -= self._lru.pop(key, 0)
+        self._adopt_locked(key, self._path(key))
+
+    def touch(self, suffixed_key: FileKey, tensor_path: str) -> None:
         """Mark key as MRU, adopting an untracked on-disk file if needed."""
         if not self._eviction_enabled or not self._owns(suffixed_key):
             return
@@ -240,6 +263,35 @@ class LRUFileEvictor:
             else:
                 self._lru[suffixed_key] = size
                 self._total_bytes += size
+
+    def _adopt_locked(self, key: FileKey, path: str) -> None:
+        try:
+            size = os.path.getsize(path)
+        except OSError:
+            return
+        self._lru[key] = size
+        self._total_bytes += size
+
+    def track_bundle_manifests(self, manifests: list[NamedFile]) -> None:
+        """Count existing manifests with the data files of their storage owner."""
+        if not self._eviction_enabled or not manifests:
+            return
+
+        def mtime(item: tuple[FileKey, int]) -> int:
+            try:
+                return os.stat(self._path(item[0])).st_mtime_ns
+            except OSError:
+                return 0
+
+        with self._lock:
+            for key in manifests:
+                if self._owns(key) and key not in self._lru:
+                    self._adopt_locked(key, self._path(key))
+            self._lru = OrderedDict(sorted(self._lru.items(), key=mtime))
+            if self.max_size_bytes > 0 and self._total_bytes > self.max_size_bytes:
+                self._evict_locked(0)
+            if self.min_free_bytes > 0:
+                self._enforce_free_space_locked(0)
 
     def clear(self) -> None:
         """Reset all bookkeeping after the backend has removed the files."""
@@ -323,15 +375,15 @@ class LRUFileEvictor:
             # Keep in-flight reservations; their file isn't committed yet.
             self._lru[evict_stem] = evict_size
             return "skipped", 0
-        tensor_path = os.path.join(self.file_path, f"{evict_stem}.bin")
+        tensor_path = self._path(evict_stem)
         try:
             os.remove(tensor_path)
             freed = evict_size
-            if self._on_evict is not None:
+            if self._on_evict is not None and isinstance(evict_stem, str):
                 self._on_evict(evict_stem)
         except FileNotFoundError:
             freed = 0  # file already gone; still drop the stale index entry
-            if self._on_evict is not None:
+            if self._on_evict is not None and isinstance(evict_stem, str):
                 self._on_evict(evict_stem)
         except OSError as e:
             logger.warning(f"HiCacheFile eviction failed for {evict_stem}: {e}")

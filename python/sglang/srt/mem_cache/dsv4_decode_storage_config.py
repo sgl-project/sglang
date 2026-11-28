@@ -23,8 +23,8 @@ def validate_dsv4_decode_storage_config(
 ) -> dict:
     """Validate before changing policies or constructing a storage backend.
 
-    File objects have no self-describing checkpoint/layout header. The operator
-    must dedicate the explicit directory to one compatible configuration.
+    Legacy File objects use a dedicated directory. An explicit native namespace
+    selects a versioned subdirectory for generation-pinned reads.
     """
     if host_memory_mode != "cache":
         raise ValueError("DeepSeek-V4 Decode Host L2/File L3 requires cache mode.")
@@ -50,6 +50,8 @@ def validate_dsv4_decode_storage_config(
         validate_dsv4_storage_namespace(extra)
         validate_dsv4_mooncake_transport(extra)
         return extra
+    if "dsv4_cache_namespace" in extra:
+        validate_dsv4_storage_namespace(extra)
     # Match UnifiedRadixCache startup: an explicit backend option precedes the
     # CLI fallback. The backend's environment override must name the same domain.
     path = (

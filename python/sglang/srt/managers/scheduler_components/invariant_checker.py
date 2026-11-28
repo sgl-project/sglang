@@ -81,6 +81,9 @@ class SchedulerInvariantChecker:
     get_pp_mbs: Callable = field(default=lambda: ())
     # Whether the idle pool checks skip this idle iteration.
     get_skip_idle_pool_checks: Callable[[], bool] = field(default=lambda: False)
+    get_restore_reservations: Callable[[], Tuple[int, Dict[str, int]]] = field(
+        default=lambda: (0, {})
+    )
     reporter: FailureReporter = field(default_factory=FailureReporter)
     # Requests that have not both exited and sent their final output; an ended
     # one leaves at the next idle check.
@@ -383,10 +386,12 @@ class SchedulerInvariantChecker:
     def _get_total_uncached_sizes(
         self, windows: Sequence[str] = ()
     ) -> Tuple[int, Dict[str, int]]:
-        """Request-owned rows plus cache-owned FULL restore reservations, and
-        each window slot's request footprint in ``windows``."""
-        full_uncached = self.tree_cache.full_transient_size()
-        window_uncached = {sub_pool: 0 for sub_pool in windows}
+        """Count request-owned rows and in-flight cache or durable restores."""
+        restore_full, restore_windows = self.get_restore_reservations()
+        full_uncached = self.tree_cache.full_transient_size() + restore_full
+        window_uncached = {
+            sub_pool: restore_windows.get(sub_pool, 0) for sub_pool in windows
+        }
         for req in self._requests_owning_rows():
             if req.kv.cache_protected_len % self.page_size != 0:
                 self.reporter.report(
