@@ -63,6 +63,7 @@ from sglang.srt.layers.dp_attention import (
     get_is_extend_in_batch,
     lm_head_vp_spans_replicas,
     note_dp_exchange_in_prefill_graph,
+    world_dp_gather_enabled,
 )
 from sglang.srt.layers.logits_layout import LogitsLayout, VocabSlice
 from sglang.srt.layers.logprob_processor import (
@@ -786,6 +787,16 @@ class LogitsProcessor(nn.Module):
         self.rl_on_policy_target = get_exec().deterministic.rl_on_policy_target
         self.beam_trie_output_head: Optional[BeamTrieOutputHead] = None
 
+        parallel = get_parallel()
+        self._dp_row_gatherer = triton_symm_mem_ag.MultimemDpRowGatherer(
+            max_tokens=triton_symm_mem_ag.recommended_max_tokens(
+                include_prefill=False, floor=128
+            )
+            * parallel.attn_dp_size,
+            enabled=envs.SGLANG_OPT_DP_GATHER_MULTIMEM_ROWS.get()
+            and self.do_tensor_parallel_all_gather_dp_attn
+            and parallel.attn_cp_size == 1,
+        )
         self._logits_gatherer = triton_symm_mem_ag.MultimemAllGatherer(
             max_tokens=triton_symm_mem_ag.recommended_max_tokens(
                 include_prefill=False, floor=128
@@ -2130,7 +2141,15 @@ class LogitsProcessor(nn.Module):
             logits_metadata.compute_dp_attention_metadata()
             local_hidden_states = hidden_states
             hidden_states = logits_metadata.gathered_buffer
-            dp_gather_replicate(hidden_states, local_hidden_states, logits_metadata)
+            if world_dp_gather_enabled() or not self._dp_row_gatherer.gather(
+                hidden_states,
+                local_hidden_states,
+                start=logits_metadata.dp_local_start_pos,
+                num=logits_metadata.dp_local_num_tokens,
+                counts=logits_metadata.global_num_tokens_for_logprob_gpu,
+                writes=get_parallel().attn_tp_rank == 0,
+            ):
+                dp_gather_replicate(hidden_states, local_hidden_states, logits_metadata)
             return hidden_states, local_hidden_states
         return hidden_states, hidden_states
 
