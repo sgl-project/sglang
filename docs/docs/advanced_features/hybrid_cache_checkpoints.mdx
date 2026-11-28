@@ -13,6 +13,8 @@ A hybrid model's linear-attention layers carry a recurrent state instead of per-
 
 The per-path cap is a pruning target, not a strict state-slot bound. Tail, fork, locked, and device-leaf states can be preserved, so a path may retain multiple checkpoints. Size the state pool for running requests and retained checkpoints, and verify actual occupancy.
 
+With HiCache in its default `cache` host memory mode, the cap also counts host copies: a checkpoint the cap prunes loses its host copy as well, unless that copy is locked or a backup or load-back of it is in flight. This keeps the host Mamba pool for the checkpoints each path still uses.
+
 ## What level 2 changes
 
 - **Prompt-end and request-end checkpoints support continued conversations.** The next turn resumes from the request end when it extends the previous request's full context, and from the prompt end when the chat template does not replay the generated turn (for example, one that drops the reasoning). Actual reuse still depends on checkpoint placement, KV and state capacity, eviction, and usable host backups; equal hit rates across levels are not guaranteed.
