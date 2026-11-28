@@ -449,6 +449,9 @@ class ModelRunner:
         self.capture_head_hooks = []
         self.page_size = get_schedule().page_size
         self.req_to_token_pool = req_to_token_pool
+        # Set with req_to_token_pool by alloc_memory_pool; a draft runner's is the
+        # target's.
+        self.sampling_params_pool: Optional[SamplingParamsPool] = None
         self.token_to_kv_pool_allocator = token_to_kv_pool_allocator
         self.mtp_draft_device_pools = ()
         self.mtp_draft_mamba_pools = ()
@@ -747,18 +750,6 @@ class ModelRunner:
             sampler=self.sampler, watermark=self.watermark
         )
 
-    def maybe_init_sampling_params_pool(self):
-        # Before graph capture, so draft graphs can read its table; a draft runner
-        # reads the target runner's.
-        self.sampling_params_pool = (
-            SamplingParamsPool(
-                num_rows=self.req_to_token_pool.req_to_token.shape[0],
-                device=self.req_to_token_pool.device,
-            )
-            if not self.is_draft_worker
-            else None
-        )
-
     def init_kv_cache_configurator(
         self, draft_parallel_layout: DraftParallelLayout | None = None
     ):
@@ -796,6 +787,7 @@ class ModelRunner:
             layer_info=self.layer_info,
             forward_stream=self.forward_stream,
             req_to_token_pool=self.req_to_token_pool,
+            sampling_params_pool=self.sampling_params_pool,
             token_to_kv_pool_allocator=self.token_to_kv_pool_allocator,
             memory_pool_config=self.memory_pool_config,
             draft_model_idx=self.draft_model_idx,
@@ -1129,6 +1121,7 @@ class ModelRunner:
         self.max_total_num_tokens = result.max_total_num_tokens
         self.max_running_requests = result.max_running_requests
         self.req_to_token_pool = result.req_to_token_pool
+        self.sampling_params_pool = result.sampling_params_pool
         self.token_to_kv_pool = result.token_to_kv_pool
         self.token_to_kv_pool_allocator = result.token_to_kv_pool_allocator
         self.memory_pool_config = result.memory_pool_config
@@ -1155,7 +1148,6 @@ class ModelRunner:
         self.init_ngram_embedding_manager()
         self.maybe_init_watermark()
         self.init_sampling_pipeline()
-        self.maybe_init_sampling_params_pool()
 
         self.maybe_init_hisparse_coordinator()
 
