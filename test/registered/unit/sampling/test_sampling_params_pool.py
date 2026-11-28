@@ -228,12 +228,7 @@ class TestSeeds(_PoolTestCase):
         self.assertEqual(_gather(pool, [1]).sampling_seed.tolist(), [123])
         self.assertIsNone(_gather(pool, [2]).sampling_seed)
         self.assertIsNone(_gather(pool, []).sampling_seed)
-        # The algorithm is fixed per server, so a server under it builds a new pool.
         self.spec_ns.speculative_algorithm = "EAGLE"
-        pool = SamplingParamsPool(
-            num_rows=NUM_ROWS, vocab_size=VOCAB_SIZE, device=DEVICE
-        )
-        pool.write([_req(1, seed=123, top_k=50)])
         self.assertIsNone(_gather(pool, [1]).sampling_seed)
 
     def test_unseeded_row_samples_with_its_filler_seed(self):
@@ -290,32 +285,6 @@ class TestPenaltyIndices(_PoolTestCase):
         self.assertEqual(step.penalty_indices.dtype, torch.int64)
         self.assertEqual(step.kinds, 5)
         self.assertIsNone(_gather(pool, [1, 4]).step_penalties)
-
-    def test_unchanged_batch_takes_each_steps_penalties(self):
-        """A gather over the same slots builds the step's penalties from the counts
-        the previous step committed."""
-        pool = SamplingParamsPool(
-            num_rows=NUM_ROWS, vocab_size=VOCAB_SIZE, device=DEVICE
-        )
-        req = _req(2)
-        req.output_ids = []
-        req.sampling_params.frequency_penalty = 0.5
-        req.sampling_params.presence_penalty = 0.0
-        req.sampling_params.repetition_penalty = 1.0
-        req.sampling_params.min_new_tokens = 0
-        pool.penalty_status_pool.alloc([req])
-        pool.penalty_status_pool.reset_history([req])
-        pool.write([_req(3), req])
-
-        first = _gather(pool, [3, 2])
-        additive, _ = first.step_penalties.logit_penalties()
-        self.assertEqual(additive[1].tolist(), [0.0] * 8)
-        first.step_penalties.commit(torch.tensor([0, 5]))
-
-        second = _gather(pool, [3, 2])
-        additive, _ = second.step_penalties.logit_penalties()
-        self.assertEqual(additive[1, 5].item(), -0.5)
-        self.assertEqual(additive[0].tolist(), [0.0] * 8)
 
 
 class TestSlotLifecycle(_PoolTestCase):

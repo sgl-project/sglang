@@ -434,8 +434,8 @@ class TestEagleDraftCudaGraphRunner(CustomTestCase):
         self.assertIs(output[-1], pooled_probs)
 
     def test_rejection_sampling_params_are_read_from_the_slots(self):
-        """The graph reads each row's params from its slot of the sampling table, so
-        a replay after a slot is rewritten samples with its new params."""
+        """The graph reads each row's temperature, top_k and int64 seed from its
+        slot of the sampling table."""
         with patch.object(sp_pool, "num_watermark_fields", return_value=0):
             table = sp_pool.SamplingParamsTable(8, "cpu")
         floats = table.values.view(torch.float32)
