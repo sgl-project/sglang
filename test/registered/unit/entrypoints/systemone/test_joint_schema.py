@@ -494,15 +494,29 @@ class TestJointSchemaAdmission(CustomTestCase):
                         patch_size=16, merge_size=2
                     )
                     qwen_proc.image_token = "<|image_pad|>"
-                    self.assertEqual(
+                    for cfg in ({"do_resize": False}, {"do_resize": None}):
+                        self.assertEqual(
+                            resolve_hf_image_token_counts(
+                                qwen_proc,
+                                [header],
+                                cfg,
+                                spatial_merge_size=2,
+                            ),
+                            [48],
+                        )
+                    off_grid = BytesIO()
+                    Image.new("RGB", (255, 256)).save(off_grid, format="PNG")
+                    _, off_header = _read_image(
+                        0,
+                        ImageData(url=base64.b64encode(off_grid.getvalue()).decode()),
+                    )
+                    with self.assertRaisesRegex(ValueError, "multiples of 32"):
                         resolve_hf_image_token_counts(
                             qwen_proc,
-                            [header],
+                            [off_header],
                             {"do_resize": False},
                             spatial_merge_size=2,
-                        ),
-                        [48],
-                    )
+                        )
                 else:
                     self.assertEqual(decoded[-1], len(payload))
 
@@ -785,6 +799,8 @@ class TestPplxInlineReadout(unittest.IsolatedAsyncioTestCase):
         one_level = {"mood": {"type": "score", "criteria": ["Calm"]}}
         over_scheduler_limit = PplxReadoutManager(self.tokenizer)
         over_scheduler_limit.max_req_input_len = 100
+        over_scheduler_limit.__dict__.pop("context_len", None)
+        over_scheduler_limit.__dict__.pop("num_reserved_tokens", None)
         embedding_server = PplxReadoutManager(self.tokenizer)
         embedding_server.is_generation = False
         custom_template = PplxReadoutManager(self.tokenizer)

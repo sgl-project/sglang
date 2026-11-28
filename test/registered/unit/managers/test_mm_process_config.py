@@ -329,6 +329,7 @@ class TestBaseProcessorConfigExtraction(CustomTestCase):
                 ts_proc = object.__new__(TokenSpaceSGLangProcessor)
                 ts_proc._core = SimpleNamespace(
                     _processor=qwen_proc,
+                    require_saved_image_merge_size=False,
                     strategy=SimpleNamespace(
                         image_config=image_config,
                         mm_token_expansion_params={"spatial_merge_size": 2},
@@ -351,6 +352,7 @@ class TestBaseProcessorConfigExtraction(CustomTestCase):
                 ts_bad = object.__new__(TokenSpaceSGLangProcessor)
                 ts_bad._core = SimpleNamespace(
                     _processor=qwen_proc,
+                    require_saved_image_merge_size=False,
                     strategy=SimpleNamespace(
                         image_config=bad_config,
                         mm_token_expansion_params={"spatial_merge_size": 2},
@@ -628,33 +630,73 @@ class TestBaseProcessorConfigExtraction(CustomTestCase):
         pix_proc.spatial_merge_size = 2
         pix_proc.image_break_token = "<break>"
         pix_proc.image_end_token = "<end>"
-        self.assertEqual(
-            resolve_hf_image_token_counts(
-                pix_proc, [Image.new("RGB", (84, 56))], {}, spatial_merge_size=2
-            ),
-            [8],
+        for pix_cfg in ({}, {"do_resize": None}):
+            self.assertEqual(
+                resolve_hf_image_token_counts(
+                    pix_proc,
+                    [Image.new("RGB", (84, 56))],
+                    pix_cfg,
+                    spatial_merge_size=2,
+                ),
+                [8],
+            )
+
+        from transformers.models.hunyuan_vl.image_processing_hunyuan_vl import (
+            HunYuanVLImageProcessor,
+        )
+        from transformers.models.hunyuan_vl.processing_hunyuan_vl import (
+            HunYuanVLProcessor,
         )
 
-        noresize_proc = object.__new__(Qwen3VLProcessor)
-        noresize_proc.image_processor = Qwen2VLImageProcessor(
-            patch_size=16,
-            merge_size=2,
-            do_resize=False,
-            size={"shortest_edge": 65536, "longest_edge": 1638400},
-        )
+        for cat_extra_token, expected in ((False, [72]), (True, [74])):
+            hy_proc = object.__new__(HunYuanVLProcessor)
+            hy_proc.image_processor = HunYuanVLImageProcessor(
+                patch_size=16, merge_size=2, do_resize=False
+            )
+            hy_proc.cat_extra_token = cat_extra_token
+            self.assertEqual(
+                resolve_hf_image_token_counts(
+                    hy_proc, [Image.new("RGB", (256, 256))], {}, spatial_merge_size=2
+                ),
+                expected,
+            )
+
+        for saved_dr, cfg_dr, wh, expected in (
+            (False, {}, (96, 96), [9]),
+            (False, {"do_resize": True}, (96, 96), [64]),
+            (True, {"do_resize": None}, (96, 64), [6]),
+            (True, {"do_resize": None}, (1536, 1536), [2304]),
+            (None, {}, (96, 64), [6]),
+        ):
+            with self.subTest(saved_dr=saved_dr, cfg_dr=cfg_dr, wh=wh):
+                noresize_proc = object.__new__(Qwen3VLProcessor)
+                noresize_proc.image_processor = Qwen2VLImageProcessor(
+                    patch_size=16,
+                    merge_size=2,
+                    do_resize=saved_dr,
+                    size={"shortest_edge": 65536, "longest_edge": 1638400},
+                )
+                self.assertEqual(
+                    resolve_hf_image_token_counts(
+                        noresize_proc,
+                        [Image.new("RGB", wh)],
+                        cfg_dr,
+                        spatial_merge_size=2,
+                    ),
+                    expected,
+                )
+
         small_img = Image.new("RGB", (96, 96))
-        self.assertEqual(
-            resolve_hf_image_token_counts(
-                noresize_proc, [small_img], {}, spatial_merge_size=2
-            ),
-            [9],
-        )
-        self.assertEqual(
-            resolve_hf_image_token_counts(
-                noresize_proc, [small_img], {"do_resize": True}, spatial_merge_size=2
-            ),
-            [64],
-        )
+        for off_wh in ((255, 256), (16, 16)):
+            for off_cfg in ({"do_resize": False}, {"do_resize": None}):
+                with self.subTest(off_grid=off_wh, cfg=off_cfg):
+                    with self.assertRaisesRegex(ValueError, "multiples of 32"):
+                        resolve_hf_image_token_counts(
+                            qwen_proc,
+                            [Image.new("RGB", off_wh)],
+                            off_cfg,
+                            spatial_merge_size=2,
+                        )
 
         import gc
 

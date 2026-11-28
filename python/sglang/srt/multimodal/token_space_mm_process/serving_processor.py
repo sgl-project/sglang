@@ -296,9 +296,7 @@ class TokenSpaceSGLangProcessor:
             spatial_merge_size=normalize_spatial_merge_size(
                 strategy.mm_token_expansion_params.get("spatial_merge_size")
             ),
-            require_saved_merge_size=getattr(
-                self._core, "require_saved_image_merge_size", False
-            ),
+            require_saved_merge_size=self._core.require_saved_image_merge_size,
         )
 
     def clear_preprocess_cache(self) -> None:

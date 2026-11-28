@@ -81,6 +81,8 @@ class SystemOneServing(OpenAIServingDecisions):
     /v1/decisions, or, for a Clef or Kev checkpoint, with its own head."""
 
     route = "/v1/systemone"
+    _validated_readout_codes = None
+    _readout_code_lock = None
 
     def _request_id_prefix(self) -> str:
         return "systemone-"
@@ -101,7 +103,6 @@ class SystemOneServing(OpenAIServingDecisions):
     def _validate_joint_schema_request(
         self, request: SystemOneRequest
     ) -> Optional[str]:
-        """A Clef, Kev, or pplx-decider v1.2 checkpoint renders its own prompt."""
         route = self.route
         if self._pplx_inline_readout:
             if not self.tokenizer_manager.is_generation:
@@ -146,7 +147,6 @@ class SystemOneServing(OpenAIServingDecisions):
 
     @property
     def _pplx_inline_readout(self) -> bool:
-        """A decision checkpoint that answers every question at a marker of one prompt."""
         return (
             self.decision_config is not None
             and self.decision_config.get("format_version", 1) == 2
@@ -178,9 +178,6 @@ class SystemOneServing(OpenAIServingDecisions):
     def _pplx_inline_readout_request(
         self, request: SystemOneRequest, views: List[QuestionView]
     ) -> GenerateReqInput:
-        """All questions in one prompt, read at the marker after each question.
-
-        The handler encodes the prompt once it has read the image sizes."""
         for question_id, view in zip(request.questions, views):
             if view.kind == "score":
                 _check_legend(question_id, view)
@@ -212,13 +209,13 @@ class SystemOneServing(OpenAIServingDecisions):
             tuple(codes),
             tuple(all_token_ids),
         )
-        if getattr(self, "_validated_readout_codes", None) != code_key:
-            lock = getattr(self, "_readout_code_lock", None)
+        if self._validated_readout_codes != code_key:
+            lock = self._readout_code_lock
             if lock is None:
                 lock = asyncio.Lock()
                 self._readout_code_lock = lock
             async with lock:
-                if getattr(self, "_validated_readout_codes", None) != code_key:
+                if self._validated_readout_codes != code_key:
                     await asyncio.to_thread(
                         _check_readout_codes,
                         tokenizer_manager.tokenizer,
@@ -236,10 +233,12 @@ class SystemOneServing(OpenAIServingDecisions):
         )
         length = len(input_ids) + sum(count - 1 for count in image_token_counts)
         max_length = (
-            tokenizer_manager.context_len - tokenizer_manager.num_reserved_tokens - 1
+            tokenizer_manager.max_req_input_len - 1
+            if tokenizer_manager.max_req_input_len is not None
+            else tokenizer_manager.model_config.context_len
+            - tokenizer_manager.num_reserved_tokens
+            - 1
         )
-        if tokenizer_manager.max_req_input_len is not None:
-            max_length = min(max_length, tokenizer_manager.max_req_input_len - 1)
         if length > max_length:
             raise ValueError(
                 f"the prompt has {length} tokens, which exceeds the maximum length "
