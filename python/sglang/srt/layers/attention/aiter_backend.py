@@ -769,6 +769,7 @@ class AiterAttnBackend(AttentionBackend):
     muse_extend_fly_gfx1250: bool = False
     muse_reuse_extend_metadata: bool = False
     muse_reuse_verify_lengths: bool = False
+    _rope_fp8_q_enabled: bool = False
 
     def __init__(
         self,
@@ -800,6 +801,7 @@ class AiterAttnBackend(AttentionBackend):
             get_parallel().attn_tp_size
         )
         self.kv_cache_dtype = model_runner.kv_cache_dtype
+        self._rope_fp8_q_enabled = not envs.SGLANG_DISABLE_AITER_ROPE_FP8_Q.get()
 
         self.req_to_token = model_runner.req_to_token_pool.req_to_token
         self.runner_ids = model_runner.runner_ids
@@ -1157,9 +1159,11 @@ class AiterAttnBackend(AttentionBackend):
                 device=self.device,
             )
 
-        self.q_scale = self.k_scale = self.v_scale = torch.tensor(
-            [1.0], dtype=torch.float32
-        ).to(self.device)
+        # Q's unit scale is independent of calibrated K/V scales.
+        self.q_scale = torch.ones(1, dtype=torch.float32, device=self.device)
+        self.k_scale = self.v_scale = torch.tensor([1.0], dtype=torch.float32).to(
+            self.device
+        )
 
         self.logits_soft_cap = 0.0
 
@@ -1349,6 +1353,37 @@ class AiterAttnBackend(AttentionBackend):
         if self.kv_cache_dtype != fp8_dtype:
             return "auto"
         return "fp8_e4m3"
+
+    def _rope_fp8_q_applies(self, layer, forward_batch) -> bool:
+        """One backend-owned decision for the fused writer and decode consumer."""
+        return (
+            self._rope_fp8_q_enabled
+            and _is_gfx1250_device()
+            and forward_batch.forward_mode == ForwardMode.DECODE
+            and forward_batch.spec_info is None
+            and not self.use_mla
+            and self.dcp_world_size == 1
+            and self.use_triton_unified_attention
+            and not self.kv_cache_is_vectorized_5d
+            and not self.token_to_kv_pool.requires_physical_write_loc
+            and self.page_size == 64
+            and self.kv_cache_dtype == fp8_dtype
+            and layer.qk_head_dim == layer.v_head_dim
+            and layer.tp_k_head_num == layer.tp_v_head_num
+            and not layer.is_cross_attention
+        )
+
+    def get_fused_rope_q_dtype(
+        self, layer, forward_batch, key_cache, value_cache
+    ) -> Optional[torch.dtype]:
+        if (
+            self._rope_fp8_q_applies(layer, forward_batch)
+            and key_cache.ndim == value_cache.ndim == 4
+            and key_cache.shape[1] == value_cache.shape[1] == self.page_size
+            and key_cache.dtype == value_cache.dtype == self.kv_cache_dtype
+        ):
+            return self.kv_cache_dtype
+        return None
 
     def _quantize_q_fp8(self, q: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Quantize ``q`` to fp8 with the static q scale.
@@ -5821,6 +5856,14 @@ class AiterAttnBackend(AttentionBackend):
         save_kv_cache=True,
         sinks=None,
     ):
+        prepared_q_descale = None
+        if q.dtype in (torch.float8_e4m3fn, torch.float8_e4m3fnuz):
+            assert (
+                q.dtype == self.kv_cache_dtype
+                and self._rope_fp8_q_applies(layer, forward_batch)
+                and not save_kv_cache
+            ), "FP8 decode Q must be requested by the consuming attention backend"
+            prepared_q_descale = self.q_scale
         q = q.reshape(-1, layer.tp_q_head_num * layer.qk_head_dim)
 
         k_descale = None
@@ -6020,9 +6063,10 @@ class AiterAttnBackend(AttentionBackend):
                         v_descale,
                     )
                     return o
-                q_descale = None
+                q_descale = prepared_q_descale
                 if self.kv_cache_dtype == fp8_dtype:
-                    q, q_descale = self._quantize_q_fp8(q)
+                    if q_descale is None:
+                        q, q_descale = self._quantize_q_fp8(q)
 
                 unified_attention(
                     q=q.view(-1, layer.tp_q_head_num, layer.qk_head_dim),
