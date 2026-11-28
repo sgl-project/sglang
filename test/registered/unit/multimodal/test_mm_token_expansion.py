@@ -523,8 +523,13 @@ _LOADER_ATTRIBUTES = (
     "video_preprocessing_device",
     "supports_mm_processor_concurrency",
 )
-# A strategy that composites alpha as the model's reference pipeline does, where the legacy processor only drops it.
-_STRATEGY_RGB_CONVERSION = {"QwenTokenSpaceProcessStrategy": "white"}
+# Loader defaults a strategy sets apart from its legacy processor.
+_STRATEGY_LOADER_OVERRIDES = {
+    # Composites alpha as the model's reference pipeline does; legacy only drops it.
+    "QwenTokenSpaceProcessStrategy": {"rgb_conversion": "white"},
+    # Images only: a video request fails before any video is preprocessed.
+    "Glm5NextTokenSpaceProcessStrategy": {"video_preprocessing_device": None},
+}
 
 
 class _StopInit(Exception):
@@ -582,11 +587,35 @@ _MODEL_TYPES_BY_ARCH = {
     "Qwen3_5ForCausalLMMTP": ("qwen3_5",),
     "Qwen3OmniMoeForConditionalGeneration": ("qwen3_omni_moe",),
     "Qwen4ExpForConditionalGeneration": ("qwen4_exp",),
+    "Glm5NextForConditionalGeneration": ("glm5_next",),
     "InklingForConditionalGeneration": ("inkling_mm_model",),
 }
 
 
 class TestTokenSpaceSGLangProcessor(CustomTestCase):
+    def test_strategies_keep_the_legacy_processor_defaults(self):
+        """A token-space model loads and schedules media like the legacy processor it replaces,
+        except the defaults `_STRATEGY_LOADER_OVERRIDES` records for it."""
+        import_processors("sglang.srt.multimodal.processors")
+        register_token_space_models()
+        legacy = {
+            model_cls.__name__: cls for model_cls, cls in PROCESSOR_MAPPING.items()
+        }
+        for arch, strategy_class in TOKEN_SPACE_STRATEGY_MAPPING.items():
+            if arch not in legacy:
+                continue
+            for model_type in _MODEL_TYPES_BY_ARCH[arch]:
+                hf_config = SimpleNamespace(model_type=model_type, architectures=[arch])
+                hf_config.thinker_config = hf_config
+                expected = _legacy_defaults(legacy[arch], hf_config)
+                expected.update(
+                    _STRATEGY_LOADER_OVERRIDES.get(strategy_class.__name__, {})
+                )
+                with self.subTest(arch=arch, model_type=model_type):
+                    self.assertEqual(
+                        _token_space_defaults(strategy_class, hf_config), expected
+                    )
+
     def test_served_core_applies_the_server_media_url_policy(self):
         """Building a core resets the process-wide URL policy to its config's.
 
