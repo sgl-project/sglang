@@ -146,6 +146,8 @@ def prepare_rollout_if_enabled(
     latents: torch.Tensor,
     shard_for_sp: Callable[[Any, torch.Tensor], torch.Tensor],
     gather_for_sp: Callable[[Any, torch.Tensor], torch.Tensor],
+    sigmas: torch.Tensor | None = None,
+    ode_transition: Callable[..., torch.Tensor] | None = None,
 ) -> None:
     """Prepare one latent stream of the loop: its controller if the request rolls
     it out, else its scheduler's grid cut at the stop step.
@@ -158,14 +160,20 @@ def prepare_rollout_if_enabled(
     A stop also cuts ``batch.timesteps`` when the primary stream is prepared, so
     the loop must not read ``batch.timesteps`` or derive anything from it (the step
     count for warmup, cache-dit or the progress bar) before that.
+
+    A loop that steps without a scheduler passes ``scheduler=None``, the stream's
+    uncut ``sigmas`` (terminal included) and its own update as ``ode_transition``,
+    which the controller runs on ODE steps in place of the Euler update.
     """
     if not batch.rollout:
         return
-    if not isinstance(scheduler, FlowMatchEulerDiscreteScheduler):
-        raise ValueError(
-            f"Rollout of stream {stream!r} needs a FlowMatch Euler scheduler, "
-            f"got {type(scheduler).__name__}"
-        )
+    if scheduler is not None:
+        if not isinstance(scheduler, FlowMatchEulerDiscreteScheduler):
+            raise ValueError(
+                f"Rollout of stream {stream!r} needs a FlowMatch Euler scheduler, "
+                f"got {type(scheduler).__name__}"
+            )
+        sigmas = scheduler.sigmas
     for other_stream, other_controller in batch.rollout_controllers.items():
         if other_controller.uncut_num_steps != len(timesteps):
             raise ValueError(
@@ -176,7 +184,7 @@ def prepare_rollout_if_enabled(
     stop_step_index = batch.rollout_stop_step_index
     if stream not in _requested_rollout_streams(batch):
         # Without a controller the stream keeps its scheduler's own Euler step.
-        if stop_step_index is not None:
+        if stop_step_index is not None and scheduler is not None:
             scheduler.sigmas = truncate_rollout_sigmas(
                 scheduler.sigmas, stop_step_index=stop_step_index
             )
@@ -196,9 +204,10 @@ def prepare_rollout_if_enabled(
         return_step_indices=batch.rollout_return_step_indices,
         shard_for_sp=shard_for_sp,
         gather_for_sp=gather_for_sp,
-        sigmas=scheduler.sigmas,
+        sigmas=sigmas,
         timesteps=timesteps,
         latents_shape=tuple(latents.shape),
+        ode_transition=ode_transition,
     )
     # After the build: sigma_max comes from the uncut grid.
     if stop_step_index is not None:
