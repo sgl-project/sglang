@@ -457,8 +457,8 @@ class ExecKernel(msgspec.Struct):
     dsa_paged_mqa_logits_backend: A[
         str,
         Arg(
-            help="DSA indexer paged MQA logits kernel backend. Options: 'auto' (default; DeepGEMM on CUDA, aiter on ROCm), 'deepgemm', 'flashinfer' (FlashInfer CuTe DSL kernel, SM 100 (Blackwell) only; 'cutedsl' is accepted as an alias), 'aiter' (ROCm only).",
-            choices=["auto", "deepgemm", "flashinfer", "cutedsl", "aiter"],
+            help="DSA indexer paged MQA logits kernel backend. Options: 'auto' (default; DeepGEMM on CUDA, aiter on ROCm), 'deepgemm', 'flashinfer' (FlashInfer CuTe DSL kernel, SM 100 (Blackwell) only), 'aiter' (ROCm only).",
+            choices=["auto", "deepgemm", "flashinfer", "aiter"],
         ),
     ] = "auto"
     dsa_topk_backend: A[

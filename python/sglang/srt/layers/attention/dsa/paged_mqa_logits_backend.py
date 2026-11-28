@@ -31,7 +31,7 @@ class DSAPagedMQALogitsBackend(Enum):
             return DSAPagedMQALogitsBackend.DEEPGEMM
         if value == "aiter":
             raise ValueError("dsa_paged_mqa_logits_backend='aiter' requires ROCm.")
-        if value in ("flashinfer", "cutedsl"):
+        if value == "flashinfer":
             if not get_platform().is_sm100:
                 raise ValueError(
                     f"dsa_paged_mqa_logits_backend={value!r} requires SM100 (Blackwell)."
