@@ -25,7 +25,8 @@ from .prepared import decode_conv_weight
 # Breq 12 20.4 -> 19.4; Q8 Breq 2 11.7 -> 10.9, Breq 3 12.1 -> 11.5, Breq 6 19.7 -> 16.8. The other entries were already
 # the fastest there (Q5 Breq 2-4 and 7-8, Q8 Breq 4-5 and 7-8). Q5 Breq 2 keeps the default 8 CTAs per head. 4 and 8
 # CTAs per head, either lane count and any occupancy are bitwise vs the default (output, conv window and every ReplaySSM
-# record); 2 CTAs per head are not (the decays).
+# record); 2 CTAs per head are not (the decays). An optional sixth field (own_below, KdaSplit) changes which CTA
+# computes and stores a token's q / k, never a value.
 SM103_TP8_HEADS = 12
 SM103_TP8_VERIFY: dict = {
     (3, 5): (0, 8, 2, 4),
@@ -42,8 +43,12 @@ SM103_TP8_VERIFY: dict = {
     # Q6 (K5) Breq 2-10 (12-60 rows), swept on the same chain (10 bitwise schedules per Breq; GEMM end -> o-proj
     # producer end, us): Breq 2 the default 8 CTAs 10.25 -> 9.72; Breq 5 (0, 8, 2, 4) 12.80 -> 12.66; Breq 6 (0, 8, 4, 4)
     # 15.55 -> 13.75; Breq 10 (0, 8, 3, 4) 20.18 -> 18.39. Breq 3-4 and 7-9 keep the 4-CTA schedule Q5 / Q8 had shared
-    # (already the fastest there); Breq 1 keeps the default 8 CTAs (8.63 us, the best alternative 8.73).
-    (2, 6): (0, 8, 2, 4),
+    # (already the fastest there). Breq 1-2 run 8 CTAs per head with the token-owned prologue below the cluster
+    # (schedule[5] = own_below: CTA t < 6 convolves and normalizes token t's q / k; the same bits), on the same
+    # chain on two GPUs: Breq 1 (0, 8, 2, 8) 8.77 / 8.47 -> 8.28 / 8.20; Breq 2 (0, 8, 2, 4) 9.91 / 10.15 -> 9.63 / 9.79
+    # (16 lanes and occupancy 1 / 3 slower).
+    (1, 6): (0, 8, 2, 8, 0, 1),
+    (2, 6): (0, 8, 2, 8, 0, 1),
     (3, 6): (0, 8, 2, 4),
     (4, 6): (0, 8, 2, 4),
     (5, 6): (0, 8, 1, 4),

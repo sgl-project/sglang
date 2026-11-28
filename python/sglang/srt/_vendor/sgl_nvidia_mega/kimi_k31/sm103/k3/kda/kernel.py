@@ -148,7 +148,9 @@ class KdaSplit:
             )
         self.replayssm = replayssm
         self.heads, self.gate_mode, self.has_bias = heads, gate_mode, has_bias
-        early, lanes, self.occupancy, cluster, evict = (*schedule, 0, 0)[:5]
+        early, lanes, self.occupancy, cluster, evict, own_below = (*schedule, 0, 0, 0)[
+            :6
+        ]
         self.early, self.staged = bool(early), early >= 2
         # ReplaySSM reads the host's just-committed checkpoint/conv; do not move
         # these reads ahead of the dependency wait without a restore boundary.
@@ -169,8 +171,12 @@ class KdaSplit:
         assert self.staged or not self.evict
         # ReplaySSM verify with one token per cluster CTA (Q8 on 8-CTA clusters) convolves, activates and
         # normalizes token p's q / k only in CTA p and multicasts them, instead of every CTA redoing all
-        # tokens; same arithmetic. The prologue is laid out for that one-to-one mapping.
-        self.owned_tokens = replayssm and tokens == self.cluster
+        # tokens; same arithmetic. The prologue is laid out for that one-to-one mapping. ``own_below``
+        # (schedule[5]) also runs it with fewer tokens than CTAs (Q6 on 8-CTA clusters): CTA t < q owns
+        # token t, CTAs past the last token own none (they store no K record, beta or q / k window and
+        # send no q / k); the same values, records and outputs, bit for bit.
+        below = bool(own_below) and tokens < self.cluster
+        self.owned_tokens = replayssm and (tokens == self.cluster or below)
         if self.owned_tokens and not _OWNED_LOGGED:  # engagement tag for A/B runs
             _OWNED_LOGGED.append(True)
             logger.info("NVIDIA megakernel: KDA verify runs the token-owned prologue")
@@ -564,8 +570,13 @@ class KdaSplit:
         gates, inputs): every gate entry is the own token's (the CTA outputs only it),
         ``inputs`` holds only the v columns (ReplaySSM never rewrites conv)."""
         T: cutlass.Constexpr = self.tokens
+        below: cutlass.Constexpr = T < self.cluster  # own_below: CTAs >= T own none
         x, beta, gate, scale = args[0], args[5], args[11], args[14]
-        token, slot, scratch_row, own, head, thread, lane = ids
+        token, slot, scratch_row, rank, head, thread, lane = ids
+        own = rank
+        if cutlass.const_expr(below):  # past the last token: redo it, store nothing
+            if rank >= T:
+                own = Int32(T - 1)
         taps, coeff, dim, qk_channel, value_channel, value_base = conv
         shared_q, shared_k, shared_v, reductions, qk_barrier = shared
         warp = thread // 32
@@ -613,13 +624,12 @@ class KdaSplit:
             act = sigmoids(raw)
         q, k = acc[0] * act[0], acc[1] * act[1]
         betas = [act[2 + T + t] for t in range(T)]
-        args[20][Int64(slot), head, own, thread] = args[20].element_type(k)
-        if thread == 0:
-            args[22][Int64(slot), head, own] = act[3 + 2 * T]
-        for section in cutlass.range_constexpr(2):
-            for i in cutlass.range_constexpr(3):
-                channel = section * dim + qk_channel
-                args[18][Int64(scratch_row), own, channel, i] = window[section, i + 1]
+        own_records = (slot, scratch_row, head, own, thread, dim, qk_channel)
+        if cutlass.const_expr(below):
+            if rank < T:
+                self.store_own(args, own_records, k, act[3 + 2 * T], window)
+        else:
+            self.store_own(args, own_records, k, act[3 + 2 * T], window)
         if thread < self.rows:
             for t in cutlass.range_constexpr(T):
                 v = acc[2 + t] * act[2 + t]
@@ -641,12 +651,33 @@ class KdaSplit:
         kn = (r(4) + r(6)) + (r(5) + r(7))
         fq = cute.math.rsqrt(qn + 1.0e-6, fastmath=True) * scale
         fk = cute.math.rsqrt(kn + 1.0e-6, fastmath=True)
-        normalized = ((shared_q, q * fq), (shared_k, k * fk))
+        normalized = (q * fq, k * fk)
+        if cutlass.const_expr(below):  # every CTA's q / k barrier expects T owners' rows
+            if rank < T:
+                self.send_own(shared_q, shared_k, normalized, own, thread, qk_barrier)
+        else:
+            self.send_own(shared_q, shared_k, normalized, own, thread, qk_barrier)
+        return betas, [act[2 + 2 * T]] * T, inputs
+
+    @cute.jit
+    def store_own(self, args, ids, k, beta, window):
+        """``TOKEN_OWNED``: the own token's K record, beta and q / k windows."""
+        slot, scratch_row, head, own, thread, dim, qk_channel = ids
+        args[20][Int64(slot), head, own, thread] = args[20].element_type(k)
+        if thread == 0:
+            args[22][Int64(slot), head, own] = beta
+        for section in cutlass.range_constexpr(2):
+            for i in cutlass.range_constexpr(3):
+                channel = section * dim + qk_channel
+                args[18][Int64(scratch_row), own, channel, i] = window[section, i + 1]
+
+    @cute.jit
+    def send_own(self, shared_q, shared_k, normalized, own, thread, qk_barrier):
+        """``TOKEN_OWNED``: the own token's normalized q / k to every CTA."""
         for rank in cutlass.range_constexpr(self.cluster):
-            for target, value in normalized:
+            for target, value in zip((shared_q, shared_k), normalized):
                 pointer = target.iterator + 128 * own + thread
                 store_async_dsmem(pointer, float_bits(value), qk_barrier, rank)
-        return betas, [act[2 + 2 * T]] * T, inputs
 
     @cute.jit
     def output_norm(self, shared_o, token, thread, lane, weight, gate, eps):
