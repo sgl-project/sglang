@@ -51,6 +51,7 @@ class _EpochState(msgspec.Struct):
     retraction_count: int
     epoch: int
     active: bool = True
+    retracted: bool = False
 
 
 class ProbeConfig(msgspec.Struct, forbid_unknown_fields=True):
@@ -637,6 +638,7 @@ class SidecarBinding:
             previous = self.epochs.get(req)
             if previous is not None and previous.epoch == epoch:
                 previous.active = False
+                previous.retracted = False
             if self.started.get(key) == epoch:
                 self.started.pop(key, None)
             self.input_seen.discard(rid)
@@ -856,6 +858,7 @@ def notify_lifecycle(reqs, reason=None):
                 with _state_lock:
                     binding.input_seen.discard(req.rid)
             continue
+        epoch_state = binding.epochs.get(req)
         with _state_lock:
             binding.input_seen.discard(req.rid)
 
@@ -865,15 +868,27 @@ def notify_lifecycle(reqs, reason=None):
             why=why,
             admission=admission,
             expected_epoch=expected_epoch,
+            epoch_state=epoch_state,
         ):
             if admission is not None:
                 yield from binding.start(
                     admission, admission.prompt_len, replace_existing=False
                 )
             with _state_lock:
-                if binding.started.get(key) != expected_epoch:
+                if binding.started.get(key) == expected_epoch:
+                    binding.started.pop(key, None)
+                    if epoch_state is not None and epoch_state.epoch == expected_epoch:
+                        epoch_state.retracted = why == "retracted"
+                elif (
+                    why == "aborted"
+                    and key not in binding.started
+                    and epoch_state is not None
+                    and epoch_state.epoch == expected_epoch
+                    and epoch_state.retracted
+                ):
+                    epoch_state.retracted = False
+                else:
                     return
-                binding.started.pop(key, None)
             if admission is not None and not admission.supported_inputs:
                 yield Gap(key, 0, binding.producer_id, admission.epoch)
             yield RequestEnd(

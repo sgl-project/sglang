@@ -7017,6 +7017,10 @@ class Scheduler(
                 request_retirer=self.request_retirer,
                 offload_kv=False,
             )
+            notify_sidecar_lifecycle(
+                [req for req in retract_reqs if req not in reqs_to_abort],
+                "retracted",
+            )
         for running_batch, _ in batches:
             # Empties the batch through filter_batch so a beam tail goes with the reqs.
             running_batch.filter_batch(keep_indices=[])
