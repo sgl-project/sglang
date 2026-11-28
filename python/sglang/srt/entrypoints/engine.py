@@ -636,6 +636,12 @@ class Engine(EngineScoreMixin, EngineBase):
         generator = self.tokenizer_manager.generate_request(obj, None)
 
         if stream is True:
+            from sglang.srt.disaggregation import late_bind
+
+            if late_bind.engine_waits_for_bind(self.server_args, obj):
+                # PD prefill late binding: the caller routes the decode leg when
+                # this returns, so return once the prefill streams its bind chunk.
+                return await late_bind.hold_until_first_output(generator)
             return generator
         else:
             return await generator.__anext__()
