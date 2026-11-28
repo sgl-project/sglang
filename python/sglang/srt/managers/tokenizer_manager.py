@@ -1908,12 +1908,15 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             )
             if bootstrap_room is None and (
                 transfer_backend == TransferBackend.FAKE
-                or lacks_decode_peer(
-                    obj,
-                    disaggregation_mode=DisaggregationMode(
-                        get_disagg().disaggregation_mode
-                    ),
-                    transfer_backend=transfer_backend,
+                or (
+                    lacks_decode_peer(
+                        obj,
+                        disaggregation_mode=DisaggregationMode(
+                            get_disagg().disaggregation_mode
+                        ),
+                        transfer_backend=transfer_backend,
+                    )
+                    and not get_observability().activation_monitor_sidecar_probes
                 )
             ):
                 bootstrap_room = self.fake_bootstrap_room_counter

@@ -3450,6 +3450,36 @@ class Scheduler(
         *,
         mm_input_error: Optional[str] = None,
     ):
+        if (
+            self._lacks_decode_peer(recv_req)
+            and get_observability().activation_monitor_sidecar_probes
+        ):
+            error_msg = (
+                "Activation-monitor sidecar does not support prefill requests "
+                "without a bootstrap host."
+            )
+            logger.error(f"{error_msg}, {recv_req.rid=}")
+            req = self._create_generation_req(
+                recv_req,
+                recv_req.rid,
+                recv_req.input_text,
+                recv_req.input_ids if recv_req.input_ids is not None else array("q"),
+                recv_req.sampling_params,
+                vocab_size=self.model_config.token_id_vocab_size,
+                http_worker_ipc=recv_req.http_worker_ipc,
+                time_stats=recv_req.time_stats,
+                filler_seed=recv_req.filler_seed,
+            )
+            reason = FINISH_ABORT(error_msg, HTTPStatus.BAD_REQUEST)
+            finished_reason = reason.to_json()
+            req.time_stats.trace_ctx.abort(abort_info=finished_reason)
+            self.request_retirer.abort(
+                req,
+                reason=reason,
+                finished_reason=finished_reason,
+            )
+            return
+
         # Route: normal request / session request / session-not-found
         session_id = (
             recv_req.session_params.id if recv_req.session_params is not None else None
@@ -4058,7 +4088,7 @@ class Scheduler(
         else:
             raise ValueError(f"Invalid {self.disaggregation_mode=}")
 
-    def _lacks_decode_peer(self, req: Req) -> bool:
+    def _lacks_decode_peer(self, req: Union[Req, TokenizedGenerateReqInput]) -> bool:
         # Only a prefill server consults its transfer backend for this.
         if self.disaggregation_mode != DisaggregationMode.PREFILL:
             return False
