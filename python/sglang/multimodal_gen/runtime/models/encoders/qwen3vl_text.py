@@ -55,7 +55,11 @@ from sglang.srt.layers.quantization.base_config import (
 from sglang.srt.layers.quantization.base_config import (
     QuantizationConfig as SrtQuantizationConfig,
 )
-from sglang.srt.model_executor.prefill_only import eager_graphs, prefill_only
+from sglang.srt.model_executor.prefill_only import (
+    eager_graphs,
+    prefill_only,
+    sdpa_causal_attention,
+)
 from sglang.srt.models.qwen3_vl import Qwen3LLMModel
 from sglang.srt.runtime_context import get_parallel
 
@@ -374,6 +378,8 @@ class Qwen3VLTextModel(Qwen3LLMModel):
         self.norm = _ResidualReadout()
 
     def _attention(self, q, k, v, seq_lens, scale):
+        if q.dtype == torch.float32:
+            return sdpa_causal_attention(q, k, v, seq_lens, scale)
         # A padded batch: every sequence has the same length.
         batch = len(seq_lens)
         out = self.attn(
