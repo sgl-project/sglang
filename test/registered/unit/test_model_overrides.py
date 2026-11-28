@@ -1022,6 +1022,8 @@ class TestBeamMoeRunnerDefaults(CustomTestCase):
             return beam_module._beam_overrides(args, hf_config)
 
     def test_nvfp4_runner_follows_the_architecture(self):
+        from sglang.srt.models.beam import get_beam_supported_moe_runners
+
         for platform, runner in (
             ({"is_sm100": True}, "flashinfer_trtllm"),
             ({"is_sm120": True}, "flashinfer_cutlass"),
@@ -1030,6 +1032,8 @@ class TestBeamMoeRunnerDefaults(CustomTestCase):
                 overrides = self._overrides(**platform)
                 self.assertEqual(overrides["moe_runner_backend"], runner)
                 self.assertEqual(overrides["attention_backend"], "trtllm_mha")
+                with override_platform(is_sm120=platform.get("is_sm120", False)):
+                    self.assertIn(runner, get_beam_supported_moe_runners("nvfp4"))
 
     def test_nvfp4_runner_is_left_alone_elsewhere_or_when_explicit(self):
         self.assertNotIn("moe_runner_backend", self._overrides(is_sm90=True))

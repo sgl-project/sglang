@@ -67,6 +67,7 @@ from sglang.srt.layers.moe import (
     should_skip_mlp_all_reduce,
     should_skip_post_experts_all_reduce,
     should_use_dp_reduce_scatterv,
+    should_use_flashinfer_cutlass_moe_fp4_allgather,
 )
 from sglang.srt.layers.moe.ep_moe.layer import get_moe_impl_class
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
@@ -88,7 +89,13 @@ from sglang.srt.layers.vocab_parallel_embedding import (
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.utils import apply_qk_norm
-from sglang.srt.runtime_context import get_exec, get_forward, get_lora, get_parallel
+from sglang.srt.runtime_context import (
+    get_exec,
+    get_forward,
+    get_lora,
+    get_parallel,
+    get_platform,
+)
 from sglang.srt.utils import is_cuda, print_warning_once
 
 _is_cuda = is_cuda()
@@ -294,9 +301,10 @@ class BeamMoE(nn.Module):
         self.tp_size = get_parallel().moe_tp_size
         self.ep_size = get_parallel().moe_ep_size
         backend = get_moe_runner_backend()
+        a2a_backend = get_moe_a2a_backend()
         quant_scheme = get_beam_quantization(quant_config)
         supported_runners = get_beam_supported_moe_runners(quant_scheme)
-        if get_moe_a2a_backend().is_flashinfer_megamoe():
+        if a2a_backend.is_flashinfer_megamoe():
             # MegaMOE dispatches each DP rank's own tokens and combines them back
             # complete, so the post-experts all-reduces below are skipped.
             # Only the ModelOpt NVFP4 MoE method has MegaMOE weight hooks.
@@ -309,16 +317,13 @@ class BeamMoE(nn.Module):
                     "Beam supports the flashinfer_megamoe all-to-all only for "
                     "ModelOpt NVFP4 with the flashinfer_megamoe runner"
                 )
-        elif (
-            backend.value not in supported_runners
-            or not get_moe_a2a_backend().is_none()
-        ):
+        elif backend.value not in supported_runners or not a2a_backend.is_none():
             raise ValueError(
                 "Beam supports the auto or triton MoE runner for BF16/FP8 "
                 "and, for NVFP4, flashinfer_trtllm on SM100 or "
                 "flashinfer_cutlass on SM120, with no MoE all-to-all; "
                 "NVFP4 also supports the flashinfer_megamoe all-to-all; "
-                f"got {backend.value!r}"
+                f"got runner={backend.value!r}, all-to-all={a2a_backend.value!r}"
             )
         self.gate = ReplicatedLinear(
             config.hidden_size,
@@ -744,11 +749,14 @@ class BeamDecoderLayer(nn.Module):
         )
         # The MLP is sharded over the full TP group, so attention-DP ranks
         # gather their tokens around it; norms and residuals stay DP-local.
-        # The MegaMOE all-to-all instead takes each DP rank's own tokens; every
-        # EP rank enters it on every forward, including ranks with no tokens.
+        # MegaMOE and the FP4 dispatcher take DP-local sparse inputs and
+        # return DP-local outputs, including on ranks with no input tokens.
         self.gather_mlp_tokens = get_parallel().attn_dp_size > 1 and not (
             config.mlp_layer_types[layer_id] != "dense"
-            and get_moe_a2a_backend().is_flashinfer_megamoe()
+            and (
+                get_moe_a2a_backend().is_flashinfer_megamoe()
+                or should_use_flashinfer_cutlass_moe_fp4_allgather()
+            )
         )
 
     def _forward_mlp(
@@ -1274,7 +1282,7 @@ def get_beam_quantization(quant_config: Optional[QuantizationConfig]) -> Optiona
 def get_beam_supported_moe_runners(quant_scheme: Optional[str]) -> Tuple[str, ...]:
     if quant_scheme == "nvfp4":
         # trtllm-gen MoE runs only on SM100; SM120 uses FlashInfer's CUTLASS MoE.
-        if _is_cuda and torch.cuda.get_device_capability()[0] == 12:
+        if get_platform().is_sm120:
             return ("flashinfer_cutlass",)
         return ("flashinfer_trtllm",)
     return {
