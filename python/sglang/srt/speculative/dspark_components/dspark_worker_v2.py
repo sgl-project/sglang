@@ -751,9 +751,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                     self._draft_sampler = self._maybe_build_draft_sampler()
                     if self._draft_sampler is not None:
                         self.draft_model_runner.capture_tail_hooks.append(
-                            make_draft_sampler_capture_hook(
-                                self._draft_sampler, reads_slots=True
-                            )
+                            make_draft_sampler_capture_hook(self._draft_sampler)
                         )
                 self._proposer.attach_draft_sampler(self._draft_sampler)
             deferred_draft_kv = self._deferred_draft_kv

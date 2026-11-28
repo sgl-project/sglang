@@ -286,7 +286,7 @@ class LiLiCorrDraftSampler:
 
         # Read from the batch's slots by the graph when sampling; greedy at
         # temperature 1 otherwise.
-        self.force_greedy = ForceGreedy(device)
+        self._force_greedy = ForceGreedy(device)
         self.temperatures = torch.ones(
             (self.max_bs,), dtype=torch.float32, device=device
         )
@@ -314,6 +314,9 @@ class LiLiCorrDraftSampler:
             self.anchor[count:].zero_()
             self.anchor_valid[count:].fill_(False)
 
+    def prepare_step(self, *, bs: int, sampling_info) -> None:
+        self._force_greedy.set(sampling_info is None)
+
     def __call__(
         self, hidden_states: torch.Tensor, input_ids, req_pool_indices
     ) -> None:
@@ -330,7 +333,7 @@ class LiLiCorrDraftSampler:
             resolve_greedy_rows_by_slot(
                 self.sampling_params_table,
                 req_pool_indices[:bs],
-                force_greedy=self.force_greedy.flag,
+                force_greedy=self._force_greedy.flag,
                 temperatures=self.temperatures[:bs],
                 greedy_mask=self.greedy_mask[:bs],
             )
