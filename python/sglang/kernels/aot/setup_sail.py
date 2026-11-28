@@ -67,9 +67,20 @@ _FLASHINFER_REPO = _RepoInfo(
     git_shallow=False,
 )
 
+# SAIL's MXFP4 activation/DeepEP paths still use this Python companion package.
+# Keep the version previously bundled by the SAIL wheel; this does not install
+# or replace the PPU Triton compiler.
+_TRITON_REPO = _RepoInfo(
+    name="triton",
+    git_repository="https://github.com/triton-lang/triton.git",
+    git_tag="v3.7.0",
+    git_shallow=True,
+)
+
 ALL_REPOS = [
     _ACTLIZE_REPO,
     _FLASHINFER_REPO,
+    _TRITON_REPO,
 ]
 
 
@@ -250,7 +261,7 @@ def _clone_and_checkout(repo_path, repo_url, git_tag, git_shallow):
     if not repo_path.exists():
         clone_cmd = ["git", "clone"]
         if git_shallow:
-            clone_cmd += ["--depth", "1"]
+            clone_cmd += ["--depth", "1", "--branch", git_tag]
         clone_cmd += [repo_url, str(repo_path)]
         print(f"Cloning {repo_url} -> {repo_path}")
         subprocess.check_call(clone_cmd)
@@ -505,11 +516,36 @@ class _CustomBuildExt(BuildExtension):
 _packages = find_namespace_packages(where="python")
 _package_dir = {"": "python"}
 
+_triton_kernels_root = _TRITON_REPO.source_dir / "python" / "triton_kernels"
+if not (
+    _triton_kernels_root / "triton_kernels" / "numerics_details" / "mxfp.py"
+).is_file():
+    raise RuntimeError(
+        "SAIL wheels require triton_kernels from Triton v3.7.0. "
+        f"Missing MXFP4 quantization module under {_triton_kernels_root}. "
+        "Allow third-party fetching, or populate the triton checkout in "
+        "SGL_KERNEL_THIRD_PARTY_DIR before using SGL_KERNEL_SKIP_THIRD_PARTY=1."
+    )
+
+# Discover after third-party fetching, including on the first clean build.
+# Namespace subpackages such as numerics_details must be included in the wheel.
+_triton_packages = find_namespace_packages(
+    where=str(_triton_kernels_root),
+    include=["triton_kernels", "triton_kernels.*"],
+    exclude=["triton_kernels.tests", "triton_kernels.tests.*"],
+)
+for _package in _triton_packages:
+    _package_dir[_package] = os.path.relpath(
+        _triton_kernels_root / _package.replace(".", os.sep), root
+    )
+_packages += _triton_packages
+
 
 # ======================= Setup ======================= #
 setup(
     name="sglang-kernel",
     version=_get_version(),
+    license_files=["LICENSE", "licenses/triton-LICENSE"],
     packages=_packages,
     package_dir=_package_dir,
     ext_modules=ext_modules,
