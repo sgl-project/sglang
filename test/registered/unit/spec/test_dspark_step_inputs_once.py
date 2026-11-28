@@ -129,7 +129,7 @@ class TestDraftSamplerVerifyIds(unittest.TestCase):
             temperatures=lambda slots: torch.ones(slots.shape[0]),
             top_ks=lambda slots: torch.ones(slots.shape[0], dtype=torch.int32),
         )
-        s.force_greedy = SimpleNamespace(flag=torch.zeros(1, dtype=torch.bool))
+        s._force_greedy = SimpleNamespace(flag=torch.zeros(1, dtype=torch.bool))
         s.params = DraftParams(
             temperatures=torch.ones(max_bs),
             greedy_mask=torch.ones(max_bs, dtype=torch.bool),

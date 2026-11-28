@@ -129,7 +129,6 @@ from sglang.srt.speculative.dspark_components.dspark_verify import (
     TargetVerifyExecutor,
 )
 from sglang.srt.speculative.lilicorr_utils import (
-    LiLiCorrDraftSampler,
     build_lilicorr_draft_sampler,
     propose_lilicorr_block,
     publish_anchor,
@@ -242,7 +241,10 @@ class _DflashDraftSampler:
                 (1, max_tokens), dtype=torch.int64, device=device
             )
 
-    def __call__(self, hidden_states, input_ids=None):
+    def prepare_step(self, *, bs: int, sampling_info) -> None:
+        pass
+
+    def __call__(self, hidden_states, input_ids=None, req_pool_indices=None):
         # draft tokens are block positions 1: (pos 0 is the seeded bonus token)
         bs = hidden_states.shape[0] // self.block_size
         hs = hidden_states.view(bs, self.block_size, -1)[:, 1:, :].reshape(
@@ -368,7 +370,7 @@ class _SelectorDraftSampler:
         self.block_size = int(block_size)
         self.sampling_enabled = sampling_enabled
         self.sampling_params_table = sampling_params_table
-        self.force_greedy = ForceGreedy(device)
+        self._force_greedy = ForceGreedy(device)
         max_bs, gamma, top_k = int(max_bs), self.block_size - 1, self.selector.top_k
         self.max_bs = max_bs
         self.out = torch.empty((max_bs * gamma,), dtype=torch.int64, device=device)
@@ -392,13 +394,16 @@ class _SelectorDraftSampler:
             )
             self.confidence_out = torch.empty_like(self.feature_out)
 
+    def prepare_step(self, *, bs: int, sampling_info) -> None:
+        self._force_greedy.set(sampling_info is None)
+
     def __call__(self, hidden_states, input_ids, req_pool_indices):
         bs = hidden_states.shape[0] // self.block_size
         if self.sampling_enabled:
             resolve_greedy_rows_by_slot(
                 self.sampling_params_table,
                 req_pool_indices[:bs],
-                force_greedy=self.force_greedy.flag,
+                force_greedy=self._force_greedy.flag,
                 temperatures=self.temperatures[:bs],
                 greedy_mask=self.greedy_mask[:bs],
             )
@@ -427,6 +432,46 @@ class _SelectorDraftSampler:
                 features_out=self.feature_out[:bs],
                 predictions_out=self.confidence_out[:bs],
             )
+
+
+class _BoundRuntimeDraftSampler:
+    """A bound runtime's draft sampler, which stages its rows from the batch's
+    sampling info and reads no slots."""
+
+    def __init__(self, runtime_sampler):
+        self.runtime_sampler = runtime_sampler
+
+    # The output buffers the worker reads after the replay.
+    @property
+    def out(self):
+        return self.runtime_sampler.out
+
+    @property
+    def candidate_out(self):
+        return self.runtime_sampler.candidate_out
+
+    @property
+    def q_out(self):
+        return self.runtime_sampler.q_out
+
+    @property
+    def feature_out(self):
+        return self.runtime_sampler.feature_out
+
+    @property
+    def confidence_out(self):
+        return self.runtime_sampler.confidence_out
+
+    def prepare_step(self, *, bs: int, sampling_info) -> None:
+        # A batch past its static buffers has no captured bucket: the draft runs
+        # eager and reads none.
+        if self.runtime_sampler.max_bs is None or bs <= self.runtime_sampler.max_bs:
+            self.runtime_sampler.stage_sampling_params(
+                bs=bs, sampling_info=sampling_info
+            )
+
+    def __call__(self, hidden_states, input_ids, req_pool_indices):
+        self.runtime_sampler(hidden_states, input_ids)
 
 
 class _DominoDraftSampler:
@@ -466,7 +511,10 @@ class _DominoDraftSampler:
             (max_tokens,), dtype=torch.int64, device=lm_head_weight.device
         )
 
-    def __call__(self, hidden_states, input_ids=None):
+    def prepare_step(self, *, bs: int, sampling_info) -> None:
+        pass
+
+    def __call__(self, hidden_states, input_ids=None, req_pool_indices=None):
         if input_ids is None:
             raise RuntimeError("Domino draft sampler requires block input_ids.")
         bs = hidden_states.shape[0] // self.block_size
@@ -1064,10 +1112,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                 self._draft_sampler = self._maybe_build_draft_sampler()
                 if self._draft_sampler is not None:
                     self.draft_model_runner.capture_tail_hooks.append(
-                        make_draft_sampler_capture_hook(
-                            self._draft_sampler,
-                            reads_slots=self._draft_sampler_reads_slots,
-                        )
+                        make_draft_sampler_capture_hook(self._draft_sampler)
                     )
                 if is_cuda() and envs.SGLANG_OPT_DFLASH_DRAFT_L2_PREFETCH.get():
                     self._install_draft_l2_prefetch()
@@ -1215,23 +1260,12 @@ class DFlashWorkerV2(BaseSpecWorker):
         return result
 
     @property
-    def _draft_sampler_reads_slots(self) -> bool:
-        """Whether the draft graph's sampler reads its params from the batch's slots
-        of the sampling table; a bound runtime's sampler is staged instead."""
-        return isinstance(
-            self._draft_sampler, (_SelectorDraftSampler, LiLiCorrDraftSampler)
-        )
-
-    def _stage_draft_sampler(self, *, bs: int, sampling_info) -> None:
+    def _unwrapped_draft_sampler(self):
+        """The draft sampler a bound runtime pulls: the one it built, not its wrapper."""
         sampler = self._draft_sampler
-        if sampler is None:
-            return
-        if self._draft_sampler_reads_slots:
-            sampler.force_greedy.set(sampling_info is None)
-        elif sampler.max_bs is None or bs <= sampler.max_bs:
-            # A bound runtime's sampler stages its rows. A batch past its static
-            # buffers has no captured bucket: the draft runs eager and reads none.
-            sampler.stage_sampling_params(bs=bs, sampling_info=sampling_info)
+        if isinstance(sampler, _BoundRuntimeDraftSampler):
+            return sampler.runtime_sampler
+        return sampler
 
     def _maybe_build_draft_sampler(self):
         def _eager(reason):
@@ -1266,7 +1300,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             if self._runtime is not None:
                 sampler = self._runtime.draft_sampler(lm_head)
                 if sampler is not None:
-                    return sampler
+                    return _BoundRuntimeDraftSampler(sampler)
             if self._target_tp_rank == 0:
                 logger.info(
                     "DFLASH selector decode folded into the draft cuda graph "
@@ -3386,8 +3420,9 @@ class DFlashWorkerV2(BaseSpecWorker):
         if self.selector is not None or self.lilicorr is not None:
             self._selector_sample = None
             self._draft_feature = self._draft_confidence = None
-            # Consumed by the in-graph sample; must be staged before the replay.
-            self._stage_draft_sampler(bs=bs, sampling_info=batch.sampling_info)
+        if self._draft_sampler is not None:
+            # Consumed by the in-graph sample; must run before the replay.
+            self._draft_sampler.prepare_step(bs=bs, sampling_info=batch.sampling_info)
 
         self._join_aux()
         with (

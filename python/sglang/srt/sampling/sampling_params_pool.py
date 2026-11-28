@@ -134,6 +134,12 @@ class SamplingParamsPool:
         self.penalty_indices_host = np.full(num_rows, -1, dtype=np.int64)
         self.watermark_candidates_host = np.zeros(num_rows, dtype=bool)
 
+    def admit(self, reqs: Sequence[Req]) -> None:
+        """Admit each request: its penalty index and history, then its entry."""
+        self.penalty_status_pool.alloc(reqs)
+        self.penalty_status_pool.reset_history(reqs)
+        self.write(reqs)
+
     def write(self, reqs: Sequence[Req]) -> None:
         """Fill each request's entry; runs after its penalty index is allocated."""
         slots = [r.kv.req_pool_idx for r in reqs]
