@@ -617,5 +617,7 @@ POSITIONAL_FIELD_ORDER = (
     "speculative_use_chain_top_p_sampling",
     "enable_logits_dp_gather_multimem",
     "disaggregation_decode_late_dp_placement",
+    "enable_pp_copy_engine_transport",
+    "pp_copy_engine_slot_mb",
 )
 # fmt: on
