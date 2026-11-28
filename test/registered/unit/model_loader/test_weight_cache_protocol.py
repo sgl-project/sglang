@@ -208,6 +208,7 @@ class TestLoadSpec(CustomTestCase):
                 *("role", "draft_model_idx"),
                 # Quantization config.
                 *("quant_method", "quant_config_hash", "quant_files_hash"),
+                "weight_files",
                 # Parallel config: the layout.
                 *("tp_size", "pp_size", "dp_size", "ep_size", "moe_dp_size"),
                 *("attn_dp_size", "attn_cp_size", "moe_cp_size", "moe_dense_tp_size"),
@@ -1078,14 +1079,43 @@ class TestLoadSpecRecordsTheExpertPlacement(CustomTestCase):
         self.assertNotEqual(placement([[0, 1, 2]]), placement([[0], [1], [2]]))
 
 
+class TestLoadSpecRecordsTheWeightFiles(CustomTestCase):
+    def test_the_files_a_load_format_reads(self):
+        """A daemon reading the .bin files of a directory and an engine that
+        would read its .safetensors files load other weights."""
+        from sglang.srt.runtime_context import get_context
+        from sglang.srt.weight_cache.config import weight_files_of
+
+        published = get_context().override_server_args(model_path="dummy")
+        published.install()
+        self.addCleanup(published.restore)
+        with tempfile.TemporaryDirectory() as folder:
+            for name, data in (
+                ("model.safetensors", b"s" * 8),
+                ("pytorch_model.bin", b"b" * 8),
+            ):
+                with open(os.path.join(folder, name), "wb") as f:
+                    f.write(data)
+            auto = weight_files_of(folder, None, "auto")
+            self.assertEqual(auto, weight_files_of(folder, None, "auto"))
+            self.assertEqual(auto, weight_files_of(folder + "/.", None, "auto"))
+            self.assertNotEqual(auto, weight_files_of(folder, None, "pt"))
+            with open(os.path.join(folder, "model.safetensors"), "ab") as f:
+                f.write(b"more")
+            self.assertNotEqual(auto, weight_files_of(folder, None, "auto"))
+        self.assertEqual(weight_files_of("org/model", None, "auto"), "")
+
+
 class TestDaemonServesOnlyCheckpointLoads(CustomTestCase):
     def test_formats_of_processed_or_missing_weights_are_refused(self):
         from sglang.srt.configs.load_config import LoadFormat
         from sglang.srt.weight_cache.daemon import check_daemon_load_format
 
-        for fmt in ("auto", "SAFETENSORS", LoadFormat.PT, LoadFormat.NPCACHE):
+        for fmt in ("auto", "SAFETENSORS", LoadFormat.PT):
             check_daemon_load_format(fmt)
         for fmt in (
+            LoadFormat.NPCACHE,  # a cache that may be stale
+            SimpleNamespace(value="auto"),  # not a built-in format
             "presharded",
             "PRESHARDED",
             LoadFormat.SHARDED_STATE,

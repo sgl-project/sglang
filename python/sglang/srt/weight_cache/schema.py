@@ -42,6 +42,8 @@ class LoadSpec(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_fields=
     # The quantization config files in a local checkpoint directory, such as
     # ModelOpt's hf_quant_config.json with its per-layer recipe; "" if there is none.
     quant_files_hash: str
+    # The weight files the load reads from a local checkpoint directory (a digest).
+    weight_files: str
 
     # Parallel config: the layout. Equal on every rank.
     tp_size: int

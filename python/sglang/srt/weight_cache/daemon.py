@@ -100,12 +100,19 @@ CLIENT_CONNECTION_TIMEOUT = 30.0
 # expert placement and packing, or none at all (dummy): no engine can check
 # those against its own load.
 _CHECKPOINT_LOAD_FORMATS = frozenset(
-    {"auto", "pt", "safetensors", "npcache", "fastsafetensors", "runai_streamer"}
+    {"auto", "pt", "safetensors", "fastsafetensors", "runai_streamer"}
 )
 
 
 def check_daemon_load_format(load_format) -> None:
-    """Refuse a --load-format whose weights the daemon cannot vouch for."""
+    """Refuse a --load-format whose weights the daemon cannot vouch for: one
+    outside the formats that read the checkpoint, npcache (a cache of it that may
+    be stale), or a loader that is not a built-in format at all."""
+    if not isinstance(load_format, str):  # LoadFormat is a str enum
+        raise ValueError(
+            "The weight cache daemon serves only built-in load formats that read "
+            f"the checkpoint, not {load_format!r}."
+        )
     name = str(getattr(load_format, "value", load_format)).lower()
     if name not in _CHECKPOINT_LOAD_FORMATS:
         raise ValueError(

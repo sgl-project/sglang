@@ -50,7 +50,43 @@ def path_checkpoint_id() -> str:
     ModelConfig may swap in a base model (Kev adapters), so read the request.
     """
     path, revision = get_model().model_path, get_model().revision
+    if os.path.isdir(path):
+        path = os.path.realpath(path)  # one directory, however it is named
     return f"{path}@{revision}" if revision else path
+
+
+def weight_files_of(path: str, revision, load_format: str) -> str:
+    """A digest of the weight files ``load_format`` reads from the local
+    checkpoint directory ``path`` (names, sizes, modification times), as the
+    loader's own selection picks them; empty for a path that is not a local
+    directory."""
+    if not os.path.isdir(path):
+        return ""
+    from sglang.srt.configs.load_config import LoadConfig, LoadFormat
+    from sglang.srt.model_loader.loader import DefaultModelLoader
+
+    loader = DefaultModelLoader(LoadConfig(load_format=LoadFormat(load_format)))
+    try:
+        _, files, _ = loader._prepare_weights(path, revision, fall_back_to_pt=True)
+    except RuntimeError:  # no weight file of this format here: the load fails
+        files = []
+    digest = hashlib.sha256(load_format.encode())
+    for name in sorted(os.path.relpath(f, path) for f in files):
+        stat = os.stat(os.path.join(path, name))
+        digest.update(f"\n{name}:{stat.st_size}:{stat.st_mtime_ns}".encode())
+    return digest.hexdigest()
+
+
+def _weight_files(model_config: ModelConfig) -> str:
+    """weight_files_of the checkpoint the loader reads (model_config's) with
+    this process's --load-format. An engine loading over the weight cache
+    stands for the disk load it replaces."""
+    load_format = get_model().load_format
+    load_format = str(getattr(load_format, "value", load_format)).lower()
+    if load_format == "ipc_cache":
+        load_format = "auto"
+    revision = getattr(model_config, "revision", None)
+    return weight_files_of(model_config.model_path, revision, load_format)
 
 
 def _quant_files_hash(model_config: ModelConfig, quant_method: str) -> str:
@@ -156,6 +192,7 @@ def build_load_spec(
         quant_method=quant_method,
         quant_config_hash=hash_quant_config(quant_config),
         quant_files_hash=_quant_files_hash(model_config, quant_method),
+        weight_files=_weight_files(model_config),
         # Parallel config: the layout.
         tp_size=parallel.tp_size,
         pp_size=parallel.pp_size,
