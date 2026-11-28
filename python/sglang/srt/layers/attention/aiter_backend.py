@@ -3874,8 +3874,25 @@ class AiterAttnBackend(AttentionBackend):
             )
 
         if not self.skip_prefill:
+            mask_numel = max_num_tokens * self.max_kv_len
+            if self.num_draft_tokens:
+                # A verify input built without the batch's lengths on the host
+                # carries the full tree mask at its largest: each verify token
+                # over the longest KV plus the verify tokens themselves.
+                from sglang.kernels.ops.speculative.spec_tree import TreeMaskMode
+                from sglang.srt.layers.attention.verify_mask import tree_mask_numel
+
+                mask_numel = max(
+                    mask_numel,
+                    tree_mask_numel(
+                        TreeMaskMode.FULL_MASK,
+                        max_bs,
+                        max_num_tokens // max_bs,
+                        self.max_kv_len,
+                    ),
+                )
             self.cuda_graph_custom_mask = torch.zeros(
-                (max_num_tokens * self.max_kv_len),
+                (mask_numel,),
                 dtype=torch.uint8,
                 device=self.device,
             )
