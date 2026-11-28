@@ -3653,6 +3653,18 @@ class Scheduler(
                 self._add_request_to_queue(req)
                 return
 
+        # The algorithm's own admission check (plugin-registered algorithms).
+        error_msg = self.spec_algorithm.validate_request(
+            req,
+            has_mm_inputs=recv_req.mm_inputs is not None,
+            enable_overlap=self.enable_overlap,
+        )
+        if error_msg is not None:
+            req.set_finish_with_abort(error_msg)
+            self.init_req_max_new_tokens(req)
+            self._add_request_to_queue(req)
+            return
+
         if self.uocr_runtime is not None:
             error_msg = self.uocr_runtime.validate_request(req)
             if error_msg is not None:

@@ -13,8 +13,16 @@ import torch
 from sglang.srt.arg_groups.model_override_base import resolving_view
 
 if TYPE_CHECKING:
+    from sglang.srt.layers.attention.linear.verify_extension import (
+        LinearAttnStateLayout,
+        LinearAttnVerifyExtension,
+    )
     from sglang.srt.managers.overlap_utils import FutureMap
-    from sglang.srt.managers.schedule_batch import ScheduleBatch
+    from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
+    from sglang.srt.model_executor.runner.decode_graph_variants import (
+        DecodeGraphRunnerInfo,
+        DecodeGraphVariants,
+    )
     from sglang.srt.server_args import ServerArgs
     from sglang.srt.speculative.spec_info import SpecInput
 
@@ -34,7 +42,13 @@ class CustomSpecAlgo:
     branches like ``if spec_algorithm.is_eagle():`` in scheduler /
     model_runner). Pass the subclass via ``spec_class=...`` at registration.
 
-    Defaults: all ``is_*()`` return ``False`` except ``is_speculative``.
+    Defaults: all ``is_*()`` return ``False`` except ``is_speculative``. The
+    relay predicates (``need_topk``, ``carries_draft_hidden_states``) and
+    ``uses_aux_hidden_states`` follow the ``is_*()`` answers the way the
+    builtins do, so a plugin that joins the EAGLE family gets its relay.
+
+    The scheduler and verify hooks a plugin may override are documented in
+    ``docs/docs/developer_guide/speculative_algorithm_plugins.mdx``.
 
     ``supports_overlap=False`` is deprecated: the spec V1 worker path has been
     removed, so such algorithms run on the V2 scheduler schema with overlap
@@ -76,6 +90,13 @@ class CustomSpecAlgo:
     def is_eagle3(self) -> bool:
         return False
 
+    def uses_aux_hidden_states(self) -> bool:
+        """Whether the target captures auxiliary hidden states for the draft,
+        from the layers the draft's ``eagle_config`` names, and the draft reads
+        their concatenation. Lets an EAGLE-family plugin get only that
+        EAGLE-3 behavior without answering ``is_eagle3()``."""
+        return self.is_eagle3()
+
     def is_frozen_kv_mtp(self) -> bool:
         return False
 
@@ -112,15 +133,41 @@ class CustomSpecAlgo:
         # scheduler's grammar barrier), letting spec + grammar decode overlap.
         return False
 
+    def supports_mm_inputs(self) -> bool:
+        """Whether requests with multimodal inputs may be served. ``False``
+        also switches the server warmup to a text-only request."""
+        return True
+
+    def validate_request(
+        self, req: Req, *, has_mm_inputs: bool, enable_overlap: bool
+    ) -> Optional[str]:
+        """Return why this algorithm cannot serve ``req``, or ``None``.
+
+        Called by the scheduler on admission, before the request is queued; a
+        message aborts the request with it. ``has_mm_inputs`` says whether the
+        request carries images / audio / video (``req`` does not hold them
+        yet). Overrides should call ``super().validate_request(...)`` to keep
+        the ``supports_mm_inputs()`` check.
+        """
+        if has_mm_inputs and not self.supports_mm_inputs():
+            return (
+                f"Speculative algorithm {self.name} does not support multimodal inputs."
+            )
+        return None
+
     def has_draft_kv(self) -> bool:
         # Conservative default: the larger KV reserve.
         return True
 
     def carries_draft_hidden_states(self) -> bool:
-        return False
+        """Whether the disagg prefill->decode transfer carries draft hidden
+        states. Follows ``is_eagle()`` like the builtins."""
+        return self.is_eagle()
 
     def need_topk(self) -> bool:
-        return False
+        """Whether the decode relay carries the draft top-k (``topk_p`` /
+        ``topk_index``). Follows ``is_eagle()`` like the builtins."""
+        return self.is_eagle() or self.is_standalone()
 
     def create_future_map(
         self,
@@ -145,6 +192,35 @@ class CustomSpecAlgo:
 
     def handle_server_args(self, server_args: ServerArgs) -> None:
         pass
+
+    def req_to_token_extra_len(self, page_size: int) -> int:
+        """Minimum ``req_to_token`` row headroom (tokens) past the context
+        length that this algorithm writes into, e.g. draft / verify slots
+        allocated past ``seq_len``. The row is sized to the max of this and
+        the default headroom, so returning 0 (the default) keeps it."""
+        return 0
+
+    def create_decode_graph_variants(
+        self, info: DecodeGraphRunnerInfo
+    ) -> Optional[DecodeGraphVariants]:
+        """Extra CUDA-graph variants for a decode / target-verify runner
+        (see ``model_executor/runner/decode_graph_variants.py``), for example
+        one target-verify graph per verify width. Called once per runner,
+        target and draft alike, before the runner captures; ``info`` says
+        which (``is_draft_worker``, ``capture_forward_mode``), the widest
+        verify it fits and its device. ``None`` (the default) keeps one graph
+        per batch size at the static width."""
+        return None
+
+    def create_linear_attn_verify_extension(
+        self, state: LinearAttnStateLayout
+    ) -> Optional[LinearAttnVerifyExtension]:
+        """Target-verify extension for a GDN linear-attention backend with
+        this ``state`` (see ``layers/attention/linear/verify_extension.py``):
+        replace the verify conv1d and recurrence with your own kernels, for
+        example a verify over a non-chain draft layout. Called once per
+        backend. ``None`` (the default) keeps the backend's kernels."""
+        return None
 
     def resolve_max_speculative_num_draft_tokens(
         self, server_args: ServerArgs

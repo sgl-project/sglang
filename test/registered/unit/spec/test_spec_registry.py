@@ -11,6 +11,7 @@ from sglang.srt.arg_groups.overrides import resolution_result
 from sglang.srt.arg_groups.speculative_hook import handle_speculative_decoding
 from sglang.srt.managers.overlap_utils import FutureMap, RelayPayload
 from sglang.srt.runtime_context import get_context
+from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.speculative.spec_registry import (
     _REGISTRY,
@@ -187,6 +188,42 @@ class TestCustomSpecAlgoInterface(_RegistryIsolated):
         server_args.disable_overlap_schedule = False
         self.assertIs(v2.create_worker(server_args), MagicMock)
 
+    def test_mm_requests_rejected_only_when_unsupported(self):
+        """The default validate_request turns supports_mm_inputs()=False into a
+        rejection of multimodal requests, and admits text-only ones."""
+        kwargs = dict(enable_overlap=False)
+        self.assertTrue(self.algo.supports_mm_inputs())
+        self.assertIsNone(
+            self.algo.validate_request(None, has_mm_inputs=True, **kwargs)
+        )
+
+        class _TextOnly(CustomSpecAlgo):
+            def supports_mm_inputs(self):
+                return False
+
+        text_only = _TextOnly("MY_TEXT", factory=MagicMock())
+        self.assertIsNone(
+            text_only.validate_request(None, has_mm_inputs=False, **kwargs)
+        )
+        self.assertIn(
+            "multimodal",
+            text_only.validate_request(None, has_mm_inputs=True, **kwargs),
+        )
+
+    def test_engine_hooks_default_to_the_builtin_behavior(self):
+        """A plugin that overrides nothing gets what every builtin gets: the
+        default block-table headroom, one graph per batch size, the backends'
+        own verify kernels."""
+        self.assertEqual(self.algo.req_to_token_extra_len(page_size=1), 0)
+        self.assertIsNone(self.algo.create_decode_graph_variants(None))
+        self.assertIsNone(self.algo.create_linear_attn_verify_extension(None))
+        self.assertFalse(self.algo.uses_aux_hidden_states())
+        for builtin in (SpeculativeAlgorithm.EAGLE, SpeculativeAlgorithm.NGRAM):
+            self.assertEqual(builtin.req_to_token_extra_len(page_size=1), 0)
+            self.assertIsNone(builtin.create_decode_graph_variants(None))
+            self.assertIsNone(builtin.create_linear_attn_verify_extension(None))
+            self.assertTrue(builtin.supports_mm_inputs())
+
     def test_create_worker_calls_factory(self):
         server_args = MagicMock()
         server_args.disable_overlap_schedule = True
@@ -206,6 +243,9 @@ class TestServerArgsHook(_RegistryIsolated):
             def handle_server_args(self, server_args):
                 server_args.custom_spec_handle_seen = self.name
                 server_args.speculative_num_draft_tokens = 7
+                server_args.custom_spec_config_seen = (
+                    server_args.speculative_algorithm_config
+                )
 
         @SpeculativeAlgorithm.register(
             "MY_HANDLE_ARGS", supports_overlap=True, spec_class=CustomHandleServerArgs
@@ -227,6 +267,7 @@ class TestServerArgsHook(_RegistryIsolated):
             speculative_draft_window_size=None,
             speculative_draft_sink_size=None,
             speculative_adaptive=False,
+            speculative_algorithm_config='{"k": 1}',
         )
 
         handle_speculative_decoding(server_args)
@@ -236,6 +277,18 @@ class TestServerArgsHook(_RegistryIsolated):
         )
         self.assertEqual(server_args.custom_spec_handle_seen, "MY_HANDLE_ARGS")
         self.assertEqual(server_args.speculative_num_draft_tokens, 7)
+        self.assertEqual(server_args.custom_spec_config_seen, '{"k": 1}')
+
+    def test_algorithm_config_rejected_without_a_registered_algorithm(self):
+        """Builtins never read --speculative-algorithm-config, so setting it
+        with one (or with no algorithm) must fail instead of being ignored."""
+        for algorithm in ("EAGLE", None):
+            with self.subTest(algorithm=algorithm):
+                server_args = ServerArgs(model_path="dummy")
+                server_args.speculative_algorithm = algorithm
+                server_args.speculative_algorithm_config = '{"k": 1}'
+                with self.assertRaisesRegex(ValueError, "algorithm-config"):
+                    handle_speculative_decoding(server_args)
 
 
 class TestSubclassOverride(_RegistryIsolated):
@@ -371,6 +424,42 @@ class TestPluginAlgoRelay(_RegistryIsolated):
         # A plugin algorithm does not relay top-k unless its class says so.
         self.assertFalse(future_map.need_topk)
         self.assertFalse(algo.carries_draft_hidden_states())
+
+
+class TestEagleFamilyDefaults(_RegistryIsolated):
+    """A plugin that joins the EAGLE family gets the family's relay and aux
+    hidden-state defaults from its is_*() answers, as the builtins do."""
+
+    def test_need_topk_and_hidden_states_follow_is_eagle(self):
+        class EagleLike(CustomSpecAlgo):
+            def is_eagle(self) -> bool:
+                return True
+
+        plain = CustomSpecAlgo("MY_PLAIN", MagicMock)
+        eagle = EagleLike("MY_EAGLE_LIKE", MagicMock)
+        self.assertFalse(plain.need_topk())
+        self.assertFalse(plain.carries_draft_hidden_states())
+        self.assertTrue(eagle.need_topk())
+        self.assertTrue(eagle.carries_draft_hidden_states())
+        # The same answers as the builtin EAGLE.
+        self.assertTrue(SpeculativeAlgorithm.EAGLE.need_topk())
+        self.assertTrue(SpeculativeAlgorithm.EAGLE.carries_draft_hidden_states())
+
+    def test_aux_hidden_states_follow_is_eagle3_unless_overridden(self):
+        class Eagle3Like(CustomSpecAlgo):
+            def is_eagle3(self) -> bool:
+                return True
+
+        class AuxOnly(CustomSpecAlgo):
+            def uses_aux_hidden_states(self) -> bool:
+                return True
+
+        self.assertTrue(Eagle3Like("MY_E3", MagicMock).uses_aux_hidden_states())
+        aux_only = AuxOnly("MY_AUX", MagicMock)
+        self.assertTrue(aux_only.uses_aux_hidden_states())
+        self.assertFalse(aux_only.is_eagle3())
+        self.assertTrue(SpeculativeAlgorithm.EAGLE3.uses_aux_hidden_states())
+        self.assertFalse(SpeculativeAlgorithm.EAGLE.uses_aux_hidden_states())
 
 
 class TestCrossTypeIdentity(_RegistryIsolated):

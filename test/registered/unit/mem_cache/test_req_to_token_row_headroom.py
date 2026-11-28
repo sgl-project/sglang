@@ -10,6 +10,8 @@ from sglang.srt.mem_cache.allocation_sizing import (
     get_req_to_token_row_width,
 )
 from sglang.srt.runtime_context import get_schedule, get_spec, reset_context
+from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+from sglang.srt.speculative.spec_registry import _REGISTRY, CustomSpecAlgo
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 from sglang.test.unified_allocator_fixtures import setup_allocator_context
@@ -67,6 +69,70 @@ class TestRowHoldsDecodeAllocation(CustomTestCase):
                         self.assertLessEqual(
                             target_len, get_req_to_token_row_width(context_len)
                         )
+
+
+class TestAlgorithmRowHeadroom(CustomTestCase):
+    """A plugin algorithm that writes further past the committed length than
+    the decode allocation runs ahead raises the row's headroom
+    (``req_to_token_extra_len``); the default headroom is the floor."""
+
+    def setUp(self):
+        super().setUp()
+        setup_allocator_context()
+        self.addCleanup(reset_context)
+        saved = dict(_REGISTRY)
+        self.addCleanup(lambda: (_REGISTRY.clear(), _REGISTRY.update(saved)))
+        seen = self.seen_page_sizes = []
+
+        class _WideDraft(CustomSpecAlgo):
+            extra = 0
+
+            def req_to_token_extra_len(self, page_size: int) -> int:
+                seen.append(page_size)
+                return self.extra
+
+        @SpeculativeAlgorithm.register("MY_WIDE_DRAFT", spec_class=_WideDraft)
+        def _factory(server_args):
+            return MagicMock
+
+        self.algo = SpeculativeAlgorithm.from_string("MY_WIDE_DRAFT")
+
+    def _row_width(self, context_len: int, *, extra: int, page_size: int = 1) -> int:
+        self.algo.extra = extra
+        with (
+            get_spec().override(
+                speculative_algorithm="MY_WIDE_DRAFT",
+                speculative_num_steps=3,
+                speculative_eagle_topk=1,
+                speculative_num_draft_tokens=4,
+            ),
+            get_schedule().override(page_size=page_size),
+        ):
+            return get_req_to_token_row_width(context_len)
+
+    def test_algorithm_raises_the_headroom_but_never_lowers_it(self):
+        default = self._row_width(1000, extra=0)
+        self.assertGreater(default, 1000)
+        self.assertEqual(self._row_width(1000, extra=1), default)
+        self.assertEqual(self._row_width(1000, extra=default - 1000), default)
+        self.assertEqual(self._row_width(1000, extra=500), 1500)
+
+    def test_algorithm_is_asked_with_the_allocation_page_size(self):
+        self._row_width(1000, extra=0, page_size=16)
+        self.assertEqual(self.seen_page_sizes[-1], 16)
+
+    def test_builtins_keep_the_default_headroom(self):
+        with (
+            get_spec().override(
+                speculative_algorithm="EAGLE",
+                speculative_num_steps=3,
+                speculative_eagle_topk=1,
+                speculative_num_draft_tokens=4,
+            ),
+            get_schedule().override(page_size=1),
+        ):
+            # Twice one decode step's write (the overlap commit lag).
+            self.assertEqual(get_req_to_token_row_width(1000), 1000 + 2 * 4)
 
 
 class TestSpecDecodeAllocationRowGuard(CustomTestCase):
