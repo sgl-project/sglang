@@ -2602,6 +2602,9 @@ class Envs:
     SGLANG_DSA_INDEXER_BF16_LOGITS = EnvBool(False)
     SGLANG_ENABLE_PCG_DSV2_DUAL_STREAM = EnvBool(False)
     SGLANG_DSA_TOPK_BROADCAST = EnvBool(False)
+    # Under speculative decoding, the DSA CUDA graphs skip the page_size=1 table as plain
+    # decode graphs do; set false to keep it (kill switch).
+    SGLANG_OPT_DSA_SPEC_DROP_WIDE_PAGE_TABLE = EnvBool(True)
     # DCP8 decode: the indexer's local top-k, candidate exchange, merge and
     # localization in one kernel (DcpFusedTopK, SM100, multicast).
     SGLANG_ENABLE_DSA_DCP_FUSED_TOPK = EnvBool(False)
