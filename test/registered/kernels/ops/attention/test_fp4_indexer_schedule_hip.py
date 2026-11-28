@@ -1,5 +1,5 @@
 """The HIP FP4 prefill schedule compiles no Triton variant while serving: after warm_prefill_schedule, prefill calls
-of any row count, table width and row-metadata offset reuse the warmed variants."""
+of any row count up to 16,384, table width and row-metadata offset reuse the warmed variants."""
 
 import unittest
 
@@ -30,11 +30,16 @@ class TestPrefillScheduleCompilesBeforeServing(CustomTestCase):
         from aiter.ops.flydsl.kernels.mqa_logits.pa_mqa_logits_fp4_prefill import (
             CTA_INFO_WIDTH,
             _prefill_cta_info_kernel,
+            _prefill_row_plan_kernel,
         )
 
         from sglang.kernels.ops.attention.dsv4 import fp4_indexer_schedule_hip as sched
 
-        kernels = (sched._prefill_schedule_prep_kernel, _prefill_cta_info_kernel)
+        kernels = (
+            sched._prefill_schedule_prep_kernel,
+            _prefill_cta_info_kernel,
+            _prefill_row_plan_kernel,
+        )
 
         def variants():
             return [
@@ -58,6 +63,10 @@ class TestPrefillScheduleCompilesBeforeServing(CustomTestCase):
             (3002, 12, 4),
             (4095, 4, 1),
             (4096, 1441, 0),
+            (4097, 6, 0),
+            (6001, 40, 3),
+            (8193, 17, 1),
+            (16384, 4, 2),
         ):
             table = torch.zeros(
                 (start + rows, width), dtype=torch.int32, device=device

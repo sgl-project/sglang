@@ -416,7 +416,8 @@ _warm_prefill_devices: set[torch.device] = set()
 
 def warm_prefill_schedule(device: torch.device) -> None:
     """Compile the fused prefill schedule's BLOCK_T variants and both local_ends
-    alignments once per device; skipped during graph capture, which must not record them."""
+    alignments once per device, plus the AITER-built schedule of the calls above
+    ``MAX_FUSED_ROWS``; skipped during graph capture, which must not record them."""
     if device in _warm_prefill_devices or torch.cuda.is_current_stream_capturing():
         return
     from aiter.ops.flydsl.kernels.mqa_logits.pa_mqa_logits_fp4_prefill import (
@@ -443,6 +444,10 @@ def warm_prefill_schedule(device: torch.device) -> None:
     # A request group or a row share starts at any row, and AITER's cta_info kernel
     # keys on whether local_ends is 16-byte aligned.
     build(rows=16, ends_offset=1)
+    # Above MAX_FUSED_ROWS AITER builds the schedule, with its own row-plan kernel and
+    # its own cta_info inputs, so warm them with both local_ends alignments too.
+    for ends_offset in (0, 1):
+        build(rows=MAX_FUSED_ROWS + 1, ends_offset=ends_offset)
     _warm_prefill_devices.add(device)
 
 
