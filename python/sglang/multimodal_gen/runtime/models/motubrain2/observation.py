@@ -6,6 +6,7 @@ from __future__ import annotations
 from typing import Any
 
 import numpy as np
+from PIL import Image
 import torch
 
 from sglang.multimodal_gen.configs.sample.motubrain2 import (
@@ -15,8 +16,6 @@ from sglang.multimodal_gen.configs.sample.motubrain2 import (
 
 
 def _as_float_array(value: Any, name: str) -> np.ndarray:
-    """Normalize numpy / torch / SGLang tensor payloads to a float array."""
-
     if isinstance(value, dict):
         shape = value.get("shape")
         if "values" in value:
@@ -69,19 +68,14 @@ def _extract_images(
     return result
 
 
-def _raw_frame_to_hwc_uint8(value: Any) -> np.ndarray:
-    """Normalize one raw camera frame to an HWC uint8 array.
-
-    The real Motubrain2 policy owns its resize/crop/normalize pipeline, so the
-    SGLang preprocessor must not convert frames to float CHW here. Accept the
-    same inputs clients already send to the action API: numpy/torch arrays,
-    PIL images, CHW or HWC, uint8 or float in ``[0, 1]``/``[0, 255]``.
-    """
-
+def _raw_frame_to_hwc(value: Any) -> np.ndarray:
     if isinstance(value, torch.Tensor):
         value = value.detach().cpu().numpy()
-    elif hasattr(value, "convert"):
-        value = np.asarray(value.convert("RGB"))
+    elif isinstance(value, Image.Image):
+        try:
+            value = np.asarray(value.convert("RGB"))
+        except OSError as exc:
+            raise ValueError(f"invalid image payload: {exc}") from exc
     array = np.asarray(value)
     if array.ndim != 3:
         raise ValueError("camera frames must be HWC or CHW arrays")
@@ -93,31 +87,59 @@ def _raw_frame_to_hwc_uint8(value: Any) -> np.ndarray:
         raise ValueError("camera frames need three RGB channels")
     if min(hwc.shape) < 1:
         raise ValueError("camera frames must contain pixels")
+    if np.issubdtype(hwc.dtype, np.floating) and not np.isfinite(hwc).all():
+        raise ValueError("camera frames must be finite")
+    return hwc
+
+
+def _hwc_to_uint8(hwc: np.ndarray, *, scale_unit_float: bool) -> np.ndarray:
     if hwc.dtype == np.uint8:
         return np.ascontiguousarray(hwc)
-    if np.issubdtype(hwc.dtype, np.floating):
-        if not np.isfinite(hwc).all():
-            raise ValueError("camera frames must be finite")
-        if hwc.size and float(hwc.max()) <= 1.0:
-            hwc = hwc * 255.0
+    if np.issubdtype(hwc.dtype, np.floating) and scale_unit_float:
+        hwc = hwc * 255.0
     hwc = np.clip(np.rint(hwc.astype(np.float64)), 0, 255)
     return np.ascontiguousarray(hwc.astype(np.uint8))
 
 
-def _raw_camera_clip(value: Any, key: str) -> torch.Tensor:
-    """Return one camera observation as a uint8 ``[T, H, W, 3]`` tensor."""
+def _raw_frame_to_hwc_uint8(value: Any) -> np.ndarray:
+    hwc = _raw_frame_to_hwc(value)
+    scale = bool(
+        np.issubdtype(hwc.dtype, np.floating) and hwc.size and float(hwc.max()) <= 1.0
+    )
+    return _hwc_to_uint8(hwc, scale_unit_float=scale)
 
+
+def _normalize_camera_frame(value: Any, key: str, normalize: Any) -> Any:
+    try:
+        return normalize(value)
+    except (OSError, TypeError) as exc:
+        raise ValueError(f"invalid image payload for camera {key!r}: {exc}") from exc
+
+
+def _raw_camera_clip(value: Any, key: str) -> torch.Tensor:
     # Nested frame payloads (especially sparse history) bypass the generic
     # action protocol's single-image conversion.
-    if isinstance(value, dict) or isinstance(value, list) and value:
+    if isinstance(value, (dict, list, tuple)) and value:
         from sglang.multimodal_gen.runtime.entrypoints.action.protocol import (
             _normalize_image_value,
         )
 
-        if isinstance(value, list) and isinstance(value[0], dict):
-            value = [_normalize_image_value(frame) for frame in value]
+        if isinstance(value, dict):
+            value = _normalize_camera_frame(value, key, _normalize_image_value)
+        elif isinstance(value, list):
+            normalized = _normalize_camera_frame(value, key, _normalize_image_value)
+            if isinstance(normalized, list):
+                value = [
+                    _normalize_camera_frame(frame, key, _normalize_image_value)
+                    for frame in normalized
+                ]
+            else:
+                value = normalized
         else:
-            value = _normalize_image_value(value)
+            value = [
+                _normalize_camera_frame(frame, key, _normalize_image_value)
+                for frame in value
+            ]
     if isinstance(value, torch.Tensor):
         value = value.detach().cpu()
     if isinstance(value, (np.ndarray, torch.Tensor)) and value.ndim == 4:
@@ -125,10 +147,20 @@ def _raw_camera_clip(value: Any, key: str) -> torch.Tensor:
     if isinstance(value, (list, tuple)):
         if not value:
             raise ValueError(f"camera {key!r} has no frames")
-        frames = [_raw_frame_to_hwc_uint8(frame) for frame in value]
-        shapes = {frame.shape for frame in frames}
+        raw_frames = [_raw_frame_to_hwc(frame) for frame in value]
+        shapes = {frame.shape for frame in raw_frames}
         if len(shapes) != 1:
             raise ValueError(f"camera {key!r} frames must share one shape")
+        float_frames = [
+            frame for frame in raw_frames if np.issubdtype(frame.dtype, np.floating)
+        ]
+        scale_unit_float = bool(float_frames) and all(
+            float(frame.max()) <= 1.0 for frame in float_frames
+        )
+        frames = [
+            _hwc_to_uint8(frame, scale_unit_float=scale_unit_float)
+            for frame in raw_frames
+        ]
         clip = np.stack(frames)
     else:
         clip = _raw_frame_to_hwc_uint8(value)[None]
@@ -137,8 +169,6 @@ def _raw_camera_clip(value: Any, key: str) -> torch.Tensor:
 
 
 def _pose_vector(value: Any, name: str) -> torch.Tensor:
-    """Convert a state/extrinsic payload to a finite float32 CPU tensor."""
-
     if isinstance(value, torch.Tensor):
         tensor = value.detach().float().cpu()
     else:
@@ -152,7 +182,7 @@ class Motubrain2Preprocessor:
     def __init__(self, config: Any):
         self.config = config
         self.camera_order = tuple(config.image_keys)
-        self.camera_aliases = dict(getattr(config, "camera_aliases", {}) or {})
+        self.camera_aliases = dict(config.camera_aliases)
         self.alias_targets: dict[str, list[str]] = {}
         for alias, target in self.camera_aliases.items():
             self.alias_targets.setdefault(target, []).append(alias)
@@ -192,8 +222,8 @@ class Motubrain2Preprocessor:
 
         camera_order = self.camera_order
         raw = _extract_images(observation, camera_order, self.alias_targets)
-        observed_frames = int(getattr(self.config, "observed_frames", 1))
-        temporal_stride = int(getattr(self.config, "temporal_stride", 1))
+        observed_frames = int(self.config.observed_frames)
+        temporal_stride = int(self.config.temporal_stride)
         expected_frames = 1 + temporal_stride * (observed_frames - 1)
         cameras: dict[str, torch.Tensor] = {}
         for source in camera_order:
@@ -227,7 +257,7 @@ class Motubrain2Preprocessor:
                 )
             native["camera_extrinsic"] = extrinsic
 
-        history_frames = getattr(self.config, "sparse_history_frames", None)
+        history_frames = self.config.sparse_history_frames
         if history_frames is not None:
             past = observation.get("history_cameras")
             if not isinstance(past, dict):

@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+from contextlib import nullcontext
 from time import perf_counter
 from typing import Any
 
@@ -15,12 +16,18 @@ from sglang.multimodal_gen.configs.pipeline_configs.motubrain2 import (
     Motubrain2PipelineConfig,
 )
 from sglang.multimodal_gen.configs.sample.motubrain2 import Motubrain2SamplingParams
-from sglang.multimodal_gen.runtime.cache.conditioning import conditioning_weights_epoch
+from sglang.multimodal_gen.runtime.cache.conditioning import (
+    _live_caches,
+    conditioning_weights_epoch,
+)
 from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
 from sglang.multimodal_gen.runtime.models.motubrain2.observation import (
     Motubrain2Preprocessor,
 )
-from sglang.multimodal_gen.runtime.models.motubrain2.policy import Motubrain2PolicyModel
+from sglang.multimodal_gen.runtime.models.motubrain2.policy import (
+    Motubrain2PolicyModel,
+    _nested_tensor_bytes,
+)
 from sglang.multimodal_gen.runtime.pipelines_core.composed_pipeline_base import (
     ComposedPipelineBase,
 )
@@ -37,7 +44,28 @@ class Motubrain2ActionStage(PipelineStage):
         super().__init__()
         self.model = model
         self.preprocess = Motubrain2Preprocessor(config)
-        self.encoded = OrderedDict()
+        self.encoded: OrderedDict[tuple, dict[str, Any]] = OrderedDict()
+        self._encoded_bytes: dict[tuple, int] = {}
+        self._encoded_total_bytes = 0
+        self._last_epoch = conditioning_weights_epoch()
+        _live_caches.add(self)
+
+    def invalidate(self, parameters: set[int] | None = None) -> None:
+        del parameters
+        self._clear_encoded()
+        self._last_epoch = conditioning_weights_epoch()
+
+    def _clear_encoded(self) -> None:
+        self.encoded.clear()
+        self._encoded_bytes.clear()
+        self._encoded_total_bytes = 0
+
+    def _evict_oldest_encoded(self) -> bool:
+        if not self.encoded:
+            return False
+        key, _ = self.encoded.popitem(last=False)
+        self._encoded_total_bytes -= self._encoded_bytes.pop(key, 0)
+        return True
 
     def forward(self, batch: Req, server_args: ServerArgs) -> OutputBatch:
         request = batch.extra["motubrain2"]
@@ -59,19 +87,49 @@ class Motubrain2ActionStage(PipelineStage):
             )
         else:
             start = perf_counter()
-            observation = self.preprocess(request["observation"])
+            try:
+                observation = self.preprocess(request["observation"])
+            except ValueError as exc:
+                return OutputBatch(
+                    output=[{"_motubrain2_client_error": str(exc)}],
+                    metrics=batch.metrics,
+                )
             timings["preprocess_ms"] = (perf_counter() - start) * 1000
 
             start = perf_counter()
+            max_bytes = max(
+                0, int(server_args.conditioning_cache_max_size_mb * 1024 * 1024)
+            )
+            epoch = conditioning_weights_epoch()
+            global_cache_enabled = (
+                not server_args.disable_conditioning_cache and max_bytes > 0
+            )
+            text_cache = (
+                self.model.text_cache
+                if isinstance(self.model, Motubrain2PolicyModel)
+                else None
+            )
+            if epoch != self._last_epoch or not global_cache_enabled:
+                self._clear_encoded()
+                if text_cache is not None:
+                    text_cache.sync_epoch(epoch)
+                    if not global_cache_enabled:
+                        text_cache.clear()
+                self._last_epoch = epoch
+
             cache_enabled = (
-                options["enable_prefix_cache"]
+                global_cache_enabled
+                and options["enable_prefix_cache"]
                 and config.enable_global_prefix_cache
                 and config.prefix_cache_max_entries > 0
-                and not server_args.disable_conditioning_cache
-                and server_args.conditioning_cache_max_size_mb > 0
+            )
+            text_cache_enabled = (
+                global_cache_enabled
+                and options["enable_prefix_cache"]
+                and config.enable_global_prefix_cache
             )
             key = (
-                (conditioning_weights_epoch(), self.model.observation_key(observation))
+                (epoch, self.model.observation_key(observation))
                 if cache_enabled
                 else None
             )
@@ -82,12 +140,46 @@ class Motubrain2ActionStage(PipelineStage):
                 self.encoded.move_to_end(key)
             else:
                 start = perf_counter()
-                example = self.model.encode_observation(observation)
+                budget_ctx = (
+                    text_cache.budget_scope(
+                        enabled=text_cache_enabled,
+                        epoch=epoch,
+                        max_bytes=max_bytes,
+                        peer_bytes=lambda: self._encoded_total_bytes,
+                        evict_peer=lambda _needed: self._evict_oldest_encoded(),
+                    )
+                    if text_cache is not None
+                    else nullcontext()
+                )
+                with budget_ctx:
+                    example = self.model.encode_observation(observation)
                 timings["prefix_ms"] = (perf_counter() - start) * 1000
                 if cache_enabled:
-                    self.encoded[key] = example
-                    if len(self.encoded) > config.prefix_cache_max_entries:
-                        self.encoded.popitem(last=False)
+                    entry_bytes = _nested_tensor_bytes(example)
+                    if entry_bytes <= max_bytes:
+                        if key in self.encoded:
+                            self.encoded.pop(key)
+                            self._encoded_total_bytes -= self._encoded_bytes.pop(key, 0)
+                        while (
+                            self._encoded_total_bytes
+                            + (text_cache.total_bytes if text_cache is not None else 0)
+                            + entry_bytes
+                            > max_bytes
+                        ):
+                            if self._evict_oldest_encoded():
+                                continue
+                            if text_cache is not None and text_cache.evict_oldest():
+                                continue
+                            break
+                        used = self._encoded_total_bytes + (
+                            text_cache.total_bytes if text_cache is not None else 0
+                        )
+                        if used + entry_bytes <= max_bytes:
+                            self.encoded[key] = example
+                            self._encoded_bytes[key] = entry_bytes
+                            self._encoded_total_bytes += entry_bytes
+                            while len(self.encoded) > config.prefix_cache_max_entries:
+                                self._evict_oldest_encoded()
                 if config.empty_cache_after_prefix and self.model.device.type == "cuda":
                     torch.cuda.empty_cache()
             payload["cache"] = {
@@ -114,7 +206,11 @@ class Motubrain2ActionStage(PipelineStage):
             if connection_state is not None:
                 payload["_motubrain2_connection_state"] = connection_state
             if native_outputs is not None:
-                payload["extras"] = {"native_outputs": native_outputs}
+                payload["decoded_valid"] = native_outputs["decoded_valid"]
+                payload["extras"] = {
+                    "native_outputs": native_outputs,
+                    "decoded_valid": native_outputs["decoded_valid"],
+                }
         start = perf_counter()
         payload["actions"] = (
             actions if options["output_format"] == "numpy" else actions.tolist()
@@ -145,7 +241,9 @@ class Motubrain2Pipeline(ComposedPipelineBase):
         if loaded_modules is not None:
             return loaded_modules
         config: Motubrain2PipelineConfig = server_args.pipeline_config
-        model = Motubrain2PolicyModel.from_pretrained(self.model_path, config)
+        model = Motubrain2PolicyModel.from_pretrained(
+            self.model_path, config, revision=server_args.revision
+        )
         logger.info("Loaded Motubrain2 policy backend: %r", model)
         return {"policy_model": model}
 

@@ -9,30 +9,107 @@ import hashlib
 import os
 import threading
 from collections import OrderedDict
-from contextlib import nullcontext
+from collections.abc import Callable
+from contextlib import contextmanager, nullcontext
 from copy import copy
-from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any
 
+import msgspec
+import numpy as np
 import torch
 import torch.nn as nn
 
+from sglang.multimodal_gen.configs.pipeline_configs.motubrain2 import (
+    _UNSET_REVISION,
+)
 from sglang.multimodal_gen.configs.sample.motubrain2 import Motubrain2Observation
+from sglang.multimodal_gen.runtime.cache.conditioning import (
+    _live_caches,
+    conditioning_weights_epoch,
+)
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
 logger = init_logger(__name__)
 
 
 def _tensor_fingerprint(tensor: torch.Tensor) -> str:
-    """Content hash for prefix-cache keys; CPU-independent and exact."""
-
     tensor = tensor.detach().cpu().contiguous()
     digest = hashlib.sha256()
     digest.update(str(tuple(tensor.shape)).encode("ascii"))
     digest.update(str(tensor.dtype).encode("ascii"))
     digest.update(tensor.numpy().tobytes())
     return digest.hexdigest()
+
+
+def _collect_tensor_spans(
+    value: Any,
+    spans: dict[str, list[tuple[int, int]]],
+    foreign_objs: dict[int, int],
+) -> None:
+    if isinstance(value, torch.Tensor):
+        storage = value.untyped_storage()
+        nbytes = int(storage.nbytes())
+        if nbytes > 0:
+            ptr = int(storage.data_ptr())
+            space = "cpu" if value.device.type == "cpu" else str(value.device)
+            spans.setdefault(space, []).append((ptr, ptr + nbytes))
+        return
+    if isinstance(value, np.ndarray):
+        base = value
+        while isinstance(base.base, np.ndarray):
+            base = base.base
+        owner = base.base
+        while isinstance(owner, memoryview) and owner.obj is not None:
+            owner = owner.obj
+        if isinstance(owner, (torch.Tensor, np.ndarray)) and owner is not base:
+            _collect_tensor_spans(owner, spans, foreign_objs)
+            return
+        if owner is not None:
+            if isinstance(owner, (bytes, bytearray, memoryview)):
+                size = (
+                    int(owner.nbytes)
+                    if isinstance(owner, memoryview)
+                    else len(owner)
+                )
+                if size > 0:
+                    ptr = int(base.ctypes.data)
+                    if isinstance(owner, (bytes, bytearray)):
+                        ptr = int(np.frombuffer(owner, dtype=np.uint8).ctypes.data)
+                    spans.setdefault("cpu", []).append((ptr, ptr + size))
+                return
+            foreign_objs.setdefault(id(owner), int(base.nbytes))
+            return
+        nbytes = int(base.nbytes)
+        if nbytes > 0:
+            ptr = int(base.ctypes.data)
+            spans.setdefault("cpu", []).append((ptr, ptr + nbytes))
+        return
+    if isinstance(value, dict):
+        for item in value.values():
+            _collect_tensor_spans(item, spans, foreign_objs)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            _collect_tensor_spans(item, spans, foreign_objs)
+
+
+def _nested_tensor_bytes(value: Any) -> int:
+    spans: dict[str, list[tuple[int, int]]] = {}
+    foreign_objs: dict[int, int] = {}
+    _collect_tensor_spans(value, spans, foreign_objs)
+    total = sum(foreign_objs.values())
+    for intervals in spans.values():
+        intervals.sort()
+        cur_start, cur_end = intervals[0]
+        for start, end in intervals[1:]:
+            if start <= cur_end:
+                if end > cur_end:
+                    cur_end = end
+            else:
+                total += cur_end - cur_start
+                cur_start, cur_end = start, end
+        total += cur_end - cur_start
+    return total
 
 
 def _native_attention(device: torch.device):
@@ -69,29 +146,120 @@ class _CachedTextEncoder:
             raise ValueError("text_cache_size must be a nonnegative integer")
         self.inner = inner
         self.max_entries = max_entries
-        self._cache: OrderedDict[str, dict[str, Any]] = OrderedDict()
+        self._cache: OrderedDict[str, tuple[dict[str, Any], int]] = OrderedDict()
+        self._total_bytes = 0
+        self._epoch = conditioning_weights_epoch()
+        self._enabled = True
+        self._max_bytes: int | None = None
+        self._peer_bytes: Callable[[], int] | None = None
+        self._evict_peer: Callable[[int], bool] | None = None
         self._lock = threading.Lock()
+        _live_caches.add(self)
+
+    def invalidate(self, parameters: set[int] | None = None) -> None:
+        del parameters
+        with self._lock:
+            self._cache.clear()
+            self._total_bytes = 0
+            self._epoch = conditioning_weights_epoch()
 
     def __getattr__(self, name: str) -> Any:
         if name == "inner":
             raise AttributeError(name)
         return getattr(self.inner, name)
 
+    @property
+    def total_bytes(self) -> int:
+        with self._lock:
+            return self._total_bytes
+
+    def clear(self) -> None:
+        with self._lock:
+            self._cache.clear()
+            self._total_bytes = 0
+
+    def evict_oldest(self) -> bool:
+        with self._lock:
+            if not self._cache:
+                return False
+            _, (_, entry_bytes) = self._cache.popitem(last=False)
+            self._total_bytes -= entry_bytes
+            return True
+
+    def sync_epoch(self, epoch: int) -> None:
+        with self._lock:
+            if epoch != self._epoch:
+                self._cache.clear()
+                self._total_bytes = 0
+                self._epoch = epoch
+
+    @contextmanager
+    def budget_scope(
+        self,
+        *,
+        enabled: bool,
+        epoch: int,
+        max_bytes: int | None,
+        peer_bytes: Callable[[], int] | None = None,
+        evict_peer: Callable[[int], bool] | None = None,
+    ):
+        self.sync_epoch(epoch)
+        prev = (self._enabled, self._max_bytes, self._peer_bytes, self._evict_peer)
+        self._enabled = enabled
+        self._max_bytes = max_bytes
+        self._peer_bytes = peer_bytes
+        self._evict_peer = evict_peer
+        try:
+            yield
+        finally:
+            self._enabled, self._max_bytes, self._peer_bytes, self._evict_peer = prev
+
     def encode(self, prompt: str) -> dict[str, Any]:
         if not isinstance(prompt, str):
             raise ValueError("prompt must be a string")
-        if self.max_entries == 0:
+        self.sync_epoch(conditioning_weights_epoch())
+        if not self._enabled or self.max_entries == 0 or self._max_bytes == 0:
             return self.inner.encode(prompt)
         with self._lock:
-            cached = self._cache.get(prompt)
-            if cached is not None:
+            entry = self._cache.get(prompt)
+            if entry is not None:
                 self._cache.move_to_end(prompt)
+                cached = entry[0]
+            else:
+                cached = None
         if cached is None:
             cached = self.inner.encode(prompt)
-            with self._lock:
-                self._cache[prompt] = cached
-                while len(self._cache) > self.max_entries:
-                    self._cache.popitem(last=False)
+            entry_bytes = _nested_tensor_bytes(cached)
+            max_bytes = self._max_bytes
+            if max_bytes is None or entry_bytes <= max_bytes:
+                with self._lock:
+                    existing = self._cache.pop(prompt, None)
+                    if existing is not None:
+                        self._total_bytes -= existing[1]
+                    while max_bytes is not None and (
+                        self._total_bytes
+                        + (self._peer_bytes() if self._peer_bytes is not None else 0)
+                        + entry_bytes
+                        > max_bytes
+                    ):
+                        if self._cache:
+                            _, (_, old_bytes) = self._cache.popitem(last=False)
+                            self._total_bytes -= old_bytes
+                        elif self._evict_peer is not None and self._evict_peer(
+                            entry_bytes
+                        ):
+                            continue
+                        else:
+                            break
+                    combined = self._total_bytes + (
+                        self._peer_bytes() if self._peer_bytes is not None else 0
+                    )
+                    if max_bytes is None or combined + entry_bytes <= max_bytes:
+                        self._cache[prompt] = (cached, entry_bytes)
+                        self._total_bytes += entry_bytes
+                        while len(self._cache) > self.max_entries:
+                            _, (_, old_bytes) = self._cache.popitem(last=False)
+                            self._total_bytes -= old_bytes
         return {
             key: value.clone() if torch.is_tensor(value) else value
             for key, value in cached.items()
@@ -128,8 +296,7 @@ def _build_rtc(last_action: torch.Tensor, config: dict[str, Any]):
     return TrainRTC(anchor=None, future=future, delay=len(future))
 
 
-@dataclass(frozen=True)
-class _SessionState:
+class _SessionState(msgspec.Struct, frozen=True):
     action: torch.Tensor | None = None
     rng_state: torch.Tensor | None = None
 
@@ -159,25 +326,15 @@ def _check_native_dit_cache(args: SimpleNamespace) -> None:
         if hasattr(DiTCacheConfig, "for_recipe"):
             return
 
-    # Older policies may enable caching solely from the threshold.
-    if args.dit_cache_enabled is False:
+    if not args.dit_cache_enabled:
         args.dit_cache_threshold = args.dit_cache_threshold_2 = None
         return
 
-    from motubrain2.inference.sampling import sampling_options
-
-    if (
-        args.dit_cache_enabled is not None
-        or args.dit_cache_threshold is not None
-        or args.dit_cache_threshold_2 is not None
-        or sampling_options(args.model)
-        == dict(sampler="euler", steps=30, video_shift=6.0, action_shift=1.0)
-    ):
-        raise ImportError(
-            "This cache configuration requires a Motubrain2 installation with "
-            "DiTCacheConfig.for_recipe. Upgrade Motubrain2 or explicitly disable "
-            "the cache with dit_cache_enabled=false."
-        )
+    raise ImportError(
+        "This cache configuration requires a Motubrain2 installation with "
+        "DiTCacheConfig.for_recipe. Upgrade Motubrain2 or explicitly disable "
+        "the cache with dit_cache_enabled=false."
+    )
 
 
 class Motubrain2PolicyModel(nn.Module):
@@ -194,7 +351,7 @@ class Motubrain2PolicyModel(nn.Module):
         self.processor = copy(policy.processor)
 
         self._device = torch.device(policy.device)
-        model = getattr(policy, "model", None)
+        model = policy.model
         if model is not None:
             # Register the denoiser so framework tooling sees its parameters.
             self.model = model
@@ -211,13 +368,14 @@ class Motubrain2PolicyModel(nn.Module):
         self.wire_dim = int(self.processor.actions.wire_dim)
         self.camera_keys = list(config.image_keys)
 
-        cache_size = int(getattr(config, "text_cache_size", 0) or 0)
+        cache_size = int(config.text_cache_size)
+        self.text_cache: _CachedTextEncoder | None = None
         if cache_size:
-            self.processor.text = _CachedTextEncoder(self.processor.text, cache_size)
+            self.text_cache = _CachedTextEncoder(self.processor.text, cache_size)
+            self.processor.text = self.text_cache
 
-        rtc_config = getattr(config, "rtc_config", None)
         self.rtc_config = _validate_rtc_config(
-            rtc_config() if callable(rtc_config) else rtc_config,
+            config.rtc_config(),
             self.action_horizon,
         )
         self.max_sessions = config.max_sessions
@@ -263,17 +421,17 @@ class Motubrain2PolicyModel(nn.Module):
 
     # ------------------------------------------------------------- loading
     @classmethod
-    def from_pretrained(cls, model_path: str, config: Any) -> Motubrain2PolicyModel:
-        config.load_serving_profile(model_path)
+    def from_pretrained(
+        cls, model_path: str, config: Any, revision: Any = _UNSET_REVISION
+    ) -> Motubrain2PolicyModel:
+        config.load_serving_profile(model_path, revision=revision)
         from motubrain2.inference.policy import RawPolicy
 
-        if bool(getattr(config, "deterministic", False)):
+        if bool(config.deterministic):
             torch.use_deterministic_algorithms(True, warn_only=True)
             torch.backends.cudnn.benchmark = False
-        bundle = str(config.bundle_path(model_path))
-        profile = str(
-            getattr(config, "profile", None) or os.path.join(model_path, "profile.json")
-        )
+        bundle = str(config.bundle_path(model_path, revision=revision))
+        profile = str(config.profile_path(model_path, revision=revision))
         if not os.path.isdir(bundle):
             raise ValueError(f"Motubrain2 bundle directory not found: {bundle}")
         if type(config.mxfp8) is not bool:
@@ -291,34 +449,46 @@ class Motubrain2PolicyModel(nn.Module):
         if config.mxfp8:
             if not bf16:
                 raise ValueError("mxfp8 requires materialize_dtype=bf16")
-            from motubrain2.inference.__main__ import add_policy_options
+            if config.compile:
+                raise ValueError("mxfp8 requires eager execution with compile=False")
+            try:
+                from motubrain2.inference.__main__ import add_policy_options
+            except ImportError as exc:
+                raise ImportError(
+                    "Upgrade Motubrain2 to load standalone MXFP8 weights"
+                ) from exc
 
             native_options = argparse.ArgumentParser(add_help=False)
             add_policy_options(native_options)
             if native_options.get_default("mxfp8") is None:
                 raise ImportError("Upgrade Motubrain2 to load standalone MXFP8 weights")
+        wan_subfolder = (
+            config.resolved_wan_subfolder
+            if config.resolved_wan_subfolder is not None
+            else config.wan_subfolder
+        )
         args = SimpleNamespace(
             model=bundle,
             profile=profile,
             wan=config.wan,
-            wan_subfolder=getattr(config, "wan_subfolder", None),
-            wan_config=getattr(config, "wan_config", None),
+            wan_subfolder=wan_subfolder,
+            wan_config=config.wan_config,
             text_encoder=config.text_encoder,
-            da3=getattr(config, "da3", None),
-            da3_config=getattr(config, "da3_config", None),
-            action_stats=getattr(config, "action_stats", None),
-            encoder_device=getattr(config, "encoder_device", None),
+            da3=config.da3,
+            da3_config=config.da3_config,
+            action_stats=config.action_stats,
+            encoder_device=config.encoder_device,
             device=str(device),
             bf16=bf16,
-            seed=int(getattr(config, "inference_seed", 0)),
-            compile=bool(getattr(config, "compile", False)),
-            multistream=str(getattr(config, "multistream", "off")),
+            seed=int(config.inference_seed),
+            compile=bool(config.compile),
+            multistream=str(config.multistream),
             async_io=False,
             mxfp8=config.mxfp8,
             sampler=config.native_sampler_override(),
-            steps=getattr(config, "steps_override", None),
-            video_shift=getattr(config, "video_shift_override", None),
-            action_shift=getattr(config, "action_shift_override", None),
+            steps=config.steps_override,
+            video_shift=config.video_shift_override,
+            action_shift=config.action_shift_override,
             dit_cache_enabled=config.dit_cache_enabled,
             dit_cache_threshold=config.dit_cache_threshold,
             dit_cache_threshold_2=config.dit_cache_threshold_2,
@@ -456,19 +626,26 @@ class Motubrain2PolicyModel(nn.Module):
                     f"policy produced actions shaped {tuple(actions.shape)}, expected "
                     f"{(self.action_horizon, self.wire_dim)}"
                 )
-            if not torch.isfinite(actions).all():
-                raise ValueError("policy produced non-finite actions")
+            if fully_valid:
+                if not torch.isfinite(actions).all():
+                    raise ValueError("policy produced non-finite actions")
+            else:
+                if not torch.isfinite(actions[valid]).all():
+                    raise ValueError("policy produced non-finite valid actions")
+                if not torch.isfinite(actions).all():
+                    actions = torch.where(valid, actions, torch.zeros_like(actions))
             if return_native:
                 from safetensors.torch import save
 
                 tensors = {
-                    name: result[name].contiguous()
+                    name: result[name].detach().contiguous().clone()
                     for name in ("video", "action", "decoded_action", "decoded_valid")
                 }
                 native_outputs = {
                     "format": "safetensors",
                     "encoding": "base64",
                     "data": base64.b64encode(save(tensors)).decode("ascii"),
+                    "decoded_valid": valid.detach().cpu().tolist(),
                 }
             if session_id is not None or connection_state is not None:
                 # Publish both pieces of state only after successful validation and

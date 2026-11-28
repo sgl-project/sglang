@@ -6,13 +6,13 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
+import msgspec
 import numpy as np
 
 from sglang.multimodal_gen.configs.sample.action import ActionSamplingParams
 
 
-@dataclass
-class Motubrain2Observation:
+class Motubrain2Observation(msgspec.Struct):
     inputs: dict[str, Any]
     session_id: str | None = None
     seed: int | None = None
@@ -21,8 +21,7 @@ class Motubrain2Observation:
     return_native_outputs: bool = False
 
 
-@dataclass(frozen=True)
-class _ConnectionState:
+class _ConnectionState(msgspec.Struct, frozen=True):
     """Frontend-only marker that decoded client messages cannot construct."""
 
     values: dict
@@ -211,7 +210,29 @@ class Motubrain2SamplingParams(ActionSamplingParams):
         validate_observation_options(self._request_observation(), config)
 
     def _validate(self) -> None:
-        steps, seed = self.num_inference_steps, self.seed
+        seed = self.seed
+        if isinstance(seed, list):
+            if len(seed) != 1:
+                raise ValueError("Motubrain2 takes one seed per request")
+            item = seed[0]
+            if isinstance(item, (bool, np.bool_)) or not isinstance(
+                item, (int, np.integer)
+            ):
+                raise ValueError("seed must be an integer")
+            seed = [int(item)]
+        elif seed is not None:
+            if isinstance(seed, (bool, np.bool_)) or not isinstance(
+                seed, (int, np.integer)
+            ):
+                raise ValueError("seed must be an integer")
+            seed = int(seed)
+        resolved_seed = seed[0] if isinstance(seed, list) else seed
+        if resolved_seed is not None and (
+            resolved_seed < 0 or resolved_seed > (1 << 64) - 1
+        ):
+            raise ValueError(f"seed must be in [0, {(1 << 64) - 1}]")
+
+        steps = self.num_inference_steps
         horizon, dim = self.action_horizon, self.action_dim
         # None selects the checkpoint defaults; the base checks need ints.
         self.num_inference_steps = 1 if steps is None else steps
@@ -222,14 +243,15 @@ class Motubrain2SamplingParams(ActionSamplingParams):
             self.num_inference_steps = steps
             self.seed = seed
 
+        if self.prompt is not None and not isinstance(self.prompt, str):
+            raise ValueError("prompt must be a string")
         if horizon is not None and horizon <= 0:
             raise ValueError("action_horizon must be positive")
         if dim is not None and dim <= 0:
             raise ValueError("action_dim must be positive")
-        if isinstance(seed, list) and len(seed) != 1:
-            raise ValueError("Motubrain2 takes one seed per request")
-        if type(self.return_native_outputs) is not bool:
+        if not isinstance(self.return_native_outputs, (bool, np.bool_)):
             raise ValueError("return_native_outputs must be a boolean")
+        self.return_native_outputs = bool(self.return_native_outputs)
         if self.num_outputs_per_prompt != 1:
             raise ValueError("Motubrain2 returns one action chunk per request")
         if self.output_format not in ("list", "numpy"):
