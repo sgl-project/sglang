@@ -568,6 +568,12 @@ _SPECS: tuple[tuple[str, KernelBackend, str, frozenset], ...] = (
         _CUDA,
     ),
     (
+        "diffusion.vdn_spatial_conv",
+        KernelBackend.TRITON,
+        "vdn_spatial_conv:vdn_spatial_conv",
+        frozenset({CapabilityRequirement.cuda(min_sm=(10, 0), max_sm=(10, 0))}),
+    ),
+    (
         "diffusion.vdn_silu_l2norm",
         KernelBackend.TRITON,
         "attention.vdn_linear_branch_triton:vdn_silu_l2norm",
