@@ -144,16 +144,12 @@ class SchedulerWeightUpdaterManager:
     _session: Optional[_WeightUpdateSession] = None
     _plugin_state: Dict[str, Any] = field(default_factory=dict)
     tp_cpu_group: Any = field(init=False)
-    # role -> why some rank's runner of that role refuses in-place loads. Shared
-    # across every rank at startup: a pipeline stage may hold no refusing layer,
-    # or no draft at all under PP speculation, and must still refuse with the rest.
     _startup_rejections: Dict[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         self.tp_cpu_group = get_parallel().tp_group.cpu_group
 
-    def share_load_rejections(self) -> None:
-        """Collective over every rank; the scheduler calls it once at startup."""
+    def share_load_rejections(self, collective: bool = True) -> None:
         local: Dict[str, str] = {}
         for role, runner in self._select_runners():
             if role not in local:
@@ -163,7 +159,7 @@ class SchedulerWeightUpdaterManager:
                 if reason is not None:
                     local[role] = reason
         per_rank = [local]
-        if torch.distributed.is_initialized():
+        if collective and torch.distributed.is_initialized():
             world = get_world_group()
             if world.world_size > 1:
                 per_rank = [None] * world.world_size
@@ -214,8 +210,6 @@ class SchedulerWeightUpdaterManager:
             success, message = True, "Succeeded to update model weights."
             target_updated = False
             runners = self._select_runners()
-            # Reject before any runner writes, so a draft that cannot reload
-            # does not leave the target on new weights.
             rejection = self._first_load_rejection(runners, "update_weights_from_disk")
             if rejection is not None:
                 logger.error(rejection)
@@ -266,6 +260,22 @@ class SchedulerWeightUpdaterManager:
             runners += self.draft_worker.weight_update_runners()
         return runners
 
+    def _session_selector(
+        self, req_selector: str
+    ) -> Tuple[Optional[str], Optional[str]]:
+        """Keep session loads within the roles opened by begin_weight_update."""
+        if req_selector == "all":
+            return self._session.selector, None
+        if _parse_runner_selector(req_selector) <= _parse_runner_selector(
+            self._session.selector
+        ):
+            return req_selector, None
+        return (
+            None,
+            f"selector {req_selector!r} is outside open session selector "
+            f"{self._session.selector!r}",
+        )
+
     def _first_load_rejection(
         self, runners: List[Tuple[str, Any]], op: str, selector: str = "all"
     ) -> Optional[str]:
@@ -290,6 +300,18 @@ class SchedulerWeightUpdaterManager:
                 message="update_weights_from_distributed must run between "
                 "begin_weight_update() and end_weight_update()",
             )
+        selector, error = self._session_selector(recv_req.selector)
+        if error is not None:
+            return UpdateWeightsFromDistributedReqOutput(success=False, message=error)
+        runners = self._select_runners(selector)
+        rejection = self._first_load_rejection(
+            runners, "update_weights_from_distributed", selector
+        )
+        if rejection is not None:
+            logger.error(rejection)
+            return UpdateWeightsFromDistributedReqOutput(
+                success=False, message=rejection
+            )
         with self._observe_weight_load("distributed"):
             self.scheduler.wait_for_launched_forward()
             # only the target runner joined the update group; drafts load its receive
@@ -306,9 +328,7 @@ class SchedulerWeightUpdaterManager:
                 success, message = False, f"Failed to receive weights: {e}"
                 logger.error(message)
             else:
-                success, message = self._load_into_selected_runners(
-                    weights, recv_req.selector
-                )
+                success, message = self._load_into_selected_runners(weights, selector)
             if success:
                 self._session = msgspec.structs.replace(
                     self._session, loaded_weights=True
@@ -342,12 +362,23 @@ class SchedulerWeightUpdaterManager:
                 message="update_weights_from_tensor must run between "
                 "begin_weight_update() and end_weight_update()",
             )
+        selector, error = self._session_selector(recv_req.selector)
+        if error is not None:
+            control_request_barrier()
+            return UpdateWeightsFromTensorReqOutput(success=False, message=error)
+        runners = self._select_runners(selector)
+        rejection = self._first_load_rejection(
+            runners, "update_weights_from_tensor", selector
+        )
+        if rejection is not None:
+            logger.error(rejection)
+            control_request_barrier()
+            return UpdateWeightsFromTensorReqOutput(success=False, message=rejection)
         with self._observe_weight_load("tensor"):
             self.scheduler.wait_for_launched_forward()
             named_tensors = self.tp_worker.deserialize_own_rank(
                 recv_req.serialized_named_tensors
             )
-            runners = self._select_runners(recv_req.selector)
             # A PP stage hosting none of the selected runners must not open the handles.
             if runners and recv_req.load_format != "flattened_bucket":
                 named_tensors = unwrap_local_serialized_tensors(

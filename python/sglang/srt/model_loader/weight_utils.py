@@ -437,9 +437,6 @@ def get_quant_config(
     quant_config = _get_quant_config(
         model_config, load_config, packed_modules_mapping, remap_prefix
     )
-    # nvfp4_online keeps an MoE model's dense linears in source precision.
-    # Apply this on every path, including ModelOpt checkpoint metadata that
-    # reaches NvFp4OnlineConfig.from_config (e.g. an MoE MTP draft).
     if getattr(quant_config, "is_nvfp4_online", False):
         quant_config.set_quantize_dense_linears(
             not _is_moe_model(model_config, model_config.hf_config.architectures)
@@ -447,7 +444,6 @@ def get_quant_config(
     return quant_config
 
 
-# TODO(woosuk): Move this to other place.
 def _get_quant_config(
     model_config: ModelConfig,
     load_config: LoadConfig,

@@ -281,9 +281,6 @@ class NvFp4OnlineLinearMethod(LinearMethodBase):
                 **extra_weight_attrs,
             )
             return
-        # Packed [N, K/2] weights cannot take checkpoint-format [N, K] tensors
-        # again. The scheduler shares this across all ranks at startup, so
-        # pipeline stages without a packed layer refuse too.
         layer._derived_weight_cache_error = _DENSE_LINEAR_WEIGHT_UPDATE_ERROR
         layer.register_parameter(
             "weight",
@@ -307,7 +304,6 @@ class NvFp4OnlineLinearMethod(LinearMethodBase):
         from flashinfer import NVFP44Over6Config, SfLayout, nvfp4_quantize
 
         weight = layer.weight.data
-        # Same weight recipe as the MoE expert path.
         nvfp4_4over6_config = NVFP44Over6Config(
             e4m3_max=448, err_mode="MSE", err_use_fast_math=True
         )

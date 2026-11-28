@@ -2593,7 +2593,12 @@ class Scheduler(
             scheduler=self,
             metrics_collector=self.metrics_collector,
         )
-        self.weight_updater.share_load_rejections()
+        self.weight_updater.share_load_rejections(
+            collective=not (
+                get_exec().moe.elastic_ep_backend is not None
+                and get_exec().moe.ep_join_mode == "recover"
+            )
+        )
 
     def init_lora_drainer(self) -> None:
         if get_lora().lora_drain_wait_threshold > 0.0:
