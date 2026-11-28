@@ -344,6 +344,7 @@ class WeightUpdater:
         return bucket.reconstruct_tensors()
 
     def begin_weight_update(self: WeightUpdater) -> None:
+        self._assert_weight_cache_inactive("begin_weight_update")
         model = self.get_model()
         DefaultModelLoader.restore_weights_before_loading(
             model, torch.device(self.device)

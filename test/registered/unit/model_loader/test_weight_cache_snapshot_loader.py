@@ -37,6 +37,7 @@ def _model_config():
         revision=None,
         quantization=None,
         dtype=torch.float32,
+        is_draft_model=False,
     )
 
 

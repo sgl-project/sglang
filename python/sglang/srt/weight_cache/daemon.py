@@ -71,6 +71,7 @@ from .protocol import (
     get_ready_path,
     get_socket_path,
     load_spec_mismatches,
+    post_load_packing,
     recv_msg,
     resolve_cache_quantization,
     send_msg,
@@ -92,6 +93,34 @@ if TYPE_CHECKING:
 # healthy client, yet guarantees one hung/dead peer can't stall the other
 # engine ranks indefinitely.
 CLIENT_CONNECTION_TIMEOUT = 30.0
+
+
+# The formats that read the checkpoint itself. Others hold weights a writer
+# already processed (presharded, sharded_state, remote, ...), under its own
+# expert placement and packing, or none at all (dummy): no engine can check
+# those against its own load.
+_CHECKPOINT_LOAD_FORMATS = frozenset(
+    {"auto", "pt", "safetensors", "fastsafetensors", "runai_streamer"}
+)
+
+
+def check_daemon_load_format(load_format) -> None:
+    """Refuse a --load-format whose weights the daemon cannot vouch for: one
+    outside the formats that read the checkpoint, npcache (a cache of it that may
+    be stale), or a loader that is not a built-in format at all."""
+    if not isinstance(load_format, str):  # LoadFormat is a str enum
+        raise ValueError(
+            "The weight cache daemon serves only built-in load formats that read "
+            f"the checkpoint, not {load_format!r}."
+        )
+    name = str(getattr(load_format, "value", load_format)).lower()
+    if name not in _CHECKPOINT_LOAD_FORMATS:
+        raise ValueError(
+            f"The weight cache daemon does not serve --load-format {name}: it "
+            "serves weights it loads from the checkpoint "
+            f"({', '.join(sorted(_CHECKPOINT_LOAD_FORMATS))}), whose processing "
+            "every engine reproduces."
+        )
 
 
 @dataclasses.dataclass
@@ -323,6 +352,15 @@ class WeightCacheDaemon:
         # Refuse unsupported quant methods before creating distributed groups
         # or touching model weights.
         check_ipc_quant_support(quant_method, quant_config, where="daemon")
+        # Elastic EP moves an engine rank's expert shard when it recovers or
+        # joins, and rearms EPLB rebalancing: this daemon holds one shard.
+        if get_exec().moe.elastic_ep_backend is not None:
+            raise ValueError(
+                "The weight cache daemon does not support elastic EP "
+                "(--elastic-ep-backend): a recovering or joining engine rank "
+                "serves another expert shard than this daemon holds."
+            )
+        check_daemon_load_format(self.load_format)
 
         # The initialized groups are the authority for rank identity. This
         # avoids maintaining a second copy of the model-parallel hierarchy.
@@ -453,6 +491,13 @@ class WeightCacheDaemon:
             if name not in state_dict_names
         )
         non_persistent_count = len(state_tensors) - len(state_dict_names)
+        # The re-layout of each weight that has one, which a reader compares
+        # with its own; read while the model is still here.
+        packings = {
+            name: packing
+            for name in state_tensors
+            if (packing := post_load_packing(self.model, name)) is not None
+        }
 
         if self.transport_name == VMM_FD_BACKEND:
             # Packing consumes detached storage aliases. The daemon never runs
@@ -470,6 +515,8 @@ class WeightCacheDaemon:
             _TRANSFORMERS_MOE_LAYERS.clear()
             gc.collect()
         self.state_entries = self.transport_backend.prepare_export(state_tensors)
+        for name, packing in packings.items():
+            self.state_entries[name]["packing"] = packing
 
         if self.transport_name == VMM_FD_BACKEND:
             # vmm_fd entries carry no handle blob: a client maps the packed
@@ -498,19 +545,23 @@ class WeightCacheDaemon:
         )
 
     def _initialize_eplb_expert_location_metadata(self, model_config) -> None:
-        """Build the same initial physical expert layout as the engine."""
-        if not get_exec().moe.enable_eplb:
-            return
-
+        """Build the same initial physical expert layout as the engine
+        (ModelRunner.maybe_init_expert_location_metadata), with or without EPLB:
+        a static --init-expert-location map places the experts in both."""
         from sglang.srt.eplb.expert_location import (
             compute_initial_expert_location_metadata,
             set_global_expert_location_metadata,
         )
 
+        expert_rank = get_parallel().moe_ep_rank + (
+            get_parallel().ep_join_rank_offset
+            if get_exec().moe.is_ep_scale_joiner
+            else 0
+        )
         set_global_expert_location_metadata(
             compute_initial_expert_location_metadata(
                 model_config=model_config,
-                moe_ep_rank=get_parallel().moe_ep_rank,
+                moe_ep_rank=expert_rank,
             )
         )
 

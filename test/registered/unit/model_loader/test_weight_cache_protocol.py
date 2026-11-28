@@ -30,7 +30,7 @@ from unittest import mock
 
 import msgspec
 import torch
-from transformers import PretrainedConfig
+from transformers import LlamaConfig, PretrainedConfig
 
 from sglang.srt.configs.load_config import LoadConfig, LoadFormat
 from sglang.srt.environ import envs
@@ -73,6 +73,7 @@ def _model_config(
     revision=None,
     quantization=None,
     dtype=torch.float32,
+    is_draft_model=False,
 ):
     return SimpleNamespace(
         hf_config=PretrainedConfig() if hf_config is None else hf_config,
@@ -80,6 +81,7 @@ def _model_config(
         revision=revision,
         quantization=quantization,
         dtype=dtype,
+        is_draft_model=is_draft_model,
     )
 
 
@@ -201,18 +203,21 @@ class TestLoadSpec(CustomTestCase):
             LoadSpec.__struct_fields__,
             (
                 # Model config.
-                *("checkpoint_id", "model_arch", "hf_config_hash", "dtype"),
-                "draft_model_idx",
+                *("checkpoint_id", "model_arch", "model_class", "hf_config_hash"),
+                "dtype",
+                *("role", "draft_model_idx"),
                 # Quantization config.
-                *("quant_method", "quant_config_hash"),
+                *("quant_method", "quant_config_hash", "quant_files_hash"),
+                "weight_files",
                 # Parallel config: the layout.
                 *("tp_size", "pp_size", "dp_size", "ep_size", "moe_dp_size"),
                 *("attn_dp_size", "attn_cp_size", "moe_cp_size", "moe_dense_tp_size"),
-                "enable_dp_lm_head",
+                *("enable_dp_lm_head", "pp_layer_partition"),
                 # Parallel config: this rank's shard.
                 *("tp_rank", "pp_rank", "moe_dp_rank", "moe_ep_rank"),
                 # Expert placement config.
                 *("ep_num_redundant_experts", "enable_eplb", "init_expert_location"),
+                "expert_placement",
                 # Kernel config.
                 *("moe_a2a_backend", "moe_runner_backend", "fp4_gemm_runner_backend"),
                 *("fp8_gemm_runner_backend", "bf16_gemm_backend"),
@@ -232,19 +237,36 @@ class TestLoadSpec(CustomTestCase):
             spec.dtype = "torch.float16"
 
     def test_every_model_and_quantization_field_changes_both_digests(self):
+        class OtherModel:
+            pass
+
+        self.enterContext(
+            mock.patch(
+                "sglang.srt.weight_cache.config.get_model_architecture",
+                return_value=(OtherModel, "OtherModel"),
+            )
+        )
         base = _make_load_spec()
         quant_config = {"quant_method": "fp8", "weight_block_size": [128, 128]}
+        checkpoint = tempfile.TemporaryDirectory()
+        self.addCleanup(checkpoint.cleanup)
+        with open(os.path.join(checkpoint.name, "hf_quant_config.json"), "w") as f:
+            f.write("{}")
         other = _make_load_spec(
             _model_config(
+                model_path=checkpoint.name,
                 hf_config=PretrainedConfig(
                     architectures=["OtherModel"], quantization_config=quant_config
                 ),
                 dtype=torch.bfloat16,
                 quantization="fp8",
+                is_draft_model=True,
             ),
             checkpoint_id="rev2",
             draft_model_idx=1,
         )
+        self.assertEqual(other.role, "draft")
+        self.assertTrue(other.model_class.endswith(".OtherModel"))
         self.assertEqual(other.model_arch, "OtherModel")
         self.assertEqual(other.dtype, "torch.bfloat16")
         self.assertEqual(other.quant_method, "fp8")
@@ -263,6 +285,79 @@ class TestLoadSpec(CustomTestCase):
                         base.digest(include_rank=include_rank),
                         changed.digest(include_rank=include_rank),
                     )
+
+    def test_quantization_config_files_of_a_local_checkpoint_are_hashed(self):
+        def spec(recipe, name="hf_quant_config.json", quantization="modelopt_fp8"):
+            with tempfile.TemporaryDirectory() as checkpoint:
+                if recipe is not None:
+                    with open(os.path.join(checkpoint, name), "w") as f:
+                        f.write(recipe)
+                return _make_load_spec(
+                    _model_config(model_path=checkpoint, quantization=quantization)
+                )
+
+        head = spec('{"quantization": {"exclude_modules": ["lm_head"]}}')
+        mlp = spec('{"quantization": {"exclude_modules": ["model.layers.0.mlp"]}}')
+        # The method name and the HF config are equal: only the file differs.
+        self.assertEqual(
+            load_spec_mismatches(msgspec.to_builtins(head), msgspec.to_builtins(mlp)),
+            {"quant_files_hash": (head.quant_files_hash, mlp.quant_files_hash)},
+        )
+        for include_rank in (True, False):
+            self.assertNotEqual(
+                head.digest(include_rank=include_rank),
+                mlp.digest(include_rank=include_rank),
+            )
+        # The same bytes in another directory are the same recipe.
+        self.assertEqual(
+            head, spec('{"quantization": {"exclude_modules": ["lm_head"]}}')
+        )
+        # The sidecar is read for an unquantized request too; other files are not.
+        self.assertEqual(
+            spec("{}", quantization=None).quant_files_hash,
+            spec("{}").quant_files_hash,
+        )
+        for none in (spec(None), spec("{}", name="config.json"), _make_load_spec()):
+            self.assertEqual(none.quant_files_hash, "")
+
+    def test_quantization_config_files_are_chosen_as_the_loader_chooses_them(self):
+        def file_hash(files, directory="ckpt", method_files=()):
+            with tempfile.TemporaryDirectory() as tmp:
+                checkpoint = os.path.join(tmp, directory)
+                os.mkdir(checkpoint)
+                for name, content in files.items():
+                    if content is None:  # a link whose target is gone
+                        os.symlink(os.path.join(tmp, "absent"), f"{checkpoint}/{name}")
+                    else:
+                        with open(os.path.join(checkpoint, name), "w") as f:
+                            f.write(content)
+                method = SimpleNamespace(get_config_filenames=lambda: method_files)
+                with mock.patch(
+                    "sglang.srt.weight_cache.config.get_quantization_config",
+                    return_value=method,
+                ):
+                    return _make_load_spec(
+                        _model_config(model_path=checkpoint, quantization="fp8")
+                    ).quant_files_hash
+
+        sidecar = file_hash({"hf_quant_config.json": "a"})
+        self.assertNotEqual(sidecar, "")
+        # The directory name is taken literally, not as a glob pattern.
+        self.assertEqual(
+            file_hash({"hf_quant_config.json": "a"}, directory="ckpt[1]"), sidecar
+        )
+        # A file the loader does not look for is never opened or counted.
+        self.assertEqual(
+            file_hash({"hf_quant_config.json": "a", "old_hf_quant_config.json": None}),
+            sidecar,
+        )
+        self.assertEqual(file_hash({"old_hf_quant_config.json": "b"}), "")
+        # The method's own config files count, by the suffix the loader matches.
+        own = ["quantize_config.json"]
+        a = file_hash({"quantize_config.json": "a"}, method_files=own)
+        b = file_hash({"quantize_config.json": "b"}, method_files=own)
+        self.assertEqual(len({"", a, b}), 3)
+        self.assertEqual(file_hash({"quantize_config.json": "a"}), "")
 
     def test_staged_checkpoint_keeps_the_spec(self):
         base = _make_load_spec()
@@ -288,10 +383,94 @@ class TestLoadSpec(CustomTestCase):
             with get_context().override_server_args(model_path="/m", revision=revision):
                 self.assertEqual(path_checkpoint_id(), expected)
 
+    def test_a_draft_is_another_load_than_its_target(self):
+        # One checkpoint and one config, as for a standalone draft of the
+        # target's own architecture: the role is the only field that differs.
+        target = _make_load_spec()
+        draft = _make_load_spec(_model_config(is_draft_model=True))
+        self.assertEqual(
+            load_spec_mismatches(
+                msgspec.to_builtins(target), msgspec.to_builtins(draft)
+            ),
+            {"role": ("target", "draft")},
+        )
+        for include_rank in (True, False):
+            self.assertNotEqual(
+                target.digest(include_rank=include_rank),
+                draft.digest(include_rank=include_rank),
+            )
+
+    def test_the_resolved_model_class_is_part_of_the_spec(self):
+        def spec(model_impl, is_generation=True):
+            hf_config = LlamaConfig(
+                architectures=["LlamaForCausalLM"],
+                hidden_size=64,
+                intermediate_size=128,
+                num_hidden_layers=1,
+                num_attention_heads=4,
+                num_key_value_heads=2,
+                vocab_size=256,
+            )
+            model_config = _model_config(hf_config=hf_config)
+            model_config.hf_text_config = hf_config
+            model_config.model_impl = model_impl
+            model_config.is_generation = is_generation
+            model_config.is_multimodal = False
+            return _make_load_spec(model_config)
+
+        # One architecture string, two classes with other weight layouts.
+        native, generic = spec("auto"), spec("transformers")
+        self.assertEqual(
+            load_spec_mismatches(
+                msgspec.to_builtins(native), msgspec.to_builtins(generic)
+            ),
+            {"model_class": (native.model_class, generic.model_class)},
+        )
+        self.assertTrue(generic.model_class.endswith(".TransformersForCausalLM"))
+        # Another request that resolves the same class is the same load.
+        self.assertEqual(spec("sglang"), native)
+        # The same request can resolve another class.
+        embedding = spec("transformers", is_generation=False)
+        self.assertTrue(embedding.model_class.endswith(".TransformersEmbeddingModel"))
+
+    def test_an_unknown_role_is_refused(self):
+        fields = msgspec.to_builtins(_make_load_spec())
+        with self.assertRaisesRegex(ValueError, "^Unknown model role 'verifier'$"):
+            LoadSpec(**{**fields, "role": "verifier"})
+        with self.assertRaisesRegex(msgspec.ValidationError, "Invalid enum value"):
+            msgspec.convert({**fields, "role": "verifier"}, LoadSpec)
+
     def test_parallel_config_comes_from_the_runtime_context(self):
         spec = _make_load_spec(tp_size=4, tp_rank=3)
         self.assertEqual((spec.tp_size, spec.tp_rank), (4, 3))
         self.assertEqual((spec.pp_size, spec.pp_rank), (1, 0))
+
+    def test_pp_layer_partition_is_part_of_the_layout(self):
+        def spec(partition, pp_size=2):
+            with mock.patch.dict(os.environ):
+                os.environ.pop("SGLANG_PP_LAYER_PARTITION", None)
+                if partition is not None:
+                    os.environ["SGLANG_PP_LAYER_PARTITION"] = partition
+                return _make_load_spec(pp_size=pp_size)
+
+        even, uneven = spec("2,2"), spec("1,3")
+        self.assertEqual(
+            (even.pp_layer_partition, uneven.pp_layer_partition), ("2,2", "1,3")
+        )
+        for include_rank in (True, False):
+            self.assertNotEqual(
+                even.digest(include_rank=include_rank),
+                uneven.digest(include_rank=include_rank),
+            )
+        # Read as get_pp_indices reads it: the same integers are the same layout,
+        # a single stage ignores the variable, and a malformed list is an error.
+        self.assertEqual(spec("+1, 03"), uneven)
+        self.assertIsNone(spec(None).pp_layer_partition)
+        self.assertIsNone(spec("1,3", pp_size=1).pp_layer_partition)
+        for malformed in ("1 2,3", "1,3,", "4"):
+            with self.subTest(malformed=malformed):
+                with self.assertRaises(ValueError):
+                    spec(malformed)
 
     def test_moe_backends_come_from_the_published_config(self):
         # A dense model's engine never initializes the MoE flags; the daemon does.
@@ -392,7 +571,7 @@ class TestLoadSpecMismatches(CustomTestCase):
 class TestEngineFetchesFromTheDaemon(CustomTestCase):
     """The engine's request and its handling of the reply, over a real socket."""
 
-    def _fetch(self, daemon_config, *, handle_connection=None):
+    def _fetch(self, daemon_config, *, handle_connection=None, model_config=None):
         daemon = WeightCacheDaemon.__new__(WeightCacheDaemon)
         daemon.gpu_id = 0
         daemon.config = daemon_config
@@ -417,7 +596,8 @@ class TestEngineFetchesFromTheDaemon(CustomTestCase):
             try:
                 with _runtime_context():
                     return loader._fetch_from_cache(
-                        _model_config(), SimpleNamespace(device=torch.device("cpu"))
+                        model_config or _model_config(),
+                        SimpleNamespace(device=torch.device("cpu")),
                     )
             finally:
                 thread.join(10)
@@ -455,6 +635,13 @@ class TestEngineFetchesFromTheDaemon(CustomTestCase):
             with self.assertRaisesRegex(RuntimeError, "tp_rank"):
                 self._fetch(wrong_rank, handle_connection=serve_wrong_rank)
         receive.assert_not_called()
+
+    def test_a_daemon_that_loaded_the_target_refuses_a_draft(self):
+        with self.assertRaises(RuntimeError) as ctx:
+            self._fetch(
+                self._daemon_config(), model_config=_model_config(is_draft_model=True)
+            )
+        self.assertIn("{'role': ('target', 'draft')}", str(ctx.exception))
 
 
 class TestQuantConfigHashing(CustomTestCase):
@@ -777,6 +964,293 @@ class TestDaemonModeRefusesDiskLoad(CustomTestCase):
             )
         get_uuid.assert_called_once_with(5)
         self.assertIsNone(result)  # no real daemon at that socket -> absent
+
+
+class TestIpcLoaderRequiresTheDeclaredPostLoadLayout(CustomTestCase):
+    """A weight whose quantization method declares the layout its post-loading
+    gives it (flashinfer_trtllm's packed BF16 experts) must arrive in exactly
+    that layout, with the packing digest the reader computes for it; other
+    weights keep the meta model's shape."""
+
+    class _Method:  # re-lays out "w" after loading, as flashinfer_trtllm does
+        def post_load_weight_shape(self, layer, name):
+            return (2, 4, 3) if name == "w" else None
+
+        def post_load_weight_packing(self, layer, name):
+            return "packing-1" if name == "w" else None
+
+    def _meta_model(self):
+        model = torch.nn.Module()
+        model.moe = torch.nn.Module()
+        model.moe.quant_method = self._Method()
+        model.moe.w = torch.nn.Parameter(
+            torch.empty(2, 3, 4, dtype=torch.bfloat16, device="meta"),
+            requires_grad=False,
+        )
+        model.dense = torch.nn.Linear(4, 2, bias=False, device="meta")
+        model.dense.weight.requires_grad_(False)
+        return model
+
+    def test_the_rule(self):
+        from sglang.srt.weight_cache.ipc_loader import _post_load_layout_ok
+
+        model = self._meta_model()
+        meta = model.moe.w
+        packed = torch.empty(2, 4, 3, dtype=torch.bfloat16)
+        entry = {"packing": "packing-1"}
+        self.assertIs(_post_load_layout_ok(model, "moe.w", packed, meta, entry), True)
+        for wrong in (
+            torch.empty(2, 3, 4, dtype=torch.bfloat16),  # the unpacked layout
+            torch.empty(2, 3, 4, dtype=torch.bfloat16).transpose(1, 2),  # strided
+            packed.float(),
+        ):
+            self.assertIs(
+                _post_load_layout_ok(model, "moe.w", wrong, meta, entry), False
+            )
+        for other in ({"packing": "packing-2"}, {}):  # packed otherwise, or unknown
+            self.assertIs(
+                _post_load_layout_ok(model, "moe.w", packed, meta, other), False
+            )
+        self.assertIsNone(
+            _post_load_layout_ok(model, "dense.weight", packed, meta, entry)
+        )
+        # a declared layout without a digest on either side is not packed alike
+        with mock.patch.object(
+            self._Method, "post_load_weight_packing", lambda self, layer, name: ""
+        ):
+            empty = {"packing": ""}
+            self.assertIs(
+                _post_load_layout_ok(model, "moe.w", packed, meta, empty), False
+            )
+        with mock.patch.object(
+            self._Method, "post_load_weight_packing", lambda self, layer, name: None
+        ):
+            self.assertIs(_post_load_layout_ok(model, "moe.w", packed, meta, {}), False)
+        self.assertIsNone(_post_load_layout_ok(model, "nowhere.w", packed, meta, entry))
+
+    def _bind(self, w, packing="packing-1"):
+        from sglang.srt.weight_cache import ipc_loader
+
+        class Transport:
+            def import_tensor(self, entry):
+                return entry["tensor"]
+
+        loader = ipc_loader.WeightCacheModelLoader.__new__(
+            ipc_loader.WeightCacheModelLoader
+        )
+        loader.load_config = None
+        loader._transport_backend = Transport()
+        dense = torch.ones(2, 4, dtype=torch.bfloat16)
+        entries = {
+            "moe.w": {"tensor": w, "is_param": True, "packing": packing},
+            "dense.weight": {"tensor": dense, "is_param": True},
+        }
+        with mock.patch.object(
+            ipc_loader, "_initialize_model", lambda *args, **kwargs: self._meta_model()
+        ):
+            model = loader._load_zero_copy_mode(
+                SimpleNamespace(dtype=torch.bfloat16), None, entries, None
+            )
+        return model, dense
+
+    def test_the_zero_copy_bind(self):
+        packed = torch.arange(24, dtype=torch.bfloat16).reshape(2, 4, 3)
+        model, dense = self._bind(packed)
+        self.assertEqual(model.moe.w.data_ptr(), packed.data_ptr())
+        self.assertEqual(tuple(model.moe.w.shape), (2, 4, 3))
+        self.assertEqual(model.dense.weight.data_ptr(), dense.data_ptr())
+        for wrong, packing in (
+            (torch.zeros(2, 3, 4, dtype=torch.bfloat16), "packing-1"),
+            (torch.zeros(2, 3, 4, dtype=torch.bfloat16).transpose(1, 2), "packing-1"),
+            (packed, "packing-2"),
+            (packed, None),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "shape/dtype mismatch"):
+                self._bind(wrong, packing)
+
+
+class TestLoadSpecRecordsTheExpertPlacement(CustomTestCase):
+    def test_another_placement_is_another_spec(self):
+        """The EPLB algorithm, redundant experts and --init-expert-location
+        decide it; the daemon and the engine compute it before loading."""
+        from sglang.srt.weight_cache import config
+
+        def placement(physical_to_logical_map):
+            metadata = (
+                None
+                if physical_to_logical_map is None
+                else SimpleNamespace(
+                    physical_to_logical_map=torch.tensor(physical_to_logical_map)
+                )
+            )
+            with mock.patch(
+                "sglang.srt.eplb.expert_location.get_global_expert_location_metadata",
+                lambda: metadata,
+            ):
+                return config._expert_placement()
+
+        self.assertEqual(placement(None), "")
+        self.assertEqual(placement([[0, 1, 2]]), placement([[0, 1, 2]]))
+        self.assertNotEqual(placement([[0, 1, 2]]), placement([[2, 1, 0]]))
+        self.assertNotEqual(placement([[0, 1, 2]]), placement([[0], [1], [2]]))
+
+
+class TestLoadSpecRecordsTheWeightFiles(CustomTestCase):
+    def test_the_files_a_load_format_reads(self):
+        """A daemon reading the .bin files of a directory and an engine that
+        would read its .safetensors files load other weights."""
+        from sglang.srt.runtime_context import get_context
+        from sglang.srt.weight_cache.config import weight_files_of
+
+        published = get_context().override_server_args(model_path="dummy")
+        published.install()
+        self.addCleanup(published.restore)
+        with tempfile.TemporaryDirectory() as folder:
+            for name, data in (
+                ("model.safetensors", b"s" * 8),
+                ("pytorch_model.bin", b"b" * 8),
+            ):
+                with open(os.path.join(folder, name), "wb") as f:
+                    f.write(data)
+            auto = weight_files_of(folder, None, "auto")
+            self.assertEqual(auto, weight_files_of(folder, None, "auto"))
+            self.assertEqual(auto, weight_files_of(folder + "/.", None, "auto"))
+            self.assertNotEqual(auto, weight_files_of(folder, None, "pt"))
+            with open(os.path.join(folder, "model.safetensors"), "ab") as f:
+                f.write(b"more")
+            self.assertNotEqual(auto, weight_files_of(folder, None, "auto"))
+        self.assertEqual(weight_files_of("org/model", None, "auto"), "")
+
+
+class TestDaemonServesOnlyCheckpointLoads(CustomTestCase):
+    def test_formats_of_processed_or_missing_weights_are_refused(self):
+        from sglang.srt.configs.load_config import LoadFormat
+        from sglang.srt.weight_cache.daemon import check_daemon_load_format
+
+        for fmt in ("auto", "SAFETENSORS", LoadFormat.PT):
+            check_daemon_load_format(fmt)
+        for fmt in (
+            LoadFormat.NPCACHE,  # a cache that may be stale
+            SimpleNamespace(value="auto"),  # not a built-in format
+            "presharded",
+            "PRESHARDED",
+            LoadFormat.SHARDED_STATE,
+            LoadFormat.REMOTE,
+            LoadFormat.REMOTE_INSTANCE,
+            LoadFormat.DUMMY,
+            "layered",
+        ):
+            with (
+                self.subTest(fmt=fmt),
+                self.assertRaisesRegex(ValueError, "checkpoint"),
+            ):
+                check_daemon_load_format(fmt)
+
+
+class TestDaemonPlacesExpertsLikeTheEngine(CustomTestCase):
+    def test_the_initial_map_is_set_without_eplb(self):
+        """ModelRunner.maybe_init_expert_location_metadata always sets it: a
+        static --init-expert-location map places the experts without EPLB too."""
+        from sglang.srt.runtime_context import get_context, get_parallel
+        from sglang.srt.weight_cache import daemon
+
+        placed = []
+        with (
+            get_context().override_server_args(model_path="dummy"),  # no EPLB
+            get_parallel().override(moe_ep_rank=0),
+            mock.patch(
+                "sglang.srt.eplb.expert_location."
+                "compute_initial_expert_location_metadata",
+                lambda model_config, moe_ep_rank: (model_config, moe_ep_rank),
+            ),
+            mock.patch(
+                "sglang.srt.eplb.expert_location.set_global_expert_location_metadata",
+                placed.append,
+            ),
+        ):
+            daemon.WeightCacheDaemon._initialize_eplb_expert_location_metadata(
+                None, "config"
+            )
+        self.assertEqual(placed, [("config", 0)])
+
+
+class TestSharedWeightsRefuseInPlaceWriters(CustomTestCase):
+    """While the weight cache is active the weights are the daemon's, shared
+    with every co-attached engine: in-place writers refuse, and EPLB keeps its
+    initial layout instead of moving experts."""
+
+    @staticmethod
+    def _weight_cache(mode="client"):
+        from sglang.srt.runtime_context import get_context
+
+        return get_context().override_server_args(
+            model_path="dummy", weight_cache_mode=mode
+        )
+
+    def test_moving_experts_refuses(self):
+        from sglang.srt.eplb import expert_location_updater as updater
+
+        with (
+            self._weight_cache(),
+            self.assertRaisesRegex(RuntimeError, "moving experts"),
+        ):
+            updater.ExpertLocationUpdater().update({}, None, [], nnodes=1, rank=0)
+
+    def test_the_checker_reset_refuses(self):
+        from sglang.srt.model_executor import weight_checker
+
+        weight = torch.nn.Parameter(torch.ones(2), requires_grad=False)
+        checker = weight_checker.WeightChecker.__new__(weight_checker.WeightChecker)
+        with (
+            mock.patch.object(
+                weight_checker.WeightChecker,
+                "_model_state",
+                lambda self: [("w", weight)],
+            ),
+            self._weight_cache(),
+            self.assertRaisesRegex(RuntimeError, "reset_tensors"),
+        ):
+            checker._reset_tensors()
+        self.assertTrue(torch.equal(weight, torch.ones(2)))
+
+    def test_a_weight_update_session_refuses(self):
+        from sglang.srt.model_executor.model_runner_components import weight_updater
+
+        updater = weight_updater.WeightUpdater.__new__(weight_updater.WeightUpdater)
+        with (
+            self._weight_cache(),
+            self.assertRaisesRegex(RuntimeError, "begin_weight_update"),
+        ):
+            updater.begin_weight_update()
+
+    def test_eplb_keeps_the_initial_layout(self):
+        from sglang.srt.eplb import eplb_manager
+        from sglang.srt.runtime_context import get_exec
+
+        reasons = {}
+        for mode in ("off", "client"):
+            with (
+                self._weight_cache(mode),
+                get_exec().moe.override(
+                    eplb_rebalance_num_iterations=10,
+                    expert_distribution_recorder_buffer_size=5,
+                ),
+                mock.patch.object(
+                    eplb_manager,
+                    "get_global_expert_distribution_recorder",
+                    lambda: mock.Mock(recording=True),
+                ),
+            ):
+                manager = eplb_manager.EPLBManager(
+                    model_config=None,
+                    get_model=lambda: None,
+                    get_expert_location_updater=lambda: None,
+                    get_expert_backup_client=lambda: None,
+                    get_weight_updater=lambda: None,
+                )
+            reasons[mode] = manager._rebalance_disabled_reason
+        self.assertIsNone(reasons["off"])
+        self.assertIn("weight cache", reasons["client"])
 
 
 if __name__ == "__main__":

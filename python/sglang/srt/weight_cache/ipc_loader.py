@@ -31,6 +31,7 @@ from .protocol import (
     check_ipc_quant_support,
     get_socket_path,
     load_spec_mismatches,
+    post_load_packing,
     recv_msg,
     resolve_cache_quantization,
     send_msg,
@@ -44,6 +45,42 @@ from .transport import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _post_load_layout_ok(
+    model: nn.Module,
+    name: str,
+    imported: torch.Tensor,
+    ref: torch.Tensor,
+    entry: dict,
+) -> Optional[bool]:
+    """Whether ``imported`` has the layout process_weights_after_loading gives
+    ``name`` on the owner, when the owning module's quantization method declares
+    one (it re-lays that weight out in place); None when it declares none.
+
+    A declared layout is required, not only allowed: the weight must arrive in
+    that shape, contiguous, with the meta model's dtype and element count, and
+    with the packing digest this engine computes for it (post_load_packing)."""
+    module_name, _, param_name = name.rpartition(".")
+    try:
+        module = model.get_submodule(module_name)
+    except AttributeError:
+        return None
+    shape_after = getattr(
+        getattr(module, "quant_method", None), "post_load_weight_shape", None
+    )
+    declared = None if shape_after is None else shape_after(module, param_name)
+    if declared is None:
+        return None
+    return (
+        imported.dtype == ref.dtype
+        and imported.numel() == ref.numel()
+        and imported.is_contiguous()
+        and tuple(imported.shape) == tuple(declared)
+        and bool(packing := post_load_packing(model, name))
+        and entry.get("packing") == packing
+    )
+
 
 # How often the client polls the serving daemon's PID for liveness.
 _DAEMON_LIVENESS_POLL_INTERVAL = 5.0
@@ -424,9 +461,15 @@ class WeightCacheModelLoader(BaseModelLoader):
                     ref_param = existing_params[name]
                 else:
                     ref_param = existing_buffers[name]
-                if (
-                    imported_tensor.shape != ref_param.shape
-                    or imported_tensor.dtype != ref_param.dtype
+                layout_ok = _post_load_layout_ok(
+                    model, name, imported_tensor, ref_param, entry
+                )
+                if layout_ok is False or (
+                    layout_ok is None
+                    and (
+                        imported_tensor.shape != ref_param.shape
+                        or imported_tensor.dtype != ref_param.dtype
+                    )
                 ):
                     mismatched.append(
                         f"  {name}: IPC={imported_tensor.shape}/{imported_tensor.dtype} "

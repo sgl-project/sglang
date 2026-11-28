@@ -25,13 +25,25 @@ class LoadSpec(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_fields=
     # A content digest or pinned commit; the cache daemon passes path[@revision].
     checkpoint_id: str
     model_arch: str
+    # The class the model is built from ("module.QualName"): one model_arch can
+    # resolve to several, for example with --model-impl transformers.
+    model_class: str
     hf_config_hash: str  # effective HF config after model overrides, without paths
     dtype: str
+    # "draft" for a speculative-decoding draft model. It can have its target's
+    # checkpoint and config and still load other weights, for example from
+    # another weight file format of the same checkpoint.
+    role: Literal["target", "draft"]
     draft_model_idx: Optional[int]  # layer selected from a multi-layer draft checkpoint
 
     # Quantization config. Equal on every rank.
     quant_method: str  # "" for unquantized
     quant_config_hash: str
+    # The quantization config files in a local checkpoint directory, such as
+    # ModelOpt's hf_quant_config.json with its per-layer recipe; "" if there is none.
+    quant_files_hash: str
+    # The weight files the load reads from a local checkpoint directory (a digest).
+    weight_files: str
 
     # Parallel config: the layout. Equal on every rank.
     tp_size: int
@@ -44,6 +56,9 @@ class LoadSpec(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_fields=
     moe_cp_size: int
     moe_dense_tp_size: Optional[int]
     enable_dp_lm_head: bool
+    # SGLANG_PP_LAYER_PARTITION as get_pp_indices reads it: the layer count of each
+    # pipeline stage, e.g. "1,3". None if it is unset or there is a single stage.
+    pp_layer_partition: Optional[str]
 
     # Parallel config: this rank's shard. The only fields that differ across ranks.
     tp_rank: int
@@ -55,6 +70,8 @@ class LoadSpec(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_fields=
     ep_num_redundant_experts: int
     enable_eplb: bool
     init_expert_location: Optional[str]
+    # The initial physical expert placement the above produced (a digest).
+    expert_placement: str
 
     # Kernel config: backends and features that post-process the weights differently.
     moe_a2a_backend: str
@@ -72,6 +89,9 @@ class LoadSpec(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_fields=
     def __post_init__(self):
         if not self.checkpoint_id:
             raise ValueError("A load spec requires a checkpoint ID")
+        # Direct construction and structs.replace skip msgspec's Literal check.
+        if self.role not in ("target", "draft"):
+            raise ValueError(f"Unknown model role {self.role!r}")
 
     def digest(self, *, include_rank: bool = True) -> str:
         """Identify this rank's shard, or without the rank what all ranks share."""

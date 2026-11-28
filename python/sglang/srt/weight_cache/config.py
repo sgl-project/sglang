@@ -5,15 +5,19 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from typing import TYPE_CHECKING, Optional
 
+from sglang.srt.distributed.utils import get_pp_layer_partition
 from sglang.srt.layers import dp_attention
 from sglang.srt.layers.moe.moe_runner.flashinfer_cutedsl import use_cutedsl_moe_swap_ab
 from sglang.srt.layers.moe.utils import MoeA2ABackend, resolve_moe_runner_backend
+from sglang.srt.layers.quantization import get_quantization_config
 from sglang.srt.layers.quantization.fp4_utils import get_fp4_gemm_runner_backend
 from sglang.srt.layers.quantization.fp8_utils import get_fp8_gemm_runner_backend
 from sglang.srt.layers.quantization.unquant import get_bf16_gemm_backend
 from sglang.srt.model_loader.loader import PreshardedModelLoader
+from sglang.srt.model_loader.utils import get_model_architecture
 from sglang.srt.runtime_context import get_exec, get_model, get_parallel
 
 from .protocol import compute_env_stamp, hash_quant_config, resolve_cache_quantization
@@ -46,7 +50,106 @@ def path_checkpoint_id() -> str:
     ModelConfig may swap in a base model (Kev adapters), so read the request.
     """
     path, revision = get_model().model_path, get_model().revision
+    if os.path.isdir(path):
+        path = os.path.realpath(path)  # one directory, however it is named
     return f"{path}@{revision}" if revision else path
+
+
+def weight_files_of(path: str, revision, load_format: str) -> str:
+    """A digest of the weight files ``load_format`` reads from the local
+    checkpoint directory ``path`` (names, sizes, modification times), as the
+    loader's own selection picks them; empty for a path that is not a local
+    directory."""
+    if not os.path.isdir(path):
+        return ""
+    from sglang.srt.configs.load_config import LoadConfig, LoadFormat
+    from sglang.srt.model_loader.loader import DefaultModelLoader
+
+    loader = DefaultModelLoader(LoadConfig(load_format=LoadFormat(load_format)))
+    try:
+        _, files, _ = loader._prepare_weights(path, revision, fall_back_to_pt=True)
+    except RuntimeError:  # no weight file of this format here: the load fails
+        files = []
+    digest = hashlib.sha256(load_format.encode())
+    for name in sorted(os.path.relpath(f, path) for f in files):
+        stat = os.stat(os.path.join(path, name))
+        digest.update(f"\n{name}:{stat.st_size}:{stat.st_mtime_ns}".encode())
+    return digest.hexdigest()
+
+
+def _weight_files(model_config: ModelConfig) -> str:
+    """weight_files_of the checkpoint the loader reads (model_config's) with
+    this process's --load-format. An engine loading over the weight cache
+    stands for the disk load it replaces."""
+    load_format = get_model().load_format
+    load_format = str(getattr(load_format, "value", load_format)).lower()
+    if load_format == "ipc_cache":
+        load_format = "auto"
+    revision = getattr(model_config, "revision", None)
+    return weight_files_of(model_config.model_path, revision, load_format)
+
+
+def _quant_files_hash(model_config: ModelConfig, quant_method: str) -> str:
+    """Hash the quantization config files next to a local checkpoint.
+
+    A ModelOpt checkpoint keeps its per-layer recipe in hf_quant_config.json, which
+    hf_config.quantization_config does not hold. The names are the ones the loader
+    looks for (ModelConfig and get_quant_config): that file, and files ending in one
+    of the method's own config filenames. A file the loader then does not read still
+    counts, which can refuse a pair and never matches one. A checkpoint that is not
+    a local directory has none here.
+    """
+    folder = model_config.model_path
+    if not os.path.isdir(folder):
+        return ""
+    suffixes = ()
+    if quant_method:
+        try:
+            suffixes = tuple(
+                get_quantization_config(quant_method).get_config_filenames()
+            )
+        except ValueError:  # not a registered method: the loader refuses it
+            pass
+    digests = {}
+    for name in sorted(os.listdir(folder)):
+        path = os.path.join(folder, name)
+        if not name.endswith(".json") or not os.path.isfile(path):
+            continue
+        if name == "hf_quant_config.json" or (suffixes and name.endswith(suffixes)):
+            with open(path, "rb") as f:
+                digests[name] = hashlib.sha256(f.read()).hexdigest()
+    if not digests:
+        return ""
+    return hashlib.sha256(json.dumps(digests, sort_keys=True).encode()).hexdigest()
+
+
+def _model_class(model_config: ModelConfig) -> str:
+    """The class get_model_architecture builds the model from.
+
+    It can import a model's remote code; the loader does the same when it builds
+    the model.
+    """
+    if not getattr(model_config.hf_config, "architectures", None):
+        return ""
+    model_cls, _ = get_model_architecture(model_config)
+    return f"{model_cls.__module__}.{model_cls.__qualname__}"
+
+
+def _expert_placement() -> str:
+    """A digest of this rank's initial physical expert placement, empty without
+    one. The daemon and the engine compute it before loading (the EPLB
+    algorithm, redundant experts and --init-expert-location all shape it)."""
+    import torch
+
+    from sglang.srt.eplb.expert_location import get_global_expert_location_metadata
+
+    metadata = get_global_expert_location_metadata()
+    if metadata is None:
+        return ""
+    placement = metadata.physical_to_logical_map.to(device="cpu", dtype=torch.int64)
+    digest = hashlib.sha256(repr(tuple(placement.shape)).encode())
+    digest.update(placement.contiguous().numpy().tobytes())
+    return digest.hexdigest()
 
 
 def build_load_spec(
@@ -66,6 +169,7 @@ def build_load_spec(
     architectures = model_config.hf_config.architectures
     parallel = get_parallel()
     execution = get_exec()
+    pp_partition = get_pp_layer_partition(parallel.pp_size)
     # From the published config: a dense model's process never sets the MoE flags.
     moe_runner = resolve_moe_runner_backend(execution.moe.moe_runner_backend)
     a2a_backend = MoeA2ABackend(execution.moe.moe_a2a_backend)
@@ -79,12 +183,16 @@ def build_load_spec(
         # Model config.
         checkpoint_id=checkpoint_id,
         model_arch=architectures[0] if architectures else "",
+        model_class=_model_class(model_config),
         hf_config_hash=_hf_config_hash(model_config.hf_config),
         dtype=str(model_config.dtype),
+        role="draft" if model_config.is_draft_model else "target",
         draft_model_idx=draft_model_idx,
         # Quantization config.
         quant_method=quant_method,
         quant_config_hash=hash_quant_config(quant_config),
+        quant_files_hash=_quant_files_hash(model_config, quant_method),
+        weight_files=_weight_files(model_config),
         # Parallel config: the layout.
         tp_size=parallel.tp_size,
         pp_size=parallel.pp_size,
@@ -97,6 +205,9 @@ def build_load_spec(
         moe_cp_size=dp_attention.get_moe_cp_size(),
         moe_dense_tp_size=parallel.moe_dense_tp_size,
         enable_dp_lm_head=parallel.enable_dp_lm_head,
+        pp_layer_partition=(
+            None if pp_partition is None else ",".join(map(str, pp_partition))
+        ),
         # Parallel config: this rank's shard.
         tp_rank=parallel.tp_rank,
         pp_rank=parallel.pp_rank,
@@ -108,6 +219,7 @@ def build_load_spec(
         init_expert_location=PreshardedModelLoader._normalize_init_expert_location(
             execution.moe.init_expert_location
         ),
+        expert_placement=_expert_placement(),
         # Kernel config.
         moe_a2a_backend=execution.moe.moe_a2a_backend,
         moe_runner_backend=moe_runner.value,
