@@ -357,18 +357,18 @@ class TestSlotLifecycle(_PoolTestCase):
         self.assertEqual(pool.table.values[pool.table.WATERMARK, 3].item(), 0)
 
 
-VOCAB_SIZE = 16
+BIAS_VOCAB_SIZE = 16
 
 
 def _applied_bias(rows: SamplingRows) -> torch.Tensor:
     """The gathered logit_bias added to zero logits, one row per batch row."""
-    logits = torch.zeros(len(rows.top_ks), VOCAB_SIZE)
+    logits = torch.zeros(len(rows.top_ks), BIAS_VOCAB_SIZE)
     apply_logit_bias(logits, SimpleNamespace(logit_bias=rows.logit_bias))
     return logits
 
 
 def _dense(*row_biases) -> torch.Tensor:
-    expected = torch.zeros(len(row_biases), VOCAB_SIZE)
+    expected = torch.zeros(len(row_biases), BIAS_VOCAB_SIZE)
     for row, bias in enumerate(row_biases):
         for token_id, value in bias.items():
             expected[row, int(token_id)] = value
@@ -406,7 +406,9 @@ class TestLogitBias(_PoolTestCase):
         rows = _gather(pool, [1])
 
         self.assertEqual(rows.logit_bias.rows.numel(), 0)
-        self.assertTrue(torch.equal(_applied_bias(rows), torch.zeros(1, VOCAB_SIZE)))
+        self.assertTrue(
+            torch.equal(_applied_bias(rows), torch.zeros(1, BIAS_VOCAB_SIZE))
+        )
 
     def test_reused_slot_applies_the_new_entries(self):
         """A slot rewritten by a request with a different logit_bias reads only
@@ -440,9 +442,9 @@ class TestLogitBias(_PoolTestCase):
             ]
             for slot in admitted.tolist():
                 num_entries = int(
-                    torch.randint(0, VOCAB_SIZE, (1,), generator=generator)
+                    torch.randint(0, BIAS_VOCAB_SIZE, (1,), generator=generator)
                 )
-                token_ids = torch.randperm(VOCAB_SIZE, generator=generator)[
+                token_ids = torch.randperm(BIAS_VOCAB_SIZE, generator=generator)[
                     :num_entries
                 ]
                 values = torch.randn(num_entries, generator=generator)
@@ -457,7 +459,7 @@ class TestLogitBias(_PoolTestCase):
         # Compaction drops rewritten runs, so the buffer stays within twice the
         # largest live total.
         self.assertLessEqual(
-            pool.logit_bias_store.entries.shape[1], 2 * VOCAB_SIZE * NUM_ROWS
+            pool.logit_bias_store.entries.shape[1], 2 * BIAS_VOCAB_SIZE * NUM_ROWS
         )
 
 
