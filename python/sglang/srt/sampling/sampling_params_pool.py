@@ -139,9 +139,11 @@ class SamplingParamsTable:
 
 
 class SamplingParamsPool:
-    def __init__(self, num_rows: int, device):
+    def __init__(self, num_rows: int, vocab_size: int, device):
         self.table = SamplingParamsTable(num_rows, device)
         self.logit_bias_store = LogitBiasStore(num_rows, device)
+        # The pool the table's penalty indices point into.
+        self.penalty_status_pool = PenaltyStatusPool(vocab_size, device)
         self.top_ks_host = np.full(num_rows, TOP_K_ALL, dtype=np.int64)
         self.uses_top_p_host = np.zeros(num_rows, dtype=bool)
         self.uses_min_p_host = np.zeros(num_rows, dtype=bool)
@@ -205,8 +207,6 @@ class SamplingParamsPool:
         self,
         req_pool_indices: torch.Tensor,
         req_pool_indices_cpu: torch.Tensor,
-        # The pool the penalty indices point into; None where no request takes one.
-        penalty_status_pool: Optional[PenaltyStatusPool],
     ) -> SamplingRows:
         slots = req_pool_indices_cpu.numpy()
         if slots.size == 0:
@@ -237,7 +237,7 @@ class SamplingParamsPool:
             ),
             sampling_seed=seeds,
             step_penalties=StepPenalties.build(
-                penalty_status_pool,
+                self.penalty_status_pool,
                 values[self.table.PENALTY_INDEX],
                 self.penalty_indices_host[slots],
             ),
