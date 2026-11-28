@@ -289,7 +289,7 @@ class TestDraftParamsBySlot(CustomTestCase):
         its own params, and the greedy switch overrides every row."""
         device = "cuda" if torch.cuda.is_available() else "cpu"
         with patch.object(sp_pool, "num_watermark_fields", return_value=0):
-            pool = SamplingParamsPool(num_rows=4, device=device)
+            pool = SamplingParamsPool(num_rows=4, vocab_size=1, device=device)
         table = pool.table
         _admit(pool, 1, temperature=0.7, top_k=50)
         _admit(pool, 2, temperature=0.5, top_k=1)
