@@ -157,17 +157,23 @@ def _decode_cuda_graph_max_bs() -> Optional[int]:
 
 
 def _cap_to_decode_graph_range(
-    max_num_reqs: int, *, is_generation: bool = True, gpu_mem_mib: Optional[int] = None
+    max_num_reqs: int,
+    *,
+    is_generation: bool = True,
+    gpu_mem_mib: Optional[int] = None,
+    device: str = "cuda",
 ) -> int:
-    """Default the running-request limit to the decode CUDA graph range, on the
-    20 to 35 GiB GPU tier only (sgl-project/sglang#53431).
+    """Default the running-request limit to the decode CUDA graph range, on CUDA
+    GPUs in the 20 to 35 GiB tier alone (sgl-project/sglang#53431).
 
     Larger decode batches run eagerly; when launch-bound, the slower steps keep the
-    batch above the graph range. Other tiers, CPU workers and models that never
-    replay a decode graph keep the KV-derived limit.
+    batch above the graph range. Other tiers, other devices (get_device_memory_capacity
+    reports host RAM for "cpu" and its own memory for npu, xpu and the rest) and
+    models that never replay a decode graph keep the KV-derived limit.
     """
     if (
-        not is_generation
+        device != "cuda"
+        or not is_generation
         or gpu_mem_mib is None
         or not GPU_TIER_20_35_GIB_MIN_MIB <= gpu_mem_mib < GPU_TIER_20_35_GIB_MAX_MIB
     ):
@@ -3579,6 +3585,7 @@ class KVCacheConfigurator:
                 max_num_reqs,
                 is_generation=self.model_config.is_generation,
                 gpu_mem_mib=get_device_memory_capacity(self.device),
+                device=self.device,
             )
 
         capped_by_mamba = False

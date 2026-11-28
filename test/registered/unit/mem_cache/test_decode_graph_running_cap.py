@@ -29,6 +29,7 @@ def _cap(
     pp=1,
     alignment=1,
     is_generation=True,
+    device="cuda",
 ):
     decode = SimpleNamespace(max_bs=max_bs, bs=bs, backend=backend)
     exec_cfg = SimpleNamespace(
@@ -53,7 +54,7 @@ def _cap(
         )
         gpu_mem = None if gpu_gib is None else int(gpu_gib * GIB)
         return kvc._cap_to_decode_graph_range(
-            n, is_generation=is_generation, gpu_mem_mib=gpu_mem
+            n, is_generation=is_generation, gpu_mem_mib=gpu_mem, device=device
         )
 
 
@@ -91,8 +92,16 @@ class TestOnlyThe20To35GiBTierIsCapped(CustomTestCase):
                 self.assertEqual(_cap(4096, max_bs=256, gpu_gib=gib), 4096)
 
     def test_unknown_device_memory_keeps_the_kv_derived_limit(self):
-        # CPU workers report no GPU memory.
         self.assertEqual(_cap(4096, max_bs=128, gpu_gib=None), 4096)
+
+    def test_other_devices_keep_the_kv_derived_limit(self):
+        # get_device_memory_capacity reports host RAM for "cpu" (an Intel AMX server
+        # can sit in the 20 to 35 GiB range) and each backend's own memory otherwise.
+        for device in ("cpu", "npu", "xpu", "hpu", "mps", "musa", "mlu"):
+            with self.subTest(device=device):
+                self.assertEqual(
+                    _cap(4096, max_bs=128, gpu_gib=24, device=device), 4096
+                )
 
 
 class TestCapMatchesWhatTheRunnerReplays(CustomTestCase):
