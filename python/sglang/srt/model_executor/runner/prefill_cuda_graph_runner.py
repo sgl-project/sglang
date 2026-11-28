@@ -1057,8 +1057,11 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                 # DeepStack replay slot: bound by name like the other optional
                 # transformer inputs above, but sourced from the runner's
                 # capture buffer rather than the forward batch.
-                if self.buffer_registry.has_slot("input_deepstack_embeds"):
-                    kwargs["input_deepstack_embeds"] = self.buffer_registry.get_slot(
+                buffer_registry = getattr(self, "buffer_registry", None)
+                if buffer_registry is not None and buffer_registry.has_slot(
+                    "input_deepstack_embeds"
+                ):
+                    kwargs["input_deepstack_embeds"] = buffer_registry.get_slot(
                         "input_deepstack_embeds"
                     ).slice_for(1, num_tokens)
                 if pp_proxy_tensors is not None:
