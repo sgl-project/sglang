@@ -1080,6 +1080,27 @@ class TestBenchmarkDatasetsAPI(CustomTestCase):
         self.assertIn("Average system prompt length: 8.0 tokens", printed)
         self.assertIn("Average question length: 4.0 tokens", printed)
 
+    def test_gsp_prefix_only_token_ids_share_the_group_prompt(self):
+        """With question_len=0 and token IDs, each row must reference its group's
+        prompt list rather than hold a copy of it (one copy per request)."""
+        rows = sample_generated_shared_prefix_requests(
+            num_groups=2,
+            prompts_per_group=4,
+            system_prompt_len=8,
+            question_len=0,
+            output_len=2,
+            range_ratio=1.0,
+            tokenizer=self.tokenizer,
+            seed=42,
+            input_ids=True,
+            ordered=True,
+        )
+        self.assertEqual(len(rows), 8)
+        for group in (rows[:4], rows[4:]):
+            self.assertTrue(all(row.prompt == group[0].prompt for row in group))
+            self.assertEqual(len({id(row.prompt) for row in group}), 1)
+            self.assertEqual(group[0].prompt_len, 8)
+
     def test_gsp_token_ids_reject_multiple_turns(self):
         parser = argparse.ArgumentParser()
         with (
