@@ -415,15 +415,13 @@ def test_deep_gemm_fp8_fp4_paged_mqa_logits_reads_strided_view():
     _assert_outside_untouched(entries, offset, FP4_PAGE_BYTES)
 
 
-def test_cutedsl_paged_mqa_logits_reads_strided_view():
-    deep_gemm = _deep_gemm_or_skip(10)
+def test_flashinfer_paged_mqa_logits_reads_strided_view():
+    import flashinfer
+
     from sglang.srt.utils import is_sm100_supported
 
     if not is_sm100_supported():
-        pytest.skip("CuTe DSL paged MQA logits needs SM100")
-    from sglang.kernels.ops.attention.dsa.cutedsl_paged_mqa_logits import (
-        CuteDSLPagedMQALogitsRunner,
-    )
+        pytest.skip("FlashInfer paged MQA logits needs SM100")
 
     num_pages, batch, heads = 8, 2, 64
     keys = torch.randn(num_pages * PAGE_SIZE, HEAD_DIM, device="cuda")
@@ -438,19 +436,20 @@ def test_cutedsl_paged_mqa_logits_reads_strided_view():
     table, lens, max_len, visible = _paged_logits_case(num_pages, batch, 17)
     q = torch.randn(batch, 1, heads, HEAD_DIM, device="cuda").to(torch.float8_e4m3fn)
     weights = torch.randn(batch, heads, device="cuda")
-    num_sms = torch.cuda.get_device_properties(0).multi_processor_count
-    schedule = deep_gemm.get_paged_mqa_logits_metadata(lens, PAGE_SIZE, num_sms)
+    schedule = flashinfer.compute_paged_mqa_logits_schedule(
+        lens.view(-1), next_n=1, variant="fp8"
+    )
 
     logits = []
     for buf in (packed, strided):
-        out = CuteDSLPagedMQALogitsRunner.forward(
+        out = flashinfer.fp8_paged_mqa_logits(
             q,
             buf.view(num_pages, PAGE_SIZE, 1, HEAD_DIM + 4),
             weights,
-            lens.view(-1),
             table,
-            schedule,
+            lens.view(-1),
             max_len,
+            schedule_meta=schedule,
         )
         logits.append(torch.where(visible, out, 0))
     torch.cuda.synchronize()

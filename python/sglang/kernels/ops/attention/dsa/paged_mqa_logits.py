@@ -186,59 +186,50 @@ def aiter_paged_mqa_logits_verify(
     return logits
 
 
-def cutedsl_paged_mqa_logits(
+def flashinfer_paged_mqa_logits(
     q_fp8: torch.Tensor,
     kv_cache_fp8: torch.Tensor,
     weights: torch.Tensor,
     ctx_lens_1d: torch.Tensor,
     block_tables: torch.Tensor,
-    schedule_metadata: torch.Tensor | None,
     max_seq_len: int,
     *,
     q_offset: int,
     B: int,
     next_n: int,
     is_target_verify: bool,
-    dsl_expand_factor: int,
-    dsl_atom: int,
-    blocksize: int,
-    sm_count: int,
-    get_paged_mqa_logits_metadata_fn: Callable[..., torch.Tensor],
+    schedule_meta: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    from sglang.kernels.ops.attention.dsa.cutedsl_paged_mqa_logits import (
-        CuteDSLPagedMQALogitsRunner,
-    )
+    import flashinfer
 
-    dsl_atom_split = dsl_expand_factor > 1 and next_n == dsl_expand_factor * dsl_atom
-    if is_target_verify and dsl_atom_split:
-        exp_B = B * dsl_expand_factor
-        q_dsl = q_fp8[:q_offset].view(exp_B, dsl_atom, q_fp8.shape[1], q_fp8.shape[2])
-        ctx_lens_1d = ctx_lens_1d.repeat_interleave(dsl_expand_factor)
-        block_tables_dsl = block_tables[::next_n].repeat_interleave(
-            dsl_expand_factor, dim=0
+    num_heads, head_dim = q_fp8.shape[1], q_fp8.shape[2]
+    if is_target_verify and next_n >= 2:
+        atom = next(
+            a for a in (next_n, 4, 3, 2, 1) if next_n % a == 0 and a * num_heads <= 256
         )
-        schedule_metadata = get_paged_mqa_logits_metadata_fn(
-            ctx_lens_1d.unsqueeze(-1), blocksize, sm_count
-        )
-    elif is_target_verify and next_n >= 2:
-        # Native single-launch: one task per batch entry (the kernel iterates
-        # next_n internally), so the schedule must be built from B-length
-        # context lens, not the caller's [B, next_n] or per-token layout.
-        q_dsl = q_fp8[:q_offset].view(B, next_n, q_fp8.shape[1], q_fp8.shape[2])
-        block_tables_dsl = block_tables[::next_n]
-        schedule_metadata = get_paged_mqa_logits_metadata_fn(
-            ctx_lens_1d.unsqueeze(-1), blocksize, sm_count
-        )
+        expand = next_n // atom
+        q_4d = q_fp8[:q_offset].view(B * expand, atom, num_heads, head_dim)
+        block_tables_2d = block_tables[::next_n]
+        if expand > 1:
+            ctx_lens_1d = ctx_lens_1d.repeat_interleave(expand)
+            block_tables_2d = block_tables_2d.repeat_interleave(expand, dim=0)
     else:
-        q_dsl = q_fp8[:q_offset].unsqueeze(1)
-        block_tables_dsl = block_tables[:B]
+        q_4d = q_fp8[:q_offset].unsqueeze(1)
+        block_tables_2d = block_tables[:B]
 
-    return CuteDSLPagedMQALogitsRunner.forward(
-        q_dsl,
+    if schedule_meta is None:
+        schedule_meta = flashinfer.compute_paged_mqa_logits_schedule(
+            ctx_lens_1d,
+            next_n=q_4d.shape[1],
+            variant="fp8",
+        )
+
+    return flashinfer.fp8_paged_mqa_logits(
+        q_4d,
         kv_cache_fp8.view(torch.uint8),
         weights[:q_offset],
+        block_tables_2d,
         ctx_lens_1d,
-        block_tables_dsl,
-        schedule_metadata,
         max_seq_len,
+        schedule_meta=schedule_meta,
     )

@@ -126,20 +126,15 @@ _is_xpu = is_xpu()
 if not _is_npu:
     from sglang.kernels.ops.attention.dsa import (
         aiter_paged_mqa_logits,
-        cutedsl_paged_mqa_logits,
         deepgemm_paged_mqa_logits_native,
         deepgemm_paged_mqa_logits_split,
+        flashinfer_paged_mqa_logits,
     )
 else:
     aiter_paged_mqa_logits = None
-    cutedsl_paged_mqa_logits = None
     deepgemm_paged_mqa_logits_native = None
     deepgemm_paged_mqa_logits_split = None
-
-if _is_cuda:
-    from sglang.kernels.ops.attention.dsa import pick_dsl_expand
-else:
-    pick_dsl_expand = None
+    flashinfer_paged_mqa_logits = None
 
 _use_aiter = envs.SGLANG_USE_AITER.get() and _is_hip
 _is_fp8_fnuz = is_fp8_fnuz()
@@ -1498,29 +1493,14 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             or forward_batch.forward_mode.is_decode_or_idle()
             or forward_batch.forward_mode.is_target_verify()
         ), "DSA DCP runs the paged top-k in decode and target verify only"
-        use_cute_dsl = (
-            self.paged_mqa_logits_backend.is_cutedsl()
+        use_flashinfer = (
+            self.paged_mqa_logits_backend.is_flashinfer()
             and not forward_batch.forward_mode.is_draft_extend_v2()
             and dcp_size == 1
         )
-        dsl_expand_factor, dsl_atom = 1, 1
-        if (
-            use_cute_dsl
-            and forward_batch.forward_mode.is_target_verify()
-            and next_n >= 2
-        ):
-            assert pick_dsl_expand is not None, "CuTe DSL paged MQA is CUDA-only."
-            dsl_expand_factor, dsl_atom = pick_dsl_expand(
-                next_n,
-                batch_size=B,
-                max_ctx=max_seq_len,
-                num_sms=self.sm_count,
-                kernel_atoms=(1, 2, 3, 4),
-                num_heads=self.n_heads,
-            )
         ctx_2d = getattr(metadata, "paged_mqa_ctx_lens_2d", None)
         use_dg_native = (
-            not use_cute_dsl
+            not use_flashinfer
             and _is_cuda
             and forward_batch.forward_mode.is_target_verify()
             and next_n >= 2
@@ -1542,7 +1522,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 seqlens_32_2d = seqlens_32.reshape(-1).contiguous().view(-1, 1)
         else:
             seqlens_32_2d = seqlens_32.contiguous().view(-1, 1)
-        if _is_cuda:
+        if _is_cuda and not use_flashinfer:
             if schedule_metadata is None:
                 schedule_metadata = resolve_paged_mqa_logits_metadata_fn()(
                     seqlens_32_2d, blocksize, self.sm_count
@@ -1672,24 +1652,18 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 max_seq_len,
                 clean_logits=False,
             )
-        elif use_cute_dsl:
-            logits = cutedsl_paged_mqa_logits(
+        elif use_flashinfer:
+            logits = flashinfer_paged_mqa_logits(
                 q_fp8,
                 kv_cache_fp8,
                 weights,
                 metadata.get_seqlens_int32(),
                 block_tables,
-                schedule_metadata,
                 max_seq_len,
                 q_offset=q_offset,
                 B=B,
                 next_n=next_n,
                 is_target_verify=forward_batch.forward_mode.is_target_verify(),
-                dsl_expand_factor=dsl_expand_factor,
-                dsl_atom=dsl_atom,
-                blocksize=blocksize,
-                sm_count=self.sm_count,
-                get_paged_mqa_logits_metadata_fn=resolve_paged_mqa_logits_metadata_fn(),
             )
         elif use_dg_native:
             logits = deepgemm_paged_mqa_logits_native(
