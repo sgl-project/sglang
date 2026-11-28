@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import functools
 import logging
 from dataclasses import dataclass
 from typing import (
@@ -156,6 +157,17 @@ if TYPE_CHECKING:
     from sglang.srt.layers.radix_attention import RadixAttention
     from sglang.srt.model_executor.model_runner import ModelRunner
     from sglang.srt.speculative.spec_info import SpecInput
+
+
+@functools.cache
+def _log_spec_drop_wide_page_table() -> None:
+    from sglang.srt.utils.log_utils import log_info_on_rank0
+
+    log_info_on_rank0(
+        logger,
+        "SGLANG_OPT_DSA_SPEC_DROP_WIDE_PAGE_TABLE: decode / verify / draft-extend graphs "
+        "under speculative decoding keep only the compact page table (no page_size=1 table)",
+    )
 
 
 def prepare_kv_for_attention(
@@ -2086,6 +2098,44 @@ class DeepseekSparseAttnBackend(
             token_to_batch_idx = split_per_token(token_to_batch_idx)
         return (ks, ke), token_to_batch_idx
 
+    def _decide_drop_wide_page_table(self) -> bool:
+        """Whether the CUDA graphs skip the wide [max_num_tokens, req_to_token_row_width]
+        page_size=1 page table. It is dead weight only when every graph top-k routes to
+        the fused v2 kernel: attention reads topk_indices and the indexer reads the
+        compact real_page_table. This MUST match the condition under which
+        `DSATopKBackend.topk_transform` dispatches PAGED decode / verify / draft-extend
+        to `_topk_transform_v2_paged`; otherwise the legacy transform would read a
+        dropped (None) table. Excluded: HIP (its indexer reads page_table_1), hisparse
+        (page_size=1 loc translation) and kpool > 1 (its PAGED mapping reads
+        page_table_1). Spec decoding drops it only under
+        SGLANG_OPT_DSA_SPEC_DROP_WIDE_PAGE_TABLE, which refuses any other config."""
+        conditions = (
+            ("CUDA, not HIP", lambda: is_cuda() and not _is_hip),
+            ("page size > 1", lambda: self.physical_page_size > 1),
+            ("no hisparse", lambda: self.hisparse_coordinator is None),
+            ("index kpool <= 1", lambda: self.dsa_index_kpool <= 1),
+            ("fused top-k", lambda: self.use_fused_topk),
+            ("top-k v2", lambda: self.dsa_topk_backend.should_use_topk_v2()),
+            (
+                "0 < index_topk <= 2048",
+                lambda: (
+                    self.dsa_index_topk is not None and 0 < self.dsa_index_topk <= 2048
+                ),
+            ),
+        )
+        if not self.speculative_num_draft_tokens:
+            return all(ok() for _, ok in conditions)
+        if not envs.SGLANG_OPT_DSA_SPEC_DROP_WIDE_PAGE_TABLE.get():
+            return False
+        failed = [name for name, ok in conditions if not ok()]
+        if failed:
+            raise ValueError(
+                "SGLANG_OPT_DSA_SPEC_DROP_WIDE_PAGE_TABLE: a page_size=1 table reader "
+                f"could still run; unmet: {', '.join(failed)}"
+            )
+        _log_spec_drop_wide_page_table()
+        return True
+
     def init_cuda_graph_state(self, max_bs: int, max_num_tokens: int):
         """Initialize CUDA graph state for the attention backend.
 
@@ -2095,32 +2145,7 @@ class DeepseekSparseAttnBackend(
         This creates fixed-size tensors that will be reused during CUDA graph replay
         to avoid memory allocations.
         """
-        # Whether we can skip the wide [max_num_tokens, req_to_token_row_width] page_size=1
-        # page table in the decode CUDA graph. It is dead weight there only when the
-        # decode top-k routes to the fused v2 kernel: attention reads topk_indices
-        # and the indexer reads the compact real_page_table, so nothing reads the
-        # page_size=1 table. This MUST match the exact condition under which
-        # `DSATopKBackend.topk_transform` dispatches decode PAGED to
-        # `_topk_transform_v2_paged` -- otherwise the legacy transform would read a
-        # dropped (None) table. Hence: SGL top-k backend AND fused top-k AND v2
-        # enabled AND index_topk in the kernel's supported range, on CUDA with
-        # page_size>1. Excludes HIP (its indexer reads page_table_1), hisparse
-        # (needs page_size=1 loc translation), and spec decoding (MTP precompute
-        # fast-path + target-verify/draft-extend still consume the wide table).
-        # Computed once from stable config; the graph is captured once per process.
-        self.dsa_drop_wide_page_table = (
-            is_cuda()
-            and not _is_hip
-            and self.physical_page_size > 1
-            and self.hisparse_coordinator is None
-            and not self.speculative_num_draft_tokens
-            # kpool's PAGED fused-topk mapping still reads page_table_1.
-            and self.dsa_index_kpool <= 1
-            and self.use_fused_topk
-            and self.dsa_topk_backend.should_use_topk_v2()
-            and self.dsa_index_topk is not None
-            and 0 < self.dsa_index_topk <= 2048
-        )
+        self.dsa_drop_wide_page_table = self._decide_drop_wide_page_table()
 
         req_to_token_row_width = self.req_to_token.shape[1]
         # rewritten in full before every replay; the init-once metadata below would resume zeroed

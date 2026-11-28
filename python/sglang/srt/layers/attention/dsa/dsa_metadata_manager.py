@@ -160,20 +160,23 @@ class DSAMetadataManagementMixin:
             metadata.cache_seqlens_int32.copy_(precomputed.cache_seqlens)
             metadata.cu_seqlens_k[1:].copy_(precomputed.cu_seqlens_k[1:])
 
-            # Mode-specific copy logic
+            # Mode-specific copy logic; a graph that drops the wide table has no
+            # page_table_1 and takes its pages from real_page_table below.
             if forward_mode.is_decode_or_idle():
                 # Decode mode
-                metadata.page_table_1[:, : precomputed.max_len].copy_(
-                    precomputed.page_indices
-                )
+                if metadata.page_table_1 is not None:
+                    metadata.page_table_1[:, : precomputed.max_len].copy_(
+                        precomputed.page_indices
+                    )
                 metadata.dsa_cache_seqlens_int32.copy_(precomputed.dsa_cache_seqlens)
                 # seqlens_expanded is same as cache_seqlens (already copied)
 
             elif forward_mode.is_target_verify():
                 # Target verify mode
-                metadata.page_table_1[:, : precomputed.max_seqlen_k].copy_(
-                    precomputed.page_indices
-                )
+                if metadata.page_table_1 is not None:
+                    metadata.page_table_1[:, : precomputed.max_seqlen_k].copy_(
+                        precomputed.page_indices
+                    )
                 metadata.dsa_seqlens_expanded.copy_(precomputed.seqlens_expanded)
                 metadata.dsa_cache_seqlens_int32.copy_(precomputed.dsa_cache_seqlens)
 

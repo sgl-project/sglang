@@ -134,10 +134,11 @@ struct FusedMetadataCopyMultiParams {
  *
  * Used by FusedMetadataCopyKernel for single-backend metadata copy.
  *
+ * @tparam HAS_PAGE_TABLE_1 Compile-time flag for the wide page_size=1 table (page_indices -> page_table_1)
  * @tparam HAS_REAL_PAGE_TABLE Compile-time flag for real_page_table support
  * @tparam HAS_FLASHMLA Compile-time flag for FlashMLA metadata support
  */
-template <bool HAS_REAL_PAGE_TABLE, bool HAS_FLASHMLA>
+template <bool HAS_PAGE_TABLE_1, bool HAS_REAL_PAGE_TABLE, bool HAS_FLASHMLA>
 __global__ void fused_metadata_copy_kernel(const FusedMetadataCopyParams __grid_constant__ params) {
   int tid = blockIdx.x * blockDim.x + threadIdx.x;
   int total_threads = gridDim.x * blockDim.x;
@@ -169,21 +170,23 @@ __global__ void fused_metadata_copy_kernel(const FusedMetadataCopyParams __grid_
   }
 
   // Branch 1: page_table copy (different dimensions per mode)
-  if (forward_mode == 0) {  // DECODE
-    int page_table_elements = bs * max_len;
+  if constexpr (HAS_PAGE_TABLE_1) {
+    if (forward_mode == 0) {  // DECODE
+      int page_table_elements = bs * max_len;
 #pragma unroll 4
-    for (int i = tid; i < page_table_elements; i += total_threads) {
-      int row = i / max_len;
-      int col = i % max_len;
-      dst.page_table_1[row * page_table_1_stride + col] = src.page_indices[i];
-    }
-  } else {  // TARGET_VERIFY or DRAFT_EXTEND
-    int page_table_elements = page_indices_rows * max_seqlen_k;
+      for (int i = tid; i < page_table_elements; i += total_threads) {
+        int row = i / max_len;
+        int col = i % max_len;
+        dst.page_table_1[row * page_table_1_stride + col] = src.page_indices[i];
+      }
+    } else {  // TARGET_VERIFY or DRAFT_EXTEND
+      int page_table_elements = page_indices_rows * max_seqlen_k;
 #pragma unroll 4
-    for (int i = tid; i < page_table_elements; i += total_threads) {
-      int row = i / max_seqlen_k;
-      int col = i % max_seqlen_k;
-      dst.page_table_1[row * page_table_1_stride + col] = src.page_indices[i];
+      for (int i = tid; i < page_table_elements; i += total_threads) {
+        int row = i / max_seqlen_k;
+        int col = i % max_seqlen_k;
+        dst.page_table_1[row * page_table_1_stride + col] = src.page_indices[i];
+      }
     }
   }
 
@@ -264,10 +267,11 @@ __global__ void fused_metadata_copy_kernel(const FusedMetadataCopyParams __grid_
  *
  * Used by FusedMetadataCopyMultiKernel for speculative decoding scenarios.
  *
+ * @tparam HAS_PAGE_TABLE_1 Compile-time flag for the wide page_size=1 table (page_indices -> page_table_1)
  * @tparam HAS_REAL_PAGE_TABLE Compile-time flag for real_page_table support
  * @tparam HAS_FLASHMLA Compile-time flag for FlashMLA metadata support
  */
-template <bool HAS_REAL_PAGE_TABLE, bool HAS_FLASHMLA>
+template <bool HAS_PAGE_TABLE_1, bool HAS_REAL_PAGE_TABLE, bool HAS_FLASHMLA>
 __global__ void fused_metadata_copy_multi_kernel(const FusedMetadataCopyMultiParams __grid_constant__ params) {
   int tid = blockIdx.x * blockDim.x + threadIdx.x;
   int total_threads = gridDim.x * blockDim.x;
@@ -304,15 +308,17 @@ __global__ void fused_metadata_copy_multi_kernel(const FusedMetadataCopyMultiPar
   }
 
   // DECODE mode: copy page_table_1 to all 3 backends
-  int page_table_elements = bs * max_len;
+  if constexpr (HAS_PAGE_TABLE_1) {
+    int page_table_elements = bs * max_len;
 #pragma unroll 4
-  for (int i = tid; i < page_table_elements; i += total_threads) {
-    int row = i / max_len;
-    int col = i % max_len;
-    int32_t val = src.page_indices[i];
-    dst0.page_table_1[row * page_table_1_stride + col] = val;
-    dst1.page_table_1[row * page_table_1_stride + col] = val;
-    dst2.page_table_1[row * page_table_1_stride + col] = val;
+    for (int i = tid; i < page_table_elements; i += total_threads) {
+      int row = i / max_len;
+      int col = i % max_len;
+      int32_t val = src.page_indices[i];
+      dst0.page_table_1[row * page_table_1_stride + col] = val;
+      dst1.page_table_1[row * page_table_1_stride + col] = val;
+      dst2.page_table_1[row * page_table_1_stride + col] = val;
+    }
   }
 
   // Copy dsa_cache_seqlens to all 3 backends
@@ -484,19 +490,22 @@ inline dim3 get_launch_config(int total_work, int threads_per_block = THREADS_PE
  * - Launches fused_metadata_copy_kernel with __grid_constant__ parameters
  *
  * @tparam FORWARD_MODE Forward mode: 0=DECODE, 1=TARGET_VERIFY, 2=DRAFT_EXTEND
+ * @tparam HAS_PAGE_TABLE_1 Whether page_indices_src / page_table_1_dst are present
  * @tparam HAS_REAL_PAGE_TABLE Whether real_page_table tensors are present
  * @tparam HAS_FLASHMLA Whether FlashMLA metadata tensors are present
  */
-template <int FORWARD_MODE, bool HAS_REAL_PAGE_TABLE, bool HAS_FLASHMLA>
+template <int FORWARD_MODE, bool HAS_PAGE_TABLE_1, bool HAS_REAL_PAGE_TABLE, bool HAS_FLASHMLA>
 struct FusedMetadataCopyKernel {
   static_assert(
       FORWARD_MODE >= 0 && FORWARD_MODE <= 2,
       "FORWARD_MODE must be 0 (DECODE), 1 (TARGET_VERIFY), or 2 (DRAFT_EXTEND)");
+  // Without the wide table the compact real table is the only page table to copy.
+  static_assert(HAS_PAGE_TABLE_1 || HAS_REAL_PAGE_TABLE, "dropping page_table_1 needs real_page_table");
 
   static void
   run(const tvm::ffi::TensorView cache_seqlens_src,
       const tvm::ffi::TensorView cu_seqlens_k_src,
-      const tvm::ffi::TensorView page_indices_src,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> page_indices_src,
       const tvm::ffi::TensorView dsa_cache_seqlens_src,
       const tvm::ffi::Optional<tvm::ffi::TensorView> seqlens_expanded_src,
       const tvm::ffi::TensorView dsa_cu_seqlens_k_src,
@@ -505,7 +514,7 @@ struct FusedMetadataCopyKernel {
       const tvm::ffi::Optional<tvm::ffi::TensorView> flashmla_metadata_src,
       const tvm::ffi::TensorView cache_seqlens_dst,
       const tvm::ffi::TensorView cu_seqlens_k_dst,
-      const tvm::ffi::TensorView page_table_1_dst,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> page_table_1_dst,
       const tvm::ffi::TensorView dsa_cache_seqlens_dst,
       const tvm::ffi::Optional<tvm::ffi::TensorView> seqlens_expanded_dst,
       const tvm::ffi::TensorView dsa_cu_seqlens_k_dst,
@@ -517,6 +526,12 @@ struct FusedMetadataCopyKernel {
       int max_seqlen_k,
       int seqlens_expanded_size) {
     using namespace host;
+    RuntimeCheck(
+        page_indices_src.has_value() == HAS_PAGE_TABLE_1 && page_table_1_dst.has_value() == HAS_PAGE_TABLE_1,
+        "page_indices_src / page_table_1_dst presence must match HAS_PAGE_TABLE_1");
+    // Rows of the expanded tables: the wide table's, else the compact real table's (same rows).
+    const int table_rows = HAS_PAGE_TABLE_1 ? static_cast<int>(page_indices_src.value().shape()[0])
+                                            : static_cast<int>(real_page_table_src.value().shape()[0]);
 
     // Build parameter struct with nested source/destination pointers
     // unwrap_data_ptr and unwrap_optional_data_ptr perform dtype validation
@@ -525,7 +540,7 @@ struct FusedMetadataCopyKernel {
             {
                 .cache_seqlens = unwrap_data_ptr<int32_t>(cache_seqlens_src, "cache_seqlens_src"),
                 .cu_seqlens_k = unwrap_data_ptr<int32_t>(cu_seqlens_k_src, "cu_seqlens_k_src"),
-                .page_indices = unwrap_data_ptr<int32_t>(page_indices_src, "page_indices_src"),
+                .page_indices = unwrap_optional_data_ptr<int32_t>(page_indices_src, "page_indices_src"),
                 .dsa_cache_seqlens = unwrap_data_ptr<int32_t>(dsa_cache_seqlens_src, "dsa_cache_seqlens_src"),
                 .seqlens_expanded = unwrap_optional_data_ptr<int32_t>(seqlens_expanded_src, "seqlens_expanded_src"),
                 .dsa_cu_seqlens_k = unwrap_data_ptr<int32_t>(dsa_cu_seqlens_k_src, "dsa_cu_seqlens_k_src"),
@@ -538,7 +553,7 @@ struct FusedMetadataCopyKernel {
             {
                 .cache_seqlens = unwrap_data_ptr_mut<int32_t>(cache_seqlens_dst, "cache_seqlens_dst"),
                 .cu_seqlens_k = unwrap_data_ptr_mut<int32_t>(cu_seqlens_k_dst, "cu_seqlens_k_dst"),
-                .page_table_1 = unwrap_data_ptr_mut<int32_t>(page_table_1_dst, "page_table_1_dst"),
+                .page_table_1 = unwrap_optional_data_ptr_mut<int32_t>(page_table_1_dst, "page_table_1_dst"),
                 .dsa_cache_seqlens = unwrap_data_ptr_mut<int32_t>(dsa_cache_seqlens_dst, "dsa_cache_seqlens_dst"),
                 .seqlens_expanded = unwrap_optional_data_ptr_mut<int32_t>(seqlens_expanded_dst, "seqlens_expanded_dst"),
                 .dsa_cu_seqlens_k = unwrap_data_ptr_mut<int32_t>(dsa_cu_seqlens_k_dst, "dsa_cu_seqlens_k_dst"),
@@ -553,8 +568,8 @@ struct FusedMetadataCopyKernel {
         .max_len = max_len,
         .max_seqlen_k = max_seqlen_k,
         .seqlens_expanded_size = seqlens_expanded_size,
-        .page_indices_rows = static_cast<int>(page_indices_src.shape()[0]),
-        .page_table_1_stride = static_cast<int>(page_table_1_dst.shape()[1]),
+        .page_indices_rows = table_rows,
+        .page_table_1_stride = HAS_PAGE_TABLE_1 ? static_cast<int>(page_table_1_dst.value().shape()[1]) : 0,
         .real_page_table_cols =
             real_page_table_src.has_value() ? static_cast<int>(real_page_table_src.value().shape()[1]) : 0,
         .real_page_table_dst_stride =
@@ -566,7 +581,8 @@ struct FusedMetadataCopyKernel {
     // Calculate grid configuration
     int max_elements = std::max(
         {bs,
-         params.page_indices_rows * max_seqlen_k,
+         HAS_PAGE_TABLE_1 ? params.page_indices_rows * max_seqlen_k : 0,
+         HAS_REAL_PAGE_TABLE ? params.page_indices_rows * params.real_page_table_cols : 0,
          seqlens_expanded_size,
          HAS_FLASHMLA ? (seqlens_expanded_size + 1) : 0,
          HAS_FLASHMLA ? params.flashmla_metadata_size : 0});
@@ -576,7 +592,8 @@ struct FusedMetadataCopyKernel {
     DLDevice device = cache_seqlens_src.device();
 
     // Launch unified kernel with params struct
-    host::LaunchKernel(grid, block, device)(fused_metadata_copy_kernel<HAS_REAL_PAGE_TABLE, HAS_FLASHMLA>, params);
+    host::LaunchKernel(grid, block, device)(
+        fused_metadata_copy_kernel<HAS_PAGE_TABLE_1, HAS_REAL_PAGE_TABLE, HAS_FLASHMLA>, params);
   }
 };
 
@@ -600,15 +617,17 @@ struct FusedMetadataCopyKernel {
  * - Constructs FusedMetadataCopyMultiParams with 1 SourcePointers + 3 DestinationPointers
  * - Launches fused_metadata_copy_multi_kernel with __grid_constant__ parameters
  *
+ * @tparam HAS_PAGE_TABLE_1 Whether page_indices_src / page_table_1_dst* are present
  * @tparam HAS_REAL_PAGE_TABLE Whether real_page_table tensors are present
  * @tparam HAS_FLASHMLA Whether FlashMLA metadata tensors are present
  */
-template <bool HAS_REAL_PAGE_TABLE, bool HAS_FLASHMLA>
+template <bool HAS_PAGE_TABLE_1, bool HAS_REAL_PAGE_TABLE, bool HAS_FLASHMLA>
 struct FusedMetadataCopyMultiKernel {
+  static_assert(HAS_PAGE_TABLE_1 || HAS_REAL_PAGE_TABLE, "dropping page_table_1 needs real_page_table");
   static void
   run(const tvm::ffi::TensorView cache_seqlens_src,
       const tvm::ffi::TensorView cu_seqlens_k_src,
-      const tvm::ffi::TensorView page_indices_src,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> page_indices_src,
       const tvm::ffi::TensorView dsa_cache_seqlens_src,
       const tvm::ffi::TensorView dsa_cu_seqlens_k_src,
       const tvm::ffi::Optional<tvm::ffi::TensorView> real_page_table_src,
@@ -616,7 +635,7 @@ struct FusedMetadataCopyMultiKernel {
       const tvm::ffi::Optional<tvm::ffi::TensorView> flashmla_metadata_src,
       const tvm::ffi::TensorView cache_seqlens_dst0,
       const tvm::ffi::TensorView cu_seqlens_k_dst0,
-      const tvm::ffi::TensorView page_table_1_dst0,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> page_table_1_dst0,
       const tvm::ffi::TensorView dsa_cache_seqlens_dst0,
       const tvm::ffi::TensorView dsa_cu_seqlens_k_dst0,
       const tvm::ffi::Optional<tvm::ffi::TensorView> real_page_table_dst0,
@@ -624,7 +643,7 @@ struct FusedMetadataCopyMultiKernel {
       const tvm::ffi::Optional<tvm::ffi::TensorView> flashmla_metadata_dst0,
       const tvm::ffi::TensorView cache_seqlens_dst1,
       const tvm::ffi::TensorView cu_seqlens_k_dst1,
-      const tvm::ffi::TensorView page_table_1_dst1,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> page_table_1_dst1,
       const tvm::ffi::TensorView dsa_cache_seqlens_dst1,
       const tvm::ffi::TensorView dsa_cu_seqlens_k_dst1,
       const tvm::ffi::Optional<tvm::ffi::TensorView> real_page_table_dst1,
@@ -632,7 +651,7 @@ struct FusedMetadataCopyMultiKernel {
       const tvm::ffi::Optional<tvm::ffi::TensorView> flashmla_metadata_dst1,
       const tvm::ffi::TensorView cache_seqlens_dst2,
       const tvm::ffi::TensorView cu_seqlens_k_dst2,
-      const tvm::ffi::TensorView page_table_1_dst2,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> page_table_1_dst2,
       const tvm::ffi::TensorView dsa_cache_seqlens_dst2,
       const tvm::ffi::TensorView dsa_cu_seqlens_k_dst2,
       const tvm::ffi::Optional<tvm::ffi::TensorView> real_page_table_dst2,
@@ -642,6 +661,10 @@ struct FusedMetadataCopyMultiKernel {
       int max_len,
       int seqlens_expanded_size) {
     using namespace host;
+    RuntimeCheck(
+        page_indices_src.has_value() == HAS_PAGE_TABLE_1 && page_table_1_dst0.has_value() == HAS_PAGE_TABLE_1 &&
+            page_table_1_dst1.has_value() == HAS_PAGE_TABLE_1 && page_table_1_dst2.has_value() == HAS_PAGE_TABLE_1,
+        "page_indices_src / page_table_1_dst* presence must match HAS_PAGE_TABLE_1");
 
     // Build parameter struct with nested source/destination pointers
     // unwrap_data_ptr and unwrap_optional_data_ptr perform dtype validation
@@ -650,7 +673,7 @@ struct FusedMetadataCopyMultiKernel {
             {
                 .cache_seqlens = unwrap_data_ptr<int32_t>(cache_seqlens_src, "cache_seqlens_src"),
                 .cu_seqlens_k = unwrap_data_ptr<int32_t>(cu_seqlens_k_src, "cu_seqlens_k_src"),
-                .page_indices = unwrap_data_ptr<int32_t>(page_indices_src, "page_indices_src"),
+                .page_indices = unwrap_optional_data_ptr<int32_t>(page_indices_src, "page_indices_src"),
                 .dsa_cache_seqlens = unwrap_data_ptr<int32_t>(dsa_cache_seqlens_src, "dsa_cache_seqlens_src"),
                 .seqlens_expanded = nullptr,  // Not used in multi-backend DECODE mode
                 .dsa_cu_seqlens_k = unwrap_data_ptr<int32_t>(dsa_cu_seqlens_k_src, "dsa_cu_seqlens_k_src"),
@@ -663,7 +686,7 @@ struct FusedMetadataCopyMultiKernel {
             {
                 .cache_seqlens = unwrap_data_ptr_mut<int32_t>(cache_seqlens_dst0, "cache_seqlens_dst0"),
                 .cu_seqlens_k = unwrap_data_ptr_mut<int32_t>(cu_seqlens_k_dst0, "cu_seqlens_k_dst0"),
-                .page_table_1 = unwrap_data_ptr_mut<int32_t>(page_table_1_dst0, "page_table_1_dst0"),
+                .page_table_1 = unwrap_optional_data_ptr_mut<int32_t>(page_table_1_dst0, "page_table_1_dst0"),
                 .dsa_cache_seqlens = unwrap_data_ptr_mut<int32_t>(dsa_cache_seqlens_dst0, "dsa_cache_seqlens_dst0"),
                 .seqlens_expanded = nullptr,
                 .dsa_cu_seqlens_k = unwrap_data_ptr_mut<int32_t>(dsa_cu_seqlens_k_dst0, "dsa_cu_seqlens_k_dst0"),
@@ -677,7 +700,7 @@ struct FusedMetadataCopyMultiKernel {
             {
                 .cache_seqlens = unwrap_data_ptr_mut<int32_t>(cache_seqlens_dst1, "cache_seqlens_dst1"),
                 .cu_seqlens_k = unwrap_data_ptr_mut<int32_t>(cu_seqlens_k_dst1, "cu_seqlens_k_dst1"),
-                .page_table_1 = unwrap_data_ptr_mut<int32_t>(page_table_1_dst1, "page_table_1_dst1"),
+                .page_table_1 = unwrap_optional_data_ptr_mut<int32_t>(page_table_1_dst1, "page_table_1_dst1"),
                 .dsa_cache_seqlens = unwrap_data_ptr_mut<int32_t>(dsa_cache_seqlens_dst1, "dsa_cache_seqlens_dst1"),
                 .seqlens_expanded = nullptr,
                 .dsa_cu_seqlens_k = unwrap_data_ptr_mut<int32_t>(dsa_cu_seqlens_k_dst1, "dsa_cu_seqlens_k_dst1"),
@@ -691,7 +714,7 @@ struct FusedMetadataCopyMultiKernel {
             {
                 .cache_seqlens = unwrap_data_ptr_mut<int32_t>(cache_seqlens_dst2, "cache_seqlens_dst2"),
                 .cu_seqlens_k = unwrap_data_ptr_mut<int32_t>(cu_seqlens_k_dst2, "cu_seqlens_k_dst2"),
-                .page_table_1 = unwrap_data_ptr_mut<int32_t>(page_table_1_dst2, "page_table_1_dst2"),
+                .page_table_1 = unwrap_optional_data_ptr_mut<int32_t>(page_table_1_dst2, "page_table_1_dst2"),
                 .dsa_cache_seqlens = unwrap_data_ptr_mut<int32_t>(dsa_cache_seqlens_dst2, "dsa_cache_seqlens_dst2"),
                 .seqlens_expanded = nullptr,
                 .dsa_cu_seqlens_k = unwrap_data_ptr_mut<int32_t>(dsa_cu_seqlens_k_dst2, "dsa_cu_seqlens_k_dst2"),
@@ -704,7 +727,7 @@ struct FusedMetadataCopyMultiKernel {
         .bs = bs,
         .max_len = max_len,
         .seqlens_expanded_size = seqlens_expanded_size,
-        .page_table_1_stride = static_cast<int>(page_table_1_dst0.shape()[1]),
+        .page_table_1_stride = HAS_PAGE_TABLE_1 ? static_cast<int>(page_table_1_dst0.value().shape()[1]) : 0,
         .real_page_table_cols =
             real_page_table_src.has_value() ? static_cast<int>(real_page_table_src.value().shape()[1]) : 0,
         .real_page_table_dst_stride =
@@ -713,13 +736,13 @@ struct FusedMetadataCopyMultiKernel {
             flashmla_metadata_src.has_value() ? static_cast<int>(flashmla_metadata_src.value().numel()) : 0,
     };
 
-    dim3 grid = get_launch_config(bs * max_len);
+    dim3 grid = get_launch_config(HAS_PAGE_TABLE_1 ? bs * max_len : std::max(bs + 1, bs * params.real_page_table_cols));
     dim3 block(THREADS_PER_BLOCK);
     DLDevice device = cache_seqlens_src.device();
 
     // Launch multi-backend kernel with params struct
     host::LaunchKernel(grid, block, device)(
-        fused_metadata_copy_multi_kernel<HAS_REAL_PAGE_TABLE, HAS_FLASHMLA>, params);
+        fused_metadata_copy_multi_kernel<HAS_PAGE_TABLE_1, HAS_REAL_PAGE_TABLE, HAS_FLASHMLA>, params);
   }
 };
 
