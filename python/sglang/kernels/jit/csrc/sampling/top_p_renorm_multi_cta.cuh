@@ -35,6 +35,7 @@
 #include <flashinfer/air_top_p.cuh>
 #include <tvm/ffi/container/tensor.h>
 
+#include "air_top_p_radix_native.cuh"
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -209,14 +210,22 @@ struct Workspace {
   }
 };
 
-// AirTopPRenormProb's Init kernel and radix passes, launched as it launches them.
-template <bool kDeterministic>
+// AirTopPRenormProb's Init kernel and radix passes, launched as it launches them. kNativeAtomicRadix
+// runs the radix passes with native 32-bit shared-memory histogram atomics (deterministic only).
+template <bool kDeterministic, bool kNativeAtomicRadix>
 void launch_threshold_search(
     const Workspace<kDeterministic>& ws, const float* probs, float* top_p, uint32_t rows, uint32_t d, DLDevice device) {
   using namespace host;
   using HisT = typename Workspace<kDeterministic>::HisT;
   constexpr auto init_kernel = air::AirTopPRenormInitKernel<float, HisT>;
-  constexpr auto radix_kernel = air::AirTopPRenormRadixKernel<kDeterministic, float>;
+  static_assert(!kNativeAtomicRadix || kDeterministic, "native atomics need integer histograms");
+  constexpr auto radix_kernel = [] {
+    if constexpr (kNativeAtomicRadix) {
+      return air_native::RadixKernelNativeAtomics;
+    } else {
+      return air::AirTopPRenormRadixKernel<kDeterministic, float>;
+    }
+  }();
 
   // top_p_val is unused when top_p_arr is set.
   LaunchKernel(rows, 256, device)(
@@ -266,11 +275,14 @@ void launch_split_apply(
  * \tparam kDeterministic FlashInfer's is_deterministic (integer histograms).
  * \tparam kSumCtas       CTAs per row of the partial-sum kernel; divides 1024.
  * \tparam kWriteCtas     CTAs per row of the write kernel.
+ * \tparam kNativeAtomicRadix Radix passes keep the shared-memory mantissa sums in two uint32 words
+ *                       with native atomics (needs kDeterministic); same integer histograms, so the
+ *                       same bits.
  * \param probs           [rows, vocab] fp32, contiguous.
  * \param renorm_probs    [rows, vocab] fp32 output.
  * \param top_p           [rows] fp32 thresholds.
  */
-template <uint32_t kVec, bool kDeterministic, uint32_t kSumCtas, uint32_t kWriteCtas>
+template <uint32_t kVec, bool kDeterministic, uint32_t kSumCtas, uint32_t kWriteCtas, bool kNativeAtomicRadix>
 void air_top_p_renorm_multi_cta(
     tvm::ffi::TensorView probs, tvm::ffi::TensorView renorm_probs, tvm::ffi::TensorView top_p) {
   using namespace host;
@@ -302,7 +314,8 @@ void air_top_p_renorm_multi_cta(
   auto workspace = host::ffi::alloc_workspace_tensor(bytes, device);
   const auto ws = Workspace<kDeterministic>::carve(workspace.data_ptr(), rows, d);
   const auto* probs_ptr = static_cast<const float*>(probs.data_ptr());
-  launch_threshold_search(ws, probs_ptr, static_cast<float*>(top_p.data_ptr()), rows, d, device);
+  launch_threshold_search<kDeterministic, kNativeAtomicRadix>(
+      ws, probs_ptr, static_cast<float*>(top_p.data_ptr()), rows, d, device);
   launch_split_apply<kVec, kSumCtas, kWriteCtas>(
       ws, probs_ptr, static_cast<float*>(renorm_probs.data_ptr()), rows, d, device);
 }

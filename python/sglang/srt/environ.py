@@ -1906,6 +1906,9 @@ class Envs:
     # CUDA sampled verify: the deterministic AIR top-p apply step and the tree final sample
     # run over many CTAs per row instead of one, bit-identical to the one-CTA kernels.
     SGLANG_OPT_SPEC_MULTI_CTA_SAMPLING = EnvBool(False)
+    # With SGLANG_OPT_SPEC_MULTI_CTA_SAMPLING: the AIR top-p radix passes keep their shared-memory
+    # mantissa sums in two uint32 words (native atomics, not a 64-bit CAS loop); bit-identical.
+    SGLANG_OPT_SPEC_AIR_TOP_P_NATIVE_ATOMICS = EnvBool(False)
     # DP attention, vocabulary-parallel LM head: the logits path gathers every DP group's hidden
     # rows by multimem stores of one writer rank per group into a TP-group symmetric buffer,
     # instead of an all-reduce of a zero-filled buffer (NCCL ring past world 16); bit-identical.

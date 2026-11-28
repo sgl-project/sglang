@@ -27,6 +27,7 @@ from typing import Optional, Union
 import torch
 
 from sglang.kernels.ops.sampling import renorm as _platform
+from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_exec, get_parallel
 from sglang.srt.utils.log_utils import log_info_on_rank0
 
@@ -100,6 +101,15 @@ def _log_multi_cta_top_p_engaged() -> None:
     )
 
 
+@functools.cache
+def _log_air_top_p_native_atomics_engaged() -> None:
+    log_info_on_rank0(
+        logger,
+        "SGLANG_OPT_SPEC_AIR_TOP_P_NATIVE_ATOMICS: the deterministic AIR top-p radix passes "
+        "keep their shared-memory mantissa sums in two uint32 words with native atomics.",
+    )
+
+
 def top_p_renorm_prob_multi_cta(
     probs: torch.Tensor,
     top_p: Union[torch.Tensor, float],
@@ -117,7 +127,12 @@ def top_p_renorm_prob_multi_cta(
         and probs.shape[-1] >= _AIR_TOP_P_MIN_VOCAB
     ):
         _log_multi_cta_top_p_engaged()
-        return _platform.air_top_p_renorm_multi_cta(probs, top_p, deterministic=True)
+        native_atomic_radix = envs.SGLANG_OPT_SPEC_AIR_TOP_P_NATIVE_ATOMICS.get()
+        if native_atomic_radix:
+            _log_air_top_p_native_atomics_engaged()
+        return _platform.air_top_p_renorm_multi_cta(
+            probs, top_p, deterministic=True, native_atomic_radix=native_atomic_radix
+        )
     return _top_p_renorm_prob(probs, top_p, deterministic)
 
 
