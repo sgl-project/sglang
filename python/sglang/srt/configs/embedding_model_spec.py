@@ -15,6 +15,7 @@ class EmbeddingTask(str, Enum):
     NONE = "none"
     EMBED = "embed"
     CLASSIFY = "classify"
+    TOKEN_CLASSIFY = "token_classify"
 
 
 class PoolingStrategy(str, Enum):
@@ -28,6 +29,7 @@ class BCGPrefillPolicy(str, Enum):
     """Whether a model has a validated breakable-CUDA-graph prefill policy."""
 
     DEFAULT = "default"
+    STANDARD = "standard"
     FULL_ENCODER = "full_encoder"
 
 
@@ -91,7 +93,10 @@ class EmbeddingModelSpec:
     def bcg_eligibility(self) -> BCGEligibility:
         if self.bcg_prefill_policy == BCGPrefillPolicy.FULL_ENCODER:
             return BCGEligibility.FULL_ENCODER
-        if self.task == EmbeddingTask.EMBED:
+        if (
+            self.task == EmbeddingTask.EMBED
+            or self.bcg_prefill_policy == BCGPrefillPolicy.STANDARD
+        ):
             return BCGEligibility.STANDARD
         return BCGEligibility.DISABLED
 
@@ -257,6 +262,29 @@ def _embedding_nemotron3_spec() -> EmbeddingModelSpec:
     )
 
 
+def _beam_token_classification_spec() -> EmbeddingModelSpec:
+    return EmbeddingModelSpec(
+        family="beam_token_classification",
+        task=EmbeddingTask.TOKEN_CLASSIFY,
+        execution=EmbeddingExecution.CLASSIFICATION,
+        attention=AttentionPattern.CAUSAL,
+        pooling=PoolingStrategy.MODEL_DEFINED,
+        normalize=False,
+        postprocessor="model_defined",
+        tokenizer_special_tokens="model_default",
+        supports_dimensions=False,
+        supports_token_embeddings=False,
+        supports_multimodal=False,
+        requires_embedding_flag=False,
+        auto_enable_embedding=True,
+        bidirectional_attention=False,
+        bcg_prefill_policy=BCGPrefillPolicy.STANDARD,
+        # The classifier needs all prompt rows from a single prefill.
+        safe_disable_radix_cache=True,
+        safe_disable_chunked_prefill=True,
+    )
+
+
 def _native_embedding_spec(
     family: str, execution: EmbeddingExecution, pooling: PoolingStrategy
 ) -> EmbeddingModelSpec:
@@ -279,6 +307,28 @@ def _native_embedding_spec(
         requires_embedding_flag=False,
         auto_enable_embedding=True,
         bidirectional_attention=execution != EmbeddingExecution.DECODER_POOLING,
+        bcg_prefill_policy=BCGPrefillPolicy.DEFAULT,
+    )
+
+
+def _classification_spec(
+    *, family: str, task: EmbeddingTask, requires_embedding_flag: bool
+) -> EmbeddingModelSpec:
+    return EmbeddingModelSpec(
+        family=family,
+        task=task,
+        execution=EmbeddingExecution.CLASSIFICATION,
+        attention=AttentionPattern.NONE,
+        pooling=PoolingStrategy.MODEL_DEFINED,
+        normalize=False,
+        postprocessor="model_defined",
+        tokenizer_special_tokens="model_default",
+        supports_dimensions=False,
+        supports_token_embeddings=False,
+        supports_multimodal=False,
+        requires_embedding_flag=requires_embedding_flag,
+        auto_enable_embedding=False,
+        bidirectional_attention=False,
         bcg_prefill_policy=BCGPrefillPolicy.DEFAULT,
     )
 
@@ -348,28 +398,31 @@ def resolve_embedding_model_spec(
     if "EmbeddingNemotron3Model" in architecture_set:
         return _embedding_nemotron3_spec()
 
+    if architecture_set == {"BeamForTokenClassification"}:
+        return _beam_token_classification_spec()
+
     if architecture_set & _CLASSIFICATION_ARCHITECTURES:
-        return EmbeddingModelSpec(
+        return _classification_spec(
             family="sequence_classification",
             task=EmbeddingTask.CLASSIFY,
-            execution=EmbeddingExecution.CLASSIFICATION,
-            attention=AttentionPattern.NONE,
-            pooling=PoolingStrategy.MODEL_DEFINED,
-            normalize=False,
-            postprocessor="model_defined",
-            tokenizer_special_tokens="model_default",
-            supports_dimensions=False,
-            supports_token_embeddings=False,
-            supports_multimodal=False,
             requires_embedding_flag=False,
-            auto_enable_embedding=False,
-            bidirectional_attention=False,
-            bcg_prefill_policy=BCGPrefillPolicy.DEFAULT,
         )
 
     for architecture, (family, execution, pooling) in _EMBEDDING_ARCHITECTURES.items():
         if architecture in architecture_set:
             return _native_embedding_spec(family, execution, pooling)
+
+    # mixed declarations keep the non-token task
+    if architecture_set and all(
+        architecture.endswith("ForTokenClassification")
+        for architecture in architecture_set
+    ):
+        return _classification_spec(
+            family="token_classification",
+            task=EmbeddingTask.TOKEN_CLASSIFY,
+            # is_generation_model does not list these, so serving needs --is-embedding.
+            requires_embedding_flag=True,
+        )
 
     if is_embedding_requested:
         return EmbeddingModelSpec(

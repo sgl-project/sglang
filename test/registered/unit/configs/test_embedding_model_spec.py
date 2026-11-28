@@ -14,13 +14,20 @@ from sglang.srt.configs.embedding_model_spec import (
     resolve_embedding_model_spec,
     resolved_embedding_plan,
 )
+from sglang.srt.configs.model_config import is_generation_model
+from sglang.srt.model_executor.cuda_graph_config import (
+    Backend,
+    CudaGraphConfig,
+    PhaseConfig,
+)
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=6, suite="base-a-test-cpu")
 
 
-class TestEmbeddingModelSpec(unittest.TestCase):
+class TestEmbeddingModelSpec(CustomTestCase):
     def test_embedding_gemma_declares_full_encoder_bcg_contract(self):
         spec = resolve_embedding_model_spec(
             ["Gemma3TextModel"],
@@ -189,6 +196,57 @@ class TestEmbeddingModelSpec(unittest.TestCase):
         self.assertFalse(spec.requires_embedding_flag)
         self.assertTrue(spec.auto_enable_embedding)
         self.assertEqual(spec.attention, AttentionPattern.BIDIRECTIONAL)
+
+    def test_beam_token_classification_serves_whole_prompts_without_flags(self):
+        spec = resolve_embedding_model_spec(
+            ["BeamForTokenClassification"],
+            is_embedding_requested=False,
+            is_embedding_gemma=False,
+        )
+
+        self.assertEqual(spec.task, EmbeddingTask.TOKEN_CLASSIFY)
+        self.assertTrue(spec.auto_enable_embedding)
+        self.assertFalse(spec.requires_embedding_flag)
+        self.assertTrue(spec.safe_disable_radix_cache)
+        self.assertTrue(spec.safe_disable_chunked_prefill)
+        self.assertEqual(spec.bcg_eligibility, BCGEligibility.STANDARD)
+
+    def test_mixed_beam_declaration_stays_a_generation_model(self):
+        mixed = ["BeamForCausalLM", "BeamForTokenClassification"]
+        spec = resolve_embedding_model_spec(
+            mixed, is_embedding_requested=False, is_embedding_gemma=False
+        )
+
+        self.assertEqual(spec.task, EmbeddingTask.NONE)
+        self.assertTrue(is_generation_model(mixed))
+        self.assertFalse(is_generation_model(["BeamForTokenClassification"]))
+
+    def test_beam_preserves_prefill_graph_backend(self):
+        architecture = "BeamForTokenClassification"
+        for backend in (Backend.BREAKABLE, Backend.FULL, Backend.DISABLED):
+            with self.subTest(backend=backend):
+                args = ServerArgs(
+                    model_path="dummy",
+                    cuda_graph_config=CudaGraphConfig(
+                        prefill=PhaseConfig(backend=backend)
+                    ),
+                )
+                args._model_config = SimpleNamespace(
+                    embedding_model_spec=resolve_embedding_model_spec(
+                        [architecture],
+                        is_embedding_requested=False,
+                        is_embedding_gemma=False,
+                    ),
+                    joint_head_config=None,
+                    pointer_head=None,
+                    is_multimodal=False,
+                    hf_config=SimpleNamespace(architectures=[architecture]),
+                )
+                handle_model_capability_adjustments(args)
+                self.assertEqual(
+                    resolution_result(args, "cuda_graph_config").prefill.backend,
+                    backend,
+                )
 
 
 if __name__ == "__main__":
