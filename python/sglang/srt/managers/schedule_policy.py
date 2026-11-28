@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import bisect
 import logging
 import math
 
@@ -2473,9 +2474,15 @@ class PrefillAdder:
         )
         self._account_prefill_cache_admission(req, admission.prefix_len)
 
-    def preempt_to_schedule(self, req: Req) -> bool:
+    def preempt_to_schedule(
+        self,
+        req: Req,
+        *,
+        has_chunked_req: bool = False,
+        truncation_align_size: Optional[int] = None,
+    ) -> bool:
         """
-        Preempt running requests to serve the new request if the priority threshold is met and token count sum is verified.
+        Preempt running requests to serve the new request if the priority threshold is met and releasing them makes room.
         Returns True if preemption was committed, and the new request can be scheduled.
         """
         if self.chunked_req_waits:
@@ -2494,7 +2501,11 @@ class PrefillAdder:
         valid_running_reqs = (
             r
             for r in self.running_batch.reqs
-            if r not in self.preempt_list and not r.finished() and r.beam_group is None
+            if r not in self.preempt_list
+            and not r.finished()
+            and r.beam_group is None
+            # The session keeps a preempted turn's row and KV, so it frees no row.
+            and not (r.session is not None and r.session.streaming)
         )
 
         sorted_valid_running_reqs = sorted(
@@ -2513,10 +2524,16 @@ class PrefillAdder:
                 break
             candidates.append(running_req)
 
+        if not candidates:
+            return False
         if self.memory_budget.prices_by_demand:
-            victims = self._victims_by_demand(req, candidates)
-        else:
-            victims = self._victims_by_tokens(req, candidates)
+            return self._preempt_by_demand(
+                req,
+                candidates,
+                has_chunked_req=has_chunked_req,
+                truncation_align_size=truncation_align_size,
+            )
+        victims = self._victims_by_tokens(req, candidates)
         if not victims:
             return False
         self._release_victims(set(victims))
@@ -2540,34 +2557,112 @@ class PrefillAdder:
                 return candidates[: i + 1]
         return []
 
-    def _victims_by_demand(self, req: Req, candidates: List[Req]) -> List[Req]:
-        """The fewest leading ``candidates`` after whose release the memory
-        budget admits ``req`` whole; empty when all of them do not make room."""
-        budget = self.memory_budget
-        demand = budget.request_demand(
-            len(req.full_untruncated_fill_ids) - req.prefix_len,
-            self._swa_new_tokens(req),
-            state_slots=self._state_slots_for_req(req),
-            request_rows=self._request_rows_for_req(req),
+    def preempt_after_refusal(
+        self,
+        req: Req,
+        *,
+        has_chunked_req: bool,
+        truncation_align_size: Optional[int],
+    ) -> bool:
+        """Preempt for a request memory refused, unless this pass preempted
+        already; the next pass admits it. A fixed pool preempts only for a full
+        batch."""
+        if not self.memory_budget.prices_by_demand:
+            return False
+        if self.preempt_list or self.preempt_aborted:
+            return False
+        return self.preempt_to_schedule(
+            req,
+            has_chunked_req=has_chunked_req,
+            truncation_align_size=truncation_align_size,
         )
-        released_tokens = 0.0
-        released_state_slots = 0
-        released_rows = 0
-        for i, running_req in enumerate(candidates):
-            released_tokens += self._get_running_request_total_token_offset(running_req)
-            if budget.has_state_slots:
-                released_state_slots += budget.request_held_state_slots(running_req)
-            released_rows += int(
-                budget.has_request_rows and running_req.kv.req_pool_idx is not None
+
+    def _preempt_by_demand(
+        self,
+        req: Req,
+        candidates: List[Req],
+        *,
+        has_chunked_req: bool,
+        truncation_align_size: Optional[int],
+    ) -> bool:
+        """Release the fewest leading ``candidates`` after which admission
+        selects a prefill for ``req``; nothing when all of them do not do it."""
+        req.init_next_round_input(self.tree_cache, defer_cow_slot=True)
+        # The releases evict cached prefixes: pin the one this request matched.
+        host_pin = (
+            self._lock_node(req.best_match_node, lock_host=True)
+            if req.needs_host_load_back()
+            and isinstance(self.tree_cache, UnifiedRadixCache)
+            else nullcontext()
+        )
+        with self._lock_node(req.last_node), host_pin:
+            victims = self._victims_by_demand(
+                req,
+                candidates,
+                has_chunked_req=has_chunked_req,
+                truncation_align_size=truncation_align_size,
             )
-            if budget.admits_after_release(
-                demand,
-                released_tokens=released_tokens,
-                released_state_slots=released_state_slots,
-                released_rows=released_rows,
+            if victims:
+                self._release_victims(set(victims))
+        # Admission matches the prefix again, so nothing stays staged.
+        req.kv.mamba_cow_src_index = None
+        req.kv.mamba_needs_clear = False
+        return bool(victims)
+
+    def _victims_by_demand(
+        self,
+        req: Req,
+        candidates: List[Req],
+        *,
+        has_chunked_req: bool,
+        truncation_align_size: Optional[int],
+    ) -> List[Req]:
+        """The fewest leading ``candidates`` that, given back, let admission
+        select a prefill for ``req``; empty when all of them do not."""
+        budget = self.memory_budget
+
+        def admits_after_releasing(count: int) -> bool:
+            released = candidates[:count]
+            with budget.crediting_release(
+                tokens=sum(
+                    self._get_running_request_total_token_offset(r) for r in released
+                ),
+                state_slots=sum(budget.request_held_state_slots(r) for r in released),
+                request_rows=sum(r.kv.req_pool_idx is not None for r in released),
             ):
-                return candidates[: i + 1]
-        return []
+                return self._selects_prefill(
+                    req,
+                    has_chunked_req=has_chunked_req,
+                    truncation_align_size=truncation_align_size,
+                )
+
+        # Releasing more never admits less, so search for the first count that admits.
+        count = bisect.bisect_left(
+            range(len(candidates) + 1), True, lo=1, key=admits_after_releasing
+        )
+        return candidates[:count] if count <= len(candidates) else []
+
+    def _selects_prefill(
+        self,
+        req: Req,
+        *,
+        has_chunked_req: bool,
+        truncation_align_size: Optional[int],
+    ) -> bool:
+        """Whether `add_one_req`'s memory checks pass for ``req``; commits nothing."""
+        total_tokens, state_slots = self._prefill_charge(req)
+        if not self.memory_budget.state_slots_fit(state_slots):
+            return False
+        admission = self._select_prefill_admission(
+            req,
+            total_tokens=total_tokens,
+            state_slots=state_slots,
+            host_hit_length=req.host_hit_length,
+            window_host_hit_lengths=req.window_host_hit_lengths,
+            truncation_align_size=truncation_align_size,
+            has_chunked_req=has_chunked_req,
+        )
+        return not isinstance(admission, AddReqResult)
 
     def _release_victims(self, victims: Set[Req]) -> None:
         """Release ``victims`` from the running batch for immediate reuse. One

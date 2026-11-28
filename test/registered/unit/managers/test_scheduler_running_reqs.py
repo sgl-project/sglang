@@ -367,6 +367,14 @@ class TestRunningReqsHooks(CustomTestCase):
         )
 
     def test_preemption_leaves_even_when_nothing_is_admitted(self):
+        self._assert_preempted_victim_requeued(free_rows=0)
+
+    def test_memory_refusal_with_a_free_row_preempts(self):
+        """With a row free the batch is not full, so the refusal itself must
+        preempt, or a higher-priority request waits for running ones to end."""
+        self._assert_preempted_victim_requeued(free_rows=1)
+
+    def _assert_preempted_victim_requeued(self, *, free_rows):
         s = _scheduler()
         victim, other = _req("v"), _req("o")
         running_batch = ScheduleBatch(reqs=[victim, other])
@@ -384,11 +392,12 @@ class TestRunningReqsHooks(CustomTestCase):
                 self.can_run_list = []
                 self.preempt_list = []
                 self.preempt_aborted = []
+                self.memory_budget = SimpleNamespace(prices_by_demand=True)
 
             def budget_state(self):
                 return AddReqResult.CONTINUE
 
-            def preempt_to_schedule(self, req):
+            def preempt_to_schedule(self, req, **_):
                 self.preempt_list.append(self.running_batch.reqs.pop(0))
                 return True
 
@@ -400,7 +409,7 @@ class TestRunningReqsHooks(CustomTestCase):
         s.is_hybrid_swa = False
         move([waiting], s.waiting_queue)
         s.min_free_slots_delayer = None
-        s.get_num_allocatable_reqs = lambda *args, **kwargs: 0
+        s.get_num_allocatable_reqs = lambda *args, **kwargs: free_rows
         s.policy = Mock(
             _bounded_active=False,
             calc_priority=lambda waiting, *args, **kwargs: list(waiting),

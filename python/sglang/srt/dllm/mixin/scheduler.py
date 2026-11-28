@@ -396,7 +396,9 @@ class SchedulerDllmMixin:
             # Try preemption if batch is full
             if running_batch.batch_is_full:
                 if not self.enable_priority_preemption or not adder.preempt_to_schedule(
-                    req
+                    req,
+                    has_chunked_req=True,
+                    truncation_align_size=self.truncation_align_size,
                 ):
                     break
 
