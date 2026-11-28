@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """MiniMax-H3 vision tower layout and native TP1 parity."""
 
+from contextlib import contextmanager
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -30,7 +32,27 @@ from sglang.multimodal_gen.runtime.models.encoders.qwen3vl_vision import (
     Qwen3VLVisionTransformer,
 )
 from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import (
+    SpawnRanks,
+    create_context,
+    get_parallel,
+    use_context,
+)
+from sglang.srt.server_args import ServerArgs
+
+
+@contextmanager
+def _vision_topology(size, rank=0):
+    context = create_context(
+        ServerArgs(model_path="dummy", device="cpu", tp_size=size),
+        role="test",
+        ranks=SpawnRanks(world_rank=rank),
+    )
+    with (
+        use_context(context),
+        get_parallel().override(tp_group=None, attn_tp_group=None),
+    ):
+        yield
 
 
 @pytest.mark.parametrize(
@@ -62,7 +84,7 @@ def test_encoder_builds_the_tower_its_config_selects(
         def __init__(self, arch, **kwargs) -> None:
             super().__init__()
             built.update(kwargs)
-            self.language_model = nn.Module()
+            self.language_model = Mock(spec=["drop_final_norm"])
 
     monkeypatch.setattr(minimax_h3_qwen3vl, "Qwen3VLModel", RecordingModel)
     config = MiniMaxH3Qwen3VLConfig(vision_replicated=switch)
@@ -71,13 +93,14 @@ def test_encoder_builds_the_tower_its_config_selects(
     arch.image_token_id = 1
     arch.video_token_id = 2
 
-    with get_parallel().override(tp_size=tp_size, tp_rank=0, tp_group=None):
+    with _vision_topology(tp_size):
         encoder = minimax_h3_qwen3vl.MiniMaxH3Qwen3VLEncoder(config)
 
     assert ("model.visual.deepstack_merger_list" in encoder.layer_names) == (
         switch and tp_size > 1
     )
     assert built["vision_replicated"] is switch
+    encoder.model.language_model.drop_final_norm.assert_called_once_with()
 
 
 @torch.inference_mode()
@@ -101,14 +124,14 @@ def test_replicated_video_tower_matches_native_tp1() -> None:
     patches = torch.randn(16, 12, generator=generator)
 
     with global_force_attn_backend_context_manager(AttentionBackendEnum.TORCH_SDPA):
-        with get_parallel().override(tp_size=1, tp_rank=0, tp_group=None):
+        with _vision_topology(1):
             native = Qwen3VLVisionTransformer(config)
             for param in native.parameters():
                 param.uniform_(-0.25, 0.25, generator=generator)
             expected = native(patches, grid)
 
         for size, rank in [(1, 0), (2, 0), (2, 1)]:
-            with get_parallel().override(tp_size=size, tp_rank=rank, tp_group=None):
+            with _vision_topology(size, rank):
                 tower = Qwen3VLVisionTransformer(config, replicated=True)
                 tower.load_state_dict(native.state_dict())
                 group = "tp" if size == 1 else "replicated"

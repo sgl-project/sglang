@@ -7,7 +7,6 @@ from transformers import Qwen2_5_VLConfig, Qwen3VLConfig
 
 from sglang.multimodal_gen.runtime.models.encoders.qwen2_5vl import Qwen2_5_VLModel
 from sglang.multimodal_gen.runtime.models.encoders.qwen3vl import Qwen3VLModel
-from sglang.srt.runtime_context import get_parallel
 
 
 @pytest.fixture(params=[Qwen2_5_VLConfig, Qwen3VLConfig])
@@ -40,12 +39,11 @@ def model(request, srt_runtime):
             deepstack_visual_indexes=[],
         ),
     )
-    with get_parallel().override(tp_size=1, tp_rank=0, tp_group=None):
-        yield (
-            Qwen2_5_VLModel(config, enable_image_understanding=True)
-            if isinstance(config, Qwen2_5_VLConfig)
-            else Qwen3VLModel(config)
-        )
+    yield (
+        Qwen2_5_VLModel(config, enable_image_understanding=True)
+        if isinstance(config, Qwen2_5_VLConfig)
+        else Qwen3VLModel(config)
+    )
 
 
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
