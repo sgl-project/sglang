@@ -2663,7 +2663,10 @@ class TritonAttnBackend(AttentionBackend):
 
         lse = (
             torch.empty(
-                (q.numel() // (layer.tp_q_head_num * layer.qk_head_dim), layer.tp_q_head_num),
+                (
+                    q.numel() // (layer.tp_q_head_num * layer.qk_head_dim),
+                    layer.tp_q_head_num,
+                ),
                 dtype=torch.float32,
                 device=q.device,
             )

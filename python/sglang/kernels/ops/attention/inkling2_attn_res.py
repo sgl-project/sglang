@@ -7,12 +7,12 @@ from typing import Optional
 import cutlass
 import cutlass.cute as cute
 import torch
-from sglang.kernels import ampere_compat
-from sglang.kernels.ops.attention.attn_res_torch import attn_res_torch
 from cutlass import Float32, Int32, Int64, const_expr, range_constexpr
 from cutlass.cute.arch.nvvm_wrappers import warp_reduction
 from cutlass.cute.runtime import make_fake_compact_tensor
 
+from sglang.kernels import ampere_compat
+from sglang.kernels.ops.attention.attn_res_torch import attn_res_torch
 from sglang.kernels.ops.attention.flash_attn.cute.copy_utils import (
     store_shared_remote_fp32x4,
 )

@@ -149,10 +149,10 @@ __global__ void __launch_bounds__(kThreads) sconv_kernel(Params p) {
   // before waiting on the previous kernel, which writes none of them.
   constexpr bool kEarly = DECODE || WINDOW;
   if constexpr (!kEarly) {
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900 // ofl: PDL is SM90+
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900  // ofl: PDL is SM90+
     asm volatile("griddepcontrol.wait;" ::: "memory");
 #endif
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900 // ofl: PDL is SM90+
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900  // ofl: PDL is SM90+
     asm volatile("griddepcontrol.launch_dependents;");
 #endif
   }
@@ -199,10 +199,10 @@ __global__ void __launch_bounds__(kThreads) sconv_kernel(Params p) {
   }
 
   if constexpr (kEarly) {
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900 // ofl: PDL is SM90+
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900  // ofl: PDL is SM90+
     asm volatile("griddepcontrol.wait;" ::: "memory");
 #endif
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900 // ofl: PDL is SM90+
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900  // ofl: PDL is SM90+
     asm volatile("griddepcontrol.launch_dependents;");
 #endif
   }

@@ -8,6 +8,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from sglang.kernels import ampere_compat
 from sglang.kernels.ops.activation.inkling2_swiglu_quant_lowm_sm120 import (
     nvfp4_swiglu_quant_bf16_lowm,
 )
@@ -23,7 +24,6 @@ from sglang.kernels.ops.communication.inkling2_comm import (
     prepare_routed_exchange,
     routed_exchange,
 )
-from sglang.kernels import ampere_compat
 from sglang.kernels.ops.gemm import inkling2_grouped_sm120 as grouped_sm120
 from sglang.kernels.ops.gemm import inkling2_marlin_sm90 as marlin_sm90
 from sglang.kernels.ops.gemm.inkling2_linear import (
@@ -845,8 +845,13 @@ class Inkling2Experts(nn.Module):
             else:
                 combined = multicast_all_reduce(sums, group)
         else:
-            sums = marlin_sm90.source_partial(down, flat, scales, start, num_local, top_k)
-            if ampere_compat.BF16_COMBINE and tokens > ampere_compat.BF16_COMBINE_MIN_TOKENS:
+            sums = marlin_sm90.source_partial(
+                down, flat, scales, start, num_local, top_k
+            )
+            if (
+                ampere_compat.BF16_COMBINE
+                and tokens > ampere_compat.BF16_COMBINE_MIN_TOKENS
+            ):
                 combined = group.all_reduce(sums.to(torch.bfloat16)).float()
             else:
                 combined = group.all_reduce(sums)

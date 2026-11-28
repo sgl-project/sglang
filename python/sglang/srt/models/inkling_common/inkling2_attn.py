@@ -4,13 +4,13 @@ from typing import NamedTuple
 import torch
 from torch import nn
 
+from sglang.kernels import ampere_compat
 from sglang.kernels.ops.attention.inkling2_attn import (
     combine_gate_sink,
     compute_log_scaling_tau,
     gate_sink,
     pad_head_groups,
 )
-from sglang.kernels import ampere_compat
 from sglang.kernels.ops.attention.inkling2_attn_prologue import attention_prologue
 from sglang.kernels.ops.attention.score_mod import (
     relative_bias_score_mod as triton_relative_bias_score_mod,

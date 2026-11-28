@@ -13,7 +13,9 @@ last source), queries q_0..q_{Q-1}:
 import torch
 
 
-def attn_res_torch(blocks, partial_addend, queries, *, normalize_values=False, eps=1e-6):
+def attn_res_torch(
+    blocks, partial_addend, queries, *, normalize_values=False, eps=1e-6
+):
     sources = torch.stack([b.float() for b in blocks])  # (N, T, W)
     if partial_addend is not None:
         sources[-1] = sources[-1] + partial_addend.float()

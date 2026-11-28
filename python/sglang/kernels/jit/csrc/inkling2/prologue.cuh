@@ -215,10 +215,10 @@ __global__ void __launch_bounds__(kThreads) prologue_kernel(Params p) {
                                  ? load2(cache[s] + slot * p.sc0 + int64_t(src - bos + W - 1) * p.sc1 + col)
                                  : make_float2(0.0f, 0.0f);
         }
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900 // ofl: PDL is SM90+
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900  // ofl: PDL is SM90+
     asm volatile("griddepcontrol.wait;" ::: "memory");
 #endif
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900 // ofl: PDL is SM90+
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900  // ofl: PDL is SM90+
     asm volatile("griddepcontrol.launch_dependents;");
 #endif
     if constexpr (DYNAMIC) {
@@ -335,10 +335,10 @@ __global__ void __launch_bounds__(kThreads) prologue_kernel(Params p) {
       for (int half = 0; half < 2; ++half)
         load8_scale<TS>(p.q_scale, head * kD + half * 64 + l * 8, scale[half]);
     }
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900 // ofl: PDL is SM90+
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900  // ofl: PDL is SM90+
     asm volatile("griddepcontrol.wait;" ::: "memory");
 #endif
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900 // ofl: PDL is SM90+
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900  // ofl: PDL is SM90+
     asm volatile("griddepcontrol.launch_dependents;");
 #endif
     if (t < HEADS * 8) {
@@ -416,10 +416,10 @@ __global__ void __launch_bounds__(kThreads) prologue_kernel(Params p) {
       lo = top - cnt + 1;
       base8 = cnt > 0 ? lo & ~7 : 0;
     }
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900 // ofl: PDL is SM90+
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900  // ofl: PDL is SM90+
     asm volatile("griddepcontrol.wait;" ::: "memory");
 #endif
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900 // ofl: PDL is SM90+
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900  // ofl: PDL is SM90+
     asm volatile("griddepcontrol.launch_dependents;");
 #endif
     float v[8] = {};

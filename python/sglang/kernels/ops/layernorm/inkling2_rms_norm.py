@@ -7,8 +7,8 @@ import cutlass.cute as cute
 import torch
 from cutlass import Float32, const_expr
 
-from sglang.kernels.ops.attention.flash_attn.cute.utils import predicate_k
 from sglang.kernels import ampere_compat
+from sglang.kernels.ops.attention.flash_attn.cute.utils import predicate_k
 from sglang.kernels.ops.layernorm.inkling2_cute_utils import (
     BASE_ALIGN,
     as_norm_rows,
