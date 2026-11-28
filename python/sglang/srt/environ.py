@@ -1901,6 +1901,10 @@ class Envs:
     # CUDA sampled verify: the deterministic AIR top-p apply step and the tree final sample
     # run over many CTAs per row instead of one, bit-identical to the one-CTA kernels.
     SGLANG_OPT_SPEC_MULTI_CTA_SAMPLING = EnvBool(False)
+    # DP attention, vocabulary-parallel LM head: the logits path gathers every DP group's hidden
+    # rows by multimem stores of one writer rank per group into a TP-group symmetric buffer,
+    # instead of an all-reduce of a zero-filled buffer (NCCL ring past world 16); bit-identical.
+    SGLANG_OPT_DP_GATHER_MULTIMEM_ROWS = EnvBool(False)
     # The scheduler's per-pass TP syncs (request broadcast size, HiCache ready counts)
     # through a shared-memory table when the group shares a host (shm_tag_exchange.py).
     SGLANG_OPT_SCHEDULER_SHM_SYNC = EnvBool(
