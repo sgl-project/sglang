@@ -184,6 +184,10 @@ class TritonAttnBackend(AttentionBackend):
     # can never carry more seqs than the pool.
     extend_dummy_seqs_capped_by_req_pool: bool = True
 
+    # A replay plans every mode from the forward's own shape in the buffers
+    # above, so one batch size replays graphs of several widths.
+    supports_decode_graph_variants: bool = True
+
     # Set for gfx950 draft workers by triton_draft_hip.init_draft_backend.
     draft_bf16_dot: bool = False
     # Set for the monokernel's DFLASH MLA draft by triton_draft_hip.init_draft_backend.

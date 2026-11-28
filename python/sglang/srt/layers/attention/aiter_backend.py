@@ -770,6 +770,14 @@ class AiterAttnBackend(AttentionBackend):
     muse_reuse_extend_metadata: bool = False
     muse_reuse_verify_lengths: bool = False
 
+    @property
+    def supports_decode_graph_variants(self) -> bool:
+        # The MHA target verify plans each forward at its own width
+        # (extend_attention_fwd over qo_indptr / mask_indptr). The MLA verify
+        # kernels are picked for the static draft token count, and the
+        # unified verify plan has not been run at several widths.
+        return not self.use_mla and not self._use_unified_verify
+
     def __init__(
         self,
         model_runner: ModelRunner,

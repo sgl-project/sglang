@@ -991,13 +991,19 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         )
 
         use_strided_prefill_z = False
-        packed_verify = False
+        packed_verify = strided_verify = False
         if forward_batch.forward_mode.is_target_verify():
             from sglang.srt.model_executor.forward_context import get_attn_backend
 
             backend = get_attn_backend()
             backend = getattr(backend, "linear_attn_backend", backend)
             packed_verify = getattr(backend, "supports_packed_verify", False)
+            # A speculative verify extension may read token-strided views of
+            # the projection instead of split copies (CUDA kernels only).
+            takes_views = getattr(backend, "target_verify_takes_projection_views", None)
+            strided_verify = (
+                _is_cuda and takes_views is not None and takes_views(forward_batch)
+            )
         use_fused_proj_conv = (
             _gdn_decode_fused_proj_conv
             and not (_is_xpu and get_exec().mamba.linear_attn_backend == "intel_xpu")
@@ -1022,11 +1028,13 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             else:
                 num_k_heads_tp = triton.cdiv(self.num_k_heads, self.attn_tp_size)
                 num_v_heads_tp = triton.cdiv(self.num_v_heads, self.attn_tp_size)
-            # The strided views feed only prefill GDN; DP-relabeled decode rows
-            # run the decode kernels, so pick the layout from the logical mode.
+            # The strided views feed only prefill GDN and a verify extension
+            # that reads them; DP-relabeled decode rows run the decode kernels,
+            # so pick the layout from the logical mode.
             use_strided_prefill_z = (
-                _is_cuda or _is_hip
-            ) and forward_batch.logical_forward_mode.is_extend_without_speculative()
+                (_is_cuda or _is_hip)
+                and forward_batch.logical_forward_mode.is_extend_without_speculative()
+            ) or strided_verify
             split_fn = (
                 qwen3_5_gdn_prefill_projection_views
                 if use_strided_prefill_z
