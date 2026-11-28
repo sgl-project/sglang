@@ -475,7 +475,11 @@ class TestBaseProcessorConfigExtraction(CustomTestCase):
         )
 
         bpe_tok = Tokenizer(
-            BPE({"?": 0, "X": 2, "a": 5, "b": 6, "ab": 7}, [("a", "b")], unk_token="?")
+            BPE(
+                {"?": 0, "X": 2, "a": 5, "b": 6, "ab": 7, "{": 8, "}": 9},
+                [("a", "b")],
+                unk_token="?",
+            )
         )
 
         class _NoResizeProbe(BaseMultimodalProcessor):
@@ -520,6 +524,14 @@ class TestBaseProcessorConfigExtraction(CustomTestCase):
         def _llava_ip(saved):
             return CLIPImageProcessor(do_resize=saved, do_center_crop=False)
 
+        def _gemma4_ip(saved):
+            return Gemma4ImageProcessor(
+                patch_size=16,
+                pooling_kernel_size=3,
+                max_soft_tokens=280,
+                do_resize=saved,
+            )
+
         for family, proc_cls, ip_fn, wh, saved, cfg, expected in (
             ("lighton", LightOnOcrProcessor, _lo_ip, (84, 56), False, {}, [6]),
             (
@@ -554,12 +566,41 @@ class TestBaseProcessorConfigExtraction(CustomTestCase):
                 {"do_resize": False},
                 [64],
             ),
+            (
+                "gemma4",
+                Gemma4Processor,
+                _gemma4_ip,
+                (768, 768),
+                True,
+                {"do_resize": False, "max_soft_tokens": 560},
+                [256],
+            ),
+            (
+                "gemma4",
+                Gemma4Processor,
+                _gemma4_ip,
+                (768, 768),
+                False,
+                {"max_soft_tokens": 560},
+                [256],
+            ),
+            (
+                "gemma4",
+                Gemma4Processor,
+                _gemma4_ip,
+                (256, 256),
+                True,
+                {"do_resize": None, "max_soft_tokens": 560},
+                [28],
+            ),
             ("llava", LlavaProcessor, _llava_ip, (64, 64), False, {}, [16]),
         ):
             with self.subTest(no_resize_family=family, wh=wh, saved=saved, cfg=cfg):
                 hf_proc = object.__new__(proc_cls)
                 hf_proc.image_processor = ip_fn(saved)
                 hf_proc.image_token = "X"
+                hf_proc.boi_token = "{"
+                hf_proc.eoi_token = "}"
                 hf_proc.effective_patch_size = 28
                 hf_proc.patch_size = 16
                 hf_proc.num_additional_image_tokens = 1
@@ -697,6 +738,17 @@ class TestBaseProcessorConfigExtraction(CustomTestCase):
                             off_cfg,
                             spatial_merge_size=2,
                         )
+        gemma_off_proc = object.__new__(Gemma4Processor)
+        gemma_off_proc.image_processor = _gemma4_ip(True)
+        gemma_off_proc.image_token = "X"
+        gemma_off_proc.boi_token = "{"
+        gemma_off_proc.eoi_token = "}"
+        with self.assertRaisesRegex(ValueError, "multiples of 16"):
+            resolve_hf_image_token_counts(
+                gemma_off_proc,
+                [Image.new("RGB", (50, 50))],
+                {"do_resize": False, "max_soft_tokens": 560},
+            )
 
         import gc
 

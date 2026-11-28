@@ -57,7 +57,23 @@ from sglang.srt.multimodal.media_io import (
     ImageData,
     get_image_bytes,
 )
-from sglang.srt.runtime_context import get_schedule
+from sglang.srt.runtime_context import get_exec, get_schedule
+
+_UNSET = object()
+_INPUT_LENGTH_ERROR_FN = _UNSET
+
+
+def _get_input_length_error():
+    global _INPUT_LENGTH_ERROR_FN
+    if _INPUT_LENGTH_ERROR_FN is _UNSET:
+        try:
+            from sglang.srt.managers.utils import get_input_length_error
+        except ImportError:
+            _INPUT_LENGTH_ERROR_FN = None
+        else:
+            _INPUT_LENGTH_ERROR_FN = get_input_length_error
+    return _INPUT_LENGTH_ERROR_FN
+
 
 # Beyond A to Z, every option gets a two-letter label, in this fixed order.
 _PAIR_LABELS = [a + b for a in string.ascii_uppercase for b in string.ascii_uppercase]
@@ -111,6 +127,13 @@ class SystemOneServing(OpenAIServingDecisions):
                 return (
                     f"{route} inline decision readout does not support speculative "
                     "decoding"
+                )
+            if get_exec().features.enable_mis:
+                return f"{route} does not support --enable-mis"
+            if get_exec().dllm.dllm_algorithm is not None:
+                return (
+                    f"{route} does not support diffusion language models "
+                    "served with --dllm-algorithm"
                 )
             if (
                 self.template_manager.chat_template_name is not None
@@ -232,18 +255,31 @@ class SystemOneServing(OpenAIServingDecisions):
             image_token_counts,
         )
         length = len(input_ids) + sum(count - 1 for count in image_token_counts)
-        max_length = (
-            tokenizer_manager.max_req_input_len - 1
-            if tokenizer_manager.max_req_input_len is not None
-            else tokenizer_manager.model_config.context_len
-            - tokenizer_manager.num_reserved_tokens
-            - 1
-        )
-        if length > max_length:
-            raise ValueError(
-                f"the prompt has {length} tokens, which exceeds the maximum length "
-                f"of {max_length} tokens"
+        input_length_error = _get_input_length_error()
+        if (
+            input_length_error is not None
+            and tokenizer_manager.max_req_input_len is not None
+        ):
+            error = input_length_error(
+                length,
+                tokenizer_manager.max_req_input_len,
+                is_multimodal=bool(image_token_counts),
             )
+            if error is not None:
+                raise ValueError(error)
+        else:
+            max_length = (
+                tokenizer_manager.max_req_input_len - 1
+                if tokenizer_manager.max_req_input_len is not None
+                else tokenizer_manager.model_config.context_len
+                - tokenizer_manager.num_reserved_tokens
+                - 1
+            )
+            if length > max_length:
+                raise ValueError(
+                    f"the prompt has {length} tokens, which exceeds the maximum "
+                    f"length of {max_length} tokens"
+                )
         token_ids = all_token_ids[: max(len(view.names) for view in views)]
         adapted_request.input_ids = input_ids
         adapted_request.token_ids_logprob = token_ids

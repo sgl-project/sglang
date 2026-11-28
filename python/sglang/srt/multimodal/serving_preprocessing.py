@@ -142,9 +142,56 @@ def get_vision_spatial_merge_size(hf_config) -> Optional[int]:
 
 
 _MISSING = object()
-_IMAGE_TOKEN_SENTINEL = "\x00sglang_image_token\x00"
-_PATCHIFY_IP_CACHE: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
-_STANDARD_GRID_TOKEN_CACHE: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+_IMAGE_TOKEN_SENTINEL = "\x00"
+
+
+class _GridRow:
+    __slots__ = ("_t", "_h", "_w")
+
+    def __init__(self, t: int, h: int, w: int):
+        self._t = t
+        self._h = h
+        self._w = w
+
+    def prod(self) -> int:
+        return self._t * self._h * self._w
+
+    def __iter__(self):
+        yield self._t
+        yield self._h
+        yield self._w
+
+    def __getitem__(self, idx):
+        return (self._t, self._h, self._w)[idx]
+
+    def __len__(self) -> int:
+        return 3
+
+    def tolist(self) -> List[int]:
+        return [self._t, self._h, self._w]
+
+
+class _TokenCountProxy:
+    __slots__ = ("_processor", "image_token", "image_processor")
+
+    def __init__(self, processor, image_token: str, image_processor):
+        self._processor = processor
+        self.image_token = image_token
+        self.image_processor = image_processor
+
+    def __getattr__(self, name: str):
+        processor = self._processor
+        if name in processor.__dict__:
+            return processor.__dict__[name]
+        cls = type(processor)
+        for base in cls.__mro__:
+            if name in base.__dict__:
+                attr = base.__dict__[name]
+                for desc_base in type(attr).__mro__:
+                    if "__get__" in desc_base.__dict__:
+                        return desc_base.__dict__["__get__"](attr, self, cls)
+                return attr
+        raise AttributeError(f"{cls.__name__!r} object has no attribute {name!r}")
 
 
 def validate_image_merge_size(
@@ -195,7 +242,7 @@ def _normalize_local_size(image_processor, raw_size, existing_size, token_kwargs
             if "longest_edge" not in raw_size and "max_pixels" in raw_size:
                 size_copy["longest_edge"] = raw_size["max_pixels"]
         else:
-            default_to_square = getattr(image_processor, "default_to_square", True)
+            default_to_square = image_processor.default_to_square
             size_dict = get_size_dict(raw_size, default_to_square=default_to_square)
             size_copy = (
                 SizeDict(**size_dict)
@@ -275,87 +322,73 @@ def _count_image_tokens_from_inputs(
     image_inputs,
     num_images: int,
     spatial_merge_size: Optional[int],
+    image_processor=_MISSING,
+    saved_merge_size=_MISSING,
 ) -> Optional[List[int]]:
-    replace_fn = getattr(processor, "replace_image_token", None)
-    if not callable(replace_fn) or not isinstance(image_inputs, Mapping):
+    if type(image_inputs) is not dict and not isinstance(image_inputs, Mapping):
         return None
     if num_images == 0:
+        if not callable(getattr(processor, "replace_image_token", None)):
+            return None
         return []
-    image_processor = getattr(processor, "image_processor", None)
-    local_processor = copy.copy(processor)
-    local_processor.image_token = _IMAGE_TOKEN_SENTINEL
-    if spatial_merge_size is not None and hasattr(image_processor, "merge_size"):
-        local_image_processor = copy.copy(image_processor)
-        local_image_processor.merge_size = spatial_merge_size
-        local_processor.image_processor = local_image_processor
+    try:
+        proc_dict = vars(processor)
+    except TypeError:
+        proc_dict = None
+    if image_processor is _MISSING:
+        image_processor = getattr(processor, "image_processor", None)
+    local_image_processor = image_processor
+    if spatial_merge_size is not None:
+        if saved_merge_size is _MISSING:
+            saved_merge_size = getattr(image_processor, "merge_size", _MISSING)
+        if saved_merge_size is not _MISSING and saved_merge_size != spatial_merge_size:
+            local_image_processor = copy.copy(image_processor)
+            local_image_processor.merge_size = spatial_merge_size
+    if proc_dict is not None and "replace_image_token" not in proc_dict:
+        call_replace = getattr(type(processor), "replace_image_token", None)
+        if not callable(call_replace):
+            return None
+        target = _TokenCountProxy(
+            processor, _IMAGE_TOKEN_SENTINEL, local_image_processor
+        )
+        call_with_self = True
+    else:
+        if not callable(getattr(processor, "replace_image_token", None)):
+            return None
+        target = copy.copy(processor)
+        target.image_token = _IMAGE_TOKEN_SENTINEL
+        if local_image_processor is not image_processor:
+            target.image_processor = local_image_processor
+        call_replace = target.replace_image_token
+        call_with_self = False
+    has_soft_tokens = "num_soft_tokens_per_image" in image_inputs
+    boi = getattr(processor, "boi_token", None) if has_soft_tokens else None
+    eoi = getattr(processor, "eoi_token", None) if has_soft_tokens else None
     counts: List[int] = []
     for idx in range(num_images):
         try:
-            rendered = local_processor.replace_image_token(image_inputs, idx)
+            rendered = (
+                call_replace(target, image_inputs, idx)
+                if call_with_self
+                else call_replace(image_inputs, idx)
+            )
         except (AttributeError, KeyError, IndexError, TypeError, ValueError):
             return None
-        if not isinstance(rendered, str):
+        if type(rendered) is not str:
             return None
         count = rendered.count(_IMAGE_TOKEN_SENTINEL)
-        if rendered != _IMAGE_TOKEN_SENTINEL * count:
-            return None
+        if len(rendered) != count:
+            if not (
+                has_soft_tokens
+                and type(boi) is str
+                and type(eoi) is str
+                and _IMAGE_TOKEN_SENTINEL not in boi
+                and _IMAGE_TOKEN_SENTINEL not in eoi
+                and rendered == f"{boi}{_IMAGE_TOKEN_SENTINEL * count}{eoi}"
+            ):
+                return None
         counts.append(count)
     return counts
-
-
-def _is_patchify_image_processor(image_processor) -> bool:
-    if image_processor is None:
-        return False
-    ip_cls = type(image_processor)
-    try:
-        cached = _PATCHIFY_IP_CACHE.get(ip_cls)
-    except TypeError:
-        cached = None
-    if cached is None:
-        cached = issubclass(ip_cls, BaseImageProcessor) and callable(
-            getattr(ip_cls, "patchify", None)
-        )
-        try:
-            _PATCHIFY_IP_CACHE[ip_cls] = cached
-        except TypeError:
-            pass
-    if cached:
-        return True
-    if "patchify" in image_processor.__dict__:
-        return issubclass(ip_cls, BaseImageProcessor) and callable(
-            image_processor.__dict__["patchify"]
-        )
-    return False
-
-
-def _uses_standard_grid_token_formula(
-    processor, image_processor, merge_size: int
-) -> bool:
-    if "replace_image_token" in processor.__dict__:
-        return False
-    subkey = (type(image_processor), merge_size)
-    try:
-        cached = _STANDARD_GRID_TOKEN_CACHE.get(processor)
-    except TypeError:
-        cached = None
-    if cached is not None and cached[0] == subkey:
-        return cached[1]
-    probe_grid = torch.tensor(
-        [
-            [1, 2 * merge_size, 2 * merge_size],
-            [1, 2 * merge_size, 4 * merge_size],
-            [1, 4 * merge_size, 2 * merge_size],
-        ],
-        dtype=torch.long,
-    )
-    result = _count_image_tokens_from_inputs(
-        processor, {"image_grid_thw": probe_grid}, 3, merge_size
-    ) == [4, 8, 8]
-    try:
-        _STANDARD_GRID_TOKEN_CACHE[processor] = (subkey, result)
-    except TypeError:
-        pass
-    return result
 
 
 def _resolve_no_resize_header_counts(
@@ -364,8 +397,14 @@ def _resolve_no_resize_header_counts(
     image_sizes: List[Tuple[int, int]],
     image_config: Optional[dict],
     spatial_merge_size: Optional[int],
+    saved_merge_size=_MISSING,
 ) -> Optional[List[int]]:
-    if _is_patchify_image_processor(image_processor):
+    if not isinstance(image_processor, BaseImageProcessor):
+        return None
+    if callable(getattr(type(image_processor), "patchify", None)) or (
+        "patchify" in image_processor.__dict__
+        and callable(image_processor.__dict__["patchify"])
+    ):
         patch_size = image_config.get("patch_size") if image_config else None
         if patch_size is None:
             patch_size = getattr(image_processor, "patch_size", None)
@@ -375,6 +414,7 @@ def _resolve_no_resize_header_counts(
         ) and patch_size > 0:
             merge_size = spatial_merge_size or 1
             factor = patch_size * merge_size
+            grids = []
             for height, width in image_sizes:
                 if (
                     height <= 0
@@ -387,33 +427,72 @@ def _resolve_no_resize_header_counts(
                         f"disabled must be positive multiples of {factor} "
                         f"(patch_size={patch_size}, merge_size={merge_size})"
                     )
-            if _uses_standard_grid_token_formula(
-                processor, image_processor, merge_size
-            ):
-                return [
-                    (height // factor) * (width // factor)
-                    for height, width in image_sizes
-                ]
-            grids = [
-                [1, height // patch_size, width // patch_size]
+                grids.append(_GridRow(1, height // patch_size, width // patch_size))
+            return _count_image_tokens_from_inputs(
+                processor,
+                {
+                    "image_sizes": image_sizes,
+                    "image_grid_thw": grids,
+                },
+                len(image_sizes),
+                spatial_merge_size,
+                image_processor,
+                saved_merge_size,
+            )
+    pooling_kernel_size = (
+        image_config.get("pooling_kernel_size") if image_config else None
+    )
+    if pooling_kernel_size is None:
+        pooling_kernel_size = getattr(image_processor, "pooling_kernel_size", None)
+    if (
+        type(pooling_kernel_size) is int
+        or (
+            isinstance(pooling_kernel_size, int)
+            and not isinstance(pooling_kernel_size, bool)
+        )
+    ) and pooling_kernel_size > 0:
+        patch_size = image_config.get("patch_size") if image_config else None
+        if patch_size is None:
+            patch_size = getattr(image_processor, "patch_size", None)
+        if (
+            type(patch_size) is int
+            or (isinstance(patch_size, int) and not isinstance(patch_size, bool))
+        ) and patch_size > 0:
+            for height, width in image_sizes:
+                if (
+                    height <= 0
+                    or width <= 0
+                    or height % patch_size != 0
+                    or width % patch_size != 0
+                ):
+                    raise ValueError(
+                        f"Image size (height={height}, width={width}) with do_resize "
+                        f"disabled must be positive multiples of {patch_size} "
+                        f"(patch_size={patch_size})"
+                    )
+            pool_area = pooling_kernel_size * pooling_kernel_size
+            soft_tokens = [
+                ((height // patch_size) * (width // patch_size)) // pool_area
                 for height, width in image_sizes
             ]
             return _count_image_tokens_from_inputs(
                 processor,
                 {
-                    "image_sizes": list(image_sizes),
-                    "image_grid_thw": torch.tensor(grids, dtype=torch.long),
+                    "image_sizes": image_sizes,
+                    "num_soft_tokens_per_image": soft_tokens,
                 },
                 len(image_sizes),
                 spatial_merge_size,
+                image_processor,
+                saved_merge_size,
             )
-    if not isinstance(image_processor, BaseImageProcessor):
-        return None
     return _count_image_tokens_from_inputs(
         processor,
-        {"image_sizes": list(image_sizes)},
+        {"image_sizes": image_sizes},
         len(image_sizes),
         spatial_merge_size,
+        image_processor,
+        saved_merge_size,
     )
 
 
@@ -447,9 +526,13 @@ def resolve_hf_image_token_counts(
         for image in images
     ]
     image_processor = getattr(processor, "image_processor", None)
+    saved_merge_size = (
+        getattr(image_processor, "merge_size", _MISSING)
+        if image_processor is not None
+        else _MISSING
+    )
     if spatial_merge_size is None:
-        if image_processor is not None:
-            saved_merge_size = getattr(image_processor, "merge_size", None)
+        if saved_merge_size is not _MISSING:
             spatial_merge_size = (
                 saved_merge_size
                 if type(saved_merge_size) is int and saved_merge_size > 0
@@ -465,18 +548,15 @@ def resolve_hf_image_token_counts(
                 spatial_merge_size,
                 require_saved_merge_size=require_saved_merge_size,
             )
-        elif image_processor is not None:
-            saved_merge_size = getattr(image_processor, "merge_size", _MISSING)
-            if saved_merge_size is not _MISSING and (
-                type(saved_merge_size) is not int
-                or saved_merge_size != spatial_merge_size
-            ):
-                spatial_merge_size = validate_image_merge_size(
-                    processor,
-                    image_config,
-                    spatial_merge_size,
-                    require_saved_merge_size=require_saved_merge_size,
-                )
+        elif saved_merge_size is not _MISSING and (
+            type(saved_merge_size) is not int or saved_merge_size != spatial_merge_size
+        ):
+            spatial_merge_size = validate_image_merge_size(
+                processor,
+                image_config,
+                spatial_merge_size,
+                require_saved_merge_size=require_saved_merge_size,
+            )
     if image_config and "do_resize" in image_config:
         effective_do_resize = image_config["do_resize"]
     elif image_processor is not None:
@@ -486,7 +566,12 @@ def resolve_hf_image_token_counts(
     if effective_do_resize is False or effective_do_resize is None:
         no_resize_counts = (
             _count_image_tokens_from_inputs(
-                processor, processed_inputs, len(images), spatial_merge_size
+                processor,
+                processed_inputs,
+                len(images),
+                spatial_merge_size,
+                image_processor,
+                saved_merge_size,
             )
             if processed_inputs is not None
             else None
@@ -498,6 +583,7 @@ def resolve_hf_image_token_counts(
                 image_sizes,
                 image_config,
                 spatial_merge_size,
+                saved_merge_size,
             )
         if no_resize_counts is not None:
             return no_resize_counts

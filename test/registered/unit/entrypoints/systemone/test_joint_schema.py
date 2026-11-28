@@ -837,7 +837,7 @@ class TestPplxInlineReadout(unittest.IsolatedAsyncioTestCase):
                 {"chat_template_kwargs": {"enable_thinking": False}},
                 "decision readout",
             ),
-            (over_scheduler_limit, {}, "exceeds the maximum length"),
+            (over_scheduler_limit, {}, "exceeds the maximum"),
             (embedding_server, {}, "requires a generation model"),
             (spec_manager, {}, "speculative"),
             (custom_template, {}, "custom chat templates"),
@@ -851,6 +851,67 @@ class TestPplxInlineReadout(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(response.status_code, 400)
                 self.assertIn(message, json.loads(response.body)["message"])
                 self.assertEqual(manager.requests, [])
+
+        for sa_kwargs, message in (
+            ({"enable_mis": True}, "--enable-mis"),
+            ({"dllm_algorithm": "LowConfidence"}, "--dllm-algorithm"),
+        ):
+            with self.subTest(server_flag=message):
+                snap = snapshot_context()
+                try:
+                    flagged = PplxReadoutManager(self.tokenizer)
+                    flagged.server_args = ServerArgs(model_path="dummy", **sa_kwargs)
+                    publish(flagged.server_args, role="test")
+                    response = await self._answer(flagged)
+                    self.assertEqual(response.status_code, 400)
+                    self.assertIn(message, json.loads(response.body)["message"])
+                    self.assertEqual(flagged.requests, [])
+                finally:
+                    restore_context(snap)
+
+        probe_manager = PplxReadoutManager(self.tokenizer)
+        probe_resp = await self._answer(probe_manager)
+        self.assertEqual(probe_resp.status_code, 200)
+        prompt_len = len(probe_manager.requests[0].input_ids)
+
+        def _inclusive_len_error(input_len, max_req_input_len, *, is_multimodal):
+            if input_len <= max_req_input_len:
+                return None
+            return (
+                f"Input length ({input_len} tokens) exceeds the maximum allowed "
+                f"length ({max_req_input_len} tokens)."
+            )
+
+        inclusive_fn = (
+            systemone_serving._get_input_length_error() or _inclusive_len_error
+        )
+        with mock.patch.object(
+            systemone_serving, "_INPUT_LENGTH_ERROR_FN", inclusive_fn
+        ):
+            at_cap = PplxReadoutManager(self.tokenizer)
+            at_cap.max_req_input_len = prompt_len
+            at_cap.__dict__.pop("context_len", None)
+            at_cap.__dict__.pop("num_reserved_tokens", None)
+            self.assertEqual((await self._answer(at_cap)).status_code, 200)
+            over_cap = PplxReadoutManager(self.tokenizer)
+            over_cap.max_req_input_len = prompt_len - 1
+            over_cap.__dict__.pop("context_len", None)
+            over_cap.__dict__.pop("num_reserved_tokens", None)
+            over_resp = await self._answer(over_cap)
+            self.assertEqual(over_resp.status_code, 400)
+            self.assertIn(
+                "exceeds the maximum allowed length",
+                json.loads(over_resp.body)["message"],
+            )
+            self.assertEqual(over_cap.requests, [])
+
+        with mock.patch.object(systemone_serving, "_INPUT_LENGTH_ERROR_FN", None):
+            excl_eq = PplxReadoutManager(self.tokenizer)
+            excl_eq.max_req_input_len = prompt_len
+            self.assertEqual((await self._answer(excl_eq)).status_code, 400)
+            excl_ok = PplxReadoutManager(self.tokenizer)
+            excl_ok.max_req_input_len = prompt_len + 1
+            self.assertEqual((await self._answer(excl_ok)).status_code, 200)
 
         concurrent_manager = PplxReadoutManager(self.tokenizer)
         handler = _handler(concurrent_manager)
