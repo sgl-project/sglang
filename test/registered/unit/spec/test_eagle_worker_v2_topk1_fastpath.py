@@ -14,6 +14,7 @@ from unittest.mock import MagicMock, patch
 
 import torch
 
+from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_context
 from sglang.srt.speculative.adaptive_runtime_state import SpecRuntimeState
@@ -199,7 +200,9 @@ class TestEagleDraftStepFold(CustomTestCase):
         def forward(fb):
             seen.append(fb.draft_step_fold)
             logits.append(torch.randn(bs, 16))
-            out = SimpleNamespace(next_token_logits=logits[-1], hidden_states=None)
+            out = LogitsProcessorOutput(
+                next_token_logits=logits[-1], hidden_states=None
+            )
             return SimpleNamespace(logits_output=out)
 
         worker.draft_runner = SimpleNamespace(
