@@ -1275,8 +1275,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             return _eager("SGLANG_DFLASH_EAGER_DRAFT_SAMPLER=1")
         if self.block_size <= 1:
             return _eager("block_size<=1")
-        target_runner = self._target_worker.model_runner
-        target_model = target_runner.model
+        target_model = self._target_worker.model_runner.model
         lm_head = unwrap_lora_layer(getattr(target_model, "lm_head", None))
         if lm_head is None:
             return _eager("no target lm_head")

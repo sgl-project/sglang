@@ -135,7 +135,6 @@ class SamplingParamsPool:
         self.watermark_candidates_host = np.zeros(num_rows, dtype=bool)
 
     def admit(self, reqs: Sequence[Req]) -> None:
-        """Admit each request: its penalty index and history, then its entry."""
         self.penalty_status_pool.alloc(reqs)
         self.penalty_status_pool.reset_history(reqs)
         self.write(reqs)
@@ -180,9 +179,7 @@ class SamplingParamsPool:
         self.table.values.index_copy_(1, values[-1].long(), values[:-1])
 
     def gather(
-        self,
-        req_pool_indices: torch.Tensor,
-        req_pool_indices_cpu: torch.Tensor,
+        self, req_pool_indices: torch.Tensor, req_pool_indices_cpu: torch.Tensor
     ) -> SamplingRows:
         slots = req_pool_indices_cpu.numpy()
         if slots.size == 0:

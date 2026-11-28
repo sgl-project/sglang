@@ -127,20 +127,11 @@ def resolve_draft_params(
     *,
     sampling_info,
     bs: int,
-    device: Optional[torch.device] = None,
-    out: Optional[DraftParams] = None,
+    device: torch.device,
 ) -> DraftParams:
-    """Written into the ``[:bs]`` rows of ``out`` when given (the graph's
-    static buffers), else into fresh tensors on ``device``."""
-    if out is not None:
-        device = out.temperatures.device
-    else:
-        out = DraftParams(
-            temperatures=torch.empty(bs, dtype=torch.float32, device=device),
-            greedy_mask=torch.empty(bs, dtype=torch.bool, device=device),
-            step_temperatures=torch.empty(bs, dtype=torch.float32, device=device),
-        )
-    temperatures, greedy_mask, step_temperatures = (buf[:bs] for buf in out)
+    temperatures = torch.empty(bs, dtype=torch.float32, device=device)
+    greedy_mask = torch.empty(bs, dtype=torch.bool, device=device)
+    step_temperatures = torch.empty(bs, dtype=torch.float32, device=device)
     torch.clamp(
         sampling_info.temperatures.view(-1)[:bs].to(torch.float32),
         min=1e-5,
