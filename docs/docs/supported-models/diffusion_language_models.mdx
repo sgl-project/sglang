@@ -63,7 +63,7 @@ curl http://127.0.0.1:30000/v1/chat/completions \
   }'
 ```
 
-The block-diffusion implementation requires FDFO and disables prefix caching and chunked prefill. It does not support quantized loading, LoRA, pipeline/context parallelism, attention data parallelism, penalties, constrained decoding, logprob or hidden-state requests. LinearSpec is not implemented.
+The block-diffusion implementation requires FDFO and disables prefix caching and chunked prefill. It does not support quantized loading, LoRA, pipeline/context parallelism, attention data parallelism, penalties, constrained decoding (including strict thinking), streaming sessions, logprob, prompt readout (`token_indices_to_pool` and `multi_item_delimiter_indices`), or hidden-state requests. LinearSpec is not implemented.
 
 ## Example Configuration File
 

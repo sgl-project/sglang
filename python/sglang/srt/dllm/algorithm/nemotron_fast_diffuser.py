@@ -140,6 +140,11 @@ class NemotronFastDiffuser(DllmAlgorithm):
     requires_separate_context_encoding = True
     required_attention_backend = "flashinfer"
     supported_attention_backends = ("flashinfer", "fa4")
+    STREAMING_SESSION_UNSUPPORTED_MSG = (
+        "NemotronFastDiffuser does not support streaming sessions. "
+        "Open an ordinary session (streaming=false) for multi-turn state, "
+        "or omit the session and pass stream=true for streamed output."
+    )
 
     @classmethod
     def configure_server_args(cls, server_args):
@@ -160,6 +165,11 @@ class NemotronFastDiffuser(DllmAlgorithm):
             raise ValueError(
                 "NemotronFastDiffuser does not support speculative or two-batch overlap decoding"
             )
+        if cfg.enable_strict_thinking:
+            raise ValueError(
+                "NemotronFastDiffuser does not support --enable-strict-thinking "
+                "because it does not support grammar decoding"
+            )
         if cfg.decode_attention_backend not in (
             None,
             cfg.prefill_attention_backend or cfg.attention_backend,
@@ -177,6 +187,8 @@ class NemotronFastDiffuser(DllmAlgorithm):
 
     @classmethod
     def validate_request(cls, req):
+        if req.session is not None and req.session.streaming:
+            return cls.STREAMING_SESSION_UNSUPPORTED_MSG
         sp = req.sampling_params
         if (
             sp.top_k != 1
@@ -190,12 +202,15 @@ class NemotronFastDiffuser(DllmAlgorithm):
             or sp.regex is not None
             or sp.ebnf is not None
             or sp.structural_tag is not None
+            or req.grammar is not None
             or req.custom_logit_processor
             or req.return_logprob
             or req.return_sampling_mask
             or req.return_hidden_states
+            or req.token_indices_to_pool is not None
+            or req.multi_item_delimiter_indices is not None
         ):
-            return "NemotronFastDiffuser supports greedy decoding without penalties, grammars, custom processors, logprobs or hidden states. Use temperature=0"
+            return "NemotronFastDiffuser supports greedy decoding without penalties, grammars, custom processors, logprobs, prompt readouts or hidden states. Use temperature=0"
         return None
 
     @staticmethod
@@ -236,7 +251,12 @@ class NemotronFastDiffuser(DllmAlgorithm):
     def run(self, model_runner, forward_batch, algo_states=None):
         if not forward_batch.forward_mode.is_dllm_extend():
             out = model_runner.forward(forward_batch, pp_proxy_tensors=None)
-            seeds = out.logits_output.next_token_logits.argmax(dim=-1)
+            next_logits = out.logits_output.next_token_logits
+            if next_logits is None:
+                raise RuntimeError(
+                    "NemotronFastDiffuser context pass did not return next_token_logits"
+                )
+            seeds = next_logits.argmax(dim=-1)
             states = [{"seed": seed, "started": False} for seed in seeds]
             return out.logits_output, [], None, states, out.can_run_graph
         if algo_states is None or any(state is None for state in algo_states):

@@ -418,7 +418,191 @@ class TestNemotronLabsDiffusion(CustomTestCase):
                                     "NemotronFastDiffuser supports greedy decoding",
                                     response.text,
                                 )
+                        readout = requests.post(
+                            url + "/generate",
+                            json={
+                                "text": cases[0][0],
+                                "sampling_params": {
+                                    "temperature": 0,
+                                    "max_new_tokens": 0,
+                                },
+                                "token_indices_to_pool": [0],
+                            },
+                            timeout=180,
+                        )
+                        self.assertEqual(readout.status_code, 400)
+                        self.assertIn(
+                            "NemotronFastDiffuser supports greedy decoding",
+                            readout.text,
+                        )
                         generate(cases[0])
+                        sid = requests.post(
+                            url + "/open_session",
+                            json={"capacity_of_str_len": 1024},
+                            timeout=60,
+                        ).json()
+                        try:
+                            s0 = requests.post(
+                                url + "/generate",
+                                json={
+                                    "input_ids": [10, 11, 12],
+                                    "sampling_params": {
+                                        "temperature": 0,
+                                        "max_new_tokens": 4,
+                                        "ignore_eos": True,
+                                    },
+                                    "session_params": {"id": sid},
+                                },
+                                timeout=60,
+                            )
+                            s0.raise_for_status()
+                            s0_data = s0.json()
+                            self.assertEqual(
+                                s0_data["meta_info"]["completion_tokens"], 4
+                            )
+                            s1 = requests.post(
+                                url + "/generate",
+                                json={
+                                    "input_ids": [13],
+                                    "sampling_params": {
+                                        "temperature": 0,
+                                        "max_new_tokens": 4,
+                                        "ignore_eos": True,
+                                    },
+                                    "session_params": {
+                                        "id": sid,
+                                        "rid": s0_data["meta_info"]["id"],
+                                    },
+                                },
+                                timeout=60,
+                            )
+                            s1.raise_for_status()
+                            self.assertEqual(
+                                s1.json()["meta_info"]["completion_tokens"], 4
+                            )
+                            stop_id = s0_data["output_ids"][0]
+                            s_stop = requests.post(
+                                url + "/generate",
+                                json={
+                                    "input_ids": [10, 11, 12],
+                                    "sampling_params": {
+                                        "temperature": 0,
+                                        "max_new_tokens": 32,
+                                        "stop_token_ids": [stop_id],
+                                    },
+                                    "session_params": {"id": sid},
+                                },
+                                timeout=60,
+                            )
+                            s_stop.raise_for_status()
+                            s_stop_data = s_stop.json()
+                            self.assertEqual(
+                                s_stop_data["meta_info"]["completion_tokens"], 1
+                            )
+                            s_cont = requests.post(
+                                url + "/generate",
+                                json={
+                                    "input_ids": [13],
+                                    "sampling_params": {
+                                        "temperature": 0,
+                                        "max_new_tokens": 4,
+                                        "ignore_eos": True,
+                                    },
+                                    "session_params": {
+                                        "id": sid,
+                                        "rid": s_stop_data["meta_info"]["id"],
+                                    },
+                                },
+                                timeout=60,
+                            )
+                            s_cont.raise_for_status()
+                            s_cont_data = s_cont.json()
+                            self.assertEqual(
+                                s_cont_data["meta_info"]["prompt_tokens"], 5
+                            )
+                            self.assertEqual(
+                                s_cont_data["meta_info"]["completion_tokens"], 4
+                            )
+                            for suffix, extra, expected_err in (
+                                (
+                                    "penalty",
+                                    {
+                                        "sampling_params": {
+                                            "temperature": 0,
+                                            "frequency_penalty": 0.5,
+                                            "max_new_tokens": 4,
+                                        }
+                                    },
+                                    "NemotronFastDiffuser supports greedy decoding",
+                                ),
+                                (
+                                    "logprob",
+                                    {
+                                        "return_logprob": True,
+                                        "sampling_params": {
+                                            "temperature": 0,
+                                            "max_new_tokens": 4,
+                                        },
+                                    },
+                                    "NemotronFastDiffuser supports greedy decoding",
+                                ),
+                                (
+                                    "routed_experts",
+                                    {
+                                        "return_routed_experts": True,
+                                        "routed_experts_start_len": 99,
+                                        "sampling_params": {
+                                            "temperature": 0,
+                                            "max_new_tokens": 4,
+                                        },
+                                    },
+                                    "routed_experts_start_len",
+                                ),
+                            ):
+                                bad_rid = f"{sid}-rejected-{suffix}"
+                                s_bad = requests.post(
+                                    url + "/generate",
+                                    json={
+                                        "rid": bad_rid,
+                                        "input_ids": [14, 15, 16],
+                                        "session_params": {"id": sid},
+                                        **extra,
+                                    },
+                                    timeout=60,
+                                )
+                                self.assertEqual(s_bad.status_code, 400)
+                                self.assertIn(expected_err, s_bad.text)
+                                s_bad_child = requests.post(
+                                    url + "/generate",
+                                    json={
+                                        "input_ids": [17],
+                                        "sampling_params": {
+                                            "temperature": 0,
+                                            "max_new_tokens": 4,
+                                        },
+                                        "session_params": {"id": sid, "rid": bad_rid},
+                                    },
+                                    timeout=60,
+                                )
+                                self.assertEqual(s_bad_child.status_code, 400)
+                                self.assertIn(
+                                    "Invalid request session id", s_bad_child.text
+                                )
+                        finally:
+                            requests.post(
+                                url + "/close_session",
+                                json={"session_id": sid},
+                                timeout=60,
+                            )
+                        bad_stream_open = requests.post(
+                            url + "/open_session",
+                            json={"capacity_of_str_len": 1024, "streaming": True},
+                            timeout=60,
+                        )
+                        self.assertEqual(bad_stream_open.status_code, 400)
+                        bad_stream_msg = bad_stream_open.json()["error"]["message"]
+                        self.assertIn("ordinary session", bad_stream_msg)
+                        self.assertNotIn("--enable-streaming-session", bad_stream_msg)
             finally:
                 kill_process_tree(process.pid)
 
