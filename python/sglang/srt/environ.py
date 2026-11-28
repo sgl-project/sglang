@@ -1212,6 +1212,9 @@ class Envs:
     # stays accuracy-gated and default OFF.
     SGLANG_ENABLE_DP_GATHER_FP8 = EnvBool(False)
     SGLANG_USE_AITER_UNIFIED_ATTN = EnvBool(False)
+    # Keep the separate static decode-Q quantizer instead of producing unit-scale
+    # FP8 Q in the fused RoPE/KV writer on supported gfx1250 decode batches.
+    SGLANG_DISABLE_AITER_ROPE_FP8_Q = EnvBool(False)
     # Select the gate/up tile layout for AITER MoE: True -> interleave
     # (matches FlyDSL `gate_mode="interleave"` kernels), False -> separated
     # (matches `gate_mode="separated"`, the layout used by gptoss_fp4 tuned

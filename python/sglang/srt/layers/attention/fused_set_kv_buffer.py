@@ -22,6 +22,7 @@ from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.layout.paged_view import paged_kv_view
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import (
+    get_attn_backend,
     get_kv_layers,
     get_token_to_kv_pool,
 )
@@ -102,7 +103,7 @@ def create_fused_set_kv_buffer_arg(
             value_cache = paged_kv_view(
                 v_buffer, page_size, layer.tp_v_head_num, layer.v_head_dim
             )
-        return {
+        args = {
             "v": value.view(-1, layer.tp_v_head_num, layer.v_head_dim),
             "k_scale": layer.k_scale,
             "v_scale": layer.v_scale,
@@ -111,3 +112,9 @@ def create_fused_set_kv_buffer_arg(
             "slot_mapping": forward_batch.out_cache_loc,
             "swa_slot_mapping": slot_mapping_swa,
         }
+        q_out_dtype = get_attn_backend().get_fused_rope_q_dtype(
+            layer, forward_batch, key_cache, value_cache
+        )
+        if q_out_dtype is not None:
+            args["q_out_dtype"] = q_out_dtype
+        return args
