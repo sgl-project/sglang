@@ -56,7 +56,7 @@ export const config = {
     b300: "lmsysorg/sglang:beam",
     gb300: "lmsysorg/sglang:beam",
     h200: "lmsysorg/sglang:beam",
-    "rtxpro6000": "sglang:beam-sm120",
+    "rtxpro6000": "lmsysorg/sglang:beam-sm120-local",
   },
   github: {
     cookbookModel: "reflection/Beam-1.0-501B-A23B",

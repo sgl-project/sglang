@@ -749,8 +749,6 @@ class BeamDecoderLayer(nn.Module):
         )
         # The MLP is sharded over the full TP group, so attention-DP ranks
         # gather their tokens around it; norms and residuals stay DP-local.
-        # MegaMOE and the FP4 dispatcher take DP-local sparse inputs and
-        # return DP-local outputs, including on ranks with no input tokens.
         self.gather_mlp_tokens = get_parallel().attn_dp_size > 1 and not (
             config.mlp_layer_types[layer_id] != "dense"
             and (
