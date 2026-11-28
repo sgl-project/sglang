@@ -11,6 +11,13 @@ from sglang.srt.runtime_context import get_platform
 def _nemotron_labs_diffusion_overrides(server_args: Any, hf_config: Any) -> dict:
     cfg = resolving_view(server_args)
     # A supported default keeps dLLM validation from replacing split backends.
-    if cfg.dllm_algorithm == "NemotronFastDiffuser" and cfg.attention_backend is None:
-        return {"attention_backend": "fa4" if get_platform().is_sm100 else "flashinfer"}
+    platform = get_platform()
+    if (
+        cfg.dllm_algorithm == "NemotronFastDiffuser"
+        and cfg.attention_backend is None
+        and (platform.is_cuda or (cfg.use_ray and cfg.device == "cuda"))
+        and not platform.is_hip
+        and not platform.is_sail
+    ):
+        return {"attention_backend": "flashinfer"}
     return {}

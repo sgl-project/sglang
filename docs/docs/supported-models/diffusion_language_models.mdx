@@ -48,7 +48,7 @@ python3 -m sglang.launch_server \
   --dllm-algorithm NemotronFastDiffuser
 ```
 
-Block diffusion uses FA4 on SM100 GPUs and FlashInfer on other CUDA GPUs, with BF16 weights and the default FDFO scheduler. Use `--attention-backend flashinfer` to select FlashInfer on SM100. Both modes preserve the configured CUDA graph settings. Causal context encoding can use prefill graphs, while denoising uses decode graphs. It encodes committed context causally and fills each new block bidirectionally, starting with a causal next-token prediction. Block size and mask ID come from the checkpoint. The confidence threshold defaults to `0.9`; you can set `threshold` in a YAML file passed with `--dllm-algorithm-config`.
+Block diffusion uses FlashInfer by default on CUDA GPUs, with BF16 weights and the default FDFO scheduler. Use `--attention-backend fa4` on Hopper or newer GPUs to select FA4. Both modes preserve the configured CUDA graph settings. Causal context encoding can use prefill graphs, while denoising uses decode graphs. It encodes committed context causally and fills each new block bidirectionally, starting with a causal next-token prediction. Block size and mask ID come from the checkpoint. The confidence threshold defaults to `0.9`, and you can set `threshold` in a YAML file passed with `--dllm-algorithm-config`.
 
 Use greedy sampling for block diffusion:
 

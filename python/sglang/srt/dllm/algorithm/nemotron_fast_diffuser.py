@@ -11,7 +11,8 @@ from sglang.kernels.ops.sampling import nemotron_diffusion_step
 from sglang.srt.arg_groups.model_override_base import model_config_of, resolving_view
 from sglang.srt.arg_groups.overrides import declare_resolution
 from sglang.srt.dllm.algorithm.base import DllmAlgorithm
-from sglang.srt.runtime_context import attn_dp_enabled_of
+from sglang.srt.runtime_context import attn_dp_enabled_of, get_platform
+from sglang.srt.utils.device import get_device_sm, local_worker_gpu_id
 
 _INV_LN2 = 1.4426950408889634
 _LN2_HI = 0.6931471805599453
@@ -146,11 +147,54 @@ class NemotronFastDiffuser(DllmAlgorithm):
         "or omit the session and pass stream=true for streamed output."
     )
 
+    @staticmethod
+    def _assigned_gpu_ids(cfg) -> list[int]:
+        tp_per_node = max(cfg.tp_size // cfg.nnodes, 1)
+        dp_stride = cfg.tp_size * cfg.pp_size * cfg.gpu_id_step
+        return [
+            local_worker_gpu_id(
+                cfg.base_gpu_id,
+                cfg.gpu_id_step,
+                tp_per_node,
+                tp_rank,
+                dp_gpu_offset=dp_rank * dp_stride,
+            )
+            for dp_rank in range(cfg.dp_size)
+            for tp_rank in range(tp_per_node)
+        ]
+
+    @classmethod
+    def validate_worker_device(cls, server_args, gpu_id: int):
+        platform = get_platform()
+        if not platform.is_cuda or platform.is_hip or platform.is_sail:
+            raise ValueError("NemotronFastDiffuser requires an NVIDIA CUDA GPU")
+        cfg = resolving_view(server_args)
+        effective_backend = cfg.prefill_attention_backend or cfg.attention_backend
+        if effective_backend == "fa4":
+            check_id = (
+                0
+                if cfg.use_ray
+                and torch.cuda.is_available()
+                and gpu_id >= torch.cuda.device_count() == 1
+                else gpu_id
+            )
+            if get_device_sm(check_id) < 90:
+                raise ValueError(
+                    "NemotronFastDiffuser with FA4 requires Hopper (SM90) or newer GPUs. "
+                    "Use --attention-backend flashinfer on older CUDA GPUs"
+                )
+
     @classmethod
     def configure_server_args(cls, server_args):
         cfg = resolving_view(server_args)
-        if cfg.device != "cuda":
-            raise ValueError("NemotronFastDiffuser requires a CUDA GPU")
+        platform = get_platform()
+        if (
+            cfg.device != "cuda"
+            or platform.is_hip
+            or platform.is_sail
+            or (not platform.is_cuda and not cfg.use_ray)
+        ):
+            raise ValueError("NemotronFastDiffuser requires an NVIDIA CUDA GPU")
         if not cfg.dllm_fdfo:
             raise ValueError("NemotronFastDiffuser requires FDFO scheduling")
         if cfg.pp_size > 1 or cfg.dcp_size > 1 or cfg.attn_cp_size > 1:
@@ -170,14 +214,21 @@ class NemotronFastDiffuser(DllmAlgorithm):
                 "NemotronFastDiffuser does not support --enable-strict-thinking "
                 "because it does not support grammar decoding"
             )
-        if cfg.decode_attention_backend not in (
-            None,
-            cfg.prefill_attention_backend or cfg.attention_backend,
-        ):
+        effective_backend = cfg.prefill_attention_backend or cfg.attention_backend
+        if cfg.decode_attention_backend not in (None, effective_backend):
             raise ValueError(
                 "NemotronFastDiffuser denoises with the prefill attention backend. "
                 "Use --attention-backend or --prefill-attention-backend to choose it"
             )
+        if effective_backend == "fa4" and not cfg.use_ray:
+            device_sms = [
+                get_device_sm(gpu_id) for gpu_id in cls._assigned_gpu_ids(cfg)
+            ]
+            if any(sm < 90 for sm in device_sms):
+                raise ValueError(
+                    "NemotronFastDiffuser with FA4 requires Hopper (SM90) or newer GPUs. "
+                    "Use --attention-backend flashinfer on older CUDA GPUs"
+                )
         declare_resolution(
             server_args,
             cls.__name__,
