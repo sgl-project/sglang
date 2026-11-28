@@ -6,7 +6,7 @@ from typing import Annotated, Literal
 
 import msgspec
 
-VERSION = 1
+VERSION = 2
 
 # Opaque identity of the computation stored in one KV token slot. Zero is invalid.
 Origin = tuple[int, int]
@@ -66,8 +66,7 @@ class RequestEnd(msgspec.Struct, tag=True, frozen=True, forbid_unknown_fields=Tr
 
 
 class Gap(msgspec.Struct, tag=True, frozen=True, forbid_unknown_fields=True):
-    # A transport-wide gap uses key="*" when disconnected or over budget.
-    key: str
+    key: str | None
     position: int
     producer_id: str
     epoch: int = 0
@@ -77,7 +76,7 @@ Message = RequestStart | Rows | RequestEnd | Gap
 
 
 class Envelope(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
-    version: Literal[1]
+    version: Literal[2]
     sequence: int
     message: Message
 

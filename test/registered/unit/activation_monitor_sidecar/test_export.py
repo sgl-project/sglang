@@ -546,7 +546,7 @@ class TestExport(unittest.TestCase):
                     )
 
     def test_wire_version_one_accepts_optional_page_size(self):
-        self.assertEqual(VERSION, 1)
+        self.assertEqual(VERSION, 2)
         start = next(binding(page_size=64).start(snapshot(), 3))
         messages = (
             start,
@@ -556,7 +556,7 @@ class TestExport(unittest.TestCase):
         )
         for sequence, message in enumerate(messages):
             payload = msgspec.msgpack.decode(
-                encoder.encode(Envelope(1, sequence, message))
+                encoder.encode(Envelope(VERSION, sequence, message))
             )
             if isinstance(message, RequestStart):
                 payload["message"].pop("cache_page_size")
@@ -810,7 +810,7 @@ class TestExport(unittest.TestCase):
             self.assertEqual(event.message.key, "request")
             event = decoder.decode(receiver.recv())
             self.assertIsInstance(event.message, Gap)
-            self.assertEqual(event.message.key, "*")
+            self.assertIsNone(event.message.key)
             self.assertGreater(event.sequence, 0)
             self.assertTrue(
                 publisher.submit(lambda: iter([Gap("healthy", 0, "producer")]), 1024)
@@ -819,7 +819,7 @@ class TestExport(unittest.TestCase):
                 event = decoder.decode(receiver.recv())
                 if event.message.key == "healthy":
                     break
-                self.assertEqual(event.message.key, "*")
+                self.assertIsNone(event.message.key)
         finally:
             release.set()
             publisher.close()

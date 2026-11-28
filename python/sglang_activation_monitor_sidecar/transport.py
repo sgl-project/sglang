@@ -93,7 +93,7 @@ class Publisher:
                     self._gap = False
                     gaps, self._gaps = self._gaps, set()
                     self._gap_bytes = 0
-                if gap and not send(Gap("*", 0, self.producer_id)):
+                if gap and not send(Gap(None, 0, self.producer_id)):
                     break
                 for key, epoch in gaps:
                     if not send(Gap(key, 0, self.producer_id, epoch)):
