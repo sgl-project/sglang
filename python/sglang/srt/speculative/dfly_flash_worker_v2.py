@@ -27,7 +27,6 @@ from sglang.srt.speculative.dflash_utils import (
 from sglang.srt.speculative.dfly_utils import DFlyRequestState
 from sglang.srt.speculative.draft_worker_common import make_draft_input_v2
 from sglang.srt.speculative.spec_tp_sync import SpecTpSync, SpecTpSyncSite
-from sglang.srt.speculative.target_verify import TargetVerify, adjust_verify_logits
 
 
 class DFlyFlashWorkerV2(BaseSpecWorker):
@@ -188,29 +187,23 @@ class DFlyFlashWorkerV2(BaseSpecWorker):
         bs = len(batch.seq_lens)
         width = self.block_size
         prefix_lens = batch.seq_lens
+        # Flash DFly admits neither grammar nor watermark requests.
+        verify = self.model_runner.sampling_pipeline.plan_verify(
+            batch, watermark_full_mask=False
+        )
         verify_forward_batch = self._prepare_verify(batch, draft_input)
         target_out = self.target_worker.forward_batch_generation(
             batch=None, forward_batch=verify_forward_batch, is_verify=True
         )
         logits_output = target_out.logits_output
         candidates = self.dfly.candidates_out[: bs * width].view(bs, width)
-        # Flash DFly admits neither grammar nor watermark requests.
-        verify = TargetVerify.prepare(
-            batch,
-            logits_output=logits_output,
-            grammar_tree=None,
-            grammar_barrier=None,
-            watermark_engine=None,
-            watermark_full_mask=False,
-        )
         num_correct_drafts, bonus = self._accept(
             batch, draft_input, candidates, logits_output.next_token_logits, verify
         )
         out_tokens, commit_lens = commit_accept(candidates, num_correct_drafts, bonus)
         verify.commit(
-            batch,
+            VerifyAccept(tokens=out_tokens, accept_lens=commit_lens),
             logits_output=logits_output,
-            accept=VerifyAccept(tokens=out_tokens, accept_lens=commit_lens),
         )
         new_seq_lens = prefix_lens + commit_lens.to(prefix_lens.dtype)
         if on_publish is not None:
@@ -278,13 +271,7 @@ class DFlyFlashWorkerV2(BaseSpecWorker):
     def _accept(self, batch, draft_input, candidates, next_token_logits, verify):
         sampling_info = batch.sampling_info
         if sampling_info is not None:
-            adjust_verify_logits(
-                next_token_logits,
-                sampling_info=sampling_info,
-                grammar_mask=verify.grammar_mask,
-                draft_tokens=candidates,
-                has_custom_logit_processor=sampling_info.has_custom_logit_processor,
-            )
+            verify.adjust(next_token_logits, candidates)
         if (
             sampling_info is not None
             and not sampling_info.is_all_greedy
