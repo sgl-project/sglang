@@ -483,6 +483,59 @@ def test_worker_folds_a_gate_admitted_quantized_selector_head(monkeypatch):
     assert worker.draft_model.lm_head is None
 
 
+def test_a_bound_runtime_sampler_is_staged_and_reads_no_slots(monkeypatch):
+    """A bound runtime's sampler keeps its own staging and two-argument call behind
+    the draft-sampler interface, and the runtime pulls the object it built."""
+    from sglang.srt.speculative import dflash_worker_v2 as worker_mod
+
+    class FakeRuntimeSampler:
+        max_bs = 4
+
+        def __init__(self):
+            self.out = torch.zeros(3)
+            self.staged, self.calls = [], []
+
+        def stage_sampling_params(self, *, bs, sampling_info):
+            self.staged.append((bs, sampling_info))
+
+        def __call__(self, hidden_states, input_ids):
+            self.calls.append((hidden_states, input_ids))
+
+    runtime_sampler = FakeRuntimeSampler()
+    lm_head = SimpleNamespace(weight=torch.empty(8, 2))
+    worker = SimpleNamespace(
+        block_size=8,
+        selector=object(),
+        _target_tp_rank=0,
+        draft_model=SimpleNamespace(lm_head=None),
+        _runtime=SimpleNamespace(
+            draft_sampler=lambda head: runtime_sampler if head is lm_head else None
+        ),
+        _target_worker=SimpleNamespace(
+            model_runner=SimpleNamespace(model=SimpleNamespace(lm_head=lm_head))
+        ),
+        draft_model_runner=SimpleNamespace(
+            sampling_params_pool=SimpleNamespace(table=object())
+        ),
+    )
+    sampler = worker_mod.DFlashWorkerV2._maybe_build_draft_sampler(worker)
+
+    sampling_info = object()
+    sampler.prepare_step(bs=4, sampling_info=sampling_info)
+    # Past its static buffers the draft runs eager: nothing to stage.
+    sampler.prepare_step(bs=5, sampling_info=sampling_info)
+    assert runtime_sampler.staged == [(4, sampling_info)]
+
+    hidden_states, input_ids = torch.zeros(2, 4), torch.zeros(2, dtype=torch.int64)
+    sampler(hidden_states, input_ids, torch.tensor([1]))
+    assert runtime_sampler.calls == [(hidden_states, input_ids)]
+
+    assert sampler.out is runtime_sampler.out
+    worker._draft_sampler = sampler
+    unwrapped = worker_mod.DFlashWorkerV2._unwrapped_draft_sampler.fget(worker)
+    assert unwrapped is runtime_sampler
+
+
 def test_disabled_selector_sampling_forces_greedy_draft():
     from sglang.srt.sampling import sampling_params_pool as sp_pool
     from sglang.srt.speculative import dflash_worker_v2 as worker_mod
@@ -552,7 +605,9 @@ def test_disabled_selector_sampling_forces_greedy_draft():
     assert greedy_mask == [False]
     torch.testing.assert_close(torch.tensor(temperatures), torch.tensor([0.7]))
     # An all-greedy info: every row drafts greedily at temperature 1.
-    sampler.force_greedy.set(True)
+    sampler.prepare_step(
+        bs=1, sampling_info=SimpleNamespace(facts=SamplingFacts(all_greedy=True))
+    )
     assert run_sampler() == ([1.0], [True])
 
     worker_mod.DFlashWorkerV2._propose_selector_block(

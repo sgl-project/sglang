@@ -677,8 +677,8 @@ class DraftBlockProposer:
         runs_graph = graph_runner is not None and graph_runner.can_run_graph(
             draft_forward_batch
         )
-        if draft_sampler is not None and runs_graph:
-            draft_sampler.force_greedy.set(sampling_info.facts.all_greedy)
+        if draft_sampler is not None:
+            draft_sampler.prepare_step(bs=bs, sampling_info=sampling_info)
         deferred_draft_kv = self.deferred_draft_kv
         if deferred_draft_kv is not None:
             deferred_draft_kv.before_draft_forward(

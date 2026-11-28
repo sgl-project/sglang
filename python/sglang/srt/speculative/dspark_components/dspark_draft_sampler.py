@@ -106,7 +106,7 @@ class DsparkDraftSampler:
         self._noise = noise
         self._tp_sync = tp_sync
         self.sampling_params_table = sampling_params_table
-        self.force_greedy = ForceGreedy(device)
+        self._force_greedy = ForceGreedy(device)
         # Written by the graph from the batch's slots; the proposer reads them after.
         self.params = DraftParams(
             temperatures=torch.ones((self.max_bs,), dtype=torch.float32, device=device),
@@ -178,12 +178,15 @@ class DsparkDraftSampler:
             )
         return self.step_logits
 
+    def prepare_step(self, *, bs: int, sampling_info) -> None:
+        self._force_greedy.set(sampling_info.facts.all_greedy)
+
     def __call__(self, hidden_states, input_ids, req_pool_indices):
         bs = hidden_states.shape[0] // self.query_token_num
         resolve_draft_params_by_slot(
             self.sampling_params_table,
             req_pool_indices[:bs],
-            force_greedy=self.force_greedy.flag,
+            force_greedy=self._force_greedy.flag,
             out=self.params,
         )
         if self.sample_from_anchor:
