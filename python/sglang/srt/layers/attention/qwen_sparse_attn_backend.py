@@ -208,6 +208,34 @@ def _resolve_flash_attn_varlen_func():
         ) from exc
 
 
+# FA4 CuTe's FlashAttentionForwardSm80 tiles for head_dim=256 require 128 KiB
+# of shared memory, which exceeds the ~99 KiB opt-in limit on SM86/SM89 GPUs
+# (e.g. L20, L40S, RTX 4090, A10/A40). Route them to QSA's Triton kernel.
+_FA4_SM80_MIN_SMEM_BYTES = 128 * 1024
+
+
+@lru_cache(maxsize=8)
+def _has_insufficient_smem_for_fa4_sm80(device_index: Optional[int]) -> bool:
+    """Whether a CUDA device's opt-in shared memory is below FA4 SM80's budget."""
+    if torch.cuda.get_device_capability(device_index) >= (9, 0):
+        return False
+    shared_mem = getattr(
+        torch.cuda.get_device_properties(device_index),
+        "shared_memory_per_block_optin",
+        0,
+    )
+    return 0 < shared_mem < _FA4_SM80_MIN_SMEM_BYTES
+
+
+def _use_triton_packed_decode(device: torch.device) -> bool:
+    """Use QSA's Triton packed decode on HIP and SM < 9.0 GPUs under 128 KiB SMEM."""
+    if is_hip():
+        return True
+    if device.type != "cuda":
+        return False
+    return _has_insufficient_smem_for_fa4_sm80(device.index)
+
+
 def _gather_cp_kv(
     layer, k: torch.Tensor, v: torch.Tensor, forward_batch
 ) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -2278,7 +2306,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             batch,
             topk,
         )
-        if is_hip():
+        if _use_triton_packed_decode(q.device):
             relative_indices = torch.arange(
                 topk, dtype=torch.int32, device=q.device
             ).expand(batch, -1)
