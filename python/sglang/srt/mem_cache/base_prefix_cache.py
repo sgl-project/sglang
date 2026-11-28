@@ -958,3 +958,11 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
             available_size = from_cp_sharded(available_size)
         evictable_size = self.evictable_size()
         return f"Available tokens: {available_size + evictable_size} ({available_size=} + {evictable_size=})\n"
+
+
+def observe_storage_prefetch_poll(
+    tree_cache, handle: CacheRequestHandle, *, ready: bool, queued_at: Optional[float]
+) -> None:
+    # A tree cache registered from outside BasePrefixCache has no poll hook; skip it.
+    if isinstance(tree_cache, BasePrefixCache):
+        tree_cache.note_storage_prefetch_poll(handle, ready=ready, queued_at=queued_at)

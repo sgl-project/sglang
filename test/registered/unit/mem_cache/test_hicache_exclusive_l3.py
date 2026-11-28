@@ -35,6 +35,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     EvictParams,
     InsertParams,
     MatchPrefixParams,
+    observe_storage_prefetch_poll,
 )
 from sglang.srt.mem_cache.exclusive_l3 import ExclusiveL3Counters, ExclusiveL3Tracker
 from sglang.srt.mem_cache.hicache_storage import (
@@ -48,7 +49,7 @@ from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
 from sglang.srt.mem_cache.l2_transfer import TransferCompletion
 from sglang.srt.mem_cache.l3_settle import SETTLE_WINDOW, SettleCounts, SettleWindow
 from sglang.srt.mem_cache.layer_wait_stats import LayerWaitCounts, LayerWaitKind
-from sglang.srt.mem_cache.radix_cache import RadixKey
+from sglang.srt.mem_cache.radix_cache import RadixCache, RadixKey
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.runtime_context import get_parallel
@@ -518,7 +519,7 @@ class _Stage:
     def poll(self, handle) -> bool:
         """One scheduler admission poll of ``handle``."""
         ready = self.cache.check_prefetch_progress(handle)
-        self.cache.note_storage_prefetch_poll(handle, ready=ready, queued_at=None)
+        observe_storage_prefetch_poll(self.cache, handle, ready=ready, queued_at=None)
         return ready
 
     def admit(self, handles) -> list[tuple[int, str]]:
@@ -1015,7 +1016,9 @@ class _ExclusiveL3Suite:
     def _poll(self, handle, queued_at):
         """One scheduler admission poll of ``handle``."""
         ready = self.cache.check_prefetch_progress(handle)
-        self.cache.note_storage_prefetch_poll(handle, ready=ready, queued_at=queued_at)
+        observe_storage_prefetch_poll(
+            self.cache, handle, ready=ready, queued_at=queued_at
+        )
         return ready
 
     def _poll_until_admitted(self, handle, queued_at):
@@ -1516,6 +1519,25 @@ class TestL3SettleWindow(CustomTestCase):
         window.counts.settled += 1
         self.assertFalse(window.take_summary(now=30.0))
         self.assertTrue(window.take_summary(now=60.0))
+
+
+class TestStoragePrefetchPollHook(CustomTestCase):
+    def test_a_plain_radix_cache_accepts_the_poll(self):
+        """Every tree cache the scheduler polls inherits the no-op hook."""
+        observe_storage_prefetch_poll(
+            RadixCache.create_simulated(),
+            CacheRequestHandle("plain", 0),
+            ready=False,
+            queued_at=None,
+        )
+
+    def test_a_tree_cache_outside_base_prefix_cache_is_skipped(self):
+        """A tree cache that is not a BasePrefixCache (a registered backend or a
+        scheduler stub) has no poll hook; the poll must not raise AttributeError."""
+        tree_cache = mock.NonCallableMock(spec=["check_prefetch_progress"])
+        observe_storage_prefetch_poll(
+            tree_cache, CacheRequestHandle("stub", 0), ready=True, queued_at=1.0
+        )
 
 
 if __name__ == "__main__":

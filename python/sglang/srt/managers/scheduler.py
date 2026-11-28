@@ -350,6 +350,7 @@ from sglang.srt.managers.utils import (
 )
 from sglang.srt.mem_cache import kv_cache_builder
 from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
+from sglang.srt.mem_cache.base_prefix_cache import observe_storage_prefetch_poll
 from sglang.srt.mem_cache.capacity import shares_memory
 from sglang.srt.mem_cache.common import (
     checkpoint_kv_cache,
@@ -4870,7 +4871,8 @@ class Scheduler(
                     req.cache_request_handle
                 )
                 req.time_stats.observe_storage_prefetch_ready(prefetch_done)
-                self.tree_cache.note_storage_prefetch_poll(
+                observe_storage_prefetch_poll(
+                    self.tree_cache,
                     req.cache_request_handle,
                     ready=prefetch_done,
                     queued_at=req.time_stats.wait_queue_entry_time or None,
