@@ -2917,6 +2917,10 @@ class Envs:
     # the attention kernel reads (same ids, same slots), instead of [head, row, 16]
     # followed by a strided copy.
     SGLANG_MINIMAX_M3_TOPK_ROW_LAYOUT = EnvBool(False)
+    # MiniMax-M3: also autotune the MXFP8 dense linears and the routed MoE at the
+    # prefill token ceiling. The DSpark dummy forward is verify-shaped (a few
+    # rows), so prefill-sized GEMMs otherwise run FlashInfer's untuned default.
+    SGLANG_MINIMAX_M3_PREFILL_AUTOTUNE = EnvBool(False)
 
     # MiniMax-M3 sparse-attention toggles for ROCm.
     # Share one index top-k across every N sparse layers; 1 (default) disables
