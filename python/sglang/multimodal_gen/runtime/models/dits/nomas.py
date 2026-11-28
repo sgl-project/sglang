@@ -547,7 +547,15 @@ class NomasTransformer3DModel(BaseDiT, LayerwiseOffloadableModuleMixin):
                 entries.append(entry)
             if _camera_residuals is not None:
                 values = _camera_residuals[index][:, :, None]
-                img = (img.unflatten(1, (t, h * w)) + values).flatten(1, 2)
+                # Keep the block output strides, including the singleton batch stride
+                # consumed by the transposed residual-gate kernel in the next block.
+                result = torch.empty_like(img, dtype=torch.result_type(img, values))
+                torch.add(
+                    img.unflatten(1, (t, h * w)),
+                    values,
+                    out=result.unflatten(1, (t, h * w)),
+                )
+                img = result
             elif camera_embedding is not None:
                 img = self.action_modules[index](
                     img,
