@@ -250,6 +250,21 @@ class Memory(msgspec.Struct):
             ),
         ),
     ] = False
+    enable_hicache_exclusive_l3_move_on_reload: A[
+        bool,
+        Arg(
+            help=(
+                "With --enable-hicache-exclusive-l3 and a storage backend that "
+                "can remove pages (Mooncake; the file backend without a size "
+                "limit): a page reloaded from storage into the host tier is "
+                "removed from storage once the backend's read lease has expired, "
+                "unless it left the host tier or was written again first, and is "
+                "written again ahead of its host eviction like any host-only "
+                "page. Other servers sharing the store no longer find a page "
+                "this server reloaded until it is written again."
+            ),
+        ),
+    ] = False
     enable_hicache_l3_settle_miss_at_pp0: A[
         bool,
         Arg(
