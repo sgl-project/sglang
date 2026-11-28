@@ -47,7 +47,10 @@ from sglang.multimodal_gen.runtime.loader.nomas_weights import (
 from sglang.multimodal_gen.runtime.loader.transformer_load_utils import (
     resolve_transformer_quant_load_spec,
 )
-from sglang.multimodal_gen.runtime.models.dits.nomas import NomasTransformer3DModel
+from sglang.multimodal_gen.runtime.models.dits.nomas import (
+    NomasTransformer3DModel,
+    _add_camera_residual,
+)
 from sglang.multimodal_gen.runtime.models.schedulers.scheduling_flow_match_euler_discrete import (
     FlowMatchEulerDiscreteScheduler,
 )
@@ -1118,6 +1121,16 @@ def test_camera_chunk_of_one_reads_each_frames_value_without_attention(monkeypat
         atol=1e-6,
         rtol=1e-6,
     )
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_camera_residual_preserves_block_strides_and_dtype(dtype):
+    img = torch.randn(1, 24, 15, dtype=torch.bfloat16).transpose(1, 2)
+    values = torch.randn(1, 3, 24, dtype=dtype)
+    expected = img + values.repeat_interleave(5, dim=1)
+    actual = _add_camera_residual(img, values)
+    assert actual.stride() == img.stride()
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
 @torch.inference_mode()

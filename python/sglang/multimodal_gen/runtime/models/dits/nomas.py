@@ -69,6 +69,14 @@ def _camera_rope_tables(device=None):
     )
 
 
+def _add_camera_residual(img, values):
+    # The next block's residual-gate kernel uses the original token-strided layout.
+    axes = (values.shape[1], -1)
+    out = torch.empty_like(img, dtype=torch.result_type(img, values))
+    torch.add(img.unflatten(1, axes), values.unsqueeze(2), out=out.unflatten(1, axes))
+    return out
+
+
 class NomasSegmentContext(Struct, frozen=True):
     """Request-local metadata shared by the Euler steps of one segment."""
 
@@ -546,16 +554,7 @@ class NomasTransformer3DModel(BaseDiT, LayerwiseOffloadableModuleMixin):
             if collect_cache:
                 entries.append(entry)
             if _camera_residuals is not None:
-                values = _camera_residuals[index][:, :, None]
-                # Keep the block output strides, including the singleton batch stride
-                # consumed by the transposed residual-gate kernel in the next block.
-                result = torch.empty_like(img, dtype=torch.result_type(img, values))
-                torch.add(
-                    img.unflatten(1, (t, h * w)),
-                    values,
-                    out=result.unflatten(1, (t, h * w)),
-                )
-                img = result
+                img = _add_camera_residual(img, _camera_residuals[index])
             elif camera_embedding is not None:
                 img = self.action_modules[index](
                     img,
