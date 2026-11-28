@@ -846,7 +846,7 @@ class Inkling2Experts(nn.Module):
                 combined = multicast_all_reduce(sums, group)
         else:
             sums = marlin_sm90.source_partial(down, flat, scales, start, num_local, top_k)
-            if ampere_compat.BF16_COMBINE and tokens > BF16_COMBINE_MIN_TOKENS:
+            if ampere_compat.BF16_COMBINE and tokens > ampere_compat.BF16_COMBINE_MIN_TOKENS:
                 combined = group.all_reduce(sums.to(torch.bfloat16)).float()
             else:
                 combined = group.all_reduce(sums)

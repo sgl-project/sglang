@@ -34,6 +34,10 @@ IS_SM8X = _capability()[0] < 9
 # ~5 GB/s, so communication cost is proportional to bytes. Sending the MoE combine in bf16
 # for prefill-sized batches halves it (the SM90 multicast path already does this above 512 tokens).
 BF16_COMBINE = IS_SM8X and os.environ.get("OFL_BF16_COMBINE", "1") == "1"
+# Batches with at most this many tokens keep the exact fp32 combine (decode steps are below it by default).
+BF16_COMBINE_MIN_TOKENS = int(os.environ.get("OFL_BF16_COMBINE_MIN_TOKENS", "512"))
+# Gather the (softcapped, |x| < 30) logits as int16 fixed point instead of fp32: half the bytes over the host-memory transport.
+LOGITS_INT16 = IS_SM8X and os.environ.get("OFL_LOGITS_INT16", "1") == "1"
 
 # Compile-time switch read by the JIT helpers below (a module-level constexpr). The hardware
 # FP32 -> E4M3 conversion exists from SM89 (Ada), not on SM80/SM86.
