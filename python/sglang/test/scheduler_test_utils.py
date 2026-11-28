@@ -40,6 +40,11 @@ def idle_penalty_status_pool() -> PenaltyStatusPool:
     return PenaltyStatusPool(vocab_size=1, device="cpu")
 
 
+def idle_sampling_params_pool() -> SimpleNamespace:
+    """The penalty pool a scheduler's retirer reads, without a sampling table."""
+    return SimpleNamespace(penalty_status_pool=idle_penalty_status_pool())
+
+
 def release_only_retirer(
     tree_cache=None, hisparse_coordinator=None, beam_coordinator=None
 ) -> RequestRetirer:

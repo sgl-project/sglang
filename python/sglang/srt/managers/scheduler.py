@@ -403,7 +403,6 @@ from sglang.srt.rust_server.server import (
     claim_sigterm_before_compiles,
     drain_notify_name,
 )
-from sglang.srt.sampling.penalties import PenaltyStatusPool
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.server_args import PortArgs, ServerArgs
 from sglang.srt.session.session_controller import SessionController
@@ -682,6 +681,7 @@ class Scheduler(
         self.full_tokens_per_layer = result.full_tokens_per_layer
         self.swa_tokens_per_layer = result.swa_tokens_per_layer
         self.req_to_token_pool = result.req_to_token_pool
+        self.sampling_params_pool = result.sampling_params_pool
         self.token_to_kv_pool_allocator = result.token_to_kv_pool_allocator
         self.logical_page_size = self.page_size
         if is_cp_sharded_padded():
@@ -708,8 +708,6 @@ class Scheduler(
             c.attach_radix_cache(self.tree_cache)
 
         self.init_hisparse_coordinator()
-        self.init_penalty_status_pool()
-        self.init_sampling_params_pool()
 
         # Prefill read-done lets the schedule stream run ahead of the forward that
         # writes a stashed chunk. The cache controller's fence streams above order
@@ -1180,11 +1178,12 @@ class Scheduler(
         # worker's HiCache plan reads it.
         kv_cache_builder.resolve_decode_retraction_backup(tp_worker=self.tp_worker)
         if self.draft_worker is not None:
-            pool, allocator = self.tp_worker.get_memory_pool()
+            pool, allocator, sampling_params_pool = self.tp_worker.get_memory_pool()
             self.draft_worker.alloc_memory_pool(
                 memory_pool_config=self.tp_worker.model_runner.memory_pool_config,
                 req_to_token_pool=pool,
                 token_to_kv_pool_allocator=allocator,
+                sampling_params_pool=sampling_params_pool,
             )
             self.draft_worker.init_hicache_draft_plan()
 
@@ -1397,15 +1396,6 @@ class Scheduler(
         # Coordinator was created inside ModelRunner.initialize() before CUDA graph capture.
         self.hisparse_coordinator = self.tp_worker.model_runner.hisparse_coordinator
         self.hisparse_coordinator.set_decode_producer_stream(self.forward_stream)
-
-    def init_penalty_status_pool(self) -> None:
-        self.penalty_status_pool = PenaltyStatusPool(
-            vocab_size=self.model_config.vocab_size,
-            device=self.req_to_token_pool.device,
-        )
-
-    def init_sampling_params_pool(self) -> None:
-        self.sampling_params_pool = self.tp_worker.model_runner.sampling_params_pool
 
     def init_running_status(self):
         self.tp_size = get_parallel().tp_size
@@ -3074,7 +3064,7 @@ class Scheduler(
             beam_coordinator=self.beam_coordinator,
             hisparse_coordinator=self.hisparse_coordinator,
             uocr_runtime=self.uocr_runtime,
-            penalty_status_pool=self.penalty_status_pool,
+            penalty_status_pool=self.sampling_params_pool.penalty_status_pool,
             send_abort_output=self.send_abort_output,
             stream_output=self.output_streamer.stream_output,
         )
@@ -5097,8 +5087,8 @@ class Scheduler(
             )
 
         new_batch.prepare_for_extend()
-        self.penalty_status_pool.alloc(new_batch.reqs)
-        self.penalty_status_pool.reset_history(new_batch.reqs)
+        self.sampling_params_pool.penalty_status_pool.alloc(new_batch.reqs)
+        self.sampling_params_pool.penalty_status_pool.reset_history(new_batch.reqs)
         self.sampling_params_pool.write(new_batch.reqs)
 
         if self.tp_worker.model_runner.prefill_aware_swa:
@@ -5548,7 +5538,6 @@ class Scheduler(
                 self.sampling_params_pool.gather(
                     batch.req_pool_indices[:num_reqs],
                     batch.req_pool_indices_cpu[:num_reqs],
-                    self.penalty_status_pool,
                 )
             )
             batch.sampling_info.set_step_state(batch.reqs)
