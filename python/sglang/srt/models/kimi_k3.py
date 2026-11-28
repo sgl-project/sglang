@@ -1986,6 +1986,17 @@ class KimiK3MoE(KimiK3MoEHipMixin, nn.Module):
         if expert_output.data_ptr() != latent.data_ptr():
             latent.copy_(expert_output)
 
+    def sp_partial_widths(self, hidden_size: int) -> dict[str, int]:
+        """``k3_sp_collective.sp_partial_rows`` buffers (name -> width) that
+        :meth:`_forward_sp_rows` reads: those of ``_forward_fused(scatters=True)``."""
+        if (
+            _uses_ep_a2a()
+            or self.routed_expert_up_proj is None
+            or not self._eligible_for_fused_front
+        ):
+            return {}
+        return {"moe_latent": self.moe_hidden_size, "moe_shared": hidden_size}
+
     def _forward_sp_rows(
         self,
         hidden_states: torch.Tensor,
@@ -4455,6 +4466,20 @@ class KimiK3LinearForCausalLM(nn.Module):
             ):
                 rank0_log("Precompiled the Kimi-K3 KDA prefill kernel.")
             break
+
+        # After the front merges above (they decide the SP MoE path): reserve
+        # LayerNorm SP's multicast buffers before the KV cache is sized.
+        if layernorm_sp.layernorm_sp_enabled():
+            partial_widths: dict[str, int] = {}
+            for layer in self.model.layers:
+                mlp = getattr(layer, "mlp", None)
+                if isinstance(mlp, KimiK3MoE):
+                    partial_widths.update(
+                        mlp.sp_partial_widths(self.config.hidden_size)
+                    )
+            k3_sp_collective.reserve_sp_buffers(
+                self.config.hidden_size, partial_widths
+            )
 
 
 class KimiK3ForConditionalGeneration(nn.Module):

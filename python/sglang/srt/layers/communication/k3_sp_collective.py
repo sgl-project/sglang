@@ -533,6 +533,45 @@ def _sp_kernel_takes(x: torch.Tensor, shard_rows: int) -> bool:
     )
 
 
+def _sp_gather_name(width: int) -> str:
+    return f"sp_gather_{width}"
+
+
+def _sp_partial_name(name: str) -> str:
+    return f"sp_partial_{name}"
+
+
+def reserve_sp_buffers(
+    gather_width: int,
+    partial_widths: dict[str, int],
+    dtype: torch.dtype = torch.bfloat16,
+) -> None:
+    """Rendezvous the buffers :func:`sp_all_gather` (``gather_width``) and
+    :func:`sp_partial_rows` (name -> width) read, at their full reserved rows.
+
+    Call before the KV cache is sized, so its budget charges them like the weights:
+    created lazily, they first appear at the first SP pass, after the KV and HiCache
+    pools have taken the memory, where a refused multicast binding used to kill the
+    scheduler. Collective: every TP rank, same arguments.
+    """
+    if not _sp_multicast():
+        return
+    names = {_sp_gather_name(gather_width): gather_width}
+    names.update((_sp_partial_name(n), w) for n, w in partial_widths.items())
+    # one row requested; each buffer reserves k3_ar_fusion's full row count
+    reserved = [
+        name
+        for name, width in names.items()
+        if k3_ar_fusion.try_symm_buffer(name, 1, width, dtype) is not None
+    ]
+    logger.info(
+        "K3 LayerNorm SP multicast buffers reserved before KV cache sizing: %s%s",
+        reserved,
+        "" if len(reserved) == len(names) else
+        f" (no multicast for {sorted(set(names) - set(reserved))}: NCCL there)",
+    )
+
+
 def sp_all_gather(local_rows: torch.Tensor, total_rows: int) -> torch.Tensor:
     """Gather every rank's token-row shard and trim the padding. The result is
     overwritten by the next gather of that width."""
@@ -540,7 +579,7 @@ def sp_all_gather(local_rows: torch.Tensor, total_rows: int) -> torch.Tensor:
     rows, width = local_rows.shape[0] * world_size, local_rows.shape[1]
     output = (
         k3_ar_fusion.try_symm_buffer(
-            f"sp_gather_{width}", rows, width, local_rows.dtype
+            _sp_gather_name(width), rows, width, local_rows.dtype
         )
         if _sp_kernel_takes(local_rows, local_rows.shape[0])
         else None
@@ -569,7 +608,7 @@ def sp_partial_rows(
     if _sp_multicast():
         padded = ceil_align(rows, get_parallel().tp_group.world_size)
         buffer = k3_ar_fusion.try_symm_buffer(
-            f"sp_partial_{name}", padded, width, like.dtype
+            _sp_partial_name(name), padded, width, like.dtype
         )
         if buffer is not None:
             return buffer[:rows]
