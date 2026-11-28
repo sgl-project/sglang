@@ -938,6 +938,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         memory_pool_config=None,
         req_to_token_pool=None,
         token_to_kv_pool_allocator=None,
+        sampling_params_pool=None,
     ):
         if not self._hosts_draft:
             return
@@ -953,6 +954,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                     None if self.use_compact_draft_cache else req_to_token_pool
                 ),
                 token_to_kv_pool_allocator=token_to_kv_pool_allocator,
+                sampling_params_pool=sampling_params_pool,
             )
         if get_spec().speculative_dflash_draft_kv_ring:
             self._init_draft_kv_ring()
@@ -1246,7 +1248,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         lm_head = unwrap_lora_layer(getattr(target_model, "lm_head", None))
         if lm_head is None:
             return _eager("no target lm_head")
-        sampling_params_table = target_runner.sampling_params_pool.table
+        sampling_params_table = self.draft_model_runner.sampling_params_pool.table
 
         # A gate-admitted quantized head is capture-safe: the target's own
         # logits path already runs the same kernel under CUDA graphs.

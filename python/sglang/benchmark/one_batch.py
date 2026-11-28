@@ -550,7 +550,7 @@ def _set_sampling_step_state(batch: ScheduleBatch, model_runner):
     batch.sampling_info.set_step_state(
         batch.reqs,
         model_runner.sampling_params_pool.gather(
-            batch.req_pool_indices, batch.req_pool_indices_cpu, None
+            batch.req_pool_indices, batch.req_pool_indices_cpu
         ),
         num_prefill_rows=num_prefill_rows(batch),
     )

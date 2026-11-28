@@ -574,8 +574,8 @@ class Req(ReqDllmMixin):
         self.sampling_params = sampling_params
         # Seed this row samples with in a seeded batch when it has no sampling_seed.
         self.filler_seed = filler_seed
-        # Index in the scheduler's PenaltyStatusPool, held while the request uses
-        # a penalty; a retraction keeps it.
+        # Index in the sampling params pool's PenaltyStatusPool, held while the
+        # request uses a penalty; a retraction keeps it.
         self.penalty_index: Optional[int] = None
         self.custom_logit_processor = custom_logit_processor
         # Running page count of DeepseekOCRNoRepeatNGramLogitProcessor's page guard.

@@ -122,6 +122,7 @@ from sglang.srt.runtime_context import (
     max_speculative_num_draft_tokens,
     pre_capture_activation_reserve_mb,
 )
+from sglang.srt.sampling.sampling_params_pool import SamplingParamsPool
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.draft_parallel import legacy_draft_attn_tp_size
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
@@ -315,6 +316,7 @@ class KVCacheConfigResult(msgspec.Struct, frozen=True, kw_only=True):
     full_max_total_num_tokens: Optional[int]
     swa_max_total_num_tokens: Optional[int]
     req_to_token_pool: ReqToTokenPool
+    sampling_params_pool: SamplingParamsPool
     token_to_kv_pool: KVCache
     token_to_kv_pool_allocator: BaseTokenToKVPoolAllocator
     memory_pool_config: MemoryPoolConfig
@@ -427,6 +429,7 @@ class KVCacheConfigurator:
     layer_info: ModelLayerInfo
     forward_stream: Any
     req_to_token_pool: Optional[ReqToTokenPool]
+    sampling_params_pool: Optional[SamplingParamsPool]
     token_to_kv_pool_allocator: Optional[BaseTokenToKVPoolAllocator]
     memory_pool_config: Optional[MemoryPoolConfig]
     draft_parallel_layout: DraftParallelLayout | None = None
@@ -647,12 +650,23 @@ class KVCacheConfigurator:
             f"avail mem={get_available_gpu_memory(self.device, self.gpu_id):.2f} GB"
         )
 
+        # One entry per request slot, before graph capture so draft graphs can
+        # read its table; a draft runner is handed the target's.
+        sampling_params_pool = self.sampling_params_pool
+        if sampling_params_pool is None:
+            sampling_params_pool = SamplingParamsPool(
+                num_rows=pools.req_to_token_pool.req_to_token.shape[0],
+                vocab_size=self.model_config.vocab_size,
+                device=pools.req_to_token_pool.device,
+            )
+
         return KVCacheConfigResult(
             max_total_num_tokens=sizes.max_total_num_tokens,
             max_running_requests=sizes.max_running_requests,
             full_max_total_num_tokens=sizes.full_max_total_num_tokens,
             swa_max_total_num_tokens=swa_max_total_num_tokens,
             req_to_token_pool=pools.req_to_token_pool,
+            sampling_params_pool=sampling_params_pool,
             token_to_kv_pool=pools.token_to_kv_pool,
             token_to_kv_pool_allocator=pools.token_to_kv_pool_allocator,
             memory_pool_config=config,
