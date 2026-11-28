@@ -705,7 +705,7 @@ impl FrontendMetrics {
             .clone()
     }
 
-    fn counters(&self) -> [&CounterFamily; 7] {
+    fn counters(&self) -> [&CounterFamily; 8] {
         [
             &self.num_requests,
             &self.num_good_requests,
