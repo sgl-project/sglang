@@ -2041,7 +2041,7 @@ SGLang supports various environment variables that can be used to configure its 
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_ROCM_SPLITKV_VERIFY_TREE</code></td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>On gfx95x, run the target verify of a speculative draft tree (<code>--speculative-eagle-topk</code> above 1, up to 64 verify tokens per request) on the split-KV verify kernel, in the Triton attention backend and in the AITER backend's Triton verify path. Verifies with attention sinks, a sliding window, a logit cap or an FP8 KV cache keep the extend kernel. Set to <code>0</code> to keep the extend kernel, which walks the prefix serially per request and head, for every tree verify.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>On gfx95x, run the target verify of a speculative draft tree (<code>--speculative-eagle-topk</code> above 1, up to 64 verify tokens per request) on the split-KV verify kernel, in the Triton attention backend and in the AITER backend's Triton verify path. In the AITER backend the same path also serves top-k 1 chains when the unified verify is off. Verifies with attention sinks, a sliding window, a logit cap or an FP8 KV cache keep the extend kernel. Set to <code>0</code> to keep the extend kernel, which walks the prefix serially per request and head, for every such verify.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>true</code></td>
     </tr>
   </tbody>

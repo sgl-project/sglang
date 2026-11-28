@@ -769,7 +769,7 @@ class AiterAttnBackend(AttentionBackend):
     muse_extend_fly_gfx1250: bool = False
     muse_reuse_extend_metadata: bool = False
     muse_reuse_verify_lengths: bool = False
-    # Split-KV target verify of draft trees; set in __init__.
+    # Split-KV target verify under the tree mask; set in __init__.
     use_verify_splitkv_tree: bool = False
 
     @property
@@ -804,15 +804,13 @@ class AiterAttnBackend(AttentionBackend):
         self.num_draft_tokens = get_spec().speculative_num_draft_tokens
         self.speculative_num_steps = get_spec().speculative_num_steps
         self.topk = topk
-        # The target verify of a draft tree (topk > 1) runs the Triton extend
-        # kernel, which walks the prefix serially per (request, head). On gfx95
-        # the split-KV verify kernel takes that call; it declines what it does
-        # not serve. The registry builds this backend with the default topk=1,
-        # so the tree width is read from the spec config.
+        # A target verify that no AITER kernel serves -- a draft tree (topk > 1),
+        # or a chain without the unified verify -- runs the Triton extend kernel
+        # under its tree mask, and that kernel walks the prefix serially per
+        # (request, head). On gfx95 the split-KV verify kernel takes that call in
+        # its tree mode (a chain is a tree); it declines what it does not serve.
         self.use_verify_splitkv_tree = (
-            is_gfx95_supported()
-            and envs.SGLANG_ROCM_SPLITKV_VERIFY_TREE.get()
-            and (get_spec().speculative_eagle_topk or self.topk) > 1
+            is_gfx95_supported() and envs.SGLANG_ROCM_SPLITKV_VERIFY_TREE.get()
         )
         self.num_head = (
             model_runner.model_config.num_attention_heads // get_parallel().attn_tp_size

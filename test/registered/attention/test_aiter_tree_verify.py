@@ -1,11 +1,12 @@
-"""Target verify of a speculative draft tree (topk > 1) on the AITER backend.
+"""Target verify under a tree mask on the AITER backend: a speculative draft tree
+(topk > 1), or a chain (topk 1) when the unified verify is off.
 
 AITER has no tree-masked verify kernel, so the backend runs a Triton kernel over
 its own metadata: on gfx95x the split-KV verify kernel in tree mode (see
 ``verify_splitkv.py``), and the extend kernel for a verify that kernel declines,
 such as one over an fp8 KV cache. Each case runs
 ``AiterAttnBackend.forward_extend`` with the real kernels and compares the output
-with fp32 attention under the tree mask.
+with fp32 attention under the mask.
 """
 
 import itertools
@@ -88,9 +89,10 @@ class TestAiterTreeVerify(CustomTestCase):
     def setUp(self):
         torch.manual_seed(0)
 
-    def _run(self, fp8_cache, split_kv_tree=True):
+    def _run(self, fp8_cache, split_kv_tree=True, chain=False):
         """Returns the backend's output, the fp32 reference, and what the split-KV
-        kernel answered each time the backend asked it."""
+        kernel answered each time the backend asked it. ``chain``: the mask of a
+        top-k 1 draft, where every node sees all the nodes before it."""
         prefix_lens = [700, 33, 2100]
         width = 12
         batch = len(prefix_lens)
@@ -124,7 +126,11 @@ class TestAiterTreeVerify(CustomTestCase):
         visible, mask_starts = [], [0]
         for prefix_len in prefix_lens:
             rows = torch.ones(width, prefix_len + width, dtype=torch.bool)
-            rows[:, prefix_len:] = _tree_rows(width, rng)
+            rows[:, prefix_len:] = (
+                torch.ones(width, width, dtype=torch.bool).tril()
+                if chain
+                else _tree_rows(width, rng)
+            )
             visible.append(rows.to(_DEVICE))
             mask_starts.append(mask_starts[-1] + rows.numel())
 
@@ -213,6 +219,13 @@ class TestAiterTreeVerify(CustomTestCase):
         self.assertNotIn("max_bs", options)
         torch.testing.assert_close(out, expected, atol=2e-2, rtol=1e-2)
 
+    def test_chain_verify_runs_split_kv(self):
+        # Without the unified verify a top-k 1 chain takes the same path under
+        # its (causal) mask.
+        out, expected, answers = self._run(fp8_cache=False, chain=True)
+        self.assertEqual([ran for ran, _ in answers], [True])
+        torch.testing.assert_close(out, expected, atol=2e-2, rtol=1e-2)
+
     def test_tree_verify_over_fp8_cache_keeps_extend_kernel(self):
         out, expected, answers = self._run(fp8_cache=True)
         self.assertEqual([ran for ran, _ in answers], [False])
@@ -222,7 +235,7 @@ class TestAiterTreeVerify(CustomTestCase):
         self.assertLess(rel_err, 0.15, f"relative L2 error {rel_err:.4f}")
 
     def test_tree_verify_without_split_kv(self):
-        # SGLANG_ROCM_SPLITKV_VERIFY_TREE=0, topk 1, or not gfx95x.
+        # SGLANG_ROCM_SPLITKV_VERIFY_TREE=0, or not gfx95x.
         out, expected, answers = self._run(fp8_cache=False, split_kv_tree=False)
         self.assertEqual(answers, [])
         torch.testing.assert_close(out, expected, atol=2e-2, rtol=1e-2)
