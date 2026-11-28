@@ -15,6 +15,18 @@ class RaiseNotImplementedAction(argparse.Action):
         raise NotImplementedError(f"The {option_string} option is not yet implemented")
 
 
+def refresh_cli_destinations(parser: argparse.ArgumentParser) -> None:
+    """Keep ServerArgs explicit-argument resolution aligned with added CLI flags."""
+    parser.set_defaults(
+        _sglang_cli_destinations={
+            option[2:].replace("-", "_"): action.dest
+            for action in parser._actions
+            for option in action.option_strings
+            if option.startswith("--")
+        }
+    )
+
+
 def add_resolved_pipeline_config_cli_args(parser: argparse.ArgumentParser) -> None:
     """Let the selected or detected pipeline's config contribute extra CLI args.
 
@@ -67,3 +79,4 @@ def add_resolved_pipeline_config_cli_args(parser: argparse.ArgumentParser) -> No
         return
     if classes and hasattr(classes[0], "add_pipeline_cli_args"):
         classes[0].add_pipeline_cli_args(parser)
+        refresh_cli_destinations(parser)
