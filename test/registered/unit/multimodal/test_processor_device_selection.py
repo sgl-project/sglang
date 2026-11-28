@@ -22,6 +22,7 @@ from transformers import (
     Qwen3VLConfig,
 )
 
+from sglang.srt.multimodal import multimodal_processor_mixin as mixin
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.processors.base_processor import (
     BaseMultimodalProcessor,
@@ -549,11 +550,12 @@ class TestFastImageProcessorMemoryPool(CustomTestCase):
             device = SimpleNamespace(type="cuda")
             nbytes = 4
 
-            def cpu(self):
-                events.append(("copy", "cpu"))
-                return self
+            def __init__(self, name):
+                self.name = name
 
-        feature = Feature()
+            def cpu(self):
+                events.append(("copy", self.name, "cpu"))
+                return self
 
         class Processor:
             image_processor = ImageProcessor()
@@ -561,7 +563,10 @@ class TestFastImageProcessorMemoryPool(CustomTestCase):
 
             def __call__(self, **kwargs):
                 events.append(("call", kwargs["device"]))
-                return {"pixel_values": feature}
+                return {
+                    name: Feature(name)
+                    for name in ("pixel_values", "image_position_ids")
+                }
 
         events = []
         processor = _make(cls, base_gpu_id=0, **fields)
@@ -588,6 +593,12 @@ class TestFastImageProcessorMemoryPool(CustomTestCase):
         with (
             _gpu_placement(),
             patch(f"{BASE}.BaseImageProcessor", ImageProcessor),
+            # Release the fake pool before the CUDA mocks are removed.
+            patch.object(
+                mixin,
+                "_fast_processor_cuda_pools",
+                mixin._FastProcessorCudaPools(idle_release_s=0),
+            ),
             patch(f"{BASE}.torch.cuda.device", return_value=nullcontext()),
             patch(f"{BASE}.torch.cuda.MemPool", return_value="pool"),
             patch(f"{BASE}.torch.cuda.use_mem_pool", return_value=PoolContext()),
@@ -599,13 +610,23 @@ class TestFastImageProcessorMemoryPool(CustomTestCase):
     def test_processor_call_uses_private_pool_until_cpu_copy_finishes(self):
         self.assertEqual(
             self._events(images=["image"]),
-            ["enter", ("call", "cuda:0"), ("copy", "cpu"), "exit"],
+            [
+                "enter",
+                ("call", "cuda:0"),
+                ("copy", "pixel_values", "cpu"),
+                ("copy", "image_position_ids", "cpu"),
+                "exit",
+            ],
         )
 
     def test_cpu_setting_reaches_the_call_and_skips_the_pool(self):
         self.assertEqual(
             self._events(images=["image"], mm_preprocessing_device="cpu"),
-            [("call", "cpu"), ("copy", "cpu")],
+            [
+                ("call", "cpu"),
+                ("copy", "pixel_values", "cpu"),
+                ("copy", "image_position_ids", "cpu"),
+            ],
         )
 
     def test_video_call_moved_to_cpu_takes_no_cuda_pool(self):
@@ -629,6 +650,42 @@ class TestFastImageProcessorMemoryPool(CustomTestCase):
 
         self.assertEqual(calls, ["cpu"])
         self.assertEqual(pool_devices, ["cpu"])
+
+    def test_auxiliary_tensor_placement_when_feature_copy_is_deferred(self):
+        """CPU transport moves auxiliary outputs, such as Gemma 4 position IDs,
+        off the processor GPU even while the feature copy waits for hashing."""
+
+        class Tensor:
+            nbytes = 4
+
+            def __init__(self, device_type):
+                self.device = SimpleNamespace(type=device_type)
+
+            def cpu(self):
+                return Tensor("cpu")
+
+        for transport, expected in (("cpu", "cpu"), ("cuda_ipc", "cuda")):
+            with self.subTest(transport=transport):
+                processor = _make(base_gpu_id=0)
+                processor._feature_transport = MultimodalFeatureTransport(
+                    transport, base_gpu_id=0, skip_mm_pool=True
+                )
+                processor.precompute_hash_before_cpu_transfer = True
+                processor.FEATURE_NAMES = ["pixel_values"]
+                feature = Tensor("cuda")
+                result = {
+                    "pixel_values": feature,
+                    "image_position_ids": Tensor("cuda"),
+                    "image_sizes": [(Tensor("cuda"), 32)],
+                }
+                with patch(f"{BASE}.torch.Tensor", Tensor):
+                    processor._move_processor_output_to_cpu(result)
+                self.assertIs(result["pixel_values"], feature)
+                self.assertEqual(result["image_position_ids"].device.type, expected)
+                size = result["image_sizes"][0]
+                self.assertIsInstance(size, tuple)
+                self.assertEqual(size[0].device.type, expected)
+                self.assertEqual(size[1], 32)
 
 
 class _ImageProcessor:

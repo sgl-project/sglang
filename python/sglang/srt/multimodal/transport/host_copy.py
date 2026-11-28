@@ -66,6 +66,16 @@ _shm_mappings = weakref.WeakValueDictionary()
 _copied_ranges = weakref.WeakKeyDictionary()
 
 
+def move_feature_to_cpu(value):
+    if isinstance(value, torch.Tensor):
+        return copy_to_host(value)
+    if isinstance(value, list):
+        return [move_feature_to_cpu(v) for v in value]
+    if isinstance(value, tuple):
+        return tuple(move_feature_to_cpu(v) for v in value)
+    return value
+
+
 def copy_to_host(tensor: torch.Tensor) -> torch.Tensor:
     """Same values as ``tensor.cpu()``; staged copies come back contiguous."""
     if (
