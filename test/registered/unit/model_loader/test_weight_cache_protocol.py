@@ -216,6 +216,7 @@ class TestLoadSpec(CustomTestCase):
                 *("tp_rank", "pp_rank", "moe_dp_rank", "moe_ep_rank"),
                 # Expert placement config.
                 *("ep_num_redundant_experts", "enable_eplb", "init_expert_location"),
+                "expert_placement",
                 # Kernel config.
                 *("moe_a2a_backend", "moe_runner_backend", "fp4_gemm_runner_backend"),
                 *("fp8_gemm_runner_backend", "bf16_gemm_backend"),
@@ -996,6 +997,18 @@ class TestIpcLoaderRequiresTheDeclaredPostLoadLayout(CustomTestCase):
         self.assertIsNone(
             _post_load_layout_ok(model, "dense.weight", packed, meta, entry)
         )
+        # a declared layout without a digest on either side is not packed alike
+        with mock.patch.object(
+            self._Method, "post_load_weight_packing", lambda self, layer, name: ""
+        ):
+            empty = {"packing": ""}
+            self.assertIs(
+                _post_load_layout_ok(model, "moe.w", packed, meta, empty), False
+            )
+        with mock.patch.object(
+            self._Method, "post_load_weight_packing", lambda self, layer, name: None
+        ):
+            self.assertIs(_post_load_layout_ok(model, "moe.w", packed, meta, {}), False)
         self.assertIsNone(_post_load_layout_ok(model, "nowhere.w", packed, meta, entry))
 
     def _bind(self, w, packing="packing-1"):
@@ -1037,6 +1050,161 @@ class TestIpcLoaderRequiresTheDeclaredPostLoadLayout(CustomTestCase):
         ):
             with self.assertRaisesRegex(RuntimeError, "shape/dtype mismatch"):
                 self._bind(wrong, packing)
+
+
+class TestLoadSpecRecordsTheExpertPlacement(CustomTestCase):
+    def test_another_placement_is_another_spec(self):
+        """The EPLB algorithm, redundant experts and --init-expert-location
+        decide it; the daemon and the engine compute it before loading."""
+        from sglang.srt.weight_cache import config
+
+        def placement(physical_to_logical_map):
+            metadata = (
+                None
+                if physical_to_logical_map is None
+                else SimpleNamespace(
+                    physical_to_logical_map=torch.tensor(physical_to_logical_map)
+                )
+            )
+            with mock.patch(
+                "sglang.srt.eplb.expert_location.get_global_expert_location_metadata",
+                lambda: metadata,
+            ):
+                return config._expert_placement()
+
+        self.assertEqual(placement(None), "")
+        self.assertEqual(placement([[0, 1, 2]]), placement([[0, 1, 2]]))
+        self.assertNotEqual(placement([[0, 1, 2]]), placement([[2, 1, 0]]))
+        self.assertNotEqual(placement([[0, 1, 2]]), placement([[0], [1], [2]]))
+
+
+class TestDaemonServesOnlyCheckpointLoads(CustomTestCase):
+    def test_formats_of_processed_or_missing_weights_are_refused(self):
+        from sglang.srt.configs.load_config import LoadFormat
+        from sglang.srt.weight_cache.daemon import check_daemon_load_format
+
+        for fmt in ("auto", "SAFETENSORS", LoadFormat.PT, LoadFormat.NPCACHE):
+            check_daemon_load_format(fmt)
+        for fmt in (
+            "presharded",
+            "PRESHARDED",
+            LoadFormat.SHARDED_STATE,
+            LoadFormat.REMOTE,
+            LoadFormat.REMOTE_INSTANCE,
+            LoadFormat.DUMMY,
+            "layered",
+        ):
+            with (
+                self.subTest(fmt=fmt),
+                self.assertRaisesRegex(ValueError, "checkpoint"),
+            ):
+                check_daemon_load_format(fmt)
+
+
+class TestDaemonPlacesExpertsLikeTheEngine(CustomTestCase):
+    def test_the_initial_map_is_set_without_eplb(self):
+        """ModelRunner.maybe_init_expert_location_metadata always sets it: a
+        static --init-expert-location map places the experts without EPLB too."""
+        from sglang.srt.runtime_context import get_context, get_parallel
+        from sglang.srt.weight_cache import daemon
+
+        placed = []
+        with (
+            get_context().override_server_args(model_path="dummy"),  # no EPLB
+            get_parallel().override(moe_ep_rank=0),
+            mock.patch(
+                "sglang.srt.eplb.expert_location."
+                "compute_initial_expert_location_metadata",
+                lambda model_config, moe_ep_rank: (model_config, moe_ep_rank),
+            ),
+            mock.patch(
+                "sglang.srt.eplb.expert_location.set_global_expert_location_metadata",
+                placed.append,
+            ),
+        ):
+            daemon.WeightCacheDaemon._initialize_eplb_expert_location_metadata(
+                None, "config"
+            )
+        self.assertEqual(placed, [("config", 0)])
+
+
+class TestSharedWeightsRefuseInPlaceWriters(CustomTestCase):
+    """While the weight cache is active the weights are the daemon's, shared
+    with every co-attached engine: in-place writers refuse, and EPLB keeps its
+    initial layout instead of moving experts."""
+
+    @staticmethod
+    def _weight_cache(mode="client"):
+        from sglang.srt.runtime_context import get_context
+
+        return get_context().override_server_args(
+            model_path="dummy", weight_cache_mode=mode
+        )
+
+    def test_moving_experts_refuses(self):
+        from sglang.srt.eplb import expert_location_updater as updater
+
+        with (
+            self._weight_cache(),
+            self.assertRaisesRegex(RuntimeError, "moving experts"),
+        ):
+            updater.ExpertLocationUpdater().update({}, None, [], nnodes=1, rank=0)
+
+    def test_the_checker_reset_refuses(self):
+        from sglang.srt.model_executor import weight_checker
+
+        weight = torch.nn.Parameter(torch.ones(2), requires_grad=False)
+        checker = weight_checker.WeightChecker.__new__(weight_checker.WeightChecker)
+        with (
+            mock.patch.object(
+                weight_checker.WeightChecker,
+                "_model_state",
+                lambda self: [("w", weight)],
+            ),
+            self._weight_cache(),
+            self.assertRaisesRegex(RuntimeError, "reset_tensors"),
+        ):
+            checker._reset_tensors()
+        self.assertTrue(torch.equal(weight, torch.ones(2)))
+
+    def test_a_weight_update_session_refuses(self):
+        from sglang.srt.model_executor.model_runner_components import weight_updater
+
+        updater = weight_updater.WeightUpdater.__new__(weight_updater.WeightUpdater)
+        with (
+            self._weight_cache(),
+            self.assertRaisesRegex(RuntimeError, "begin_weight_update"),
+        ):
+            updater.begin_weight_update()
+
+    def test_eplb_keeps_the_initial_layout(self):
+        from sglang.srt.eplb import eplb_manager
+        from sglang.srt.runtime_context import get_exec
+
+        reasons = {}
+        for mode in ("off", "client"):
+            with (
+                self._weight_cache(mode),
+                get_exec().moe.override(
+                    eplb_rebalance_num_iterations=10,
+                    expert_distribution_recorder_buffer_size=5,
+                ),
+                mock.patch.object(
+                    eplb_manager,
+                    "get_global_expert_distribution_recorder",
+                    lambda: mock.Mock(recording=True),
+                ),
+            ):
+                manager = eplb_manager.EPLBManager(
+                    model_config=None,
+                    get_model=lambda: None,
+                    get_expert_location_updater=lambda: None,
+                    get_expert_backup_client=lambda: None,
+                    get_weight_updater=lambda: None,
+                )
+            reasons[mode] = manager._rebalance_disabled_reason
+        self.assertIsNone(reasons["off"])
+        self.assertIn("weight cache", reasons["client"])
 
 
 if __name__ == "__main__":

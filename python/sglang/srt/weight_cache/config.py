@@ -99,6 +99,23 @@ def _model_class(model_config: ModelConfig) -> str:
     return f"{model_cls.__module__}.{model_cls.__qualname__}"
 
 
+def _expert_placement() -> str:
+    """A digest of this rank's initial physical expert placement, empty without
+    one. The daemon and the engine compute it before loading (the EPLB
+    algorithm, redundant experts and --init-expert-location all shape it)."""
+    import torch
+
+    from sglang.srt.eplb.expert_location import get_global_expert_location_metadata
+
+    metadata = get_global_expert_location_metadata()
+    if metadata is None:
+        return ""
+    placement = metadata.physical_to_logical_map.to(device="cpu", dtype=torch.int64)
+    digest = hashlib.sha256(repr(tuple(placement.shape)).encode())
+    digest.update(placement.contiguous().numpy().tobytes())
+    return digest.hexdigest()
+
+
 def build_load_spec(
     model_config: ModelConfig,
     *,
@@ -165,6 +182,7 @@ def build_load_spec(
         init_expert_location=PreshardedModelLoader._normalize_init_expert_location(
             execution.moe.init_expert_location
         ),
+        expert_placement=_expert_placement(),
         # Kernel config.
         moe_a2a_backend=execution.moe.moe_a2a_backend,
         moe_runner_backend=moe_runner.value,

@@ -68,6 +68,8 @@ class LoadSpec(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_fields=
     ep_num_redundant_experts: int
     enable_eplb: bool
     init_expert_location: Optional[str]
+    # The initial physical expert placement the above produced (a digest).
+    expert_placement: str
 
     # Kernel config: backends and features that post-process the weights differently.
     moe_a2a_backend: str
