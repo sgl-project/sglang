@@ -832,6 +832,12 @@ def eagle_sample(
         return predict, num_correct_drafts, accept_index
 
     bs = len(batch.seq_lens)
+    # A post-verify graph hands over a view of the logits output without the field.
+    next_token_ids = getattr(logits_output, "next_token_ids", None)
+    if next_token_ids is not None:
+        # The verify forward returned the rows' greedy ids instead of their
+        # logits (SpecInput.greedy_tokens_only): nothing to adjust or sample.
+        return _greedy_ids_accept(verify_input, verify, next_token_ids)
     next_token_logits = logits_output.next_token_logits
     vocab_shard = logits_output.next_token_logits_vocab_shard
     if vocab_shard is not None and not _sharded_sampling_applies(
@@ -867,6 +873,72 @@ def eagle_sample(
         sparse_bonus_argmax=sparse_bonus_argmax,
         local_keys=local_keys,
     )
+
+
+def _greedy_ids_accept(
+    verify_input: EagleVerifyInput,
+    verify: VerifyStep,
+    next_token_ids: torch.Tensor,
+):
+    """The greedy tree walk over the greedy ids a verify forward returned in
+    place of its logits (``SpecInput.greedy_tokens_only``). Such a forward can
+    only serve an all-greedy batch whose requests need nothing applied to, or
+    read from, the logits."""
+    from sglang.srt.layers.dp_attention import is_dp_attention_enabled
+    from sglang.srt.runtime_context import get_parallel
+    from sglang.srt.speculative.spec_utils import SIMULATE_ACC_LEN
+
+    batch = verify.batch
+    needs = [
+        name
+        for name, used in (
+            ("non-greedy sampling", not batch.sampling_info.is_all_greedy),
+            ("logprobs", batch.return_logprob),
+            (
+                "a grammar, penalties, a logit bias, a watermark or a custom "
+                "logit processor",
+                verify.route.adjusts_logits,
+            ),
+            ("a simulated acceptance length", SIMULATE_ACC_LEN > 0),
+        )
+        if used
+    ]
+    if needs:
+        raise ValueError(
+            "the verify forward returned greedy ids (greedy_tokens_only) for a "
+            f"batch that needs {', '.join(needs)} from the logits"
+        )
+    bs = len(batch.seq_lens)
+    width = verify_input.draft_token_num
+    predict, accept_index, num_correct_drafts, _ = _verify_outputs(
+        rows=bs * width,
+        bs=bs,
+        depth=verify_input.max_tree_depth,
+        device=batch.device,
+        packed=False,
+    )
+    predict, accept_index, num_correct_drafts = verify_tree_greedy_func(
+        predicts=predict,  # mutable
+        accept_index=accept_index,  # mutable
+        accept_token_num=num_correct_drafts,  # mutable
+        candidates=verify_input.draft_token.reshape(bs, width),
+        retrieve_index=verify_input.retrieve_index,
+        retrieve_next_token=verify_input.retrieve_next_token,
+        retrieve_next_sibling=verify_input.retrieve_next_sibling,
+        target_predict=next_token_ids.reshape(bs, width),
+    )
+    if _is_hip:
+        # Same rank-0 broadcast as the greedy branch of _tree_accept.
+        tp_group = (
+            get_parallel().attn_tp_group
+            if is_dp_attention_enabled()
+            else get_parallel().tp_group
+        )
+        if tp_group.world_size > 1:
+            tp_group.broadcast(predict, src=0)
+            tp_group.broadcast(accept_index, src=0)
+            tp_group.broadcast(num_correct_drafts, src=0)
+    return predict, num_correct_drafts + 1, accept_index
 
 
 def _tree_accept(

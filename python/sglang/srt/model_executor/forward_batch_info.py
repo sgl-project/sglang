@@ -2265,6 +2265,10 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                     logits_output.next_token_logits = logits_output.next_token_logits[
                         :num_tokens
                     ]
+                if logits_output.next_token_ids is not None:
+                    logits_output.next_token_ids = logits_output.next_token_ids[
+                        :num_tokens
+                    ]
                 if logits_output.hidden_states is not None:
                     logits_output.hidden_states = logits_output.hidden_states[
                         :num_tokens
