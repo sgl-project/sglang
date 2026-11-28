@@ -29,7 +29,7 @@ from sglang.srt.runtime_context import (
     get_schedule,
     max_speculative_num_draft_tokens,
 )
-from sglang.srt.utils.common import find_local_repo_dir
+from sglang.srt.utils.common import ceil_align, find_local_repo_dir
 
 if TYPE_CHECKING:
     from sglang.srt.configs.model_config import ModelConfig
@@ -293,22 +293,26 @@ def create_monitor_runtime(
     ]
     schedule = get_schedule()
     chunk_size = schedule.chunked_prefill_size or 0
-    max_rows = max(
-        schedule.max_prefill_tokens,
-        chunk_size,
-        model_config.context_len if chunk_size <= 0 else 0,
-        # resolve_max_num_reqs caps its automatic request count at 4096.
-        (schedule.max_running_requests or 4096) * verify_width,
-        (graph.decode.max_bs or 1) * verify_width,
-        graph.prefill.max_bs or 1,
-        *capture_rows,
+    parallel = get_parallel()
+    max_rows = ceil_align(
+        max(
+            schedule.max_prefill_tokens,
+            chunk_size,
+            model_config.context_len if chunk_size <= 0 else 0,
+            # resolve_max_num_reqs caps its automatic request count at 4096.
+            (schedule.max_running_requests or 4096) * verify_width,
+            (graph.decode.max_bs or 1) * verify_width,
+            graph.prefill.max_bs or 1,
+            *capture_rows,
+        ),
+        parallel.attn_tp_size,
     )
     allocation = MonitorAllocation(
         max_rows=max_rows,
         device=device,
         tap_specs=tap_specs,
-        tp_rank=get_parallel().attn_tp_rank,
-        tp_size=get_parallel().attn_tp_size,
+        tp_rank=parallel.attn_tp_rank,
+        tp_size=parallel.attn_tp_size,
     )
     sidecar = None
     if get_observability().activation_monitor_sidecar_probes:
