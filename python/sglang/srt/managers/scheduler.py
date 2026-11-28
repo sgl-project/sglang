@@ -5088,9 +5088,7 @@ class Scheduler(
             )
 
         new_batch.prepare_for_extend()
-        self.sampling_params_pool.penalty_status_pool.alloc(new_batch.reqs)
-        self.sampling_params_pool.penalty_status_pool.reset_history(new_batch.reqs)
-        self.sampling_params_pool.write(new_batch.reqs)
+        self.sampling_params_pool.admit(new_batch.reqs)
 
         if self.tp_worker.model_runner.prefill_aware_swa:
             for req in can_run_list:
