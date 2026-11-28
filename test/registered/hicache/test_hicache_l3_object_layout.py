@@ -308,7 +308,10 @@ class TestHiCacheL3ObjectLayout(CustomTestCase):
         )
         self.assertEqual(
             [p["suffixes"] for p in pools],
-            [["__k"], ["__swa"], ["__deepseek_v4_c4_state"]],
+            [
+                [f"__{name}_{entry.key_tag}"]
+                for name, entry in zip(["k", "swa", "deepseek_v4_c4_state"], entries)
+            ],
         )
         self.assertEqual(
             [p["hit_policy"] for p in pools],
