@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import threading
 import time
 import uuid
 import weakref
@@ -43,6 +44,13 @@ from sglang.srt.runtime_context import (
 from sglang.srt.rust_extensions import load_rust_extension
 
 _active_binding = None
+_state_lock = threading.Lock()
+
+
+class _EpochState(msgspec.Struct):
+    retraction_count: int
+    epoch: int
+    active: bool = True
 
 
 class ProbeConfig(msgspec.Struct, forbid_unknown_fields=True):
@@ -135,6 +143,7 @@ class RequestSnapshot:
     supported_inputs: bool = True
     lora_id: str | None = None
     engine_rid: str = ""
+    epoch_state: _EpochState | None = None
 
 
 @dataclass
@@ -184,6 +193,7 @@ class FeatureOutput:
     def consume(self, batch, commits):
         self.export_timestamp = time.time()
         snapshots = []
+        fresh_reqs = []
         for i, (req, commit) in enumerate(zip(batch.reqs, commits, strict=True)):
             room = str(req.bootstrap_room) if req.bootstrap_room is not None else None
             count = (
@@ -191,7 +201,8 @@ class FeatureOutput:
                 if req.finished_len is not None
                 else len(req.output_ids)
             )
-            epoch = self.binding.epoch(req)
+            state = self.binding._epoch_state(req)
+            epoch = state.epoch
             fresh = self.binding.scheduled.get(req) != epoch
             start = (
                 self.prefixes[i]
@@ -216,6 +227,7 @@ class FeatureOutput:
             tokens = _token_slice(req, offset, start + width)
             if width:
                 self.binding.scheduled[req] = epoch
+            fresh_reqs.append(fresh)
             snapshots.append(
                 RequestSnapshot(
                     room if self.binding.role != "aggregated" else req.rid,
@@ -235,6 +247,7 @@ class FeatureOutput:
                     self.binding.supports_inputs(req),
                     req.lora_id,
                     req.rid,
+                    state,
                 )
             )
         size = sum(
@@ -257,8 +270,15 @@ class FeatureOutput:
             size,
             ((req.key, req.epoch) for req in snapshots),
         ):
-            for req in batch.reqs:
-                self.binding.scheduled.pop(req, None)
+            for req, snap, fresh in zip(batch.reqs, snapshots, fresh_reqs, strict=True):
+                if snap.finished or (self.binding.role == "prefill" and snap.committed):
+                    self.binding.retire(
+                        req, snap.key, snap.epoch, snap.engine_rid or snap.rid
+                    )
+                elif fresh:
+                    self.binding.scheduled.pop(req, None)
+                    with _state_lock:
+                        self.binding.input_seen.discard(snap.engine_rid or snap.rid)
 
     def messages(self, snapshots):
         if self.ready is not None:
@@ -300,6 +320,8 @@ class FeatureOutput:
             else:
                 begin = index * row_width
                 count = min(row_width, req.committed)
+            if req.epoch_state is not None and not req.epoch_state.active:
+                continue
             # Mixed batches can outlive the preceding decode's final commitment.
             # Keep zero-output prefills, whose prompt history is still cacheable.
             if req.finished and req.output_length > 0 and not req.committed:
@@ -386,6 +408,8 @@ class JoinedOutput:
 
 
 class SidecarBinding:
+    admitted = ()
+
     def __init__(self, allocation, model_config, revision):
         model_id = model_config.model_path
         global _active_binding
@@ -483,6 +507,7 @@ class SidecarBinding:
         self.started = {}
         self.scheduled = weakref.WeakKeyDictionary()
         self.epochs = weakref.WeakKeyDictionary()
+        self.admitted = weakref.WeakSet()
         self.next_epoch = 0
         self.history_window = max(
             1,
@@ -595,12 +620,26 @@ class SidecarBinding:
             + slots % self.page_size
         ).clamp_min(0)
 
-    def epoch(self, req):
+    def _epoch_state(self, req):
         previous = self.epochs.get(req)
-        if previous is None or previous[0] != req.retraction_count:
+        if previous is None or previous.retraction_count != req.retraction_count:
             self.next_epoch += 1
-            previous = self.epochs[req] = (req.retraction_count, self.next_epoch)
-        return previous[1]
+            previous = self.epochs[req] = _EpochState(
+                req.retraction_count, self.next_epoch
+            )
+        return previous
+
+    def epoch(self, req):
+        return self._epoch_state(req).epoch
+
+    def retire(self, req, key, epoch, rid):
+        with _state_lock:
+            previous = self.epochs.get(req)
+            if previous is not None and previous.epoch == epoch:
+                previous.active = False
+            if self.started.get(key) == epoch:
+                self.started.pop(key, None)
+            self.input_seen.discard(rid)
 
     def prepare(self, batch):
         if batch.forward_mode.is_idle():
@@ -644,8 +683,11 @@ class SidecarBinding:
                 zip(batch.rids, batch.extend_prefix_lens_cpu, strict=True)
             ):
                 value = None
-                if rid not in self.input_seen:
-                    self.input_seen.add(rid)
+                with _state_lock:
+                    unseen = rid not in self.input_seen
+                    if unseen:
+                        self.input_seen.add(rid)
+                if unseen:
                     positions = torch.arange(length, device=batch.input_ids.device)
                     slots = self.req_to_token[
                         batch.req_pool_indices[i : i + 1].long(), positions
@@ -699,10 +741,27 @@ class SidecarBinding:
         )
         return output if current is None else JoinedOutput((current, output))
 
-    def start(self, req, prefix_len, history_origins=(), input_origins=b""):
-        old = self.started.get(req.key)
-        if old == req.epoch:
-            return
+    def start(
+        self,
+        req,
+        prefix_len,
+        history_origins=(),
+        input_origins=b"",
+        *,
+        replace_existing: bool = True,
+    ):
+        with _state_lock:
+            if req.epoch_state is not None and not req.epoch_state.active:
+                return
+            old = self.started.get(req.key)
+            if old == req.epoch:
+                return
+            if old is not None and not replace_existing:
+                return
+            if req.token_offset == 0:
+                self.started[req.key] = req.epoch
+            elif old is not None:
+                self.started.pop(req.key, None)
         if old is not None:
             yield RequestEnd(
                 req.key, "retracted", req.output_length, self.producer_id, old
@@ -710,7 +769,6 @@ class SidecarBinding:
         if req.token_offset != 0:
             yield Gap(req.key, prefix_len, self.producer_id, req.epoch)
             return
-        self.started[req.key] = req.epoch
         yield RequestStart(
             req.key,
             req.rid,
@@ -732,11 +790,19 @@ class SidecarBinding:
         )
 
     def end(self, req, reason):
-        self.input_seen.discard(req.engine_rid or req.rid)
-        self.started.pop(req.key, None)
+        with _state_lock:
+            self.input_seen.discard(req.engine_rid or req.rid)
+            if self.started.get(req.key) == req.epoch:
+                self.started.pop(req.key, None)
         return RequestEnd(
             req.key, reason, req.output_length, self.producer_id, req.epoch
         )
+
+
+def notify_decode_admitted(req):
+    binding = _active_binding
+    if binding is not None and binding.role == "decode":
+        binding.admitted.add(req)
 
 
 def notify_lifecycle(reqs, reason=None):
@@ -747,7 +813,6 @@ def notify_lifecycle(reqs, reason=None):
     for req in reqs:
         if reason is None and not req.finished():
             continue
-        binding.input_seen.discard(req.rid)
         key = str(req.bootstrap_room) if binding.role != "aggregated" else req.rid
         output_length = (
             req.finished_len if req.finished_len is not None else len(req.output_ids)
@@ -757,15 +822,22 @@ def notify_lifecycle(reqs, reason=None):
             if req.finished_reason.to_json()["type"] == "abort"
             else "finished"
         )
-
+        expected_epoch = binding.scheduled.get(req)
         admission = None
-        if binding.role == "decode" and reason is None and req not in binding.scheduled:
+        if (
+            binding.role == "decode"
+            and reason != "retracted"
+            and expected_epoch is None
+            and req.bootstrap_room is not None
+            and req in binding.admitted
+        ):
             # The prefill handoff can finish a request before decode runs a forward.
+            state = binding._epoch_state(req)
             admission = RequestSnapshot(
                 key,
                 binding.public_rid(req.rid),
                 key,
-                binding.epoch(req),
+                state.epoch,
                 len(req.origin_input_ids),
                 tuple(req.origin_input_ids),
                 output_length,
@@ -775,26 +847,45 @@ def notify_lifecycle(reqs, reason=None):
                 supported_inputs=binding.supports_inputs(req),
                 lora_id=req.lora_id,
                 engine_rid=req.rid,
+                epoch_state=state,
             )
-            binding.scheduled[req] = admission.epoch
+            expected_epoch = admission.epoch
+            binding.scheduled[req] = expected_epoch
+        if expected_epoch is None:
+            if req in binding.epochs:
+                with _state_lock:
+                    binding.input_seen.discard(req.rid)
+            continue
+        with _state_lock:
+            binding.input_seen.discard(req.rid)
 
-        def event(key=key, output_length=output_length, why=why, admission=admission):
+        def event(
+            key=key,
+            output_length=output_length,
+            why=why,
+            admission=admission,
+            expected_epoch=expected_epoch,
+        ):
             if admission is not None:
-                yield from binding.start(admission, admission.prompt_len)
-                if not admission.supported_inputs:
-                    yield Gap(key, 0, binding.producer_id, admission.epoch)
-            epoch = binding.started.pop(key, None)
-            if epoch is not None:
-                yield RequestEnd(key, why, output_length, binding.producer_id, epoch)
+                yield from binding.start(
+                    admission, admission.prompt_len, replace_existing=False
+                )
+            with _state_lock:
+                if binding.started.get(key) != expected_epoch:
+                    return
+                binding.started.pop(key, None)
+            if admission is not None and not admission.supported_inputs:
+                yield Gap(key, 0, binding.producer_id, admission.epoch)
+            yield RequestEnd(
+                key, why, output_length, binding.producer_id, expected_epoch
+            )
 
         size = 256 + (len(admission.tokens) * 8 if admission is not None else 0)
-        epoch = binding.scheduled.get(req)
-        requests = () if epoch is None else ((key, epoch),)
-        if (
-            not binding.publisher.submit(event, size, requests)
-            and admission is not None
-        ):
-            binding.scheduled.pop(req, None)
+        if not binding.publisher.submit(event, size, ((key, expected_epoch),)):
+            if admission is not None:
+                binding.scheduled.pop(req, None)
+            else:
+                binding.retire(req, key, expected_epoch, req.rid)
 
 
 def _token_slice(req, start, end):

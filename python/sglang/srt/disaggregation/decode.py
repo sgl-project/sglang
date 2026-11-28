@@ -45,6 +45,7 @@ import numpy as np
 import torch
 import torch.distributed as dist
 
+from sglang.srt.activation_monitors.runtime import notify_sidecar_decode_admitted
 from sglang.srt.configs.mamba_utils import Mamba2CacheParams
 from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
 from sglang.srt.disaggregation.base import KVPoll
@@ -1248,6 +1249,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             req=req, kv_receiver=kv_receiver, is_rebootstrap=is_rebootstrap
         )
         move([decode_req], self.queue)
+        notify_sidecar_decode_admitted(req)
         return decode_req
 
     def hold_rebootstrap(self, req: Req) -> None:

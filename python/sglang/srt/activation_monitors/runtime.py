@@ -43,6 +43,12 @@ def notify_sidecar_lifecycle(reqs, reason=None):
         binding.notify_lifecycle(reqs, reason)
 
 
+def notify_sidecar_decode_admitted(req):
+    binding = sys.modules.get("sglang.srt.activation_monitors.sidecar_binding")
+    if binding is not None:
+        binding.notify_decode_admitted(req)
+
+
 class MonitorRuntime:
     def __init__(
         self,

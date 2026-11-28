@@ -55,6 +55,7 @@ def binding(role="aggregated", page_size=1):
     result.started = {}
     result.scheduled = weakref.WeakKeyDictionary()
     result.epochs = weakref.WeakKeyDictionary()
+    result.admitted = weakref.WeakSet()
     result.next_epoch = 0
     result.public_rid = str
     result.input_scores = False
@@ -607,6 +608,7 @@ class TestExport(unittest.TestCase):
                 return True
 
         req, b, pending = Req(), binding("decode"), []
+        b.admitted.add(req)
         b.publisher = SimpleNamespace(submit=lambda event, size, requests: False)
         with patch("sglang.srt.activation_monitors.sidecar_binding._active_binding", b):
             notify_lifecycle([req])
@@ -642,6 +644,7 @@ class TestExport(unittest.TestCase):
             ):
                 pending.clear()
                 non_token = Req()
+                b.admitted.add(non_token)
                 setattr(non_token, field, object())
                 notify_lifecycle([non_token])
                 events = [e for generate in pending for e in generate()]
