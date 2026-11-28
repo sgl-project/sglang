@@ -25,7 +25,7 @@ from sglang.srt.multimodal.media_io import (
 )
 from sglang.srt.multimodal.modality import Modality, MultimodalInputFormat
 from sglang.srt.multimodal.processors.executor import MultimodalProcessorExecutor
-from sglang.srt.multimodal.transport.host_copy import copy_to_host
+from sglang.srt.multimodal.transport.host_copy import move_feature_to_cpu
 from sglang.srt.utils import logger
 
 
@@ -375,15 +375,16 @@ class MultimodalProcessorMixin:
         for key in ("pixel_values", "pixel_values_videos"):
             if key in result:
                 result[key] = self._cast_pixel_values(result[key])
-        # Deferred: the hash is computed on the GPU tensor first, and
-        # _precompute_hashes_before_cpu_transfer moves it down afterwards.
-        if self._features_go_to_host:
-            # move feature tensors to cpu
-            for feature_name in self.FEATURE_NAMES:
-                if feature_name in result and isinstance(
-                    result[feature_name], torch.Tensor
-                ):
-                    result[feature_name] = copy_to_host(result[feature_name])
+
+        if self.keep_mm_features_on_device:
+            return
+
+        for name, value in result.items():
+            # Features are hashed on the GPU first;
+            # _precompute_hashes_before_cpu_transfer copies them afterwards.
+            if name in self.FEATURE_NAMES and not self._features_go_to_host:
+                continue
+            result[name] = move_feature_to_cpu(value)
 
     @classmethod
     def _load_single_item(
