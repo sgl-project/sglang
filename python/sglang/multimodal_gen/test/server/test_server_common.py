@@ -1902,7 +1902,7 @@ Pinned revision used by this check: {SGL_TEST_FILES_CI_DATA_REVISION}
             self._save_gt_output(case, content)
             return
 
-        failures: list[tuple[str, str]] = []
+        failures: list[str] = []
 
         def run_case_check(name: str, fn: Callable[[], None]) -> None:
             try:
@@ -1915,7 +1915,11 @@ Pinned revision used by this check: {SGL_TEST_FILES_CI_DATA_REVISION}
                 ):
                     save_failed_generation(case.id, request_index, content)
                     raise PerformanceValidationError(f"[performance] {exc}") from exc
-                failures.append((name, f"{exc}\n{failure_locations(exc)}"))
+                message = str(exc)
+                separator = "\n" if "\n" in message else " "
+                failures.append(
+                    f"[{name}]{separator}{message}\n{failure_locations(exc)}"
+                )
 
         if is_realtime_case:
             chunk_stats = pop_realtime_perf_stats(case.id)
@@ -2027,14 +2031,8 @@ Pinned revision used by this check: {SGL_TEST_FILES_CI_DATA_REVISION}
 
         if failures:
             save_failed_generation(case.id, request_index, content)
-            formatted_failures = []
-            for name, message in failures:
-                if "\n" in message:
-                    formatted_failures.append(f"[{name}]\n{message}")
-                else:
-                    formatted_failures.append(f"[{name}] {message}")
             pytest.fail(
                 f"Diffusion testcase '{case.id}' failed {len(failures)} check(s):\n\n"
-                + "\n\n".join(formatted_failures),
+                + "\n\n".join(failures),
                 pytrace=False,
             )
