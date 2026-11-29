@@ -1501,6 +1501,20 @@ class TestProcessLocalFields(CustomTestCase):
         reader = _side(listed(_publish_weight), _Scratch)
         validator.validate(**reader, attestation=validator.attest(**owner))
 
+    def test_a_longer_allocation_at_the_scratchs_address_is_not_scratch(self):
+        memory = bytearray(8)
+
+        def aliased(model):
+            # Two allocations at one address: the declared scratch (4 bytes) and
+            # a longer one that reaches past it.
+            model.workspace = torch.frombuffer(memory, dtype=torch.float32, count=1)
+            model.offsets = model.workspace[:1]
+            model.longer = [torch.frombuffer(memory, dtype=torch.float32)]
+            return _publish_weight(model)
+
+        with self.assertRaisesRegex(ValidationError, "cannot be described"):
+            validator.attest(**_side(aliased, _Scratch))
+
     def test_scratch_of_a_quantization_method_is_scratch(self):
         def owner_ran(model):
             model.quant_method.workspace.fill_(5.0)

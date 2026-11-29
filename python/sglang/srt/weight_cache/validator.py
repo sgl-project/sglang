@@ -838,7 +838,7 @@ class _Walk:
                 fields.extend(dict.items(held))
         for name, item in sorted(fields, key=lambda field: _segment(field[0])):
             where = f"{path}::{_segment(name)}"
-            if name in local_fields and _isa(item, torch.Tensor):
+            if name in local_fields and _category(type(item), self.budget) == "tensor":
                 self._local(item, where)
             else:
                 self.visit(item, where, depth)
@@ -1023,7 +1023,9 @@ class _Walk:
                         for key, flag in flags
                     ]
                     self._put(self.facts, where, ["hook flags", flags])
-            elif name in local_fields and _isa(value, torch.Tensor):
+            elif (
+                name in local_fields and _category(type(value), self.budget) == "tensor"
+            ):
                 self._local(value, where)
             else:
                 self.visit(value, where, depth)
@@ -1224,22 +1226,24 @@ def _expert_map() -> Optional[dict[str, Any]]:
 def _fold_local_references(walk: _Walk) -> None:
     """Another reference to a process-local allocation (a list holding the
     scratch, say) is the same scratch: its own allocation gets no digest and
-    no span of its own, and its fact names the process-local group instead."""
-    groups = {
-        index: walk._local_groups[key]
-        for key, (index, _) in walk._own.items()
-        if key in walk._local_groups
-    }
+    no span of its own, and its fact names the process-local group instead.
+    Only an allocation of exactly a process-local extent folds; any other one
+    at the same address keeps its span, so that an overlap is still found."""
+    groups, folded = {}, set()
+    for (device, base), (index, nbytes) in walk._own.items():
+        extent = (device, base, base + nbytes)
+        if extent in walk._local_extents:
+            groups[index] = walk._local_groups[device, base]
+            folded.add(extent)
     if not groups:
         return
     for index in groups:
         walk.allocations.pop(f"own:{index}", None)
         walk.users.pop(f"own:{index}", None)
-    local = set(walk._local_groups)
     walk.spans = [
         span
         for span in walk.spans
-        if not (span[3].startswith("the allocation of ") and span[:2] in local)
+        if not (span[3].startswith("the allocation of ") and span[:3] in folded)
     ]
     for path, fact in walk.facts.items():
         if (
