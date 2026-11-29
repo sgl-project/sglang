@@ -106,5 +106,115 @@ def test_per_token_quant_fp8_preserves_padded_tail():
     assert torch.all(scale[1:] == 2.0)
 
 
+@pytest.mark.parametrize("use_jit", [False, True])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("dispatch", ["cta", "warp"])
+@pytest.mark.parametrize("hidden_dim", [1536, 1544, 1540, 2048])
+@pytest.mark.parametrize(
+    "input_elem_offset,output_elem_offset", [(1, 0), (0, 1), (3, 1), (4, 8)]
+)
+def test_per_token_quant_fp8_unaligned_offset_views(
+    use_jit: bool,
+    dtype: torch.dtype,
+    dispatch: str,
+    hidden_dim: int,
+    input_elem_offset: int,
+    output_elem_offset: int,
+):
+    """Unaligned offset views quantize zero-copy with bit-exact results (#53579)."""
+    torch.manual_seed(0)
+    num_tokens = 1 if dispatch == "cta" else _warp_dispatch_num_tokens()
+    total_elems = num_tokens * hidden_dim
+
+    in_storage = torch.randn(
+        total_elems + input_elem_offset + 4, dtype=dtype, device="cuda"
+    )
+    input_view = in_storage[input_elem_offset : input_elem_offset + total_elems].view(
+        num_tokens, hidden_dim
+    )
+    assert input_view.is_contiguous()
+
+    out_storage = torch.full(
+        (total_elems + output_elem_offset + 4,),
+        1.0,
+        dtype=torch.float8_e4m3fn,
+        device="cuda",
+    )
+    output_view = out_storage[
+        output_elem_offset : output_elem_offset + total_elems
+    ].view(num_tokens, hidden_dim)
+    assert output_view.is_contiguous()
+
+    scale_storage = torch.full(
+        (num_tokens + 2, 1), 2.0, dtype=torch.float32, device="cuda"
+    )
+    scale_view = scale_storage[1 : 1 + num_tokens]
+
+    expected_output, expected_scale = _run_impl(input_view.clone(), use_jit=False)
+
+    if use_jit:
+        per_token_quant_fp8(input_view, output_view, scale_view)
+    else:
+        aot_per_token_quant_fp8(input_view, output_view, scale_view)
+    torch.cuda.synchronize()
+
+    _assert_bitwise_equal(output_view, expected_output)
+    _assert_bitwise_equal(scale_view, expected_scale)
+    if output_elem_offset > 0:
+        assert torch.all(out_storage[:output_elem_offset].float() == 1.0)
+    assert torch.all(out_storage[output_elem_offset + total_elems :].float() == 1.0)
+    assert scale_storage[0].item() == 2.0
+    assert scale_storage[-1].item() == 2.0
+
+
+@pytest.mark.parametrize("use_jit", [False, True])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("dispatch", ["cta", "warp"])
+def test_per_token_quant_fp8_strided_row_views(
+    use_jit: bool, dtype: torch.dtype, dispatch: str
+):
+    """Multi-row slices with unaligned row strides quantize zero-copy."""
+    torch.manual_seed(0)
+    num_tokens = 4 if dispatch == "cta" else _warp_dispatch_num_tokens()
+    hidden_dim = 1536
+
+    in_base = torch.full(
+        (num_tokens + 2, hidden_dim + 17), 99.0, dtype=dtype, device="cuda"
+    )
+    x_contig = torch.randn((num_tokens, hidden_dim), dtype=dtype, device="cuda")
+    in_slice = in_base[1 : 1 + num_tokens, 1 : 1 + hidden_dim]
+    in_slice.copy_(x_contig)
+
+    out_base = torch.full(
+        (num_tokens + 2, hidden_dim + 19),
+        1.0,
+        dtype=torch.float8_e4m3fn,
+        device="cuda",
+    )
+    out_slice = out_base[1 : 1 + num_tokens, 3 : 3 + hidden_dim]
+
+    scale_base = torch.full(
+        (num_tokens + 2, 3), 2.0, dtype=torch.float32, device="cuda"
+    )
+    scale_slice = scale_base[1 : 1 + num_tokens, 1:2]
+
+    expected_output, expected_scale = _run_impl(x_contig, use_jit=False)
+
+    if use_jit:
+        per_token_quant_fp8(in_slice, out_slice, scale_slice)
+    else:
+        aot_per_token_quant_fp8(in_slice, out_slice, scale_slice)
+    torch.cuda.synchronize()
+
+    _assert_bitwise_equal(out_slice, expected_output)
+    _assert_bitwise_equal(scale_slice, expected_scale)
+    assert torch.all(out_base[:1].float() == 1.0)
+    assert torch.all(out_base[1 + num_tokens :].float() == 1.0)
+    assert torch.all(out_base[:, :3].float() == 1.0)
+    assert torch.all(out_base[:, 3 + hidden_dim :].float() == 1.0)
+    assert torch.all(scale_base[:, 0] == 2.0)
+    assert torch.all(scale_base[:, 2] == 2.0)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v", "-s"]))
