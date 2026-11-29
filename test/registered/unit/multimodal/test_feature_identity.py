@@ -18,7 +18,11 @@ import numpy as np
 import torch
 
 from sglang.srt.managers import mm_schedule
-from sglang.srt.managers.mm_utils import get_new_expanded_mm_items, hash_feature_digest
+from sglang.srt.managers.mm_utils import (
+    _scatter_mm_embedding,
+    get_new_expanded_mm_items,
+    hash_feature_digest,
+)
 from sglang.srt.managers.req_types import (
     MultimodalDataItem,
     MultimodalInputs,
@@ -40,7 +44,10 @@ from sglang.srt.multimodal.processors.llava import LlavaImageProcessor
 from sglang.srt.multimodal.processors.muse_spark_omni import (
     MuseSpark1xOmniMultimodalProcessor,
 )
-from sglang.srt.multimodal.processors.qwen_vl import QwenVLImageProcessor
+from sglang.srt.multimodal.processors.qwen_vl import (
+    QwenVLImagePreprocessArtifact,
+    QwenVLImageProcessor,
+)
 from sglang.srt.multimodal.processors.unlimited_ocr import UnlimitedOCRProcessor
 from sglang.srt.multimodal.transport.feature_transport import (
     MultimodalFeatureTransport,
@@ -140,6 +147,93 @@ class TestFeatureIdentity(CustomTestCase):
         self.assertEqual(full.mm_items[0].cache_key, cached.mm_items[0].cache_key)
         self.assertEqual(len(full.mm_items[0].cache_key), 32)
         self.assertEqual(full.padded_input_ids, cached.padded_input_ids)
+
+    def test_qwen_image_spans_keep_request_order_with_partial_embedding_hits(self):
+        """Reordering cache hits must preserve their placement among new images."""
+        processor = QwenVLImageProcessor.__new__(QwenVLImageProcessor)
+        processor.model_type = "qwen3_vl"
+        processor._spatial_merge_size = 2
+        processor.IM_TOKEN_ID = 2
+        processor.vision_start_token_id, processor.vision_end_token_id = 1, 3
+        processor.mm_tokens = SimpleNamespace(
+            image_token_id=2, video_token_id=4, audio_token_id=5
+        )
+        processor._feature_transport = MultimodalFeatureTransport(
+            "cpu", base_gpu_id=0, skip_mm_pool=True
+        )
+
+        def artifact(identity, grid, rows):
+            digest = f"sha256:{identity:064x}"
+            return QwenVLImagePreprocessArtifact(
+                content_digest=digest,
+                artifact_key=digest,
+                feature_hash=identity,
+                feature=torch.tensor(rows, dtype=torch.float32).reshape(-1, 1),
+                model_specific_data={"image_grid_thw": torch.tensor([grid])},
+            )
+
+        a = artifact(1, [1, 2, 4], [10, 11])
+        b = artifact(2, [1, 2, 4], [20, 21])
+        c = artifact(3, [1, 2, 6], [30, 31, 32])
+        # A warm item must come from the embedding cache because it has no pixels.
+        warm_a = replace(a, feature=None)
+        warm_b = replace(b, feature=None)
+        cases = (
+            ("cold", [a, b], [(1, 2), (6, 7)], [10, 11, 20, 21]),
+            ("swapped", [warm_b, warm_a], [(1, 2), (6, 7)], [20, 21, 10, 11]),
+            ("duplicate", [warm_a, warm_a], [(1, 2), (6, 7)], [10, 11, 10, 11]),
+            (
+                "partial",
+                [warm_b, c, warm_a],
+                [(1, 2), (6, 8), (12, 13)],
+                [20, 21, 30, 31, 32, 10, 11],
+            ),
+        )
+
+        with (
+            patch.object(mm_schedule, "embedding_cache", MultiModalStaticCache(4096)),
+            patch.object(
+                processor, "_mark_cuda_ipc_features_for_deferred_reconstruction"
+            ),
+        ):
+            for name, images, spans, expected_rows in cases:
+                with self.subTest(name=name):
+                    output = processor.compose_image_artifacts(
+                        [1, 2, 3, 9] * len(images), images
+                    )
+                    self.assertIsNotNone(output)
+                    self.assertEqual(
+                        [item.offsets for item in output.mm_items],
+                        [[span] for span in spans],
+                    )
+                    for item, image in zip(output.mm_items, images):
+                        torch.testing.assert_close(
+                            item.model_specific_data["image_grid_thw"],
+                            image.model_specific_data["image_grid_thw"],
+                        )
+                    token_positions = [
+                        i for start, end in spans for i in range(start, end + 1)
+                    ]
+                    self.assertEqual(
+                        [i for i, token in enumerate(output.input_ids) if token == 2],
+                        token_positions,
+                    )
+                    slices = mm_schedule._get_chunked_embedding_by_item(
+                        lambda items: torch.cat([item.feature for item in items]),
+                        output.mm_items,
+                        0,
+                        len(output.input_ids),
+                        torch.device("cpu"),
+                    )
+                    padded_ids = torch.tensor(output.padded_input_ids)
+                    mask = (padded_ids != torch.tensor(output.input_ids)).unsqueeze(1)
+                    merged = torch.zeros(len(output.input_ids), 1)
+                    _scatter_mm_embedding(dest=merged, mask=mask, src=torch.cat(slices))
+                    expected = torch.zeros_like(merged)
+                    expected[token_positions, 0] = torch.tensor(
+                        expected_rows, dtype=expected.dtype
+                    )
+                    torch.testing.assert_close(merged, expected)
 
     def test_muse_artifact_identity_is_adopted_before_transport(self):
         processor = MuseSpark1xOmniMultimodalProcessor.__new__(
