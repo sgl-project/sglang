@@ -180,6 +180,7 @@ from sglang.srt.managers.io_struct import (
     UpdateWeightVersionReqInput,
     VertexGenerateReqInput,
 )
+from sglang.srt.managers.load_snapshot import remove_instance_load_snapshot
 from sglang.srt.managers.multi_tokenizer_mixin import (
     MultiTokenizerRouter,
     get_main_process_id,
@@ -3291,6 +3292,7 @@ def launch_server(
     2. Inter-process communication is done through IPC (each process uses a different port) via the ZMQ library.
     """
     reserved_socket = _reserve_http_socket(server_args)
+    port_args = None
     try:
         # Launch subprocesses
         (
@@ -3356,3 +3358,5 @@ def launch_server(
     finally:
         if reserved_socket is not None:
             reserved_socket.close()
+        if port_args is not None:
+            remove_instance_load_snapshot(port_args.instance_id)
