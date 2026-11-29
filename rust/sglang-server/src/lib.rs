@@ -34,11 +34,11 @@ pub mod test_support {
 pub use message::buffers::ExternalBuffer;
 pub use message::config::{
     DefaultSamplingParams, DisaggregationMode, Http2Config, MetricsConfig, MmFamily, MmResample,
-    MmSpec, ModelConfig, RequestLogConfig, RustServerServerArgs, ServerArgs,
+    MmSpec, MmVideoSpec, ModelConfig, RequestLogConfig, RustServerServerArgs, ServerArgs,
 };
 pub use message::multimodal::{MediaHints, MmItem};
 pub use message::request::{
-    DispatchFinishTime, GenerateRequest, MediaAdmission, MmData, ProcessorFetch,
+    DispatchFinishTime, GenerateRequest, MediaAdmission, MmCancellation, MmData, ProcessorFetch,
 };
 pub use message::sampling::SamplingParams;
 pub use message::types::TokenIds;
@@ -517,6 +517,7 @@ pub fn register_boundary_types(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<MmFamily>()?;
     m.add_class::<MmResample>()?;
     m.add_class::<MmSpec>()?;
+    m.add_class::<MmVideoSpec>()?;
     m.add_class::<IngressRequest>()?;
     m.add_class::<ShmBuffer>()?;
     Ok(())
