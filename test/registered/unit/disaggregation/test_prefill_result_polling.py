@@ -1691,6 +1691,15 @@ class TestPPPrefillEarlySend(CustomTestCase):
                     state_type in _PP_PD_EARLY_SEND_STATE_TYPES,
                 )
 
+    @unittest.skip(
+        "Skeleton: enable one state type at a time, after its token-exact check"
+    )
+    def test_gate_accepts_each_verified_state_type(self):
+        verified = (StateType.MAMBA, StateType.SWA, StateType.DSA)
+        for state_type in verified:
+            with self.subTest(state_type=state_type):
+                self.assertIn(state_type, _PP_PD_EARLY_SEND_STATE_TYPES)
+
     def test_flush_before_a_result_waits_only_for_that_results_forward(self):
         # The result of forward 5 is next: its sends must go out first, while the
         # later forward 6 stays queued on the GPU instead of being waited for.
