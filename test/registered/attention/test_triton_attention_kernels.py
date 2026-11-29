@@ -1709,6 +1709,200 @@ class TestTritonAttention(CustomTestCase):
                 tol = 3e-2 if dtype == torch.bfloat16 else 4e-3
                 torch.testing.assert_close(o.float(), expected, atol=tol, rtol=tol)
 
+    def test_shared_kv_fp8_extend_backend_parity(self):
+        """KV-shared layers (k=None, v=None) with FP8 KV cache must run
+        end-to-end through TritonAttnBackend.forward_extend and match the
+        dequantized reference across full/sliding-window, zero-prefix/prefix-hit,
+        and unit/non-unit scales.
+        """
+        from types import SimpleNamespace
+
+        from sglang.kernels.ops.quantization.fp8_kernel import is_fp8_fnuz
+        from sglang.srt.layers.attention.triton_backend import (
+            ForwardMetadata,
+            WindowRail,
+        )
+        from sglang.srt.layers.radix_attention import AttentionType
+
+        device = get_device()
+        if (
+            torch.cuda.is_available()
+            and not is_in_amd_ci()
+            and torch.cuda.get_device_capability(device) < (8, 9)
+        ):
+            self.skipTest("FP8 Triton extend attention requires SM89+ on CUDA")
+
+        i32 = lambda x: torch.tensor(x, dtype=torch.int32, device=device)
+        arange = lambda lo, hi: torch.arange(lo, hi, dtype=torch.int64, device=device)
+        fp8_dtypes = (
+            (torch.float8_e4m3fnuz, torch.float8_e5m2fnuz)
+            if is_fp8_fnuz()
+            else (torch.float8_e4m3fn, torch.float8_e5m2)
+        )
+        # Cover standard full GQA (hd=128) and wide sliding-window GQA (hd=256, sw=64).
+        cases = itertools.product(
+            fp8_dtypes,
+            ((8, 2, 128, -1), (8, 2, 256, 64)),
+            (([0, 0], [16, 24]), ([32, 48], [16, 24])),
+            ((None, None), (2.0, 0.5)),
+        )
+
+        for kv_dtype, (H_Q, H_KV, D, sw), (p_lens, e_lens), (ks, vs) in cases:
+            with self.subTest(
+                kv_dtype=kv_dtype, D=D, sw=sw, p_lens=p_lens, ks=ks, vs=vs
+            ):
+                torch.manual_seed(42)
+                total_slots = sum(p + e for p, e in zip(p_lens, e_lens))
+                total_ext = sum(e_lens)
+                q = (
+                    torch.randn(total_ext, H_Q, D, dtype=torch.bfloat16, device=device)
+                    * 0.25
+                )
+                k_raw = (
+                    torch.randn(
+                        total_slots, H_KV, D, dtype=torch.bfloat16, device=device
+                    )
+                    * 0.25
+                )
+                v_raw = (
+                    torch.randn(
+                        total_slots, H_KV, D, dtype=torch.bfloat16, device=device
+                    )
+                    * 0.25
+                )
+
+                k_desc, v_desc = (
+                    (1.0 if ks is None else ks),
+                    (1.0 if vs is None else vs),
+                )
+                k_buf, v_buf = (
+                    (k_raw / k_desc).to(kv_dtype),
+                    (v_raw / v_desc).to(kv_dtype),
+                )
+                qo_indptr = i32([0, *itertools.accumulate(e_lens)])
+                kv_indptr = i32([0, *itertools.accumulate(p_lens)])
+
+                bases = [
+                    0,
+                    *itertools.accumulate(p + e for p, e in zip(p_lens, e_lens)),
+                ]
+                kv_indices = (
+                    torch.cat(
+                        [arange(b, b + p) for b, p in zip(bases, p_lens) if p > 0]
+                    )
+                    if any(p_lens)
+                    else torch.empty(0, dtype=torch.int64, device=device)
+                )
+                out_cache_loc = torch.cat(
+                    [arange(b + p, b + p + e) for b, p, e in zip(bases, p_lens, e_lens)]
+                )
+
+                backend = TritonAttnBackend.__new__(TritonAttnBackend)
+                for attr, val in (
+                    ("device", device),
+                    ("dcp_size", 1),
+                    ("enable_deterministic", False),
+                    ("use_dense_fp8_chunked_prefill", False),
+                    ("allow_bidirectional_attention_in_extend", False),
+                    ("page_size", 1),
+                    ("use_sliding_window_kv_pool", False),
+                    ("window_write_sub_pools", ()),
+                    ("dllm_attention", None),
+                    ("draft_bf16_dot", False),
+                    ("use_verify_gfx115", False),
+                    ("verify_mla_draft_fwd", None),
+                    ("use_verify_shared_kv", False),
+                    ("use_verify_splitkv", False),
+                    ("full_cg_extend_buffers", None),
+                    ("is_hip_dspark_draft", False),
+                    ("extend_attention_fwd", extend_attention_fwd),
+                ):
+                    setattr(backend, attr, val)
+
+                layer_kv = SimpleNamespace(
+                    kv=lambda: (k_buf, v_buf), key=lambda: k_buf, value=lambda: v_buf
+                )
+                backend.token_to_kv_pool = SimpleNamespace(
+                    layer_router=SimpleNamespace(
+                        read=lambda _lid: layer_kv,
+                        route=lambda _lid: SimpleNamespace(sub_pool="full"),
+                    )
+                )
+                backend.forward_metadata = ForwardMetadata(
+                    attn_logits=None,
+                    attn_lse=None,
+                    max_extend_len=max(e_lens),
+                    num_kv_splits=None,
+                    kv_indptr=kv_indptr,
+                    kv_indices=kv_indices,
+                    qo_indptr=qo_indptr,
+                    custom_mask=None,
+                    mask_indptr=None,
+                    windows={
+                        "full": WindowRail(kv_indptr=kv_indptr, kv_indices=kv_indices)
+                    },
+                )
+
+                scale_t = lambda s: (
+                    None
+                    if s is None
+                    else torch.tensor(s, dtype=torch.float32, device=device)
+                )
+                layer = SimpleNamespace(
+                    layer_id=0,
+                    qk_head_dim=D,
+                    v_head_dim=D,
+                    tp_q_head_num=H_Q,
+                    k_scale=scale_t(ks),
+                    v_scale=scale_t(vs),
+                    k_scale_float=ks,
+                    v_scale_float=vs,
+                    logit_capping_method="tanh",
+                    logit_cap=0.0,
+                    is_cross_attention=False,
+                    attn_type=AttentionType.DECODER,
+                    sliding_window_size=sw,
+                    window_anchor_at_start=False,
+                    scaling=D**-0.5,
+                    xai_temperature_len=-1,
+                )
+                batch = SimpleNamespace(
+                    batch_size=len(e_lens),
+                    forward_mode=ForwardMode.EXTEND,
+                    mha_one_shot=False,
+                    out_cache_loc=out_cache_loc,
+                    extend_seq_lens_cpu=e_lens,
+                )
+
+                out = backend.forward_extend(
+                    q, None, None, layer, batch, save_kv_cache=False
+                )
+                self.assertEqual(out.dtype, torch.bfloat16)
+                self.assertTrue(torch.isfinite(out).all())
+
+                k_deq, v_deq = k_buf.float() * k_desc, v_buf.float() * v_desc
+                o_ref = torch.empty(
+                    (total_ext, H_Q, D), dtype=torch.float32, device=device
+                )
+                extend_attention_fwd_torch(
+                    q.float(),
+                    k_deq[out_cache_loc],
+                    v_deq[out_cache_loc],
+                    o_ref,
+                    k_deq,
+                    v_deq,
+                    qo_indptr,
+                    kv_indptr,
+                    kv_indices,
+                    sw,
+                )
+                tol = (
+                    5e-2
+                    if kv_dtype in (torch.float8_e5m2, torch.float8_e5m2fnuz)
+                    else 2.5e-2
+                )
+                torch.testing.assert_close(out.float(), o_ref, atol=tol, rtol=tol)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1921,6 +1921,16 @@ class TritonAttnBackend(AttentionBackend):
             k_buffer, v_buffer = self.kv_layers.read(layer.layer_id).kv()
             k = k_buffer[cache_loc]
             v = v_buffer[cache_loc]
+            # Stage 2 of extend_attention_fwd expects unscaled K/V in q.dtype
+            # (unlike stage 1, which loads FP8 prefix K/V and applies descales).
+            if k.dtype != q.dtype:
+                k = k.to(q.dtype)
+                if layer.k_scale is not None and layer.k_scale_float != 1.0:
+                    k.mul_(layer.k_scale_float)
+            if v.dtype != q.dtype:
+                v = v.to(q.dtype)
+                if layer.v_scale is not None and layer.v_scale_float != 1.0:
+                    v.mul_(layer.v_scale_float)
         elif k is None or v is None:
             raise ValueError("Both k and v should be None or not None")
         else:

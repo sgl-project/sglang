@@ -163,7 +163,14 @@ def test_graph_capture_and_padded_replay_use_bonus_token_width(
     _assert_verify_width(backend, batch_size)
 
 
-def _make_extend_backend(batch_size, *, deterministic, backend_cls=TritonAttnBackend):
+def _make_extend_backend(
+    batch_size,
+    *,
+    deterministic,
+    backend_cls=TritonAttnBackend,
+    k_buffer=None,
+    v_buffer=None,
+):
     backend = backend_cls.__new__(backend_cls)
     backend.device = torch.device("cpu")
     backend.dcp_size = 1
@@ -173,9 +180,9 @@ def _make_extend_backend(batch_size, *, deterministic, backend_cls=TritonAttnBac
     backend.page_size = 1
     backend.use_sliding_window_kv_pool = False
     backend.window_write_sub_pools = ()
-    layer_kv = SimpleNamespace(
-        key=lambda: torch.zeros((1, 1, 4)), value=lambda: torch.zeros((1, 1, 4))
-    )
+    kb = torch.zeros((1, 1, 4)) if k_buffer is None else k_buffer
+    vb = torch.zeros((1, 1, 4)) if v_buffer is None else v_buffer
+    layer_kv = SimpleNamespace(kv=lambda: (kb, vb), key=lambda: kb, value=lambda: vb)
     # The window layer's KV lives in the full sub-pool; its one rail reads it.
     backend.token_to_kv_pool = SimpleNamespace(
         layer_router=SimpleNamespace(
@@ -206,6 +213,8 @@ def _make_extend_backend(batch_size, *, deterministic, backend_cls=TritonAttnBac
     backend.verify_mla_draft_fwd = None
     backend.use_verify_shared_kv = False
     backend.use_verify_splitkv = False
+    backend.full_cg_extend_buffers = None
+    backend.is_hip_dspark_draft = False
     return backend
 
 
@@ -222,6 +231,7 @@ def _make_layer(sliding_window_size):
         is_cross_attention=False,
         attn_type=AttentionType.DECODER,
         sliding_window_size=sliding_window_size,
+        window_anchor_at_start=False,
         scaling=0.5,
         xai_temperature_len=None,
     )
@@ -272,6 +282,101 @@ def test_unified_target_verify_uses_resolved_metadata(with_spec_info):
         backend.recorded_window_start_pos,
         torch.tensor([24, 52], dtype=torch.int64),
     )
+
+
+def _run_shared_kv_extend(k_buffer, v_buffer, cache_loc, q_dtype, scales=(None, None)):
+    extend_len = cache_loc.numel()
+    k_scale, v_scale = scales
+    recorded = {}
+
+    def record_extend(*args, **_kwargs):
+        recorded.update(
+            k_extend=args[1],
+            v_extend=args[2],
+            k_buffer=args[4],
+            v_buffer=args[5],
+            k_descale=args[13],
+            v_descale=args[14],
+        )
+
+    backend = _make_extend_backend(
+        1, deterministic=False, k_buffer=k_buffer, v_buffer=v_buffer
+    )
+    backend.forward_metadata.max_extend_len = extend_len
+    backend.forward_metadata.qo_indptr = torch.tensor(
+        [0, extend_len], dtype=torch.int32
+    )
+    backend.extend_attention_fwd = record_extend
+
+    layer = _make_layer(sliding_window_size=-1)
+    if k_scale is not None:
+        layer.k_scale = torch.tensor(k_scale, dtype=torch.float32)
+        layer.v_scale = torch.tensor(v_scale, dtype=torch.float32)
+        layer.k_scale_float, layer.v_scale_float = k_scale, v_scale
+
+    forward_batch = SimpleNamespace(
+        batch_size=1,
+        forward_mode=ForwardMode.EXTEND,
+        mha_one_shot=False,
+        out_cache_loc=cache_loc,
+        extend_seq_lens_cpu=[extend_len],
+    )
+    q = torch.zeros((extend_len, 4), dtype=q_dtype)
+    backend.forward_extend(q, None, None, layer, forward_batch, save_kv_cache=False)
+    return recorded
+
+
+@pytest.mark.parametrize(
+    ("kv_dtype", "q_dtype"),
+    ((torch.float8_e4m3fn, torch.bfloat16), (torch.float8_e5m2, torch.float16)),
+)
+@pytest.mark.parametrize("scales", ((None, None), (1.0, 1.0), (2.5, 0.5)))
+def test_shared_kv_fp8_extend_dequantizes_and_restores_scales(
+    kv_dtype, q_dtype, scales
+):
+    """Regression: stage 2 of extend_attention_fwd requires unscaled K/V in q.dtype.
+
+    Passing FP8 shared-KV rows directly crashes Triton compilation on mixed-dtype
+    tl.dot, omitting non-unit scale restoration mismatches stage 1's descaled
+    prefix rows, and in-place rescaling would corrupt the shared KV pool.
+    """
+    k_scale, v_scale = scales
+    base = torch.arange(32, dtype=torch.float32).reshape(8, 1, 4)
+    k_buf = (base * 0.25).to(kv_dtype)
+    v_buf = (base * -0.125).to(kv_dtype)
+    k_orig, v_orig = k_buf.clone(), v_buf.clone()
+    cache_loc = torch.tensor([5, 1, 7, 2], dtype=torch.int64)
+
+    rec = _run_shared_kv_extend(k_buf, v_buf, cache_loc, q_dtype, scales)
+
+    exp_k = k_orig[cache_loc].to(q_dtype) * (1.0 if k_scale is None else k_scale)
+    exp_v = v_orig[cache_loc].to(q_dtype) * (1.0 if v_scale is None else v_scale)
+    assert rec["k_extend"].dtype == q_dtype and rec["v_extend"].dtype == q_dtype
+    torch.testing.assert_close(rec["k_extend"], exp_k)
+    torch.testing.assert_close(rec["v_extend"], exp_v)
+    assert rec["k_buffer"] is k_buf and rec["v_buffer"] is v_buf
+    assert rec["k_descale"] == (1.0 if k_scale is None else k_scale)
+    assert rec["v_descale"] == (1.0 if v_scale is None else v_scale)
+    assert torch.equal(k_buf.view(torch.uint8), k_orig.view(torch.uint8))
+    assert torch.equal(v_buf.view(torch.uint8), v_orig.view(torch.uint8))
+
+
+def test_shared_kv_matching_dtype_skips_scale_reapplication():
+    """Negative-branch contract: matching KV/Q dtypes must not reapply checkpoint scales.
+
+    Without the dtype-mismatch guard, a quantized checkpoint served with a bf16
+    KV cache would silently rescale already-unquantized shared-KV rows.
+    """
+    base = torch.arange(32, dtype=torch.bfloat16).reshape(8, 1, 4)
+    k_buf, v_buf = base * 0.25, base * -0.5
+    cache_loc = torch.tensor([3, 0, 6, 1], dtype=torch.int64)
+
+    rec = _run_shared_kv_extend(k_buf, v_buf, cache_loc, torch.bfloat16, (2.5, 0.5))
+
+    assert rec["k_extend"].dtype == torch.bfloat16
+    assert rec["v_extend"].dtype == torch.bfloat16
+    torch.testing.assert_close(rec["k_extend"], k_buf[cache_loc])
+    torch.testing.assert_close(rec["v_extend"], v_buf[cache_loc])
 
 
 if __name__ == "__main__":
