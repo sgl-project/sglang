@@ -1246,8 +1246,7 @@ class TestLowRatioAttentionBody(unittest.TestCase):
         # from the live positions: p = 6 -> the 7th token closes the 3rd pair,
         # capped by index_topk.
         self.assertEqual(kw["cmp_topk_length"].tolist(), [[3]])
-        # Reserved by the operator, but derived from seq_lens.
-        self.assertEqual(kw["seqused_cmp_kv"].tolist(), [3])
+        self.assertNotIn("seqused_cmp_kv", kw)
         # One float32 sink per Q head, shared by every row.
         self.assertEqual(kw["sinks"].shape, (64,))
         self.assertEqual(kw["sinks"].dtype, torch.float32)

@@ -2215,16 +2215,12 @@ class LowRatioCompressAscendBackendMixin:
                     f"c{compress_ratio}_topk_indices; the indexer source layer "
                     "must run before this layer."
                 )
-            # Reserved by the operator; derived so the value stays live.
-            compressed_lens = (forward_batch.seq_lens // compress_ratio).to(torch.int32)
             cmp_kv = pool.get_compress_buffer(layer.layer_id, False).view(torch.uint8)
             cmp_bt = getattr(fm, f"c{compress_ratio}_page_table").to(torch.int32)
             attn_kwargs.update(
                 cmp_kv=cmp_kv,
                 cmp_sparse_indices=topk.view(-1, 1, topk.shape[-1]).to(torch.int32),
                 cmp_block_table=cmp_bt,
-                # Reserved by the operator.
-                seqused_cmp_kv=compressed_lens,
                 # One length per query row, from the position, capped by
                 # index_topk; the trailing -1 pad is skipped by the operator.
                 # Refreshed by the metadata pass (see _dsv41_cmp_topk_length);
