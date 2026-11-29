@@ -1,5 +1,10 @@
 #pragma once
+#include <arm_fp16.h>
 #include <arm_neon.h>
+#if defined(__linux__)
+#include <asm/hwcap.h>
+#include <sys/auxv.h>
+#endif
 
 #define VECTOR_LENGTH_IN_BYTES 16
 
@@ -47,7 +52,8 @@ reduce_bf16_buffers(int start_elements, int num_elements, char* to_buffer, char*
   }
 }
 
-inline void reduce_fp16_buffers(int start_elements, int num_elements, char* to_buffer, char** buffers, int world_size) {
+__attribute__((target("+fp16"))) inline void
+reduce_fp16_buffers_native(int start_elements, int num_elements, char* to_buffer, char** buffers, int world_size) {
   const int element_size = 2;
   const int vector_length = VECTOR_LENGTH_IN_BYTES / element_size;
   int main_elements = num_elements - (num_elements % vector_length);
@@ -75,6 +81,34 @@ inline void reduce_fp16_buffers(int start_elements, int num_elements, char* to_b
     *(float16_t*)(to_buffer + i) = val;
     remain_elements--;
     i += element_size;
+  }
+}
+
+inline void reduce_fp16_buffers(int start_elements, int num_elements, char* to_buffer, char** buffers, int world_size) {
+#if defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC) && defined(__ARM_FEATURE_FP16_SCALAR_ARITHMETIC)
+  constexpr bool has_fp16 = true;
+#elif defined(__linux__)
+  constexpr unsigned long required = HWCAP_ASIMDHP | HWCAP_FPHP;
+  static const bool has_fp16 = (getauxval(AT_HWCAP) & required) == required;
+#else
+  constexpr bool has_fp16 = false;
+#endif
+  if (has_fp16) {
+    reduce_fp16_buffers_native(start_elements, num_elements, to_buffer, buffers, world_size);
+    return;
+  }
+
+  const int vector_end = start_elements + num_elements - num_elements % 8;
+  const auto* first = reinterpret_cast<const float16_t*>(buffers[0]);
+  auto* output = reinterpret_cast<float16_t*>(to_buffer);
+#pragma omp parallel for
+  for (int i = start_elements; i < start_elements + num_elements; ++i) {
+    // The vector loop starts with rank zero; the scalar tail adds it to +0.
+    float16_t val = i < vector_end ? first[i] : static_cast<float16_t>(0.0f + first[i]);
+    for (int j = 1; j < world_size; ++j) {
+      val += reinterpret_cast<const float16_t*>(buffers[j])[i];
+    }
+    output[i] = val;
   }
 }
 
