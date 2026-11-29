@@ -44,17 +44,28 @@ torch::Tensor ggml_mul_mat_vec_a8(
     torch::Tensor X,  // input
     int64_t type,
     int64_t row) {
+  TORCH_CHECK(W.is_cuda() && X.is_cuda(), "W and X must be CUDA tensors");
+  TORCH_CHECK(W.device() == X.device(), "W and X must be on the same device");
+  TORCH_CHECK(W.is_contiguous(), "W must be contiguous");
+  TORCH_CHECK(X.dim() == 2, "X must be a 2D tensor");
+  TORCH_CHECK(X.stride(0) >= 0 && X.stride(1) >= 0, "X strides must be non-negative");
   int col = X.sizes()[1];
   int vecs = X.sizes()[0];
+  const int64_t x_row_stride = vecs > 1 ? X.stride(0) : 0;
+  const int64_t x_col_stride = col > 1 ? X.stride(1) : 1;
   const int padded = (col + 512 - 1) / 512 * 512;
   const at::cuda::OptionalCUDAGuard device_guard(device_of(X));
   auto options = torch::TensorOptions().dtype(X.dtype()).device(W.device());
   at::Tensor Y = torch::empty({vecs, row}, options);
+  if (vecs == 0 || row == 0) {
+    return Y;
+  }
   cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
   options = torch::TensorOptions().dtype(torch::kInt32).device(W.device());
   at::Tensor quant_X = torch::empty({vecs, padded / 32 * 9}, options);
   DISPATCH_FLOAT_TYPES(X.scalar_type(), "ggml_mul_mat_vec_a8", [&] {
-    quantize_row_q8_1_cuda<scalar_t>((scalar_t*)X.data_ptr(), (void*)quant_X.data_ptr(), col, vecs, stream);
+    quantize_row_q8_1_cuda<scalar_t>(
+        (const scalar_t*)X.data_ptr(), (void*)quant_X.data_ptr(), col, vecs, x_row_stride, x_col_stride, stream);
     switch (type) {
       case 2:
         mul_mat_vec_q4_0_q8_1_cuda<scalar_t>(
@@ -142,17 +153,28 @@ torch::Tensor ggml_mul_mat_a8(
     torch::Tensor X,  // input
     int64_t type,
     int64_t row) {
+  TORCH_CHECK(W.is_cuda() && X.is_cuda(), "W and X must be CUDA tensors");
+  TORCH_CHECK(W.device() == X.device(), "W and X must be on the same device");
+  TORCH_CHECK(W.is_contiguous(), "W must be contiguous");
+  TORCH_CHECK(X.dim() == 2, "X must be a 2D tensor");
+  TORCH_CHECK(X.stride(0) >= 0 && X.stride(1) >= 0, "X strides must be non-negative");
   int col = X.sizes()[1];
   int padded = (col + 512 - 1) / 512 * 512;
   int batch = X.sizes()[0];
+  const int64_t x_row_stride = batch > 1 ? X.stride(0) : 0;
+  const int64_t x_col_stride = col > 1 ? X.stride(1) : 1;
   const at::cuda::OptionalCUDAGuard device_guard(device_of(X));
   auto options = torch::TensorOptions().dtype(X.dtype()).device(W.device());
   at::Tensor Y = torch::empty({batch, row}, options);
+  if (batch == 0 || row == 0) {
+    return Y;
+  }
   cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
   options = torch::TensorOptions().dtype(torch::kInt32).device(W.device());
   at::Tensor quant_X = torch::empty({batch, padded / 32 * 9}, options);
   DISPATCH_FLOAT_TYPES(X.scalar_type(), "ggml_mul_mat_a8", [&] {
-    quantize_row_q8_1_cuda((scalar_t*)X.data_ptr(), (void*)quant_X.data_ptr(), col, batch, stream);
+    quantize_row_q8_1_cuda<scalar_t>(
+        (const scalar_t*)X.data_ptr(), (void*)quant_X.data_ptr(), col, batch, x_row_stride, x_col_stride, stream);
 
     switch (type) {
       case 2:
@@ -290,16 +312,27 @@ torch::Tensor ggml_moe_a8(
     int64_t row,
     int64_t top_k,
     int64_t tokens) {
+  TORCH_CHECK(W.is_cuda() && X.is_cuda(), "W and X must be CUDA tensors");
+  TORCH_CHECK(W.device() == X.device(), "W and X must be on the same device");
+  TORCH_CHECK(X.dim() == 2, "X must be a 2D tensor");
+  TORCH_CHECK(X.stride(0) >= 0 && X.stride(1) >= 0, "X strides must be non-negative");
+  TORCH_CHECK(tokens <= X.size(0), "tokens must not exceed X.size(0)");
   int col = X.sizes()[1];
+  const int64_t x_row_stride = tokens > 1 ? X.stride(0) : 0;
+  const int64_t x_col_stride = col > 1 ? X.stride(1) : 1;
   int padded = (col + 512 - 1) / 512 * 512;
   const at::cuda::OptionalCUDAGuard device_guard(device_of(X));
   auto options = torch::TensorOptions().dtype(X.dtype()).device(W.device());
   at::Tensor Y = torch::empty({tokens * top_k, row}, options);
+  if (tokens == 0 || row == 0) {
+    return Y;
+  }
   cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
   options = torch::TensorOptions().dtype(torch::kInt32).device(W.device());
   at::Tensor quant_X = torch::empty({tokens, padded / 32 * 9}, options);
   DISPATCH_FLOAT_TYPES(X.scalar_type(), "ggml_moe_a8", [&] {
-    quantize_row_q8_1_cuda((scalar_t*)X.data_ptr(), (void*)quant_X.data_ptr(), col, tokens, stream);
+    quantize_row_q8_1_cuda<scalar_t>(
+        (const scalar_t*)X.data_ptr(), (void*)quant_X.data_ptr(), col, tokens, x_row_stride, x_col_stride, stream);
     switch (type) {
       case 2:
         ggml_moe_q4_0_q8_1_cuda(
@@ -494,16 +527,27 @@ torch::Tensor ggml_moe_a8_vec(
     int64_t type,
     int64_t row,
     int64_t tokens) {
+  TORCH_CHECK(W.is_cuda() && X.is_cuda(), "W and X must be CUDA tensors");
+  TORCH_CHECK(W.device() == X.device(), "W and X must be on the same device");
+  TORCH_CHECK(X.dim() == 2, "X must be a 2D tensor");
+  TORCH_CHECK(X.stride(0) >= 0 && X.stride(1) >= 0, "X strides must be non-negative");
+  TORCH_CHECK(tokens <= X.size(0), "tokens must not exceed X.size(0)");
   int col = X.sizes()[1];
+  const int64_t x_row_stride = tokens > 1 ? X.stride(0) : 0;
+  const int64_t x_col_stride = col > 1 ? X.stride(1) : 1;
   const int padded = (col + 512 - 1) / 512 * 512;
   const at::cuda::OptionalCUDAGuard device_guard(device_of(X));
   auto options = torch::TensorOptions().dtype(X.dtype()).device(W.device());
   at::Tensor Y = torch::zeros({tokens * top_k, row}, options);
+  if (tokens == 0 || row == 0) {
+    return Y;
+  }
   cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
   options = torch::TensorOptions().dtype(torch::kInt32).device(W.device());
   at::Tensor quant_X = torch::empty({tokens, padded / 32 * 9}, options);
   DISPATCH_FLOAT_TYPES(X.scalar_type(), "ggml_moe_vec_a8", [&] {
-    quantize_row_q8_1_cuda<scalar_t>((scalar_t*)X.data_ptr(), (void*)quant_X.data_ptr(), col, tokens, stream);
+    quantize_row_q8_1_cuda<scalar_t>(
+        (const scalar_t*)X.data_ptr(), (void*)quant_X.data_ptr(), col, tokens, x_row_stride, x_col_stride, stream);
     switch (type) {
       case 2:
         moe_vec_q4_0_q8_1_cuda<scalar_t>(
