@@ -1,13 +1,7 @@
 import logging
 
 import torch
-from transformers import (
-    AutoConfig,
-    AutoFeatureExtractor,
-    AutoTokenizer,
-    PretrainedConfig,
-    ProcessorMixin,
-)
+from transformers import AutoConfig, PretrainedConfig, ProcessorMixin
 
 from sglang.srt.configs.qwen3_omni import Qwen3OmniMoeAudioEncoderConfig
 from sglang.srt.multimodal.customized_mm_processor_utils import (
@@ -28,21 +22,14 @@ class Qwen3ASRProcessor(ProcessorMixin):
     feature_extractor_class = "WhisperFeatureExtractor"
     tokenizer_class = "AutoTokenizer"
 
-    def __init__(self, feature_extractor=None, tokenizer=None, **kwargs):
-        super().__init__(feature_extractor=feature_extractor, tokenizer=tokenizer)
-
-    @classmethod
-    def from_pretrained(cls, pretrained_model_name_or_path, **kwargs):
-        trust_remote_code = kwargs.pop("trust_remote_code", True)
-        feature_extractor = AutoFeatureExtractor.from_pretrained(
-            pretrained_model_name_or_path,
-            trust_remote_code=trust_remote_code,
+    def __init__(
+        self, feature_extractor=None, tokenizer=None, chat_template=None, **kwargs
+    ):
+        super().__init__(
+            feature_extractor=feature_extractor,
+            tokenizer=tokenizer,
+            chat_template=chat_template,
         )
-        tokenizer = AutoTokenizer.from_pretrained(
-            pretrained_model_name_or_path,
-            trust_remote_code=trust_remote_code,
-        )
-        return cls(feature_extractor=feature_extractor, tokenizer=tokenizer)
 
     def _get_feat_extract_output_lengths(self, input_lengths):
         if not isinstance(input_lengths, torch.Tensor):
