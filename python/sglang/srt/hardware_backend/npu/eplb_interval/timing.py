@@ -19,6 +19,10 @@ MIN_ROUTING_OVERLAP = 0.75
 MIN_PHASE_OVERLAP = 0.75
 
 
+def _context_bucket(seq_lens_sum, batch_size):
+    return seq_lens_sum // (128 * max(batch_size, 1))
+
+
 def _forward_phase(shapes):
     """Classify one shared forward from the modes of its active ranks."""
     phases = set()
@@ -171,16 +175,19 @@ class ForwardTimings:
 
     @staticmethod
     def _batch_shape(batch, *, colocated=False):
-        if not isinstance(batch.seq_lens_sum, int) or batch.input_ids is None:
-            if batch.forward_mode == ForwardMode.IDLE:
-                return (int(ForwardMode.IDLE),)
+        if batch.forward_mode == ForwardMode.IDLE:
+            return (int(ForwardMode.IDLE),)
+        if batch.input_ids is None:
             return None
         size = batch.batch_size
+        seq_lens_sum = batch.seq_lens_sum
         shape = (
             int(batch.forward_mode),
             size,
             batch.input_ids.numel(),
-            batch.seq_lens_sum // (128 * max(size, 1)),
+            _context_bucket(seq_lens_sum, size)
+            if isinstance(seq_lens_sum, int)
+            else None,
         )
         if batch.forward_mode in (ForwardMode.EXTEND, ForwardMode.MIXED):
             queries, prefixes = batch.extend_seq_lens_cpu, batch.extend_prefix_lens_cpu
@@ -206,9 +213,29 @@ class ForwardTimings:
                 shape += (prefill,)
         return shape
 
+    @staticmethod
+    def _snapshot_shape(batch, shape):
+        if shape is None or len(shape) == 1 or shape[3] is not None:
+            return shape
+        mode, size, tokens, _, *extra = shape
+        lengths = batch.seq_lens
+        if lengths is None or lengths.ndim != 1 or lengths.numel() < size:
+            return None
+        lengths = lengths[:size]
+        if lengths.device.type == "cpu":
+            context = _context_bucket(int(lengths.sum()), size)
+        else:
+            # The copy precedes the start event on the same stream. Retain its
+            # pinned destination until collect can read it after the end event.
+            context = torch.empty_like(lengths, device="cpu", pin_memory=True)
+            context.copy_(lengths, non_blocking=True)
+        return (mode, size, tokens, context, *extra)
+
     def begin(self, step, batch):
         # Read host metadata before forward mutates batch sizes for padding.
-        shape = self._batch_shape(batch, colocated=self.colocated)
+        shape = self._snapshot_shape(
+            batch, self._batch_shape(batch, colocated=self.colocated)
+        )
         mode = batch.forward_mode
         if (
             self.colocated
@@ -219,7 +246,7 @@ class ForwardTimings:
             # Attribute their time to decode, but match the actual execution shape.
             mode = ForwardMode.DECODE
             if shape is not None:
-                shape = (int(mode), *shape)
+                shape = (int(mode), *shape[1:], int(ForwardMode.EXTEND))
         if shape is None:
             # The batch size or context may be missing while its mode is known.
             if self.colocated:
@@ -245,6 +272,19 @@ class ForwardTimings:
                 ms = start.elapsed_time(end)
                 if not isfinite(ms) or ms <= 0:
                     ms = None
+                if len(shape) > 3 and isinstance(shape[3], torch.Tensor):
+                    mode, size, tokens, lengths, *extra = shape
+                    shape = (
+                        mode,
+                        size,
+                        tokens,
+                        _context_bucket(int(lengths.sum()), size),
+                        *extra,
+                    )
+            elif shape and len(shape) > 3 and isinstance(shape[3], torch.Tensor):
+                # Keep only the phase for incomplete timings. The host buffer
+                # cannot be read or sent to another process while DMA is pending.
+                shape = (shape[0],)
             local[step] = (shape, ms, end is None)
         ranks = [None] * size if rank == 0 else None
         dist.gather_object(local, ranks, dst=0, group=group)
