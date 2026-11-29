@@ -1668,11 +1668,12 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                 "cutlass_fp8 MoE requires CUDA 12.0+ with SM90 or CUDA 12.4+ with SM89"
             )
             assert self.block_quant, "cutlass_fp8 MoE requires block quantization"
-            assert (
-                get_platform().is_sm100
-                or get_platform().is_sm90
-                or get_platform().is_sm120
-            ), "cutlass_fp8 MoE requires SM90, SM100, or SM120 GPUs"
+            # fp8_blockwise_scaled_grouped_mm only has SM90 and SM100 kernels;
+            # on SM120 it raises NotImplementedError at the first MoE forward.
+            assert get_platform().is_sm100 or get_platform().is_sm90, (
+                "cutlass_fp8 MoE requires SM90 or SM100 GPUs; use "
+                "--moe-runner-backend triton on other GPUs"
+            )
 
     @staticmethod
     def is_deepgemm_moe_runner_backend_enabled(
