@@ -103,6 +103,50 @@ class TestEmbeddingModelSpec(unittest.TestCase):
         self.assertFalse(spec.requires_embedding_flag)
         self.assertTrue(spec.auto_enable_embedding)
 
+    def test_roberta_sequence_classifier_uses_native_classification(self):
+        from sglang.srt.configs.model_config import (
+            is_cross_encoding_pooler_model,
+            is_generation_model,
+        )
+
+        architectures = ["RobertaForSequenceClassification"]
+        spec = resolve_embedding_model_spec(
+            architectures, is_embedding_requested=False, is_embedding_gemma=False
+        )
+        self.assertEqual(spec.task, EmbeddingTask.CLASSIFY)
+        self.assertFalse(is_generation_model(architectures))
+        self.assertTrue(is_cross_encoding_pooler_model(architectures))
+        self.assertTrue(spec.auto_enable_embedding)
+        self.assertTrue(spec.safe_disable_radix_cache)
+        self.assertTrue(spec.safe_disable_chunked_prefill)
+        self.assertTrue(spec.encoder_only_attention)
+        self.assertEqual(spec.attention, AttentionPattern.BIDIRECTIONAL)
+
+    def test_roberta_fallback_respects_the_selected_model(self):
+        from sglang.srt.configs.model_config import (
+            is_cross_encoding_pooler_model,
+            is_generation_model,
+        )
+
+        for first, task, generation, cross_encoder in (
+            ("LlamaForCausalLM", EmbeddingTask.NONE, True, False),
+            ("Qwen2ForSequenceClassification", EmbeddingTask.CLASSIFY, False, False),
+            ("CustomRobertaHead", EmbeddingTask.CLASSIFY, False, True),
+        ):
+            with self.subTest(first=first):
+                architectures = [first, "RobertaForSequenceClassification"]
+                spec = resolve_embedding_model_spec(
+                    architectures,
+                    is_embedding_requested=False,
+                    is_embedding_gemma=False,
+                )
+                self.assertEqual(spec.task, task)
+                self.assertEqual(spec.encoder_only_attention, cross_encoder)
+                self.assertEqual(is_generation_model(architectures), generation)
+                self.assertEqual(
+                    is_cross_encoding_pooler_model(architectures), cross_encoder
+                )
+
     def test_support_matrix_is_derived_from_the_same_registry(self):
         matrix = embedding_support_matrix()
         by_architecture = {row["architecture"]: row for row in matrix}

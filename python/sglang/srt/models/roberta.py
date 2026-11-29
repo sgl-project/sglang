@@ -58,7 +58,9 @@ class RobertaEmbedding(nn.Module):
             torch.empty((1, config.max_position_embeddings)),
         )
 
-        self.position_embedding_type = config.position_embedding_type
+        self.position_embedding_type = getattr(
+            config, "position_embedding_type", "absolute"
+        )
         if self.position_embedding_type != "absolute":
             raise ValueError(
                 "Only 'absolute' position_embedding_type" + " is supported"
@@ -280,7 +282,7 @@ class XLMRobertaModel(nn.Module):
         return state_dict
 
 
-class XLMRobertaForSequenceClassification(nn.Module):
+class RobertaForSequenceClassification(nn.Module):
     def __init__(
         self,
         *,
@@ -303,9 +305,7 @@ class XLMRobertaForSequenceClassification(nn.Module):
         input_embeds: torch.Tensor = None,
         get_embedding: bool = True,
     ) -> torch.Tensor:
-        assert get_embedding, (
-            "XLMRobertaForSequenceClassification is only used for rerank"
-        )
+        assert get_embedding, f"{type(self).__name__} requires embedding mode"
 
         hidden_states = self.roberta(
             input_ids, positions, forward_batch, input_embeds, get_embedding
@@ -333,4 +333,12 @@ class XLMRobertaForSequenceClassification(nn.Module):
                 weight_loader(param, loaded_weight)
 
 
-EntryClass = [XLMRobertaModel, XLMRobertaForSequenceClassification]
+class XLMRobertaForSequenceClassification(RobertaForSequenceClassification):
+    """XLM-R uses the same sequence classification head and weight names as RoBERTa."""
+
+
+EntryClass = [
+    XLMRobertaModel,
+    XLMRobertaForSequenceClassification,
+    RobertaForSequenceClassification,
+]

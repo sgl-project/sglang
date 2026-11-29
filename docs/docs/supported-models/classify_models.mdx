@@ -139,6 +139,7 @@ The classification API works with any classification model supported by SGLang, 
 - `Qwen2ForSequenceClassification` - Multi-class classification
 - `Qwen3ForSequenceClassification` - Multi-class classification
 - `BertForSequenceClassification` - Multi-class classification
+- `RobertaForSequenceClassification` - RoBERTa sequence classification, including natural language inference and multi-label emotion classification
 - `Gemma2ForSequenceClassification` - Multi-class classification
 
 **Label Mapping**: The API automatically uses the `id2label` mapping from the model's `config.json` file to provide meaningful label names instead of generic class names. If `id2label` is not available, it falls back to `LABEL_0`, `LABEL_1`, etc., or `Class_0`, `Class_1` as a last resort.
