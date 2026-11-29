@@ -240,6 +240,11 @@ class Serving(msgspec.Struct):
         int,
         "Maximum number of concurrent realtime ASR WebSocket sessions served by /v1/realtime. New connections beyond this cap are accepted, sent an error{code:too_many_sessions} frame, and closed. Default 32.",
     ] = 32
+    asr_word_aligner: A[
+        Optional[str],
+        "Qwen3 forced-alignment checkpoint (e.g. Qwen/Qwen3-ForcedAligner-0.6B-hf) "
+        "to run on CPU when Qwen3-ASR transcriptions request word timestamps.",
+    ] = None
     preferred_sampling_params: A[
         Optional[str],
         Arg(

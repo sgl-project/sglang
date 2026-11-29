@@ -153,6 +153,7 @@ POSITIONAL_FIELD_ORDER = (
     "sampling_defaults",
     "asr_max_buffer_seconds",
     "asr_max_concurrent_sessions",
+    "asr_word_aligner",
     "preferred_sampling_params",
     "allow_auto_truncate",
     "stream_interval",
