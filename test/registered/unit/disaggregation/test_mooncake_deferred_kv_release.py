@@ -104,6 +104,23 @@ class TestMooncakeAbortNotification(
                 # Prefill must conclude the request as an abort, not a 500.
                 self.assertTrue(is_abort_failure_reason(manager.failure_records[ROOM]))
 
+    def test_decode_abort_keeps_an_earlier_transfer_error(self):
+        """Decode also sends an ABORT in reaction to a failure it did not
+        initiate; that must not hide the root cause prefill already recorded."""
+        for enabled in (True, False):
+            with self.subTest(deferred_release=enabled):
+                manager = _manager(enabled=enabled, status=KVPoll.Transferring)
+                manager.record_failure(ROOM, "Failed to send kv chunk")
+                manager.update_status(ROOM, KVPoll.Failed)
+
+                self.assertTrue(
+                    manager._handle_abort_notification(self._abort_message())
+                )
+
+                self.assertEqual(
+                    manager.failure_records[ROOM], "Failed to send kv chunk"
+                )
+
     def _provoke_worker_failure(self, manager) -> None:
         manager.enable_trace = False
         manager.bootstrap_port = 8998

@@ -1003,7 +1003,14 @@ class CommonKVManager(BaseKVManager):
 
     def record_failure(self, bootstrap_room: int, failure_reason: str):
         with self.failure_lock:
-            self.failure_records[bootstrap_room] = failure_reason
+            # An abort that lands after a real error (decode reacts to prefill's
+            # own failure with an ABORT) must not replace the root cause.
+            if is_abort_failure_reason(failure_reason):
+                failure_reason = self.failure_records.setdefault(
+                    bootstrap_room, failure_reason
+                )
+            else:
+                self.failure_records[bootstrap_room] = failure_reason
         # Only live rooms, so a concluded room cannot leak a key; the status
         # lock keeps clear() from popping the room between check and set.
         if isinstance(self.request_status, PPConsensusStore):
