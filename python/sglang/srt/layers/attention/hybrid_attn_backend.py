@@ -62,14 +62,6 @@ class HybridAttnBackend(AttentionBackend):
         # Ragged verify is TARGET_VERIFY-only; delegate to its executor.
         return self.target_verify_backend().supports_ragged_verify_graph
 
-    @property
-    def supports_decode_graph_variants(self) -> bool:
-        # A variant may run target verify or plain decode.
-        return (
-            self.prefill_backend.supports_decode_graph_variants
-            and self.decode_backend.supports_decode_graph_variants
-        )
-
     def target_verify_backend(self) -> AttentionBackend:
         """The backend that runs target verify: the decode backend when
         speculative_attention_mode is "decode", else the prefill backend."""

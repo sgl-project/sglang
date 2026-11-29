@@ -231,9 +231,8 @@ class LogitsProcessorOutput:
     # The logits of the next tokens.       shape: [#seq, vocab_size]
     # Can be None for certain prefill-only requests (e.g., multi-item scoring) that don't need next token generation
     next_token_logits: Optional[torch.Tensor]
-    # Greedy next-token ids, shape: [#seq] int64. Set instead of
-    # next_token_logits (which is then None) when the forward asked for greedy
-    # ids only (LogitsMetadata.greedy_tokens_only).
+    # Greedy next-token ids, [#seq] int64, in place of next_token_logits for a
+    # forward that asked for them only (LogitsMetadata.greedy_tokens_only).
     next_token_ids: Optional[torch.Tensor] = dataclasses.field(
         default=None, kw_only=True
     )
@@ -418,8 +417,7 @@ class LogitsMetadata:
     # TARGET_VERIFY: keep this batch's logits as vocabulary shards.
     verify_vocab_shards: bool = False
 
-    # Return only the greedy next-token ids of the sampled rows, without
-    # gathering their logits (see SpecInput.greedy_tokens_only).
+    # Return the rows' greedy token ids only (SpecInput.greedy_tokens_only).
     greedy_tokens_only: bool = False
 
     @classmethod
@@ -1338,14 +1336,11 @@ class LogitsProcessor(nn.Module):
     def _get_greedy_tokens(
         self, hidden_states: torch.Tensor, lm_head: VocabParallelEmbedding
     ) -> Optional[torch.Tensor]:
-        """The argmax of the logits ``_get_logits`` returns, [rows] int64,
-        without gathering them: each rank reduces its part of the
-        tensor-parallel vocabulary to (max, index) and the ranks gather those
-        pairs (``deferred_argmax``). Ties resolve to the lowest id, as in
-        ``torch.argmax``. None where the logits are not a plain vocab-parallel
-        split (DP-attention or attention-TP gathers, the LM-head all-to-all,
-        soft-capping, which can tie distinct logits, a quantized or
-        LoRA-wrapped head), so the caller computes the logits as usual."""
+        """The argmax of the logits ``_get_logits`` returns, without gathering
+        them across TP ranks (``deferred_argmax``). None where they are not a
+        plain vocab-parallel split (DP-attention or attention-TP gathers, the
+        LM-head all-to-all, soft-capping, a quantized or LoRA-wrapped head):
+        the caller then returns the logits as usual."""
         shard = getattr(lm_head, "shard_indices", None)
         if (
             shard is None

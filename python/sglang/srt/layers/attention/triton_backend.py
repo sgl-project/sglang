@@ -184,10 +184,8 @@ class TritonAttnBackend(AttentionBackend):
     # can never carry more seqs than the pool.
     extend_dummy_seqs_capped_by_req_pool: bool = True
 
-    # A replay plans every mode from the forward's own shape in the buffers
-    # above, so one batch size replays graphs of several widths.
+    # A replay plans every mode from the forward's own shape.
     supports_decode_graph_variants: bool = True
-
     # Split-KV target verify of draft trees (gfx95, topk > 1); set in __init__.
     use_verify_splitkv_tree: bool = False
     # Set for gfx950 draft workers by triton_draft_hip.init_draft_backend.

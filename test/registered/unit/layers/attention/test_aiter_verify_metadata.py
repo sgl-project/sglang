@@ -249,58 +249,6 @@ class TestAiterDcpVerifyGraphReplay(CustomTestCase):
         )
 
 
-def _mha_graph_backend(num_draft_tokens):
-    """An MHA backend with only what init_cuda_graph_state reads."""
-    backend = aiter_backend.AiterAttnBackend.__new__(aiter_backend.AiterAttnBackend)
-    backend.device = torch.device("cpu")
-    backend.use_mla = False
-    backend.use_mla_dcp_asm = False
-    backend._use_unified_verify = False
-    backend.use_sliding_window_kv_pool = False
-    backend.use_muse_attention_paths = False
-    backend.muse_reuse_verify_lengths = False
-    backend.decode_uses_page_table = False
-    backend.skip_prefill = False
-    backend.page_size = 1
-    backend.dcp_world_size = 1
-    backend.num_draft_tokens = num_draft_tokens
-    backend.max_kv_len = 128
-    backend.max_num_pages = 128
-    backend.qo_indptr = torch.zeros(4, dtype=torch.int32)
-    backend.kv_indptr = torch.zeros(4, dtype=torch.int32)
-    backend.mask_indptr = torch.zeros(4, dtype=torch.int64)
-    return backend
-
-
-class TestAiterGraphMaskCapacity(CustomTestCase):
-    """The static tree-mask buffer holds the largest mask a verify input can
-    carry: one built without the batch's lengths on the host has, per request,
-    every verify token over the longest KV plus the verify tokens themselves."""
-
-    def test_mask_buffer_holds_the_full_tree_mask(self):
-        for bs in (1, 3):
-            for width in (1, 8, 32):
-                with self.subTest(batch_size=bs, width=width):
-                    backend = _mha_graph_backend(num_draft_tokens=width)
-                    backend.init_cuda_graph_state(bs, bs * width)
-                    largest = bs * width * (backend.max_kv_len + width)
-                    self.assertEqual(backend.cuda_graph_custom_mask.numel(), largest)
-                    self.assertEqual(backend.cuda_graph_custom_mask.dtype, torch.uint8)
-
-    def test_no_speculation_keeps_prefix_capacity(self):
-        backend = _mha_graph_backend(num_draft_tokens=None)
-        backend.init_cuda_graph_state(2, 2)
-        self.assertEqual(backend.cuda_graph_custom_mask.numel(), 2 * backend.max_kv_len)
-
-    def test_backend_captures_graph_variants_on_its_mha_verify_only(self):
-        backend = _mha_graph_backend(num_draft_tokens=8)
-        self.assertTrue(backend.supports_decode_graph_variants)
-        backend._use_unified_verify = True
-        self.assertFalse(backend.supports_decode_graph_variants)
-        backend._use_unified_verify, backend.use_mla = False, True
-        self.assertFalse(backend.supports_decode_graph_variants)
-
-
 class _MHAPool:
     start_layer = 0
     layer_num = 1

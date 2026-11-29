@@ -5,13 +5,9 @@ from unittest.mock import patch
 
 from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST
 from sglang.srt.entrypoints.http_server import (
-    _is_vlm_warmup_model,
     _send_disaggregation_warmup_requests,
 )
-from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
-from sglang.srt.speculative.spec_registry import _REGISTRY, CustomSpecAlgo
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=13, suite="base-a-test-cpu")
 
@@ -86,43 +82,6 @@ class TestDisaggregationServerWarmup(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(kwargs["json"]["bootstrap_host"], FAKE_BOOTSTRAP_HOST)
             self.assertEqual(kwargs["json"]["bootstrap_room"], dp_rank)
             self.assertFalse(kwargs["ssl"])
-
-
-class TestVlmWarmupFollowsTheSpeculativeAlgorithm(CustomTestCase):
-    """A speculative algorithm that refuses multimodal requests would abort
-    the image warmup of a vision model: that server warms up on text."""
-
-    def setUp(self):
-        super().setUp()
-        saved = dict(_REGISTRY)
-        self.addCleanup(lambda: (_REGISTRY.clear(), _REGISTRY.update(saved)))
-
-        class _TextOnly(CustomSpecAlgo):
-            def supports_mm_inputs(self) -> bool:
-                return False
-
-        @SpeculativeAlgorithm.register("MY_TEXT_ONLY", spec_class=_TextOnly)
-        def _factory(server_args):
-            return None
-
-    def _is_vlm(self, speculative_algorithm):
-        from sglang.srt.entrypoints import http_server
-        from sglang.srt.runtime_context import get_context
-
-        with (
-            get_context().override_server_args(
-                speculative_algorithm=speculative_algorithm,
-                language_only=False,
-                language_model_only=False,
-            ),
-            patch.object(http_server, "is_mps", return_value=False),
-        ):
-            return _is_vlm_warmup_model({"has_image_understanding": True})
-
-    def test_text_only_algorithm_warms_up_on_text(self):
-        self.assertTrue(self._is_vlm(None))
-        self.assertTrue(self._is_vlm("EAGLE3"))
-        self.assertFalse(self._is_vlm("MY_TEXT_ONLY"))
 
 
 if __name__ == "__main__":

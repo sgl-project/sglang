@@ -774,10 +774,8 @@ class AiterAttnBackend(AttentionBackend):
 
     @property
     def supports_decode_graph_variants(self) -> bool:
-        # The MHA target verify plans each forward at its own width
-        # (extend_attention_fwd over qo_indptr / mask_indptr). The MLA verify
-        # kernels are picked for the static draft token count, and the
-        # unified verify plan has not been run at several widths.
+        # The Triton MHA verify plans each forward at its own width; the MLA
+        # and unified verify plans are built for the static draft token count.
         return not self.use_mla and not self._use_unified_verify
 
     def __init__(
@@ -804,11 +802,9 @@ class AiterAttnBackend(AttentionBackend):
         self.num_draft_tokens = get_spec().speculative_num_draft_tokens
         self.speculative_num_steps = get_spec().speculative_num_steps
         self.topk = topk
-        # A target verify that no AITER kernel serves -- a draft tree (topk > 1),
-        # or a chain without the unified verify -- runs the Triton extend kernel
-        # under its tree mask, and that kernel walks the prefix serially per
-        # (request, head). On gfx95 the split-KV verify kernel takes that call in
-        # its tree mode (a chain is a tree); it declines what it does not serve.
+        # A target verify that no AITER kernel serves (a draft tree, or a chain
+        # without the unified verify) runs the Triton extend kernel under its
+        # tree mask; on gfx95 the split-KV verify kernel takes it in tree mode.
         self.use_verify_splitkv_tree = (
             is_gfx95_supported() and envs.SGLANG_ROCM_SPLITKV_VERIFY_TREE.get()
         )
@@ -3886,25 +3882,10 @@ class AiterAttnBackend(AttentionBackend):
             )
 
         if not self.skip_prefill:
-            mask_numel = max_num_tokens * self.max_kv_len
-            if self.num_draft_tokens:
-                # A verify input built without the batch's lengths on the host
-                # carries the full tree mask at its largest: each verify token
-                # over the longest KV plus the verify tokens themselves.
-                from sglang.kernels.ops.speculative.spec_tree import TreeMaskMode
-                from sglang.srt.layers.attention.verify_mask import tree_mask_numel
-
-                mask_numel = max(
-                    mask_numel,
-                    tree_mask_numel(
-                        TreeMaskMode.FULL_MASK,
-                        max_bs,
-                        max_num_tokens // max_bs,
-                        self.max_kv_len,
-                    ),
-                )
+            # A full tree mask: every token of a request sees the longest prefix
+            # and the request's own tokens.
             self.cuda_graph_custom_mask = torch.zeros(
-                (mask_numel,),
+                (max_num_tokens * (self.max_kv_len + max_num_tokens // max_bs)),
                 dtype=torch.uint8,
                 device=self.device,
             )
@@ -5434,9 +5415,8 @@ class AiterAttnBackend(AttentionBackend):
                     v_scale,
                     layer.scaling,
                 )
-                # Draft tree: split-KV over the prefix, the tree mask on the
-                # draft-draft block. False (nothing written) for a verify it
-                # does not serve.
+                # Split-KV over the prefix, the tree mask on the draft-draft
+                # block; False (nothing written) for a verify it does not serve.
                 if self.use_verify_splitkv_tree and self.verify_splitkv_fwd(
                     *verify_args,
                     logit_cap=layer.logit_cap,

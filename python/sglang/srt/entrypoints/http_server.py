@@ -2393,8 +2393,7 @@ def _vlm_warmup_generate_request(
 def _is_vlm_warmup_model(model_info: dict) -> bool:
     # A language-only worker may advertise VLM capability for encoder
     # disaggregation, but its local warmup must stay on the text path. So must
-    # a speculative algorithm that refuses multimodal requests: it would abort
-    # the image warmup.
+    # a speculative algorithm that refuses multimodal requests.
     return (
         bool(model_info.get("has_image_understanding", False))
         and not get_disagg().language_only

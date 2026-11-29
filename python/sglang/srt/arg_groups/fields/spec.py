@@ -36,7 +36,7 @@ class Spec(msgspec.Struct):
     speculative_algorithm_config: A[
         Optional[str],
         Arg(
-            help="Configuration of a plugin-registered speculative algorithm (see `SpeculativeAlgorithm.register`). SGLang does not parse the value; the algorithm defines its format, for example a JSON string or a path to a JSON file. Rejected for builtin algorithms.",
+            help="Configuration of a speculative algorithm registered via `SpeculativeAlgorithm.register`. SGLang does not parse the value; the algorithm defines its format, for example a JSON string or a path to a JSON file.",
             resolvable=True,
         ),
     ] = None

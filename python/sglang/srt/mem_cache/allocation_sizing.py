@@ -98,17 +98,5 @@ def get_req_to_token_row_width(context_len: int) -> int:
     within context_len, and the columns past it cover the furthest
     decode_alloc_targets reaches. Reads the same bag leaves as the pools beside
     the row, so the two agree after a post-publish override.
-
-    A speculative algorithm that writes further past the committed length than
-    the decode allocation runs ahead can raise the headroom
-    (``req_to_token_extra_len``); it never lowers it.
     """
-    page_size = get_alloc_page_size()
-    extra = get_max_decode_ahead(page_size)
-    spec_algorithm = get_spec().speculative_algorithm
-    if spec_algorithm is not None:
-        from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
-
-        spec_algo = SpeculativeAlgorithm.from_string(spec_algorithm)
-        extra = max(extra, spec_algo.req_to_token_extra_len(page_size))
-    return context_len + extra
+    return context_len + get_max_decode_ahead(get_alloc_page_size())

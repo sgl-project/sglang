@@ -696,13 +696,11 @@ class GDNAttnBackend(MambaAttnBackendBase):
     # forward_extend then runs the graph-safe chain on these static tables.
     prefill_graph_metadata: Optional[GDNPrefillGraphMetadata] = None
 
-    # A replay strides the query starts and tree links by the forward's own
-    # verify width (_verify_query_start_loc).
+    # A replay strides the query starts and tree links by its own verify width.
     supports_decode_graph_variants: bool = True
 
-    # Speculative target-verify kernels of the algorithm, if it supplies any
-    # (verify_extension.py), and the verify layout the extension handles in
-    # the forward being built or captured (None: the backend's kernels run).
+    # The speculative algorithm's target-verify kernels (verify_extension.py)
+    # and the layout of the verify they handle in the current forward, if any.
     verify_extension: Optional[LinearAttnVerifyExtension] = None
     _verify_extension_layout: Optional[LinearAttnVerifyLayout] = None
 
@@ -760,10 +758,15 @@ class GDNAttnBackend(MambaAttnBackendBase):
     def _create_verify_extension(
         self, model_runner: ModelRunner
     ) -> Optional[LinearAttnVerifyExtension]:
-        """Ask the speculative algorithm for its target-verify kernels. Only
-        a pool with speculative state runs target verify forwards."""
-        mamba_cache = self.state_pool.mamba_cache
-        if not isinstance(mamba_cache, MambaPool.SpeculativeState):
+        """The speculative algorithm's target-verify kernels. Only the verify
+        through per-step state snapshots calls them, so not for ReplaySSM."""
+        pool = self.state_pool
+        mamba_cache = pool.mamba_cache
+        if (
+            not isinstance(mamba_cache, MambaPool.SpeculativeState)
+            or pool.replayssm_spec_fold
+            or pool.replayssm_cache_base is not None
+        ):
             return None
         snapshots = mamba_cache.intermediate_ssm
         return model_runner.spec_algorithm.create_linear_attn_verify_extension(
@@ -775,8 +778,8 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 has_state_snapshots=snapshots is not None,
                 device=torch.device(self.device),
                 snapshot_shape=() if snapshots is None else tuple(snapshots.shape),
-                # A tracked commit (prefix-cache state tracking) and a PP
-                # stage's delayed commit read the snapshots themselves.
+                # Prefix-cache state tracking and a PP stage's delayed commit
+                # read the snapshots themselves.
                 can_commit_state=(
                     not get_exec().mamba.enable_mamba_extra_buffer
                     and get_parallel().pp_size == 1
@@ -795,10 +798,8 @@ class GDNAttnBackend(MambaAttnBackendBase):
             self._begin_verify_extension(forward_batch, in_graph=True)
 
     def target_verify_takes_projection_views(self, forward_batch: ForwardBatch) -> bool:
-        """Whether this forward is a target verify whose conv and recurrence
-        take token-strided views of a layer's input projection, so the layer
-        may skip splitting it into copies. The builtin verify kernels take the
-        copies (False); a verify extension may say otherwise."""
+        """Whether a verify extension takes token-strided views of the layers'
+        input projections in this forward instead of split copies."""
         return (
             forward_batch.forward_mode.is_target_verify()
             and self._verify_extension_layout is not None
@@ -806,9 +807,6 @@ class GDNAttnBackend(MambaAttnBackendBase):
         )
 
     def _recurrence_reads_strided_qkv(self, is_target_verify: bool) -> bool:
-        """Whether this forward's recurrence reads strided q/k/v views: a
-        verify extension's answer for the forwards it handles, the builtin
-        kernels' strided-QKV routing for the rest."""
         if is_target_verify and self._verify_extension_layout is not None:
             return self.verify_extension.reads_strided_inputs()
         return self._use_strided_target_verify_qkv
@@ -820,15 +818,6 @@ class GDNAttnBackend(MambaAttnBackendBase):
             forward_batch.forward_mode.is_target_verify()
             and metadata.retrieve_parent_token is not None
         ):
-            mamba_pool = self.state_pool
-            if mamba_pool.mamba_cache.intermediate_ssm is None or (
-                mamba_pool.replayssm_spec_fold
-                or mamba_pool.replayssm_cache_base is not None
-            ):
-                raise RuntimeError(
-                    "A linear-attention verify extension needs the per-step "
-                    "state snapshot verify path; this target uses ReplaySSM."
-                )
             layout = LinearAttnVerifyLayout(
                 next_token=metadata.retrieve_next_token,
                 next_sibling=metadata.retrieve_next_sibling,

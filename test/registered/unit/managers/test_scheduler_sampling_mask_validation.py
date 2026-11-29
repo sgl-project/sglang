@@ -40,9 +40,7 @@ def _handle_pd_request(mode, req):
     scheduler.spec_algorithm = SimpleNamespace(
         is_dflash_family=lambda: False,
         is_uno=lambda: False,
-        validate_request=lambda req, **kwargs: None,
     )
-    scheduler.enable_overlap = False
     scheduler._add_request_to_queue = MagicMock()
     scheduler.output_streamer = MagicMock()
     scheduler.tree_cache = MagicMock()
@@ -139,9 +137,7 @@ class TestSchedulerSamplingMaskValidation(CustomTestCase):
                     is_dflash_family=lambda: False,
                     is_uno=lambda: False,
                     is_none=lambda: True,
-                    validate_request=lambda req, **kwargs: None,
                 )
-                scheduler.enable_overlap = False
                 scheduler.send_abort_output = MagicMock()
                 scheduler.output_streamer = MagicMock()
                 scheduler.tree_cache = MagicMock()

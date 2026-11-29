@@ -799,8 +799,7 @@ def scatter_mamba_states_after_mtp_verify(
 ) -> None:
     """Scatter per-step verify states (ssm + all conv types) into the
     persistent caches, plus the interval-crossing track slots. ``skip_ssm``:
-    the recurrent state is already committed (a verify extension's
-    ``commit_state``), so only the conv windows are scattered."""
+    the recurrent state is already committed."""
     ssm_states = mamba_caches.temporal
     intermediate_state_cache = mamba_caches.intermediate_ssm
 

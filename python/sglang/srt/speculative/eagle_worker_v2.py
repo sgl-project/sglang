@@ -1623,7 +1623,12 @@ class EAGLEWorkerV2(BaseSpecWorker):
         # return proxies so scheduler dispatch remains rank-uniform.
         self._hosts_draft = get_parallel().pp_group.is_last_rank
         self._draft_worker = (
-            self.create_draft_worker(server_args, gpu_id, nccl_port, target_worker)
+            self.create_draft_worker(
+                server_args,
+                gpu_id,
+                nccl_port,
+                target_worker,
+            )
             if self._hosts_draft
             else None
         )
@@ -1648,11 +1653,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
         nccl_port: int,
         target_worker: TpModelWorker,
     ) -> EagleDraftWorker:
-        """Build the draft worker; only the last PP stage calls it.
-
-        A subclass overrides this to supply an ``EagleDraftWorker`` subclass
-        and keeps the rest of ``__init__``.
-        """
+        """A subclass may supply its own ``EagleDraftWorker`` subclass."""
         return EagleDraftWorker(server_args, gpu_id, nccl_port, target_worker)
 
     @property

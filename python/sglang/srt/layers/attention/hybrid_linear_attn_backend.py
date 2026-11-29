@@ -470,6 +470,7 @@ class MambaAttnBackendBase(AttentionBackend):
             or spec_info.retrieve_next_token is None  # dummy / capture runs
         ):
             return
+        # A speculative graph variant verifies fewer tokens than the buffers hold.
         bs_without_pad, width = spec_info.retrieve_next_token.shape
         self.retrieve_next_token_list[cuda_graph_bs - 1][:bs_without_pad, :width].copy_(
             spec_info.retrieve_next_token
@@ -763,30 +764,7 @@ class MambaAttnBackendBase(AttentionBackend):
             dtype=torch.int32,
             device=self.device,
         )
-        # Query starts of target-verify graphs narrower than draft_token_num
-        # (a runner may capture several verify widths: speculative decode
-        # graph variants), built on first use.
-        self._cuda_graph_max_bs = max_bs
         self._cuda_graph_verify_width = draft_token_num
-        self._narrow_verify_query_start_loc: dict[int, torch.Tensor] = {}
-
-    def _verify_query_start_loc(self, spec_info: Optional[SpecInput]) -> torch.Tensor:
-        """Static target-verify query starts strided by the verify width of
-        ``spec_info`` (the captured width without one)."""
-        width = getattr(spec_info, "draft_token_num", None)
-        if width is None or width == self._cuda_graph_verify_width:
-            return self.cached_cuda_graph_verify_query_start_loc
-        query_start_loc = self._narrow_verify_query_start_loc.get(width)
-        if query_start_loc is None:
-            query_start_loc = torch.arange(
-                0,
-                self._cuda_graph_max_bs * width + 1,
-                step=width,
-                dtype=torch.int32,
-                device=self.device,
-            )
-            self._narrow_verify_query_start_loc[width] = query_start_loc
-        return query_start_loc
 
     def init_cpu_graph_state(self, max_bs: int, max_num_tokens: int):
         assert max_num_tokens % max_bs == 0, (
@@ -1018,6 +996,13 @@ class MambaAttnBackendBase(AttentionBackend):
                     bs - num_padding
                 )
         elif forward_mode.is_target_verify():
+            verify_query_start_loc = self.cached_cuda_graph_verify_query_start_loc
+            width = getattr(spec_info, "draft_token_num", self._cuda_graph_verify_width)
+            if width != self._cuda_graph_verify_width:
+                # A speculative graph variant: strided by its own verify width.
+                verify_query_start_loc = (
+                    verify_query_start_loc // self._cuda_graph_verify_width * width
+                )
             if ragged_verify_layout is not None:
                 # Mamba kernels index dense [bs, N] scratch, so they need the
                 # capped variant (see padded_to_bucket). Padding rows carry
@@ -1029,21 +1014,17 @@ class MambaAttnBackendBase(AttentionBackend):
                 self.query_start_loc_list[bs - 1].copy_(
                     ragged_verify_layout.qo_indptr_device
                 )
+            elif num_padding == 0:
+                self.query_start_loc_list[bs - 1].copy_(
+                    verify_query_start_loc[: bs + 1]
+                )
             else:
-                # Strided by this forward's verify width, which a speculative
-                # graph variant narrows below the captured one.
-                verify_query_start_loc = self._verify_query_start_loc(spec_info)
-                if num_padding == 0:
-                    self.query_start_loc_list[bs - 1].copy_(
-                        verify_query_start_loc[: bs + 1]
-                    )
-                else:
-                    self.query_start_loc_list[bs - 1][: bs - num_padding].copy_(
-                        verify_query_start_loc[: bs - num_padding]
-                    )
-                    self.query_start_loc_list[bs - 1][bs - num_padding :].fill_(
-                        (bs - num_padding) * spec_info.draft_token_num
-                    )
+                self.query_start_loc_list[bs - 1][: bs - num_padding].copy_(
+                    verify_query_start_loc[: bs - num_padding]
+                )
+                self.query_start_loc_list[bs - 1][bs - num_padding :].fill_(
+                    (bs - num_padding) * spec_info.draft_token_num
+                )
         else:
             raise ValueError(f"Invalid forward mode: {forward_mode=}")
         qsl_buf = self.query_start_loc_list[bs - 1]
@@ -1053,8 +1034,6 @@ class MambaAttnBackendBase(AttentionBackend):
                 spec_info is not None
                 and getattr(spec_info, "retrieve_next_token", None) is not None
             ):
-                # A verify narrower than the buffers fills their first
-                # `width` columns.
                 bs_without_pad, width = spec_info.retrieve_next_token.shape
                 self.retrieve_next_token_list[bs - 1][:bs_without_pad, :width].copy_(
                     spec_info.retrieve_next_token
@@ -1806,29 +1785,23 @@ class HybridLinearAttnBackend(AttentionBackend):
         )
         # A verify extension that keeps its own per-step records of a tree
         # verify commits the recurrent state from them (never under state
-        # tracking or PP: see LinearAttnStateLayout.can_commit_state); the
-        # conv windows below still come from the snapshots. The tree links
-        # are this verify's (the static buffers of a graph replay included).
-        committed_ssm = False
-        extension = getattr(self.linear_attn_backend, "verify_extension", None)
-        if (
+        # tracking or PP, see LinearAttnStateLayout.can_commit_state); the conv
+        # windows still come from the snapshots.
+        linear = self.linear_attn_backend
+        extension = getattr(linear, "verify_extension", None)
+        committed_ssm = (
             extension is not None
             and mamba_track_indices is None
             and src_indices_raw is None
-        ):
-            parent = self.linear_attn_backend.forward_metadata.retrieve_parent_token
-            # The rows of the per-step pool the verify wrote (GDN only).
-            record_rows = getattr(
-                self.linear_attn_backend, "verify_intermediate_state_indices", None
+            and linear.forward_metadata.retrieve_parent_token is not None
+            and extension.commit_state(
+                mamba_caches.temporal,
+                state_indices_tensor,
+                linear.verify_intermediate_state_indices[:request_number],
+                last_correct_step_indices,
+                linear.forward_metadata.retrieve_parent_token[:request_number],
             )
-            if parent is not None and record_rows is not None:
-                committed_ssm = extension.commit_state(
-                    mamba_caches.temporal,
-                    state_indices_tensor,
-                    record_rows[:request_number],
-                    last_correct_step_indices,
-                    parent[:request_number],
-                )
+        )
         scatter_mamba_states_after_mtp_verify(
             mamba_caches,
             state_indices_tensor,

@@ -29,6 +29,7 @@ import contextlib
 import dataclasses
 import functools
 import inspect
+import itertools
 import logging
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Callable, Optional, Union, cast
@@ -317,12 +318,11 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
     num_prefilled_input_skips = 0
     # SGLANG_OPT_SKIP_GLUED_REPLAY_VIEW, read in __init__.
     _skip_glued_replay_view = False
-    # Speculative graph variants (decode_graph_variants.py), set in __init__
-    # from the algorithm; class defaults, since runners built without __init__
-    # (and subclasses that reuse capture() only) have none.
+    # A speculative algorithm's graph variants (decode_graph_variants.py) and
+    # the one being captured or replayed, whose width and forward mode replace
+    # the runner's (_req_width, _forward_mode).
     graph_variants: Optional[DecodeGraphVariants] = None
-    # The variant can_run_graph resolved for the batch load_batch replays.
-    _replay_spec_variant: Optional[DecodeGraphVariant] = None
+    _spec_variant: Optional[DecodeGraphVariant] = None
 
     def __init__(
         self,
@@ -697,7 +697,6 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 sorted(DSV41_EARLY_VERIFY_VARIANTS),
             )
 
-        # --- speculative graph variants --------------------------------
         self._init_graph_variants()
 
         # --- capture --------------------------------------------------
@@ -714,8 +713,6 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         return max_num_tokens
 
     def _init_graph_variants(self) -> None:
-        """Ask the speculative algorithm for extra graph variants (see
-        decode_graph_variants.py). None keeps one graph per batch size."""
         self.graph_variants = (
             self.model_runner.spec_algorithm.create_decode_graph_variants(
                 DecodeGraphRunnerInfo(
@@ -726,84 +723,44 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 )
             )
         )
-        # (bs, label) pairs captured; replay of anything else runs eager.
-        self._captured_graph_variants: set[tuple[int, str]] = set()
-        if self.graph_variants is None:
-            return
-        if self.ragged_verify_mode:
+        # (bs, label) of the captured variants; anything else runs eagerly.
+        self._spec_graphs: set[tuple[int, str]] = set()
+        if self.graph_variants is not None and (
+            self.ragged_verify_mode
+            or self.pp_size > 1
+            or self._metadata_glue is not None
+            or not self.attn_backend.supports_decode_graph_variants
+        ):
             raise ValueError(
-                "Speculative decode graph variants do not support compact "
-                "ragged verify; disable SGLANG_RAGGED_VERIFY_MODE."
+                "Speculative decode graph variants need an attention backend that "
+                "plans every replay from its own shape "
+                "(supports_decode_graph_variants: triton, or aiter on ROCm) and do "
+                "not support ragged verify, pipeline parallelism or the metadata "
+                "glue graph."
             )
-        if self.pp_size > 1:
-            raise ValueError(
-                "Speculative decode graph variants do not support pipeline "
-                "parallelism (pp_size > 1)."
-            )
-        if not self.attn_backend.supports_decode_graph_variants:
-            raise ValueError(
-                "Speculative decode graph variants are not supported by the "
-                f"{type(self.attn_backend).__name__} attention backend "
-                "(supports_decode_graph_variants): it cannot capture one batch "
-                "size at several widths. Use the triton backend, or aiter on "
-                "ROCm."
-            )
-        if self._metadata_glue is not None:
-            # The glue graph keys by batch size and mode only and would replay
-            # one variant's metadata prep for another.
-            logger.warning(
-                "The metadata glue graph is not supported with speculative "
-                "decode graph variants; disabling it."
-            )
-            self._metadata_glue = None
-            self._draft_metadata_glue = self._target_metadata_glue = False
-            self._padded_glue = False
-            self._early_verify_metadata = None
 
-    def _capture_graph_variants(self, bs: int) -> list[Optional[DecodeGraphVariant]]:
-        """The speculative variants captured for ``bs``; ``[None]`` (one graph
-        at the static width) without a provider."""
+    def _capture_spec_variants(self, bs: int) -> tuple:
+        """The speculative variants captured at ``bs``; (None,), the graph at
+        the static width, without a provider."""
         if self.graph_variants is None:
-            return [None]
-        variants = list(self.graph_variants.capture_variants(bs))
-        for variant in variants:
-            if not 0 < variant.num_tokens_per_req <= self.captured_req_width:
-                raise ValueError(
-                    f"Decode graph variant {variant.label!r} has "
-                    f"{variant.num_tokens_per_req} tokens per request; the "
-                    f"runner buffers hold 1..{self.captured_req_width}."
-                )
-            if (
-                variant.forward_mode is not None
-                and variant.forward_mode.is_decode()
-                and variant.num_tokens_per_req != 1
-            ):
-                raise ValueError(
-                    f"Decode graph variant {variant.label!r} decodes "
-                    f"{variant.num_tokens_per_req} tokens per request; a "
-                    "DECODE-mode variant carries one."
-                )
+            return (None,)
+        variants = tuple(self.graph_variants.capture_variants(bs))
+        widest = self.captured_req_width  # the buffers hold no more
+        assert all(0 < v.num_tokens_per_req <= widest for v in variants), variants
         return variants
 
-    def _graph_key_for(
-        self, graph_key: ShapeKey, variant: Optional[DecodeGraphVariant]
-    ) -> ShapeKey:
-        if variant is None:
-            return graph_key
-        return dataclasses.replace(graph_key, spec_variant=variant.label)
-
-    def _variant_req_width(self, variant: Optional[DecodeGraphVariant]) -> int:
-        """Tokens per request of the graphs of ``variant`` (None: the static
-        capture width)."""
+    @property
+    def _req_width(self) -> int:
+        """Tokens per request of the graph being captured or replayed."""
+        variant = self._spec_variant
         return (
             self.captured_req_width if variant is None else variant.num_tokens_per_req
         )
 
-    def _variant_forward_mode(
-        self, variant: Optional[DecodeGraphVariant]
-    ) -> ForwardMode:
-        """The mode the graphs of ``variant`` are captured in (None, or a
-        variant that names none: the runner's)."""
+    @property
+    def _forward_mode(self) -> ForwardMode:
+        """Forward mode of the graph being captured or replayed."""
+        variant = self._spec_variant
         if variant is None or variant.forward_mode is None:
             return self.capture_forward_mode
         return variant.forward_mode
@@ -919,6 +876,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             size=size,
             variant_label=variant_label,
             attention_variant=attention_variant,
+            spec_variant=getattr(self._spec_variant, "label", None),
         )
 
     def _with_logits_variant(self, key, logits_variant: Optional[str]):
@@ -1090,8 +1048,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         )
 
     def can_run_graph(self, forward_batch: ForwardBatch):
-        # load_batch replays the graph of the variant resolved here.
-        self._replay_spec_variant = None
+        self._spec_variant = None
         if not megakernel_can_run_graph(self.model_runner.model, forward_batch):
             return False
         # Disable for token embedding overrides (dynamic per-request)
@@ -1106,29 +1063,26 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         if self.ragged_verify_mode and forward_batch.forward_mode.is_target_verify():
             return False
 
-        spec_variant = None
         if self.graph_variants is not None:
-            # The variant fixes this step's width and mode; it replays only a
-            # graph captured for that variant.
-            spec_variant = self.graph_variants.replay_variant(forward_batch)
-            if spec_variant is None:
+            # The variant fixes this step's width and mode; load_batch replays
+            # the graph captured for it.
+            variant = self.graph_variants.replay_variant(forward_batch)
+            if variant is None:
                 return False
+            self._spec_variant = variant
             if (
-                spec_variant.forward_mode is not None
-                and forward_batch.forward_mode != spec_variant.forward_mode
-            ) or (
-                forward_batch.input_ids.shape[0]
-                != forward_batch.batch_size * spec_variant.num_tokens_per_req
+                forward_batch.forward_mode != self._forward_mode
+                or forward_batch.input_ids.shape[0]
+                != forward_batch.batch_size * self._req_width
             ):
                 return False
-            self._replay_spec_variant = spec_variant
 
         # Uniform-width replay invariant: the batch's actual per-request width
         # must match this runner's capture width; anything else falls back to
         # eager. (Unset widths pass: not every path fills the field yet.)
         spec_info = forward_batch.spec_info
         if (
-            spec_variant is None
+            self._spec_variant is None
             and spec_info is not None
             and spec_info.num_tokens_per_req > 0
             and spec_info.num_tokens_per_req != self.captured_req_width
@@ -1159,19 +1113,16 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             ),
             self._resolve_logits_variant(forward_batch),
         )
-        graph_key = self._graph_key_for(graph_key, spec_variant)
 
         is_bs_supported = (
             self.backend.can_run(forward_batch, graph_key)
             if self.disable_padding
             else cuda_graph_bs <= self.max_bs
         )
-        if spec_variant is not None and is_bs_supported and not self.disable_padding:
+        if is_bs_supported and self._spec_variant and not self.disable_padding:
             # A variant need not be captured at every batch size.
-            is_bs_supported = (
-                self._pad_to_bucket(cuda_graph_bs, self.capture_bs),
-                spec_variant.label,
-            ) in self._captured_graph_variants
+            bucket = self._pad_to_bucket(cuda_graph_bs, self.capture_bs)
+            is_bs_supported = (bucket, self._spec_variant.label) in self._spec_graphs
 
         if self.require_mlp_sync:
             is_bs_supported = (
@@ -1258,18 +1209,15 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         variant_label: Optional[str],
         attention_variant: Optional[str],
         logits_variant: Optional[str] = None,
-        spec_variant: Optional[DecodeGraphVariant] = None,
     ) -> None:
         """Name the trace for one capture. bs alone is not unique: the capture
-        loop multiplies it by the lora, attention and speculative variants (DSA
-        captures dense + sparse per bs). Absent variants are omitted so
-        single-variant runners keep the historical `bs_<n>` stem.
+        loop multiplies it by the lora and attention variants (DSA captures
+        dense + sparse per bs). Absent variants are omitted so single-variant
+        runners keep the historical `bs_<n>` stem.
         """
         if getattr(self, "_profiler", None) is None:
             return
         parts = [f"bs_{bs}"]
-        if spec_variant is not None:
-            parts.append(spec_variant.label)
         if attention_variant is not None:
             parts.append(attention_variant)
         if logits_variant is not None:
@@ -1293,7 +1241,6 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         self,
         size: int,
         num_tokens: Optional[int] = None,
-        forward_mode: Optional[ForwardMode] = None,
     ):
         """Build the dummy decode ForwardBatch for capture at size (=bs),
         populate static input buffers, choose the active attn backend, and
@@ -1301,18 +1248,14 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
 
         num_tokens defaults to the uniform bs * num_tokens_per_req; ragged
         verify capture passes the decoupled (slots, tier tokens) pair.
-        forward_mode defaults to the runner's capture mode; a speculative
-        graph variant may name its own.
 
         Returns (forward_batch, attn_backend, pp_proxy_tensors);
         pp_proxy_tensors is None unless pp_size > 1.
         """
         bs = size
-        if forward_mode is None:
-            forward_mode = self.capture_forward_mode
         buffers: DecodeInputBuffers = self.buffers
         if num_tokens is None:
-            num_tokens = bs * self.captured_req_width
+            num_tokens = bs * self._req_width
 
         # Registry-owned FB-shared slots come through the registry (which
         # shares physical storage with self.buffers via source=...); the rest
@@ -1411,7 +1354,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         attn_backend = self.attn_backend
 
         forward_batch = ForwardBatch(
-            forward_mode=forward_mode,
+            forward_mode=self._forward_mode,
             batch_size=bs,
             input_ids=input_ids,
             req_pool_indices=req_pool_indices,
@@ -1447,7 +1390,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 buffers.num_token_non_padded if enable_num_token_non_padded() else None
             ),
             attn_tp_sequence_sharded=attn_tp_sharded,
-            global_forward_mode=forward_mode,
+            global_forward_mode=self._forward_mode,
             lora_ids=lora_ids,
             rids_int=rids_int,
             bootstrap_room_ids_int=bootstrap_room_ids_int,
@@ -1593,42 +1536,37 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                     f"Capturing batches ({bs=} {avail_mem=:.2f} GB)"
                 )
 
-            for spec_variant in self._capture_graph_variants(bs):
-                # Subclasses override capture_one_shape without the
-                # spec_variant argument; pass it only when set.
-                spec_variant_args = (
-                    {} if spec_variant is None else {"spec_variant": spec_variant}
-                )
-                for variant_label in lora_variants:
-                    with capture_lora_variant(variant_label):
-                        for attention_variant in attention_variants:
-                            _set_capture_attention_variant(attention_variant)
-                            for logits_variant in self.logits_graph_variants:
-                                self._set_profile_trace_tag(
+            for variant_label in lora_variants:
+                with capture_lora_variant(variant_label):
+                    for attention_variant in attention_variants:
+                        _set_capture_attention_variant(attention_variant)
+                        for logits_variant, spec_variant in itertools.product(
+                            self.logits_graph_variants, self._capture_spec_variants(bs)
+                        ):
+                            self._spec_variant = spec_variant
+                            self._set_profile_trace_tag(
+                                bs,
+                                variant_label,
+                                attention_variant,
+                                logits_variant,
+                            )
+                            with (
+                                capture_logits_variant(logits_variant),
+                                self.backend.prepare_capture_forward(
+                                    self.model_runner.model,
+                                    enable_compile=bs in self.compile_bs,
+                                    num_tokens=bs * self._req_width,
+                                    tp_group=get_parallel().tp_group,
+                                ) as forward,
+                            ):
+                                self.capture_one_shape(
                                     bs,
+                                    forward,
                                     variant_label,
                                     attention_variant,
-                                    logits_variant,
-                                    spec_variant,
                                 )
-                                with (
-                                    capture_logits_variant(logits_variant),
-                                    self.backend.prepare_capture_forward(
-                                        self.model_runner.model,
-                                        enable_compile=bs in self.compile_bs,
-                                        num_tokens=bs
-                                        * self._variant_req_width(spec_variant),
-                                        tp_group=get_parallel().tp_group,
-                                    ) as forward,
-                                ):
-                                    self.capture_one_shape(
-                                        bs,
-                                        forward,
-                                        variant_label,
-                                        attention_variant,
-                                        **spec_variant_args,
-                                    )
         _set_capture_attention_variant(None)
+        self._spec_variant = None
 
     def capture_one_shape(
         self,
@@ -1636,9 +1574,8 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         forward: Callable,
         variant_label: Optional[str] = None,
         attention_variant: Optional[str] = None,
-        spec_variant: Optional[DecodeGraphVariant] = None,
     ):
-        num_tokens = size * self._variant_req_width(spec_variant)
+        num_tokens = size * self._req_width
         bs = self._ragged_capture_slots(num_tokens) if self.ragged_verify_mode else size
 
         # Sanity-check: --debug-cuda-graph requires breakable backend.
@@ -1647,16 +1584,14 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 "Breakable CUDA graph is required for --debug-cuda-graph"
             )
 
-        capture_args = {}
-        if spec_variant is not None and spec_variant.forward_mode is not None:
-            capture_args["forward_mode"] = spec_variant.forward_mode
         forward_batch, attn_backend, pp_proxy_tensors = self.capture_prepare(
-            bs, num_tokens=num_tokens, **capture_args
+            bs, num_tokens=num_tokens
         )
-        if spec_variant is not None:
-            attn_backend = self.graph_variants.begin_capture(
-                spec_variant, forward_batch, attn_backend
+        if self._spec_variant is not None:
+            self.graph_variants.begin_capture(
+                self._spec_variant, forward_batch, attn_backend
             )
+            self._spec_graphs.add((bs, self._spec_variant.label))
 
         # All setup hooks below read get_attn_backend() (TboForwardBatchPreparer,
         # DeepEP adapter, …) so they must run inside the same ForwardContext
@@ -1670,8 +1605,6 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 self.model_runner.lora_manager.prepare_lora_batch(forward_batch)
 
             attn_backend.init_forward_metadata_out_graph(forward_batch, in_capture=True)
-            if spec_variant is not None:
-                self.graph_variants.end_metadata(spec_variant, forward_batch)
 
             def run_once():
                 if self.uocr_graph_io is not None:
@@ -1762,7 +1695,6 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                     ),
                     get_capture_logits_variant(),
                 )
-                shape_key = self._graph_key_for(shape_key, spec_variant)
                 # Adaptive runners may own a different backend than model_runner.
                 post_warmup_hook = getattr(
                     attn_backend,
@@ -1787,8 +1719,6 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                     run_once,
                     post_warmup_hook,
                 )
-                if spec_variant is not None:
-                    self._captured_graph_variants.add((bs, spec_variant.label))
 
     def _set_dp_real_num_tokens(self, raw_num_token: int) -> None:
         # An idle DP rank replays a fabricated batch whose count may not reach
@@ -1815,9 +1745,6 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             forward_batch.ragged_verify_layout if self.ragged_verify_mode else None
         )
         is_ragged = ragged_layout is not None
-        # The speculative graph variant can_run_graph resolved for this batch
-        # (None without a provider): its width and mode replace the runner's.
-        spec_variant = self._replay_spec_variant
 
         self.deepep_adapter.replay()
 
@@ -1835,8 +1762,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 self._ragged_graph_size
                 if is_ragged
                 else self._capture_graph_size(
-                    bs=self.bs,
-                    num_tokens=self.bs * self._variant_req_width(spec_variant),
+                    bs=self.bs, num_tokens=self.bs * self._req_width
                 )
             )
             if is_ragged:
@@ -1876,19 +1802,14 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 )
             variant_label = self._resolve_lora_variant(forward_batch)
             attention_variant = self._resolve_attention_variant(forward_batch, self.bs)
-            self._replay_graph_key = self._graph_key_for(
-                self._with_logits_variant(
-                    self._make_graph_key(
-                        graph_size_key, variant_label, attention_variant
-                    ),
-                    self._resolve_logits_variant(
-                        forward_batch,
-                        padded=self._replay_pads_rows(
-                            raw_bs=self.raw_bs, bs=self.bs, is_ragged=is_ragged
-                        ),
+            self._replay_graph_key = self._with_logits_variant(
+                self._make_graph_key(graph_size_key, variant_label, attention_variant),
+                self._resolve_logits_variant(
+                    forward_batch,
+                    padded=self._replay_pads_rows(
+                        raw_bs=self.raw_bs, bs=self.bs, is_ragged=is_ragged
                     ),
                 ),
-                spec_variant,
             )
             return
 
@@ -1913,14 +1834,13 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             padded_num_tokens = graph_size_key
             self._stage_ragged_verify_layout(ragged_layout, graph_size_key)
         else:
-            replay_req_width = self._variant_req_width(spec_variant)
-            raw_num_token = raw_bs * replay_req_width
+            raw_num_token = raw_bs * self._req_width
             if self.require_mlp_tp_gather:
                 max_batch_size = self._max_dp_batch_size(forward_batch)
                 bs = self._pad_to_bucket(max_batch_size, self.capture_bs)
             else:
                 bs = self._pad_to_bucket(raw_bs, self.capture_bs)
-            padded_num_tokens = bs * replay_req_width
+            padded_num_tokens = bs * self._req_width
             graph_size_key = self._capture_graph_size(
                 bs=bs, num_tokens=padded_num_tokens
             )
@@ -1963,7 +1883,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         self._set_dp_real_num_tokens(raw_num_token)
         if self.enable_two_batch_overlap:
             self.tbo_plugin.replay_prepare(
-                forward_mode=self._variant_forward_mode(spec_variant),
+                forward_mode=self._forward_mode,
                 bs=bs,
                 num_token_non_padded=len(forward_batch.input_ids),
                 spec_info=forward_batch.spec_info,
@@ -1984,8 +1904,6 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             glue_key=glue_key,
             early_staged=early_staged,
             attention_variant=attention_variant,
-            # Subclasses override this without the argument; pass it only when set.
-            **({} if spec_variant is None else {"spec_variant": spec_variant}),
         )
         if self._draft_metadata_glue or self._target_metadata_glue:
             self._maybe_log_draft_glue()
@@ -2004,17 +1922,14 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             self._early_verify_metadata.count_variant(
                 attention_variant, taken=early_staged
             )
-        self._replay_graph_key = self._graph_key_for(
-            self._with_logits_variant(
-                self._make_graph_key(graph_size_key, variant_label, attention_variant),
-                self._resolve_logits_variant(
-                    forward_batch,
-                    padded=self._replay_pads_rows(
-                        raw_bs=raw_bs, bs=bs, is_ragged=is_ragged
-                    ),
+        self._replay_graph_key = self._with_logits_variant(
+            self._make_graph_key(graph_size_key, variant_label, attention_variant),
+            self._resolve_logits_variant(
+                forward_batch,
+                padded=self._replay_pads_rows(
+                    raw_bs=raw_bs, bs=bs, is_ragged=is_ragged
                 ),
             ),
-            spec_variant,
         )
 
     def _staged_signature(self, forward_batch: ForwardBatch) -> Optional[tuple]:
@@ -2067,7 +1982,6 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         glue_key: tuple,
         early_staged: bool,
         attention_variant,
-        spec_variant: Optional[DecodeGraphVariant] = None,
     ) -> None:
         """The attention backend's out-of-graph metadata prep for this replay."""
         self._stage_verify_checkpoint_ids(forward_batch, bs)
@@ -2101,7 +2015,6 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 num_tokens=num_tokens,
                 glue_key=glue_key if glue_route else None,
                 attention_variant=attention_variant,
-                spec_variant=spec_variant,
             )
 
     def _init_replay_attn_metadata_from_view(
@@ -2113,15 +2026,10 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         num_tokens: int,
         glue_key: Optional[tuple],
         attention_variant,
-        spec_variant: Optional[DecodeGraphVariant] = None,
     ) -> None:
         """The replay metadata prep through the replay ForwardBatch view: the glue
         graph's warm-ups and capture (``glue_key``), or the eager prep (None)."""
         attn_backend = self.attn_backend
-        if spec_variant is not None:
-            attn_backend = self.graph_variants.begin_replay(
-                spec_variant, forward_batch, attn_backend
-            )
         fb_view = build_replay_fb_view(
             forward_batch=forward_batch,
             buffers=self.buffers,
@@ -2130,7 +2038,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             num_tokens=num_tokens,
             global_num_tokens_cpu=self._global_num_tokens_for_graph(num_tokens),
             seq_len_fill_value=self.seq_len_fill_value,
-            capture_forward_mode=self._variant_forward_mode(spec_variant),
+            capture_forward_mode=self._forward_mode,
             is_encoder_decoder=self.is_encoder_decoder,
         )
         if (
@@ -2155,8 +2063,6 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 self._metadata_glue.note_not_routed()
             with self._prep_attention_variant(attention_variant):
                 attn_backend.init_forward_metadata_out_graph(fb_view)
-        if spec_variant is not None:
-            self.graph_variants.end_metadata(spec_variant, forward_batch)
 
     def _stage_verify_checkpoint_ids(self, forward_batch: ForwardBatch, bs: int):
         """Copy the batch's checkpoint ids into their static buffer, padded rows
