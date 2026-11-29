@@ -268,6 +268,11 @@ class VanillaMarkov(BaseDSparkMarkovHead):
         return self.markov_w1(token_ids.long())
 
     def project_bias(self, latent_states: torch.Tensor) -> torch.Tensor:
+        mxfp8_bias = current_platform.maybe_project_mxfp8_draft_linear(
+            latent_states, self.markov_w2
+        )
+        if mxfp8_bias is not None:
+            return mxfp8_bias
         return self.markov_w2(latent_states)
 
     def step_logits_dtype(self, base_dtype: torch.dtype) -> torch.dtype:

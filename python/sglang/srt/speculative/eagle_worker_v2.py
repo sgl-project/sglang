@@ -5,6 +5,7 @@ from typing import Callable, List, Optional
 
 import torch
 
+from sglang.kernels.ops.sampling import argmax as sampling_argmax
 from sglang.kernels.ops.speculative.topk1 import (
     draft_topk1_argmax_only,
     draft_topk1_postprocess,
@@ -1006,9 +1007,9 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                             i + 1,
                         )
                     else:
-                        topk_index = torch.argmax(
-                            logits_output.next_token_logits, dim=-1, keepdim=True
-                        )
+                        topk_index = sampling_argmax(
+                            logits_output.next_token_logits
+                        ).unsqueeze(-1)
                         topk_p = torch.ones_like(topk_index, dtype=torch.float32)
                         forward_batch.positions.add_(1)
                 else:
@@ -1539,9 +1540,9 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             elif self.topk == 1:
                 # Gated to CUDA: see #26358 — ROCm's argmax tie-break corrupts
                 # MTP draft selection on FP8 logits.
-                ret_topk_index = torch.argmax(
-                    draft_logits_output.next_token_logits, dim=-1, keepdim=True
-                )
+                ret_topk_index = sampling_argmax(
+                    draft_logits_output.next_token_logits
+                ).unsqueeze(-1)
                 ret_topk_p = torch.ones_like(ret_topk_index, dtype=torch.float32)
             else:
                 probs = renorm_draft_probs(

@@ -506,7 +506,9 @@ def compute_spec_logprobs(
         batch.sampling_info.facts.all_greedy
         or envs.SGLANG_RETURN_ORIGINAL_LOGPROB.get()
     ):
-        gathered_logprobs = torch.nn.functional.log_softmax(gathered_logits, dim=-1)
+        gathered_logprobs = torch.nn.functional.log_softmax(
+            gathered_logits, dim=-1, dtype=torch.float32
+        )
     else:
         temperatures = torch.repeat_interleave(
             batch.sampling_info.temperatures,
@@ -514,7 +516,7 @@ def compute_spec_logprobs(
             dim=0,
         )
         gathered_logprobs = torch.nn.functional.log_softmax(
-            gathered_logits / temperatures, dim=-1
+            gathered_logits / temperatures, dim=-1, dtype=torch.float32
         )
     gathered_logprobs.clamp_(min=torch.finfo(gathered_logprobs.dtype).min)
 

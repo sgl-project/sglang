@@ -315,7 +315,8 @@ class NPUMXFP8LinearMethod(_NPULinearMethodBase):
 # Tensor-keyed online MXFP8 weight cache:
 # data_ptr -> (weakref(w), w_q_t, w_scale_t, shape, stride, dtype, device, version).
 # Sharing by underlying weight tensor guarantees zero duplicate copies across target & draft
-# lm_heads (including set_embed_and_head weight sharing), ABA safety, and GC cleanup.
+# lm_heads (including set_embed_and_head weight sharing), ABA safety, in-place update
+# invalidation, and automatic GC cleanup when a holder replaces its weight parameter.
 _NPU_ARCH35_MXFP8_WEIGHT_CACHE: dict[
     int,
     Tuple[
@@ -341,6 +342,12 @@ def _is_valid_online_mxfp8_weight(w: Optional[torch.Tensor]) -> bool:
     )
 
 
+def _has_online_mxfp8_cache(w: Optional[torch.Tensor]) -> bool:
+    if not _is_valid_online_mxfp8_weight(w):
+        return False
+    return _get_or_quantize_mxfp8_weight(w, allow_create=False) is not None
+
+
 def _get_or_quantize_mxfp8_weight(
     w: torch.Tensor, *, allow_create: bool = True
 ) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
@@ -348,17 +355,22 @@ def _get_or_quantize_mxfp8_weight(
     entry = _NPU_ARCH35_MXFP8_WEIGHT_CACHE.get(key)
     if entry is not None:
         w_live = entry[0]()
-        if w_live is not None and (
-            (w_live is w and entry[7] == w._version)
-            or (
+        if w_live is not None:
+            if w_live is w:
+                # Same tensor object: require matching version so in-place copy_()
+                # invalidates instead of falling through to pointer matching.
+                if entry[7] == w._version:
+                    return entry[1], entry[2]
+            elif (
                 w_live.data_ptr() == key
                 and entry[3] == w.shape
                 and entry[4] == w.stride()
                 and entry[5] == w.dtype
                 and entry[6] == w.device
-            )
-        ):
-            return entry[1], entry[2]
+                and entry[7] == w_live._version
+                and entry[7] == w._version
+            ):
+                return entry[1], entry[2]
     if not allow_create or torch.get_device_module().is_current_stream_capturing():
         return None
     w_src = w.detach()
@@ -395,26 +407,25 @@ def npu_arch35_prepare_online_mxfp8_cache(
     weight_holder: torch.nn.Module,
     *,
     weight: Optional[torch.Tensor] = None,
-    cache_attr: str = "_npu_arch35_mxfp8_cache",
 ) -> bool:
-    """Eagerly populate the online MXFP8 weight cache before ACLGraph capture."""
+    """Eagerly populate the tensor-keyed online MXFP8 weight cache before graph capture.
+
+    Intentionally avoids attaching strong tensor references onto ``weight_holder`` so
+    replacing ``weight_holder.weight`` (e.g. ``set_embed_and_head``) frees old quantized
+    weights automatically via weakref finalization.
+    """
     w = weight if weight is not None else getattr(weight_holder, "weight", None)
     if not _is_valid_online_mxfp8_weight(w):
         return False
-    pair = _get_or_quantize_mxfp8_weight(w, allow_create=True)
-    if pair is None:
-        return False
-    setattr(weight_holder, cache_attr, (pair[0], pair[1], w.shape, w.data_ptr()))
-    return True
+    return _get_or_quantize_mxfp8_weight(w, allow_create=True) is not None
 
 
 def npu_arch35_online_mxfp8_matmul(
     x: torch.Tensor,
-    weight_holder: torch.nn.Module,
+    weight_holder: Optional[torch.nn.Module] = None,
     *,
     weight: Optional[torch.Tensor] = None,
     bias: Optional[torch.Tensor] = None,
-    cache_attr: str = "_npu_arch35_mxfp8_cache",
 ) -> torch.Tensor:
     """Online BF16/FP16 -> MXFP8 matmul on Ascend 950 (arch35) without mutating weight."""
     w = weight if weight is not None else weight_holder.weight
@@ -471,6 +482,25 @@ def npu_arch35_maybe_project_mxfp8_lm_head(
     if not is_npu_arch35():
         return None
     return npu_arch35_online_mxfp8_matmul(hidden_states, lm_head)
+
+
+def npu_arch35_maybe_project_mxfp8_draft_linear(
+    x: torch.Tensor,
+    weight_holder: Optional[torch.nn.Module] = None,
+    *,
+    weight: Optional[torch.Tensor] = None,
+) -> Optional[torch.Tensor]:
+    """Ascend 950 online MXFP8 projection for draft auxiliary heads (e.g. Markov w2)."""
+    if x.shape[0] <= 0 or not envs.SGLANG_NPU_ARCH35_MXFP8_DSPARK_DRAFT.get():
+        return None
+    w = weight if weight is not None else getattr(weight_holder, "weight", None)
+    if not _is_valid_online_mxfp8_weight(w):
+        return None
+    from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+
+    if not is_npu_arch35():
+        return None
+    return npu_arch35_online_mxfp8_matmul(x, weight_holder, weight=w)
 
 
 def _find_unquantized_lm_head(model: torch.nn.Module) -> Optional[torch.nn.Module]:
@@ -530,60 +560,109 @@ def npu_arch35_post_load_model(model: torch.nn.Module, *, is_draft: bool) -> Non
                 npu_arch35_prepare_online_mxfp8_cache(head)
 
 
-def npu_arch35_quantize_dspark_draft_model(model: torch.nn.Module) -> int:
-    """Convert dense BF16 DSpark/DFlash draft MLP, o_proj, and aux fc layers to online MXFP8.
+def _iter_draft_decoder_layers(model: torch.nn.Module):
+    layers = getattr(model, "layers", None)
+    if layers is not None:
+        return layers
+    inner = getattr(model, "model", None)
+    if inner is not None:
+        layers = getattr(inner, "layers", None)
+        if layers is not None:
+            return layers
+        inner2 = getattr(inner, "model", None)
+        if inner2 is not None:
+            layers = getattr(inner2, "layers", None)
+            if layers is not None:
+                return layers
+    return ()
 
-    Leaves ``qkv_proj`` and stacked target-context KV projections in BF16 to preserve
-    full attention K/V cache precision (maximizing speculative acceptance length),
-    while quantizing MLP (``gate_up_proj``/``down_proj``), ``o_proj``, and ``fc``
-    (~80% of draft weight bandwidth) to MXFP8 with fused
-    ``npu_add_rms_norm_dynamic_mx_quant`` and ``npu_swiglu_mx_quant``. 100% lossless
-    because all draft tokens are verified by the target model. Idempotent if invoked
-    more than once.
-    """
+
+def _try_convert_linear_base_to_mxfp8(mod: Optional[torch.nn.Module]) -> bool:
     from sglang.srt.layers.linear import LinearBase
     from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 
+    if (
+        mod is None
+        or not isinstance(mod, LinearBase)
+        or type(mod.quant_method) is not UnquantizedLinearMethod
+        or not hasattr(mod, "weight")
+        or mod.weight.dtype not in (torch.bfloat16, torch.float16)
+        or mod.weight.ndim != 2
+        or mod.weight.shape[1] % (2 * MXFP8_BLOCK_SIZE) != 0
+    ):
+        return False
+    mxfp8_method = NPUMXFP8LinearMethod()
+    mod.quant_method = mxfp8_method
+    mxfp8_method.process_weights_after_loading(mod)
+    return True
+
+
+def npu_arch35_quantize_dspark_draft_model(model: torch.nn.Module) -> int:
+    """Convert dense BF16 draft MLP, o_proj, aux fc, and Markov w2 to online MXFP8.
+
+    Covers DSpark/DFlash and MTP/EAGLE dense BF16 draft models. Leaves ``qkv_proj``
+    and target-context KV projections in BF16 to preserve full attention K/V cache
+    precision, while quantizing MLP (``gate_up_proj``/``down_proj``), ``o_proj``,
+    ``fc``, and ``markov_head.markov_w2`` to MXFP8. 100% lossless because all draft
+    tokens are verified by the target model. Idempotent if invoked more than once.
+    """
     converted = 0
-    for layer in getattr(model, "layers", ()):
+    for layer in _iter_draft_decoder_layers(model):
         candidates = []
         mlp = getattr(layer, "mlp", None)
         if mlp is None:
             inner = getattr(layer, "decoder_layer", None)
             mlp = getattr(inner, "mlp", None) if inner is not None else None
+        gate_up_proj = getattr(mlp, "gate_up_proj", None) if mlp is not None else None
         if mlp is not None:
-            candidates.extend(
-                [getattr(mlp, "gate_up_proj", None), getattr(mlp, "down_proj", None)]
-            )
+            candidates.extend([gate_up_proj, getattr(mlp, "down_proj", None)])
         attn = getattr(layer, "self_attn", None)
         if attn is not None:
             candidates.append(getattr(attn, "o_proj", None))
+        if hasattr(layer, "o_proj"):
+            candidates.append(getattr(layer, "o_proj", None))
         for mod in candidates:
-            if (
-                mod is None
-                or not isinstance(mod, LinearBase)
-                or type(mod.quant_method) is not UnquantizedLinearMethod
-                or not hasattr(mod, "weight")
-                or mod.weight.dtype not in (torch.bfloat16, torch.float16)
-                or mod.weight.ndim != 2
-                or mod.weight.shape[1] % (2 * MXFP8_BLOCK_SIZE) != 0
-            ):
-                continue
-            mxfp8_method = NPUMXFP8LinearMethod()
-            mod.quant_method = mxfp8_method
-            mxfp8_method.process_weights_after_loading(mod)
-            converted += 1
+            if _try_convert_linear_base_to_mxfp8(mod):
+                converted += 1
+        # Refresh cached fused norm+mx_quant flag on Qwen3.5/MTP decoder layers.
+        fusion_env = getattr(envs, "SGLANG_NPU_ENABLE_MXFP8_FUSION", None)
+        fusion_enabled = True if fusion_env is None else bool(fusion_env.get())
+        if (
+            hasattr(layer, "_ffn_npu_mxfp8")
+            and gate_up_proj is not None
+            and isinstance(
+                getattr(gate_up_proj, "quant_method", None), NPUMXFP8LinearMethod
+            )
+            and fusion_enabled
+            and hasattr(
+                getattr(torch.ops, "npu", None), "npu_add_rms_norm_dynamic_mx_quant"
+            )
+        ):
+            layer._ffn_npu_mxfp8 = True
 
     fc = getattr(model, "fc", None)
-    if (
+    if _try_convert_linear_base_to_mxfp8(fc):
+        converted += 1
+    elif (
         isinstance(fc, torch.nn.Linear)
         and fc.bias is None
-        and fc.weight.dtype in (torch.bfloat16, torch.float16)
-        and fc.weight.ndim == 2
-        and fc.weight.shape[1] % (2 * MXFP8_BLOCK_SIZE) == 0
-        and getattr(fc, "_npu_arch35_mxfp8_cache", None) is None
+        and _is_valid_online_mxfp8_weight(fc.weight)
+        and not _has_online_mxfp8_cache(fc.weight)
     ):
         if npu_arch35_prepare_online_mxfp8_cache(fc):
+            converted += 1
+
+    markov_head = getattr(model, "markov_head", None)
+    markov_w2 = (
+        getattr(markov_head, "markov_w2", None) if markov_head is not None else None
+    )
+    if (
+        isinstance(markov_w2, torch.nn.Linear)
+        and markov_w2.bias is None
+        and _is_valid_online_mxfp8_weight(markov_w2.weight)
+        and not _has_online_mxfp8_cache(markov_w2.weight)
+    ):
+        if npu_arch35_prepare_online_mxfp8_cache(markov_w2):
             converted += 1
 
     if converted > 0:

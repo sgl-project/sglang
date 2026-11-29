@@ -918,7 +918,7 @@ class DFlashMLP(nn.Module):
         return (
             self._enable_npu_swiglu_mx_quant
             and gate_up.ndim == 2
-            and gate_up.dtype in (torch.bfloat16, torch.float16)
+            and gate_up.dtype == torch.bfloat16
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -1092,11 +1092,9 @@ def _is_npu_mxfp8_linear(linear: Optional[nn.Module]) -> bool:
     qm = getattr(linear, "quant_method", None)
     if qm is None:
         return False
-    w8a8_fn = getattr(qm, "w8a8_block_fp8_linear", None)
-    return (
-        getattr(w8a8_fn, "__name__", "") == "npu_w8a8_mxfp8_linear"
-        or qm.__class__.__name__ == "NPUMXFP8LinearMethod"
-    )
+    # Only NPUMXFP8LinearMethod consumes pre-quantized (qx, scale) tuple inputs
+    # directly; block-FP8 Fp8LinearMethod requantizes raw activations instead.
+    return qm.__class__.__name__ == "NPUMXFP8LinearMethod"
 
 
 def _can_fuse_npu_norm_mxfp8(
@@ -1176,7 +1174,7 @@ class DFlashDecoderLayer(nn.Module):
         self._fuse_ffn_norm_mxfp8: Optional[bool] = None
 
     def _fuse_norm_ok(self, kind: str, x: torch.Tensor) -> bool:
-        if not _is_npu or x.ndim != 2 or x.dtype not in (torch.bfloat16, torch.float16):
+        if not _is_npu or x.ndim != 2 or x.dtype != torch.bfloat16:
             return False
         if kind == "attn":
             if self._fuse_attn_norm_mxfp8 is None:
