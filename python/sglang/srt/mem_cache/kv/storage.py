@@ -33,6 +33,7 @@ from sglang.srt.mem_cache.kv.advance import (
 )
 from sglang.srt.mem_cache.kv.alloc.page_usage import Consumer
 from sglang.srt.mem_cache.kv.alloc.signals import (
+    HostBackup,
     NetworkTransfer,
     NetworkWaiter,
     ReceiveHold,
@@ -995,7 +996,14 @@ class KVStorage:
             return self._allocator.state.slots.translate
         return lambda ids: self._host_token_ids(sub_pool, ids)
 
-    def record_host_transfer(self, signal, transfers, *, writes: bool) -> None:
+    def record_host_transfer(
+        self,
+        signal,
+        transfers,
+        *,
+        writes: bool,
+        host_backup: Optional[HostBackup] = None,
+    ) -> None:
         """Record a submitted host copy, completing at ``signal``: a load-back
         or restore ``writes`` its device rows, a backup reads them. A page move
         then waits it only for the pages it touches. Transfers over a view this
@@ -1012,7 +1020,10 @@ class KVStorage:
             if name is None:
                 continue
             self._member(name).record_transfer(
-                signal, self._host_copy_ids(name, transfer), writes=writes
+                signal,
+                self._host_copy_ids(name, transfer),
+                writes=writes,
+                host_backup=host_backup,
             )
 
     def _host_copy_ids(self, sub_pool: str, transfer) -> torch.Tensor:

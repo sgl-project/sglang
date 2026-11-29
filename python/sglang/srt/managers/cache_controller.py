@@ -49,10 +49,14 @@ from sglang.srt.mem_cache.hicache_key_scheme import (
     normalize_dtype,
     plan_unified_kv,
 )
+from sglang.srt.mem_cache.kv.alloc.signals import (
+    HostBackup,
+    supports_device_recovery,
+)
 from sglang.srt.mem_cache.kv.memory.views import KVLayoutView, MLAKVView
 from sglang.srt.mem_cache.l2_transfer import L2Transfer, L2TransferEngine
 from sglang.srt.mem_cache.utils import get_storage_hash_str
-from sglang.srt.runtime_context import get_memory, get_parallel
+from sglang.srt.runtime_context import get_disagg, get_memory, get_parallel
 from sglang.srt.utils import get_device_module
 from sglang.srt.utils.device import async_h2d_tensor
 
@@ -214,6 +218,7 @@ class HiCacheAck(NamedTuple):
     # Total bytes moved by the op across all pools, including draft piggyback
     # and sidecar transfers that the per-pool token counts exclude.
     num_bytes: int = 0
+    host_backup: Optional[HostBackup] = None
 
 
 @dataclass
@@ -1122,9 +1127,22 @@ class HiCacheController:
         transfers = self._l2_transfers(host_indices, device_indices, pool_transfers)
         completion = self.l2_transfer_engine.submit_device_to_host(transfers)
 
+        host_backup = None
         if self.kv_storage is not None:
+            if (
+                self.write_policy == "write_through"
+                and supports_device_recovery(self.device)
+                and get_memory().enable_unified_memory
+                and get_memory().hicache_host_memory_mode == "cache"
+                and get_disagg().disaggregation_mode == "null"
+                and get_parallel().tp_size == get_parallel().pp_size == 1
+            ):
+                host_backup = HostBackup()
             self.kv_storage.record_host_transfer(
-                completion.finish_event, transfers, writes=False
+                completion.finish_event,
+                transfers,
+                writes=False,
+                host_backup=host_backup,
             )
 
         self.ack_write_queue.append(
@@ -1136,6 +1154,7 @@ class HiCacheController:
                 timing_enabled=completion.timing_enabled,
                 num_tokens_by_pool=self._num_tokens_by_pool(op),
                 num_bytes=self._transfer_num_bytes(op),
+                host_backup=host_backup,
             )
         )
 

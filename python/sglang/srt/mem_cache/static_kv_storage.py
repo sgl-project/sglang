@@ -44,6 +44,7 @@ if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
     from sglang.srt.mem_cache.allocator.base import BaseTokenToKVPoolAllocator
     from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
+    from sglang.srt.mem_cache.kv.alloc.signals import HostBackup
     from sglang.srt.mem_cache.kv.state_storage import StateStorage
     from sglang.srt.mem_cache.kv.storage import KVStorage
     from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
@@ -468,7 +469,14 @@ class StaticKVStorage:
     def retire_forward(self, forward_done) -> None:
         """See `KVStorage.retire_forward`: nothing was recorded."""
 
-    def record_host_transfer(self, signal, transfers, *, writes: bool) -> None:
+    def record_host_transfer(
+        self,
+        signal,
+        transfers,
+        *,
+        writes: bool,
+        host_backup: HostBackup | None = None,
+    ) -> None:
         """See `KVStorage.record_host_transfer`: no row moves under a copy."""
 
     def record_network_transfer(

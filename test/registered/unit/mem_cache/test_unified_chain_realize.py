@@ -17,7 +17,7 @@ from sglang.srt.mem_cache.kv.alloc import band as band_module
 from sglang.srt.mem_cache.kv.alloc.band import allocator_operation
 from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
 from sglang.srt.mem_cache.kv.alloc.pricing import feasible, first_plan
-from sglang.srt.mem_cache.kv.alloc.signals import NetworkTransfer
+from sglang.srt.mem_cache.kv.alloc.signals import HostBackup, NetworkTransfer
 from sglang.srt.mem_cache.kv.build import UnifiedBuildContext, build_kv_storage
 from sglang.srt.mem_cache.kv.decl import (
     MHAGeometry,
@@ -955,6 +955,60 @@ class TestEndsPackOnTheDevice(CustomTestCase):
         self.assertGreater(on_device, 0)
         self.assertGreater(on_host, 0)
 
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+    def test_device_pack_after_overlapping_host_backups(self):
+        def mamba_chain(device, _chain, lazy):
+            return _several_floats(device, (), state=True, lazy=lazy)
+
+        with patch(f"{__name__}._allocator", side_effect=mamba_chain):
+            allocator, _ = self._build("cuda", seed=3004, fixed=False)
+            oracle, _ = self._build("cuda", seed=3004, fixed=False)
+        band = allocator.full_attn_allocator
+        demands = {"full": 7, "mamba": 6}
+        self.assertIsNone(allocator.plan_in_place(demands))
+        page = min(_live_pages(band))
+        size = band.entry_bytes_per_page
+        source = allocator.arena.raw[page * size : (page + 1) * size]
+        expected = source.cpu()
+        reader = torch.cuda.Stream()
+        reader.wait_stream(torch.cuda.current_stream())
+        ids = torch.tensor([page], device="cuda", dtype=torch.int64)
+        backups = []
+        for _ in range(2):
+            host = torch.empty(expected.shape, dtype=expected.dtype, pin_memory=True)
+            event = torch.cuda.Event()
+            with torch.cuda.stream(reader):
+                torch.cuda._sleep(10_000_000)
+                host.copy_(source, non_blocking=True)
+                event.record()
+            backup = HostBackup()
+            band.record_transfer(
+                event, ids, writes=False, unit_tokens=1, host_backup=backup
+            )
+            backups.append((backup, event, host))
+
+        self.assertFalse(band.can_pack_on_device())
+        for index, (backup, event, host) in enumerate(backups):
+            event.synchronize()
+            backup.acknowledge()
+            self.assertTrue(torch.equal(host, expected))
+            self.assertEqual(band.can_pack_on_device(), index == 1)
+
+        with patch.object(
+            band_module.Band,
+            "_check_host_read",
+            side_effect=AssertionError("device pack read page IDs on the host"),
+        ):
+            got = allocator._plan_and_take(demands)
+        self.assertGreater(sum(b._stats_n_device_packs for b in allocator.bands), 0)
+        with patch.object(type(oracle), "_pack_ends_on_device", return_value=None):
+            expected_takes = oracle._plan_and_take(demands)
+        self.assertIsNotNone(got)
+        self.assertEqual(got.keys(), expected_takes.keys())
+        for name, pages in expected_takes.items():
+            self.assertEqual(got[name].tolist(), pages.tolist(), name)
+        self._assert_same(allocator, oracle, bound=False)
+
     def _check_float_relocation(self, device):
         # Relocate right with partial overlap, right into a disjoint span,
         # and left with partial overlap. Every history leaves pending pages.
@@ -1004,6 +1058,31 @@ class TestEndsPackOnTheDevice(CustomTestCase):
                     self.assertEqual(free.numel(), holes)
                     self.assertTrue(torch.equal(free, expected))
                     self.assertEqual(free.untyped_storage().nbytes(), free.nbytes)
+
+    def test_float_relocation_resumes_only_after_host_backup_ack(self):
+        allocator, _ = self._build("cpu", seed=3020, fixed=False)
+        window = next(b for b in allocator.bands if b.grow_direction == "float")
+        demands = {"mamba": 8, "window_32": 0, "full": 26}
+        span = window._span_range()
+        backup = HostBackup()
+        ids = torch.tensor([min(_live_pages(window))], dtype=torch.int64)
+        window.record_transfer(
+            _FiredEvent(), ids, writes=False, unit_tokens=1, host_backup=backup
+        )
+        window.usage.prune()
+        self.assertIsNone(allocator._pack_ends_on_device(demands))
+        self.assertEqual(window._span_range(), span)
+
+        backup.acknowledge()
+        with patch.object(window, "device", "xpu"):
+            self.assertIsNone(allocator._pack_ends_on_device(demands))
+        with patch.object(
+            band_module.Band,
+            "_check_host_read",
+            side_effect=AssertionError("device relocation read page IDs on the host"),
+        ):
+            self.assertIsNotNone(allocator._plan_and_take(demands))
+        self.assertNotEqual(window._span_range(), span)
 
     def test_float_relocation_matches_host_on_cpu(self):
         self._check_float_relocation("cpu")

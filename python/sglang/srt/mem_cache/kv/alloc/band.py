@@ -74,6 +74,7 @@ from sglang.srt.mem_cache.kv.alloc.page_usage import (
     PageUsage,
 )
 from sglang.srt.mem_cache.kv.alloc.signals import (
+    HostBackup,
     NetworkWaiter,
     ReceiveHold,
     StreamTransfer,
@@ -507,6 +508,7 @@ class Band:
         # transfers, and pages a move vacated while readers could still read
         # them (`PageUsage`).
         self.usage = PageUsage()
+        self._pending_host_backups: Set[HostBackup] = set()
         # Move batches that may have moved a held receive row (one issued
         # while a hold is open and not fixed in place), and whether a relief
         # has the held rows fixed now.
@@ -644,6 +646,10 @@ class Band:
         # A clear runs with no forward in flight: pending pages are free.
         self._pending_until_retire = NO_PENDING_PAGES
         self._pending_host = []
+        if self._pending_host_backups:
+            # A reset that discarded copy acknowledgments leaves the old gate closed.
+            self.records_transfers = True
+            self._pending_host_backups.clear()
         self.usage.reset()
         self._capacity_epoch += 1  # fixed pages are capacity-bearing
 
@@ -915,9 +921,11 @@ class Band:
     # every band of a chain (`ChainAllocator.set_network_waiter`).
     network_waiter: Optional[NetworkWaiter] = None
 
-    # Whether a transfer was ever recorded on this band (`record_transfer`): a
-    # host copy or a network engine, whose pages only a host read names.
+    # Transfers without a managed backup acknowledgment keep the host path.
     records_transfers: bool = False
+
+    def has_transfer_constraints(self) -> bool:
+        return self.records_transfers or bool(self._pending_host_backups)
 
     def cap_available(self, tokens: int) -> int:
         if self.max_live_tokens is None:
@@ -2118,6 +2126,7 @@ class Band:
         unit_tokens: Optional[int] = None,
         widened: bool = False,
         copy: bool = True,
+        host_backup: Optional[HostBackup] = None,
     ) -> None:
         """Record a transfer that reads, or with ``writes`` writes, the pages
         this band's controller ids ``ids`` name: until ``signal`` completes, or
@@ -2129,7 +2138,11 @@ class Band:
         not ``copy``."""
         if ids is None or len(ids) == 0:
             return
-        self.records_transfers = True
+        if host_backup is None:
+            self.records_transfers = True
+        else:
+            assert not writes and release is None
+            host_backup.record(self._pending_host_backups)
         self.usage.record_transfer(
             signal,
             ids,
@@ -2900,14 +2913,14 @@ class Band:
     def can_pack_on_device(self) -> bool:
         """Whether `pack_on_device` may pack this band, decided from logical
         state alone: an end that compacts lazily, with no fixed page, no
-        transfer ever recorded, and every unfinished forward ended by the
+        transfer constraints, and every unfinished forward ended by the
         latest one."""
         return (
             self.grow_direction != "float"
             and self.lazy_compaction
             and self.min_page_index >= 1
             and not self.usage.fixed
-            and not self.records_transfers
+            and not self.has_transfer_constraints()
             and (self.usage.latest_forward is not None or not self.usage.forwards())
         )
 
@@ -3565,7 +3578,7 @@ class FloatBand(Band):
             supports_device_recovery(self.device)
             and self.min_page_index >= 1
             and not self.usage.fixed
-            and not self.records_transfers
+            and not self.has_transfer_constraints()
             and (self.usage.latest_forward is not None or not self.usage.forwards())
         )
 

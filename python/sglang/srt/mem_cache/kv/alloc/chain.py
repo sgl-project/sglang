@@ -1834,7 +1834,10 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
         )
         if (
             self.full_attn_allocator.network_waiter is not None
-            or any(band.records_transfers or band.usage.fixed for band in self.bands)
+            or any(
+                band.has_transfer_constraints() or band.usage.fixed
+                for band in self.bands
+            )
             or any(band._allocated_pages() == 0 for band in pending_floats)
         ):
             return None

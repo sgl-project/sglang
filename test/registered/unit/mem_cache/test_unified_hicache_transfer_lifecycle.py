@@ -52,7 +52,13 @@ from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.srt.mem_cache.unified_cache.tree_core_registry import _TREE_CORE_REGISTRY
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
-from sglang.srt.runtime_context import publish, reset_context
+from sglang.srt.runtime_context import (
+    get_disagg,
+    get_memory,
+    get_parallel,
+    publish,
+    reset_context,
+)
 from sglang.srt.server_args import ServerArgs, set_global_server_args_for_scheduler
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.tree_slots import (
@@ -919,6 +925,127 @@ class TestLoadBackAdmission(_UnifiedHiCacheCase):
             )
         self.assertEqual(self.allocator.verify_byte_accounting(), [])
         self.cache.sanity_check()
+
+
+class TestWriteThroughPacking(_UnifiedHiCacheCase):
+    def test_packing_waits_for_each_backup_ack(self):
+        self._cache(write_policy="write_through", tokens=64)
+        for start in (1, 201):
+            self._insert(list(range(start, start + PAGE)), start)
+            self.cache.flush_pending_backups()
+
+        bands = self.allocator.bands
+        self.assertEqual(len(self.controller.ack_write_queue), 2)
+        first, second = self.controller.ack_write_queue
+        self.assertIsNot(first.host_backup, second.host_backup)
+        self.assertIsNotNone(first.host_backup)
+        for band in bands:
+            # Even removal of an event-complete transfer from the hazard ledger
+            # leaves the independent packing restriction until the ACK.
+            band.usage.prune()
+            self.assertFalse(band.usage.transfers())
+            self.assertFalse(band.can_pack_on_device())
+
+        self.cache.writing_check(finish_count=1)
+        first.host_backup.acknowledge()
+        self.assertTrue(all(not band.can_pack_on_device() for band in bands))
+
+        self.cache.writing_check(finish_count=1)
+        self.assertTrue(all(band.can_pack_on_device() for band in bands))
+        self.cache.sanity_check()
+
+    def test_blocking_drain_releases_backup_constraint(self):
+        self._cache(write_policy="write_through", tokens=64)
+        self._insert(list(range(1, PAGE + 1)), 100)
+        self.cache.flush_pending_backups()
+        bands = self.allocator.bands
+        self.assertTrue(all(not band.can_pack_on_device() for band in bands))
+
+        self.cache.writing_check(write_back=True)
+
+        self.assertFalse(self.controller.ack_write_queue)
+        self.assertTrue(all(band.can_pack_on_device() for band in bands))
+        self.cache.sanity_check()
+
+    def test_failed_backup_completion_keeps_the_constraint(self):
+        self._cache(write_policy="write_through", tokens=64)
+        self._insert(list(range(1, PAGE + 1)), 100)
+        self.cache.flush_pending_backups()
+        (ack,) = self.controller.ack_write_queue
+        for method in ("synchronize", "finish_node"):
+            with self.subTest(method=method):
+                failure = RuntimeError("backup completion failed")
+                if method == "synchronize":
+                    mock_event = mock.Mock()
+                    mock_event.synchronize.side_effect = failure
+                    pending_ack = ack._replace(finish_event=mock_event)
+                    cleanup = contextlib.nullcontext()
+                else:
+                    pending_ack = ack
+                    cleanup = mock.patch.object(
+                        self.cache, "_finish_write_through_ack", side_effect=failure
+                    )
+                self.controller.ack_write_queue[:] = [pending_ack]
+                with cleanup, self.assertRaisesRegex(RuntimeError, "completion failed"):
+                    self.cache.writing_check(finish_count=1)
+                self.assertTrue(
+                    all(not band.can_pack_on_device() for band in self.allocator.bands)
+                )
+        self.controller.ack_write_queue.append(ack)
+        self.cache.writing_check(finish_count=1)
+
+    def test_untracked_device_write_keeps_the_fallback_after_backup_ack(self):
+        self._cache(write_policy="write_through", tokens=64)
+        ids, _ = self._insert(list(range(1, PAGE + 1)), 100)
+        self.cache.flush_pending_backups()
+        (ack,) = self.controller.ack_write_queue
+        owner = self.allocator.full_attn_allocator
+        owner.record_transfer(ack.finish_event, ids, writes=True)
+        self.cache.writing_check(finish_count=1)
+        owner.usage.prune()
+
+        self.assertFalse(owner.can_pack_on_device())
+        self.assertTrue(self.allocator.swa_attn_allocator.can_pack_on_device())
+
+    def test_other_configurations_keep_the_untracked_backup_path(self):
+        controls = {
+            "tp": lambda: get_parallel().override(
+                tp_size=2, attn_tp_size=2, moe_tp_size=2
+            ),
+            "pp": lambda: get_parallel().override(pp_size=2),
+            "pd": lambda: get_disagg().override(disaggregation_mode="prefill"),
+            "buffer": lambda: get_memory().override(
+                hicache_host_memory_mode="buffer_only"
+            ),
+            "write_back": lambda: mock.patch.object(
+                self.controller, "write_policy", "write_back"
+            ),
+        }
+        self._cache(write_policy="write_through", tokens=64)
+        for index, (name, override) in enumerate(controls.items(), start=1):
+            with self.subTest(mode=name):
+                self._insert(list(range(index * PAGE, (index + 1) * PAGE)), index)
+                with override():
+                    self.cache.flush_pending_backups()
+                (ack,) = self.controller.ack_write_queue
+                self.assertIsNone(ack.host_backup)
+                self.cache.writing_check(finish_count=1)
+
+        self.assertTrue(
+            all(not band.can_pack_on_device() for band in self.allocator.bands)
+        )
+
+    def test_reset_with_unacknowledged_copy_keeps_the_fallback(self):
+        self._cache(write_policy="write_through", tokens=64)
+        self._insert(list(range(1, PAGE + 1)), 100)
+        self.cache.flush_pending_backups()
+        (ack,) = self.controller.ack_write_queue
+        band = self.allocator.full_attn_allocator
+
+        band.clear()
+        ack.host_backup.acknowledge()
+
+        self.assertFalse(band.can_pack_on_device())
 
 
 class TestWritePolicySwitch(_UnifiedHiCacheCase):
