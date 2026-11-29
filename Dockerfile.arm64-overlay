@@ -1,3 +1,0 @@
-FROM --platform=linux/arm64 lmsysorg/sglang:nightly-dev-20261013-7224fce1
-COPY python/sglang /sgl-workspace/sglang/python/sglang
-ENV SGLANG_SOURCE_REF=kediwu0331/sglang@8d8dd41738f47817a506ccbf8fef975317757c66
