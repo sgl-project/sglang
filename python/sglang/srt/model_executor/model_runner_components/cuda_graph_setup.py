@@ -743,7 +743,9 @@ def capture_prefill_graph(
         f"avail mem={before_mem:.2f} GB"
     )
 
-    prefill_runner = PrefillCudaGraphRunner(model_runner)
+    prefill_runner = PrefillCudaGraphRunner(
+        model_runner, paged_expert_staging=eager_runner.paged_expert_staging
+    )
 
     after_mem = get_available_gpu_memory(model_runner.device, model_runner.gpu_id)
     mem_usage = before_mem - after_mem

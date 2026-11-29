@@ -183,6 +183,7 @@ from sglang.srt.utils.foundry_adapter import get_foundry_adapter
 
 if TYPE_CHECKING:
     from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
+    from sglang.srt.layers.moe.paged_experts.store import PrefillStaging
     from sglang.srt.model_executor.model_runner import ModelRunner
 
 logger = logging.getLogger(__name__)
@@ -362,7 +363,12 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             return isinstance(backend, DeepseekSparseAttnBackend)
         return isinstance(self.model_runner.attn_backend, DeepseekSparseAttnBackend)
 
-    def __init__(self, model_runner: ModelRunner):
+    def __init__(
+        self,
+        model_runner: ModelRunner,
+        *,
+        paged_expert_staging: Optional[PrefillStaging] = None,
+    ):
         if get_schedule().enable_mixed_chunk:
             backend = get_exec().graph.cuda_graph_config.prefill.backend
             assert backend in (Backend.BREAKABLE, Backend.FULL), (
@@ -400,6 +406,9 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         prefill_config = get_exec().graph.cuda_graph_config.prefill
         self.prefill_backend_name = prefill_config.backend
         self._is_breakable_backend = self.prefill_backend_name == Backend.BREAKABLE
+        self._paged_expert_staging = (
+            paged_expert_staging if self._is_breakable_backend else None
+        )
         qwen_bcg = self.prefill_backend_name == Backend.BREAKABLE and is_qwen4_exp(
             model_runner.model_config.hf_config
         )
@@ -921,6 +930,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         *,
         num_tokens: Optional[int] = None,
         raw_num_tokens: Optional[int] = None,
+        paged_expert_staging: Optional[PrefillStaging] = None,
     ):
         with (
             set_forward_batch(forward_batch),
@@ -930,7 +940,10 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                 zero_padded_tail=self._zero_padded_tail(),
             ),
             forward_context(
-                ForwardContext(attn_backend=self.model_runner.attn_backend),
+                ForwardContext(
+                    attn_backend=self.model_runner.attn_backend,
+                    paged_expert_staging=paged_expert_staging,
+                ),
                 forward_batch=forward_batch,
             ),
             set_tc_piecewise_forward_context(
@@ -2521,6 +2534,15 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                 static_forward_batch,
                 num_tokens=static_num_tokens,
                 raw_num_tokens=raw_num_tokens,
+                # The static batch also represents MIXED as EXTEND. Use the
+                # live mode to enable staging only for unmixed replay breaks.
+                paged_expert_staging=(
+                    self._paged_expert_staging
+                    if self._paged_expert_staging is not None
+                    and forward_batch.forward_mode == ForwardMode.EXTEND
+                    and not forward_batch.eager_mixed_as_extend
+                    else None
+                ),
             ):
                 return self.model_runner.model.forward(
                     tail_batch.input_ids,

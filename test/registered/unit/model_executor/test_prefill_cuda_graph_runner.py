@@ -377,7 +377,7 @@ class TestPrefillCudaGraphRunnerChunkedPrefix(CustomTestCase):
         )
 
     def test_low_free_memory_still_captures_prefill_graph(self):
-        eager_runner = object()
+        eager_runner = SimpleNamespace(paged_expert_staging=object())
         prefill_runner = object()
         # The capture decision reads the graph configuration and the LoRA flag
         # out of the bags.
@@ -428,13 +428,16 @@ class TestPrefillCudaGraphRunnerChunkedPrefix(CustomTestCase):
                 graph_setup,
                 "PrefillCudaGraphRunner",
                 return_value=prefill_runner,
-            ),
+            ) as create_runner,
         ):
             capture = capture_prefill_graph(
                 model_runner=model_runner,
                 eager_runner=eager_runner,
             )
 
+        create_runner.assert_called_once_with(
+            model_runner, paged_expert_staging=eager_runner.paged_expert_staging
+        )
         self.assertIs(capture.runner, prefill_runner)
 
     def test_no_fitting_capture_size_falls_back_to_eager(self):

@@ -5,9 +5,9 @@ from __future__ import annotations
 
 import concurrent.futures
 import contextlib
+import copy
 import ctypes
 import functools
-import itertools
 import logging
 import math
 import mmap
@@ -28,6 +28,12 @@ from typing import (
 )
 
 import torch
+
+from sglang.srt.utils.device import (
+    create_device_event,
+    create_device_stream,
+    device_stream_context,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -189,72 +195,83 @@ class HostExpertStore:
 
 
 class PrefillStaging:
-    """One wave of GPU scratch, shared by the model worker's eager MoE layers."""
+    """One scratch bank shared across the worker's eager prefill MoE waves."""
 
     def __init__(self, device):
         self.device = torch.device(device)
         self.stream = None
         self.buffer = None
-        self.ready = torch.cuda.Event()
-        self.free = torch.cuda.Event()
-        self.has_free = False
+        self.ready = create_device_event(self.device)
+        self.consumed: list[torch.cuda.Event | None] = [None, None]
 
-    def prepare(self, host, num_slots):
+    def prepare(self, layer, host, num_slots):
         layout = {}
         offset = 0
         for name, tensor in host.items():
             shape = (num_slots, *tensor.shape[1:])
-            nbytes = math.prod(shape) * tensor.element_size()
-            if nbytes:
-                # Preserve alignment for typed views of the byte buffer.
-                offset = (offset + 255) // 256 * 256
-                layout[name] = (offset, nbytes, shape, tensor.dtype)
-                offset += nbytes
+            if math.prod(shape) == 0:
+                continue
+            original = getattr(layer, name)
+            stride = original.stride()
+            # Keep the original runner layout, including any gaps between rows.
+            elements = 1 + sum((size - 1) * step for size, step in zip(shape, stride))
+            nbytes = elements * tensor.element_size()
+            offset = (offset + 255) // 256 * 256
+            layout[name] = (offset, nbytes, shape, stride, original)
+            offset += nbytes
         if self.stream is None:
-            self.stream = torch.cuda.Stream(device=self.device)
+            self.stream = create_device_stream(self.device)
         if self.buffer is None or self.buffer.numel() < offset:
             try:
                 # Allocate on the stream that first writes the storage.
-                with torch.cuda.stream(self.stream):
+                with device_stream_context(self.stream):
                     self.buffer = torch.empty(
                         offset, device=self.device, dtype=torch.uint8
                     )
             except torch.cuda.OutOfMemoryError:
                 return None
-        return {
-            name: self.buffer.narrow(0, start, size).view(dtype).view(shape)
-            for name, (start, size, shape, dtype) in layout.items()
-        }
+        # Preserve the layer interface expected by each runner while leaving the real
+        # parameters (including the addresses bound by decode) untouched.
+        view = copy.copy(layer)
+        view._parameters = layer._parameters.copy()
+        view._buffers = layer._buffers.copy()
+        for name, (start, size, shape, stride, original) in layout.items():
+            tensor = self.buffer.narrow(0, start, size).view(original.dtype)
+            tensor = tensor.as_strided(shape, stride)
+            if isinstance(original, torch.nn.Parameter):
+                tensor = torch.nn.Parameter(tensor, requires_grad=False)
+            tensor.__dict__.update(original.__dict__)
+            setattr(view, name, tensor)
+        return view
 
-    def stage(self, scratch, host, loads):
-        with torch.cuda.stream(self.stream):
-            if self.has_free:
-                self.stream.wait_event(self.free)
-            for name, tensor in scratch.items():
-                for expert, slot in loads:
-                    tensor[slot].copy_(host[name][expert], non_blocking=True)
+    def stage(self, store, layer, loads, bank):
+        with device_stream_context(self.stream):
+            consumed = self.consumed[bank]
+            if consumed is not None:
+                self.stream.wait_event(consumed)
+            if bank == 0:
+                for name in store.host:
+                    getattr(layer, name).record_stream(self.stream)
+            store.page_in(layer, loads)
             self.ready.record(self.stream)
 
-    def commit(self, scratch, layer, loads):
-        compute = torch.cuda.current_stream(self.device)
-        compute.wait_event(self.ready)
-        self.buffer.record_stream(compute)
-        # Slots are often contiguous. Merge their D2D copies without moving hits.
-        slots = sorted(slot for _, slot in loads)
+    @contextlib.contextmanager
+    def consume(self, bank, staged):
+        compute = torch.get_device_module(self.device).current_stream(self.device)
+        if staged:
+            compute.wait_event(self.ready)
+        if bank == 1:
+            self.buffer.record_stream(compute)
         try:
-            for _, run in itertools.groupby(
-                enumerate(slots), lambda pair: pair[1] - pair[0]
-            ):
-                group = list(run)
-                first, last = group[0][1], group[-1][1] + 1
-                for name, tensor in scratch.items():
-                    getattr(layer, name).data[first:last].copy_(
-                        tensor[first:last], non_blocking=True
-                    )
+            yield
         finally:
-            # GEMMs read the real slots, so the next H2D can start after this D2D.
-            self.free.record(compute)
-            self.has_free = True
+            # The runner reads this bank directly, so its last GEMM must be queued
+            # before the copy stream can reuse the same storage.
+            consumed = self.consumed[bank]
+            if consumed is None:
+                consumed = create_device_event(self.device)
+            consumed.record(compute)
+            self.consumed[bank] = consumed
 
 
 class ExpertLoads:

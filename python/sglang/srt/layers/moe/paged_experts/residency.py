@@ -45,6 +45,20 @@ class LRUPolicy:
             experts=experts, slots=[self.resident[e] for e in experts], loads=loads
         )
 
+    def retain_waves(self, waves: List[Wave]) -> None:
+        """Publish the waves actually written and consumed in the permanent bank.
+
+        The first wave fills the bank. Subsequent waves only replace their own
+        slots, so untouched experts keep their relative recency.
+        """
+        owners = OrderedDict()
+        for wave in waves:
+            for expert, slot in zip(wave.experts, wave.slots):
+                owners.pop(slot, None)
+                owners[slot] = expert
+        self.resident = OrderedDict((expert, slot) for slot, expert in owners.items())
+        assert len(self.resident) == self.num_slots
+
 
 def plan_waves(
     policy: LRUPolicy, distinct: List[int], in_host_rows: AbstractSet[int] = frozenset()

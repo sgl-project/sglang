@@ -591,6 +591,7 @@ class TestPrefillCudaGraphRunnerHelpers(CustomTestCase):
             for positional in (True, False):
                 with self.subTest(first_rank=first_rank, positional=positional):
                     runner = PrefillCudaGraphRunner.__new__(PrefillCudaGraphRunner)
+                    runner._paged_expert_staging = None
                     runner._is_full_backend = False
                     runner.is_dsv41_model = False
                     runner._qwen_bcg_hc_sidechannel = False
@@ -711,6 +712,7 @@ class TestPrefillCudaGraphRunnerHelpers(CustomTestCase):
         )
 
         runner = PrefillCudaGraphRunner.__new__(PrefillCudaGraphRunner)
+        runner._paged_expert_staging = None
         runner._is_full_backend = False
         runner.is_dsv41_model = False
         runner._qwen_bcg_hc_sidechannel = False
@@ -738,6 +740,7 @@ class TestPrefillCudaGraphRunnerHelpers(CustomTestCase):
 
     def test_bcg_mtp_draft_replay_fills_hc_width_input_embeds_slot(self):
         runner = PrefillCudaGraphRunner.__new__(PrefillCudaGraphRunner)
+        runner._paged_expert_staging = None
         runner._is_full_backend = False
         runner.is_dsv41_model = False
         runner._qwen_bcg_hc_sidechannel = False

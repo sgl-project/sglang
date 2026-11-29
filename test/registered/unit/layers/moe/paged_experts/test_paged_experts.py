@@ -23,7 +23,7 @@ from sglang.srt.layers.moe.paged_experts import (
 )
 from sglang.srt.layers.moe.paged_experts import store as store_module
 from sglang.srt.layers.moe.paged_experts.disk_tier import TieredExpertStore
-from sglang.srt.layers.moe.paged_experts.executor import EagerExecutor
+from sglang.srt.layers.moe.paged_experts.executor import DeviceExecutor, EagerExecutor
 from sglang.srt.layers.moe.paged_experts.expert_cache import (
     ExpertCache,
     ExpertReader,
@@ -70,6 +70,9 @@ from sglang.srt.model_executor.forward_context import ForwardContext, forward_co
 from sglang.srt.model_executor.runner.base_cuda_graph_runner import freeze_gc
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
     breakable_cuda_graph,
+)
+from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context import (
+    enable_breakable_cuda_graph,
 )
 from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
@@ -289,101 +292,178 @@ def _paged_layer(
 
 class TestPagedForward(CustomTestCase):
     @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA streams")
-    def test_prefill_staging_preserves_slots_and_outputs(self):
+    def test_prefill_banks_publish_only_permanent_weights(self):
+        self._check_prefill_banks_publish_only_permanent_weights(graph_replay=False)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA graphs")
+    def test_breakable_prefill_replay_uses_both_banks(self):
+        self._check_prefill_banks_publish_only_permanent_weights(graph_replay=True)
+
+    def _check_prefill_banks_publish_only_permanent_weights(self, *, graph_replay):
         device = torch.device("cuda", torch.cuda.current_device())
-        shape = (H, H)
-        names = ("w13_weight", "w2_weight")
-        store = HostExpertStore(
-            {
-                **{name: (shape, torch.float32) for name in names},
-                "scale": ((4,), torch.bfloat16),
-            },
-            E,
-        )
-        for tensor in store.host.values():
-            tensor.copy_(torch.randn(tensor.shape).to(tensor.dtype))
+        staging = PrefillStaging(device)
+        ctx = ForwardContext(attn_backend=None, paged_expert_staging=staging)
+        capture_stream = torch.cuda.Stream(device=device) if graph_replay else None
 
         class AsyncMoE(_LinearMoE):
             def apply(self, layer, dispatch_output):
                 topk = dispatch_output.topk_output
                 ids = topk.topk_ids.long().clamp_min(0)
                 output = (
-                    dispatch_output.hidden_states[:, None, :] * layer.w13_weight[ids, 0]
+                    dispatch_output.hidden_states[:, None, :]
+                    * layer.w13_weight.float()[ids, 0]
                 )
-                output = output + layer.w2_weight[ids, 0]
+                output = output + layer.w2_weight.float()[ids, 0]
+                if hasattr(layer, "scale"):
+                    output *= layer.scale[ids]
                 weights = topk.topk_weights * (topk.topk_ids >= 0)
                 return SimpleNamespace(hidden_states=output * weights.unsqueeze(-1))
 
-        def create():
-            layer = torch.nn.Module()
-            for name, tensor in store.host.items():
-                layer.register_buffer(name, tensor[:K].to(device))
-            residency = DeviceResidency(E, K, device)
-            executor = EagerExecutor(
-                base_method=AsyncMoE(),
-                store=store,
-                policy=LRUPolicy(K),
-                contract=_SkippingContract(),
-                num_experts=E,
-                routed_scaling_factor=1.0,
-                device_residency=residency,
+        def dispatch(ids):
+            ids = torch.tensor(ids, dtype=torch.int32).reshape(-1, TOP_K)
+            step = _step(ids.shape[0])
+            return step._replace(
+                hidden_states=step.hidden_states.to(device),
+                topk_output=step.topk_output._replace(
+                    topk_ids=ids.to(device),
+                    topk_weights=step.topk_output.topk_weights.to(device),
+                ),
             )
-            return layer, executor, residency
 
-        serial, pipelined = create(), create()
-        staging = PrefillStaging(device)
-        ctx = ForwardContext(attn_backend=None, paged_expert_staging=staging)
-        step = _step(E, padded=True)
-        # Force multiple waves, with one resident-only wave and a partial last wave.
-        ids = torch.arange(E - 2, dtype=torch.int32).reshape(-1, TOP_K).repeat(2, 1)
-        ids = torch.cat((ids, torch.full((2, TOP_K), -1, dtype=torch.int32)))
-        step = step._replace(
-            hidden_states=step.hidden_states.to(device),
-            topk_output=step.topk_output._replace(
-                topk_ids=ids.to(device),
-                topk_weights=step.topk_output.topk_weights.to(device),
-            ),
-        )
+        def make_layer(tensors, num_experts):
+            layer = torch.nn.Module()
+            for name, tensor in tensors.items():
+                value = tensor[:num_experts].to(device)
+                if name == "scale":
+                    layer.register_buffer(name, value)
+                else:
+                    layer.register_parameter(
+                        name, torch.nn.Parameter(value, requires_grad=False)
+                    )
+            return layer
 
         original_stage = staging.stage
+        original_consume = staging.consume
 
         def delay_stage(*args):
             with torch.cuda.stream(staging.stream):
                 torch.cuda._sleep(1_000_000)
             original_stage(*args)
 
-        original_commit = staging.commit
-
-        def delay_commit(*args):
-            torch.cuda._sleep(2_000_000)
-            original_commit(*args)
+        @contextlib.contextmanager
+        def delay_consume(bank, staged):
+            with original_consume(bank, staged):
+                torch.cuda._sleep(2_000_000)
+                yield
 
         with (
             patch.object(staging, "stage", side_effect=delay_stage) as stage,
-            patch.object(staging, "commit", side_effect=delay_commit),
+            patch.object(staging, "consume", side_effect=delay_consume),
         ):
-            for _ in range(2):
-                serial_layer, serial_executor, serial_residency = serial
-                actual_layer, actual_executor, actual_residency = pipelined
-                expected = serial_executor.run(serial_layer, step).hidden_states
-                with forward_context(ctx):
-                    actual = actual_executor.run(actual_layer, step).hidden_states
-                self.assertTrue(torch.equal(actual, expected))
-                self.assertEqual(
-                    actual_executor.policy.resident, serial_executor.policy.resident
-                )
-                for name in store.host:
-                    self.assertTrue(
-                        torch.equal(
-                            getattr(actual_layer, name), getattr(serial_layer, name)
+            for dtype in (torch.bfloat16, torch.int8, torch.float8_e4m3fn):
+                for unique, permanent, lru, absent in (
+                    (16, [8, 9, 10, 11], [8, 9, 10, 11], 15),
+                    (14, [8, 9, 10, 11], [8, 9, 10, 11], 12),
+                    (12, [8, 9, 10, 11], [8, 9, 10, 11], 4),
+                    (10, [8, 9, 2, 3], [2, 3, 8, 9], 4),
+                ):
+                    with self.subTest(dtype=dtype, unique=unique):
+                        layout = dict(
+                            w13_weight=((H, H), dtype), w2_weight=((H, H), dtype)
                         )
-                    )
-                self.assertTrue(
-                    torch.equal(
-                        actual_residency.slot_expert, serial_residency.slot_expert
-                    )
-                )
-            self.assertGreater(stage.call_count, 2)
+                        if dtype != torch.bfloat16:
+                            layout["scale"] = ((H,), torch.float32)
+                        store = HostExpertStore(layout, E)
+                        for tensor in store.host.values():
+                            tensor.copy_(
+                                torch.randint(1, 8, tensor.shape).to(tensor.dtype)
+                            )
+                        actual = make_layer(store.host, K)
+                        reference = make_layer(store.host, E)
+                        pointers = {
+                            name: getattr(actual, name).data_ptr() for name in layout
+                        }
+                        residency = DeviceResidency(E, K, device)
+                        store.bind(actual, device_planned=True)
+                        base = AsyncMoE()
+                        contract = _SkippingContract()
+                        executor = EagerExecutor(
+                            base_method=base,
+                            store=store,
+                            policy=LRUPolicy(K),
+                            contract=contract,
+                            num_experts=E,
+                            routed_scaling_factor=1.0,
+                            device_residency=residency,
+                        )
+                        step = dispatch([*range(unique), -1, -1])
+                        before = stage.call_count
+                        if graph_replay:
+                            method = object.__new__(PagedExpertsMoEMethod)
+                            method.executor = executor
+                            method.device_executor = None
+                            graph = breakable_cuda_graph.BreakableCUDAGraph()
+                            capture_stream.wait_stream(torch.cuda.current_stream(device))
+                            with (
+                                freeze_gc(False),
+                                enable_breakable_cuda_graph(),
+                                breakable_cuda_graph.BreakableCUDAGraphCapture(
+                                    cuda_graph=graph, stream=capture_stream
+                                ),
+                            ):
+                                graph_step = step._replace(
+                                    topk_output=step.topk_output._replace(
+                                        topk_ids=step.topk_output.topk_ids.clone()
+                                    )
+                                )
+                                output = method.apply(actual, graph_step).hidden_states
+                                output = output.clone()
+                            self.assertEqual(stage.call_count, before)
+                            with enable_breakable_cuda_graph(), forward_context(ctx):
+                                graph.replay()
+                        else:
+                            with forward_context(ctx):
+                                output = executor.run(actual, step).hidden_states
+                        self.assertTrue(
+                            torch.equal(
+                                output, base.apply(reference, step).hidden_states.sum(1)
+                            )
+                        )
+                        self.assertEqual(
+                            [call.args[3] for call in stage.call_args_list[before:]],
+                            [wave % 2 for wave in range(1, (unique + K - 1) // K)],
+                        )
+                        self.assertEqual(residency.slot_expert.tolist(), permanent)
+                        self.assertEqual(list(executor.policy.resident), lru)
+                        inverse = [-1] * E
+                        for slot, expert in enumerate(permanent):
+                            inverse[expert] = slot
+                        self.assertEqual(residency.expert_slot.tolist(), inverse)
+                        for name in layout:
+                            weights = getattr(actual, name)
+                            self.assertEqual(weights.data_ptr(), pointers[name])
+                            expected = store.host[name].view(torch.uint8)[permanent]
+                            self.assertTrue(
+                                torch.equal(weights.view(torch.uint8).cpu(), expected)
+                            )
+                        # B is already reusable. The first decode must fetch its expert
+                        # from the host and may still hit the genuine resident in A.
+                        decode = DeviceExecutor(
+                            base_method=base,
+                            store=store,
+                            residency=residency,
+                            contract=contract,
+                            routed_scaling_factor=1.0,
+                        )
+                        decode_step = dispatch([8, absent])
+                        output = decode.run(actual, decode_step).hidden_states
+                        self.assertTrue(
+                            torch.equal(
+                                output,
+                                base.apply(reference, decode_step).hidden_states.sum(1),
+                            )
+                        )
+                        self.assertEqual(residency.count.item(), 1)
 
     def test_matches_unpaged(self):
         """Consecutive steps (which reuse and evict residents), in one wave (1, 2 tokens) or

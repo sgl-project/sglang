@@ -9,6 +9,7 @@ decode up to ``K // top_k`` requests. Both finish through the same contract.
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from typing import Optional
 
 import torch
@@ -18,6 +19,7 @@ from sglang.srt.layers.moe.paged_experts.precopy import join, maybe_log
 from sglang.srt.layers.moe.paged_experts.residency import (
     DeviceResidency,
     LRUPolicy,
+    Wave,
     plan_waves,
 )
 from sglang.srt.layers.moe.paged_experts.runners import RunnerContract, run_on_slots
@@ -100,6 +102,31 @@ class EagerExecutor:
         """The step's merged entries, or for a runner that combines, its output: one wave's
         as the runner returns it, several waves' added in FP32."""
         merged = None
+        staging = None
+        scratch_layer = None
+        if (
+            len(waves) > 1
+            and topk_ids.is_cuda
+            and type(self.store) is HostExpertStore
+            and has_forward_context()
+        ):
+            staging = get_forward_context().paged_expert_staging
+            if staging is not None and not torch.cuda.is_current_stream_capturing():
+                scratch_layer = staging.prepare(
+                    layer, self.store.host, self.policy.num_slots
+                )
+
+        if scratch_layer is not None:
+            waves = list(waves)
+            # Residents are ordered first, so only wave zero can have cache hits.
+            # Number scratch experts densely so the runner's padding slot 0 is valid,
+            # including when the last wave only fills part of the scratch bank.
+            for i in range(1, len(waves), 2):
+                experts = waves[i].experts
+                slots = list(range(len(experts)))
+                waves[i] = Wave(experts, slots, list(zip(experts, slots)))
+        bank_layers = (layer, scratch_layer)
+
         # Every wave's slot map in one upload that does not wait for the GPU. Index E (and -1,
         # which wraps to it) stays -1: padded routing entries are masked.
         to_slot = torch.full((len(waves), self.num_experts + 1), -1, dtype=torch.int32)
@@ -108,47 +135,43 @@ class EagerExecutor:
         if topk_ids.is_cuda:
             to_slot = to_slot.pin_memory()
         to_slot = to_slot.to(topk_ids.device, non_blocking=True)
-        staging = None
-        scratch = None
-        if (
-            len(waves) > 1
-            and topk_ids.is_cuda
-            and type(self.store) is HostExpertStore
-            and has_forward_context()
-            and not is_in_breakable_cuda_graph()
-        ):
-            staging = get_forward_context().paged_expert_staging
-            if staging is not None and not torch.cuda.is_current_stream_capturing():
-                scratch = staging.prepare(self.store.host, self.policy.num_slots)
 
         for w, wave in enumerate(waves):
-            if scratch is None or w == 0:
+            if scratch_layer is None or w == 0:
                 self.store.page_in(layer=layer, loads=wave.loads)
-            elif wave.loads:
-                staging.commit(scratch, layer, wave.loads)
             slots = to_slot[w][topk_ids]
             if len(waves) == 1 and not self._bounded(layer, dispatch_output, slots):
                 # Only padding is outside the wave.
                 merged = run_on_slots(self.base_method, layer, dispatch_output, slots)
                 break
-            out = self.contract.run_wave(
-                base_method=self.base_method,
-                layer=layer,
-                dispatch_output=dispatch_output,
-                slots=slots,
-                merged=None if self.contract.combines else merged,
-                num_entries=sum(routed[e] for e in wave.experts),
+            bank = w % 2 if scratch_layer is not None else 0
+            access = (
+                staging.consume(bank, staged=w > 0)
+                if scratch_layer is not None
+                else nullcontext()
             )
+            with access:
+                out = self.contract.run_wave(
+                    base_method=self.base_method,
+                    layer=bank_layers[bank],
+                    dispatch_output=dispatch_output,
+                    slots=slots,
+                    merged=None if self.contract.combines else merged,
+                    num_entries=sum(routed[e] for e in wave.experts),
+                )
+            if scratch_layer is not None and w + 1 < len(waves):
+                next_bank = 1 - bank
+                staging.stage(
+                    self.store, bank_layers[next_bank], waves[w + 1].loads, next_bank
+                )
             if not self.contract.combines or merged is None:
                 merged = out
             else:
                 if merged.dtype != torch.float32:
                     merged = merged.float()
                 merged.add_(out)
-            if scratch is not None and w + 1 < len(waves):
-                next_loads = waves[w + 1].loads
-                if next_loads:
-                    staging.stage(scratch, self.store.host, next_loads)
+        if scratch_layer is not None:
+            self.policy.retain_waves(waves[::2])
         if merged is None:  # no routed entry in any wave: only padding
             merged = run_on_slots(self.base_method, layer, dispatch_output, slots)
         return merged
