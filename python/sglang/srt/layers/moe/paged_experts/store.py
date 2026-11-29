@@ -7,6 +7,7 @@ import concurrent.futures
 import contextlib
 import ctypes
 import functools
+import itertools
 import logging
 import math
 import mmap
@@ -185,6 +186,75 @@ class HostExpertStore:
 
     def resolve_pending(self) -> None:
         """Finish what the last ``gather`` left to the host."""
+
+
+class PrefillStaging:
+    """One wave of GPU scratch, shared by the model worker's eager MoE layers."""
+
+    def __init__(self, device):
+        self.device = torch.device(device)
+        self.stream = None
+        self.buffer = None
+        self.ready = torch.cuda.Event()
+        self.free = torch.cuda.Event()
+        self.has_free = False
+
+    def prepare(self, host, num_slots):
+        layout = {}
+        offset = 0
+        for name, tensor in host.items():
+            shape = (num_slots, *tensor.shape[1:])
+            nbytes = math.prod(shape) * tensor.element_size()
+            if nbytes:
+                # Preserve alignment for typed views of the byte buffer.
+                offset = (offset + 255) // 256 * 256
+                layout[name] = (offset, nbytes, shape, tensor.dtype)
+                offset += nbytes
+        if self.stream is None:
+            self.stream = torch.cuda.Stream(device=self.device)
+        if self.buffer is None or self.buffer.numel() < offset:
+            try:
+                # Allocate on the stream that first writes the storage.
+                with torch.cuda.stream(self.stream):
+                    self.buffer = torch.empty(
+                        offset, device=self.device, dtype=torch.uint8
+                    )
+            except torch.cuda.OutOfMemoryError:
+                return None
+        return {
+            name: self.buffer.narrow(0, start, size).view(dtype).view(shape)
+            for name, (start, size, shape, dtype) in layout.items()
+        }
+
+    def stage(self, scratch, host, loads):
+        with torch.cuda.stream(self.stream):
+            if self.has_free:
+                self.stream.wait_event(self.free)
+            for name, tensor in scratch.items():
+                for expert, slot in loads:
+                    tensor[slot].copy_(host[name][expert], non_blocking=True)
+            self.ready.record(self.stream)
+
+    def commit(self, scratch, layer, loads):
+        compute = torch.cuda.current_stream(self.device)
+        compute.wait_event(self.ready)
+        self.buffer.record_stream(compute)
+        # Slots are often contiguous. Merge their D2D copies without moving hits.
+        slots = sorted(slot for _, slot in loads)
+        try:
+            for _, run in itertools.groupby(
+                enumerate(slots), lambda pair: pair[1] - pair[0]
+            ):
+                group = list(run)
+                first, last = group[0][1], group[-1][1] + 1
+                for name, tensor in scratch.items():
+                    getattr(layer, name).data[first:last].copy_(
+                        tensor[first:last], non_blocking=True
+                    )
+        finally:
+            # GEMMs read the real slots, so the next H2D can start after this D2D.
+            self.free.record(compute)
+            self.has_free = True
 
 
 class ExpertLoads:

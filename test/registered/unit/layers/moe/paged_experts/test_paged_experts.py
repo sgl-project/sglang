@@ -23,6 +23,7 @@ from sglang.srt.layers.moe.paged_experts import (
 )
 from sglang.srt.layers.moe.paged_experts import store as store_module
 from sglang.srt.layers.moe.paged_experts.disk_tier import TieredExpertStore
+from sglang.srt.layers.moe.paged_experts.executor import EagerExecutor
 from sglang.srt.layers.moe.paged_experts.expert_cache import (
     ExpertCache,
     ExpertReader,
@@ -60,10 +61,12 @@ from sglang.srt.layers.moe.paged_experts.runners import (
 from sglang.srt.layers.moe.paged_experts.store import (
     ExpertLoads,
     HostExpertStore,
+    PrefillStaging,
     same_bytes,
 )
 from sglang.srt.layers.moe.token_dispatcher.standard import StandardDispatchOutput
 from sglang.srt.layers.moe.topk import StandardTopKOutput
+from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
 from sglang.srt.model_executor.runner.base_cuda_graph_runner import freeze_gc
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
     breakable_cuda_graph,
@@ -285,6 +288,103 @@ def _paged_layer(
 
 
 class TestPagedForward(CustomTestCase):
+    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA streams")
+    def test_prefill_staging_preserves_slots_and_outputs(self):
+        device = torch.device("cuda", torch.cuda.current_device())
+        shape = (H, H)
+        names = ("w13_weight", "w2_weight")
+        store = HostExpertStore(
+            {
+                **{name: (shape, torch.float32) for name in names},
+                "scale": ((4,), torch.bfloat16),
+            },
+            E,
+        )
+        for tensor in store.host.values():
+            tensor.copy_(torch.randn(tensor.shape).to(tensor.dtype))
+
+        class AsyncMoE(_LinearMoE):
+            def apply(self, layer, dispatch_output):
+                topk = dispatch_output.topk_output
+                ids = topk.topk_ids.long().clamp_min(0)
+                output = (
+                    dispatch_output.hidden_states[:, None, :] * layer.w13_weight[ids, 0]
+                )
+                output = output + layer.w2_weight[ids, 0]
+                weights = topk.topk_weights * (topk.topk_ids >= 0)
+                return SimpleNamespace(hidden_states=output * weights.unsqueeze(-1))
+
+        def create():
+            layer = torch.nn.Module()
+            for name, tensor in store.host.items():
+                layer.register_buffer(name, tensor[:K].to(device))
+            residency = DeviceResidency(E, K, device)
+            executor = EagerExecutor(
+                base_method=AsyncMoE(),
+                store=store,
+                policy=LRUPolicy(K),
+                contract=_SkippingContract(),
+                num_experts=E,
+                routed_scaling_factor=1.0,
+                device_residency=residency,
+            )
+            return layer, executor, residency
+
+        serial, pipelined = create(), create()
+        staging = PrefillStaging(device)
+        ctx = ForwardContext(attn_backend=None, paged_expert_staging=staging)
+        step = _step(E, padded=True)
+        # Force multiple waves, with one resident-only wave and a partial last wave.
+        ids = torch.arange(E - 2, dtype=torch.int32).reshape(-1, TOP_K).repeat(2, 1)
+        ids = torch.cat((ids, torch.full((2, TOP_K), -1, dtype=torch.int32)))
+        step = step._replace(
+            hidden_states=step.hidden_states.to(device),
+            topk_output=step.topk_output._replace(
+                topk_ids=ids.to(device),
+                topk_weights=step.topk_output.topk_weights.to(device),
+            ),
+        )
+
+        original_stage = staging.stage
+
+        def delay_stage(*args):
+            with torch.cuda.stream(staging.stream):
+                torch.cuda._sleep(1_000_000)
+            original_stage(*args)
+
+        original_commit = staging.commit
+
+        def delay_commit(*args):
+            torch.cuda._sleep(2_000_000)
+            original_commit(*args)
+
+        with (
+            patch.object(staging, "stage", side_effect=delay_stage) as stage,
+            patch.object(staging, "commit", side_effect=delay_commit),
+        ):
+            for _ in range(2):
+                serial_layer, serial_executor, serial_residency = serial
+                actual_layer, actual_executor, actual_residency = pipelined
+                expected = serial_executor.run(serial_layer, step).hidden_states
+                with forward_context(ctx):
+                    actual = actual_executor.run(actual_layer, step).hidden_states
+                self.assertTrue(torch.equal(actual, expected))
+                self.assertEqual(
+                    actual_executor.policy.resident, serial_executor.policy.resident
+                )
+                for name in store.host:
+                    self.assertTrue(
+                        torch.equal(
+                            getattr(actual_layer, name), getattr(serial_layer, name)
+                        )
+                    )
+                self.assertTrue(
+                    torch.equal(
+                        actual_residency.slot_expert, serial_residency.slot_expert
+                    )
+                )
+            self.assertGreater(stage.call_count, 2)
+
     def test_matches_unpaged(self):
         """Consecutive steps (which reuse and evict residents), in one wave (1, 2 tokens) or
         several (64 tokens), with and without padded entries: each output equals the unpaged

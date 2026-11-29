@@ -22,6 +22,10 @@ from sglang.srt.layers.moe.paged_experts.residency import (
 )
 from sglang.srt.layers.moe.paged_experts.runners import RunnerContract, run_on_slots
 from sglang.srt.layers.moe.paged_experts.store import HostExpertStore
+from sglang.srt.model_executor.forward_context import (
+    get_forward_context,
+    has_forward_context,
+)
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context import (
     is_in_breakable_cuda_graph,
 )
@@ -104,8 +108,24 @@ class EagerExecutor:
         if topk_ids.is_cuda:
             to_slot = to_slot.pin_memory()
         to_slot = to_slot.to(topk_ids.device, non_blocking=True)
+        staging = None
+        scratch = None
+        if (
+            len(waves) > 1
+            and topk_ids.is_cuda
+            and type(self.store) is HostExpertStore
+            and has_forward_context()
+            and not is_in_breakable_cuda_graph()
+        ):
+            staging = get_forward_context().paged_expert_staging
+            if staging is not None and not torch.cuda.is_current_stream_capturing():
+                scratch = staging.prepare(self.store.host, self.policy.num_slots)
+
         for w, wave in enumerate(waves):
-            self.store.page_in(layer=layer, loads=wave.loads)
+            if scratch is None or w == 0:
+                self.store.page_in(layer=layer, loads=wave.loads)
+            elif wave.loads:
+                staging.commit(scratch, layer, wave.loads)
             slots = to_slot[w][topk_ids]
             if len(waves) == 1 and not self._bounded(layer, dispatch_output, slots):
                 # Only padding is outside the wave.
@@ -125,6 +145,10 @@ class EagerExecutor:
                 if merged.dtype != torch.float32:
                     merged = merged.float()
                 merged.add_(out)
+            if scratch is not None and w + 1 < len(waves):
+                next_loads = waves[w + 1].loads
+                if next_loads:
+                    staging.stage(scratch, self.store.host, next_loads)
         if merged is None:  # no routed entry in any wave: only padding
             merged = run_on_slots(self.base_method, layer, dispatch_output, slots)
         return merged
