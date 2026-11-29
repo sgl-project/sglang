@@ -57,7 +57,9 @@ from typing import (
     List,
     Mapping,
     Optional,
+    Sequence,
     Set,
+    Tuple,
     Union,
 )
 
@@ -1890,10 +1892,11 @@ class PrefillAdder:
             if host_lock_params is not None:
                 self.tree_cache.dec_host_lock_ref(last_node, host_lock_params)
 
-    @capacity_decision
-    def add_one_req_ignore_eos(
-        self, req: Req, truncation_align_size: Optional[int] = None
-    ):
+    def _check_ignore_eos_memory(
+        self, req: Req, *, truncation_align_size: Optional[int]
+    ) -> Tuple[Optional[AddReqResult], int, Optional[int]]:
+        """The budget's checks of one ignore-EOS admission: the refusal if any,
+        the paged input, and the chunk limit the request runs and commits at."""
         cand_extend_input_len = len(req.full_untruncated_fill_ids) - req.prefix_len
         if is_cp_sharded_padded():
             # One physical page on each rank reserves a complete logical group.
@@ -1909,7 +1912,6 @@ class PrefillAdder:
             max(req.sampling_params.max_new_tokens - len(req.output_ids), 0),
             CLIP_MAX_NEW_TOKENS,
         )
-        # The chunk limit this request runs and commits at.
         chunk_limit = self.rem_chunk_tokens
         if self.memory_budget.admits_whole_requests:
             can_admit, chunk_limit = self._check_prefill_budget(
@@ -1927,7 +1929,7 @@ class PrefillAdder:
                 chunk_align=truncation_align_size,
             )
             if not can_admit:
-                return self._refused()
+                return self._refused(), paged_input, chunk_limit
         fits = self.memory_budget.can_allocate_prefill(
             state_slots=self._state_slots_for_req(req),
             request_rows=self._request_rows_for_req(req),
@@ -1938,29 +1940,68 @@ class PrefillAdder:
             admitted_chunk_limit=chunk_limit,
             cached_tokens=req.prefix_len,
         )
-        if not fits:
-            return AddReqResult.NO_TOKEN
+        refusal = None if fits else AddReqResult.NO_TOKEN
+        return refusal, paged_input, chunk_limit
+
+    def _ignore_eos_state(self, req: Req) -> Optional[Tuple[float, int]]:
+        """A request's (tokens left, tokens held) for the fixed-length decode
+        check; None when it has nothing left to decode."""
+        new_token_ratio = (
+            1.0 if req.sampling_params.ignore_eos else self.new_token_ratio
+        )
+        tokens_left = req.sampling_params.max_new_tokens * new_token_ratio - len(
+            req.output_ids
+        )
+        if tokens_left <= 0:
+            return None
+        return tokens_left, len(req.origin_input_ids) + len(req.output_ids)
+
+    def _ignore_eos_decodes_fit(
+        self,
+        req: Req,
+        req_states: Sequence[Tuple[float, int]],
+        *,
+        paged_input: int,
+        chunk_limit: Optional[int],
+    ) -> bool:
+        # Window pools skip it: they admit a prompt in chunks it cannot hold whole,
+        # which this check, charging the whole prompt now, would refuse forever.
+        return self.is_hybrid_swa or self.memory_budget.ignore_eos_decode_fits(
+            req_states,
+            paged_input=paged_input,
+            reserve_tokens=IGNORE_EOS_RESERVE_TOKENS,
+            extend_input_len=len(req.full_untruncated_fill_ids) - req.prefix_len,
+            max_new_tokens=self._swa_new_tokens(req),
+            chunk_limit=chunk_limit,
+            state_slots=self._state_slots_for_req(req),
+            request_rows=self._request_rows_for_req(req),
+            cached_tokens=req.prefix_len,
+        )
+
+    @capacity_decision
+    def add_one_req_ignore_eos(
+        self, req: Req, truncation_align_size: Optional[int] = None
+    ):
+        refusal, paged_input, chunk_limit = self._check_ignore_eos_memory(
+            req, truncation_align_size=truncation_align_size
+        )
+        if refusal is not None:
+            return refusal
+        cand_extend_input_len = len(req.full_untruncated_fill_ids) - req.prefix_len
 
         def add_req_state(r, insert_sort=False):
-            new_token_ratio = (
-                1.0 if r.sampling_params.ignore_eos else self.new_token_ratio
-            )
-            tokens_left = r.sampling_params.max_new_tokens * new_token_ratio - len(
-                r.output_ids
-            )
-            tokens_occupied = len(r.origin_input_ids) + len(r.output_ids)
-
-            if tokens_left <= 0:
+            state = self._ignore_eos_state(r)
+            if state is None:
                 return
 
             if not insert_sort:
-                self.req_states.append((tokens_left, tokens_occupied))
+                self.req_states.append(state)
             else:
                 i = 0
                 for i in range(len(self.req_states)):
-                    if tokens_left <= self.req_states[i][0]:
+                    if state[0] <= self.req_states[i][0]:
                         break
-                self.req_states.insert(i, (tokens_left, tokens_occupied))
+                self.req_states.insert(i, state)
 
         if self.req_states is None:
             self.req_states = []
@@ -1974,18 +2015,8 @@ class PrefillAdder:
         else:
             add_req_state(req, insert_sort=True)
 
-        # Window pools skip it: they admit a prompt in chunks it cannot hold whole,
-        # which this check, charging the whole prompt now, would refuse forever.
-        if not self.is_hybrid_swa and not self.memory_budget.ignore_eos_decode_fits(
-            self.req_states,
-            paged_input=paged_input,
-            reserve_tokens=IGNORE_EOS_RESERVE_TOKENS,
-            extend_input_len=cand_extend_input_len,
-            max_new_tokens=self._swa_new_tokens(req),
-            chunk_limit=chunk_limit,
-            state_slots=self._state_slots_for_req(req),
-            request_rows=self._request_rows_for_req(req),
-            cached_tokens=req.prefix_len,
+        if not self._ignore_eos_decodes_fit(
+            req, self.req_states, paged_input=paged_input, chunk_limit=chunk_limit
         ):
             return AddReqResult.NO_TOKEN
 
@@ -2484,12 +2515,66 @@ class PrefillAdder:
         """
         Preempt running requests to serve the new request if the priority threshold is met and releasing them makes room.
         Returns True if preemption was committed, and the new request can be scheduled.
+        A demand-priced budget needs ``req`` prepared: its prefix matched and staged.
         """
         if self.chunked_req_waits:
             # The pass admits no one while the unfinished chunked request
             # waits, so a preempted request would gain the new one nothing.
             return False
-        # Iterate running requests to find preemptible requests
+        candidates = self._preemption_candidates(req)
+        if not candidates:
+            return False
+        if self.memory_budget.prices_by_demand:
+            return self._preempt_by_demand(
+                req,
+                candidates,
+                has_chunked_req=has_chunked_req,
+                truncation_align_size=truncation_align_size,
+            )
+        victims = self._victims_by_tokens(req, candidates)
+        if not victims:
+            return False
+        self._release_victims(set(victims))
+        return True
+
+    def preempt_before_matching(self, req: Req) -> bool:
+        """Whether a full batch may still admit ``req``. A fixed pool preempts
+        now; a demand-priced one only checks for candidates, and preempts once
+        ``req`` is prepared (`preempt_after_matching`)."""
+        if self.memory_budget.prices_by_demand:
+            return not self.chunked_req_waits and bool(self._preemption_candidates(req))
+        return self.preempt_to_schedule(req)
+
+    def preempt_after_matching(
+        self,
+        req: Req,
+        *,
+        needs_row: bool,
+        has_chunked_req: bool,
+        truncation_align_size: Optional[int],
+    ) -> bool:
+        """Under a demand-priced budget, preempt for the prepared ``req`` when
+        the batch is full or memory would refuse it, so this pass admits it.
+        False when the batch is full and no release admits it."""
+        if not self.memory_budget.prices_by_demand:
+            return True
+        if not needs_row:
+            with self._pinned_match(req):
+                if self._selects_prefill(
+                    req,
+                    has_chunked_req=has_chunked_req,
+                    truncation_align_size=truncation_align_size,
+                ):
+                    return True
+        preempted = self.preempt_to_schedule(
+            req,
+            has_chunked_req=has_chunked_req,
+            truncation_align_size=truncation_align_size,
+        )
+        return preempted or not needs_row
+
+    def _preemption_candidates(self, req: Req) -> List[Req]:
+        """The running requests ``req`` outranks, the first to preempt first."""
         priority_sign = 1 if get_schedule().schedule_low_priority_values_first else -1
 
         # NOTE: A request finishes in two phases:
@@ -2523,21 +2608,7 @@ class PrefillAdder:
             if priority_diff <= self.priority_scheduling_preemption_threshold:
                 break
             candidates.append(running_req)
-
-        if not candidates:
-            return False
-        if self.memory_budget.prices_by_demand:
-            return self._preempt_by_demand(
-                req,
-                candidates,
-                has_chunked_req=has_chunked_req,
-                truncation_align_size=truncation_align_size,
-            )
-        victims = self._victims_by_tokens(req, candidates)
-        if not victims:
-            return False
-        self._release_victims(set(victims))
-        return True
+        return candidates
 
     def _victims_by_tokens(self, req: Req, candidates: List[Req]) -> List[Req]:
         """The fewest leading ``candidates`` whose decode headroom covers what
@@ -2557,25 +2628,18 @@ class PrefillAdder:
                 return candidates[: i + 1]
         return []
 
-    def preempt_after_refusal(
-        self,
-        req: Req,
-        *,
-        has_chunked_req: bool,
-        truncation_align_size: Optional[int],
-    ) -> bool:
-        """Preempt for a request memory refused, unless this pass preempted
-        already; the next pass admits it. A fixed pool preempts only for a full
-        batch."""
-        if not self.memory_budget.prices_by_demand:
-            return False
-        if self.preempt_list or self.preempt_aborted:
-            return False
-        return self.preempt_to_schedule(
-            req,
-            has_chunked_req=has_chunked_req,
-            truncation_align_size=truncation_align_size,
+    @contextmanager
+    def _pinned_match(self, req: Req):
+        """Hold the prefix ``req`` matched, as admission does, so that neither
+        pricing counts it evictable nor a release evicts it."""
+        host_pin = (
+            self._lock_node(req.best_match_node, lock_host=True)
+            if req.needs_host_load_back()
+            and isinstance(self.tree_cache, UnifiedRadixCache)
+            else nullcontext()
         )
+        with self._lock_node(req.last_node), host_pin:
+            yield
 
     def _preempt_by_demand(
         self,
@@ -2587,15 +2651,7 @@ class PrefillAdder:
     ) -> bool:
         """Release the fewest leading ``candidates`` after which admission
         selects a prefill for ``req``; nothing when all of them do not do it."""
-        req.init_next_round_input(self.tree_cache, defer_cow_slot=True)
-        # The releases evict cached prefixes: pin the one this request matched.
-        host_pin = (
-            self._lock_node(req.best_match_node, lock_host=True)
-            if req.needs_host_load_back()
-            and isinstance(self.tree_cache, UnifiedRadixCache)
-            else nullcontext()
-        )
-        with self._lock_node(req.last_node), host_pin:
+        with self._pinned_match(req):
             victims = self._victims_by_demand(
                 req,
                 candidates,
@@ -2604,9 +2660,6 @@ class PrefillAdder:
             )
             if victims:
                 self._release_victims(set(victims))
-        # Admission matches the prefix again, so nothing stays staged.
-        req.kv.mamba_cow_src_index = None
-        req.kv.mamba_needs_clear = False
         return bool(victims)
 
     def _victims_by_demand(
@@ -2632,6 +2685,7 @@ class PrefillAdder:
             ):
                 return self._selects_prefill(
                     req,
+                    leaving=released,
                     has_chunked_req=has_chunked_req,
                     truncation_align_size=truncation_align_size,
                 )
@@ -2642,14 +2696,31 @@ class PrefillAdder:
         )
         return candidates[:count] if count <= len(candidates) else []
 
+    @capacity_decision
     def _selects_prefill(
         self,
         req: Req,
         *,
         has_chunked_req: bool,
         truncation_align_size: Optional[int],
+        leaving: Sequence[Req] = (),
     ) -> bool:
-        """Whether `add_one_req`'s memory checks pass for ``req``; commits nothing."""
+        """Whether `add_one_req`'s memory checks pass for ``req`` once the
+        ``leaving`` running requests are gone; commits nothing."""
+        if req.sampling_params.ignore_eos and self.tree_cache.disable:
+            refusal, paged_input, chunk_limit = self._check_ignore_eos_memory(
+                req, truncation_align_size=truncation_align_size
+            )
+            if refusal is not None:
+                return False
+            running = [r for r in self.running_batch.reqs if r not in leaving]
+            states = map(self._ignore_eos_state, [req, *running, *self.can_run_list])
+            return self._ignore_eos_decodes_fit(
+                req,
+                sorted((s for s in states if s is not None), key=lambda s: s[0]),
+                paged_input=paged_input,
+                chunk_limit=chunk_limit,
+            )
         total_tokens, state_slots = self._prefill_charge(req)
         if not self.memory_budget.state_slots_fit(state_slots):
             return False
@@ -2705,3 +2776,5 @@ class PrefillAdder:
                 )
                 self.preempt_aborted.append(running_req)
         batch.filter_batch(keep_indices=keep_indices)
+        # The cached ignore-EOS states count the victims.
+        self.req_states = None

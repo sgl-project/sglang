@@ -394,16 +394,23 @@ class SchedulerDllmMixin:
                 running_batch.batch_is_full = True
 
             # Try preemption if batch is full
-            if running_batch.batch_is_full:
-                if not self.enable_priority_preemption or not adder.preempt_to_schedule(
-                    req,
-                    has_chunked_req=True,
-                    truncation_align_size=self.truncation_align_size,
+            needs_row = running_batch.batch_is_full
+            if needs_row:
+                if (
+                    not self.enable_priority_preemption
+                    or not adder.preempt_before_matching(req)
                 ):
                     break
 
             # Prepare and add request
             req.init_next_round_input(self.tree_cache)
+            if self.enable_priority_preemption and not adder.preempt_after_matching(
+                req,
+                needs_row=needs_row,
+                has_chunked_req=True,
+                truncation_align_size=self.truncation_align_size,
+            ):
+                break
             res = adder.add_one_req(
                 req,
                 has_chunked_req=True,

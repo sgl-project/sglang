@@ -213,7 +213,12 @@ class TestPrefillAdder(CustomTestCase):
         return PrefillAdder(**defaults)
 
     def create_shared_adder(
-        self, *, num_mixed_decode_tokens=0, total_bytes=2048, running_batch=None
+        self,
+        *,
+        num_mixed_decode_tokens=0,
+        total_bytes=2048,
+        running_batch=None,
+        max_num_reqs=1,
     ):
         self.mock_tree_cache.supports_mamba.return_value = False
         self.mock_tree_cache.sliding_window_size = 8
@@ -237,6 +242,7 @@ class TestPrefillAdder(CustomTestCase):
             swa_attention_layer_ids=[1],
             full_attention_layer_ids=[0],
             total_bytes=total_bytes,
+            max_num_reqs=max_num_reqs,
             enable_memory_saver=False,
             need_sort=False,
             lazy_compaction=True,
@@ -1279,24 +1285,6 @@ class TestPrefillAdder(CustomTestCase):
         running_batch.release_req.assert_not_called()
         self.assertEqual(adder.memory_budget.total_offset, 1000)
 
-    def test_unified_preemption_prices_the_prompt_admission_will_see(self):
-        """A request that has not matched its prefix yet has no prompt tokens;
-        it must not evict a victim for a prompt that then still does not fit."""
-        low = self.create_mock_req("low", priority=0, max_new_tokens=1000)
-        adder, running_batch = self._shared_preemption_adder([low])
-        adder.rem_chunk_tokens = None
-        new_req = self.create_shared_req("unprepared")
-        new_req.priority = 5
-        new_req.full_untruncated_fill_ids = []
-
-        def prepare(*args, **kwargs):
-            new_req.full_untruncated_fill_ids = list(range(100_000))
-
-        new_req.init_next_round_input.side_effect = prepare
-
-        self.assertFalse(adder.preempt_to_schedule(new_req))
-        running_batch.release_req.assert_not_called()
-
     def test_unified_preemption_makes_room_for_a_chunked_prompt(self):
         """A prompt too long to prefill whole is still admitted in chunks, so
         preemption must release a victim for it."""
@@ -1391,25 +1379,138 @@ class TestPrefillAdder(CustomTestCase):
         self.assertFalse(adder.preempt_to_schedule(new_req))
         running_batch.release_req.assert_not_called()
 
-    def test_only_a_demand_priced_budget_preempts_after_a_refusal(self):
-        """A fixed pool preempts for a full batch only; its refused requests
-        keep waiting."""
+    def test_preempted_memory_admits_the_request_in_the_same_pass(self):
+        """The victim is requeued after the pass, so the request must leave the
+        queue in it, or a full queue rejects the victim."""
+        self.scheduling_order(schedule_low_priority_values_first=False)
+        low = self.create_mock_req("low", priority=0, max_new_tokens=16)
+        mid = self.create_mock_req("mid", priority=1, max_new_tokens=16)
+        adder, _ = self._shared_preemption_adder([low, mid])
+        new_req = self.create_shared_req("new")
+        new_req.priority = 5
+        self.assertFalse(self._selects_prefill(adder, new_req))
+
+        self.assertTrue(
+            adder.preempt_after_matching(
+                new_req,
+                needs_row=False,
+                has_chunked_req=False,
+                truncation_align_size=None,
+            )
+        )
+        adder.add_one_req(new_req, has_chunked_req=False, truncation_align_size=None)
+
+        self.assertEqual(adder.preempt_list, [low])
+        self.assertEqual(adder.can_run_list, [new_req])
+        # Preemption prices the match admission made; matching again drops what
+        # the pass staged for it.
+        new_req.init_next_round_input.assert_not_called()
+
+    def test_preemption_after_matching_releases_only_when_needed(self):
+        """A request memory admits as it is evicts no one, and a fixed pool
+        preempts for a full batch only."""
         self.scheduling_order(schedule_low_priority_values_first=False)
         for shared in (False, True):
             with self.subTest(shared=shared):
-                low = self.create_mock_req("low", priority=0, max_new_tokens=16)
+                low = self.create_mock_req("low", priority=0, max_new_tokens=1)
                 if shared:
                     adder, _ = self._shared_preemption_adder([low])
                 else:
                     adder = self.create_adder(self.create_running_batch([low]))
-                    self.mock_token_allocator.available_size.return_value = 16
+                    self.mock_token_allocator.available_size.return_value = 1
+                new_req = self.create_shared_req("new", max_new_tokens=1)
+                new_req.priority = 5
+                new_req.full_untruncated_fill_ids = list(range(4))
+
+                self.assertTrue(
+                    adder.preempt_after_matching(
+                        new_req,
+                        needs_row=False,
+                        has_chunked_req=False,
+                        truncation_align_size=None,
+                    )
+                )
+                self.assertEqual(adder.preempt_list, [])
+
+    def test_unified_preemption_does_not_wait_for_its_own_victim(self):
+        """With a parked session holding memory, releasing the last running
+        request lets a smaller chunk in; preemption must not count that victim
+        as work whose memory the request should wait for."""
+        self.scheduling_order(schedule_low_priority_values_first=False)
+        prompt = 80
+
+        def adder_after(held, *, park_victim):
+            victim = self.create_mock_req("victim", priority=0, max_new_tokens=1)
+            # An idle adder runs nothing: the victim's row is parked too.
+            adder = self.create_shared_adder(
+                total_bytes=8192,
+                running_batch=self.create_running_batch(
+                    [] if park_victim else [victim]
+                ),
+                max_num_reqs=2,
+            )
+            allocator = adder.token_to_kv_pool_allocator
+            storage = kv_storage_of(None, allocator)
+            if held:
+                self.assertIsNotNone(allocator.alloc(held))
+            session, row = (SimpleNamespace(kv=ReqKvInfo()) for _ in range(2))
+            self.assertIsNotNone(storage.requests.alloc([session, row]))
+            storage.park_row(session)
+            if park_victim:
+                storage.park_row(row)
+            victim.kv = row.kv
+            req = self.create_shared_req("new", max_new_tokens=4)
+            req.priority = 5
+            req.full_untruncated_fill_ids = list(range(prompt))
+            return adder, req
+
+        capacity = largest_take(
+            adder_after(0, park_victim=True)[0].token_to_kv_pool_allocator
+        )
+        found = False
+        for held in range(0, capacity, 4):
+            running, req = adder_after(held, park_victim=False)
+            running.add_one_req(req, has_chunked_req=False, truncation_align_size=None)
+            idle, idle_req = adder_after(held, park_victim=True)
+            idle.add_one_req(
+                idle_req, has_chunked_req=False, truncation_align_size=None
+            )
+            if running.can_run_list or idle.can_run_list != [idle_req]:
+                continue
+            if idle_req.extend_end >= 16:  # only a chunk cut below the usual 16
+                continue
+            found = True
+            adder, req = adder_after(held, park_victim=False)
+            self.assertTrue(adder.preempt_to_schedule(req))
+            break
+        self.assertTrue(found, "no pool state where only a smaller chunk fits")
+
+    def test_preemption_checks_the_ignore_eos_decodes_that_stay(self):
+        """With the radix cache off, an ignore-EOS request also needs the
+        decodes that stay to finish, so no one is evicted when they cannot."""
+        self.scheduling_order(schedule_low_priority_values_first=False)
+        for survivor_stays in (False, True):
+            with self.subTest(survivor_stays=survivor_stays):
+                running = [self.create_mock_req("low", priority=0, max_new_tokens=16)]
+                if survivor_stays:
+                    running.append(
+                        self.create_mock_req("high", priority=9, max_new_tokens=16)
+                    )
+                for r in running:
+                    r.origin_input_ids = list(range(4))
+                self.mock_tree_cache.disable = True
+                adder, _ = self._shared_preemption_adder(running)
+                adder.is_hybrid_swa = False
+                # Only the new request's own decode can finish.
+                adder.memory_budget.ignore_eos_decode_fits = (
+                    lambda req_states, **kwargs: len(req_states) == 1
+                )
                 new_req = self.create_shared_req("new")
                 new_req.priority = 5
-                preempted = adder.preempt_after_refusal(
-                    new_req, has_chunked_req=False, truncation_align_size=None
-                )
-                self.assertEqual(preempted, shared)
-                self.assertEqual(adder.preempt_list, [low] if shared else [])
+                new_req.sampling_params.ignore_eos = True
+                new_req.origin_input_ids = list(range(12))
+
+                self.assertEqual(adder.preempt_to_schedule(new_req), not survivor_stays)
 
     def test_preemption_aborts_a_victim_that_cannot_resume(self):
         """A victim whose release finds no KV backup or rebuild is aborted, not

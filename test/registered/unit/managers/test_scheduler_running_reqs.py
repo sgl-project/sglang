@@ -369,9 +369,9 @@ class TestRunningReqsHooks(CustomTestCase):
     def test_preemption_leaves_even_when_nothing_is_admitted(self):
         self._assert_preempted_victim_requeued(free_rows=0)
 
-    def test_memory_refusal_with_a_free_row_preempts(self):
-        """With a row free the batch is not full, so the refusal itself must
-        preempt, or a higher-priority request waits for running ones to end."""
+    def test_preemption_with_a_free_row_sees_the_prepared_request(self):
+        """With a row free the batch is not full, so a memory shortage itself
+        must preempt, and only once the request's prompt is prepared."""
         self._assert_preempted_victim_requeued(free_rows=1)
 
     def _assert_preempted_victim_requeued(self, *, free_rows):
@@ -392,12 +392,15 @@ class TestRunningReqsHooks(CustomTestCase):
                 self.can_run_list = []
                 self.preempt_list = []
                 self.preempt_aborted = []
-                self.memory_budget = SimpleNamespace(prices_by_demand=True)
 
             def budget_state(self):
                 return AddReqResult.CONTINUE
 
-            def preempt_to_schedule(self, req, **_):
+            def preempt_before_matching(self, req):
+                return True
+
+            def preempt_after_matching(self, req, **_):
+                req.init_next_round_input.assert_called_once()
                 self.preempt_list.append(self.running_batch.reqs.pop(0))
                 return True
 

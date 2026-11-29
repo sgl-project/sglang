@@ -429,10 +429,11 @@ class KVStorage:
         retained document window) until `release_row`."""
         self.requests.hold(holder.kv.req_pool_idx)
 
-    def others_hold_rows(self, req: Optional[Req]) -> bool:
+    def others_hold_rows(self, req: Optional[Req], *, leaving: int = 0) -> bool:
         """Whether work other than ``req`` (None: no request) holds a request
         table row it gives back when it ends, so waiting for it can free memory;
-        a parked row does not count."""
+        a parked row does not count, nor do the ``leaving`` rows preemption is
+        about to take back."""
         table = self.requests
         held = sum(table.count(state) for state in _COUNTED)
         own = (
@@ -440,7 +441,7 @@ class KVStorage:
             and req.kv.req_pool_idx is not None
             and table.state_of(req.kv.req_pool_idx) in _COUNTED
         )
-        return held > int(own)
+        return held - leaving > int(own)
 
     def only_parked_rows_held(self) -> bool:
         """Whether parked rows are the only rows held: their memory comes back

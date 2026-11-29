@@ -4897,11 +4897,11 @@ class Scheduler(
             ):
                 running_batch.batch_is_full = True
 
-            if running_batch.batch_is_full:
-                if not self.enable_priority_preemption or not adder.preempt_to_schedule(
-                    req,
-                    has_chunked_req=(self.chunked_req is not None),
-                    truncation_align_size=self.truncation_align_size,
+            needs_row = running_batch.batch_is_full
+            if needs_row:
+                if (
+                    not self.enable_priority_preemption
+                    or not adder.preempt_before_matching(req)
                 ):
                     break
 
@@ -4957,6 +4957,14 @@ class Scheduler(
                     if bounded_active:
                         self.policy.mark_admission_skipped(req)
                     continue
+            if self.enable_priority_preemption and not adder.preempt_after_matching(
+                req,
+                needs_row=needs_row,
+                has_chunked_req=(self.chunked_req is not None),
+                truncation_align_size=self.truncation_align_size,
+            ):
+                self._drop_unadmitted_match(req)
+                break
             res = adder.add_one_req(
                 req,
                 has_chunked_req=(self.chunked_req is not None),
@@ -4977,12 +4985,6 @@ class Scheduler(
                 # lifecycle and freeing them here causes double-free.
                 added = len(adder.can_run_list) > 0 and req is adder.can_run_list[-1]
                 if not added:
-                    if res == AddReqResult.NO_TOKEN and self.enable_priority_preemption:
-                        adder.preempt_after_refusal(
-                            req,
-                            has_chunked_req=(self.chunked_req is not None),
-                            truncation_align_size=self.truncation_align_size,
-                        )
                     self._drop_unadmitted_match(req)
                     if res == AddReqResult.NO_TOKEN:
                         self.prefill_admission_no_token = True

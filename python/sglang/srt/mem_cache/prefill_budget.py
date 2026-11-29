@@ -580,8 +580,10 @@ class ChainPrefillBudget(PrefillBudget):
     # between them (`_one_memory_state`), and the evictable credit it read.
     _one_state = False
     _held_evictable: Optional[Dict[str, int]] = None
-    # Units preemption counts as given back (`crediting_release`), per sub-pool.
+    # What preemption counts as given back (`crediting_release`): units per
+    # sub-pool, and the request table rows of the leaving requests.
     _released_units: Mapping[str, int] = MappingProxyType({})
+    _released_rows = 0
 
     def __init__(self, allocator, tree_cache, *, num_mixed_decode_tokens: int = 0):
         super().__init__(
@@ -723,7 +725,9 @@ class ChainPrefillBudget(PrefillBudget):
         asked of memory, since the running batch misses PD sends and microbatches."""
         from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 
-        return kv_storage_of(None, self.allocator).others_hold_rows(req)
+        return kv_storage_of(None, self.allocator).others_hold_rows(
+            req, leaving=self._released_rows
+        )
 
     def _waiting_frees_memory(self) -> bool:
         """Whether memory comes back to a request that waits: admitted work, a
@@ -782,11 +786,11 @@ class ChainPrefillBudget(PrefillBudget):
                 for name, _ in self.windows
             },
             state_slots + state_pending,
-            # Negative while `crediting_release` returns more rows than asked.
-            max(request_rows + rows_pending, 0),
+            request_rows + rows_pending,
         )
 
         evictable = None if empty_pool else self._evictable()
+        released = None if empty_pool else self._released_units or None
         # The allocator's answer depends only on the question and its pricing
         # key (`ChainAllocator.pricing_key`), so it is priced once per memory state.
         key = (
@@ -796,27 +800,21 @@ class ChainPrefillBudget(PrefillBudget):
             demand.request_rows,
             # None for the empty pool.
             None if evictable is None else tuple(evictable.items()),
+            None if released is None else tuple(released.items()),
             self.allocator.pricing_key(),
         )
         fits = self._answers.get(key)
         if fits is None:
             fits = self.allocator.admits(
-                demand, evictable=evictable, empty_pool=empty_pool
+                demand,
+                evictable=evictable,
+                empty_pool=empty_pool,
+                released=released,
             )
             self._answers[key] = fits
         return fits
 
     def _evictable(self) -> Dict[str, int]:
-        """The units each sub-pool can take back: cached ones and released ones."""
-        evictable = self._cached_evictable()
-        if not self._released_units:
-            return evictable
-        merged = dict(evictable)
-        for name, units in self._released_units.items():
-            merged[name] = merged.get(name, 0) + units
-        return merged
-
-    def _cached_evictable(self) -> Dict[str, int]:
         if not self._one_state:
             return evictable_by_sub_pool(self.tree_cache, self.allocator)
         if self._held_evictable is None:
@@ -850,25 +848,23 @@ class ChainPrefillBudget(PrefillBudget):
     def crediting_release(
         self, *, tokens: float, state_slots: int, request_rows: int
     ) -> Iterator[None]:
-        """Answer as if running requests had given back ``tokens`` of the decode
+        """Answer as if running requests had left: their ``tokens`` of decode
         headroom in `total_offset`, ``state_slots`` state slots and
-        ``request_rows`` request rows. Their KV rows are not credited: another
-        request may still lock them in the prefix tree."""
-        total_offset = self.total_offset
-        pending_request_rows = self.pending_request_rows
-        self.total_offset = max(total_offset - tokens, 0)
-        if self.has_request_rows:
-            self.pending_request_rows -= request_rows
+        ``request_rows`` request rows given back. Their KV rows are not
+        credited: another request may still lock them in the prefix tree."""
+        released = {name: request_rows for name in self.allocator.request_allocators}
         if self.has_state_slots:
-            # Credited as free units: a slot the demand leaves makes room too.
-            name = self.allocator.mamba_allocator.sub_pool_name
-            self._released_units = {name: state_slots}
+            released[self.allocator.mamba_allocator.sub_pool_name] = state_slots
+        total_offset = self.total_offset
+        self.total_offset = max(total_offset - tokens, 0)
+        self._released_units = released
+        self._released_rows = request_rows
         try:
             yield
         finally:
             self.total_offset = total_offset
-            self.pending_request_rows = pending_request_rows
             self._released_units = MappingProxyType({})
+            self._released_rows = 0
 
     @property
     def remaining_window_tokens(self):
