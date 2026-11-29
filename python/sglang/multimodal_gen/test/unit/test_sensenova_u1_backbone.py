@@ -102,3 +102,81 @@ def test_sensenova_deep_fm_head_maps_tokens_with_timesteps():
     } <= set(head.state_dict())
     out = head(torch.randn(5, 8), torch.rand(()).repeat(5))
     assert out.shape == (5, 12)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None,
+    reason="requires CUDA graph capture",
+)
+@torch.inference_mode()
+def test_dense_generation_graph_uses_each_requests_prefix():
+    from sglang.multimodal_gen.runtime.models.sensenova_u1.neo_unify.generation_graph import (
+        GenerationGraph,
+        generation_graph,
+    )
+    from sglang.multimodal_gen.runtime.models.sensenova_u1.neo_unify.modeling_neo_chat import (
+        prepare_flash_kv_cache,
+    )
+    from sglang.multimodal_gen.runtime.models.sensenova_u1.neo_unify.modeling_qwen3 import (
+        create_block_causal_mask,
+    )
+
+    config = NEOLLMConfig(
+        vocab_size=32,
+        hidden_size=128,
+        intermediate_size=192,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=64,
+        max_position_embeddings=32,
+        max_position_embeddings_hw=32,
+    )
+    config._attn_implementation = "eager"
+    model = Qwen3ForCausalLM(config).to(device="cuda", dtype=torch.bfloat16).eval()
+    image = torch.randn(1, 4, 128, device="cuda", dtype=torch.bfloat16)
+    runner = GenerationGraph(model.model)
+
+    def predict(tokens, graph):
+        positions = torch.arange(len(tokens), device="cuda")
+        zeros = torch.zeros_like(positions)
+        cache = model.model(
+            input_ids=torch.tensor([tokens], device="cuda"),
+            indexes=torch.stack((positions, zeros, zeros)),
+            attention_mask={
+                "full_attention": create_block_causal_mask(positions[None])
+            },
+            use_cache=True,
+        ).past_key_values
+        prepare_flash_kv_cache(cache, current_len=4, batch_size=1)
+        indexes = torch.tensor(
+            [[len(tokens)] * 4, [0, 0, 1, 1], [0, 1, 0, 1]], device="cuda"
+        )
+        context = generation_graph.set(graph)
+        try:
+            result = model.model(
+                inputs_embeds=image,
+                indexes=indexes,
+                image_gen_indicators=torch.ones(1, 4, dtype=torch.bool, device="cuda"),
+                attention_mask={"full_attention": None},
+                past_key_values=cache,
+                use_cache=True,
+                update_cache=False,
+            )
+        finally:
+            generation_graph.reset(context)
+        return result.last_hidden_state.clone(), [
+            (layer.flash_k_cache.clone(), layer.flash_v_cache.clone())
+            for layer in cache.layers
+        ]
+
+    results = []
+    for i, tokens in enumerate(([1, 2, 3], [8, 9, 7, 4, 1], [1, 2, 3])):
+        expected = predict(tokens, None)
+        actual = predict(tokens, (runner, i == 0))
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        assert len(runner.entries) == 1
+        assert next(iter(runner.entries.values())).num_segments == 3
+        results.append(actual[0])
+    assert torch.equal(results[0], results[2])
+    assert not torch.equal(results[0], results[1])

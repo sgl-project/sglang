@@ -26,6 +26,7 @@ from transformers.utils.deprecation import deprecate_kwarg
 
 from sglang.srt.layers.layernorm import RMSNorm
 
+from .generation_graph import generation_graph, write_generation_kv
 from .transformers_compat import (
     causal_mask_kwargs,
     model_input_compat,
@@ -935,6 +936,14 @@ class Qwen3Attention(nn.Module):
         )
         key_states = torch.cat([key_states_t, key_states_h, key_states_w], dim=-1)
 
+        if (attend := kwargs.get("graph_attention")) is not None:
+            output = attend(
+                query_states, key_states, value_states, self.layer_idx, self.scaling
+            )
+            return self.o_proj_mot_gen(
+                output.reshape(*input_shape, -1).contiguous()
+            ), None
+
         update_cache = kwargs.get("update_cache", True)
 
         # ------------------------------------------------------------------
@@ -1001,16 +1010,7 @@ class Qwen3Attention(nn.Module):
                             getattr(layer, "flash_k_cache", None) is not None
                             and getattr(layer, "flash_v_cache", None) is not None
                         ):
-                            prefix_len = layer.flash_prefix_len
-                            cur_len = k_cur.shape[1]
-                            layer.flash_k_cache[
-                                :, prefix_len : prefix_len + cur_len
-                            ].copy_(k_cur)
-                            layer.flash_v_cache[
-                                :, prefix_len : prefix_len + cur_len
-                            ].copy_(v_cur)
-                            k = layer.flash_k_cache[:, : prefix_len + cur_len]
-                            v = layer.flash_v_cache[:, : prefix_len + cur_len]
+                            k, v = write_generation_kv(layer, k_cur, v_cur)
                             actual_seq_lengths_kv = getattr(
                                 layer, "flash_actual_seq_lengths_kv", None
                             )
@@ -1427,20 +1427,44 @@ class Qwen3Model(Qwen3PreTrainedModel):
 
         hidden_states = inputs_embeds
 
-        for decoder_layer in self.layers[: self.config.num_hidden_layers]:
-            hidden_states = decoder_layer(
-                hidden_states,
-                image_gen_indicators=image_gen_indicators,
-                exist_non_image_gen_tokens=exist_non_image_gen_tokens,
-                exist_image_gen_tokens=exist_image_gen_tokens,
-                indexes=indexes,
-                attention_mask=causal_mask_mapping[decoder_layer.attention_type],
-                position_ids=position_ids,
-                past_key_values=past_key_values,
-                use_cache=use_cache,
-                cache_position=cache_position,
-                **kwargs,
+        active = generation_graph.get()
+        if (
+            active is not None
+            and not exist_non_image_gen_tokens
+            and exist_image_gen_tokens
+            and kwargs.get("update_cache") is False
+            and use_cache
+            and causal_mask_mapping == {"full_attention": None}
+            and past_key_values is not None
+            and len(past_key_values.layers) == len(self.layers)
+            and all(
+                getattr(layer, "flash_cache_layout", None) == "BSND"
+                and layer.flash_k_cache is not None
+                and layer.flash_v_cache is not None
+                and layer.flash_total_len
+                == layer.flash_prefix_len + hidden_states.shape[1]
+                for layer in past_key_values.layers
             )
+        ):
+            runner, warmup = active
+            hidden_states = runner.predict(
+                hidden_states, indexes, past_key_values, warmup
+            )
+        else:
+            for decoder_layer in self.layers[: self.config.num_hidden_layers]:
+                hidden_states = decoder_layer(
+                    hidden_states,
+                    image_gen_indicators=image_gen_indicators,
+                    exist_non_image_gen_tokens=exist_non_image_gen_tokens,
+                    exist_image_gen_tokens=exist_image_gen_tokens,
+                    indexes=indexes,
+                    attention_mask=causal_mask_mapping[decoder_layer.attention_type],
+                    position_ids=position_ids,
+                    past_key_values=past_key_values,
+                    use_cache=use_cache,
+                    cache_position=cache_position,
+                    **kwargs,
+                )
         if not exist_image_gen_tokens:
             hidden_states = self.norm(hidden_states)
         elif not exist_non_image_gen_tokens:
