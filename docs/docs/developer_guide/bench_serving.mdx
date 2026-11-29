@@ -192,6 +192,36 @@ python3 -m sglang.benchmark.serving \
     --num-prompts 512
 ```
 
+#### Replay a two-turn agentic trace
+
+Save this trace as `trace.json`. The outer list holds conversations. Each conversation lists its turns, and each turn supplies only the new messages for that round. The benchmark inserts the assistant reply returned by the server into the history before sending the next turn.
+
+```json trace.json
+{
+  "conversations": [
+    [
+      {"messages": [{"role": "user", "content": "Say hello in one sentence."}]},
+      {"messages": [{"role": "user", "content": "Translate your previous reply into Spanish."}]}
+    ]
+  ]
+}
+```
+
+With a chat model running on your local SGLang server, replay the trace with the chat backend.
+
+```bash Command
+python3 -m sglang.benchmark.serving \
+    --backend sglang-oai-chat \
+    --base-url http://127.0.0.1:30000 \
+    --dataset-name agentic-trace \
+    --dataset-path trace.json \
+    --num-prompts 1 \
+    --sharegpt-output-len 32 \
+    --warmup-requests 0
+```
+
+For this dataset, `--num-prompts 1` selects one conversation. This example sends two chat completion requests, each with a 32-token output limit.
+
 ### Choosing model and tokenizer
 
 - `--model` is required unless the backend exposes `GET /v1/models`, in which case the first model ID is auto-selected.
