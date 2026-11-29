@@ -1268,16 +1268,16 @@ class AiterAttnBackend(AttentionBackend):
                         f"{self.num_head}. Use --decode-attention-backend triton "
                         "or a TP size that gives 16 or fewer heads per GPU."
                     )
-                # The resolved dtype: --kv-cache-dtype auto takes an FP8-KV
-                # checkpoint's, and fp8 MLA decode may dispatch to Gluon or the
-                # persistent kernel, neither with the fixed split count.
-                if may_run_mla_decode and self.kv_cache_dtype == fp8_dtype:
+                # The resolved dtype: --kv-cache-dtype auto takes an FP8-KV checkpoint's
+                # or follows --dtype; fp8 MLA decode may dispatch to Gluon or the
+                # persistent kernel, and only the bf16 cache was verified.
+                if may_run_mla_decode and self.kv_cache_dtype != torch.bfloat16:
                     raise ValueError(
                         "Deterministic inference runs aiter MLA decode only with a "
-                        "bf16 KV cache, but the KV cache resolved to fp8 (an FP8-KV "
-                        "checkpoint with --kv-cache-dtype auto, or an fp8 setting). "
-                        "Use --kv-cache-dtype bf16 or --decode-attention-backend "
-                        "triton."
+                        f"bf16 KV cache, but the KV cache resolved to {self.kv_cache_dtype} "
+                        "(an FP8-KV checkpoint or --dtype float16 with --kv-cache-dtype "
+                        "auto, or an explicit setting). Use --kv-cache-dtype bf16 "
+                        "with --dtype bfloat16, or --decode-attention-backend triton."
                     )
                 _use_mla_ps_kernel = False
                 fast_mode = False
