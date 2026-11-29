@@ -141,7 +141,6 @@ def tokenize_and_filter_turn_pairs(
         if len(filtered_dataset) == num_requests:
             break
 
-        # Tokenize the prompts and completions.
         prompt = dataset[i][0]
         if prompt_suffix:
             prompt = (
@@ -160,12 +159,11 @@ def tokenize_and_filter_turn_pairs(
             if tokenizer.bos_token:
                 prompt = prompt.replace(tokenizer.bos_token, "")
 
-        prompt_token_ids = tokenizer.encode(prompt)
-        completion = dataset[i][1]
-        completion_token_ids = tokenizer.encode(completion)
-        prompt_len = len(prompt_token_ids)
+        prompt_len = len(tokenizer.encode(prompt))
         output_len = (
-            len(completion_token_ids) if fixed_output_len is None else fixed_output_len
+            fixed_output_len
+            if fixed_output_len is not None
+            else len(tokenizer.encode(dataset[i][1]))
         )
 
         if prompt_len < 2 or output_len < 2:

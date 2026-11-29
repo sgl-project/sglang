@@ -515,6 +515,22 @@ class TestBenchmarkDatasetsAPI(CustomTestCase):
         self.assertEqual(len(rows), 2)
         self.assertTrue(all(isinstance(row, DatasetRow) for row in rows))
 
+    def test_fixed_output_len_encodes_only_prompts(self):
+        for sample, path in (
+            (sample_sharegpt_requests, self._write_sharegpt_json()),
+            (sample_custom_requests, self._write_custom_jsonl()),
+        ):
+            with self.subTest(sample=sample.__name__):
+                with patch.object(
+                    self.tokenizer, "encode", wraps=self.tokenizer.encode
+                ) as encode:
+                    rows = sample(path, 2, self.tokenizer, fixed_output_len=16)
+                self.assertEqual([row.output_len for row in rows], [16, 16])
+                self.assertEqual(
+                    [call.args[0] for call in encode.call_args_list],
+                    [row.prompt for row in rows],
+                )
+
     def test_random_sampler(self):
         dataset_path = self._write_sharegpt_json()
         rows_text = sample_random_requests(
