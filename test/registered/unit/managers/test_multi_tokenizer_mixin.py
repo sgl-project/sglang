@@ -221,6 +221,13 @@ class TestMultiTokenizerMixin(CustomTestCase):
         output.http_worker_ipcs = ["worker-a", "worker-a"]
         idle = _make_batch_str_output()
         idle.rids = []
+        idle_default = BatchEmbeddingOutput(
+            finished_reasons=[],
+            embeddings=[],
+            request_stats=[],
+            placeholder_tokens_idx=None,
+            placeholder_tokens_val=None,
+        )
 
         with (
             patch.object(
@@ -230,6 +237,7 @@ class TestMultiTokenizerMixin(CustomTestCase):
                     output,
                     output,
                     idle,
+                    idle_default,
                     ConfigureLoggingReq(log_level="debug"),
                     EOFError,
                 ],
@@ -239,22 +247,22 @@ class TestMultiTokenizerMixin(CustomTestCase):
             router.event_loop()
 
         for name, expected in (
-            ("messages_received", 4),
+            ("messages_received", 5),
             ("request_outputs_received", 4),
-            ("messages_sent", 6),
+            ("messages_sent", 8),
         ):
             self.assertEqual(
                 registry.get_sample_value(f"sglang:detokenizer_router_{name}_total"),
                 expected,
             )
-        self.assertEqual(router.socket_mapping.send_output.call_count, 6)
+        self.assertEqual(router.socket_mapping.send_output.call_count, 8)
 
         router.socket_mapping.send_output.side_effect = RuntimeError("send failed")
         with self.assertRaisesRegex(RuntimeError, "send failed"):
             router._send("detok-a", output)
         self.assertEqual(
             registry.get_sample_value("sglang:detokenizer_router_messages_sent_total"),
-            6,
+            8,
         )
 
     def test_each_tokenizer_worker_freezes_locally(self):

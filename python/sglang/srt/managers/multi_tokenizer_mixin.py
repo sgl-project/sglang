@@ -611,7 +611,7 @@ class MultiDetokenizerRouter:
 
             if self.metrics is not None:
                 self.metrics.messages_received.inc()
-                if isinstance(recv_obj, BaseBatchReq):
+                if isinstance(recv_obj, BaseBatchReq) and recv_obj.rids:
                     self.metrics.request_outputs_received.inc(len(recv_obj.rids))
 
             # Control messages must reach every detokenizer process.
