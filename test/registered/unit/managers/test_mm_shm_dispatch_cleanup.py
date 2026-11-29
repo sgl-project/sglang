@@ -25,6 +25,7 @@ from sglang.srt.managers.io_struct import (
 )
 from sglang.srt.managers.mm_utils import ShmPointerMMData
 from sglang.srt.managers.multi_tokenizer_mixin import MultiTokenizerRouter
+from sglang.srt.managers.pending_abort_table import PendingAbortTable
 from sglang.srt.managers.req_types import (
     MultimodalDataItem,
     MultimodalProcessorOutput,
@@ -1063,6 +1064,7 @@ def test_router_failed_forward_releases_received_features(
         router = MultiTokenizerRouter.__new__(MultiTokenizerRouter)
         router.receive_from_worker = receiver
         router.send_to_scheduler = scheduler_sender
+        router.pending_aborts = PendingAbortTable()
         try:
             pointer = ShmPointerMMData(torch.ones(16))
             handles.append(pointer)
