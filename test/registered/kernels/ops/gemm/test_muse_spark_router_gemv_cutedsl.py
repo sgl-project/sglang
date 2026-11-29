@@ -9,6 +9,8 @@ matmuls are allowed); everything else runs F.linear. Results are bitwise repeata
 including side-stream CUDA-graph replay.
 """
 
+import sys
+
 import pytest
 import torch
 
@@ -19,7 +21,7 @@ from sglang.kernels.ops.gemm.muse_spark_router_gemv_cutedsl import (
 from sglang.srt.models.muse_spark import MuseSpark1xRouter
 from sglang.test.ci.ci_register import register_cuda_ci
 
-register_cuda_ci(est_time=60, stage="base-b-kernel-unit", runner_config="1-gpu-large")
+register_cuda_ci(est_time=60, stage="base-b-kernel-unit", runner_config="1-gpu-small")
 register_cuda_ci(est_time=60, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
@@ -130,3 +132,7 @@ def test_router_tf32_precision_keeps_multi_row_on_cublas():
                 _check(_router(w)(x), x, w, True)
     finally:
         torch.set_float32_matmul_precision(previous)
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))

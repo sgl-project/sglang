@@ -19,13 +19,11 @@ from sglang.srt.environ import envs
 from sglang.srt.kv_canary.runner.future_tensor import FutureTensors
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.sampling.sampling_params import TOP_K_ALL
+from sglang.srt.sampling.sampling_pipeline import VerifyRoute
 from sglang.srt.speculative.dspark_components.dspark_block_accept_estimator import (
     create_block_accept_estimate_recorder,
 )
 from sglang.srt.speculative.dspark_components.dspark_sts import StsDataRecorder
-from sglang.srt.speculative.dspark_components.dspark_verify import (
-    verify_logits_adjustments_are_noop,
-)
 
 logger = logging.getLogger(__name__)
 
@@ -832,6 +830,7 @@ class DsparkStepObservers:
         draft_tokens: torch.Tensor,
         draft_block,
         sampling_info,
+        route: VerifyRoute,
         correct_len: torch.Tensor,
         cap_trim_lens: torch.Tensor,
         bonus: torch.Tensor,
@@ -861,7 +860,12 @@ class DsparkStepObservers:
                 forward_ct=forward_ct,
                 rids=[req.rid for req in reqs],
                 draft_tokens=draft_tokens,
-                corrected_logits=draft_block.corrected_logits,
+                # Only rank 0 records, so it cannot gather a sharded vocab.
+                corrected_logits=(
+                    None
+                    if draft_block.vocab_shard is not None
+                    else draft_block.corrected_logits
+                ),
                 draft_temperatures=draft_block.temperatures,
                 greedy_mask=draft_block.greedy_mask,
                 target_logits=target_logits,
@@ -877,9 +881,7 @@ class DsparkStepObservers:
                     if sampling_info is not None
                     else None
                 ),
-                logits_adjustments_are_noop=verify_logits_adjustments_are_noop(
-                    sampling_info
-                ),
+                logits_adjustments_are_noop=not route.adjusts_logits,
                 correct_len=correct_len,
                 cap_trim_lens=cap_trim_lens,
                 bonus=bonus,

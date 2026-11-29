@@ -85,7 +85,7 @@ from sglang.test.test_utils import (
     unified_radix_tree_server_env,
 )
 
-register_cuda_ci(est_time=3340, stage="extra-a", runner_config="1-gpu-large")
+register_cuda_ci(est_time=837, stage="extra-a", runner_config="1-gpu-large")
 
 _MODEL_PATH = os.environ.get("INKLING_TEST_MODEL_PATH", "thinkingmachines/Inkling")
 _MODEL_REVISION = os.environ.get("INKLING_TEST_MODEL_REVISION", "test")
@@ -301,6 +301,8 @@ class TestUnifiedHybridHiCacheBitExact(CustomTestCase):
         cls.model = _MODEL_PATH
         cls.base_url = DEFAULT_URL_FOR_TEST
         other_args = _base_args() + [
+            "--hybrid-cache-checkpoints-level",
+            "3",
             "--enable-metrics",
             "--enable-hierarchical-cache",
             "--hicache-ratio",

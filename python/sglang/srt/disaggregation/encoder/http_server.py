@@ -119,6 +119,22 @@ from sglang.srt.entrypoints.systemone.serving import SystemOneServing
 from sglang.srt.entrypoints.warmup import execute_warmups
 from sglang.srt.environ import envs
 from sglang.srt.function_call.function_call_parser import FunctionCallParser
+from sglang.srt.disaggregation.encoder.runtime import (
+    MINIMUM_PNG_PICTURE_BASE64,
+    DPDispatcher,
+    EncoderRuntime,
+    EncoderScheduler,
+    execute_encode_pipeline,
+    launch_dp_runtime,
+    launch_local_runtime,
+    send_staged_embedding,
+    validate_encode_request,
+)
+from sglang.srt.disaggregation.encoder.server import (
+    MMEncoder,
+    MMError,
+)
+from sglang.srt.entrypoints.server_utils import add_prometheus_middleware
 from sglang.srt.managers.io_struct import (
     AbortReq,
     AttachHiCacheStorageReqInput,
@@ -164,6 +180,7 @@ from sglang.srt.managers.multi_tokenizer_mixin import (
     read_from_shared_memory,
     write_data_for_multi_tokenizer,
 from sglang.srt.managers.schedule_batch import Modality
+from sglang.srt.multimodal.modality import Modality
 from sglang.srt.observability.trace import fastapi_telemetry_disabled_kwargs
 from sglang.srt.runtime_context import (
     get_disagg,
@@ -201,6 +218,10 @@ from sglang.srt.utils.msgspec_utils import msgspec_to_builtins
 from sglang.srt.utils.watchdog import SubprocessWatchdog
 from sglang.utils import get_exception_traceback
 from sglang.version import __version__
+from sglang.srt.server_args import ServerArgs
+from sglang.srt.utils import configure_logger
+from sglang.srt.utils.auth import add_api_key_middleware
+from sglang.srt.utils.network import NetworkAddress, get_local_ip_auto
 
 logger = logging.getLogger(__name__)
 asyncio.set_event_loop_policy(uvloop.EventLoopPolicy())
@@ -209,6 +230,10 @@ asyncio.set_event_loop_policy(uvloop.EventLoopPolicy())
 HEALTH_CHECK_TIMEOUT = int(os.getenv("SGLANG_HEALTH_CHECK_TIMEOUT", 20))
 WAIT_WEIGHTS_READY_TIMEOUT = int(os.getenv("SGLANG_WAIT_WEIGHTS_READY_TIMEOUT", 120))
 
+HEALTH_CHECK_TIMEOUT = 30
+
+# Minimal WAV: 16kHz mono 16-bit PCM, 160 samples (0.01s) of silence
+MINIMUM_WAV_SILENCE_BASE64 = "UklGRmQBAABXQVZFZm10IBAAAAABAAEAgD4AAAB9AAACABAAZGF0YUABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
 
 # Store global states
 @dataclasses.dataclass
@@ -225,11 +250,26 @@ def set_global_state(global_state: _GlobalState):
     global _global_state
     _global_state = global_state
 
+@contextlib.asynccontextmanager
+async def _lifespan(app: FastAPI):
+    if dp_dispatcher is not None:
+        dp_dispatcher.start()
+        yield
+        return
+    if local_runtime is not None:
+        local_runtime.start()
+    try:
+        yield
+    finally:
+        if local_runtime is not None:
+            await local_runtime.stop()
 
 def get_global_state() -> _GlobalState:
     return _global_state
 
 app = FastAPI(lifespan=_lifespan, **fastapi_telemetry_disabled_kwargs())
+# Peers call the data routes without a key, so only the admin levels are enforced here.
+add_api_key_middleware(app, get_keys=lambda: (None, get_serving().admin_api_key))
 
 async def init_multi_tokenizer() -> ServerArgs:
     """
@@ -880,6 +920,33 @@ async def server_info():
             # `runtime_context.describe_kv_events_publisher` for the contract.
             "kv_events": describe_kv_events_publisher(server_args),
         }
+@app.api_route("/start_profile", methods=["GET", "POST"])
+async def start_profile_async(obj: Annotated[Optional[ProfileReq], Body()] = None):
+    if dp_dispatcher is not None:
+        if obj is not None:
+            obj.req_type = ProfileReqType.START_PROFILE
+        try:
+            results = await dp_dispatcher.broadcast(
+                {"_dp_type": "start_profile", "profile_req": obj}
+            )
+        except MMError as e:
+            return Response(content=f"{e}\n", status_code=int(e.code))
+        return _summarise_dp_broadcast(results)
+    if encoder is None:
+        return Response(content="encoder not ready\n", status_code=503)
+    req = obj or ProfileReq()
+    req.req_type = ProfileReqType.START_PROFILE
+    for socket in send_sockets:
+        sock_send(socket, req)
+    ok, msg = encoder.profiler.start(req)
+    if ok:
+        detail = (
+            f"Start profiling. output_dir={encoder.profiler.output_dir} "
+            f"profile_id={encoder.profiler.profile_id}\n"
+        )
+        return Response(content=detail, status_code=200)
+    return Response(
+        content=(msg or "Start profiling failed.\n"), status_code=HTTPStatus.BAD_REQUEST
     )
 
 
@@ -2949,3 +3016,18 @@ def launch_server(
             execute_warmup_func=execute_warmup_func,
             launch_callback=launch_callback,
         )
+            results = await dp_dispatcher.broadcast({"_dp_type": "stop_profile"})
+        except MMError as e:
+            return Response(content=f"{e}\n", status_code=int(e.code))
+        return _summarise_dp_broadcast(results)
+    if encoder is None:
+        return Response(content="encoder not ready\n", status_code=503)
+    req = ProfileReq(req_type=ProfileReqType.STOP_PROFILE)
+    for socket in send_sockets:
+        sock_send(socket, req)
+    ok, msg = encoder.profiler.stop()
+    if ok:
+        return Response(content="Stop profiling.\n", status_code=200)
+    return Response(
+        content=(msg or "Stop profiling failed.\n"), status_code=HTTPStatus.BAD_REQUEST
+    )

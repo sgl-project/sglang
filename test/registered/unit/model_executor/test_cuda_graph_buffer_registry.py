@@ -21,6 +21,7 @@ from typing import Optional
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.model_executor.cuda_graph_buffer_registry import (
     CudaGraphBufferRegistry,
     GraphSlot,
@@ -29,7 +30,7 @@ from sglang.srt.model_executor.cuda_graph_buffer_registry import (
 from sglang.srt.model_executor.input_buffers import ForwardInputBuffers
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=6, suite="base-a-test-cpu")
 
 
 @dataclasses.dataclass
@@ -259,6 +260,38 @@ class TestFillFromAndExtract(unittest.TestCase):
                 torch.tensor([5, 5], dtype=torch.int32),
             )
         )
+
+    def test_padding_reset_follows_each_axis(self):
+        """A replay may pad bs alone (ragged verify slots) or tokens alone (prefill
+        buckets); the padded axis's tail is still reset."""
+        r = self._build_registry()
+
+        def fill(*, raw_bs, raw_num_tokens):
+            for name in ("req_pool_indices", "seq_lens", "out_cache_loc"):
+                r.get_slot(name).buffer.fill_(99)
+            fb = _MiniForwardBatch(
+                batch_size=raw_bs,
+                req_pool_indices=torch.arange(raw_bs, dtype=torch.int64) + 1,
+                seq_lens=torch.arange(raw_bs, dtype=torch.int32) + 20,
+                out_cache_loc=torch.arange(raw_num_tokens, dtype=torch.int64) + 100,
+            )
+            r.fill_from(
+                fb,
+                raw_bs=raw_bs,
+                padded_bs=4,
+                raw_num_tokens=raw_num_tokens,
+                padded_num_tokens=8,
+            )
+            return lambda name: r.get_slot(name).buffer.tolist()
+
+        with envs.SGLANG_OPT_CUDA_GRAPH_FILL_FAST_PATH.override(True):
+            slots = fill(raw_bs=2, raw_num_tokens=8)
+            self.assertEqual(slots("req_pool_indices"), [1, 2, 0, 0])
+            self.assertEqual(slots("seq_lens"), [20, 21, 5, 5])
+            slots = fill(raw_bs=4, raw_num_tokens=6)
+            self.assertEqual(
+                slots("out_cache_loc"), [100, 101, 102, 103, 104, 105, 0, 0]
+            )
 
     def test_keep_pad_preserves_padded_tail(self):
         r = _make_registry(max_bs=4, max_num_tokens=8)
@@ -678,8 +711,12 @@ class TestBuildDecodeRegistry(unittest.TestCase):
 
     def setUp(self):
         from sglang.srt.model_executor import input_buffers
+        from sglang.srt.runtime_context import get_parallel
 
         input_buffers._forward_input_buffer_pool.clear()
+        # Nothing is published here. The gathered slots size through dp_capacity_for
+        # (None: no elastic ceiling) and fill only the live num_dp_ranks prefix.
+        self.enterContext(get_parallel().override(max_ep_size=None, num_dp_ranks=1))
 
     def test_factory_slot_set_and_padding(self):
         from sglang.srt.model_executor.cuda_graph_buffer_registry import (
@@ -839,9 +876,16 @@ class TestBuildDecodeRegistry(unittest.TestCase):
             reg.fill_from(
                 fb, raw_bs=4, padded_bs=4, raw_num_tokens=4, padded_num_tokens=8
             )
-        # tokens_per_rank = padded_num_tokens(8) // attn_tp_size(2) = 4;
-        # local = clamp(global(100) - rank*4, 0, 4) = 4.
-        self.assertEqual(int(src.num_token_non_padded.item()), 4)
+            # tokens_per_rank = padded_num_tokens(8) // attn_tp_size(2) = 4;
+            # local = clamp(global(100) - rank*4, 0, 4) = 4.
+            self.assertEqual(int(src.num_token_non_padded.item()), 4)
+            # With the host count present it is the source (the device scalar
+            # is not read), localized against the padded bucket: min(3, 4) = 3.
+            fb.global_num_token_non_padded_cpu = 3
+            reg.fill_from(
+                fb, raw_bs=4, padded_bs=4, raw_num_tokens=4, padded_num_tokens=8
+            )
+        self.assertEqual(int(src.num_token_non_padded.item()), 3)
 
     def test_num_token_non_padded_bypass_carries_local_count(self):
         # Regression: the dense SBD draft and TBO sub-batches bypass
@@ -1456,6 +1500,11 @@ class TestFillOncePolicy(unittest.TestCase):
 class TestComputedSlots(unittest.TestCase):
     """num_token_non_padded and global_num_tokens are both computed slots
     (copy_from_fb=False + post_fill fill)."""
+
+    def setUp(self):
+        from sglang.srt.runtime_context import get_parallel
+
+        self.enterContext(get_parallel().override(max_ep_size=None, num_dp_ranks=1))
 
     def test_num_token_non_padded_passthrough_path(self):
         from sglang.srt.model_executor.cuda_graph_buffer_registry import (
