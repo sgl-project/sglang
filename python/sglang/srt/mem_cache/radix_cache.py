@@ -197,24 +197,29 @@ class RadixKey:
         lo = 0
         step = 1
         while lo < n:
-            hi = lo + step if lo + step < n else n
+            hi = lo + step
+            if hi > n:
+                hi = n
+            window_size = hi - lo
             if (
-                step >= 8192
-                and hi - lo >= 8192
+                window_size >= 8192
                 and type(t0) is array
                 and t0.typecode == t1.typecode == "q"
             ):
                 # For large windows, compare views instead of copying two slices.
-                count = hi - lo
                 left = np.frombuffer(
-                    t0, dtype=np.int64, count=count, offset=lo * t0.itemsize
+                    t0, dtype=np.int64, count=window_size, offset=lo * t0.itemsize
                 )
                 right = np.frombuffer(
-                    t1, dtype=np.int64, count=count, offset=(offset + lo) * t1.itemsize
+                    t1,
+                    dtype=np.int64,
+                    count=window_size,
+                    offset=(offset + lo) * t1.itemsize,
                 )
-                equal = left == right
-                if not equal.all():
-                    matched_tokens = lo + int(equal.argmin())
+                mismatches = left != right
+                if mismatches.any():
+                    # argmax returns the index of the first True in the mask.
+                    matched_tokens = lo + int(mismatches.argmax())
                     break
             elif t0[lo:hi] != t1[offset + lo : offset + hi]:
                 while hi - lo > 1:

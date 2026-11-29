@@ -262,22 +262,25 @@ class TestRadixKey(unittest.TestCase):
     def test_match_at_long_keys_with_offset_and_limit(self):
         tokens = array("q", range(32_768))
         offset = 3
-        query = array("q", [-1]) * offset + tokens
-        limit = 20_480
-        for divergence, expected_raw in ((12_288, 12_288), (24_576, limit)):
-            query[offset + divergence] = -1
+        query_limit = offset + 28_160
+        for mismatch_at, matched_tokens in ((20_480, 20_480), (30_000, 28_160)):
+            query_tokens = array("q", [-1]) * offset + tokens
+            query_tokens[offset + mismatch_at] = -1
+            query_tokens[offset + mismatch_at + 1] = -1
             for is_bigram in (False, True):
                 stored = RadixKey(tokens, is_bigram=is_bigram)
-                capped = RadixKey(query, is_bigram=is_bigram, limit=offset + limit)
+                query = RadixKey(query_tokens, is_bigram=is_bigram, limit=query_limit)
+                matched = matched_tokens - 1 if is_bigram else matched_tokens
                 for page_size in (1, 128):
                     with self.subTest(
-                        divergence=divergence, is_bigram=is_bigram, page_size=page_size
+                        mismatch_at=mismatch_at,
+                        is_bigram=is_bigram,
+                        page_size=page_size,
                     ):
-                        expected = (expected_raw - is_bigram) // page_size * page_size
                         self.assertEqual(
-                            stored.match_at(capped, offset, page_size), expected
+                            stored.match_at(query, offset, page_size),
+                            matched // page_size * page_size,
                         )
-            query[offset + divergence] = tokens[divergence]
 
     def test_match_bigram(self):
         """is_bigram: L matching raw tokens imply L-1 matching bigrams."""
