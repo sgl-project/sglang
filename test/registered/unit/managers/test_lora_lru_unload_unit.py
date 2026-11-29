@@ -20,22 +20,27 @@ step that ran it is done, frees weights that request is reading."""
 
 import asyncio
 import unittest
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 from sglang.test.test_utils import maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
 
 from sglang.srt.lora.lora_registry import LoRARegistry
+from sglang.srt.managers import tokenizer_manager as tokenizer_manager_module
 from sglang.srt.managers.io_struct import (
+    GenerateReqInput,
     LoadLoRAAdapterFromTensorsReqInput,
     LoadLoRAAdapterReqInput,
     LoRAUpdateOutput,
     UnloadLoRAAdapterReqInput,
+    msgpack_decode,
+    msgpack_encode,
 )
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.tokenizer_control_mixin import TokenizerControlMixin
-from sglang.srt.runtime_context import get_context
+from sglang.srt.managers.tokenizer_manager import TokenizerManager
+from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -62,12 +67,25 @@ class _Ranks:
             self.unloaded.append(obj.lora_name)
             self.unloaded_ids.append(obj.lora_id)
         else:
-            self.adapters[obj.lora_name] = getattr(obj, "lora_path", "__tensor__")
+            self.adapters[obj.lora_name] = (
+                obj.lora_path if isinstance(obj, LoadLoRAAdapterReqInput) else None
+            )
         return [LoRAUpdateOutput(success=True, loaded_adapters=dict(self.adapters))]
 
 
 def _manager(ranks):
     manager = TokenizerControlMixin()
+    manager.auto_create_handle_loop = Mock()
+    manager.lora_update_lock = asyncio.Lock()
+    manager.lora_registry = LoRARegistry([])
+    manager.pending_lora_unloads = {}
+    manager.lora_ref_cache = {}
+    manager.update_lora_adapter_communicator = ranks
+    return manager
+
+
+def _tokenizer_manager(ranks):
+    manager = TokenizerManager.__new__(TokenizerManager)
     manager.auto_create_handle_loop = Mock()
     manager.lora_update_lock = asyncio.Lock()
     manager.lora_registry = LoRARegistry([])
@@ -222,6 +240,119 @@ class TestSchedulerLoRAUnload(CustomTestCase):
             events,
             [("wait_stream", scheduler.forward_stream), ("unload", request)],
         )
+
+
+class TestTensorAdapterPlaceholderPath(CustomTestCase):
+    def test_tensor_adapter_ref_and_update_output_roundtrip(self):
+        """Tensor adapters carry lora_path=None across to_ref() and msgpack IPC."""
+        request = LoadLoRAAdapterFromTensorsReqInput(
+            lora_name="tensor_a",
+            config_dict={},
+            serialized_named_tensors=[b""],
+            lora_id="id-a",
+        )
+        self.assertIsNone(request.to_ref().lora_path)
+
+        output = LoRAUpdateOutput(
+            success=True,
+            loaded_adapters={"tensor_a": None, "disk_b": "/path"},
+        )
+        self.assertEqual(msgpack_decode(msgpack_encode(output)), output)
+
+    def test_invalid_tensor_payload_returns_failure_output(self):
+        """Malformed or miscounted tensor payloads fail with LoRAUpdateOutput instead of raising."""
+        cases = {
+            "non_bytes_entry": [123],
+            "rank_count_mismatch": [b"", b""],
+        }
+        with (
+            get_context().override_server_args(enable_lora=True, dp_size=1),
+            get_parallel().override(tp_size=1, pp_size=1),
+        ):
+            for name, payloads in cases.items():
+                with self.subTest(case=name):
+                    ranks = _Ranks()
+                    manager = _manager(ranks)
+                    request = LoadLoRAAdapterFromTensorsReqInput(
+                        lora_name="a",
+                        config_dict={},
+                        serialized_named_tensors=payloads,
+                    )
+                    result = asyncio.run(
+                        manager.load_lora_adapter_from_tensors(request)
+                    )
+                    self.assertFalse(result.success)
+                    self.assertTrue(result.error_message)
+                    self.assertEqual(manager.lora_registry.get_all_adapters(), {})
+                    self.assertEqual(manager.lora_ref_cache, {})
+
+    def test_resolve_lora_path_rejects_unloaded_or_evicted_tensor_adapter(self):
+        """Unloaded or LRU-evicted tensor adapters are never reloaded from disk and never resurrect an older disk path."""
+
+        async def scenario(mode):
+            ranks = _Ranks()
+            manager = _tokenizer_manager(ranks)
+            if mode == "explicit_unload":
+                self.assertTrue((await _load(manager, "a", from_tensors=True)).success)
+                self.assertTrue(
+                    (
+                        await manager.unload_lora_adapter(
+                            UnloadLoRAAdapterReqInput(lora_name="a")
+                        )
+                    ).success
+                )
+            elif mode == "lru_eviction":
+                self.assertTrue((await _load(manager, "a", from_tensors=True)).success)
+                self.assertTrue((await _load(manager, "b", from_tensors=True)).success)
+                self.assertEqual(ranks.unloaded, ["a"])
+            elif mode == "disk_overwritten_by_tensor":
+                self.assertTrue((await _load(manager, "a", from_tensors=False)).success)
+                self.assertTrue(
+                    (
+                        await manager.unload_lora_adapter(
+                            UnloadLoRAAdapterReqInput(lora_name="a")
+                        )
+                    ).success
+                )
+                self.assertTrue((await _load(manager, "a", from_tensors=True)).success)
+                self.assertTrue(
+                    (
+                        await manager.unload_lora_adapter(
+                            UnloadLoRAAdapterReqInput(lora_name="a")
+                        )
+                    ).success
+                )
+
+            disk_reload_spy = AsyncMock(wraps=manager.load_lora_adapter)
+            manager.load_lora_adapter = disk_reload_spy
+            req = GenerateReqInput(lora_path="a")
+            # Hold lora_update_lock to ensure rejection fails fast instead of
+            # blocking behind an unrelated control-plane load/unload.
+            async with manager.lora_update_lock:
+                with (
+                    self.assertNoLogs(tokenizer_manager_module.logger, level="INFO"),
+                    self.assertRaisesRegex(
+                        ValueError, "load_lora_adapter_from_tensors"
+                    ),
+                ):
+                    await asyncio.wait_for(
+                        manager._resolve_lora_path(req), STEP_TIMEOUT_S
+                    )
+            disk_reload_spy.assert_not_awaited()
+
+        with (
+            get_context().override_server_args(
+                enable_lora=True, dp_size=1, max_loaded_loras=1
+            ),
+            get_parallel().override(tp_size=1, pp_size=1),
+        ):
+            for mode in (
+                "explicit_unload",
+                "lru_eviction",
+                "disk_overwritten_by_tensor",
+            ):
+                with self.subTest(mode=mode):
+                    asyncio.run(scenario(mode))
 
 
 if __name__ == "__main__":

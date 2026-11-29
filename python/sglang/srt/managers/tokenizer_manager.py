@@ -4672,13 +4672,20 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     f"All loaded adapters: {self.lora_ref_cache.keys()}."
                 )
 
-            logger.info(f"Reloading evicted adapter: {lora_path}")
             new_lora_ref = self.lora_ref_cache[lora_path]
+            if new_lora_ref.lora_path is None:
+                raise ValueError(
+                    f"LoRA adapter '{lora_path}' was loaded from tensors and "
+                    "cannot be implicitly reloaded from disk after unload or "
+                    "eviction. Reload it via load_lora_adapter_from_tensors."
+                )
+
+            logger.info(f"Reloading evicted adapter: {lora_path}")
             load_result = await self.load_lora_adapter(
                 LoadLoRAAdapterReqInput(
                     lora_name=new_lora_ref.lora_name,
                     lora_path=new_lora_ref.lora_path,
-                    pinned=new_lora_ref.pinned,
+                    pinned=bool(new_lora_ref.pinned),
                 )
             )
             if (
