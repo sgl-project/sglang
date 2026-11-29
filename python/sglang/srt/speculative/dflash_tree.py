@@ -122,6 +122,44 @@ def accept_tree(
     )
 
 
+class TreeStats:
+    """Debug counts of greedy tree verifies (SGLANG_DEBUG_DFLASH_TREE_STATS): request
+    steps, those whose tree branches (differs from the chain), and the tokens each kind
+    committed. They stay on the GPU and are logged every LOG_EVERY verifies."""
+
+    LOG_EVERY = 256
+
+    def __init__(self, tree: TreeBuffers):
+        self._chain_parent = tree.chain[0]
+        self._counts = torch.zeros(4, dtype=torch.int64, device=tree.tok.device)
+        self._verifies = 0
+
+    def record(self, *, tree: TreeBuffers, bs: int, commit_lens: torch.Tensor) -> None:
+        branched = (tree.parent[:bs] != self._chain_parent).any(dim=1)
+        commit = commit_lens[:bs].to(torch.int64)
+        self._counts[0] += bs
+        self._counts[1] += branched.sum()
+        self._counts[2] += commit.sum()
+        self._counts[3] += (commit * branched).sum()
+        self._verifies += 1
+        if self._verifies % self.LOG_EVERY == 0:
+            self.log()
+
+    def log(self) -> None:
+        steps, branched, committed, committed_branched = self._counts.tolist()
+        chain = steps - branched
+        logging.getLogger(__name__).info(
+            "DFLASH tree verify: %d verifies, %d request steps, %.1f%% with a branched "
+            "tree; tokens committed per request step %.3f (branched %.3f, chain %.3f)",
+            self._verifies,
+            steps,
+            100 * branched / max(steps, 1),
+            committed / max(steps, 1),
+            committed_branched / max(branched, 1),
+            (committed - committed_branched) / max(chain, 1),
+        )
+
+
 class TreeKVMove:
     """Per-layer K / V buffer pointers of a (hybrid) KV pool."""
 

@@ -158,6 +158,20 @@ class TestDFlashDraftGraphEligibility(unittest.TestCase):
                 if enabled:
                     make.assert_called_once_with("cuda", 8)
 
+    def test_tree_stats_count_trees_that_differ_from_the_chain(self):
+        """A tree branches when any node's parent is not the previous node; padded
+        rows past the batch are not counted."""
+        from sglang.srt.speculative.dflash_tree import TreeBuffers, TreeStats
+
+        tree = TreeBuffers(max_bs=5, device="cpu")
+        stats = TreeStats(tree)
+        tree.parent[1, 2] = 0  # node 2 hangs off the anchor
+        tree.parent[3, 7] = 4
+        tree.parent[4, 1] = -1  # past bs
+        stats.record(tree=tree, bs=4, commit_lens=torch.tensor([3, 5, 1, 2, 8]))
+        self.assertEqual(stats._counts.tolist(), [4, 2, 11, 7])
+        stats.log()
+
     def test_tree_lookup_skips_cuda_on_other_devices(self):
         """A target decode graph captured on XPU must verify chains without asking
         CUDA for its current device."""
