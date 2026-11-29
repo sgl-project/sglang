@@ -28,6 +28,7 @@ class TestMuseSparkDynamicGuests(unittest.TestCase):
         rank: int,
         no_peer_access=(),
         enable_p2p_check=False,
+        enable_memory_saver=False,
         one_visible_device=False,
         other_ranks_agree=True,
         collectives=None,
@@ -60,6 +61,12 @@ class TestMuseSparkDynamicGuests(unittest.TestCase):
                 "sglang.srt.runtime_context.get_parallel",
                 return_value=SimpleNamespace(
                     tp_group=group, nnodes=1, enable_p2p_check=enable_p2p_check
+                ),
+            ),
+            patch(
+                "sglang.srt.runtime_context.get_exec",
+                return_value=SimpleNamespace(
+                    features=SimpleNamespace(enable_memory_saver=enable_memory_saver)
                 ),
             ),
             patch.object(
@@ -99,9 +106,10 @@ class TestMuseSparkDynamicGuests(unittest.TestCase):
 
     def test_every_rank_makes_the_same_collectives(self):
         """Ranks that find different peers still make the same collective calls in
-        the same order, or the vote hangs; --enable-p2p-check keeps guests off on
-        every rank before any collective."""
-        for options in ({}, {"enable_p2p_check": True}):
+        the same order, or the vote hangs; --enable-p2p-check and --enable-memory-saver
+        (whose VMM weights CUDA IPC cannot map) keep guests off on every rank before
+        any collective."""
+        for options in ({}, {"enable_p2p_check": True}, {"enable_memory_saver": True}):
             calls = []
             for rank in range(8):
                 calls.append([])
@@ -116,6 +124,7 @@ class TestMuseSparkDynamicGuests(unittest.TestCase):
                 self.assertEqual(calls, [expected] * 8)
         # The probed check is not available here: guests stay off even with full P2P.
         self.assertFalse(self._prepare(rank=0, enable_p2p_check=True))
+        self.assertFalse(self._prepare(rank=0, enable_memory_saver=True))
 
     def test_unseen_peer_gpus_keep_guests_off(self):
         """With one visible device per process every rank is cuda:0 and cannot check

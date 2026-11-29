@@ -15,7 +15,7 @@ _EP_SIZE = 8
 
 
 def maybe_prepare_dynamic_guests(layers: Sequence[torch.nn.Module]) -> None:
-    from sglang.srt.runtime_context import get_parallel
+    from sglang.srt.runtime_context import get_exec, get_parallel
 
     layers = [m for m in layers if m.use_fused_w4a16]
     group = get_parallel().tp_group
@@ -29,6 +29,12 @@ def maybe_prepare_dynamic_guests(layers: Sequence[torch.nn.Module]) -> None:
     if "expandable_segments:True" in torch._C._accelerator_getAllocatorSettings():
         logger.warning(
             "MoE dynamic guests off: CUDA IPC cannot map expandable segments"
+        )
+        return
+    if get_exec().features.enable_memory_saver:
+        # Its weights are VMM allocations, which cudaIpcGetMemHandle rejects.
+        logger.warning(
+            "MoE dynamic guests off: CUDA IPC cannot map memory-saver weights"
         )
         return
     if get_parallel().enable_p2p_check:
