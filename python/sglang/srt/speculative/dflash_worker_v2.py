@@ -775,9 +775,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             tp_size=get_parallel().tp_group.world_size,
             has_selector=self.selector is not None or self._lilicorr_sampling_enabled,
             block_verification=self._block_verification,
-            lm_head=unwrap_lora_layer(
-                getattr(self.target_worker.model_runner.model, "lm_head", None)
-            ),
+            lm_head=unwrap_lora_layer(self.target_worker.model_runner.model.lm_head),
         )
         self._aux_graphs = {}
         self._mamba_commit_buffers = None

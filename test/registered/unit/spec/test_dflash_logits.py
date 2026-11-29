@@ -834,8 +834,9 @@ class _SparseHead(VocabParallelEmbedding):
     ],
 )
 def test_sparse_verify_is_built_only_where_it_can_run(case, expected, monkeypatch):
-    """A target without softcap never defers the verify gather; enabling sparse
-    verify there compiled the merge kernel with softcap=None and failed startup.
+    """merge_shard_topk always softcaps, so a target without softcap keeps the
+    dense gather; enabling sparse verify there compiled the merge kernel with
+    softcap=None and failed startup.
     Without a sampled draft, under block verification or with padded vocab shards
     the sparse path never runs, so it must not log, prewarm or count."""
     from sglang.srt.environ import envs

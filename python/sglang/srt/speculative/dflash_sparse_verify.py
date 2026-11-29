@@ -1,7 +1,7 @@
 """DFLASH sampled verify on each row's top-k support (SGLANG_OPT_DFLASH_SPARSE_VERIFY).
 
-With TP > 1 and a softcapped target, verify leaves each rank holding its vocab
-shard of the logits. For a sampled batch whose top-k the support reproduces,
+With TP > 1, verify can leave each rank holding its vocab shard of the logits.
+For a softcapped target and a sampled batch whose top-k the support reproduces,
 each rank packs its shard's shortlist, the shortlists are all-gathered and
 merged into the top-k of the full softcapped rows, and the chain sampler runs
 on that support instead of on the all-gathered full-vocab logits.
@@ -54,7 +54,7 @@ class DFlashSparseVerify:
         tp_size: int,
         has_selector: bool,
         block_verification: bool,
-        lm_head: Optional[torch.nn.Module],
+        lm_head: torch.nn.Module,
     ) -> Optional["DFlashSparseVerify"]:
         if not (
             envs.SGLANG_OPT_DFLASH_SPARSE_VERIFY.get()
@@ -62,7 +62,8 @@ class DFlashSparseVerify:
             and has_selector
             and not block_verification
             and tp_size > 1
-            # Only a softcapped target defers the verify gather to a vocab shard.
+            # merge_shard_topk always softcaps; a plain deferred shard keeps the
+            # dense gather.
             and logits_processor is not None
             and bool(logits_processor.final_logit_softcapping)
             # Verify gets this head's vocab shard (its logical width, whatever the

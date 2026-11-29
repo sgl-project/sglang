@@ -29,13 +29,7 @@ import triton
 import triton.language as tl
 from triton.language.extra import libdevice
 
-from sglang._lazy_import import LazyImport
-from sglang.srt.utils import is_flashinfer_available
-
-if is_flashinfer_available():
-    _flashinfer_top_k = LazyImport("flashinfer", "top_k")
-else:
-    _flashinfer_top_k = None
+from sglang.kernels.ops.sampling.topk import radix_topk
 
 
 def shard_topk_width(max_top_k: int) -> int:
@@ -253,10 +247,7 @@ def pack_shard_topk(
     assert logits_shard.dtype == torch.float32 and logits_shard.is_contiguous()
     rows = logits_shard.shape[0]
     w = shard_topk_width(max_top_k)
-    if _flashinfer_top_k is not None:
-        vals, ids = _flashinfer_top_k(logits_shard, w, sorted=False, deterministic=True)
-    else:
-        vals, ids = torch.topk(logits_shard, w, dim=-1, sorted=False)
+    vals, ids = radix_topk(logits_shard, w, sorted=False)
     out = torch.empty((rows, 2 * w), dtype=torch.int32, device=logits_shard.device)
     _pack_shard_topk_kernel[(rows,)](
         vals,
