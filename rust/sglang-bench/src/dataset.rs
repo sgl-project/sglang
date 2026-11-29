@@ -1,12 +1,12 @@
 //! Prompt generation, ported from `python/sglang/benchmark/datasets/`.
 //!
-//! The `random`, `random-ids` and `sharegpt` samplers are here; they are the
-//! ones a large-batch run uses. Sampling is seeded, so a run reproduces
+//! The random and conversation samplers are seeded, so a run reproduces
 //! itself, but it does not reproduce the Python script's selection: the two
 //! use different random number generators, so the same `--seed` draws
 //! different prompts. Totals and distributions match; individual prompts do
 //! not.
 
+use std::io::{BufRead, BufReader};
 use std::path::Path;
 
 use anyhow::{Context, Result};
@@ -70,7 +70,16 @@ pub fn load(
         }
         DatasetName::Sharegpt => {
             let corpus = corpus.context("the sharegpt dataset needs a corpus path")?;
-            sample_sharegpt(args, required(tokenizer)?, corpus, &mut rng)?
+            sample_conversations(
+                args,
+                required(tokenizer)?,
+                load_sharegpt_pairs(corpus, &mut rng)?,
+            )?
+        }
+        DatasetName::Custom => {
+            let mut pairs = load_custom_pairs(Path::new(&args.dataset_path))?;
+            pairs.shuffle(&mut rng);
+            sample_conversations(args, required(tokenizer)?, pairs)?
         }
     };
     anyhow::ensure!(
@@ -176,42 +185,69 @@ fn sample_random(
     Ok(rows)
 }
 
-/// The `sharegpt` dataset: each conversation's first turn is the prompt and
+/// Each conversation's first turn is the prompt and
 /// its reply's length is the output length, with the too-short and too-long
 /// rows pruned.
-fn sample_sharegpt(
+fn sample_conversations(
     args: &Args,
     tokenizer: &Tokenizer,
-    corpus: &Path,
-    rng: &mut StdRng,
+    pairs: Vec<(String, String)>,
 ) -> Result<Vec<DatasetRow>> {
-    let corpus = load_sharegpt_pairs(corpus, rng)?;
     let mut rows = Vec::with_capacity(args.num_prompts);
-    for (prompt, completion) in &corpus {
+    for (prompt, completion) in pairs {
         if rows.len() == args.num_prompts {
             break;
         }
-        let prompt_len = encode(tokenizer, prompt, true)?.len();
+        let prompt_len = encode(tokenizer, &prompt, true)?.len();
         let output_len = match args.sharegpt_output_len {
             Some(len) => len,
-            None => encode(tokenizer, completion, true)?.len(),
+            None => encode(tokenizer, &completion, true)?.len(),
         };
         // Prune sequences too short to measure a decode interval on.
         if prompt_len < 2 || output_len < 2 {
             continue;
         }
         if let Some(context_len) = args.sharegpt_context_len
+            && context_len > 0
             && prompt_len + output_len > context_len
         {
             continue;
         }
         rows.push(DatasetRow::new(
-            Prompt::Text(prompt.clone()),
+            Prompt::Text(prompt),
             prompt_len,
             output_len,
         ));
     }
     Ok(rows)
+}
+
+/// Match the Python custom dataset's JSONL format and order of key lookups.
+fn load_custom_pairs(path: &Path) -> Result<Vec<(String, String)>> {
+    let file = std::fs::File::open(path).with_context(|| format!("reading {}", path.display()))?;
+    let mut pairs = Vec::new();
+    for line in BufReader::new(file).lines() {
+        let Ok(record) = serde_json::from_str::<serde_json::Value>(&line?) else {
+            continue;
+        };
+        let turns = record
+            .get("conversations")
+            .or_else(|| record.get("conversation"));
+        let Some([prompt, reply, ..]) = turns.and_then(|t| t.as_array()).map(Vec::as_slice) else {
+            continue;
+        };
+        let text = |turn: &serde_json::Value| -> Result<String> {
+            match turn.get("content").or_else(|| turn.get("value")) {
+                Some(value) => Ok(value
+                    .as_str()
+                    .context("custom conversation turn must contain text")?
+                    .to_owned()),
+                None => Ok(String::new()),
+            }
+        };
+        pairs.push((text(prompt)?, text(reply)?));
+    }
+    Ok(pairs)
 }
 
 /// A ShareGPT conversation, keeping only what the samplers read.
@@ -364,5 +400,29 @@ mod tests {
         std::fs::write(&path, b"[]").unwrap();
         assert!(load_sharegpt_pairs(&path, &mut StdRng::seed_from_u64(1)).is_err());
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn custom_jsonl_reads_the_first_two_turns_using_python_key_precedence() {
+        let path =
+            std::env::temp_dir().join(format!("sgl-bench-custom-{}.jsonl", std::process::id()));
+        let rows = r#"
+{"conversations":[{"content":"first prompt","value":"unused"},{"value":"first reply"},{"value":"later"}]}
+{invalid
+{"conversation":[{"value":"second prompt"},{"content":"回答 🌱"}]}
+{"conversations":[],"conversation":[{"value":"unused"},{"value":"unused"}]}
+{"conversations":[{"content":"incomplete"}]}
+"#;
+        std::fs::write(&path, rows).unwrap();
+        let mut pairs = load_custom_pairs(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        pairs.sort();
+        assert_eq!(
+            pairs,
+            [
+                ("first prompt".to_owned(), "first reply".to_owned()),
+                ("second prompt".to_owned(), "回答 🌱".to_owned())
+            ]
+        );
     }
 }

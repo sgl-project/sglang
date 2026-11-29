@@ -51,6 +51,8 @@ pub enum DatasetName {
     /// The first turn of each ShareGPT conversation, with its reply's length
     /// as the output length.
     Sharegpt,
+    /// The first prompt and reply from each conversation in a local JSONL file.
+    Custom,
 }
 
 #[derive(Debug, Deserialize, Parser)]
@@ -93,7 +95,7 @@ pub struct Args {
     #[arg(long, value_enum, default_value = "sharegpt")]
     pub dataset_name: DatasetName,
 
-    /// Path to a local ShareGPT JSON. Empty downloads and caches it.
+    /// Local ShareGPT JSON or custom conversation JSONL. Required for custom.
     #[arg(long, default_value = "")]
     pub dataset_path: String,
 
@@ -306,6 +308,7 @@ impl DatasetName {
             Self::Random => "random",
             Self::RandomIds => "random-ids",
             Self::Sharegpt => "sharegpt",
+            Self::Custom => "custom",
         }
     }
 
@@ -369,6 +372,10 @@ impl Args {
     /// Validate the flag combinations the Python script asserts on.
     pub fn validate(&self) -> anyhow::Result<()> {
         anyhow::ensure!(self.num_prompts > 0, "--num-prompts must be at least 1");
+        anyhow::ensure!(
+            self.dataset_name != DatasetName::Custom || !self.dataset_path.is_empty(),
+            "--dataset-name custom requires --dataset-path"
+        );
         anyhow::ensure!(
             (0.0..=1.0).contains(&self.random_range_ratio),
             "--random-range-ratio must be in [0, 1], got {}",

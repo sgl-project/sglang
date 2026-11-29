@@ -91,7 +91,10 @@ cp target/release/libsglang_bench.so \
   `lmdeploy-chat` (`/v1/chat/completions`), streaming and not.
 - **Protocols**: `--protocol http` (default) and `--protocol grpc`, the Rust
   server's `sglang.api.v1` service (below).
-- **Datasets**: `random`, `random-ids`, `sharegpt`.
+- **Datasets**: `random`, `random-ids`, `sharegpt`, and `custom`. For
+  `--dataset-name custom --dataset-path conversations.jsonl` each line holds
+  one conversation. The first two turns supply the prompt and reference
+  reply, using the same JSONL format and length options as the Python client.
 - Poisson request pacing (`--request-rate`), a concurrency cap, warmup, cache
   flush, profiler start/stop, the readiness probe, `--extra-request-body`,
   custom headers, and API-key auth.
@@ -138,7 +141,7 @@ silently dropped flag would report a benchmark nobody ran.
 
 - **Backends**: `trt`, `gserver`, `truss`, and the embedding backends.
 - **Datasets**: `image`, `mmmu`, `mooncake`, `agentic-trace`,
-  `generated-shared-prefix`, `custom`, `openai`, `longbench-v2`,
+  `generated-shared-prefix`, `openai`, `longbench-v2`,
   `speed-bench`, and trace-timestamp replay.
 - Multi-turn replay, LoRA request distributions, `--cache-report`,
   `--plot-throughput`, PD-separated profiling, and the per-stage profiler
