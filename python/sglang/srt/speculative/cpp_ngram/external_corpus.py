@@ -1,5 +1,6 @@
 import json
 from collections.abc import Iterator
+from itertools import chain, islice
 from pathlib import Path
 
 # Must match SuffixAutomaton::kSeparatorToken in suffix_automaton.h.
@@ -13,6 +14,14 @@ def iter_external_corpus_chunks(
     path: str, tokenizer, max_tokens: int, chunk_size: int = DEFAULT_CHUNK_SIZE
 ) -> Iterator[list[int]]:
     """Chunk documents and yield fixed-size token chunks from a JSONL corpus file."""
+    if chunk_size <= 0:
+        raise ValueError("External ngram corpus chunk size must be positive.")
+    tokens = chain.from_iterable(_iter_token_sequences(path, tokenizer, max_tokens))
+    while chunk := list(islice(tokens, chunk_size)):
+        yield chunk
+
+
+def _iter_token_sequences(path: str, tokenizer, max_tokens: int) -> Iterator[list[int]]:
     corpus_path = Path(path)
     if not corpus_path.is_file():
         raise ValueError(f"External ngram corpus path does not exist: {path}")
@@ -56,7 +65,6 @@ def iter_external_corpus_chunks(
             total_tokens = next_total_tokens
 
             if has_previous_doc:
-                token_ids = [SEPARATOR_TOKEN] + token_ids
-            for i in range(0, len(token_ids), chunk_size):
-                yield token_ids[i : i + chunk_size]
+                yield [SEPARATOR_TOKEN]
+            yield token_ids
             has_previous_doc = True

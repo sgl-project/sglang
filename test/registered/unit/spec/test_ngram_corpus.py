@@ -7,6 +7,7 @@ import uuid
 import numpy as np
 
 from sglang.srt.speculative.cpp_ngram.external_corpus import (
+    SEPARATOR_TOKEN,
     iter_external_corpus_chunks,
 )
 from sglang.srt.speculative.cpp_ngram.ngram_corpus import NgramCorpus
@@ -36,8 +37,6 @@ def _make_corpus(match_type="BFS", **kwargs):
     defaults["match_type"] = match_type
     corpus = NgramCorpus(**defaults)
     if external_corpus_documents is not None:
-        from sglang.srt.speculative.cpp_ngram.external_corpus import SEPARATOR_TOKEN
-
         chunks = []
         has_prev = False
         for doc in external_corpus_documents:
@@ -634,18 +633,21 @@ class TestNgramCorpusExternalSam(CustomTestCase):
             path = f.name
         self.addCleanup(os.remove, path)
 
-        loaded_token_count = corpus.load_external_corpus_named(
-            path,
-            iter_external_corpus_chunks(path, _IntTokenizer(), max_tokens=8),
+        chunks = list(
+            iter_external_corpus_chunks(
+                path, _IntTokenizer(), max_tokens=8, chunk_size=4
+            )
         )
+        self.assertEqual(chunks, [[1, 2, 3, 4], [5, SEPARATOR_TOKEN, 8, 9]])
+        loaded_token_count = corpus.load_external_corpus_named(path, chunks)
         corpus.commit_external_corpus_load(path, loaded_token_count)
         # 5 doc tokens + 1 separator + 2 doc tokens = 8
         self.assertEqual(loaded_token_count, 8)
 
-        ids, _ = _batch_get(corpus, [[1, 2, 3]])
-        ids_list = ids.tolist()
-        self.assertEqual(ids_list[0], 3)
-        self.assertEqual(ids_list[1:3], [4, 5])
+        ids, _ = _batch_get(corpus, [[1, 2, 3], [4, 5]])
+        first, last = ids.reshape(2, 4).tolist()
+        self.assertEqual(first[:3], [3, 4, 5])
+        self.assertEqual(last, [5, 0, 0, 0])
 
     def test_external_corpus_iterator_rejects_oversized_corpus(self):
         corpus = _make_corpus(
