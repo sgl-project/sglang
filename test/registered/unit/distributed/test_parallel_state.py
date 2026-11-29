@@ -38,6 +38,7 @@ not the per-rank group membership logic.
 from __future__ import annotations
 
 import sys
+from contextlib import nullcontext
 from datetime import timedelta
 from unittest.mock import Mock, patch
 
@@ -554,6 +555,93 @@ def test_variable_collectives_on_gloo(tmp_path):
     fork_ranks(
         _run_variable_collectives_gloo,
         args=((tmp_path / "rendezvous").as_uri(),),
+        nprocs=2,
+    )
+
+
+class _PackedReduceScatterComm:
+    """Runs PyNccl reduce_scatter over Gloo; like NCCL, it reads packed memory."""
+
+    available = True
+
+    def __init__(self, group, rank: int, world_size: int):
+        self.group = group
+        self.rank = rank
+        self.world_size = world_size
+        self.collectives = []
+
+    def change_state(self, enable):
+        return nullcontext()
+
+    def _reduce(self, tensor, start, count):
+        packed = tensor.as_strided((count,), (1,), start).clone()
+        dist.all_reduce(packed, group=self.group)
+        return packed
+
+    def reduce_scatter(self, output, input_tensor, sizes=None):
+        start = input_tensor.storage_offset()
+        if sizes is None:
+            self.collectives.append("ReduceScatter")
+            count = output.numel()
+            packed = self._reduce(input_tensor, start, count * self.world_size)
+            output.copy_(packed[self.rank * count :][:count].view(output.shape))
+            return
+        self.collectives.append("grouped Reduce")
+        for root, rows in enumerate(sizes):
+            count = input_tensor[:rows].numel()
+            packed = self._reduce(input_tensor, start, count)
+            if root == self.rank:
+                output.copy_(packed.view(output.shape))
+            start += rows * input_tensor.stride(0)
+
+
+def _run_pynccl_reduce_scatterv(rank, init_method):
+    world_size = 2
+    dist.init_process_group(
+        backend="gloo",
+        init_method=init_method,
+        rank=rank,
+        world_size=world_size,
+        timeout=timedelta(seconds=60),
+    )
+    group = None
+    try:
+        group = parallel_state.init_model_parallel_group(
+            group_ranks=[list(range(world_size))],
+            local_rank=rank,
+            backend="gloo",
+            use_pynccl=False,
+            use_custom_allreduce=False,
+            use_mscclpp=False,
+            use_torch_symm_mem_allreduce=False,
+        )
+        comm = _PackedReduceScatterComm(group.device_group, rank, world_size)
+        group.pynccl_comm = comm
+        with parallel_state.envs.SGLANG_ENABLE_DETERMINISTIC_INFERENCE.override(False):
+            for sizes, width, collective in (
+                ([2, 2], 3, "ReduceScatter"),
+                ([0, 0], 3, "ReduceScatter"),
+                ([1, 3], 3, "grouped Reduce"),
+            ):
+                base = torch.arange(sum(sizes) * 3.0).view(-1, 3)
+                source = torch.full((sum(sizes), width), -7.0)[:, :3]
+                source.copy_(base + rank)
+                expected = (2 * base + 1).split(sizes)[rank]
+                output = group.reduce_scatterv(source, sizes=sizes)
+                torch.testing.assert_close(output, expected, rtol=0, atol=0)
+                assert comm.collectives.pop() == collective
+    finally:
+        if group is not None:
+            group.pynccl_comm = None
+            group.destroy()
+        dist.destroy_process_group()
+
+
+def test_pynccl_reduce_scatterv_equal_sizes(tmp_path):
+    """Equal sizes take one ReduceScatter; uneven sizes stay grouped."""
+    fork_ranks(
+        _run_pynccl_reduce_scatterv,
+        args=(f"file://{tmp_path / 'pynccl_reduce_scatterv'}",),
         nprocs=2,
     )
 
