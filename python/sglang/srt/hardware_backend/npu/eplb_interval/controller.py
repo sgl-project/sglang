@@ -297,7 +297,11 @@ class IntervalController:
         self.next_sample = self.step + self.replay.next_block()
 
     def _complete_replay(self, recorder_generation):
-        result = self.replay.result() if self.rank == 0 else None
+        result = (
+            self.replay.result(allow_trial=self.policy == "auto")
+            if self.rank == 0
+            else None
+        )
         target, self.reason, self.evidence = self._broadcast_decision(result)
         if self.check_costs and target is not None:
             # Cost of checking more often, stated in service ms/forward.
@@ -335,7 +339,10 @@ class IntervalController:
                 baseline_hold_reason(
                     baseline, previous_mix, overlap, colocated=self.role == "colocated"
                 ),
-                baseline.coverage(),
+                {
+                    **baseline.coverage(),
+                    "repeatable_shape_samples": baseline.samples_in_repeated_shapes(),
+                },
                 overlap,
             )
         hold_reason, coverage, rejected_overlap = self._broadcast_decision(decision)

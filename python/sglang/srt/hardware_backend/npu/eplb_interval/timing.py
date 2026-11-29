@@ -88,6 +88,13 @@ class TimingWindow:
             shape: len(rows) / total for shape, rows in self.samples.items() if rows
         }
 
+    def samples_in_repeated_shapes(self):
+        return sum(
+            len(rows)
+            for rows in self.samples.values()
+            if len(rows) >= MIN_SHAPE_TIMINGS
+        )
+
 
 @dataclass
 class IntervalTrial:
@@ -321,12 +328,9 @@ class ForwardTimings:
 
 
 def _has_baseline_samples(baseline, minimum):
-    covered = sum(
-        len(rows)
-        for rows in baseline.samples.values()
-        if len(rows) >= MIN_SHAPE_TIMINGS
+    return baseline.samples_in_repeated_shapes() >= max(
+        minimum, MIN_COVERAGE * baseline.eligible
     )
-    return covered >= max(minimum, MIN_COVERAGE * baseline.eligible)
 
 
 def baseline_hold_reason(

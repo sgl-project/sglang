@@ -7,6 +7,10 @@ from dataclasses import asdict, dataclass
 import torch
 import torch.distributed as dist
 
+# Held-out rank load is a routing proxy. Small differences can justify a
+# measured trial when a longer interval also reduces checks and slot moves.
+_ROUTING_LOAD_MARGIN = 0.02
+
 
 def _stratum_widths(steps, n):
     return [(i + 1) * steps // n - i * steps // n for i in range(n)]
@@ -260,7 +264,7 @@ class IntervalReplay:
         ).item()
         return changed, incoming
 
-    def result(self):
+    def result(self, *, allow_trial=False):
         evidence = {
             str(i): [asdict(self.first_scores[i]), asdict(self.scores[i])]
             for i in self.layouts
@@ -276,7 +280,7 @@ class IntervalReplay:
         longer = max(self.layouts)
         shorter = min(self.layouts)
         if shorter < self.current and all(
-            s[shorter].peak < s[self.current].peak * 0.98
+            s[shorter].peak < s[self.current].peak * (1 - _ROUTING_LOAD_MARGIN)
             and s[shorter].worst_share <= s[self.current].worst_share
             for s in spans
         ):
@@ -285,21 +289,29 @@ class IntervalReplay:
                 "lower held-out rank load; extra check cost needs timing",
                 evidence,
             )
+        pairs = [(s[self.current], s[longer]) for s in spans]
+        load_limit = 1 + _ROUTING_LOAD_MARGIN if allow_trial else 1
         if all(
-            s[longer].peak <= s[self.current].peak
-            and s[longer].worst_share <= s[self.current].worst_share
-            and s[longer].changed_slots <= s[self.current].changed_slots
-            and s[longer].incoming_slots <= s[self.current].incoming_slots
-            and s[longer].checks < s[self.current].checks
-            for s in spans
+            candidate.checks < current.checks
+            and candidate.changed_slots <= current.changed_slots
+            and candidate.incoming_slots <= current.incoming_slots
+            and candidate.peak <= current.peak * load_limit
+            and candidate.worst_share <= current.worst_share * load_limit
+            for current, candidate in pairs
         ):
-            return (
-                longer,
-                "fewer checks with identical layout and dispatch throughout both spans"
-                if all(s[longer].identical_layout_and_dispatch for s in spans)
-                else "fewer checks with no higher sampled peak or slot churn",
-                evidence,
-            )
+            if all(candidate.identical_layout_and_dispatch for _, candidate in pairs):
+                reason = "fewer checks with identical layout and dispatch throughout both spans"
+            elif any(
+                candidate.peak > current.peak
+                or candidate.worst_share > current.worst_share
+                for current, candidate in pairs
+            ):
+                reason = (
+                    "fewer checks with similar sampled rank load; device trial required"
+                )
+            else:
+                reason = "fewer checks with no higher sampled peak or slot churn"
+            return longer, reason, evidence
         return (
             self.current,
             "no consistent advantage over current interval",
