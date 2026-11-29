@@ -124,10 +124,11 @@ class PrefillDelayer:
 
         # Fields packed per rank into the all-gather tensor: prefillable,
         # token_watermark_force_allow, running_batch, max_prefill_bs,
-        # waiting_queue_len, queue_timeout_expired. The gather spans the TP
-        # group, whose ranks are laid out DP-major over attn_cp_size * attn_tp_size.
+        # waiting_queue_len, queue_timeout_expired, force_extend. The gather
+        # spans the TP group, whose ranks are laid out DP-major over
+        # attn_cp_size * attn_tp_size.
         self._global_info_buffer = torch.empty(
-            (dp_size_dim, parallel.attn_cp_size * parallel.attn_tp_size, 6),
+            (dp_size_dim, parallel.attn_cp_size * parallel.attn_tp_size, 7),
             dtype=torch.int64,
             device=self._gather_device,
         )
@@ -149,6 +150,7 @@ class PrefillDelayer:
         max_prefill_bs: int = 0,
         max_running_requests: int = 0,
         waiting_queue_len: int = 0,
+        local_force_extend: bool = False,
     ) -> _NegotiateOutput:
         out = self._negotiate_should_allow_prefill_pure(
             prev_state=self._curr_state,
@@ -158,6 +160,7 @@ class PrefillDelayer:
             max_prefill_bs=max_prefill_bs,
             max_running_requests=max_running_requests,
             waiting_queue_len=waiting_queue_len,
+            local_force_extend=local_force_extend,
         )
         self._curr_state = out.next_state
         return out
@@ -172,6 +175,7 @@ class PrefillDelayer:
         max_prefill_bs: int = 0,
         max_running_requests: int = 0,
         waiting_queue_len: int = 0,
+        local_force_extend: bool = False,
     ) -> _NegotiateOutput:
         # Compute local states
         local_token_watermark_force_allow = (
@@ -193,12 +197,16 @@ class PrefillDelayer:
                 and (time.perf_counter() - prev_state.start_time) * 1000.0
                 >= self._max_delay_ms
             ),
+            local_force_extend=local_force_extend,
         )
         global_prefillable = tp0_info[:, 0]
         global_token_watermark_force_allow = tp0_info[:, 1]
         global_running_batch = tp0_info[:, 2]
         global_max_prefill_bs = tp0_info[:, 3]
         global_waiting_queue_len = tp0_info[:, 4]
+        global_exists_force_extend = (
+            tp0_info.shape[1] > 6 and tp0_info[:, 6].max().item() > 0
+        )
 
         # Compute derived global states
         if global_prefillable.min().item() > 0:
@@ -225,6 +233,19 @@ class PrefillDelayer:
                 (time.perf_counter() - prev_state.start_time) if prev_state else 0.0
             ),
         )
+
+        # When any DP rank has an in-progress chunked prefill (local_force_extend),
+        # that rank unconditionally executes EXTEND this pass regardless of the
+        # delayer verdict, forcing non-extending peer DP ranks into IDLE at the
+        # MLP sync barrier. Allow prefillable peers to piggyback onto this step.
+        if global_exists_force_extend and prefillable_status != "none":
+            return _NegotiateOutput(
+                next_state=None,
+                output_allow=True,
+                output_reason="midchunk_piggyback",
+                **debug_info,
+                **wait_info,
+            )
 
         # Compute outputs
         if prefillable_status == "all":
@@ -359,6 +380,7 @@ class PrefillDelayer:
         max_prefill_bs: int = 0,
         waiting_queue_len: int = 0,
         queue_timeout_expired: bool = False,
+        local_force_extend: bool = False,
     ):
         local_info = torch.tensor(
             [
@@ -368,6 +390,7 @@ class PrefillDelayer:
                 max_prefill_bs,
                 waiting_queue_len,
                 int(queue_timeout_expired),
+                int(local_force_extend),
             ],
             device=self._gather_device,
             dtype=torch.int64,
@@ -433,6 +456,7 @@ class PrefillDelayerSinglePassExecutor:
         max_prefill_bs: int = 0,
         max_running_requests: int = 0,
         waiting_queue_len: int = 0,
+        local_force_extend: bool = False,
     ) -> bool:
         if local_prefillable:
             self._attempted_prefill_bs = max(
@@ -451,6 +475,7 @@ class PrefillDelayerSinglePassExecutor:
                 max_prefill_bs=max_prefill_bs,
                 max_running_requests=max_running_requests,
                 waiting_queue_len=waiting_queue_len,
+                local_force_extend=local_force_extend,
             )
         return self._result.output_allow
 
@@ -482,6 +507,7 @@ def _record_single_pass_result(
                 "wait_success",
                 "no_wait",
                 "delay",
+                "midchunk_piggyback",
             }
 
     if metrics_collector is not None:

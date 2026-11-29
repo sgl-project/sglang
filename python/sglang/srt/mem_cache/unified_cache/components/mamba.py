@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import heapq
 import math
+from collections import deque
 from dataclasses import replace
 from typing import TYPE_CHECKING, Callable, Optional, Sequence
 
@@ -79,6 +80,8 @@ class MambaComponent(TreeComponent):
     family = TREE_STATE
     # Subclasses that skip this __init__ (MLX auxiliary state) keep the LRU walk.
     state_cost: Optional[StateCostStrategy] = None
+    _deferred_branch_nodes: Optional[deque[UnifiedTreeNode]] = None
+    _deferred_branch_ids: Optional[set[NodeId]] = None
 
     def __init__(
         self, cache: UnifiedRadixCache, params: CacheInitParams, slot: TreeSlot
@@ -577,6 +580,8 @@ class MambaComponent(TreeComponent):
     def _evict_device_start(self, request_cnt: int) -> None:
         """Begin the device-eviction walk from this component's LRU cursor."""
         self._evict_device_request_cnt = request_cnt
+        self._deferred_branch_nodes = deque()
+        self._deferred_branch_ids = set()
         if self.state_cost is not None:
             self._cost_begin_walk()
             self._evict_device_cursor = None
@@ -600,9 +605,9 @@ class MambaComponent(TreeComponent):
 
         An internal tombstone is one complete step so the caller can apply its
         pending frees and recheck allocator capacity before the next mutation.
-        If the previous node's eviction removed the cursor, the walk resumes
-        from the partition sentinel with session refs on, else it restarts at
-        the LRU tail.
+        Shared internal fork/branch checkpoints (len(children) >= 2) are
+        soft-pinned during the primary LRU walk and only evicted as a fallback
+        once unpinned leaves and single-child checkpoints are exhausted.
         """
         if self.state_cost is not None:
             return self._cost_next_node(
@@ -611,38 +616,66 @@ class MambaComponent(TreeComponent):
         ct = self.component_type
         lru = self.tree_core.lru_lists[ct]
         enabled = self.tree_core.enable_session_radix_cache
-        if self._evict_device_cursor is not None and not lru.in_list(
-            self._evict_device_cursor
-        ):
-            self._evict_device_cursor = (
-                lru.cursor_next() if enabled else lru.get_lru_no_lock()
-            )
-        if (
-            tracker[ct] >= self._evict_device_request_cnt
-            or self._evict_device_cursor is None
-            or not lru.in_list(self._evict_device_cursor)
-        ):
+        if tracker[ct] >= self._evict_device_request_cnt:
             return None
 
-        x = self._evict_device_cursor
-        assert x.component_data[ct].value is not None
-        if x in self.tree_core.evictable_device_leaves and (
-            not enabled or self._can_evict_leaf_atomically(x)
-        ):
-            self._evict_device_cursor = (
-                lru.cursor_next() if enabled else lru.get_prev_no_lock(x)
+        while True:
+            if self._evict_device_cursor is not None and not lru.in_list(
+                self._evict_device_cursor
+            ):
+                self._evict_device_cursor = (
+                    lru.cursor_next() if enabled else lru.get_lru_no_lock()
+                )
+            if self._evict_device_cursor is None or not lru.in_list(
+                self._evict_device_cursor
+            ):
+                while self._deferred_branch_nodes:
+                    cand = self._deferred_branch_nodes.popleft()
+                    cd = cand.component_data[ct]
+                    if not lru.in_list(cand) or cd.lock_ref > 0 or cd.value is None:
+                        continue
+                    if cand in self.tree_core.evictable_device_leaves and (
+                        not enabled or self._can_evict_leaf_atomically(cand)
+                    ):
+                        return cand.id
+                    return self._evict_internal_state(
+                        cand, tracker, device_frees, host_frees, cache_actions
+                    )
+                return None
+
+            x = self._evict_device_cursor
+            assert x.component_data[ct].value is not None
+            if x in self.tree_core.evictable_device_leaves and (
+                not enabled or self._can_evict_leaf_atomically(x)
+            ):
+                self._evict_device_cursor = (
+                    lru.cursor_next() if enabled else lru.get_prev_no_lock(x)
+                )
+                return x.id
+
+            if len(x.children) >= 2:
+                if self._deferred_branch_ids is None:
+                    self._deferred_branch_ids = set()
+                if self._deferred_branch_nodes is None:
+                    self._deferred_branch_nodes = deque()
+                if x.id not in self._deferred_branch_ids:
+                    self._deferred_branch_ids.add(x.id)
+                    self._deferred_branch_nodes.append(x)
+                self._evict_device_cursor = (
+                    lru.cursor_next() if enabled else lru.get_prev_no_lock(x)
+                )
+                continue
+
+            if not enabled:
+                self._evict_device_cursor = lru.get_prev_no_lock(x)
+            backup = self._evict_internal_state(
+                x, tracker, device_frees, host_frees, cache_actions
             )
-            return x.id
-        if not enabled:
-            self._evict_device_cursor = lru.get_prev_no_lock(x)
-        backup = self._evict_internal_state(
-            x, tracker, device_frees, host_frees, cache_actions
-        )
-        if backup is not None:
-            return backup
-        if enabled:
-            self._evict_device_cursor = lru.cursor_next()
-        return None
+            if backup is not None:
+                return backup
+            if enabled:
+                self._evict_device_cursor = lru.cursor_next()
+            return None
 
     def _evict_internal_state(
         self,
@@ -690,6 +723,8 @@ class MambaComponent(TreeComponent):
         elif self.tree_core.enable_session_radix_cache:
             self.tree_core.lru_lists[self.component_type].cursor_end()
         self._evict_device_cursor = None
+        self._deferred_branch_nodes = None
+        self._deferred_branch_ids = None
 
     def _cost_mark_used(self, node: UnifiedTreeNode) -> None:
         """Stamp a state at the watermark: cached, resumed, or released by its
