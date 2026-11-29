@@ -8,21 +8,150 @@ ppu:
   topology: {kind: single_node, nodes: 1, devices_per_node: 2}
 model:
   model_id: zai-org/GLM-5.3-Flash
-  base_args:
-    - --tp-size
-    - "2"
-    - --context-length
-    - "16384"
-    - --page-size
-    - "64"
-    - --dsa-prefill-backend
-    - flashmla_sparse
-    - --dsa-decode-backend
-    - flashmla_kv
-    - --kv-cache-dtype
-    - bfloat16
-    - --disable-prefill-cuda-graph
-    - --disable-custom-all-reduce
-    - --trust-remote-code
+  base_args: []
 variants:
-  default: {precision: mxfp4}
+  default:
+    precision: mxfp4
+    hardware: zhenwu_m890
+    extra_args:
+      - --tp-size
+      - "2"
+      - --context-length
+      - "16384"
+      - --page-size
+      - "64"
+      - --dsa-prefill-backend
+      - flashmla_sparse
+      - --dsa-decode-backend
+      - flashmla_kv
+      - --kv-cache-dtype
+      - bfloat16
+      - --disable-prefill-cuda-graph
+      - --disable-custom-all-reduce
+      - --trust-remote-code
+  fp8:
+    precision: fp8
+    hardware: zhenwu_m890
+    topology: {kind: single_node, nodes: 1, devices_per_node: 8}
+    assets: {model: glm-5.3-flash-fp8, tokenizer: glm-5.3-flash-fp8}
+    hf_model_id: T-HEAD/GLM-5.3-Flash-Quant-W-FP8-PerChannel-A-FP8-PerToken
+    golden_model_key: glm_5_3_flash_fp8
+    served_name: glm-5.3-flash-fp8
+    extra_args:
+      - --trust-remote-code
+      - --tp-size
+      - "8"
+      - --attn-dp-size
+      - "8"
+      - --enable-dp-lm-head
+      - --ep-size
+      - "8"
+      - --moe-a2a-backend
+      - deepep
+      - --attention-backend
+      - dsa
+      - --dsa-prefill-backend
+      - flashmla_sparse
+      - --dsa-decode-backend
+      - flashmla_kv
+      - --kv-cache-dtype
+      - bfloat16
+      - --mem-fraction-static
+      - "0.9"
+      - --max-running-requests
+      - "160"
+      - --disable-prefill-cuda-graph
+      - --disable-overlap-schedule
+      - --disable-shared-experts-fusion
+      - --disable-custom-all-reduce
+      - --reasoning-parser
+      - glm45
+      - --tool-call-parser
+      - glm47
+      - --speculative-algorithm
+      - EAGLE
+      - --speculative-num-steps
+      - "5"
+      - --speculative-eagle-topk
+      - "1"
+      - --speculative-num-draft-tokens
+      - "6"
+  w8a8_810e:
+    precision: w8a8_int8
+    hardware: zhenwu_810e
+    topology: {kind: single_node, nodes: 1, devices_per_node: 16}
+    assets: {model: glm-5.3-flash-810e-w8a8, tokenizer: glm-5.3-flash-810e-w8a8}
+    hf_model_id: T-HEAD/GLM-5.3-Flash-Quant-W-INT8-PerChannel-A-INT8-PerToken
+    golden_model_key: glm_5_3_flash_w8a8
+    served_name: glm-5.3-flash-810e-w8a8
+    extra_args:
+      - --trust-remote-code
+      - --quantization
+      - "w8a8_int8"
+      - --attention-backend
+      - "dsa"
+      - --dsa-prefill-backend
+      - "flashmla_sparse"
+      - --disable-overlap-schedule
+      - --speculative-algorithm
+      - "EAGLE"
+      - --speculative-num-steps
+      - "5"
+      - --speculative-eagle-topk
+      - "1"
+      - --speculative-num-draft-tokens
+      - "6"
+      - --disable-shared-experts-fusion
+      - --disable-custom-all-reduce
+      - --reasoning-parser
+      - "glm45"
+      - --tool-call-parser
+      - "glm47"
+      - --dist-timeout
+      - "24000"
+      - --watchdog-timeout
+      - "24000"
+    extra_env:
+      SGLANG_DISABLE_DSA_INDEXER_FUSION: "1"
+presets:
+  fast_sanity:
+    hardware: zhenwu_810e
+    variants: [w8a8_810e]
+    args:
+      - --tp-size
+      - "16"
+      - --mem-fraction-static
+      - "0.85"
+      - --max-running-requests
+      - "192"
+      - --cuda-graph-max-bs-decode
+      - "96"
+      - --dsa-decode-backend
+      - "flashmla_kv"
+      - --disable-prefill-cuda-graph
+      - --speculative-attention-mode
+      - "decode"
+    env:
+      SGLANG_DSA_FLASHMLA_BACKEND_DECODE_COMPUTE_FP8: "0"
+      SGLANG_DSA_USE_DSV4_BF16_TOPK: "1"
+      SGLANG_SAIL_DEEPGEMM_DENSE: "1"
+  model_sanity:
+    hardware: zhenwu_810e
+    variants: [w8a8_810e]
+    topology: {kind: single_node, nodes: 1, devices_per_node: 8}
+    tp: 8
+    args:
+      - --dsa-decode-backend
+      - "flashmla_sparse"
+      - --kv-cache-dtype
+      - "bfloat16"
+      - --mem-fraction-static
+      - "0.75"
+      - --cuda-graph-backend-prefill
+      - "disabled"
+      - --cuda-graph-max-bs-decode
+      - "32"
+      - --max-running-requests
+      - "64"
+    env:
+      SGLANG_NSA_FLASHMLA_BACKEND_DECODE_COMPUTE_FP8: "0"

@@ -69,6 +69,7 @@ _STRAY_SCAN_PRUNE_DIRS = frozenset(
     }
 )
 POLICY_TIERS = frozenset({"fast_sanity", "model_sanity", "nightly", "release"})
+MAX_DEFAULT_810E_FAST_SANITY = 3
 SUPPORTED_HARDWARE = frozenset({"zhenwu_m890", "zhenwu_810e"})
 _M890_PRECISION_RE = re.compile(
     r"^(?:(?:mx)?fp4(?:_fp8)?|fp8(?:_[a-z0-9]+)?|w4a4_mxfp4|w8a8_fp8)$"
@@ -248,6 +249,7 @@ ALLOWED_PRESET_SLOTS = frozenset(
         "decode_nographs",
         "dp_ep_low_latency",
         "eval_longctx",
+        "fast_sanity",
         "model_sanity",
         "pd_decode",
         "pd_prefill",
@@ -3961,6 +3963,7 @@ def validate_policy_structure(
                     "cache",
                     "preset",
                     "probe",
+                    "pr_default",
                 },
                 required={"dummy_weights", "cache", "probe"},
                 context=f"{context}.tiers.fast_sanity",
@@ -3980,6 +3983,10 @@ def validate_policy_structure(
             ):
                 raise ValidationError(
                     f"{context}: invalid fast sanity weight or layer policy"
+                )
+            if "pr_default" in fs and type(fs["pr_default"]) is not bool:
+                raise ValidationError(
+                    f"{context}: tiers.fast_sanity.pr_default must be a bool"
                 )
             if fs["cache"] not in ("enabled", "disabled"):
                 raise ValidationError(
@@ -4452,6 +4459,7 @@ def validate_paths(
 
     repo_root_res = REPO_ROOT.resolve()
     recipe_items: list[tuple[Path, dict[str, Any]]] = []
+    default_810e_fast_policies: list[str] = []
     validated: list[str] = []
 
     for path in paths:
@@ -4477,9 +4485,36 @@ def validate_paths(
             validate_dataset_structure(doc, context=str(path))
         elif schema == POLICY_SCHEMA:
             validate_policy_structure(doc, context=str(path), base_dir=REPO_ROOT)
+            if (
+                doc.get("hardware") == "zhenwu_810e"
+                and "fast_sanity" in doc.get("tiers", {})
+                and doc["tiers"]["fast_sanity"].get("pr_default", True)
+                and "recipe" in doc
+            ):
+                resolved_fast = resolve_recipe(
+                    REPO_ROOT / doc["recipe"],
+                    policy_path=path,
+                    tier="fast_sanity",
+                )
+                topo = resolved_fast["topology"]
+                if (
+                    topo["kind"] == "single_node"
+                    and topo["nodes"] == 1
+                    and topo["devices_per_node"] == resolved_fast["ppu_count"]
+                    and resolved_fast["ppu_count"] in {1, 4, 8, 16}
+                ):
+                    default_810e_fast_policies.append(path.stem)
         else:
             raise ValidationError(f"{path}: unsupported schema_version {schema!r}")
         validated.append(str(path))
+
+    if len(default_810e_fast_policies) > MAX_DEFAULT_810E_FAST_SANITY:
+        raise ValidationError(
+            f"at most {MAX_DEFAULT_810E_FAST_SANITY} single-node zhenwu_810e fast_sanity "
+            f"policies may enable pr_default (found {len(default_810e_fast_policies)}: "
+            f"{', '.join(default_810e_fast_policies)}); set tiers.fast_sanity.pr_default: false "
+            "for on-change-only 810E policies"
+        )
 
     expanded_flag_sets: list[tuple[str, list[str]]] = []
     checked_combinations = 0
@@ -4631,13 +4666,23 @@ def _format_model_sanity_stages(policy_doc: dict[str, Any]) -> str:
     return ", ".join(items) if items else _md_code("none")
 
 
+def golden_path_for(resolved: Mapping[str, Any]) -> tuple[str, str]:
+    golden_key = resolved.get("golden_model_key")
+    if not isinstance(golden_key, str) or not golden_key.strip():
+        raise ValueError("missing golden_model_key")
+    chip = {"zhenwu_810e": "810e", "zhenwu_m890": "890p"}[resolved["hardware"]]
+    return f"test/ppu/golden/accuracy_{golden_key}_{chip}.json", chip
+
+
 def _format_golden(resolved: dict[str, Any], *, base_dir: Path) -> str:
     golden_key = resolved.get("golden_model_key")
     if not golden_key:
         return _md_code("none")
-    rel_path = f"test/ppu/golden/accuracy_{golden_key}_890p.json"
+    rel_path, chip = golden_path_for(resolved)
     if (REPO_ROOT / rel_path).is_file():
         return _md_link(golden_key, rel_path, base_dir=base_dir)
+    if chip == "810e":
+        return f"{_md_code(golden_key)} (baseline pending)"
     return _md_code(golden_key)
 
 
@@ -4703,7 +4748,7 @@ def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
 
     fast_keys: list[str] = []
     fast_rows: list[list[str]] = []
-    for entry in selector.select("fast_sanity", "")["include"]:
+    for entry in selector.select("fast_sanity", "", include_all_810e=True)["include"]:
         model_key = entry["model"]
         fast_keys.append(model_key)
         policy_rel = f"test/ppu/policy/models/{model_key}.yaml"
@@ -4720,11 +4765,19 @@ def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
             resolved["preset"],
         )
         gate_tiers_by_key.setdefault(gate_key, set()).add("fast_sanity")
+        hw_cards = f"{_md_code(resolved['hardware'])} / {resolved['ppu_count']}"
+        if resolved["hardware"] == "zhenwu_810e":
+            pr_mode = (
+                "PR core"
+                if pol_doc["tiers"]["fast_sanity"].get("pr_default", True)
+                else "PR on-change"
+            )
+            hw_cards = f"{hw_cards} ({pr_mode})"
         fast_rows.append(
             [
                 _md_link(model_key, policy_rel, base_dir=doc_dir),
                 _md_link(Path(recipe_rel).name, recipe_rel, base_dir=doc_dir),
-                f"{_md_code(resolved['hardware'])} / {resolved['ppu_count']}",
+                hw_cards,
                 _format_preset(resolved),
                 _format_features(resolved),
                 _format_fast_sanity_weights(pol_doc, resolved),
@@ -4851,7 +4904,7 @@ def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
                 [
                     _md_link("golden/", "test/ppu/golden", base_dir=doc_dir),
                     "`schema_version: 2` JSON",
-                    "Reference GSM8K score and tolerance band per `golden_model_key` (`accuracy_<key>_890p.json`).",
+                    "Reference GSM8K score and tolerance band per `golden_model_key` (`accuracy_<key>_<chip>.json`).",
                 ],
                 [
                     f"{_md_link('e2e/', 'test/ppu/e2e', base_dir=doc_dir)}, {_md_link('unit/', 'test/ppu/unit', base_dir=doc_dir)}, {_md_link('module/', 'test/ppu/module', base_dir=doc_dir)}",
@@ -4866,7 +4919,8 @@ def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
         "- **Resolution order**: `model.base_args` / `model.base_env` -> `variants.<variant>` (default: `default`) -> `hardware_overrides.<hardware>` -> enabled `features` (`ppu.default_features` overridden by `presets.<preset>.select.features`) -> optional `presets.<preset>` (`remove_args`, `tp`, `json_args`, `args`, `env`) -> policy switches (`--disable-radix-cache`, `--load-format dummy`, `--json-model-override-args`) -> runner-owned flags (`--enable-metrics`, `--model-path`, `--tokenizer-path`, `--served-model-name`, `--host`, `--port`).",
         "- **Default preset behavior**: When a policy does not specify `preset`, CI runs the recipe's default baseline configuration. Named presets (such as `prefill`, `decode`, `decode_ep`, `pd_prefill`/`pd_decode`, `tp8`, or `model_sanity`) are only applied when explicitly selected by a policy tier/stage or `--preset`.",
         "- **Weights & layers in `fast_sanity`**: Policies declare `dummy_weights` and optional `layer_override`; current models start directly with full-layer dummy weights (`--load-format dummy`) unless `layer_override` is set.",
-        "- **Shared server in `model_sanity`**: All stages in `model_sanity` (`sanity`, `evalscope`, `bench`) run against one shared server process with real weights, matching `preset`, and `cache: enabled`.",
+        "- **Shared server in `model_sanity`**: All stages in `model_sanity` (`sanity`, `evalscope`, `bench`) run against one shared server process with real weights, matching `preset`, and `cache: enabled`. On `OAM-810E`, policies without a checked-in golden run full GSM8K + microbench and report `baseline_established: false` until the golden is landed.",
+        "- **2-machine `OAM-810E` PR gate**: General code PRs run only the `pr_default: true` `OAM-810E` core subset (<=3 policies covering W8A8 MoE, W4A8, and BF16); PRs modifying a model's recipe/policy/golden also run that model's `OAM-810E` `fast_sanity`.",
         "- **Regenerate / verify**:",
         "  ```bash",
         "  python3 -B scripts/ci/ppu/ppu_recipe.py render-matrix --output test/ppu/README.md",
@@ -4961,7 +5015,7 @@ def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
             "## Adding or Changing a Model",
             "",
             f"1. Follow [AUTHORING.md]({authoring_rel}) to add or edit the serving recipe under `test/ppu/recipes/` (`ppu-serving/v1`).",
-            "2. Add or edit the policy under `test/ppu/policy/models/` (`ppu-test-policy/v1`) and, for `model_sanity`, add `test/ppu/golden/accuracy_<golden_model_key>_890p.json`.",
+            "2. Add or edit the policy under `test/ppu/policy/models/` (`ppu-test-policy/v1`) and, for `model_sanity`, add `test/ppu/golden/accuracy_<golden_model_key>_<chip>.json` once baseline scores are collected.",
             "3. Regenerate this document with `python3 -B scripts/ci/ppu/ppu_recipe.py render-matrix --output test/ppu/README.md`.",
             "4. Verify with `python3 -B scripts/ci/ppu/ppu_recipe.py validate --all --sglang-parser skip`, `python3 -B scripts/ci/ppu/ppu_recipe.py render-matrix --check`, and `python3 -B -m unittest discover -s scripts/ci/ppu -p 'test_recipe*.py'`.",
         ]

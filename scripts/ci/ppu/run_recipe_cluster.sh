@@ -141,8 +141,14 @@ RECIPE_TREE_SHA256=""
 case "$mode" in
     fast_sanity|model_sanity)
         [[ "$MODEL_KEY" =~ ^[a-z0-9][a-z0-9.-]*$ && -f "test/ppu/policy/models/$MODEL_KEY.yaml" ]]
-        INPUT_NODE_SELECTOR=board-type=ZW-M890P
-        [[ "${RECIPE_PPU_COUNT:?}" =~ ^(2|4|8)$ ]]
+        export PPU_CI_BOARD="${PPU_CI_BOARD:-ZW-M890P}"
+        case "$PPU_CI_BOARD" in
+            ZW-M890P) [[ "${RECIPE_PPU_COUNT:?}" =~ ^(2|4|8)$ ]] ;;
+            OAM-810E) [[ "${RECIPE_PPU_COUNT:?}" =~ ^(1|4|8|16)$ ]] ;;
+            *) exit 2 ;;
+        esac
+        python3 -B scripts/ci/ppu/recipe_publish.py --check-board "$MODEL_KEY" "$PPU_CI_BOARD"
+        INPUT_NODE_SELECTOR="board-type=$PPU_CI_BOARD"
         INPUT_NPROC_PER_NODE=$RECIPE_PPU_COUNT
         INPUT_TIMEOUT_MINUTES=330
         [[ "$mode" != fast_sanity ]] || INPUT_TIMEOUT_MINUTES=30
@@ -209,6 +215,7 @@ if os.environ["TIER"] == "legacy":
 else:
     keys += [
         "MODEL_KEY",
+        "PPU_CI_BOARD",
         "RECIPE_PPU_COUNT",
         "PPU_CI_RECIPE_IMAGE_KEY",
         "PPU_CI_HF_CACHE_ROOT",
@@ -232,6 +239,7 @@ for key, value in values.items():
     if not value or any(ord(char) < 32 for char in value):
         raise ValueError("invalid worker input")
     if key.startswith("PPU_CI_") and key not in (
+        "PPU_CI_BOARD",
         "PPU_CI_SOURCE_SHA",
         "PPU_CI_RECIPE_IMAGE_KEY",
         "PPU_CI_HF_MODEL_REVISION",

@@ -8,56 +8,90 @@ ppu:
   topology: {kind: single_node, nodes: 1, devices_per_node: 8}
 model:
   model_id: Qwen/Qwen3.8-Flash-Next
-  base_args:
-    - --tp-size
-    - "8"
-    - --attn-dp-size
-    - "8"
-    - --enable-dp-lm-head
-    - --moe-a2a-backend
-    - deepep
-    - --moe-dense-tp-size
-    - "1"
-    - --attention-backend
-    - fa3
-    - --mem-fraction-static
-    - "0.9"
-    - --max-running-requests
-    - "128"
-    - --chunked-prefill-size
-    - "8192"
-    - --speculative-algorithm
-    - NEXTN
-    - --speculative-num-steps
-    - "2"
-    - --speculative-eagle-topk
-    - "1"
-    - --speculative-num-draft-tokens
-    - "3"
-    - --linear-attn-prefill-backend
-    - triton
-    - --linear-attn-decode-backend
-    - triton
-    - --linear-attn-verify-backend
-    - triton
-    - --mamba-ssm-dtype
-    - bfloat16
-    - --ple-offload-embedding
-    - --reasoning-parser
-    - auto
-    - --dist-timeout
-    - "3600"
-    - --watchdog-timeout
-    - "3600"
-    - --trust-remote-code
-  base_env:
-    NCCL_CUMEM_ENABLE: "1"
-    SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK: "512"
-    SGLANG_SAIL_DEEPEP_RECV_HOOK: "0"
+  base_args: []
 variants:
-  default: {precision: mxfp4}
+  default:
+    precision: mxfp4
+    hardware: zhenwu_m890
+    extra_args:
+      - --tp-size
+      - "8"
+      - --attn-dp-size
+      - "8"
+      - --enable-dp-lm-head
+      - --moe-a2a-backend
+      - deepep
+      - --moe-dense-tp-size
+      - "1"
+      - --attention-backend
+      - fa3
+      - --mem-fraction-static
+      - "0.9"
+      - --max-running-requests
+      - "128"
+      - --chunked-prefill-size
+      - "8192"
+      - --speculative-algorithm
+      - NEXTN
+      - --speculative-num-steps
+      - "2"
+      - --speculative-eagle-topk
+      - "1"
+      - --speculative-num-draft-tokens
+      - "3"
+      - --linear-attn-prefill-backend
+      - triton
+      - --linear-attn-decode-backend
+      - triton
+      - --linear-attn-verify-backend
+      - triton
+      - --mamba-ssm-dtype
+      - bfloat16
+      - --ple-offload-embedding
+      - --reasoning-parser
+      - auto
+      - --dist-timeout
+      - "3600"
+      - --watchdog-timeout
+      - "3600"
+      - --trust-remote-code
+    extra_env:
+      NCCL_CUMEM_ENABLE: "1"
+      SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK: "512"
+      SGLANG_SAIL_DEEPEP_RECV_HOOK: "0"
+  bf16_810e:
+    precision: bf16
+    hardware: zhenwu_810e
+    topology: {kind: single_node, nodes: 1, devices_per_node: 4}
+    assets: {model: qwen3.8-flash-next-810e-bf16, tokenizer: qwen3.8-flash-next-810e-bf16}
+    hf_model_id: Qwen/Qwen3.8-Flash-Next
+    golden_model_key: qwen3.8_flash_next_bf16
+    served_name: qwen3.8-flash-next-810e-bf16
+    extra_args:
+      - --trust-remote-code
+      - --tp-size
+      - "4"
+      - --max-running-requests
+      - "16"
+      - --mem-fraction-static
+      - "0.9"
+      - --chunked-prefill-size
+      - "8192"
+      - --linear-attn-prefill-backend
+      - "triton"
+      - --linear-attn-decode-backend
+      - "triton"
+      - --linear-attn-verify-backend
+      - "triton"
+      - --mamba-ssm-dtype
+      - "bfloat16"
+      - --reasoning-parser
+      - "auto"
+      - --ple-offload-embedding
 presets:
   model_sanity:
+    hardware: zhenwu_m890
+    variants: [default]
     args:
       - --page-size
       - "64"
@@ -65,3 +99,21 @@ presets:
       - extra_buffer
       - --speculative-draft-model-quantization
       - unquant
+  dp_ep_low_latency:
+    hardware: zhenwu_810e
+    variants: [bf16_810e]
+    topology: {kind: single_node, nodes: 1, devices_per_node: 8}
+    tp: 8
+    args:
+      - --max-running-requests
+      - "64"
+      - --moe-a2a-backend
+      - "deepep"
+      - --enable-dp-lm-head
+      - --moe-dense-tp-size
+      - "1"
+      - --attn-dp-size
+      - "8"
+    env:
+      SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN: "1"
+      SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK: "128"

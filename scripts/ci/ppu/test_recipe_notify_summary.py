@@ -1040,6 +1040,74 @@ class SGLangNotificationTest(unittest.TestCase):
                 enabled = output.read_text().strip() if output.exists() else ""
                 self.assertEqual(expected, enabled == "enabled=true")
 
+    def test_baseline_pending_810e_renders_em_dash(self):
+        import ppu_notify_nightly as nightly
+
+        model = "qwen3.8-27b-810e-bf16"
+        source = "a" * 40
+        environment = {
+            "GITHUB_REPOSITORY": "t-head/sglang-for-sail",
+            "GITHUB_RUN_ID": "99",
+            "GITHUB_WORKFLOW_REF": "t-head/sglang-for-sail/.github/workflows/nightly-dispatch-ppu.yml@refs/heads/yuhe/v1.0.0",
+            "NOTIFY_MATRIX": json.dumps(
+                {"include": [{"model": model, "ppu_count": 1, "board": "OAM-810E"}]}
+            ),
+            "NOTIFY_SOURCE_SHA": source,
+            "NOTIFY_GATE_RESULT": "success",
+            "NOTIFY_GATE_APPROVED": "true",
+            "NOTIFY_PLAN_RESULT": "success",
+            "NOTIFY_BUILD_RESULT": "skipped",
+            "NOTIFY_EVAL_RESULT": "success",
+            "NOTIFY_MATRIX_RESULT": "success",
+        }
+        payload = {
+            "schema": "ppu-sanity/v1",
+            "model": model,
+            "tier": "model_sanity",
+            "board": "OAM-810E",
+            "source_sha": source,
+            "route": "prebuilt-image",
+            "runtime_image": "@sha256:" + "b" * 64,
+            "runtime_versions": {"sglang": "0.5.23"},
+            "private_retention": True,
+            "outcome": "pass",
+            "recipe_tree_sha256": "0" * 64,
+            "config_digest": "c" * 64,
+            "parser_checked": True,
+            "sse_verified": True,
+            "queue_s": 2,
+            "cold_start_s": 5.0,
+            "eval_s": 30,
+            "bench_s": 10,
+            "gsm8k_count": 1319,
+            "gsm8k_correct": 1200,
+            "gsm8k_score": round(1200 / 1319, 4),
+            "baseline_established": False,
+            "kv_gauge_zero_verified": True,
+            "c1_passed": True,
+            "c16_passed": True,
+            "cache_mode": "sanity_throughput_guard",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            evidence = root / f"model_sanity-{model}-1" / "recipe.json"
+            evidence.parent.mkdir()
+            evidence.write_text(json.dumps(payload))
+            jobs = {
+                f"release-v100 / Model Sanity ({model})": notify.JobExecution(
+                    "success", 1, 789, 46
+                )
+            }
+            with (
+                patch.dict("os.environ", environment, clear=True),
+                patch.object(nightly, "run_jobs", return_value=(jobs, 46)),
+            ):
+                report = nightly.collect(root)
+                self.assertEqual(report["results"][0]["status"], "pass")
+                self.assertIsNone(report["results"][0]["golden_score"])
+                md = notify.make_payload(report, "", "Mon")["markdown"]["text"]
+                self.assertIn("90.98% (—)", md)
+
 
 if __name__ == "__main__":
     unittest.main()

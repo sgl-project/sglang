@@ -115,6 +115,60 @@ variants:
       - --watchdog-timeout
       - "3600"
     extra_env: {}
+  w8a8_810e:
+    precision: w8a8_int8
+    hardware: zhenwu_810e
+    topology:
+      kind: single_node
+      nodes: 1
+      devices_per_node: 16
+    assets:
+      model: glm-5.3-810e-w8a8
+      tokenizer: glm-5.3-810e-w8a8
+    hf_model_id: T-HEAD/GLM-5.3-Quant-W-INT8-PerChannel-A-INT8-PerToken
+    golden_model_key: glm_5_3_w8a8_810e
+    served_name: glm-5.3-810e-w8a8
+    extra_args:
+      - --tp-size
+      - "16"
+      - --quantization
+      - w8a8_int8
+      - --speculative-algorithm
+      - EAGLE
+      - --speculative-attention-mode
+      - decode
+      - --speculative-num-steps
+      - "2"
+      - --speculative-eagle-topk
+      - "1"
+      - --speculative-num-draft-tokens
+      - "3"
+      - --prefill-attention-backend
+      - fa3
+      - --decode-attention-backend
+      - flashmla
+      - --disable-shared-experts-fusion
+      - --reasoning-parser
+      - glm45
+      - --tool-call-parser
+      - glm47
+      - --num-continuous-decode-steps
+      - "1"
+      - --enforce-disable-flashinfer-allreduce-fusion
+      - --cuda-graph-max-bs-decode
+      - "40"
+      - --max-running-requests
+      - "40"
+      - --cuda-graph-backend-prefill
+      - disabled
+      - --dist-timeout
+      - "3600"
+      - --watchdog-timeout
+      - "3600"
+    extra_env:
+      SGLANG_DISABLE_DSA_INDEXER_FUSION: "1"
+      SGLANG_NSA_FLASHMLA_BACKEND_DECODE_COMPUTE_FP8: "0"
+      SGLANG_NSA_DUAL_STREAM: "0"
 hardware_overrides:
   zhenwu_m890:
     extra_args: []
