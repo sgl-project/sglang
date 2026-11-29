@@ -29,6 +29,7 @@ from sglang.srt.lora import lora_manager as lora_manager_module
 from sglang.srt.lora.lora import LoRAAdapter
 from sglang.srt.lora.lora_config import LoRAConfig
 from sglang.srt.lora.lora_manager import LoRAManager
+from sglang.srt.lora.lora_registry import LoRARef
 from sglang.srt.lora.utils import (
     auto_detect_lora_target_modules,
     get_normalized_target_modules,
@@ -353,6 +354,158 @@ class TestTargetValidation(CustomTestCase):
         )
         with self.assertRaisesRegex(ValueError, "DSA indexer Q/K fusion"):
             manager.init_lora_shapes(max_lora_rank=8, target_modules={"wk"})
+
+
+class TestAtomicAdapterCommit(CustomTestCase):
+    @staticmethod
+    def _manager():
+        manager = LoRAManager.__new__(LoRAManager)
+        manager.base_model = torch.nn.Module()
+        manager.base_hf_config = SimpleNamespace(vocab_size=32000, num_hidden_layers=1)
+        manager.load_config = None
+        manager.lora_backend = None
+        manager.speculative_algorithm = None
+        manager.configs = {}
+        manager.loras = {}
+        manager.lora_refs = {}
+        manager.num_pinned_loras = 0
+        manager.max_loras_per_batch = 4
+        manager.attn_dp_enabled = False
+        manager.pending_lora_load_events = {}
+        manager.memory_pool = SimpleNamespace(
+            max_loras_per_batch=4,
+            can_support=Mock(return_value=True),
+            remove_lora=Mock(return_value=None),
+        )
+        return manager
+
+    @staticmethod
+    def _config_dict():
+        return {
+            "peft_type": "LORA",
+            "r": 4,
+            "lora_alpha": 4,
+            "target_modules": ["q_proj"],
+        }
+
+    def test_failed_weight_load_leaves_manager_state_clean_and_retryable(self):
+        """Weight initialization failures must not leak configs/loras/lora_refs or pinned count, and retrying the same adapter must succeed."""
+        config_dict = self._config_dict()
+        for entrypoint in ("disk", "tensors"):
+            with self.subTest(entrypoint=entrypoint):
+                manager = self._manager()
+                ref = LoRARef(
+                    lora_name="adapter_a",
+                    lora_path="/unused/adapter_a",
+                    pinned=True,
+                )
+                if entrypoint == "disk":
+                    with (
+                        patch.object(
+                            LoRAConfig, "get_lora_config", return_value=config_dict
+                        ),
+                        patch.object(
+                            LoRAConfig, "get_added_tokens_config", return_value=None
+                        ),
+                        patch.object(
+                            LoRAAdapter,
+                            "initialize_weights",
+                            side_effect=[RuntimeError("corrupt weights"), None],
+                        ),
+                    ):
+                        failed = manager._load_lora_adapter(ref)
+                        self.assertFalse(failed.success)
+                        self.assertIn("corrupt weights", failed.error_message)
+                        self.assertEqual(manager.configs, {})
+                        self.assertEqual(manager.loras, {})
+                        self.assertEqual(manager.lora_refs, {})
+                        self.assertEqual(manager.num_pinned_loras, 0)
+                        self.assertEqual(failed.loaded_adapters, {})
+
+                        retried = manager._load_lora_adapter(ref)
+                else:
+                    with patch.object(
+                        LoRAAdapter,
+                        "initialize_weights_from_tensors",
+                        side_effect=[RuntimeError("bad tensor"), None],
+                    ):
+                        failed = manager._load_lora_adapter_from_tensors(
+                            ref, tensors={}, config_dict=config_dict
+                        )
+                        self.assertFalse(failed.success)
+                        self.assertIn("bad tensor", failed.error_message)
+                        self.assertEqual(manager.configs, {})
+                        self.assertEqual(manager.loras, {})
+                        self.assertEqual(manager.lora_refs, {})
+                        self.assertEqual(manager.num_pinned_loras, 0)
+                        self.assertEqual(failed.loaded_adapters, {})
+
+                        retried = manager._load_lora_adapter_from_tensors(
+                            ref, tensors={}, config_dict=config_dict
+                        )
+
+                self.assertTrue(retried.success, retried.error_message)
+                self.assertEqual(set(manager.configs), {ref.lora_id})
+                self.assertEqual(set(manager.loras), {ref.lora_id})
+                self.assertEqual(set(manager.lora_refs), {ref.lora_id})
+                self.assertEqual(manager.num_pinned_loras, 1)
+
+    def test_default_pinned_none_loads_validates_and_unloads_cleanly(self):
+        """LoRARef with default pinned=None must load, pass validate_lora_batch, and unload without TypeError or pinned-count drift."""
+        config_dict = self._config_dict()
+        manager = self._manager()
+        pinned_ref = LoRARef(
+            lora_name="pinned_a", lora_path="/unused/pinned_a", pinned=True
+        )
+        with (
+            patch.object(LoRAConfig, "get_lora_config", return_value=config_dict),
+            patch.object(LoRAConfig, "get_added_tokens_config", return_value=None),
+            patch.object(LoRAAdapter, "initialize_weights", return_value=None),
+            patch.object(
+                LoRAAdapter, "initialize_weights_from_tensors", return_value=None
+            ),
+        ):
+            pinned_result = manager._load_lora_adapter_from_tensors(
+                pinned_ref, tensors={}, config_dict=config_dict
+            )
+            self.assertTrue(pinned_result.success, pinned_result.error_message)
+            self.assertEqual(manager.num_pinned_loras, 1)
+
+            for entrypoint in ("disk", "tensors"):
+                with self.subTest(entrypoint=entrypoint):
+                    ref = LoRARef(
+                        lora_name=f"default_{entrypoint}",
+                        lora_path=f"/unused/{entrypoint}",
+                    )
+                    self.assertIsNone(ref.pinned)
+
+                    if entrypoint == "disk":
+                        loaded = manager._load_lora_adapter(ref)
+                    else:
+                        loaded = manager._load_lora_adapter_from_tensors(
+                            ref, tensors={}, config_dict=config_dict
+                        )
+
+                    self.assertTrue(loaded.success, loaded.error_message)
+                    self.assertEqual(set(manager.configs), set(manager.loras))
+                    self.assertEqual(set(manager.configs), set(manager.lora_refs))
+                    self.assertEqual(manager.num_pinned_loras, 1)
+                    self.assertTrue(
+                        manager.validate_lora_batch(
+                            {pinned_ref.lora_id, ref.lora_id, None}
+                        )
+                    )
+
+                    unloaded = manager._unload_lora_adapter(ref)
+                    self.assertTrue(unloaded.success, unloaded.error_message)
+                    self.assertNotIn(ref.lora_id, manager.configs)
+                    self.assertNotIn(ref.lora_id, manager.loras)
+                    self.assertNotIn(ref.lora_id, manager.lora_refs)
+                    self.assertEqual(manager.num_pinned_loras, 1)
+
+            unloaded_pinned = manager._unload_lora_adapter(pinned_ref)
+            self.assertTrue(unloaded_pinned.success, unloaded_pinned.error_message)
+            self.assertEqual(manager.num_pinned_loras, 0)
 
 
 if __name__ == "__main__":

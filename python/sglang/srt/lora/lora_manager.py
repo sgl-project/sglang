@@ -283,6 +283,19 @@ class LoRAManager:
         )
         return result
 
+    def _commit_lora_adapter(
+        self,
+        *,
+        lora_ref: LoRARef,
+        lora_config: LoRAConfig,
+        lora_adapter: LoRAAdapter,
+    ) -> None:
+        pinned_count = int(bool(lora_ref.pinned))
+        self.configs[lora_ref.lora_id] = lora_config
+        self.loras[lora_ref.lora_id] = lora_adapter
+        self.lora_refs[lora_ref.lora_id] = lora_ref
+        self.num_pinned_loras += pinned_count
+
     def _load_lora_adapter(self, lora_ref: LoRARef) -> LoRAUpdateOutput:
         """
         Load a single LoRA adapter from the specified path.
@@ -304,14 +317,15 @@ class LoRAManager:
                 base_vocab_size=self.base_hf_config.vocab_size,
             )
             self.validate_new_adapter(new_adapter, lora_ref)
-            self.configs[lora_ref.lora_id] = new_adapter
 
             # load weights
-            self.load_lora_weights(lora_ref)
+            lora_adapter = self.load_lora_weights(lora_ref, new_adapter)
 
-            # keep metadata for displayed messages
-            self.lora_refs[lora_ref.lora_id] = lora_ref
-            self.num_pinned_loras += int(lora_ref.pinned)
+            self._commit_lora_adapter(
+                lora_ref=lora_ref,
+                lora_config=new_adapter,
+                lora_adapter=lora_adapter,
+            )
         except Exception as e:
             return self.create_lora_update_result(
                 success=False,
@@ -410,7 +424,7 @@ class LoRAManager:
             self.loras.pop(lora_ref.lora_id, None)
             self.lora_refs.pop(lora_ref.lora_id, None)
             if loaded_lora_ref is not None:
-                self.num_pinned_loras -= int(loaded_lora_ref.pinned)
+                self.num_pinned_loras -= int(bool(loaded_lora_ref.pinned))
         except Exception as e:
             return self.create_lora_update_result(
                 success=False,
@@ -438,7 +452,7 @@ class LoRAManager:
                 assert lora_ref is not None, (
                     f"LoRA ID {lora_id} not found in lora_refs."
                 )
-                pinned_loras_in_batch += int(lora_ref.pinned)
+                pinned_loras_in_batch += int(bool(lora_ref.pinned))
 
         assert pinned_loras_in_batch <= self.num_pinned_loras, (
             f"Number of pinned LoRA adapters in the batch ({pinned_loras_in_batch}) exceeds the total number of pinned adapters "
@@ -916,13 +930,15 @@ class LoRAManager:
                 )
             self.lora_added_tokens_size = inferred_extra_vocab_size
 
-    def load_lora_weights(self, lora_ref: LoRARef):
+    def load_lora_weights(
+        self, lora_ref: LoRARef, lora_config: LoRAConfig
+    ) -> LoRAAdapter:
         """
         Load the weights of a LoRA adapter to CPU memory and conducts post-loading validation.
         """
         lora_adapter = LoRAAdapter(
             lora_ref.lora_id,
-            self.configs[lora_ref.lora_id],
+            lora_config,
             self.base_hf_config,
             self.load_config,
             self.lora_backend,
@@ -936,17 +952,20 @@ class LoRAManager:
             speculative_algorithm=self.speculative_algorithm,
         )
 
-        self.loras[lora_ref.lora_id] = lora_adapter
+        return lora_adapter
 
     def load_lora_weights_from_tensors(
-        self, lora_ref: LoRARef, tensors: Dict[str, torch.Tensor]
-    ):
+        self,
+        lora_ref: LoRARef,
+        lora_config: LoRAConfig,
+        tensors: Dict[str, torch.Tensor],
+    ) -> LoRAAdapter:
         """
         Load the weights of a LoRA adapter from tensors to CPU memory.
         """
         lora_adapter = LoRAAdapter(
             lora_ref.lora_id,
-            self.configs[lora_ref.lora_id],
+            lora_config,
             self.base_hf_config,
             self.load_config,
             self.lora_backend,
@@ -959,7 +978,7 @@ class LoRAManager:
             embedding_layer_names=lora_adapter.embedding_layers.keys(),
             speculative_algorithm=self.speculative_algorithm,
         )
-        self.loras[lora_ref.lora_id] = lora_adapter
+        return lora_adapter
 
     def load_lora_adapter_from_tensors(
         self,
@@ -999,12 +1018,16 @@ class LoRAManager:
                 base_vocab_size=self.base_hf_config.vocab_size,
             )
             self.validate_new_adapter(new_adapter, lora_ref)
-            self.configs[lora_ref.lora_id] = new_adapter
 
-            self.load_lora_weights_from_tensors(lora_ref, tensors)
+            lora_adapter = self.load_lora_weights_from_tensors(
+                lora_ref, new_adapter, tensors
+            )
 
-            self.lora_refs[lora_ref.lora_id] = lora_ref
-            self.num_pinned_loras += int(lora_ref.pinned)
+            self._commit_lora_adapter(
+                lora_ref=lora_ref,
+                lora_config=new_adapter,
+                lora_adapter=lora_adapter,
+            )
         except Exception as e:
             return self.create_lora_update_result(
                 success=False,
