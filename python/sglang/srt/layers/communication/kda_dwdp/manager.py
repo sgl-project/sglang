@@ -6,7 +6,10 @@ gathered into a rotating slot by copy-engine peer pulls before it runs.
 Under attention DP the groups are ranks holding the same attention-TP slice. On a pure-TP
 prefill (no attention DP) only the replicated shared experts are sharded, over groups of N
 consecutive TP ranks: every rank then runs them whole on its own sequence-parallel rows,
-with no all-gather or reduce-scatter, at ~1/N of their replicated weight memory.
+with no all-gather or reduce-scatter, at ~1/N of their replicated weight memory. With N equal
+to the TP size (``tp_split``) each rank's shard is laid out as its TP slice, so passes outside
+sequence parallelism run the TP-sharded shared experts on it directly (no gather), as without
+DWDP; only sequence-parallel passes gather the whole weights.
 """
 
 from __future__ import annotations
@@ -72,8 +75,15 @@ class DwdpWeights:
         self._store: Optional[ShardStore] = None
         self._prefetch: Optional[SlotPrefetcher] = None
         self._running: Optional[int] = None
+        # (unit, TP in-proj, TP out-proj) whose weights become shard views at build.
+        self._tp_views: list = []
 
-    def bind_pair(self, layer_idx: int, *, owner, in_proj, out_proj) -> None:
+    def bind_pair(
+        self, layer_idx: int, *, owner, in_proj, out_proj, tp_in_proj=None, tp_out_proj=None
+    ) -> None:
+        """``tp_in_proj`` / ``tp_out_proj``: TP-sharded linears built on the meta device
+        whose weights become views of this rank's shard at ``build`` (column-split
+        layout, group = the TP group in rank order)."""
         for proj in (in_proj, out_proj):
             if not isinstance(proj.quant_method, UnquantizedLinearMethod):
                 raise ValueError(
@@ -151,11 +161,33 @@ class DwdpWeights:
 
         in_w.weight_loader = load_in_proj
         out_w.weight_loader = load_out_proj
+        if tp_in_proj is not None:
+            if self._out_row_blocks or tp_in_proj.tp_group is None:
+                raise ValueError(f"DWDP {self.name}: TP views need the column-split shard")
+            if get_group_rank_size(tp_in_proj.tp_group) != (
+                self._group_rank,
+                self._group_size,
+            ):
+                raise ValueError(
+                    f"DWDP {self.name}: TP views need the DWDP group to be the TP group"
+                )
+            self._tp_views.append((u, tp_in_proj, tp_out_proj))
 
     def build(self) -> None:
         if self._store is None:
             raise RuntimeError(f"DWDP {self.name}: no layer was bound")
         self._store.map_shards(self._group, self._group_rank)
+        for u, tp_in, tp_out in self._tp_views:
+            for proj, view in zip((tp_in, tp_out), self._store.tp_views(u)):
+                w = proj.weight
+                if tuple(w.shape) != tuple(view.shape) or w.dtype != view.dtype:
+                    raise ValueError(
+                        f"DWDP {self.name}: layer {self.layers[u]} TP weight "
+                        f"{tuple(w.shape)} {w.dtype} vs shard view {tuple(view.shape)}"
+                    )
+                shard_w = torch.nn.Parameter(view, requires_grad=False)
+                shard_w.__dict__.update(w.__dict__)
+                proj.weight = shard_w
         self._prefetch = SlotPrefetcher(
             self._store.copy_unit, num_slots=NUM_SLOTS, device=self._device
         )
@@ -221,11 +253,15 @@ class KdaDwdp:
         dummy_load: bool,
         tp_only: bool = False,
         wait_min_tokens: int = 0,
+        tp_split: bool = False,
     ):
         par = get_parallel()
         tp_group = par.tp_group
         # Pure TP: only the replicated shared experts, over consecutive TP ranks.
         self.tp_only = tp_only
+        # Pure TP with N = TP size: the shard is each rank's TP slice; only
+        # sequence-parallel passes gather (see the module docstring).
+        self.tp_split = tp_only and tp_split and group_size == tp_group.world_size
         if tp_only:
             if kda_layers or not shared_expert_layers:
                 raise ValueError(
@@ -257,7 +293,7 @@ class KdaDwdp:
             DwdpWeights(
                 "shared experts",
                 shared_expert_layers,
-                out_row_blocks=1 if tp_only else 0,
+                out_row_blocks=1 if tp_only and not self.tp_split else 0,
                 **common,
             )
             if shared_expert_layers
