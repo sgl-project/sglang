@@ -117,6 +117,47 @@ class TestDFlashDraftGraphEligibility(unittest.TestCase):
         )
         worker.draft_model_runner.forward.assert_not_called()
 
+    def test_tree_verify_follows_its_resolved_switch(self):
+        """With speculative_dflash_tree_verify off, a target that supports trees
+        still verifies chains: the worker makes no tree buffers."""
+        worker = object.__new__(DFlashWorkerV2)
+        worker.device = "cuda"
+        worker.selector = SimpleNamespace(top_k=8)
+        worker.block_size = dflash_worker_v2.TREE_NODES
+        worker.page_size = 1
+        worker._verify_planner = worker._runtime = None
+        model = SimpleNamespace(supports_tree_verify=lambda: True)
+        worker._target_worker = SimpleNamespace(
+            model_runner=SimpleNamespace(model=model)
+        )
+        graph = SimpleNamespace(
+            cuda_graph_config=SimpleNamespace(decode=SimpleNamespace(bs=[1, 8]))
+        )
+        for enabled in (True, False):
+            spec = SimpleNamespace(
+                speculative_dflash_tree_verify=enabled,
+                speculative_dflash_draft_kv_ring=False,
+            )
+            with (
+                self.subTest(enabled=enabled),
+                patch.object(dflash_worker_v2, "get_spec", return_value=spec),
+                patch.object(
+                    dflash_worker_v2,
+                    "get_exec",
+                    return_value=SimpleNamespace(graph=graph),
+                ),
+                patch.object(dflash_worker_v2, "is_cuda", return_value=True),
+                patch.object(dflash_worker_v2, "SIMULATE_ACC_LEN", 0),
+                patch.object(
+                    dflash_worker_v2, "tree_buffers", return_value="tree"
+                ) as make,
+            ):
+                self.assertEqual(
+                    worker._maybe_tree_buffers(), "tree" if enabled else None
+                )
+                if enabled:
+                    make.assert_called_once_with("cuda", 8)
+
     def test_tree_lookup_skips_cuda_on_other_devices(self):
         """A target decode graph captured on XPU must verify chains without asking
         CUDA for its current device."""

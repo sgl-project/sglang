@@ -361,6 +361,16 @@ class TestMuseSparkLaunchDefaults(CustomTestCase):
                 self.assertEqual(
                     cfg.input_logprob_max_chunk_tokens, 16384 if expected else 0
                 )
+                self.assertIs(cfg.speculative_dflash_tree_verify, expected)
+
+    def test_tree_verify_has_its_own_switch(self):
+        """SGLANG_ENABLE_MUSE_SPARK_TREE_VERIFY=0 turns token-tree verify off alone;
+        the other Hopper switches stay resolved."""
+        with envs.SGLANG_ENABLE_MUSE_SPARK_TREE_VERIFY.override(False):
+            cfg = self.resolve(platform="hopper")
+        self.assertFalse(cfg.speculative_dflash_tree_verify)
+        self.assertTrue(cfg.speculative_dflash_mixed_verify)
+        self.assertTrue(cfg.hopper_bf16_small_m_gemv)
 
     def test_minimal_local_recipe_resolves_through_the_full_pipeline(self):
         """Omitted flags must reach later validators for both ModelOpt formats."""

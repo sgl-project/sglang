@@ -872,7 +872,8 @@ class DFlashWorkerV2(BaseSpecWorker):
         """Static tree arrays, made before the target graphs' capture. Rows: the largest decode
         graph batch, as the draft graph builds a tree at every captured size."""
         if not (
-            SIMULATE_ACC_LEN <= 0
+            get_spec().speculative_dflash_tree_verify
+            and SIMULATE_ACC_LEN <= 0
             and is_cuda()  # NVRTC tree kernels; other platforms keep the chain
             and self.selector is not None
             and 4 <= self.selector.top_k <= 32

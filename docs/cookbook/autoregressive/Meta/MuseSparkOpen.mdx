@@ -768,6 +768,8 @@ NVFP4 runs on one 8x H200 node. Hopper has no TRT-LLM FP4 MoE, so the recipe sel
 
 DFlash mixed verify runs draft verification inside the prefill forward and needs `--enable-mixed-chunk`, which the H200 NVFP4 recipe sets.
 
+DFlash token-tree verify applies to greedy requests without logprobs: each step verifies an 8-node tree of draft tokens instead of a chain. It costs the tree build and a K/V row copy per layer on every such step. `SGLANG_ENABLE_MUSE_SPARK_TREE_VERIFY=0` turns it off alone and keeps the other Hopper kernels; `/server_info` reports it as `speculative_dflash_tree_verify`.
+
 The Hopper kernels were tuned and validated on H200 only. The small-M BF16 GEMV tables depend on its memory bandwidth, so on other SM90 parts (H100, H20, GH200) that GEMV keeps the stock path.
 
 ### Xeon CPU service configuration

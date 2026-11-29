@@ -217,6 +217,17 @@ class Spec(msgspec.Struct):
             resolvable=True,
         ),
     ] = False
+    speculative_dflash_tree_verify: A[
+        bool,
+        Arg(
+            help="(Resolved) DFLASH verifies an 8-node token tree instead of a "
+            "chain on all-greedy steps. Set by Muse Spark on SM90 with its Hopper "
+            "kernels (SGLANG_MUSE_SPARK_HOPPER_KERNELS) unless "
+            "SGLANG_ENABLE_MUSE_SPARK_TREE_VERIFY=0; off otherwise.",
+            no_cli=True,
+            resolvable=True,
+        ),
+    ] = False
     speculative_draft_sink_size: A[
         Optional[int],
         "Number of leading 'attention sink' tokens the draft always attends to, in addition to the --speculative-draft-window-size recent window (StreamingLLM-style). Honored only by the built-in EAGLE/MTP draft-decode path on the Triton and FlashInfer draft backends; the Llama EAGLE-3 and DFLASH windows ignore it. 0/unset => pure recent window. Requires --speculative-draft-window-size.",
