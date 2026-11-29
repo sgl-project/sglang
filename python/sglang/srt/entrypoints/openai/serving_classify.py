@@ -9,7 +9,7 @@ import torch
 from fastapi import Request
 from fastapi.responses import ORJSONResponse
 
-from sglang.srt.configs.embedding_model_spec import EmbeddingTask
+from sglang.srt.configs.embedding_model_spec import EmbeddingTask, is_rerank_only_model
 from sglang.srt.entrypoints.openai.protocol import (
     ClassifyRequest,
     ClassifyResponse,
@@ -86,6 +86,8 @@ class OpenAIServingClassify(OpenAIServingBase):
 
     def _validate_request(self, request: ClassifyRequest) -> Optional[str]:
         """Validate that the input is not empty or whitespace only."""
+        if is_rerank_only_model(self.tokenizer_manager.model_config):
+            return "Use /v1/rerank to score documents with ColBERT."
         if not (input := request.input):
             return "Input cannot be empty"
 

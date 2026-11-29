@@ -178,6 +178,32 @@ class TestOpenAIServingRerankUnit(unittest.TestCase):
         self.assertAlmostEqual(res[0].score, 0.9 / (0.9 + 0.1))
         self.assertAlmostEqual(res[1].score, 0.2 / (0.2 + 0.8))
 
+    def test_prepared_embedding_request_keeps_its_backend(self):
+        import torch
+
+        from sglang.srt.managers.io_struct import EmbeddingReqInput
+
+        class TM(_DummyTokenizerManager):
+            model_config = _DummyModelConfig()
+            model_config.model_path = "/models/Qwen3-VL/colbert"
+
+            async def generate_request(self, request, raw_request):
+                for_query_and_docs = [
+                    torch.tensor([[1.0, 0.0]]),
+                    torch.tensor([[0.0, 1.0]]),
+                    torch.tensor([[1.0, 0.0]]),
+                ]
+                yield [{"embedding": value} for value in for_query_and_docs]
+
+        handler = OpenAIServingRerank(TM())
+        handler.colbert = True
+        request = V1RerankReqInput(query="query", documents=["first", "second"])
+        adapted = EmbeddingReqInput(input_ids=[[1], [2], [3]], encoding_format="tensor")
+        rows = asyncio.run(
+            handler._handle_non_streaming_request(adapted, request, None)
+        )
+        self.assertEqual([(row.index, row.score) for row in rows], [(1, 1.0), (0, 0.0)])
+
     def test_build_rerank_response_return_documents_false(self):
         """Test that document field is None when return_documents=False"""
         req = V1RerankReqInput(

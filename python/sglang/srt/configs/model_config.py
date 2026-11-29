@@ -29,7 +29,10 @@ from transformers.utils import cached_file
 from sglang.srt.arg_groups.model_override_base import resolving_view
 from sglang.srt.beam_search.trie_config import TRIE_OUTPUT_HEAD_FILENAME
 from sglang.srt.configs.bailing_hybrid import is_bailing_multi_gate_enabled
-from sglang.srt.configs.embedding_model_spec import resolve_embedding_model_spec
+from sglang.srt.configs.embedding_model_spec import (
+    resolve_embedding_model_spec,
+    uses_colbert_reranker,
+)
 from sglang.srt.configs.ernie55 import (
     ERNIE5_5_ARCHS,
     ERNIE5_5_MOE_ARCH,
@@ -2689,6 +2692,7 @@ def is_generation_model(model_architectures: List[str], is_embedding: bool = Fal
         or "Qwen3Model" in model_architectures
         or "CLIPModel" in model_architectures
         or "BertModel" in model_architectures
+        or uses_colbert_reranker(model_architectures)
         or "EmbeddingNemotron3Model" in model_architectures
         or "Contriever" in model_architectures
         or "BertForSequenceClassification" in model_architectures

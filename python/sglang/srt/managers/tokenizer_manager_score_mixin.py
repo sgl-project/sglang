@@ -5,6 +5,7 @@ from typing import Any, Dict, List, Optional, Tuple, TypeAlias, Union
 
 import torch
 
+from sglang.srt.configs.embedding_model_spec import is_rerank_only_model
 from sglang.srt.configs.model_config import (
     is_cross_encoding_pooler_model,
     is_score_and_pool_model,
@@ -918,6 +919,8 @@ class TokenizerManagerScoreMixin:
         """
         is_generation = self.is_generation
 
+        if is_rerank_only_model(getattr(self, "model_config", None)):
+            raise ValueError("Use /v1/rerank to score documents with ColBERT.")
         if not math.isfinite(temperature) or temperature <= 0:
             raise ValueError("temperature must be finite and greater than zero")
         if temperature != 1.0 and not apply_softmax:

@@ -4,9 +4,10 @@ title: Rerank models
 SGLang offers comprehensive support for rerank models by incorporating optimized serving frameworks with a flexible programming interface. This setup enables efficient processing of cross-encoder reranking tasks, improving the accuracy and relevance of search result ordering. SGLang’s design ensures high throughput and low latency during reranker model deployment, making it ideal for semantic-based result refinement in large-scale retrieval systems.
 
 <Warning>
-Rerank models in SGLang fall into two categories:
+Rerank models in SGLang include:
 
 - **Cross-encoder rerank models**: run with `--is-embedding` (embedding runner).
+- **ColBERT late-interaction rerank models** encode the query and each document separately and use the embedding runner automatically.
 - **Decoder-only rerank models**: run **without** `--is-embedding` and use next-token logprob scoring (yes/no).
   - Text-only (e.g. Qwen3-Reranker)
   - Multimodal (e.g. Qwen3-VL-Reranker): also supports image/video content
@@ -26,6 +27,12 @@ Some models may require `--trust-remote-code`.
     </tr>
   </thead>
   <tbody>
+    <tr>
+      <td><strong>ColBERTv2 (HF_ColBERT)</strong></td>
+      <td><code>colbert-ir/colbertv2.0</code></td>
+      <td>N/A</td>
+      <td>Late-interaction text reranking with MaxSim over query and document token embeddings.</td>
+    </tr>
     <tr>
       <td><strong>BGE-Reranker (BgeRerankModel)</strong></td>
       <td><code>BAAI/bge-reranker-v2-m3</code></td>
@@ -47,6 +54,16 @@ Some models may require `--trust-remote-code`.
   </tbody>
 </table>
 
+
+## ColBERTv2
+
+Serve the Stanford BERT checkpoint on one GPU with the original weights.
+
+```shell
+sglang serve --model-path colbert-ir/colbertv2.0
+```
+
+Send a text query and documents to `/v1/rerank`. Each query token contributes its highest similarity to a document token, and the returned score sums these similarities. The checkpoint controls query expansion, document truncation, and punctuation filtering through its `artifact.metadata` file. The published ColBERTv2 checkpoint uses 32 query positions and up to 180 document positions.
 
 ## Cross-Encoder Rerank (embedding runner)
 
