@@ -2,6 +2,8 @@ import random
 
 import torch
 
+_SUM_CHUNK_BYTES = 8 << 20
+
 
 class IntervalWindow:
     """Rank-local logical expert counts, retained across layout checks and exports."""
@@ -13,6 +15,19 @@ class IntervalWindow:
             dtype=torch.int32,
             device=device,
         )
+        # Some backends widen the input before reducing. Bound that workspace
+        # to one chunk, or one row if a single row exceeds the budget.
+        self._chunk_rows = max(1, _SUM_CHUNK_BYTES // (8 * self._buffer[0].numel()))
+        self._chunks = self._buffer.split(self._chunk_rows)
+        self._chunk_sums = (
+            self._buffer.new_empty(
+                (len(self._chunks), metadata.num_layers, metadata.num_logical_experts),
+                dtype=torch.int64,
+            )
+            if len(self._chunks) > 1
+            else None
+        )
+        self._summed_at = None
         self.samples_written = 0
         self.generation = 0
 
@@ -24,14 +39,30 @@ class IntervalWindow:
         self.samples_written += 1
 
     def sum_steps(self):
-        # Some device backends widen the entire input before reducing. Bound
-        # that temporary to 8 MiB (or one row) even for a long decode window.
-        rows = max(1, (8 << 20) // (8 * self._buffer[0].numel()))
-        chunks = iter(self._buffer.split(rows))
-        total = next(chunks).sum(dim=0, dtype=torch.int64)
-        for chunk in chunks:
-            total.add_(chunk.sum(dim=0, dtype=torch.int64))
-        return total
+        if self._chunk_sums is None:
+            return self._buffer.sum(dim=0, dtype=torch.int64)
+
+        size = len(self._buffer)
+        written = (
+            size
+            if self._summed_at is None
+            else min(size, self.samples_written - self._summed_at)
+        )
+        if written:
+            # The counter identifies every overwritten slot since the last
+            # read. A wrapped write dirties [first, size) and [0, end - size).
+            first = (self.samples_written - written) % size
+            end = first + written
+            for i, chunk in enumerate(self._chunks):
+                start = i * self._chunk_rows
+                stop = start + len(chunk)
+                if (first < stop and start < end) or start < end - size:
+                    torch.sum(chunk, dim=0, dtype=torch.int64, out=self._chunk_sums[i])
+            self._summed_at = self.samples_written
+
+        # Callers reduce the result in place across ranks. Keep the cached
+        # local sums private even when no chunk has changed.
+        return self._chunk_sums.sum(dim=0)
 
     def latest(self):
         """Borrow the last appended row until the next forward."""
@@ -62,5 +93,6 @@ class IntervalWindow:
 
     def reset(self):
         self._buffer[...] = 0
+        self._summed_at = None
         self.samples_written = 0
         self.generation += 1
