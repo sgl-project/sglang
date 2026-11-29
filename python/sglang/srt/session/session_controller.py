@@ -298,6 +298,7 @@ class Session:
             cache_salt=req.cache_salt,
             http_worker_ipc=req.http_worker_ipc,
             time_stats=req.time_stats,
+            filler_seed=req.filler_seed,
         )
         if not abort and dllm_config is not None and not self.streaming:
             if dllm_error := dllm_config.validate_request(new_req):
