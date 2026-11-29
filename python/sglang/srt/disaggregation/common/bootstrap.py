@@ -18,8 +18,6 @@ BootstrapNotification = tuple[list[Endpoint], bool] | None
 
 class BootstrapRoom(msgspec.Struct):
     owner: object | None = None
-    # Decode attention-TP ranks pulling this room from this prefill rank,
-    # at most fan_in of them (several under decode DCP).
     endpoints: list[Endpoint] = []
     fan_in: int = 1
     ready: bool = False
@@ -64,8 +62,8 @@ class DeferredBootstrap:
         if state.failed:
             return endpoints, True
         if state.ready:
-            # One readiness message per endpoint, transfer and PP stage, sent
-            # before that stage's Success; so none can trail the room's Success
+            # One readiness message per transfer and PP stage, sent before
+            # that stage's Success; so none can trail the room's Success
             # and accidentally admit the next transfer using this room.
             pending = [e for e in endpoints if e not in state.ready_notified]
             if pending:
