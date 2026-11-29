@@ -221,17 +221,10 @@ def _validate_prefill_complete(server_args: ServerArgs) -> None:
         unsupported.append("aggregated serving")
     if cfg.disaggregation_transfer_backend != "mooncake":
         unsupported.append("transfer backends other than Mooncake")
-    if cfg.attn_cp_size != 1 or cfg.dcp_size != 1:
+    if cfg.attn_cp_size != 1:
         unsupported.append("attention context parallelism")
     if cfg.disaggregation_mode == "decode" and cfg.pp_size != 1:
         unsupported.append("decode pipeline parallelism")
-    # Compared as a product, not divided: the validators that reject
-    # non-positive or non-dividing widths run after this hook.
-    if cfg.tp_size != cfg.attn_dp_size * cfg.attn_cp_size:
-        unsupported.append(
-            "attention tensor parallelism other than one "
-            "(tp_size must equal attn_dp_size * attn_cp_size)"
-        )
     if cfg.decoupled_spec_role != "null":
         unsupported.append("decoupled speculation")
     if cfg.enable_pd_role_switch:

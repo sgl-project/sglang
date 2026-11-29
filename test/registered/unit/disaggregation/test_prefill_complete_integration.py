@@ -113,18 +113,23 @@ class TestAllocationConfiguration(CustomTestCase):
                     resolving_view(args).optimistic_prefill_attempts, attempts
                 )
 
+    def test_decode_dcp_is_supported(self):
+        handle_pd_disaggregation(
+            ServerArgs(
+                model_path="dummy",
+                disaggregation_mode="decode",
+                disaggregation_decode_allocation_policy="prefill_complete",
+                tp_size=4,
+                dcp_size=4,
+            )
+        )
+
     def test_unsupported_modes_fail_explicitly(self):
         combinations = [
             {"disaggregation_mode": "null"},
             {"disaggregation_transfer_backend": "nixl"},
-            {"tp_size": 2},
-            # Rejected here, before the topology validators that would raise a
-            # bare assertion or divide by zero.
-            {"tp_size": 3, "attn_dp_size": 2},
-            {"attn_dp_size": 0},
             {"disaggregation_mode": "decode", "pp_size": 2},
             {"attn_cp_size": 2},
-            {"dcp_size": 2},
             {"enable_hisparse": True},
             {
                 "disaggregation_mode": "decode",
