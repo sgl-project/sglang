@@ -30,7 +30,7 @@ from sglang.srt.runtime_context import (
     get_model,
     get_parallel,
 )
-from sglang.srt.utils import freeze_gc, get_device_module
+from sglang.srt.utils import freeze_gc, get_device_module, redact_url_credentials
 
 logger = logging.getLogger(__name__)
 device_module = get_device_module()
@@ -257,7 +257,9 @@ class UMBPDirectLinker(UnifiedCacheLinker):
             is_mla_model=True,
             enable_storage_metrics=False,
             is_page_first_layout=False,
-            model_name=get_model().model_path,
+            # The model name namespaces the external storage keys; a
+            # connector URL contributes its form without the credentials.
+            model_name=redact_url_credentials(get_model().model_path),
             extra_config=extra_config,
         )
 

@@ -772,7 +772,8 @@ class Engine(EngineScoreMixin, EngineBase):
         daemon_procs = []
         logger.info(
             f"Launching {num_daemons} weight cache daemon(s) on node "
-            f"{get_parallel().node_rank} for model={get_model().model_path}, "
+            f"{get_parallel().node_rank} for "
+            f"model={redact_url_credentials(get_model().model_path)}, "
             f"pp_ranks={pp_rank_range.start}..{pp_rank_range.stop - 1}, "
             f"tp_ranks={tp_rank_range.start}..{tp_rank_range.stop - 1}, "
             f"dist_init_method={dist_init_method}"

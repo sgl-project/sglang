@@ -9,6 +9,7 @@ import os
 import random
 import socket
 from typing import Any
+from urllib.parse import urlparse
 
 from sglang.srt.arg_groups.model_override_base import model_config_of, resolving_view
 from sglang.srt.arg_groups.overrides import declare_resolution
@@ -17,12 +18,13 @@ from sglang.srt.model_executor.cuda_graph_config import Backend, Phase, with_pha
 from sglang.srt.multimodal.media_io import configure_media_url_security
 from sglang.srt.runtime_context import get_platform
 from sglang.srt.sampling.watermarking.config import load_watermark_config
-from sglang.srt.utils.common import redact_url_credentials
+from sglang.srt.utils.common import is_remote_url, redact_url_credentials
 from sglang.srt.utils.device import (
     get_device,
     is_gfx95_supported,
     is_mnnvl_fabric_device,
 )
+from sglang.srt.utils.runai_utils import is_runai_obj_uri
 
 logger = logging.getLogger(__name__)
 
@@ -541,6 +543,21 @@ def handle_other_validations(server_args: Any):
             test_params.normalize(None)
 
 
+def _default_served_model_name(model_path: str) -> str:
+    """The name clients address the server by when `--served-model-name` is
+    not set. A connector URL contributes its model-name segment: no
+    credentials, and no colon -- the colon is reserved for LoRA's
+    'model:adapter' syntax, so the full URL would be rejected by
+    `check_server_args`. RunAI object URIs keep the full URI (they are
+    exempt from that check); every other value is unchanged.
+    """
+    if is_remote_url(model_path) and not is_runai_obj_uri(model_path):
+        name = urlparse(model_path).path.lstrip("/")
+        if name:
+            return name
+    return redact_url_credentials(model_path)
+
+
 def handle_missing_default_values(server_args: Any):
     from sglang.srt.arg_groups.model_path_hook import handle_modelscope_paths
 
@@ -557,7 +574,7 @@ def handle_missing_default_values(server_args: Any):
             "_handle_missing_default_values",
             # The served name is echoed back to every client; a connector URL
             # default must not carry its credentials there.
-            served_model_name=redact_url_credentials(cfg.model_path),
+            served_model_name=_default_served_model_name(cfg.model_path),
         )
     if cfg.device is None:
         declare_resolution(

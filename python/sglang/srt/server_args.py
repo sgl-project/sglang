@@ -694,7 +694,9 @@ SERVER_ARGS_SECRET_FIELD_NAMES = frozenset(
 # Model-source paths can be connector URLs (``redis://user:pass@host/model``).
 # Their userinfo is stripped wherever the configuration is displayed; the raw
 # URL still reaches the connector.
-SERVER_ARGS_URL_FIELD_NAMES = frozenset({"model_path", "tokenizer_path"})
+SERVER_ARGS_URL_FIELD_NAMES = frozenset(
+    {"model_path", "tokenizer_path", "speculative_draft_model_path"}
+)
 _REDACTED = "<redacted>"
 
 
@@ -783,7 +785,9 @@ def redact_secret_cli_args(
             redact_url_next = False
             continue
         if argument == "--":
-            result.extend(argv[index:])
+            # Everything after "--" is positional; redacting is a no-op
+            # unless a value is a URL with userinfo.
+            result.extend(redact_url_credentials(arg) for arg in argv[index + 1 :])
             break
         name, separator, value = argument.partition("=")
         if argument.startswith("--") and is_secret(name):
@@ -795,6 +799,13 @@ def redact_secret_cli_args(
                 f"{name}={redact_url_credentials(value)}" if separator else name
             )
             redact_url_next = not separator
+            continue
+        if not argument.startswith("--"):
+            # A bare argument is a flag value (handled above), a subcommand,
+            # or ``sglang serve <model>``'s positional model path -- the crash
+            # dump reads this from the original ``sys.argv``. Redacting is a
+            # no-op unless the value is a URL with userinfo.
+            result.append(redact_url_credentials(argument))
             continue
         result.append(argument)
     return result

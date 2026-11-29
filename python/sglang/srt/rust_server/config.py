@@ -51,6 +51,7 @@ from sglang.srt.runtime_context import (
 from sglang.srt.rust_server.warmups import rust_server_warmup_names
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.sampling.watermarking.redaction import redact_watermark_secrets
+from sglang.srt.utils.common import redact_url_credentials
 from sglang.srt.utils.msgspec_utils import msgspec_to_builtins
 from sglang.version import __version__
 
@@ -141,10 +142,15 @@ def _build_server_args(
     if not isinstance(shm_writer, ShmLoadSnapshotWriter):
         shm_writer = None
     return ext.ServerArgs(
-        model_path=get_model().model_path,
+        # `model_path` and `public_tokenizer_path` are reported verbatim by
+        # the Rust frontend's `/model_info` and gRPC `GetModelInfo`; a
+        # connector URL must not carry its credentials there. The Rust
+        # processor only substring-matches `model_path` for template
+        # inference, which the redacted form preserves.
+        model_path=redact_url_credentials(get_model().model_path),
         served_model_name=get_serving().served_model_name,
         tokenizer_path=scheduler.rust_server_tokenizer_path(),
-        public_tokenizer_path=get_serving().tokenizer_path,
+        public_tokenizer_path=redact_url_credentials(get_serving().tokenizer_path),
         revision=get_model().revision,
         load_format=get_model().load_format,
         weight_version=get_serving().weight_version,

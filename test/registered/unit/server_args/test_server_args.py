@@ -1227,12 +1227,16 @@ class TestModelPathCredentialRedaction(CustomTestCase):
             {
                 "model_path": "redis://alice:secret@localhost:6379/model",
                 "tokenizer_path": "redis://alice:secret@localhost:6379/model",
+                "speculative_draft_model_path": "redis://alice:secret@localhost:6379/draft",
                 "api_key": "k",
                 "port": 30000,
             }
         )
         self.assertEqual(redacted["model_path"], "redis://localhost:6379/model")
         self.assertEqual(redacted["tokenizer_path"], "redis://localhost:6379/model")
+        self.assertEqual(
+            redacted["speculative_draft_model_path"], "redis://localhost:6379/draft"
+        )
         self.assertEqual(redacted["api_key"], "<redacted>")
         self.assertEqual(redacted["port"], 30000)
 
@@ -1256,6 +1260,25 @@ class TestModelPathCredentialRedaction(CustomTestCase):
                 "<redacted>",
                 "--port",
                 "30000",
+            ],
+        )
+
+    def test_cli_redaction_strips_the_positional_model_path(self):
+        """``sglang serve <redis-url>`` normalizes the flag for parsing, but
+        the crash dump reads the original ``sys.argv``."""
+        argv = [
+            "serve",
+            "redis://alice:secret@localhost:6379/model",
+            "--served-model-name",
+            "public",
+        ]
+        self.assertEqual(
+            server_args_module.redact_secret_cli_args(argv),
+            [
+                "serve",
+                "redis://localhost:6379/model",
+                "--served-model-name",
+                "public",
             ],
         )
 
@@ -1286,12 +1309,27 @@ class TestModelPathCredentialRedaction(CustomTestCase):
         serving_hook.handle_missing_default_values(args)
 
         view = resolving_view(args)
-        self.assertEqual(view.served_model_name, "redis://localhost:6379/model")
+        # The default is the URL's model-name segment: no credentials, and
+        # no colon -- the colon is reserved for LoRA's 'model:adapter'
+        # syntax and rejected by check_server_args.
+        self.assertEqual(view.served_model_name, "model")
+        self.assertNotIn(":", view.served_model_name)
         # The tokenizer default keeps the raw URL: pulling the tokenizer from
         # the remote store needs the credentials.
         self.assertEqual(
             view.tokenizer_path, "redis://alice:secret@localhost:6379/model"
         )
+
+    def test_served_model_name_default_passes_the_colon_check(self):
+        """The Redis default must survive check_server_args, which rejects a
+        colon in the served name (LoRA 'model:adapter' syntax)."""
+        from sglang.srt.arg_groups.model_override_base import resolving_view
+
+        args = ServerArgs(model_path="dummy", device="cpu", chunked_prefill_size=-1)
+        args.model_path = "redis://alice:secret@localhost:6379/model"
+        serving_hook.handle_missing_default_values(args)
+        self.assertEqual(resolving_view(args).served_model_name, "model")
+        args.check_server_args()
 
 
 class TestWatermarkServerArgs(CustomTestCase):
