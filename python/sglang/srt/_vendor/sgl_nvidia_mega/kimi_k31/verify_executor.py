@@ -94,7 +94,8 @@ class K31VerifyExecutor:
                     self.indexers[layer_id].run(first, view.write_slots)
                 else:
                     overlap.run(self.indexers[layer_id], first, view.write_slots)
-            attn.projection.run(first, projected)
+            # the projection's output rows (an MLA layer's TP-sharded latent box view, dsa/latent.py, else ``projected``)
+            projected = attn.projection.run(first, projected)
             if attn.kind == "mla":
                 attn.core.run(
                     projected,

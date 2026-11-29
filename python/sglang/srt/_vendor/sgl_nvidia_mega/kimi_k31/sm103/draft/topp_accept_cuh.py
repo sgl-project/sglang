@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
-"""``topp_accept.cuh`` of sgl-nvidia-mega 501555e (sgl_nvidia_mega/kimi_k31/sm103/draft/topp_accept.cuh), verbatim, as a
+"""``topp_accept.cuh`` of sgl-nvidia-mega 3d7e65a (sgl_nvidia_mega/kimi_k31/sm103/draft/topp_accept.cuh), verbatim, as a
 Python string: SGLang's Python source overlay carries only .py files, so the JIT header ships as text and
 ``_cuh.materialize`` writes it, content-addressed, under SGLang's JIT cache before ``load_jit`` compiles it.
 Vendored in ARIA R4-MV's layout (tasks 4dcca787, fc69eb7c); see ``sglang.srt._vendor.sgl_nvidia_mega``."""
 
 NAME = "topp_accept.cuh"
-SHA256 = "9d8ad871b55816e811e3df78d17aa8ef151fd1f3dffc7897dea5e2e8849f32de"
+SHA256 = "f820c38f3df9c96e5d5201ea5c52e66dc402b446c049938ee894ed2a7910db95"
 
 SOURCE = r'''// SPDX-License-Identifier: Apache-2.0
 // K3.1 DFlash sampled accept with top-p truncation and block verification, in one launch.
@@ -33,9 +33,16 @@ SOURCE = r'''// SPDX-License-Identifier: Apache-2.0
 //     residual is a_tau * p_tau, so its race winner does not depend on a_tau and is found by the row's own cluster.
 //   Degenerate residual (every weight zero): token vocab - 1, as SGLang's kernel.
 //
-// Grid: rows x C CTAs, one cluster of C per verify row (row = request * Q + j); each CTA holds V / C of the row's
-// e in SMEM. The C CTAs of a row meet through DSMEM (max, radix histograms, race partials). The last CTA of a request
-// to finish (a global arrival counter, no spinning) decides tau and the bonus from the rows' records.
+// Grid: rows x C CTAs, one cluster of C (16 where the rows fit two CTAs per SM, else 8) per verify row (row =
+// request * Q + j); each CTA holds V / C of the row's e in SMEM. The C CTAs of a row meet through DSMEM (max, radix
+// histograms, race partials). The last CTA of a request to finish (a global arrival counter, no spinning) decides tau
+// and the bonus from the rows' records, and writes the committed block (the drafts shifted left, the bonus at tau)
+// and its length where the caller asks for them.
+//
+// Rank-invariant: every reduction runs in a fixed order (radix masses are exact integer sums; the race scans the
+// slice in thread order; a repeated candidate id is claimed by its lowest index), so ranks that hold the same gathered
+// logits, draft block, candidates, q and Philox offset decide the same tau and bonus, bit for bit, without a
+// broadcast.
 #include <sgl_kernel/tensor.h>
 #include <sgl_kernel/utils.h>
 
@@ -68,7 +75,9 @@ constexpr int kThreads = 512;
 constexpr int kWarps = kThreads / 32;
 constexpr int kMaxQ = 32;
 constexpr int kList = 4096;  // per CTA: the tokens at or above the top-p floor, for the passes after the first
-constexpr uint32_t kMark = 0xFFFFFFFFu;  // a claimed candidate's SMEM word: a NaN, so every compare fails
+// A claimed candidate's SMEM word is kClaim - k (k its index in the row's candidates, < 2^12): a NaN, so every
+// compare fails; atomicMax over the claims leaves the lowest index, the claim of a repeated id.
+constexpr uint32_t kClaim = 0xFFFFFFFFu;
 constexpr uint32_t kRaceTag = 0x52414345u, kCoinTag = 0x434F494Eu;
 
 // One verify row's record (32 B), written by its cluster and read by its request's decider.
@@ -98,6 +107,8 @@ struct Params {
   int64_t q_sb, q_sj;
   int32_t* accept_len;  // [bs]
   int64_t* bonus;       // [bs]
+  int64_t* out_tokens;  // [bs, Q] or null: the committed block (drafts shifted left, the bonus at tau, 0 after)
+  int32_t* commit_lens; // [bs] or null: tau + 1
   RowOut* rows_out;     // [rows]
   float* cand_e;        // [rows, K] float4 records: (e if in the set / 0 / -1 for a repeated id, Exp(1), q, token)
   uint32_t* counters;   // [0] requests decided, [1] call offset, [2 + b] arrivals of request b (self-resetting)
@@ -108,7 +119,8 @@ struct Params {
 struct __align__(16) Shared {
   // A radix bin's exact mass as two u32 sums of its significands' low / high 12 bits (native SMEM atomics;
   // 2^20 elements of 12 bits fit a u32).
-  uint2 hist[4][256];  // {low, high} 12-bit significand sums
+  uint2 hist[256];    // {low, high} 12-bit significand sums of this CTA's tokens at the current level
+  uint2 tot[2][256];  // the same over the cluster (level parity): every CTA adds its nonzero bins into every CTA's
   float massd[256];
   float red_f[kWarps];
   int red_i[kWarps];
@@ -118,6 +130,7 @@ struct __align__(16) Shared {
   float base, target, sk;
   uint32_t prefix;
   int qk, last, tau;
+  int64_t bonus;
   float scale;
   float a[kMaxQ], coin[kMaxQ], resid[kMaxQ], rscale[kMaxQ], race_v[kMaxQ];
   int race_t[kMaxQ];
@@ -299,10 +312,10 @@ __device__ void decide(const Params& p, Shared& sh, int b, uint32_t offset) {
   const int Q = p.q_width, gamma = Q - 1, K = p.k;
   const int r0 = b * Q;
   const uint2 key = make_uint2(static_cast<uint32_t>(p.seed), static_cast<uint32_t>(p.seed >> 32));
-  // The histograms are free here (no peer reads them after the last cluster barrier): per-warp partials.
-  float(*part_r)[kWarps] = reinterpret_cast<float(*)[kWarps]>(&sh.hist[0][0]);
-  float(*part_v)[kWarps] = reinterpret_cast<float(*)[kWarps]>(&sh.hist[1][0]);
-  int(*part_t)[kWarps] = reinterpret_cast<int(*)[kWarps]>(&sh.hist[2][0]);
+  // kMaxQ x kWarps words each (2 KB), in the token list's 16 KB (no peer reads this CTA's SMEM any more)
+  float(*part_r)[kWarps] = reinterpret_cast<float(*)[kWarps]>(&sh.list[0]);
+  float(*part_v)[kWarps] = reinterpret_cast<float(*)[kWarps]>(&sh.list[kMaxQ * kWarps]);
+  int(*part_t)[kWarps] = reinterpret_cast<int(*)[kWarps]>(&sh.list[2 * kMaxQ * kWarps]);
   // The rows' records, written by other SMs: read through L2.
   if (tid < Q) {
     const RowOut* ro = p.rows_out + r0 + tid;
@@ -391,9 +404,11 @@ __device__ void decide(const Params& p, Shared& sh, int b, uint32_t offset) {
     }
 #pragma unroll
     for (int u = 0; u < 8; ++u) {
+      // `active` is the same in every thread: an inactive row's (zero) partials need no reduction
+      if (!((active >> u) & 1u)) continue;
       const float r = warp_sum(acc[u]);
       warp_argmin(best[u], tok[u]);
-      if (lane == 0 && j0 + u < gamma) {
+      if (lane == 0) {
         part_r[j0 + u][warp] = r;
         part_v[j0 + u][warp] = best[u];
         part_t[j0 + u][warp] = tok[u];
@@ -401,7 +416,7 @@ __device__ void decide(const Params& p, Shared& sh, int b, uint32_t offset) {
     }
   }
   __syncthreads();
-  if (tid < gamma) {
+  if (tid < gamma && (sh.need_r[tid] || sh.need_race[tid])) {
     const int j = tid;
     float r = 0.f, bv = INFINITY;
     int bt = INT_MAX;
@@ -450,6 +465,9 @@ __device__ void decide(const Params& p, Shared& sh, int b, uint32_t offset) {
     }
     p.accept_len[b] = tau;
     p.bonus[b] = token;
+    if (p.commit_lens != nullptr) p.commit_lens[b] = tau + 1;
+    sh.tau = tau;
+    sh.bonus = token;
     p.counters[2 + b] = 0u;
     DPROF(23);
     __threadfence();
@@ -458,6 +476,14 @@ __device__ void decide(const Params& p, Shared& sh, int b, uint32_t offset) {
     if (done == static_cast<uint32_t>(p.bs - 1)) {
       p.counters[0] = 0u;
       p.counters[1] = offset + 1u;
+    }
+  }
+  if (p.out_tokens != nullptr) {
+    // As the stock commit: the block's drafts shifted left, 0 in the last slot, the bonus at tau (one thread each).
+    __syncthreads();
+    if (tid < Q) {
+      const int64_t v = tid == sh.tau ? sh.bonus : (tid < gamma ? p.tokens[b * p.tok_sb + tid + 1] : 0);
+      p.out_tokens[static_cast<int64_t>(b) * Q + tid] = v;
     }
   }
 }
@@ -481,7 +507,10 @@ __global__ void __launch_bounds__(kThreads, 2) topp_accept_kernel(const __grid_c
   const uint2 key = make_uint2(static_cast<uint32_t>(p.seed), static_cast<uint32_t>(p.seed >> 32));
   PROF(0);
 
-  for (int i = tid; i < 4 * 256; i += kThreads) (&sh.hist[0][0])[i] = make_uint2(0u, 0u);
+  for (int i = tid; i < 2 * 256; i += kThreads) {
+    (&sh.tot[0][0])[i] = make_uint2(0u, 0u);  // peers add into it only after the first cluster barrier
+    if (i < 256) sh.hist[i] = make_uint2(0u, 0u);
+  }
   if (tid == 0) {
     sh.prefix = 0u;
     sh.base = 0.f;
@@ -553,7 +582,8 @@ __global__ void __launch_bounds__(kThreads, 2) topp_accept_kernel(const __grid_c
   if (truncate) {
     // The boundary e* is at least floor = (1 - top_p) S / (2 V): the tokens below it hold at most half the mass
     // outside the top-p set. The radix (four levels over e's bits [30:23] [22:15] [14:7] [6:0], exact masses)
-    // runs on the tokens at or above it; every CTA of the row picks the same bins.
+    // runs on the tokens at or above it; every CTA of the row picks the same bins. The masses are integer sums,
+    // so the order of the SMEM atomics (and of the list) does not change them.
     const float floor_e = 0.5f * (1.f - top_p) * total / static_cast<float>(p.vocab);
     if (tid == 0) sh.target = top_p * total;
     uint32_t binade = 0u;
@@ -570,8 +600,8 @@ __global__ void __launch_bounds__(kThreads, 2) topp_accept_kernel(const __grid_c
           if ((bits >> pshift) == prefix) {
             const uint32_t sig = significand(bits);
             const uint32_t d = (bits >> dshift) & dmask;
-            atomicAdd(&sh.hist[level][d].x, sig & 0xFFFu);
-            atomicAdd(&sh.hist[level][d].y, sig >> 12);
+            atomicAdd(&sh.hist[d].x, sig & 0xFFFu);
+            atomicAdd(&sh.hist[d].y, sig >> 12);
           }
         }
       } else {
@@ -585,8 +615,8 @@ __global__ void __launch_bounds__(kThreads, 2) topp_accept_kernel(const __grid_c
             if (v[u] >= floor_e && v[u] > 0.f && (bits >> pshift) == prefix) {
               const uint32_t sig = significand(bits);
               const uint32_t d = (bits >> dshift) & dmask;
-              atomicAdd(&sh.hist[level][d].x, sig & 0xFFFu);
-              atomicAdd(&sh.hist[level][d].y, sig >> 12);
+              atomicAdd(&sh.hist[d].x, sig & 0xFFFu);
+              atomicAdd(&sh.hist[d].y, sig >> 12);
               if (level == 0) {
                 const uint32_t slot = atomicAdd(&sh.list_n, 1u);
                 if (slot < static_cast<uint32_t>(kList)) sh.list[slot] = i0 + u * kThreads;
@@ -595,19 +625,37 @@ __global__ void __launch_bounds__(kThreads, 2) topp_accept_kernel(const __grid_c
           }
         }
       }
+      const int nb = level == 3 ? 128 : 256;
+      __syncthreads();
+      {
+        // Push this CTA's nonzero bins into every CTA's totals (integer adds: the order does not matter), so after
+        // the barrier each CTA reads its own SMEM. Each bin's C ranks are split over kThreads / nb threads.
+        constexpr int kSplit = kThreads / 256;
+        const int t = tid % 256, part = tid / 256;
+        const uint2 h = t < nb ? sh.hist[t] : make_uint2(0u, 0u);
+        if (h.x | h.y) {
+#pragma unroll
+          for (int r = part; r < C; r += kSplit) {
+            uint2* dst = cluster.map_shared_rank(&sh.tot[level & 1][t], r);
+            atomicAdd(&dst->x, h.x);
+            atomicAdd(&dst->y, h.y);
+          }
+        }
+        __syncthreads();
+        // the local bins again empty for the next level
+        if (tid < 256) sh.hist[tid] = make_uint2(0u, 0u);
+      }
       PROF(16 + level);
       cluster.sync();
       PROF(9 + 2 * level);
-      const int nb = level == 3 ? 128 : 256;
       for (int t = tid; t < nb; t += kThreads) {
-        unsigned long long tot = 0ull;
-#pragma unroll
-        for (int r = 0; r < C; ++r) {
-          const uint2 h = *cluster.map_shared_rank(&sh.hist[level][t], r);
-          tot += static_cast<unsigned long long>(h.x) + (static_cast<unsigned long long>(h.y) << 12);
-        }
+        const uint2 h = sh.tot[level & 1][t];
+        const unsigned long long tot =
+            static_cast<unsigned long long>(h.x) + (static_cast<unsigned long long>(h.y) << 12);
         const int ex = level == 0 ? t : static_cast<int>(binade);
         sh.massd[t] = ldexpf(static_cast<float>(tot), max(ex, 1) - 150);
+        // read: empty again before any peer adds level + 2 into it (behind the next level's barrier)
+        sh.tot[level & 1][t] = make_uint2(0u, 0u);
       }
       __syncthreads();
       if (tid < 32) {
@@ -629,7 +677,8 @@ __global__ void __launch_bounds__(kThreads, 2) topp_accept_kernel(const __grid_c
   RowOut* ro = p.rows_out + row;
   if (draft_row) {
     // The next draft token's e (its owner CTA), then the candidates claimed out of the race; the claim of the
-    // draft token itself records its q.
+    // draft token itself records its q. Three passes, each over the CTA's own candidates: read e, claim (the
+    // lowest index of a repeated id wins: atomicMax of kClaim - k), record.
     const int64_t x = p.tokens[b * p.tok_sb + j + 1];
     const int64_t* idrow = p.ids + b * p.ids_sb + j * p.ids_sj;
     const float* qrow = p.q + b * p.q_sb + j * p.q_sj;
@@ -643,73 +692,68 @@ __global__ void __launch_bounds__(kThreads, 2) topp_accept_kernel(const __grid_c
         ro->qx = 0.f;
       }
     }
-    __syncthreads();
-    // (e if in the set else 0, or -1 for a repeated id; the candidate's Exp(1) for the decision's race: its
-    // token's own draw, which the non-candidate race below skips; q (0 outside [0, 1]); the token)
     float4* ce = reinterpret_cast<float4*>(p.cand_e) + static_cast<int64_t>(row) * K;
-    for (int k0 = tid; k0 < K; k0 += 4 * kThreads) {
-      int64_t cs[4];
+    constexpr int kPer = 8;  // candidates per thread held in registers (K <= kPer * kThreads)
+    int64_t cs[kPer];
+    float ev[kPer];
 #pragma unroll
-      for (int u = 0; u < 4; ++u) cs[u] = k0 + u * kThreads < K ? idrow[k0 + u * kThreads] : -2;
+    for (int u = 0; u < kPer; ++u) {
+      const int k = tid + u * kThreads;
+      cs[u] = k < K ? idrow[k] : -2;
+      ev[u] = cs[u] >= lo && cs[u] < lo + n ? e[cs[u] - lo] : 0.f;
+    }
+    __syncthreads();
 #pragma unroll
-      for (int u = 0; u < 4; ++u) {
-        const int k = k0 + u * kThreads;
-        const int64_t c = cs[u];
-        if (c >= lo && c < lo + n) {
-          const uint32_t old = atomicExch(reinterpret_cast<uint32_t*>(e + (c - lo)), kMark);
-          float4 rec = make_float4(-1.f, 0.f, 0.f, 0.f);
-          if (old != kMark) {
-            const float ev = __uint_as_float(old);
-            float qk = qrow[k];
-            qk = (qk >= 0.f && qk <= 1.f) ? qk : 0.f;
-            rec = make_float4(
-                ev >= thr ? ev : 0.f,
-                exp1(philox(make_uint4(static_cast<uint32_t>(c), static_cast<uint32_t>(row), offset, kRaceTag), key).x),
-                qk, __int_as_float(static_cast<int>(c)));
-            if (c == x) ro->qx = qrow[k];
-          }
-          ce[k] = rec;
-        } else if (rank == 0 && c != -2 && (c < 0 || c >= p.vocab)) {
-          ce[k] = make_float4(-1.f, 0.f, 0.f, 0.f);
+    for (int u = 0; u < kPer; ++u) {
+      const int k = tid + u * kThreads;
+      if (cs[u] >= lo && cs[u] < lo + n) atomicMax(reinterpret_cast<uint32_t*>(e + (cs[u] - lo)), kClaim - k);
+    }
+    __syncthreads();
+#pragma unroll
+    for (int u = 0; u < kPer; ++u) {
+      const int k = tid + u * kThreads;
+      const int64_t c = cs[u];
+      if (c >= lo && c < lo + n) {
+        float4 rec = make_float4(-1.f, 0.f, 0.f, 0.f);
+        if (reinterpret_cast<const uint32_t*>(e)[c - lo] == kClaim - k) {
+          float qk = qrow[k];
+          qk = (qk >= 0.f && qk <= 1.f) ? qk : 0.f;
+          rec = make_float4(
+              ev[u] >= thr ? ev[u] : 0.f,
+              exp1(philox(make_uint4(static_cast<uint32_t>(c), static_cast<uint32_t>(row), offset, kRaceTag), key).x),
+              qk, __int_as_float(static_cast<int>(c)));
+          if (c == x) ro->qx = qrow[k];
         }
+        ce[k] = rec;
+      } else if (rank == 0 && c != -2 && (c < 0 || c >= p.vocab)) {
+        ce[k] = make_float4(-1.f, 0.f, 0.f, 0.f);
       }
     }
     __syncthreads();
   }
   PROF(4);
 
-  // The race over the set's unclaimed tokens (claimed words are NaN) and their mass; over the first level's list
-  // where it holds the set (the set lies at or above the floor).
+  // The race over the set's unclaimed tokens (claimed words are NaN) and their mass: the CTA's slice in thread
+  // order, so the partial sums (and the winner, ties to the lower token) do not depend on scheduling.
   float best = INFINITY;
   int arg = INT_MAX;
-  auto race = [&](int i, float ev) -> bool {
-    if (!(ev >= thr && ev > 0.f)) return false;
-    const uint32_t t = static_cast<uint32_t>(lo + i);
-    const float v = __fdividef(exp1(philox(make_uint4(t, static_cast<uint32_t>(row), offset, kRaceTag), key).x), ev);
-    if (v < best || (v == best && lo + i < arg)) {
-      best = v;
-      arg = lo + i;
-    }
-    return true;
-  };
   float nc = 0.f;
-  const uint32_t listed = sh.list_n;
-  if (truncate && listed <= static_cast<uint32_t>(kList)) {
-    double ncd = 0.0;  // list order is the atomics' order: a sum that does not depend on it
-    for (int l = tid; l < static_cast<int>(listed); l += kThreads) {
-      const int i = sh.list[l];
-      const float ev = e[i];
-      if (race(i, ev)) ncd += ev;
-    }
-    nc = static_cast<float>(ncd);
-  } else {
-    for (int i0 = tid; i0 < n; i0 += 8 * kThreads) {
-      float ev[8];
+  for (int i0 = tid; i0 < n; i0 += 4 * kThreads) {
+    float evs[4];
 #pragma unroll
-      for (int u = 0; u < 8; ++u) ev[u] = i0 + u * kThreads < n ? e[i0 + u * kThreads] : 0.f;
+    for (int u = 0; u < 4; ++u) evs[u] = i0 + u * kThreads < n ? e[i0 + u * kThreads] : 0.f;
 #pragma unroll
-      for (int u = 0; u < 8; ++u)
-        if (race(i0 + u * kThreads, ev[u])) nc += ev[u];
+    for (int u = 0; u < 4; ++u) {
+      const float v = evs[u];
+      if (v >= thr && v > 0.f) {
+        const uint32_t t = static_cast<uint32_t>(lo + i0 + u * kThreads);
+        const float r = __fdividef(exp1(philox(make_uint4(t, static_cast<uint32_t>(row), offset, kRaceTag), key).x), v);
+        if (r < best || (r == best && static_cast<int>(t) < arg)) {
+          best = r;
+          arg = static_cast<int>(t);
+        }
+        nc += v;
+      }
     }
   }
   nc = block_sum(nc, sh);
@@ -770,14 +814,16 @@ inline bool is_type(const tvm::ffi::TensorView& t, DLDataTypeCode code, int bits
 struct Binding {
   // logits [rows, >= vocab] FP32 (unit column stride); temps [bs] FP32; top_ps [bs] FP32 or empty (keep all);
   // tokens [bs, Q] int64; ids / q [bs, Q - 1, K] int64 / FP32 (unit last stride); accept_len [bs] int32;
-  // bonus [bs] int64; rows_out [>= rows, 8] int32; cand_e [>= rows * K] FP32; counters [>= 2 + bs] int32 (zeroed
-  // once; the kernel leaves them reset).
+  // bonus [bs] int64; out_tokens [bs, Q] int64 and commit_lens [bs] int32, or empty (not written); rows_out
+  // [>= rows, 8] int32; cand_e [>= rows * K] FP32; counters [>= 2 + bs] int32 (zeroed once; the kernel leaves them
+  // reset); smem: the dynamic SMEM to request per CTA (at least what the slice needs).
   static void run(const tvm::ffi::TensorView logits, const tvm::ffi::TensorView temps,
                   const tvm::ffi::TensorView top_ps, const tvm::ffi::TensorView tokens, const tvm::ffi::TensorView ids,
                   const tvm::ffi::TensorView q, const tvm::ffi::TensorView accept_len,
-                  const tvm::ffi::TensorView bonus, const tvm::ffi::TensorView rows_out,
+                  const tvm::ffi::TensorView bonus, const tvm::ffi::TensorView out_tokens,
+                  const tvm::ffi::TensorView commit_lens, const tvm::ffi::TensorView rows_out,
                   const tvm::ffi::TensorView cand_e, const tvm::ffi::TensorView counters, const int64_t vocab,
-                  const int64_t seed, const int64_t block_verification, const int64_t cluster,
+                  const int64_t seed, const int64_t block_verification, const int64_t cluster, const int64_t smem,
                   const tvm::ffi::TensorView prof) {
     using namespace sglang::host;
     RuntimeCheck(is_type(logits, kDLFloat, 32) && logits.dim() == 2 && logits.stride(1) == 1, "logits [rows, V] FP32");
@@ -801,13 +847,20 @@ struct Binding {
                  "top_ps [bs] FP32 or empty");
     RuntimeCheck(is_type(accept_len, kDLInt, 32) && accept_len.numel() >= bs, "accept_len [bs] int32");
     RuntimeCheck(is_type(bonus, kDLInt, 64) && bonus.numel() >= bs, "bonus [bs] int64");
+    const bool fused_commit = out_tokens.numel() > 0;
+    RuntimeCheck(!fused_commit || (is_type(out_tokens, kDLInt, 64) && out_tokens.numel() >= rows &&
+                                   is_type(commit_lens, kDLInt, 32) && commit_lens.numel() >= bs),
+                 "out_tokens [bs, Q] int64 with commit_lens [bs] int32, or both empty");
     RuntimeCheck(is_type(rows_out, kDLInt, 32) && rows_out.numel() >= rows * 8, "rows_out [rows, 8] int32");
+    RuntimeCheck(K <= 8 * kThreads, "at most 4096 candidates");
     RuntimeCheck(is_type(cand_e, kDLFloat, 32) && cand_e.numel() >= rows * K * 4, "cand_e [rows * K * 4] FP32");
     RuntimeCheck(is_type(counters, kDLInt, 32) && counters.numel() >= 2 + bs, "counters [2 + bs] int32");
     RuntimeCheck(cluster == 8 || cluster == 16, "cluster 8 or 16");
     const int64_t slice = ((vocab + cluster - 1) / cluster + 3) / 4 * 4;
-    const size_t bytes = sizeof(Shared) + static_cast<size_t>(slice) * sizeof(float);
+    size_t bytes = sizeof(Shared) + static_cast<size_t>(slice) * sizeof(float);
     RuntimeCheck(bytes <= 227 * 1024, "vocab slice exceeds SMEM; use a larger cluster");
+    if (static_cast<size_t>(smem) > bytes) bytes = static_cast<size_t>(smem);
+    RuntimeCheck(bytes <= 227 * 1024, "requested SMEM exceeds 227 KB");
     const auto* lp = static_cast<const float*>(logits.data_ptr());
     Params p{};
     p.logits = lp;
@@ -831,6 +884,8 @@ struct Binding {
     p.q_sj = q.stride(1);
     p.accept_len = static_cast<int32_t*>(accept_len.data_ptr());
     p.bonus = static_cast<int64_t*>(bonus.data_ptr());
+    p.out_tokens = fused_commit ? static_cast<int64_t*>(out_tokens.data_ptr()) : nullptr;
+    p.commit_lens = fused_commit ? static_cast<int32_t*>(commit_lens.data_ptr()) : nullptr;
     p.rows_out = static_cast<RowOut*>(rows_out.data_ptr());
     p.cand_e = static_cast<float*>(cand_e.data_ptr());
     p.counters = static_cast<uint32_t*>(counters.data_ptr());
@@ -845,7 +900,7 @@ struct Binding {
   }
 
   template <int C>
-  static void launch(const Params& p, dim3 grid, size_t bytes, DLDevice device) {
+  static void configure(size_t bytes) {
     using namespace sglang::host;
     auto kernel = &topp_accept_kernel<C>;
     static size_t configured = 0;
@@ -854,7 +909,57 @@ struct Binding {
       if (C > 8) CHECK_CUDA(cudaFuncSetAttribute(kernel, cudaFuncAttributeNonPortableClusterSizeAllowed, 1));
       configured = bytes;
     }
-    LaunchKernel(grid, kThreads, device, bytes).config({.cluster_dim = dim3(C, 1, 1)})(kernel, p);
+  }
+
+  template <int C>
+  static void launch(const Params& p, dim3 grid, size_t bytes, DLDevice device) {
+    using namespace sglang::host;
+    configure<C>(bytes);
+    LaunchKernel(grid, kThreads, device, bytes).config({.cluster_dim = dim3(C, 1, 1)})(kernel_of<C>(), p);
+  }
+
+  template <int C>
+  static auto kernel_of() {
+    return &topp_accept_kernel<C>;
+  }
+
+  // How many clusters of `cluster` CTAs with `smem` bytes of dynamic SMEM each the device holds at once (0: that
+  // cluster size cannot launch). Host only; called once at build.
+  static int64_t max_clusters(const int64_t cluster, const int64_t smem) {
+    using namespace sglang::host;
+    RuntimeCheck(cluster == 8 || cluster == 16, "cluster 8 or 16");
+    const size_t bytes = static_cast<size_t>(smem);
+    cudaLaunchConfig_t config{};
+    cudaLaunchAttribute attr{};
+    attr.id = cudaLaunchAttributeClusterDimension;
+    attr.val.clusterDim.x = static_cast<unsigned>(cluster);
+    attr.val.clusterDim.y = 1;
+    attr.val.clusterDim.z = 1;
+    config.gridDim = dim3(static_cast<unsigned>(cluster), 1, 1);
+    config.blockDim = dim3(kThreads, 1, 1);
+    config.dynamicSmemBytes = bytes;
+    config.attrs = &attr;
+    config.numAttrs = 1;
+    int clusters = 0;
+    cudaError_t err;
+    if (cluster == 8) {
+      configure<8>(bytes);
+      err = cudaOccupancyMaxActiveClusters(&clusters, kernel_of<8>(), &config);
+    } else {
+      configure<16>(bytes);
+      err = cudaOccupancyMaxActiveClusters(&clusters, kernel_of<16>(), &config);
+    }
+    if (err != cudaSuccess) {
+      (void)cudaGetLastError();
+      return 0;
+    }
+    return clusters;
+  }
+
+  // The dynamic SMEM a launch of `cluster` CTAs needs for a `vocab`-token row (before any requested floor).
+  static int64_t smem_bytes(const int64_t vocab, const int64_t cluster) {
+    const int64_t slice = ((vocab + cluster - 1) / cluster + 3) / 4 * 4;
+    return static_cast<int64_t>(sizeof(Shared)) + slice * static_cast<int64_t>(sizeof(float));
   }
 };
 

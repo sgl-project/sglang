@@ -38,15 +38,18 @@ def _load():
 
 class FusedIndexFront:
     """(q8 [rows,32,128] FP8, weights [rows,32,1] FP32) from the folded projection row, and the rows' index keys
-    stored into the index-K cache at their (rank-local) slots."""
+    stored into the index-K cache at their (rank-local) slots. ``poll``: the row's q_a columns are the TP-sharded
+    latent box's (sm103/k3/gemm/latent_push.py): the kernel re-polls a chunk until no word is the box's sentinel and
+    faults after ``deadline_ns`` (> 0)."""
 
-    def __init__(self, weights, key, rows, *, key_col, gate_col, scratch=None):
+    def __init__(self, weights, key, rows, *, key_col, gate_col, scratch=None, poll=False, deadline_ns=0):
         if weights.query.shape != (4096, 1536) or not 1 <= rows <= MAX_ROWS:
             raise ValueError("index front: replicated 32x128 heads, 1-64 rows")
         if key.norm.shape != (128,) or key.norm.dtype != torch.float32:
             raise ValueError("index front: FP32 affine LayerNorm128 for the index key")
         self.weights, self.key, self.rows = weights, key, rows
         self.key_col, self.gate_col = int(key_col), int(gate_col)
+        self.poll, self.deadline_ns = int(bool(poll)), int(deadline_ns)
         device = weights.query.device
         self.query = row_buffer(
             scratch, "index_front.query", rows, (32, 128), torch.uint8, device
@@ -74,6 +77,8 @@ class FusedIndexFront:
             float(k.eps),
             cache,
             slots,
+            self.poll,
+            self.deadline_ns,
         )
         return self.query.view(torch.float8_e4m3fn), self.gates
 
@@ -86,10 +91,12 @@ class SmallIndexFront(FusedIndexFront):
     """FusedIndexFront's outputs from 64 CTAs (index_front_s.cuh: 2 per index head, wq_b streamed through a cp.async
     ring, the first half before the PDL wait), for 1-32 rows; leaves the other SMs to the MLA query and the score."""
 
-    def __init__(self, weights, key, rows, *, key_col, gate_col, scratch=None):
+    def __init__(self, weights, key, rows, *, key_col, gate_col, scratch=None, poll=False, deadline_ns=0):
         if not 1 <= rows <= SMALL_MAX_ROWS:
             raise ValueError("small index front: 1-32 rows")
-        super().__init__(weights, key, rows, key_col=key_col, gate_col=gate_col, scratch=scratch)
+        super().__init__(
+            weights, key, rows, key_col=key_col, gate_col=gate_col, scratch=scratch, poll=poll, deadline_ns=deadline_ns
+        )
         from .index_front_s import load
 
         self.module = load()

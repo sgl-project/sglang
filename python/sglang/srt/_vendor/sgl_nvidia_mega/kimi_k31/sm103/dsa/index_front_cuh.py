@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
-"""``index_front.cuh`` of sgl-nvidia-mega 501555e (sgl_nvidia_mega/kimi_k31/sm103/dsa/index_front.cuh), verbatim, as a
+"""``index_front.cuh`` of sgl-nvidia-mega 3d7e65a (sgl_nvidia_mega/kimi_k31/sm103/dsa/index_front.cuh), verbatim, as a
 Python string: SGLang's Python source overlay carries only .py files, so the JIT header ships as text and
 ``_cuh.materialize`` writes it, content-addressed, under SGLang's JIT cache before ``load_jit`` compiles it.
 Vendored in ARIA R4-MV's layout (tasks 4dcca787, fc69eb7c); see ``sglang.srt._vendor.sgl_nvidia_mega``."""
 
 NAME = "index_front.cuh"
-SHA256 = "3a0e3d2324b454ec6f0e788cdbfc88905f0bd620171f84a55fe05244554b3ccd"
+SHA256 = "4ea04b225cedd5dc09db4edfc0cc5eb1ac11685fa0eb4bbbbf09e747328c8a41"
 
 SOURCE = r'''// SPDX-License-Identifier: Apache-2.0
 // K3.1 sparse verify index front for 1-64 rows, as one PDL kernel over the folded MLA projection.
@@ -108,6 +108,73 @@ __device__ __forceinline__ float warp_max(float v) {
   return v;
 }
 
+// TP-sharded MLA latent (sm103/k3/gemm/latent_push.py): the q_a columns of the projected row arrive from every TP
+// rank's projection epilogue as multicast 16 B chunks into a sentinel-armed box (a 32-bit word 0x80000000 is
+// unpublished: a pushed BF16 pair never carries -0). kPoll reads them volatile and re-polls a pending chunk; a peer
+// that never publishes faults (trap) after deadline_ns (> 0). Without kPoll the loads are the plain ones.
+__device__ __forceinline__ uint4 ld_volatile_v4(const uint4* p) {
+  uint4 v;
+  asm volatile("ld.volatile.global.v4.b32 {%0, %1, %2, %3}, [%4];\n"
+               : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+               : "l"(p)
+               : "memory");
+  return v;
+}
+__device__ __forceinline__ bool latent_pending(const uint4& v) {
+  constexpr uint32_t kSentinel = 0x80000000u;
+  return v.x == kSentinel || v.y == kSentinel || v.z == kSentinel || v.w == kSentinel;
+}
+__device__ __forceinline__ int64_t global_timer_ns() {
+  uint64_t t;
+  asm volatile("mov.u64 %0, %%globaltimer;\n" : "=l"(t));
+  return static_cast<int64_t>(t);
+}
+// Rows base + warp + 8 h (h < kRows) of the projected q_a, kChunks 16 B chunks per lane (rows past ``rows``: zero).
+template <bool kPoll, int kRows, int kChunks>
+__device__ __forceinline__ void load_qa_rows(uint4 (&xa)[kRows][kChunks], const __nv_bfloat16* projected,
+                                             int64_t pitch, int rows, int base, int warp, int lane,
+                                             int64_t deadline_ns) {
+#pragma unroll
+  for (int h = 0; h < kRows; ++h) {
+    const int r = base + warp + h * 8;
+    const uint4* src = reinterpret_cast<const uint4*>(projected + static_cast<int64_t>(r) * pitch);
+#pragma unroll
+    for (int i = 0; i < kChunks; ++i) {
+      if constexpr (kPoll)
+        xa[h][i] = r < rows ? ld_volatile_v4(src + i * 32 + lane) : make_uint4(0, 0, 0, 0);
+      else
+        xa[h][i] = r < rows ? src[i * 32 + lane] : make_uint4(0, 0, 0, 0);
+    }
+  }
+  if constexpr (kPoll) {
+    static_assert(kRows * kChunks <= 32, "pending mask");
+    int64_t start = 0;
+    while (true) {
+      uint32_t pending = 0;
+#pragma unroll
+      for (int h = 0; h < kRows; ++h)
+#pragma unroll
+        for (int i = 0; i < kChunks; ++i)
+          pending |= static_cast<uint32_t>(latent_pending(xa[h][i])) << (h * kChunks + i);
+      if (!pending) break;
+      if (start == 0) {
+        start = global_timer_ns();
+      } else if (deadline_ns > 0 && global_timer_ns() - start > deadline_ns) {
+        printf("k31 index front: TP latent chunks never arrived (block %d thread %d)\n", blockIdx.x, threadIdx.x);
+        __trap();
+      }
+#pragma unroll
+      for (int h = 0; h < kRows; ++h) {
+        const uint4* src =
+            reinterpret_cast<const uint4*>(projected + static_cast<int64_t>(base + warp + h * 8) * pitch);
+#pragma unroll
+        for (int i = 0; i < kChunks; ++i)
+          if (pending >> (h * kChunks + i) & 1) xa[h][i] = ld_volatile_v4(src + i * 32 + lane);
+      }
+    }
+  }
+}
+
 struct Params {
   const __nv_bfloat16* projected;  // [rows, pitch]: q_a [0, 1536), key [key_col, +128), gate [gate_col, +32)
   const __nv_bfloat16* w_qa;       // [1536] q_a RMSNorm weight
@@ -121,6 +188,7 @@ struct Params {
   int64_t pitch, key_col, gate_col, page_stride;
   int rows;
   float eps, key_eps;
+  int64_t deadline_ns;  // kPoll: a latent wait longer than this faults
 };
 
 struct Smem {
@@ -177,6 +245,7 @@ __device__ __forceinline__ void store_index_key(const Params& p, int row, int la
   if (lane == 0) *reinterpret_cast<float*>(page + kScaleOffset + offset * 4) = scale;
 }
 
+template <bool kPoll>  // kPoll: q_a from the TP-sharded latent box (load_qa_rows)
 __global__ void __launch_bounds__(kThreads, 2) index_front_kernel(const __grid_constant__ Params p) {
   extern __shared__ __align__(16) uint8_t smem_raw[];
   Smem& s = *reinterpret_cast<Smem*>(smem_raw);
@@ -214,13 +283,7 @@ __global__ void __launch_bounds__(kThreads, 2) index_front_kernel(const __grid_c
     const int base = t * kTile;
     // Warp w normalizes the tile's rows w and w + 8 (rows past p.rows are zero).
     uint4 xa[2][kQaChunks];
-#pragma unroll
-    for (int h = 0; h < 2; ++h) {
-      const int r = base + warp + h * 8;
-      const uint4* src = reinterpret_cast<const uint4*>(p.projected + static_cast<int64_t>(r) * p.pitch);
-#pragma unroll
-      for (int i = 0; i < kQaChunks; ++i) xa[h][i] = r < p.rows ? src[i * 32 + lane] : make_uint4(0, 0, 0, 0);
-    }
+    load_qa_rows<kPoll>(xa, p.projected, p.pitch, p.rows, base, warp, lane, p.deadline_ns);
     if (t == 0) {
       cp_async_wait_all();
       __syncthreads();  // w_qa and wq_b staged
@@ -322,7 +385,7 @@ struct Binding {
                   const tvm::ffi::TensorView wq_b, const tvm::ffi::TensorView q8, const tvm::ffi::TensorView w,
                   const double eps, const int64_t key_col, const int64_t gate_col, const tvm::ffi::TensorView key_w,
                   const tvm::ffi::TensorView key_b, const double key_eps, const tvm::ffi::TensorView cache,
-                  const tvm::ffi::TensorView slots) {
+                  const tvm::ffi::TensorView slots, const int64_t poll, const int64_t deadline_ns) {
     using namespace sglang::host;
     const int64_t rows = projected.size(0);
     RuntimeCheck(rows >= 1 && rows <= kMaxRows, "index front serves 1-64 rows");
@@ -353,12 +416,16 @@ struct Binding {
              page_stride,
              static_cast<int>(rows),
              static_cast<float>(eps),
-             static_cast<float>(key_eps)};
+             static_cast<float>(key_eps),
+             deadline_ns};
     const size_t bytes = sizeof(Smem);
-    CHECK_CUDA(
-        cudaFuncSetAttribute(index_front_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(bytes)));
-    LaunchKernel(kHeads * kSplit, kThreads, projected.device(), bytes)
-        .config({.use_pdl = true, .cluster_dim = dim3(kSplit, 1, 1)})(index_front_kernel, p);
+    auto go = [&](auto kernel) {
+      CHECK_CUDA(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(bytes)));
+      LaunchKernel(kHeads * kSplit, kThreads, projected.device(), bytes)
+          .config({.use_pdl = true, .cluster_dim = dim3(kSplit, 1, 1)})(kernel, p);
+    };
+    if (poll) go(index_front_kernel<true>);
+    else go(index_front_kernel<false>);
   }
 };
 

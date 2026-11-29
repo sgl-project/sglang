@@ -18,6 +18,14 @@ loads sit on the critical path of each phase. Here:
   (``st.async``, two alternating barriers): a CTA waits for exactly the bytes it needs
   instead of a cluster barrier.
 
+v15 (SOL tier B L5): one exchange fewer per slot (the pool statistics carry each CTA's draw
+candidate, so the sampled draw needs no second exchange; the cluster re-evaluates the 16
+candidates with the per-candidate q / noise expressions); the cluster reductions after it
+run lane-parallel in every warp; the softmax max is max(score) / T; the cross query runs as
+one pass over its two column groups; the context keys / values / RoPE tables are staged
+with coalesced copies (whole 128 B lines per instruction); the pool rows are prefetched into
+L2 before the producer gathers them. Outputs are bitwise those of v14's kernel.
+
 Lane maps and numerics: every projection column keeps R4-F's lanes, chunk order, FMA
 chains and butterfly, so the token stream, the history keys / values, the context
 attention (CTAs 0-7: head c // 2, window half c % 2, as R4-F), the corrector
@@ -62,6 +70,7 @@ from .corrector_cluster import NEG, TINY, _globaltimer, bf, silu, smem_f32x4
 def fence_proxy_async_global():
     """Order this thread's generic-proxy global stores before later async-proxy (TMA) reads."""
     return "fence.proxy.async.global;", "~{memory}", ()
+
 
 CL = 16  # CTAs per request (one non-portable cluster)
 WARPS = 8  # consumer warps (the rollout); warp 8 streams the weights
@@ -131,9 +140,7 @@ class ClusterRolloutKernel16:
                 2 * 4 * width * 2,  # gate|up (BF16)
                 2 * width * 4,  # down
             ]
-        xb += [emb * 4, CL * 32]  # correction; pool statistics
-        if sampled:
-            xb += [CL * 16]  # draw
+        xb += [emb * 4, CL * 48]  # correction; pool statistics and the draw's candidates
         self.XB = xb
         self.NX = len(xb)
         self.PER = pool // CL
@@ -232,20 +239,16 @@ class ClusterRolloutKernel16:
         return a0, a1
 
     @cute.jit
-    def issue(self, g, ring_addr, full, qkv, wo, cq, co, gu, dn, st, prow, r, c, lane):
-        """Warp 0: TMA of page ``g`` of this CTA's weight stream into ring page g % 8."""
+    def page_src(self, rem, slot, qkv, wo, cq, co, gu, dn, st, c):
+        """Global address of weight page ``rem`` (< L * PPL + 1: the layers' pages, then the
+        output head's state columns) of ``slot``, and its ring offset (a gate|up up page lands
+        UP_SHIFT bytes in)."""
         W, L = self.W, self.L
-        rp = g % NPAGE
-        dst = ring_addr + rp * PSTRIDE
-        bar = full + rp
-        slot = g // self.PPS
-        rem = g % self.PPS
-        if lane == 0:
-            cute.arch.mbarrier_arrive_and_expect_tx(bar, PAGE)
+        src = Int64(0)
+        shift = Int32(0)
         if rem < L * PPL:
             j = rem // PPL
             p = rem % PPL
-            src = Int64(0)
             if p < P_WO:
                 if p == 0:
                     src = at(qkv, j, slot, 16 * c, 0).toint()
@@ -263,19 +266,60 @@ class ClusterRolloutKernel16:
                 rowg = 64 * c + 32 * hf + 16 * (part % 2) + (4 * W) * (part // 2)
                 src = at(gu, j, rowg, 0).toint()
                 if part >= 2:
-                    dst = dst + UP_SHIFT
+                    shift = Int32(UP_SHIFT)
             else:
                 src = at(dn, j, 16 * c + 4 * (p - P_DN), 0).toint()
-            if lane == 0:
-                copy_g2s(dst, src, PAGE, bar)
         else:
-            p = rem - L * PPL
-            if p == 0:
-                if lane == 0:
-                    copy_g2s(dst, at(st, 16 * c, 0).toint(), PAGE, bar)
+            src = at(st, 16 * c, 0).toint()
+        return src, shift
+
+    @cute.jit
+    def sdot2x2(self, ring, base_a, base_b, sub, src, K: cutlass.Constexpr[int], LPC: cutlass.Constexpr[int]):
+        """``sdot2`` of two weight columns (at ``base_a`` / ``base_b``) in one pass: the activation
+        chunks are loaded once for the four chains; each chain is ``sdot2``'s."""
+        CH = K // (8 * LPC)
+        wa = [load_bf16x8(at(ring, base_a + sub * 8 + m * 8 * LPC), shared=True) for m in range(CH)]
+        wb = [load_bf16x8(at(ring, base_b + sub * 8 + m * 8 * LPC), shared=True) for m in range(CH)]
+        a0 = Float32(0.0)
+        a1 = Float32(0.0)
+        b0 = Float32(0.0)
+        b1 = Float32(0.0)
+        for m in cutlass.range_constexpr(CH):
+            k = sub * 8 + m * 8 * LPC
+            x8 = load_bf16x8(at(src, 0, k), shared=True)
+            y8 = load_bf16x8(at(src, 1, k), shared=True)
+            for i in cutlass.range_constexpr(8):
+                a0 = a0 + wa[m][i] * x8[i]
+            for i in cutlass.range_constexpr(8):
+                a1 = a1 + wa[m][i] * y8[i]
+            for i in cutlass.range_constexpr(8):
+                b0 = b0 + wb[m][i] * x8[i]
+            for i in cutlass.range_constexpr(8):
+                b1 = b1 + wb[m][i] * y8[i]
+        for sh in cutlass.range_constexpr(LPC.bit_length() - 1):
+            a0 = a0 + cute.arch.shuffle_sync_bfly(a0, 1 << sh)
+            a1 = a1 + cute.arch.shuffle_sync_bfly(a1, 1 << sh)
+            b0 = b0 + cute.arch.shuffle_sync_bfly(b0, 1 << sh)
+            b1 = b1 + cute.arch.shuffle_sync_bfly(b1, 1 << sh)
+        return a0, a1, b0, b1
+
+    @cute.jit
+    def issue(self, g, ring_addr, full, qkv, wo, cq, co, gu, dn, st, prow, r, c, lane):
+        """Warp 8: TMA of page ``g`` of this CTA's stream into ring page g % 8 (16 output-major
+        weight rows, or 16 of this CTA's gathered pool rows)."""
+        L = self.L
+        rp = g % NPAGE
+        dst = ring_addr + rp * PSTRIDE
+        bar = full + rp
+        slot = g // self.PPS
+        rem = g % self.PPS
+        if lane == 0:
+            cute.arch.mbarrier_arrive_and_expect_tx(bar, PAGE)
+            if rem <= L * PPL:
+                src, shift = self.page_src(rem, slot, qkv, wo, cq, co, gu, dn, st, c)
+                copy_g2s(dst + shift, src, PAGE, bar)
             else:
-                if lane == 0:
-                    copy_g2s(dst, at(prow, r, self.PER * c + 16 * (p - 1), 0).toint(), PAGE, bar)
+                copy_g2s(dst, at(prow, r, self.PER * c + 16 * (rem - L * PPL - 1), 0).toint(), PAGE, bar)
 
     @cute.jit
     def rotate_keys(self, krot, warp, lane):
@@ -338,8 +382,9 @@ class ClusterRolloutKernel16:
         kval = alloc(smem, cutlass.Uint8, (128,))  # this half's window validity (TMA at entry)
         corr = alloc(smem, Float32, (1, E))
         sc = alloc(smem, Float32, (PER,))
-        stats = alloc(smem, Float32, (CL, 8))
-        draw = alloc(smem, Float32, (CL, 4))
+        # per CTA: greedy best (value, index, softmax max, sum), its token; the draw's candidate
+        # (score, index, noise, token)
+        stats = alloc(smem, Float32, (CL, 12))
         red = alloc(smem, Float32, (32,))
         tok = alloc(smem, Int64, (1,))
         hqs = alloc(smem, BFloat16, (S, W))
@@ -399,9 +444,11 @@ class ClusterRolloutKernel16:
             for g in cutlass.range(cutlass.min(NPAGE, total), unroll=1):
                 self.issue(g, ring_addr, full, qkv, wo, cq, co, gu, dn, st, prow, r, c, lane)
             wait(inp, 0, scope="cta")
-            # this CTA's 128 candidates' pool rows, gathered once a round into prow[r, 128 c:]
-            # (contiguous pages); an odd row is stored rotated by 64 B (4 granules), so the two
-            # rows a quarter-warp reads together sit in different banks
+            # this CTA's 128 candidates' pool rows: all into L2 first, then gathered once a round
+            # into prow[r, 128 c:] (contiguous pages) from L2; an odd row is stored rotated by 64 B
+            # (4 granules), so the two rows a quarter-warp reads together sit in different banks
+            for t in cutlass.range_constexpr(PER // 32):
+                prefetch_bytes(at(candw, ids[t * 32 + lane], 0), E * 2)
             for b in cutlass.range(PER // 16, unroll=1):
                 words = [load_vector(at(candw, ids[b * 16 + i], lane * 8)) for i in range(16)]
                 for i in cutlass.range_constexpr(16):
@@ -428,12 +475,15 @@ class ClusterRolloutKernel16:
             #      copied raw (cp.async) beside slot 0's first phases: values into vsm, keys and
             #      cos / sin into the rotated-key buffer, rotated there before the first context
             #      attention (rotate_keys). Warp w: layer w // 4, rows 32 (w % 4)..+31.
+            #      A warp's copy covers 4 rows x 128 B (lane: row lane // 8 of the four, 16 B chunk
+            #      lane % 8), so each instruction moves whole 128 B lines.
             if is_ctx:
                 jj = warp // 4
-                rowl = (warp % 4) * 32 + lane
-                w = half * 128 + rowl
+                m = lane % 8
                 kraw = shared_address(krot.iterator)
-                for m in cutlass.range_constexpr(HD // 8):
+                for rr in cutlass.range_constexpr(8):
+                    rowl = (warp % 4) * 32 + rr * 4 + lane // 8
+                    w = half * 128 + rowl
                     copy_g2s(kraw + ((jj * 128 + rowl) * HD + m * 8) * 2, at(ctx, r, w, jj, hh * HD + m * 8))
                     copy_g2s(shared_address(at(vsm, jj, rowl, m * 4)), at(ctx, r, w, jj, W + hh * HD + m * 8))
                     if jj == 0:
@@ -518,12 +568,16 @@ class ClusterRolloutKernel16:
                     if is_ctx:
                         for i in cutlass.range_constexpr(4):
                             self.pwait(full, gl + P_CQ + i)
-                        for gq in cutlass.range_constexpr(2):
-                            lc = gq * 32 + warp * 4 + col
-                            y0, y1 = self.sdot2(ring, ((gl + P_CQ + lc // 16) % NPAGE) * PSTRIDE_E + (lc % 16) * W, sub, xn, W, 8)
-                            if sub == 0:
-                                q[0, (2 * hh + gq) * 32 + warp * 4 + col] = bf(y0)
-                                q[1, (2 * hh + gq) * 32 + warp * 4 + col] = bf(y1)
+                        # this head's 64 columns: lane group (warp, col) columns lc and lc + 32
+                        lc = warp * 4 + col
+                        y0, y1, z0, z1 = self.sdot2x2(
+                            ring, ((gl + P_CQ + lc // 16) % NPAGE) * PSTRIDE_E + (lc % 16) * W,
+                            ((gl + P_CQ + 2 + lc // 16) % NPAGE) * PSTRIDE_E + (lc % 16) * W, sub, xn, W, 8)
+                        if sub == 0:
+                            q[0, 2 * hh * 32 + lc] = bf(y0)
+                            q[1, 2 * hh * 32 + lc] = bf(y1)
+                            q[0, (2 * hh + 1) * 32 + lc] = bf(z0)
+                            q[1, (2 * hh + 1) * 32 + lc] = bf(z1)
                         csync()
                     for i in cutlass.range_constexpr(4):
                         self.release(empty, gl + P_CQ + i, lane)
@@ -643,7 +697,6 @@ class ClusterRolloutKernel16:
                         first = 64 * c + 32 * hf + warp * 4
                         spread16_bf(at(hm, 0, first), silu(gg0) * o0, lane, ebar)
                         spread16_bf(at(hm, 1, first), silu(gg1) * o1, lane, ebar)
-                        csync()
                     self.mark(times, c, r, tid, 1 + slot * NM + j * 18 + 12)
                     self.xwait_j(xb, slot, kx + 4)
                     self.mark(times, c, r, tid, 1 + slot * NM + j * 18 + 13)
@@ -696,11 +749,13 @@ class ClusterRolloutKernel16:
                 for i in cutlass.range_constexpr(HEAD_PAGES - 1):
                     self.release(empty, gh + 1 + i, lane)
                 csync()
-                if cutlass.const_expr(self.sampled):
-                    self.expect(xb, slot, kh + 2, tid)
                 self.mark(times, c, r, tid, 1 + slot * NM + 36 + 3)
-                # per-CTA statistics (warp 0): greedy best (value, then lowest index) and its token;
-                # the sampled softmax's max and sum of exp(scores / T - max)
+                # per-CTA statistics (warp 0), in one exchange: the greedy best (value, then lowest
+                # index) and its token; the sampled softmax's max and sum of exp(scores / T - max);
+                # the draw's candidate, the argmax of q / noise (lowest index on a tie) on this CTA's
+                # scale exp(scores / T - max). The cluster re-evaluates the 16 candidates on the
+                # global scale with the per-candidate expressions (q as written to q_out), so the
+                # draw is the 2048-way argmax without a second exchange.
                 if warp == 0:
                     bv = Float32(NEG)
                     bi = Int32(0)
@@ -717,104 +772,106 @@ class ClusterRolloutKernel16:
                             bi = oi
                     mx = Float32(NEG)
                     zz = Float32(0.0)
+                    dsc = Float32(NEG)
+                    dnz = Float32(1.0)
+                    dix = Int32(0)
                     if cutlass.const_expr(self.sampled):
                         tinv = temps[r]
+                        # max(s / T) = max(s) / T exactly (division by T > 0 is monotone)
+                        mx = bv / tinv
+                        dk = Float32(-1.0)
                         for i in cutlass.range_constexpr(PER // 32):
-                            mx = cute.arch.fmax(mx, sc[i * 32 + lane] / tinv)
-                        for sh in cutlass.range_constexpr(5):
-                            mx = cute.arch.fmax(mx, cute.arch.shuffle_sync_bfly(mx, 1 << sh))
-                        for i in cutlass.range_constexpr(PER // 32):
-                            zz = zz + cute.math.exp(sc[i * 32 + lane] / tinv - mx)
+                            ex = cute.math.exp(sc[i * 32 + lane] / tinv - mx)
+                            zz = zz + ex
+                            # the local key only picks this CTA's candidate: an approximate reciprocal
+                            kk = ex * cute.arch.rcp_approx(cute.arch.fmax(noises[slot, i * 32 + lane], Float32(TINY)))
+                            if kk > dk:
+                                dk = kk
+                                dix = Int32(i * 32 + lane)
                         zz = warp_sum(zz)
+                        for sh in cutlass.range_constexpr(5):
+                            ov = cute.arch.shuffle_sync_bfly(dk, 1 << sh)
+                            oi = cute.arch.shuffle_sync_bfly(dix, 1 << sh)
+                            if (ov > dk) | ((ov == dk) & (oi < dix)):
+                                dk = ov
+                                dix = oi
+                        dsc = sc[dix]
+                        dnz = cute.arch.fmax(noises[slot, dix], Float32(TINY))
                     btok = Float32(ids[bi].to(Int32))
+                    dtok = Float32(ids[dix].to(Int32))
                     ebar = xb + (slot * self.NX + kh + 1) % 2
                     if lane < CL:
                         push_float(at(stats, c, 0), (bv, Float32(c * PER + bi), mx, zz), ebar, lane)
                         push_float(at(stats, c, 4), (btok, Float32(0.0), Float32(0.0), Float32(0.0)), ebar, lane)
+                        push_float(at(stats, c, 8), (dsc, Float32(c * PER + dix), dnz, dtok), ebar, lane)
+                self.mark(times, c, r, tid, 1 + slot * NM + 43)
                 self.xwait(xb, slot, kh + 1)
                 self.mark(times, c, r, tid, 1 + slot * NM + 36 + 4)
-                # the cluster's greedy best (lowest index on a tie) and softmax normalizer
-                gbv = stats[0, 0]
-                gbi = stats[0, 1]
-                gtk = stats[0, 4]
-                for p in cutlass.range_constexpr(1, CL):
-                    if (stats[p, 0] > gbv) | ((stats[p, 0] == gbv) & (stats[p, 1] < gbi)):
-                        gbv = stats[p, 0]
-                        gbi = stats[p, 1]
-                        gtk = stats[p, 4]
+                # the cluster's greedy best (lowest index on a tie), softmax normalizer and draw, in
+                # every warp: lane p (and p + 16) holds CTA p's entries, butterflies over 16 lanes
+                pl = lane % CL
+                gbv = stats[pl, 0]
+                gbi = stats[pl, 1]
+                gtk = stats[pl, 4]
+                for sh in cutlass.range_constexpr(4):
+                    ov = cute.arch.shuffle_sync_bfly(gbv, 1 << sh)
+                    oi = cute.arch.shuffle_sync_bfly(gbi, 1 << sh)
+                    ot = cute.arch.shuffle_sync_bfly(gtk, 1 << sh)
+                    if (ov > gbv) | ((ov == gbv) & (oi < gbi)):
+                        gbv = ov
+                        gbi = oi
+                        gtk = ot
                 choice_tok = gtk
+                gm = Float32(0.0)
+                gz = Float32(1.0)
                 if cutlass.const_expr(self.sampled):
-                    gm = stats[0, 2]
-                    for p in cutlass.range_constexpr(1, CL):
-                        gm = cute.arch.fmax(gm, stats[p, 2])
+                    gm = stats[pl, 2]
+                    for sh in cutlass.range_constexpr(4):
+                        gm = cute.arch.fmax(gm, cute.arch.shuffle_sync_bfly(gm, 1 << sh))
+                    # the normalizer sums the 16 CTAs' terms in CTA order (lane p its exp)
+                    ez = cute.math.exp(stats[pl, 2] - gm)
+                    ezs = [cute.arch.shuffle_sync(ez, p) for p in range(CL)]
                     gz = Float32(0.0)
                     for p in cutlass.range_constexpr(CL):
-                        gz = gz + stats[p, 3] * cute.math.exp(stats[p, 2] - gm)
-                    is_greedy = greedy[r] != 0
+                        gz = gz + stats[p, 3] * ezs[p]
                     tinv = temps[r]
-                    choice = Int32(gbi)
-                    dv = Float32(-1.0)
-                    di = Int32(0)
-                    if tid < PER:
-                        pidx = c * PER + tid
-                        qq = cute.math.exp(sc[tid] / tinv - gm) / gz
-                        if is_greedy:
-                            qv = Float32(0.0)
-                            if pidx == choice:
-                                qv = Float32(1.0)
-                            qout[r, slot, pidx] = qv
-                        else:
-                            qout[r, slot, pidx] = qq
-                        nz = cute.arch.fmax(noises[slot, tid], Float32(TINY))
-                        dv = qq / nz
-                        di = Int32(pidx)
-                    for sh in cutlass.range_constexpr(5):
-                        ov = cute.arch.shuffle_sync_bfly(dv, 1 << sh)
-                        oi = cute.arch.shuffle_sync_bfly(di, 1 << sh)
-                        if (ov > dv) | ((ov == dv) & (oi < di)):
-                            dv = ov
-                            di = oi
-                    if lane == 0:
-                        red[2 * warp] = dv
-                        red[2 * warp + 1] = Float32(di)
-                    csync()
-                    if warp == 0:
-                        bestv = Float32(-1.0)
-                        besti = Float32(0.0)
-                        if lane < WARPS:
-                            bestv = red[2 * lane]
-                            besti = red[2 * lane + 1]
-                        for sh in cutlass.range_constexpr(5):
-                            wv_ = cute.arch.shuffle_sync_bfly(bestv, 1 << sh)
-                            wi_ = cute.arch.shuffle_sync_bfly(besti, 1 << sh)
-                            if (wv_ > bestv) | ((wv_ == bestv) & (wi_ < besti)):
-                                bestv = wv_
-                                besti = wi_
-                        dtok = Float32(ids[Int32(besti) - c * PER].to(Int32))
-                        if lane < CL:
-                            push_float(at(draw, c, 0), (bestv, besti, dtok, Float32(0.0)),
-                                       xb + (slot * self.NX + kh + 2) % 2, lane)
-                    self.xwait(xb, slot, kh + 2)
-                    self.mark(times, c, r, tid, 1 + slot * NM + 36 + 5)
-                    dv2 = draw[0, 0]
-                    dvi = draw[0, 1]
-                    dtk = draw[0, 2]
-                    for p in cutlass.range_constexpr(1, CL):
-                        if (draw[p, 0] > dv2) | ((draw[p, 0] == dv2) & (draw[p, 1] < dvi)):
-                            dv2 = draw[p, 0]
-                            dvi = draw[p, 1]
-                            dtk = draw[p, 2]
+                    self.mark(times, c, r, tid, 1 + slot * NM + 44)
+                    # the draw: q / noise of the 16 candidates, as the per-candidate expressions
+                    dv2 = cute.math.exp(stats[pl, 8] / tinv - gm) / gz / stats[pl, 10]
+                    dvi = stats[pl, 9]
+                    dtk = stats[pl, 11]
+                    for sh in cutlass.range_constexpr(4):
+                        ov = cute.arch.shuffle_sync_bfly(dv2, 1 << sh)
+                        oi = cute.arch.shuffle_sync_bfly(dvi, 1 << sh)
+                        ot = cute.arch.shuffle_sync_bfly(dtk, 1 << sh)
+                        if (ov > dv2) | ((ov == dv2) & (oi < dvi)):
+                            dv2 = ov
+                            dvi = oi
+                            dtk = ot
                     if greedy[r] == 0:
                         choice_tok = dtk
                 self.mark(times, c, r, tid, 1 + slot * NM + 36 + 6)
                 ntok = Int64(Int32(choice_tok))
                 if (c == 0) & (tid == 0):
                     out[r * S + slot] = ntok
-                # the next slot's streams (this CTA's own copy)
+                # the next slot's streams (this CTA's own copy); this slot's q
+                row = Float32(0.0)
                 if slot + 1 < S:
                     row = tokens[ntok, tid].to(Float32)
+                if cutlass.const_expr(self.sampled):
+                    if tid < PER:
+                        pidx = c * PER + tid
+                        if greedy[r] != 0:
+                            qv = Float32(0.0)
+                            if pidx == Int32(gbi):
+                                qv = Float32(1.0)
+                            qout[r, slot, pidx] = qv
+                        else:
+                            qout[r, slot, pidx] = cute.math.exp(sc[tid] / temps[r] - gm) / gz
+                if slot + 1 < S:
                     x[0, tid] = row
                     x[1, tid] = bf(row + hqs[slot + 1, tid].to(Float32))
+                self.mark(times, c, r, tid, 1 + slot * NM + 45)
                 # (the next slot's first norm opens with a CTA barrier)
         cute.arch.sync_threads()
         cute.arch.cluster_arrive()

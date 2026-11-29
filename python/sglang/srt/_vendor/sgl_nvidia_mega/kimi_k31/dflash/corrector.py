@@ -48,6 +48,26 @@ from .head import CorrectorPoolHead
 HEAD_ENV = "SGLANG_NVIDIA_MEGAKERNEL_DRAFT_HEAD"
 HEAD_MODE = os.environ.get(HEAD_ENV, "splitk")
 
+
+def _staging_key(bs: int, sampling_info):
+    """The sampling state stage_sampling_params copies, by tensor identity and in-place version; None where
+    it is not that (no sampling info, or its temperatures / top-k are not tensors)."""
+    if sampling_info is None:
+        return None
+    temps = getattr(sampling_info, "temperatures", None)
+    top_ks = getattr(sampling_info, "top_ks", None)
+    if not isinstance(temps, torch.Tensor) or not isinstance(top_ks, torch.Tensor):
+        return None
+    return (
+        int(bs),
+        id(temps),
+        temps._version,
+        temps.data_ptr(),
+        id(top_ks),
+        top_ks._version,
+        top_ks.data_ptr(),
+    )
+
 # The SGLang names this module reads, by file under the sglang package; test/unit/test_contract.py pins them.
 # (tp_group is SGLang's GroupCoordinator: world_size, rank_in_group, device_group, cpu_group.)
 SGLANG_READS = {
@@ -195,11 +215,27 @@ class MegakernelCorrectorDraftSampler:
         )
         # The batch size the head hook staged in the capture in progress (None: none).
         self._staged_bs: Optional[int] = None
+        # What stage_sampling_params last staged (_staging_key), and its tensors.
+        self._staged_key = None
+        self._staged_refs = None
 
     # ---- SGLang's sampler interface
 
     def stage_sampling_params(self, *, bs: int, sampling_info) -> None:
+        """SGLang's staging (the temperatures and greedy mask into the graph's static rows), skipped when the
+        rows already hold this batch's values: the same batch size and the same temperature / top-k tensors,
+        unmodified since (their in-place version counters), as the last call staged. The staged tensors stay
+        referenced, so a new tensor cannot take their identity."""
+        key = _staging_key(bs, sampling_info)
+        if key is not None and key == self._staged_key:
+            return
         self._stock.stage_sampling_params(bs=bs, sampling_info=sampling_info)
+        self._staged_key = key
+        self._staged_refs = (
+            None
+            if key is None
+            else (sampling_info.temperatures, sampling_info.top_ks)
+        )
 
     def eager_sampling(self, *, bs: int, sampling_info):
         return self._stock.eager_sampling(bs=bs, sampling_info=sampling_info)

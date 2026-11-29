@@ -5,7 +5,7 @@ Static weights load before the PDL wait; current-token data is consumed after it
 
 import cutlass
 import cutlass.cute as cute
-from cutlass import BFloat16, Float32, Int64
+from cutlass import BFloat16, Float32, Int32, Int64, Uint32
 
 from ..common.primitives import (
     alloc,
@@ -21,6 +21,7 @@ from ..common.primitives import (
     launch,
     ldmatrix,
     load_bf16x8,
+    load_vector,
     load_volatile,
     load_words,
     mma_into,
@@ -35,6 +36,8 @@ from ..common.primitives import (
     unpack_bf16,
     view,
     wait,
+    wait_deadline_check,
+    wait_deadline_start,
     warp_sum,
     zeros,
 )
@@ -44,6 +47,7 @@ KP = 1536 + 32  # padded Q_B / x row (elements): 3136 B, conflict-free 16 B frag
 # its 16-request tiles beat FP32 FMAs from B4 at 12 heads and from B6 at 6 heads.
 TILED_FROM = {12: 4, 6: 6}
 Q_SENT = 0xFFFFFFFF  # q mailbox sentinel: four FP8 0xFF bytes, never written
+LATENT_SENT = 0x80000000  # TP-sharded latent box sentinel: the BF16 pair (+0, -0), never pushed
 
 
 class MlaQuery:
@@ -56,7 +60,12 @@ class MlaQuery:
     mailbox, its multicast address and the rank): each CTA also multicasts the query
     bytes it wrote into head block ``rank`` of every rank's Lamport q mailbox
     (mla.dcp.DcpBox), then polls its share of the gathered mailbox until no word is
-    the sentinel, so the next kernel reads the gathered query."""
+    the sentinel, so the next kernel reads the gathered query.
+
+    ``poll`` (wide batches): the projected [qkv-a] columns are the TP-sharded latent box's (sm103/k3/gemm/
+    latent_push.py), multicast by every rank's projection epilogue: the q-LoRA rows are staged by the same cp.async
+    copies and copied again while a staged chunk is the box's sentinel; the KV / rope chunk is read with volatile
+    loads re-polled until no word is the sentinel (fail-stop after ``deadline_ns``)."""
 
     def __init__(
         self,
@@ -65,10 +74,15 @@ class MlaQuery:
         *,
         q_b_cp_async: bool = False,
         dcp: int = 0,
+        poll: bool = False,
+        deadline_ns: int = 0,
     ):
         tiled = TILED_FROM[heads]
         self.heads, self.batch, self.wide = heads, batch, batch >= tiled
         self.dcp = dcp
+        if poll and not self.wide:
+            raise ValueError(f"MLA query: the polled latent needs the tiled kernel (B >= {tiled})")
+        self.poll, self.deadline_ns = poll, deadline_ns
         self.cluster = 16 if heads == 6 and not self.wide else 8
         self.rows, self.latent = 192 // self.cluster, 512 // self.cluster
         self.groups, self.p_per_group = 256 // self.latent, self.latent // 2
@@ -278,6 +292,65 @@ class MlaQuery:
         self.finish(args, tid, part, head, tok0)
 
     @cute.jit
+    def poll_words(self, pointer):
+        """The 16 B at ``pointer`` of the latent box once no word is its sentinel."""
+        started = wait_deadline_start(self.deadline_ns)
+        polls = Int32(0)
+        words = load_vector(pointer, cache="volatile")
+        while not published(words):
+            polls = wait_deadline_check(started, polls, self.deadline_ns)
+            words = load_vector(pointer, cache="volatile")
+        return words
+
+    @cute.jit
+    def latent_bf16x8(self, pointer):
+        """load_bf16x8 of a projected [qkv-a] chunk; polled under ``poll``."""
+        values = None
+        if cutlass.const_expr(self.poll):
+            values = []
+            for word in self.poll_words(pointer):
+                values += list(unpack_bf16(word))
+        else:
+            values = load_bf16x8(pointer, mutable=True)
+        return values
+
+    @cute.jit
+    def settle_latent(self, qkv, xq, tok0, tid):
+        """``poll``, after the tiled kernel's cp.async staging of the q-LoRA rows has landed: this thread reads its own
+        staged 16 B chunks back from SMEM and copies again (cp.async, L2) every live chunk that is still the latent
+        box's sentinel, until none is (one round trip per retry; fail-stop after ``deadline_ns``). The common case,
+        the latent already published when the copy ran, costs only the SMEM readback."""
+        T = self.tokens
+        steps: cutlass.Constexpr = -(-T * 192 // 256)
+        started = wait_deadline_start(self.deadline_ns)
+        polls = Int32(0)
+        stale = self.restage(qkv, xq, tok0, tid, steps)
+        while stale:
+            cute.arch.cp_async_commit_group()
+            cute.arch.cp_async_wait_group(0)
+            polls = wait_deadline_check(started, polls, self.deadline_ns)
+            stale = self.restage(qkv, xq, tok0, tid, steps)
+
+    @cute.jit
+    def restage(self, qkv, xq, tok0, tid, steps: cutlass.Constexpr):
+        """Whether any of this thread's live staged chunks is the sentinel; each such chunk is copied again."""
+        stale = Int32(0)
+        for i in cutlass.range_constexpr(steps):
+            c = tid + i * 256
+            t, j = c // 192, c % 192
+            row = min(tok0 + t, self.batch - 1)
+            dst = xq.iterator + t * KP + j * 8
+            words = smem_words(dst)
+            pending = Int32(0)
+            for word in words:
+                pending = pending | Int32(word == Uint32(LATENT_SENT))
+            pending = pending & Int32(self.live(tok0 + t))
+            if pending != 0:
+                copy_g2s(dst, at(qkv, row, j * 8))
+            stale = stale | pending
+        return stale != 0
+
+    @cute.jit
     def insert(self, args, ss, tok0, j, valid, tid):
         """RMSNorm the current latent KV row of request tok0 + j and write it, with
         k_pe, to its FP8 cache slot."""
@@ -296,7 +369,7 @@ class MlaQuery:
             xx = cute.make_rmem_tensor(8, Float32)
             total = Float32(0)
             if tid < 64:
-                values = load_bf16x8(at(qkv, tok0 + j, 1536 + tid * 8), mutable=True)
+                values = self.latent_bf16x8(at(qkv, tok0 + j, 1536 + tid * 8))
                 for i in cutlass.range_constexpr(8):
                     xx[i] = values[i]
                     total = fma(values[i], values[i], total)
@@ -315,7 +388,7 @@ class MlaQuery:
                     cache[page, offset, tid * 8 + i] = fp8_bits(normed * ksi)
             elif tid < 72:
                 c = tid - 64
-                values = load_bf16x8(at(qkv, tok0 + j, 2048 + c * 8), mutable=True)
+                values = self.latent_bf16x8(at(qkv, tok0 + j, 2048 + c * 8))
                 for i in cutlass.range_constexpr(8):
                     cache[page, offset, 512 + c * 8 + i] = fp8_bits(values[i] * ksi)
 
@@ -381,6 +454,8 @@ class MlaQuery:
         j = head * self.cluster + part
         self.insert(args, ss, tok0, j, (j < T) & self.live(tok0 + j), tid)
         cute.arch.cp_async_wait_group(0)
+        if cutlass.const_expr(self.poll):
+            self.settle_latent(qkv, xq, tok0, tid)
         cute.arch.sync_threads()
         # Packed FP32 pairs: the same IEEE ops in the same order as the scalar form.
         gamma = []

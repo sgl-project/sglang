@@ -225,10 +225,11 @@ class MailboxMlaQuery(MlaQuery):
     """MlaQuery (``heads`` per rank) whose CTAs multicast their query bytes into head
     block ``rank`` of every rank's q mailbox rows of ``q_heads`` heads (args end with this
     parity's local mailbox, its multicast address and the rank, as MlaQuery's dcp form).
-    No in-kernel poll: QueryWait polls with a few CTAs (vLLM's fork mode)."""
+    No in-kernel poll: QueryWait polls with a few CTAs (vLLM's fork mode). ``poll``: the projected [qkv-a] columns
+    are the TP-sharded latent box's (MlaQuery ``poll``)."""
 
-    def __init__(self, heads, batch, *, dcp, q_heads):
-        super().__init__(heads, batch, dcp=dcp)
+    def __init__(self, heads, batch, *, dcp, q_heads, poll=False, deadline_ns=0):
+        super().__init__(heads, batch, dcp=dcp, poll=poll, deadline_ns=deadline_ns)
         self.q_heads = q_heads
 
     @cute.jit
@@ -267,11 +268,12 @@ class MailboxMlaQuery(MlaQuery):
 
 
 @cache
-def compile_query(rows, heads, dcp, q_heads, pitch, specs, device):
+def compile_query(rows, heads, dcp, q_heads, pitch, specs, device, poll=False, deadline_ns=0):
     """The publishing MlaQuery of ``rows`` (args as MlaQuery: projected [rows, 2112] at row
     ``pitch``; ``specs``: the (shape, stride, dtype) of the norms, Q_B, W_UK, the scales and
     the FP8 KV pages; the query scratch [rows, heads, 576]; then the q mailbox parity
-    [CAP, q_heads, 576], its multicast address and the rank)."""
+    [CAP, q_heads, 576], its multicast address and the rank). ``poll``: the projected rows
+    are the TP-sharded latent box's (polled until published, fail-stop after ``deadline_ns``)."""
     qnorm, kvnorm, qb, uk, qinv, kinv, kv = (
         fake(shape, stride, dtype, 4 if dtype == torch.float32 else 16)
         for shape, stride, dtype in specs
@@ -296,7 +298,9 @@ def compile_query(rows, heads, dcp, q_heads, pitch, specs, device):
     args += (mailbox, cutlass.Int64(0), cutlass.Int32(0))
     with torch.accelerator.device_index(device):
         kernel = cute.compile(
-            MailboxMlaQuery(heads, rows, dcp=dcp, q_heads=q_heads),
+            MailboxMlaQuery(
+                heads, rows, dcp=dcp, q_heads=q_heads, poll=poll, deadline_ns=deadline_ns
+            ),
             *args,
             make_fake_stream(),
         )
@@ -737,9 +741,10 @@ class MailboxDcp:
     """One sparse verify layer's DCP exchange over the model's DcpQueryBox at this
     layer's ``parity``: the publishing query (+ QueryWait), the CP core on the mailbox, and
     DcpSparseValue. Kernels compile per (rows, q) in ``prepare`` (shared by the layers:
-    keyed by layouts), before any capture."""
+    keyed by layouts), before any capture. ``latent_widths``: the widths whose projected
+    [qkv-a] columns are the TP-sharded latent box's (the publishing query polls them)."""
 
-    def __init__(self, box, parity, base, deadline_ns=0):
+    def __init__(self, box, parity, base, deadline_ns=0, latent_widths=frozenset()):
         # rows -> the pushing TcsDecode (sm103/dsa/tcs_decode), where it serves that width
         self.tcs = {}
         if base.heads != box.heads:
@@ -747,6 +752,7 @@ class MailboxDcp:
                 f"DCP q mailbox: layer has {base.heads} heads, box {box.heads}"
             )
         self.box, self.parity, self.deadline_ns = box, parity, deadline_ns
+        self.latent_widths = frozenset(latent_widths)
         self.kernels = {}
         self.mailbox = to_cute(box.q[parity])
         self.publish = (self.mailbox, box.mc(parity), cutlass.Int32(box.rank))
@@ -796,6 +802,8 @@ class MailboxDcp:
                 base.pitches[rows],
                 specs,
                 device,
+                rows in self.latent_widths,
+                self.deadline_ns if rows in self.latent_widths else 0,
             ),
             compile_wait(rows, gathered, box.q_heads, device, self.deadline_ns),
             compile_value(

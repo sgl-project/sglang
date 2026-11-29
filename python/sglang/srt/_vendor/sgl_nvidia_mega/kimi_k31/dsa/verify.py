@@ -401,8 +401,13 @@ class PreparedSparseVerifyMla:
         exchange=None,
         mailbox=None,
         front=None,
+        poll=False,
+        deadline_ns=0,
     ):
         self.base = base
+        # ``poll``: the projected [qkv-a] columns are the TP-sharded latent box's (dsa/latent.py); the front polls them
+        if poll and front is None:
+            raise ValueError("sparse verify: the polled latent needs the folded index front")
         # ``front`` (index-K weights, key column, gate column): the projection is folded (it carries wk and
         # weights_proj), and one FusedIndexFront kernel (sm103/dsa/index_front.py, 1-64 rows) stores the index keys
         # and computes the index query from the projected row; no index-K writer, gate GEMM or stock chain runs.
@@ -424,7 +429,14 @@ class PreparedSparseVerifyMla:
                 else FusedIndexFront
             )
             self.index_projection = kind(
-                weights, key, rows, key_col=key_col, gate_col=gate_col, scratch=scratch
+                weights,
+                key,
+                rows,
+                key_col=key_col,
+                gate_col=gate_col,
+                scratch=scratch,
+                poll=poll,
+                deadline_ns=deadline_ns,
             )
         elif self.fused_index:
             from ..sm103.dsa.index_q import FusedIndexQuery
@@ -869,6 +881,8 @@ class MultiSparseVerifyMla:
         mailbox=None,
         front=None,
         front_widths=(),
+        latent_widths=frozenset(),
+        deadline_ns=0,
     ):
         self.base = base
         split = split or {}
@@ -885,6 +899,8 @@ class MultiSparseVerifyMla:
                 exchange=exchange,
                 mailbox=mailbox,
                 front=front if rows in front_widths else None,
+                poll=rows in latent_widths,
+                deadline_ns=deadline_ns,
             )
             for rows in widths
         }
@@ -944,6 +960,12 @@ class BuiltSparseVerify(BuiltK31Verify):
         self.exchange = self._build_exchange(weights, deadline_s)
         # DCP: the q / partial mailboxes, shared by the layers (a collective)
         self.dcp_box = self._build_dcp_box(weights)
+        # DCP: the TP-sharded MLA latent's box and the widths it serves (a collective; dsa/latent.py)
+        self.latent_box, self.latent_widths = self._build_latent_box(weights)
+        from sglang.srt._vendor.sgl_nvidia_mega.kimi_k31.k3.spec import _deadline_ns
+
+        deadline_ns = _deadline_ns(deadline_s)
+        parity_of = {}
         mla_index = 0
         for record in weights.layers:
             if record.attention_kind != 0:
@@ -970,7 +992,9 @@ class BuiltSparseVerify(BuiltK31Verify):
                     mla_index % 2,
                     attention.core,
                     _deadline_ns(deadline_s),
+                    latent_widths=self.latent_widths,
                 )
+            parity_of[record.layer_id] = mla_index % 3  # the latent box's parity (dsa/latent.py PARITIES)
             mla_index += 1
             front = None
             if self.folded_index is not None:
@@ -993,12 +1017,65 @@ class BuiltSparseVerify(BuiltK31Verify):
                 mailbox,
                 front,
                 self.front_widths,
+                self.latent_widths,
+                deadline_ns,
             )
             attention.core = core
             self.sparse_cores[record.layer_id] = core
             self.indexers[record.layer_id] = MultiSparseVerifyIndexKey(
                 self.indexers[record.layer_id], core
             )
+        if self.latent_box is not None:
+            from .latent import install
+
+            group = get_parallel().dcp_group
+            install(
+                self.resources,
+                self.latent_box,
+                parity_of,
+                self.latent_widths,
+                group.world_size,
+                group.rank_in_group,
+                deadline_ns,
+            )
+
+    def _build_latent_box(self, weights):
+        """(LatentBox, widths) of the TP-sharded MLA latent (dsa/latent.py), or (None, empty): no DCP mailbox or
+        folded front, or a reason (logged) it cannot serve, decided the same way on every rank."""
+        records = [r for r in weights.layers if r.attention_kind == 0]
+        if dcp_layout()[0] <= 1 or not records or not self.front_widths:
+            return None, frozenset()
+        from .latent import LATENT_MAX_ROWS, create_latent_box, folded_projection, latent_reasons
+
+        parallel = get_parallel()
+        group = parallel.dcp_group
+        folded = folded_projection(self.resources.attention[records[0].layer_id].projection)
+        pitch = int(folded.weight.shape[0])
+        tactics = dict(folded.policies)
+        widths = frozenset(
+            w for w in self.front_widths if w <= LATENT_MAX_ROWS and tactics.get(w, (0,))[0] == 64
+        )
+        reasons = latent_reasons(
+            group.world_size,
+            self.dcp_box,
+            self.folded_index is not None,
+            widths,
+            tactics,
+            pitch,
+            len(records),
+        )
+        if group.world_size != int(parallel.tp_size):
+            reasons.append(f"DCP{group.world_size} is not TP{parallel.tp_size}")
+        box = create_latent_box(
+            group,
+            folded.weight.device,
+            group.rank_in_group,
+            widths,
+            max(widths, default=1),
+            pitch,
+            reasons,
+        )
+        return box, (widths if box is not None else frozenset())
 
     def _build_exchange(self, weights, deadline_s):
         """The DCP top-k exchange (dsa.exchange), or None: no DCP, or a reason (logged) the kernels or the
