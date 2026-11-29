@@ -74,6 +74,7 @@ def _rmsnorm_tanh_residual_kernel(
     block_dim: tl.constexpr,
     HAS_PEER: tl.constexpr,
     WITH_SCALE: tl.constexpr,
+    ROUND_SCALE_SQUARE: tl.constexpr,
 ):
     # With HAS_PEER, x is the sum of two TP ranks' partials, rounded as their
     # all-reduce leaves it. With WITH_SCALE, also _rmsnorm_scale_kernel on the
@@ -101,8 +102,10 @@ def _rmsnorm_tanh_residual_kernel(
 
     if WITH_SCALE:
         y = tl.where(mask, y, 0.0)
-        # round each BF16 square before the reduction, as in the standalone norm
-        square = tl.fma(y, y, tl.full((block_dim,), 0, tl.bfloat16)).to(tl.bfloat16)
+        if ROUND_SCALE_SQUARE:
+            square = tl.fma(y, y, tl.full((block_dim,), 0, tl.bfloat16)).to(tl.bfloat16)
+        else:
+            square = (y * y).to(tl.bfloat16)
         mean_square = (tl.sum(square, axis=0) / dim).to(tl.bfloat16)
         rstd = tl.rsqrt((mean_square + eps).to(tl.bfloat16).to(tl.float32)).to(
             tl.bfloat16
@@ -204,7 +207,7 @@ def rmsnorm_tanh_residual(
 
     ``x`` may be a two-rank row-parallel layer's ``PartialSum``, which the
     kernel adds as it reads. With ``scale``, also returns ``rmsnorm_scale`` of
-    the result under ``scale_weight``, from the same kernel.
+    the result under ``scale_weight``.
     """
     x, peer = split_partials(x)
     return _rmsnorm_tanh_residual(
@@ -264,10 +267,18 @@ def _rmsnorm_tanh_residual(
         if scale_row_stride is None:
             return None
 
+    # on SM100 the standalone square/reduction contracts differently across widths.
+    # keep the fused scale at Z-Image's validated width and use the original kernel elsewhere
+    sm100_scale = (
+        with_scale
+        and torch.version.cuda is not None
+        and torch.cuda.get_device_capability(x.device) == (10, 0)
+    )
+    fuse_scale = with_scale and (not sm100_scale or dim == 3840)
     out = torch.empty_like(x, memory_format=torch.contiguous_format)
     scaled = (
         torch.empty_like(x, memory_format=torch.contiguous_format)
-        if with_scale
+        if fuse_scale
         else out
     )
     with torch.get_device_module().device(x.device):
@@ -290,9 +301,12 @@ def _rmsnorm_tanh_residual(
             eps,
             block_dim=triton.next_power_of_2(dim),
             HAS_PEER=peer is not None,
-            WITH_SCALE=with_scale,
+            WITH_SCALE=fuse_scale,
+            ROUND_SCALE_SQUARE=sm100_scale and fuse_scale,
             num_warps=8,
         )
+    if with_scale and not fuse_scale:
+        scaled = rmsnorm_scale(out, scale_weight, scale, eps)
     return (out, scaled) if with_scale else out
 
 
