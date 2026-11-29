@@ -1752,11 +1752,9 @@ def engram_gate(
     """x [T, hc_mult, dim]; kv [T, (hc_mult + 1) * dim] holds one key per hc copy
     followed by the shared value. Adds the gated value to every copy, except in rows
     whose ``input_ids`` entry is ``image_token_id``, which keep ``x``."""
-    # ``kv`` is the wkv projection of the same tokens, so a shape mismatch is a
-    # caller bug that ``fused_engram_gate`` asserts on, not a reason to fall back.
+    use_fused_gate = False
     if (
         gate_basis is None
-        and _cuda_kernels(x)
         and x.ndim == 3
         and x.dtype == kv.dtype
         and x.dtype in (torch.bfloat16, torch.float32)
@@ -1764,6 +1762,28 @@ def engram_gate(
         and k_weight.dtype in (torch.bfloat16, torch.float32)
         and all(t.is_contiguous() for t in (x, kv, q_weight, k_weight))
     ):
+        use_fused_gate = _cuda_kernels(x)
+        if (
+            x.device.type == "npu"
+            and x.dtype == torch.bfloat16
+            # Small batches see little benefit from the fused launch.
+            and x.shape[0] >= 256
+            and x.shape[1:] in ((4, 4096), (4, 5120))
+            and (
+                input_ids is None
+                or (
+                    input_ids.is_contiguous()
+                    and input_ids.device == x.device
+                    and input_ids.shape == (x.shape[0],)
+                    and input_ids.dtype in (torch.int32, torch.int64)
+                    and image_token_id is not None
+                )
+            )
+        ):
+            from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+
+            use_fused_gate = is_npu_arch35()
+    if use_fused_gate:
         return fused_engram_gate(
             x, kv, q_weight, k_weight, eps, clamp_value, input_ids, image_token_id
         )

@@ -23,6 +23,7 @@ def _engram_gate_kernel(
     CLAMP: tl.constexpr,
     B: tl.constexpr,
     HAS_IDS: tl.constexpr,
+    ASCEND_950: tl.constexpr,
 ):
     row = tl.program_id(0)
     token = row // HC
@@ -38,7 +39,13 @@ def _engram_gate_kernel(
         tl.sum(key * key, 0) / D + EPS
     )
     dot = tl.sum((x * weight) * key, 0) * rstd * (D**-0.5)
-    gate = tl.sigmoid(libdevice.copysign(tl.sqrt(tl.maximum(tl.abs(dot), CLAMP)), dot))
+    magnitude = tl.sqrt(tl.maximum(tl.abs(dot), CLAMP))
+    if ASCEND_950:
+        # The Ascend 950 PyTorch path treats -0 like +0.
+        signed_root = tl.where(dot < 0, -magnitude, magnitude)
+    else:
+        signed_root = libdevice.copysign(magnitude, dot)
+    gate = tl.sigmoid(signed_root)
     value = tl.load(KV + token * (HC + 1) * D + HC * D + col, mask, 0).to(tl.float32)
     out = x + gate * value
     if HAS_IDS:
@@ -59,20 +66,24 @@ def fused_engram_gate(
     """Rows whose ``input_ids`` entry is ``image_token_id`` keep ``x`` unchanged."""
     assert x.ndim == 3 and kv.ndim == 2
     t, hc, d = x.shape
+    ascend_950 = x.device.type == "npu"
+    assert ascend_950 or x.is_cuda
     assert kv.shape == (t, (hc + 1) * d)
     assert q_weight.shape == k_weight.shape == (hc, d)
     assert input_ids is None or (
-        input_ids.shape == (t,) and input_ids.is_cuda and image_token_id is not None
+        input_ids.shape == (t,)
+        and input_ids.device == x.device
+        and image_token_id is not None
     )
     assert all(
-        a.is_cuda and a.is_contiguous() and a.device == x.device
-        for a in (x, kv, q_weight, k_weight)
+        a.is_contiguous() and a.device == x.device for a in (x, kv, q_weight, k_weight)
     )
     assert all(
         a.dtype in (torch.bfloat16, torch.float32) for a in (x, kv, q_weight, k_weight)
     )
     out = torch.empty_like(x)
     if t:
+        launch_options = {"compile_mode": "simd"} if ascend_950 else {}
         _engram_gate_kernel[(t * hc,)](
             x,
             kv,
@@ -87,7 +98,9 @@ def fused_engram_gate(
             clamp_value,
             triton.next_power_of_2(d),
             input_ids is not None,
+            ascend_950,
             num_warps=4,
             enable_fp_fusion=False,
+            **launch_options,
         )
     return out
