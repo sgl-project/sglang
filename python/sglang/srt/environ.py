@@ -2040,11 +2040,6 @@ class Envs:
     # Guards CUDA graph executable dedup via cudaGraphExecUpdate.
     SGLANG_ENABLE_CUDA_GRAPH_DEDUP = EnvBool(False)
     SGLANG_MEMORY_SAVER_CUDA_GRAPH = EnvBool(False)
-    # Graph-input fill fast paths: skip the padding reset of an unpadded replay and copy
-    # one dense integer dtype pair with a single foreach launch.
-    SGLANG_OPT_CUDA_GRAPH_FILL_FAST_PATH = EnvBool(
-        SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get
-    )
     # Reuse wholly-free graph-pool segments for step-local eager allocations.
     SGLANG_ENABLE_GRAPH_POOL_BORROW = EnvBool(False)
     # Mint capture's measured footprint as one span so the graph pool is carved
@@ -2815,26 +2810,29 @@ _DEPRECATED_ENVS: Dict[str, _DeprecatedEnv] = {
         note="MXFP4 deferred calls above 32 rows always pass the finalized shape now; "
         "unset it."
     ),
-}
-_DEPRECATED_ENVS |= {
-    name: _DeprecatedEnv(note="DSpark always runs this path now; unset it.")
-    for name in (
-        "SGLANG_OPT_DSV41_DSPARK_PREPARE_INPUTS_ONCE",
-        "SGLANG_OPT_DSV41_DSPARK_MID_FOLD",
-        "SGLANG_OPT_DSV41_DSPARK_POST_FOLD",
-        "SGLANG_OPT_DSV41_DSPARK_SKIP_PREFILLED_INPUTS",
-        "SGLANG_DSPARK_FUSED_ACCEPT_TAIL",
-        "SGLANG_DSPARK_ACCEPT_TAIL_MIN_BS",
-        "SGLANG_DSPARK_ACCEPT_TAIL_MAX_BS",
-        "SGLANG_DSPARK_DEFER_CONTEXT_KV",
-        "SGLANG_OPT_DSV41_DSPARK_ONE_LAUNCH_COMMIT_STAGE",
-        "SGLANG_OPT_DSV41_POST_FORWARD_CUDA_GRAPH",
-        "SGLANG_OPT_DSV41_DSPARK_DRAFT_PREP_FORK",
-        "SGLANG_OPT_DSV41_TARGET_VERIFY_METADATA_GLUE",
-        "SGLANG_OPT_DSV41_TARGET_METADATA_EARLY",
-        "SGLANG_OPT_SKIP_GLUED_REPLAY_VIEW",
-        "SGLANG_OPT_DSV41_DSPARK_SIM_DRAW_AHEAD",
-    )
+    "SGLANG_OPT_CUDA_GRAPH_FILL_FAST_PATH": _DeprecatedEnv(
+        note="The CUDA graph fill fast paths always run now; unset it."
+    ),
+    **{
+        name: _DeprecatedEnv(note="DSpark always runs this path now; unset it.")
+        for name in (
+            "SGLANG_OPT_DSV41_DSPARK_PREPARE_INPUTS_ONCE",
+            "SGLANG_OPT_DSV41_DSPARK_MID_FOLD",
+            "SGLANG_OPT_DSV41_DSPARK_POST_FOLD",
+            "SGLANG_OPT_DSV41_DSPARK_SKIP_PREFILLED_INPUTS",
+            "SGLANG_DSPARK_FUSED_ACCEPT_TAIL",
+            "SGLANG_DSPARK_ACCEPT_TAIL_MIN_BS",
+            "SGLANG_DSPARK_ACCEPT_TAIL_MAX_BS",
+            "SGLANG_DSPARK_DEFER_CONTEXT_KV",
+            "SGLANG_OPT_DSV41_DSPARK_ONE_LAUNCH_COMMIT_STAGE",
+            "SGLANG_OPT_DSV41_POST_FORWARD_CUDA_GRAPH",
+            "SGLANG_OPT_DSV41_DSPARK_DRAFT_PREP_FORK",
+            "SGLANG_OPT_DSV41_TARGET_VERIFY_METADATA_GLUE",
+            "SGLANG_OPT_DSV41_TARGET_METADATA_EARLY",
+            "SGLANG_OPT_SKIP_GLUED_REPLAY_VIEW",
+            "SGLANG_OPT_DSV41_DSPARK_SIM_DRAW_AHEAD",
+        )
+    },
 }
 
 
