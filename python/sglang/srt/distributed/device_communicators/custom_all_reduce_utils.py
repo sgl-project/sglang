@@ -246,6 +246,9 @@ def can_actually_p2p(
 #  of visible devices in the vllm engine.
 _gpu_p2p_access_cache: Optional[Dict[str, bool]] = None
 
+# Generous upper bound for probing every GPU pair; a healthy run takes seconds.
+_P2P_CHECK_TIMEOUT_S = 300
+
 
 def gpu_p2p_access_check(src: int, tgt: int) -> bool:
     """Check if GPU src can access GPU tgt."""
@@ -304,9 +307,21 @@ def gpu_p2p_access_check(src: int, tgt: int) -> bool:
         # because the subprocess might produce logging output
         with tempfile.NamedTemporaryFile() as output_file:
             input_bytes = pickle.dumps((batch_src, batch_tgt, output_file.name))
-            returned = subprocess.run(
-                [sys.executable, __file__], input=input_bytes, capture_output=True
-            )
+            try:
+                returned = subprocess.run(
+                    [sys.executable, __file__],
+                    input=input_bytes,
+                    capture_output=True,
+                    timeout=_P2P_CHECK_TIMEOUT_S,
+                )
+            except subprocess.TimeoutExpired as e:
+                # A peer copy stuck in the driver would otherwise block
+                # server startup forever with no error.
+                raise RuntimeError(
+                    f"GPU P2P access check did not finish within "
+                    f"{_P2P_CHECK_TIMEOUT_S}s; a GPU may be in a bad state. "
+                    f"Set SGLANG_SKIP_P2P_CHECK=1 to skip this check."
+                ) from e
             # check if the subprocess is successful
             try:
                 returned.check_returncode()
