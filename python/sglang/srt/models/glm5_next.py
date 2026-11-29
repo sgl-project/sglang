@@ -13,6 +13,7 @@ from sglang.kernels.ops.attention.fla.fused_norm_gate import FusedRMSNormGated
 from sglang.kernels.ops.layernorm.mhc import hc_contract
 from sglang.kernels.ops.layernorm.mhc import hc_post as _hc_post_fn
 from sglang.kernels.ops.layernorm.mhc import hc_pre as _hc_pre_fn
+from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.batch_overlap.two_batch_overlap import (
     model_forward_stages,
 )
@@ -978,7 +979,12 @@ class Glm5NextDecoderLayer(nn.Module):
         # still launches separately, so this is two launches instead of three.
         assert self.config.mhc, "hc_ffn_post_pre is only valid when config.mhc=True"
         num_tokens, hidden_size = hidden_states.shape
-        if num_tokens > _MHC_FUSED_BOUNDARY_MAX_TOKENS:
+        # The fused boundary is used only up to a token count, so in batch-invariant
+        # mode a token's kernels would follow its batch size.
+        if (
+            num_tokens > _MHC_FUSED_BOUNDARY_MAX_TOKENS
+            or is_batch_invariant_mode_enabled()
+        ):
             return None
         hc_mult = self.config.hc_mult
         fused = apply_mhc_post_pre_boundary(
@@ -1158,8 +1164,6 @@ class Glm5NextDecoderLayer(nn.Module):
 
 
 class Glm5NextModel(nn.Module):
-    fall_back_to_pt_during_load = False
-
     def __init__(
         self,
         config: Glm5NextTextConfig,
@@ -2133,18 +2137,6 @@ class Glm5NextForConditionalGeneration(nn.Module):
                 layer.self_attn, Glm5NextLinearAttention
             ):
                 layer.self_attn._prepare_fused_decode()
-
-    def load_kv_cache_scales(self, quantization_param_path: str) -> None:
-        if self.model is None:
-            raise AttributeError(
-                "load_kv_cache_scales() is not available in encoder-only mode"
-            )
-        if callable(getattr(self.model, "load_kv_cache_scales", None)):
-            self.model.load_kv_cache_scales(quantization_param_path)
-        else:
-            logger.warning(
-                f"{self.model.__class__} does not support loading scaling factors."
-            )
 
     def get_embed_and_head(self):
         if self.model is None or self.lm_head is None:
