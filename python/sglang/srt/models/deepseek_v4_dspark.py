@@ -41,6 +41,7 @@ from sglang.srt.layers.vocab_parallel_embedding import (
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import get_token_to_kv_pool
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner import get_is_capture_mode
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models import deepseek_v4_boundary as hc_boundary
@@ -246,6 +247,46 @@ class DSparkAttention(MqaAttentionBase):
             return q_out
         return q
 
+    def _project_wo_a(
+        self,
+        attn_output: torch.Tensor,
+        output_dtype: torch.dtype,
+        forward_mode: ForwardMode,
+    ) -> torch.Tensor:
+        tokens, heads, head_dim = attn_output.shape
+        grouped = attn_output.view(
+            tokens, self.n_local_groups, heads * head_dim // self.n_local_groups
+        )
+        weight = self.wo_a.weight.view(self.n_local_groups, self.o_lora_rank, -1)
+        if not _is_npu:
+            return _apply_wo_a_bf16_matmul(
+                grouped,
+                weight,
+                is_decode=forward_mode.is_decode(),
+                is_target_verify=forward_mode.is_target_verify(),
+                fast_path=self.is_dsv41,
+            )
+        if (
+            self.is_dsv41
+            and is_npu_arch35()
+            and grouped.dtype == weight.dtype == output_dtype == torch.bfloat16
+            and grouped.is_contiguous()
+            and weight.is_contiguous()
+        ):
+            import torch_npu
+
+            # Treat groups as the BMM batch and restore token-major order for wo_b.
+            return torch_npu.npu_transpose_batchmatmul(
+                grouped,
+                weight,
+                perm_x1=(1, 0, 2),
+                perm_x2=(0, 2, 1),
+                perm_y=(1, 0, 2),
+            )
+        return torch.einsum("bgd,grd->bgr", grouped.float(), weight.float()).to(
+            output_dtype
+        )
+
     def forward(
         self,
         positions: torch.Tensor,
@@ -358,39 +399,7 @@ class DSparkAttention(MqaAttentionBase):
                 qk_nope_dim=o.shape[-1] - rd,
             )
 
-        o = o.view(
-            o.shape[0],
-            self.n_local_groups,
-            o.shape[1] * o.shape[2] // self.n_local_groups,
-        )
-        wo_a = self.wo_a.weight.view(self.n_local_groups, self.o_lora_rank, -1)
-        if not _is_npu:
-            o = _apply_wo_a_bf16_matmul(
-                o,
-                wo_a,
-                is_decode=forward_batch.forward_mode.is_decode(),
-                is_target_verify=forward_batch.forward_mode.is_target_verify(),
-                fast_path=self.is_dsv41,
-            )
-        elif (
-            self.is_dsv41
-            and is_npu_arch35()
-            and o.dtype == wo_a.dtype == q.dtype == torch.bfloat16
-            and o.is_contiguous()
-            and wo_a.is_contiguous()
-        ):
-            import torch_npu
-
-            # Write [tokens, groups, rank] directly for wo_b.
-            o = torch_npu.npu_transpose_batchmatmul(
-                o,
-                wo_a,
-                perm_x1=(1, 0, 2),
-                perm_x2=(0, 2, 1),
-                perm_y=(1, 0, 2),
-            )
-        else:
-            o = torch.einsum("bgd,grd->bgr", o.float(), wo_a.float()).to(q.dtype)
+        o = self._project_wo_a(o, q.dtype, forward_batch.forward_mode)
         value = o.reshape(o.shape[0], o.shape[1] * o.shape[2])
         out, _ = self.wo_b(value, skip_all_reduce=defer_all_reduce)
         return (
