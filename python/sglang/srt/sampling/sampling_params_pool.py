@@ -156,6 +156,10 @@ class SamplingParamsPool:
         self.penalty_status_pool.reset_history(reqs)
         self.write(reqs)
 
+    def release(self, req: Req) -> None:
+        """Free the penalty index `admit` gave an ended request."""
+        self.penalty_status_pool.free(req)
+
     def write(self, reqs: Sequence[Req]) -> None:
         """Fill each request's entry; runs after its penalty index is allocated."""
         slots = [r.kv.req_pool_idx for r in reqs]
