@@ -447,7 +447,8 @@ def gemv(x, w, out=None, tab=_GWR):
         return torch.mm(x, w.t(), out=out)
     if out is None:
         out = x.new_empty((x.shape[0], w.shape[0]))
-    if not prepare(x.device):
+    # Ready after prepare() (at load, or in use()); only a cold call reads the device.
+    if not _READY[0] and not prepare(x.device):
         raise RuntimeError("SM90 small-M GEMV is off; callers check use() first")
     f = out.dtype == torch.float32
     _K[
