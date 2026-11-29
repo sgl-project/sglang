@@ -13,6 +13,7 @@ from sglang.srt.models.dflash import (
 )
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.sampling.sampling_params import TOP_K_ALL
+from sglang.srt.sampling.sampling_pipeline import SamplingPipeline
 from sglang.srt.speculative.dflash_utils import parse_dflash_draft_config
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -755,16 +756,20 @@ def test_sparse_verify_is_eligible_only_where_the_support_matches(case, expected
         need_min_p_sampling=False,
         vocab_size=_SPARSE_WORLD * _SPARSE_SHARD,
     )
-    batch = SimpleNamespace(has_grammar=False, return_logprob=False)
+    batch = SimpleNamespace(
+        has_grammar=False, return_logprob=False, sampling_info=sampling_info
+    )
     for target, fields in (
         (batch, case.get("batch_fields", {})),
         (sampling_info, case.get("sampling_fields", {})),
     ):
         for name, value in fields.items():
             setattr(target, name, value)
+    verify = SamplingPipeline(sampler=None, watermark=None).plan_verify(
+        batch, watermark_full_mask=False
+    )
     eligible = _sparse_verify().eligible(
-        batch=batch,
-        sampling_info=sampling_info,
+        verify=verify,
         max_top_k=max(top_ks),
         shard_width=case.get("shard_width", _SPARSE_SHARD),
     )

@@ -21,9 +21,9 @@ from sglang.kernels.ops.speculative.dflash_sparse_verify import (
 from sglang.srt.environ import envs
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
-from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.runtime_context import get_parallel
-from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo, adjusts_logits
+from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
+from sglang.srt.sampling.sampling_pipeline import VerifyStep
 from sglang.srt.utils import is_cuda
 
 logger = logging.getLogger(__name__)
@@ -86,14 +86,16 @@ class DFlashSparseVerify:
     def eligible(
         self,
         *,
-        batch: ScheduleBatch,
-        sampling_info: SamplingBatchInfo,
+        verify: VerifyStep,
         max_top_k: int,
         shard_width: int,
     ) -> bool:
         """Whether the top-k support reproduces this sampled batch's dense verify."""
-        if batch.has_grammar or batch.return_logprob:
+        # The route's adjusts_logits covers grammar, penalties, logit bias, custom
+        # logit processors and the watermark.
+        if verify.batch.return_logprob or verify.route.adjusts_logits:
             return False
+        sampling_info = verify.batch.sampling_info
         # max_top_k <= 64 implies every row samples with a top-k (top_k -1 is TOP_K_ALL).
         return (
             max_top_k <= _SPARSE_VERIFY_MAX_TOP_K
@@ -101,7 +103,6 @@ class DFlashSparseVerify:
             and not sampling_info.need_min_p_sampling
             and shard_topk_width(max_top_k) <= shard_width
             and self._tp_size * shard_width == self._vocab_size
-            and not adjusts_logits(sampling_info, has_grammar=batch.has_grammar)
             # A sampling mask is captured from the full target distribution.
             and sampling_info.sampling_mask_batch_indices is None
         )
