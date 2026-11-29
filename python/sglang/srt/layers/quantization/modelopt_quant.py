@@ -2878,6 +2878,17 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
         layer._mega_moe_nvfp4 = True
         layer._mega_moe_weights_built = True
 
+    def _w3_rows_first(self, w13_interleaved: bool) -> bool:
+        """Whether w3's block-scale rows come first in w13 at weight prep: the
+        de-interleave's order, or where the loader put the w1 and w3 shards.
+
+        Read only where a fold runs: Muse Spark builds its FP4 experts without
+        create_moe_runner, so the method may have no runner config here.
+        """
+        if w13_interleaved:
+            return self.use_flashinfer_trtllm_weight_layout
+        return self.load_up_proj_weight_first
+
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         """Transform packed FP4 MoE weights and scales for the selected backend."""
         w13_interleaved = getattr(layer, "inference_moe_w13_interleaved", False)
@@ -2905,7 +2916,8 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
             # Marlin supports only a single shared w1/w3 weight scale, so collapse
             # the gate/up columns to the gate scale here. FlashInfer CUTLASS and
             # CuTe DSL fold the halves onto one scale below (_share_w13_scale);
-            # TRT-LLM splits them (see _compute_gemm1_alphas).
+            # TRT-LLM keeps both (see _compute_gemm1_alphas) and folds them only
+            # under a GEMM1 clamp.
             if layer.moe_runner_config.is_gated:
                 if layer.w13_weight_scale_2.dim() == 1:
                     # Some checkpoints store a shared scale for w1/w3.
@@ -2931,14 +2943,6 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
             prepare_moe_nvfp4_layer_for_marlin(layer)
             return
 
-        # Where w3's block-scale rows are: the de-interleave's order, or where
-        # the loader put the w1 and w3 shards. Muse Spark's Marlin path, which
-        # sets no method runner config, returns above.
-        w3_rows_first = (
-            self.use_flashinfer_trtllm_weight_layout
-            if w13_interleaved
-            else self.load_up_proj_weight_first
-        )
         if layer.moe_runner_config.is_gated and (
             self.enable_flashinfer_cutlass_moe or self.enable_flashinfer_cutedsl_moe
         ):
@@ -2946,7 +2950,10 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
             # Fold before the CuTe DSL interleave, while the halves are contiguous.
             scale_2 = layer.w13_weight_scale_2
             shared = _share_w13_scale(
-                layer, scale_2[:, 0], scale_2[:, 1], up_first=w3_rows_first
+                layer,
+                scale_2[:, 0],
+                scale_2[:, 1],
+                up_first=self._w3_rows_first(w13_interleaved),
             )
             scale_2.data.copy_(shared[:, None].expand_as(scale_2))
 
@@ -3046,7 +3053,7 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
                     layer,
                     layer.g1_alphas,
                     layer.g1_alphas_up,
-                    up_first=w3_rows_first,
+                    up_first=self._w3_rows_first(w13_interleaved),
                 )
                 copy_or_rebind_param(layer, "g1_alphas", shared_alphas)
                 copy_or_rebind_param(layer, "g1_alphas_up", shared_alphas)

@@ -495,8 +495,9 @@ class TestGemm1Alphas(CustomTestCase):
 
 
 class TestShareW13Scale(CustomTestCase):
-    """Runners that take one GEMM1 scale (or clamp) for w1 and w3 fold the two
-    halves onto the larger scale; each half must still dequantize as loaded."""
+    """FlashInfer CUTLASS and CuTe DSL, which take one GEMM1 scale for w1 and
+    w3, and TRT-LLM under a GEMM1 clamp fold the two halves onto the larger
+    scale; each half must still dequantize as loaded."""
 
     # Per expert: w1 > w3, w3 > w1, equal, both zero.
     W1_SCALE = (0.03, 0.01, 0.02, 0.0)
@@ -589,6 +590,26 @@ class TestShareW13Scale(CustomTestCase):
                         torch.testing.assert_close(
                             w3_blocks * up_scale[e], w3, rtol=2**-4, atol=0
                         )
+
+    def test_trtllm_weight_prep_needs_no_method_runner_config(self):
+        """Muse Spark's FP4 experts (rocm_muse_spark/fp4_moe.py) run this weight
+        prep on TRT-LLM without calling create_moe_runner; with no clamp there
+        is no fold, so nothing reads the method's runner config."""
+
+        class _Stop(Exception):
+            pass
+
+        with get_flags().moe.override(
+            runner_backend=MoeRunnerBackend.FLASHINFER_TRTLLM
+        ):
+            layer = _nvfp4_loader_layer(num_experts=len(self.W1_SCALE))
+            self._load(layer, interleaved=False)
+            del layer.quant_method.moe_runner_config
+            layer.dispatcher = SimpleNamespace(
+                set_quant_config=mock.Mock(side_effect=_Stop)
+            )
+            with self.assertRaises(_Stop):
+                layer.quant_method.process_weights_after_loading(layer)
 
     def test_marlin_weight_prep_needs_no_method_runner_config(self):
         """Muse Spark runs this weight prep on Marlin without ever calling
