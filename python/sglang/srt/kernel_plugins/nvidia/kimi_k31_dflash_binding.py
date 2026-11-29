@@ -119,6 +119,8 @@ BINDINGS: dict[str, WorkerMember] = {
     "corrector_context": WorkerMember(
         "corrector_context", (CorrectorContext, type(None))
     ),
+    # True on a PD decode server: each round starts the new requests' windows first
+    "corrector_cold_start": WorkerMember("_corrector_cold_start", bool),
     # set by init_attention_backends
     "need_mamba_verify_commit": WorkerMember("_need_mamba_verify_commit", bool),
     # the stock round's helpers
@@ -222,7 +224,9 @@ GUARDS: dict[str, Callable[[DFlashWorkerV2], Any]] = {
 
 
 class DFlashGuard:
-    """The setup values a runtime expects, checked against the running setup."""
+    """The setup values a runtime expects, checked against the running setup. An
+    expected value is either the one value it serves or a frozenset of the values it
+    serves (a runtime that serves a setting both ways says so)."""
 
     __slots__ = ("_expected",)
 
@@ -238,8 +242,14 @@ class DFlashGuard:
         return [
             f"{key} is {actual[key]!r}, expected {expected!r}"
             for key, expected in self._expected.items()
-            if actual[key] != expected
+            if not _serves(expected, actual[key])
         ]
+
+
+def _serves(expected: Any, actual: Any) -> bool:
+    if isinstance(expected, frozenset):
+        return actual in expected
+    return actual == expected
 
 
 def bind_dflash_runtime(

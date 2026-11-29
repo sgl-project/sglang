@@ -1349,6 +1349,12 @@ class DFlashWorkerV2(BaseSpecWorker):
             self._corrector_sampler = self._build_corrector_sampler(
                 max_bs=max(get_exec().graph.cuda_graph_config.decode.bs)
             )
+            # A runtime that binds the corrector's state picks its round's phases
+            # here; it has no corrector head of its own, so the rollout stays this one.
+            if self._runtime is not None:
+                sampler = self._runtime.draft_sampler(lm_head)
+                if sampler is not None:
+                    return sampler
             return self._corrector_sampler
         if not hasattr(lm_head, "weight"):
             return _eager("quantized lm_head has no dense weight")
