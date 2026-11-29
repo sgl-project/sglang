@@ -2,6 +2,11 @@
 
 Each group rank keeps 1/N of every sharded layer's weights; a layer's full weights are
 gathered into a rotating slot by copy-engine peer pulls before it runs.
+
+Under attention DP the groups are ranks holding the same attention-TP slice. On a pure-TP
+prefill (no attention DP) only the replicated shared experts are sharded, over groups of N
+consecutive TP ranks: every rank then runs them whole on its own sequence-parallel rows,
+with no all-gather or reduce-scatter, at ~1/N of their replicated weight memory.
 """
 
 from __future__ import annotations
@@ -16,6 +21,7 @@ from sglang.srt.distributed.utils import get_group_rank_size
 from sglang.srt.layers.communication.kda_dwdp.layout import (
     UnitLayout,
     shard_group_layout,
+    tp_replica_group_layout,
 )
 from sglang.srt.layers.communication.kda_dwdp.prefetch import SlotPrefetcher
 from sglang.srt.layers.communication.kda_dwdp.store import ShardStore
@@ -51,8 +57,12 @@ class DwdpWeights:
         group_size: int,
         device: torch.device,
         dummy_load: bool,
+        out_row_blocks: int = 0,
     ):
         self.name = name
+        # 0: cut the out-proj's columns N ways (its TP slice under attention DP);
+        # 1: cut its rows (a replicated out-proj), so every gather copy is contiguous.
+        self._out_row_blocks = out_row_blocks
         self.layers = list(layers)
         if not self.layers or self.layers != sorted(set(self.layers)):
             raise ValueError(f"DWDP {name}: layers must be non-empty and ascending")
@@ -73,7 +83,10 @@ class DwdpWeights:
         u = self._unit_index[layer_idx]
         in_w, out_w = in_proj.weight, out_proj.weight
         layout = UnitLayout(
-            [(tuple(in_w.shape), len(in_proj.output_sizes)), (tuple(out_w.shape), 0)],
+            [
+                (tuple(in_w.shape), len(in_proj.output_sizes)),
+                (tuple(out_w.shape), self._out_row_blocks),
+            ],
             self._group_size,
         )
         if self._store is None:
@@ -115,6 +128,17 @@ class DwdpWeights:
             store.load(
                 u, 1, loaded_weight[:, out_rank * out_cols : (out_rank + 1) * out_cols]
             )
+
+        if self._out_row_blocks:
+            if out_proj.tp_group is not None or out_w.shape[1] != out_cols:
+                raise ValueError(
+                    f"DWDP {self.name}: a row-split out-proj must be replicated "
+                    f"(layer {layer_idx})"
+                )
+
+            def load_out_proj(param, loaded_weight, *args, **kwargs):
+                # The whole replicated weight: the store keeps this rank's rows.
+                store.load(u, 1, loaded_weight)
 
         in_w.weight_loader = load_in_proj
         out_w.weight_loader = load_out_proj
@@ -172,6 +196,9 @@ class DwdpWeights:
     def wait_issued(self) -> None:
         self._prefetch.wait_issued()
 
+    def drop_issued(self) -> None:
+        self._prefetch.drop_issued()
+
 
 class KdaDwdp:
     """The DWDP weight families of one Kimi-K3 model, and its per-layer hooks."""
@@ -183,12 +210,31 @@ class KdaDwdp:
         kda_layers: Sequence[int],
         shared_expert_layers: Sequence[int],
         dummy_load: bool,
+        tp_only: bool = False,
+        wait_min_tokens: int = 0,
     ):
         par = get_parallel()
         tp_group = par.tp_group
-        group_members, my_group, group_rank = shard_group_layout(
-            list(tp_group.ranks), par.attn_tp_size, group_size, tp_group.rank_in_group
-        )
+        # Pure TP: only the replicated shared experts, over consecutive TP ranks.
+        self.tp_only = tp_only
+        if tp_only:
+            if kda_layers or not shared_expert_layers:
+                raise ValueError(
+                    "Pure-TP DWDP shards the replicated shared experts only"
+                )
+            group_members, my_group, group_rank = tp_replica_group_layout(
+                list(tp_group.ranks), group_size, tp_group.rank_in_group
+            )
+        else:
+            group_members, my_group, group_rank = shard_group_layout(
+                list(tp_group.ranks),
+                par.attn_tp_size,
+                group_size,
+                tp_group.rank_in_group,
+            )
+        # Pure TP only: below this many rows a layer's FFN does not wait for the
+        # next layer's gather; that layer's own start still waits for its slot.
+        self._wait_min_tokens = wait_min_tokens if tp_only else 0
         # Every rank creates every subgroup, in the same order (torch.distributed contract).
         groups = [dist.new_group(m, backend="gloo") for m in group_members]
         common = dict(
@@ -199,11 +245,16 @@ class KdaDwdp:
             dummy_load=dummy_load,
         )
         self.shared = (
-            DwdpWeights("shared experts", shared_expert_layers, **common)
+            DwdpWeights(
+                "shared experts",
+                shared_expert_layers,
+                out_row_blocks=1 if tp_only else 0,
+                **common,
+            )
             if shared_expert_layers
             else None
         )
-        self.kda = DwdpWeights("KDA", kda_layers, **common)
+        self.kda = DwdpWeights("KDA", kda_layers, **common) if kda_layers else None
         self._families: List[DwdpWeights] = [
             w for w in (self.shared, self.kda) if w is not None
         ]
@@ -219,11 +270,23 @@ class KdaDwdp:
     def needs_layer_hook(self, layer_idx: int) -> bool:
         return any(w.needs_layer_hook(layer_idx) for w in self._families)
 
+    def waits_for_issued(self, num_tokens: int) -> bool:
+        """Whether a layer of ``num_tokens`` rows holds its FFN until the gathers its
+        start issued land (``wait_issued``): always under attention DP; on pure TP
+        only from ``SGLANG_K3_DWDP_TP_WAIT_MIN_TOKENS`` rows, below which the gather
+        overlaps the MoE rather than stalling a short attention. Host-side and
+        static per captured graph, so a small graph gets no extra break for it."""
+        return num_tokens >= self._wait_min_tokens
+
     # Eager breaks, so a gather may stay in flight across captured prefill graph segments.
     @eager_on_graph
     def on_layer_start(self, layer_idx: int) -> None:
         for w in self._families:
             if w.needs_layer_hook(layer_idx):
+                if self.tp_only:
+                    # A gather the previous layer did not wait for is waited for by
+                    # its own layer's start (``SlotPrefetcher.wait``).
+                    w.drop_issued()
                 w.on_layer_start(layer_idx)
 
     # Keeps gather NVLink traffic off the MoE all-to-all.

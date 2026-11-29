@@ -2432,7 +2432,7 @@ class KimiK3DeltaAttention(nn.Module):
         self._kda_hip_fused_decode_ready = False
         if sp_moe:
             _route_sp_o_proj_output(self.o_proj)
-        self._kda_dwdp = kda_dwdp is not None
+        self._kda_dwdp = kda_dwdp is not None and kda_dwdp.kda is not None
         if self._kda_dwdp:
             if not self.use_full_rank_gate or self.head_group != "attn_tp":
                 raise ValueError(
@@ -3555,16 +3555,24 @@ class KimiK3DecoderLayer(nn.Module):
         zero_allocator: BumpAllocator,
         capture_gathered: Optional[AuxHiddenStateAccumulator] = None,
     ) -> torch.Tensor:
-        if self._kda_dwdp is not None:
+        # Pure-TP DWDP starts the next layer's gather after this layer's attention
+        # all-gather, so the copy-engine pull does not share NVLink with it.
+        dwdp_after_gather = self._kda_dwdp is not None and self._kda_dwdp.tp_only
+        if self._kda_dwdp is not None and not dwdp_after_gather:
             self._kda_dwdp.on_layer_start(self.layer_idx)
         hidden_states = self.attn_boundary.prepare(
             hidden_states, forward_batch, capture_gathered=capture_gathered
         )
+        if dwdp_after_gather:
+            self._kda_dwdp.on_layer_start(self.layer_idx)
         hidden_states = self._run_self_attn(
             hidden_states, positions, forward_batch, zero_allocator
         )
         hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
-        if self._kda_dwdp is not None:
+        # The batch's token count: positions are never sequence-sharded.
+        if self._kda_dwdp is not None and self._kda_dwdp.waits_for_issued(
+            positions.shape[0]
+        ):
             self._kda_dwdp.wait_issued()
         hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
         if isinstance(self.mlp, KimiK3MoE) and self.mlp._use_mega_moe:
@@ -3691,15 +3699,24 @@ class KimiK3LinearModel(nn.Module):
             shard_shared = (
                 _replicates_shared_experts() and (config.num_shared_experts or 0) > 0
             )
+            # Pure TP (no attention DP): the KDA projections are TP-sharded, not
+            # replicated; only the replicated shared experts are sharded.
+            tp_only = get_parallel().attn_dp_size <= 1
             self.kda_dwdp = KdaDwdp(
                 group_size=dwdp_size,
-                kda_layers=[l for l in config.linear_layer_ids if l < num_layers],
+                kda_layers=(
+                    []
+                    if tp_only
+                    else [l for l in config.linear_layer_ids if l < num_layers]
+                ),
                 shared_expert_layers=(
                     [l for l in range(num_layers) if _is_moe_layer(config, l)]
                     if shard_shared
                     else ()
                 ),
                 dummy_load=get_model().load_format == "dummy",
+                tp_only=tp_only,
+                wait_min_tokens=envs.SGLANG_K3_DWDP_TP_WAIT_MIN_TOKENS.get(),
             )
         self.layers, self.start_layer, self.end_layer = make_pp_layers(
             config.num_hidden_layers,
