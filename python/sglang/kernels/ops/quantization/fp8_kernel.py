@@ -1177,38 +1177,59 @@ Returns:
 Raises:
     AssertionError: If input is not 2D or if static scale's numel != 1
 """
+# Native PyTorch fallbacks for scaled_fp8_quant on ROCm when AITER is disabled.
+# ``output`` (and a per-token ``scale``) may be padded to more rows than
+# ``input`` via ``num_token_padding`` (apply_fp8_linear pads to 17 on ROCm), so
+# only the first M rows are written and the padded tail is zeroed. Copying the
+# M-row results into the padded buffers directly broadcasts for M == 1 but
+# fails for 1 < M < num_token_padding (#53652). Kept at module level so they are
+# testable without a GPU.
+
+
+def _native_dynamic_per_token_quant_fp8(output, input, scale):
+    """Native PyTorch fallback for dynamic per-token FP8 quantization when AITER is disabled."""
+    M = input.shape[0]
+    eps = 1e-12
+    # Compute per-token scale
+    absmax = input.abs().max(dim=1, keepdim=True).values
+    absmax = torch.clamp(absmax, min=eps)
+    scale_val = absmax / fp8_max
+    scale[:M].copy_(scale_val)
+    # Quantize
+    output_data = torch.clamp(input / scale_val, fp8_min, fp8_max).to(fp8_dtype)
+    output[:M].copy_(output_data)
+    if output.shape[0] > M:
+        scale[M:].zero_()
+        output[M:].zero_()
+
+
+def _native_dynamic_per_tensor_quant_fp8(output, input, scale):
+    """Native PyTorch fallback for dynamic per-tensor FP8 quantization when AITER is disabled."""
+    M = input.shape[0]
+    eps = 1e-12
+    absmax = input.abs().max()
+    absmax = torch.clamp(absmax, min=eps)
+    scale_val = absmax / fp8_max
+    # Use copy_ instead of fill_ with .item() to avoid CPU-GPU sync
+    scale.view(-1).copy_(scale_val.view(-1))
+    # Quantize
+    output_data = torch.clamp(input / scale_val, fp8_min, fp8_max).to(fp8_dtype)
+    output[:M].copy_(output_data)
+    if output.shape[0] > M:
+        output[M:].zero_()
+
+
+def _native_static_quant_fp8(output, input, scale):
+    """Native PyTorch fallback for static FP8 quantization when AITER is disabled."""
+    M = input.shape[0]
+    # Use tensor directly instead of .item() to avoid CPU-GPU sync
+    output_data = torch.clamp(input / scale, fp8_min, fp8_max).to(fp8_dtype)
+    output[:M].copy_(output_data)
+    if output.shape[0] > M:
+        output[M:].zero_()
+
+
 if _is_hip:
-
-    def _native_dynamic_per_token_quant_fp8(output, input, scale):
-        """Native PyTorch fallback for dynamic per-token FP8 quantization when AITER is disabled."""
-        M, N = input.shape
-        eps = 1e-12
-        # Compute per-token scale
-        absmax = input.abs().max(dim=1, keepdim=True).values
-        absmax = torch.clamp(absmax, min=eps)
-        scale_val = absmax / fp8_max
-        scale.copy_(scale_val)
-        # Quantize
-        output_data = torch.clamp(input / scale_val, fp8_min, fp8_max).to(fp8_dtype)
-        output.copy_(output_data)
-
-    def _native_dynamic_per_tensor_quant_fp8(output, input, scale):
-        """Native PyTorch fallback for dynamic per-tensor FP8 quantization when AITER is disabled."""
-        eps = 1e-12
-        absmax = input.abs().max()
-        absmax = torch.clamp(absmax, min=eps)
-        scale_val = absmax / fp8_max
-        # Use copy_ instead of fill_ with .item() to avoid CPU-GPU sync
-        scale.view(-1).copy_(scale_val.view(-1))
-        # Quantize
-        output_data = torch.clamp(input / scale_val, fp8_min, fp8_max).to(fp8_dtype)
-        output.copy_(output_data)
-
-    def _native_static_quant_fp8(output, input, scale):
-        """Native PyTorch fallback for static FP8 quantization when AITER is disabled."""
-        # Use tensor directly instead of .item() to avoid CPU-GPU sync
-        output_data = torch.clamp(input / scale, fp8_min, fp8_max).to(fp8_dtype)
-        output.copy_(output_data)
 
     def scaled_fp8_quant(
         input: torch.Tensor,
