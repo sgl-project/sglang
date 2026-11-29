@@ -9,6 +9,7 @@ import torch
 from sglang.srt.managers.schedule_batch import Req, ReqKvInfo
 from sglang.srt.mem_cache.allocator import TokenToKVPoolAllocator
 from sglang.srt.mem_cache.common import discard_kv_cache_backup
+from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.mem_cache.index_key_cache import IndexKeyCache
 from sglang.srt.mem_cache.kv.alloc.chain import ChainAllocator
 from sglang.srt.mem_cache.memory_pool import (
@@ -28,6 +29,7 @@ def make_pool(base, *, dsa=False):
     # Real MLA/DSA CPU-copy methods over small CPU tensors. No GPU allocation
     # or kernels; only device synchronization is patched by the test.
     pool = object.__new__(DSATokenToKVPool if dsa else MLATokenToKVPool)
+    pool.dtype = torch.float32
     pool.layer_num = 2
     pool.page_size = 1
     pool.cpu_offloading_chunk_size = 7
@@ -161,6 +163,18 @@ class TestEagleMtpCpuRetraction(unittest.TestCase):
             )
         self.assertEqual(allocator.cpu_retraction_draft_pools, ())
 
+    def test_registration_rejects_fp4_draft_pool(self):
+        """An FP4 draft's CPU copy drops its per-block scales, so a resumed draft
+        would dequantize its bytes against another request's scales."""
+        draft = make_pool(200)
+        draft.dtype = torch.float4_e2m1fn_x2
+        allocator = object.__new__(TokenToKVPoolAllocator)
+        allocator._kvcache = make_pool(100)
+        with patch("sglang.srt.utils.device.is_cuda", return_value=True):
+            with self.assertRaisesRegex(NotImplementedError, "FP4"):
+                allocator.register_cpu_retraction_draft_pools((draft,))
+        self.assertEqual(allocator.cpu_retraction_draft_pools, ())
+
     def test_chain_allocator_refuses_draft_pools(self):
         """The unified chain hands out virtual ids, so copying draft pools by them reads the wrong rows."""
         with self.assertRaises(NotImplementedError):
@@ -201,18 +215,66 @@ class TestEagleMtpCpuRetraction(unittest.TestCase):
 
 
 class TestEagleCpuRetractionRegistration(unittest.TestCase):
-    def test_registration_after_allocation_is_independent_of_hicache(self):
-        for algorithm, unified, count, registered in (
-            (SpeculativeAlgorithm.EAGLE, False, 1, True),
-            (SpeculativeAlgorithm.EAGLE, False, 3, True),
-            (SpeculativeAlgorithm.EAGLE3, False, 1, True),
+    def test_registers_only_where_decode_takes_cpu_copies(self):
+        """Registration validates every draft pool, so registering where no CPU copy
+        is ever taken (no PD decode, host_pool, rebootstrap) can fail startup."""
+        eagle = SpeculativeAlgorithm.EAGLE
+        for algorithm, mode, backend, rebootstrap, unified, count, registered in (
+            (eagle, "decode", "cpu_tensor", False, False, 1, True),
+            (eagle, "decode", "cpu_tensor", False, False, 3, True),
+            (
+                SpeculativeAlgorithm.EAGLE3,
+                "decode",
+                "cpu_tensor",
+                False,
+                False,
+                1,
+                True,
+            ),
             # STANDALONE also keeps a separate draft pool on the target's token ids.
-            (SpeculativeAlgorithm.STANDALONE, False, 1, True),
-            (SpeculativeAlgorithm.EAGLE, True, 1, False),
-            (SpeculativeAlgorithm.DFLASH, False, 1, False),
-            (SpeculativeAlgorithm.FROZEN_KV_MTP, False, 1, False),
+            (
+                SpeculativeAlgorithm.STANDALONE,
+                "decode",
+                "cpu_tensor",
+                False,
+                False,
+                1,
+                True,
+            ),
+            # The backend resolves to cpu_tensor without PD too, yet never runs.
+            (eagle, "null", "cpu_tensor", False, False, 1, False),
+            (eagle, "decode", "host_pool", False, False, 1, False),
+            (eagle, "decode", "none", False, False, 1, False),
+            # DeepSeek-V4 recomputes a retracted prefix instead of copying it.
+            (eagle, "decode", "cpu_tensor", True, False, 1, False),
+            (eagle, "decode", "cpu_tensor", False, True, 1, False),
+            (
+                SpeculativeAlgorithm.DFLASH,
+                "decode",
+                "cpu_tensor",
+                False,
+                False,
+                1,
+                False,
+            ),
+            (
+                SpeculativeAlgorithm.FROZEN_KV_MTP,
+                "decode",
+                "cpu_tensor",
+                False,
+                False,
+                1,
+                False,
+            ),
         ):
-            with self.subTest(algorithm=algorithm, unified=unified, count=count):
+            with self.subTest(
+                algorithm=algorithm,
+                mode=mode,
+                backend=backend,
+                rebootstrap=rebootstrap,
+                unified=unified,
+                count=count,
+            ):
                 pools = tuple(object() for _ in range(count))
                 worker = BaseSpecWorker()
                 worker._target_worker = SimpleNamespace(
@@ -225,11 +287,25 @@ class TestEagleCpuRetractionRegistration(unittest.TestCase):
                     ],
                 )
                 allocator = Mock()
-                with patch(
-                    "sglang.srt.speculative.base_spec_worker.get_memory",
-                    return_value=SimpleNamespace(
-                        enable_hierarchical_cache=False,
-                        enable_unified_memory=unified,
+                allocator.get_kvcache.return_value = (
+                    object.__new__(DeepSeekV4TokenToKVPool)
+                    if rebootstrap
+                    else make_pool(100)
+                )
+                with (
+                    patch(
+                        "sglang.srt.speculative.base_spec_worker.get_memory",
+                        return_value=SimpleNamespace(
+                            enable_hierarchical_cache=False,
+                            enable_unified_memory=unified,
+                        ),
+                    ),
+                    patch(
+                        "sglang.srt.speculative.base_spec_worker.get_disagg",
+                        return_value=SimpleNamespace(
+                            disaggregation_mode=mode,
+                            disaggregation_decode_retraction_backup=backend,
+                        ),
                     ),
                 ):
                     worker.alloc_memory_pool(

@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING, Any, Dict, Mapping, Optional, Tuple
 import torch
 
 from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
+from sglang.srt.utils.device import is_float4_e2m1fn_x2
 
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.kv.alloc.forward_steps import ForwardSteps
@@ -464,4 +465,9 @@ def _check_cpu_copy_support(pool: KVCache) -> None:
         raise NotImplementedError(
             f"{cls.__name__} has no CPU copy, so its draft KV cannot survive "
             "CPU retraction"
+        )
+    if is_float4_e2m1fn_x2(pool.dtype):
+        raise NotImplementedError(
+            f"{cls.__name__} stores FP4 KV, whose CPU copy drops the per-block "
+            "scales, so its draft KV cannot survive CPU retraction"
         )
