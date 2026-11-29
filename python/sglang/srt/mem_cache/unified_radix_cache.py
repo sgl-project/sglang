@@ -4736,23 +4736,29 @@ class UnifiedRadixCache(BasePrefixCache):
                 + ", ".join(dead)
             )
 
+    def _commit_linker_offloads(self) -> None:
+        finish_counts = torch.tensor(
+            [self.linker.num_completed_offloads()],
+            dtype=torch.int,
+            device="cpu",
+        )
+        self._all_reduce_attn_groups(finish_counts, torch.distributed.ReduceOp.MIN)
+        offload_count = int(finish_counts.item())
+        local_successes = self.linker.take_completed_offloads(offload_count)
+        if local_successes:
+            successes = torch.tensor(local_successes, dtype=torch.int, device="cpu")
+            self._all_reduce_attn_groups(successes, torch.distributed.ReduceOp.MIN)
+            self.linker.commit_completed_offloads(
+                [bool(success) for success in successes.tolist()]
+            )
+
     def check_hicache_events(self) -> None:
         """Called per scheduler step to poll async HiCache events."""
         if self.linker is not None:
-            finish_counts = torch.tensor(
-                [self.linker.num_completed_offloads()],
-                dtype=torch.int,
-                device="cpu",
-            )
-            self._all_reduce_attn_groups(finish_counts, torch.distributed.ReduceOp.MIN)
-            offload_count = int(finish_counts.item())
-            local_successes = self.linker.take_completed_offloads(offload_count)
-            if local_successes:
-                successes = torch.tensor(local_successes, dtype=torch.int, device="cpu")
-                self._all_reduce_attn_groups(successes, torch.distributed.ReduceOp.MIN)
-                self.linker.commit_completed_offloads(
-                    [bool(success) for success in successes.tolist()]
-                )
+            # Every rank queues the same offloads in the same step, so all ranks
+            # skip this per-step CPU all-reduce together when none is in flight.
+            if self.linker.pending_offloads:
+                self._commit_linker_offloads()
             self.linker.check_prefetch_events()
             return
 
