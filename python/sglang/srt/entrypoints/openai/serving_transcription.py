@@ -22,6 +22,7 @@ See ``transcription_adapters/`` for built-in implementations.
 from __future__ import annotations
 
 import asyncio
+import html
 import io
 import logging
 import math
@@ -61,6 +62,37 @@ if TYPE_CHECKING:
     from sglang.srt.managers.tokenizer_manager import TokenizerManager
 
 logger = logging.getLogger(__name__)
+
+
+def _subtitle_response(transcript: TranscriptionVerboseResponse, fmt: str) -> Response:
+    vtt = fmt == "vtt"
+    blocks = ["WEBVTT\n\n"] if vtt else []
+
+    def timestamp(seconds: float) -> str:
+        minutes, ms = divmod(round(seconds * 1000), 60_000)
+        hours, minutes = divmod(minutes, 60)
+        prefix = f"{hours:02}:" if hours or not vtt else ""
+        return (
+            f"{prefix}{minutes:02}:{ms // 1000:02}{'.' if vtt else ','}{ms % 1000:03}"
+        )
+
+    segments = transcript.segments
+    if not segments and transcript.text.strip():
+        raise ValueError("The model returned text without segment timestamps.")
+    for i, segment in enumerate(segments):
+        start = segment.start
+        end = segment.end
+        if not 0 <= start < end or (i and start < segments[i - 1].start):
+            raise ValueError("The model returned inconsistent subtitle timestamps.")
+        text = " ".join(segment.text.strip().splitlines())
+        if vtt:
+            text = html.escape(text, quote=False)
+        else:
+            blocks.append(f"{i + 1}\n")
+        blocks.append(f"{timestamp(start)} --> {timestamp(end)}\n{text}\n\n")
+    return Response(
+        "".join(blocks), media_type="text/vtt" if vtt else "application/x-subrip"
+    )
 
 
 class OpenAIServingTranscription(OpenAIServingBase):
@@ -145,6 +177,18 @@ class OpenAIServingTranscription(OpenAIServingBase):
         ORJSONResponse,
     ]:
         """Main entry point for transcription requests."""
+        subtitle_format = response_format if response_format in ("srt", "vtt") else None
+        if subtitle_format:
+            if stream or not self._adapter.supports_segment_timestamps:
+                return self.create_error_response(
+                    "Subtitles require non-streaming transcription with a model that supports segment timestamps."
+                )
+            if timestamp_granularities and timestamp_granularities != ["segment"]:
+                return self.create_error_response(
+                    "Subtitles support segment timestamps only."
+                )
+            timestamp_granularities = ["segment"]
+
         # Calculate audio duration for usage reporting. Run in a thread:
         # the fallback path decodes the full file and would block the
         # event loop on long inputs.
@@ -242,7 +286,13 @@ class OpenAIServingTranscription(OpenAIServingBase):
             request._chunk_offsets_s = chunk_offsets_s
 
         # Use the base class handle_request pattern
-        return await self.handle_request(request, raw_request)
+        result = await self.handle_request(request, raw_request)
+        if subtitle_format and isinstance(result, TranscriptionVerboseResponse):
+            try:
+                return _subtitle_response(result, subtitle_format)
+            except ValueError as e:
+                return self.create_error_response(str(e), status_code=422)
+        return result
 
     async def _handle_non_streaming_request(
         self,
@@ -277,7 +327,7 @@ class OpenAIServingTranscription(OpenAIServingBase):
         if request.response_format == "text":
             return Response(content=text, media_type="text/plain")
 
-        if request.response_format == "verbose_json":
+        if request.response_format == "verbose_json" or request.is_subtitle:
             tokenizer = self.tokenizer_manager.tokenizer
             return self._adapter.build_verbose_response(
                 request, text, ret, tokenizer, usage
@@ -429,7 +479,7 @@ class OpenAIServingTranscription(OpenAIServingBase):
         if request.response_format == "text":
             return Response(content=text, media_type="text/plain")
 
-        if request.response_format == "verbose_json":
+        if request.response_format == "verbose_json" or request.is_subtitle:
             return self._adapter.build_verbose_response_chunked(
                 request,
                 text,

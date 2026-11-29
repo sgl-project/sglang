@@ -27,6 +27,8 @@ import soundfile as sf
 from sglang.srt.entrypoints.openai.protocol import (
     TranscriptionRequest,
     TranscriptionResponse,
+    TranscriptionSegment,
+    TranscriptionVerboseResponse,
 )
 from sglang.srt.entrypoints.openai.serving_transcription import (
     OpenAIServingTranscription,
@@ -99,6 +101,38 @@ def _deltas_from_sse(sse_lines: List[str]) -> List[str]:
             if content:
                 out.append(content)
     return out
+
+
+class TestSubtitleFormats(CustomTestCase):
+    def test_render_segment_times_and_literal_text(self):
+        from sglang.srt.entrypoints.openai.serving_transcription import (
+            _subtitle_response,
+        )
+
+        response = TranscriptionVerboseResponse(
+            text="",
+            duration=3610.0,
+            segments=[
+                TranscriptionSegment(id=0, start=0.02, end=1.24, text=" Hello "),
+                TranscriptionSegment(
+                    id=1, start=3600.125, end=3602.5, text="甲 < 乙 & C"
+                ),
+            ],
+        )
+        srt = _subtitle_response(response, "srt")
+        self.assertEqual(srt.media_type, "application/x-subrip")
+        self.assertEqual(
+            srt.body.decode(),
+            "1\n00:00:00,020 --> 00:00:01,240\nHello\n\n"
+            "2\n01:00:00,125 --> 01:00:02,500\n甲 < 乙 & C\n\n",
+        )
+        vtt = _subtitle_response(response, "vtt")
+        self.assertEqual(vtt.media_type, "text/vtt")
+        self.assertEqual(
+            vtt.body.decode(),
+            "WEBVTT\n\n00:00.020 --> 00:01.240\nHello\n\n"
+            "01:00:00.125 --> 01:00:02.500\n甲 &lt; 乙 &amp; C\n\n",
+        )
 
 
 class TestStreamingFusedAutodetect(CustomTestCase):
