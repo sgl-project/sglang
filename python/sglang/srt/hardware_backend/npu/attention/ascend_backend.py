@@ -702,7 +702,6 @@ class AscendAttnBackend(AttentionBackend):
             and not dense_mla_dcp_partial
             and not self.use_quant_flash_attn
         ):
-            seq_lens_max = forward_batch.seq_lens.max()
             if forward_batch.forward_mode.is_target_verify():
                 if _is_uno_forward(forward_batch.spec_info) or (
                     forward_batch.spec_algorithm is not None
