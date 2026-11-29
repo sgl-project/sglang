@@ -181,7 +181,7 @@ def test_ragged_segment_keeps_each_rows_grid_and_dt():
     model = RaggedDenoiser()
     advance_pi05_segment(model, [a, b], 2)
 
-    (timesteps, dts), = model.ragged_calls
+    ((timesteps, dts),) = model.ragged_calls
     torch.testing.assert_close(
         torch.stack(timesteps),
         torch.tensor([[1.0, 1.0], [2.0 / 3.0, 0.8]]),

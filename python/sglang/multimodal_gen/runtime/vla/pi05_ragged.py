@@ -86,9 +86,7 @@ class VLARaggedPrefixCache:
         for layer, (key, value, _) in enumerate(prefix.past_key_values):
             # [batch, kv_heads, seq, dim] -> valid rows as [tokens, kv_heads, dim]
             self.keys[layer].index_copy_(0, destination, key.transpose(1, 2)[masks])
-            self.values[layer].index_copy_(
-                0, destination, value.transpose(1, 2)[masks]
-            )
+            self.values[layer].index_copy_(0, destination, value.transpose(1, 2)[masks])
         self.prefix_lens.copy_(lengths)
         self.seqused_k.copy_(lengths + self.action_len)
         offsets = torch.arange(self.action_len, device=masks.device)
@@ -229,9 +227,7 @@ class VLARaggedDenoiseRunner:
         self._capture_stream.synchronize()
         graph = torch.cuda.CUDAGraph()
         with (
-            torch.cuda.graph(
-                graph, pool=self._graph_pool, stream=self._capture_stream
-            ),
+            torch.cuda.graph(graph, pool=self._graph_pool, stream=self._capture_stream),
             torch.inference_mode(),
         ):
             static_out = step_fn(cache, static_positions, static_x, static_t)
