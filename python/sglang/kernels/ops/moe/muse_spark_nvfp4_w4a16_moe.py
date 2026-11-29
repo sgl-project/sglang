@@ -293,6 +293,18 @@ def init_runtime(device: torch.device, max_tokens: int) -> None:
     _big_workspace(device.index)
 
 
+def runtime_state(device: torch.device) -> dict:
+    """The workspace tensors whose contents init_runtime() sets: counters, the split
+    table and the TMA descriptors. The rest is scratch that every launch rewrites."""
+    ws, big = _workspace(device.index), _big_workspace(device.index)
+    return {
+        "ctr": ws["ctr"],
+        "split": ws["split"],
+        "big_ctr": big["ctr"],
+        "big_maps": big["maps"],
+    }
+
+
 def _local_ids(ids: torch.Tensor) -> torch.Tensor:
     """int32 local ids; wider ids are clamped first so none wraps into [0, _BIG_NE)."""
     if ids.dtype != torch.int32:

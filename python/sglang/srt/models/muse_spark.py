@@ -2326,7 +2326,7 @@ class MuseSparkTextForCausalLM(nn.Module):
 
     def precompile_kernels_after_loading(self) -> None:
         # After the quant hooks: their staging contexts have freed the native experts.
-        init_fused_w4a16_runtime()
+        init_fused_w4a16_runtime(self)
 
 
 # Preserve the CUDA implementation and its FlashInfer/JIT optimizations.

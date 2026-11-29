@@ -1,6 +1,8 @@
-"""The fused W4A16 MoE workspace is sized for the largest SP chunk once loading ends."""
+"""The fused W4A16 MoE workspace is sized for the largest SP chunk once loading ends,
+with the weights in the memory saver."""
 
 import unittest
+from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -10,11 +12,16 @@ from torch import nn
 from sglang.kernels.ops.moe import muse_spark_nvfp4_w4a16_moe as kernels
 from sglang.srt import runtime_context
 from sglang.srt.layers.muse_spark import muse_spark_nvfp4_moe
+from sglang.srt.managers.scheduler_components.weight_updater import (
+    _export_static_state,
+    _import_static_state,
+)
 from sglang.srt.model_executor.model_runner_components.load_model_utils import (
     maybe_precompile_model_kernels_after_loading,
 )
 from sglang.srt.model_loader.post_load import stage_module_for_post_load
 from sglang.srt.models.muse_spark import MuseSparkTextForCausalLM
+from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -40,6 +47,17 @@ def _experts() -> nn.Module:
     return layer
 
 
+class _Saver:
+    def __init__(self, events):
+        self.events = events
+
+    @contextmanager
+    def region(self, tag, enable_cpu_backup=False):
+        self.events.append(("region", tag))
+        yield
+        self.events.append(("region end", tag))
+
+
 class TestFusedW4A16Runtime(CustomTestCase):
     def setUp(self):
         self.events = []
@@ -48,6 +66,13 @@ class TestFusedW4A16Runtime(CustomTestCase):
         def record(device, max_tokens):
             self.events.append(("init_runtime", max_tokens))
             init_runtime(device, max_tokens)
+
+        i32 = dict(dtype=torch.int32)
+        workspace = {"ctr": torch.zeros(4, **i32), "split": torch.tensor([0, 1024])}
+        workspace["scratch"] = torch.empty(64, **i32)
+        big = {"ctr": torch.zeros(4, **i32), "maps": torch.arange(256).to(torch.uint8)}
+        big["xt"] = torch.empty(64, dtype=torch.bfloat16)
+        features = SimpleNamespace(enable_memory_saver=True)
 
         group = SimpleNamespace(tp_group=SimpleNamespace(device_group=None))
         for target, kwargs in (
@@ -58,8 +83,14 @@ class TestFusedW4A16Runtime(CustomTestCase):
                 dict(attribute="_PENDING_RUNTIME_DEVICES", new=set(), create=True),
             ),
             (kernels, dict(attribute="_module", new=MagicMock())),
-            (kernels, dict(attribute="_workspace", new=MagicMock())),
-            (kernels, dict(attribute="_big_workspace", new=MagicMock())),
+            (
+                kernels,
+                dict(attribute="_workspace", new=MagicMock(return_value=workspace)),
+            ),
+            (
+                kernels,
+                dict(attribute="_big_workspace", new=MagicMock(return_value=big)),
+            ),
             (kernels, dict(attribute="init_runtime", side_effect=record)),
             (kernels, dict(attribute="scales_supported", return_value=True)),
             (
@@ -70,6 +101,17 @@ class TestFusedW4A16Runtime(CustomTestCase):
             (
                 runtime_context,
                 dict(attribute="get_parallel", return_value=group),
+            ),
+            (
+                runtime_context,
+                dict(
+                    attribute="get_exec",
+                    return_value=SimpleNamespace(features=features),
+                ),
+            ),
+            (
+                TorchMemorySaverAdapter,
+                dict(attribute="create", return_value=_Saver(self.events)),
             ),
             (
                 runtime_context,
@@ -85,6 +127,7 @@ class TestFusedW4A16Runtime(CustomTestCase):
         self.method = object.__new__(muse_spark_nvfp4_moe.MuseSparkNvFp4FusedMoEMethod)
         # the model the runner hands to its post-load kernel hook
         self.model = object.__new__(MuseSparkTextForCausalLM)
+        nn.Module.__init__(self.model)
 
     def _load(self, num_layers: int) -> None:
         for i in range(num_layers):
@@ -98,10 +141,16 @@ class TestFusedW4A16Runtime(CustomTestCase):
 
     def _check(self, num_layers: int) -> None:
         self._load(num_layers)
-        # once, after every layer's staging context released its native weights
+        # once, after every layer's staging context released its native weights, and
+        # in the weights' memory-saver region, so releasing the weights frees it
         self.assertEqual(
-            self.events[-2:],
-            [("staging exit", num_layers - 1), ("init_runtime", CHUNK)],
+            self.events[-4:],
+            [
+                ("staging exit", num_layers - 1),
+                ("region", "weights"),
+                ("init_runtime", CHUNK),
+                ("region end", "weights"),
+            ],
         )
         self.assertEqual(sum(e[0] == "init_runtime" for e in self.events), 1)
         # the SP forward's largest padded chunk fits: M <= _BIG_MAXT
@@ -116,6 +165,20 @@ class TestFusedW4A16Runtime(CustomTestCase):
 
     def test_many_fused_layers_size_the_workspace_once_after_loading(self):
         self._check(3)
+
+    def test_resume_restores_the_workspace_contents(self):
+        """A resumed region keeps its addresses but not its contents: the counters,
+        split table and TMA descriptors must come back with the model's buffers."""
+        self._load(2)
+        state = kernels.runtime_state(torch.device("cpu"))
+        expected = {name: t.clone() for name, t in state.items()}
+        stash = _export_static_state(self.model)  # release_memory_occupation
+        for t in state.values():
+            t.fill_(7)  # the resumed memory holds anything
+        _import_static_state(self.model, stash)  # resume_memory_occupation
+        for name, t in state.items():
+            self.assertTrue(torch.equal(t, expected[name]), name)
+            self.assertTrue(t._skip_weight_check)  # updated by the kernels
 
 
 if __name__ == "__main__":
