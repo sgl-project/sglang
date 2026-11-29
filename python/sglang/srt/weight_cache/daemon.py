@@ -8,7 +8,7 @@ Each GPU runs one daemon process for its TP rank. The daemon:
    (--weight-cache-transport): CUDA IPC handles (torch_ipc), or CUDA VMM
    allocations shared as file descriptors (vmm_fd)
 3. Serves transport entries over a Unix socket to requesting engine processes
-4. Validates CacheConfig compatibility before serving
+4. Serves only an engine whose LoadSpec equals its own
 
 Usage:
     # Single-node: launch all TP rank daemons with a single command:
@@ -48,6 +48,7 @@ import socket
 import time
 from typing import TYPE_CHECKING, Any, Dict, Optional, Tuple
 
+import msgspec
 import torch
 import torch.distributed as dist
 
@@ -63,17 +64,16 @@ from sglang.srt.runtime_context import (
 )
 
 from .protocol import (
-    CacheConfig,
     check_ipc_quant_support,
     cleanup_stale_daemon_files,
-    compute_env_stamp,
     compute_global_rank,
     compute_local_gpu_id,
-    get_quant_method_name,
     get_ready_path,
     get_socket_path,
-    hash_quant_config,
+    load_spec_mismatches,
+    post_load_packing,
     recv_msg,
+    resolve_cache_quantization,
     send_msg,
 )
 from .transport import (
@@ -86,6 +86,7 @@ from .transport import (
 logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
+    from sglang.srt.configs.model_config import ModelConfig
     from sglang.srt.server_args import ServerArgs
 
 # Per-connection timeout for the serial serve loop. A client exchange is tiny
@@ -93,6 +94,34 @@ if TYPE_CHECKING:
 # healthy client, yet guarantees one hung/dead peer can't stall the other
 # engine ranks indefinitely.
 CLIENT_CONNECTION_TIMEOUT = 30.0
+
+
+# The formats that read the checkpoint itself. Others hold weights a writer
+# already processed (presharded, sharded_state, remote, ...), under its own
+# expert placement and packing, or none at all (dummy): no engine can check
+# those against its own load.
+_CHECKPOINT_LOAD_FORMATS = frozenset(
+    {"auto", "pt", "safetensors", "fastsafetensors", "runai_streamer"}
+)
+
+
+def check_daemon_load_format(load_format) -> None:
+    """Refuse a --load-format whose weights the daemon cannot vouch for: one
+    outside the formats that read the checkpoint, npcache (a cache of it that may
+    be stale), or a loader that is not a built-in format at all."""
+    if not isinstance(load_format, str):  # LoadFormat is a str enum
+        raise ValueError(
+            "The weight cache daemon serves only built-in load formats that read "
+            f"the checkpoint, not {load_format!r}."
+        )
+    name = str(getattr(load_format, "value", load_format)).lower()
+    if name not in _CHECKPOINT_LOAD_FORMATS:
+        raise ValueError(
+            f"The weight cache daemon does not serve --load-format {name}: it "
+            "serves weights it loads from the checkpoint "
+            f"({', '.join(sorted(_CHECKPOINT_LOAD_FORMATS))}), whose processing "
+            "every engine reproduces."
+        )
 
 
 @dataclasses.dataclass
@@ -148,6 +177,25 @@ class WeightCacheDaemonArgs:
         )
 
 
+def _builds_host_ple_table(model_config: "ModelConfig") -> bool:
+    """Whether the engine would build Qwen4-Exp's PLE table in host memory.
+
+    The weight cache does not carry it. A config without PLE layers builds none.
+    Only the class the model resolves to counts: one built on the native Qwen4-Exp
+    implementation builds the table, under whatever name it is registered; an
+    external class registered under the Qwen4-Exp name does not.
+    """
+    if not get_exec().offload.ple_offload_embedding or not getattr(
+        model_config.hf_text_config, "ple_layer_ids", None
+    ):
+        return False
+    from sglang.srt.model_loader.utils import get_model_architecture
+    from sglang.srt.models.qwen4_exp import Qwen4ExpForConditionalGeneration
+
+    model_cls, _ = get_model_architecture(model_config)
+    return issubclass(model_cls, Qwen4ExpForConditionalGeneration)
+
+
 class WeightCacheDaemon:
     """Persistent GPU weight cache for a single TP rank.
 
@@ -173,19 +221,10 @@ class WeightCacheDaemon:
         self.tp_rank = tp_rank
         self.pp_size = cfg.pp_size
         self.pp_rank = pp_rank
-        self.ep_size = cfg.ep_size
-        self.moe_dp_size = cfg.moe_dp_size
-        self.enable_dp_lm_head = cfg.enable_dp_lm_head
-        self.attn_cp_size = cfg.attn_cp_size
-        self.moe_dense_tp_size = cfg.moe_dense_tp_size
         self.moe_a2a_backend = cfg.moe_a2a_backend
         self.deepep_mode = cfg.deepep_mode
         self.load_format = cfg.load_format
-        self.dtype = cfg.dtype
-        self.quantization = cfg.quantization
         self.model_loader_extra_config = cfg.model_loader_extra_config
-        self.trust_remote_code = cfg.trust_remote_code
-        self.revision = cfg.revision
         self.dist_init_method = dist_init_method
         self.transport_name = resolve_daemon_transport(cfg.weight_cache_transport)
 
@@ -194,7 +233,7 @@ class WeightCacheDaemon:
         self.ready_path = get_ready_path(device_uuid)
 
         self.model = None
-        self.config: Optional[CacheConfig] = None
+        self.config: Optional[Dict[str, Any]] = None  # this rank's LoadSpec, as a dict
         # name -> transport-specific tensor entry metadata (shape/dtype/is_param + payload metadata)
         self.state_entries: Dict[str, Dict[str, Any]] = {}
         self.preloaded_weights_bytes = 0
@@ -309,69 +348,67 @@ class WeightCacheDaemon:
         )
 
         from sglang.srt.layers.moe import initialize_moe_config
+        from sglang.srt.layers.quantization.fp4_utils import initialize_fp4_gemm_config
+        from sglang.srt.layers.quantization.fp8_utils import initialize_fp8_gemm_config
+        from sglang.srt.layers.quantization.unquant import initialize_bf16_gemm_config
+        from sglang.srt.model_executor.model_runner_components.load_model_utils import (
+            prepare_model_config_for_construction,
+        )
 
+        from .config import build_load_spec, path_checkpoint_id
+
+        # Resolve the kernel backends as the engine's scheduler does: they decide
+        # post-processing, and LoadSpec compares them.
         initialize_moe_config()
+        initialize_fp8_gemm_config()
+        initialize_fp4_gemm_config()
+        initialize_bf16_gemm_config()
 
         # Initialize distributed backend for model loading
         # (must be done after server_args and model_config are available)
-        # Build model config first, then init distributed
-        model_config = ModelConfig(
-            model_path=self.model_path,
-            trust_remote_code=self.trust_remote_code,
-            revision=self.revision,
-            dtype=self.dtype,
-            quantization=self.quantization,
-        )
+        # Build model config first, then init distributed. Build it from the
+        # same server args as the engine, so both hash the same HF config.
+        model_config = ModelConfig.from_server_args(server_args)
 
-        # Build cache config fingerprint before loading the model.
-        # Loading may mutate hf_config.quantization_config (e.g. via
-        # process_weights_after_loading), which would produce a different
-        # hash than what the engine computes from the original config.
-        # ModelConfig always exposes hf_config/quantization directly;
-        # quantization_config is the only genuinely-optional attribute.
-        quant_config = getattr(model_config.hf_config, "quantization_config", None)
-        quant_method = get_quant_method_name(
-            self.quantization or model_config.quantization
-        )
-        if not quant_method and quant_config is not None:
-            quant_method = get_quant_method_name(quant_config)
+        quant_method, quant_config = resolve_cache_quantization(model_config)
 
         # Refuse unsupported quant methods before creating distributed groups
         # or touching model weights.
         check_ipc_quant_support(quant_method, quant_config, where="daemon")
+        # Elastic EP moves an engine rank's expert shard when it recovers or
+        # joins, and rearms EPLB rebalancing: this daemon holds one shard.
+        if get_exec().moe.elastic_ep_backend is not None:
+            raise ValueError(
+                "The weight cache daemon does not support elastic EP "
+                "(--elastic-ep-backend): a recovering or joining engine rank "
+                "serves another expert shard than this daemon holds."
+            )
+        check_daemon_load_format(self.load_format)
 
         # The initialized groups are the authority for rank identity. This
         # avoids maintaining a second copy of the model-parallel hierarchy.
         self._init_distributed(server_args, model_config)
         self._initialize_eplb_expert_location_metadata(model_config)
-        moe_dp_rank = get_parallel().moe_dp_rank
-        moe_ep_rank = get_parallel().moe_ep_rank
-        self.config = CacheConfig(
-            model_path=self.model_path,
-            model_arch=(
-                model_config.hf_config.architectures[0]
-                if model_config.hf_config.architectures
-                else ""
-            ),
-            tp_size=self.tp_size,
-            tp_rank=self.tp_rank,
-            pp_size=self.pp_size,
-            pp_rank=self.pp_rank,
-            dp_size=get_parallel().dp_size,
-            ep_size=self.ep_size,
-            moe_dp_size=self.moe_dp_size,
-            moe_dp_rank=moe_dp_rank,
-            moe_ep_rank=moe_ep_rank,
-            attn_dp_size=get_parallel().attn_dp_size,
-            enable_dp_lm_head=self.enable_dp_lm_head,
-            attn_cp_size=self.attn_cp_size,
-            moe_dense_tp_size=self.moe_dense_tp_size,
-            moe_a2a_backend=self.moe_a2a_backend,
-            quant_method=quant_method,
-            quant_config_hash=hash_quant_config(quant_config),
-            dtype=str(model_config.dtype),
-            revision=self.revision or "",
-            **compute_env_stamp(),
+        # Write the launch settings into the HF config as the engine does, before
+        # both identify the model.
+        prepare_model_config_for_construction(
+            model_config, is_draft_worker=False, device=current_platform.device_type
+        )
+        if _builds_host_ple_table(model_config):
+            raise ValueError(
+                "--ple-offload-embedding keeps the PLE table in host memory, "
+                "which the weight cache does not carry"
+            )
+        # Describe the weights before loading them. Loading may mutate
+        # hf_config.quantization_config (e.g. via process_weights_after_loading),
+        # which would produce a different hash than what the engine computes
+        # from the original config.
+        self.config = msgspec.to_builtins(
+            build_load_spec(
+                model_config,
+                checkpoint_id=path_checkpoint_id(),
+                device=torch.device(current_platform.device_type, self.gpu_id),
+            )
         )
 
         current_platform.empty_cache()
@@ -487,6 +524,13 @@ class WeightCacheDaemon:
             if name not in state_dict_names
         )
         non_persistent_count = len(state_tensors) - len(state_dict_names)
+        # The re-layout of each weight that has one, which a reader compares
+        # with its own; read while the model is still here.
+        packings = {
+            name: packing
+            for name in state_tensors
+            if (packing := post_load_packing(self.model, name)) is not None
+        }
 
         if self.transport_name == VMM_FD_BACKEND:
             # Packing consumes detached storage aliases. The daemon never runs
@@ -504,6 +548,8 @@ class WeightCacheDaemon:
             _TRANSFORMERS_MOE_LAYERS.clear()
             gc.collect()
         self.state_entries = self.transport_backend.prepare_export(state_tensors)
+        for name, packing in packings.items():
+            self.state_entries[name]["packing"] = packing
 
         if self.transport_name == VMM_FD_BACKEND:
             # vmm_fd entries carry no handle blob: a client maps the packed
@@ -532,19 +578,23 @@ class WeightCacheDaemon:
         )
 
     def _initialize_eplb_expert_location_metadata(self, model_config) -> None:
-        """Build the same initial physical expert layout as the engine."""
-        if not get_exec().moe.enable_eplb:
-            return
-
+        """Build the same initial physical expert layout as the engine
+        (ModelRunner.maybe_init_expert_location_metadata), with or without EPLB:
+        a static --init-expert-location map places the experts in both."""
         from sglang.srt.eplb.expert_location import (
             compute_initial_expert_location_metadata,
             set_global_expert_location_metadata,
         )
 
+        expert_rank = get_parallel().moe_ep_rank + (
+            get_parallel().ep_join_rank_offset
+            if get_exec().moe.is_ep_scale_joiner
+            else 0
+        )
         set_global_expert_location_metadata(
             compute_initial_expert_location_metadata(
                 model_config=model_config,
-                moe_ep_rank=get_parallel().moe_ep_rank,
+                moe_ep_rank=expert_rank,
             )
         )
 
@@ -566,7 +616,7 @@ class WeightCacheDaemon:
         # Write ready file
         with open(self.ready_path, "w") as f:
             f.write(f"pid={os.getpid()}\n")
-            f.write(f"config={self.config.to_dict()}\n")
+            f.write(f"config={self.config}\n")
 
         logger.info(
             f"[WeightCacheDaemon gpu={self.gpu_id}] Listening on {self.socket_path}"
@@ -619,27 +669,18 @@ class WeightCacheDaemon:
 
         if req.get("type") == "query_config":
             # Client asks for config without requesting handles
-            send_msg(conn, {"status": "ok", "config": self.config.to_dict()})
+            send_msg(conn, {"status": "ok", "config": self.config})
 
         elif req.get("type") == "fetch_state":
             # Client requests full state with IPC handles
-            engine_config = CacheConfig.from_dict(req["config"])
-            if not self.config.matches(engine_config):
-                # Log detailed mismatch info for debugging
-                daemon_dict = self.config.to_dict()
-                engine_dict = engine_config.to_dict()
-                mismatches = {
-                    k: (daemon_dict.get(k), engine_dict.get(k))
-                    for k in daemon_dict
-                    if daemon_dict.get(k) != engine_dict.get(k)
-                }
+            # (daemon, engine) value of every field that differs.
+            mismatches = load_spec_mismatches(self.config, req["config"])
+            if mismatches:
                 logger.warning(
                     f"[WeightCacheDaemon gpu={self.gpu_id}] "
                     f"Config mismatch: {mismatches}"
                 )
-                send_msg(
-                    conn, {"status": "mismatch", "daemon_config": self.config.to_dict()}
-                )
+                send_msg(conn, {"status": "mismatch", "daemon_config": self.config})
                 return
 
             logger.info(
@@ -649,7 +690,7 @@ class WeightCacheDaemon:
             )
             self.transport_backend.send_fetch_state_response(
                 conn,
-                config=self.config.to_dict(),
+                config=self.config,
                 entries=self.state_entries,
                 # PID so the client can watch daemon liveness: with
                 # torch_ipc, if this process dies while clients hold IPC
