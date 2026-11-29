@@ -260,23 +260,34 @@ class Sampler(nn.Module):
                     logprobs = logprobs_via_logsoftmax_kernel
             else:
                 # Standard path: do softmax and sample from probs.
+                need_log_softmax = (
+                    return_logprob
+                    and logprobs_via_logsoftmax_kernel is None
+                    and not SGLANG_RETURN_ORIGINAL_LOGPROB
+                    and target_logprobs is None
+                )
                 if self.enable_deterministic:
                     logits.div_(sampling_info.temperatures)
                     # Deterministic inference must derive the returned logprobs
                     # from F.log_softmax — the same kernel prefill rescoring uses —
-                    # not log(softmax(x)) below: the two disagree at ~1e-6 despite
+                    # rather than log(softmax(x)): the two disagree at ~1e-6 despite
                     # being mathematically equivalent, which breaks bitwise
                     # prefill/decode logprob alignment.
-                    if (
-                        return_logprob
-                        and logprobs_via_logsoftmax_kernel is None
-                        and not SGLANG_RETURN_ORIGINAL_LOGPROB
-                        and target_logprobs is None
-                    ):
+                    if need_log_softmax:
                         logprobs_via_logsoftmax_kernel = (
                             torch.nn.functional.log_softmax(logits, dim=-1)
                         )
                     logits[:] = torch.softmax(logits, dim=-1)
+                elif need_log_softmax:
+                    # Derive returned logprobs from F.log_softmax before
+                    # sampler_softmax overwrites logits in-place, matching
+                    # prefill, greedy, Ascend, and deterministic paths and
+                    # avoiding torch.log(softmax(x)) drift and -inf underflow.
+                    logits.div_(sampling_info.temperatures)
+                    logprobs_via_logsoftmax_kernel = torch.nn.functional.log_softmax(
+                        logits, dim=-1
+                    )
+                    sampler_softmax(logits, out=logits)
                 else:
                     # Temperature fused; the probs overwrite the logits in place.
                     sampler_softmax(logits, sampling_info.temperatures, out=logits)
@@ -293,11 +304,8 @@ class Sampler(nn.Module):
                     and not SGLANG_RETURN_ORIGINAL_LOGPROB
                     and target_logprobs is None
                 ):
-                    logprobs = (
-                        logprobs_via_logsoftmax_kernel
-                        if logprobs_via_logsoftmax_kernel is not None
-                        else torch.log(probs)
-                    )
+                    assert logprobs_via_logsoftmax_kernel is not None
+                    logprobs = logprobs_via_logsoftmax_kernel
                 del probs
 
         if return_logprob:
