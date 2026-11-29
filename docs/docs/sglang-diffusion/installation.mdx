@@ -97,19 +97,7 @@ For **Strix Halo / gfx1151**, use `rocm/sgl-dev:*-gfx1151*` (image sets `SGLANG_
 
 ## Moore Threads GPUs (MUSA)
 
-For Moore Threads GPUs (MTGPU) with the MUSA software stack, follow the [Moore Threads GPU guide](/docs/hardware-platforms/mthreads_gpu) first. If the source tree still requires the alternate platform `pyproject` fallback, keep a backup of the default file before switching:
-
-```bash Command
-# Clone the repository
-git clone https://github.com/sgl-project/sglang.git
-cd sglang
-
-# Install the Python packages
-pip install --upgrade pip
-mv python/pyproject.toml python/pyproject.toml.bak
-cp python/pyproject_other.toml python/pyproject.toml
-pip install -e "python[all_musa]"
-```
+Follow the [Moore Threads GPU installation guide](/docs/hardware-platforms/mthreads_gpu#install-sglang) for a source or Docker installation. Both methods install the MUSA runtime and SGLang Diffusion dependencies. For a source installation, run the MUSA Triton check in the guide before generating or serving a model.
 
 ## Intel XPU
 
