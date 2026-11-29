@@ -5,9 +5,8 @@ import logging
 import sys
 from pathlib import Path
 
-from .routing import DEFAULT_REPLICA_FILE, ScoreRoute
-
 from . import DEFAULT_REQUEST_STATE_BYTES, DEFAULT_STATE_STORE_BYTES
+from .routing import DEFAULT_REPLICA_FILE, ScoreRoute
 
 
 def log_capacity(service, engine_cacheable_tokens):
