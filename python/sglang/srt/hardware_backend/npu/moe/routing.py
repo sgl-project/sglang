@@ -179,16 +179,131 @@ def npu_moe_finalize_routing(
     )
 
 
+def mask_dp_max_len_pad_rows(
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    *,
+    global_num_tokens_gpu: Optional[torch.Tensor],
+    local_dp_buffer_len: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Mask DP-attention ``MAX_LEN`` padding rows to ``topk_ids=-1, topk_weights=0``.
+
+    Under ``MAX_LEN`` padding (used for NPUGraph decode and draft-extend), the
+    gathered MoE buffer has layout ``[dp_size * max_len, hidden]`` where rank
+    ``r`` owns ``[r * max_len, r * max_len + global_num_tokens_gpu[r])``.
+    Zero-padded rows carry zero hidden states whose router top-k would otherwise
+    stampede onto experts ``0..top_k-1`` (``ep_rank=0``).  Uses static shapes
+    and reads only the replay-updated device tensor so it captures cleanly
+    inside ``NPUGraph``.
+    """
+    if global_num_tokens_gpu is None or local_dp_buffer_len <= 0:
+        return topk_ids, topk_weights
+    dp_size = int(global_num_tokens_gpu.numel())
+    expected_rows = dp_size * local_dp_buffer_len
+    if dp_size <= 1 or topk_ids.shape[0] != expected_rows:
+        return topk_ids, topk_weights
+
+    counts = (
+        global_num_tokens_gpu
+        if global_num_tokens_gpu.device == topk_ids.device
+        else global_num_tokens_gpu.to(device=topk_ids.device)
+    )
+    pos = torch.arange(
+        local_dp_buffer_len, dtype=counts.dtype, device=topk_ids.device
+    ).unsqueeze(0)
+    is_pad = (pos >= counts.reshape(dp_size, 1)).reshape(expected_rows, 1)
+    masked_ids = torch.where(
+        is_pad,
+        torch.full_like(topk_ids, -1),
+        topk_ids,
+    )
+    masked_weights = torch.where(
+        is_pad,
+        torch.zeros_like(topk_weights),
+        topk_weights,
+    )
+    return masked_ids, masked_weights
+
+
+def compact_ep_routed_tokens(
+    routed: RoutedTokens,
+    *,
+    min_expanded_rows: int = 32768,
+) -> RoutedTokens:
+    """Compact EP-filtered ``RoutedTokens`` to the locally active prefix on large eager batches.
+
+    ``npu_moe_init_routing_v2`` allocates ``[num_tokens * top_k, hidden]`` even
+    when ``active_expert_range`` selects ``1 / ep_size`` of the experts, placing
+    local routes contiguously at ``[:sum(expert_tokens)]``.  For large eager
+    prefill chunks (never during graph capture or ``MAX_LEN`` padding), slicing
+    to ``max(1, sum(expert_tokens))`` avoids running elementwise SwiGLU/quant
+    over the unused tail while keeping at least 1 row for downstream ops.
+    """
+    total_rows = int(routed.hidden_states.shape[0])
+    if total_rows < min_expanded_rows:
+        return routed
+    local_valid = max(1, int(routed.expert_tokens.sum().item()))
+    if local_valid >= total_rows:
+        return routed
+    compacted_hs = routed.hidden_states[:local_valid]
+    compacted_scale = (
+        routed.scale[:local_valid]
+        if routed.scale is not None and int(routed.scale.shape[0]) > local_valid
+        else routed.scale
+    )
+    return RoutedTokens(
+        hidden_states=compacted_hs,
+        expanded_row_idx=routed.expanded_row_idx,
+        expert_tokens=routed.expert_tokens,
+        scale=compacted_scale,
+    )
+
+
 def npu_moe_token_unpermute(
     hidden_states: torch.Tensor,
     expanded_row_idx: torch.Tensor,
     topk_weights: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """Unpermute and weight local expert outputs in the GMM output dtype."""
-    import torch_npu
+    """Unpermute and weight local expert outputs in the GMM output dtype.
 
-    return torch_npu.npu_moe_token_unpermute(
-        permuted_tokens=hidden_states,
-        sorted_indices=expanded_row_idx,
-        probs=topk_weights,
+    Handles two Expert Parallelism edge cases safely on CANN:
+    - ``hidden_states.shape[0] == 0`` (an EP rank received zero local routes):
+      returns a zero tensor of shape ``[num_tokens, hidden_dim]`` directly,
+      avoiding ``ACL_ERROR_INVALID_PARAM`` on empty ``permuted_tokens``.
+    - Dropped or non-local routes with ``expanded_row_idx < 0`` (or
+      ``>= num_expanded`` after eager compaction): maps them to the CANN
+      out-of-range sentinel ``num_expanded`` with zero weight.
+    """
+    num_expanded = int(hidden_states.shape[0])
+    if num_expanded == 0:
+        num_tokens = (
+            int(topk_weights.shape[0])
+            if topk_weights is not None
+            else int(expanded_row_idx.shape[0])
+        )
+        return hidden_states.new_zeros((num_tokens, hidden_states.shape[-1]))
+
+    safe_indices = torch.where(
+        (expanded_row_idx < 0) | (expanded_row_idx >= num_expanded),
+        torch.full_like(expanded_row_idx, num_expanded),
+        expanded_row_idx,
     )
+    probs = (
+        topk_weights.to(hidden_states.dtype)
+        if topk_weights is not None and topk_weights.dtype != hidden_states.dtype
+        else topk_weights
+    )
+    try:
+        import torch_npu
+
+        return torch_npu.npu_moe_token_unpermute(
+            permuted_tokens=hidden_states,
+            sorted_indices=safe_indices,
+            probs=probs,
+        )
+    except ImportError:
+        return torch.ops.npu.npu_moe_token_unpermute(
+            permuted_tokens=hidden_states,
+            sorted_indices=safe_indices,
+            probs=probs,
+        )
