@@ -413,6 +413,51 @@ class TestTransferFramesAndHistory(unittest.TestCase):
         self.assertTrue(torch.equal(early, expected[:, :3]))
         self.assertTrue(torch.equal(decode.frames(0, 7), expected))
 
+        short_clip = torch.zeros((17, 512, 512, 3), dtype=torch.uint8)
+
+        def short_frames(path, max_frames):
+            yield from short_clip.numpy()[:max_frames]
+
+        with mock.patch.object(control_clip, "iter_video_frames", short_frames):
+            short_decode = ControlClipDecode("short.mp4", max_frames=601)
+            self.assertEqual(short_decode.wait(), 17)
+            sliced = short_decode.frames(0, 17)
+            self.assertLessEqual(sliced.untyped_storage().nbytes(), 32 << 20)
+            short_decode.close()
+
+        tiny_clip = torch.zeros((5, 32, 32, 3), dtype=torch.uint8)
+
+        def tiny_frames(path, max_frames):
+            yield from tiny_clip.numpy()[:max_frames]
+
+        tiny_vae = AutoencoderKLWan(
+            WanVAEConfig(
+                arch_config=WanVAEArchConfig(
+                    base_dim=8,
+                    z_dim=4,
+                    dim_mult=(1, 2, 2, 2),
+                    num_res_blocks=1,
+                    latents_mean=(0.0,) * 4,
+                    latents_std=(1.0,) * 4,
+                    is_residual=True,
+                    in_channels=12,
+                    out_channels=12,
+                    patch_size=2,
+                )
+            )
+        ).eval()
+        with mock.patch.object(control_clip, "iter_video_frames", tiny_frames):
+            tiny_decode = ControlClipDecode("tiny.mp4", max_frames=601)
+            try:
+                _, compact = encode_decoding_control_latent(
+                    tiny_vae, tiny_decode, fit=None, device=torch.device("cpu")
+                )
+            finally:
+                tiny_decode.close()
+        self.assertEqual(
+            compact.untyped_storage().nbytes(), compact.numel() * compact.element_size()
+        )
+
     @_fails_if_hung
     def test_decode_failure_reaches_the_reader(self):
         def frames(path, max_frames):

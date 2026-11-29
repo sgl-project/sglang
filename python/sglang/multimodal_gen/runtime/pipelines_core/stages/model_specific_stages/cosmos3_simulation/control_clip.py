@@ -17,10 +17,8 @@ from sglang.multimodal_gen.runtime.utils.vision import (
     rgb_hwc_uint8,
 )
 
-# Most buffer the decode reserves before it knows how long the clip is, and a
-# longer clip doubles it. Arbitrary: host pages are committed only when the
-# decode first writes them.
-INITIAL_BUFFER_BYTES = 1 << 30
+# Initial decode buffer size before doubling on demand for longer clips.
+INITIAL_BUFFER_BYTES = 16 << 20
 
 
 class ControlClipDecode(RequestResource):

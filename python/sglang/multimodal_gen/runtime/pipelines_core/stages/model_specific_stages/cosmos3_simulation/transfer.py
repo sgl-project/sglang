@@ -460,6 +460,12 @@ def streams_control_encode(vae: Any) -> bool:
     return vae.use_feature_cache
 
 
+def _compact_control_frames(raw: torch.Tensor) -> torch.Tensor:
+    if raw.untyped_storage().nbytes() > raw.numel() * raw.element_size():
+        return raw.permute(1, 2, 3, 0).clone().permute(3, 0, 1, 2)
+    return raw
+
+
 def _frame_digest(frames: torch.Tensor) -> bytes:
     digest = hashlib.sha256()
     for start in range(0, int(frames.shape[1]), 16):
@@ -522,7 +528,7 @@ def encode_decoding_control_latent(
             latent = stream_posterior().mode()
             return _normalized_latent(vae, latent), decode.frames(0, 0)
         raw = decode.frames(0, encoded_frames)
-        frames = raw if fit is None else fit(raw)
+        frames = _compact_control_frames(raw) if fit is None else fit(raw)
         cache_args = (
             "control_frames",
             str(frames.dtype),
@@ -558,7 +564,9 @@ def encode_decoding_control_latent(
 
     latent = stream_posterior().mode()
     frames = (
-        decode.frames(0, encoded_frames) if fit is None else torch.cat(fitted, dim=1)
+        _compact_control_frames(decode.frames(0, encoded_frames))
+        if fit is None
+        else torch.cat(fitted, dim=1)
     )
     return _normalized_latent(vae, latent), frames
 
@@ -838,8 +846,8 @@ class CosmosDreamsTransferPrepareStage(PipelineStage):
             )
             if latent is None:
                 # Trimmed first: a frame the rollout never sees is not resized.
-                frames = decode.frames(0, total_frames)
-                frames = frames if fit is None else fit(frames)
+                raw = decode.frames(0, total_frames)
+                frames = _compact_control_frames(raw) if fit is None else fit(raw)
         finally:
             decode.close()
         if int(frames.shape[1]) != total_frames:
