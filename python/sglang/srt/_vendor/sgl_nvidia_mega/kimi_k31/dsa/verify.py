@@ -414,14 +414,17 @@ class PreparedSparseVerifyMla:
             from ..sm103.dsa.index_front import FusedIndexFront
 
             from ..sm103.dsa.index_front import SMALL_MAX_ROWS, SmallIndexFront
-            from ..verify_binding import FRONT_ON_MAIN, small_front
+            from ..verify_binding import FRONT_ON_MAIN, FRONT_ON_MAIN_SMALL, small_front
 
-            self.front_on_main = FRONT_ON_MAIN
             key, key_col, gate_col = front
             kind = (
                 SmallIndexFront
                 if small_front(rows, SMALL_MAX_ROWS)
                 else FusedIndexFront
+            )
+            # SmallIndexFront widths run front on main by default (verify_binding.FRONT_ON_MAIN_SMALL).
+            self.front_on_main = FRONT_ON_MAIN or (
+                FRONT_ON_MAIN_SMALL and kind is SmallIndexFront
             )
             self.index_projection = kind(
                 weights, key, rows, key_col=key_col, gate_col=gate_col, scratch=scratch

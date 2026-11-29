@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
-"""``index_front_s.cuh`` of sgl-nvidia-mega 501555e (sgl_nvidia_mega/kimi_k31/sm103/dsa/index_front_s.cuh), verbatim, as a
+"""``index_front_s.cuh`` of sgl-nvidia-mega 07ecd97 (sgl_nvidia_mega/kimi_k31/sm103/dsa/index_front_s.cuh), verbatim, as a
 Python string: SGLang's Python source overlay carries only .py files, so the JIT header ships as text and
 ``_cuh.materialize`` writes it, content-addressed, under SGLang's JIT cache before ``load_jit`` compiles it.
 Vendored in ARIA R4-MV's layout (tasks 4dcca787, fc69eb7c); see ``sglang.srt._vendor.sgl_nvidia_mega``."""
 
 NAME = "index_front_s.cuh"
-SHA256 = "00cb05809a0c8185df6201cee5b6841c4996006dc54a6a51fd0040536d190427"
+SHA256 = "5df0c73471fafe00b84851d0415846d2a5fe9c9f9501309c41e91c5919d7bb99"
 
 SOURCE = r'''// SPDX-License-Identifier: Apache-2.0
 // K3.1 sparse verify index front for 1-32 rows on 64 CTAs (FusedIndexFront's method with a small footprint), as one PDL
@@ -19,6 +19,9 @@ SOURCE = r'''// SPDX-License-Identifier: Apache-2.0
 // 16 (w % 4) .. + 15 by every row over its K half of each chunk (mma.sync BF16, FP32 accumulation), the two K halves
 // add in fixed order with one BF16 rounding. The head's amax meets through DSMEM. CTA c (< rows) also stores row c's
 // index key. 64 CTAs leave the other SMs to the MLA query and the score kernel behind it.
+// Layout 1 (default, ``index_front.SMALL_LAYOUT``): the same CTAs and MMA sequence, with each wq_b chunk landing as two
+// 64 x 64 TMA tiles (128-B swizzle) on a per-stage mbarrier instead of 1024 16-B cp.async; bit-identical outputs.
+
 #include <sgl_kernel/tensor.h>
 #include <sgl_kernel/utils.h>
 
@@ -28,6 +31,8 @@ SOURCE = r'''// SPDX-License-Identifier: Apache-2.0
 #include <dlpack/dlpack.h>
 #include <tvm/ffi/container/tensor.h>
 
+#include <cuda.h>
+#include <cudaTypedefs.h>
 #include <cuda_bf16.h>
 #include <cstdint>
 
@@ -337,12 +342,256 @@ __global__ void __launch_bounds__(kThreads, 1) index_front_s_kernel(const __grid
   }
 }
 
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Row layout fed by the tensor-memory accelerator (layout 1). The row layout's CTAs, MMA sequence, rounding points and
+// outputs; each 64 x 128 wq_b chunk lands as two 64 x 64 TMA tiles (128-B swizzle; one thread issues them, one mbarrier
+// per ring stage counts the bytes) instead of 1024 16-B cp.async per chunk, whose issue bounds the row layout's fill to
+// ~50 GB/s per SM. ldmatrix reads the swizzled tiles; the head amax runs on 8 threads per verify row (an exact max).
+__device__ __forceinline__ void mbar_init(uint64_t* bar, uint32_t count) {
+  asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;\n" ::"r"(smem_addr(bar)), "r"(count) : "memory");
+}
+__device__ __forceinline__ void mbar_init_fence() { asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory"); }
+__device__ __forceinline__ void mbar_expect_tx(uint64_t* bar, uint32_t bytes) {
+  asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;\n" ::"r"(smem_addr(bar)), "r"(bytes) : "memory");
+}
+__device__ __forceinline__ void mbar_wait(uint64_t* bar, uint32_t parity) {
+  asm volatile(
+      "{\n.reg .pred P1;\nLAB_WAIT:\n"
+      "mbarrier.try_wait.parity.shared::cta.b64 P1, [%0], %1;\n"
+      "@P1 bra DONE;\nbra LAB_WAIT;\nDONE:\n}\n" ::"r"(smem_addr(bar)),
+      "r"(parity)
+      : "memory");
+}
+struct ParamsTma {
+  CUtensorMap wq_b_map;  // wq_b [4096, 1536] BF16, box 64 x 64, 128-B swizzle
+  Params p;
+};
+
+struct SmemTma {
+  alignas(1024) uint8_t ring[kRing][2][kOwn][128];  // chunk = two 64-row x 64-K tiles (K halves), 128-B swizzled rows
+  alignas(16) uint8_t x[kMaxRows][kLora * 2 + 16];
+  alignas(16) __nv_bfloat16 wqa[kLora];
+  float val[kOwn][kMaxRows];
+  float ex_amax[kSplit][kMaxRows];
+  float scale[kMaxRows];
+  alignas(8) uint64_t full[kRing];
+};
+static_assert(sizeof(float) * 2 * kOwn * kMaxRows <= sizeof(uint8_t) * kRing * 2 * kOwn * 128, "partials fit");
+
+__device__ __forceinline__ void tma_tile(void* dst, const CUtensorMap* map, int k, int row, uint64_t* bar) {
+  asm volatile(
+      "cp.async.bulk.tensor.2d.shared::cluster.global.tile.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3}], [%4];\n" ::
+          "r"(smem_addr(dst)),
+      "l"(reinterpret_cast<uint64_t>(map)), "r"(k), "r"(row), "r"(smem_addr(bar))
+      : "memory");
+}
+
+// Chunk c of this CTA's 64 wq_b rows -> ring stage c % kRing (thread 0).
+__device__ __forceinline__ void issue_tma(SmemTma& s, const CUtensorMap* map, int row0, int c) {
+  uint64_t* bar = &s.full[c % kRing];
+  mbar_expect_tx(bar, kOwn * kChunk * 2);
+  tma_tile(&s.ring[c % kRing][0][0][0], map, c * kChunk, row0, bar);
+  tma_tile(&s.ring[c % kRing][1][0][0], map, c * kChunk + kChunk / 2, row0, bar);
+}
+
+template <int kN>  // 8-row blocks of verify rows (1-4)
+__global__ void __launch_bounds__(kThreads, 1) index_front_s_tma_kernel(const __grid_constant__ ParamsTma q) {
+  extern __shared__ __align__(1024) uint8_t smem_raw[];
+  SmemTma& s = *reinterpret_cast<SmemTma*>(smem_raw + ((1024 - (smem_addr(smem_raw) & 1023)) & 1023));
+  const Params& p = q.p;
+  const CUtensorMap* map = &q.wq_b_map;
+  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, qd = lane & 3;
+  const int head = blockIdx.x / kSplit;
+  const uint32_t rank = cluster_rank();
+  const int row0 = head * kDim + static_cast<int>(rank) * kOwn;  // first wq_b row of this CTA
+  const bool keys = static_cast<int>(blockIdx.x) < p.rows && warp == kWarps - 1;
+
+  cluster_arrive_relaxed();
+  if (tid == 0) {
+    asm volatile("prefetch.tensormap [%0];\n" ::"l"(reinterpret_cast<uint64_t>(map)) : "memory");
+#pragma unroll
+    for (int i = 0; i < kRing; ++i) mbar_init(&s.full[i], 1);
+    mbar_init_fence();
+  }
+  __syncthreads();
+  // Weights only before the wait: the first kRing chunks (TMA, thread 0) and w_qa (cp.async).
+  if (tid == 0) {
+#pragma unroll 1
+    for (int c = 0; c < kRing; ++c) issue_tma(s, map, row0, c);
+  }
+  for (int i = tid; i < kLora / 8; i += kThreads) cp_async16(&s.wqa[i * 8], p.w_qa + i * 8);
+  cp_async_commit();
+  float kw[4] = {0.f, 0.f, 0.f, 0.f}, kb[4] = {0.f, 0.f, 0.f, 0.f};
+  if (keys) {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      kw[i] = p.key_w[lane * 4 + i];
+      kb[i] = p.key_b[lane * 4 + i];
+    }
+  }
+  pdl_wait();
+  pdl_trigger();
+
+  if (keys) store_index_key(p, blockIdx.x, lane, kw, kb);
+
+  // Normalize the verify rows into SMEM: warp w owns rows w, w + 8, w + 16, w + 24.
+  constexpr int kQaChunks = kLora / 8 / 32;  // 16-B pieces per lane and row
+  uint4 xa[kN][kQaChunks];
+#pragma unroll
+  for (int h = 0; h < kN; ++h) {
+    const int r = warp + h * 8;
+    const uint4* src = reinterpret_cast<const uint4*>(p.projected + static_cast<int64_t>(r) * p.pitch);
+#pragma unroll
+    for (int i = 0; i < kQaChunks; ++i) xa[h][i] = r < p.rows ? src[i * 32 + lane] : make_uint4(0, 0, 0, 0);
+  }
+  cp_async_wait_all();  // w_qa
+  __syncthreads();
+#pragma unroll
+  for (int h = 0; h < kN; ++h) {
+    const int r = warp + h * 8;
+    float ss = 0.f;
+#pragma unroll
+    for (int i = 0; i < kQaChunks; ++i) {
+      const __nv_bfloat16* e = reinterpret_cast<const __nv_bfloat16*>(&xa[h][i]);
+#pragma unroll
+      for (int j = 0; j < 8; ++j) ss = fmaf(__bfloat162float(e[j]), __bfloat162float(e[j]), ss);
+    }
+    ss = warp_sum(ss);
+    const float rr = rsqrtf(ss / static_cast<float>(kLora) + p.eps);
+#pragma unroll
+    for (int i = 0; i < kQaChunks; ++i) {
+      const int k0 = (i * 32 + lane) * 8;
+      const __nv_bfloat16* e = reinterpret_cast<const __nv_bfloat16*>(&xa[h][i]);
+      const uint4 wv = *reinterpret_cast<const uint4*>(&s.wqa[k0]);
+      const __nv_bfloat16* wqa = reinterpret_cast<const __nv_bfloat16*>(&wv);
+      __align__(16) __nv_bfloat16 o[8];
+#pragma unroll
+      for (int j = 0; j < 8; ++j)
+        o[j] = r < p.rows ? __float2bfloat16_rn(__bfloat162float(e[j]) * rr * __bfloat162float(wqa[j]))
+                          : __float2bfloat16_rn(0.f);
+      *reinterpret_cast<uint4*>(&s.x[r][k0 * 2]) = *reinterpret_cast<const uint4*>(o);
+    }
+  }
+  if constexpr (kN % 2 == 1) {
+    for (int i = tid; i < 8 * (kLora * 2 / 16); i += kThreads) {
+      const int r = kN * 8 + i / (kLora * 2 / 16), j = i % (kLora * 2 / 16);
+      *reinterpret_cast<uint4*>(&s.x[r][j * 16]) = make_uint4(0, 0, 0, 0);
+    }
+  }
+  __syncthreads();
+
+  // wq_b rows 16 mb .. + 15 x verify rows, K half kh of every chunk (= tile kh; the row layout's sequence).
+  const int mb = warp % 4, kh = warp / 4;
+  const int lm = lane >> 3, li = lane & 7;
+  const int ra = 16 * mb + li + 8 * (lm & 1);  // this lane's A row (ldmatrix x4 row address)
+  float acc[kN][4];
+#pragma unroll
+  for (int n = 0; n < kN; ++n) acc[n][0] = acc[n][1] = acc[n][2] = acc[n][3] = 0.f;
+#pragma unroll 1
+  for (int c = 0; c < kChunks; ++c) {
+    const int st = c % kRing;
+    mbar_wait(&s.full[st], static_cast<uint32_t>((c / kRing) & 1));
+    const uint8_t* tile = &s.ring[st][kh][ra][0];
+#pragma unroll
+    for (int ks = 0; ks < kChunk / 16 / 2; ++ks) {
+      const int kl = (kh * (kChunk / 2)) + ks * 16;  // K within the chunk
+      const int kg = c * kChunk + kl;               // K within q_a
+      const int j = 2 * ks + (lm >> 1);              // 16-B piece of the 128-B tile row, before the swizzle
+      uint32_t a[4];
+      ldmatrix_x4(a, tile + ((j ^ (ra & 7)) << 4));
+#pragma unroll
+      for (int pr = 0; pr < (kN + 1) / 2; ++pr) {
+        uint32_t b[4];
+        ldmatrix_x4(b, &s.x[16 * pr + li + 8 * (lm >> 1)][(kg + 8 * (lm & 1)) * 2]);
+        mma_bf16(acc[2 * pr], a[0], a[1], a[2], a[3], b[0], b[1]);
+        if (2 * pr + 1 < kN) mma_bf16(acc[2 * pr + 1], a[0], a[1], a[2], a[3], b[2], b[3]);
+      }
+    }
+    __syncthreads();  // every warp is done with stage st
+    if (tid == 0 && c + kRing < kChunks) issue_tma(s, map, row0, c + kRing);
+  }
+  // K-half partials -> SMEM (over the ring), then a fixed-order add and one BF16 rounding.
+  float* part = reinterpret_cast<float*>(&s.ring[0][0][0][0]);  // [kh][wq row][verify row]
+  auto at = [&](int h, int r, int b) -> float& { return part[(h * kOwn + r) * kMaxRows + b]; };
+#pragma unroll
+  for (int n = 0; n < kN; ++n) {
+    const int r = 16 * mb + g, b = 8 * n + 2 * qd;
+    at(kh, r, b) = acc[n][0];
+    at(kh, r, b + 1) = acc[n][1];
+    at(kh, r + 8, b) = acc[n][2];
+    at(kh, r + 8, b + 1) = acc[n][3];
+  }
+  __syncthreads();
+  for (int i = tid; i < kOwn * p.rows; i += kThreads) {
+    const int r = i / p.rows, b = i % p.rows;
+    s.val[r][b] = bf16_round(at(0, r, b) + at(1, r, b));
+  }
+  __syncthreads();
+
+  cluster_wait_acquire();  // pairs with the arrive at kernel start: the peer is running
+  {  // this CTA's 64-row amax per verify row on 8 threads (an exact max), to both CTAs of the head's cluster
+    const int b = tid >> 3, part8 = tid & 7;
+    float amax = 0.f;
+    if (b < p.rows) {
+#pragma unroll
+      for (int r = part8; r < kOwn; r += 8) amax = fmaxf(amax, fabsf(s.val[r][b]));
+    }
+#pragma unroll
+    for (int d = 1; d < 8; d <<= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, d));
+    if (part8 == 0 && b < p.rows) {
+#pragma unroll
+      for (int c = 0; c < kSplit; ++c) st_peer_f32(&s.ex_amax[rank][b], c, amax);
+    }
+  }
+  cluster_arrive_release();
+  cluster_wait_acquire();
+  for (int b = tid; b < p.rows; b += kThreads) {
+    float amax = 0.f;
+#pragma unroll
+    for (int c = 0; c < kSplit; ++c) amax = fmaxf(amax, s.ex_amax[c][b]);
+    s.scale[b] = fmaxf(amax, 1e-4f) * (1.0f / 448.0f);
+    if (rank == 0) {
+      const float gate = __bfloat162float(p.projected[static_cast<int64_t>(b) * p.pitch + p.gate_col + head]);
+      const float g2 = bf16_round(gate * 0.17677669529663687f);         // 32^-0.5
+      p.w[b * kHeads + head] = g2 * s.scale[b] * 0.08838834764831845f;  // 128^-0.5
+    }
+  }
+  __syncthreads();
+  for (int i = tid; i < kOwn * p.rows; i += kThreads) {
+    const int r = i % kOwn, b = i / kOwn;
+    const float y = fminf(fmaxf(__fdiv_rn(s.val[r][b], s.scale[b]), -448.f), 448.f);
+    p.q8[(static_cast<int64_t>(b) * kHeads + head) * kDim + rank * kOwn + r] = to_e4m3(y);
+  }
+}
+
+// wq_b's tensor map (encoded on the host per call: the call is a graph capture or an eager step).
+inline CUtensorMap wq_b_map(const void* wq_b) {
+  static PFN_cuTensorMapEncodeTiled_v12000 encode = [] {
+    void* sym = nullptr;
+    cudaDriverEntryPointQueryResult status{};
+    CHECK_CUDA(cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &sym, 12000, cudaEnableDefault, &status));
+    sglang::host::RuntimeCheck(status == cudaDriverEntryPointSuccess && sym != nullptr, "cuTensorMapEncodeTiled unavailable");
+    return reinterpret_cast<PFN_cuTensorMapEncodeTiled_v12000>(sym);
+  }();
+  CUtensorMap map{};
+  const cuuint64_t dims[2] = {static_cast<cuuint64_t>(kLora), static_cast<cuuint64_t>(kHeads * kDim)};
+  const cuuint64_t strides[1] = {static_cast<cuuint64_t>(kLora) * 2};
+  const cuuint32_t box[2] = {64, static_cast<cuuint32_t>(kOwn)};
+  const cuuint32_t elem[2] = {1, 1};
+  const CUresult res = encode(&map, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, 2, const_cast<void*>(wq_b), dims, strides, box,
+                              elem, CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_128B,
+                              CU_TENSOR_MAP_L2_PROMOTION_L2_256B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
+  sglang::host::RuntimeCheck(res == CUDA_SUCCESS, "wq_b tensor map: cuTensorMapEncodeTiled failed ", static_cast<int>(res));
+  return map;
+}
+
 struct Binding {
   static void run(const tvm::ffi::TensorView projected, const tvm::ffi::TensorView w_qa,
                   const tvm::ffi::TensorView wq_b, const tvm::ffi::TensorView q8, const tvm::ffi::TensorView w,
                   const double eps, const int64_t key_col, const int64_t gate_col, const tvm::ffi::TensorView key_w,
                   const tvm::ffi::TensorView key_b, const double key_eps, const tvm::ffi::TensorView cache,
-                  const tvm::ffi::TensorView slots) {
+                  const tvm::ffi::TensorView slots, const int64_t layout) {
     using namespace sglang::host;
     const int64_t rows = projected.size(0);
     RuntimeCheck(rows >= 1 && rows <= kMaxRows, "small index front serves 1-32 rows");
@@ -374,17 +623,31 @@ struct Binding {
              static_cast<int>(rows),
              static_cast<float>(eps),
              static_cast<float>(key_eps)};
-    const size_t bytes = sizeof(Smem);
+    RuntimeCheck(layout == 0 || layout == 1, "layout: 0 cp.async ring, 1 TMA tiles");
+    const size_t bytes = layout == 1 ? sizeof(SmemTma) + 1024 : sizeof(Smem);
     const int n = static_cast<int>((rows + 7) / 8);
     auto go = [&](auto kernel) {
       CHECK_CUDA(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(bytes)));
       LaunchKernel(kHeads * kSplit, kThreads, projected.device(), bytes)
           .config({.use_pdl = true, .cluster_dim = dim3(kSplit, 1, 1)})(kernel, p);
     };
-    if (n == 1) go(index_front_s_kernel<1>);
-    else if (n == 2) go(index_front_s_kernel<2>);
-    else if (n == 3) go(index_front_s_kernel<3>);
-    else go(index_front_s_kernel<4>);
+    if (layout == 1) {
+      const ParamsTma q{wq_b_map(wq_b.data_ptr()), p};
+      auto go_tma = [&](auto kernel) {
+        CHECK_CUDA(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(bytes)));
+        LaunchKernel(kHeads * kSplit, kThreads, projected.device(), bytes)
+            .config({.use_pdl = true, .cluster_dim = dim3(kSplit, 1, 1)})(kernel, q);
+      };
+      if (n == 1) go_tma(index_front_s_tma_kernel<1>);
+      else if (n == 2) go_tma(index_front_s_tma_kernel<2>);
+      else if (n == 3) go_tma(index_front_s_tma_kernel<3>);
+      else go_tma(index_front_s_tma_kernel<4>);
+    } else {
+      if (n == 1) go(index_front_s_kernel<1>);
+      else if (n == 2) go(index_front_s_kernel<2>);
+      else if (n == 3) go(index_front_s_kernel<3>);
+      else go(index_front_s_kernel<4>);
+    }
   }
 };
 

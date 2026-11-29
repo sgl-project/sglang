@@ -19,6 +19,17 @@ FOLD_INDEX_PROJECTION = os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_INDEX_FRONT", "
 # "2": the DCP q-mailbox step runs the index front, scoring and top-k exchange on main right behind the projection (PDL)
 # and the MLA query on the index stream; otherwise the front runs on the index stream beside the MLA query.
 FRONT_ON_MAIN = os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_INDEX_FRONT", "1") == "2"
+# SmallIndexFront widths (17-32 rows) also run front on main (SGLANG_NVIDIA_MEGAKERNEL_INDEX_FRONT_SMALL_MAIN, default
+# "1"; "0" keeps the index stream). Beside the main-stream MLA query (96 CTAs, 119 KB of shared memory, 206 registers)
+# the front's 64 CTAs (~210 KB each) do not all fit the SMs, so its last clusters start only as query CTAs exit and the
+# front takes two waves; on main it launches first (PDL behind the projection, staging wq_b while the projection
+# drains) and the query, which has slack until the core, takes the SMs left. Same kernels and inputs, stream order only
+# (bitwise). GB300 TP8/DCP8 K5, ~100k context, in-engine nsys per MLA layer at 24 rows: front 18.6 -> 13.6 us,
+# projection end -> top-k push end 31.4 -> 29.1 us (R9-MK-ROW-FRONTS C2, ARIA 6f0cb8cd). FusedIndexFront widths
+# (<= 16 rows) keep the index stream.
+FRONT_ON_MAIN_SMALL = (
+    FOLD_INDEX_PROJECTION and os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_INDEX_FRONT_SMALL_MAIN", "1") == "1"
+)
 FOLDED_ROW_ALIGN = 64  # the projection's M tile: no partial weight tile
 # Verify widths (rows) up to which the folded projection and the index front run; wider widths project the
 # [qkv-a | gate] rows only and run the separate index chain. With FusedIndexFront alone, 16: in serving (GB300 TP8/DCP8,

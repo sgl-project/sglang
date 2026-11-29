@@ -148,7 +148,7 @@ package's module layout and the mailboxes it pushes into.
 """
 
 UPSTREAM_REPO = "sgl-project/sgl-nvidia-mega"
-UPSTREAM_COMMIT = "501555e9843d3cc4ded54f36d2d1dbf9d4d8e163"
+UPSTREAM_COMMIT = "07ecd97e5bde20601192ded9d8af0c40dfcd7075"
 UPSTREAM_PACKAGE = "sgl_nvidia_mega.kimi_k31"
 # The image's installed sgl-nvidia-mega (untouched): image v2 ships 4a94929.
 IMAGE_MEGA_COMMIT = "4a94929124640780dcef06388da2e9a62bd0f2c5"
@@ -195,7 +195,7 @@ UPSTREAM_SHA256 = {
     "sgl_nvidia_mega/kimi_k31/dsa/prepared.py": "3672b9d3923e9a4bf262bf892db851ed5b269c69b9ecf308a49f618a6d414edf",
     "sgl_nvidia_mega/kimi_k31/dsa/scratch.py": "ca68a210cb33a8c0d8517aa42a92bbe6008a5f86b6389ee6e30797af71d1ef60",
     "sgl_nvidia_mega/kimi_k31/dsa/split.py": "6f1e8424729a620d790396bb42d240b3bbfb0532ead25318bd60c0d9721c0f14",
-    "sgl_nvidia_mega/kimi_k31/dsa/verify.py": "2819d4659a07a9ba0abf93d4e05dea166d2d072fc380ca116dde9e3588d978ce",
+    "sgl_nvidia_mega/kimi_k31/dsa/verify.py": "1cdee0a4bfc3f16fadf2c2e0a8a91489a6e7e704b6bf9316e6768f28f3c2518c",
     "sgl_nvidia_mega/kimi_k31/dsa_binding.py": "1905cf7047947be06ccd8049507719cebc26793ffb307a6920d56a3416dc87d2",
     "sgl_nvidia_mega/kimi_k31/dsa_executor.py": "30f23442b912cc4cef94569a3ab3a6b482488b3e55d3c0afd5421bd941d90774",
     "sgl_nvidia_mega/kimi_k31/dsa_spec.py": "d94bf33b8dae9399e4197c25f81219e1a767be5e0ab7814281f614fdd1831c3d",
@@ -231,8 +231,8 @@ UPSTREAM_SHA256 = {
     "sgl_nvidia_mega/kimi_k31/sm103/draft/topp_accept.py": "3e18a459fb798c18a9a92ed4d1f9699fe726ae2c72d6f4feff5a1faa5edbc5dc",
     "sgl_nvidia_mega/kimi_k31/sm103/dsa/__init__.py": "e3b2c3d8481d1d2ce30e617230192092399a68b3c1261f06f7f3a4427c2e4025",
     "sgl_nvidia_mega/kimi_k31/sm103/dsa/index_front.cuh": "3a0e3d2324b454ec6f0e788cdbfc88905f0bd620171f84a55fe05244554b3ccd",
-    "sgl_nvidia_mega/kimi_k31/sm103/dsa/index_front.py": "35868991fe959be5ccf17acbe14266419c4ee2a7ec6f98412d8c2a6f37a1aec5",
-    "sgl_nvidia_mega/kimi_k31/sm103/dsa/index_front_s.cuh": "00cb05809a0c8185df6201cee5b6841c4996006dc54a6a51fd0040536d190427",
+    "sgl_nvidia_mega/kimi_k31/sm103/dsa/index_front.py": "6199357c34494649c206b29e82898c9d50184d722296a5328737a05d049a84d4",
+    "sgl_nvidia_mega/kimi_k31/sm103/dsa/index_front_s.cuh": "5df0c73471fafe00b84851d0415846d2a5fe9c9f9501309c41e91c5919d7bb99",
     "sgl_nvidia_mega/kimi_k31/sm103/dsa/index_front_s.py": "4a54285c0e918a7f4a4bdbc58dc4eaf68ef6abf028c84cea6b71c932a012f5cd",
     "sgl_nvidia_mega/kimi_k31/sm103/dsa/index_q.cuh": "5a1821cf3044c03e9a7315ee1ac878494b02a7a539c304d32cd5c24cc702f2ca",
     "sgl_nvidia_mega/kimi_k31/sm103/dsa/index_q.py": "bcc1a7db836e66d51c0e070adad42909fd95471277f376e67cac9e9597cdac48",
@@ -298,7 +298,7 @@ UPSTREAM_SHA256 = {
     "sgl_nvidia_mega/kimi_k31/sm103/k3/oproj/prepared.py": "efd175eeca0ee6eef7c2737ba978a1bbece39b2e7d8558ba4eb0d2c86b89a743",
     "sgl_nvidia_mega/kimi_k31/sm103/k3/oproj/producer.py": "d83b73c406dd8339af613178f54237242110209d6099372b02f81524abd53026",
     "sgl_nvidia_mega/kimi_k31/spec.py": "9f277d71a5911c82151210225ca7db64368b899d19bab38efdb855adf1b0b74c",
-    "sgl_nvidia_mega/kimi_k31/verify_binding.py": "d427f9806a66afa98ef8b6ae4c4940e22788187ee3b9094c9f4478b8e2de4f42",
+    "sgl_nvidia_mega/kimi_k31/verify_binding.py": "005663757132cf1b0bc913fe3caa2450d44abc0ecd182557c8ae3b7587da6182",
     "sgl_nvidia_mega/kimi_k31/verify_contract.py": "af55fbcf035928a00d6418f5a05514bde1ce6a71dc8b1449aebec341a7461d40",
     "sgl_nvidia_mega/kimi_k31/verify_executor.py": "ca370bf6022a977d03924c14bb40ff96012b8a8b1f4c86e0da61159e90b55104",
     "sgl_nvidia_mega/kimi_k31/verify_indexer.py": "c9120b850fce354710d35a3463eb31ec70c9bd60cb89023a70062d6b6c600df2",
