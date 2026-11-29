@@ -264,7 +264,7 @@ class ForwardTimings:
         end.record()
         self.events.append((step, (*shape, can_run_graph), start, end))
 
-    def collect(self, group, rank, size):
+    def collect(self, group, rank, group_size):
         local = {}
         for step, shape, start, end in self.events:
             ms = None
@@ -273,12 +273,12 @@ class ForwardTimings:
                 if not isfinite(ms) or ms <= 0:
                     ms = None
                 if len(shape) > 3 and isinstance(shape[3], torch.Tensor):
-                    mode, size, tokens, lengths, *extra = shape
+                    mode, batch_size, tokens, lengths, *extra = shape
                     shape = (
                         mode,
-                        size,
+                        batch_size,
                         tokens,
-                        _context_bucket(int(lengths.sum()), size),
+                        _context_bucket(int(lengths.sum()), batch_size),
                         *extra,
                     )
             elif shape and len(shape) > 3 and isinstance(shape[3], torch.Tensor):
@@ -286,7 +286,7 @@ class ForwardTimings:
                 # cannot be read or sent to another process while DMA is pending.
                 shape = (shape[0],)
             local[step] = (shape, ms, end is None)
-        ranks = [None] * size if rank == 0 else None
+        ranks = [None] * group_size if rank == 0 else None
         dist.gather_object(local, ranks, dst=0, group=group)
         if rank != 0:
             return None
