@@ -682,8 +682,10 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             self.attn_backend.enable_early_verify_metadata()
             logger.info(
                 "Target verify metadata staged on a side stream beside the draft graph "
-                "for variants %s.",
-                sorted(DSV41_EARLY_VERIFY_VARIANTS),
+                "(attention variants: %s).",
+                sorted(DSV41_EARLY_VERIFY_VARIANTS)
+                if self.attention_graph_variants is not None
+                else "none",
             )
 
         # --- capture --------------------------------------------------
@@ -1888,7 +1890,9 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         attention_variant,
     ) -> None:
         """The attention backend's out-of-graph metadata prep for this replay."""
-        self._stage_verify_checkpoint_ids(forward_batch, bs)
+        early_track = early_staged and self._early_verify_metadata.took_track
+        if not early_track:
+            self._stage_verify_checkpoint_ids(forward_batch, bs)
         # Glue-graph fast path: pointer-stable prep (static buffers + pool
         # tensors only) is captured per key; guards keep every python-visible
         # branch inside the backends constant for that key.
@@ -1900,8 +1904,17 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             and self.model_runner.lora_manager is None
         )
         if early_staged:
-            # The side stream already replayed the glue graph for this step's inputs.
+            # The side stream already replayed the glue graph for this step's inputs;
+            # the state-track ids are this step's (copied above, after the stage).
             self._metadata_glue.reinstall(glue_key)
+            if (
+                not early_track
+                and self._verify_checkpoint_ids is not None
+                and forward_batch.mamba_track_indices is not None
+            ):
+                self.attn_backend.refresh_verify_track_indices(
+                    self._verify_checkpoint_ids[:bs], bs
+                )
         elif (
             glue_route
             and self._skip_glued_replay_view
@@ -1985,13 +1998,19 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             self._verify_checkpoint_ids[n:bs].zero_()
 
     def _wants_early_verify_metadata(self) -> bool:
-        """SGLANG_OPT_DSV41_TARGET_METADATA_EARLY, from facts fixed before the buffers
-        are shared."""
+        """Early verify metadata (DSpark behind SGLANG_OPT_DSV41_TARGET_METADATA_EARLY,
+        DFlash by default), from facts fixed before the buffers are shared."""
+        spec = self.model_runner.spec_algorithm
         return (
-            envs.SGLANG_OPT_DSV41_TARGET_METADATA_EARLY.get()
-            and self.capture_forward_mode == ForwardMode.TARGET_VERIFY
+            self.capture_forward_mode == ForwardMode.TARGET_VERIFY
             and not self.model_runner.is_draft_worker
-            and self.model_runner.spec_algorithm.is_dspark()
+            and (
+                spec.is_dflash()
+                or (
+                    spec.is_dspark()
+                    and envs.SGLANG_OPT_DSV41_TARGET_METADATA_EARLY.get()
+                )
+            )
             and not self.ragged_verify_mode
             and torch.device(self.model_runner.device).type == "cuda"
             and not get_parallel().attn_dp_enabled
@@ -2021,11 +2040,14 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             return contextlib.nullcontext()
         return _attention_variant_during_prep(attention_variant)
 
-    def _early_variant_for(self, max_seq_len: Optional[int]) -> Optional[str]:
-        variants = self.attention_graph_variants
-        if not isinstance(variants, Dsv41CandidateGraphVariants):
+    def _early_variant_for(self, bs: int, max_seq_len: Optional[int]) -> Optional[str]:
+        """The attention variant an early stage replays for, as the replay will resolve
+        it (_resolve_attention_variant); None without variants at this bs or when the
+        variants cannot tell from the host length."""
+        if not self._attention_varies_at(bs):
             return None
-        return variants.select_for_max_seq_len(max_seq_len)
+        select = getattr(self.attention_graph_variants, "select_for_max_seq_len", None)
+        return None if select is None else select(max_seq_len)
 
     def stage_verify_metadata_early(
         self,
@@ -2036,25 +2058,48 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         positions: torch.Tensor,
         max_seq_len: Optional[int],
         after: torch.cuda.Event,
+        mamba_track_build=None,
     ) -> bool:
         """After the draft launch, stage the verify inputs and glue replay on a side
-        stream waiting on ``after``; False when this batch cannot be staged."""
+        stream waiting on ``after``; False when this batch cannot be staged.
+        ``mamba_track_build``: a callable building this step's state-track ids; the
+        stage runs it on the side stream (its device work there) and copies them into
+        the checkpoint-id buffer, which the glue replay reads."""
         early = self._early_verify_metadata
         if early is None:
             return False
         bs = seq_lens.shape[0]
         num_tokens = bs * self.captured_req_width
-        variant = self._early_variant_for(max_seq_len)
+        variant = self._early_variant_for(bs, max_seq_len)
         key = self._glue_key(bs, str(ForwardMode.TARGET_VERIFY), variant)
-        if (
-            bs not in self.capture_bs
-            or variant not in DSV41_EARLY_VERIFY_VARIANTS
-            or positions.shape[0] != num_tokens
+        # DSV4 stages only its early variants; other variants stage the replay's own
+        # (known from the host length); no variants at this bs, the one glue graph.
+        if isinstance(self.attention_graph_variants, Dsv41CandidateGraphVariants):
+            variant_ok = variant in DSV41_EARLY_VERIFY_VARIANTS
+        else:
+            variant_ok = (variant is None) == (not self._attention_varies_at(bs))
+        refused = (
+            "a bs without a captured verify graph"
+            if bs not in self.capture_bs
+            else f"attention variant {variant!r}"
+            if not variant_ok
+            else "the verify inputs' shape"
+            if positions.shape[0] != num_tokens
             or out_cache_loc is None
             or out_cache_loc.shape[0] != num_tokens
-            or not self._metadata_glue.is_captured(key)
-        ):
+            else None
+        )
+        if refused is not None or not self._metadata_glue.is_captured(key):
             early.discard()
+            # Not captured yet is the warm-up; anything else is logged once.
+            if refused is not None and not early.refused_logged:
+                early.refused_logged = True
+                logger.info(
+                    "Target verify metadata not staged early (bs %d): %s; the replay "
+                    "prepares it on the main stream.",
+                    bs,
+                    refused,
+                )
             return False
         early.stage(
             glue=self._metadata_glue,
@@ -2067,8 +2112,25 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 seq_lens=seq_lens,
             ),
             after=after,
+            track=(
+                (self._verify_checkpoint_ids, mamba_track_build)
+                if self._verify_checkpoint_ids is not None
+                and mamba_track_build is not None
+                else None
+            ),
         )
         return True
+
+    def discard_verify_metadata_early(self) -> None:
+        """Order the current stream after any staged side-stream work, for a verify that
+        will not replay the graph (so never takes the stage) but reads what it built."""
+        if self._early_verify_metadata is not None:
+            self._early_verify_metadata.discard()
+
+    @property
+    def stages_verify_metadata_early(self) -> bool:
+        """Whether stage_verify_metadata_early can stage this runner's verify metadata."""
+        return self._early_verify_metadata is not None
 
     def _take_early_verify_metadata(
         self, forward_batch: ForwardBatch, *, raw_bs: int, bs: int, is_ragged: bool, key
@@ -2119,23 +2181,37 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             )
 
     def _resolve_skips_prefilled_inputs(self) -> bool:
-        """The DSpark target verify runner, whose verify batches are pre-planned by
-        prepare_for_verify and then replayed from the same tensors."""
+        """A DSpark (behind its switch) or DFlash target verify runner, whose verify
+        batches are pre-planned by prepare_for_verify and then replayed from the same
+        tensors (the skip checks their identity)."""
+        spec = self.model_runner.spec_algorithm
         return (
-            envs.SGLANG_OPT_DSV41_DSPARK_SKIP_PREFILLED_INPUTS.get()
-            and not self.model_runner.is_draft_worker
+            not self.model_runner.is_draft_worker
             and self.capture_forward_mode == ForwardMode.TARGET_VERIFY
-            and self.model_runner.spec_algorithm.is_dspark()
+            and (
+                spec.is_dflash()
+                or (
+                    spec.is_dspark()
+                    and envs.SGLANG_OPT_DSV41_DSPARK_SKIP_PREFILLED_INPUTS.get()
+                )
+            )
         )
 
     def _glues_target_verify_metadata(self) -> bool:
-        """Whether this DSpark target verify runner's metadata prep runs through the
-        glue graph: switched on, and its backend declares the prep host-free."""
+        """Whether this target verify runner's metadata prep runs through the glue graph:
+        DSpark's behind its switch, DFlash's by default; either way only when the
+        backend declares the prep host-free."""
+        spec = self.model_runner.spec_algorithm
         if (
-            not envs.SGLANG_OPT_DSV41_TARGET_VERIFY_METADATA_GLUE.get()
-            or self.model_runner.is_draft_worker
+            self.model_runner.is_draft_worker
             or self.capture_forward_mode != ForwardMode.TARGET_VERIFY
-            or not self.model_runner.spec_algorithm.is_dspark()
+            or not (
+                spec.is_dflash()
+                or (
+                    spec.is_dspark()
+                    and envs.SGLANG_OPT_DSV41_TARGET_VERIFY_METADATA_GLUE.get()
+                )
+            )
         ):
             return False
         why = self.attn_backend.glue_target_verify_metadata()

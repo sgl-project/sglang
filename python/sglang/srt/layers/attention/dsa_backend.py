@@ -1627,6 +1627,31 @@ class DeepseekSparseAttnBackend(
             is not DeepseekSparseAttnBackend.init_kernel_metadata
         )
 
+    def glue_target_verify_metadata(self) -> str:
+        # The target verify replay prep (_apply_cuda_graph_metadata on a captured bs) reads
+        # only the runner's slots, the per-bs metadata buffers and the pools: the fused
+        # verify metadata, the paged-MQA schedule and the top-k plan, with every branch
+        # fixed by the configuration. The cases below take paths not audited for that.
+        from sglang.srt.speculative.ragged_verify import (
+            RaggedVerifyMode,
+            read_ragged_verify_mode,
+        )
+
+        for bad, why in (
+            (self.dsa_index_kpool > 1, "an index kpool"),
+            (self.dsa_decode_impl == "flashmla_kv", "the flashmla_kv decode metadata"),
+            (self.dsa_shards_index_k, "a sharded indexer"),
+            (get_parallel().attn_cp_size != 1, "context parallelism"),
+            (read_ragged_verify_mode() is not RaggedVerifyMode.STATIC, "ragged verify"),
+            (
+                self.runner_ids is not None and self.runner_ids.reads_are_translated,
+                "a translated (unified) pool",
+            ),
+        ):
+            if bad:
+                return why
+        return ""
+
     def init_kernel_metadata(self, forward_batch: ForwardBatch) -> None:
         """Refresh custom kernel state after eager or out-of-graph metadata setup."""
         pass

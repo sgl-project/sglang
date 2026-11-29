@@ -70,11 +70,20 @@ class TestHostFreeTargetVerifyPrep(CustomTestCase):
             )
 
 
-def _runner(*, draft=False, dspark=True, mode=ForwardMode.TARGET_VERIFY, backend=None):
+def _runner(
+    *,
+    draft=False,
+    dspark=True,
+    dflash=False,
+    mode=ForwardMode.TARGET_VERIFY,
+    backend=None,
+):
     runner = mod.DecodeCudaGraphRunner.__new__(mod.DecodeCudaGraphRunner)
     runner.model_runner = SimpleNamespace(
         is_draft_worker=draft,
-        spec_algorithm=SimpleNamespace(is_dspark=lambda: dspark),
+        spec_algorithm=SimpleNamespace(
+            is_dspark=lambda: dspark, is_dflash=lambda: dflash
+        ),
     )
     runner.capture_forward_mode = mode
     runner.attn_backend = backend if backend is not None else _backend()
@@ -94,6 +103,18 @@ class TestRunnerGluesTheTargetVerify(CustomTestCase):
                     _runner(backend=_backend(trtllm_attn=True)),
                 ):
                     self.assertFalse(runner._glues_target_verify_metadata())
+
+    def test_on_without_a_switch_for_a_host_free_dflash_verify(self):
+        with _parallel():
+            self.assertTrue(
+                _runner(dspark=False, dflash=True)._glues_target_verify_metadata()
+            )
+            for runner in (
+                _runner(dspark=False, dflash=True, draft=True),
+                _runner(dspark=False, dflash=True, mode=ForwardMode.DECODE),
+                _runner(dspark=False, dflash=True, backend=_backend(trtllm_attn=True)),
+            ):
+                self.assertFalse(runner._glues_target_verify_metadata())
 
     def test_the_target_glue_reads_the_registry_slot(self):
         runner = _runner()
