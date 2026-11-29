@@ -264,15 +264,16 @@ def test_dsv4_sm120_matches_direct_flashinfer(monkeypatch, stated_tp_group):
 
 
 @pytest.mark.parametrize(
-    ("config_kwargs", "interleaved", "swiglu_params"),
+    ("config_kwargs", "interleaved", "swiglu_params", "use_swiglu_step"),
     [
         pytest.param(
             {"gemm1_alpha": 1.702, "gemm1_clamp_limit": 7.0},
             True,
             (1.702, 1.0, 7.0),
+            False,
             id="gpt-oss",
         ),
-        pytest.param({}, False, (None, None, None), id="silu"),
+        pytest.param({}, False, (None, None, None), False, id="silu"),
         pytest.param(
             {
                 "gate_up_interleaved": False,
@@ -281,18 +282,32 @@ def test_dsv4_sm120_matches_direct_flashinfer(monkeypatch, stated_tp_group):
             },
             False,
             (1.5, 1.0, 5.0),
+            False,
             id="custom-swiglu",
         ),
         pytest.param(
             {"swiglu_limit": 6.0},
             False,
             (1.0, 0.0, 6.0),
+            False,
             id="clamped-silu",
+        ),
+        pytest.param(
+            {"gemm1_clamp_limit": 2.0},
+            False,
+            (1.0, 0.0, 2.0),
+            True,
+            id="post-silu-clamp",
         ),
     ],
 )
 def test_sm120_padding_layout_and_kernel(
-    monkeypatch, stated_tp_group, config_kwargs, interleaved, swiglu_params
+    monkeypatch,
+    stated_tp_group,
+    config_kwargs,
+    interleaved,
+    swiglu_params,
+    use_swiglu_step,
 ):
     if not torch.cuda.is_available():
         pytest.skip("CUDA required")
@@ -375,7 +390,6 @@ def test_sm120_padding_layout_and_kernel(
     )
     # The fused func reads the layer's MoE placement off the config.
     config.layer = layer
-    layer.moe_runner_config = config
     method.moe_runner_config = config
     method.runner = MoeRunner(MoeRunnerBackend.FLASHINFER_MXFP4, config)
     method._process_weights_for_sm120_cutlass(layer)
@@ -409,6 +423,7 @@ def test_sm120_padding_layout_and_kernel(
             assert actual is None
         else:
             torch.testing.assert_close(actual, torch.full_like(actual, expected))
+    assert method._use_swiglu_step is use_swiglu_step
     assert layer._mxfp4_backend == "flashinfer_cutlass_sm120"
 
     x = torch.randn(
@@ -463,7 +478,9 @@ def test_sm120_padding_layout_and_kernel(
         swiglu_limit=layer.swiglu_limit,
         use_w4_group_scaling=False,
         use_mxfp8_act_scaling=True,
-        activation_type=ActivationType.Swiglu,
+        activation_type=(
+            ActivationType.SwigluStep if use_swiglu_step else ActivationType.Swiglu
+        ),
         tune_max_num_tokens=8,
         output=expected,
     )

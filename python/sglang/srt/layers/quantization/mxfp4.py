@@ -376,6 +376,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             get_exec().moe.flashinfer_mxfp4_moe_precision
         )
         self._use_sm90_humming = False
+        self._use_swiglu_step = False
         # When `flashinfer_mxfp4` is enabled, dispatch to one of three FlashInfer
         # entry points depending on the GPU:
         #   - SM100 (Blackwell)  -> trtllm_fp4_block_scale_moe (existing)
@@ -1359,7 +1360,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         E = layer.num_local_experts
         device = layer.w13_weight.device
 
-        config = layer.moe_runner_config
+        config = self.moe_runner_config
         # Standard MXFP4 checkpoints use halves even when the config keeps
         # the default interleave flag. Match the Marlin loader convention.
         interleaved = config.gemm1_alpha is not None and config.gate_up_interleaved
@@ -1427,6 +1428,11 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         )
         layer.swiglu_limit = (
             Parameter(limit, requires_grad=False) if limit is not None else None
+        )
+        self._use_swiglu_step = (
+            layer.swiglu_limit is not None
+            and bool(config.gemm1_clamp_limit)
+            and config.gemm1_alpha is None
         )
         # The MXFP4 ABI uses a neutral global weight scale for each GEMM.
         layer.mxfp4_weight_global_scale = Parameter(
@@ -1559,6 +1565,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             swiglu_alpha=layer.swiglu_alpha,
             swiglu_beta=layer.swiglu_beta,
             swiglu_limit=layer.swiglu_limit,
+            use_swiglu_step=self._use_swiglu_step,
             padded_hidden=self._padded_hidden,
         )
         return self.runner.run(dispatch_output, quant_info)
