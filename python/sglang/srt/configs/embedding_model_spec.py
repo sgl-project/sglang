@@ -142,7 +142,7 @@ _EMBEDDING_ARCHITECTURES = {
     "XLMRobertaModel": (
         "xlm_roberta",
         EmbeddingExecution.ENCODER_ONLY,
-        PoolingStrategy.CLS,
+        PoolingStrategy.MODEL_DEFINED,
     ),
 }
 

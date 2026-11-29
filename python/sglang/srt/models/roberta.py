@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import json
 import os
 from typing import Iterable, Optional, Tuple
 
 import torch
 from torch import nn
+from transformers.utils import cached_file
 
 from sglang.srt.hf_transformers import download_from_hf
 from sglang.srt.layers.pooler import CrossEncodingPooler, Pooler, PoolingType
@@ -14,6 +16,7 @@ from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.bert import BertEncoder
+from sglang.srt.runtime_context import get_model
 
 RobertaConfig = None
 
@@ -199,6 +202,50 @@ def create_position_ids_from_input_ids(
     return incremental_indices.long() + padding_idx
 
 
+def _dense_pooling_type(model_path: str, revision: Optional[str]) -> PoolingType:
+    modules_path = cached_file(
+        model_path,
+        "modules.json",
+        revision=revision,
+        _raise_exceptions_for_missing_entries=False,
+    )
+    if modules_path is None:
+        return PoolingType.CLS
+    with open(modules_path, encoding="utf-8") as f:
+        modules = json.load(f)
+    for module in modules:
+        if module["type"] not in {
+            "sentence_transformers.models.Pooling",
+            "sentence_transformers.sentence_transformer.modules.pooling.Pooling",
+        }:
+            continue
+        config_path = cached_file(
+            model_path, "config.json", subfolder=module["path"], revision=revision
+        )
+        with open(config_path, encoding="utf-8") as f:
+            config = json.load(f)
+        modes = config.get("pooling_mode")
+        if modes is None:
+            modes = [
+                key.removeprefix("pooling_mode_")
+                for key, value in config.items()
+                if key.startswith("pooling_mode_") and value
+            ] or ["mean"]
+        if isinstance(modes, str):
+            modes = [modes]
+        supported = {
+            "cls": PoolingType.CLS,
+            "cls_token": PoolingType.CLS,
+            "mean": PoolingType.MEAN,
+            "mean_tokens": PoolingType.MEAN,
+            "lasttoken": PoolingType.LAST,
+        }
+        if len(modes) == 1 and modes[0] in supported:
+            return supported[modes[0]]
+        raise ValueError(f"Unsupported XLM-R sentence-transformers pooling: {modes}")
+    return PoolingType.CLS
+
+
 class XLMRobertaModel(nn.Module):
     def __init__(
         self,
@@ -228,7 +275,12 @@ class XLMRobertaModel(nn.Module):
             self._special_tokens = [t for t in self._special_tokens if t is not None]
         else:
             self._is_sparse = False
-            self.pooler = Pooler(pooling_type=PoolingType.CLS, normalize=True)
+            self.pooler = Pooler(
+                pooling_type=_dense_pooling_type(
+                    get_model().model_path, get_model().revision
+                ),
+                normalize=True,
+            )
 
     def forward(
         self,
