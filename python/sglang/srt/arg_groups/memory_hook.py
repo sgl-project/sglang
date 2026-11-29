@@ -214,12 +214,14 @@ def handle_gpu_memory_settings(server_args: Any):
         decode_cuda_graph_config.max_bs = cfg.torch_compile_max_bs
 
     if prefill_cuda_graph_config.max_bs is None:
-        # Unchunked modes (e.g. --chunked-prefill-size=-1 / --enable-mis) must
-        # still materialize positive prefill capture buckets from the GPU tier.
+        # Unchunked MIS (--enable-mis forces chunked_prefill_size=-1) still
+        # needs positive prefill capture buckets from the GPU tier; keep
+        # non-MIS --chunked-prefill-size=-1 behavior unchanged.
         prefill_token_budget = (
-            cfg.chunked_prefill_size
-            if cfg.chunked_prefill_size is not None and cfg.chunked_prefill_size > 0
-            else default_chunked_prefill_size
+            default_chunked_prefill_size
+            if cfg.enable_mis
+            and (cfg.chunked_prefill_size is None or cfg.chunked_prefill_size <= 0)
+            else cfg.chunked_prefill_size
         )
         # Default to the chunked prefill size; cap MLA capture at 8192 tokens.
         if not use_mla_backend(server_args):

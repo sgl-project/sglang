@@ -120,6 +120,34 @@ class TestMISPrefillCudaGraphGate(CustomTestCase):
                 self.assertEqual(prefill.bs[-1], expected_max_bs)
                 self.assertEqual(resolution_result(sa, "chunked_prefill_size"), -1)
 
+    def test_non_mis_unchunked_prefill_does_not_materialize_capture_buckets(self):
+        sa = ServerArgs(
+            model_path="dummy",
+            enable_mis=False,
+            chunked_prefill_size=-1,
+            mem_fraction_static=0.25,
+            cuda_graph_config=CudaGraphConfig(
+                decode=PhaseConfig(backend=Backend.DISABLED),
+                prefill=PhaseConfig(backend=Backend.BREAKABLE, max_bs=None),
+            ),
+        )
+        sa._cuda_graph_config_locked = set()
+        with (
+            patch(
+                "sglang.srt.arg_groups.memory_hook.use_mla_backend",
+                return_value=False,
+            ),
+            patch(
+                "sglang.srt.arg_groups.memory_hook.get_device_memory_capacity",
+                return_value=80 * 1024,
+            ),
+        ):
+            handle_gpu_memory_settings(sa)
+        prefill = resolution_result(sa, "cuda_graph_config").prefill
+        self.assertEqual(prefill.max_bs, -1)
+        self.assertEqual(prefill.bs, [])
+        self.assertEqual(resolution_result(sa, "chunked_prefill_size"), -1)
+
     def test_dp_attention_preserves_unchunked_mis_and_scales_prefill_budget(self):
         sa = ServerArgs(
             model_path="dummy",

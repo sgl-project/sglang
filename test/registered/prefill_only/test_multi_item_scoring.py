@@ -792,27 +792,64 @@ class TestMultiItemScoringPrefillCudaGraphParity(CustomTestCase):
         eager_outs = _collect_engine_outputs(
             engine_kwargs=dict(common, disable_cuda_graph=True), calls=calls
         )
-        graph_outs = _collect_engine_outputs(engine_kwargs=common, calls=calls)
-
-        for idx, ((g_scores, g_phs, g_tlp), (e_scores, e_phs, e_tlp)) in enumerate(
-            zip(graph_outs, eager_outs)
-        ):
-            self.assertIsNone(g_tlp)
-            self.assertIsNone(e_tlp)
-            self._assert_scores_close(
-                actual_scores=g_scores,
-                expected_scores=e_scores,
-                label=f"seqcls call={idx}",
-                check_top1=False,
+        port = find_available_port(31000)
+        base_url = f"http://127.0.0.1:{port}"
+        proc = popen_launch_server(
+            TEST_CLASSIFICATION_BASE_MODEL,
+            base_url,
+            timeout=DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
+            other_args=[
+                "--enable-mis",
+                "--attention-backend",
+                "flashinfer",
+                "--disable-radix-cache",
+                "--chunked-prefill-size",
+                "-1",
+                "--mem-fraction-static",
+                "0.20",
+                "--enable-metrics",
+            ],
+        )
+        try:
+            info = requests.get(base_url + "/server_info", timeout=30).json()
+            self.assertEqual(
+                info["cuda_graph_config"]["prefill"]["backend"], "breakable"
             )
-            if idx == 0:
-                self.assertIsNone(g_phs)
-                self.assertIsNone(e_phs)
-            else:
-                self.assertIsNotNone(g_phs)
-                self.assertIsNotNone(e_phs)
-                for gp, ep in zip(g_phs, e_phs):
-                    torch.testing.assert_close(gp, ep, rtol=5e-2, atol=5e-2)
+            self.assertEqual(info["cuda_graph_config"]["decode"]["backend"], "disabled")
+            for idx, (call, (e_scores, e_phs, e_tlp)) in enumerate(
+                zip(calls, eager_outs)
+            ):
+                self.assertIsNone(e_tlp)
+                before = _prefill_graph_count(base_url)
+                resp = requests.post(
+                    base_url + "/v1/score",
+                    json={"model": TEST_CLASSIFICATION_BASE_MODEL, **call},
+                    timeout=30,
+                )
+                self.assertEqual(resp.status_code, 200, resp.text)
+                after = _prefill_graph_count(base_url)
+                self.assertGreaterEqual(after - before, 1.0, f"seqcls call={idx}")
+                body = resp.json()
+                self._assert_scores_close(
+                    actual_scores=body["scores"],
+                    expected_scores=e_scores,
+                    label=f"seqcls call={idx}",
+                    check_top1=False,
+                )
+                g_phs = body.get("pooled_hidden_states")
+                if idx == 0:
+                    self.assertIsNone(g_phs)
+                    self.assertIsNone(e_phs)
+                else:
+                    self.assertIsNotNone(g_phs)
+                    self.assertIsNotNone(e_phs)
+                    for gp, ep in zip(g_phs, e_phs):
+                        torch.testing.assert_close(
+                            torch.tensor(gp, dtype=ep.dtype), ep, rtol=5e-2, atol=5e-2
+                        )
+        finally:
+            terminate_and_kill_process_tree(proc)
+            torch.cuda.empty_cache()
 
     def test_mrope_qwen3_5_item_position_invariance(self):
         with tempfile.TemporaryDirectory() as tmpdir:

@@ -1164,7 +1164,10 @@ def _dp_score_worker(rank, world, port, out_q):
             global_num_tokens_cpu=info.global_num_tokens,
         )
         mock_runner = SimpleNamespace(
-            attn_backend=SimpleNamespace(get_cuda_graph_seq_len_fill_value=lambda: 1)
+            attn_backend=SimpleNamespace(
+                get_cuda_graph_seq_len_fill_value=lambda: 1,
+                get_cpu_graph_seq_len_fill_value=lambda: 1,
+            )
         )
         fb._original_batch_size = fb.batch_size
         fb._pad_inputs_to_size(mock_runner, num_tokens=padded_tokens, bs=1)
