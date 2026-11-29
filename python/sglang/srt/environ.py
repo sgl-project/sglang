@@ -802,10 +802,14 @@ class Envs:
     SGLANG_ENABLE_BEAM_TRIE_SELECTION_GRAPH = EnvBool(False)
     # Replay decode batches made only of beam requests as CUDA graphs.
     SGLANG_ENABLE_BEAM_DECODE_GRAPH = EnvBool(False)
-    # Beam width of the shared-context beam graphs.
+    # The one beam width of the shared-context beam graphs. Unset: variable-width
+    # graphs, for beam requests of any widths.
     SGLANG_BEAM_DECODE_GRAPH_FIXED_WIDTH = EnvInt(None)
-    # Tokens per request the beam graphs hold; needed when the model has no trie.
+    # Tokens per request the fixed-width beam graphs hold; needed when the model
+    # has no trie.
     SGLANG_BEAM_DECODE_GRAPH_NEW_TOKEN_CAPACITY = EnvInt(None)
+    # Variable-width beam graphs: share a batch's attention work evenly over the SMs.
+    SGLANG_USE_BEAM_SHARED_CONTEXT_STREAM_K = EnvBool(False)
 
     # ===================================================================
     # Overlap scheduler and pipeline parallelism

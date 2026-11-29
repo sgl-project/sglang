@@ -1755,17 +1755,17 @@ SGLang supports various environment variables that can be used to configure its 
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_ENABLE_BEAM_DECODE_GRAPH</code></td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Replay decode batches made only of beam requests as CUDA graphs when they run the compact trie output head, shared-context attention (<code>SGLANG_ENABLE_BEAM_SHARED_CONTEXT_ATTENTION=1</code>) or both; without either they already replay the ordinary decode graphs. A batch that fits no captured graph runs eagerly. With shared-context attention the graphs also need <code>SGLANG_BEAM_DECODE_GRAPH_FIXED_WIDTH</code> and matching sizes in <code>--cuda-graph-bs-decode</code>; the server warns at startup when it captures none. Shared-context attention gets no graph on a server with LoRA.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Replay decode batches made only of beam requests as CUDA graphs when they run the compact trie output head, shared-context attention (<code>SGLANG_ENABLE_BEAM_SHARED_CONTEXT_ATTENTION=1</code>) or both; without either they already replay the ordinary decode graphs. A batch that fits no captured graph runs eagerly. With shared-context attention the graphs take beam requests of any beam widths, in any combination, at the default decode graph sizes. Sizes count rows, and a request is as many rows as it has beams: a batch with more rows than the largest size decodes eagerly, so raise <code>--cuda-graph-max-bs-decode</code> (or list sizes with <code>--cuda-graph-bs-decode</code>) to the most rows that decode together. To capture graphs for one beam width instead, set <code>SGLANG_BEAM_DECODE_GRAPH_FIXED_WIDTH</code>. Shared-context attention gets no graph on a server with LoRA.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>false</code></td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_BEAM_DECODE_GRAPH_FIXED_WIDTH</code></td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>The requests' <code>beam_width</code> for those graphs under shared-context attention; requests of another width run eagerly, and without it shared-context beam batches get no graph. Decode graph sizes (<code>--cuda-graph-bs-decode</code>) count rows, so only multiples of this width get a beam graph: list the width times each number of requests that decode together. An explicit list replaces the default sizes.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Capture those graphs for one <code>beam_width</code> under shared-context attention; requests of another width run eagerly. Not set (the default), the graphs take any widths and run their own attention kernels. Set, a graph runs the attention kernel that eager decode runs, and only multiples of this width get a beam graph: decode graph sizes (<code>--cuda-graph-bs-decode</code>) count rows, so list the width times each number of requests that decode together; the server warns at startup when no size fits. An explicit list replaces the default sizes.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>Not set</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_BEAM_DECODE_GRAPH_NEW_TOKEN_CAPACITY</code></td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Tokens such a graph holds per beam request when the model bundles no trie. It is a capacity, not a request limit: a longer request decodes eagerly from the next token on. Set it to the requests' <code>max_new_tokens</code>; a model with a trie uses its codebook count.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Tokens a fixed-width graph holds per beam request when the model bundles no trie. It is a capacity, not a request limit: a longer request decodes eagerly from the next token on. Set it to the requests' <code>max_new_tokens</code>; a model with a trie uses its codebook count. Unused without <code>SGLANG_BEAM_DECODE_GRAPH_FIXED_WIDTH</code>: the graphs for any width have no token limit.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>Not set</td>
     </tr>
     <tr>
@@ -1795,7 +1795,12 @@ SGLang supports various environment variables that can be used to configure its 
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_USE_BEAM_SHARED_CONTEXT_SPLIT_KV</code></td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Run shared-context beam attention (<code>SGLANG_ENABLE_BEAM_SHARED_CONTEXT_ATTENTION=1</code>) with the split-KV kernel, which splits each prompt across CTAs, instead of the default kernel.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Run shared-context beam attention (<code>SGLANG_ENABLE_BEAM_SHARED_CONTEXT_ATTENTION=1</code>) with the split-KV kernel, which splits each prompt across CTAs, instead of the default kernel. The beam decode graphs for any beam width have no split-KV kernel, and the server refuses the combination at startup; set <code>SGLANG_BEAM_DECODE_GRAPH_FIXED_WIDTH</code> to use it under graphs.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>false</code></td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_USE_BEAM_SHARED_CONTEXT_STREAM_K</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Run the beam decode graphs for any beam width (<code>SGLANG_ENABLE_BEAM_DECODE_GRAPH=1</code> without <code>SGLANG_BEAM_DECODE_GRAPH_FIXED_WIDTH</code>) with the stream-K kernel, which shares a batch's attention work evenly over the GPU; the default kernel leaves part of the GPU idle when one or two requests with long prompts decode alone. Its rounding depends on the other requests in the batch, so a request's beams can differ from one batch to another; the default kernel's do not. The server refuses it at startup without those graphs.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>false</code></td>
     </tr>
   </tbody>
