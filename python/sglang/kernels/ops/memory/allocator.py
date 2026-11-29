@@ -128,6 +128,7 @@ def alloc_extend_kernel(
     free_page_ptr,
     out_indices,
     page_size: tl.constexpr,
+    BLOCK_EXTEND: tl.constexpr = 4096,
 ):
     pid = tl.program_id(0)
 
@@ -184,7 +185,6 @@ def alloc_extend_kernel(
         seq_len // page_size * page_size
         - (pre_len + page_size - 1) // page_size * page_size
     )
-    BLOCK_EXTEND: tl.constexpr = 4096
     num_blocks = (num_part2 + BLOCK_EXTEND - 1) // BLOCK_EXTEND
     for block_id in range(num_blocks):
         offset_in_block = tl.arange(0, BLOCK_EXTEND)
