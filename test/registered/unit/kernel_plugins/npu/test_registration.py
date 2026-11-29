@@ -1,6 +1,5 @@
 import sys
 import unittest
-from importlib.metadata import EntryPoint, EntryPoints
 from types import ModuleType
 from unittest.mock import patch
 
@@ -14,36 +13,37 @@ NEXTN = "GlmMoeDsaForCausalLMNextN"
 
 
 class TestNPURegistration(unittest.TestCase):
+    def setUp(self):
+        registry = patch.object(spec, "_registry", {})
+        registry.start()
+        self.addCleanup(registry.stop)
+
+    def test_empty_registry_reports_missing_provider(self):
+        with self.assertRaisesRegex(RuntimeError, "SGLANG_PLUGINS"):
+            spec.find_spec(TARGET)
+
     def test_load_only_the_matching_architecture(self):
         module = ModuleType("example_npu_provider")
         module.target = spec.MegakernelSpec("target", lambda resources, cfg: None)
-        providers = EntryPoints(
-            [
-                EntryPoint(TARGET, f"{module.__name__}:target", spec.ENTRY_POINT_GROUP),
-                EntryPoint(NEXTN, "absent_nextn_provider:spec", spec.ENTRY_POINT_GROUP),
-            ]
-        )
-        with patch.object(spec, "entry_points", return_value=providers) as discover:
+        with patch.object(spec, "import_module", wraps=spec.import_module) as load:
+            spec.register(architecture=TARGET, path=f"{module.__name__}:target")
+            spec.register(architecture=TARGET, path=f"{module.__name__}:target")
+            spec.register(architecture=NEXTN, path="absent_nextn_provider:spec")
             self.assertIsNone(spec.find_spec("UnknownArchitecture"))
-            self.assertNotIn(module.__name__, sys.modules)
+            load.assert_not_called()
             with patch.dict(sys.modules, {module.__name__: module}):
                 self.assertIs(spec.find_spec(TARGET), module.target)
-            discover.assert_called_with(group=spec.ENTRY_POINT_GROUP)
+            load.assert_called_once_with(module.__name__)
 
     def test_conflicting_providers_are_rejected_before_load(self):
-        providers = EntryPoints(
-            [
-                EntryPoint(TARGET, "first_provider:target", spec.ENTRY_POINT_GROUP),
-                EntryPoint(TARGET, "second_provider:target", spec.ENTRY_POINT_GROUP),
-            ]
-        )
-        with (
-            patch.object(spec, "entry_points", return_value=providers),
-            self.assertRaisesRegex(
+        spec.register(architecture=TARGET, path="first_provider:target")
+        spec.register(architecture=TARGET, path="second_provider:target")
+        with patch.object(spec, "import_module") as load:
+            with self.assertRaisesRegex(
                 RuntimeError, "Conflicting NPU megakernel providers"
-            ),
-        ):
-            spec.find_spec(TARGET)
+            ):
+                spec.find_spec(TARGET)
+            load.assert_not_called()
 
 
 if __name__ == "__main__":

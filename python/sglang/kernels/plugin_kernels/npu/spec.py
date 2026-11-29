@@ -1,7 +1,7 @@
 """NPU megakernel provider contract and opt-in discovery."""
 
 from dataclasses import dataclass
-from importlib.metadata import entry_points
+from importlib import import_module
 from typing import Any, Callable, Literal, Optional, Protocol, Union
 
 
@@ -35,23 +35,30 @@ class MegakernelSpec:
     prepare: Callable[[PreparationView, Any], Union[NpuBinding, Decline, None]]
 
 
-ENTRY_POINT_GROUP = "sglang.srt.npu_megakernels"
+_registry: dict[str, set[str]] = {}
+
+
+def register(*, architecture: str, path: str) -> None:
+    """Register a module:attribute path from a general plugin entry point."""
+    _registry.setdefault(architecture, set()).add(path)
 
 
 def find_spec(architecture: str) -> Optional[MegakernelSpec]:
-    providers = entry_points(group=ENTRY_POINT_GROUP)
-    if not providers:
+    if not _registry:
         raise RuntimeError(
-            "No NPU megakernel provider installed. Install a provider exposing "
-            f"{ENTRY_POINT_GROUP}."
+            "No NPU megakernel provider registered. Install a compatible provider "
+            "and check the SGLANG_PLUGINS allowlist."
         )
-    matches = providers.select(name=architecture)
-    if not matches:
+    paths = _registry.get(architecture)
+    if paths is None:
         return None
-    if len(matches) > 1:
+    # The general loader catches registration errors. Reject ambiguity here
+    # so the existing TP preflight reports the conflict before building.
+    if len(paths) > 1:
         raise RuntimeError(f"Conflicting NPU megakernel providers for {architecture}")
-    provider = next(iter(matches))
-    spec = provider.load()
+    (path,) = paths
+    module, attr = path.split(":", 1)
+    spec = getattr(import_module(module), attr)
     if not isinstance(spec, MegakernelSpec):
-        raise TypeError(f"Invalid NPU megakernel spec at {provider.value}")
+        raise TypeError(f"Invalid NPU megakernel spec at {path}")
     return spec
