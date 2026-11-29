@@ -547,49 +547,26 @@ class TestNvFp4MoeAutoBackend(CustomTestCase):
                 )
                 self.assertEqual(layer.w2_weight.shape[2], size // 2)
 
-    def test_unrequested_cutlass_refuses_unequal_gate_up_global_scales(self):
-        """flashinfer_cutlass applies one global weight scale per expert to
-        both halves of w13, so on a CUTLASS backend the user did not pass
-        (auto, or flashinfer_cutlass the server args resolved) a layer whose
-        w1 and w3 scales differ stops before any weight is touched; equal
-        scales and an explicit flashinfer_cutlass go on to weight prep."""
+    def test_cutlass_takes_unequal_gate_up_global_scales(self):
+        """flashinfer_cutlass weight prep folds w1 and w3 onto one global
+        scale per expert, so a layer whose w1 and w3 scales differ goes on to
+        weight prep whether or not the user passed the CUTLASS backend."""
         cutlass = MoeRunnerBackend.FLASHINFER_CUTLASS
-        for live, explicitly_set, unequal, raises in (
-            (MoeRunnerBackend.AUTO, False, True, True),
-            (cutlass, False, True, True),
-            (MoeRunnerBackend.AUTO, False, False, False),
-            (cutlass, False, False, False),
-            (cutlass, True, True, False),
+        for live, explicitly_set in (
+            (MoeRunnerBackend.AUTO, False),
+            (cutlass, False),
+            (cutlass, True),
         ):
-            with self.subTest(
-                live=live.value, explicitly_set=explicitly_set, unequal=unequal
-            ):
+            with self.subTest(live=live.value, explicitly_set=explicitly_set):
                 method, layer = _create_layer(
                     live,
                     intermediate_size_per_partition=128,
                     explicitly_set=explicitly_set,
                 )
-                for param in layer.parameters():
-                    param.data.copy_(torch.arange(param.numel()).view(param.shape))
                 layer.w13_weight_scale_2.data.fill_(0.5)
-                if unequal:
-                    layer.w13_weight_scale_2.data[2, 1] = 0.25
-                before = {
-                    name: param.detach().clone()
-                    for name, param in layer.named_parameters()
-                }
-                if raises:
-                    with self.assertRaisesRegex(
-                        ValueError, r"^1 of 4 local experts have different w1 and w3"
-                    ):
-                        _process_until_weight_prep(method, layer)
-                    after = dict(layer.named_parameters())
-                    self.assertEqual(after.keys(), before.keys())
-                    for name, value in before.items():
-                        self.assertTrue(torch.equal(after[name], value), name)
-                else:
-                    with self.assertRaises(_ReachedWeightPrep):
-                        _process_until_weight_prep(method, layer)
+                layer.w13_weight_scale_2.data[2, 1] = 0.25
+                with self.assertRaises(_ReachedWeightPrep):
+                    _process_until_weight_prep(method, layer)
 
     def test_draft_context_carries_the_drafts_explicitness(self):
         """The draft is built under speculative_moe_backend_context, so a CUTLASS
@@ -625,26 +602,12 @@ class TestNvFp4MoeAutoBackend(CustomTestCase):
                                 _create_layer(None, intermediate_size_per_partition=96)
                         else:
                             _create_layer(None, intermediate_size_per_partition=96)
-                        method, layer = _create_layer(
-                            None, intermediate_size_per_partition=128
-                        )
-                        layer.w13_weight_scale_2.data.copy_(
-                            torch.tensor([[0.5, 0.25]] * 4)
-                        )
-                        if checked:
-                            with self.assertRaisesRegex(
-                                ValueError, "4 of 4 local experts"
-                            ):
-                                _process_until_weight_prep(method, layer)
-                        else:
-                            with self.assertRaises(_ReachedWeightPrep):
-                                _process_until_weight_prep(method, layer)
 
     def test_standalone_draft_counts_only_its_own_runner_as_explicit(self):
         """A STANDALONE draft is built with the target's runner, outside
         speculative_moe_backend_context. Its NVFP4 layers must not take the
         target's explicit flashinfer_cutlass as the draft's choice: with the draft
-        on auto they get both checks, and a draft runner passed as
+        on auto they get the gated-rows check, and a draft runner passed as
         flashinfer_cutlass still keeps main's behaviour. A draft runner passed as
         another backend, or inherited without being passed, does not count."""
         from sglang.srt.layers.moe import utils as moe_utils

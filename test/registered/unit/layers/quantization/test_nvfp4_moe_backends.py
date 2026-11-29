@@ -101,7 +101,6 @@ class TestNvFp4MoeBackends(CustomTestCase):
             }
             act_scale = 1.0 / (FLOAT8_E4M3_MAX * FLOAT4_E2M1_MAX)
             for e in range(E):
-                ws = {}
                 for shard_id in ("w1", "w3", "w2"):
                     rows, cols = (
                         (intermediate_size, H)
@@ -110,20 +109,10 @@ class TestNvFp4MoeBackends(CustomTestCase):
                     )
                     # A w3 of another magnitude gets its own global scale.
                     magnitude = w3_magnitude if shard_id == "w3" else 1.0
-                    ws[shard_id] = torch.randn(
-                        rows, cols, dtype=torch.bfloat16, device="cuda"
-                    ) * (magnitude / 10)
-                # auto runs flashinfer_cutlass on SM110/SM120, which refuses
-                # differing w1 and w3 global scales unless it was passed, so there
-                # the auto cases quantize both with one scale that fits either.
-                gs13 = None
-                if backend == "auto" and get_device_sm() // 10 != 10:
-                    amax = torch.maximum(ws["w1"].abs().max(), ws["w3"].abs().max())
-                    gs13 = FLOAT8_E4M3_MAX * FLOAT4_E2M1_MAX / amax.to(torch.float32)
-                for shard_id, w in ws.items():
-                    w_q, sf_linear, gs, w_dequant = quantize_nvfp4_shard(
-                        w, gs=gs13 if shard_id in ("w1", "w3") else None
+                    w = torch.randn(rows, cols, dtype=torch.bfloat16, device="cuda") * (
+                        magnitude / 10
                     )
+                    w_q, sf_linear, gs, w_dequant = quantize_nvfp4_shard(w)
                     prefix = "w13" if shard_id in ("w1", "w3") else "w2"
                     shards = [
                         ("weight", w_q),

@@ -2471,25 +2471,6 @@ def _check_implicit_cutlass_gated_rows(intermediate_size_per_partition: int) -> 
         )
 
 
-def _check_implicit_cutlass_global_scales(w13_weight_scale_2: torch.Tensor) -> None:
-    # The CUTLASS runner reads one alpha per expert for both halves of w13.
-    if w13_weight_scale_2.dim() != 2 or w13_weight_scale_2.shape[1] != 2:
-        return
-    num_differ = int(
-        (w13_weight_scale_2[:, 0] != w13_weight_scale_2[:, 1]).sum().item()
-    )
-    if num_differ:
-        raise ValueError(
-            f"{num_differ} of {w13_weight_scale_2.shape[0]} local experts have "
-            "different w1 and w3 global weight scales, but NVFP4 MoE layers run on "
-            "flashinfer_cutlass here without flashinfer_cutlass being passed for "
-            "this model, and it applies one global weight scale per expert to both "
-            "halves. Passing --moe-runner-backend flashinfer_cutlass "
-            "(--speculative-moe-runner-backend flashinfer_cutlass for a draft "
-            "model) skips this check, but w3 is then scaled by w1's global scale."
-        )
-
-
 class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
     """
        MoE Method for FP4 Quantization with Blockscales and PerTensorScales
@@ -2899,8 +2880,6 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         """Transform packed FP4 MoE weights and scales for the selected backend."""
-        if self._implicit_cutlass and layer.moe_runner_config.is_gated:
-            _check_implicit_cutlass_global_scales(layer.w13_weight_scale_2)
         w13_interleaved = getattr(layer, "inference_moe_w13_interleaved", False)
         if w13_interleaved and not getattr(layer, "_w13_deinterleaved", False):
             up_first = self.use_flashinfer_trtllm_weight_layout
