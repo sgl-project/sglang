@@ -649,6 +649,14 @@ class Req(ReqDllmMixin):
         # Host-hit tokens per window sub-pool.
         self.matched_window_host_hit_lengths: Mapping[str, int] = {}
         self.mamba_host_hit_length = 0
+        # PP external linker: the prefix PP0 found restorable on every stage,
+        # which later stages reuse instead of probing the store. None outside PP.
+        self.external_cache_hit_length: Optional[int] = None
+        self.pp_external_boundary_frozen = False
+        self.external_cache_store_hit = False
+        # Prefix end whose load verdict the PP ring still owes this request.
+        self.pp_linker_verdict_end = 0
+        self.pp_linker_verdict_pending = False
         # The branching point seqlen to track mamba state. If set, given by prefix
         # match, it will be the tracked seqlen in the ping pong buffer for the
         # right prefill pass.
@@ -669,10 +677,6 @@ class Req(ReqDllmMixin):
         self.host_loaded_length = 0
         # Buffer-mode host memory is transport staging, not an L2 cache tier.
         self.host_hit_is_storage = False
-        # Linker prefix lengths in pages that PP0 found on every stage at arrival,
-        # probed past its arrival device prefix of pp_linker_probe_start_pages.
-        self.pp_linker_restorable_pages: list[int] = []
-        self.pp_linker_probe_start_pages = 0
         self.storage_prefetch_retry_attempts = 0
         self.staged_prefetch_plan: Optional[StagedPrefetchPlan] = None
         # The tree lock this request holds; None while it runs on a session
@@ -1252,6 +1256,11 @@ class Req(ReqDllmMixin):
                 )
             )
 
+    def pp_linker_owed_verdict_end(self) -> int:
+        if not self.external_cache_store_hit:
+            return 0
+        return self.external_cache_hit_length or 0
+
     def _compute_max_prefix_len(self, input_len: int) -> int:
         # NOTE: the matched length is at most 1 less than the input length to enable logprob computation
         max_prefix_len = input_len - 1
@@ -1572,6 +1581,9 @@ class Req(ReqDllmMixin):
         self.prefill_weight_versions = None
         self.extend_batch_idx = 0
         self.decode_batch_idx = 0
+        # A retracted request may load its published boundary again.
+        self.pp_linker_verdict_end = self.pp_linker_owed_verdict_end()
+        self.pp_linker_verdict_pending = False
 
         # When using input_embeds, we cannot easily mix the original input embeddings
         # with the newly generated output token IDs during re-prefill of retracted request.
@@ -2041,6 +2053,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     chunked_req: Optional[Req] = None
     chunked_req_next_prompt_token: Optional[int] = None
     contains_last_prefill_chunk: bool = True
+    # Carries an external-linker load verdict around the PP ring.
     pp_linker_load: bool = False
 
     # Tracks process_prefill_chunk() on the original scheduler batch only.

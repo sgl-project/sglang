@@ -38,7 +38,6 @@ from typing import (
     Iterable,
     List,
     Literal,
-    NamedTuple,
     Optional,
     Sequence,
     Tuple,
@@ -1329,9 +1328,11 @@ class TokenizedGenerateReqInput(BaseReq, kw_only=True):
     token_ids_logprob_rows: Optional[List[List[int]]] = None
     # Internal: the scheduler overwrites it on receipt; see Req.filler_seed.
     filler_seed: Optional[int] = None
-    # Internal: set by PP0; see Req.pp_linker_restorable_pages.
-    pp_linker_restorable_pages: Optional[List[int]] = None
-    pp_linker_probe_start_pages: int = 0
+    # Internal PP handoff: the absolute prefix boundary PP0 found in the
+    # external cache; later stages reuse it instead of querying again.
+    external_cache_hit_length: Optional[int] = None
+    # Internal PP handoff: part of that boundary comes from the external store.
+    external_cache_store_hit: bool = False
 
     def wrap_pickle_fields(self):
         self.mm_inputs = wrap_object_fields_as_pickle(self.mm_inputs)
@@ -2556,11 +2557,6 @@ class PdRoleSwitchReqOutput(BaseReq, kw_only=True):
     old_role: str = ""
     new_role: str = ""
     safe_to_restore: bool = False
-
-
-class LinkerOffloadVerdict(NamedTuple):
-    successes: Tuple[bool, ...]
-    epoch: int
 
 
 class AbortReq(BaseReq, kw_only=True):

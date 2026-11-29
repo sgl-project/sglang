@@ -333,6 +333,8 @@ class TestAdmissionAbortNotEnqueued(CustomTestCase):
             _abort_on_queued_limit=MagicMock(return_value=False),
             _prefetch_kvcache=MagicMock(),
             invariant_checker=MagicMock(),
+            _flush_linker_ingress_batch=MagicMock(),
+            _uses_pp_linker_boundary=MagicMock(return_value=False),
         )
         Scheduler._add_request_to_queue(sched, req)
         self.assertEqual(list(sched.waiting_queue), [req])

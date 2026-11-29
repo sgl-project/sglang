@@ -282,6 +282,7 @@ def test_early_send_wait_event_comes_from_the_scheduler_device_module():
     scheduler = _EarlySendScheduler(SimpleNamespace(Event=_Event))
     req = SimpleNamespace(
         pending_bootstrap=False,
+        pp_linker_verdict_pending=False,
         prefix_len=8,
         host_hit_length=0,
         early_send_prefix_end=None,

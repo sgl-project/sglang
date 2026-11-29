@@ -1187,8 +1187,12 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         return layout
 
     def _get_hybrid_page_component_keys(
-        self, page_keys: List[str], transfer: PoolTransfer
+        self,
+        page_keys: List[str],
+        transfer: PoolTransfer,
+        pool_suffix: Optional[str] = None,
     ) -> Tuple[List[str], int]:
+        # pool_suffix addresses a direct-linker entry on another PP stage.
         if self.unified_suffixes is not None:
             # Rank-suffixed sidecar keys would break the topology-free contract.
             raise NotImplementedError(
@@ -1202,9 +1206,10 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         if isinstance(host_pool, DevicePoolEntry):
             # A direct-linker entry packs every buffer of a page into one object.
             object_name = "k" if transfer.name == PoolName.KV else transfer.name
-            pool_suffix = getattr(self, "pool_suffixes", {}).get(
-                transfer.name, self.mla_suffix
-            )
+            if pool_suffix is None:
+                pool_suffix = getattr(self, "pool_suffixes", {}).get(
+                    transfer.name, self.mla_suffix
+                )
             suffix = f"_{pool_suffix}_{object_name}"
             return [f"{page_key}{suffix}" for page_key in page_keys], 1
 
@@ -1332,44 +1337,22 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         )
         return {k: ed[k] for k in keys if ed.get(k) is not None}
 
-    def _pool_query_keys(
-        self,
-        keys: List[str],
-        transfer: PoolTransfer,
-        pool_suffixes: Optional[Mapping[str, Sequence[str]]],
-    ) -> tuple[List[str], int]:
-        if pool_suffixes is None:
-            component_keys, key_multiplier = self._get_hybrid_page_component_keys(
-                keys, transfer
-            )
-        else:
-            suffixes = pool_suffixes[transfer.name]
-            key_multiplier = len(suffixes)
-            component_keys = [key + suffix for key in keys for suffix in suffixes]
-        return self._tag_keys(component_keys), key_multiplier
-
     def batch_exists_v2(
         self,
         keys: List[str],
         pool_transfers: Optional[List[PoolTransfer]] = None,
         extra_info: Optional[HiCacheStorageExtraInfo] = None,
         probe: bool = True,
-        *,
-        pool_suffixes: Optional[Mapping[str, Sequence[str]]] = None,
     ) -> PoolTransferResult:
         probe = probe and hasattr(self.store, "batch_probe_key")
-        if pool_suffixes is not None or self.mem_pool_host.kv_buffer is None:
-            # PP names every object in pool_suffixes; a logical anchor has no KV object.
+        if self.mem_pool_host.kv_buffer is None:
+            # Logical anchor: no physical KV object exists in Mooncake, so the
+            # usable prefix is determined entirely by required sidecar objects.
             kv_pages = len(keys)
         else:
             kv_pages = self.batch_exists(keys, extra_info)
 
-        hit_count: dict = (
-            {PoolName.KV: kv_pages}
-            if kv_pages
-            and (pool_suffixes is None or not pool_suffixes.get(PoolName.KV))
-            else {}
-        )
+        hit_count: dict = {PoolName.KV: kv_pages} if kv_pages else {}
         # Start from every KV prefix and let each pool remove the stop points it
         # cannot serve. Collect the whole set, not just its maximum: a
         # TRAILING_PAGES pool leaves holes (see PoolTransferResult), and the
@@ -1382,9 +1365,10 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         prepared = []
         all_component_keys = []
         for transfer in pool_transfers or []:
-            component_keys, key_multiplier = self._pool_query_keys(
-                keys=keys, transfer=transfer, pool_suffixes=pool_suffixes
+            component_keys, key_multiplier = self._get_hybrid_page_component_keys(
+                keys, transfer
             )
+            component_keys = self._tag_keys(component_keys)
             start = len(all_component_keys)
             all_component_keys.extend(component_keys)
             prepared.append((transfer, key_multiplier, start, len(all_component_keys)))
@@ -1462,11 +1446,7 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                 # Evicted since the probe: look up again, leasing every page.
                 if any(r != 1 for r in leased):
                     return self.batch_exists_v2(
-                        keys,
-                        pool_transfers,
-                        extra_info,
-                        probe=False,
-                        pool_suffixes=pool_suffixes,
+                        keys, pool_transfers, extra_info, probe=False
                     )
         return PoolTransferResult(final_pages, hit_count, restorable)
 
@@ -2013,49 +1993,39 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         exist_result = self._batch_exist([key])
         return exist_result[0] == 1
 
-    def _kv_key_suffixes(self) -> tuple[str, ...]:
-        if self.unified_suffixes is not None:
-            return tuple(f"_{suffix}" for suffix in self.unified_suffixes)
-        if self.is_mla_backend:
-            return (f"_{self.mla_suffix}_k",)
-        shards = self.mha_suffix if self.should_split_heads else (self.mha_suffix,)
-        return tuple(f"_{shard}_{part}" for shard in shards for part in ("k", "v"))
-
-    def pp_query_layout(self) -> dict[str, tuple[str, ...]]:
-        layout = {PoolName.KV: ()}
-        for name, pool in self.registered_pools.items():
-            if name != PoolName.KV or isinstance(pool, DevicePoolEntry):
-                keys, _ = self._get_hybrid_page_component_keys(
-                    [""], PoolTransfer(name=name)
-                )
-                layout[name] = tuple(keys)
-        if self.mem_pool_host.kv_buffer is not None:
-            layout[PoolName.KV] = self._kv_key_suffixes()
-        return layout
-
-    def pp_query_namespace(self) -> tuple:
-        config = self.config
-        return (
-            config.master_server_address,
-            config.metadata_server,
-            config.tenant_id,
-            self.config_prefix,
-        )
-
     def batch_exists(
         self, keys, extra_info: Optional[HiCacheStorageExtraInfo] = None
     ) -> int:
-        suffixes = self._kv_key_suffixes()
-        query_keys = [
-            key + suffix for key in self._tag_keys(keys) for suffix in suffixes
-        ]
+        # Apply config prefix if available.
+        keys = self._tag_keys(keys)
+
+        if self.unified_suffixes is not None:
+            # A page is a hit only when every chunk this rank owns exists.
+            query_keys = self._unified_object_keys(keys)
+            key_multiplier = len(self.unified_suffixes)
+        elif self.is_mla_backend:
+            query_keys = [f"{key}_{self.mla_suffix}_k" for key in keys]
+            key_multiplier = 1
+        else:
+            query_keys = []
+            if self.should_split_heads:
+                for key in keys:
+                    for suffix in self.mha_suffix:
+                        query_keys.append(f"{key}_{suffix}_k")
+                        query_keys.append(f"{key}_{suffix}_v")
+                key_multiplier = 2 * self.split_factor
+            else:
+                for key in keys:
+                    query_keys.append(f"{key}_{self.mha_suffix}_k")
+                    query_keys.append(f"{key}_{self.mha_suffix}_v")
+                key_multiplier = 2
 
         with self.request_context(**self._request_context_from_extra_info(extra_info)):
             exist_result = self._batch_exist(query_keys)
         for i in range(len(query_keys)):
             if exist_result[i] != 1:
-                return i // len(suffixes)
-        return len(keys)
+                return i // key_multiplier
+        return len(query_keys) // key_multiplier
 
     def close(self):
         # MooncakeDistributedStore will automatically call the destructor, so

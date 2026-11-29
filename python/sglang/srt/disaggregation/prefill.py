@@ -1316,11 +1316,12 @@ class SchedulerDisaggregationPrefillMixin:
         for i, (req, next_token_id) in enumerate(
             zip(batch.reqs, next_token_ids, strict=True)
         ):
-            # Its KV never landed: abort instead of sending it to decode.
-            if req.discard_output_reason is not None:
-                req.request_finish(req.discard_output_reason)
             if req is not batch.chunked_req:
                 req.time_stats.set_prefill_finished_time()
+
+                # Its KV never landed: abort instead of sending it to decode.
+                if req.discard_output_reason is not None:
+                    req.request_finish(req.discard_output_reason)
                 if is_aborted(req):
                     if self._retire_aborted_prefill_result(req):
                         req.time_stats.set_completion_time()
@@ -1836,37 +1837,40 @@ class SchedulerDisaggregationPrefillMixin:
         running_batch: ScheduleBatch,
         hold_chunk: bool = False,
     ) -> None:
+        """``hold_chunk``: the chunk's KV still awaits a PP linker load verdict,
+        so it is neither cached nor transferred yet; the next call does both."""
         reqs_to_exclude = set()
         if (req := self.chunked_req) is not None:
             reqs_to_exclude.add(req)
-            # A parked chunk (add_chunked_req found no budget) leaves extend_end
-            # at prefix_len: it computed no new KV to checkpoint or send.
-            computed = req.extend_end > req.prefix_len
-            if computed and not hold_chunk:
-                self.checkpoint_disagg_prefill(req)
+            if not hold_chunk:
+                # A parked chunk (add_chunked_req found no budget) leaves extend_end
+                # at prefix_len: it computed no new KV to checkpoint or send.
+                computed = req.extend_end > req.prefix_len
+                if computed:
+                    self.checkpoint_disagg_prefill(req)
 
-            if not hold_chunk and not self.check_bootstrap(req):
-                # A failed bootstrap released the request, emptying the slot.
-                if (
-                    not is_aborted(req)
-                    and get_disagg().disaggregation_decode_allocation_policy
-                    != "prefill_complete"
-                    and self.has_bootstrapped_waiting_req()
-                ):
-                    # optimistic request yields to waiting requests; with a step
-                    # in flight, it is requeued once its last step is processed.
-                    move([req], self.prefill_launched_reqs)
-                    if req.inflight_steps == 0:
-                        self.optimistic_release_and_requeue(req)
-                # else: still bootstrapping, keep computing without sending
-            elif computed and self.enable_overlap:
-                # Delay KV transfer to process_batch_result_disagg_prefill when overlap is enabled to ensure results are resolved
-                req.tmp_end_idx = min(
-                    req.extend_end,
-                    len(req.origin_input_ids),
-                )
-            elif computed and not hold_chunk:
-                self.send_kv_chunk(req)
+                if not self.check_bootstrap(req):
+                    # A failed bootstrap released the request, emptying the slot.
+                    if (
+                        not is_aborted(req)
+                        and get_disagg().disaggregation_decode_allocation_policy
+                        != "prefill_complete"
+                        and self.has_bootstrapped_waiting_req()
+                    ):
+                        # optimistic request yields to waiting requests; with a step
+                        # in flight, it is requeued once its last step is processed.
+                        move([req], self.prefill_launched_reqs)
+                        if req.inflight_steps == 0:
+                            self.optimistic_release_and_requeue(req)
+                    # else: still bootstrapping, keep computing without sending
+                elif computed and self.enable_overlap:
+                    # Delay KV transfer to process_batch_result_disagg_prefill when overlap is enabled to ensure results are resolved
+                    req.tmp_end_idx = min(
+                        req.extend_end,
+                        len(req.origin_input_ids),
+                    )
+                elif computed:
+                    self.send_kv_chunk(req)
 
             if self.chunked_req is not None:
                 running_batch.batch_is_full = False
@@ -1896,7 +1900,8 @@ class SchedulerDisaggregationPrefillMixin:
 
         # allow_send=False: a HiCache load-back from this build may still be writing
         # pages matched as device prefix; the post-forward send covers them (#44070).
-        if req.pending_bootstrap or not allow_send:
+        # A held chunk's KV may still be failed by its PP linker load verdict.
+        if req.pending_bootstrap or not allow_send or req.pp_linker_verdict_pending:
             return
 
         # Device-resident prefix only; page-aligned so start_send_idx stays exact.

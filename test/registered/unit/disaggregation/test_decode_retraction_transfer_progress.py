@@ -227,6 +227,8 @@ class _DecodeNode:
         s._reqs_finishing_inflight = lambda batch: Scheduler._reqs_finishing_inflight(
             s, batch
         )
+        s._flush_linker_ingress_batch = lambda: None
+        s._uses_pp_linker_boundary = lambda: False
         s._add_request_to_queue = lambda req, is_retracted=False: (
             Scheduler._add_request_to_queue(s, req, is_retracted=is_retracted)
         )

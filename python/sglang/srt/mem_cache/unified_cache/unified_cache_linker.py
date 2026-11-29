@@ -34,9 +34,10 @@ from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, NamedTuple, Optional
 
+import msgspec
 import torch
 
-from sglang.srt.managers.io_struct import LinkerOffloadVerdict
+from sglang.srt.environ import envs
 from sglang.srt.mem_cache.base_prefix_cache import (
     CacheRequestHandle,
     DecLockRefParams,
@@ -59,6 +60,7 @@ from sglang.srt.session.streaming_session import is_virtual_node
 from sglang.srt.utils import get_device_module
 
 if TYPE_CHECKING:
+    from sglang.srt.disaggregation.pp_consensus_store import PPConsensusStore
     from sglang.srt.managers.schedule_batch import Req
     from sglang.srt.mem_cache.unified_cache.unified_tree_core_interface import NodeId
     from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
@@ -248,12 +250,15 @@ class UnifiedCacheLinker(ABC):
         Local to this rank; the tree intersects the sets across ranks.
         """
 
-    def prepare_pp_lookup(
-        self, groups: list, windows: Sequence[TreeComponent]
-    ) -> Callable[[str, list[str]], list[int]] | None:
-        """Collective over ``groups``: a lookup returning the prefix lengths, in
-        pages, restorable on every pipeline stage, or None if unsupported."""
-        return None
+    supports_batched_lookup: bool = False
+    # All ranks of an attention group query the same keys, so one rank's
+    # lookup answers for the group.
+    uniform_attn_keys: bool = False
+
+    def lookup_many(
+        self, requests: Sequence[tuple[str, list[PoolTransfer]]]
+    ) -> list[list[int]]:
+        return [self.lookup(rid, transfers) for rid, transfers in requests]
 
     @abstractmethod
     def load(self, rid: str, transfers: list[PoolTransfer]) -> bool:
@@ -314,6 +319,19 @@ class ExternalCacheHitMarker(NamedTuple):
     device_hit_len: int
 
 
+# A PP offload decision travels as one int64 pair: (count, success bitmask).
+PP_OFFLOAD_COMMIT_LIMIT = 63
+
+
+class _PreparedIngressMatch(msgspec.Struct):
+    req: Req
+    key: RadixKey
+    result: MatchResult
+    device_hit_len: int
+    tail_hashes: list[str]
+    transfers: list[PoolTransfer]
+
+
 @dataclass
 class _ExternalCachePrefetch:
     key: RadixKey
@@ -327,21 +345,6 @@ class _ExternalCachePrefetch:
     discard: bool = False
     # Outcome label when it ends unpublished for a known reason; "failed" otherwise.
     stop_reason: str = ""
-
-
-class _PPArrival(NamedTuple):
-    """A request PP0 matched on arrival, awaiting the round's store probe.
-
-    The anchor is captured at arrival: a cache flush later in the same input
-    round would invalidate ``req.last_node``.
-    """
-
-    req: Req
-    relay: object
-    key: RadixKey
-    start: int
-    last_hash: Optional[str]
-    num_pages: int
 
 
 class _PendingOffload(NamedTuple):
@@ -358,6 +361,7 @@ class UnifiedCacheLinkerWrapper:
         self,
         cache: UnifiedRadixCache,
         cache_linker: UnifiedCacheLinker,
+        pp_offload_store: Optional[PPConsensusStore] = None,
     ):
         # The linker keeps every window slot of the tree, each as its own pool.
         windows = cache.window_slots()
@@ -395,21 +399,21 @@ class UnifiedCacheLinkerWrapper:
         # Requests loading in the batch being built, then its counter index once
         # the batch starts; finish_loads consumes both after its forward.
         self.inflight_load_rids: list[str] = []
-        # Loads this stage could not queue under PP; they fail after the forward.
-        self.rejected_loads: set[str] = set()
         # Loaded tails stay outside the tree until their forward completes.
         self.private_load_indices: dict[str, torch.Tensor] = {}
         self.inflight_load_index = -1
+        # PP loads the backend refused to queue, reported as failed after the forward.
+        self.rejected_pp_loads: set[str] = set()
         # Offloads in flight, each holding a lock on its node until it lands.
         self.pending_offloads: list[_PendingOffload] = []
-        # PP0's offload verdicts ride the request relay; a reset bumps the epoch.
-        self.decided_offloads = 0
-        self.undelivered_offloads: list[bool] = []
-        self.offload_epoch = 0
-        # PP0's arrivals of the current input round, probed together.
-        self.pp_arrivals: list[_PPArrival] = []
+        # PP: ACKs popped from the backend but not yet committed, oldest first.
+        self.acked_offloads: list[bool] = []
+        self.next_offload_seq = 0
+        self.pp_offload_store = pp_offload_store
         # Page-aligned radix-key prefix excluded from offload during an insert.
         self.offload_skip_prefix_len = 0
+        self.pp_boundary_miss_count = 0
+        self._ingress_match_capture: Optional[list[_PreparedIngressMatch]] = None
 
         cache.tree_core.enable_external_cache_linker = True
         self.saved_write_through_threshold = cache.write_through_threshold
@@ -417,24 +421,6 @@ class UnifiedCacheLinkerWrapper:
         self.metrics = cache.metrics_collector
         if self.metrics is not None:
             self.metrics.init_linker_metrics()
-        self.pp_lookup = None
-        if cache.pp_size > 1:
-            groups = [
-                group
-                for group in (
-                    cache.attn_cp_group,
-                    cache.attn_tp_group or cache.tp_group,
-                )
-                if group is not None and torch.distributed.get_world_size(group) > 1
-            ]
-            self.pp_lookup = cache_linker.prepare_pp_lookup(
-                [*groups, cache.pp_group], self._windows
-            )
-            if self.pp_lookup is None:
-                raise ValueError(
-                    "External linker with pipeline parallelism requires a backend "
-                    "that can check every stage's objects in one lookup."
-                )
 
     @property
     def layer_done_counter(self) -> object:
@@ -443,6 +429,18 @@ class UnifiedCacheLinkerWrapper:
     def has_hit(self, rid: str) -> bool:
         return rid in self.hit_markers
 
+    def _warn_missing_pp_boundary(self) -> None:
+        # Logged on the first loss and every power-of-two loss after it.
+        self.pp_boundary_miss_count += 1
+        count = self.pp_boundary_miss_count
+        if count & (count - 1) == 0:
+            logger.warning(
+                "PP stage %d matched without the published external boundary "
+                "(%d occurrence(s)); the external cache is skipped for this batch.",
+                self.cache.pp_rank,
+                count,
+            )
+
     # ---- match: probe the remote store and report host_hit_length ----
 
     def match(self, key: RadixKey, req: Req, result: MatchResult) -> MatchResult:
@@ -450,9 +448,27 @@ class UnifiedCacheLinkerWrapper:
         key, _ = key.maybe_to_bigram_view(cache.tree_core.is_eagle)
         page = cache.page_size
         device_hit_len = result.device_prefix_len
+        # Under PP, PP0 probes every stage once and publishes the boundary with
+        # the request. Later stages, and PP0 after publishing, reuse it as is:
+        # re-probing could move one stage's prefix without telling the others.
+        frozen_boundary = cache.pp_size > 1 and (
+            cache.pp_rank != 0 or req.pp_external_boundary_frozen
+        )
+        known_hit_len = req.external_cache_hit_length if frozen_boundary else None
+        if cache.pp_size > 1 and not frozen_boundary:
+            req.external_cache_hit_length = max(
+                req.external_cache_hit_length or 0, device_hit_len
+            )
+        self.hit_markers.pop(req.rid, None)
         if self.load_mode == "prefetch":
             # Prefetch is issued on enqueue; only completed GPU KV is matchable.
             return result
+        if frozen_boundary and known_hit_len is None:
+            req.external_cache_hit_length = 0
+            self._warn_missing_pp_boundary()
+            return result
+        if known_hit_len is not None:
+            key = key[:known_hit_len]
         if device_hit_len >= len(key):
             return result
 
@@ -468,39 +484,59 @@ class UnifiedCacheLinkerWrapper:
             if transfer is None:
                 return result
             lookup_transfers.append(transfer)
-        by_pool = {transfer.name: transfer for transfer in lookup_transfers}
+        prepared = _PreparedIngressMatch(
+            req=req,
+            key=key,
+            result=result,
+            device_hit_len=device_hit_len,
+            tail_hashes=list(tail_hashes),
+            transfers=lookup_transfers,
+        )
+        if known_hit_len is not None:
+            # Also covers a device prefix evicted since PP0 published.
+            req.external_cache_store_hit = True
+            req.pp_linker_verdict_end = known_hit_len
+            return self._apply_prepared_match(prepared, len(tail_hashes))
+        if self._ingress_match_capture is not None:
+            self._ingress_match_capture.append(prepared)
+            return result
 
         # Tail-relative: page 0 of `tail_hashes` is the first uncached page.
-        if cache.pp_size > 1:
-            device_pages = device_hit_len // page
-            # PP0 probed only past its arrival device prefix. If that prefix
-            # was evicted since, the pages in between were never probed.
-            hit_pages = max(
-                (
-                    pages - device_pages
-                    for pages in req.pp_linker_restorable_pages
-                    if device_pages < pages <= device_pages + len(tail_hashes)
-                    and device_pages >= req.pp_linker_probe_start_pages
-                ),
-                default=0,
+        hit_pages = self._sync_restorable_prefix(
+            self.cache_linker.lookup(req.rid, lookup_transfers),
+            num_pages=len(tail_hashes),
+            device_hit_pages=0,
+        )
+        self._record_lookup(len(tail_hashes) * page, hit_pages * page)
+        return self._apply_prepared_match(prepared, hit_pages)
+
+    def _apply_prepared_match(
+        self, prepared: _PreparedIngressMatch, hit_pages: int
+    ) -> MatchResult:
+        req, result = prepared.req, prepared.result
+        page = self.cache.page_size
+        if (
+            hit_pages
+            and self.cache.pp_size > 1
+            and self.cache.pp_rank == 0
+            and not req.pp_external_boundary_frozen
+        ):
+            req.external_cache_hit_length = max(
+                req.external_cache_hit_length or 0,
+                prepared.device_hit_len + hit_pages * page,
             )
-        else:
-            hit_pages = self._sync_restorable_prefix(
-                self.cache_linker.lookup(req.rid, lookup_transfers),
-                num_pages=len(tail_hashes),
-                device_hit_pages=0,
-            )
-            self._record_lookup(len(tail_hashes) * page, hit_pages * page)
+            req.external_cache_store_hit = True
         if hit_pages == 0:
             return result
         hit_tokens = hit_pages * page
+        by_pool = {transfer.name: transfer for transfer in prepared.transfers}
 
         # Mamba keeps a single state slot per node, so a hit is worth one slot.
         mamba_host_hit_length = 1 if PoolName.MAMBA in by_pool else 0
 
         self.hit_markers[req.rid] = ExternalCacheHitMarker(
-            tail_hashes=list(tail_hashes[:hit_pages]),
-            device_hit_len=device_hit_len,
+            tail_hashes=prepared.tail_hashes[:hit_pages],
+            device_hit_len=prepared.device_hit_len,
         )
         window_hits = dict(result.window_host_hit_lengths)
         for window in self._windows:
@@ -517,101 +553,85 @@ class UnifiedCacheLinkerWrapper:
             ),
         )
 
-    def queue_pp_arrival(self, req: Req, relay: object) -> None:
-        """Record a request PP0 has just matched on arrival.
-
-        Only the pages past its device prefix are probed, in
-        ``lookup_pp_arrivals`` at the end of the input round.
-        """
-        page = self.cache.page_size
-        key = RadixKey(
-            req.origin_input_ids,
-            extra_key=req.extra_key,
-            cache_salt=req.cache_salt,
-            is_bigram=self.cache.tree_core.is_eagle,
-            limit=req._compute_max_prefix_len(len(req.origin_input_ids)),
-        ).page_aligned(page)
-        start = req.prefix_len
-        last_hash = None
-        # The reduction's layout follows from the key and the device prefix
-        # alone, which agree across the group's mirrored trees.
-        if is_virtual_node(req.last_node) or req.positional_embed_overrides is not None:
-            num_pages = 0
-        else:
-            num_pages = max((len(key) - start) // page, 0)
-            if start:
-                last_hash = self.cache.get_last_hash_value(req.last_node)
-        self.pp_arrivals.append(
-            _PPArrival(req, relay, key, start, last_hash, num_pages)
+    @property
+    def supports_ingress_batching(self) -> bool:
+        cache = self.cache
+        return (
+            self.load_mode == "layer_wise"
+            and not cache.disable
+            and cache.pp_size > 1
+            and cache.pp_rank == 0
+            and set(cache.tree_components) == {ComponentType.FULL}
+            and not self._windows
+            and not cache.tree_core.is_eagle
+            and not envs.SGLANG_RADIX_FORCE_MISS.get()
+            and self.cache_linker.supports_batched_lookup
         )
 
-    def lookup_pp_arrivals(self) -> list[_PPArrival]:
-        """Probe the round's arrivals and set each request's store boundaries.
+    def prepare_ingress_match(self, req: Req) -> Optional[_PreparedIngressMatch]:
+        # None means the request needs no store probe, e.g. a full device hit.
+        assert self._ingress_match_capture is None
+        captured = self._ingress_match_capture = []
+        try:
+            req.init_next_round_input(self.cache, cow_mamba=False)
+        finally:
+            self._ingress_match_capture = None
+        assert len(captured) <= 1, "Ingress preparation matched the store twice."
+        return captured[0] if captured else None
 
-        Collective over PP0's attention ranks, which receive the same requests
-        and match them against a mirrored tree: the leader queries, and one
-        reduction shares the result. Returns the arrivals for the caller to
-        relay the boundaries.
-        """
-        arrivals, self.pp_arrivals = self.pp_arrivals, []
-        if not any(arrival.num_pages for arrival in arrivals):
-            for arrival in arrivals:
-                self._set_pp_boundaries(arrival, [])
-            return arrivals
-        page = self.cache.page_size
-        # Per arrival: index 0 is its device prefix, index i its first i tail pages.
-        lengths = [arrival.num_pages + 1 for arrival in arrivals]
-        leader = self._is_attn_leader()
-        mask = (torch.zeros if leader else torch.ones)(sum(lengths), dtype=torch.int)
+    def finish_ingress_matches(
+        self, prepared: Sequence[Optional[_PreparedIngressMatch]]
+    ) -> None:
+        # Every rank of the attention group matches the same requests against a
+        # mirrored tree, so all ranks build the same mask layout.
+        plans = [plan for plan in prepared if plan is not None]
+        if not plans:
+            return
+        # With uniform keys only the leader probes; the others pass all-ones.
+        probes = not self.cache_linker.uniform_attn_keys or self._is_attn_leader()
+        if probes:
+            results = self.cache_linker.lookup_many(
+                [(plan.req.rid, plan.transfers) for plan in plans]
+            )
+        else:
+            results = [[] for _ in plans]
+        # Per plan: index 0 is its device prefix, index i its first i tail pages.
+        lengths = [len(plan.tail_hashes) + 1 for plan in plans]
+        mask = (torch.zeros if probes else torch.ones)(sum(lengths), dtype=torch.int)
         offset = 0
-        for arrival, length in zip(arrivals, lengths):
-            mask[offset] = 0
-            if leader and arrival.num_pages:
-                restorable = self._probe_pp_arrival(arrival)
-                valid = [pages for pages in restorable if 0 < pages < length]
-                if valid:
-                    mask[torch.tensor(valid, dtype=torch.long) + offset] = 1
-                self._record_lookup(
-                    arrival.num_pages * page, max(valid, default=0) * page
-                )
+        for length, restorable in zip(lengths, results):
+            valid = [pages for pages in restorable if 0 < pages < length]
+            if valid:
+                mask[torch.tensor(valid, dtype=torch.long) + offset] = 1
             offset += length
         self.cache._all_reduce_attn_groups(mask, torch.distributed.ReduceOp.MIN)
-        offset = 0
-        for arrival, length in zip(arrivals, lengths):
-            common = mask[offset : offset + length].nonzero().flatten().tolist()
-            self._set_pp_boundaries(arrival, common)
-            offset += length
-        return arrivals
-
-    def _probe_pp_arrival(self, arrival: _PPArrival) -> list[int]:
-        if arrival.start and arrival.last_hash is None:
-            # Without the anchor the tail would hash as if it started at the
-            # sequence head, yielding keys that can never match.
-            return []
         page = self.cache.page_size
-        tail = arrival.key[arrival.start : arrival.start + arrival.num_pages * page]
-        hashes = get_storage_hash_str(tail, arrival.last_hash, page_size=page)
-        try:
-            return self.pp_lookup(arrival.req.rid, hashes)
-        except Exception:
-            logger.warning(
-                "PP linker lookup failed for %s", arrival.req.rid, exc_info=True
+        offset = 0
+        for plan, length in zip(plans, lengths):
+            common = mask[offset : offset + length].nonzero()
+            hit_pages = int(common[-1].item()) if common.numel() else 0
+            self._record_lookup(len(plan.tail_hashes) * page, hit_pages * page)
+            self._apply_ingress_result(
+                plan.req, self._apply_prepared_match(plan, hit_pages)
             )
-            if self.metrics is not None:
-                self.metrics.increment_linker_failures("lookup")
-            return []
+            offset += length
 
-    def _set_pp_boundaries(self, arrival: _PPArrival, tail_pages: list[int]) -> None:
-        start_pages = arrival.start // self.cache.page_size
-        req = arrival.req
-        req.pp_linker_probe_start_pages = start_pages
-        req.pp_linker_restorable_pages = [start_pages + p for p in tail_pages]
+    @staticmethod
+    def _apply_ingress_result(req: Req, result: MatchResult) -> None:
+        # Mirrors the host-hit fields match_kv_cache sets.
+        req.last_host_node = result.last_host_node
+        req.host_hit_length = result.host_hit_length
+        req.matched_window_host_hit_lengths = dict(result.window_host_hit_lengths)
+        req.mamba_host_hit_length = result.mamba_host_hit_length
+        max_len = req._compute_max_prefix_len(len(req.full_untruncated_fill_ids))
+        req.num_matched_prefix_tokens = min(
+            req.prefix_len + req.host_hit_length, max_len
+        )
 
     def _is_attn_leader(self) -> bool:
-        cache = self.cache
         return all(
             group is None or torch.distributed.get_rank(group) == 0
-            for group in (cache.attn_cp_group, cache.attn_tp_group or cache.tp_group)
+            for group in (self.cache.attn_cp_group, self.cache.attn_tp_group)
         )
 
     def prefetch(self, req: Req) -> None:
@@ -915,23 +935,33 @@ class UnifiedCacheLinkerWrapper:
         # Queue before PREPARE touches the request, so a refused load only has
         # the allocations to undo before falling back to recompute. The result
         # depends on the transfers alone, so every rank takes the same branch.
+        # Under PP the other stages already admit at this boundary, so a local
+        # refusal is retired like a failed read instead of recomputed.
+        pp_bound = cache.pp_size > 1
         try:
             queued = self.cache_linker.load(
                 req.rid, [transfer for _, transfer in component_transfers]
             )
+        except Exception:
+            if not pp_bound:
+                self._update_load(
+                    ExternalLinkerLoadPhase.ABORT, req, component_transfers, prefix_len
+                )
+                raise
+            logger.exception("Could not queue PP linker load for %s", req.rid)
+            queued = False
         except BaseException:
             self._update_load(
                 ExternalLinkerLoadPhase.ABORT, req, component_transfers, prefix_len
             )
             raise
         if not queued:
-            if cache.pp_size == 1:
+            if not pp_bound:
                 self._update_load(
                     ExternalLinkerLoadPhase.ABORT, req, component_transfers, prefix_len
                 )
                 return 0, req.last_node
-            # Other stages queued theirs; keep the shared prefix and fail the row.
-            self.rejected_loads.add(req.rid)
+            self.rejected_pp_loads.add(req.rid)
         self._update_load(
             ExternalLinkerLoadPhase.PREPARE,
             req,
@@ -957,6 +987,18 @@ class UnifiedCacheLinkerWrapper:
             req.swa_branching_seqlen = None
         self.private_load_indices[req.rid] = full_transfer.device_indices
         self.inflight_load_rids.append(req.rid)
+        if (
+            pp_bound
+            and req.kv.holds_kv
+            and req.kv.kv_allocated_len >= prefix_len
+            and device_hit_len < prefix_len
+        ):
+            # A chunk that ran ahead of its verdict already owns a row: the
+            # extend reads its prefix from that row, so publish the loaded slots.
+            row = cache.req_to_token_pool.req_to_token
+            row[req.kv.req_pool_idx, device_hit_len:prefix_len] = (
+                full_transfer.device_indices.to(row.dtype)
+            )
         # The tail comes from the external store, not a host tier.
         req.host_hit_is_storage = True
         return len(full_transfer.device_indices), req.last_node
@@ -1061,6 +1103,7 @@ class UnifiedCacheLinkerWrapper:
         self.pending_offloads.append(
             _PendingOffload(node_id, lock_params, [node_id], time.perf_counter())
         )
+        self.next_offload_seq += 1
         if self.metrics is not None:
             kv = next((t for t in transfers if t.name == PoolName.KV), None)
             self.metrics.increment_linker_offload_tokens(
@@ -1088,39 +1131,12 @@ class UnifiedCacheLinkerWrapper:
     def num_completed_offloads(self) -> int:
         return min(
             self.cache_linker.num_completed_offloads(),
-            len(self.pending_offloads) - self.decided_offloads,
+            len(self.pending_offloads) - len(self.acked_offloads),
         )
 
-    def take_completed_offloads(
-        self, finish_count: int, wait: bool = False
-    ) -> list[bool]:
-        assert finish_count <= len(self.pending_offloads) - self.decided_offloads
-        # A later PP stage commits PP0's count and may still be writing its share.
-        while wait and self.cache_linker.num_completed_offloads() < finish_count:
-            time.sleep(0.001)
+    def take_completed_offloads(self, finish_count: int) -> list[bool]:
+        assert finish_count <= len(self.pending_offloads)
         return [self.cache_linker.pop_completed_offload() for _ in range(finish_count)]
-
-    def queue_offload_verdict(self, successes: Sequence[bool]) -> None:
-        self.decided_offloads += len(successes)
-        self.undelivered_offloads.extend(successes)
-
-    def take_offload_verdict(self) -> Optional[LinkerOffloadVerdict]:
-        if not self.undelivered_offloads:
-            return None
-        verdict = LinkerOffloadVerdict(
-            tuple(self.undelivered_offloads), self.offload_epoch
-        )
-        self.undelivered_offloads.clear()
-        return verdict
-
-    def commit_offload_verdict(self, verdict: LinkerOffloadVerdict) -> None:
-        if verdict.epoch != self.offload_epoch:
-            return
-        if self.cache.pp_rank > 0:
-            self.take_completed_offloads(len(verdict.successes), wait=True)
-        else:
-            self.decided_offloads -= len(verdict.successes)
-        self.commit_completed_offloads(verdict.successes)
 
     def commit_completed_offloads(self, successes: Sequence[bool]) -> None:
         assert len(successes) <= len(self.pending_offloads)
@@ -1138,55 +1154,103 @@ class UnifiedCacheLinkerWrapper:
         if self.metrics is not None and successes:
             self.metrics.set_linker_offloads_in_flight(len(self.pending_offloads))
 
+    # ---- PP offload consensus ----
+    # Unlocking on a stage-local ACK would let the stages evict differently, so
+    # PP0 commits only the offloads every rank of every stage acked.
+
+    def _committed_offload_seq(self) -> int:
+        return self.next_offload_seq - len(self.pending_offloads)
+
+    def publish_completed_offloads(self) -> None:
+        count = self.num_completed_offloads()
+        seq = self._committed_offload_seq() + len(self.acked_offloads)
+        for _ in range(count):
+            success = self.cache_linker.pop_completed_offload()
+            self.acked_offloads.append(success)
+            self.pp_offload_store[seq] = int(success)
+            seq += 1
+
+    def pp_offload_consensus(self) -> tuple[int, int]:
+        # PP0 only: (count, success bitmask) of the oldest offloads every stage acked.
+        count = 0
+        mask = 0
+        seq = self._committed_offload_seq()
+        for index in range(min(len(self.acked_offloads), PP_OFFLOAD_COMMIT_LIMIT)):
+            values = self.pp_offload_store.collect(seq + index)
+            if any(value is None for value in values):
+                break
+            if all(values):
+                mask |= 1 << index
+            count += 1
+        return count, mask
+
+    def commit_pp_offloads(self, count: int, mask: int) -> None:
+        assert count <= len(self.acked_offloads)
+        seq = self._committed_offload_seq()
+        for index in range(count):
+            self.pp_offload_store.pop(seq + index)
+        del self.acked_offloads[:count]
+        self.commit_completed_offloads(
+            [bool(mask >> index & 1) for index in range(count)]
+        )
+
     def start_layer_wise_loading(self) -> int:
         self.inflight_load_index = self.cache_linker.start_layer_wise_loading()
         return self.inflight_load_index
 
-    def finish_loads(self) -> list[str]:
+    def finish_loads(self, reqs: Optional[Sequence[Req]] = None) -> list[str]:
         """Wait for the loads of the batch that just ran; return the rids whose
-        KV did not land, identically on every rank.
+        KV did not land, identically on every rank of this stage.
 
         Runs after that batch's forward, so no slot it wrote to has been freed
         or inserted yet. Every rank holds the same ``inflight_load_rids``
         because ``match`` reduces the hit across ranks, so either all ranks or
         none enter the reduction. The verdict is reduced because an MLA dedup
         peer only receives the broadcast and never sees the source's error.
+
+        With ``reqs`` (a PP verdict batch) every rank votes once per batch row,
+        so the verdict has the same shape on every stage.
         """
         rids, self.inflight_load_rids = self.inflight_load_rids, []
-        if not rids:
+        if reqs is None and not rids:
             return []
         index, self.inflight_load_index = self.inflight_load_index, -1
-        rejected = self.rejected_loads.intersection(rids)
-        self.rejected_loads.difference_update(rejected)
-        start = time.perf_counter()
-        # Under PP a stage may queue none of the batch's loads.
-        landed_here = index < 0 or self.cache_linker.finish_layer_wise_loading(index)
-        landed = torch.tensor([int(landed_here and not rejected)], dtype=torch.int)
-        finish_wait = time.perf_counter() - start
-        counter = self.cache_linker.layer_done_counter
-        forward_wait = (
-            counter.pop_blocked_seconds(index)
-            if isinstance(counter, LayerWiseLoadCounter)
-            else None
-        )
-        if self.metrics is not None:
-            self.metrics.observe_linker_load_waits(forward_wait, finish_wait)
+        failed = set(rids) & self.rejected_pp_loads
+        self.rejected_pp_loads.difference_update(failed)
+        if index >= 0:
+            start = time.perf_counter()
+            if not self.cache_linker.finish_layer_wise_loading(index):
+                failed.update(rids)
+            finish_wait = time.perf_counter() - start
+            counter = self.cache_linker.layer_done_counter
+            forward_wait = (
+                counter.pop_blocked_seconds(index)
+                if isinstance(counter, LayerWiseLoadCounter)
+                else None
+            )
+            if self.metrics is not None:
+                self.metrics.observe_linker_load_waits(forward_wait, finish_wait)
+        rows = rids if reqs is None else [req.rid for req in reqs]
+        landed = torch.tensor([rid not in failed for rid in rows], dtype=torch.int)
         self.cache._all_reduce_attn_groups(landed, torch.distributed.ReduceOp.MIN)
+        failures = [rid for rid, ok in zip(rows, landed.tolist()) if not ok]
         loaded_tokens = 0
         for rid in rids:
             indices = self.private_load_indices.pop(rid, None)
-            if self.metrics is not None and indices is not None:
+            if indices is not None and rid not in failures:
                 loaded_tokens += len(indices)
-        if landed.item():
-            if self.metrics is not None:
-                self.metrics.increment_linker_load_tokens(loaded_tokens, "layer_wise")
-            return []
-        logger.error(
-            "External linker load failed; aborting %d request(s): %s", len(rids), rids
-        )
         if self.metrics is not None:
-            self.metrics.increment_linker_failures("load", len(rids))
-        return rids
+            if loaded_tokens:
+                self.metrics.increment_linker_load_tokens(loaded_tokens, "layer_wise")
+            if failures:
+                self.metrics.increment_linker_failures("load", len(failures))
+        if failures:
+            logger.error(
+                "External linker load failed; aborting %d request(s): %s",
+                len(failures),
+                failures,
+            )
+        return failures
 
     # ---- lifecycle ----
 
@@ -1200,18 +1264,19 @@ class UnifiedCacheLinkerWrapper:
             self._finish_prefetch(request, publish=False)
         self.hit_markers.clear()
         self.inflight_load_rids.clear()
-        self.rejected_loads.clear()
+        self.rejected_pp_loads.clear()
         self.private_load_indices.clear()
         self.inflight_load_index = -1
+        if self.pp_offload_store is not None:
+            for seq in range(self._committed_offload_seq(), self.next_offload_seq):
+                self.pp_offload_store.pop(seq)
+        self.acked_offloads.clear()
         for pending in self.pending_offloads:
             self.cache.tree_core.finish_external_linker_offload(
                 pending.publish_node_ids, pending.lock_node_id, False
             )
             self.cache.dec_lock_ref(pending.lock_node_id, pending.lock_params)
         self.pending_offloads.clear()
-        self.decided_offloads = 0
-        self.undelivered_offloads.clear()
-        self.offload_epoch += 1
         if self.metrics is not None:
             self.metrics.set_linker_offloads_in_flight(0)
 
@@ -1222,9 +1287,9 @@ class UnifiedCacheLinkerWrapper:
         # A queued load targets slots the request owns and is about to free.
         # A started one is finished by finish_loads before anything is freed.
         if rid in self.inflight_load_rids and (
-            self.cache_linker.cancel_queued_load(rid) or rid in self.rejected_loads
+            rid in self.rejected_pp_loads or self.cache_linker.cancel_queued_load(rid)
         ):
-            self.rejected_loads.discard(rid)
+            self.rejected_pp_loads.discard(rid)
             self.inflight_load_rids.remove(rid)
             self.private_load_indices.pop(rid, None)
 

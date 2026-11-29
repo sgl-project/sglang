@@ -221,7 +221,6 @@ class TestDSparkPPOutput(CustomTestCase):
 
         payloads = []
         scheduler = SimpleNamespace(
-            _pp_linker_chunk_batch=None,
             _pp_spec_relay=False,
             pp_group=SimpleNamespace(is_first_rank=False),
             future_map=SimpleNamespace(
