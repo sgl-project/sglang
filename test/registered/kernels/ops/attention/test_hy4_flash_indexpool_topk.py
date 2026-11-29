@@ -38,11 +38,16 @@ class TestHy4FlashIndexPoolDecodeTopK(CustomTestCase):
         tokens as a top-k over the -inf-padded full width, including rows with
         fewer groups than the budget and rows whose position runs past the
         scored width."""
+        for rows in (8, 64):
+            with self.subTest(rows=rows):
+                self._check_length_aware_selection(rows)
+
+    def _check_length_aware_selection(self, rows):
         from flashinfer import top_k
         from flashinfer.topk import top_k_ragged_transform
 
         device = "cuda"
-        rows, num_pages = 8, 48
+        num_pages = 48
         num_groups = num_pages * PAGE // 4
         pages = torch.randperm(rows * num_pages, device=device).view(rows, num_pages)
         pages = (pages % 96).int()
@@ -50,6 +55,7 @@ class TestHy4FlashIndexPoolDecodeTopK(CustomTestCase):
         positions = torch.randint(0, num_pages * PAGE, (rows,), device=device)
         positions[0] = 1000  # 250 groups: fewer than the budget
         positions[1] = num_pages * PAGE + 4096  # past the scored width
+        positions[2] = -1  # padded row with no tokens
         row_to_batch = torch.arange(rows, device=device)
         q = (torch.randn(rows, HEADS, 128, device=device) * 20).clamp(-448, 448)
         q = q.to(torch.float8_e4m3fn)
@@ -68,19 +74,19 @@ class TestHy4FlashIndexPoolDecodeTopK(CustomTestCase):
             q, w, pages, row_to_batch, positions, buf, PAGE, num_groups, lengths
         )
         picked = top_k_ragged_transform(
-            ragged, torch.zeros_like(lengths), lengths, GROUPS_PER_ROW
+            ragged,
+            torch.zeros_like(lengths),
+            lengths,
+            GROUPS_PER_ROW,
+            dsa_graph_safe=True,
         )
         actual = indexpool.indexpool_expand(
             picked, None, positions, pages, row_to_batch, None, TOPK
         )
 
-        self.assertLessEqual(int(lengths.max()), num_groups)
-        for r in range(rows):
-            want, got = expected[r], actual[r]
-            count = int((got >= 0).sum())
-            self.assertEqual(count, int((want >= 0).sum()))
-            self.assertTrue(bool((got[:count] >= 0).all()), "indices not packed")
-            self.assertEqual(set(got[:count].tolist()), set(want[want >= 0].tolist()))
+        torch.testing.assert_close(lengths, (positions // 4).clamp(0, num_groups).int())
+        torch.testing.assert_close(actual.sort(1).values, expected.sort(1).values)
+        self.assertFalse(bool(((actual[:, :-1] < 0) & (actual[:, 1:] >= 0)).any()))
 
     def test_empty_width_leaves_no_stale_lengths(self):
         """A zero-width selection (decode graphs before any page is mapped)

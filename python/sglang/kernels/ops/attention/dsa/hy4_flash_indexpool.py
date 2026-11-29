@@ -481,9 +481,9 @@ def _logits_kernel(
     if WRITE_LENGTHS:
         # A length-aware top-k never reads past a row's length: walk only this
         # row's scored blocks, strided over the programs of the row.
+        upper = tl.minimum(upper, G)  # Padded positions can exceed the scored width.
         if tl.program_id(1) == 0:
-            # Padded rows can carry positions past the scored width.
-            tl.store(len_ptr + r, tl.minimum(upper, G).to(tl.int32))
+            tl.store(len_ptr + r, upper.to(tl.int32))
         for gb in tl.range(
             tl.program_id(1), tl.cdiv(upper, BLOCK_G), tl.num_programs(1)
         ):
