@@ -335,22 +335,27 @@ def _gdn_prefill_graph_extend_captures(model_runner: ModelRunner) -> bool:
             get_prefill_num_tokens_to_capture,
         )
 
-        buckets = get_prefill_num_tokens_to_capture(capture_tokens)
+        model_context_len = model_runner.model_config.context_len
+        if not model_context_len or model_context_len <= 0:
+            return False
+        # capture_prefill_graph() first drops every bucket a dummy batch cannot
+        # represent -- at most req_to_token_pool.size rows of context_len
+        # tokens -- and disables the graph when none is left.
+        pool_size = model_runner.req_to_token_pool.size
+        captured = [n for n in capture_tokens if n <= pool_size * model_context_len]
+        if not captured:
+            return False
+        buckets = get_prefill_num_tokens_to_capture(captured)
         if not buckets_keep_chunk_o_block_size(buckets):
             return False
-        # PrefillCudaGraphRunner.capture_prepare splits a token bucket into
-        # ceil(bucket / context) synthetic requests, while the GDN metadata
-        # only holds prefill_graph_max_seqs rows: a bucket needing more rows
-        # than that asserts in GDNPrefillGraphMetadata.fill() during capture.
-        context_len = model_runner.model_config.context_len
-        if prefill.max_context_size:
-            context_len = min(prefill.max_context_size, context_len)
-        if not context_len or context_len <= 0:
-            return False
-        max_seqs_cap = min(
-            model_runner.req_to_token_pool.size,
-            envs.SGLANG_GDN_PREFILL_GRAPH_MAX_SEQS.get(),
+        # Each surviving bucket is captured as ceil(bucket / context) synthetic
+        # requests, while the GDN metadata only holds prefill_graph_max_seqs
+        # rows: a bucket needing more asserts in
+        # GDNPrefillGraphMetadata.fill() during capture.
+        context_len = min(
+            prefill.max_context_size or model_context_len, model_context_len
         )
+        max_seqs_cap = min(pool_size, envs.SGLANG_GDN_PREFILL_GRAPH_MAX_SEQS.get())
         return all(
             -(-n // context_len) <= max(1, min(n, max_seqs_cap)) for n in buckets
         )
