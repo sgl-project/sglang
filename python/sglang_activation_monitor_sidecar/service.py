@@ -21,6 +21,12 @@ from fastapi.responses import (
     StreamingResponse,
 )
 
+from . import (
+    DEFAULT_INPUT_SCORE_CACHE_BYTES,
+    DEFAULT_RECURRENT_BYTES,
+    DEFAULT_REQUEST_STATE_BYTES,
+    DEFAULT_STATE_STORE_BYTES,
+)
 from .contract import Gap, RequestStart, Rows, decoder
 from .delivery import Scores, Snapshot
 from .pending import PendingRows
@@ -76,10 +82,11 @@ class Sidecar:
         self,
         scorers,
         *,
-        state_store_bytes=8 << 30,
+        state_store_bytes=DEFAULT_STATE_STORE_BYTES,
         state_store_protected_fraction=0.5,
+        input_score_cache_bytes=None,
         pending_bytes=64 << 20,
-        request_state_bytes=1 << 30,
+        request_state_bytes=DEFAULT_REQUEST_STATE_BYTES,
         wait_seconds=5.0,
         retain_seconds=300.0,
         max_batch_rows=16384,
@@ -94,8 +101,15 @@ class Sidecar:
         self.instance_id = uuid4().hex
         self.identities = tuple(s.compatibility_id for s in self.scorers.values())
         self.history_window = max(1, *(s.history_window for s in self.scorers.values()))
+        if input_score_cache_bytes is None:
+            input_score_cache_bytes = min(
+                DEFAULT_INPUT_SCORE_CACHE_BYTES,
+                max(0, state_store_bytes - DEFAULT_RECURRENT_BYTES),
+            )
         self.store = PrefixStore(
-            state_store_bytes, protected_fraction=state_store_protected_fraction
+            state_store_bytes,
+            protected_fraction=state_store_protected_fraction,
+            input_score_cache_bytes=input_score_cache_bytes,
         )
         self.pending_limit = pending_bytes
         self.request_limit = request_state_bytes
@@ -884,6 +898,7 @@ class Sidecar:
             tuple(result.scores for result in host),
             page_size=batch.cache_page_size,
             history_window=self.history_window,
+            archive_input_scores=bool(request.input_scores),
         )
         request.prefix = (batch.history_origins + batch.origins)[-self.history_window :]
         visible_rows = (
@@ -1111,7 +1126,8 @@ class Sidecar:
             "errors_total": self.errors,
             "store_hits_total": self.store.hits,
             "store_misses_total": self.store.misses,
-            "store_bytes": self.store.bytes,
+            "store_bytes": self.store.bytes + self.store.score_blocks.bytes,
+            "input_score_cache_bytes": self.store.score_blocks.bytes,
             "store_entries": len(self.store.rows),
             "store_protected_entries": len(self.store._protected),
             "store_evictions_total": self.store.evictions,

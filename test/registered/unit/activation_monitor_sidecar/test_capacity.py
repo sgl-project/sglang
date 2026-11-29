@@ -96,11 +96,22 @@ class TestCapacity(unittest.TestCase):
             compatibility_id="probe", history_window=0, state_shapes={}, outputs=[1]
         )
         cases = (
-            ([], 8 << 30, 0.5),
+            ([], 8 << 30, 1 << 30, 0.5, 2 << 30),
+            (["--state-store-bytes", str(8 << 30)], 8 << 30, 0, 0.5, 2 << 30),
+            (["--state-store-bytes", str(10 << 30)], 9 << 30, 1 << 30, 0.5, 2 << 30),
+            (
+                ["--input-score-cache-bytes", "0", "--request-state-bytes", "4096"],
+                9 << 30,
+                0,
+                0.5,
+                4096,
+            ),
             (
                 ["--state-store-bytes", "0", "--state-store-protected-fraction", "0"],
                 0,
+                0,
                 0.0,
+                2 << 30,
             ),
             (
                 [
@@ -108,12 +119,16 @@ class TestCapacity(unittest.TestCase):
                     "2048",
                     "--state-store-protected-fraction",
                     "1",
+                    "--input-score-cache-bytes",
+                    "512",
                 ],
-                2048,
+                1536,
+                512,
                 1.0,
+                2 << 30,
             ),
         )
-        for options, budget, fraction in cases:
+        for options, budget, archive, fraction, request_budget in cases:
             with (
                 self.subTest(options=options),
                 patch(
@@ -126,7 +141,10 @@ class TestCapacity(unittest.TestCase):
                 patch("uvicorn.run") as run,
             ):
                 main(["--monitor", "probe=unused", *options])
-                store = create_app.call_args.args[0].store
+                service = create_app.call_args.args[0]
+                self.assertEqual(service.request_limit, request_budget)
+                store = service.store
+                self.assertEqual(store.score_blocks.budget, archive)
                 self.assertEqual(store.max_bytes, budget)
                 self.assertEqual(store.protected_fraction, fraction)
                 self.assertEqual(store.bytes, 0)

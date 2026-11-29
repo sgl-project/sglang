@@ -1720,6 +1720,18 @@ def test_input_opt_in_and_cached_identity_are_checked(service):
         service.snapshot("bad", scope="input")
 
 
+def test_only_requests_with_input_scores_write_archive_blocks(service):
+    tokens = list(range(128))
+    archive = service.store.score_blocks
+    for key, enabled in (("off", False), ("on", True), ("off-again", False)):
+        before = archive.bytes
+        start(service, key=key, prompt=len(tokens), input_scores=enabled)
+        rows(service, 0, tokens, key=key, output_length=1)
+        finish(service, 1, key=key)
+        assert (archive.bytes > before) == enabled
+        assert scores(service, key) == [[sum(tokens)]]
+
+
 @pytest.mark.parametrize("decode_first", [True, False])
 def test_pd_input_scores_join_both_halves(service, decode_first):
     def prefill():
