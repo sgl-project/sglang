@@ -5,8 +5,9 @@ values and the weights are dequantized in the main loop, so every product matche
 block-scaled MMA exactly; only the FP32 accumulation order differs. NVFP4 values
 without the outer scale lie in [2^-10, 2688], exact in FP16, so on gfx950 the NVFP4
 GEMM runs FP16 MMA on natively converted weights; MXFP8 weights convert to BF16 with
-their UE8M0 scale in one step. The GEMM reads the rows routed to this rank's experts
-through dst2src and writes each result back to its source row."""
+their UE8M0 scale in one step; on gfx942 they go through the hardware FNUZ conversion
+(_mxfp8_fnuz_tile), bitwise the software dequantization. The GEMM reads the rows routed
+to this rank's experts through dst2src and writes each result back to its source row."""
 
 from typing import NamedTuple
 
@@ -101,6 +102,49 @@ else:
     experts_gluon = None
 # Whether experts can take the MFMA order of experts_gluon (mfma_order_*).
 MFMA_ORDER = experts_gluon is not None
+# gfx942 (CDNA3) has hardware FP8 conversion for the FNUZ encodings only (v_cvt_f32_fp8);
+# see _mxfp8_fnuz_tile.
+FNUZ_CVT = tl.constexpr(
+    is_hip()
+    and torch.cuda.is_available()
+    and torch.cuda.get_device_properties().gcnArchName.startswith("gfx942")
+)
+
+
+@triton.jit
+def _mxfp8_fnuz_tile(
+    W,
+    WS,
+    expert,
+    cols,
+    col_mask,
+    k0,
+    N,
+    K: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+):
+    """_mxfp8_weight_tile through gfx942's FNUZ conversion, bitwise the same tile.
+    An e4m3fn byte read as e4m3fnuz is exactly half its value, except 0x80 (-0 in
+    e4m3fn, NaN in e4m3fnuz) and the e4m3fn NaNs 0x7F / 0xFF, which are mapped here."""
+    rows = expert * N + cols
+    k = k0 + tl.arange(0, BK)
+    bits = tl.load(
+        W.to(tl.pointer_type(tl.uint8)) + rows[:, None] * K + k[None, :],
+        col_mask[:, None],
+        other=0,
+    )
+    w = tl.where(bits == 0x80, 0, bits).to(tl.float8e4b8, bitcast=True).to(tl.float32)
+    w = tl.where((bits & 0x7F) == 0x7F, float("nan"), w * 2.0)
+    w = tl.where(bits == 0x80, -w, w)  # -(+0): a literal -0.0 folds to +0
+    scale_cols = k0 // 32 + tl.arange(0, BK // 32)
+    exponent = tl.load(
+        WS + rows[:, None] * (K // 32) + scale_cols[None, :],
+        col_mask[:, None],
+        other=127,
+    )
+    w = tl.reshape(w, (BN, BK // 32, 32)) * _ue8m0(exponent)[:, :, None]
+    return tl.reshape(w, (BN, BK)).to(tl.bfloat16)
 
 
 @triton.jit
@@ -324,6 +368,8 @@ def _grouped_dequant_gemm(
             w = _nvfp4_weight_tile(W, WS, expert, cols, col_mask, k0, N, K, BN, BK)
         elif NATIVE_CVT:
             w = _mxfp8_native_tile(W, WS, expert, cols, col_mask, k0, N, K, BN, BK)
+        elif FNUZ_CVT:
+            w = _mxfp8_fnuz_tile(W, WS, expert, cols, col_mask, k0, N, K, BN, BK)
         else:
             w = _mxfp8_weight_tile(W, WS, expert, cols, col_mask, k0, N, K, BN, BK)
         w = w.to(x.dtype)
