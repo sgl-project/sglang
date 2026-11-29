@@ -114,12 +114,12 @@ _ROUTED_EXPERTS_FORCING_MOE_RUNNERS = (
 )
 
 
-def check_routed_experts_retract_forcing(server_args: Any) -> None:
-    """Reject server options SGLANG_ENABLE_ROUTED_EXPERTS_RETRACT_FORCING does not support."""
-    if not envs.SGLANG_ENABLE_ROUTED_EXPERTS_RETRACT_FORCING.get():
-        return
+def check_replay_routed_experts_on_retraction(server_args: Any) -> None:
+    """Reject server options --enable-replay-routed-experts-on-retraction does not support."""
     cfg = resolving_view(server_args)
-    name = "SGLANG_ENABLE_ROUTED_EXPERTS_RETRACT_FORCING"
+    if not cfg.enable_replay_routed_experts_on_retraction:
+        return
+    name = "--enable-replay-routed-experts-on-retraction"
     if not cfg.enable_return_routed_experts:
         raise ValueError(f"{name} requires --enable-return-routed-experts")
     if cfg.moe_runner_backend not in _ROUTED_EXPERTS_FORCING_MOE_RUNNERS:
@@ -403,7 +403,7 @@ def check_server_args(server_args: Any):
     # Check two batch overlap backend requirement.
     check_two_batch_overlap(server_args)
 
-    check_routed_experts_retract_forcing(server_args)
+    check_replay_routed_experts_on_retraction(server_args)
 
     # Check communications compression
     if cfg.enable_quant_communications and cfg.tp_size == 1:

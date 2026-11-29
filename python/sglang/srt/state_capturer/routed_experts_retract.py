@@ -15,8 +15,7 @@ from typing import TYPE_CHECKING, Optional, Sequence
 
 import torch
 
-from sglang.srt.environ import envs
-from sglang.srt.runtime_context import get_resources
+from sglang.srt.runtime_context import get_exec, get_resources
 from sglang.srt.state_capturer.routed_experts_forcing import (
     ForcingBatch,
     build_forcing_batch,
@@ -31,7 +30,7 @@ logger = logging.getLogger(__name__)
 
 
 def enabled() -> bool:
-    return envs.SGLANG_ENABLE_ROUTED_EXPERTS_RETRACT_FORCING.get()
+    return get_exec().features.enable_replay_routed_experts_on_retraction
 
 
 def completed_len(req: Req) -> int:

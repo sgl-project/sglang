@@ -7,7 +7,6 @@ from unittest import mock
 
 import torch
 
-from sglang.srt.environ import envs
 from sglang.srt.layers.moe.topk import TopKConfig, select_experts
 from sglang.srt.state_capturer import routed_experts_forcing as forcing_mod
 from sglang.srt.state_capturer import routed_experts_retract as retract_mod
@@ -36,7 +35,15 @@ class TestKeepRowsBeforeRelease(CustomTestCase):
                 "get_resources",
                 return_value=SimpleNamespace(experts_capturer=capturer),
             ),
-            envs.SGLANG_ENABLE_ROUTED_EXPERTS_RETRACT_FORCING.override(True),
+            mock.patch.object(
+                retract_mod,
+                "get_exec",
+                return_value=SimpleNamespace(
+                    features=SimpleNamespace(
+                        enable_replay_routed_experts_on_retraction=True
+                    )
+                ),
+            ),
         ):
             patcher.__enter__()
             self.addCleanup(patcher.__exit__, None, None, None)

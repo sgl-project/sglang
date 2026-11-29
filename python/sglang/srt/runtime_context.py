@@ -667,7 +667,7 @@ class Resources(_FlagGroupBase):
     # State capturers (installed by their subsystems when capture is on).
     indexer_capturer: Any = None
     experts_capturer: Any = None
-    # Set under SGLANG_ENABLE_ROUTED_EXPERTS_RETRACT_FORCING
+    # Set under --enable-replay-routed-experts-on-retraction
     # (state_capturer.routed_experts_forcing).
     routed_experts_forcing: Any = None
     # The shared TCPStore created during distributed initialization.

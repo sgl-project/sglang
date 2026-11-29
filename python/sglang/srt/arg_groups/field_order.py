@@ -492,6 +492,7 @@ POSITIONAL_FIELD_ORDER = (
     "enable_return_hidden_states",
     "return_hidden_states_mode",
     "enable_return_routed_experts",
+    "enable_replay_routed_experts_on_retraction",
     "enable_return_indexer_topk",
     "sampling_mask_max_tokens",
     "disable_outlines_disk_cache",

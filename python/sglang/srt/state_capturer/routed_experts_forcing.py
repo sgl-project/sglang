@@ -111,7 +111,7 @@ class RoutedExpertsForcing(msgspec.Struct, frozen=True, kw_only=True):
             problems.append("ranks without the routed-experts host cache")
         if problems:
             raise ValueError(
-                "SGLANG_ENABLE_ROUTED_EXPERTS_RETRACT_FORCING does not support "
+                "--enable-replay-routed-experts-on-retraction does not support "
                 + "; ".join(problems)
             )
         return RoutedExpertsForcing(gate_layer_ids=frozenset(g.layer_id for g in gates))
