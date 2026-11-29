@@ -1,8 +1,7 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Callable, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
-import msgspec
 import torch
 
 from sglang.kernels.ops.speculative.cache_locs import (
@@ -743,37 +742,6 @@ def _compact_accept_to_front(
     return out
 
 
-class VerifyAcceptInput(msgspec.Struct, frozen=True):
-    """One verified batch, as an accept step gets it: the target forward's
-    ``next_token_ids`` (a verify input with ``greedy_tokens_only``) or
-    ``next_token_logits``, one row per verify token, and its hidden states."""
-
-    verify_input: EagleVerifyInput
-    next_token_ids: Optional[torch.Tensor]
-    next_token_logits: Optional[torch.Tensor]
-    hidden_states: Optional[torch.Tensor]
-    seq_lens: torch.Tensor
-    req_pool_indices: torch.Tensor
-    out_cache_loc: torch.Tensor
-    can_run_cuda_graph: bool
-
-
-class VerifyAcceptResult(msgspec.Struct, frozen=True):
-    """The accepted path, in the layout of sglang's own accept code:
-    ``hidden_states`` are the accepted rows moved to the front of each
-    request's block."""
-
-    next_token_ids: torch.Tensor
-    accept_lens: torch.Tensor
-    accept_index: torch.Tensor
-    new_seq_lens: torch.Tensor
-    bonus_tokens: torch.Tensor
-    hidden_states: Optional[torch.Tensor] = None
-
-
-VerifyAcceptStep = Callable[[VerifyAcceptInput], VerifyAcceptResult]
-
-
 def run_eagle_verify(
     batch: ScheduleBatch,
     *,
@@ -793,7 +761,6 @@ def run_eagle_verify(
     post_verify_graphs: Optional[EaglePostVerifyGraphs] = None,
     simulated_acc_len_rng: Optional[torch.Generator] = None,
     sparse_bonus_argmax: bool = False,
-    accept_step: Optional[VerifyAcceptStep] = None,
 ) -> GenerationBatchResult:
     """Shared verify step: target-verify forward, sampling, acceptance bookkeeping.
 
@@ -803,12 +770,6 @@ def run_eagle_verify(
     - ``finalize_tree_path``: single-layer compacts the accepted tree path to
       the front of each per-req block for topk > 1; multi-layer has never run
       this compaction.
-
-    ``accept_step`` replaces the acceptance of this batch (the tree walk and
-    the moves of the accepted path's KV and hidden-state rows to the front)
-    with a speculative algorithm's own; sglang still commits the
-    linear-attention states. Only for an all-greedy batch that needs nothing
-    else from the logits.
     """
     fwd_stream = torch.get_device_module(device).current_stream()
     verify_input: EagleVerifyInput = batch.spec_info
@@ -823,26 +784,6 @@ def run_eagle_verify(
             attn_verify_mask is None or attn_verify_mask.mode == TreeMaskMode.FULL_MASK
         ),
     )
-    kvcache = token_to_kv_pool_allocator.get_kvcache()
-    clears_c128 = isinstance(kvcache, DeepSeekV4TokenToKVPool)
-    if accept_step is None:
-        if getattr(verify_input, "greedy_tokens_only", False):
-            raise ValueError(
-                "a verify input with greedy_tokens_only needs an accept_step: "
-                "sglang's accept code reads the logits"
-            )
-    elif (
-        verify.route.adjusts_logits
-        or batch.return_logprob
-        or not batch.sampling_info.is_all_greedy
-        or batch.hisparse_coordinator is not None
-        or clears_c128
-    ):
-        raise ValueError(
-            "accept_step serves only all-greedy batches without logprobs, logit "
-            "adjustments (grammar, penalties, logit bias, watermark, custom "
-            "logit processor), hierarchical sparse attention or c128 draft states"
-        )
 
     # Batch 1: Target verify
     # Prepare for target verify in a separate stream
@@ -917,11 +858,13 @@ def run_eagle_verify(
     verify.build_grammar_mask(
         grammar_tree, logits_output=logits_output, barrier=grammar_barrier
     )
+    kvcache = token_to_kv_pool_allocator.get_kvcache()
+    clears_c128 = isinstance(kvcache, DeepSeekV4TokenToKVPool)
     # SGLang's post-verify graphs when they are on, for a batch they can replay;
     # they skip the c128 cleanup below, so not for a KV pool that needs it.
     post = (
         None
-        if post_verify_graphs is None or clears_c128 or accept_step is not None
+        if post_verify_graphs is None or clears_c128
         else post_verify_graphs.run(
             batch=batch,
             route=verify.route,
@@ -931,36 +874,6 @@ def run_eagle_verify(
             max_top_k=uno_target_max_top_k,
         )
     )
-    if accept_step is not None:
-        accepted = accept_step(
-            VerifyAcceptInput(
-                verify_input=verify_input,
-                next_token_ids=logits_output.next_token_ids,
-                next_token_logits=logits_output.next_token_logits,
-                hidden_states=logits_output.hidden_states,
-                seq_lens=batch.seq_lens,
-                req_pool_indices=batch.req_pool_indices,
-                out_cache_loc=batch.out_cache_loc,
-                can_run_cuda_graph=can_run_cuda_graph,
-            )
-        )
-        if accepted.hidden_states is not None:
-            logits_output.hidden_states = accepted.hidden_states
-        commit_mamba_states_after_verify(
-            target_worker,
-            batch,
-            accepted.accept_lens,
-            accepted.accept_index,
-            num_draft_tokens,
-        )
-        post = (
-            accepted.next_token_ids,
-            accepted.accept_lens,
-            accepted.accept_index,
-            accepted.new_seq_lens,
-            accepted.bonus_tokens,
-            None,
-        )
     if post is not None:
         predict, accept_lens, accept_index, new_seq_lens, bonus_tokens = post[:5]
         if (c := target_worker.model_runner.canary_manager) is not None:

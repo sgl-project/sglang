@@ -797,20 +797,6 @@ class GDNAttnBackend(MambaAttnBackendBase):
         if self.verify_extension is not None:
             self._begin_verify_extension(forward_batch, in_graph=True)
 
-    def target_verify_takes_projection_views(self, forward_batch: ForwardBatch) -> bool:
-        """Whether a verify extension takes token-strided views of the layers'
-        input projections in this forward instead of split copies."""
-        return (
-            forward_batch.forward_mode.is_target_verify()
-            and self._verify_extension_layout is not None
-            and self.verify_extension.reads_strided_inputs()
-        )
-
-    def _recurrence_reads_strided_qkv(self, is_target_verify: bool) -> bool:
-        if is_target_verify and self._verify_extension_layout is not None:
-            return self.verify_extension.reads_strided_inputs()
-        return self._use_strided_target_verify_qkv
-
     def _begin_verify_extension(self, forward_batch: ForwardBatch, *, in_graph: bool):
         metadata = self.forward_metadata
         layout = None
@@ -1694,7 +1680,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
         if (
             (is_cuda() or is_hip() or is_xpu())
             and qkv_dim <= MAX_FUSED_QKV_SPLIT_DIM
-            and not self._recurrence_reads_strided_qkv(is_target_verify)
+            and not self._use_strided_target_verify_qkv
         ):
             query, key, value = fused_qkv_split_gdn_prefill(
                 mixed_qkv,

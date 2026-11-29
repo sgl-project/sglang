@@ -445,12 +445,6 @@ class SpecInput(ABC):
     window_kv_indptr: Optional[torch.Tensor] = None
     window_kv_indices: Optional[torch.Tensor] = None
 
-    # True: the forward returns only the greedy token of each row
-    # (LogitsProcessorOutput.next_token_ids, no logits), for the accept step
-    # of run_eagle_verify. Where the logits processor cannot take the argmax
-    # without gathering the logits it returns the logits as usual.
-    greedy_tokens_only: bool = False
-
     def __init__(self, spec_input_type: SpecInputType):
         self.spec_input_type = spec_input_type
 

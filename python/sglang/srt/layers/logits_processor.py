@@ -231,11 +231,6 @@ class LogitsProcessorOutput:
     # The logits of the next tokens.       shape: [#seq, vocab_size]
     # Can be None for certain prefill-only requests (e.g., multi-item scoring) that don't need next token generation
     next_token_logits: Optional[torch.Tensor]
-    # Greedy next-token ids, [#seq] int64, in place of next_token_logits for a
-    # forward that asked for them only (LogitsMetadata.greedy_tokens_only).
-    next_token_ids: Optional[torch.Tensor] = dataclasses.field(
-        default=None, kw_only=True
-    )
     # Used by speculative decoding (EAGLE)
     # The last hidden layers
     hidden_states: Optional[torch.Tensor] = None
@@ -417,9 +412,6 @@ class LogitsMetadata:
     # TARGET_VERIFY: keep this batch's logits as vocabulary shards.
     verify_vocab_shards: bool = False
 
-    # Return the rows' greedy token ids only (SpecInput.greedy_tokens_only).
-    greedy_tokens_only: bool = False
-
     @classmethod
     def from_forward_batch(cls, forward_batch: ForwardBatch):
         # MLP-sync may turn an idle rank into a dummy EXTEND for DP prefill
@@ -486,9 +478,6 @@ class LogitsMetadata:
             dp_padding_mode=DpPaddingMode.SUM_LEN,
             mm_input_embeds=forward_batch.mm_input_embeds,
             draft_extend_select_index=draft_extend_select_index,
-            greedy_tokens_only=(
-                getattr(forward_batch.spec_info, "greedy_tokens_only", False) is True
-            ),
         )
 
     def compute_dp_attention_metadata(self):
@@ -793,19 +782,6 @@ class LogitsProcessor(nn.Module):
         del hidden_states
 
         if not logits_metadata.extend_return_logprob:
-            next_token_ids = (
-                self._get_greedy_tokens(pruned_states, lm_head)
-                if logits_metadata.greedy_tokens_only and sample_indices is None
-                else None
-            )
-            if next_token_ids is not None:
-                return LogitsProcessorOutput(
-                    next_token_logits=None,
-                    next_token_ids=next_token_ids,
-                    hidden_states=hidden_states_to_store,
-                    last_hidden_states=last_hidden_states_to_store,
-                    mm_input_embeds=logits_metadata.mm_input_embeds,
-                )
             vocab_shard = self._verify_vocab_shard(lm_head, logits_metadata)
             if vocab_shard is not None:
                 return LogitsProcessorOutput(
@@ -1332,33 +1308,6 @@ class LogitsProcessor(nn.Module):
                 )
 
         return logits
-
-    def _get_greedy_tokens(
-        self, hidden_states: torch.Tensor, lm_head: VocabParallelEmbedding
-    ) -> Optional[torch.Tensor]:
-        """The argmax of the logits ``_get_logits`` returns, without gathering
-        them across TP ranks (``deferred_argmax``). None where they are not a
-        plain vocab-parallel split (DP-attention or attention-TP gathers, the
-        LM-head all-to-all, soft-capping, a quantized or LoRA-wrapped head):
-        the caller then returns the logits as usual."""
-        shard = getattr(lm_head, "shard_indices", None)
-        if (
-            shard is None
-            or not hasattr(lm_head, "weight")
-            or self.do_tensor_parallel_all_gather_dp_attn
-            or self.use_attn_tp_group
-            or self.use_tp_lm_head_all_to_all
-            or self.final_logit_softcapping
-            or shard.num_added_elements_padded != 0
-        ):
-            return None
-        with get_forward().scoped(lora_batch_layout=LoRABatchLayout.DP_LOCAL):
-            logits = self._compute_lm_head(hidden_states, lm_head)
-        if self.logit_scale is not None:
-            logits.mul_(self.logit_scale)
-        if not self.do_tensor_parallel_all_gather:
-            return logits[:, : shard.num_org_elements].argmax(dim=-1)
-        return self.deferred_argmax(logits)
 
     def _can_gather_softcap_fused(
         self,

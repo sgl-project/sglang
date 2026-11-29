@@ -68,12 +68,6 @@ class LinearAttnVerifyExtension:
         a target verify with tree links, else None. ``in_graph``: the call is
         recorded into a CUDA graph and runs again on every replay."""
 
-    def reads_strided_inputs(self) -> bool:
-        """Whether the current forward's ``conv_update`` and
-        ``recurrent_update`` take token-strided views of the input projection
-        and of the conv output instead of split copies."""
-        return False
-
     def conv_update(
         self,
         layer: RadixLinearAttention,
