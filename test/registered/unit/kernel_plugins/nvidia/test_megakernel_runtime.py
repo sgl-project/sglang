@@ -408,6 +408,19 @@ class TestDFlashBinding(CustomTestCase):
         self.assertIsInstance(runtime, serves)
         self.assertIs(runtime.binding.pull("corrector"), corrector)
         self.assertIsNone(runtime.binding.pull("corrector_context"))
+        # a runtime that serves corrector and plain drafts names both values
+        both = type(
+            "Runtime",
+            (serves,),
+            {"guards": {**serves.guards, "corrector": frozenset({True, False})}},
+        )
+        self.assertIsInstance(self._bind(names, runtime=both), both)
+        self.assertIsInstance(
+            self._bind(
+                names, runtime=both, corrector=corrector, corrector_context=None
+            ),
+            both,
+        )
 
     def test_names_sglang_lacks_and_disagreeing_ranks_raise(self):
         names = SimpleNamespace(dflash_runtime="_fakes:FakeDFlashRuntime")
