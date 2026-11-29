@@ -1,6 +1,8 @@
-"""On ROCm, --enable-deterministic-inference runs FP8 experts through the Triton MoE
-runner instead of AITER. MXFP4 experts, MXFP8 experts and INT4 weights keep their
-runner, and normal mode is unchanged."""
+"""On ROCm, --enable-deterministic-inference runs block-FP8 experts through the Triton
+MoE runner instead of AITER, with weights laid out for Triton. Per-tensor FP8 (also
+BF16 weights quantized at load), MXFP4 and MXFP8 experts, INT4 weights and an explicit
+runner keep AITER, normal mode is unchanged, and a non-standard token dispatcher,
+which has no Triton adapter, is refused at startup."""
 
 import unittest
 from types import SimpleNamespace
@@ -14,8 +16,9 @@ from sglang.test.test_utils import CustomTestCase
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 
-def _method(is_fp4_expert=False, use_mxfp8=False):
+def _method(block_quant=True, is_fp4_expert=False, use_mxfp8=False):
     method = Fp8MoEMethod.__new__(Fp8MoEMethod)
+    method.block_quant = block_quant
     method.is_fp4_expert = is_fp4_expert
     method.use_mxfp8 = use_mxfp8
     return method
@@ -27,27 +30,46 @@ def _exec(deterministic):
     )
 
 
+def _backend(auto=True, none=True, value="none"):
+    return SimpleNamespace(is_auto=lambda: auto, is_none=lambda: none, value=value)
+
+
 class TestDeterministicFp8MoeRunner(CustomTestCase):
-    def test_fp8_experts_on_triton_only_in_deterministic_mode(self):
-        # (deterministic, is_fp4_expert, use_mxfp8, hip_int4, expected)
-        for det, fp4, mxfp8, int4, expected in [
-            (True, False, False, False, True),
-            (False, False, False, False, False),
-            (True, True, False, False, False),
-            (True, False, True, False, False),
-            (True, False, False, True, False),
-        ]:
-            with (
-                self.subTest(det=det, fp4=fp4, mxfp8=mxfp8, int4=int4),
-                mock.patch(
-                    "sglang.srt.runtime_context.get_exec", return_value=_exec(det)
-                ),
-                mock.patch.object(fp8_module, "_use_hip_int4", int4),
-            ):
-                self.assertEqual(
-                    _method(fp4, mxfp8)._deterministic_fp8_experts_on_triton(),
-                    expected,
-                )
+    def _on_triton(self, method, det=True, int4=False, runner_auto=True, a2a=None):
+        with (
+            mock.patch("sglang.srt.runtime_context.get_exec", return_value=_exec(det)),
+            mock.patch.object(fp8_module, "_is_hip", True),
+            mock.patch.object(fp8_module, "_use_aiter", True),
+            mock.patch.object(fp8_module, "_use_hip_int4", int4),
+            mock.patch.object(
+                fp8_module,
+                "get_moe_runner_backend",
+                return_value=_backend(auto=runner_auto),
+            ),
+            mock.patch.object(
+                fp8_module, "get_moe_a2a_backend", return_value=a2a or _backend()
+            ),
+        ):
+            return method._deterministic_fp8_experts_on_triton()
+
+    def test_block_fp8_experts_on_triton_only_in_deterministic_mode(self):
+        self.assertTrue(self._on_triton(_method()))
+        self.assertFalse(self._on_triton(_method(), det=False))
+
+    def test_other_experts_and_explicit_runner_keep_aiter(self):
+        # Per-tensor FP8 (BF16 weights quantized at load) is shuffled for AITER.
+        self.assertFalse(self._on_triton(_method(block_quant=False)))
+        self.assertFalse(self._on_triton(_method(is_fp4_expert=True)))
+        self.assertFalse(self._on_triton(_method(use_mxfp8=True)))
+        self.assertFalse(self._on_triton(_method(), int4=True))
+        self.assertFalse(self._on_triton(_method(), runner_auto=False))
+
+    def test_non_standard_dispatcher_is_refused(self):
+        mori = _backend(none=False, value="mori")
+        with self.assertRaisesRegex(ValueError, "moe-a2a-backend is mori"):
+            self._on_triton(_method(), a2a=mori)
+        # Normal mode keeps AITER with that dispatcher.
+        self.assertFalse(self._on_triton(_method(), det=False, a2a=mori))
 
 
 if __name__ == "__main__":
