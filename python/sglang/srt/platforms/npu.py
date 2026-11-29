@@ -112,6 +112,24 @@ class NPUSRTPlatform(NPUDeviceMixin, SRTPlatform):
             hidden_states, lm_head, is_draft=is_draft, force=force
         )
 
+    def maybe_project_mxfp8_draft_linear(
+        self,
+        x: torch.Tensor,
+        weight_holder: Optional[torch.nn.Module] = None,
+        *,
+        weight: Optional[torch.Tensor] = None,
+    ) -> Optional[torch.Tensor]:
+        from sglang.srt.hardware_backend.npu.quantization.linear_method_npu import (
+            npu_arch35_maybe_project_mxfp8_draft_linear,
+        )
+
+        return npu_arch35_maybe_project_mxfp8_draft_linear(
+            x, weight_holder, weight=weight
+        )
+
+    def prefer_native_dtype_verify_logits(self) -> bool:
+        return True
+
     def on_destroy_model_parallel(self) -> None:
         from sglang.srt.hardware_backend.npu.moe.mega_moe import (
             destroy_mega_moe_buffers,

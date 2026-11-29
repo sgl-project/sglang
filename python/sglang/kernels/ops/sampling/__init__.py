@@ -125,7 +125,7 @@ def softmax(
         if supports_softmax(logits):
             probs = cake_softmax(logits)
         else:
-            probs = torch.softmax(logits, dim=-1)
+            probs = torch.softmax(logits, dim=-1, dtype=torch.float32)
     return probs if out is None else out.copy_(probs)
 
 
@@ -152,28 +152,43 @@ def softmax_sample(
     return softmax_jit.softmax_sample(logits, temperatures, top_ks=top_ks, out=out)
 
 
+_NPU_ROW_ARGMAX_SUPPORTS_16BIT: Optional[bool] = None
+
+
 def argmax(logits: torch.Tensor) -> torch.Tensor:
     """Row-wise int64 argmax of ``[rows, vocab]``; a value tie takes the lowest index.
 
     The CUDA JIT kernel never picks a NaN; the NPU kernel and torch fallback
     preserve torch.argmax's NaN selection.
     """
+    global _NPU_ROW_ARGMAX_SUPPORTS_16BIT
     import torch
 
     if logits.is_cuda and PlatformInfo.detect().device_type == "npu":
         if (
             logits.dim() == 2
-            and logits.dtype == torch.float32
+            and logits.dtype in (torch.float32, torch.bfloat16, torch.float16)
             and logits.stride(1) == 1
             and (
                 logits.shape[0] <= 64
                 or (logits.shape[0] <= 384 and logits.shape[1] >= 65536)
             )
             and logits.shape[1] >= 4096
+            and (
+                logits.dtype == torch.float32
+                or _NPU_ROW_ARGMAX_SUPPORTS_16BIT is not False
+            )
         ):
             from sgl_kernel_npu.operators.sample import row_argmax
 
-            return row_argmax(logits)
+            if logits.dtype == torch.float32 or _NPU_ROW_ARGMAX_SUPPORTS_16BIT is True:
+                return row_argmax(logits)
+            try:
+                out = row_argmax(logits)
+                _NPU_ROW_ARGMAX_SUPPORTS_16BIT = True
+                return out
+            except AssertionError:
+                _NPU_ROW_ARGMAX_SUPPORTS_16BIT = False
         return torch.argmax(logits, dim=-1)
 
     from sglang.kernels.ops.sampling import argmax_jit
