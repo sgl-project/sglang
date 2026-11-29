@@ -90,6 +90,45 @@ def test_hash_topk_remaps_per_rank_fused_shared_slots(monkeypatch, use_aiter):
     assert recorded["topk_ids"].tolist() == [[0, 65], [63, 127]]
 
 
+@pytest.mark.parametrize("waterfill", [False, True])
+def test_hash_topk_padding_mask_after_waterfill(monkeypatch, waterfill):
+    monkeypatch.setattr(hash_topk_module, "_is_npu", True)
+    monkeypatch.setattr(hash_topk_module, "_is_xpu", False)
+    router = HashTopK(topk=2, num_experts=4, vocab_size=2, scoring_func="softmax")
+
+    def append_shared_expert(output, num_tokens):
+        return output._replace(
+            topk_ids=torch.cat((output.topk_ids, torch.full((num_tokens, 1), 4)), 1),
+            topk_weights=torch.cat((output.topk_weights, torch.ones(num_tokens, 1)), 1),
+        )
+
+    if waterfill:
+        router.waterfill_balancer = SimpleNamespace(expand_topk=append_shared_expert)
+
+    apply_mask = hash_topk_module._zero_topk_weights_padded_region
+    mask_widths = []
+
+    def forward_mask(weights, num_token_non_padded):
+        mask_widths.append(weights.shape[1])
+        apply_mask(weights, num_token_non_padded)
+
+    monkeypatch.setattr(
+        hash_topk_module, "_zero_topk_weights_padded_region", forward_mask
+    )
+    with hash_topk_module.envs.SGLANG_OPT_USE_FUSED_HASH_TOPK.override(False):
+        output = router(
+            hidden_states=torch.empty(2, 4),
+            router_logits=torch.ones(2, 4),
+            input_ids=torch.tensor([0, 1]),
+            num_token_non_padded=torch.tensor(1),
+        )
+
+    assert mask_widths == ([2, 3] if waterfill else [2])
+    expected = [0.25, 0.25, 1.0] if waterfill else [0.25, 0.25]
+    assert output.topk_weights[0].tolist() == expected
+    assert not output.topk_weights[1].any()
+
+
 def test_hash_topk_empty_output_keeps_per_rank_shared_slot(monkeypatch):
     monkeypatch.setattr(
         hash_topk_module, "has_per_rank_fused_shared_slots", lambda *_args: True

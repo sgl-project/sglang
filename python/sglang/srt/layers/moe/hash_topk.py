@@ -326,7 +326,8 @@ class HashTopK(nn.Module):
             topk_weights=topk_weights, topk_ids=topk_ids, router_logits=router_logits
         )
         topk_output = self._apply_waterfill(topk_output, hidden_states.shape[0])
-        if _is_hip or _is_npu:
+        # Waterfill can append shared weights after the first padding mask.
+        if (_is_hip or _is_npu) and self.waterfill_balancer is not None:
             _zero_topk_weights_padded_region(
                 topk_output.topk_weights, num_token_non_padded
             )
