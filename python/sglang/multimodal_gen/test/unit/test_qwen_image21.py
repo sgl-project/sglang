@@ -504,6 +504,56 @@ def test_prompt_cache_skips_processor_and_weight_preparation(device):
         assert encoder.calls == processor.call_count == 5
 
 
+@torch.no_grad()
+def test_reference_mode_cache_keys_pixels_and_vae_settings(monkeypatch):
+    from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages import (
+        qwen_image21,
+    )
+
+    class VAE(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.calls = 0
+            self.use_tiling = False
+
+        def encode(self, pixels):
+            self.calls += 1
+            return SimpleNamespace(mode=lambda: pixels + int(self.use_tiling))
+
+    vae = VAE().eval()
+    image = Image.new("RGBA", (4, 3), (8, 19, 45, 127))
+    device = torch.device("cpu")
+
+    def mode():
+        return QwenImage21EncodingStage._reference_mode(
+            vae, image.copy(), device, False
+        )
+
+    cache = ConditioningCache(4096)
+    with cache.scope():
+        first = mode()
+        expected = first.clone()
+        first.zero_()
+        assert torch.equal(mode(), expected)
+        assert vae.calls == 1
+        image.putpixel((0, 0), (8, 19, 45, 225))
+        changed = mode()
+        assert not torch.equal(changed, expected)
+        vae.use_tiling = True
+        assert torch.equal(mode(), changed + 1)
+        assert vae.calls == 3
+        with cache.scope(refresh=True):
+            mode()
+        with cache.scope(enabled=False):
+            mode()
+        assert vae.calls == 5
+        monkeypatch.setattr(qwen_image21, "model_parallel_is_initialized", lambda: True)
+        monkeypatch.setattr(qwen_image21, "get_world_size", lambda: 2)
+        mode()
+        mode()
+        assert vae.calls == 7
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_encoder_component_offload_preserves_loaded_dtypes(monkeypatch):
     monkeypatch.setattr(
