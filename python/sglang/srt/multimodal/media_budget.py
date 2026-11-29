@@ -72,8 +72,9 @@ def charge_media_buffer(data: bytes):
         charge_media_bytes(len(data))
 
 
-def charge_base64(encoded: str):
-    padding = 2 if encoded.endswith("==") else int(encoded.endswith("="))
+def charge_base64(encoded: str | bytes | bytearray):
+    pad = "=" if isinstance(encoded, str) else b"="
+    padding = 2 if encoded.endswith(pad * 2) else int(encoded.endswith(pad))
     charge_media_bytes(max(0, ((len(encoded) + 3) // 4) * 3 - padding))
 
 
