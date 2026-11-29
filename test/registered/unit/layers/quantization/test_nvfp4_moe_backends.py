@@ -6,10 +6,12 @@ reference. Single GPU, tp=ep=1.
 """
 
 import unittest
+from unittest import mock
 
 import torch
 
 from sglang.srt.layers.moe.utils import MoeRunnerBackend
+from sglang.srt.layers.quantization import modelopt_quant
 from sglang.srt.layers.quantization.modelopt_quant import ModelOptFp4Config
 from sglang.srt.runtime_context import get_context, get_flags, get_parallel
 from sglang.srt.utils import get_device_sm, round_up
@@ -42,6 +44,7 @@ class TestNvFp4MoeBackends(CustomTestCase):
         swiglu_limit: float | None = None,
         *,
         top_k: int = TOPK,
+        is_w4a16: bool = False,
         apply_router_weight_on_input: bool = False,
         check_magnitude: bool = False,
     ):
@@ -52,9 +55,14 @@ class TestNvFp4MoeBackends(CustomTestCase):
         quant_config = ModelOptFp4Config(
             is_checkpoint_nvfp4_serialized=True, group_size=16
         )
+        quant_config.is_w4a16 = is_w4a16
         with (
             get_context().override_server_args(model_path="dummy"),
-            get_flags().moe.override(runner_backend=MoeRunnerBackend(backend)),
+            # As a launch records it: a backend other than auto was passed.
+            get_flags().moe.override(
+                runner_backend=MoeRunnerBackend(backend),
+                runner_backend_explicit=backend != "auto",
+            ),
             get_parallel().override(
                 moe_ep_size=1,
                 moe_ep_rank=0,
@@ -92,24 +100,40 @@ class TestNvFp4MoeBackends(CustomTestCase):
             }
             act_scale = 1.0 / (FLOAT8_E4M3_MAX * FLOAT4_E2M1_MAX)
             for e in range(E):
+                ws = {}
                 for shard_id in ("w1", "w3", "w2"):
                     rows, cols = (
                         (intermediate_size, H)
                         if shard_id in ("w1", "w3")
                         else (H, intermediate_size)
                     )
-                    w = (
+                    ws[shard_id] = (
                         torch.randn(rows, cols, dtype=torch.bfloat16, device="cuda")
                         / 10
                     )
-                    w_q, sf_linear, gs, w_dequant = quantize_nvfp4_shard(w)
+                # auto runs flashinfer_cutlass on SM110/SM120, which refuses
+                # differing w1 and w3 global scales unless it was passed, so there
+                # the auto cases quantize both with one scale that fits either.
+                gs13 = None
+                if backend == "auto" and get_device_sm() // 10 != 10:
+                    amax = torch.maximum(ws["w1"].abs().max(), ws["w3"].abs().max())
+                    gs13 = FLOAT8_E4M3_MAX * FLOAT4_E2M1_MAX / amax.to(torch.float32)
+                for shard_id, w in ws.items():
+                    w_q, sf_linear, gs, w_dequant = quantize_nvfp4_shard(
+                        w, gs=gs13 if shard_id in ("w1", "w3") else None
+                    )
                     prefix = "w13" if shard_id in ("w1", "w3") else "w2"
-                    for suffix, loaded in (
+                    shards = [
                         ("weight", w_q),
                         ("weight_scale", sf_linear),
                         ("weight_scale_2", (1.0 / gs).clone()),
-                        ("input_scale", torch.tensor(act_scale, device="cuda")),
-                    ):
+                    ]
+                    if not is_w4a16:
+                        # W4A16 checkpoints carry no activation scales.
+                        shards.append(
+                            ("input_scale", torch.tensor(act_scale, device="cuda"))
+                        )
+                    for suffix, loaded in shards:
                         name = f"{prefix}_{suffix}"
                         param = getattr(layer, name)
                         layer.weight_loader(
@@ -181,16 +205,20 @@ class TestNvFp4MoeBackends(CustomTestCase):
                 refs["w3"],
                 refs["w2"],
                 swiglu_limit,
+                # A W4A16 layer's activations are quantized with the default
+                # activation scale of 1.
+                act_scale=1.0 if is_w4a16 else act_scale,
+                apply_router_weight_on_input=apply_router_weight_on_input,
                 # Marlin keeps 16-bit activations.
                 fp4_activations=not backend_used.is_marlin(),
-                apply_router_weight_on_input=apply_router_weight_on_input,
             )
             assert_output_close(self, out, ref)
             if check_magnitude:
-                # The cosine check can miss a scale error, such as a router
-                # weight applied to the output instead of the input.
+                # The cosine check cannot see a scale error, such as a router
+                # weight applied twice or not at all.
                 norm_ratio = (out.float().norm() / ref.norm()).item()
                 self.assertLess(abs(norm_ratio - 1), 0.1)
+            return layer
 
     @staticmethod
     def _torch_moe_reference(
@@ -201,8 +229,9 @@ class TestNvFp4MoeBackends(CustomTestCase):
         w3_ref,
         w2_ref,
         swiglu_limit,
-        fp4_activations=True,
+        act_scale=1.0 / (FLOAT8_E4M3_MAX * FLOAT4_E2M1_MAX),
         apply_router_weight_on_input=False,
+        fp4_activations=True,
     ):
         from flashinfer import fp4_quantize
 
@@ -215,9 +244,7 @@ class TestNvFp4MoeBackends(CustomTestCase):
         # Mirror the kernels' two fp4 activation round trips (input and
         # GEMM1->GEMM2) or the comparison carries ~7% noise. The reference
         # stays in checkpoint semantics (w1=gate, w3=up).
-        act_gs = torch.tensor(
-            FLOAT8_E4M3_MAX * FLOAT4_E2M1_MAX, dtype=torch.float32, device="cuda"
-        )
+        act_gs = torch.tensor(1.0 / act_scale, dtype=torch.float32, device="cuda")
         m, h = x.shape
         ref = torch.zeros(m, h, dtype=torch.float32, device="cuda")
         for t in range(m):
@@ -226,9 +253,10 @@ class TestNvFp4MoeBackends(CustomTestCase):
                 weight = float(topk_weights[t, j])
                 x_t = x[t : t + 1].float()
                 if apply_router_weight_on_input:
+                    # The runner scales the BF16 input before quantizing it;
                     # Marlin weights GEMM1's output rows, which equals weighting
                     # the input up to rounding.
-                    x_t = x_t * weight
+                    x_t = (x_t * weight).to(torch.bfloat16).float()
                     weight = 1.0
                 x_dq = quant_roundtrip(x_t, act_gs)[0]
                 gate = x_dq @ w1_ref[e].T
@@ -244,6 +272,35 @@ class TestNvFp4MoeBackends(CustomTestCase):
     def test_flashinfer_cutlass(self):
         self._run_backend("flashinfer_cutlass")
 
+    def test_auto(self):
+        """auto must prepare the weights for the runner it resolves to (TRT-LLM
+        on SM100, FlashInfer CUTLASS on SM110/SM120); a layer prepared for one
+        runner and dispatched to another fails in its first forward."""
+        layer = self._run_backend("auto")
+        expected = (
+            MoeRunnerBackend.FLASHINFER_TRTLLM
+            if get_device_sm() // 10 == 10
+            else MoeRunnerBackend.FLASHINFER_CUTLASS
+        )
+        self.assertIs(layer.quant_method.get_moe_runner_backend(layer), expected)
+
+    def test_flashinfer_cutlass_router_weight_on_input(self):
+        """A layer that applies its top-1 router weight to the input (Llama 4)
+        dispatches BF16, since flashinfer_cutlass scales that input before
+        quantizing it, while the launch's other layers still dispatch FP4."""
+        with mock.patch.object(
+            modelopt_quant, "_use_nvfp4_dispatch", return_value=True
+        ):
+            layer = self._run_backend(
+                "flashinfer_cutlass",
+                top_k=1,
+                apply_router_weight_on_input=True,
+                check_magnitude=True,
+            )
+            self.assertIsNone(layer.dispatcher.quant_config["input_global_scale"])
+            layer = self._run_backend("flashinfer_cutlass")
+            self.assertIsNotNone(layer.dispatcher.quant_config["input_global_scale"])
+
     def test_marlin_router_weight_on_input(self):
         """Marlin applies a router-on-input layer's weight (Llama 4) in its
         first GEMM, also when the router returns BF16 weights."""
@@ -253,6 +310,18 @@ class TestNvFp4MoeBackends(CustomTestCase):
             apply_router_weight_on_input=True,
             check_magnitude=True,
         )
+
+    def test_auto_w4a16(self):
+        """W4A16 layers resolve under auto like W4A4 ones: TRT-LLM on SM100,
+        FlashInfer CUTLASS on SM110/SM120, both quantizing their activations
+        to FP4 with the default activation scale."""
+        layer = self._run_backend("auto", is_w4a16=True, check_magnitude=True)
+        expected = (
+            MoeRunnerBackend.FLASHINFER_TRTLLM
+            if get_device_sm() // 10 == 10
+            else MoeRunnerBackend.FLASHINFER_CUTLASS
+        )
+        self.assertIs(layer.quant_method.get_moe_runner_backend(layer), expected)
 
     def test_flashinfer_trtllm(self):
         self._run_backend("flashinfer_trtllm")
