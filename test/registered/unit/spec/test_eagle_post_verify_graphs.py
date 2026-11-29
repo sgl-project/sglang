@@ -342,7 +342,9 @@ class TestPostVerifyGraphs(CustomTestCase):
     def test_pool_presize_runs_once_inside_the_first_sampled_capture(self):
         events = []
         graphs = eagle_post_verify_graphs._PostVerifyGraphs(
-            body=lambda slot: events.append(("body", slot.num_requests)) or ("out",),
+            body=lambda slot: (
+                events.append(("body", slot.num_requests)) or (torch.zeros(1),)
+            ),
             commit=lambda slot, outputs: None,
             sim_rng=torch.Generator(),
         )
@@ -374,7 +376,12 @@ class TestPostVerifyGraphs(CustomTestCase):
         ):
             for bs, greedy in ((2, True), (4, False), (9, False)):
                 graphs._capture(
-                    SimpleNamespace(num_requests=bs, is_all_greedy=greedy, device="cpu")
+                    SimpleNamespace(
+                        num_requests=bs,
+                        is_all_greedy=greedy,
+                        device="cpu",
+                        outputs=(torch.zeros(1),),
+                    )
                 )
         self.assertEqual(
             events,
@@ -870,8 +877,14 @@ class TestPresizedPoolHoldsLaterKeys(CustomTestCase):
                 for _ in range(ROUNDS):
                     batch, verify_input, logits = _round(bs, generator, POOL_VOCAB)
                     logits_buf.copy_(logits)
+                    sampled = _temperature_sampled(batch)
                     got = graphs.run(
-                        batch=_temperature_sampled(batch),
+                        batch=sampled,
+                        route=VerifyRoute.derive(
+                            sampled.sampling_info,
+                            has_grammar=sampled.has_grammar,
+                            has_watermark=sampled.sampling_info.watermark is not None,
+                        ),
                         verify_input=verify_input,
                         logits_output=SimpleNamespace(
                             next_token_logits=logits_buf,
@@ -1155,7 +1168,11 @@ class TestAsyncHostCopyReadsItsOwnRound(CustomTestCase):
         bs = self.BS
         graphs = EaglePostVerifyGraphs(
             target_worker=SimpleNamespace(
-                model_runner=SimpleNamespace(watermark_state=None, model_config=None)
+                model_runner=SimpleNamespace(
+                    watermark_state=None,
+                    model_config=None,
+                    decode_cuda_graph_capture_bs=[bs],
+                )
             ),
             simulated_acc_len_rng=simulated_acc_len_generator(0),
         )
