@@ -228,6 +228,38 @@ class TestHelionKDADispatcher(unittest.TestCase):
                 )
 
 
+class TestDeterministicKDAChecks(unittest.TestCase):
+    """Deterministic inference refuses the KDA settings under which a request's result
+    depends on where chunked prefill cuts it or on its batchmates."""
+
+    @staticmethod
+    def _check(**fields):
+        from sglang.srt.arg_groups.attention_hook import _check_deterministic_kda
+
+        cfg = SimpleNamespace(
+            mamba_ssm_dtype=None,
+            linear_attn_backend="triton",
+            linear_attn_prefill_backend=None,
+        )
+        for key, value in fields.items():
+            setattr(cfg, key, value)
+        _check_deterministic_kda(cfg)
+
+    def test_bf16_state_is_refused(self):
+        with self.assertRaisesRegex(ValueError, "mamba-ssm-dtype"):
+            self._check(mamba_ssm_dtype="bfloat16")
+
+    def test_flashinfer_prefill_is_refused(self):
+        with self.assertRaisesRegex(ValueError, "flashinfer"):
+            self._check(linear_attn_prefill_backend="flashinfer")
+        with self.assertRaisesRegex(ValueError, "flashinfer"):
+            self._check(linear_attn_backend="flashinfer")
+
+    def test_fp32_state_and_triton_prefill_pass(self):
+        self._check(mamba_ssm_dtype="float32")
+        self._check(linear_attn_prefill_backend="triton")
+
+
 class TestKDACuteDslVerifySelection(unittest.TestCase):
     def test_cute_verify_gate_admits_sm90_and_sm100_only(self):
         """Outside the gate, nv_cutedsl verify silently runs Triton instead.
