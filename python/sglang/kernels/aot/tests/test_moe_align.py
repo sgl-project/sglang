@@ -143,5 +143,41 @@ def test_moe_sum(m: int, topk: int, k: int, dtype: torch.dtype):
     torch.testing.assert_close(actual, expected, atol=2e-2, rtol=0)
 
 
+@pytest.mark.parametrize("m", [0, 1, 4, 19])
+@pytest.mark.parametrize("topk", [2, 3, 4, 6])
+@pytest.mark.parametrize("k", [64, 97])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+@pytest.mark.skipif(_is_hip, reason="Skip for AMD GPU")
+def test_moe_sum_strided_views(m: int, topk: int, k: int, dtype: torch.dtype):
+    torch.manual_seed(0)
+    canary = 99.0
+    in_base = torch.full((m + 2, topk + 1, k + 32), canary, device="cuda", dtype=dtype)
+    out_base = torch.full((m + 2, k + 32), canary, device="cuda", dtype=dtype)
+
+    x_contig = torch.randn((m, topk, k), device="cuda", dtype=dtype)
+    in_slice = in_base[1 : 1 + m, :topk, 3 : 3 + k]
+    in_slice.copy_(x_contig)
+    out_slice = out_base[1 : 1 + m, 3 : 3 + k]
+
+    expected = torch.empty((m, k), device="cuda", dtype=dtype)
+    moe_sum(x_contig, expected)
+    moe_sum(in_slice, out_slice)
+    torch.cuda.synchronize()
+
+    assert torch.equal(out_slice, expected)
+    assert torch.all(out_base[:1] == canary)
+    assert torch.all(out_base[1 + m :] == canary)
+    assert torch.all(out_base[:, :3] == canary)
+    assert torch.all(out_base[:, 3 + k :] == canary)
+
+
+@pytest.mark.skipif(_is_hip, reason="Skip for AMD GPU")
+def test_moe_sum_rejects_non_contiguous_inner_dim():
+    x = torch.randn((4, 2, 128), device="cuda", dtype=torch.bfloat16)[..., ::2]
+    out = torch.empty((4, 64), device="cuda", dtype=torch.bfloat16)
+    with pytest.raises(RuntimeError, match="contiguous in the last dimension"):
+        moe_sum(x, out)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))
