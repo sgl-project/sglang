@@ -1215,6 +1215,78 @@ class TestPrepareServerArgs(CustomTestCase):
             os.unlink(config_file)
 
 
+class TestModelPathCredentialRedaction(CustomTestCase):
+    """A connector URL (``redis://user:pass@host/model``) carries its
+    credentials in the model-source paths. Every display of the
+    configuration -- the resolved mapping, ``launch_command`` -- shows the
+    URL without the userinfo, and so does the served name, which is echoed
+    back to clients; only the connector receives the raw URL."""
+
+    def test_resolved_mapping_strips_url_userinfo(self):
+        redacted = server_args_module.redact_server_args_secrets(
+            {
+                "model_path": "redis://alice:secret@localhost:6379/model",
+                "tokenizer_path": "redis://alice:secret@localhost:6379/model",
+                "api_key": "k",
+                "port": 30000,
+            }
+        )
+        self.assertEqual(redacted["model_path"], "redis://localhost:6379/model")
+        self.assertEqual(redacted["tokenizer_path"], "redis://localhost:6379/model")
+        self.assertEqual(redacted["api_key"], "<redacted>")
+        self.assertEqual(redacted["port"], 30000)
+
+    def test_cli_redaction_strips_url_userinfo_in_both_forms(self):
+        argv = [
+            "--model-path",
+            "redis://alice:secret@localhost:6379/model",
+            "--tokenizer-path=redis://bob:secret@localhost:6379/tok",
+            "--api-key",
+            "k",
+            "--port",
+            "30000",
+        ]
+        self.assertEqual(
+            server_args_module.redact_secret_cli_args(argv),
+            [
+                "--model-path",
+                "redis://localhost:6379/model",
+                "--tokenizer-path=redis://localhost:6379/tok",
+                "--api-key",
+                "<redacted>",
+                "--port",
+                "30000",
+            ],
+        )
+
+    def test_launch_command_strips_url_userinfo(self):
+        args = prepare_server_args(
+            [
+                "--model-path",
+                "dummy",
+                "--tokenizer-path",
+                "redis://alice:secret@localhost:6379/tok",
+            ]
+        )
+        self.assertIn("redis://localhost:6379/tok", args.launch_command)
+        self.assertNotIn("alice:secret", args.launch_command)
+
+    def test_served_model_name_default_drops_credentials(self):
+        from sglang.srt.arg_groups.model_override_base import resolving_view
+
+        args = ServerArgs(model_path="dummy", device="cuda")
+        args.model_path = "redis://alice:secret@localhost:6379/model"
+        serving_hook.handle_missing_default_values(args)
+
+        view = resolving_view(args)
+        self.assertEqual(view.served_model_name, "redis://localhost:6379/model")
+        # The tokenizer default keeps the raw URL: pulling the tokenizer from
+        # the remote store needs the credentials.
+        self.assertEqual(
+            view.tokenizer_path, "redis://alice:secret@localhost:6379/model"
+        )
+
+
 class TestWatermarkServerArgs(CustomTestCase):
     def test_unknown_algorithm_refused_with_watermarking_off(self):
         with self.assertRaisesRegex(ValueError, "unknown --watermark-algorithm"):

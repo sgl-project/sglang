@@ -214,6 +214,7 @@ from sglang.srt.utils import (
     get_bool_env_var,
     is_mps,
     kill_process_tree,
+    redact_url_credentials,
 )
 from sglang.srt.utils.auth import add_api_key_middleware
 from sglang.srt.utils.json_response import (
@@ -842,11 +843,15 @@ async def get_model_info():
 async def model_info():
     """Get the model information."""
     result = {
-        "model_path": _global_state.tokenizer_manager.model_path,
+        # The connector URL keeps its credentials only for the connector;
+        # display surfaces show it without the userinfo.
+        "model_path": redact_url_credentials(
+            _global_state.tokenizer_manager.model_path
+        ),
         # Manager-owned, and moved by a weight update alongside `model_path`:
         # this is where a client reads the identity the server answers under.
         "served_model_name": _global_state.tokenizer_manager.served_model_name,
-        "tokenizer_path": get_serving().tokenizer_path,
+        "tokenizer_path": redact_url_credentials(get_serving().tokenizer_path),
         "is_generation": _global_state.tokenizer_manager.is_generation,
         "preferred_sampling_params": get_serving().preferred_sampling_params,
         "weight_version": _global_state.tokenizer_manager.config_value(

@@ -156,6 +156,7 @@ from sglang.srt.utils import (
     maybe_reindex_device_id,
     normalize_serialized_named_tensor_payloads,
     numa_utils,
+    redact_url_credentials,
     set_ulimit,
 )
 from sglang.srt.utils.foundry_adapter import activate_foundry
@@ -1632,7 +1633,9 @@ class Engine(EngineScoreMixin, EngineBase):
         """
         tm = self.tokenizer_manager
         return {
-            "model_path": tm.model_path,
+            # The connector URL keeps its credentials only for the connector;
+            # display surfaces show it without the userinfo.
+            "model_path": redact_url_credentials(tm.model_path),
             "served_model_name": tm.served_model_name,
             "is_generation": tm.is_generation,
             "weight_version": tm.config_value("weight_version"),

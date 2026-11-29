@@ -66,6 +66,7 @@ from sglang.srt.sampling.watermarking.redaction import (
     redact_watermark_secrets,
 )
 from sglang.srt.speculative.decoupled_spec_io import DecoupledSpecIpcConfig
+from sglang.srt.utils.common import redact_url_credentials
 from sglang.srt.utils.network import (
     NetworkAddress,
     get_free_port_below_ephemeral,
@@ -683,22 +684,28 @@ SERVER_ARGS_SECRET_FIELD_NAMES = frozenset(
         "unified_cache_external_linker_config",
     }
 )
+# Model-source paths can be connector URLs (``redis://user:pass@host/model``).
+# Their userinfo is stripped wherever the configuration is displayed; the raw
+# URL still reaches the connector.
+SERVER_ARGS_URL_FIELD_NAMES = frozenset({"model_path", "tokenizer_path"})
 _REDACTED = "<redacted>"
 
 
 def redact_server_args_secrets(values: dict[str, Any]) -> dict[str, Any]:
     """A copy of a server-args mapping with the credentials and the watermark
-    secrets replaced. An unset credential stays None, so readers can still
-    tell whether one is configured."""
+    secrets replaced, and the userinfo of model-source URLs stripped. An unset
+    credential stays None, so readers can still tell whether one is
+    configured."""
+
+    def _redact(name: str, value: Any) -> Any:
+        if name in SERVER_ARGS_SECRET_FIELD_NAMES and value is not None:
+            return _REDACTED
+        if name in SERVER_ARGS_URL_FIELD_NAMES:
+            return redact_url_credentials(value)
+        return value
+
     return redact_watermark_secrets(
-        {
-            name: (
-                _REDACTED
-                if name in SERVER_ARGS_SECRET_FIELD_NAMES and value is not None
-                else value
-            )
-            for name, value in values.items()
-        }
+        {name: _redact(name, value) for name, value in values.items()}
     )
 
 
@@ -712,44 +719,75 @@ def _default_cli_parser() -> argparse.ArgumentParser:
 def redact_secret_cli_args(
     argv: list[str], parser: argparse.ArgumentParser | None = None
 ) -> list[str]:
-    """``argv`` with the value of every credential flag replaced.
+    """``argv`` with the value of every credential flag replaced, and the
+    userinfo of model-source URL values stripped.
 
     Options are matched as argparse matches them -- the exact spelling,
     ``--flag=value`` and, since argparse accepts any unambiguous prefix, an
     abbreviation -- so each occurrence is redacted whatever its value contains.
     A prefix that also matches other options is redacted too: argparse rejects
     it, so it cannot have reached a running server.
+
+    A model-source URL keeps its value, minus the userinfo: the model identity
+    stays readable in ``launch_command`` while the credentials do not.
     """
     parser = parser or _default_cli_parser()
-    options = {
-        option: action.dest in SERVER_ARGS_SECRET_FIELD_NAMES
+    option_dests = {
+        option: action.dest
         for action in parser._actions
         for option in action.option_strings
         if option.startswith("--")
     }
-    secret_options = [option for option, secret in options.items() if secret]
+    secret_options = [
+        option
+        for option, dest in option_dests.items()
+        if dest in SERVER_ARGS_SECRET_FIELD_NAMES
+    ]
+    url_options = [
+        option
+        for option, dest in option_dests.items()
+        if dest in SERVER_ARGS_URL_FIELD_NAMES
+    ]
 
     def is_secret(name: str) -> bool:
-        if name in options:
-            return options[name]
+        if name in option_dests:
+            return option_dests[name] in SERVER_ARGS_SECRET_FIELD_NAMES
         return parser.allow_abbrev and any(
             option.startswith(name) for option in secret_options
         )
 
+    def is_model_source(name: str) -> bool:
+        if name in option_dests:
+            return option_dests[name] in SERVER_ARGS_URL_FIELD_NAMES
+        return parser.allow_abbrev and any(
+            option.startswith(name) for option in url_options
+        )
+
     result: list[str] = []
     redact_next = False
+    redact_url_next = False
     for index, argument in enumerate(argv):
         if redact_next:
             result.append(_REDACTED)
             redact_next = False
             continue
+        if redact_url_next:
+            result.append(redact_url_credentials(argument))
+            redact_url_next = False
+            continue
         if argument == "--":
             result.extend(argv[index:])
             break
-        name, separator, _ = argument.partition("=")
+        name, separator, value = argument.partition("=")
         if argument.startswith("--") and is_secret(name):
             result.append(f"{name}={_REDACTED}" if separator else name)
             redact_next = not separator
+            continue
+        if argument.startswith("--") and is_model_source(name):
+            result.append(
+                f"{name}={redact_url_credentials(value)}" if separator else name
+            )
+            redact_url_next = not separator
             continue
         result.append(argument)
     return result

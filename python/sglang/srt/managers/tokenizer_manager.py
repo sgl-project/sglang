@@ -227,6 +227,7 @@ from sglang.srt.utils import (
     get_or_create_event_loop,
     kill_process_tree,
     print_warning_once,
+    redact_url_credentials,
 )
 from sglang.srt.utils.aio_rwlock import RWLock
 from sglang.srt.utils.common import TypeBasedDispatcher
@@ -3062,7 +3063,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     def _update_model_path_info(self, model_path: str, load_format: str):
         # These two stay on the manager: the readback reads them from here,
         # and a bag write would not reach the other processes anyway.
-        self.served_model_name = model_path
+        # The served name is echoed back to clients, so a connector URL must
+        # not carry its credentials there; `model_path` stays raw because the
+        # connector still needs it.
+        self.served_model_name = redact_url_credentials(model_path)
         self.model_path = model_path
         self.record_config_updates("tokenizer.update_weights", load_format=load_format)
 

@@ -17,6 +17,7 @@ from sglang.srt.model_executor.cuda_graph_config import Backend, Phase, with_pha
 from sglang.srt.multimodal.media_io import configure_media_url_security
 from sglang.srt.runtime_context import get_platform
 from sglang.srt.sampling.watermarking.config import load_watermark_config
+from sglang.srt.utils.common import redact_url_credentials
 from sglang.srt.utils.device import (
     get_device,
     is_gfx95_supported,
@@ -554,7 +555,9 @@ def handle_missing_default_values(server_args: Any):
         declare_resolution(
             server_args,
             "_handle_missing_default_values",
-            served_model_name=cfg.model_path,
+            # The served name is echoed back to every client; a connector URL
+            # default must not carry its credentials there.
+            served_model_name=redact_url_credentials(cfg.model_path),
         )
     if cfg.device is None:
         declare_resolution(

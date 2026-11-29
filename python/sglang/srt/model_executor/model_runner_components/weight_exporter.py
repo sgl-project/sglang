@@ -8,7 +8,7 @@ import torch
 import torch.distributed as dist
 
 from sglang.srt.platforms import current_platform
-from sglang.srt.utils import init_custom_process_group
+from sglang.srt.utils import init_custom_process_group, redact_url_credentials
 from sglang.srt.utils.device import is_npu
 from sglang.srt.utils.network import NetworkAddress
 
@@ -148,7 +148,9 @@ class WeightExporter:
         self._check_weight_export_supported()
         from sglang.srt.model_loader.loader import RemoteModelLoader
 
-        logger.info(f"Saving model to {url}")
+        # The credentials stay in `url` for the connector; the log shows the
+        # destination without the userinfo.
+        logger.info(f"Saving model to {redact_url_credentials(url)}")
         RemoteModelLoader.save_model(self.get_model(), self.get_model_path(), url)
 
     def save_sharded_model(

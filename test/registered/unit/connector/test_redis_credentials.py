@@ -1,14 +1,16 @@
 """Unit tests for srt/connector/redis.py credential handling"""
 
 import sys
+import types
 import unittest
 from unittest.mock import MagicMock, patch
 
 from sglang.srt.connector.redis import RedisConnector
+from sglang.srt.utils.common import redact_url_credentials
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=2, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
 def _fake_base_init(self, url):
@@ -77,6 +79,88 @@ class TestRedisCredentials(CustomTestCase):
         self.assertEqual(client.call_args.kwargs["host"], "localhost")
         self.assertEqual(client.call_args.kwargs["port"], 6379)
         self.assertEqual(connector.model_name, "my-model")
+
+
+class TestURLCredentialRedaction(CustomTestCase):
+    """The redaction used by every display of a connector URL: the
+    credentials stay with the connector, the userinfo does not travel."""
+
+    def test_strips_username_and_password(self):
+        self.assertEqual(
+            redact_url_credentials("redis://alice:secret@localhost:6379/model"),
+            "redis://localhost:6379/model",
+        )
+
+    def test_strips_password_only(self):
+        self.assertEqual(
+            redact_url_credentials("redis://:secret@localhost:6379/model"),
+            "redis://localhost:6379/model",
+        )
+
+    def test_strips_username_only(self):
+        self.assertEqual(
+            redact_url_credentials("redis://alice@localhost:6379/model"),
+            "redis://localhost:6379/model",
+        )
+
+    def test_keeps_query_fragment_and_ipv6_host(self):
+        self.assertEqual(
+            redact_url_credentials("redis://alice:secret@[::1]:6379/model?x=1#f"),
+            "redis://[::1]:6379/model?x=1#f",
+        )
+
+    def test_encoded_characters_are_not_decoded(self):
+        """The userinfo is dropped, and the rest of the URL is passed
+        through without percent-decoding."""
+        self.assertEqual(
+            redact_url_credentials("redis://%40lice:p%40ss@localhost:6379/model"),
+            "redis://localhost:6379/model",
+        )
+
+    def test_values_without_userinfo_are_unchanged(self):
+        for value in (
+            "redis://localhost:6379/model",
+            "s3://bucket/model",
+            "meta-llama/Llama-3-8B-Instruct",
+            "/local/path/to/model",
+            "D:\\models\\llama",
+            "",
+        ):
+            self.assertEqual(redact_url_credentials(value), value)
+
+    def test_non_string_values_pass_through(self):
+        self.assertIsNone(redact_url_credentials(None))
+
+
+class TestSaveRemoteModelLog(CustomTestCase):
+    """`save_remote_model` logs the destination without the userinfo while
+    the connector still receives the raw URL."""
+
+    def test_log_line_strips_credentials(self):
+        from sglang.srt.model_executor.model_runner_components.weight_exporter import (
+            WeightExporter,
+        )
+
+        fake_loader = types.ModuleType("sglang.srt.model_loader.loader")
+        fake_loader.RemoteModelLoader = MagicMock()
+        with patch.dict(sys.modules, {"sglang.srt.model_loader.loader": fake_loader}):
+            with self.assertLogs(
+                "sglang.srt.model_executor.model_runner_components.weight_exporter",
+                level="INFO",
+            ) as logs:
+                WeightExporter.save_remote_model(
+                    MagicMock(), "redis://alice:secret@localhost:6379/model"
+                )
+
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn("Saving model to redis://localhost:6379/model", logs.output[0])
+        self.assertNotIn("alice:secret", logs.output[0])
+        # The raw URL still reaches the connector.
+        fake_loader.RemoteModelLoader.save_model.assert_called_once()
+        self.assertEqual(
+            fake_loader.RemoteModelLoader.save_model.call_args.args[-1],
+            "redis://alice:secret@localhost:6379/model",
+        )
 
 
 if __name__ == "__main__":
