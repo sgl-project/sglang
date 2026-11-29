@@ -1,12 +1,12 @@
 ---
 title: Motubrain 2.0
-description: Deploy ShengShu Motubrain 2.0 robot action policies with joint video and action diffusion over HTTP and OpenPI WebSockets using SGLang Diffusion.
+description: Deploy GensPI Motubrain 2.0 robot action policies with joint video and action diffusion over HTTP and OpenPI WebSockets using SGLang Diffusion.
 tag: WAM
 ---
 
 ## 1. Model Introduction
 
-Motubrain 2.0 is a world action model (WAM) from ShengShu that jointly denoises future video latents and continuous robot action chunks from synchronized camera observations, robot proprioceptive state, and a language instruction. SGLang serves the V2A action-only inference path in `multimodal_gen`, returning decoded controller-space action chunks without running video decoding.
+Motubrain 2.0 is a world action model (WAM) from GensPI that jointly denoises future video latents and continuous robot action chunks from synchronized camera observations, robot proprioceptive state, and a language instruction. SGLang serves the V2A action-only inference path in `multimodal_gen`, returning decoded controller-space action chunks without running video decoding.
 
 The serving pipeline coordinates four components through the native `motubrain2` inference package:
 

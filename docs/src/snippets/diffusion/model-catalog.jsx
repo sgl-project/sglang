@@ -411,7 +411,7 @@ export const DiffusionModelCatalog = ({ category }) => {
         "GensPI/Motubrain2.0-Distill",
         "GensPI/Motubrain2.0-Base-AgileX-Piper",
       ],
-      cookbook: "/cookbook/vla/ShengShu/Motubrain-2.0",
+      cookbook: "/cookbook/vla/GensPI/Motubrain-2.0",
     },
   ],
   };

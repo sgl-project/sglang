@@ -1753,6 +1753,13 @@
                     ]
                   },
                   {
+                    "group": "GensPI",
+                    "tag": "NEW",
+                    "pages": [
+                      "cookbook/vla/GensPI/Motubrain-2.0"
+                    ]
+                  },
+                  {
                     "group": "OpenPI",
                     "pages": [
                       "cookbook/vla/OpenPI/Pi0.5"
@@ -1763,13 +1770,6 @@
                     "tag": "NEW",
                     "pages": [
                       "cookbook/vla/Runway/Praxis-1"
-                    ]
-                  },
-                  {
-                    "group": "ShengShu",
-                    "tag": "NEW",
-                    "pages": [
-                      "cookbook/vla/ShengShu/Motubrain-2.0"
                     ]
                   }
                 ]
