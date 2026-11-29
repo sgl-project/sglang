@@ -1274,6 +1274,17 @@ class TestPixelHelpersAndPrompt(unittest.TestCase):
             multiview_stage._resize_chunk_frames(
                 720, 1280, resize_h, resize_w, 16, concurrent_loaders=0
             )
+        source_bytes = []
+        orig_resize = multiview_stage.TF.resize
+
+        def record_source(tensor, *args, **kwargs):
+            source_bytes.append(tensor.untyped_storage().nbytes())
+            return orig_resize(tensor, *args, **kwargs)
+
+        anchor = torch.zeros((3, 1, 768, 768), dtype=torch.uint8)
+        with mock.patch.object(multiview_stage.TF, "resize", side_effect=record_source):
+            fit_uint8_cthw(anchor, height=640, width=640)
+        self.assertEqual(source_bytes, [3 * 768 * 768 * 4])
 
     def test_load_media_fits_frames_as_they_decode(self):
         generator = torch.Generator().manual_seed(1)

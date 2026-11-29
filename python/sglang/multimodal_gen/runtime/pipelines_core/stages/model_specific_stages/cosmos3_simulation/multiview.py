@@ -365,6 +365,9 @@ def _resize_frames(
     chunk_frames: int,
     concurrent_loaders: int = 1,
 ) -> int:
+    dest_frames = int(dest.shape[1])
+    if dest_frames == 0:
+        return 0
     height, width = int(dest.shape[2]), int(dest.shape[3])
     resize_h, resize_w = _fit_geometry(orig_h, orig_w, height, width)
     chunk_frames = _resize_chunk_frames(
@@ -372,7 +375,7 @@ def _resize_frames(
         orig_w,
         resize_h,
         resize_w,
-        chunk_frames,
+        min(chunk_frames, dest_frames),
         concurrent_loaders=concurrent_loaders,
     )
     staging = np.empty((chunk_frames, orig_h, orig_w, 3), dtype=np.uint8)
