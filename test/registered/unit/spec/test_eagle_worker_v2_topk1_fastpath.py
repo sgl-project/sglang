@@ -199,7 +199,9 @@ class TestEagleDraftStepFold(CustomTestCase):
         def forward(fb):
             seen.append(fb.draft_step_fold)
             logits.append(torch.randn(bs, 16))
-            out = SimpleNamespace(next_token_logits=logits[-1], hidden_states=None)
+            out = SimpleNamespace(
+                next_token_logits=logits[-1], draft_topk_index=None, hidden_states=None
+            )
             return SimpleNamespace(logits_output=out)
 
         worker.draft_runner = SimpleNamespace(

@@ -285,7 +285,6 @@ POSITIONAL_FIELD_ORDER = (
     "enable_multi_layer_eagle",
     "speculative_adaptive",
     "speculative_adaptive_config",
-    "draft_head_tp",
     "decoupled_spec_bind_endpoint",
     "decoupled_spec_connect_endpoints",
     "decoupled_spec_rank",
@@ -598,5 +597,6 @@ POSITIONAL_FIELD_ORDER = (
     "inkling2_tool_call_author_name_mode",
     "disaggregation_decode_first_token_stream",
     "allow_private_media_hosts",
+    "draft_head_tp",
 )
 # fmt: on
