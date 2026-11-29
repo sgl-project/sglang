@@ -532,7 +532,10 @@ class TestSamplingMaskStatusErrors(CustomTestCase):
             skipped_output_comm=False,
         )
         module = "sglang.srt.managers.scheduler_components.batch_result_processor"
-        with patch(f"{module}.release_kv_cache"), patch(f"{module}.checkpoint_kv_cache"):
+        with (
+            patch(f"{module}.release_kv_cache"),
+            patch(f"{module}.checkpoint_kv_cache"),
+        ):
             processor.process_batch_result_prefill(batch, result)
 
         self.assertIsInstance(req.finished_reason, FINISH_ABORT)
