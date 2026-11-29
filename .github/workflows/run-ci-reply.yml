@@ -1,0 +1,47 @@
+name: Run CI Reply
+# Writes the result of a run that /run-ci, /run-extra-ci or /run-full-ci
+# re-ran, or found in flight, into the command's reply comment, so the reply
+# does not stay at the hourglass (scripts/ci/utils/update_run_ci_reply.py).
+#
+# workflow_run runs this file from the default branch with a write token, fork
+# PRs included; it checks out only scripts/ci and never runs PR code.
+# The list holds the workflows of the label-gated tiers in
+# scripts/ci/opt_in_ci_tiers.json; scripts/lint/check_opt_in_ci_tiers.py keeps
+# it in sync.
+
+on:
+  workflow_run:
+    workflows:
+      - "PR Test Extra"
+      - "PR Test Extra (AMD)"
+      - "PR Test (MLU)"
+      - "PR Test (PPU)"
+      - "PR Test (Xeon)"
+      - "PR Test (NPU)"
+      - "PR Test (XPU)"
+      - "PR Test (MUSA)"
+      - "PR Test (Arm64)"
+      - "PR Test (MLX)"
+    types: [completed]
+
+permissions:
+  actions: read
+  contents: read
+  issues: write
+  pull-requests: read
+
+jobs:
+  write-back:
+    # The handler's re-runs are attempt 2 or later; a first attempt has no reply waiting.
+    if: github.event.workflow_run.run_attempt > 1
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: scripts/ci
+          persist-credentials: false
+
+      - name: Write the result into the reply
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 scripts/ci/utils/update_run_ci_reply.py --repo "${{ github.repository }}"

@@ -666,6 +666,11 @@ def _rerun_workflow_run(run):
     return True, f"🚀 Re-running [`{run.name}`]({run.html_url})."
 
 
+def _awaiting_result(line, run):
+    """line ending in an hourglass and the marker run-ci-reply.yml writes the result to."""
+    return f"{line}: ⏳ <!--run-ci-reply:{run.id}-->"
+
+
 def _rerun_tier_workflows(
     gh_repo,
     pr,
@@ -673,6 +678,7 @@ def _rerun_tier_workflows(
     *,
     skip_missing=False,
     optional_workflows=(),
+    reply_workflows=(),
 ):
     """
     Re-run a registered selection's workflows for the current head SHA.
@@ -687,6 +693,8 @@ def _rerun_tier_workflows(
     missing runs. Selection-only entries can skip missing runs because existing
     workflows may use trigger-level path filters. Combined selections can name
     those files in optional_workflows while still reporting missing opt-in runs.
+    The lines of runs in reply_workflows wait for run-ci-reply.yml to write the
+    result in, which it does for attempt 2 and later.
 
     Returns (acted, message); acted is True if any workflow was re-run or is
     already in flight.
@@ -715,15 +723,23 @@ def _rerun_tier_workflows(
                 )
             )
         elif run.status != "completed":
-            results.append(
-                (
-                    True,
-                    f"⏳ [`{run.name}`]({run.html_url}) is already "
-                    f"{run.status} for this commit; left it alone.",
-                )
+            line = (
+                f"🚀 [`{run.name}`]({run.html_url}) is already {run.status} "
+                "for this commit, so it was not re-run"
             )
+            # A first attempt was started by a push, not by this bot; nothing
+            # writes its result back.
+            if path in reply_workflows and run.raw_data["run_attempt"] > 1:
+                results.append((True, _awaiting_result(line, run)))
+            else:
+                results.append((True, f"{line}; its result shows on the run."))
         else:
-            results.append(_rerun_workflow_run(run))
+            acted, message = _rerun_workflow_run(run)
+            if acted and path in reply_workflows:
+                message = _awaiting_result(
+                    f"🚀 [`{run.name}`]({run.html_url}) re-run", run
+                )
+            results.append((acted, message))
 
     if skip_missing and not results:
         return (
@@ -792,6 +808,7 @@ def handle_run_hardware_ci(gh_repo, pr, comment, user_perms, selected_tiers):
         workflow_files,
         skip_missing=not tier_labels,
         optional_workflows=set(workflow_files) - required_workflows,
+        reply_workflows=required_workflows,
     )
     _refresh_pr_states(gh_repo, pr)
     pr.create_issue_comment(message)
