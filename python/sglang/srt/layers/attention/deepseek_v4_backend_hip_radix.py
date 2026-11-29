@@ -2365,6 +2365,7 @@ class DeepseekV4HipRadixBackend(
                 req = torch.repeat_interleave(
                     forward_batch.req_pool_indices.to(torch.int64),
                     tail_lens.to(torch.int64),
+                    output_size=real_rows,
                 )
                 metadata.low_ratio_req_indices = torch.cat(
                     [req, req.new_zeros(positions.shape[0] - real_rows)]
