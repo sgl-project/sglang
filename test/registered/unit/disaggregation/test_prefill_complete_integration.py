@@ -19,7 +19,6 @@ from sglang.srt.disaggregation.common.conn import (
     CommonKVReceiver,
     KVTransferError,
     PrefillServerInfo,
-    _PPStagingOutstanding,
 )
 from sglang.srt.disaggregation.common.utils import TransferKVChunk
 from sglang.srt.disaggregation.decode import DecodePreallocQueue, DecodeRequest
@@ -194,6 +193,7 @@ class TestAllocationIntegration(CustomTestCase):
         mgr.enable_staging = False
         mgr.is_dummy_cp_rank = False
         mgr._staging_outstanding = {}
+        mgr._staging_lock = threading.Lock()
         mgr._prefill_unique_rank = Mock(return_value=0)
         mgr.get_session_id = Mock(return_value="decode-session")
         mgr._send_multipart_locked = lambda endpoint, msg, **kw: self.wire.append(
@@ -226,7 +226,6 @@ class TestAllocationIntegration(CustomTestCase):
         for pp_rank, mgr in enumerate(stages):
             mgr.request_status = PPConsensusStore(pp_size, pp_rank, group)
             self.addCleanup(mgr.request_status.close)
-            mgr._staging_outstanding = _PPStagingOutstanding(mgr)
             mgr._prefill_unique_rank = Mock(return_value=pp_rank)
             self.endpoints[(mgr.local_ip, mgr.rank_port)] = mgr
         return stages
@@ -1299,10 +1298,10 @@ class TestAllocationIntegration(CustomTestCase):
         cleanup ends, the release still waits for a later stage whose worker has
         not taken its last chunk: it may commit Success before its own abort."""
         stages, senders, _ = self.pp_concluded_room()
-        stages[0]._staging_outstanding[1] = 0
+        stages[0]._add_staging_outstanding(1, 0)
         senders[0].abort()
         self.assertEqual(senders[0].conclude_state, KVPoll.Failed)
-        stages[0]._staging_outstanding.pop(1)
+        stages[0]._pop_staging_outstanding(1)
         self.assertNotIn(
             stages[0].request_status.collect(1)[1], (KVPoll.Success, KVPoll.Failed)
         )
