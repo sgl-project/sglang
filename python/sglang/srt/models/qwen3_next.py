@@ -764,6 +764,8 @@ class Qwen3HybridAttentionDecoderLayer(nn.Module):
             self.rope_scaling = getattr(config, "rope_scaling", None)
         self.partial_rotary_factor = config.partial_rotary_factor
         self.layer_id = layer_id
+        self.is_nextn = is_nextn
+        self.is_single_layer_nextn = bool(is_nextn and config.num_hidden_layers == 1)
 
         self.attn_output_gate = getattr(config, "attn_output_gate", True)
         if self.attn_output_gate:
@@ -986,6 +988,7 @@ class Qwen3HybridAttentionDecoderLayer(nn.Module):
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
+        last_index: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Full attention forward pass."""
         # Computed once: a fused prologue that turns out unsupported falls back
@@ -1013,7 +1016,14 @@ class Qwen3HybridAttentionDecoderLayer(nn.Module):
                 forward_batch=forward_batch,
             )
 
-        attn_output = self.attn(q, k, v, forward_batch)
+        if last_index is not None:
+            attn_output = self.attn.forward_extend_last_token(
+                q, k, v, forward_batch, last_index
+            )
+            if gate is not None:
+                gate = gate.index_select(0, last_index)
+        else:
+            attn_output = self.attn(q, k, v, forward_batch)
 
         if self.attn_output_gate:
             if _is_cuda or _is_hip:
@@ -1042,12 +1052,33 @@ class Qwen3HybridAttentionDecoderLayer(nn.Module):
             capture_gathered=captured_last_layer_outputs,
         )
 
+        last_index = None
+        if (
+            self.is_single_layer_nextn
+            and not isinstance(hidden_states, tuple)
+            and not forward_batch.forward_mode.is_idle()
+            and hidden_states.shape[0] > 0
+        ):
+            from sglang.srt.speculative.draft_utils import (
+                prune_residual_stream_to_last_token,
+                single_layer_draft_extend_last_index,
+            )
+
+            last_index = single_layer_draft_extend_last_index(
+                forward_batch,
+                hidden_states.shape[0],
+                has_aux_capture=captured_last_layer_outputs is not None,
+            )
+
         if not forward_batch.forward_mode.is_idle():
             hidden_states = self.self_attention(
                 positions=positions,
                 hidden_states=hidden_states,
                 forward_batch=forward_batch,
+                last_index=last_index,
             )
+            if last_index is not None:
+                prune_residual_stream_to_last_token(forward_batch, last_index)
 
         hidden_states = _apply_qwen3_next_mlp(self, hidden_states, forward_batch)
 
@@ -1073,12 +1104,27 @@ class Qwen3NextModel(nn.Module):
 
         alt_stream = get_stream("alt") if _is_cuda else None
 
-        self.embed_tokens = VocabParallelEmbedding(
-            config.vocab_size,
-            config.hidden_size,
-            org_num_embeddings=config.vocab_size,
-            use_attn_tp_group=is_dp_attention_enabled(),
-        )
+        def build_embed():
+            return VocabParallelEmbedding(
+                config.vocab_size,
+                config.hidden_size,
+                org_num_embeddings=config.vocab_size,
+                use_attn_tp_group=is_dp_attention_enabled(),
+            )
+
+        if is_nextn:
+            from sglang.srt.speculative.pp_draft_embedding import (
+                can_defer_draft_vocab_allocation,
+                defer_draft_vocab_module,
+            )
+
+            self.embed_tokens = (
+                defer_draft_vocab_module(build_embed)
+                if can_defer_draft_vocab_allocation(config)
+                else build_embed()
+            )
+        else:
+            self.embed_tokens = build_embed()
 
         def get_layer(idx: int, prefix: str):
             layer_class = ALL_DECODER_LAYER_TYPES[config.layers_block_type[idx]]
@@ -1267,27 +1313,39 @@ class Qwen3NextForCausalLM(nn.Module):
         return self.model.embed_tokens
 
     def set_embed_and_head(self, embed, head):
-        del self.model.embed_tokens.weight
-        del self.lm_head.weight
-        self.model.embed_tokens.weight = embed
-        self.lm_head.weight = head
-        torch.cuda.empty_cache()
-        torch.cuda.synchronize()
+        from sglang.srt.platforms import current_platform
+
+        if embed is not None:
+            del self.model.embed_tokens.weight
+            self.model.embed_tokens.weight = embed
+        if head is not None and not getattr(self.config, "tie_word_embeddings", False):
+            del self.lm_head.weight
+            self.lm_head.weight = head
+        current_platform.empty_cache()
+        current_platform.synchronize()
+
+    def set_lm_head_from_target(self, target_lm_head):
+        if getattr(self.config, "tie_word_embeddings", False):
+            return
+        self.lm_head = target_lm_head
 
     def get_embed(self):
         return self.model.embed_tokens.weight
 
     def set_embed(self, embed):
+        from sglang.srt.platforms import current_platform
+
         # NOTE: If draft hidden size != target hidden size, the embed weight cannot be shared for EAGLE3
         if (
             hasattr(self.config, "target_hidden_size")
             and self.config.target_hidden_size != self.config.hidden_size
         ):
             return
-        del self.model.embed_tokens.weight
-        self.model.embed_tokens.weight = embed
-        torch.cuda.empty_cache()
-        torch.cuda.synchronize()
+        if embed is not None:
+            del self.model.embed_tokens.weight
+            self.model.embed_tokens.weight = embed
+        current_platform.empty_cache()
+        current_platform.synchronize()
 
     def load_weights(
         self, weights: Iterable[Tuple[str, torch.Tensor]], is_mtp: bool = False

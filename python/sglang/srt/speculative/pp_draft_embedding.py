@@ -272,3 +272,49 @@ def resolve_draft_embed_and_head(
             draft_model, model_path, revision=revision, load_config=load_config
         )
     return embed, head
+
+
+def can_defer_draft_vocab_allocation(config) -> bool:
+    """True when a draft model under construction will share both its input
+    embedding and LM head from the target worker before any forward pass runs,
+    so materializing full vocabulary tables on device during ``__init__`` is
+    pure transient memory overhead."""
+    from sglang.srt.runtime_context import get_flags, get_parallel, get_spec
+    from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+    if not get_flags().moe.in_speculative_scope:
+        return False
+    if get_parallel().pp_group.world_size > 1:
+        return False
+    spec = get_spec()
+    algo_str = spec.speculative_algorithm
+    if not algo_str:
+        return False
+    algo = SpeculativeAlgorithm.from_string(algo_str)
+    if algo.is_eagle3() or algo.is_standalone() or algo.is_ngram():
+        return False
+    if spec.speculative_token_map is not None:
+        return False
+    if getattr(config, "mtp_use_dedicated_embeddings", False):
+        return False
+    return True
+
+
+def defer_draft_vocab_module(factory):
+    """Construct a draft ``VocabParallelEmbedding`` or ``ParallelLMHead`` on
+    ``meta`` and replace its direct parameters with 0-row device placeholders
+    until target vocabulary sharing binds the shared parameters."""
+    target_device = torch.empty(0).device
+    with torch.device("meta"):
+        module = factory()
+    for name, param in list(module.named_parameters(recurse=False)):
+        empty_shape = (0, *param.shape[1:]) if param.ndim >= 1 else (0,)
+        placeholder = nn.Parameter(
+            torch.empty(empty_shape, dtype=param.dtype, device=target_device),
+            requires_grad=param.requires_grad,
+        )
+        for attr, val in param.__dict__.items():
+            setattr(placeholder, attr, val)
+        placeholder._deferred_draft_vocab = True
+        setattr(module, name, placeholder)
+    return module

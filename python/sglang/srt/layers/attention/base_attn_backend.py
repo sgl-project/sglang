@@ -471,6 +471,29 @@ class AttentionBackend(ABC):
         """Run a forward for extend."""
         raise NotImplementedError()
 
+    def supports_extend_last_token(
+        self,
+        layer: RadixAttention,
+        forward_batch: ForwardBatch,
+    ) -> bool:
+        """Whether this backend can write all extend K/V rows to cache while
+        computing causal attention only for the last token of each sequence."""
+        return False
+
+    def forward_extend_last_token(
+        self,
+        q_last: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        layer: RadixAttention,
+        forward_batch: ForwardBatch,
+        save_kv_cache: bool = True,
+        **kwargs,
+    ) -> torch.Tensor:
+        """Store all ``k, v`` rows in KV cache and attend only on ``q_last``
+        (one last-token query row per sequence in ``forward_batch``)."""
+        raise NotImplementedError()
+
     def forward_mixed(
         self,
         q: torch.Tensor,
