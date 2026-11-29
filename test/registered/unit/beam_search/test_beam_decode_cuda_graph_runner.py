@@ -381,8 +381,11 @@ class TestVariableWidthBeamGraphInputs(CustomTestCase):
     def test_settings_decide_what_the_graphs_hold(self):
         """With a fixed width set, graphs hold the fixed-width shared-context
         input, which limits them to whole groups of that width. Without one they
-        hold the variable-width input and are captured at every size. A LoRA server
-        gets no beam graphs: the beam label takes LoRA's slot of the graph key."""
+        hold the variable-width input and are captured at every size, with the
+        layout of the server's stream-K grid: a batch's plan sits before its tiles.
+        A LoRA server gets no beam graphs: the beam label takes LoRA's slot of the
+        graph key."""
+        grid = StreamKGrid(q_heads=1, num_ctas=7)
         # (fixed width, compact head, LoRA) -> the shared-context input's class,
         # or None for a server without beam graphs.
         cases = {
@@ -402,6 +405,11 @@ class TestVariableWidthBeamGraphInputs(CustomTestCase):
                         "get_beam_trie_config",
                         return_value=_TRIE_CONFIG,
                     ),
+                    patch.object(
+                        beam_decode_cuda_graph_runner,
+                        "get_stream_k_grid",
+                        return_value=grid,
+                    ),
                 ):
                     inputs = BeamGraphInputs.create(
                         _model_runner(compact_head=compact_head, lora=lora)
@@ -413,6 +421,9 @@ class TestVariableWidthBeamGraphInputs(CustomTestCase):
                 self.assertEqual(inputs.trie_levels_input is not None, compact_head)
                 # 3 rows are not whole groups of 2 beams.
                 self.assertEqual(inputs.can_capture(3), fixed_width is None)
+                if fixed_width is None:
+                    captured = inputs.prepare_capture_inputs(4).attention_metadata
+                    self.assertIs(captured.stream_k_grid, grid)
 
     def test_only_graphs_without_a_fixed_width_run_the_variable_width_layout(self):
         """A server keeps the per-width buckets, and with them its kernel, unless
