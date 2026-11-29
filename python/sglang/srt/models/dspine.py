@@ -68,7 +68,15 @@ class DSpineSelector(CandidateSelector):
             raise ValueError(
                 "DSPINE refinement state must match the current request blocks"
             )
-        return score_dspine_transitions(
+        vocab_range = model._refinement_vocab_range
+        if vocab_range is None:
+            local_ids = candidate_ids
+        else:
+            start, end = vocab_range
+            nonlocal_candidates = (candidate_ids < start) | (candidate_ids >= end)
+            local_ids = (candidate_ids - start).masked_fill(nonlocal_candidates, 0)
+
+        scores = score_dspine_transitions(
             candidate_ids,
             raw.view(batch, block, -1)[:, 1:],
             rms.view(batch, block)[:, 1:],
@@ -85,7 +93,21 @@ class DSpineSelector(CandidateSelector):
             write_gram=model.write_gram_f32,
             sender_weight=model.sender_weight_f32,
             normed_write=model.normed_write_f32,
+            lm_head_candidate_ids=local_ids,
         )
+        if vocab_range is not None:
+            scores.masked_fill_(nonlocal_candidates.unsqueeze(-2), 0.0)
+            scores = model._refinement_tp_group.all_reduce(scores.contiguous())
+        return scores
+
+    def sample_path(self, *, uniforms, **kwargs):
+        # Every TP rank must verify the same drafted chain and proposal q.
+        model = self._draft_ref()
+        if model._refinement_vocab_range is not None:
+            uniforms = model._refinement_tp_group.broadcast(
+                uniforms.contiguous(), src=0
+            )
+        return super().sample_path(uniforms=uniforms, **kwargs)
 
 
 class DSpineDraftModel(DFlashDraftModel):
@@ -135,7 +157,7 @@ class DSpineDraftModel(DFlashDraftModel):
                 param.fill_(float("nan"))
 
     @torch.no_grad()
-    def prepare_refinement(self, lm_head):
+    def prepare_refinement(self, lm_head, *, tp_group=None):
         weight = getattr(lm_head, "weight", None)
         vocab_size = int(self.config.vocab_size)
         hidden_size = int(self.config.hidden_size)
@@ -146,13 +168,45 @@ class DSpineDraftModel(DFlashDraftModel):
             weight is None
             or weight.ndim != 2
             or weight.shape[1] != hidden_size
-            or weight.shape[0] < vocab_size
             or logical_vocab_size != vocab_size
             or weight.stride(1) != 1
         ):
             raise ValueError(
-                "DSPINE requires a complete row-contiguous target output head"
+                "DSPINE requires a full logical vocabulary and a row-contiguous target output head"
             )
+        tp_size = tp_group.world_size if tp_group is not None else 1
+        head_tp_size = getattr(lm_head, "tp_size", 1)
+        if (
+            head_tp_size != tp_size
+            or getattr(lm_head, "num_embeddings", vocab_size) != vocab_size
+        ):
+            raise ValueError(
+                "DSPINE requires a target output head sharded over the draft TP group without added tokens"
+            )
+        vocab_range = None
+        if tp_size > 1:
+            head_group = getattr(lm_head, "tp_group", None)
+            if getattr(head_group, "ranks", None) != tp_group.ranks:
+                raise ValueError(
+                    "DSPINE requires matching target head and draft TP rank order"
+                )
+            shard = getattr(lm_head, "shard_indices", None)
+            if shard is None or not (
+                0
+                <= shard.org_vocab_start_index
+                < shard.org_vocab_end_index
+                <= vocab_size
+                and self.candidate_selector.top_k
+                <= shard.org_vocab_end_index - shard.org_vocab_start_index
+                == shard.num_org_elements
+                <= weight.shape[0]
+            ):
+                raise ValueError(
+                    "DSPINE requires a valid local target vocabulary shard with at least top_k tokens"
+                )
+            vocab_range = (shard.org_vocab_start_index, shard.org_vocab_end_index)
+        elif weight.shape[0] < vocab_size:
+            raise ValueError("DSPINE requires a complete target output head")
         if weight.dtype != self.selected_prefix_bridge.codebook.dtype:
             raise ValueError(
                 "DSPINE target head and draft activations must use the same dtype"
@@ -173,6 +227,8 @@ class DSpineDraftModel(DFlashDraftModel):
                 lm_head, getattr(lm_head, "quant_method", None)
             ):
                 raise ValueError("DSPINE requires an unquantized BF16/FP32 target head")
+        self._refinement_tp_group = tp_group
+        self._refinement_vocab_range = vocab_range
         if self._refinement_ready and self.lm_head is lm_head:
             return
         self.lm_head = lm_head
@@ -357,7 +413,7 @@ class DSpineDraftModel(DFlashDraftModel):
             )
         if self.lm_head is not None:
             self._refinement_ready = False
-            self.prepare_refinement(self.lm_head)
+            self.prepare_refinement(self.lm_head, tp_group=self._refinement_tp_group)
 
 
 EntryClass = DSpineDraftModel

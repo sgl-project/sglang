@@ -184,14 +184,24 @@ class TestDSpineConfig(unittest.TestCase):
             tp_size=1,
             dp_size=1,
             pp_size=1,
+            attn_dp_size=1,
+            attn_cp_size=1,
+            dcp_size=1,
             speculative_num_draft_tokens=4,
         )
-        validate_dspine_runtime(SimpleNamespace(**valid), bridge_config())
+        for tp_size in (1, 2, 4, 8):
+            with self.subTest(tp_size=tp_size):
+                validate_dspine_runtime(
+                    SimpleNamespace(**(valid | {"tp_size": tp_size})), bridge_config()
+                )
         for key, value in (
             ("device", "npu"),
-            ("tp_size", 2),
+            ("tp_size", 0),
             ("dp_size", 2),
             ("pp_size", 2),
+            ("attn_cp_size", 2),
+            ("attn_dp_size", 2),
+            ("dcp_size", 2),
             ("speculative_num_draft_tokens", 3),
             ("enable_lora", True),
         ):

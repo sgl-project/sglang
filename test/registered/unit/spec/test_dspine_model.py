@@ -2,10 +2,12 @@
 # Licensed under the Apache License, Version 2.0.
 
 import unittest
-from test.registered.unit.spec.test_dspine import bridge_config, make_bridge
+from types import SimpleNamespace
 
 import torch
 from torch import nn
+
+from test.registered.unit.spec.test_dspine import bridge_config, make_bridge
 
 from sglang.srt.models.dspine import (
     DSpineDecoderLayer,
@@ -253,6 +255,91 @@ class TestDSpineModel(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Missing DSPINE Speculators weights"):
             model.load_weights(weights.items())
 
+    def test_sharded_refinement_matches_full_head_and_syncs_sampling(self):
+        for ranges in (((0, 7), (7, 13)), ((0, 4), (4, 7), (7, 10), (10, 13))):
+            with self.subTest(tp_size=len(ranges)):
+                self._check_sharded_refinement(ranges)
+
+    def _check_sharded_refinement(self, ranges):
+        model = draft()
+        model.candidate_selector.top_k = 4 if len(ranges) == 2 else 2
+        input_ids = torch.tensor([2, 12, 12, 12, 7, 12, 12, 12])
+        model.forward(input_ids, torch.arange(8), None, input_embeds=torch.randn(8, 8))
+        ids_by_step = (
+            [[0, 1, 7, 12], [2, 4, 8, 9], [1, 5, 7, 10]]
+            if len(ranges) == 2
+            else [[0, 12], [4, 8], [1, 10]]
+        )
+        candidates = torch.tensor([ids_by_step]).expand(2, -1, -1)
+        lattice_inputs = dict(
+            candidate_ids=candidates,
+            unary_logits=None,
+            hidden_states=None,
+            anchor_token_ids=input_ids.view(2, 4)[:, 0],
+        )
+        selector = model.candidate_selector
+        reference = selector.build_lattice(**lattice_inputs)
+        full_weight = model.lm_head.weight.detach().clone()
+        shared_uniforms = torch.rand(2, 3)
+        sampling = dict(
+            candidate_ids=candidates,
+            scores=reference,
+            temperatures=torch.tensor([1.0, 0.7]),
+            greedy_mask=torch.tensor([True, False]),
+        )
+        expected_tokens, expected_q = selector.sample_path(
+            uniforms=shared_uniforms, **sampling
+        )
+
+        partials = []
+
+        class TPGroup:
+            world_size = len(ranges)
+            ranks = list(range(world_size))
+
+            def all_reduce(self, scores):
+                partials.append(scores.clone())
+                return torch.stack(partials).sum(0)
+
+            def broadcast(self, uniforms, src):
+                self.broadcast_calls = getattr(self, "broadcast_calls", 0) + 1
+                assert src == 0
+                return shared_uniforms
+
+        group = TPGroup()
+        for start, end in ranges:
+            # Include padding and a shard boundary not divisible by top_k.
+            head = nn.Linear(8, 8, bias=False)
+            with torch.no_grad():
+                head.weight[: end - start].copy_(full_weight[start:end])
+            head.org_vocab_size = 13
+            head.tp_size = len(ranges)
+            head.tp_group = group
+            head.shard_indices = SimpleNamespace(
+                org_vocab_start_index=start,
+                org_vocab_end_index=end,
+                num_org_elements=end - start,
+            )
+            model.prepare_refinement(head, tp_group=group)
+            scores = selector.build_lattice(**lattice_inputs)
+            other = (candidates < start) | (candidates >= end)
+            self.assertTrue((~other).any())
+            assert (
+                torch.count_nonzero(partials[-1].masked_select(other.unsqueeze(-2)))
+                == 0
+            )
+        torch.testing.assert_close(scores, reference)
+        tokens, q = selector.sample_path(
+            uniforms=1 - shared_uniforms, **(sampling | {"scores": scores})
+        )
+        torch.testing.assert_close(tokens, expected_tokens)
+        torch.testing.assert_close(q, expected_q)
+        self.assertEqual(group.broadcast_calls, 1)
+
+        head.tp_group = SimpleNamespace(ranks=group.ranks[::-1])
+        with self.assertRaisesRegex(ValueError, "matching target head and draft TP"):
+            model.prepare_refinement(head, tp_group=group)
+
     def test_padded_head_must_cover_exact_logical_vocabulary(self):
         model = draft()
         padded_head = nn.Linear(8, 16, bias=False)
@@ -264,9 +351,7 @@ class TestDSpineModel(unittest.TestCase):
             padded_head.org_vocab_size = logical_vocab
             with (
                 self.subTest(logical_vocab=logical_vocab),
-                self.assertRaisesRegex(
-                    ValueError, "complete row-contiguous target output head"
-                ),
+                self.assertRaisesRegex(ValueError, "full logical vocabulary"),
             ):
                 model.prepare_refinement(padded_head)
 

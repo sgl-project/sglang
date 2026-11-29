@@ -460,6 +460,7 @@ def score_dspine_transitions(
     sender_weight: torch.Tensor | None = None,
     normed_write: torch.Tensor | None = None,
     normalize: bool = True,
+    lm_head_candidate_ids: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """fp32 [B, T-1, K, K] transition logits of the redone last write.
 
@@ -493,7 +494,10 @@ def score_dspine_transitions(
     x = raw.float()
     scale = rms.float()
     # R-space algebra: keep the [B, S, K, H] refined states implicit.
-    lm_c = lm_head_weight[candidate_ids].float()  # [B, S, K, H]
+    # Candidate IDs always remain global for the sender codebook.
+    if lm_head_candidate_ids is None:
+        lm_head_candidate_ids = candidate_ids
+    lm_c = lm_head_weight[lm_head_candidate_ids].float()  # [B, S, K, H]
     base = torch.einsum("bsh,bsch->bsc", x * norm, lm_c)
     if normed_write is None:
         normed_write = norm[:, None] * write

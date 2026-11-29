@@ -630,11 +630,15 @@ class DFlashWorkerV2(BaseSpecWorker):
             from sglang.srt.arg_groups.overrides import resolved_view
             from sglang.srt.configs.dspine import validate_dspine_runtime
 
+            if not is_cuda():
+                raise ValueError("DSPINE currently requires NVIDIA CUDA")
             validate_dspine_runtime(resolved_view(server_args), self.draft_model.config)
             target_model = self.target_worker.model_runner.model
-            self.draft_model.prepare_refinement(
-                unwrap_lora_layer(getattr(target_model, "lm_head", None))
-            )
+            with draft_tp_context(self.draft_parallel_layout):
+                self.draft_model.prepare_refinement(
+                    unwrap_lora_layer(getattr(target_model, "lm_head", None)),
+                    tp_group=get_parallel().tp_group,
+                )
         self.selector = self.draft_model.candidate_selector
         # Ascend keeps selector proposal aligned with its greedy-only verify path.
         self._selector_sampling_enabled = not _is_npu

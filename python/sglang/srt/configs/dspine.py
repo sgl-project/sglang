@@ -151,8 +151,12 @@ def normalize_dspine_config(source: dict) -> dict:
 def validate_dspine_runtime(cfg, draft_config) -> None:
     if not cfg.device.startswith("cuda"):
         raise ValueError("DSPINE currently requires NVIDIA CUDA")
-    if cfg.tp_size != 1 or cfg.dp_size != 1 or cfg.pp_size != 1:
-        raise ValueError("DSPINE currently requires TP=DP=PP=1")
+    if cfg.tp_size < 1:
+        raise ValueError("DSPINE requires TP >= 1")
+    if cfg.dp_size != 1 or cfg.pp_size != 1 or cfg.attn_dp_size != 1:
+        raise ValueError("DSPINE requires DP=PP=1 and does not support DP attention")
+    if cfg.attn_cp_size != 1 or cfg.dcp_size != 1:
+        raise ValueError("DSPINE does not support attention context parallelism")
     if getattr(cfg, "enable_lora", False):
         raise ValueError("DSPINE does not support LoRA-adapted target heads")
     if getattr(cfg, "disaggregation_mode", "null") != "null":

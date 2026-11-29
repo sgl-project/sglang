@@ -728,7 +728,11 @@ realized conditional probabilities to verification, including mixed greedy and
 sampled batches.
 
 The initial implementation supports NVIDIA CUDA on Linux, Qwen3 draft
-backbones, TP=DP=PP=1, and a complete unquantized BF16/FP32 target output head.
+backbones and a full-vocabulary BF16/FP32 target output head. Tensor
+parallelism supports `--tp-size 1` and larger values compatible with the target
+and draft model dimensions. With TP, each output-head shard must contain at
+least the checkpoint's candidate top-k count in real vocabulary rows. Server
+DP, attention DP, PP, attention CP, and decode CP each require size 1.
 Draft quantization, reduced vocabularies, LoRA, and disaggregated serving are
 rejected. The trained block size must be used in full; unlike vLLM's
 `num_speculative_tokens`, SGLang's `speculative_num_draft_tokens` includes the
@@ -759,9 +763,11 @@ python -m pytest test/registered/unit/spec/test_dspine.py
 python -m pytest test/registered/spec/dspine/
 ```
 
-The real-weight test compares target-only greedy token IDs with eager and
-graph/overlap decoding, changes batch sizes across rounds, and checks mixed
-sampling and acceptance counters. Throughput and acceptance baselines must be
+The real-weight tests cover TP=1 and TP=2. They compare target-only greedy
+token IDs with eager and graph/overlap decoding, change batch sizes across
+rounds, and check mixed sampling and acceptance counters. On FA3, target-only
+decoding and block verification can produce different logits due to attention
+kernel selection, which can change greedy outputs at near-ties. Throughput and acceptance baselines must be
 measured on the deployment GPU; no unmeasured speedup is assumed.
 
 ## Standalone Speculative Decoding (Small Draft Model)

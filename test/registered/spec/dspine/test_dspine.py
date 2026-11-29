@@ -19,10 +19,12 @@ PROMPTS = [
 
 
 class TestDSpine(unittest.TestCase):
+    tp_size = 1
+
     def test_greedy_parity_sampling_and_graph_batch_changes(self):
         common = dict(
             model_path=TARGET,
-            tp_size=1,
+            tp_size=self.tp_size,
             dtype="bfloat16",
             attention_backend="flashinfer",
             page_size=1,
@@ -53,6 +55,13 @@ class TestDSpine(unittest.TestCase):
                     cuda_graph_bs_decode=[1, 2, 4],
                 )
                 try:
+                    draft_capture_s = engine.get_server_info()["startup_time"][
+                        "cuda_graph"
+                    ]["draft_decode"]
+                    if eager:
+                        self.assertEqual(draft_capture_s, 0.0)
+                    else:
+                        self.assertGreater(draft_capture_s, 0.0)
                     for batch_size in (4, 1, 2):
                         results = engine.generate(PROMPTS[:batch_size], params)
                         self.assertEqual(
