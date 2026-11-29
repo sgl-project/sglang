@@ -628,19 +628,13 @@ class MambaPool:
                     None if self.replayssm_g is None else self.replayssm_g[layer]
                 ),
                 replayssm_rawv=(
-                    None
-                    if self.replayssm_rawv is None
-                    else self.replayssm_rawv[layer]
+                    None if self.replayssm_rawv is None else self.replayssm_rawv[layer]
                 ),
                 replayssm_rawk=(
-                    None
-                    if self.replayssm_rawk is None
-                    else self.replayssm_rawk[layer]
+                    None if self.replayssm_rawk is None else self.replayssm_rawk[layer]
                 ),
                 replayssm_beta=(
-                    None
-                    if self.replayssm_beta is None
-                    else self.replayssm_beta[layer]
+                    None if self.replayssm_beta is None else self.replayssm_beta[layer]
                 ),
                 intermediate_ssm=(
                     None
@@ -657,14 +651,10 @@ class MambaPool:
             )
 
         def __setattr__(self, name: str, value) -> None:
-            raise dataclasses.FrozenInstanceError(
-                f"cannot assign to field {name!r}"
-            )
+            raise dataclasses.FrozenInstanceError(f"cannot assign to field {name!r}")
 
         def __delattr__(self, name: str) -> None:
-            raise dataclasses.FrozenInstanceError(
-                f"cannot delete field {name!r}"
-            )
+            raise dataclasses.FrozenInstanceError(f"cannot delete field {name!r}")
 
         def mem_usage_bytes(self):
             return super().mem_usage_bytes() + sum(

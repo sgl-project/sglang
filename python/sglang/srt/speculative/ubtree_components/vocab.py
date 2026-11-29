@@ -11,10 +11,8 @@ import torch.nn.functional as F
 
 
 def validate_ubtree_lm_head(lm_head) -> torch.Tensor:
-    from sglang.srt.layers.vocab_parallel_embedding import (
-        UnquantizedEmbeddingMethod,
-        VocabParallelEmbedding,
-    )
+    from sglang.srt.layers.quantization.unquant import UnquantizedEmbeddingMethod
+    from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
     from sglang.srt.speculative.dflash_utils import is_dense_head_weight
 
     if isinstance(lm_head, VocabParallelEmbedding):

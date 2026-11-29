@@ -575,12 +575,16 @@ class TestKDAFusedVerifyBackend(CustomTestCase):
                 out_snap = self._verify(snap_backend, layers, batch, inputs)
                 for actual, expected in zip(out_tree, out_snap):
                     torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
-                accept_index = torch.tensor([[0, 1, 3, 6]], device="cuda", dtype=torch.int32)
+                accept_index = torch.tensor(
+                    [[0, 1, 3, 6]], device="cuda", dtype=torch.int32
+                )
                 accept_lens = torch.tensor([4], device="cuda", dtype=torch.int32)
                 commit_kda_tree_after_verify(
                     spec_state=tree_state,
                     state_batch_indices=slots,
-                    factor_cache_indices=torch.zeros(1, device="cuda", dtype=torch.int32),
+                    factor_cache_indices=torch.zeros(
+                        1, device="cuda", dtype=torch.int32
+                    ),
                     accept_index=accept_index,
                     accept_lens=accept_lens,
                     tree_width=width,

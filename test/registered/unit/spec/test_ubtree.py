@@ -296,8 +296,9 @@ class TestUBTreeRuntimeConfig(CustomTestCase):
                 SimpleNamespace(**vars(_config()), dflash_contract="other")
             )
         for bonus in (float("-inf"), float("inf"), float("nan"), False):
-            with self.subTest(bonus=bonus), self.assertRaisesRegex(
-                ValueError, "tree_depth_bonus"
+            with (
+                self.subTest(bonus=bonus),
+                self.assertRaisesRegex(ValueError, "tree_depth_bonus"),
             ):
                 bad = _config()
                 bad.ubtree_config = dict(bad.ubtree_config, tree_depth_bonus=bonus)
@@ -307,8 +308,9 @@ class TestUBTreeRuntimeConfig(CustomTestCase):
             ("tree_budget", 5.5),
             ("rank", True),
         ):
-            with self.subTest(field=field, value=value), self.assertRaisesRegex(
-                ValueError, field
+            with (
+                self.subTest(field=field, value=value),
+                self.assertRaisesRegex(ValueError, field),
             ):
                 bad = _config()
                 bad.ubtree_config = dict(bad.ubtree_config, **{field: value})
@@ -325,8 +327,9 @@ class TestUBTreeRuntimeConfig(CustomTestCase):
         with self.assertRaisesRegex(ValueError, "candidate_k"):
             parse_ubtree_config(bad_vocab)
         for bad_unary in ("false", "true", 1, False, None):
-            with self.subTest(adds_unary_logits=bad_unary), self.assertRaisesRegex(
-                ValueError, "KL selector"
+            with (
+                self.subTest(adds_unary_logits=bad_unary),
+                self.assertRaisesRegex(ValueError, "KL selector"),
             ):
                 bad = _config()
                 bad.ubtree_config = dict(bad.ubtree_config, adds_unary_logits=bad_unary)
@@ -590,11 +593,15 @@ class TestUBTreeRequestValidation(CustomTestCase):
         for bad_batch in (
             SimpleNamespace(sampling_info=base_info, has_grammar=True),
             SimpleNamespace(
-                sampling_info=SimpleNamespace(**(vars(base_info) | {"watermark": object()})),
+                sampling_info=SimpleNamespace(
+                    **(vars(base_info) | {"watermark": object()})
+                ),
                 has_grammar=False,
             ),
             SimpleNamespace(
-                sampling_info=SimpleNamespace(**(vars(base_info) | {"logit_bias": object()})),
+                sampling_info=SimpleNamespace(
+                    **(vars(base_info) | {"logit_bias": object()})
+                ),
                 has_grammar=False,
             ),
         ):
