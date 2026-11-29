@@ -1270,6 +1270,14 @@ class Glm4MoeForCausalLM(nn.Module):
 class GlmMoeDsaForCausalLM(DeepseekV2ForCausalLM):
     fused_shared_experts_architecture = "GlmMoeDsaForCausalLM"
 
+    def __init__(self, *args, **kwargs):
+        from sglang.srt.layers.dcp.layout import set_dsa_shards_index_k
+        from sglang.srt.runtime_context import get_parallel
+
+        if get_parallel().attn_dcp_size > 1:
+            set_dsa_shards_index_k()
+        super().__init__(*args, **kwargs)
+
     @classmethod
     def num_fusable_shared_experts(cls, hf_config) -> int:
         # The GLM target Gluon kernels consume the rank-local appended shared

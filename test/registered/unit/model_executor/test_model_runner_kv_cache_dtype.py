@@ -40,6 +40,7 @@ def _resolve(
             hf_config=SimpleNamespace(architectures=[arch], index_topk=2048)
         )
     runner.model = SimpleNamespace(quant_config=quant_config)
+    runner.model_config = SimpleNamespace(hf_config=None)
     runner.dtype = torch.bfloat16
     runner.is_draft_worker = is_draft_worker
     runner.spec_algorithm = SpeculativeAlgorithm.from_string(algorithm)
