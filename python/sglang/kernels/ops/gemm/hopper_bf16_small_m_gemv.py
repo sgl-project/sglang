@@ -281,6 +281,7 @@ def _build(cfg):
 
 
 SMEM_MAX = 232448  # SM90 max dynamic shared memory per CTA
+# Measured on H200 (HBM3e) only; prepare() keeps other SM90 parts on the stock GEMMs.
 # (N, K) -> rows by M (m_hi, KC, token splits, k64 per stage, max stages, TB multiple, PRE = NS / 2);
 # _GWC: bf16 out; _GWR / _GWS: fp32 router (decode / SP)
 _GWC = {
@@ -382,12 +383,19 @@ def prepare(device: torch.device) -> bool:
     """Compile every table configuration for this process (once), at load time:
     the set is fixed by the tables, so no forward or CUDA graph capture compiles.
     Each rank first builds its share into TileLang's disk cache, then loads all.
-    Returns whether the path is usable. It is not (warned once, and callers keep
-    their stock path) when the TileLang internal _build_scope patches is missing,
-    or a built kernel does not issue the wide WGMMA the tables were tuned for."""
+    Returns whether the path is usable. It is not (and callers keep their stock
+    path) on an SM90 part other than H200, which the tables were tuned on, or,
+    warned once, when the TileLang internal _build_scope patches is missing or a
+    built kernel does not issue the wide WGMMA the tables were tuned for."""
     if _READY[0] is not None:
         return _READY[0]
     _READY[0] = False
+    name = torch.cuda.get_device_name(device)
+    if not name.startswith("NVIDIA H200"):
+        # The table rows were measured on H200 only; they depend on its memory
+        # bandwidth, so other SM90 parts (H100, H20, GH200) keep the stock GEMMs.
+        logger.info("SM90 small-M GEMV off on %s: its tables are H200-tuned", name)
+        return False
     if _E is None or not hasattr(_E, "_initialize_wgmma_prefix"):
         logger.warning(
             "SM90 small-M GEMV off: this TileLang (%s) has no "

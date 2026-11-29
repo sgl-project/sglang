@@ -1,5 +1,6 @@
-"""The SM90 small-M GEMV turns itself off, for the stock GEMMs, when TileLang does not
-emit the wide WGMMA its tables were tuned for."""
+"""The SM90 small-M GEMV turns itself off, for the stock GEMMs, on SM90 parts other
+than the H200 its tables were tuned on, and when TileLang does not emit the wide WGMMA
+the tables were tuned for."""
 
 import unittest
 from types import SimpleNamespace
@@ -33,7 +34,7 @@ class TestHopperSmallMGemvGuard(unittest.TestCase):
 
         self.addCleanup(restore)
 
-    def _prepare(self, width=lambda tb: tb, emitter=g._E):
+    def _prepare(self, width=lambda tb: tb, emitter=g._E, name="NVIDIA H200"):
         """prepare() with builds faked: each kernel's WGMMAs are m64n{width(TB)}k16."""
 
         def build(cfg):
@@ -46,6 +47,7 @@ class TestHopperSmallMGemvGuard(unittest.TestCase):
             patch.object(g, "_build_scope", return_value=_Null()),
             patch.object(g.torch.cuda, "set_device"),
             patch.object(g.torch.cuda, "device_count", return_value=1),
+            patch.object(g.torch.cuda, "get_device_name", return_value=name),
             self.assertLogs(g.logger, "WARNING")
             if width(112) != 112 or emitter is None
             else _Null(),
@@ -63,6 +65,13 @@ class TestHopperSmallMGemvGuard(unittest.TestCase):
         self.assertFalse(self._prepare(width=lambda tb: tb & -tb if tb > 64 else tb))
         self.assertFalse(g._K)
         self.assertFalse(g.use(1, 2304, 8192))
+
+    def test_other_sm90_parts_keep_the_stock_path(self):
+        for name in ("NVIDIA H100 80GB HBM3", "NVIDIA GH200 480GB", "NVIDIA H20"):
+            with self.subTest(name=name):
+                g._READY[0] = None
+                self.assertFalse(self._prepare(name=name))
+                self.assertFalse(g.use(1, 2304, 8192))
 
     def test_missing_tilelang_internal_keeps_the_stock_path(self):
         self.assertFalse(self._prepare(emitter=None))
