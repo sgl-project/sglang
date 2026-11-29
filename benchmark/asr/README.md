@@ -101,6 +101,12 @@ The benchmark outputs:
 | **95th Latency** | 95th percentile latency (seconds) |
 | **Throughput** | Requests processed per second |
 | **Token Throughput** | Output tokens per second |
+| **Audio Throughput (RTFx)** | Seconds of successfully transcribed audio per wall-clock second across all concurrent requests. For example, 10x means that the server processed ten seconds of audio per second. |
+
+All throughput metrics use the measured request batch. Tokenizer loading, dataset
+preparation and warmup finish before timing starts. Failed requests contribute to
+elapsed time. The JSON output includes `successful_requests`, `audio_duration_s`,
+`benchmark_duration_s` and `rtfx` so the audio throughput can be recomputed.
 
 ## Example Output
 
