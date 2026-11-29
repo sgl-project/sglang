@@ -213,6 +213,65 @@ class TestWhisperLangTokenCoverage(CustomTestCase):
             proc._get_language_token_id("yue")
 
 
+class TestWhisperTranscriptionPrompt(CustomTestCase):
+    def test_context_keeps_recent_text_and_reserves_generation_space(self):
+        import io
+
+        import numpy as np
+        import soundfile as sf
+        from transformers import WhisperConfig, WhisperFeatureExtractor
+        from transformers import WhisperProcessor as HFWhisperProcessor
+        from transformers import WhisperTokenizer
+
+        from sglang.srt.managers.io_struct import GenerateReqInput
+        from sglang.srt.multimodal.processors.whisper import WhisperProcessor
+        from sglang.srt.utils import get_or_create_event_loop
+
+        special = [
+            "<|startofprev|>",
+            "<|startoftranscript|>",
+            "<|en|>",
+            "<|transcribe|>",
+            "<|notimestamps|>",
+        ]
+        vocab = {
+            token: i
+            for i, token in enumerate(
+                ["Ġ", "a", "b", "c", "d", "e", "<|endoftext|>", *special]
+            )
+        }
+        tokenizer = WhisperTokenizer(
+            vocab=vocab, merges=[], extra_special_tokens=special
+        )
+        processor = WhisperProcessor.__new__(WhisperProcessor)
+        processor._tokenizer = tokenizer
+        processor._processor = HFWhisperProcessor(WhisperFeatureExtractor(), tokenizer)
+        processor.hf_config = WhisperConfig(
+            max_target_positions=12, decoder_start_token_id=vocab[special[1]]
+        )
+        audio = io.BytesIO()
+        sf.write(audio, np.zeros(1600), 16000, format="WAV")
+        for fused, initial_budget, expected_budget in [(False, 12, 2), (True, 3, 3)]:
+            with self.subTest(fused=fused):
+                params = {
+                    "transcription_prompt": "edcba abcde",
+                    "max_new_tokens": initial_budget,
+                }
+                if fused:
+                    params["_detect_language"] = True
+                request = GenerateReqInput(text="", sampling_params=params)
+                output = get_or_create_event_loop().run_until_complete(
+                    processor.process_mm_data_async(
+                        None, [audio.getvalue()], "", request
+                    )
+                )
+                tail = special[1:2] if fused else special[1:]
+                self.assertEqual(
+                    output.input_ids, [vocab[t] for t in [special[0], *"abcde", *tail]]
+                )
+                self.assertEqual(params, {"max_new_tokens": expected_budget})
+
+
 class TestWhisperStripSpecialTokens(CustomTestCase):
     """Fallback scrub used when parse_fused_output defers."""
 
