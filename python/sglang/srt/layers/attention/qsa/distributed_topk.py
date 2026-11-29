@@ -96,9 +96,7 @@ def _fused_publish_qsa_topk_candidates_kernel(
     WORLD_SIZE: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
-    # A rank may reach this layer in the next replay while a peer is still
-    # merging the previous payload. Synchronize before overwriting the shared
-    # fixed-address transport, then use the exit barrier for publication.
+    # Prevent replay from overwriting transport before peers finish merging.
     _blockwise_barrier(signal_pad_ptr, RANK, WORLD_SIZE, sem="relaxed")
     _sync_threads()
 
@@ -145,8 +143,7 @@ def _fused_publish_qsa_topk_candidates_kernel(
         first_id = tl.where(first_valid, first_id, -1)
         second_id = tl.where(second_valid, second_id, -1)
 
-        # The symmetric buffer is bf16 storage viewed as uint32 words. Each
-        # rank owns TOPK*2 words per row; each chunk writes four words.
+        # Symmetric bf16 storage is viewed as uint32; each chunk writes four words.
         out_word = row * WORLD_SIZE * TOPK * 2 + RANK * TOPK * 2 + first_col * 2
         out_ptr = multicast_ptr.to(tl.int64).to(tl.pointer_type(tl.uint32)) + out_word
         _multimem_st_128(
@@ -250,8 +247,7 @@ def _merge_qsa_topk_candidates_kernel(
     selected = offsets < output_width
     selected_keys = tl.where(selected, keys, -0x8000000000000000)
     selected_valid = selected & (selected_keys != -0x8000000000000000)
-    # Arithmetic shift preserves the exact high 32-bit score key. Integer
-    # division can round negative packed keys through fp64 and flip one ulp.
+    # Arithmetic shift preserves score bits; division can round negative keys.
     selected_ordered_score = (selected_keys >> 32) + 0x80000000
     selected_score_bits = tl.where(
         (selected_ordered_score & 0x80000000) != 0,
