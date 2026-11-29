@@ -190,9 +190,12 @@ register `lidar_encoder` and `lidar_decoder` separately from the camera `vae`.
 Bimanual overlaps causal VAE decode only when the VAE is resident; offloaded VAEs
 use the final serial decode stage. While it overlaps, a request that only saves its
 video also encodes the MP4 during the rollout.
-Sim-Transfer encodes cold control clips while they decode and reuses cached
-control posteriors from the conditioning cache for repeated clips with identical
-file bytes and fit parameters. A request that only saves its video also encodes
+Sim-Transfer starts decoding the control clip ahead of prompt encoding and
+overlaps causal VAE encoding with decoding when conditioning reuse is inactive
+(such as on multi-rank deployments or when the conditioning cache is disabled).
+On single-rank deployments (`world_size == 1`) with the conditioning cache
+enabled, repeated clips with identical consumed frames and fit parameters reuse
+cached control posteriors. A request that only saves its video also encodes
 the MP4 during the VAE decode, unless it sets `show_control_condition` or
 `transfer_output_size="original"`.
 The causal pipelines default to `history_mode: auto`,
