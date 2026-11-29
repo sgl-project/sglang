@@ -12,7 +12,13 @@ import numpy as np
 import torch
 
 from sglang.srt.disaggregation.base.conn import KVPoll, StateType
+from sglang.srt.disaggregation.common import legacy
 from sglang.srt.disaggregation.common.conn import CommonKVManager
+from sglang.srt.disaggregation.common.messages import (
+    ChunkReady,
+    Register,
+    StagingReq,
+)
 from sglang.srt.disaggregation.common.staging_buffer import (
     StagingAllocator,
 )
@@ -36,6 +42,8 @@ from sglang.srt.disaggregation.mooncake.conn import (
     TransferInfo,
 )
 from sglang.srt.disaggregation.mooncake.transport import MooncakeTransport
+from sglang.srt.disaggregation.mooncake.wire import v0 as mooncake_v0
+from sglang.srt.disaggregation.mooncake.wire.v0 import MooncakeExport
 from sglang.srt.disaggregation.nixl.conn import NixlKVManager
 from sglang.srt.disaggregation.utils import (
     MetadataBuffers,
@@ -2011,7 +2019,7 @@ class TestStagingScatterLifecycle(CustomTestCase):
             page_size=64, kv_item_lens=[4096, 4096], total_kv_head_num=4, engine_rank=0
         )
         handle_staging_req(
-            [b"STAGING_REQ", str(room).encode(), b"0", b"3", b"peer"],
+            StagingReq(room=room, chunk_idx=0, num_pages=3, session_id="peer"),
             allocator,
             kv_args,
             attn_tp_size=2,
@@ -2866,6 +2874,89 @@ class TestAscendHybridLayerSplitMetadata(CustomTestCase):
         )
         with patch("sglang.srt.mem_cache.memory_pool._is_npu", True):
             self.assertEqual(pool.get_kv_layer_ids(), [])
+
+
+class TestMooncakeLegacyWireCodecs(CustomTestCase):
+    def _make_prefill_manager(self) -> MooncakeKVManager:
+        mgr = MooncakeKVManager.__new__(MooncakeKVManager)
+        mgr.dcp_size = 1
+        mgr.dcp_rank = 0
+        mgr.is_mla_backend = False
+        mgr.kv_shard_state_peer_only = False
+        mgr._peer_sessions = {}
+        mgr.transfer_infos = {}
+        mgr.req_to_decode_prefix_len = {}
+        mgr.request_status = {}
+        mgr._status_lock = threading.Lock()
+        mgr._publish_peer_registration = Mock(return_value=None)
+        return mgr
+
+    def test_chunk_ready_legacy_round_trip(self):
+        chunk = ChunkReady(
+            room=17,
+            chunk_idx=2,
+            page_start=8,
+            num_pages=4,
+            writer_id="peer",
+            prefill_rank=3,
+        )
+        frames = legacy.encode(chunk)
+        self.assertEqual(
+            frames,
+            [b"CHUNK_READY", b"17", b"2", b"8", b"4", b"peer", b"3"],
+        )
+        self.assertEqual(legacy.parse_chunk_ready(frames), chunk)
+
+    def test_on_register_and_on_transfer_route_by_peer_address(self):
+        mgr = self._make_prefill_manager()
+        mgr.request_status[42] = KVPoll.Bootstrapping
+        register = Register(
+            host="10.0.0.2",
+            port=6000,
+            export=0,
+            tp_rank=0,
+            attn_tp_size=1,
+            kv_item_len=16,
+            kv_item_lens=[16],
+        )
+        export = MooncakeExport(
+            session_id="decode-0",
+            kv_ptrs=[0x1000],
+            aux_ptrs=[0x2000],
+        )
+        mgr._on_prefill_inbound(
+            mooncake_v0.parse_to_prefill(mooncake_v0.encode_register(register, export))
+        )
+        self.assertEqual(mgr._peer_sessions[("10.0.0.2", 6000)], "decode-0")
+
+        decode_mgr = MooncakeKVManager.__new__(MooncakeKVManager)
+        decode_mgr.local_ip = "10.0.0.2"
+        decode_mgr.rank_port = 6000
+        decode_mgr.get_session_id = lambda: "decode-0"
+        transfer_frames = decode_mgr.build_receiver_metadata_message(
+            bootstrap_room=42,
+            required_dst_info_num=1,
+            kv_indices=np.array([2, 4], dtype=np.int32),
+            aux_index=7,
+            state_indices=[[3, 5]],
+            decode_prefix_len=8,
+            is_dummy=False,
+            device_kv_indices=np.array([9, 10], dtype=np.int32),
+        )
+        mgr._on_prefill_inbound(mooncake_v0.parse_to_prefill(transfer_frames))
+
+        self.assertEqual(mgr.request_status[42], KVPoll.WaitingForInput)
+        self.assertEqual(mgr.req_to_decode_prefix_len[42], 8)
+        info = mgr.transfer_infos[42]["decode-0"]
+        self.assertEqual(info.mooncake_session_id, "decode-0")
+        self.assertEqual(info.dst_aux_index, 7)
+        self.assertEqual(info.dst_state_indices, [[3, 5]])
+        np.testing.assert_array_equal(
+            info.dst_kv_indices, np.array([2, 4], dtype=np.int32)
+        )
+        np.testing.assert_array_equal(
+            info.dst_device_kv_indices, np.array([9, 10], dtype=np.int32)
+        )
 
 
 if __name__ == "__main__":

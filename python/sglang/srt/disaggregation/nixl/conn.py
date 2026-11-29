@@ -18,14 +18,15 @@ if TYPE_CHECKING:
     from sglang.srt.disaggregation.common.staging_handler import StagingTransferInfo
 
 from sglang.srt.disaggregation.base.conn import KVArgs, KVPoll, StateType
+from sglang.srt.disaggregation.common import legacy
 from sglang.srt.disaggregation.common.conn import (
-    ABORT_TAG,
-    AbortNotification,
     CommonKVBootstrapServer,
     CommonKVManager,
     CommonKVReceiver,
     CommonKVSender,
 )
+from sglang.srt.disaggregation.common.legacy import ABORT_TAG
+from sglang.srt.disaggregation.common.messages import AbortNotification
 from sglang.srt.disaggregation.common.staging_handler import (
     STAGING_COPY_BUFFERS_ALIGNED_16_KEY,
     STAGING_WATERMARK_WAIT_S,
@@ -1139,7 +1140,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                     continue
                 if msg[0] == b"STAGING_REQ":
                     if self.enable_staging:
-                        self._handle_staging_req(msg)
+                        self._handle_staging_req(legacy.parse_staging_req(msg))
                     continue
                 if self.handle_abort_ack_message(msg):
                     continue
@@ -3705,7 +3706,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         if not msg or msg[0] != ABORT_TAG:
             return False
 
-        notification = AbortNotification.from_zmq(msg)
+        notification = legacy.parse_abort(msg)
         if notification is None:
             return True
         room_to_be_aborted = notification.room
@@ -3756,13 +3757,19 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 # Staging: decode reports consumption watermark back to prefill
                 if waiting_req_bytes[0] == b"WATERMARK":
                     if self.enable_staging:
-                        handle_watermark_msg(self._staging_ctx, waiting_req_bytes)
+                        handle_watermark_msg(
+                            self._staging_ctx,
+                            legacy.parse_watermark(waiting_req_bytes),
+                        )
                     continue
 
                 # Staging: decode replies with allocated staging offset
                 if waiting_req_bytes[0] == b"STAGING_RSP":
                     if self.enable_staging:
-                        handle_staging_rsp(waiting_req_bytes, self.transfer_infos)
+                        handle_staging_rsp(
+                            legacy.parse_staging_rsp(waiting_req_bytes),
+                            self.transfer_infos,
+                        )
                     continue
 
                 if self._handle_abort_notification(waiting_req_bytes):

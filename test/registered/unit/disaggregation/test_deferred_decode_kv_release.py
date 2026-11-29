@@ -24,14 +24,14 @@ import torch.multiprocessing as mp
 
 from sglang.srt.disaggregation import decode as decode_mod
 from sglang.srt.disaggregation.base.conn import KVPoll
+from sglang.srt.disaggregation.common import legacy
 from sglang.srt.disaggregation.common.conn import (
-    ABORT_ACK_TAG,
-    AbortNotification,
-    AckTarget,
     CommonKVManager,
     CommonKVReceiver,
     CommonKVSender,
 )
+from sglang.srt.disaggregation.common.legacy import ABORT_ACK_TAG
+from sglang.srt.disaggregation.common.messages import AbortNotification, AckTarget
 from sglang.srt.disaggregation.decode import DecodeTransferQueue
 from sglang.srt.disaggregation.decode_hicache_mixin import HiCacheRestoreResult
 from sglang.srt.managers.req_types import FINISH_ABORT
@@ -165,12 +165,14 @@ class DeferredAbortNotificationScenarios:
         manager._maybe_ack_drained_abort(self.room)
 
     def _abort_message(self) -> list[bytes]:
-        return AbortNotification(
-            self.room,
-            self.decode_ip,
-            self.decode_port,
-            ABORT_GENERATION,
-        ).to_zmq()
+        return legacy.encode(
+            AbortNotification(
+                self.room,
+                self.decode_ip,
+                self.decode_port,
+                ABORT_GENERATION,
+            )
+        )
 
     def test_deferred_ack_follows_room_status_and_outstanding_transfers(self):
         target = AckTarget(
@@ -271,7 +273,7 @@ class TestCommonAbortAckDispatch(CustomTestCase):
                 sent.append(
                     (
                         room in mgr._deferred_abort_ack_tracker,
-                        AbortNotification.from_zmq(frames),
+                        legacy.parse_abort(frames),
                     )
                 )
 
