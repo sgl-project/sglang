@@ -95,6 +95,9 @@ from sglang.srt.layers.muse_spark.muse_spark_layers import (
     QKVOGateParallelLinear,
     refill_cached,
 )
+from sglang.srt.layers.muse_spark.muse_spark_nvfp4_moe import (
+    init_fused_w4a16_runtime,
+)
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.unquant import bf16_gemm_dispatch
 from sglang.srt.layers.quantization.utils import is_layer_skipped
@@ -2320,6 +2323,10 @@ class MuseSparkTextForCausalLM(nn.Module):
         maybe_prepare_dynamic_guests(
             [e for e in experts if isinstance(e, MuseSpark1xFp4Experts)]
         )
+
+    def precompile_kernels_after_loading(self) -> None:
+        # After the quant hooks: their staging contexts have freed the native experts.
+        init_fused_w4a16_runtime()
 
 
 # Preserve the CUDA implementation and its FlashInfer/JIT optimizations.

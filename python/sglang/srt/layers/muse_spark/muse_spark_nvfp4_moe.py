@@ -84,9 +84,25 @@ def _align_fp4_moe_weights_for_flashinfer_trtllm(layer) -> None:
 
 logger = logging.getLogger(__name__)
 _LOGGED_EXPERT_PATHS = set()
-# Devices with a repacked fused W4A16 layer; a model with one such layer allocates
-# the workspace at its first forward instead.
-_REPACKED_DEVICES = set()
+# Devices with a repacked fused W4A16 layer whose kernels' shared workspace is not
+# allocated yet: init_fused_w4a16_runtime() allocates it once loading has ended.
+_PENDING_RUNTIME_DEVICES = set()
+
+
+def init_fused_w4a16_runtime() -> None:
+    """Allocate the fused W4A16 kernels' shared workspace (~1 GiB) once per device
+    that repacked a layer, sized for the largest SP chunk. The model calls it after
+    loading, when every post-load staging context has released its layer's native
+    expert weights, so it never adds to a layer's two copies, for any number of
+    fused layers."""
+    if not _PENDING_RUNTIME_DEVICES:
+        return
+    from sglang.kernels.ops.moe.muse_spark_nvfp4_w4a16_moe import init_runtime
+    from sglang.srt.layers.muse_spark.muse_spark_sp_experts import max_tokens
+
+    for device in _PENDING_RUNTIME_DEVICES:
+        init_runtime(device, max_tokens())
+    _PENDING_RUNTIME_DEVICES.clear()
 
 
 def _log_expert_path(layer) -> None:
@@ -167,11 +183,9 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
     def _process_weights_for_fused_w4a16(self, layer) -> bool:
         """False: unsupported. Gate/up use the gate's BF16-rounded global scale, as Marlin."""
         from sglang.kernels.ops.moe.muse_spark_nvfp4_w4a16_moe import (
-            init_runtime,
             repack_nvfp4_experts,
             scales_supported,
         )
-        from sglang.srt.layers.muse_spark.muse_spark_sp_experts import max_tokens
         from sglang.srt.runtime_context import get_parallel
 
         w13_scale, w2_scale = (
@@ -183,11 +197,6 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
         # context exited) to the driver before this repack allocates; reused for the
         # repacked copies instead, their segments fragment (~13 GB less free memory).
         torch.cuda.empty_cache()
-        if device.index in _REPACKED_DEVICES:
-            # The kernels' shared workspace (~1 GiB): from the second fused layer on,
-            # whose hook starts after the staging context freed the first layer's
-            # native weights, so it never adds to a layer's two copies.
-            init_runtime(device, max_tokens())
         # one path on all ranks
         ok = torch.tensor(
             [int(scales_supported(w13_scale, w2_scale))], device=w13_scale.device
@@ -225,7 +234,7 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
             )
         setup = layer.dynamic_guest_setup
         torch.cuda.empty_cache()
-        _REPACKED_DEVICES.add(device.index)
+        _PENDING_RUNTIME_DEVICES.add(device)
         if setup is not None:
             setup.on_repacked()
         return True
