@@ -372,6 +372,23 @@ class DSparkAttention(MqaAttentionBase):
                 is_target_verify=forward_batch.forward_mode.is_target_verify(),
                 fast_path=self.is_dsv41,
             )
+        elif (
+            self.is_dsv41
+            and is_npu_arch35()
+            and o.dtype == wo_a.dtype == q.dtype == torch.bfloat16
+            and o.is_contiguous()
+            and wo_a.is_contiguous()
+        ):
+            import torch_npu
+
+            # Write [tokens, groups, rank] directly for wo_b.
+            o = torch_npu.npu_transpose_batchmatmul(
+                o,
+                wo_a,
+                perm_x1=(1, 0, 2),
+                perm_x2=(0, 2, 1),
+                perm_y=(1, 0, 2),
+            )
         else:
             o = torch.einsum("bgd,grd->bgr", o.float(), wo_a.float()).to(q.dtype)
         value = o.reshape(o.shape[0], o.shape[1] * o.shape[2])
