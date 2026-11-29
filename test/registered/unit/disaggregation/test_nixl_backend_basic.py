@@ -310,20 +310,28 @@ class TestNixlEmptyStateTransfer(CustomTestCase):
         )
         mgr.is_mla_backend = False
         mgr.attn_tp_size = mgr.pp_size = 1
-        mgr.agent = SimpleNamespace(
+        agent = SimpleNamespace(
+            register_memory=lambda addrs, mem_type: addrs,
+            add_remote_agent=lambda metadata: metadata.decode("ascii"),
             get_xfer_descs=lambda rows, kind: rows,
-            initialize_xfer=lambda op, sources, destinations, peer: (
+            initialize_xfer=lambda op, sources, destinations, peer, notif=b"": (
                 sources,
                 destinations,
             ),
             transfer=MagicMock(side_effect=transfer),
+        )
+        attach_nixl_transport(
+            mgr,
+            agent,
+            state=[[src.ctypes.data]],
+            peers=("decode",),
+            peer_state=[[dst.ctypes.data]],
         )
         kwargs = dict(
             peer_name="decode",
             prefill_state_indices=[[1, 2, 4]],
             dst_state_data_ptrs=[[dst.ctypes.data]],
             dst_state_indices=[[3, 4, 1]],
-            dst_gpu_id=0,
             decode_tp_size=1,
             dst_state_item_lens=[[dst.strides[0]]],
         )
@@ -334,13 +342,13 @@ class TestNixlEmptyStateTransfer(CustomTestCase):
         for pages in ([3, 4], [3, 4, 1, 5]):
             with self.subTest(pages=pages):
                 dst.fill(-1)
-                mgr.agent.transfer.reset_mock()
+                agent.transfer.reset_mock()
                 kwargs["dst_state_indices"] = [pages]
                 with self.assertRaisesRegex(
                     RuntimeError, "State index length mismatch"
                 ):
                     list(mgr.maybe_send_extra(**kwargs))
-                mgr.agent.transfer.assert_not_called()
+                agent.transfer.assert_not_called()
                 np.testing.assert_array_equal(dst, np.full_like(src, -1))
 
     def test_prepared_mamba_rejects_stride_mismatch_before_fallback(self):
