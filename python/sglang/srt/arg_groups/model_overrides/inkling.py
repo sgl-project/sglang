@@ -72,9 +72,16 @@ def _inkling_overrides(server_args: Any, hf_config: Any) -> dict:
             and _mega_moe_fits(hf_config.get_text_config())
         ):
             overrides["moe_a2a_backend"] = "megamoe"
+        megamoe = overrides.get("moe_a2a_backend", cfg.moe_a2a_backend) == "megamoe"
+        # Inkling2Experts runs every SM90 expert on Marlin and never builds MegaMoE.
+        if megamoe and get_platform().is_sm90:
+            raise ValueError(
+                "Inkling2 has no MegaMoE path on SM90, where its experts run on "
+                "Marlin; drop --moe-a2a-backend megamoe (or --moe-runner-backend "
+                "megamoe)."
+            )
         # Inkling2's MegaMoE path slices the replicated attention-TP tokens itself;
         # the scheduler-side attn-TP gather would only pad batches to attn_tp_size.
-        megamoe = overrides.get("moe_a2a_backend", cfg.moe_a2a_backend) == "megamoe"
         if megamoe and cfg.attn_dp_size == 1:
             overrides["disable_attn_tp_gather"] = True
         # NVFP4 experts need expert parallelism. ep_size == 1 is the field

@@ -1301,7 +1301,8 @@ class TestGoldenModelOverrides(_IsolatedPublish):
 
     def test_inkling2_megamoe_default(self):
         """Quantized Inkling2 experts with EP on SM100 / SM103 / SM107 default to
-        MegaMoE; an explicit backend, BF16 experts, SM90 and TP1 keep theirs."""
+        MegaMoE; an explicit backend, BF16 experts, SM90 and TP1 keep theirs.
+        An explicit MegaMoE on SM90, where the experts run on Marlin, is refused."""
         from sglang.srt.arg_groups.model_overrides.inkling import _inkling_overrides
 
         def backend(
@@ -1337,7 +1338,9 @@ class TestGoldenModelOverrides(_IsolatedPublish):
                 decode_attention_backend=None,
                 _model_config=SimpleNamespace(quantization=quantization),
             )
-            with override_platform(is_cuda=True, device_sm=sm, is_sm120=False):
+            with override_platform(
+                is_cuda=True, device_sm=sm, is_sm90=sm == 90, is_sm120=False
+            ):
                 out = _inkling_overrides(args, hf)
             return out.get("moe_a2a_backend", a2a), out.get("disable_attn_tp_gather")
 
@@ -1348,6 +1351,10 @@ class TestGoldenModelOverrides(_IsolatedPublish):
         self.assertEqual(backend(tp=1), ("none", None))
         self.assertEqual(backend(quantization=None), ("none", None))
         self.assertEqual(backend(a2a="deepep"), ("deepep", None))
+        self.assertEqual(backend(a2a="megamoe"), ("megamoe", True))
+        # SM90 experts would run on Marlin and ignore the requested MegaMoE.
+        with self.assertRaisesRegex(ValueError, "no MegaMoE path"):
+            backend(sm=90, a2a="megamoe")
         # Inkling2Experts pads 1152 to 1280 for NVFP4 MegaMoE.
         self.assertEqual(backend(intermediate=1152)[0], "megamoe")
         loop = "Inkling2LoopForConditionalGeneration"
