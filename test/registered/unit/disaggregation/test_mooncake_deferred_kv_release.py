@@ -22,7 +22,6 @@ from sglang.srt.disaggregation.common.conn import AckTarget, CommonKVManager
 from sglang.srt.disaggregation.common.utils import TransferKVChunk
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager, TransferInfo
-from sglang.srt.environ import envs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -256,15 +255,14 @@ class TestMooncakeLastChunkWithoutAux(CustomTestCase):
         manager.note_send_enqueued = MagicMock()
         (info,) = manager.transfer_infos[ROOM].values()
         manager.transfer_infos[ROOM] = {f"{DECODE_IP}:{DECODE_PORT}": info}
-        with envs.SGLANG_ENABLE_PP_PD_PREFILL_EARLY_SEND.override(True):
-            manager.add_transfer_request(
-                ROOM,
-                np.array([1], dtype=np.int32),
-                slice(0, 1),
-                True,
-                aux_index=None,
-                state_indices=[[1]],
-            )
+        manager.add_transfer_request(
+            ROOM,
+            np.array([1], dtype=np.int32),
+            slice(0, 1),
+            True,
+            aux_index=None,
+            state_indices=[[1]],
+        )
         chunk = manager.transfer_queues[0].put.call_args.args[0]
         self.assertIsNone(chunk.prefill_aux_index)
 

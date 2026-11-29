@@ -1679,17 +1679,17 @@ class TestPPPrefillEarlySend(CustomTestCase):
             stage.spec_algorithm = SimpleNamespace(is_eagle=lambda: False)
             return stage._pp_pd_early_send_enabled()
 
-        self.assertFalse(enabled())  # off by default
-        with envs.SGLANG_ENABLE_PP_PD_PREFILL_EARLY_SEND.override(True):
-            self.assertTrue(enabled())
-            # Layouts no token-exact check covered keep the result path.
-            self.assertFalse(enabled(is_mla=True))
-            for state_type in (StateType.SWA, StateType.DSA, StateType.MAMBA):
-                with self.subTest(state_type=state_type):
-                    self.assertEqual(
-                        enabled(state_types=[state_type]),
-                        state_type in _PP_PD_EARLY_SEND_STATE_TYPES,
-                    )
+        self.assertTrue(enabled())  # on by default
+        with envs.SGLANG_ENABLE_PP_PD_PREFILL_EARLY_SEND.override(False):
+            self.assertFalse(enabled())
+        # Layouts no token-exact check covered keep the result path.
+        self.assertFalse(enabled(is_mla=True))
+        for state_type in (StateType.SWA, StateType.DSA, StateType.MAMBA):
+            with self.subTest(state_type=state_type):
+                self.assertEqual(
+                    enabled(state_types=[state_type]),
+                    state_type in _PP_PD_EARLY_SEND_STATE_TYPES,
+                )
 
     def test_flush_before_a_result_waits_only_for_that_results_forward(self):
         # The result of forward 5 is next: its sends must go out first, while the

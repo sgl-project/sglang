@@ -13,6 +13,7 @@ from sglang.test.test_utils import (
 
 maybe_stub_sgl_kernel()
 
+from sglang.srt.environ import envs
 from sglang.srt.managers.schedule_batch import NextBatchPlan
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.pause_state import PauseState
@@ -123,7 +124,10 @@ class TestSchedulerHiCacheEvents(unittest.TestCase):
         # Stop the infinite loop at admission; no PP transport or GPU is needed.
         s.get_new_batch_prefill.side_effect = StopIteration
 
-        with self.assertRaises(StopIteration):
+        with (
+            envs.SGLANG_ENABLE_PP_PD_PREFILL_EARLY_SEND.override(False),
+            self.assertRaises(StopIteration),
+        ):
             s.event_loop_pp_disagg_prefill()
 
         self.assertEqual(
