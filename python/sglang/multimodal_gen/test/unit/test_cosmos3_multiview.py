@@ -2280,7 +2280,9 @@ class TestInputLoading(unittest.TestCase):
                     extra={
                         multiview_stage.EXTRA_NUM_VIEWS: 2,
                         multiview_stage.EXTRA_LATENT_FRAMES_PER_VIEW: 3,
-                        multiview_stage.EXTRA_PACKED_SHAPES: (tuple(latents.shape[1:]),),
+                        multiview_stage.EXTRA_PACKED_SHAPES: (
+                            tuple(latents.shape[1:]),
+                        ),
                     },
                     latents=latents.flatten(1),
                     sampling_params=SimpleNamespace(

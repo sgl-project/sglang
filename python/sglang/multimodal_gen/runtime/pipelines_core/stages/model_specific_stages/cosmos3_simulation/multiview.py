@@ -864,7 +864,9 @@ class Cosmos3MultiviewInputStage(PipelineStage):
                     )
                 dest.fill_(COSMOS3_MULTIVIEW_GRAY_LEVEL)
                 return
-            concurrent_loaders = min(max(len(views), 1), COSMOS3_MULTIVIEW_MEDIA_THREADS)
+            concurrent_loaders = min(
+                max(len(views), 1), COSMOS3_MULTIVIEW_MEDIA_THREADS
+            )
             decoded = int(
                 load_media_uint8_cthw(
                     path,
@@ -1780,8 +1782,7 @@ class Cosmos3MultiviewDecodingStage(Cosmos3DecodingStage):
                 if output_rank_streams:
                     single_rank_decode = (
                         model_parallel_is_initialized()
-                        and self.parallelism_type
-                        == StageParallelismType.MAIN_RANK_ONLY
+                        and self.parallelism_type == StageParallelismType.MAIN_RANK_ONLY
                     )
                     streamed_saved = (
                         output_file_paths is not None
