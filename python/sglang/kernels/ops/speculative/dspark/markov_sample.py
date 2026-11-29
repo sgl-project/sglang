@@ -313,6 +313,12 @@ class MarkovSampleStep:
                     for name in ("softcap", "vocab_limit", "fold")
                 ):
                     return npu_fn(**kwargs)
+                fold = kwargs.pop("fold", None)
+                if fold is not None:
+                    weight, fold_bias = fold
+                    kwargs["bias"] = torch.addmm(
+                        fold_bias, kwargs["bias"], weight.T
+                    )
                 return cls.torch(**kwargs)
             return cls.triton(**kwargs)
         return cls.torch(**kwargs)

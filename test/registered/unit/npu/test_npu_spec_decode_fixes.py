@@ -6,6 +6,12 @@ from unittest.mock import patch
 import torch
 
 from sglang.srt.utils import is_npu
+
+if is_npu():
+    from sglang.srt.hardware_backend.npu.utils import init_npu_backend
+
+    init_npu_backend()
+
 from sglang.test.ci.ci_register import register_npu_ci
 
 register_npu_ci(est_time=10, suite="extra-a-test-npu")
@@ -84,43 +90,62 @@ class TestNpuSpecDecodeFixes(unittest.TestCase):
         torch.manual_seed(33)
         B, V = 8, 2048
         base = torch.randn(B, V, dtype=torch.bfloat16, device="npu") * 10.0
+        self.assertTrue(
+            base.is_cuda,
+            "transfer_to_npu must be active so inputs_on_cuda reaches the NPU path",
+        )
         base[:, 1024:] = 1e4
         bias = torch.randn(B, V, dtype=torch.bfloat16, device="npu") * 2.0
         temperatures = torch.zeros(B, dtype=torch.float32, device="npu")
         offset = torch.zeros(1, dtype=torch.int64, device="npu")
 
-        for softcap, vocab_limit in (
-            (None, None),
-            (30.0, None),
-            (None, 1024),
-            (25.0, 1024),
-        ):
-            with self.subTest(softcap=softcap, vocab_limit=vocab_limit):
-                kwargs = dict(
-                    base_logits=base,
-                    bias=bias,
-                    temperatures=temperatures,
-                    key=12345,
-                    offset=offset,
-                    step=0,
-                    step_dtype=torch.bfloat16,
-                    softcap=softcap,
-                    vocab_limit=vocab_limit,
-                )
-                tok_exec = ms.MarkovSampleStep.execute(**kwargs)
-                tok_ref = ms.MarkovSampleStep.torch(**kwargs)
-                self.assertTrue(torch.equal(tok_exec, tok_ref))
-                if vocab_limit is not None:
-                    self.assertTrue((tok_exec < vocab_limit).all())
+        # Verify the supported NPU kernel path is genuinely reached when modifiers are supported.
+        real_npu_fn, real_params = ms._npu_markov_sample_kernel()
+        npu_calls = []
 
-        # Simulate an older sgl_kernel_npu wheel lacking softcap/vocab_limit params:
-        # MarkovSampleStep.execute must fall back to cls.torch instead of ignoring them.
+        def _spy_npu_fn(**kw):
+            npu_calls.append(kw)
+            return real_npu_fn(**kw)
+
+        with patch.object(
+            ms, "_npu_markov_sample_kernel", return_value=(_spy_npu_fn, real_params)
+        ):
+            for softcap, vocab_limit in (
+                (None, None),
+                (30.0, None),
+                (None, 1024),
+                (25.0, 1024),
+            ):
+                with self.subTest(softcap=softcap, vocab_limit=vocab_limit):
+                    kwargs = dict(
+                        base_logits=base,
+                        bias=bias,
+                        temperatures=temperatures,
+                        key=12345,
+                        offset=offset,
+                        step=0,
+                        step_dtype=torch.bfloat16,
+                        softcap=softcap,
+                        vocab_limit=vocab_limit,
+                    )
+                    tok_exec = ms.MarkovSampleStep.execute(**kwargs)
+                    tok_ref = ms.MarkovSampleStep.torch(**kwargs)
+                    self.assertTrue(torch.equal(tok_exec, tok_ref))
+                    if vocab_limit is not None:
+                        self.assertTrue((tok_exec < vocab_limit).all())
+        if {"softcap", "vocab_limit"}.issubset(real_params):
+            self.assertEqual(len(npu_calls), 4)
+        else:
+            self.assertEqual(len(npu_calls), 1)
+
+        # Simulate an older sgl_kernel_npu wheel lacking softcap/vocab_limit/fold params:
+        # MarkovSampleStep.execute must fall back to cls.torch (materializing fold if present).
         called = []
 
         def _legacy_kernel(**kw):
             called.append(kw)
             raise AssertionError(
-                "Legacy kernel should not be called with softcap/vocab_limit"
+                "Legacy kernel should not be called with unsupported modifiers"
             )
 
         with patch.object(
@@ -142,6 +167,32 @@ class TestNpuSpecDecodeFixes(unittest.TestCase):
             self.assertEqual(len(called), 0)
             self.assertTrue(torch.equal(tok_fb, tok_ref))
             self.assertTrue((tok_fb < 1024).all())
+
+            # Materialize fold=(weight, fold_bias) before falling back to cls.torch
+            latents = torch.randn(B, 32, dtype=torch.bfloat16, device="npu")
+            fold_w = torch.randn(V, 32, dtype=torch.bfloat16, device="npu")
+            fold_b = torch.randn(V, dtype=torch.bfloat16, device="npu")
+            tok_fold_fb = ms.MarkovSampleStep.execute(
+                base_logits=base,
+                bias=latents,
+                temperatures=temperatures,
+                key=12345,
+                offset=offset,
+                step=0,
+                step_dtype=torch.bfloat16,
+                fold=(fold_w, fold_b),
+            )
+            tok_fold_ref = ms.MarkovSampleStep.torch(
+                base_logits=base,
+                bias=torch.addmm(fold_b, latents, fold_w.T),
+                temperatures=temperatures,
+                key=12345,
+                offset=offset,
+                step=0,
+                step_dtype=torch.bfloat16,
+            )
+            self.assertEqual(len(called), 0)
+            self.assertTrue(torch.equal(tok_fold_fb, tok_fold_ref))
 
 
 if __name__ == "__main__":
