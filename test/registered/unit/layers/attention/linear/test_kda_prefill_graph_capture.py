@@ -11,7 +11,10 @@ import unittest
 import torch
 
 from sglang.kernels.ops.attention.fla.index import prepare_chunk_indices
-from sglang.kernels.ops.attention.fla.kda import _compiled_chunk_index_capacity
+from sglang.kernels.ops.attention.fla.kda import (
+    _compiled_chunk_index_capacity,
+    _prepare_kda_chunk_indices,
+)
 from sglang.kernels.ops.mamba.causal_conv1d_triton import CAUSAL_CONV1D_FWD_BLOCK_M
 from sglang.srt.layers.attention.linear.kda_backend import (
     _compiled_conv_block_table,
@@ -82,6 +85,13 @@ class TestKDAChunkIndicesUnderCompile(CustomTestCase):
             ),
             torch.tensor([[0, 0], [0, 1], [0, 2], [1, 0], [2, 0]], dtype=torch.int64),
         )
+
+    def test_eager_kda_callers_share_the_cached_table(self):
+        """Passing an explicit capacity of None made the KDA calls miss the cache
+        entry of the other FLA callers, so eager prefill built the table twice."""
+        cu_seqlens = torch.tensor([0, 130, 194], dtype=torch.int32)
+        shared = prepare_chunk_indices(cu_seqlens, 64)
+        self.assertIs(_prepare_kda_chunk_indices(cu_seqlens, 64, 194), shared)
 
     def test_tensor_cache_adds_no_graph_outputs(self):
         """``tensor_cache`` appends its arguments to a Python list. Traced, the

@@ -21,6 +21,16 @@ def prepare_chunk_indices(
     chunk_size: int,
     max_num_chunks: int | None = None,
 ) -> torch.LongTensor:
+    if max_num_chunks is None and not torch.compiler.is_compiling():
+        # Faster than the tensor-op table below for batches of a few sequences.
+        indices = torch.cat(
+            [
+                torch.arange(n)
+                for n in triton.cdiv(prepare_lens(cu_seqlens), chunk_size).tolist()
+            ]
+        )
+        return torch.stack([indices.eq(0).cumsum(0) - 1, indices], 1).to(cu_seqlens)
+
     chunks_per_sequence = triton.cdiv(prepare_lens(cu_seqlens), chunk_size)
     index_dtype = torch.int64 if torch.compiler.is_compiling() else cu_seqlens.dtype
     chunk_offsets = torch.nn.functional.pad(
