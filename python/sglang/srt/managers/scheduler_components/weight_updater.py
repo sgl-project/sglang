@@ -383,6 +383,16 @@ class SchedulerWeightUpdaterManager:
             _unsupported_derived_weight_cache_error,
         )
 
+        # The weights a weight cache daemon shares with every engine attached
+        # to it: restoring them in place would rewrite them all.
+        mode = get_model().weight_cache_mode
+        if mode != "off":
+            return BeginWeightUpdateReqOutput(
+                success=False,
+                message="[weight_cache] begin_weight_update is not supported while "
+                f"the weight cache is active (--weight-cache-mode {mode}): model "
+                "weights are shared with the daemon and every co-attached engine.",
+            )
         runners = self._select_runners(recv_req.selector)
         # Restoring packed weights already mutates storage. Check every runner
         # before touching any of them, including sessions used by P2P/RDMA
