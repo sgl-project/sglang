@@ -426,6 +426,7 @@ def _localize(walk: Walk, device: torch.device) -> List[str]:
             walk.values[path] = ("l",)
             walk.homes.pop(id(tensor), None)
     storages: Dict[tuple, tuple] = {}
+    kinds: Dict[tuple, tuple] = {}  # a process-local storage -> (path, dtype, shape)
     for path, tensor in walk.local.items():
         if tensor.device.type != "cpu" and tensor.device != device:
             problems.append(
@@ -443,6 +444,14 @@ def _localize(walk: Walk, device: torch.device) -> List[str]:
                     "whole of its storage"
                 )
             storages.setdefault((tensor.device, whole.data_ptr()), path)
+            first = kinds.setdefault(
+                _local_key(tensor), (path, tensor.dtype, tuple(tensor.shape))
+            )
+            if first[1:] != (tensor.dtype, tuple(tensor.shape)):
+                problems.append(
+                    f"{path_str(path)}: a process-local tensor on the storage of "
+                    f"the one at {path_str(first[0])} with another dtype or shape"
+                )
     for path, tensor in walk.tensors.items():
         if tensor.numel() and tensor.device.type != "meta":
             key = (tensor.device, tensor.untyped_storage().data_ptr())
@@ -454,13 +463,22 @@ def _localize(walk: Walk, device: torch.device) -> List[str]:
     return problems
 
 
+def _local_key(tensor: torch.Tensor) -> tuple:
+    """Which process-local allocation a tensor is: its storage, so that two
+    tensor objects over one (``x`` and ``x.detach()``) stay one on a reader."""
+    if tensor.numel():
+        return (str(tensor.device), tensor.untyped_storage().data_ptr())
+    return ("empty", id(tensor))
+
+
 def _locals(after: Walk) -> List[Local]:
-    """Each process-local tensor once: its dtype, shape, device and places."""
-    places: Dict[int, List[tuple]] = {}
-    held: Dict[int, torch.Tensor] = {}
+    """Each process-local allocation once: its dtype, shape, device and places."""
+    places: Dict[tuple, List[tuple]] = {}
+    held: Dict[tuple, torch.Tensor] = {}
     for path, tensor in after.local.items():
-        places.setdefault(id(tensor), []).append(path)
-        held[id(tensor)] = tensor
+        key = _local_key(tensor)
+        places.setdefault(key, []).append(path)
+        held.setdefault(key, tensor)
     return [
         Local(
             dtype_name(held[i].dtype),
@@ -755,6 +773,53 @@ def _dry_run(
             "cannot install",
             [f"{name or '<model>'}: no such module here" for name in missing[:20]],
         )
+    unreachable = _unreachable(modules, m)
+    if unreachable:
+        raise SnapshotError("cannot install", unreachable[:20])
+
+
+def _unreachable(modules: Dict[str, nn.Module], m: Manifest) -> List[str]:
+    """The places and operations whose holder the reader neither built nor
+    gets from an earlier step, in install's order (_install, _apply_changes):
+    the registrations, the places whose holder exists, the operations, the
+    other places. A ``set`` or ``fill`` makes what is under its path; a
+    ``fill`` also needs what it fills."""
+    made = {
+        (registry.module, ("p", entry.name))
+        for registry in m.registered
+        for entry in registry.entries
+    }
+
+    def has(path: tuple) -> bool:
+        if any(path[:n] in made for n in range(1, len(path) + 1)):
+            return True
+        try:
+            resolve_path(modules, path)
+        except (KeyError, IndexError, TypeError):
+            return False
+        return True
+
+    places = [decode_path(place.path) for place in m.places]
+    places += [decode_path(path) for e in m.local for path in e.places]
+    later = []
+    for path in places:
+        if has(path[:-1]):
+            made.add(path)
+        else:
+            later.append(path)
+    problems = []
+    for op in m.ops:
+        path = decode_path(op[1])
+        if not has(path if op[0] == "fill" else path[:-1]):
+            problems.append(f"{path_str(path)}: nothing here to {op[0]}")
+        elif op[0] != "del":
+            made.add(path)
+    for path in later:
+        if has(path[:-1]):
+            made.add(path)
+        else:
+            problems.append(f"{path_str(path)}: no holder here for a tensor")
+    return problems
 
 
 def _install(
@@ -914,6 +979,9 @@ def _apply_changes(
     order (each one's holder comes before it), then the places in what the
     operations made. A process-local tensor is the reader's own, zeroed."""
     boundaries = {decode_path(path) for path in m.boundaries}
+    # This process's own module-level objects: never written, whether or not
+    # the manifest lists them among its boundaries.
+    module_level = ModuleLevel()
     ctx = DecodeContext(modules, tensors, device)
     local = [
         torch.zeros(
@@ -931,16 +999,16 @@ def _apply_changes(
     later = []
     for path, tensor in placed:
         try:  # nothing is written when the holder or the index is missing
-            _place(modules, path, tensor, boundaries)
+            _place(modules, path, tensor, boundaries, module_level)
         except (KeyError, IndexError, TypeError):
             later.append((path, tensor))
     for op in m.ops:
         path = decode_path(op[1])
         with _at(path):
-            _apply(op, path, ctx, boundaries)
+            _apply(op, path, ctx, boundaries, module_level)
     for path, tensor in later:
         with _at(path):
-            _place(modules, path, tensor, boundaries)
+            _place(modules, path, tensor, boundaries, module_level)
 
 
 class _at:
@@ -990,12 +1058,14 @@ def _writable(
     modules: Dict[str, nn.Module],
     path: tuple,
     boundaries: Set[tuple],
+    module_level: Optional[ModuleLevel] = None,
     in_place: bool = False,
 ) -> None:
     """Refuse an operation that would write a module's own bookkeeping, a
-    registration, or into a module-level object (the owner's boundaries).
-    Setting a field rebinds it and writes into its holder; ``in_place``
-    (fill) also writes into the object the field holds."""
+    registration, or into a module-level object: one the owner's walk stopped
+    at (``boundaries``) or one bound in this process's modules
+    (``module_level``). Setting a field rebinds it and writes into its holder;
+    ``in_place`` (fill) also writes into the object the field holds."""
     steps = path[1:]
     last = len(path) + 1 if in_place else len(path)
     bad = (
@@ -1014,6 +1084,12 @@ def _writable(
             )
         if not bad and n + 1 < len(steps):
             holder = step_into(holder, kind, key)
+            bad = module_level is not None and holder in module_level
+    if not bad and in_place and module_level is not None:
+        try:
+            bad = step_into(holder, *steps[-1]) in module_level
+        except (KeyError, IndexError, TypeError):
+            pass  # the operation itself reports what is missing
     if bad:
         raise SnapshotError(
             "cannot install", [f"{path_str(path)}: not a place to write"]
@@ -1037,8 +1113,10 @@ def _assign(modules: Dict[str, nn.Module], path: tuple, value: Any) -> None:
         raise SnapshotError("cannot install", [f"{path_str(path)}: cannot write there"])
 
 
-def _apply(op: list, path: tuple, ctx: DecodeContext, boundaries) -> None:
-    _writable(ctx.modules, path, boundaries, in_place=op[0] == "fill")
+def _apply(
+    op: list, path: tuple, ctx: DecodeContext, boundaries, module_level=None
+) -> None:
+    _writable(ctx.modules, path, boundaries, module_level, in_place=op[0] == "fill")
     if op[0] == "del":
         holder = resolve_path(ctx.modules, path[:-1])
         kind, key = path[-1]
@@ -1068,14 +1146,14 @@ def _apply(op: list, path: tuple, ctx: DecodeContext, boundaries) -> None:
         target.default_factory = factory
 
 
-def _place(modules, path, tensor, boundaries) -> None:
+def _place(modules, path, tensor, boundaries, module_level=None) -> None:
     """Point ``path`` at ``tensor`` (a place of it), unless it is there."""
     try:
         here = resolve_path(modules, path)
     except (KeyError, IndexError):  # a place that loading added
         here = _MISSING
     if here is not tensor:
-        _writable(modules, path, boundaries)
+        _writable(modules, path, boundaries, module_level)
         _assign(modules, path, tensor)
 
 

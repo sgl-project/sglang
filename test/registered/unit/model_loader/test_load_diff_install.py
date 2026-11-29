@@ -117,7 +117,9 @@ class Exported(NamedTuple):
 
 
 def export_of(owner, constructed) -> Exported:
-    storages, payload = load_diff.export(spec=SPEC, model=owner, constructed=constructed)
+    storages, payload = load_diff.export(
+        spec=SPEC, model=owner, constructed=constructed
+    )
     return Exported(decode_manifest(payload), storages)
 
 
@@ -247,6 +249,24 @@ class TestProcessLocal(CustomTestCase):
         with self.assertRaisesRegex(SnapshotError, why):
             load_diff.export(spec=SPEC, model=owner, constructed=constructed)
 
+    def test_two_names_for_one_scratch_stay_one(self):
+        owner = Scratch()
+        constructed = load_diff.record_construction(owner)
+        owner.offsets = owner.workspace.detach()  # another tensor, the same scratch
+        out = export_of(owner, constructed)
+        (local,) = out.manifest.local
+        self.assertEqual(len(local.places), 2)
+        with torch.device("meta"):
+            model = Scratch()
+        install(model, out.manifest, out.storages)
+        self.assertIs(model.offsets, model.workspace)
+
+    def test_one_scratch_as_two_kinds_is_refused(self):
+        def reinterpreted(owner):
+            owner.offsets = owner.workspace.view(torch.int32)
+
+        self.refused(reinterpreted, "with another dtype or shape")
+
     def test_a_view_of_scratch_elsewhere_is_refused(self):
         # Another tensor object on the scratch's storage would still be sent.
         def keep_a_view(owner):
@@ -313,7 +333,9 @@ class TestRoundTrip(CustomTestCase):
         owner = Toy()
         constructed = load_diff.record_construction(owner)
         load(owner)
-        storages, payload = load_diff.export(spec=SPEC, model=owner, constructed=constructed)
+        storages, payload = load_diff.export(
+            spec=SPEC, model=owner, constructed=constructed
+        )
         self.assertIs(type(payload), bytes)
         self.assertTrue(storages and all(type(name) is str for name in storages))
         for tensor in storages.values():
@@ -342,7 +364,9 @@ class TestRoundTrip(CustomTestCase):
         owner = Toy()
         constructed = load_diff.record_construction(owner)
         load(owner)
-        storages, payload = load_diff.export(spec=SPEC, model=owner, constructed=constructed)
+        storages, payload = load_diff.export(
+            spec=SPEC, model=owner, constructed=constructed
+        )
         name = next(iter(storages))
         fewer = {k: v for k, v in storages.items() if k != name}
         wrong_size = dict(snapshot(storages, payload).storages)
@@ -375,7 +399,9 @@ class TestRoundTrip(CustomTestCase):
         owner = Toy()
         constructed = load_diff.record_construction(owner)
         load(owner)
-        storages, payload = load_diff.export(spec=SPEC, model=owner, constructed=constructed)
+        storages, payload = load_diff.export(
+            spec=SPEC, model=owner, constructed=constructed
+        )
         name = next(iter(storages))
         good = snapshot(storages, payload)
         no_meta = SnapshotManifest(
@@ -511,6 +537,18 @@ class TestReaderRefuses(CustomTestCase):
             install(model, out.manifest, out.storages)
         self.assertEqual(SETTINGS.scale, 1)
 
+    def test_a_module_level_object_the_manifest_does_not_list_is_not_written(self):
+        # The reader's own module-level objects, whatever the owner listed.
+        _, out = export()
+        out.manifest.boundaries.clear()
+        out.manifest.ops.append(
+            ["set", ["attn", [["a", "settings"], ["a", "scale"]]], 9]
+        )
+        model = reader()
+        with self.assertRaisesRegex(SnapshotError, "not a place to write"):
+            install(model, out.manifest, out.storages)
+        self.assertEqual(SETTINGS.scale, 1)
+
 
 GLOBAL = {"opts": {"inner": {"scale": 1}}}
 
@@ -557,6 +595,15 @@ class TestPreflight(CustomTestCase):
 
         with self.assertRaisesRegex(SnapshotError, "storages are not the manifest's"):
             self.preflight(reader(), out, one_byte_more)
+
+    def test_refuses_an_operation_under_what_the_reader_does_not_have(self):
+        # The module exists; what the operation writes into does not.
+        _, out = export()
+        out.manifest.ops.append(["set", ["attn", [["a", "missing"], ["a", "x"]]], 1])
+        with self.assertRaisesRegex(
+            SnapshotError, "attn.missing.x: nothing here to set"
+        ):
+            self.preflight(reader(), out)
 
     def test_refuses_a_module_the_reader_does_not_have(self):
         _, out = export()
