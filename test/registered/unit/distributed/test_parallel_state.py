@@ -615,5 +615,55 @@ def test_fused_allreduce_rmsnorm_quant_per_group_runs_on_gfx942_and_gfx95(
     assert len(calls) == int(expect_fused)
 
 
+def test_send_recv_tensor_dict_batches_each_group_separately(monkeypatch):
+    """A dict mixing CPU and device tensors must not put cpu_group and
+    device_group ops into one batch_isend_irecv call: torch rejects that
+    with "All ops need to use the same group"."""
+
+    class _P2POp:
+        def __init__(self, op, tensor, peer, group):
+            self.op, self.tensor, self.peer, self.group = op, tensor, peer, group
+
+    class _Work:
+        def wait(self):
+            pass
+
+    def loopback_batch_isend_irecv(ops):
+        # Same check torch.distributed.batch_isend_irecv applies.
+        assert all(op.group is ops[0].group for op in ops), "mixed groups"
+        sends = [op for op in ops if op.op is torch.distributed.isend]
+        recvs = [op for op in ops if op.op is torch.distributed.irecv]
+        for send, recv in zip(sends, recvs, strict=True):
+            recv.tensor.copy_(send.tensor)
+        return [_Work() for _ in ops]
+
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "P2POp", _P2POp)
+    monkeypatch.setattr(
+        torch.distributed, "batch_isend_irecv", loopback_batch_isend_irecv
+    )
+    coordinator = parallel_state.GroupCoordinator.__new__(
+        parallel_state.GroupCoordinator
+    )
+    coordinator.world_size = 2
+    coordinator.rank_in_group = 0
+    coordinator.ranks = [0, 1]
+    coordinator.cpu_group = object()
+    coordinator.device_group = object()
+
+    cpu_tensor = torch.arange(3)
+    # A meta tensor stands in for a CUDA/NPU tensor: is_cpu is False.
+    device_tensor = torch.empty(2, device="meta")
+    recv = coordinator.send_recv_tensor_dict(
+        {"host": cpu_tensor, "device": device_tensor, "tag": "output"},
+        send_dst=1,
+        recv_src=1,
+    )
+
+    torch.testing.assert_close(recv["host"], cpu_tensor)
+    assert recv["device"].is_meta and recv["device"].shape == (2,)
+    assert recv["tag"] == "output"
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))

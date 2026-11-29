@@ -2047,10 +2047,16 @@ class GroupCoordinator:
             )
 
         # ---- 3. Batch exchange all tensors ----
-        if tensor_ops:
-            reqs = torch.distributed.batch_isend_irecv(tensor_ops)
-            for req in reqs:
-                req.wait()
+        # batch_isend_irecv requires all ops in one call to share a group, so
+        # CPU tensors (cpu_group) and device tensors (device_group) are batched
+        # separately. Both batches are submitted before waiting on either.
+        reqs = []
+        for is_cpu in (True, False):
+            ops = [op for op in tensor_ops if op.tensor.is_cpu == is_cpu]
+            if ops:
+                reqs.extend(torch.distributed.batch_isend_irecv(ops))
+        for req in reqs:
+            req.wait()
 
         # ---- 4. Post-process received tensors (all_gather if needed) ----
         for key, tensor, use_all_gather, orig_shape in recv_tensor_info:
