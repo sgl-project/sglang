@@ -2,6 +2,7 @@
 config boundary, against an fp64 reference and cuBLAS."""
 
 import sys
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -14,6 +15,9 @@ register_cuda_ci(est_time=120, stage="base-b-kernel-unit", runner_config="1-gpu-
 SM90 = torch.cuda.is_available() and torch.cuda.get_device_capability() == (9, 0)
 if SM90:
     from sglang.kernels.ops.gemm import hopper_bf16_small_m_gemv as g
+# The tables are H200-tuned; other SM90 parts (H100, ...) keep the stock GEMMs.
+H200 = SM90 and torch.cuda.get_device_name().startswith("NVIDIA H200")
+h200 = pytest.mark.skipif(not H200, reason="H200: the tables' device")
 
 pytestmark = pytest.mark.skipif(not SM90, reason="SM90")
 U, PAD, NAN = 2.0**-24, 64, float("nan")
@@ -49,6 +53,24 @@ def _err(y, ref):  # bf16: outputs not correctly rounded; fp32: squared error
     return (y.double() - ref).square().sum().item()
 
 
+def test_other_sm90_parts_keep_the_stock_path():
+    """On an SM90 part other than H200 nothing is built and use() turns every
+    caller back to its stock GEMM (checked on any SM90 GPU through its name)."""
+    saved = (g._READY[0], dict(g._K))
+    try:
+        g._READY[0] = None
+        g._K.clear()
+        name = "NVIDIA H100 80GB HBM3"
+        with patch.object(g.torch.cuda, "get_device_name", return_value=name):
+            assert not g.prepare(torch.device("cuda", torch.cuda.current_device()))
+        assert not g._K and not g.use(1, *next(iter(g._GWC)))
+    finally:
+        g._READY[0] = saved[0]
+        g._K.clear()
+        g._K.update(saved[1])
+
+
+@h200
 def test_build_issues_the_tuned_wide_wgmma():
     """Every table kernel issues one m64n<TB>k16 WGMMA per step (the tuned shape);
     otherwise prepare() turns the path off."""
@@ -56,6 +78,7 @@ def test_build_issues_the_tuned_wide_wgmma():
     assert g._K and all(g._wide_wgmma(cfg[0], k) for cfg, k in g._K.items())
 
 
+@h200
 def test_use_admits_only_table_shapes():
     for tab in (g._GWC, g._GWR, g._GWS):
         for (n, k), rows in tab.items():
@@ -66,6 +89,7 @@ def test_use_admits_only_table_shapes():
             assert not g.use(1, n + 8, k, tab) and not g.use(1, n, k + 8, tab)
 
 
+@h200
 @pytest.mark.parametrize("n,k,mode", CASES)
 def test_table_ms(n, k, mode):
     tab, f32, x, w, arg = _setup(n, k, mode, seed=n + k)
