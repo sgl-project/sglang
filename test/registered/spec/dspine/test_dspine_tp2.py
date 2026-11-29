@@ -3,8 +3,9 @@
 
 import unittest
 
+import test_dspine
+
 from sglang.test.ci.ci_register import register_cuda_ci
-from test.registered.spec.dspine import test_dspine
 
 register_cuda_ci(est_time=600, stage="extra-a", runner_config="2-gpu-large")
 

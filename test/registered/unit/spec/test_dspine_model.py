@@ -5,9 +5,8 @@ import unittest
 from types import SimpleNamespace
 
 import torch
+from test_dspine import bridge_config, make_bridge
 from torch import nn
-
-from test.registered.unit.spec.test_dspine import bridge_config, make_bridge
 
 from sglang.srt.models.dspine import (
     DSpineDecoderLayer,

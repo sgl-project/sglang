@@ -46,7 +46,6 @@ class TestDSpineDraftGraphEligibility(unittest.TestCase):
             ),
             patch.object(worker, "_install_draft_l2_prefetch") as install_prefetch,
             patch.object(dflash_worker_v2, "is_gfx95_supported", return_value=False),
-            patch.object(worker, "_maybe_attach_megakernel_embed", return_value=None),
             patch.object(worker, "_maybe_build_draft_sampler") as build_sampler,
         ):
             get_parallel.return_value.attn_dp_enabled = False
