@@ -214,6 +214,7 @@ def build_server_info(server_args, scheduler_info: Dict[str, Any]) -> Dict[str, 
     # most one token by itself; sgl-router reads this before sending one.
     result["prefill_answers_alone"] = (
         server_args.disaggregation_transfer_backend != "fake"
+        and not server_args.activation_monitor_sidecar_probes
     )
     return result
 
