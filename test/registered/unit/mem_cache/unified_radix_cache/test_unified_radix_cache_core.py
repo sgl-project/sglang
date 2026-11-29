@@ -2497,6 +2497,213 @@ class TestSWAWindowUnderBigramKey(SWAWindowUnderBigramKeyFixtures, CustomTestCas
         cache.sanity_check()
 
 
+class TestCheckpointAwareSWA(UnifiedRadixCacheCoreFixtures, CustomTestCase):
+    cfg = CacheConfig(
+        page_size=64,
+        sliding_window_size=128,
+        kv_size=2048,
+        components=(ComponentType.FULL, ComponentType.SWA, ComponentType.MAMBA),
+        hybrid_cache_checkpoints_level=2,
+        enable_mamba_extra_buffer=True,
+    )
+
+    def _build(self, window=128):
+        with envs.SGLANG_ENABLE_CHECKPOINT_AWARE_SWA_EVICTION.override(True):
+            self.cache, self.alloc, self.pool = build_fixture(
+                replace(self.cfg, sliding_window_size=window),
+                tree_core_backend="python",
+            )
+        self.slot = self.cache.window_sub_pool_of_slot(ComponentType.SWA)
+
+    def _evict_swa(self, demand):
+        result = self.cache.evict(EvictParams(window_num_tokens={self.slot: demand}))
+        self.assertEqual(result.num_tokens_evicted, 0)
+        return result.window_num_tokens_evicted[self.slot]
+
+    def _mixed_entry(self):
+        self._build(window=256)
+        tokens = list(range(448))
+        rows = self._alloc(self.alloc, len(tokens))
+        trunk_key = RadixKey(array("q", tokens[:256]))
+        self.cache.insert(
+            InsertParams(key=trunk_key, value=rows[:256], allow_missing_mamba=True)
+        )
+        state = self._make_req(self.pool).kv.mamba_pool_idx.unsqueeze(0)
+        self.cache.insert(
+            InsertParams(
+                key=RadixKey(array("q", tokens)),
+                value=rows,
+                prev_prefix_len=256,
+                mamba_value=state,
+            )
+        )
+        trunk = next(iter(self.cache.tree_core.root_node.children.values()))
+        self.assertEqual(len(trunk.key), 256)
+        return tokens, rows, trunk
+
+    def test_reclaim_unmarked_pages_then_fall_back_to_oldest(self):
+        tokens, rows, trunk = self._mixed_entry()
+        mapping = self.alloc.full_to_swa_index_mapping
+        original = mapping[rows].clone()
+        before = self.alloc.swa_available_size()
+        for demand, freed in ((1, 64), (128, 128)):
+            self.assertEqual(self._evict_swa(demand), freed)
+        self.assertEqual(self.alloc.swa_available_size(), before + 192)
+        self.assertTrue((mapping[rows[:192]] == 0).all())
+        torch.testing.assert_close(mapping[rows[192:]], original[192:])
+        self.assertEqual(len(trunk.key), 256)
+        hit = match_prefix(self.cache, tokens)
+        self.assertEqual(hit.device_prefix_len, 448)
+        lock = self.cache.inc_lock_ref(hit.best_match_node)
+        self.assertEqual(self._evict_swa(64), 0)
+        self.cache.dec_lock_ref(hit.best_match_node, lock.to_dec_params())
+        oldest = self.cache.tree_core.lru_lists[ComponentType.SWA].get_lru_no_lock()
+        owners = oldest.component_data[ComponentType.FULL].value
+        live = len(oldest.component_data[ComponentType.SWA].value)
+        first = owners[len(owners) - live :][:64]
+        self.assertEqual(self._evict_swa(64), 64)
+        self.assertTrue((mapping[first] == 0).all())
+        self.assertEqual(match_prefix(self.cache, tokens).device_prefix_len, 0)
+        self.cache.sanity_check()
+
+    def test_refill_under_lock(self):
+        tokens, rows, _ = self._mixed_entry()
+        self._evict_swa(128)
+        hit = match_prefix(self.cache, tokens)
+        lock = self.cache.inc_lock_ref(hit.best_match_node)
+        mapping = self.alloc.full_to_swa_index_mapping
+        suffix = mapping[rows[128:]].clone()
+        before = self.alloc.swa_available_size()
+        self._insert(self.cache, self.alloc, self.pool, tokens)
+        self.assertTrue((mapping[rows[:128]] > 0).all())
+        torch.testing.assert_close(mapping[rows[128:]], suffix)
+        self.assertEqual(self.alloc.swa_available_size(), before - 128)
+        self.cache.dec_lock_ref(hit.best_match_node, lock.to_dec_params())
+        self.assertEqual(match_prefix(self.cache, tokens).device_prefix_len, 448)
+        self.cache.sanity_check()
+
+    def test_refill_checkpoint_with_incomplete_window(self):
+        self._build(window=192)
+        tokens = list(range(192))
+        self._insert(self.cache, self.alloc, self.pool, tokens)
+        self._evict_swa(128)
+        rows = self._alloc(self.alloc, len(tokens))
+        self.alloc.free_swa(rows[:64])
+        self.cache.insert(
+            InsertParams(
+                key=RadixKey(array("q", tokens)),
+                value=rows,
+                allow_missing_mamba=True,
+                component_evicted_seqlens={ComponentType.SWA: 64},
+            )
+        )
+        hit = match_prefix(self.cache, tokens)
+        self.assertEqual((hit.full_kv_hit_length, hit.device_prefix_len), (192, 0))
+        missing = self.cache.components[ComponentType.SWA].checkpoint_pages.missing
+        self.assertEqual(list(missing.values()), [1])
+        self._insert(self.cache, self.alloc, self.pool, tokens)
+        self.assertEqual(list(missing.values()), [0])
+        self.assertEqual(match_prefix(self.cache, tokens).device_prefix_len, 192)
+        self.cache.sanity_check()
+
+    def test_split_after_partial_eviction(self):
+        tokens, rows, trunk = self._mixed_entry()
+        self._evict_swa(192)
+        match_prefix(self.cache, tokens[:128])
+        self.assertIsNone(trunk.parent.component_data[ComponentType.SWA].value)
+        self.assertEqual(len(trunk.component_data[ComponentType.SWA].value), 64)
+        self.assertEqual(match_prefix(self.cache, tokens).device_prefix_len, 448)
+        self.cache.evict(EvictParams(num_tokens=len(tokens)))
+        self.assertFalse(
+            self.cache.components[ComponentType.SWA].checkpoint_pages.starts
+        )
+        self.assertTrue((self.alloc.full_to_swa_index_mapping[rows] == 0).all())
+        self.cache.sanity_check()
+
+    def test_shared_checkpoint_suffix_after_split(self):
+        self._build()
+        root = UnifiedTreeNode(self.cfg.components)
+
+        def child(parent, length):
+            node = UnifiedTreeNode(self.cfg.components)
+            node.parent, node.key = parent, RadixKey(array("q", range(length)))
+            node.component_data[ComponentType.SWA].value = torch.arange(length)
+            return node
+
+        trunk = child(root, 256)
+        left, right = child(trunk, 128), child(trunk, 192)
+        pages = self.cache.components[ComponentType.SWA].checkpoint_pages
+        pages.window = 193
+        for leaf in (left, right):
+            pages.update(leaf, 1)
+        prefix = child(root, 192)
+        trunk.parent, trunk.key = prefix, RadixKey(array("q", range(64)))
+        pages.inherit_split(prefix, trunk)
+        self.assertEqual(pages.starts[prefix], {left: 2})
+        self.assertEqual(pages.starts[trunk], {left: 0, right: 0})
+        pages.update(left, -1)
+        self.assertEqual(pages.starts[trunk], {right: 0})
+        self.assertNotIn(prefix, pages.starts)
+        pages.update(right, -1)
+        self.assertFalse(pages.starts)
+
+    def test_forced_eviction_unmarks_only_incomplete_checkpoints(self):
+        self._build(window=192)
+        self.cache.components[ComponentType.MAMBA].mamba_max_states_per_path = -1
+        tokens = list(range(320))
+        for end in (128, 192, 320):
+            self._insert(self.cache, self.alloc, self.pool, tokens[:end])
+        first = next(iter(self.cache.tree_core.root_node.children.values()))
+        middle = next(iter(first.children.values()))
+        last = next(iter(middle.children.values()))
+        lru = self.cache.tree_core.lru_lists[ComponentType.SWA]
+        pages = self.cache.components[ComponentType.SWA].checkpoint_pages
+        self.assertEqual(pages.missing, {first: 0, middle: 0, last: 0})
+        lru.reset_node_mru(middle)
+        lru.reset_node_mru(last)
+        self.assertEqual(self._evict_swa(64), 64)
+        self.assertEqual(pages.missing, {first: 1, middle: 1, last: 0})
+
+        lru.reset_node_mru(first)
+        self.assertEqual(self._evict_swa(64), 64)
+        self.assertIsNone(first.component_data[ComponentType.SWA].value)
+        self.assertEqual(pages.missing, {first: 2, middle: 2, last: 0})
+        self.assertEqual(match_prefix(self.cache, tokens[:192]).device_prefix_len, 0)
+        self.assertEqual(match_prefix(self.cache, tokens).device_prefix_len, 320)
+        self._insert(self.cache, self.alloc, self.pool, tokens[:128])
+        self.assertEqual(pages.missing, {first: 0, middle: 0, last: 0})
+        self.assertEqual(match_prefix(self.cache, tokens[:192]).device_prefix_len, 192)
+        self.cache.sanity_check()
+
+    def test_historical_fork_under_swa_pressure(self):
+        self._build()
+
+        def run(prompt, output, checkpoints, final=None):
+            req, _ = self._make_inflight_req(
+                self.cache, self.alloc, self.pool, prompt, output, allocated=True
+            )
+            for end in checkpoints:
+                req.kv.mamba_last_track_seqlen = end
+                self.cache.checkpoint(req, up_to=end)
+            if final is not None:
+                req.kv.mamba_last_track_seqlen = final
+            req.finished_reason = FINISH_LENGTH(length=len(output))
+            release_kv_cache(req, self.cache, checkpoint=True)
+
+        shared, answer = list(range(192)), list(range(1000, 1256))
+        run(shared, answer, (64, 128, 192), final=448)
+        run(shared + list(range(2000, 2256)), [9000], (192, 448))
+        self.assertEqual(
+            match_prefix(self.cache, shared + answer + [8100]).device_prefix_len, 448
+        )
+        run(list(range(3000, 3448)), [9500], (64, 192, 320, 448))
+        self.assertEqual(self._evict_swa(128), 128)
+        self.assertEqual(
+            match_prefix(self.cache, shared + [9999]).device_prefix_len, 192
+        )
+        self.cache.sanity_check()
+
+
 class TestUnifiedRadixCacheDecoderSwaBoundedReplayHoldBack(
     UnifiedRadixCacheDecoderSwaBoundedReplayHoldBackFixtures, CustomTestCase
 ):

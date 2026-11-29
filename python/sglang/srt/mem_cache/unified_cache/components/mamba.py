@@ -77,6 +77,7 @@ def branching_checkpoint_depth(
 class MambaComponent(TreeComponent):
     component_type = ComponentType.MAMBA
     family = TREE_STATE
+    checkpoint_pages = None
     # Subclasses that skip this __init__ (MLX auxiliary state) keep the LRU walk.
     state_cost: Optional[StateCostStrategy] = None
 
@@ -404,6 +405,11 @@ class MambaComponent(TreeComponent):
             result.mamba_exist = True
             return
         assert params.mamba_value is not None
+        if (
+            self.checkpoint_pages is not None
+            and node.component_data[self.component_type].value is None
+        ):
+            self.checkpoint_pages.update(node, 1)
         if is_new_leaf:
             node.component_data[self.component_type].value = params.mamba_value
             self.tree_core.lru_lists[self.component_type].insert_mru(node)
@@ -549,6 +555,8 @@ class MambaComponent(TreeComponent):
 
         # Device layer
         if EvictLayer.DEVICE in target and cd.value is not None:
+            if self.checkpoint_pages is not None:
+                self.checkpoint_pages.update(node, -1)
             device_frees[self.component_type].append(cd.value)
             freed = self.reclaimable_value_len(node)
             self.tree_core.component_evictable_size_[self.component_type] -= freed

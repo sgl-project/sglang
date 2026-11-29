@@ -36,5 +36,7 @@ These historical measurements from [#49886](https://github.com/sgl-project/sglan
 
 ## Related options
 
+Set `SGLANG_ENABLE_CHECKPOINT_AWARE_SWA_EVICTION=1` with the Python tree backend to evict SWA pages outside reusable checkpoint windows first (default off).
+
 - `--mamba-max-states-per-path N` is deprecated. When set, it still sets the soft per-path cap at either level (`-1` means unlimited).
 - The size of the state pool that holds the checkpoints is set by `--mamba-full-memory-ratio` or `--max-mamba-cache-size`; see [Mamba Cache](/docs/advanced_features/server_arguments#mamba-cache).
