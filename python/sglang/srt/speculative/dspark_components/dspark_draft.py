@@ -513,8 +513,7 @@ class DraftBlockProposer:
             elif draft_sampler.confidence_out is not None:
                 confidence = draft_sampler.confidence_out[:bs]
                 confidence_raw = draft_sampler.confidence_raw_out[:bs]
-            if draft_sampler.verify_ids is not None:
-                verify_ids = draft_sampler.verify_ids[:bs]
+            verify_ids = draft_sampler.verify_ids[:bs]
         else:
             with self._base_logits_context():
                 base_logits, confidence_features = self.draft_model.compute_base_logits(

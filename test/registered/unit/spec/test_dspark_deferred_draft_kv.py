@@ -1,5 +1,5 @@
-"""The deferred draft KV store writes what the static
-verify would have, once, and only the rows of the requests the draft carries."""
+"""The deferred draft KV store writes what the static verify would have, once, and only
+the rows of the requests the draft carries."""
 
 import os
 import unittest

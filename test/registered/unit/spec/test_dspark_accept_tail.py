@@ -170,8 +170,8 @@ def _verify_batch(candidates, prefix_lens):
 
 
 class TestFusedStaticAcceptTail(CustomTestCase):
-    """The one-launch accept tail (the Triton kernel on
-    CUDA) writes what the static epilogue's separate ops write."""
+    """The one-launch accept tail (the Triton kernel on CUDA) writes what the static
+    epilogue's separate ops write."""
 
     def _static_accept(self, *, fused, simulated, tp_sync, device="cpu"):
         candidates, logits, prefix_lens = (t.to(device) for t in _greedy_inputs())

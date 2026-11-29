@@ -215,12 +215,11 @@ class DsparkDraftSampler:
             )
             self.confidence_out[:bs].copy_(confidence)
             self.confidence_raw_out[:bs].copy_(confidence_raw)
-        if self.verify_ids is not None:
-            torch.cat(
-                [anchor.view(bs, 1), self.out[: bs * self.gamma].view(bs, self.gamma)],
-                dim=1,
-                out=self.verify_ids[:bs],
-            )
+        torch.cat(
+            [anchor.view(bs, 1), self.out[: bs * self.gamma].view(bs, self.gamma)],
+            dim=1,
+            out=self.verify_ids[:bs],
+        )
 
     def _markov_block(self, model_hidden, sample_hidden, anchor, bs: int):
         base_logits, confidence_features = self.model.compute_base_logits(model_hidden)

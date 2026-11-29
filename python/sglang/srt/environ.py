@@ -2814,7 +2814,9 @@ _DEPRECATED_ENVS: Dict[str, _DeprecatedEnv] = {
         note="The CUDA graph fill fast paths always run now; unset it."
     ),
     **{
-        name: _DeprecatedEnv(note="DSpark always runs this path now; unset it.")
+        name: _DeprecatedEnv(
+            note="This path always runs now where it applies; unset it."
+        )
         for name in (
             "SGLANG_OPT_DSV41_DSPARK_PREPARE_INPUTS_ONCE",
             "SGLANG_OPT_DSV41_DSPARK_MID_FOLD",

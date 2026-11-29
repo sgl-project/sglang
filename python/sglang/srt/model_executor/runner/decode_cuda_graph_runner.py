@@ -333,8 +333,8 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         # this runner's buffers (DSpark target verify).
         self._prefilled_inputs: Optional[tuple] = None
         self.num_prefilled_input_skips = 0
-        # (stream, event) the draft graph's
-        # in-graph metadata prep is forked onto; resolved at the first capture.
+        # The (stream, event) the draft graph's in-graph metadata prep is forked onto;
+        # resolved at the first capture.
         self._metadata_prep_fork: Optional[tuple] = None
         self._metadata_prep_fork_resolved = False
 
@@ -650,7 +650,8 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         self._draft_metadata_glue = (
             self._metadata_glue is None and self._glues_draft_metadata()
         )
-        # Likewise the DSpark target verify runner's static prep, behind its own switch.
+        # Likewise the DSpark target verify runner's static prep where its backend
+        # declares it host-free.
         self._target_metadata_glue = (
             not self._draft_metadata_glue
             and self._metadata_glue is None
@@ -666,7 +667,8 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         self._padded_glue = (
             self._draft_metadata_glue or self._target_metadata_glue
         ) and not self.ragged_verify_mode
-        # The verify's inputs and metadata glue graph run on a side stream beside the draft graph (stage_verify_metadata_early).
+        # The verify's inputs and metadata glue graph run on a side stream beside the
+        # draft graph (stage_verify_metadata_early).
         self._early_verify_metadata: Optional[EarlyVerifyMetadata] = (
             EarlyVerifyMetadata(device=self.device, log_every=10000)
             if self._wants_early_verify_metadata()

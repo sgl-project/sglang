@@ -1,6 +1,5 @@
-"""The draft graph's in-graph metadata prep
-runs on a side stream and the first draft KV store joins it, before anything reads
-the metadata it builds."""
+"""The draft graph's in-graph metadata prep runs on a side stream and the first draft KV
+store joins it, before anything reads the metadata it builds."""
 
 import sys
 from types import SimpleNamespace

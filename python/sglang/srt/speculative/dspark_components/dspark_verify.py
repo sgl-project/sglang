@@ -561,8 +561,8 @@ class CommitInjectCtx(msgspec.Struct):
     resolve_pool: object
     resolve_req_to_token: object
     kv_injector: Optional[TargetHiddenKvInjector] = None
-    # Returns the target's engram hasher
-    # (or None), whose history commit the static epilogue then records in-graph.
+    # Returns the target's engram hasher (or None), whose history commit the static
+    # epilogue then records in-graph.
     resolve_engram_hasher: Optional[object] = None
 
 
@@ -813,7 +813,7 @@ class DsparkVerifyEpilogue:
         self, io: StaticVerifyIO, *, verify_lens, gate, gated: bool
     ) -> Optional[torch.Tensor]:
         bs = io.candidates.shape[0]
-        if self._serves_accept_tail(bs):
+        if self._fused_accept_tail:
             gated_commit_lens = self._static_accept_tail(
                 candidates=io.candidates,
                 logits=io.logits,
@@ -845,9 +845,6 @@ class DsparkVerifyEpilogue:
             return None
         hasher = self.commit_ctx.resolve_engram_hasher()
         return None if hasher is None else hasher.history
-
-    def _serves_accept_tail(self, bs: int) -> bool:
-        return self._fused_accept_tail
 
     def _static_accept_tail(
         self, *, candidates, logits, seq_lens, verify_lens, gated: bool

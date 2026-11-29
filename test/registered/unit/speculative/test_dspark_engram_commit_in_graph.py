@@ -1,5 +1,5 @@
-"""The static verify epilogue records the
-engram history commit, gated per row, and reports it only when it was captured."""
+"""The static verify epilogue records the engram history commit, gated per row, and
+reports it only when it was captured."""
 
 import sys
 from types import SimpleNamespace

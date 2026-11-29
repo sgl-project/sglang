@@ -570,9 +570,9 @@ class TestPrePlannedReplayRestage(CustomTestCase):
 
 
 class TestSkipPrefilledInputs(CustomTestCase):
-    """DSpark target verify: a pre-planned verify replay skips
-    re-copying input_ids / positions only when they are the very tensors the plan-time
-    load copied; any other source, even with equal values, is copied."""
+    """DSpark target verify: a pre-planned verify replay skips re-copying input_ids /
+    positions only when they are the very tensors the plan-time load copied; any other
+    source, even with equal values, is copied."""
 
     def _runner(self):
         r = DecodeCudaGraphRunner.__new__(DecodeCudaGraphRunner)
