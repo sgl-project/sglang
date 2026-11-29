@@ -76,8 +76,9 @@ def _inkling_overrides(server_args: Any, hf_config: Any) -> dict:
         # Inkling2Experts runs every SM90 expert on Marlin and never builds MegaMoE.
         if megamoe and get_platform().is_sm90:
             raise ValueError(
-                "Inkling2 experts run on Marlin on SM90, which has no MegaMoE path; "
-                "drop --moe-a2a-backend megamoe (or --moe-runner-backend megamoe)."
+                "Inkling2 has no MegaMoE path on SM90, where its experts run on "
+                "Marlin; drop --moe-a2a-backend megamoe (or --moe-runner-backend "
+                "megamoe)."
             )
         # Inkling2's MegaMoE path slices the replicated attention-TP tokens itself;
         # the scheduler-side attn-TP gather would only pad batches to attn_tp_size.
