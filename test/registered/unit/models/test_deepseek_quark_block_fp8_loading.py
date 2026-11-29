@@ -22,6 +22,7 @@ from sglang.srt.models.deepseek_common.deepseek_weight_loader import (
     _resolve_layer_weight_block_size,
     _resolve_quark_fp8_block_scale_name,
 )
+from sglang.srt.runtime_context import get_context
 from sglang.test.test_utils import CustomTestCase
 
 
@@ -180,7 +181,12 @@ class TestQuarkBlockFp8WeightLoading(CustomTestCase):
         loader = _FakeDeepseekLoader({_FUSED_QKV_A_SCALE: target})
         loader.do_load_weights([(_Q_A_SCALE, torch.ones((2, 3)))])
 
-        with patch.object(DefaultModelLoader, "restore_weights_before_loading"):
+        with (
+            patch.object(DefaultModelLoader, "restore_weights_before_loading"),
+            get_context().override_server_args(
+                model_path="dummy", weight_cache_mode="off"
+            ),
+        ):
             _weight_updater(loader).begin_weight_update()
         loader.do_load_weights([(_KV_A_SCALE, torch.ones((1, 3)))])
 
