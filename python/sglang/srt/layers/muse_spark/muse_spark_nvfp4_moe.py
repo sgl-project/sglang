@@ -174,9 +174,10 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
         )
         gs2 = layer.down_proj_weight_scale_2.to(torch.bfloat16).float().contiguous()
         for _, native in self._MARLIN_PARAM_ALIASES:
-            # the loader holds it until this hook returns
-            if (old := layer._parameters.pop(native)).numel() > (1 << 20):
-                old.untyped_storage().resize_(0)
+            # The post-load staging context still references the native weight; it
+            # is freed when that context exits, right after this hook. The repack
+            # above already held both copies, so freeing it here lowers no peak.
+            layer._parameters.pop(native)
         for name, value in (
             ("w13_weight", w13),
             ("w2_weight", w2),
