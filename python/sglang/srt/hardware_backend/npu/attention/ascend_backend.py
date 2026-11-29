@@ -38,6 +38,10 @@ from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.config import (
 )
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
+from sglang.srt.layers.attention.verify_mask import (
+    VerifyMask,
+    maybe_create_verify_mask,
+)
 from sglang.srt.layers.attention.dsa.dsa_token_shard import (
     dsa_token_shard_cumulative_query_lens,
     dsa_token_shard_key_lens,
@@ -423,6 +427,7 @@ class AscendAttnBackend(AttentionBackend):
                 self.use_native_sdpa = True
         self.native_attn = AscendTorchNativeAttnBackend()
         self.graph_metadata = {}
+        self._verify_mask: Optional[VerifyMask] = None
         # Pool refs — captured at construction so they survive deletion of the
         # corresponding ForwardBatch fields.
         self.req_to_token_pool = model_runner.req_to_token_pool
@@ -1143,6 +1148,21 @@ class AscendAttnBackend(AttentionBackend):
         # V4-specific extra graph buffers. Default no-op on the base class;
         # DeepseekV4AscendAttnBackend overrides.
         self._init_dsv4_graph_buffers(max_bs=max_bs, max_num_tokens=max_num_tokens)
+        # Ascend verify metadata never reads custom_mask; allocate QLEN_ONLY
+        # verify_mask so chain/tree verify builders stay graph-safe without D2H syncs.
+        self._verify_mask = maybe_create_verify_mask(
+            is_draft_runner=self.is_draft_worker,
+            skip_prefill=False,
+            max_bs=max_bs,
+            max_context_len=self.max_kv_len,
+            num_draft_tokens=self.speculative_num_draft_tokens,
+            device=self.device,
+            is_read=False,
+        )
+
+    @property
+    def verify_mask(self) -> Optional[VerifyMask]:
+        return self._verify_mask
 
     def _init_dsv4_graph_buffers(self, *, max_bs: int, max_num_tokens: int) -> None:
         """Hook for V4-Flash to preallocate dsv4-specific graph buffers.

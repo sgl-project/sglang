@@ -164,7 +164,6 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
             if _create_gdn_verify_workspace is not None
             else None
         )
-        self._fused_verify_active: bool = False
         self._captured_fused_verify_keys: set[tuple[int, int]] = set()
         self._max_graph_bs: int = 0
 
@@ -179,8 +178,11 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
         forward_mode: ForwardMode,
         spec_info: Optional[Union[EagleDraftInput, EagleVerifyInput]],
     ):
-        self._fused_verify_active = False
-        return super()._capture_metadata(bs, req_pool_indices, forward_mode, spec_info)
+        metadata = super()._capture_metadata(
+            bs, req_pool_indices, forward_mode, spec_info
+        )
+        metadata.fused_verify_active = False
+        return metadata
 
     def _get_static_int32_full(
         self, size: int, fill_value: int, device: torch.device
@@ -253,9 +255,11 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
             and forward_batch.spec_info is not None
         ):
             key = (forward_batch.batch_size, forward_batch.spec_info.draft_token_num)
-            self._fused_verify_active = key in self._captured_fused_verify_keys
+            self.forward_metadata.fused_verify_active = (
+                key in self._captured_fused_verify_keys
+            )
         else:
-            self._fused_verify_active = False
+            self.forward_metadata.fused_verify_active = False
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         if forward_batch.forward_mode.is_draft_extend_v2():
@@ -268,7 +272,7 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
         )
         self._prepare_mamba_track_metadata(forward_batch)
         self.graph_mode = False
-        self._fused_verify_active = False
+        self.forward_metadata.fused_verify_active = False
 
     def _get_conv_weights_t(self, layer: RadixLinearAttention) -> torch.Tensor:
         w = getattr(layer, "_conv_weights_t", None)
@@ -421,7 +425,7 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
                         workspace=self._fused_verify_ws,
                         linear_layer_idx=linear_layer_idx,
                     )[0]
-                    self._fused_verify_active = True
+                    forward_metadata.fused_verify_active = True
                     if self.graph_mode:
                         self._captured_fused_verify_keys.add(
                             (batch_size, draft_token_num)
@@ -545,7 +549,7 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
                     workspace=self._fused_verify_ws,
                     linear_layer_idx=linear_layer_idx,
                 )[0]
-                self._fused_verify_active = True
+                forward_metadata.fused_verify_active = True
                 if self.graph_mode:
                     self._captured_fused_verify_keys.add((batch_size, draft_token_num))
             else:

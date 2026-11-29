@@ -11,11 +11,14 @@ from sglang.srt.hardware_backend.npu.attention import (
     ascend_gdn_backend,
     ascend_hybrid_linear_attn_backend,
 )
-from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+from sglang.srt.hardware_backend.npu.utils import init_npu_backend, is_npu_arch35
 from sglang.srt.utils import is_npu
 from sglang.test.ci.ci_register import register_npu_ci
 
 register_npu_ci(est_time=20, suite="extra-a-test-npu")
+
+if is_npu():
+    init_npu_backend()
 
 _HAS_SGL_KERNEL_VERIFY = (
     ascend_gdn_backend._sgl_fused_gdn_verify is not None
@@ -340,6 +343,193 @@ class TestNpuFusedGdnVerifyDelegation(unittest.TestCase):
                         .item(),
                         2e-2,
                     )
+
+    def test_metadata_glue_graph_keeps_fused_verify_commit_active(self):
+        from sglang.srt.hardware_backend.npu.attention.ascend_hybrid_linear_attn_backend import (
+            AscendHybridLinearAttnBackend,
+        )
+        from sglang.srt.layers.attention.mamba.mamba2_metadata import (
+            ForwardMetadata,
+            ForwardStateSlots,
+        )
+
+        L, S, K, nv, D = 2, 8, 4, 4, 32
+        conv = torch.zeros(L, S, K + 2, 64, dtype=torch.bfloat16, device="npu")
+        ssm = torch.zeros(L, S, nv, D, D, dtype=torch.bfloat16, device="npu")
+        inter = torch.zeros(L, 4, K, nv, D, D, dtype=torch.bfloat16, device="npu")
+
+        captured_meta = ForwardMetadata(
+            query_start_loc=torch.tensor([0, K, 2 * K], dtype=torch.int32, device="npu"),
+            mamba_cache_indices=torch.tensor([1, 2], dtype=torch.int32, device="npu"),
+        )
+        captured_meta.fused_verify_active = True
+
+        fallback_meta = ForwardMetadata(
+            query_start_loc=torch.tensor([0, K, 2 * K], dtype=torch.int32, device="npu"),
+            mamba_cache_indices=torch.tensor([1, 2], dtype=torch.int32, device="npu"),
+        )
+        fallback_meta.fused_verify_active = False
+
+        ws = SimpleNamespace(
+            rec_k_all=torch.empty(0),
+            rec_v_all=torch.empty(0),
+            rec_g_all=torch.empty(0),
+        )
+        linear_backend = SimpleNamespace(
+            forward_metadata=captured_meta,
+            _fused_verify_ws=ws,
+            state_pool=SimpleNamespace(
+                get_speculative_mamba2_params_all_layers=lambda: SimpleNamespace(
+                    conv=(conv,), temporal=ssm, intermediate_ssm=inter
+                )
+            ),
+        )
+        hybrid = object.__new__(AscendHybridLinearAttnBackend)
+        hybrid.linear_attn_backend = linear_backend
+
+        slots = ForwardStateSlots(
+            working=torch.tensor([1, 2], dtype=torch.int32, device="npu"), track=None
+        )
+        last_steps = torch.tensor([2, 1], dtype=torch.int32, device="npu")
+
+        with (
+            patch.object(
+                ascend_hybrid_linear_attn_backend, "_sgl_fused_gdn_commit"
+            ) as mock_commit,
+            patch.object(
+                ascend_hybrid_linear_attn_backend, "move_intermediate_cache"
+            ) as mock_move,
+            patch.object(
+                ascend_hybrid_linear_attn_backend, "_rollback_conv_states"
+            ),
+        ):
+            # Repeated MetadataGlueGraph replays restore captured_meta without
+            # re-calling init_forward_metadata_out_graph; every replay must stay fused.
+            for _ in range(3):
+                linear_backend.forward_metadata = captured_meta
+                hybrid.update_mamba_state_after_mtp_verify(
+                    last_steps, None, None, model=None, state_slots=slots
+                )
+            self.assertEqual(mock_commit.call_count, 3)
+            self.assertEqual(mock_move.call_count, 0)
+            self.assertTrue(captured_meta.fused_verify_active)
+
+            # Switching to a non-fused ForwardMetadata must use move_intermediate_cache.
+            linear_backend.forward_metadata = fallback_meta
+            hybrid.update_mamba_state_after_mtp_verify(
+                last_steps, None, None, model=None, state_slots=slots
+            )
+            self.assertEqual(mock_commit.call_count, 3)
+            self.assertEqual(mock_move.call_count, 1)
+
+    def test_ascend_backend_verify_mask_and_build_chain_tree(self):
+        from sglang.kernels.ops.speculative.eagle import build_chain_tree
+        from sglang.kernels.ops.speculative.spec_tree import TreeMaskMode
+        from sglang.srt.hardware_backend.npu.attention.ascend_backend import (
+            AscendAttnBackend,
+        )
+
+        # Target backend creates QLEN_ONLY verify_mask with is_read=False.
+        target_backend = object.__new__(AscendAttnBackend)
+        target_backend.max_kv_len = 4096
+        target_backend.page_size = 128
+        target_backend.speculative_num_draft_tokens = 4
+        target_backend.dense_mla_dcp_target = False
+        target_backend.dsa_dcp_target = False
+        target_backend.is_hybrid_swa = False
+        target_backend.use_sliding_window_kv_pool = False
+        target_backend.is_draft_worker = False
+        target_backend.device = torch.device("npu:0")
+        target_backend._verify_mask = None
+        target_backend.init_cuda_graph_state(max_bs=8, max_num_tokens=32)
+
+        vm = target_backend.verify_mask
+        self.assertIsNotNone(vm)
+        self.assertEqual(vm.mode, TreeMaskMode.QLEN_ONLY)
+        self.assertFalse(vm.is_read)
+        self.assertTrue(vm.fits(8))
+        self.assertFalse(vm.fits(9))
+        self.assertEqual(vm.buffer.numel(), 8 * 4 * 4)
+
+        # Draft backend must return verify_mask=None.
+        draft_backend = object.__new__(AscendAttnBackend)
+        draft_backend.max_kv_len = 4096
+        draft_backend.page_size = 128
+        draft_backend.speculative_num_draft_tokens = 4
+        draft_backend.dense_mla_dcp_target = False
+        draft_backend.dsa_dcp_target = False
+        draft_backend.is_hybrid_swa = False
+        draft_backend.use_sliding_window_kv_pool = False
+        draft_backend.is_draft_worker = True
+        draft_backend.device = torch.device("npu:0")
+        draft_backend._verify_mask = None
+        draft_backend.init_cuda_graph_state(max_bs=8, max_num_tokens=32)
+        self.assertIsNone(draft_backend.verify_mask)
+
+        # Verify build_chain_tree executes cleanly on NPU with verify_mask.buffer.
+        bs, depth = 3, 3
+        width = depth + 1
+        bonus = torch.tensor([10, 20, 30], dtype=torch.int64, device="npu")
+        draft_toks = torch.tensor(
+            [[11, 12, 13], [21, 22, 23], [31, 32, 33]], dtype=torch.int64, device="npu"
+        )
+        seq_lens = torch.tensor([5, 10, 15], dtype=torch.int32, device="npu")
+        req_pool_indices = torch.tensor([0, 1, 2], dtype=torch.int32, device="npu")
+        req_to_token = torch.arange(3 * 64, dtype=torch.int32, device="npu").view(3, 64)
+
+        (
+            tree_mask,
+            positions,
+            retrieve_index,
+            retrieve_next_token,
+            retrieve_next_sibling,
+            tokens,
+            out_cache_loc,
+            _mrope,
+        ) = build_chain_tree(
+            bonus,
+            draft_toks,
+            seq_lens,
+            vm.buffer,
+            req_pool_indices=req_pool_indices,
+            req_to_token=req_to_token,
+        )
+        self.assertEqual(tree_mask.data_ptr(), vm.buffer.data_ptr())
+        expected_tril = torch.tril(
+            torch.ones((width, width), dtype=torch.bool, device="npu")
+        )
+        self.assertTrue(
+            torch.equal(
+                tree_mask[: bs * width * width].view(bs, width, width),
+                expected_tril.unsqueeze(0).expand(bs, width, width),
+            )
+        )
+        expected_tokens = torch.cat([bonus.unsqueeze(1), draft_toks], dim=1).reshape(-1)
+        self.assertTrue(torch.equal(tokens, expected_tokens))
+        expected_pos = (
+            seq_lens.to(torch.int64).unsqueeze(1)
+            + torch.arange(width, dtype=torch.int64, device="npu").unsqueeze(0)
+        ).reshape(-1)
+        self.assertTrue(torch.equal(positions, expected_pos))
+        expected_cache = req_to_token[
+            req_pool_indices.long().unsqueeze(1), expected_pos.view(bs, width)
+        ].reshape(-1).to(torch.int64)
+        self.assertTrue(torch.equal(out_cache_loc, expected_cache))
+        self.assertTrue(
+            torch.equal(
+                retrieve_index,
+                torch.arange(bs * width, dtype=torch.int64, device="npu").view(bs, width),
+            )
+        )
+        self.assertTrue(
+            torch.equal(
+                retrieve_next_token,
+                torch.tensor([1, 2, 3, -1], dtype=torch.int64, device="npu")
+                .unsqueeze(0)
+                .expand(bs, width),
+            )
+        )
+        self.assertTrue(torch.equal(retrieve_next_sibling, torch.full((bs, width), -1, dtype=torch.int64, device="npu")))
 
 
 if __name__ == "__main__":

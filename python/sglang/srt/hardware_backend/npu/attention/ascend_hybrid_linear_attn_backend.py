@@ -371,7 +371,11 @@ class AscendHybridLinearAttnBackend(HybridLinearAttnBackend):
 
         draft_token_num = intermediate_state_cache.shape[2]
         if (
-            getattr(self.linear_attn_backend, "_fused_verify_active", False)
+            getattr(
+                getattr(self.linear_attn_backend, "forward_metadata", None),
+                "fused_verify_active",
+                False,
+            )
             and _sgl_fused_gdn_commit is not None
         ):
             ws = self.linear_attn_backend._fused_verify_ws
@@ -394,7 +398,9 @@ class AscendHybridLinearAttnBackend(HybridLinearAttnBackend):
                 track_slots=track_slots_i64,
                 track_steps=track_steps_i64,
             )
-            self.linear_attn_backend._fused_verify_active = False
+            # Keep fused_verify_active on forward_metadata intact so MetadataGlueGraph
+            # replays (which restore forward_metadata without re-running
+            # init_forward_metadata_out_graph) continue using fused_gdn_commit.
 
             if mamba_track_indices is not None:
                 _copy_tracked_conv_states(
