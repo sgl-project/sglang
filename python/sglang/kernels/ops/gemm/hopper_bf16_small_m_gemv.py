@@ -3,15 +3,22 @@
 
 import contextlib
 import logging
+import re
 import threading
 from concurrent.futures import ThreadPoolExecutor
 
 import tilelang
 import tilelang.language as T
 import torch
-from tilelang.cuda.intrinsics.macro.wgmma_macro_generator import (
-    TensorCoreIntrinEmitter as _E,
-)
+
+try:  # a TileLang internal: _build_scope widens its WGMMAs, prepare() checks the result
+    from tilelang.cuda.intrinsics.macro.wgmma_macro_generator import (
+        TensorCoreIntrinEmitter as _E,
+    )
+except ImportError:
+    _E = None
+
+logger = logging.getLogger(__name__)
 
 _PTX = r"""
 #include <tl_templates/cuda/intrin.h>
@@ -355,14 +362,39 @@ def _config(m, n, k, tab=_GWC):
 
 
 _K = {}
+# Whether the kernels are built and usable; None until prepare() runs.
+_READY = [None]
+# (M, N, K) of every WGMMA in the generated CUDA source
+_WGMMA_SHAPE = re.compile(r"wgmma_\w+<[^,]+,[^,]+,[^,]+,\s*(\d+),\s*(\d+),\s*(\d+)")
 
 
-def prepare(device: torch.device) -> None:
+def _wide_wgmma(tb: int, kernel) -> bool:
+    """Whether every WGMMA the kernel issues is the one m64n{tb}k16 per step the
+    tables were tuned for (what _build_scope makes TileLang emit)."""
+    try:
+        source = kernel.get_kernel_source()
+    except Exception:
+        return False
+    return set(_WGMMA_SHAPE.findall(source)) == {("64", str(tb), "16")}
+
+
+def prepare(device: torch.device) -> bool:
     """Compile every table configuration for this process (once), at load time:
     the set is fixed by the tables, so no forward or CUDA graph capture compiles.
-    Each rank first builds its share into TileLang's disk cache, then loads all."""
-    if _K:
-        return
+    Each rank first builds its share into TileLang's disk cache, then loads all.
+    Returns whether the path is usable. It is not (warned once, and callers keep
+    their stock path) when the TileLang internal _build_scope patches is missing,
+    or a built kernel does not issue the wide WGMMA the tables were tuned for."""
+    if _READY[0] is not None:
+        return _READY[0]
+    _READY[0] = False
+    if _E is None or not hasattr(_E, "_initialize_wgmma_prefix"):
+        logger.warning(
+            "SM90 small-M GEMV off: this TileLang (%s) has no "
+            "TensorCoreIntrinEmitter._initialize_wgmma_prefix; using the stock GEMMs",
+            tilelang.__version__,
+        )
+        return False
     cfgs = sorted({_config(m, n, k) for n, k in _GWC for m in range(1, 257)} - {None})
     cfgs += sorted(
         {
@@ -379,11 +411,26 @@ def prepare(device: torch.device) -> None:
         ) as ex,
     ):
         list(ex.map(_build, cfgs[device.index :: torch.cuda.device_count()]))
-        _K.update(ex.map(_build, cfgs))
+        built = dict(ex.map(_build, cfgs))
+    narrow = [cfg for cfg, k in built.items() if not _wide_wgmma(cfg[0], k)]
+    if narrow:
+        logger.warning(
+            "SM90 small-M GEMV off: TileLang %s emitted other WGMMA shapes than the "
+            "tuned m64n<TB>k16 (first: config %s); using the stock GEMMs",
+            tilelang.__version__,
+            narrow[0],
+        )
+        return False
+    _K.update(built)
+    _READY[0] = True
+    return True
 
 
 def use(m, n, k, tab=_GWC):
-    return _config(m, n, k, tab) is not None
+    ready = _READY[0]
+    if ready is None:  # callers outside the serving load path, e.g. kernel tests
+        ready = prepare(torch.device("cuda", torch.cuda.current_device()))
+    return ready and _config(m, n, k, tab) is not None
 
 
 def gemv(x, w, out=None, tab=_GWR):
@@ -392,8 +439,8 @@ def gemv(x, w, out=None, tab=_GWR):
         return torch.mm(x, w.t(), out=out)
     if out is None:
         out = x.new_empty((x.shape[0], w.shape[0]))
-    if not _K:  # callers outside the serving load path, e.g. kernel tests
-        prepare(x.device)
+    if not prepare(x.device):
+        raise RuntimeError("SM90 small-M GEMV is off; callers check use() first")
     f = out.dtype == torch.float32
     _K[
         _config(x.shape[0], *w.shape[::-1], tab) + (True,)

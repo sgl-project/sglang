@@ -49,6 +49,13 @@ def _err(y, ref):  # bf16: outputs not correctly rounded; fp32: squared error
     return (y.double() - ref).square().sum().item()
 
 
+def test_build_issues_the_tuned_wide_wgmma():
+    """Every table kernel issues one m64n<TB>k16 WGMMA per step (the tuned shape);
+    otherwise prepare() turns the path off."""
+    assert g.prepare(torch.device("cuda", torch.cuda.current_device()))
+    assert g._K and all(g._wide_wgmma(cfg[0], k) for cfg, k in g._K.items())
+
+
 def test_use_admits_only_table_shapes():
     for tab in (g._GWC, g._GWR, g._GWS):
         for (n, k), rows in tab.items():
