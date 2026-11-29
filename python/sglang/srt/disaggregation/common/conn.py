@@ -644,8 +644,7 @@ class CommonKVManager(BaseKVManager):
         every CP rank holds the same state. When all CP ranks transfer their KV
         shards, only rank 0 needs to send that state. Cache layer split is the
         exception because each CP rank owns different state layers. Page-sharded
-        DSA indexer state likewise needs every owner; Mooncake filters its page
-        lists before transfer instead of suppressing whole ranks.
+        DSA indexer state likewise needs every owner to send its own pages.
         """
         return (
             self.attn_cp_size > 1
@@ -654,6 +653,21 @@ class CommonKVManager(BaseKVManager):
             and not get_parallel().enable_cp_tp_group_sharing
             and getattr(self, "kv_shard_size", 1) <= 1
         )
+
+    def _prepare_sharded_dsa_indices(self, src_indices, dst_indices):
+        """Pair target/draft indexer pages before narrowing to this owner."""
+        if len(src_indices) != len(dst_indices):
+            raise RuntimeError(
+                "Sharded DSA state page count mismatch: "
+                f"prefill={len(src_indices)}, dst={len(dst_indices)}"
+            )
+        local_indices, positions = filter_kv_indices_for_shard_rank(
+            kv_indices=np.asarray(src_indices, dtype=np.int32),
+            index_slice=slice(0, len(src_indices)),
+            shard_rank=self.kv_shard_rank,
+            shard_size=self.kv_shard_size,
+        )
+        return local_indices, np.asarray(dst_indices, dtype=np.int32)[positions]
 
     # The three helpers below hold under ``kv_shard_state_peer_only`` only;
     # callers check that flag first, so unsharded transfers read nothing new.
@@ -793,18 +807,28 @@ class CommonKVManager(BaseKVManager):
     def check_status_pp_release(self, bootstrap_room: int) -> KVPoll:
         """PP0 only. Like check_status_pp_consensus, but a room concludes only
         once every stage has concluded and no stage holds Success for staging,
-        so no stage frees pages its own transfer still uses."""
+        so no stage frees pages its own transfer still uses. A failure after stage
+        0 committed the room waits too, since decode may recompute into it."""
         statuses = self.request_status.collect(bootstrap_room)
         if any(status is None for status in statuses):
             return KVPoll.Bootstrapping
         pending = [s for s in statuses if s not in (KVPoll.Success, KVPoll.Failed)]
         if pending:
             return min(pending)
-        if min(statuses) == KVPoll.Success and any(
-            self.request_status.collect(_pp_held_key(bootstrap_room))
-        ):
+        # prefill_complete sends each stage one last chunk, so a stage's held key
+        # clears when its worker ends the room's cleanup, or was never set.
+        if (
+            min(statuses) == KVPoll.Success or self._room_awaits_release(bootstrap_room)
+        ) and any(self.request_status.collect(_pp_held_key(bootstrap_room))):
             return KVPoll.Transferring
         return min(statuses)
+
+    def _room_awaits_release(self, bootstrap_room: int) -> bool:
+        # Decode recomputes into a room only after every stage's Success, and
+        # this stage commits its own before telling decode.
+        return self.deferred_bootstrap is not None and (
+            self.deferred_bootstrap.awaits_release(bootstrap_room)
+        )
 
     def staging_holds_success(self, bootstrap_room: int) -> bool:
         # With deferred allocation, also wait for worker cleanup (the zero
@@ -977,7 +1001,7 @@ class CommonKVManager(BaseKVManager):
             return True
         # Retain cancellation even if it beats source creation. Let the backend
         # process ABORT normally as well, including ACK/draining after allocation.
-        self.deferred_bootstrap.fail(room)
+        self.deferred_bootstrap.cancel(room)
         if room in self.request_status and self.request_status[room] != KVPoll.Success:
             self.update_status(room, KVPoll.Failed)
         return False
@@ -1158,10 +1182,18 @@ class CommonKVManager(BaseKVManager):
         if targets is None:
             targets = self._room_notify_targets(bootstrap_room)
         self.update_status(bootstrap_room, status)
-        if status == KVPoll.Success and self.deferred_bootstrap is not None:
-            # Success permits decode to reuse the room after true retraction.
-            # Publish it from sender.clear(), after worker and scheduler cleanup.
-            return status
+        # Commit before decode hears it, so a retraction recompute of this room
+        # waits for the sender's release (see PrefillBootstrapQueue.add); a
+        # failure that won the race owns decode's notification instead.
+        if (
+            status == KVPoll.Success
+            and self.deferred_bootstrap is not None
+            and not self.deferred_bootstrap.conclude(bootstrap_room)
+        ):
+            # cancel() marks only the room table; fail the request too, before
+            # this worker's cleanup lets the scheduler latch Success.
+            self.update_status(bootstrap_room, KVPoll.Failed)
+            return KVPoll.Failed
         self.send_kv_status_message(
             targets=targets,
             bootstrap_room=bootstrap_room,
@@ -1201,7 +1233,8 @@ class CommonKVManager(BaseKVManager):
             logger.debug("Dropping late status for cleared room %s", bootstrap_room)
             return
         if status == KVPoll.WaitingForInput and self.defer_decode_allocation:
-            # The policy currently requires one authoritative prefill rank.
+            # Any prefill rank's readiness admits the room: each PP stage sends
+            # its readiness before its own Success on the same socket.
             # Do not mix this notification into the transfer-success counter.
             self.update_status(bootstrap_room, KVPoll.WaitingForInput)
             return
@@ -2576,9 +2609,21 @@ class CommonKVSender(BaseKVSender):
     ):
         self._transfer_num_kv_indices += len(kv_indices)
         if state_indices:
-            for component_indices in state_indices:
-                if component_indices is not None:
-                    self._transfer_num_state_indices += len(component_indices)
+            for i, indices in enumerate(state_indices):
+                if indices is None:
+                    continue
+                if (
+                    self.kv_mgr.kv_shard_size > 1
+                    and self.kv_mgr.kv_args.state_types[i] == StateType.DSA
+                ):
+                    # Both workers receive logical indexer pages but only send
+                    # pages owned by this rank.
+                    self._transfer_num_state_indices += np.count_nonzero(
+                        np.asarray(indices) % self.kv_mgr.kv_shard_size
+                        == self.kv_mgr.kv_shard_rank
+                    )
+                else:
+                    self._transfer_num_state_indices += len(indices)
 
     def _prepare_send_indices(
         self,
@@ -2671,10 +2716,24 @@ class CommonKVSender(BaseKVSender):
         return self._poll_with_status(self.kv_mgr.check_status_pp_consensus)
 
     def poll_pp_release(self) -> KVPoll:
+        if (
+            self.conclude_state == KVPoll.Failed
+            and self._owns_bootstrap_room
+            and self.kv_mgr._room_awaits_release(self.bootstrap_room)
+            and self.kv_mgr.check_status_pp_release(self.bootstrap_room)
+            not in (KVPoll.Success, KVPoll.Failed)
+        ):
+            # Stage 0's own abort after its commit cached Failed; the release
+            # still waits for every stage as an uncached one does. Each stage
+            # replicates its held key ahead of its Success, so a stale view
+            # reads as pending or held.
+            return KVPoll.Transferring
         return self._poll_with_status(self.kv_mgr.check_status_pp_release)
 
     def _poll_with_status(self, check_status) -> KVPoll:
         if self.conclude_state is not None:
+            if self._concluded_room_in_worker_cleanup():
+                return KVPoll.Transferring
             return self.conclude_state
 
         if self.bootstrap_room in self.kv_mgr.request_status:
@@ -2702,6 +2761,18 @@ class CommonKVSender(BaseKVSender):
                 )
             self.trace_ctx.trace_req_finish()
         return status
+
+    def _concluded_room_in_worker_cleanup(self) -> bool:
+        """An abort after the worker's Success caches Failed, yet releasing the
+        room must still wait for the worker's room-keyed cleanup, as the Success
+        path does; a recompute reusing the room would otherwise lose its state."""
+        deferred = self.kv_mgr.deferred_bootstrap
+        return (
+            deferred is not None
+            and self._owns_bootstrap_room
+            and self.bootstrap_room in self.kv_mgr._staging_outstanding
+            and deferred.awaits_release(self.bootstrap_room)
+        )
 
     def _check_bootstrap_timeout(self) -> Optional[KVPoll]:
         start = (
@@ -2768,14 +2839,8 @@ class CommonKVSender(BaseKVSender):
             for key in list(staging_ctx.prefetch_requested):
                 if key[0] == self.bootstrap_room:
                     staging_ctx.prefetch_requested.discard(key)
-        if notification is not None:
-            endpoint, failed = notification
-            self.kv_mgr.send_kv_status_message(
-                targets=[endpoint],
-                bootstrap_room=self.bootstrap_room,
-                status=KVPoll.Failed if failed else KVPoll.Success,
-                failure_reason="Prefill bootstrap failed" if failed else None,
-            )
+        # Only a failure: the transfer worker already sent Success.
+        self.kv_mgr._notify_bootstrap(self.bootstrap_room, notification)
 
     def failure_exception(self):
         self.conclude_state = KVPoll.Failed
@@ -2799,7 +2864,8 @@ class CommonKVSender(BaseKVSender):
             return
         # A landed transfer stays Success. A nonzero count means a chunk can still
         # fail; with deferred allocation the entry itself means the worker is still
-        # cleaning up, poll() reports Transferring and decode has not been told.
+        # cleaning up and poll() reports Transferring, so the request fails here
+        # while decode keeps the Success the worker sent.
         outstanding = self.kv_mgr._staging_outstanding
         if (
             self.kv_mgr.request_status.get(self.bootstrap_room) == KVPoll.Success
@@ -2890,9 +2956,9 @@ class CommonKVReceiver(BaseKVReceiver):
                 "Set --disaggregation-decode-allocation-policy identically on both roles."
             )
         elif policy == "prefill_complete" and (
-            info.attn_tp_size != 1 or info.attn_cp_size != 1 or info.pp_size != 1
+            info.attn_tp_size != 1 or info.attn_cp_size != 1
         ):
-            reason = "prefill_complete requires peer attention TP1/CP1/PP1"
+            reason = "prefill_complete requires peer attention TP1/CP1"
         if reason is not None:
             self.kv_mgr.record_failure(self.bootstrap_room, reason)
             self.kv_mgr.update_status(self.bootstrap_room, KVPoll.Failed)
