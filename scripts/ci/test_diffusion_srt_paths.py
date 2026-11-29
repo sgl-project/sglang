@@ -40,7 +40,9 @@ def _model_files() -> set[str]:
     return files
 
 
-def _expand_braces(pattern: str) -> list[str]:
+def _expand_braces(pattern: str | list[str]) -> list[str]:
+    if isinstance(pattern, list):
+        return [glob for item in pattern for glob in _expand_braces(item)]
     match = re.search(r"\{([^{}]*)\}", pattern)
     if match is None:
         return [pattern]
