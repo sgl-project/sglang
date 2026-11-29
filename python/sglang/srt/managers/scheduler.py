@@ -119,7 +119,10 @@ from sglang.srt.disaggregation.utils import (
     prepare_abort,
 )
 from sglang.srt.distributed import bootstrap
-from sglang.srt.distributed.communication_op import control_request_all_gather_object
+from sglang.srt.distributed.communication_op import (
+    control_request_all_gather_object,
+    world_all_gather_object,
+)
 from sglang.srt.distributed.parallel_state import (
     abort_distributed_environment,
     close_custom_all_reduce,
@@ -6482,7 +6485,13 @@ class Scheduler(
                 success=False, message="Hierarchical cache is not enabled."
             )
 
-        if not self.is_fully_idle():
+        # Agree across all ranks before anyone enters attach: a rank that
+        # refuses alone would leave its peers hanging inside the controller's
+        # _create_sync_groups() world collective. This must be a world-wide
+        # gather, not control_request_all_gather_object: the latter only spans
+        # the TP/CP group (a no-op when tp_size == 1), so it cannot agree
+        # across PP stages, while the attach collectives are world-wide.
+        if not all(world_all_gather_object(self.is_fully_idle())):
             return AttachHiCacheStorageReqOutput(
                 success=False,
                 message=(

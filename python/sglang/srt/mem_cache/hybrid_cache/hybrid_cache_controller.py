@@ -538,9 +538,38 @@ class HybridCacheController(BaseHiCacheController):
                 storage_backend,
             )
 
-        for entry in host_pools or []:
-            self.storage_backend.register_mem_host_pool_v2(entry.host_pool, entry.name)
-        self.storage_backend.on_host_pools_registered()
+        # The host-pool registration burst runs after super().attach_storage_backend()
+        # returns, so it is outside the base class's pre-sync-group agreement:
+        # a backend that fails registration on one rank only (e.g. a remote
+        # cache manager rejecting this rank in on_host_pools_registered())
+        # would leave the other ranks attached. Agree across all ranks and
+        # detach uniformly instead.
+        local_exc: Optional[BaseException] = None
+        try:
+            for entry in host_pools or []:
+                self.storage_backend.register_mem_host_pool_v2(
+                    entry.host_pool, entry.name
+                )
+            self.storage_backend.on_host_pools_registered()
+        except Exception as e:
+            local_exc = e
+        from sglang.srt.distributed.communication_op import world_all_gather_object
+
+        errors = world_all_gather_object(
+            None if local_exc is None else f"{type(local_exc).__name__}: {local_exc}"
+        )
+        failures = [error for error in dict.fromkeys(errors) if error is not None]
+        if failures:
+            try:
+                self.detach_storage_backend()
+            except Exception:
+                pass
+            if local_exc is not None:
+                raise local_exc
+            raise RuntimeError(
+                "Cannot attach HiCache storage backend: peer rank(s) failed "
+                f"host pool registration: {'; '.join(failures)}"
+            )
 
     def detach_storage_backend(self):
         super().detach_storage_backend()
