@@ -197,7 +197,7 @@ class TestFusedStaticAcceptTail(CustomTestCase):
                     fused = self._static_accept(
                         fused=True, tp_sync=_NoSiteTpSync(), **kw
                     )
-                    self.assertTrue(fused._serves_accept_tail(BS))
+                    self.assertTrue(fused._fused_accept_tail)
                     separate = self._static_accept(
                         fused=False, tp_sync=_NoSiteTpSync(), **kw
                     )
@@ -210,7 +210,7 @@ class TestFusedStaticAcceptTail(CustomTestCase):
         # Rank 0's results are broadcast between the ops; one kernel would skip it.
         sync = _AllSitesTpSync()
         epilogue = self._static_accept(fused=True, simulated=None, tp_sync=sync)
-        self.assertFalse(epilogue._serves_accept_tail(BS))
+        self.assertFalse(epilogue._fused_accept_tail)
         self.assertEqual(
             [site for site, _ in sync.calls], [SpecTpSyncSite.DSPARK_ACCEPT_GRAPH] * 3
         )
@@ -227,7 +227,7 @@ class TestFusedStaticAcceptTail(CustomTestCase):
             fused_accept_tail=True,
         )
         self.assertTrue(epilogue.simulate_fold)
-        self.assertFalse(epilogue._serves_accept_tail(BS))
+        self.assertFalse(epilogue._fused_accept_tail)
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "needs CUDA")
