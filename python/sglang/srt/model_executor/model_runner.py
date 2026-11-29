@@ -225,7 +225,7 @@ from sglang.srt.speculative.adaptive_spec_params import (
 )
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.speculative.spec_utils import resolve_num_tokens_per_req
-from sglang.srt.state_capturer import routed_experts_retract
+from sglang.srt.state_capturer import routed_experts_replay
 from sglang.srt.state_capturer.base import TopkCaptureOutput
 from sglang.srt.state_capturer.indexer_topk import (
     create_indexer_capturer,
@@ -238,9 +238,9 @@ from sglang.srt.state_capturer.routed_experts import (
     get_global_experts_capturer,
     set_global_experts_capturer,
 )
-from sglang.srt.state_capturer.routed_experts_forcing import (
-    RoutedExpertsForcing,
-    forcing_forward,
+from sglang.srt.state_capturer.routed_experts_replay_forward import (
+    RoutedExpertsReplay,
+    routed_experts_replay_context,
 )
 from sglang.srt.true_on_policy import is_tp_invariant_target
 from sglang.srt.utils import (
@@ -1040,7 +1040,7 @@ class ModelRunner:
 
         if not self.is_draft_worker:
             self.init_routed_experts_capturer()
-        self.maybe_init_routed_experts_forcing()
+        self.maybe_init_routed_experts_replay()
         self.init_indexer_capturer()
 
         self.graph_shared_output = None
@@ -1262,11 +1262,11 @@ class ModelRunner:
             )
         )
 
-    def maybe_init_routed_experts_forcing(self):
-        """Check the model's gates can be forced when retracts force kept routes."""
-        if self.is_draft_worker or not routed_experts_retract.enabled():
+    def maybe_init_routed_experts_replay(self):
+        """Check the model's gates can replay routed experts on retraction."""
+        if self.is_draft_worker or not routed_experts_replay.enabled():
             return
-        get_resources().routed_experts_forcing = RoutedExpertsForcing.create(
+        get_resources().routed_experts_replay = RoutedExpertsReplay.create(
             model=self.model, capturer=get_global_experts_capturer()
         )
 
@@ -2020,15 +2020,17 @@ class ModelRunner:
                 ForwardContext(attn_backend=self.attn_backend),
                 forward_batch=forward_batch,
             )
-        forcing_ctx = (
+        replay_context = (
             contextlib.nullcontext()
-            if forward_batch.forced_routes is None
-            else forcing_forward(forward_batch.forced_routes, device=self.device)
+            if forward_batch.routed_experts_replay_batch is None
+            else routed_experts_replay_context(
+                forward_batch.routed_experts_replay_batch, device=self.device
+            )
         )
         with (
             get_model().override(shared_experts=self.model.shared_experts_config),
             ctx_mgr,
-            forcing_ctx,
+            replay_context,
         ):
             mode_check = (
                 forward_batch.forward_mode.is_cpu_graph
@@ -2093,8 +2095,8 @@ class ModelRunner:
                 and self.prefill_cuda_graph_runner is not None
                 and self.prefill_cuda_graph_runner.can_run_graph(forward_batch)
                 and forward_batch.token_indices_to_pool is None
-                # A prefill graph replays the gates' own top-k: forced extends run eagerly.
-                and forward_batch.forced_routes is None
+                # A prefill CUDA graph bakes in the gates' own top-k: replaying extends run eagerly.
+                and forward_batch.routed_experts_replay_batch is None
                 and _prefill_cuda_graph_allows_context_parallel(
                     self.prefill_cuda_graph_runner, forward_batch
                 )

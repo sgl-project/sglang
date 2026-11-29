@@ -95,7 +95,7 @@ class RoutedExpertsCapturer(BaseTopkCapturer):
             device_topk_size=topk_size + num_fused_shared_experts,
             # Other ranks compute the same ids (or join the gather below) and
             # send nothing, so they keep no rows; unless a retracted request's
-            # re-prefill is forced, which every rank does from its own rows.
+            # re-prefill replays them, which every rank does from its own rows.
             allocate_caches=is_scheduler_io_rank(),
         )
 

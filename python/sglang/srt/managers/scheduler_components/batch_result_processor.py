@@ -50,7 +50,7 @@ from sglang.srt.sampling.sampling_params import (
     get_request_reasoning_end_token_ids,
 )
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
-from sglang.srt.state_capturer import routed_experts_retract
+from sglang.srt.state_capturer import routed_experts_replay
 from sglang.srt.state_capturer.indexer_topk import get_global_indexer_capturer
 from sglang.srt.state_capturer.routed_experts import get_global_experts_capturer
 
@@ -163,7 +163,7 @@ class SchedulerBatchResultProcessor:
             req_to_token_pool=self.req_to_token_pool,
             start_len=start_len,
         )
-        req.routed_experts = routed_experts_retract.overlay_kept_rows(
+        req.routed_experts = routed_experts_replay.overlay_replay_rows(
             req=req, rows=req.routed_experts, start_len=start_len
         )
 
@@ -278,8 +278,8 @@ class SchedulerBatchResultProcessor:
             )
             auxiliary_output = result.auxiliary_host_output
             if result.routed_experts_output is not None:
-                if batch.forced_routes is not None:
-                    routed_experts_retract.check_forced_extend(
+                if batch.routed_experts_replay_batch is not None:
+                    routed_experts_replay.check_replayed_extend(
                         reqs=batch.reqs,
                         prefix_lens=batch.prefix_lens,
                         extend_lens=batch.extend_lens,

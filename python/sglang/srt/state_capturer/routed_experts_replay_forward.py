@@ -1,9 +1,9 @@
-"""Force recomputed positions to the experts they first ran with.
+"""Replay recomputed positions' routed experts in the MoE gates.
 
 A retracted request re-prefills the tokens it had already generated. With the
-rows kept by routed_experts_retract.py, the gates of that re-prefill take the
-kept experts instead of their own top-k, so the KV rebuilt for those tokens is
-the KV their successors were sampled against.
+rows saved by routed_experts_replay.py, the gates of that re-prefill take the
+replayed experts instead of their own top-k, so the KV rebuilt for those tokens
+is the KV their successors were sampled against.
 """
 
 from __future__ import annotations
@@ -22,8 +22,8 @@ if TYPE_CHECKING:
     from sglang.srt.state_capturer.routed_experts import RoutedExpertsCapturer
 
 
-class ForcingBatch(msgspec.Struct, frozen=True, kw_only=True, eq=False):
-    """An extend forward's forced rows: mask[t] forces token row t.
+class ReplayBatch(msgspec.Struct, frozen=True, kw_only=True, eq=False):
+    """An extend forward's replay rows: mask[t] replays token row t.
 
     routes is [tokens, layers, top_k] logical expert ids indexed by layer id,
     zero where the mask is off.
@@ -32,43 +32,43 @@ class ForcingBatch(msgspec.Struct, frozen=True, kw_only=True, eq=False):
     mask: torch.Tensor
     routes: torch.Tensor
 
-    def padded_to(self, num_tokens: int) -> ForcingBatch:
-        """The batch with unforced rows appended (a mixed batch's decode rows)."""
+    def padded_to(self, num_tokens: int) -> ReplayBatch:
+        """The batch with non-replayed rows appended (a mixed batch's decode rows)."""
         extra = num_tokens - self.mask.shape[0]
         if extra < 0:
             raise ValueError(f"cannot pad {self.mask.shape[0]} rows to {num_tokens}")
         if extra == 0:
             return self
         pad = self.routes.new_zeros((extra, *self.routes.shape[1:]))
-        return ForcingBatch(
+        return ReplayBatch(
             mask=torch.cat([self.mask, self.mask.new_zeros(extra)]),
             routes=torch.cat([self.routes, pad]),
         )
 
-    def to_device(self, device) -> ForcingBatch:
-        return ForcingBatch(
+    def to_device(self, device) -> ReplayBatch:
+        return ReplayBatch(
             mask=self.mask.to(device, non_blocking=True),
             routes=self.routes.to(device, non_blocking=True),
         )
 
 
-def build_forcing_batch(
+def build_replay_batch(
     *,
-    kept_rows: Sequence[Optional[torch.Tensor]],
+    replay_rows: Sequence[Optional[torch.Tensor]],
     prefix_lens: Sequence[int],
     extend_lens: Sequence[int],
     pin_memory: bool = False,
-) -> Optional[ForcingBatch]:
-    """The forced rows of an extend forward, or None if it recomputes no kept row.
+) -> Optional[ReplayBatch]:
+    """The replay rows of an extend forward, or None if it recomputes none.
 
     Request i computes positions from prefix_lens[i] at forward rows from
-    sum(extend_lens[:i]); each one below its kept rows' end is forced.
+    sum(extend_lens[:i]); each one below its replay rows' end is replayed.
     """
     num_tokens = sum(extend_lens)
     mask = routes = None
     offset = 0
     for rows, prefix_len, extend_len in zip(
-        kept_rows, prefix_lens, extend_lens, strict=True
+        replay_rows, prefix_lens, extend_lens, strict=True
     ):
         stop = min(prefix_len + extend_len, 0 if rows is None else rows.shape[0])
         if stop > prefix_len:
@@ -83,19 +83,19 @@ def build_forcing_batch(
             mask[offset : offset + n] = True
             routes[offset : offset + n] = rows[prefix_len:stop]
         offset += extend_len
-    return None if mask is None else ForcingBatch(mask=mask, routes=routes)
+    return None if mask is None else ReplayBatch(mask=mask, routes=routes)
 
 
-class RoutedExpertsForcing(msgspec.Struct, frozen=True, kw_only=True):
-    """The layers whose gates every forced forward must reach."""
+class RoutedExpertsReplay(msgspec.Struct, frozen=True, kw_only=True):
+    """The layers whose gates every replaying forward must reach."""
 
     gate_layer_ids: frozenset[int]
 
     @staticmethod
     def create(
         *, model: torch.nn.Module, capturer: RoutedExpertsCapturer
-    ) -> RoutedExpertsForcing:
-        """Raises ValueError if the loaded model's gates cannot be forced."""
+    ) -> RoutedExpertsReplay:
+        """Raises ValueError if the loaded model's gates cannot replay."""
         # Imported here so that importing this module does not load the MoE layers.
         from sglang.srt.layers.moe.topk import TopK
 
@@ -114,30 +114,30 @@ class RoutedExpertsForcing(msgspec.Struct, frozen=True, kw_only=True):
                 "--enable-replay-routed-experts-on-retraction does not support "
                 + "; ".join(problems)
             )
-        return RoutedExpertsForcing(gate_layer_ids=frozenset(g.layer_id for g in gates))
+        return RoutedExpertsReplay(gate_layer_ids=frozenset(g.layer_id for g in gates))
 
 
 @contextlib.contextmanager
-def forcing_forward(batch: ForcingBatch, *, device) -> Iterator[None]:
-    """Expose one extend forward's forced rows to every MoE gate it runs."""
-    forced = _ForcedForward(
+def routed_experts_replay_context(batch: ReplayBatch, *, device) -> Iterator[None]:
+    """Expose one extend forward's replay rows to every MoE gate it runs."""
+    replaying = _ReplayForward(
         batch=batch.to_device(device),
-        gate_layer_ids=get_resources().routed_experts_forcing.gate_layer_ids,
+        gate_layer_ids=get_resources().routed_experts_replay.gate_layer_ids,
     )
-    with get_forward().scoped(routed_experts_forced=forced):
+    with get_forward().scoped(routed_experts_replaying=replaying):
         yield
-    forced.check_every_layer_forced()
+    replaying.check_every_layer_replayed()
 
 
-class _ForcedForward:
-    """One extend forward's forced rows on the device, and the gates that took them."""
+class _ReplayForward:
+    """One extend forward's replay rows on the device, and the gates that took them."""
 
-    def __init__(self, *, batch: ForcingBatch, gate_layer_ids: frozenset[int]):
+    def __init__(self, *, batch: ReplayBatch, gate_layer_ids: frozenset[int]):
         self._batch = batch
         self._gate_layer_ids = gate_layer_ids
-        self._forced_layers: set[int] = set()
+        self._replayed_layers: set[int] = set()
 
-    def force_routing(
+    def replay_routing(
         self,
         *,
         topk_ids: torch.Tensor,
@@ -151,15 +151,15 @@ class _ForcedForward:
             return topk_ids, topk_weights
         if layer_id not in self._gate_layer_ids or packed:
             raise RuntimeError(
-                f"routed-experts forcing cannot force the gate of layer {layer_id}: "
+                f"routed-experts replay cannot reach the gate of layer {layer_id}: "
                 "it is not a captured TopK layer, or it packs its top-k"
             )
-        self._forced_layers.add(layer_id)
-        return apply_forced_routing(
+        self._replayed_layers.add(layer_id)
+        return apply_replay_routing(
             topk_ids=topk_ids,
             topk_weights=topk_weights,
             router_logits=router_logits,
-            forced_ids=self._batch.routes[:, layer_id],
+            replay_ids=self._batch.routes[:, layer_id],
             mask=self._batch.mask,
             scoring_func=topk_config.scoring_func,
             renormalize=topk_config.renormalize,
@@ -167,12 +167,12 @@ class _ForcedForward:
             apply_routed_scaling_factor_on_output=topk_config.apply_routed_scaling_factor_on_output,
         )
 
-    def check_every_layer_forced(self) -> None:
-        # A gate that routes outside select_experts would recompute kept rows freely.
-        missing = self._gate_layer_ids - self._forced_layers
+    def check_every_layer_replayed(self) -> None:
+        # A gate that routes outside select_experts would recompute replay rows freely.
+        missing = self._gate_layer_ids - self._replayed_layers
         if missing:
             raise RuntimeError(
-                "routed-experts forcing never reached the gates of MoE layers "
+                "routed-experts replay never reached the gates of MoE layers "
                 f"{sorted(missing)}"
             )
 
@@ -211,7 +211,7 @@ def gate_mirror_problem(
     apply_routed_scaling_factor_on_output: bool,
     num_shared_topk_slots: int,
 ) -> Optional[str]:
-    """Why _forced_routing_weights cannot reproduce this gate's weights, or None."""
+    """Why _replay_routing_weights cannot reproduce this gate's weights, or None."""
     if has_custom_routing:
         return "custom routing functions"
     if scoring_func == "softmax":
@@ -232,16 +232,16 @@ def gate_mirror_problem(
     return None
 
 
-def _forced_routing_weights(
+def _replay_routing_weights(
     router_logits: torch.Tensor,
-    forced_ids: torch.Tensor,
+    replay_ids: torch.Tensor,
     *,
     scoring_func: str,
     renormalize: bool,
     routed_scaling_factor: Optional[float],
     apply_routed_scaling_factor_on_output: bool,
 ) -> torch.Tensor:
-    """The gate's fp32 weights for forced_ids.
+    """The gate's fp32 weights for replay_ids.
 
     A correction bias affects only which experts are selected, not their weights.
     """
@@ -253,8 +253,8 @@ def _forced_routing_weights(
     elif scoring_func == "sqrtsoftplus":
         scores = F.softplus(logits).sqrt()
     else:
-        raise ValueError(f"forcing does not mirror scoring_func={scoring_func!r}")
-    weights = scores.gather(1, forced_ids.long())
+        raise ValueError(f"replay does not mirror scoring_func={scoring_func!r}")
+    weights = scores.gather(1, replay_ids.long())
     if renormalize:
         total = weights.sum(dim=-1, keepdim=True)
         weights = weights / torch.where(total > 0, total, torch.ones_like(total))
@@ -263,40 +263,40 @@ def _forced_routing_weights(
     return weights
 
 
-def apply_forced_routing(
+def apply_replay_routing(
     *,
     topk_ids: torch.Tensor,
     topk_weights: torch.Tensor,
     router_logits: torch.Tensor,
-    forced_ids: torch.Tensor,
+    replay_ids: torch.Tensor,
     mask: torch.Tensor,
     scoring_func: str,
     renormalize: bool,
     routed_scaling_factor: Optional[float],
     apply_routed_scaling_factor_on_output: bool,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Route masked rows to forced_ids.
+    """Route masked rows to replay_ids.
 
-    A row whose forced set equals the gate's keeps the gate's ids and weights;
+    A row whose replayed set equals the gate's keeps the gate's ids and weights;
     shared top-k columns are untouched.
     """
     if topk_ids.shape[0] != mask.shape[0]:
-        raise ValueError(f"{topk_ids.shape[0]} rows but {mask.shape[0]} forcing rows")
-    num_routed = forced_ids.shape[1]
+        raise ValueError(f"{topk_ids.shape[0]} rows but {mask.shape[0]} replay rows")
+    num_routed = replay_ids.shape[1]
     routed_ids, routed_weights = topk_ids[:, :num_routed], topk_weights[:, :num_routed]
-    forced = forced_ids.to(routed_ids.dtype)
-    same_set = (forced.sort(dim=-1).values == routed_ids.sort(dim=-1).values).all(-1)
+    replay = replay_ids.to(routed_ids.dtype)
+    same_set = (replay.sort(dim=-1).values == routed_ids.sort(dim=-1).values).all(-1)
     replace = (mask & ~same_set)[:, None]
     # Unmasked rows carry zeros, a valid id, so the gather below stays in range.
-    weights = _forced_routing_weights(
+    weights = _replay_routing_weights(
         router_logits,
-        forced,
+        replay,
         scoring_func=scoring_func,
         renormalize=renormalize,
         routed_scaling_factor=routed_scaling_factor,
         apply_routed_scaling_factor_on_output=apply_routed_scaling_factor_on_output,
     ).to(routed_weights.dtype)
-    ids = torch.where(replace, forced, routed_ids)
+    ids = torch.where(replace, replay, routed_ids)
     weights = torch.where(replace, weights, routed_weights)
     return (
         torch.cat([ids, topk_ids[:, num_routed:]], dim=1),
