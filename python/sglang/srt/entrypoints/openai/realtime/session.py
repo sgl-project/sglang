@@ -14,6 +14,7 @@ import json
 import logging
 import math
 from dataclasses import dataclass, field
+from functools import lru_cache
 from typing import Any, Dict, List, Optional
 
 import numpy as np
@@ -83,17 +84,23 @@ logger = logging.getLogger(__name__)
 _SAMPLE_WIDTH = 2
 
 
+@lru_cache(maxsize=len(SUPPORTED_INPUT_SAMPLE_RATES))
+def _get_resampler(src_rate: int, target_rate: int):
+    import torch
+    import torchaudio
+
+    # Match the float32 filter used by functional.resample for these PCM frames.
+    return torchaudio.transforms.Resample(src_rate, target_rate, dtype=torch.float32)
+
+
 def _resample_to_target_rate(pcm: bytes, src_rate: int, target_rate: int) -> bytes:
     if src_rate == target_rate or not pcm:
         return pcm
     import torch
-    import torchaudio
 
     samples = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
     audio = torch.from_numpy(samples).unsqueeze(0)
-    audio = torchaudio.functional.resample(
-        audio, orig_freq=src_rate, new_freq=target_rate
-    )
+    audio = _get_resampler(src_rate, target_rate)(audio)
     samples = audio.squeeze(0).numpy()
     # Clip to int16 range via 2^15 - 1 so a clipped 1.0 stays representable.
     return (np.clip(samples, -1.0, 1.0) * 32767.0).astype(np.int16).tobytes()
