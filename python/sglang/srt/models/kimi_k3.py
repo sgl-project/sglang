@@ -6,6 +6,7 @@
 #   - MLA output gate (mla_use_output_gate)
 #   - Full-rank KDA gate (use_full_rank_gate)
 
+import contextlib
 import logging
 import re
 from array import array
@@ -794,17 +795,22 @@ class KimiK3MoE(KimiK3MoEHipMixin, nn.Module):
                     f"Shared-expert intermediate size ({shared_intermediate_size}) "
                     f"must be divisible by shared-expert TP size ({shared_tp})."
                 )
-            self.shared_experts = KimiK3MLP(
-                hidden_size=config.hidden_size,
-                intermediate_size=shared_intermediate_size,
-                hidden_act=config.hidden_act,
-                quant_config=quant_config,
-                prefix=f"{prefix}.shared_experts",
-                activation_situ_beta=config.activation_situ_beta,
-                activation_situ_linear_beta=config.activation_situ_linear_beta,
-                parallel_group=shared_experts_parallel_group,
-            )
-            if kda_dwdp is not None and kda_dwdp.shared is not None:
+            dwdp_shared = kda_dwdp is not None and kda_dwdp.shared is not None
+            # DWDP rebinds both weights to its gather slots: build them without
+            # device storage, so the replicated weights are never allocated (a
+            # transient 264 MB per layer would leave the allocator fragmented).
+            with torch.device("meta") if dwdp_shared else contextlib.nullcontext():
+                self.shared_experts = KimiK3MLP(
+                    hidden_size=config.hidden_size,
+                    intermediate_size=shared_intermediate_size,
+                    hidden_act=config.hidden_act,
+                    quant_config=quant_config,
+                    prefix=f"{prefix}.shared_experts",
+                    activation_situ_beta=config.activation_situ_beta,
+                    activation_situ_linear_beta=config.activation_situ_linear_beta,
+                    parallel_group=shared_experts_parallel_group,
+                )
+            if dwdp_shared:
                 kda_dwdp.shared.bind_pair(
                     layer_idx,
                     owner=self.shared_experts,
