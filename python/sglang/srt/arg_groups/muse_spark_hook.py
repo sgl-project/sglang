@@ -28,7 +28,7 @@ MUSE_SPARK_ENV_DEFAULTS = (
 )
 
 # Hopper (SM90) serving path, applied with SGLANG_MUSE_SPARK_HOPPER_KERNELS on;
-# see docs/docs/advanced_features/muse_spark_hopper.mdx.
+# see "H200 configuration" in docs/cookbook/autoregressive/Meta/MuseSparkOpen.mdx.
 MUSE_SPARK_SM90_ENV_DEFAULTS = ((envs.SGLANG_OPT_CUDA_GRAPH_FILL_FAST_PATH, True),)
 
 # The Hopper serving path's resolved switches; they have no CLI, so the kill switch
