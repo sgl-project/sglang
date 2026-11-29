@@ -48,6 +48,11 @@ from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTe
 from sglang.srt.model_executor.runner import get_is_capture_mode
 from sglang.srt.models.deepseek_v2 import DeepseekV2MLP as Ernie4_5_VLMoeMLP
 from sglang.srt.runtime_context import get_parallel
+from sglang.srt.state_capturer.routed_experts import get_global_experts_capturer
+from sglang.srt.models.ernie45_moe_vl_capture import (
+    scatter_mixed_routed_experts,
+    suppress_routed_experts_capture,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -322,25 +327,43 @@ class Ernie4_5_VLMoeMoE(nn.Module):
                 -1, self.hidden_size
             )
 
-            text_router_logits, _ = self.text_experts_gate(
-                text_hidden_states.to(dtype=torch.float32)
-            )
-            text_topk_output = self.text_experts_topk(
-                text_hidden_states, text_router_logits
-            )
+            # Both routers run on compacted token subsets. Their normal TopK
+            # capture would write those rows from index 0, overwriting other
+            # tokens' routes. Disable it here and capture the scattered result
+            # once, in full batch order.
+            with suppress_routed_experts_capture(
+                self.text_experts_topk, self.vision_experts_topk
+            ):
+                text_router_logits, _ = self.text_experts_gate(
+                    text_hidden_states.to(dtype=torch.float32)
+                )
+                text_topk_output = self.text_experts_topk(
+                    text_hidden_states, text_router_logits
+                )
+                vision_router_logits, _ = self.vision_experts_gate(
+                    vision_hidden_states.to(dtype=torch.float32)
+                )
+                vision_topk_output = self.vision_experts_topk(
+                    vision_hidden_states, vision_router_logits
+                )
+
             final_hidden_states[text_token_mask] = self.text_experts(
                 hidden_states=text_hidden_states, topk_output=text_topk_output
             ).flatten()
-
-            vision_router_logits, _ = self.vision_experts_gate(
-                vision_hidden_states.to(dtype=torch.float32)
-            )
-            vision_topk_output = self.vision_experts_topk(
-                vision_hidden_states, vision_router_logits
-            )
             final_hidden_states[visual_token_mask] = self.vision_experts(
                 hidden_states=vision_hidden_states, topk_output=vision_topk_output
             ).flatten()
+
+            if (capturer := get_global_experts_capturer()) is not None:
+                visual_rows = visual_token_mask[:, 0]
+                capturer.capture(
+                    layer_id=self.layer_id,
+                    topk_indices=scatter_mixed_routed_experts(
+                        text_topk_output.topk_ids,
+                        vision_topk_output.topk_ids,
+                        visual_rows,
+                    ),
+                )
 
         else:
             # text modal input processing directly
