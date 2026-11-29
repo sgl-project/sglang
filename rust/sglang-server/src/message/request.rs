@@ -61,6 +61,7 @@ const JSON_TO_HEAP_FACTOR: usize = 8;
 /// on the way in.
 #[derive(Clone, Debug, Default)]
 pub struct GenerationPolicy {
+    pub(super) activation_monitor_score_owner: Option<String>,
     lora_ids: BTreeMap<String, String>,
     enable_strict_thinking: bool,
 }
@@ -68,6 +69,7 @@ pub struct GenerationPolicy {
 impl From<&ServerArgs> for GenerationPolicy {
     fn from(args: &ServerArgs) -> Self {
         Self {
+            activation_monitor_score_owner: args.activation_monitor_score_owner.clone(),
             lora_ids: args.lora_ids.clone(),
             enable_strict_thinking: args.enable_strict_thinking,
         }
@@ -332,7 +334,9 @@ pub fn into_requests(
         }
     };
     let rids: Vec<Rid> = match rid {
-        None => (0..n).map(|_| Rid::default()).collect(),
+        None => (0..n)
+            .map(|_| Rid::from(policy.new_generation_id("")))
+            .collect(),
         Some(OneOrMany::One(r)) if !is_batch => vec![client_rid(&r)],
         Some(OneOrMany::One(r)) => {
             check_broadcast_budget(r.len(), n, "rid")?;
@@ -1300,6 +1304,7 @@ mod tests {
         let policy = GenerationPolicy {
             lora_ids,
             enable_strict_thinking: true,
+            ..Default::default()
         };
         let (requests, _) = requests_with_policy(
             r#"{"text":"hi","lora_path":"adapter","max_thinking_tokens":23}"#,

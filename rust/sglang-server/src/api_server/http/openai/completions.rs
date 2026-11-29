@@ -184,7 +184,7 @@ async fn completions(
     ) {
         return openai_error(StatusCode::BAD_REQUEST, error, false);
     }
-    let response_id = format!("cmpl-{}", uuid::Uuid::new_v4().simple());
+    let response_id = state.generation_policy.new_generation_id("cmpl-");
     let created = unix_seconds_u32();
     let mut submitted = Vec::with_capacity(choice_count);
 
@@ -202,7 +202,7 @@ async fn completions(
         };
         for sample_index in 0..choices_per_prompt {
             let index = prompt_index * choices_per_prompt + sample_index;
-            let rid = Rid::from_client(&format!("{response_id}-{index}"));
+            let rid = Rid::for_openai_choice(&response_id, index, choice_count);
             if echo
                 && sample_index == 0
                 && let Some(token_ids) = &input_ids

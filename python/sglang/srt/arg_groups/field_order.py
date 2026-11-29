@@ -604,5 +604,6 @@ POSITIONAL_FIELD_ORDER = (
     "activation_monitor_sidecar_probes",
     "activation_monitor_sidecar_queue_bytes",
     "activation_monitor_sidecar_input_scores",
+    "activation_monitor_score_owner",
 )
 # fmt: on
