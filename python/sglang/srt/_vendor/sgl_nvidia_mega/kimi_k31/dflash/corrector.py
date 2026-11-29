@@ -15,6 +15,9 @@ rollout replaced inside the draft graph:
 * the whole block's rollout in one CuTe launch (one 8-CTA cluster per request) instead
   of ~30 launches per slot.
 
+Where the head's one-launch selection serves (``CorrectorPoolHead.run_pool``), the corrector's two
+input projections fork beside its lm_head GEMM rather than after it.
+
 Inside the draft graph the rollout's inputs that do not depend on the draft layers (the
 block anchors, the corrector's context window and its validity, each slot's Exp(1)
 noise) are staged on a forked stream from the graph's head (``capture_head_hook``), so
@@ -204,6 +207,15 @@ class MegakernelCorrectorDraftSampler:
         self._context = torch.empty(
             (max_bs, window, *kv.shape[1:]), dtype=kv.dtype, device=device
         )
+        # R13: the 16-CTA rollout's context layout (ClusterRollout.restage_context), staged
+        # on the forked stream for the batches it serves
+        self._context16 = None
+        max_bs16 = int(getattr(self._rollout, "max_bs16", 0))
+        if max_bs16:
+            layers, two_w = kv.shape[1:]
+            self._context16 = torch.empty(
+                (max_bs16, layers, 2, two_w // 128, window, 64), dtype=kv.dtype, device=device
+            )
         self._valid = torch.empty((max_bs, window), dtype=torch.uint8, device=device)
         self._hidden_query = torch.empty(
             (max_bs, self.slots, width), dtype=corrector.input_hidden.weight.dtype,
@@ -255,13 +267,20 @@ class MegakernelCorrectorDraftSampler:
             forward_batch.req_pool_indices,
             forward_batch.positions.view(bs, block)[:, 0],
         )
-        self._context[:bs].copy_(context_kv)
+        if self._serves16(bs):
+            self._rollout.restage_context(context_kv, out=self._context16[:bs])
+        else:
+            self._context[:bs].copy_(context_kv)
         self._valid[:bs].copy_(context_mask)
         if self.sampling_enabled:
             # The draws SGLang's rollout makes, one [bs, pool] Exp(1) tensor per slot.
             noise = self._noise[: slots * bs * pool].view(slots, bs, pool)
             for slot in range(slots):
                 noise[slot].exponential_()
+
+    def _serves16(self, bs: int) -> bool:
+        """Whether the 16-CTA rollout serves ``bs`` (its context is staged restaged)."""
+        return self._context16 is not None and self._rollout.serves16(bs)
 
     def _project(self, hidden, bs: int) -> None:
         """The corrector's two input projections of the layers' hidden states."""
@@ -300,12 +319,25 @@ class MegakernelCorrectorDraftSampler:
         staged, self._staged_bs = self._staged_bs == bs, None
         if not staged:
             self._stage(forward_batch, bs)
-        head, local = self._head, None
-        if head is not None and main is not None and HEAD_MODE in ("splitk", "fork"):
+        head, local, pooled = self._head, None, None
+        block_hidden = out.hidden_states
+        if (
+            head is not None
+            and main is not None
+            and HEAD_MODE == "splitk"
+            and block_hidden.is_contiguous()
+            and head.serves_pool(int(block_hidden.shape[0]))
+        ):
+            # The pool's selection is one launch after the lm_head GEMM, so the projections
+            # run beside the GEMM instead (after it they would be the round's tail).
+            self._proj_stream.wait_stream(main)
+            with torch.cuda.stream(self._proj_stream):
+                self._project(hidden, bs)
+            pooled = head.run_pool(block_hidden)
+        elif head is not None and main is not None and HEAD_MODE in ("splitk", "fork"):
             # The weight-bound lm_head GEMM first, alone on the GPU; the projections
             # then run beside the pool's selections and its all-gather (latency-bound,
             # 8-CTA clusters).
-            block_hidden = out.hidden_states
             if (
                 HEAD_MODE == "splitk"
                 and block_hidden.is_contiguous()
@@ -316,15 +348,17 @@ class MegakernelCorrectorDraftSampler:
                 local = F.linear(hidden.reshape(bs * slots, -1), head.weight).view(
                     bs, slots, -1
                 )
-        if main is not None:
+        if pooled is None and main is not None:
             # The projections beside the candidate-pool head (after its GEMM when
             # ``local`` is computed).
             self._proj_stream.wait_stream(main)
             with torch.cuda.stream(self._proj_stream):
                 self._project(hidden, bs)
-        else:
+        elif pooled is None:
             self._project(hidden, bs)
-        if local is not None:
+        if pooled is not None:
+            unary_scores, candidate_ids = pooled
+        elif local is not None:
             unary_scores, candidate_ids = head.select(local)
         elif head is not None:
             unary_scores, candidate_ids = head(hidden)
@@ -345,6 +379,7 @@ class MegakernelCorrectorDraftSampler:
         noise = None
         if self.sampling_enabled:
             noise = self._noise[: slots * bs * pool].view(slots, bs, pool)
+        extra = {"context16": self._context16[:bs]} if self._serves16(bs) else {}
         self._rollout.run(
             anchors=self._anchors[:bs],
             hidden_query=self._hidden_query[:bs],
@@ -358,6 +393,7 @@ class MegakernelCorrectorDraftSampler:
             greedy=stock.greedy_mask[:bs].view(torch.uint8),
             out=stock.out[: bs * slots],
             q_out=stock.q_out[:bs],
+            **extra,
         )
         if self.sampling_enabled:
             stock.candidate_out[:bs].copy_(candidate_ids[:, None, :].expand(-1, slots, -1))

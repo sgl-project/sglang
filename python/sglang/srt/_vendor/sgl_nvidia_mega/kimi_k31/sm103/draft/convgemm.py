@@ -8,9 +8,11 @@ projections are byte-identical) and differs in three places:
 - The projection weight rows are permuted (``conv_row_order``): δ column 4g + 2·side + tap
   holds group g's coefficient, so a 64-row M tile owns 16 whole groups (256 channels).
 - After the owner rank stores its δ tile, its epilogue warps apply side 0 to the tile's
-  channels for the block's rows: x'[t] = (base0 + δ00) x[t] + (base1 + δ01) x[t - 1]
-  (row t - 1 of the same 8-row block), and store x' (``x_out``). The ConvPrepare kernel
-  and its dependent phase disappear.
+  channels for the batch's rows: x'[t] = (base0 + δ00) x[t] + (base1 + δ01) x[t - 1]
+  (row t - 1 of the same ``block``-row request block), and store x' (``x_out``). The
+  ConvPrepare kernel and its dependent phase disappear. The N tile holds whole blocks
+  (one 8-row block on the TP16 chain; the whole batch rounded up to 8 rows on the TP8
+  layer chain, whose rows past the batch the epilogue skips).
 - The PDL trigger moves from the weight warp to after the activation warp's wait.
   ConvPrepare used to be the chain's residual fence (it triggered only after its wait,
   and the next hop's consumer prefetches the residual before its own wait); triggering
@@ -34,7 +36,9 @@ from cutlass.cute.runtime import make_fake_tensor
 from ..k3.common.host import architecture
 from ..k3.common.host import stream as current_stream
 from ..k3.common.primitives import (
+    add_rn,
     at,
+    fma,
     load_f32x4,
     load_vector,
     load_words,
@@ -66,15 +70,14 @@ def conv_row_order(device=None):
 
 
 class ConvSplitKGemm(SplitKGemm):
-    def __init__(self, *, tactic: SplitKTactic, early_trigger: bool = False):
+    def __init__(self, *, tactic: SplitKTactic, early_trigger: bool = False, block: int = BLOCK, form: int = 0):
         """``early_trigger``: SplitKGemm's weight-warp trigger, which drops the residual
-        fence. Negative control of the race test only."""
+        fence. Negative control of the race test only. ``block``: rows per request (the
+        conv's previous row stays in its block)."""
         super().__init__(tactic=tactic)
-        self.early_trigger = early_trigger
-        if tactic.mma_n != BLOCK or tactic.mma_m % 4:
-            raise ValueError(
-                "the folded conv wants N tile = one 8-row block, M % 4 == 0"
-            )
+        self.early_trigger, self.block, self.form = early_trigger, block, form
+        if tactic.mma_n % 8 or tactic.mma_m % 4:
+            raise ValueError("the folded conv wants an N tile of whole 8-row groups, M % 4 == 0")
 
     @cute.experimental.jit
     def __call__(
@@ -244,7 +247,12 @@ class ConvSplitKGemm(SplitKGemm):
         named_barrier(CONV_BARRIER, 128)  # the δ tile stores are visible
         groups = cutlass.const_expr(self.cta_m // 4)
         chunks = cutlass.const_expr(groups * 2)  # 8-channel halves of a group
-        for e in cutlass.range(epi_tid, chunks * self.cta_n, 128, unroll=1):
+        # The tile's rows inside the batch (the TP8 chain's N tile rounds the batch up to 8).
+        live = cutlass.Int32(self.cta_n)
+        tail = cutlass.Int32(mB.layout.shape[0]) - n_idx * self.cta_n
+        if tail < live:
+            live = tail
+        for e in cutlass.range(epi_tid, chunks * live, 128, unroll=1):
             chunk, r = e % chunks, e // chunks
             g = bidx * groups + chunk // 2
             ch = g * GROUP + (chunk % 2) * 8
@@ -263,7 +271,7 @@ class ConvSplitKGemm(SplitKGemm):
             # Row 0 of a block has no previous row: weight 0 on a re-read of itself
             # (scalars only; no register tensors or branch-local writes).
             prev_row, keep = row - 1, Float32(1.0)
-            if r % BLOCK == 0:
+            if row % self.block == 0:
                 prev_row, keep = row, Float32(0.0)
             current = load_vector(at(mB, row, ch, l_idx))
             previous = load_vector(at(mB, prev_row, ch, l_idx))
@@ -273,8 +281,24 @@ class ConvSplitKGemm(SplitKGemm):
                 p = unpack_bf16(previous[j])
                 for h in cutlass.range_constexpr(2):
                     i = 2 * j + h
-                    tap1 = (base1[i] + c1) * keep
-                    out.append((base0[i] + c0) * x[h] + tap1 * p[h])
+                    if cutlass.const_expr(self.form == 0):
+                        tap1 = (base1[i] + c1) * keep
+                        out.append((base0[i] + c0) * x[h] + tap1 * p[h])
+                    else:
+                        # ConvPrepare's expression: (b0 + c0) x, then + (b1 + c1) prev on a row
+                        # that has one; ``form`` picks the instruction sequence (1: FMA on the
+                        # second product, 2: on the first, 3: none).
+                        ax = (base0[i] + c0) * x[h]
+                        b1 = base1[i] + c1
+                        value = ax
+                        if keep != Float32(0.0):
+                            if cutlass.const_expr(self.form == 1):
+                                value = fma(b1, p[h], ax)
+                            elif cutlass.const_expr(self.form == 2):
+                                value = fma(base0[i] + c0, x[h], b1 * p[h])
+                            else:
+                                value = add_rn(ax, b1 * p[h])
+                        out.append(value)
             packed = tuple(
                 pack_pair(out[2 * j], out[2 * j + 1], policy=None) for j in range(4)
             )
@@ -282,13 +306,15 @@ class ConvSplitKGemm(SplitKGemm):
 
 
 @cache
-def compile_conv_projection(tactic, arch, early_trigger=False):
+def compile_conv_projection(tactic, arch, early_trigger=False, block=BLOCK, form=0):
     def fake(leading, dtype=cutlass.BFloat16):
         shape = tuple(cute.sym_int() for _ in range(3))
         stride = (1, cute.sym_int(64), 0) if leading == 0 else (cute.sym_int(64), 1, 0)
         return make_fake_tensor(dtype, shape, stride, assumed_align=16)
 
-    kernel = ConvSplitKGemm(tactic=SplitKTactic(*tactic), early_trigger=early_trigger)
+    kernel = ConvSplitKGemm(
+        tactic=SplitKTactic(*tactic), early_trigger=early_trigger, block=block, form=form
+    )
     y = fake(0)
     args = (fake(1), fake(1), y, y, cutlass.Int64(0), fake(1, cutlass.Float32), fake(1))
     return cute.experimental.compile(
@@ -334,4 +360,35 @@ class PreparedConvProjection:
         )
         args += (matrix_view(base), matrix_view(x_out))
         self.code(*args, current_stream(self.device))
+        return x_out
+
+
+class PreparedConvProjections:
+    """``PreparedConvProjection`` for several batch widths (the TP8 layer chain): ``weight``
+    holds the projection's rows already in ``conv_row_order`` (the caller shares it with the
+    widths it does not fold); ``tactics`` maps rows to (M tile, N tile, split K, stages), the
+    N tile the batch rounded up to 8 rows; ``block`` the rows per request. The epilogue uses
+    ConvPrepare's expression (``form`` 1), so x' is ConvPrepare's bit for bit. ``run(x,
+    delta, base, x_out)`` as PreparedConvProjection's."""
+
+    def __init__(self, weight, tactics, block, form=1):
+        self.weight = weight
+        self.device = self.weight.device
+        self.weight_view = matrix_view(self.weight)
+        self.tactics = {rows: tuple(t) for rows, t in tactics.items()}
+        self.maps, self.codes = {}, {}
+        with torch.accelerator.device_index(self.device.index):
+            arch = architecture(self.device)
+            for rows, tactic in self.tactics.items():
+                if tactic[0] not in self.maps:
+                    self.maps[tactic[0]] = weight_map(self.weight, tactic[0])
+                self.codes[rows] = compile_conv_projection(tactic, arch, False, block, form)
+
+    def run(self, x, delta, base, x_out):
+        rows = int(x.shape[0])
+        y = matrix_view(delta, output=True)
+        args = (self.weight_view, matrix_view(x), y, y)
+        args += (cutlass.Int64(self.maps[self.tactics[rows][0]].data_ptr()),)
+        args += (matrix_view(base), matrix_view(x_out))
+        self.codes[rows](*args, current_stream(self.device))
         return x_out

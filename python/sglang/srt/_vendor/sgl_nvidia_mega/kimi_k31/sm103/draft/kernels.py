@@ -108,10 +108,11 @@ class ConvPrepare:
     """x' = conv_side0(x, δ) of [M, 7168] BF16 rows (M = ``block`` x requests). One 128-thread
     CTA per (1024 channels, row); thread owns 8 channels (one conv group). ``base`` is the FP32
     [2 * TAPS, 7168] table (side-major); weights load before the PDL wait. ``block``: the
-    DFlash block's rows per request (the speculative draft tokens, 5 at K4, 8 at K7)."""
+    DFlash block's rows per request (the speculative draft tokens, 5 at K4, 8 at K7).
+    ``permuted``: δ in the folded conv projection's column order (convgemm.conv_row_order)."""
 
-    def __init__(self, block=BLOCK):
-        self.block = block
+    def __init__(self, block=BLOCK, permuted=False):
+        self.block, self.permuted = block, permuted
 
     @cute.jit
     def __call__(self, *args):
@@ -133,7 +134,9 @@ class ConvPrepare:
             loaded = load8(at(x, row - 1, h))
             for i in cutlass.range_constexpr(8):
                 prev[i] = loaded[i]
-        mixed = conv8(current, prev, coefficients, delta, row, 0, h // GROUP, live_prev)
+        mixed = conv8(
+            current, prev, coefficients, delta, row, 0, h // GROUP, live_prev, self.permuted
+        )
         store_words(at(out, row, h), pack8(mixed))
 
 
@@ -359,8 +362,9 @@ class DraftProducerTiled(DraftProducer):
     the one-pass producer's. Arguments as ``DraftProducer``: x, weight, box, mc, slot, δ,
     base. Triggers its dependents (the all-reduce consumer) right after its PDL wait."""
 
-    def __init__(self, k, *, silu, conv=True, block=BLOCK, staged_blocks=0):
-        super().__init__(k, silu=silu, conv=conv, permuted=False, block=block)
+    def __init__(self, k, *, silu, conv=True, block=BLOCK, staged_blocks=0, permuted=False):
+        """``permuted``: δ in the folded conv projection's column order (convgemm)."""
+        super().__init__(k, silu=silu, conv=conv, permuted=permuted, block=block)
         self.staged = staged_blocks
         self.register_blocks = self.kblocks - staged_blocks
         self.shared_x = False
@@ -471,7 +475,7 @@ class DraftProducerTiled(DraftProducer):
                     1,
                     out_col // GROUP,
                     live_prev,
-                    False,
+                    self.permuted,
                 )
             words = pack8(reduced, "latent")
             offset = cute.crd2idx((slot, first, out_col), mailbox.layout)

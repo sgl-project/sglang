@@ -300,9 +300,10 @@ class VerifySelection:
         rows.view(b, q, pages).copy_(table.unsqueeze(1).expand(b, q, pages))
         return rows
 
-    def run(self, query, gates, cache, table, step, collective_after=None):
+    def run(self, query, gates, cache, table, step, collective_after=None, scored=None):
         """``collective_after``: DCP only, an event the cross-rank selection waits for after the scoring is enqueued
-        (the early query all-gather on main), so every rank issues its DCP collectives in the same order."""
+        (the early query all-gather on main), so every rank issues its DCP collectives in the same order.
+        ``scored``: an event recorded on this stream right after the scoring is enqueued (or None)."""
         import deep_gemm
         from sglang.kernels.ops.attention.dsa.paged_mqa_logits import (
             _restore_row_stride,
@@ -311,6 +312,8 @@ class VerifySelection:
         if self.split is not None and step.split:
             local, merge = self.split
             candidates = local.run(query, gates, cache, table, step)
+            if scored is not None:
+                scored.record(torch.cuda.current_stream(query.device))
             return merge.run(
                 candidates,
                 step.causal_lengths,
@@ -336,6 +339,8 @@ class VerifySelection:
                 clean_logits=False,
             )
             scores = _restore_row_stride(scores)
+        if scored is not None:
+            scored.record(torch.cuda.current_stream(scores.device))
         if step.dcp_size > 1:
             if self.exchange is not None:
                 # No group collective: nothing to order against the query gather. A request's
@@ -419,15 +424,25 @@ class PreparedSparseVerifyMla:
             from ..sm103.dsa.index_front import FusedIndexFront
 
             from ..sm103.dsa.index_front import SMALL_MAX_ROWS, SmallIndexFront
-            from ..verify_binding import FRONT_ON_MAIN, small_front
+            from ..verify_binding import FRONT_ON_MAIN, FRONT_ON_MAIN_SMALL, small_front
 
-            self.front_on_main = FRONT_ON_MAIN
             key, key_col, gate_col = front
             kind = (
                 SmallIndexFront
                 if small_front(rows, SMALL_MAX_ROWS)
                 else FusedIndexFront
             )
+            # SmallIndexFront widths run front on main by default (verify_binding.FRONT_ON_MAIN_SMALL).
+            self.front_on_main = FRONT_ON_MAIN or (
+                FRONT_ON_MAIN_SMALL and kind is SmallIndexFront
+            )
+            from ..verify_binding import QUERY_AFTER_SCORE_SMALL
+
+            # Front-on-main SmallIndexFront widths fork the MLA query after the index score (stream order only).
+            self.query_after_score = bool(
+                QUERY_AFTER_SCORE_SMALL and self.front_on_main and kind is SmallIndexFront
+            )
+            self._scored = torch.cuda.Event()
             self.index_projection = kind(
                 weights,
                 key,
@@ -793,12 +808,24 @@ class PreparedSparseVerifyMla:
         rows = projected.shape[0]
         main = torch.cuda.current_stream(b.device)
         side = self.index_stream
-        side.wait_stream(main)  # the projection
-        iq, gates = self.index_projection.run(projected, self.index_cache, write_slots)
-        with torch.cuda.stream(side):
-            mbox.query(b, rows, q, projected, cache, write_slots, stream(b.device))
-        selected = self.selection.run(iq, gates, self.index_cache, block_table, step)
-        main.wait_stream(side)
+        if self.query_after_score:
+            # The query forks after the index score: the score keeps the SMs the front frees, and the query (slack
+            # until the core) runs beside the top-k push / exchange.
+            iq, gates = self.index_projection.run(projected, self.index_cache, write_slots)
+            selected = self.selection.run(
+                iq, gates, self.index_cache, block_table, step, scored=self._scored
+            )
+            side.wait_event(self._scored)
+            with torch.cuda.stream(side):
+                mbox.query(b, rows, q, projected, cache, write_slots, stream(b.device))
+            main.wait_stream(side)
+        else:
+            side.wait_stream(main)  # the projection
+            iq, gates = self.index_projection.run(projected, self.index_cache, write_slots)
+            with torch.cuda.stream(side):
+                mbox.query(b, rows, q, projected, cache, write_slots, stream(b.device))
+            selected = self.selection.run(iq, gates, self.index_cache, block_table, step)
+            main.wait_stream(side)
         local_rows, counts = selected
         partial, lse = mbox.core(
             self.cp_mla, cache, local_rows, counts, b.stock_scales, rows

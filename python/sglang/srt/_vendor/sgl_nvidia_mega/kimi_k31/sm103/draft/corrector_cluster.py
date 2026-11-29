@@ -1155,12 +1155,17 @@ MAX_BS16 = 7
 # uniform: decode-only A/B vs v12mk-r2 (golden AL, b4a953f1) K7 b1 -0.054, b2 -0.149,
 # b4 -0.054 ms; K4 b1 -0.063, b2 -0.036, b4 +0.059 ms. K5 (5 slots) from the v13mk 2 x 2
 # screening A/B (69befac4, golden AL, 2 lanes): b1 -0.017, b2 -0.060, b3 +0.039, b4 -0.112 ms.
+# K5 and K7 now run it at every batch up to MAX_BS16 (R12 draft coverage): the kernel is
+# the same and proposes R4-F's tokens; in isolation it saves ~75 us (K5) / ~100 us (K7) a
+# round at every batch of one wave (b1-b7), and b3's in-engine +0.039 ms was inside its
+# lanes' spread (-0.039, +0.116). K5 b3 is 27 % of c64 1P5D's decode busy time and b5-b7
+# carry the c96 band.
 # Static and keyed only on the slot count and the graph's batch size: deterministic, the
 # same on every rank, and fixed at capture.
 ROLLOUT16_BATCHES = {
     4: (1, 2),
-    5: (1, 2, 4),
-    7: (1, 2, 3, 4),
+    5: (1, 2, 3, 4, 5, 6, 7),
+    7: (1, 2, 3, 4, 5, 6, 7),
 }
 # A/B switch: "0" R4-F everywhere, "all" the 16-CTA kernel at every batch <= MAX_BS16
 # (b4a953f1's dispatch), or a table "K:b,b-b;K:..." replacing ROLLOUT16_BATCHES.
@@ -1272,6 +1277,23 @@ class ClusterRollout:
         self.batches16 = frozenset() if (self.why16 or not self.hidden) else rollout16_batches(self.slots)
         self.max_bs16 = max(self.batches16, default=0)
         self.code16 = None
+        # R13: the 16-CTA kernel's context layout (restage_context): the flat source index of
+        # each element of [L, key / value, H, WIN, HD], keys chunk-swizzled; and its cos / sin
+        # tables with the same chunk swizzle ([WIN, 32] FP32: 8 chunks of 4 a row)
+        win, hd = int(corrector.context_window), int(corrector.head_dim)
+        nl, nh = len(blocks), w // hd
+        if not self.why16 and self.hidden:
+            li, kv, hi, wi, ch, e = torch.meshgrid(
+                *(torch.arange(n) for n in (nl, 2, nh, win, hd // 8, 8)), indexing="ij")
+            src_ch = torch.where(kv == 0, ch ^ (wi % 8), ch)
+            self.ctx16_index = (((wi * nl + li) * 2 + kv) * w + hi * hd + src_ch * 8 + e).reshape(-1).to(dev)
+            self.ctx16_shape = (nl, 2, nh, win, hd)
+            rows = torch.arange(win)[:, None]
+            swz = ((torch.arange(8)[None, :] ^ (rows % 8)) * 4)[:, :, None] + torch.arange(4)
+            swz = swz.reshape(win, 32).to(dev)
+            self.cos16 = torch.gather(self.cos, 1, swz).contiguous()
+            self.sin16 = torch.gather(self.sin, 1, swz).contiguous()
+            self.weights16 = self.weights[:-2] + (to_cute(self.cos16, 4), to_cute(self.sin16, 4))
         if self.max_bs16:
             self.code16 = compile_rollout16(*self._shape)
             self.prow = torch.empty((self.max_bs16, self.pool, int(embed_proj[0].weight.shape[0])),
@@ -1287,8 +1309,27 @@ class ClusterRollout:
 
             self.code16 = compile_rollout16(*self._shape, profile=True)
 
+    def serves16(self, bs: int) -> bool:
+        """Whether a batch of ``bs`` requests runs the 16-CTA kernel."""
+        return int(bs) in self.batches16
+
+    def restage_context(self, context, out=None):
+        """The 16-CTA kernel's context layout: [bs, WIN, L, 2 W] (keys | values, head-major)
+        as [bs, L, key / value, H, WIN, HD], so each context CTA's keys and values of a layer
+        are one contiguous 16 KB slab (bulk copies at entry); a key row's 16 B chunk m is
+        stored at chunk m ^ (row % 8) (bank-conflict-free row reads). One gather kernel; into
+        ``out`` when given. Exact (a permutation)."""
+        bs = context.shape[0]
+        flat = context.reshape(bs, -1)
+        if out is None:
+            return flat.index_select(1, self.ctx16_index).view(bs, *self.ctx16_shape)
+        torch.index_select(flat, 1, self.ctx16_index, out=out.view(bs, -1))
+        return out
+
     def run(self, *, anchors, hidden_query, hidden_part, context, valid, base,
-            candidate_ids, noise, temperatures, greedy, out, q_out) -> None:
+            candidate_ids, noise, temperatures, greedy, out, q_out, context16=None) -> None:
+        """``context16``: the context already in ``restage_context``'s layout (the draft graph
+        stages it on its forked stream); else the 16-CTA path restages it in line."""
         bs = anchors.shape[0]
         sampled = self.sampled
         def d(t, align=16):
@@ -1306,7 +1347,9 @@ class ClusterRollout:
             d(q_out if sampled else self.dummy_q),
         )
         if bs in self.batches16:
-            self.code16(*args, *self.weights, self.eps, to_cute(self.times, 8), d(self.prow[:bs]),
+            ctx16 = self.restage_context(context) if context16 is None else context16
+            args16 = args[:3] + (d(ctx16),) + args[4:]
+            self.code16(*args16, *self.weights16, self.eps, to_cute(self.times, 8), d(self.prow[:bs]),
                         stream(self.device))
             return
         self.code(*args, *self.weights, self.eps, to_cute(self.times, 8), stream(self.device))

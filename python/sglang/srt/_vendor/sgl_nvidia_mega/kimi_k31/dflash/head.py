@@ -25,6 +25,10 @@ hidden rows without a gather; the selection reads the slot rows through a stride
 ``logits`` and ``select`` split the call so the runtime can start other work between
 them (the corrector's input projections after the weight-bound GEMM).
 
+``run_pool`` runs the GEMM and then the whole selection in one launch (``pool_head``: the rank
+select, the exchange and the pool select of one 8-CTA cluster per request, PDL after the
+GEMM), bitwise ``select``'s, at the batch sizes the split-K GEMM serves.
+
 Numerics (declared): the pool's set and its base logits are SGLang's (the logits are the
 same BF16 products, gathered rather than all-reduced, and the global top ``K`` of the
 shards' top ``K`` is the global top ``K``), except where candidates tie at the pool's
@@ -39,6 +43,8 @@ noise-to-candidate pairing depend on it.
 
 from __future__ import annotations
 
+import logging
+
 import torch
 import torch.nn.functional as F
 from sglang.srt.distributed.device_communicators.triton_symm_mem_ag import (
@@ -46,8 +52,11 @@ from sglang.srt.distributed.device_communicators.triton_symm_mem_ag import (
     create_state,
 )
 
+from ..sm103.draft import pool_head
 from ..sm103.draft.pool_select import CTAS, THREADS, select_pool, select_rank
 from ..sm103.k3.gemm.projection import PreparedProjection
+
+logger = logging.getLogger(__name__)
 
 # The SGLang names this module reads, by file under the sglang package; test/unit/test_contract.py pins them.
 SGLANG_READS = {
@@ -101,6 +110,18 @@ class CorrectorPoolHead:
         )
         if not multicast.item():
             return None, ["a TP group without NVLink multicast"]
+        if int(tp_group.rank_in_group) == 0:
+            if head.fused is not None:
+                logger.info(
+                    "DFLASH corrector pool head: the selection in one launch (pool_head) after the "
+                    "split-K GEMM at block rows %s; the corrector projections beside the GEMM",
+                    sorted(head.gemm.kernels),
+                )
+            else:
+                logger.info(
+                    "DFLASH corrector pool head: the selection in three launches: %s",
+                    "; ".join(head.fused_why) or "no split-K GEMM rows",
+                )
         return head, []
 
     def __init__(
@@ -136,6 +157,29 @@ class CorrectorPoolHead:
             self.logits_rows = torch.empty(
                 (rows[-1], int(self.weight.shape[0])), dtype=torch.bfloat16, device=dev
             )
+        # The one-launch selection over the split-K GEMM's rows (None: ``select``'s three).
+        self.fused = None
+        self.fused_why = why = pool_head.refusals(
+            world=self.world,
+            slots=self.slots,
+            k=self.local_k,
+            pool=self.pool,
+            shard=int(self.weight.shape[0]),
+            num_org=self.num_org,
+        )
+        if self.gemm is not None and not why:
+            self.fused = pool_head.PoolHead(
+                group=group,
+                rank=rank,
+                world=self.world,
+                slots=self.slots,
+                k=self.local_k,
+                pool=self.pool,
+                max_bs=int(max_bs),
+                num_org=self.num_org,
+                vocab_start=self.vocab_start,
+                device=dev,
+            )
 
     @staticmethod
     def refusals(*, world, vocab_size, pool, num_org, padded, slots) -> list[str]:
@@ -157,6 +201,21 @@ class CorrectorPoolHead:
     def serves(self, rows: int) -> bool:
         """Whether ``logits`` runs the split-K GEMM over ``rows`` block rows."""
         return self.gemm is not None and rows in self.gemm.kernels
+
+    def serves_pool(self, rows: int) -> bool:
+        """Whether ``run_pool`` serves ``rows`` block rows (the GEMM and the one-launch selection)."""
+        return self.fused is not None and self.serves(rows)
+
+    def run_pool(self, block_hidden: torch.Tensor):
+        """``select(logits(block_hidden))`` with the selection in one launch: ``block_hidden``
+        [bs * block, H] BF16 contiguous -> (base [bs, slots, K] BF16, candidate ids [bs, K]
+        int64), the same on every rank; bitwise ``select``'s."""
+        rows = int(block_hidden.shape[0])
+        out = self.logits_rows[:rows]
+        self.gemm.run(block_hidden, out)
+        bs = rows // self.block
+        self.fused.run(out, self.block, self.base, self.cand)
+        return self.base[:bs], self.cand[:bs]
 
     def logits(self, block_hidden: torch.Tensor) -> torch.Tensor:
         """``block_hidden`` [bs * block, H] BF16 (contiguous: every block row, the

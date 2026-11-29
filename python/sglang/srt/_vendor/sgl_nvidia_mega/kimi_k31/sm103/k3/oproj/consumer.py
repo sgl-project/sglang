@@ -9,7 +9,15 @@ With saved blocks (nb > 0) the final RMS norm comes from exchange 1 instead of i
 cluster exchange: exchange 1 also carries |mix|^2 and <mix, prefix>, and |final|^2 =
 a^2 |mix|^2 + 2 a e <mix, prefix> + e^2 |prefix|^2 for final = a mix + e prefix (exact in
 real arithmetic, not bitwise). The fold is per token within the 7-CTA cluster, so it holds
-for any TP."""
+for any TP.
+Re-arm handoff (several groups, one-shot, no x_moe publish): group 0 does not re-arm its
+own rank slots. Once it has read them it arrives at ``HANDOFF_BARRIER``, and group 1, idle
+after handing over its own sums, re-arms them with its own and fences them
+(``common.mailbox``) before it exits; the consumer's outputs are read only after this grid
+completes. A fence costs a fixed L2 round trip, so group 0's path from the last rank's
+arrival to the MoE input carries none. With an x_moe publish the epoch hint exposes the
+output before completion, so group 0 re-arms and fences before its exchange, as two-shot
+and one-group consumers do."""
 
 import cutlass
 import cutlass.cute as cute
@@ -47,6 +55,9 @@ from ..common.primitives import (
 )
 from ..common.twoshot import reduce
 from .producer import OprojProducer, pack8, tree_reduce
+
+# Named barrier of the re-arm handoff: group 0 arrives once it has read its slots, group 1 waits.
+HANDOFF_BARRIER = 3
 
 
 @asm((Float32,) * 2, pure=True)
@@ -306,6 +317,9 @@ class OprojConsumer:
         h = (rank * 128 + tid) * 8
         S: cutlass.Constexpr = (mailbox.shape[0] + self.groups - 1) // self.groups
         everyone: cutlass.Constexpr = 128 * self.groups
+        handoff: cutlass.Constexpr = (
+            self.groups > 1 and not self.twoshot and xmoe is None
+        )
         if group > 0:
             first = group * S
             count = min(S, mailbox.shape[0] - first)
@@ -317,6 +331,11 @@ class OprojConsumer:
             for r in cutlass.range_constexpr(self.slots(mailbox.shape[0])):
                 if r < count:
                     self.rearm_slot(mailbox, first + r, token, h)
+            if cutlass.const_expr(handoff):
+                if group == 1:  # group 0's slots, once group 0 has read them
+                    named_barrier(HANDOFF_BARRIER, 256)
+                    for r in cutlass.range_constexpr(min(S, mailbox.shape[0])):
+                        self.rearm_slot(mailbox, r, token, h)
             rearm_fence()
         else:
             if cutlass.const_expr(self.twoshot):
@@ -334,6 +353,8 @@ class OprojConsumer:
             if cutlass.const_expr(self.has_delta):
                 old = self.fragment(pf, 3, tid)
             attn = self.poll(mailbox, token, h, 0, min(S, mailbox.shape[0]))
+            if cutlass.const_expr(handoff):  # group 1 re-arms the slots just read
+                named_barrier(HANDOFF_BARRIER, 256, arrive=True)
             if cutlass.const_expr(self.groups > 1):
                 named_barrier(2, everyone)
             for other in cutlass.range_constexpr(self.groups - 1):
@@ -366,9 +387,10 @@ class OprojConsumer:
                     push_float(dst, partial[0], bars.iterator + 1, peer)
             words = pack8(prefix_value)
             store_words(at(prefix, token, h), words)
-            for r in cutlass.range_constexpr(min(S, mailbox.shape[0])):
-                self.rearm_slot(mailbox, r, token, h)
-            cute.arch.fence_acq_rel_gpu()  # orders the re-arms (common/mailbox.py)
+            if cutlass.const_expr(not handoff):
+                for r in cutlass.range_constexpr(min(S, mailbox.shape[0])):
+                    self.rearm_slot(mailbox, r, token, h)
+                cute.arch.fence_acq_rel_gpu()  # orders the re-arms (common/mailbox.py)
             self.wait_exchange(bars.iterator + 1)
             if tid < self.npost:
                 sums = [Float32(0)] * 4

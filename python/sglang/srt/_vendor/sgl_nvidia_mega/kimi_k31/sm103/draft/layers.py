@@ -6,11 +6,12 @@ several batch widths (rows = block x requests, B1..8), at the per-rank shards of
 Per layer (``DraftChain``'s schedule, chain.py, without its TP16 B1 restrictions):
 
   x_norm -> attn conv projection (replicated 7168 -> 1792, split-K over the whole batch:
-            one N tile, the weight read once) -> ConvPrepare (side 0, within the block)
+            one N tile, the weight read once) with the conv's side 0 (within the block)
+            folded into its epilogue (convgemm.ConvSplitKGemm; δ columns permuted)
          -> attention: the caller's ``attn`` hook (x -> W_UV output [rows, heads * 128])
          -> o_proj hop: producer (side-1 conv on the rank partial) + all-reduce consumer
             (rank-order sum, residual add, post-attention RMSNorm) -> x_post
-         -> mlp conv projection -> ConvPrepare -> gate_up (split-K, one N tile)
+         -> mlp conv projection (side 0 folded) -> gate_up (split-K, one N tile)
          -> down hop (silu(gate) * up staged by the producer) -> x_norm of the next layer,
             or the final norm after the last
 
@@ -28,6 +29,7 @@ all-reduce (SGLang: after it), and the fused hops round at the target consumer's
 points; everything else is SGLang's arithmetic order (split-K GEMMs, the conv, RMSNorm)."""
 
 import logging
+import os
 import types
 from dataclasses import dataclass
 from functools import cache
@@ -52,6 +54,7 @@ from ..k3.gemm.projection import PreparedProjection
 from ..k3.oproj.consumer import OprojConsumer
 from .attention import DraftAttention
 from .chain import DraftLayerWeights, device_ranges
+from .convgemm import PreparedConvProjections, conv_row_order
 from .kernels import (
     DELTA,
     HIDDEN,
@@ -70,6 +73,17 @@ MAX_ROWS = 64  # the mailbox rows cap; the target's TP8 consumer serves up to 64
 # faster at every width: 5 rows 298 vs 235 us, 8 rows 295 vs 241 us (chain.py's fused
 # TP16 schedule keeps the down weights in registers, which spill at TP8's K 1792).
 FUSED_ROWS = 0
+# The conv's prepare side folded into the conv projections' split-K epilogue (bit for bit
+# ConvPrepare's: the same FP32 expression per channel; δ is the same projection with its
+# columns permuted, which the producers' side-1 conv reads permuted). A/B switch (to be
+# removed before merge): 0 keeps the projection + ConvPrepare pair.
+CONV_FOLD_ENV = "SGLANG_NVIDIA_MEGAKERNEL_DRAFT_CONV_FOLD"
+CONV_FOLD = os.environ.get(CONV_FOLD_ENV, "1") != "0"
+# The widest batch whose conv projections fold the prepare side: the epilogue's rows run on
+# the owner CTA's 4 epilogue warps. GB300 (10 projections, L2 flushed, per round): 5 rows
+# -16.1 us, 6 -10.8, 8 -12.2, 10 -10.2, 12 -9.4; 16 rows -0.6, 24 +3.6, 40 +25.6. Wider batches
+# keep the projection + ConvPrepare, on the same permuted weight (ConvPrepare reads δ permuted).
+FOLD_ROWS = 12
 
 
 def projection_tactic(rows):
@@ -176,7 +190,7 @@ def compile_fused(k, silu, rows, tp, block, deadline_ns, box_rows=MAX_ROWS):
 
 
 @cache
-def compile_producer(k, silu, rows, tp, block, box_rows=MAX_ROWS):
+def compile_producer(k, silu, rows, tp, block, box_rows=MAX_ROWS, permuted=False):
     width = 2 * k if silu else k
     box = fake((tp, box_rows, HIDDEN), (box_rows * HIDDEN, HIDDEN, 1))
     x, w = fake((rows, width), (width, 1)), fake((HIDDEN, k), (k, 1))
@@ -184,7 +198,7 @@ def compile_producer(k, silu, rows, tp, block, box_rows=MAX_ROWS):
     base = fake((2 * TAPS, HIDDEN), (HIDDEN, 1), torch.float32)
     mc, slot = cutlass.Int64(0), cutlass.Int32(0)
     kernel = DraftProducerTiled(
-        k, silu=silu, block=block, staged_blocks=staged_blocks(k)
+        k, silu=silu, block=block, staged_blocks=staged_blocks(k), permuted=permuted
     )
     return cute.compile(kernel, x, w, box, mc, slot, delta, base, make_fake_stream())
 
@@ -203,11 +217,14 @@ def compile_consumer(rows, tp, deadline_ns, box_rows=MAX_ROWS):
 
 
 @cache
-def compile_conv(arch, block):
+def compile_conv(arch, block, permuted=False):
     base = fake((2 * TAPS, HIDDEN), (HIDDEN, 1), torch.float32)
     args = (dynamic_fake(2), dynamic_fake(2), base, dynamic_fake(2))
     return cute.compile(
-        ConvPrepare(block), *args, make_fake_stream(), options=f"--gpu-arch={arch}"
+        ConvPrepare(block, permuted),
+        *args,
+        make_fake_stream(),
+        options=f"--gpu-arch={arch}",
     )
 
 
@@ -239,10 +256,30 @@ class _Layer:
             b.detach().float().reshape(2 * TAPS, HIDDEN).contiguous() for b in bases
         )
         tactics = {rows: projection_tactic(rows) for rows in shapes.widths}
-        self.attn_conv, self.mlp_conv = (
-            PreparedProjection(_bf16(p), tactics).prepare()
-            for p in (w.attn_conv_proj, w.mlp_conv_proj)
-        )
+        self.fold = CONV_FOLD
+        if self.fold:
+            # One copy of each conv projection, rows in conv_row_order (δ permuted): the folded
+            # projection at <= FOLD_ROWS rows, the projection + ConvPrepare above.
+            folded = {r: t for r, t in tactics.items() if r <= FOLD_ROWS}
+            plain = {r: t for r, t in tactics.items() if r > FOLD_ROWS}
+            order = conv_row_order(w.attn_conv_proj.device)
+            convs = []
+            for p in (w.attn_conv_proj, w.mlp_conv_proj):
+                weight = _bf16(p)[order].contiguous()
+                convs.append(
+                    (
+                        PreparedConvProjections(weight, folded, shapes.block)
+                        if folded
+                        else None,
+                        PreparedProjection(weight, plain).prepare() if plain else None,
+                    )
+                )
+            self.attn_conv, self.mlp_conv = convs
+        else:
+            self.attn_conv, self.mlp_conv = (
+                PreparedProjection(_bf16(p), tactics).prepare()
+                for p in (w.attn_conv_proj, w.mlp_conv_proj)
+            )
         outputs = int(w.gate_up.shape[0])
         gate_up = {rows: gate_up_tactic(rows, outputs) for rows in shapes.widths}
         self.gate_up = PreparedProjection(_bf16(w.gate_up), gate_up).prepare()
@@ -277,6 +314,8 @@ class _Width:
         self.attention = {}  # layer -> DraftAttention (MK attention), built on first use
         self.fused = rows <= fused_rows
         tp, block = shapes.tp, shapes.block
+        if self.fused and CONV_FOLD:
+            raise ValueError("the one-launch hop reads δ unpermuted; fold the conv only with tiled hops")
         if self.fused:
             self.attn_hop = compile_fused(
                 shapes.heads * 128, False, rows, tp, block, deadline_ns, box_rows
@@ -286,9 +325,11 @@ class _Width:
             )
         else:
             self.attn_hop = compile_producer(
-                shapes.heads * 128, False, rows, tp, block, box_rows
+                shapes.heads * 128, False, rows, tp, block, box_rows, CONV_FOLD
             )
-            self.mlp_hop = compile_producer(shapes.inter, True, rows, tp, block, box_rows)
+            self.mlp_hop = compile_producer(
+                shapes.inter, True, rows, tp, block, box_rows, CONV_FOLD
+            )
             self.consumer = compile_consumer(rows, tp, deadline_ns, box_rows)
 
 
@@ -320,7 +361,8 @@ class DraftLayerChain:
         self.final_norm = _bf16(final_norm)
         self.final_view = to_cute(self.final_norm)
         self.eps = cutlass.Float32(shapes.eps)
-        self.conv, self.norm = compile_conv(arch, shapes.block), compile_norm(arch)
+        self.conv = compile_conv(arch, shapes.block, CONV_FOLD)
+        self.norm = compile_norm(arch)
         self.widths = {
             rows: _Width(rows, shapes, self.device, deadline_ns, fused_rows, comm.rows)
             for rows in shapes.widths
@@ -328,7 +370,7 @@ class DraftLayerChain:
         self.rank = cutlass.Int32(shapes.rank)
         logger.info(
             "draft MK layer chain: layers=%d widths=%s block=%d tp=%d rank=%d heads=%d "
-            "inter=%d fused<=%d rows target_buffers_disjoint=%d",
+            "inter=%d fused<=%d rows target_buffers_disjoint=%d conv_fold=%s",
             len(self.layers),
             list(shapes.widths),
             shapes.block,
@@ -338,7 +380,19 @@ class DraftLayerChain:
             shapes.inter,
             FUSED_ROWS,
             self.target_buffers,
+            CONV_FOLD,
         )
+
+    def _conv_projection(self, layer, projection, x, delta, base, out):
+        """δ = the conv projection of x, out = the conv's side 0 of x (folded, or ConvPrepare)."""
+        if layer.fold:
+            folded, plain = projection
+            if int(x.shape[0]) <= FOLD_ROWS:
+                folded.run(x, delta, getattr(layer, base), out)
+                return
+            projection = plain
+        projection.run(x, delta)
+        self._conv(x, delta, layer.views[base], out)
 
     def _conv(self, x, delta, base, out):
         views = (dynamic_view(x), dynamic_view(delta), base, dynamic_view(out))
@@ -402,9 +456,8 @@ class DraftLayerChain:
         views += (dynamic_view(width.residual), dynamic_view(width.x_norm), self.eps)
         self.norm(*views, s)
         for i, layer in enumerate(self.layers):
-            layer.attn_conv.run(width.x_norm, width.delta_attn)
-            self._conv(
-                width.x_norm, width.delta_attn, layer.views["attn_base"], width.x_attn
+            self._conv_projection(
+                layer, layer.attn_conv, width.x_norm, width.delta_attn, "attn_base", width.x_attn
             )
             if tap:
                 tap("x_attn_in", i, width.x_attn)
@@ -442,9 +495,8 @@ class DraftLayerChain:
             )
             if tap:
                 tap("x_post", i, width.x_post)
-            layer.mlp_conv.run(width.x_post, width.delta_mlp)
-            self._conv(
-                width.x_post, width.delta_mlp, layer.views["mlp_base"], width.x_mlp
+            self._conv_projection(
+                layer, layer.mlp_conv, width.x_post, width.delta_mlp, "mlp_base", width.x_mlp
             )
             layer.gate_up.run(width.x_mlp, width.gate_up)
             last = i == len(self.layers) - 1

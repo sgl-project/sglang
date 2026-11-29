@@ -22,9 +22,17 @@ v15 (SOL tier B L5): one exchange fewer per slot (the pool statistics carry each
 candidate, so the sampled draw needs no second exchange; the cluster re-evaluates the 16
 candidates with the per-candidate q / noise expressions); the cluster reductions after it
 run lane-parallel in every warp; the softmax max is max(score) / T; the cross query runs as
-one pass over its two column groups; the context keys / values / RoPE tables are staged
-with coalesced copies (whole 128 B lines per instruction); the pool rows are prefetched into
-L2 before the producer gathers them. Outputs are bitwise those of v14's kernel.
+one pass over its two column groups; the pool rows are prefetched into L2 before they are
+gathered. Outputs are bitwise those of v14's kernel.
+
+v16 (R13, slot 0): a helper warp (warp 9) owns the entry work, so the producer's page stream
+never stops: the pool-row gather (the producer waits for it only before slot 0's first pool
+page) and the context window, which arrives as six bulk copies (each context CTA's keys and
+values of a layer are one 16 KB slab of ``ClusterRollout.restage_context``'s layout, staged
+on the draft graph's forked stream; the window half's cos / sin tables, 16 KB each). A key
+row's and a cos / sin row's 16 B chunks are XOR-swizzled by row % 8, so the key rotation's
+row-per-lane reads are bank-conflict-free (they were 8-way conflicts: ~3 us of slot 0). The
+anchor's token row is read before the entry inputs land. Outputs are bitwise v14's.
 
 Lane maps and numerics: every projection column keeps R4-F's lanes, chunk order, FMA
 chains and butterfly, so the token stream, the history keys / values, the context
@@ -75,7 +83,11 @@ def fence_proxy_async_global():
 CL = 16  # CTAs per request (one non-portable cluster)
 WARPS = 8  # consumer warps (the rollout); warp 8 streams the weights
 CONSUMERS = 32 * WARPS
-THREADS = CONSUMERS + 32
+# R13: warp 9 (the helper) stages the context window and gathers the pool rows at entry, so
+# the producer's page stream never stops for them
+HELPER = WARPS + 1
+THREADS = CONSUMERS + 64
+CTX_BYTES = 2 * 2 * 128 * 64 * 2 + 2 * 128 * 32 * 4  # keys + values (2 layers), cos + sin
 CTX = 8  # CTAs 0..7 run the context attention
 PAGE = 8192  # bytes per ring page
 PAGE_E = PAGE // 2  # BF16 elements per page
@@ -322,24 +334,28 @@ class ClusterRolloutKernel16:
                 copy_g2s(dst, at(prow, r, self.PER * c + 16 * (rem - L * PPL - 1), 0).toint(), PAGE, bar)
 
     @cute.jit
-    def rotate_keys(self, krot, warp, lane):
+    def rotate_keys(self, krot, ctxb, warp, lane):
         """The staged raw keys (BF16 [layer, row, dim] at byte 0) and cos / sin (FP32 [row, 32]
         at 32 / 48 KB) of the rotated-key buffer, rotated in place into krot[layer, dim, row]
         with R4-F's FP32 expressions. Every thread reads its row before any writes."""
         HD = self.HD
-        cute.arch.cp_async_wait_group(0)
+        wait(ctxb, 0, scope="cta")
         csync()
         jj = warp // 4
         rowl = (warp % 4) * 32 + lane
+        # R13: a row's 16 B chunk m sits at chunk m ^ (row % 8) (keys: restage_context; cos / sin:
+        # the rollout's swizzled tables), so the eight rows a quarter-warp reads hit eight
+        # different bank groups (row-per-lane reads of 128 B rows were 8-way conflicts)
+        sw = rowl % 8
         kb = cute.recast_ptr(krot.iterator, dtype=BFloat16)
         kv = []
         for m in cutlass.range_constexpr(HD // 8):
-            kv += list(load_bf16x8(kb + (jj * 128 + rowl) * HD + m * 8, shared=True))
+            kv += list(load_bf16x8(kb + (jj * 128 + rowl) * HD + (m ^ sw) * 8, shared=True))
         cs = []
         sn_ = []
         for m in cutlass.range_constexpr(HD // 8):
-            cs += list(smem_f32x4(krot.iterator + 8192 + rowl * (HD // 2) + m * 4))
-            sn_ += list(smem_f32x4(krot.iterator + 12288 + rowl * (HD // 2) + m * 4))
+            cs += list(smem_f32x4(krot.iterator + 8192 + rowl * (HD // 2) + (m ^ sw) * 4))
+            sn_ += list(smem_f32x4(krot.iterator + 12288 + rowl * (HD // 2) + (m ^ sw) * 4))
         csync()
         for d in cutlass.range_constexpr(HD // 2):
             krot[jj, d, rowl] = kv[d] * cs[d] - kv[d + HD // 2] * sn_[d]
@@ -386,7 +402,6 @@ class ClusterRolloutKernel16:
         # (score, index, noise, token)
         stats = alloc(smem, Float32, (CL, 12))
         red = alloc(smem, Float32, (32,))
-        tok = alloc(smem, Int64, (1,))
         hqs = alloc(smem, BFloat16, (S, W))
         hps = alloc(smem, Float32, (S, 16))
         bases = alloc(smem, BFloat16, (S, PER))
@@ -397,6 +412,8 @@ class ClusterRolloutKernel16:
         empty = smem.allocate_array(Int64, NPAGE)
         xb = smem.allocate_array(Int64, 2)
         inp = smem.allocate_array(Int64, 1)
+        gat = smem.allocate_array(Int64, 1)  # the helper gathered this CTA's pool rows
+        ctxb = smem.allocate_array(Int64, 1)  # the context window landed (CTAs 0-7)
         # the context's weighted values per warp (ctx phase only), in the gate|up buffer
         vred = cute.make_tensor(
             cute.recast_ptr(hm.iterator, dtype=Float32), cute.make_layout((WARPS, 2, HD), stride=(2 * HD, HD, 1))
@@ -416,6 +433,8 @@ class ClusterRolloutKernel16:
             cute.arch.mbarrier_init(xb, 1)
             cute.arch.mbarrier_init(xb + 1, 1)
             cute.arch.mbarrier_init(inp, 1)
+            cute.arch.mbarrier_init(gat, 1)
+            cute.arch.mbarrier_init(ctxb, 1)
             cute.arch.mbarrier_init_fence()
             ctl[0] = Int32(0)
         cute.arch.sync_threads()
@@ -443,6 +462,35 @@ class ClusterRolloutKernel16:
             total = S * PPS
             for g in cutlass.range(cutlass.min(NPAGE, total), unroll=1):
                 self.issue(g, ring_addr, full, qkv, wo, cq, co, gu, dn, st, prow, r, c, lane)
+            for g in cutlass.range(NPAGE, total, unroll=1):
+                rp = g % NPAGE
+                u = g // NPAGE
+                if g == L * PPL + 1:
+                    # slot 0's first pool page reads the rows the helper gathered
+                    wait(gat, 0, scope="cta")
+                wait(empty + rp, (u - 1) % 2, scope="cta")
+                wait(full + rp, (u - 1) % 2, scope="cta")
+                self.issue(g, ring_addr, full, qkv, wo, cq, co, gu, dn, st, prow, r, c, lane)
+                if cutlass.const_expr(self.profile):
+                    if (g >= PPS) & (g < 2 * PPS) & (lane == 0):
+                        self.mark(times, c, r, Int32(0), 400 + g - PPS)
+
+        if warp == HELPER:
+            # ---- the helper. CTAs 0-7: each layer's context keys and values (the restaged
+            #      [layer, key / value, head, row, dim] slabs: 16 KB each) and the window half's
+            #      cos / sin tables, six bulk copies on ctxb: keys and cos / sin into the
+            #      rotated-key buffer (rotated there before the first context attention), values
+            #      into vsm.
+            if is_ctx:
+                if lane == 0:
+                    cute.arch.mbarrier_arrive_and_expect_tx(ctxb, CTX_BYTES)
+                    kraw = shared_address(krot.iterator)
+                    for jj in cutlass.range_constexpr(L):
+                        copy_g2s(kraw + jj * 16384, at(ctx, r, jj, 0, hh, half * 128, 0).toint(), 16384, ctxb)
+                        copy_g2s(shared_address(at(vsm, jj, 0, 0)), at(ctx, r, jj, 1, hh, half * 128, 0).toint(),
+                                 16384, ctxb)
+                    copy_g2s(kraw + 32768, at(cos, half * 128, 0).toint(), 16384, ctxb)
+                    copy_g2s(kraw + 49152, at(sin, half * 128, 0).toint(), 16384, ctxb)
             wait(inp, 0, scope="cta")
             # this CTA's 128 candidates' pool rows: all into L2 first, then gathered once a round
             # into prow[r, 128 c:] (contiguous pages) from L2; an odd row is stored rotated by 64 B
@@ -456,50 +504,19 @@ class ClusterRolloutKernel16:
                     store_words(at(prow, r, PER * c + b * 16 + i, piece * 8), words[i])
             fence_proxy_async_global()
             cute.arch.sync_warp()
+            if lane == 0:
+                cute.arch.mbarrier_arrive(gat)
             # the token rows of the next slots (whichever candidate wins) into L2
             for t in cutlass.range_constexpr(PER // 32):
                 prefetch_bytes(at(tokens, ids[t * 32 + lane], 0), W * 2)
-            for g in cutlass.range(NPAGE, total, unroll=1):
-                rp = g % NPAGE
-                u = g // NPAGE
-                wait(empty + rp, (u - 1) % 2, scope="cta")
-                wait(full + rp, (u - 1) % 2, scope="cta")
-                self.issue(g, ring_addr, full, qkv, wo, cq, co, gu, dn, st, prow, r, c, lane)
-                if cutlass.const_expr(self.profile):
-                    if (g >= PPS) & (g < 2 * PPS) & (lane == 0):
-                        self.mark(times, c, r, Int32(0), 400 + g - PPS)
 
         if warp < WARPS:
             self.mark(times, c, r, tid, 381)
-            # ---- CTAs 0-7: each layer's context keys and values, and the window's RoPE tables,
-            #      copied raw (cp.async) beside slot 0's first phases: values into vsm, keys and
-            #      cos / sin into the rotated-key buffer, rotated there before the first context
-            #      attention (rotate_keys). Warp w: layer w // 4, rows 32 (w % 4)..+31.
-            #      A warp's copy covers 4 rows x 128 B (lane: row lane // 8 of the four, 16 B chunk
-            #      lane % 8), so each instruction moves whole 128 B lines.
-            if is_ctx:
-                jj = warp // 4
-                m = lane % 8
-                kraw = shared_address(krot.iterator)
-                for rr in cutlass.range_constexpr(8):
-                    rowl = (warp % 4) * 32 + rr * 4 + lane // 8
-                    w = half * 128 + rowl
-                    copy_g2s(kraw + ((jj * 128 + rowl) * HD + m * 8) * 2, at(ctx, r, w, jj, hh * HD + m * 8))
-                    copy_g2s(shared_address(at(vsm, jj, rowl, m * 4)), at(ctx, r, w, jj, W + hh * HD + m * 8))
-                    if jj == 0:
-                        copy_g2s(kraw + 32768 + (rowl * (HD // 2) + m * 4) * 4, at(cos, w, m * 4))
-                    else:
-                        copy_g2s(kraw + 49152 + (rowl * (HD // 2) + m * 4) * 4, at(sin, w, m * 4))
-                cute.arch.cp_async_commit_group()
             self.mark(times, c, r, tid, 382)
+            # ---- slot 0's streams: the anchor's token row is read before the inputs land
+            row = tokens[anchors[r], tid].to(Float32)
             wait(inp, 0, scope="cta")
             self.mark(times, c, r, tid, 383)
-
-            # ---- slot 0's streams
-            if tid == 0:
-                tok[0] = anchors[r]
-            csync()
-            row = tokens[tok[0], tid].to(Float32)
             x[0, tid] = row
             x[1, tid] = bf(row + hqs[0, tid].to(Float32))
             csync()
@@ -561,7 +578,7 @@ class ClusterRolloutKernel16:
                     # ---- cross query (CTAs 0-7: this head's 64 columns, R4-F's local query)
                     if is_ctx:
                         if (slot == 0) & (j == 0):
-                            self.rotate_keys(krot, warp, lane)
+                            self.rotate_keys(krot, ctxb, warp, lane)
                         self.norm2(x, xn, cn[j, None], eps, red, tid, lane, warp)
                     self.expect_j(xb, slot, kx + 2, tid)
                     self.mark(times, c, r, tid, 1 + slot * NM + j * 18 + 5)
@@ -935,7 +952,7 @@ def compile_rollout16(width, heads, layers, slots, emb, window, pool, sampled, v
         dynamic_fake(1, i64),  # anchors [bs]
         dynamic_fake(3),  # hidden query [bs, S, W]
         dynamic_fake(3, f32),  # hidden part [bs, S, E]
-        dynamic_fake(4),  # context [bs, WIN, L, 2 W]
+        dynamic_fake(6),  # context, restaged [bs, L, key / value, H, WIN, HD]
         dynamic_fake(2, u8),  # valid [bs, WIN]
         dynamic_fake(3),  # base [bs, S, POOL]
         dynamic_fake(2, i64),  # candidate ids [bs, POOL]
