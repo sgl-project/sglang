@@ -288,6 +288,44 @@ def test_router_matches_exact_sigmoid_selection():
         assert (w - w_ref).abs().max().item() < 1e-6
 
 
+@pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or not torch.cuda.get_device_properties().gcnArchName.startswith("gfx942"),
+    reason="the FNUZ tile is gfx942's path",
+)
+def test_mxfp8_fnuz_tile_matches_software_tile():
+    """The gfx942 FNUZ-conversion tile dequantizes every e4m3fn byte, under extreme
+    UE8M0 scales, bitwise as the software tile does, and NaN where it is NaN."""
+    import triton
+    import triton.language as tl
+
+    from sglang.kernels.ops.moe import inkling2_experts_hip as experts_hip
+
+    @triton.jit
+    def dump(W, WS, OUT, N, K: tl.constexpr, BN: tl.constexpr, FNUZ: tl.constexpr):
+        cols = tl.program_id(0) * BN + tl.arange(0, BN)
+        mask = cols < N
+        if FNUZ:
+            w = experts_hip._mxfp8_fnuz_tile(W, WS, 0, cols, mask, 0, N, K, BN, K)
+        else:
+            w = experts_hip._mxfp8_weight_tile(W, WS, 0, cols, mask, 0, N, K, BN, K)
+        tl.store(OUT + cols[:, None] * K + tl.arange(0, K)[None, :], w, mask[:, None])
+
+    n, k = 16, 256  # row r: every byte value; scale exponents per row below
+    w = torch.arange(256, dtype=torch.uint8, device="cuda").repeat(n, 1)
+    exps = torch.tensor(
+        [0, 1, 100, 117, 126, 127, 128, 140, 200, 250, 252, 253, 254, 254, 127, 127]
+    )
+    s = exps[:, None].repeat(1, k // 32).to(torch.uint8).cuda()
+    out = [torch.empty(n, k, dtype=torch.bfloat16, device="cuda") for _ in range(2)]
+    for fnuz, o in zip((False, True), out):
+        dump[(1,)](w.view(torch.float8_e4m3fn)[None], s[None], o, n, k, n, fnuz)
+    ref, got = out
+    assert torch.equal(ref.isnan(), got.isnan())
+    finite = ~ref.isnan()
+    assert torch.equal(ref[finite].view(torch.int16), got[finite].view(torch.int16))
+
+
 def test_dynamic_conv_projection_partials():
     """On ROCm the global layers' dynamic conv projections (4 outputs per rank) take
     the paired split-K partials path, which uses_k_groups otherwise leaves to
