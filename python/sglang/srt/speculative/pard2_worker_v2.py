@@ -44,6 +44,7 @@ from sglang.srt.runtime_context import (
     get_schedule,
     get_spec,
 )
+from sglang.srt.sampling.sampling_pipeline import VerifyStep
 from sglang.srt.sampling.verify_accept import VerifyAccept
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
@@ -66,10 +67,8 @@ from sglang.srt.speculative.pard2_utils import (
 )
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.speculative.spec_utils import draft_tp_context
-from sglang.srt.speculative.target_verify import TargetVerify, adjust_verify_logits
 
 if TYPE_CHECKING:
-    from sglang.srt.constrained.base_grammar_backend import GrammarMask
     from sglang.srt.model_executor.model_runner import ModelRunner
 
 logger = logging.getLogger(__name__)
@@ -393,6 +392,11 @@ class Pard2WorkerV2(BaseSpecWorker):
         draft_tokens = torch.cat([block_ids[:, :1], row_logits.argmax(dim=-1)], dim=1)
         del row_logits
 
+        # PARD2 rejects constrained decoding and watermarking, so the verify has
+        # no grammar mask to build and binds no watermark.
+        verify = self.target_worker.model_runner.sampling_pipeline.plan_verify(
+            batch, watermark_full_mask=False
+        )
         logits_output, can_run_cuda_graph = self._verify(
             batch=batch,
             draft_input=draft_input,
@@ -401,27 +405,16 @@ class Pard2WorkerV2(BaseSpecWorker):
             verify_out_cache_loc=verify_out_cache_loc,
             iteration_ids=iteration_ids,
         )
-        # PARD2 rejects constrained decoding and watermarking.
-        verify = TargetVerify.prepare(
-            batch,
-            logits_output=logits_output,
-            grammar_tree=None,
-            grammar_barrier=None,
-            watermark_engine=None,
-            watermark_full_mask=False,
-        )
         accept_len, bonus = self._accept(
-            batch=batch,
+            verify=verify,
             draft_input=draft_input,
             candidates=draft_tokens,
             next_token_logits=logits_output.next_token_logits,
-            grammar_mask=verify.grammar_mask,
         )
         out_tokens, commit_lens = _commit_accept(draft_tokens, accept_len, bonus)
         verify.commit(
-            batch,
+            VerifyAccept(tokens=out_tokens, accept_lens=commit_lens),
             logits_output=logits_output,
-            accept=VerifyAccept(tokens=out_tokens, accept_lens=commit_lens),
         )
         new_seq_lens = prefix_lens + commit_lens.to(prefix_lens.dtype)
         if on_publish is not None:
@@ -566,22 +559,16 @@ class Pard2WorkerV2(BaseSpecWorker):
     def _accept(
         self,
         *,
-        batch: ScheduleBatch,
+        verify: VerifyStep,
         draft_input: DFlashDraftInputV2,
         candidates: torch.Tensor,
         next_token_logits: torch.Tensor,
-        grammar_mask: Optional["GrammarMask"],
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        sampling_info = batch.sampling_info
+        sampling_info = verify.batch.sampling_info
         bs = candidates.shape[0]
         if sampling_info is not None:
-            adjust_verify_logits(
-                next_token_logits,
-                sampling_info=sampling_info,
-                grammar_mask=grammar_mask,
-                draft_tokens=candidates,
-                has_custom_logit_processor=sampling_info.has_custom_logit_processor,
-            )
+            # In place: without a watermark no stage returns new logits.
+            verify.adjust(next_token_logits, candidates)
         if (
             sampling_info is not None
             and not sampling_info.is_all_greedy
