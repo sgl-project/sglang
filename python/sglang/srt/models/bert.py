@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
+import json
 from typing import Iterable, Optional, Set, Tuple
 
 import torch
 from torch import nn
+from transformers.utils import cached_file
 
 from sglang.srt.layers.activation import get_act_fn
 from sglang.srt.layers.linear import (
@@ -20,6 +22,52 @@ from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.runtime_context import get_model, get_parallel
 
 BertConfig = None
+
+
+def get_sentence_transformer_pooling_type(
+    model_path: str, revision: Optional[str]
+) -> PoolingType:
+    modules_path = cached_file(
+        model_path,
+        "modules.json",
+        revision=revision,
+        _raise_exceptions_for_missing_entries=False,
+    )
+    if modules_path is None:
+        return PoolingType.CLS
+    with open(modules_path, encoding="utf-8") as f:
+        modules = json.load(f)
+    for module in modules:
+        if module["type"] not in {
+            "sentence_transformers.models.Pooling",
+            "sentence_transformers.sentence_transformer.modules.pooling.Pooling",
+        }:
+            continue
+        config_path = cached_file(
+            model_path, "config.json", subfolder=module["path"], revision=revision
+        )
+        with open(config_path, encoding="utf-8") as f:
+            config = json.load(f)
+        modes = config.get("pooling_mode")
+        if modes is None:
+            modes = [
+                key.removeprefix("pooling_mode_")
+                for key, value in config.items()
+                if key.startswith("pooling_mode_") and value
+            ] or ["mean"]
+        if isinstance(modes, str):
+            modes = [modes]
+        supported = {
+            "cls": PoolingType.CLS,
+            "cls_token": PoolingType.CLS,
+            "mean": PoolingType.MEAN,
+            "mean_tokens": PoolingType.MEAN,
+            "lasttoken": PoolingType.LAST,
+        }
+        if len(modes) == 1 and modes[0] in supported:
+            return supported[modes[0]]
+        raise ValueError(f"Unsupported sentence-transformers pooling: {modes}")
+    return PoolingType.CLS
 
 
 class BertEmbedding(nn.Module):
@@ -355,12 +403,19 @@ class BertModel(nn.Module):
             quant_config=quant_config,
             prefix=add_prefix("encoder", prefix),
         )
-        pooling_type = PoolingType.CLS if get_model().is_embedding else PoolingType.LAST
         self.pooler = (
             BertPooler(config)
             if self.use_bert_pooler
-            else Pooler(pooling_type=pooling_type, normalize=True)
+            else Pooler(pooling_type=self._pooling_type(), normalize=True)
         )
+
+    def _pooling_type(self) -> PoolingType:
+        model = get_model()
+        if model.is_embedding:
+            return get_sentence_transformer_pooling_type(
+                model.model_path, model.revision
+            )
+        return PoolingType.LAST
 
     @torch.no_grad()
     def forward(

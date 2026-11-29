@@ -99,7 +99,7 @@ class TestEmbeddingModelSpec(unittest.TestCase):
 
         self.assertEqual(spec.family, "bert")
         self.assertEqual(spec.task, EmbeddingTask.EMBED)
-        self.assertEqual(spec.pooling, PoolingStrategy.CLS)
+        self.assertEqual(spec.pooling, PoolingStrategy.MODEL_DEFINED)
         self.assertFalse(spec.requires_embedding_flag)
         self.assertTrue(spec.auto_enable_embedding)
 

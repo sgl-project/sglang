@@ -5,9 +5,10 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import torch
-from transformers import XLMRobertaConfig
+from transformers import BertConfig, XLMRobertaConfig
 
 from sglang.srt.layers.pooler import PoolingType
+from sglang.srt.models.bert import BertModel, BertPooler
 from sglang.srt.models.roberta import XLMRobertaModel
 from sglang.srt.runtime_context import reset_context
 from sglang.srt.server_args import ServerArgs
@@ -57,6 +58,23 @@ class TestXLMRobertaPooling(CustomTestCase):
                 self.set_pooling(config)
                 pooler = XLMRobertaModel(config=self.config).pooler
                 torch.testing.assert_close(pooler(hidden, batch).embeddings, expected)
+
+    def test_bert_embedding_reads_pooling_and_classification_keeps_its_head(self):
+        config = BertConfig(
+            hidden_size=2,
+            vocab_size=8,
+            num_hidden_layers=0,
+            num_attention_heads=1,
+            position_embedding_type="absolute",
+        )
+        config.save_pretrained(self.root)
+        self.assertEqual(BertModel(config=config).pooler.pooling_type, PoolingType.CLS)
+        self.set_pooling({"pooling_mode_mean_tokens": True})
+        self.assertEqual(BertModel(config=config).pooler.pooling_type, PoolingType.MEAN)
+        self.set_pooling({"pooling_mode": ["mean", "max"]})
+        self.assertIsInstance(
+            BertModel(config=config, use_bert_pooler=True).pooler, BertPooler
+        )
 
     def test_cls_fallback_and_explicit_last(self):
         self.assertEqual(
