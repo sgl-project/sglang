@@ -394,6 +394,8 @@ def prepare(device: torch.device) -> bool:
     if not name.startswith("NVIDIA H200"):
         # The table rows were measured on H200 only; they depend on its memory
         # bandwidth, so other SM90 parts (H100, H20, GH200) keep the stock GEMMs.
+        # TODO(DongyunZou): enable GH200 (incl. the 144 GB HBM3e part, similar bandwidth),
+        # expected to match H200, once a GH200 run validates the rows.
         logger.info("SM90 small-M GEMV off on %s: its tables are H200-tuned", name)
         return False
     if _E is None or not hasattr(_E, "_initialize_wgmma_prefix"):
