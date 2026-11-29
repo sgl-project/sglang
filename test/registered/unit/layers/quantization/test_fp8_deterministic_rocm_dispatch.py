@@ -90,6 +90,30 @@ class TestDeterministicRocmBlockFp8Dispatch(CustomTestCase):
         with mock.patch.object(fp8_utils, "get_context", return_value=unpublished):
             self.assertFalse(fp8_utils._deterministic_inference_enabled())
 
+    def test_compressed_tensors_block_fp8_refuses_explicit_aiter(self):
+        # The scheme dispatches without a block size, then runs the block GEMM.
+        from compressed_tensors.quantization import QuantizationArgs
+
+        from sglang.srt.layers.quantization.compressed_tensors.schemes import (
+            compressed_tensors_w8a8_fp8 as scheme_mod,
+        )
+
+        args = QuantizationArgs(
+            num_bits=8, type="float", strategy="block", block_structure=[128, 128]
+        )
+        with (
+            mock.patch.object(
+                fp8_utils,
+                "get_fp8_gemm_runner_backend",
+                return_value=Fp8GemmRunnerBackend("aiter"),
+            ),
+            mock.patch.object(
+                fp8_utils, "_deterministic_inference_enabled", return_value=True
+            ),
+            self.assertRaisesRegex(ValueError, "fp8-gemm-backend aiter"),
+        ):
+            scheme_mod.CompressedTensorsW8A8Fp8(args, is_static_input_scheme=False)
+
     def test_explicit_aiter_is_kept_in_normal_mode(self):
         linear, aiter_linear = self._dispatch("aiter", deterministic=False)
         self.assertIs(linear, aiter_linear)

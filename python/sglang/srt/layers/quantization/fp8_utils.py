@@ -827,18 +827,8 @@ def dispatch_w8a8_block_fp8_linear(
     # Handle explicit backend selection via --fp8-gemm-backend
     if not backend.is_auto():
         # Per-tensor layers also ask for a block GEMM at construction but never run it.
-        if (
-            backend.is_aiter()
-            and weight_block_size is not None
-            and _deterministic_inference_enabled()
-        ):
-            # Measured on MI350X: Qwen3.8-27B-FP8 matched its logprobs in only 289 of
-            # 1,275 responses with the AITER block-FP8 GEMM.
-            raise ValueError(
-                "--fp8-gemm-backend aiter is not batch-invariant for block-FP8 "
-                "linears, so it cannot be used with --enable-deterministic-inference. "
-                "Use --fp8-gemm-backend auto or triton."
-            )
+        if weight_block_size is not None:
+            check_deterministic_block_fp8_backend()
         linear = _dispatch_explicit_backend(backend)
     else:
         # Auto mode: Select based purely on hardware/backend availability
@@ -1395,6 +1385,19 @@ def _dispatch_explicit_backend(backend: Fp8GemmRunnerBackend) -> Callable:
 
     else:
         raise ValueError(f"Unknown FP8 GEMM backend: {backend}")
+
+
+def check_deterministic_block_fp8_backend() -> None:
+    """Refuse a block-FP8 GEMM backend that is not batch-invariant in deterministic
+    mode; called by every layer that runs block-FP8 weights."""
+    if get_fp8_gemm_runner_backend().is_aiter() and _deterministic_inference_enabled():
+        # Measured on MI350X: Qwen3.8-27B-FP8 matched its logprobs in only 289 of
+        # 1,275 responses with the AITER block-FP8 GEMM.
+        raise ValueError(
+            "--fp8-gemm-backend aiter is not batch-invariant for block-FP8 "
+            "linears, so it cannot be used with --enable-deterministic-inference. "
+            "Use --fp8-gemm-backend auto or triton."
+        )
 
 
 def _deterministic_inference_enabled() -> bool:
