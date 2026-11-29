@@ -224,6 +224,42 @@ class BenchArgs:
         return cls(**{attr: getattr(args, attr) for attr in attrs})
 
 
+def _offline_metrics(backend_name, reqs, outputs, latency, is_embedding):
+    if is_embedding:
+        if not isinstance(outputs, list) or not outputs or len(outputs) != len(reqs):
+            raise ValueError(
+                f"Incomplete embedding batch: expected {len(reqs)} results"
+            )
+        if any(
+            row.get("embedding") is None or len(row["embedding"]) == 0
+            for row in outputs
+        ):
+            raise ValueError("Missing or empty embedding in the benchmark response")
+        # Count tokens after tokenization, including the encoder's special tokens.
+        input_tokens = sum(row["meta_info"]["prompt_tokens"] for row in outputs)
+    else:
+        input_tokens = sum(r.prompt_len for r in reqs)
+
+    result = {
+        "backend": backend_name,
+        "successful_requests": len(reqs),
+        "total_latency": latency,
+        "total_input_tokens": input_tokens,
+        "request_throughput": len(reqs) / latency,
+        "input_throughput": input_tokens / latency,
+    }
+    if is_embedding:
+        result["task"] = "embedding"
+    else:
+        output_tokens = sum(row["meta_info"]["completion_tokens"] for row in outputs)
+        result.update(
+            total_output_tokens=output_tokens,
+            output_throughput=output_tokens / latency,
+            total_throughput=(input_tokens + output_tokens) / latency,
+        )
+    return result
+
+
 def throughput_test_once(
     backend_name: str,
     backend,
@@ -235,29 +271,21 @@ def throughput_test_once(
     profile_steps=None,
     return_logprob: bool = False,
     logprob_start_len: int = -1,
+    is_embedding: bool = False,
 ):
-    measurement_results = {
-        "backend": backend_name,
-        "successful_requests": len(reqs),
-        "total_latency": -1,
-        "total_input_tokens": sum(r.prompt_len for r in reqs),
-        "total_output_tokens": -1,
-        "request_throughput": -1,
-        "input_throughput": -1,
-        "output_throughput": -1,
-        "total_throughput": -1,
-    }
-
     prompt = [r.prompt for r in reqs]
-    sampling_params = [
-        {
-            "temperature": 0,
-            "max_new_tokens": r.output_len,
-            "ignore_eos": ignore_eos,
-            **extra_request_body,
-        }
-        for r in reqs
-    ]
+    if is_embedding and return_logprob:
+        raise ValueError("Embedding benchmarks do not produce generation logprobs")
+    if not is_embedding:
+        sampling_params = [
+            {
+                "temperature": 0,
+                "max_new_tokens": r.output_len,
+                "ignore_eos": ignore_eos,
+                **extra_request_body,
+            }
+            for r in reqs
+        ]
 
     if profile:
         assert envs.SGLANG_TORCH_PROFILER_DIR.is_set(), (
@@ -274,12 +302,15 @@ def throughput_test_once(
             known_files = set(os.listdir(dir))
 
     st = time.perf_counter()
-    gen_out = backend.generate(
-        prompt=prompt,
-        sampling_params=sampling_params,
-        return_logprob=return_logprob,
-        logprob_start_len=logprob_start_len,
-    )
+    if is_embedding:
+        gen_out = backend.encode(prompt=prompt, **extra_request_body)
+    else:
+        gen_out = backend.generate(
+            prompt=prompt,
+            sampling_params=sampling_params,
+            return_logprob=return_logprob,
+            logprob_start_len=logprob_start_len,
+        )
     latency = time.perf_counter() - st
 
     if profile:
@@ -300,34 +331,15 @@ def throughput_test_once(
     if backend_name == "runtime":
         gen_out = json.loads(gen_out)
 
-    server_info = backend.get_server_info()
-
-    measurement_results["total_latency"] = latency
-    measurement_results["total_output_tokens"] = sum(
-        o["meta_info"]["completion_tokens"] for o in gen_out
-    )
-    measurement_results["request_throughput"] = (
-        measurement_results["successful_requests"] / latency
-    )
-    measurement_results["input_throughput"] = (
-        measurement_results["total_input_tokens"] / latency
-    )
-    measurement_results["output_throughput"] = (
-        measurement_results["total_output_tokens"] / latency
-    )
-    measurement_results["total_throughput"] = (
-        measurement_results["total_input_tokens"]
-        + measurement_results["total_output_tokens"]
-    ) / latency
-
-    if inspect.isawaitable(server_info):
-        server_info = asyncio.run(server_info)
-
-    measurement_results["last_gen_throughput"] = server_info["internal_states"][0][
-        "last_gen_throughput"
-    ]
-
-    return measurement_results
+    result = _offline_metrics(backend_name, reqs, gen_out, latency, is_embedding)
+    if not is_embedding:
+        server_info = backend.get_server_info()
+        if inspect.isawaitable(server_info):
+            server_info = asyncio.run(server_info)
+        result["last_gen_throughput"] = server_info["internal_states"][0][
+            "last_gen_throughput"
+        ]
+    return result
 
 
 def monitor_trace_file(known_files, directory, interval=1):
@@ -409,6 +421,12 @@ def _create_ray_engine_backend(server_args: ServerArgs):
         def generate(self, **kwargs):
             return ray.get(actor.call.remote("generate", **kwargs))
 
+        def encode(self, **kwargs):
+            return ray.get(actor.call.remote("encode", **kwargs))
+
+        def flush_cache(self):
+            return ray.get(actor.call.remote("flush_cache"))
+
         def get_server_info(self, **kwargs):
             return ray.get(actor.call.remote("get_server_info", **kwargs))
 
@@ -439,6 +457,8 @@ def throughput_test(
     # the backends below read the resolved paths and the raw snapshot.
     cfg = resolving_view(server_args)
     cfg.resolve_once()
+    if cfg.is_embedding and bench_args.return_logprob:
+        raise ValueError("Embedding benchmarks do not produce generation logprobs")
     if bench_args.backend == "engine":
         if cfg.use_ray:
             backend = _create_ray_engine_backend(server_args)
@@ -465,17 +485,18 @@ def throughput_test(
     # Read dataset
     input_requests = get_dataset(bench_args, tokenizer)
 
-    warmup_requests = sample_random_requests(
-        input_len=256,
-        output_len=16,
-        num_prompts=min(bench_args.num_prompts, 16),
-        range_ratio=1.0,
-        tokenizer=tokenizer,
-        dataset_path=bench_args.dataset_path,
-    )
-
-    # Warm up
     if not bench_args.skip_warmup:
+        if cfg.is_embedding:
+            warmup_requests = input_requests[:16]
+        else:
+            warmup_requests = sample_random_requests(
+                input_len=256,
+                output_len=16,
+                num_prompts=min(bench_args.num_prompts, 16),
+                range_ratio=1.0,
+                tokenizer=tokenizer,
+                dataset_path=bench_args.dataset_path,
+            )
         logging.info("\nWarmup...")
         throughput_test_once(
             backend_name=bench_args.backend,
@@ -486,7 +507,11 @@ def throughput_test(
             profile=False,
             return_logprob=bench_args.return_logprob,
             logprob_start_len=bench_args.logprob_start_len,
+            is_embedding=cfg.is_embedding,
         )
+        if cfg.is_embedding:
+            # Warm the kernels on representative lengths without timing prefix hits.
+            backend.flush_cache()
         time.sleep(0.5)
 
     logging.info("\nBenchmark...")
@@ -501,6 +526,7 @@ def throughput_test(
         profile_steps=bench_args.profile_steps,
         return_logprob=bench_args.return_logprob,
         logprob_start_len=bench_args.logprob_start_len,
+        is_embedding=cfg.is_embedding,
     )
     backend.shutdown()
 
@@ -511,38 +537,20 @@ def throughput_test(
     print(
         "\n{s:{c}^{n}}".format(s=" Offline Throughput Benchmark Result ", n=50, c="=")
     )
-    print("{:<40} {:<10}".format("Backend:", result["backend"]))
-    print("{:<40} {:<10}".format("Successful requests:", result["successful_requests"]))
-    print("{:<40} {:<10.2f}".format("Benchmark duration (s):", result["total_latency"]))
-    print("{:<40} {:<10}".format("Total input tokens:", result["total_input_tokens"]))
-    print(
-        "{:<40} {:<10}".format("Total generated tokens:", result["total_output_tokens"])
-    )
-    print(
-        "{:<40} {:<10.2f}".format(
-            "Last generation throughput (tok/s):", result["last_gen_throughput"]
-        )
-    )
-    print(
-        "{:<40} {:<10.2f}".format(
-            "Request throughput (req/s):", result["request_throughput"]
-        )
-    )
-    print(
-        "{:<40} {:<10.2f}".format(
-            "Input token throughput (tok/s):", result["input_throughput"]
-        )
-    )
-    print(
-        "{:<40} {:<10.2f}".format(
-            "Output token throughput (tok/s):", result["output_throughput"]
-        )
-    )
-    print(
-        "{:<40} {:<10.2f}".format(
-            "Total token throughput (tok/s):", result["total_throughput"]
-        )
-    )
+    for label, key, fmt in (
+        ("Backend", "backend", ""),
+        ("Successful requests", "successful_requests", ""),
+        ("Benchmark duration (s)", "total_latency", ".2f"),
+        ("Total input tokens", "total_input_tokens", ""),
+        ("Total generated tokens", "total_output_tokens", ""),
+        ("Last generation throughput (tok/s)", "last_gen_throughput", ".2f"),
+        ("Request throughput (req/s)", "request_throughput", ".2f"),
+        ("Input token throughput (tok/s)", "input_throughput", ".2f"),
+        ("Output token throughput (tok/s)", "output_throughput", ".2f"),
+        ("Total token throughput (tok/s)", "total_throughput", ".2f"),
+    ):
+        if key in result:
+            print(f"{label + ':':<40} {result[key]:<10{fmt}}")
     print("=" * 50)
 
     return result
