@@ -19,6 +19,7 @@ of slots (see ``_PipelinePool``).
 import dataclasses
 import functools
 import logging
+import math
 import socket
 from collections import OrderedDict
 from dataclasses import dataclass
@@ -27,7 +28,7 @@ import torch
 import torch.distributed as dist
 
 from sglang.kernels.ops.communication.ipc_a2a import load_ipc_a2a_sync
-from sglang.kernels.ops.diffusion import copy_head_groups
+from sglang.kernels.ops.diffusion import copy_head_groups, prebuild_copy_head_groups
 from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.runtime.distributed.device_communicators.ipc_a2a import (
     _Unsupported,
@@ -52,6 +53,10 @@ _MIN_GROUP_WAVES = 3
 # below, 30 us per peer loses to NCCL's one kernel. Pairs have ipc_a2a; larger
 # groups are not measured
 _AUTO_PLAIN_MIN_BYTES = {3: 48 << 20, 4: 128 << 20}
+# A pool that grows takes this much more than the call needs: every regrowth
+# re-shares the buffers over IPC (0.38 s of cudaIpcOpenMemHandle on 8 x B300),
+# and requests differ by a few percent.
+_POOL_HEADROOM = 1.25
 
 # What an expired in-kernel peer wait leaves in the transport's timeout word:
 # the code of its site, plus the peer it waited for where the wait knows it,
@@ -432,6 +437,8 @@ class IpcA2AMultiState:
         # call shapes -> the plan they resolve to, None when they cannot
         # pipeline; repeated calls skip straight to the answer
         self.plans = {}
+        # (dtype, row width) of the head-group copies already compiled
+        self.prebuilt = set()
         # dtype -> the _PipelinePool every pipelined call of that dtype uses
         self.pools = {}
         # ("pipeline", plan, dtype) -> its _PipelineSlots
@@ -630,7 +637,8 @@ class IpcA2AMultiState:
         only if every rank sees the same bytes, so a backend that does not
         treat a head group as it treats those heads in the full call never
         changes a result. It runs the sequential exchange first, with the
-        pool released, so that call never holds both at once.
+        pool released so that call never holds both at once, unless the pool
+        already covers this call and every rank has room for both.
         """
         world, r = self.world, self.rank
         filled = fill is not None or fill_all is not None
@@ -679,31 +687,45 @@ class IpcA2AMultiState:
         if pool is not None:
             sizes = tuple(map(max, sizes, pool.sizes))
         reference = None
-        if pool is None or pool.sizes != sizes or check is not None:
+        grow = pool is None or pool.sizes != sizes
+        if grow:
+            sizes = (
+                math.ceil(sizes[0] * _POOL_HEADROOM),
+                math.ceil(sizes[1] * _POOL_HEADROOM),
+                sizes[2],
+            )
+        if grow or check is not None:
             if torch.cuda.is_current_stream_capturing() or key in self.declined:
                 return None
             esz = q.element_size()
-            held = 0 if pool is None else pool.nbytes(esz)
             need = (sizes[0] + sizes[1]) * esz
             if filled:
                 need += plan.world * groups * slots.send_numel * esz
-            if auto and not self._fits_on_every_rank(need, reclaimable=held):
-                logger.info(
-                    "Ulysses pipeline buffers (%.1f GiB) do not fit; using the "
-                    "sequential exchange for this shape",
-                    need / 2**30,
-                )
-                self.declined.add(key)
-                return None
-            if pool is not None:
-                # queued copies may still target the old mappings
-                torch.cuda.synchronize()
-                del self.pools[q.dtype]
-                pool = None
-                self._release_shared()
+            # A first sight the pool already covers keeps the pool through the
+            # sequential reference when every rank has room for both: dropping
+            # it re-shares every buffer over IPC, 0.17-0.23 s per new shape on
+            # 4 x B300.
+            keep = not grow and self._fits_on_every_rank(need)
+            if not keep:
+                held = 0 if pool is None else pool.nbytes(esz)
+                if auto and not self._fits_on_every_rank(need, reclaimable=held):
+                    logger.info(
+                        "Ulysses pipeline buffers (%.1f GiB) do not fit; using the "
+                        "sequential exchange for this shape",
+                        need / 2**30,
+                    )
+                    self.declined.add(key)
+                    return None
+                if pool is not None:
+                    # queued copies may still target the old mappings
+                    torch.cuda.synchronize()
+                    del self.pools[q.dtype]
+                    pool = None
+                    self._release_shared()
             if check is not None:
                 reference = sequential()
-            pool = self.pools[q.dtype] = _PipelinePool(self, q.dtype, *sizes)
+            if pool is None:
+                pool = self.pools[q.dtype] = _PipelinePool(self, q.dtype, *sizes)
         if self.pipe_in is None:
             self.pipe_in = torch.cuda.Stream()
         while len(self.pipe_group_streams) < groups:
@@ -1031,6 +1053,23 @@ class IpcA2AMultiState:
             return self._first_sight(check, merged, reference)
         return merged
 
+    def _prebuild_group_copies(self, plan: _PipelinePlan, dtype) -> None:
+        """Compile the head-group copy for every group count these heads can
+        pipeline with: a shorter sequence picks fewer groups, so wider rows,
+        which the warm-up may not meet (Ulysses 4: one width first met by a
+        request)."""
+        counts = {plan.groups} if plan.groups > 0 else set(_AUTO_PIPELINE_GROUPS)
+        widths = {
+            h // (plan.world * n) * plan.head_dim
+            for h in plan.heads
+            for n in counts
+            if h % (plan.world * n) == 0
+        }
+        new = {w for w in widths if (dtype, w) not in self.prebuilt}
+        if new:
+            prebuild_copy_head_groups(new, dtype, torch.cuda.current_device())
+            self.prebuilt.update((dtype, w) for w in new)
+
     def _plan(self, q, k, v, replicated, replicated_first, groups, filled):
         """The plan these shapes pipeline with, or None; rank-independent."""
         world = self.world
@@ -1060,6 +1099,7 @@ class IpcA2AMultiState:
             world=world,
             groups=groups,
         )
+        self._prebuild_group_copies(plan, q.dtype)
         if groups < 0:
             plan = dataclasses.replace(plan, groups=_auto_pipeline_groups(plan))
         if not plan.groups or any(h % (world * plan.groups) for h in plan.heads):
