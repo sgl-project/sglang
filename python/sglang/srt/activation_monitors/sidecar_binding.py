@@ -29,7 +29,6 @@ from sglang_activation_monitor_sidecar.features import FeatureProjector
 from sglang_activation_monitor_sidecar.transport import Publisher
 
 from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
-from sglang.srt.distributed.parallel_state import get_tp_group
 from sglang.srt.environ import envs
 from sglang.srt.mem_cache.kv.layout.mha import MHAView
 from sglang.srt.mem_cache.kv.routed_cache import RoutedKVCache
@@ -39,6 +38,7 @@ from sglang.srt.runtime_context import (
     get_disagg,
     get_memory,
     get_observability,
+    get_parallel,
     get_spec,
 )
 from sglang.srt.rust_extensions import load_rust_extension
@@ -585,7 +585,7 @@ class SidecarBinding:
         self.origin_load_layer = pool.model_layer_ids[0] - self.cache_owner.start_layer
         self.req_to_token = request_pool.req_to_token
         # Peers in one TP group must export/transfer the same identities.
-        self.next_origin = get_tp_group().broadcast_object(uuid.uuid4().int)
+        self.next_origin = get_parallel().tp_group.broadcast_object(uuid.uuid4().int)
 
     def _bind_unified_cache(self, storage, runner_ids):
         """Adopt the arena's per-page origins for the full-attention owner.

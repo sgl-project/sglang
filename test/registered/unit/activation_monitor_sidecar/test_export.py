@@ -41,6 +41,7 @@ from sglang.srt.mem_cache.kv.routed_cache import RoutedKVCache
 from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
@@ -146,9 +147,8 @@ class TestExport(unittest.TestCase):
             pool.get_kv_size_bytes = lambda: (100, 100)
             pool.memory_saver_adapter = SimpleNamespace(region=lambda _: nullcontext())
             args = ()
-        with patch(
-            "sglang.srt.activation_monitors.sidecar_binding.get_tp_group",
-            return_value=SimpleNamespace(broadcast_object=lambda _: 123 << 64),
+        with get_parallel().override(
+            tp_group=SimpleNamespace(broadcast_object=lambda _: 123 << 64)
         ):
             b.bind_cache(owner, request_pool, *args)
         if unified:
