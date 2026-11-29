@@ -1344,6 +1344,14 @@ def _dispatch_explicit_backend(backend: Fp8GemmRunnerBackend) -> Callable:
                 "but AITER is not available. AITER requires AMD GPUs with "
                 "SGLANG_USE_AITER=1 environment variable set."
             )
+        if get_exec().deterministic.enable_deterministic_inference:
+            # Measured on MI350X: Qwen3.8-27B-FP8 matched its logprobs in only 289 of
+            # 1,275 responses with the AITER block-FP8 GEMM.
+            raise ValueError(
+                "--fp8-gemm-backend aiter is not batch-invariant for block-FP8 "
+                "linears, so it cannot be used with --enable-deterministic-inference. "
+                "Use --fp8-gemm-backend auto or triton."
+            )
         return aiter_w8a8_block_fp8_linear
 
     elif backend.is_deep_gemm():
@@ -1428,6 +1436,12 @@ def _dispatch_auto_backend(act_scale_ue8m0: bool = False) -> Callable:
         return flashinfer_gemm_w8a8_block_fp8_linear_with_fallback
     elif get_platform().is_sm120:
         return cutlass_w8a8_block_fp8_linear_with_fallback
+    elif _use_aiter and get_exec().deterministic.enable_deterministic_inference:
+        # AITER switches kernels and split-K settings with the number of tokens and
+        # can differ run to run; the Triton GEMM uses one tile configuration per
+        # weight shape and no split-K. Other layouts (32x32 UE8M0 on the MXFP8
+        # routes) keep their own dispatch.
+        return triton_w8a8_block_fp8_linear
     elif _use_aiter:
         return aiter_w8a8_block_fp8_linear
     elif _use_aiter_mxfp8_gfx1250:
