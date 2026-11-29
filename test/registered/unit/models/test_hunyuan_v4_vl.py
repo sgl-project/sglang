@@ -5355,6 +5355,8 @@ def _dfly_server_args(path, **overrides):
         speculative_eagle_topk=None,
         speculative_moe_runner_backend=None,
         moe_runner_backend="auto",
+        _moe_runner_backend_explicitly_set=False,
+        _speculative_moe_runner_backend_explicitly_set=None,
         speculative_use_block_verification=False,
         decrypted_draft_config_file=None,
         trust_remote_code=False,
