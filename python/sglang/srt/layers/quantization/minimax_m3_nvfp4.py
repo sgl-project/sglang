@@ -370,10 +370,14 @@ def _set_mega_moe_alphas(layer: torch.nn.Module) -> None:
         )
     # Checkpoints store encode scales. Apply each inverse before the
     # nonlinear FC1 activation, and the FC2 input inverse at its epilogue.
-    layer.mega_l1_alphas = scales[0].float().reciprocal().contiguous()
-    # TRT-LLM preparation overwrites the source scale in place.
-    layer.mega_l2_act_scales = scales[2].float().clone()
-    layer.mega_l2_alphas = (scales[1].float().reciprocal() / scales[2]).contiguous()
+    # TRT-LLM preparation overwrites the source FC2 input scale in place, hence
+    # the clone. Parameters, so EPLB moves each expert's values with its weights.
+    for name, value in (
+        ("mega_l1_alphas", scales[0].float().reciprocal().contiguous()),
+        ("mega_l2_act_scales", scales[2].float().clone()),
+        ("mega_l2_alphas", (scales[1].float().reciprocal() / scales[2]).contiguous()),
+    ):
+        layer.register_parameter(name, torch.nn.Parameter(value, requires_grad=False))
 
 
 def _alias_mega_moe_to_trtllm_weights(layer: torch.nn.Module) -> None:

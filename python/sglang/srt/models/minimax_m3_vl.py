@@ -36,6 +36,7 @@ from sglang.srt.models.minimax_m3 import (
     MiniMaxM3Model,
     MiniMaxM3SparseForCausalLM,
     build_minimax_fused_qkv_index,
+    collect_routed_experts_weights,
     get_spec_layer_idx_from_weight_name,
 )
 from sglang.srt.models.minimax_vl_common import (
@@ -49,6 +50,7 @@ from sglang.srt.models.minimax_vl_common import (
 from sglang.srt.multimodal.encoder_preprocessing import EncoderMediaProcessorConfig
 from sglang.srt.runtime_context import get_mm, get_parallel
 from sglang.srt.utils import (
+    LazyValue,
     get_device_sm,
     is_cuda,
     is_gfx95_supported,
@@ -139,6 +141,9 @@ class MiniMaxM3SparseForConditionalGeneration(nn.Module):
             config=text_config,
             quant_config=quant_config,
             prefix=add_prefix("language_model.model", prefix),
+        )
+        self._routed_experts_weights_of_layer = LazyValue(
+            lambda: collect_routed_experts_weights(self.model)
         )
 
         if self.pp_group.is_last_rank:
@@ -327,6 +332,10 @@ class MiniMaxM3SparseForConditionalGeneration(nn.Module):
                 aux_hidden_states,
             )
         return hidden_states
+
+    @property
+    def routed_experts_weights_of_layer(self):
+        return self._routed_experts_weights_of_layer.value
 
     @property
     def start_layer(self):

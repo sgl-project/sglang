@@ -71,6 +71,7 @@ from sglang.srt.layers.moe.ep_moe.layer import get_moe_impl_class
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.layers.moe.topk import TopK
 from sglang.srt.layers.moe.utils import (
+    filter_moe_weight_param_global_expert,
     get_moe_a2a_backend,
     get_moe_runner_backend,
     get_num_fused_shared_experts,
@@ -133,6 +134,7 @@ from sglang.srt.runtime_context import (
     get_stream,
 )
 from sglang.srt.utils import (
+    LazyValue,
     get_device_sm,
     is_cuda,
     is_gfx95_supported,
@@ -562,6 +564,18 @@ class MiniMaxM3MoE(nn.Module):
             return self.forward_deepep(hidden_states, forward_batch)
         else:
             return self.forward_normal(hidden_states)
+
+    def get_moe_weights(self):
+        """Per-slot expert tensors EPLB moves when it rebalances this layer."""
+        # Fused shared-expert slots follow each rank's routed slots and stay put.
+        num_routed = self.experts.num_local_experts - self.num_fused_shared_experts
+        return [
+            x.data[:num_routed]
+            for _, x in self.experts.named_parameters()
+            if filter_moe_weight_param_global_expert(
+                "", x, self.experts.num_local_experts
+            )
+        ]
 
     def forward_mega_moe(
         self,
@@ -2289,6 +2303,15 @@ class MiniMaxM3Model(nn.Module):
         return hidden_states, aux_hidden_states
 
 
+def collect_routed_experts_weights(model: "MiniMaxM3Model"):
+    """Per sparse layer, the expert tensors EPLB moves on a rebalance."""
+    return {
+        layer_id: model.layers[layer_id].mlp.get_moe_weights()
+        for layer_id in range(model.start_layer, model.end_layer)
+        if isinstance(model.layers[layer_id].mlp, MiniMaxM3MoE)
+    }
+
+
 class MiniMaxM3SparseForCausalLM(nn.Module):
     hf_to_sglang_mapper = WeightsMapper(
         orig_to_new_substr={".block_sparse_moe.": ".mlp."}
@@ -2334,6 +2357,13 @@ class MiniMaxM3SparseForCausalLM(nn.Module):
             self.lm_head = PPMissingLayer()
 
         self.capture_aux_hidden_states = False
+        self._routed_experts_weights_of_layer = LazyValue(
+            lambda: collect_routed_experts_weights(self.model)
+        )
+
+    @property
+    def routed_experts_weights_of_layer(self):
+        return self._routed_experts_weights_of_layer.value
 
     def get_input_embeddings(self):
         return self.model.get_input_embeddings()
