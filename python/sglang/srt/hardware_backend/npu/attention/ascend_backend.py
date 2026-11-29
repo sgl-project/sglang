@@ -1317,7 +1317,7 @@ class AscendAttnBackend(AttentionBackend):
                 self.token_to_kv_pool.translate_loc_from_full_to_swa(out_cache_loc)
             )
         if seq_lens_cpu is not None:
-            # Compute the host-side KV lengths visible to this attention step. Target
+            # Compute the host-side KV lengths visible to this attention step.
             # Live UNO and DFlash host lengths already include the query block.
             # UNO capture still supplies dummy prefixes, so add the width there.
             attention_kv_lens_cpu = seq_lens_cpu[:bs].int()
@@ -1526,7 +1526,7 @@ class AscendAttnBackend(AttentionBackend):
             # recomputes it): gathering seq_lens[:bs] here would force a D2H
             # sync for models (e.g. DSA+MTP) whose replay path is otherwise
             # sync-free.
-            if _is_uno_forward(spec_info):
+            if _is_uno_forward(spec_info) and seq_lens_cpu is not None:
                 metadata.seq_lens_cpu_list = attention_kv_lens_cpu.tolist()
             elif _is_dflash_verify(spec_info):
                 if seq_lens_cpu is not None:

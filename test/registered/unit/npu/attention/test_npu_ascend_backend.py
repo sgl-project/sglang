@@ -1,3 +1,4 @@
+# ruff: noqa: E402
 """
 Unit tests for the Ascend attention backends.
 """
@@ -54,22 +55,24 @@ class TestUnoGraphKvLengths(unittest.TestCase):
         backend.use_sliding_window_kv_pool = False
         backend.speculative_num_draft_tokens = 8
         backend.page_size = 16
+        backend.max_num_pages = 8
         backend.req_to_token = torch.arange(128, dtype=torch.int32).view(1, -1)
         mode = SimpleNamespace(
             is_target_verify=lambda: True, is_decode_or_idle=lambda: False
         )
-        with patch.object(
-            backend_mod, "get_parallel", return_value=SimpleNamespace(dcp_enabled=False)
-        ):
-            backend._apply_cuda_graph_metadata(
-                bs=bs,
-                req_pool_indices=torch.zeros(bs, dtype=torch.int64),
-                seq_lens=seq_lens,
-                seq_lens_cpu=torch.tensor(host_lengths, dtype=torch.int32),
-                forward_mode=mode,
-                spec_info=SimpleNamespace(spec_input_type=kind),
-                in_capture=capture,
-            )
+        backend._apply_cuda_graph_metadata(
+            bs=bs,
+            req_pool_indices=torch.zeros(bs, dtype=torch.int64),
+            seq_lens=seq_lens,
+            seq_lens_cpu=(
+                torch.tensor(host_lengths, dtype=torch.int32)
+                if host_lengths is not None
+                else None
+            ),
+            forward_mode=mode,
+            spec_info=SimpleNamespace(spec_input_type=kind),
+            in_capture=capture,
+        )
         return metadata
 
     def test_capture_includes_query_block_in_fia_host_lengths(self):
@@ -97,6 +100,13 @@ class TestUnoGraphKvLengths(unittest.TestCase):
                 self.assertEqual(metadata.seq_lens.tolist(), [17, 33])
                 # Host lengths and the block table must agree at page boundaries.
                 self.assertEqual(metadata.block_tables[1, :3].tolist(), [0, 1, 2])
+
+    def test_uno_replay_without_host_mirror_uses_device_lengths(self):
+        metadata = self.apply_metadata(
+            backend_mod.SpecInputType.UNO_VERIFY, [9], None, capture=False
+        )
+        self.assertEqual(metadata.seq_lens.tolist(), [17])
+        self.assertEqual(metadata.seq_lens_cpu_list, [9])
 
     def test_dflash_host_length_behavior_is_preserved(self):
         metadata = self.apply_metadata(
