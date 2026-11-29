@@ -1289,10 +1289,6 @@ class Envs:
     # On gfx95x with SGLANG_USE_AITER=1, quantize the BF16 Qwen3.5/3.8 GDN
     # in_proj_qkvz and out_proj to MXFP4 after loading. 0 keeps them BF16.
     SGLANG_ROCM_GDN_ONLINE_MXFP4 = EnvBool(True)
-    # On gfx95x, run the target verify of a draft tree (and, in the AITER
-    # backend's Triton verify path, of a chain) on the split-KV verify kernel
-    # instead of extend_attention_fwd, which walks the prefix serially.
-    SGLANG_ROCM_SPLITKV_VERIFY_TREE = EnvBool(True)
     # ROCm decode attention kernel: auto (aiter_sparse on gfx950, tilelang elsewhere) |
     # aiter_sparse | tilelang | triton | torch | comparison | unified_kv_triton
     SGLANG_HACK_FLASHMLA_BACKEND = EnvStr("auto")

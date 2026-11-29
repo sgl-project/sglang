@@ -805,9 +805,7 @@ class AiterAttnBackend(AttentionBackend):
         # A target verify that no AITER kernel serves (a draft tree, or a chain
         # without the unified verify) runs the Triton extend kernel under its
         # tree mask; on gfx95 the split-KV verify kernel takes it in tree mode.
-        self.use_verify_splitkv_tree = (
-            is_gfx95_supported() and envs.SGLANG_ROCM_SPLITKV_VERIFY_TREE.get()
-        )
+        self.use_verify_splitkv_tree = is_gfx95_supported()
         self.num_head = (
             model_runner.model_config.num_attention_heads // get_parallel().attn_tp_size
         )
@@ -5420,11 +5418,7 @@ class AiterAttnBackend(AttentionBackend):
                 if self.use_verify_splitkv_tree and self.verify_splitkv_fwd(
                     *verify_args,
                     logit_cap=layer.logit_cap,
-                    sliding_window_size=(
-                        layer.sliding_window_size
-                        if layer.sliding_window_size is not None
-                        else -1
-                    ),
+                    sliding_window_size=layer.sliding_window_size,
                     sinks=sinks,
                     xai_temperature_len=layer.xai_temperature_len,
                     tree_mask=True,

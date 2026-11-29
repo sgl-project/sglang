@@ -286,11 +286,7 @@ class TritonAttnBackend(AttentionBackend):
         self.use_verify_splitkv = (_is_cuda or is_gfx95_supported()) and self.topk == 1
         # A draft tree (topk > 1) on gfx95: the same split-KV prefix stage, with
         # the tree mask on the draft-draft block.
-        self.use_verify_splitkv_tree = (
-            is_gfx95_supported()
-            and envs.SGLANG_ROCM_SPLITKV_VERIFY_TREE.get()
-            and self.topk > 1
-        )
+        self.use_verify_splitkv_tree = is_gfx95_supported() and self.topk > 1
         self.use_mla = model_runner.model_config.attention_arch == AttentionArch.MLA
         # The grouped-head verify kernel is tuned for Kimi-K3 MLA and Qwen3.5
         # GQA with exactly one TP-local KV head.

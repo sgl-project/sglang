@@ -25,13 +25,8 @@ Two Triton kernels:
   * ``_verify_combine_stage2``: combines the prefix splits (LSE merge) with the
     small causal draft-draft block and writes the output.
 
-Tree mode swaps in two more:
-  * ``_verify_prefix_stage1_gqa`` (from ``TREE_GQA_MIN_BS`` requests up): the
-    prefix stage with the query heads of one KV head packed into one program, so
-    each prefix K/V block is loaded once per KV head instead of once per query
-    head.
-  * ``_verify_combine_stage2_tree``: the combine stage with the draft-draft block
-    masked by the tree instead of causally.
+Tree mode swaps in ``_verify_combine_stage2_tree``: the combine stage with the
+draft-draft block masked by the tree instead of causally.
 
 ``verify_splitkv_fwd(...)`` takes the SAME positional args as
 ``extend_attention_fwd``; it runs the split-KV path when it can serve the case
@@ -122,22 +117,11 @@ def choose_n_splits(avg_seqlen):
 # ---------------------------------------------------------------------------
 # Tree mode (topk > 1): tuning and split sizing.
 # ---------------------------------------------------------------------------
-# The tree mode of this module (these constants, _verify_prefix_stage1_gqa,
-# _verify_combine_stage2_tree and their dispatch) is ported from eagle-hq/sglang
-# (branch eagle/v0.1.0-rocm):
+# The tree mode of this module (these constants, _verify_combine_stage2_tree and
+# its dispatch) is ported from eagle-hq/sglang (branch eagle/v0.1.0-rocm):
 #   Copyright (c) 2026 Advanced Micro Devices, Inc.
 #   SPDX-License-Identifier: Apache-2.0
 #
-# From this many requests up, the prefix stage packs the query heads of a KV head
-# into one program (_verify_prefix_stage1_gqa); below it the per-head stage has
-# more programs to fill the device.
-TREE_GQA_MIN_BS = 4
-GQA_MAX_ROWS = 128
-GQA_TARGET_PROGRAMS = 512
-GQA_MAX_N_SPLITS = 64
-GQA_MIN_KEYS_PER_SPLIT = 256
-GQA_BLOCK_N = 32
-GQA_NUM_WARPS = 8
 # Output columns per tree-combine program (power of two; the head dim covers 1+ tiles).
 TREE_COMBINE_DV_TILE = 64
 # At least this many prefix keys per split. The split count is fixed when a graph
@@ -163,24 +147,6 @@ def tree_l_pad(l_ext):
 def scratch_bytes_per_request(h_q, n_splits, l_pad, v_head_dim):
     """Bytes of prefix partials (fp32 outputs and LSEs) one request takes."""
     return 4 * h_q * n_splits * l_pad * (v_head_dim + 1)
-
-
-def gqa_rows(group, l_pad):
-    """Rows per packed prefix program and the number of row chunks per KV head."""
-    rows = min(GQA_MAX_ROWS, triton.next_power_of_2(group * l_pad))
-    return rows, triton.cdiv(group * l_pad, rows)
-
-
-def choose_n_splits_gqa(avg_seqlen, bs, h_kv, n_chunks):
-    """Split count for the packed prefix grid (bs, h_kv * n_chunks, N_SPLITS): enough
-    programs to fill the device (~GQA_TARGET_PROGRAMS), at least
-    GQA_MIN_KEYS_PER_SPLIT keys per split, a power of two in [4, GQA_MAX_N_SPLITS].
-    Static shapes only (graph safe), like choose_n_splits."""
-    base = max(1, bs * h_kv * n_chunks)
-    n = triton.next_power_of_2(triton.cdiv(GQA_TARGET_PROGRAMS, base))
-    n = min(n, max(1, int(avg_seqlen) // GQA_MIN_KEYS_PER_SPLIT))
-    n = 1 << (max(1, n).bit_length() - 1)  # round down to a power of two
-    return max(4, min(GQA_MAX_N_SPLITS, n))
 
 
 @triton.jit
@@ -506,141 +472,6 @@ def _verify_combine_stage2(
 
 
 @triton.jit
-def _verify_prefix_stage1_gqa(
-    Q,  # [extend_tokens, H_Q, D]
-    K_Buffer,  # [pool_tokens, H_KV, D]
-    V_Buffer,  # [pool_tokens, H_KV, Dv]
-    sm_scale,
-    k_scale,
-    v_scale,
-    qo_indptr,
-    kv_indptr,
-    kv_indices,
-    Att_Out,  # [BS, H_Q, N_SPLITS, L_EXT, Dv]  fp32
-    Att_Lse,  # [BS, H_Q, N_SPLITS, L_EXT]      fp32
-    stride_qbs,
-    stride_qh,
-    stride_buf_kbs,
-    stride_buf_kh,
-    stride_buf_vbs,
-    stride_buf_vh,
-    stride_ob,
-    stride_oh,
-    stride_os,
-    stride_ol,
-    stride_lb,
-    stride_lh,
-    stride_ls,
-    kv_group_num: tl.constexpr,
-    N_SPLITS: tl.constexpr,
-    L_EXT: tl.constexpr,  # per-head padded row count (power of 2)
-    ROWS: tl.constexpr,  # rows per program: a chunk of kv_group_num * L_EXT (power of 2)
-    HEAD_DIM: tl.constexpr,
-    V_HEAD_DIM: tl.constexpr,
-    BLOCK_DMODEL: tl.constexpr,
-    BLOCK_DV: tl.constexpr,
-    BLOCK_N: tl.constexpr,
-    MIN_BLOCK_KV: tl.constexpr,
-    MIN_SPLIT_KEYS: tl.constexpr = 0,
-):
-    """_verify_prefix_stage1 with the query heads of one KV head packed into one tile.
-
-    Program (b, kv_head * n_chunks + chunk, split) handles rows
-    [chunk * ROWS, (chunk + 1) * ROWS) of the kv_group_num * L_EXT (head, draft-token)
-    rows that share kv_head, so each prefix K/V block is loaded once for all of them
-    (the per-head kernel streams it kv_group_num times). Outputs and LSEs land in the
-    per-head layout stage 2 reads."""
-    cur_batch = tl.program_id(0)
-    n_chunks: tl.constexpr = (kv_group_num * L_EXT + ROWS - 1) // ROWS
-    cur_kv_head = tl.program_id(1) // n_chunks
-    chunk = tl.program_id(1) % n_chunks
-    split_kv_id = tl.program_id(2)
-
-    offs_d = tl.arange(0, BLOCK_DMODEL)
-    offs_dv = tl.arange(0, BLOCK_DV)
-    rows = chunk * ROWS + tl.arange(0, ROWS)
-    g = rows // L_EXT  # query head within the group
-    l = rows % L_EXT  # draft token
-    head = cur_kv_head * kv_group_num + g
-
-    cur_q_start = tl.load(qo_indptr + cur_batch)
-    l_ext = tl.load(qo_indptr + cur_batch + 1) - cur_q_start
-    mask_r = (g < kv_group_num) & (l < l_ext)
-
-    cur_batch_kv_start_idx = tl.load(kv_indptr + cur_batch)
-    cur_batch_seq_len = tl.load(kv_indptr + cur_batch + 1) - cur_batch_kv_start_idx
-    kv_len_per_split = (
-        tl.cdiv(tl.cdiv(cur_batch_seq_len, N_SPLITS), MIN_BLOCK_KV) * MIN_BLOCK_KV
-    )
-    if MIN_SPLIT_KEYS > 0:
-        # Short prefixes use fewer, larger splits (the rest exit at once).
-        kv_len_per_split = tl.maximum(kv_len_per_split, MIN_SPLIT_KEYS)
-    split_kv_start = kv_len_per_split * split_kv_id
-    split_kv_end = tl.minimum(split_kv_start + kv_len_per_split, cur_batch_seq_len)
-
-    offs_lse = cur_batch * stride_lb + head * stride_lh + split_kv_id * stride_ls + l
-    if split_kv_end > split_kv_start:
-        q = tl.load(
-            Q
-            + (cur_q_start + l)[:, None] * stride_qbs
-            + head[:, None] * stride_qh
-            + offs_d[None, :],
-            mask=mask_r[:, None] & (offs_d[None, :] < HEAD_DIM),
-            other=0.0,
-        )
-        q_k = q.to(K_Buffer.dtype.element_ty)
-        e_max = tl.zeros([ROWS], dtype=tl.float32) - float("inf")
-        e_sum = tl.zeros([ROWS], dtype=tl.float32)
-        acc = tl.zeros([ROWS, BLOCK_DV], dtype=tl.float32)
-        base_offs_k = cur_kv_head * stride_buf_kh + offs_d[:, None]
-        base_offs_v = cur_kv_head * stride_buf_vh + offs_dv[None, :]
-        for start_n in tl.range(split_kv_start, split_kv_end, BLOCK_N):
-            offs_n = start_n + tl.arange(0, BLOCK_N)
-            n_mask = offs_n < split_kv_end
-            kv_loc = tl.load(
-                kv_indices + cur_batch_kv_start_idx + offs_n, mask=n_mask, other=0
-            )
-            # int32 indices: see _verify_prefix_stage1.
-            kv_loc = kv_loc.to(tl.int64)
-            k = tl.load(
-                K_Buffer + kv_loc[None, :] * stride_buf_kbs + base_offs_k,
-                mask=(offs_d[:, None] < HEAD_DIM) & n_mask[None, :],
-                other=0.0,
-            )
-            qk = tl.dot(q_k, k) * (sm_scale * k_scale)
-            qk = tl.where(n_mask[None, :], qk, float("-inf"))
-            v = tl.load(
-                V_Buffer + kv_loc[:, None] * stride_buf_vbs + base_offs_v,
-                mask=n_mask[:, None] & (offs_dv[None, :] < V_HEAD_DIM),
-                other=0.0,
-            )
-            n_e_max = tl.maximum(tl.max(qk, 1), e_max)
-            re_scale = tl.exp(e_max - n_e_max)
-            p = tl.exp(qk - n_e_max[:, None])
-            acc = acc * re_scale[:, None] + tl.dot(p.to(v.dtype), v)
-            e_sum = e_sum * re_scale + tl.sum(p, 1)
-            e_max = n_e_max
-        acc *= v_scale
-        tl.store(
-            Att_Out
-            + cur_batch * stride_ob
-            + head[:, None] * stride_oh
-            + split_kv_id * stride_os
-            + l[:, None] * stride_ol
-            + offs_dv[None, :],
-            acc / e_sum[:, None],
-            mask=mask_r[:, None] & (offs_dv[None, :] < V_HEAD_DIM),
-        )
-        tl.store(Att_Lse + offs_lse, e_max + tl.log(e_sum), mask=mask_r)
-    else:
-        tl.store(
-            Att_Lse + offs_lse,
-            tl.zeros([ROWS], tl.float32) - float("inf"),
-            mask=mask_r,
-        )
-
-
-@triton.jit
 def _verify_combine_stage2_tree(
     Att_Out,  # [BS, H_Q, N_SPLITS, L_EXT, Dv]  fp32
     Att_Lse,  # [BS, H_Q, N_SPLITS, L_EXT]      fp32
@@ -833,8 +664,7 @@ class VerifySplitKV:
     addresses stay fixed (CUDA/HIP-graph safe) and GPU memory does not grow per
     batch size. The kernel grid uses the actual per-call bs (<= max_bs).
 
-    ``tree`` selects the tree mode (the combine stage reads the tree mask) and
-    ``gqa`` its packed prefix stage."""
+    ``tree`` selects the tree mode (the combine stage reads the tree mask)."""
 
     def __init__(
         self,
@@ -849,7 +679,6 @@ class VerifySplitKV:
         block_n=DEFAULT_BLOCK_N,
         num_warps=DEFAULT_NUM_WARPS,
         tree=False,
-        gqa=False,
     ):
         self.h_q = h_q
         self.h_kv = h_kv
@@ -858,7 +687,6 @@ class VerifySplitKV:
         self.v_head_dim = v_head_dim
         self.l_ext = l_ext  # real draft tokens per seq (fixed == 4)
         self.tree = tree
-        self.gqa = gqa
         self.l_pad = tree_l_pad(l_ext) if tree else triton.next_power_of_2(l_ext)
         # The prefix and combine stages must size the splits alike.
         self.min_split_keys = TREE_MIN_SPLIT_KEYS if tree else 0
@@ -913,49 +741,6 @@ class VerifySplitKV:
         k_scale,
         v_scale,
     ):
-        if self.gqa:
-            rows, n_chunks = gqa_rows(self.group, self.l_pad)
-            _verify_prefix_stage1_gqa[(bs, self.h_kv * n_chunks, self.n_splits)](
-                q_extend,
-                k_buffer,
-                v_buffer,
-                sm_scale,
-                k_scale,
-                v_scale,
-                qo_indptr,
-                kv_indptr,
-                kv_indices,
-                self.att_out,
-                self.att_lse,
-                q_extend.stride(0),
-                q_extend.stride(1),
-                k_buffer.stride(0),
-                k_buffer.stride(1),
-                v_buffer.stride(0),
-                v_buffer.stride(1),
-                self.att_out.stride(0),
-                self.att_out.stride(1),
-                self.att_out.stride(2),
-                self.att_out.stride(3),
-                self.att_lse.stride(0),
-                self.att_lse.stride(1),
-                self.att_lse.stride(2),
-                kv_group_num=self.group,
-                N_SPLITS=self.n_splits,
-                L_EXT=self.l_pad,
-                ROWS=rows,
-                HEAD_DIM=self.head_dim,
-                V_HEAD_DIM=self.v_head_dim,
-                BLOCK_DMODEL=triton.next_power_of_2(self.head_dim),
-                BLOCK_DV=triton.next_power_of_2(self.v_head_dim),
-                BLOCK_N=GQA_BLOCK_N,
-                MIN_BLOCK_KV=_MIN_BLOCK_KV,
-                MIN_SPLIT_KEYS=self.min_split_keys,
-                num_warps=GQA_NUM_WARPS,
-                num_stages=1,
-                **_AMD_LAUNCH_KWARGS,
-            )
-            return
         grid = (bs, self.h_q, self.n_splits)
         _verify_prefix_stage1[grid](
             q_extend,
@@ -1182,9 +967,8 @@ def _get_vk(
     device,
     n_splits=DEFAULT_N_SPLITS,
     tree=False,
-    gqa=False,
 ):
-    key = (h_q, h_kv, head_dim, v_head_dim, l_ext, str(device), n_splits, tree, gqa)
+    key = (h_q, h_kv, head_dim, v_head_dim, l_ext, str(device), n_splits, tree)
     vk = _VK_CACHE.get(key)
     if vk is None:
         block_n, num_warps = block_config(head_dim)
@@ -1200,7 +984,6 @@ def _get_vk(
             block_n=block_n,
             num_warps=num_warps,
             tree=tree,
-            gqa=gqa,
         )
         _VK_CACHE[key] = vk
     else:
@@ -1407,14 +1190,7 @@ def verify_splitkv_fwd(
     # mixed-length batches stay correct -- shorter seqs simply write fewer
     # active splits (the rest emit the -inf lse sentinel, ignored in stage2).
     avg_seqlen = kv_indices.shape[0] / max(1, bs)
-    # Graphs are captured per batch size, not per context: a tree picks its prefix
-    # stage by the batch size.
-    use_gqa = tree_mask and bs >= TREE_GQA_MIN_BS
-    if use_gqa:
-        _, n_chunks = gqa_rows(h_q // h_kv, tree_l_pad(l_ext))
-        n_splits = choose_n_splits_gqa(avg_seqlen, bs, h_kv, n_chunks)
-    else:
-        n_splits = choose_n_splits(avg_seqlen)
+    n_splits = choose_n_splits(avg_seqlen)
 
     if tree_mask:
         # Tree scratch follows the batches that ran, not the request pool.
@@ -1438,7 +1214,6 @@ def verify_splitkv_fwd(
         q_extend.device,
         n_splits=n_splits,
         tree=tree_mask,
-        gqa=use_gqa,
     )
     vk(
         q_extend,
