@@ -219,7 +219,7 @@ class _DecodeNode:
             beam_coordinator=SimpleNamespace(retire_group=lambda req: None),
             hisparse_coordinator=None,
             uocr_runtime=None,
-            penalty_status_pool=s.sampling_params_pool.penalty_status_pool,
+            sampling_params_pool=s.sampling_params_pool,
             send_abort_output=lambda abort_req, req: None,
             stream_output=lambda *a, **k: None,
         )
