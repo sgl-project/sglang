@@ -4,6 +4,7 @@ import asyncio
 import json
 import re
 import socket
+import sys
 from contextlib import AsyncExitStack, asynccontextmanager
 
 import httpx
@@ -16,6 +17,7 @@ from sglang_activation_monitor_sidecar.service import Sidecar, create_app
 from test_service import CumulativeScorer, finish, input_start, rows
 
 from sglang.srt.arg_groups.serving_hook import handle_grpc_args
+from sglang.srt.environ import envs
 from sglang.srt.managers.io_struct import GenerateReqInput
 from sglang.srt.runtime_context import (
     create_context,
@@ -59,7 +61,9 @@ def launcher_context(*args):
         sidecar="sglang_activation_monitor_sidecar",
         sidecar_args=["--monitor", "probe=/unused", *args],
     )
-    handle_grpc_args(server)
+    # --sidecar needs --grpc-port, which only the Rust server serves.
+    with envs.SGLANG_RUST_SERVER.override(True):
+        handle_grpc_args(server)
     return create_context(server, role="tokenizer")
 
 
@@ -284,3 +288,7 @@ def test_advertised_address_and_startup_diagnostic(tmp_path, caplog, monkeypatch
     publish_members(members, [("192.0.2.7", 8001)])
     route.check_local_membership()
     assert "192.0.2.7:9100" in caplog.text and str(members) in caplog.text
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__]))
