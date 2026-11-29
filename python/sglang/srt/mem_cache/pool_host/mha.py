@@ -179,6 +179,12 @@ class MHATokenToKVPoolHost(HostKVCache):
             require_kvcacheio_ops(
                 pool=type(self).__name__, layout=layout, ops=self._kvcacheio_ops
             )
+            if token_origins is not None:
+                require_kvcacheio_ops(
+                    pool=type(self).__name__,
+                    layout="token_origins",
+                    ops=self._kvcacheio_ops,
+                )
         infos = (buffer_info, *draft_buffer_infos)
         for info in infos:
             if info.scales is not None and info.scales.layout not in (
@@ -509,6 +515,7 @@ class MHATokenToKVPoolHost(HostKVCache):
                     "transfer_kv_per_layer_ph_lf",
                     "transfer_kv_all_layer_lf_ph",
                 ),
+                "token_origins": ("transfer_kv_per_layer_mla",),
             },
             "direct": {
                 "layer_first": ("transfer_kv_direct",),
@@ -516,6 +523,7 @@ class MHATokenToKVPoolHost(HostKVCache):
                     "transfer_kv_per_layer_direct_pf_lf",
                     "transfer_kv_all_layer_direct_lf_pf",
                 ),
+                "token_origins": ("transfer_kv_direct",),
             },
         }
 
