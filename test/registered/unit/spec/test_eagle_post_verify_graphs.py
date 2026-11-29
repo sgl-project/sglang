@@ -983,6 +983,11 @@ class TestAsyncHostCopyReadsItsOwnRound(CustomTestCase):
         def verify_round():
             outputs = graphs.run(
                 batch=batch,
+                route=VerifyRoute.derive(
+                    batch.sampling_info,
+                    has_grammar=batch.has_grammar,
+                    has_watermark=batch.sampling_info.watermark is not None,
+                ),
                 verify_input=verify_input,
                 logits_output=logits_output,
                 can_run_cuda_graph=True,
