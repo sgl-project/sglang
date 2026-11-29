@@ -864,7 +864,6 @@ class DeepseekSparseAttnBackend(
         self.dsa_packed_extend_topk = _is_hip or kimi_k31
         self.dsa_index_kpool = get_dsa_index_kpool(hf_config)
         self.physical_page_size = model_runner.page_size // self.dsa_index_kpool
-        self.dsa_shards_index_k = dsa_shards_index_k()
         if model_runner.is_draft_worker and not dsa_draft_shards_under_dcp(
             model_runner.model_config.hf_config, get_parallel().attn_dcp_size
         ):
@@ -872,6 +871,7 @@ class DeepseekSparseAttnBackend(
         else:
             self.attn_dcp_size = get_parallel().attn_dcp_size
             self.attn_dcp_rank = get_parallel().attn_dcp_rank
+        self.dsa_shards_index_k = dsa_shards_index_k() and self.attn_dcp_size > 1
         sharded_dcp_size = self.attn_dcp_size if self.dsa_shards_index_k else 1
         self.real_page_span = self.physical_page_size * sharded_dcp_size
         if self.dsa_shards_index_k and self.dsa_index_kpool > 1:
@@ -975,7 +975,7 @@ class DeepseekSparseAttnBackend(
                     "nvfp4_ds_mla."
                 )
             _validate_prims_ts_dcp(
-                dcp_size=get_parallel().attn_dcp_size,
+                dcp_size=self.attn_dcp_size,
                 shards_index_k=self.dsa_shards_index_k,
             )
             kv_cache_format = "nvfp4.fp8rope" if self.dsa_kv_nvfp4 else "native"
