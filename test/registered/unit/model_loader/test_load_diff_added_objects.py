@@ -361,6 +361,17 @@ class TestOwnerRefuses(AddedObjectsCase):
                 why = self.refused(change, built)
                 self.assertIn("layers.0.table: loading left a tensor that holds", why)
 
+    def test_addresses_in_a_tensor_the_model_was_built_with(self):
+        # Unchanged by loading, still the owner's addresses: a reader installs
+        # the owner's bytes over its own table.
+        def built(layer):
+            layer.register_buffer(
+                "table", torch.tensor([7, layer.fn.data_ptr() + 4], dtype=torch.int64)
+            )
+
+        why = self.refused(lambda layer: None, built)
+        self.assertIn("layers.0.table: loading left a tensor that holds", why)
+
     def test_a_moved_object_whose_call_or_factory_loading_changed(self):
         def built(layer):
             layer.q.quant_method.scale = partial(torch.mul, other=2)

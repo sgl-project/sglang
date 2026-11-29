@@ -22,7 +22,6 @@ It shares nothing with the validator but the schema.
 
 from __future__ import annotations
 
-import hashlib
 import itertools
 import logging
 import sys
@@ -113,14 +112,8 @@ def record_construction(model: nn.Module) -> Any:
         for path, desc in walk.values.items()
         if desc[0] == "o" and path in refs
     }
-    int_tensors = {
-        path: digest
-        for path, tensor in walk.tensors.items()
-        if (digest := _int_digest(tensor)) is not None
-    }
     return Baseline(
         states=states,
-        int_tensors=int_tensors,
         model=weakref.ref(model),
         structure=structure_digest(model),
         modules={name: (type(m), _weak(m)) for name, m in walk.modules},
@@ -167,7 +160,7 @@ def export(
     ops = _diff(constructed, after, ctx, modules_now, new_modules, problems)
     problems += _moved_problems(constructed, after, ctx)
     problems += _address_keys(after, ctx)
-    problems += _address_tensors(constructed, after, ctx)
+    problems += _address_tensors(after, ctx)
     if problems:
         raise SnapshotError("cannot hand the loaded model to a reader", problems)
     t_digest = time.perf_counter()
@@ -326,7 +319,6 @@ class Baseline(msgspec.Struct):
     module_level: ModuleLevel
     problems: List[str]
     states: Dict[tuple, Any] = {}  # object_state of each object in refs
-    int_tensors: Dict[tuple, bytes] = {}  # _int_digest of the tensors that have one
 
     def same(self, path: tuple, value: Any) -> bool:
         """Whether ``value`` is the object the model held at ``path`` when it
@@ -494,28 +486,13 @@ def _address_keys(after: Walk, ctx: EncodeContext) -> List[str]:
     return problems
 
 
-_MAX_KEPT_INTS = 1 << 22
-
-
-def _int_digest(tensor: torch.Tensor) -> Optional[bytes]:
-    """A digest of the values of a tensor of 64-bit integers; None for any
-    other tensor, and for one too large to keep track of."""
-    if (
-        tensor.dtype not in (torch.int64, torch.uint64)
-        or not 0 < tensor.numel() <= _MAX_KEPT_INTS
-        or tensor.device.type == "meta"
-    ):
-        return None
-    values = tensor.detach().contiguous().view(torch.int64).reshape(-1).cpu()
-    return hashlib.blake2b(values.numpy().tobytes(), digest_size=16).digest()
-
-
-def _address_tensors(baseline: Baseline, after: Walk, ctx: EncodeContext) -> List[str]:
-    """Every tensor of 64-bit integers that loading made or changed and that
-    holds an address inside a storage of the model (a table of pointers that
-    a kernel follows, such as the bases of shards mapped from other ranks): a
-    reader's addresses differ, and following the owner's is an illegal
-    access. It sees only addresses inside the model's own storages."""
+def _address_tensors(after: Walk, ctx: EncodeContext) -> List[str]:
+    """Every tensor of 64-bit integers the model holds that holds an address
+    inside a storage of the model (a table of pointers that a kernel follows,
+    such as the bases of shards mapped from other ranks): a reader's addresses
+    differ, and following the owner's is an illegal access. A table the model
+    was built with counts too: a reader installs the owner's bytes over its
+    own. It sees only 64-bit addresses inside the model's own storages."""
     if not ctx.addresses:
         return []
     starts = torch.tensor([start for start, _ in ctx.addresses], dtype=torch.int64)
@@ -530,9 +507,6 @@ def _address_tensors(baseline: Baseline, after: Walk, ctx: EncodeContext) -> Lis
             or tensor.device.type == "meta"
         ):
             continue
-        built = baseline.int_tensors.get(path)
-        if built is not None and built == _int_digest(tensor):
-            continue  # the values the model was built with
         values = tensor.detach().contiguous().view(torch.int64).reshape(-1).cpu()
         slot = torch.bucketize(values, starts, right=True) - 1
         inside = (slot >= 0) & (values < ends[slot.clamp(min=0)])
