@@ -1,0 +1,74 @@
+schema_version: ppu-serving/v1
+ppu:
+  framework: sglang
+  visibility: public
+  assets: {model: minimax-m3.1-flash-fp8, tokenizer: minimax-m3.1-flash-fp8}
+  hf_model_id: T-HEAD/MiniMax-M3.1-Flash-Quant-W-FP8-PerChannel-A-FP8-PerToken
+  topology: {kind: single_node, nodes: 1, devices_per_node: 8}
+model:
+  model_id: MiniMaxAI/MiniMax-M3.1-Flash
+  base_args: []
+variants:
+  default:
+    precision: fp8
+    hardware: zhenwu_m890
+    extra_args:
+      - --tp-size
+      - "8"
+      - --mem-fraction-static
+      - "0.9"
+      - --attention-backend
+      - fa3
+      - --page-size
+      - "128"
+      - --kv-cache-dtype
+      - fp8_e4m3
+      - --moe-runner-backend
+      - deep_gemm
+      - --disable-shared-experts-fusion
+      - --cuda-graph-max-bs-decode
+      - "16"
+      - --disable-prefill-cuda-graph
+      - --reasoning-parser
+      - auto
+      - --tool-call-parser
+      - auto
+      - --trust-remote-code
+  w8a8_810e:
+    precision: w8a8_int8
+    hardware: zhenwu_810e
+    topology: {kind: single_node, nodes: 1, devices_per_node: 8}
+    assets: {model: minimax-m3.1-flash-810e-w8a8, tokenizer: minimax-m3.1-flash-810e-w8a8}
+    hf_model_id: T-HEAD/MiniMax-M3.1-Flash-Quant-W-INT8-PerChannel-A-INT8-PerToken
+    golden_model_key: minimax_m31_flash_w8a8
+    served_name: minimax-m3.1-flash-810e-w8a8
+    extra_args:
+      - --dtype
+      - bfloat16
+      - --tp-size
+      - "8"
+      - --attention-backend
+      - fa3
+      - --moe-runner-backend
+      - deep_gemm
+      - --page-size
+      - "128"
+      - --mem-fraction-static
+      - "0.9"
+      - --dist-timeout
+      - "3600"
+      - --watchdog-timeout
+      - "3600"
+      - --cuda-graph-backend-prefill
+      - disabled
+      - --reasoning-parser
+      - auto
+      - --tool-call-parser
+      - auto
+      - --tokenizer-worker-num
+      - "8"
+      - --quantization
+      - w8a8_int8
+      - --chunked-prefill-size
+      - "32768"
+      - --trust-remote-code

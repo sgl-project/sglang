@@ -33,6 +33,7 @@ from ppu_recipe import (
     _redact_error_text,
     _scan_text,
     _validate_flag_list,
+    golden_path_for,
     iter_recipe_catalog_entries,
 )
 from ppu_recipe import main as ppu_recipe_main
@@ -144,9 +145,20 @@ class RecipeContractTest(unittest.TestCase):
                     {"model": "glm-5.3-flash", "ppu_count": 2},
                     {"model": "glm-5.3-tp4", "ppu_count": 4},
                     {"model": "glm-5.3", "ppu_count": 8},
+                    {
+                        "model": "kimi-k2.6-810e-w4a8",
+                        "ppu_count": 8,
+                        "board": "OAM-810E",
+                    },
                     {"model": "kimi-k2.6", "ppu_count": 8},
                     {"model": "minimax-m3-fp8", "ppu_count": 8},
+                    {"model": "minimax-m3.1-flash", "ppu_count": 8},
                     {"model": "minimax-m3", "ppu_count": 8},
+                    {
+                        "model": "qwen3.8-27b-810e-bf16",
+                        "ppu_count": 1,
+                        "board": "OAM-810E",
+                    },
                     {"model": "qwen3.8-27b", "ppu_count": 2},
                     {"model": "qwen3.8-flash-next-tp4", "ppu_count": 4},
                     {"model": "qwen3.8-flash-next", "ppu_count": 8},
@@ -2882,6 +2894,21 @@ def _sample_sglang_parser() -> argparse.ArgumentParser:
         "--cp-strategy",
         "--schedule-policy",
         "--load-balance-method",
+        "--quantization",
+        "--speculative-attention-mode",
+        "--num-continuous-decode-steps",
+        "--cuda-graph-backend-prefill",
+        "--fp8-gemm-backend",
+        "--soft-watchdog-timeout",
+        "--speculative-dspark-block-size",
+        "--stream-interval",
+        "--decode-log-interval",
+        "--log-level",
+        "--tokenizer-worker-num",
+        "--linear-attn-backend",
+        "--pp-async-batch-depth",
+        "--max-total-tokens",
+        "--weight-loader-prefetch-num-threads",
     ):
         parser.add_argument(flag)
     for bflag in (
@@ -2906,6 +2933,10 @@ def _sample_sglang_parser() -> argparse.ArgumentParser:
         "--enable-hisparse",
         "--disaggregation-decode-enable-radix-cache",
         "--enable-hierarchical-cache",
+        "--enforce-disable-flashinfer-allreduce-fusion",
+        "--speculative-use-block-verification",
+        "--weight-loader-prefetch-checkpoints",
+        "--enable-linear-replayssm-spec",
     ):
         parser.add_argument(bflag, action="store_true")
     return parser
@@ -2943,7 +2974,7 @@ class PresetCatalogContractTest(unittest.TestCase):
             "## Registered Serving Presets (Benchmark & Disagg Catalog)", 1
         )
         self.assertIn("`Qwen3.8-27B.yaml`", catalog_section)
-        self.assertIn("`zhenwu_810e` / 2 / `single_node`", catalog_section)
+        self.assertIn("`zhenwu_810e` / 1 / `single_node`", catalog_section)
         self.assertIn("`fp8` (`fp8`)", catalog_section)
         self.assertIn("`bf16_810e` (`bf16`)", catalog_section)
         self.assertIn("`multi_node_ep` (4x8)", catalog_section)
@@ -2970,6 +3001,7 @@ class PresetCatalogContractTest(unittest.TestCase):
                 ("fp8", "pd_prefill", "zhenwu_m890"),
                 ("fp8", "pd_decode", "zhenwu_m890"),
                 ("bf16_810e", None, "zhenwu_810e"),
+                ("w8a8_810e", None, "zhenwu_810e"),
             ],
         )
         report = validate_paths(
@@ -2978,7 +3010,7 @@ class PresetCatalogContractTest(unittest.TestCase):
             parser=_sample_sglang_parser(),
         )
         self.assertTrue(report["parser_checked"])
-        self.assertEqual(report["checked_combinations"], 13)
+        self.assertEqual(report["checked_combinations"], 14)
 
         fp8 = resolve_recipe(glm_path, variant="fp8", preset="decode")
         self.assertEqual(fp8["hardware"], "zhenwu_m890")
@@ -3038,14 +3070,21 @@ class PresetCatalogContractTest(unittest.TestCase):
             [(e["variant"], e["preset"], e["hardware"]) for e in qwen_entries],
             [
                 ("default", None, "zhenwu_m890"),
-                ("default", None, "zhenwu_810e"),
+                ("bf16_810e", None, "zhenwu_810e"),
             ],
         )
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             shutil.copytree(REPO_ROOT / "test/ppu", root / "test/ppu")
+            (root / "test/ppu/policy/models/qwen3.8-27b-810e-bf16.yaml").unlink(
+                missing_ok=True
+            )
             small_bf16 = copy.deepcopy(qwen_doc)
+            small_bf16["variants"] = {"default": {"precision": "bf16"}}
+            small_bf16["model"]["base_args"] = list(
+                qwen_doc["variants"]["default"]["extra_args"]
+            )
             small_bf16["hardware_overrides"] = {
                 "zhenwu_810e": {"extra_args": ["--max-running-requests", "64"]}
             }
@@ -3079,17 +3118,23 @@ class PresetCatalogContractTest(unittest.TestCase):
                 pol_810e = _load_yaml(root / "test/ppu/policy/models/qwen3.8-27b.yaml")
                 pol_810e["hardware"] = "zhenwu_810e"
                 pol_810e["tiers"]["fast_sanity"]["preset"] = "decode"
+                pol_810e["tiers"]["fast_sanity"]["pr_default"] = False
                 (root / "test/ppu/policy/models/qwen3.8-27b-810e.yaml").write_text(
                     yaml.safe_dump(pol_810e, sort_keys=False)
                 )
                 validate_policy_structure(pol_810e, context="pol_810e", base_dir=root)
-                selected = {m["model"] for m in select("fast_sanity", "")["include"]}
+                selected = {
+                    m["model"]
+                    for m in select("fast_sanity", "", hardware="zhenwu_m890")[
+                        "include"
+                    ]
+                }
                 self.assertIn("qwen3.8-27b", selected)
                 self.assertNotIn("qwen3.8-27b-810e", selected)
                 with self.assertRaisesRegex(
                     ValueError, "targets hardware 'zhenwu_810e'"
                 ):
-                    select("fast_sanity", "qwen3.8-27b-810e")
+                    select("fast_sanity", "qwen3.8-27b-810e", hardware="zhenwu_m890")
 
             # Cross-binding M890 with int8 or 810E with mxfp4/fp8 must fail closed.
             for hw, bad_prec in (
@@ -3328,6 +3373,7 @@ class PresetCatalogContractTest(unittest.TestCase):
             REPO_ROOT / "test/ppu/recipes/deepseek-ai/DeepSeek-V4.1-Flash.yaml"
         )
         dsv41_1p1d = copy.deepcopy(dsv41_doc)
+        dsv41_1p1d["variants"] = {"default": dsv41_1p1d["variants"]["default"]}
         dsv41_1p1d["presets"] = {
             "pd_prefill": {
                 "hardware": "zhenwu_m890",
@@ -3498,6 +3544,8 @@ class PresetCatalogContractTest(unittest.TestCase):
                     pol["hardware"] = overrides["hardware"]
                 if "variant" in overrides:
                     pol["variant"] = overrides["variant"]
+                if overrides.get("hardware") == "zhenwu_810e":
+                    pol["tiers"]["fast_sanity"]["pr_default"] = False
                 if overrides["preset"] is None:
                     pol["tiers"]["fast_sanity"].pop("preset", None)
                 else:
@@ -3510,8 +3558,10 @@ class PresetCatalogContractTest(unittest.TestCase):
                 patch("ppu_recipe.REPO_ROOT", root),
                 patch("recipe_select.REPO_ROOT", root),
             ):
-                auto_selected = select("fast_sanity", "")["include"]
-                self.assertEqual(len(auto_selected), 13)
+                auto_selected = select("fast_sanity", "", hardware="zhenwu_m890")[
+                    "include"
+                ]
+                self.assertEqual(len(auto_selected), 14)
                 auto_keys = {item["model"] for item in auto_selected}
                 for slug in extra_policies:
                     self.assertNotIn(slug, auto_keys)
@@ -3519,23 +3569,23 @@ class PresetCatalogContractTest(unittest.TestCase):
                 with self.assertRaisesRegex(
                     ValueError, "requires topology 'multi_node_ep'"
                 ):
-                    select("fast_sanity", "glm-5.3-decode-ep")
+                    select("fast_sanity", "glm-5.3-decode-ep", hardware="zhenwu_m890")
                 with self.assertRaisesRegex(
                     ValueError, "requires topology 'pd_disagg'"
                 ):
-                    select("fast_sanity", "glm-5.3-pd-prefill")
+                    select("fast_sanity", "glm-5.3-pd-prefill", hardware="zhenwu_m890")
                 with self.assertRaisesRegex(
                     ValueError, "targets hardware 'zhenwu_810e'"
                 ):
-                    select("fast_sanity", "glm-5.3-810e")
+                    select("fast_sanity", "glm-5.3-810e", hardware="zhenwu_m890")
                 with self.assertRaisesRegex(
                     ValueError, "requires 16 devices, exceeding single-node"
                 ):
-                    select("fast_sanity", "glm-5.3-tp16")
+                    select("fast_sanity", "glm-5.3-tp16", hardware="zhenwu_m890")
                 with self.assertRaisesRegex(
                     ValueError, "unsupported cluster topology for policy glm-5.3-tp1"
                 ):
-                    select("fast_sanity", "glm-5.3-tp1")
+                    select("fast_sanity", "glm-5.3-tp1", hardware="zhenwu_m890")
                 with self.assertRaisesRegex(
                     ValueError, "unsupported cluster topology for policy glm-5.3-tp1"
                 ):
@@ -4952,6 +5002,9 @@ class PresetCatalogContractTest(unittest.TestCase):
             ):
                 unbound_dsv = copy.deepcopy(dsv_dcp)
                 unbound_dsv["ppu"].pop("hf_model_id", None)
+                unbound_dsv["variants"] = {
+                    "default": unbound_dsv["variants"]["default"]
+                }
                 for v_cfg in unbound_dsv["variants"].values():
                     v_cfg.pop("hf_model_id", None)
                 unbound_dsv["presets"]["pd_decode"]["args"].extend(dcp_tokens)
@@ -5015,7 +5068,7 @@ class PresetCatalogContractTest(unittest.TestCase):
                     "devices_per_node": 2,
                 }
                 pp_rec["variants"]["default"]["hardware"] = "zhenwu_m890"
-                pp_rec["model"]["base_args"] = [
+                pp_rec["variants"]["default"]["extra_args"] = [
                     "--tp-size",
                     "1",
                     "--pp-size",
@@ -5024,6 +5077,7 @@ class PresetCatalogContractTest(unittest.TestCase):
                     step_val,
                     "--disable-overlap-schedule",
                 ]
+                pp_rec["model"]["base_args"] = []
                 qwen_rec_file.write_text(yaml.safe_dump(pp_rec, sort_keys=False))
 
                 with (
@@ -5540,7 +5594,7 @@ class PresetCatalogContractTest(unittest.TestCase):
             qwen_doc = _load_yaml(qwen_head)
             qwen_doc["ppu"]["topology"]["devices_per_node"] = 4
             qwen_doc["ppu"]["external_env"] = ["SGLANG_NSA_DUAL_STREAM"]
-            qwen_doc["model"]["base_args"] = [
+            qwen_doc["variants"]["default"]["extra_args"] = [
                 "--tp-size",
                 "4",
                 "--dtype",
@@ -6090,6 +6144,342 @@ class PresetCatalogContractTest(unittest.TestCase):
                                 assets_map_path=colliding_map,
                                 served_model_name="recipe-model",
                             )
+
+    def test_oam_810e_anti_contention_and_changed_files_expansion(self):
+        default_fast = select("fast_sanity", "")["include"]
+        core_810e = [item for item in default_fast if item.get("board") == "OAM-810E"]
+        self.assertEqual(
+            core_810e,
+            [
+                {
+                    "model": "kimi-k2.6-810e-w4a8",
+                    "ppu_count": 8,
+                    "board": "OAM-810E",
+                },
+                {
+                    "model": "qwen3.8-27b-810e-bf16",
+                    "ppu_count": 1,
+                    "board": "OAM-810E",
+                },
+            ],
+        )
+
+        # Touching a recipe expands its on-change 810E policy.
+        by_recipe = select(
+            "fast_sanity",
+            "",
+            changed_files=["test/ppu/recipes/zai-org/GLM-5.3-Flash.yaml"],
+        )["include"]
+        self.assertIn(
+            {"model": "glm-5.3-flash-810e-w8a8", "ppu_count": 16, "board": "OAM-810E"},
+            by_recipe,
+        )
+
+        # Touching a policy or golden expands the corresponding 810E policy.
+        by_policy = select(
+            "fast_sanity",
+            "",
+            changed_files=["test/ppu/policy/models/minimax-m3-810e-w8a8.yaml"],
+        )["include"]
+        self.assertIn(
+            {"model": "minimax-m3-810e-w8a8", "ppu_count": 16, "board": "OAM-810E"},
+            by_policy,
+        )
+        by_golden = select(
+            "fast_sanity",
+            "",
+            changed_files=[
+                "test/ppu/golden/accuracy_qwen3.8_flash_next_bf16_810e.json"
+            ],
+        )["include"]
+        self.assertIn(
+            {
+                "model": "qwen3.8-flash-next-810e-bf16",
+                "ppu_count": 4,
+                "board": "OAM-810E",
+            },
+            by_golden,
+        )
+
+        # Explicit model_filter or include_all_810e=True exposes all 7 fast_sanity 810E policies.
+        all_fast_810e = [
+            item
+            for item in select("fast_sanity", "", include_all_810e=True)["include"]
+            if item.get("board") == "OAM-810E"
+        ]
+        self.assertEqual(len(all_fast_810e), 7)
+        self.assertEqual(
+            select("fast_sanity", "deepseek-v4.1-flash-810e-w8a8"),
+            {
+                "include": [
+                    {
+                        "model": "deepseek-v4.1-flash-810e-w8a8",
+                        "ppu_count": 16,
+                        "board": "OAM-810E",
+                    }
+                ]
+            },
+        )
+
+        # Nightly/model_sanity runs all 19 single-node policies (11 M890 + 8 810E).
+        all_nightly = select("model_sanity", "")["include"]
+        self.assertEqual(len(all_nightly), 19)
+        self.assertEqual(
+            sum(1 for item in all_nightly if item.get("board") == "OAM-810E"), 8
+        )
+        self.assertEqual(sum(1 for item in all_nightly if "board" not in item), 11)
+
+        with self.assertRaisesRegex(ValueError, "missing golden_model_key"):
+            golden_path_for({"hardware": "zhenwu_810e"})
+
+        # validate_paths rejects >3 pr_default:true 810E policies and non-bool pr_default.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            shutil.copytree(REPO_ROOT / "test/ppu", root / "test/ppu")
+            fourth = root / "test/ppu/policy/models/minimax-m3-810e-w8a8.yaml"
+            fourth_doc = _load_yaml(fourth)
+            fourth_doc["tiers"]["fast_sanity"]["pr_default"] = True
+            fourth.write_text(yaml.safe_dump(fourth_doc, sort_keys=False))
+            extra = root / "test/ppu/policy/models/glm-5.3-flash-810e-w8a8.yaml"
+            extra_doc = _load_yaml(extra)
+            extra_doc["tiers"]["fast_sanity"]["pr_default"] = True
+            extra.write_text(yaml.safe_dump(extra_doc, sort_keys=False))
+            with (
+                patch("ppu_recipe.REPO_ROOT", root),
+                patch("recipe_select.REPO_ROOT", root),
+            ):
+                with self.assertRaisesRegex(
+                    ValidationError,
+                    r"at most 3 single-node zhenwu_810e fast_sanity policies",
+                ):
+                    validate_paths(
+                        sorted((root / "test/ppu/policy").rglob("*.yaml")),
+                        sglang_parser_mode="skip",
+                    )
+
+            bad_bool = copy.deepcopy(fourth_doc)
+            bad_bool["tiers"]["fast_sanity"]["pr_default"] = "yes"
+            with self.assertRaisesRegex(
+                ValidationError, r"tiers\.fast_sanity\.pr_default must be a bool"
+            ):
+                validate_policy_structure(bad_bool, context="bad_pr_default")
+
+    def test_oam_810e_baseline_collection_publish_and_workflow_contract(self):
+        base = fast_result()
+        base.pop("layer_override")
+        base.update(
+            {
+                "model": "qwen3.8-27b-810e-bf16",
+                "tier": "model_sanity",
+                "route": "prebuilt-image",
+                "runtime_versions": {"sglang": "0.5.23", "torch": "2.13.0"},
+                "board": "OAM-810E",
+                "eval_s": 60,
+                "bench_s": 15,
+                "gsm8k_count": 1319,
+                "gsm8k_correct": 1200,
+                "gsm8k_score": round(1200 / 1319, 4),
+                "baseline_established": False,
+                "kv_gauge_zero_verified": True,
+                "c1_passed": True,
+                "c16_passed": True,
+                "cache_mode": "sanity_throughput_guard",
+            }
+        )
+        validate(base)
+
+        # Reject claiming golden comparison or baseline_established=True while checked-in golden is absent.
+        with self.assertRaisesRegex(ValueError, "claim a golden comparison"):
+            validate({**base, "golden_score": 0.91})
+        with self.assertRaisesRegex(ValueError, "claim a golden comparison"):
+            validate(
+                {
+                    **base,
+                    "baseline_established": True,
+                    "golden_score": round(1200 / 1319, 4),
+                    "accuracy_within_band": True,
+                }
+            )
+        with self.assertRaisesRegex(ValueError, "claim a golden comparison"):
+            validate({**base, "baseline_established": True})
+
+        # Reject baseline_established: False or spoofed golden_score on ZW-M890P with checked-in golden.
+        with self.assertRaisesRegex(ValueError, "unexpected Recipe board"):
+            validate(
+                {
+                    **base,
+                    "model": "glm-5.3",
+                    "board": "ZW-M890P",
+                }
+            )
+        m890_record = {k: v for k, v in base.items() if k != "board"}
+        m890_record["model"] = "glm-5.3"
+        with self.assertRaisesRegex(ValueError, "passing result lacks evidence"):
+            validate(m890_record)
+        with self.assertRaisesRegex(ValueError, "did not meet golden gate"):
+            validate(
+                {
+                    **m890_record,
+                    "golden_score": 0.9689,
+                    "accuracy_within_band": True,
+                }
+            )
+        # Passing M890 with exact checked-in golden passes; spoofed golden_score fails.
+        m890_pass = {
+            **m890_record,
+            "gsm8k_correct": 1278,
+            "gsm8k_score": 0.9689,
+            "golden_score": 0.9689,
+            "accuracy_within_band": True,
+            "baseline_established": True,
+        }
+        validate(m890_pass)
+        with self.assertRaisesRegex(ValueError, "did not meet golden gate"):
+            validate({**m890_pass, "golden_score": 0.95})
+
+        # Verify _policy_contract matches resolve_recipe across all registered policies and handles quoted YAML keys.
+        import recipe_publish as rp_mod
+        from recipe_publish import _policy_contract
+
+        for pol_path in sorted((REPO_ROOT / "test/ppu/policy/models").glob("*.yaml")):
+            pol_doc = _load_yaml(pol_path)
+            resolved = resolve_recipe(
+                REPO_ROOT / pol_doc["recipe"],
+                policy_path=pol_path,
+                tier=next(iter(pol_doc["tiers"])),
+            )
+            contract = _policy_contract(pol_path)
+            exp_board = (
+                "OAM-810E" if resolved["hardware"] == "zhenwu_810e" else "ZW-M890P"
+            )
+            self.assertEqual(contract["expected_board"], exp_board, pol_path.name)
+            self.assertEqual(
+                contract["golden_model_key"],
+                resolved.get("golden_model_key"),
+                pol_path.name,
+            )
+            if contract["golden_model_key"]:
+                g_rel, g_chip = golden_path_for(resolved)
+                g_file = REPO_ROOT / g_rel
+                self.assertEqual(contract["chip"], g_chip, pol_path.name)
+                if g_file.is_file():
+                    self.assertEqual(
+                        contract["expected_golden_score"],
+                        float(json.loads(g_file.read_text())["score"]),
+                        pol_path.name,
+                    )
+                else:
+                    self.assertIsNone(contract["expected_golden_score"], pol_path.name)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            qroot = Path(tmp)
+            qpol_dir = qroot / "test/ppu/policy/models"
+            qrec_dir = qroot / "test/ppu/recipes/Qwen"
+            qpol_dir.mkdir(parents=True)
+            qrec_dir.mkdir(parents=True)
+            qpol_path = qpol_dir / "quoted.yaml"
+            qrec_path = qrec_dir / "Quoted.yaml"
+            qrec_path.write_text(
+                "ppu:\n  'golden_model_key': 'qwen3.8_27b_bf16'\nvariants:\n  bf16_810e:\n    precision: bf16\n"
+            )
+            qpol_path.write_text(
+                '\'hardware\': "zhenwu_810e"\nrecipe: test/ppu/recipes/Qwen/Quoted.yaml\nvariant: "bf16_810e"\n'
+            )
+            with patch.object(rp_mod, "MODEL_POLICY_ROOT", qpol_dir):
+                qcontract = rp_mod._policy_contract(qpol_path)
+            self.assertEqual(qcontract["expected_board"], "OAM-810E")
+            self.assertEqual(qcontract["golden_model_key"], "qwen3.8_27b_bf16")
+
+        # P1-1 direct launcher & runner board mismatch rejections.
+        script = str(REPO_ROOT / "scripts/ci/ppu/recipe_publish.py")
+        for args, ok in (
+            (["--check-board", "deepseek-v4-flash-810e-w8a8", "OAM-810E"], True),
+            (["--check-board", "deepseek-v4-flash-810e-w8a8", "ZW-M890P"], False),
+            (["--check-board", "glm-5.3", "OAM-810E"], False),
+        ):
+            proc = subprocess.run([sys.executable, "-B", script, *args], check=False)
+            self.assertEqual(proc.returncode == 0, ok, args)
+
+        with patch.dict(
+            os.environ,
+            {"RECIPE_PPU_COUNT": "8", "PPU_CI_BOARD": "ZW-M890P"},
+            clear=False,
+        ):
+            with self.assertRaisesRegex(
+                ValueError, "incorrect recipe board for policy hardware"
+            ):
+                run(
+                    REPO_ROOT
+                    / "test/ppu/policy/models/deepseek-v4-flash-810e-w8a8.yaml",
+                    "model_sanity",
+                    0,
+                )
+
+        cluster_sh = (REPO_ROOT / "scripts/ci/ppu/run_recipe_cluster.sh").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn('--check-board "$MODEL_KEY" "$PPU_CI_BOARD"', cluster_sh)
+        self.assertIn('"PPU_CI_BOARD"', cluster_sh)
+
+        # Verify nightly workflow wires --changed-files-file and PPU_CI_BOARD.
+        workflow_text = (
+            REPO_ROOT / ".github/workflows/nightly-test-ppu.yml"
+        ).read_text(encoding="utf-8")
+        self.assertIn("--changed-files-file", workflow_text)
+        self.assertIn("PPU_CI_BOARD: ${{ matrix.board || 'ZW-M890P' }}", workflow_text)
+
+    def test_810e_dsv4_nightly_only_and_qwen_probe_isolation(self):
+        dsv4_recipe = REPO_ROOT / "test/ppu/recipes/deepseek-ai/DeepSeek-V4-Flash.yaml"
+        dsv4_810e_pol = DEFAULT_POLICY_ROOT / "models/deepseek-v4-flash-810e-w8a8.yaml"
+        dsv4_890p_pol = DEFAULT_POLICY_ROOT / "models/deepseek-v4-flash.yaml"
+        qwen_810e_pol = DEFAULT_POLICY_ROOT / "models/qwen3.8-27b-810e-bf16.yaml"
+
+        dsv4_810e_doc = _load_yaml(dsv4_810e_pol)
+        self.assertEqual(sorted(dsv4_810e_doc["tiers"]), ["model_sanity"])
+        self.assertNotIn("fast_sanity", dsv4_810e_doc["tiers"])
+
+        all_fast_keys = [
+            item["model"]
+            for item in select("fast_sanity", "", include_all_810e=True)["include"]
+        ]
+        self.assertNotIn("deepseek-v4-flash-810e-w8a8", all_fast_keys)
+        changed_fast_keys = [
+            item["model"]
+            for item in select(
+                "fast_sanity",
+                "",
+                changed_files=[
+                    "test/ppu/recipes/deepseek-ai/DeepSeek-V4-Flash.yaml",
+                    "test/ppu/policy/models/deepseek-v4-flash-810e-w8a8.yaml",
+                ],
+            )["include"]
+        ]
+        self.assertNotIn("deepseek-v4-flash-810e-w8a8", changed_fast_keys)
+        self.assertIn("deepseek-v4-flash", changed_fast_keys)
+        nightly_keys = [item["model"] for item in select("model_sanity", "")["include"]]
+        self.assertIn("deepseek-v4-flash-810e-w8a8", nightly_keys)
+
+        nightly_810e = resolve_recipe(
+            dsv4_recipe, policy_path=dsv4_810e_pol, tier="model_sanity"
+        )
+        fast_890p = resolve_recipe(
+            dsv4_recipe, policy_path=dsv4_890p_pol, tier="fast_sanity"
+        )
+        self.assertNotIn("SGLANG_JIT_DEEPGEMM_PRECOMPILE", nightly_810e["server_env"])
+        self.assertNotIn("SGLANG_JIT_DEEPGEMM_PRECOMPILE", fast_890p["server_env"])
+
+        qwen_doc = _load_yaml(qwen_810e_pol)
+        self.assertEqual(
+            qwen_doc["tiers"]["fast_sanity"]["probe"],
+            {
+                "prompt": "Compute 6 * 7 and reply with the integer only.",
+                "max_tokens": 16,
+                "temperature": 1.0,
+                "top_p": 1.0,
+                "top_k": -1,
+                "seed": 42,
+            },
+        )
 
 
 if __name__ == "__main__":
