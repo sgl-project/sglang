@@ -201,7 +201,7 @@ def post_load_packings(model: Any) -> Dict[str, str]:
 
     The daemon sends its own with a snapshot; an engine installs the daemon's
     re-laid bytes without post-processing them and runs its own kernels on
-    them, so it compares these with its own before anything is mapped."""
+    them, so it compares these with its own before it installs anything."""
     names = dict.fromkeys(
         name
         for named in (model.named_parameters, model.named_buffers)
@@ -219,7 +219,8 @@ MAX_MSG_SIZE = 256 * 1024 * 1024  # 256 MiB
 # The socket protocol and the meaning of a fetch_state response. 2: the
 # entries are the GPU storages of a load-diff snapshot; the response's
 # "manifest" carries its load_diff bytes, every storage's size and device,
-# and the CPU storages' bytes (sglang.srt.weight_cache.load_diff).
+# the CPU storages' bytes (sglang.srt.weight_cache.load_diff), and the packing
+# digest of every weight its kernels re-laid out (post_load_packings).
 PROTOCOL_VERSION = 2
 
 
