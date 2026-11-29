@@ -452,6 +452,14 @@ _MAMBA_EXTRA_BUFFER_ARCHS = frozenset(
     }
 )
 
+# Jet's dynamic-convolution and recurrent state snapshots are implemented on Ascend.
+_MAMBA_EXTRA_BUFFER_NPU_ONLY_ARCHS = frozenset(
+    {
+        "JetNemotronForCausalLM",
+        "JetVLMForConditionalGeneration",
+    }
+)
+
 
 def supports_mamba_cache_extra_buffer(view: Any, hf_config: Any) -> bool:
     """Whether the model of ``hf_config`` supports the extra_buffer strategy on
@@ -461,6 +469,12 @@ def supports_mamba_cache_extra_buffer(view: Any, hf_config: Any) -> bool:
     if hf_config.architectures[0] == "Lfm3ForCausalLM" and get_platform().is_hip:
         # HIP has no extra-buffer hand-off for LFM3 conv-state checkpointing.
         return False
+    if (
+        get_platform().is_npu
+        and hf_config.architectures[0] in _MAMBA_EXTRA_BUFFER_NPU_ONLY_ARCHS
+    ):
+        return view.linear_attn_backend == "triton"
+
     spec = get_linear_attn_spec(hf_config)
     if hf_config.architectures[0] in _MAMBA_EXTRA_BUFFER_ARCHS or (
         spec is not None and spec.support_mamba_cache_extra_buffer

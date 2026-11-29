@@ -160,12 +160,20 @@ def create_wave_backend(runner):
 
 @register_attention_backend("ascend")
 def create_ascend_backend(runner):
+    from sglang.srt.configs.jet_nemotron import JetNemotronConfig
+    from sglang.srt.configs.jet_vlm import JetVLMConfig
     from sglang.srt.configs.model_config import get_dsa_index_kpool, is_deepseek_dsa
     from sglang.srt.hardware_backend.npu.attention.ascend_backend import (
         AscendAttnBackend,
     )
 
     config = runner.model_config.hf_config
+    if isinstance(config, (JetNemotronConfig, JetVLMConfig)):
+        from sglang.srt.hardware_backend.npu.attention.ascend_jet_block_backend import (
+            _AscendJetBlockFullAttnBackend,
+        )
+
+        return _AscendJetBlockFullAttnBackend(runner)
     if is_deepseek_dsa(config) and get_dsa_index_kpool(config) > 1:
         from sglang.srt.hardware_backend.npu.attention.ascend_dsa_backend import (
             AscendDSAAttnBackend,
@@ -441,6 +449,8 @@ def attn_backend_wrapper(runner: "ModelRunner", full_attn_backend: "AttentionBac
 
     if cfg := mambaish_config(runner.model_config):
         from sglang.srt.configs.inkling import InklingMMConfig, InklingModelConfig
+        from sglang.srt.configs.jet_nemotron import JetNemotronConfig
+        from sglang.srt.configs.jet_vlm import JetVLMConfig
 
         if isinstance(
             runner.model_config.hf_config, (InklingModelConfig, InklingMMConfig)
@@ -495,7 +505,8 @@ def attn_backend_wrapper(runner: "ModelRunner", full_attn_backend: "AttentionBac
 
         check_environments()
         prefill_default = None
-        if hybrid_gdn_config(runner.model_config) is not None and not is_npu():
+        gdn_config = hybrid_gdn_config(runner.model_config)
+        if gdn_config is not None and not is_npu():
             prefill_default = flashinfer_gdn_prefill_default(runner)
         elif hybrid_kda_config(runner.model_config) is not None and not is_npu():
             prefill_default = flashinfer_kda_prefill_default(runner)
@@ -503,7 +514,8 @@ def attn_backend_wrapper(runner: "ModelRunner", full_attn_backend: "AttentionBac
             prefill_default=prefill_default
         )
         hybrid_backend_cls = HybridLinearAttnBackend
-        if hybrid_gdn_config(runner.model_config) is not None:
+        if gdn_config is not None:
+            backend_cls = GDNAttnBackend
             if is_blackwell():
                 if get_platform().is_sm120:
                     allowed = {"triton", "trtllm_mha", "flashinfer"}
@@ -526,10 +538,14 @@ def attn_backend_wrapper(runner: "ModelRunner", full_attn_backend: "AttentionBac
                 ), (
                     "ascend backend is the only supported backend on NPU for hybrid GDN models, use --attention-backend ascend to specify the backend."
                 )
-            logger.info(f"Using hybrid linear attention backend for hybrid GDN models.")
-            linear_attn_backend = _create_linear_attention_backend(
-                runner, GDNAttnBackend
-            )
+                if isinstance(gdn_config, (JetNemotronConfig, JetVLMConfig)):
+                    from sglang.srt.hardware_backend.npu.attention.ascend_jet_block_backend import (
+                        AscendJetBlockAttnBackend,
+                    )
+
+                    backend_cls = AscendJetBlockAttnBackend
+            logger.info("Using %s for hybrid linear attention.", backend_cls.__name__)
+            linear_attn_backend = _create_linear_attention_backend(runner, backend_cls)
             from sglang.srt.layers.attention.qsa.config import is_qwen_qsa
 
             if is_qwen_qsa(runner.model_config.hf_config):

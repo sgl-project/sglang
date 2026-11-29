@@ -92,6 +92,29 @@ def _needs_hicache_event_capture(model_runner: ModelRunner) -> bool:
     return isinstance(getattr(backend, "linear_attn_backend", None), KDAAttnBackend)
 
 
+def _uses_ascend_jet_decode_graph_backend(model_runner: ModelRunner) -> bool:
+    if model_runner.device != "npu":
+        return False
+
+    from sglang.srt.configs.jet_nemotron import JetNemotronConfig
+
+    model_config = getattr(model_runner, "model_config", None)
+    if not isinstance(getattr(model_config, "hf_config", None), JetNemotronConfig):
+        return False
+
+    from sglang.srt.hardware_backend.npu.attention.ascend_jet_block_backend import (
+        AscendJetBlockAttnBackend,
+        _AscendJetBlockFullAttnBackend,
+    )
+
+    attn_backend = getattr(model_runner, "attn_backend", None)
+    return isinstance(
+        getattr(attn_backend, "linear_attn_backend", None), AscendJetBlockAttnBackend
+    ) and isinstance(
+        getattr(attn_backend, "full_attn_backend", None), _AscendJetBlockFullAttnBackend
+    )
+
+
 def resolve_decode_backend(
     cuda_graph_runner: BaseCudaGraphRunner,
 ) -> BaseGraphBackend:
@@ -107,6 +130,14 @@ def resolve_decode_backend(
     enable_memory_saver = get_exec().features.enable_memory_saver
 
     if model_runner.device == "npu":
+        if _uses_ascend_jet_decode_graph_backend(model_runner):
+            from sglang.srt.hardware_backend.npu.graph_runner.ascend_jet_block_graph import (
+                AscendJetBlockDecodeGraphBackend,
+            )
+
+            return AscendJetBlockDecodeGraphBackend(
+                cuda_graph_runner, enable_memory_saver=enable_memory_saver
+            )
         from sglang.srt.hardware_backend.npu.graph_runner.npu_cudagraph_backend import (
             NPUCudaGraphBackend,
         )

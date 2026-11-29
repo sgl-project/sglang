@@ -495,6 +495,12 @@ def handle_cuda_graph_config(server_args: Any):
     apply_deepep_adjustments(server_args)
     apply_cuda_graph_disaggregation_roles(server_args)
     validate_cuda_graph_config(server_args)
+    if cfg.device == "npu":
+        from sglang.srt.hardware_backend.npu.graph_runner.ascend_jet_graph_config import (
+            apply_ascend_jet_graph_config,
+        )
+
+        apply_ascend_jet_graph_config(server_args)
     # Warn on the final resolved config (not inside the compat cascade —
     # that path is skipped when the user explicitly sets the backend,
     # which is the only way to get 'full' for prefill today).

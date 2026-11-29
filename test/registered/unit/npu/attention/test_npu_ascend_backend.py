@@ -12,6 +12,9 @@ import torch
 # Loaded before the torch_npu mock below: importing transformers runs
 # accelerate's find_spec("torch_npu"), which fails on a mock without __spec__.
 import sglang.srt.hf_transformers  # noqa: F401
+from sglang.srt.configs.jet_nemotron import JetNemotronConfig
+from sglang.srt.configs.jet_vlm import JetVLMConfig
+from sglang.srt.configs.model_config import AttentionArch
 from sglang.test.ci.ci_register import register_npu_ci
 
 register_npu_ci(est_time=5, suite="extra-a-test-npu")
@@ -25,6 +28,7 @@ for _ in (
     "sgl_kernel_npu.attention.sinks_attention",
     "sgl_kernel_npu.operators",
     "sgl_kernel_npu.operators.attention",
+    "sgl_kernel_npu.operators.mamba",
     "sglang.srt.speculative",
     "sglang.srt.speculative.decoupled_spec_io",
     "sglang.srt.speculative.spec_info",
@@ -485,6 +489,236 @@ class TestGetSwaMask(unittest.TestCase):
         seq_lens = torch.tensor([5, 10])
         mask = self.builder.get_swa_mask(seq_lens, s2=15, left_context=512)
         self.assertEqual(mask.dtype, torch.bool)
+
+
+class TestJetEagerDecodeWindow(CustomTestCase):
+    def _make_backend(self, hf_config):
+        from sglang.srt.hardware_backend.npu.attention import ascend_backend
+        from sglang.srt.layers.attention.attention_registry import create_ascend_backend
+
+        cache = torch.empty(11, 128, 1, 128)
+        runner = SimpleNamespace(
+            device="cpu",
+            dtype=cache.dtype,
+            is_draft_worker=False,
+            page_size=128,
+            kv_cache_dtype=cache.dtype,
+            kv_cache_configurator=SimpleNamespace(modelslim_cache_layout=None),
+            model_config=SimpleNamespace(
+                dtype=cache.dtype,
+                attention_arch=AttentionArch.MHA,
+                hf_config=hf_config,
+                context_len=1408,
+            ),
+            token_to_kv_pool=SimpleNamespace(
+                get_key_buffer=lambda _: cache,
+                get_value_buffer=lambda _: cache,
+            ),
+            req_to_token_pool=SimpleNamespace(req_to_token=None, row_width=1408),
+            use_mla_backend=False,
+            is_hybrid_swa=False,
+            server_args=SimpleNamespace(dllm_algorithm=None),
+        )
+        with (
+            patch.object(ascend_backend.torch, "tensor", return_value=torch.tensor(1)),
+            patch.object(ascend_backend, "get_bool_env_var", return_value=False),
+            patch.object(
+                ascend_backend,
+                "get_flags",
+                return_value=SimpleNamespace(
+                    capture=SimpleNamespace(enable_torch_compile=False)
+                ),
+            ),
+            patch.object(
+                ascend_backend,
+                "get_spec",
+                return_value=SimpleNamespace(speculative_num_draft_tokens=None),
+            ),
+            patch.object(
+                ascend_backend,
+                "get_parallel",
+                return_value=SimpleNamespace(
+                    attn_cp_size=1, attn_dcp_size=1, attn_dcp_rank=0, attn_tp_size=1
+                ),
+            ),
+        ):
+            return create_ascend_backend(runner)
+
+    def test_shared_cache_window_includes_current_token(self):
+        from sglang.srt.hardware_backend.npu.attention import ascend_backend
+
+        window = 1152
+        configs = (
+            JetNemotronConfig(architectures=["JetNemotronForCausalLM"]),
+            JetVLMConfig(architectures=["JetVLMForConditionalGeneration"]),
+        )
+        layer = SimpleNamespace(
+            layer_id=0,
+            tp_q_head_num=1,
+            tp_k_head_num=1,
+            tp_v_head_num=1,
+            qk_head_dim=128,
+            v_head_dim=128,
+            scaling=128**-0.5,
+            sliding_window_size=window,
+        )
+        for config in configs:
+            backend = self._make_backend(config)
+            self.assertTrue(backend.use_fia)
+            for lengths in ([1300], [window, window + 1, window + 2]):
+                with self.subTest(model_type=config.model_type, lengths=lengths):
+                    bs = len(lengths)
+                    seq_lens = torch.tensor(lengths, dtype=torch.int32)
+                    pages = (max(lengths) + backend.page_size - 1) // backend.page_size
+                    backend.forward_metadata = ForwardMetadata(
+                        block_tables=torch.zeros(bs, pages, dtype=torch.int32),
+                        seq_lens=seq_lens,
+                        seq_lens_cpu_int=seq_lens,
+                    )
+                    batch = SimpleNamespace(batch_size=bs)
+                    query = torch.zeros(bs, 128)
+                    with patch.object(
+                        ascend_backend.torch_npu,
+                        "npu_fused_infer_attention_score_v2",
+                        return_value=(query, None),
+                    ) as fia:
+                        backend.forward_decode(
+                            query, None, None, layer, batch, save_kv_cache=False
+                        )
+
+                    fia.assert_called_once()
+                    args = fia.call_args.kwargs
+                    self.assertEqual(args["input_layout"], "BSND")
+                    self.assertEqual(args["sparse_mode"], 0)
+                    self.assertEqual(args["actual_seq_kvlen"], lengths)
+                    keys = torch.arange(pages * backend.page_size)[None, :]
+                    positions = seq_lens[:, None] - 1
+                    expected = (keys < positions - window) | (keys > positions)
+                    torch.testing.assert_close(args["atten_mask"], expected[:, None, :])
+
+    def test_jet_decode_graph_dispatch_uses_model_and_attention_backend_types(self):
+        from sglang.srt.hardware_backend.npu.attention.ascend_jet_block_backend import (
+            AscendJetBlockAttnBackend,
+            _AscendJetBlockFullAttnBackend,
+        )
+        from sglang.srt.hardware_backend.npu.graph_runner import (
+            ascend_jet_block_graph,
+            npu_cudagraph_backend,
+        )
+        from sglang.srt.model_executor.cuda_graph_config import Backend
+        from sglang.srt.model_executor.runner_backend import utils
+
+        attn_backend = SimpleNamespace(
+            full_attn_backend=_AscendJetBlockFullAttnBackend.__new__(
+                _AscendJetBlockFullAttnBackend
+            ),
+            linear_attn_backend=AscendJetBlockAttnBackend.__new__(
+                AscendJetBlockAttnBackend
+            ),
+        )
+        runner = SimpleNamespace(
+            model_runner=SimpleNamespace(
+                device="npu",
+                model_config=SimpleNamespace(hf_config=JetNemotronConfig()),
+                attn_backend=attn_backend,
+            )
+        )
+        graph_config = SimpleNamespace(decode=SimpleNamespace(backend=Backend.FULL))
+        config = SimpleNamespace(
+            graph=SimpleNamespace(cuda_graph_config=graph_config),
+            features=SimpleNamespace(enable_memory_saver=False),
+        )
+        with (
+            patch.object(utils, "get_exec", return_value=config),
+            patch.object(
+                ascend_jet_block_graph, "AscendJetBlockDecodeGraphBackend"
+            ) as jet_decode,
+            patch.object(
+                npu_cudagraph_backend, "NPUCudaGraphBackend"
+            ) as default_decode,
+        ):
+            self.assertIs(utils.resolve_decode_backend(runner), jet_decode.return_value)
+
+            with patch.object(
+                runner.model_runner.model_config, "hf_config", JetVLMConfig()
+            ):
+                self.assertIs(
+                    utils.resolve_decode_backend(runner), default_decode.return_value
+                )
+
+            with patch.object(attn_backend, "full_attn_backend", None):
+                self.assertIs(
+                    utils.resolve_decode_backend(runner), default_decode.return_value
+                )
+
+    def test_jet_linear_attention_uses_hybrid_dispatch(self):
+        from sglang.srt.hardware_backend.npu.attention.ascend_hybrid_linear_attn_backend import (
+            AscendHybridLinearAttnBackend,
+        )
+        from sglang.srt.hardware_backend.npu.attention.ascend_jet_block_backend import (
+            AscendJetBlockAttnBackend,
+        )
+        from sglang.srt.model_executor.forward_mode import ForwardMode
+        from sglang.srt.models import jet_nemotron
+
+        layer = jet_nemotron.JetBlock.__new__(jet_nemotron.JetBlock)
+        torch.nn.Module.__init__(layer)
+        layer.layer_id = 0
+        layer.num_heads = 2
+        layer.total_k_dim = 6
+        layer.total_v_dim = 8
+        layer.head_v_dim = 4
+        projection = torch.arange(64, dtype=torch.float32).view(2, 32)
+        layer.qkvabz_proj = lambda states: (projection[: states.shape[0]], None)
+        layer.o_proj = lambda states: (states, None)
+
+        backend = AscendHybridLinearAttnBackend.__new__(AscendHybridLinearAttnBackend)
+        backend.full_attn_layers = [1]
+        backend.linear_attn_backend = AscendJetBlockAttnBackend.__new__(
+            AscendJetBlockAttnBackend
+        )
+        with (
+            patch.object(jet_nemotron, "is_npu", return_value=True),
+            patch.object(jet_nemotron, "get_attn_backend", return_value=backend),
+            patch.object(
+                backend.linear_attn_backend,
+                "_forward_jet_block",
+                return_value=projection[:, 24:].unflatten(-1, (2, 4)),
+            ) as forward_jet,
+        ):
+            positions = torch.arange(2)
+            hidden_states = torch.zeros(2, 4)
+            for mode, logical_mode in (
+                (ForwardMode.EXTEND, ForwardMode.EXTEND),
+                (ForwardMode.DECODE, ForwardMode.DECODE),
+                (ForwardMode.EXTEND, ForwardMode.DECODE),
+            ):
+                with self.subTest(mode=mode, logical_mode=logical_mode):
+                    batch = SimpleNamespace(
+                        forward_mode=mode, logical_forward_mode=logical_mode
+                    )
+                    result = layer(positions, hidden_states, batch)
+                    forward_jet.assert_called_once()
+                    call = forward_jet.call_args
+                    self.assertIs(call.args[0], layer)
+                    self.assertIs(call.args[1], batch)
+                    self.assertIs(call.kwargs["hidden_states"], hidden_states)
+                    self.assertEqual(call.kwargs["is_decode"], logical_mode.is_decode())
+                    for value, expected in zip(
+                        (*call.args[2:], call.kwargs["z"]),
+                        projection.split((20, 2, 2, 8), dim=-1),
+                    ):
+                        torch.testing.assert_close(value, expected)
+                    torch.testing.assert_close(result, projection[:, 24:])
+                    forward_jet.reset_mock()
+
+            idle = SimpleNamespace(
+                forward_mode=ForwardMode.IDLE, logical_forward_mode=ForwardMode.IDLE
+            )
+            self.assertEqual(
+                layer(positions[:0], hidden_states[:0], idle).shape, (0, 8)
+            )
+            forward_jet.assert_not_called()
 
 
 class TestGenerateAlibiBias(unittest.TestCase):
