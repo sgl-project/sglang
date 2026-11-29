@@ -329,6 +329,12 @@ def resolved_embedding_plan(
 
     return {
         **spec.as_dict(),
+        "normalize": spec.normalize
+        and not (
+            spec.family == "bert"
+            and getattr(model_config, "model_impl", "auto") in ("auto", "sglang")
+            and getattr(config, "disable_normalize_embedding", False)
+        ),
         "enabled": bool(getattr(config, "is_embedding", False)),
         "supports_dimensions": bool(getattr(model_config, "is_matryoshka", False)),
         "matryoshka_dimensions": list(

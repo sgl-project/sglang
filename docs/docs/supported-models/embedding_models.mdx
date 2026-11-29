@@ -42,6 +42,8 @@ It is not supported on ROCm. SGLang disables radix cache and chunked prefill for
 
 Native BERT and XLM-R dense embedding models read the Sentence Transformers pooling module from the checkpoint. `sentence-transformers/all-MiniLM-L6-v2` and `intfloat/multilingual-e5-base` use mean pooling. `BAAI/bge-m3` uses CLS. Single CLS, mean and last-token pooling are supported. For E5 retrieval, prefix queries with `query: ` and documents with `passage: `, including for non-English text.
 
+Native BERT also applies trained Sentence Transformers Dense layers saved in the module subfolders as `model.safetensors`. Each layer can use Identity or Tanh. A final Normalize module enables L2 normalization. For example, `TencentBAC/Conan-embedding-v1` returns 1792-dimensional unnormalized embeddings, and `sentence-transformers/LaBSE` returns 768-dimensional normalized embeddings.
+
 Use `--disable-radix-cache --chunked-prefill-size -1` to process each complete input with bidirectional attention.
 
 ```bash
