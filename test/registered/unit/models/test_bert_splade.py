@@ -47,7 +47,11 @@ def test_sparse_embeddings_use_native_encode():
     manager = SimpleNamespace(
         server_args=None,
         model_config=SimpleNamespace(
-            embedding_model_spec=SimpleNamespace(family="splade")
+            embedding_model_spec=resolve_embedding_model_spec(
+                ["BertSpladeModel"],
+                is_embedding_requested=False,
+                is_embedding_gemma=False,
+            )
         ),
     )
     handler = OpenAIServingEmbedding(manager, None)
