@@ -101,7 +101,8 @@ def _rmsnorm_tanh_residual_kernel(
 
     if WITH_SCALE:
         y = tl.where(mask, y, 0.0)
-        square = (y * y).to(tl.bfloat16)
+        # round each BF16 square before the reduction, as in the standalone norm
+        square = tl.fma(y, y, tl.full((block_dim,), 0, tl.bfloat16)).to(tl.bfloat16)
         mean_square = (tl.sum(square, axis=0) / dim).to(tl.bfloat16)
         rstd = tl.rsqrt((mean_square + eps).to(tl.bfloat16).to(tl.float32)).to(
             tl.bfloat16
