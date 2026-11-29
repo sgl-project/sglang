@@ -77,9 +77,13 @@ def _topk_rows(
     selection = tl.div_rn(1.0, 1.0 + libdevice.exp(-logits))
     if HAS_BIAS:
         selection = selection + tl.load(Bias + cols, col_mask, other=0)[None, :]
-    selection = tl.where(col_mask[None, :], selection, float("-inf"))
+    # NaN ranks as -inf and padding columns rank last, as in inkling2_route._topk_row.
+    selection = tl.where(
+        col_mask[None, :] & (selection == selection), selection, float("-inf")
+    )
     keys = fpval_to_key(selection.to(tl.uint32, bitcast=True)).to(tl.uint64) << 16
     keys = keys | (BLOCK_N - cols).to(tl.uint64)[None, :]
+    keys = tl.where(col_mask[None, :], keys, 0)
     top = tl.sort(tl.topk(keys, 8, dim=1), dim=1, descending=True)
     slots = tl.arange(0, 8)
     ids = key_to_indx((top & 0xFFFF).to(tl.int32), BLOCK_N)
