@@ -633,6 +633,11 @@ class DFlashWorkerV2(BaseSpecWorker):
             if not is_cuda():
                 raise ValueError("DSPINE currently requires NVIDIA CUDA")
             validate_dspine_runtime(resolved_view(server_args), self.draft_model.config)
+            # Keep the prefill anchor and sampled commit identical across TP.
+            # They draw independently of the proposal walk's shared uniforms.
+            self._tp_sync.require(
+                SpecTpSyncSite.DFLASH_TARGET, SpecTpSyncSite.DFLASH_SELECTOR
+            )
             target_model = self.target_worker.model_runner.model
             with draft_tp_context(self.draft_parallel_layout):
                 self.draft_model.prepare_refinement(
@@ -2927,7 +2932,8 @@ class DFlashWorkerV2(BaseSpecWorker):
             )
             self._tp_sync.sync(SpecTpSyncSite.DFLASH_SELECTOR, num_correct_drafts)
             self._tp_sync.sync(SpecTpSyncSite.DFLASH_SELECTOR, bonus_tokens)
-            self._tp_sync.sync(SpecTpSyncSite.DFLASH_SELECTOR, cap_trim_lens)
+            if cutoff_verify_lens is not None:
+                self._tp_sync.sync(SpecTpSyncSite.DFLASH_SELECTOR, cap_trim_lens)
         elif target_predict is None and (
             not sampling_info.facts.all_greedy and is_dflash_sampling_verify_available()
         ):

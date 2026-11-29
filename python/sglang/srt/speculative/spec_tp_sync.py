@@ -139,6 +139,11 @@ class SpecTpSync:
                 [f"{int(s)}:{s.slug}" for s in sorted(sites)] or "no site",
             )
 
+    def require(self, *sites: SpecTpSyncSite) -> None:
+        """Enable broadcasts required by the model's TP execution."""
+        if self._tp_group.world_size > 1:
+            self._sites = self._sites.union(sites)
+
     def enabled(self, site: SpecTpSyncSite) -> bool:
         return site in self._sites
 

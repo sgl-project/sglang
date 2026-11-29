@@ -725,7 +725,8 @@ checkpoints directly; the external `sglang-dspine` plugin is not required.
 The scheduler, context KV cache, overlap execution, graph sampler, and rejection
 sampling remain on the existing DFlash path. Sampled proposals publish their
 realized conditional probabilities to verification, including mixed greedy and
-sampled batches.
+sampled batches. With TP, ranks share the prefill anchor, proposal uniforms,
+and sampled accept length and bonus token used to commit target state.
 
 The initial implementation supports NVIDIA CUDA on Linux, Qwen3 draft
 backbones and a full-vocabulary BF16/FP32 target output head. Tensor
