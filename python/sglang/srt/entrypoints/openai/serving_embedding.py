@@ -49,6 +49,9 @@ class OpenAIServingEmbedding(OpenAIServingBase):
                 f"got {request.encoding_format!r}"
             )
 
+        if self.tokenizer_manager.model_config.embedding_model_spec.family == "splade":
+            return "Use /encode to request SPLADE sparse token weights."
+
         if not (input := request.input):
             return "Input cannot be empty"
 

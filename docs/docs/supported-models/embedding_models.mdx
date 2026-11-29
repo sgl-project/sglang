@@ -38,6 +38,28 @@ sglang serve --model-path nvidia/Nemotron-3-Embed-1B-BF16
 
 It is not supported on ROCm. SGLang disables radix cache and chunked prefill for this model, and skips the KV cache allocation when the prefill attention backend is FA3 or FA4. Prepend the task prefix to each input text as described in the model card, for example `query: ...` or `passage: ...`.
 
+### BERT SPLADE sparse retrieval
+
+For BERT masked-language-model checkpoints published with Sentence Transformers'
+`MLMTransformer` and max/ReLU `SpladePooling` modules, set the sparse head to
+`splade`. For example:
+
+```bash
+SGLANG_EMBEDDINGS_SPARSE_HEAD=splade sglang serve \
+  --model-path naver/splade-cocondenser-ensembledistil --is-embedding
+```
+
+Use the native `/encode` endpoint for queries and documents:
+
+```bash
+curl -s http://localhost:30000/encode -H 'Content-Type: application/json' \
+  -d '{"text":["What is a bond yield?","Bond prices and interest rates"]}'
+```
+
+Each `embedding` is a JSON object mapping vocabulary token IDs to nonzero
+lexical weights. SPLADE can assign weight to words absent from the input.
+Score a query and document by taking the dot product of their weights.
+
 ### Client Request
 
 ```python

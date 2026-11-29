@@ -123,6 +123,11 @@ class EmbeddingModelSpec:
 
 _EMBEDDING_ARCHITECTURES = {
     "BertModel": ("bert", EmbeddingExecution.ENCODER_ONLY, PoolingStrategy.CLS),
+    "BertSpladeModel": (
+        "splade",
+        EmbeddingExecution.ENCODER_ONLY,
+        PoolingStrategy.MODEL_DEFINED,
+    ),
     "CLIPModel": ("clip", EmbeddingExecution.MULTIMODAL, PoolingStrategy.LAST),
     "Contriever": (
         "contriever",
@@ -271,7 +276,7 @@ def _native_embedding_spec(
             else AttentionPattern.BIDIRECTIONAL
         ),
         pooling=pooling,
-        normalize=True,
+        normalize=family != "splade",
         postprocessor="model_defined",
         tokenizer_special_tokens="model_default",
         supports_dimensions=False,
@@ -281,6 +286,8 @@ def _native_embedding_spec(
         auto_enable_embedding=True,
         bidirectional_attention=execution != EmbeddingExecution.DECODER_POOLING,
         bcg_prefill_policy=BCGPrefillPolicy.DEFAULT,
+        safe_disable_radix_cache=family == "splade",
+        safe_disable_chunked_prefill=family == "splade",
     )
 
 

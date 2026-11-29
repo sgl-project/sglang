@@ -808,6 +808,11 @@ class ModelConfig:
             if self.pointer_head is not None:
                 # A Kev backbone without an LM head, served by the text-only class.
                 self.hf_config.architectures = ["Qwen3_5ForCausalLM"]
+        if (
+            self.hf_config.architectures == ["BertForMaskedLM"]
+            and envs.SGLANG_EMBEDDINGS_SPARSE_HEAD.get() == "splade"
+        ):
+            self.hf_config.architectures = ["BertSpladeModel"]
         self.requires_mm_token_modalities = requires_mm_token_modalities(
             self.hf_config.architectures, self.hf_text_config
         )
@@ -2689,6 +2694,7 @@ def is_generation_model(model_architectures: List[str], is_embedding: bool = Fal
         or "Qwen3Model" in model_architectures
         or "CLIPModel" in model_architectures
         or "BertModel" in model_architectures
+        or "BertSpladeModel" in model_architectures
         or "EmbeddingNemotron3Model" in model_architectures
         or "Contriever" in model_architectures
         or "BertForSequenceClassification" in model_architectures
