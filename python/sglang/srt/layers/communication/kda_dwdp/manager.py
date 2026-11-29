@@ -100,10 +100,19 @@ class DwdpWeights:
             )
         store = self._store
         store.add_unit(u, layout)
-        for i, w in enumerate((in_w, out_w)):
+        for i, (proj, w) in enumerate(((in_proj, in_w), (out_proj, out_w))):
             if w.dtype != store.dtype:
                 raise ValueError(f"DWDP {self.name}: mixed weight dtypes")
-            w.data = store.param_view(u, i)
+            if w.is_meta:
+                # Built without storage (never allocated): a meta tensor cannot take
+                # a device tensor's data, so register a parameter over the slot view
+                # that carries the same weight attributes.
+                slot_w = torch.nn.Parameter(store.param_view(u, i), requires_grad=False)
+                slot_w.__dict__.update(w.__dict__)
+                proj.weight = slot_w
+            else:
+                w.data = store.param_view(u, i)
+        in_w, out_w = in_proj.weight, out_proj.weight
         owner._derived_weight_cache_error = _ONLINE_UPDATE_ERROR
 
         # Keep this rank's 1/N of its TP slice: the head-aligned (attention-)TP rows of
