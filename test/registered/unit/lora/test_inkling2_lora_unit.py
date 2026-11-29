@@ -237,6 +237,25 @@ def test_lora_qkvr_projects_each_source_separately():
     assert attn.qkvr.rows == [tokens, tokens, tokens]
 
 
+class _LoRAOutputProjection(BaseLayerWithLoRA):
+    def __init__(self):
+        nn.Module.__init__(self)
+
+    def forward(self, x):
+        return 2 * x, None
+
+
+def test_lora_wo_ud_writes_the_all_reduce_buffer():
+    """Under TP the attention output goes through a one-shot all-reduce buffer; the
+    base wo_ud writes it through output_tensor, which the LoRA wrapper does not take,
+    so a LoRA-wrapped wo_ud must still land its (adapted) output in the buffer."""
+    from sglang.srt.models.inkling_common.inkling2_attn import _project_output_into
+
+    output, buffer = torch.randn(3, 4), torch.zeros(3, 4)
+    _project_output_into(_LoRAOutputProjection(), output, buffer)
+    assert torch.equal(buffer, 2 * output)
+
+
 def test_qkvr_fuses_all_six_slices_under_the_served_text_config():
     """LoRAManager hands adapters the text config, which has no architectures; Inkling2 adapters loaded
     on a server must still fuse all six attention members (gate_attn used to be left unfused)."""

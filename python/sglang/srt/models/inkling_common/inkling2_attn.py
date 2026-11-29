@@ -63,6 +63,15 @@ class AttentionSources(NamedTuple):
     v: torch.Tensor
 
 
+def _project_output_into(wo_ud, output, buffer):
+    """wo_ud(output) written into the one-shot all-reduce buffer."""
+    if isinstance(wo_ud, BaseLayerWithLoRA):
+        # The LoRA wrapper takes no output_tensor; stage its result instead.
+        buffer.copy_(wo_ud(output)[0])
+    else:
+        wo_ud(output, output_tensor=buffer)
+
+
 def _stacked(sources):
     """torch.cat(sources) without a copy when the sources are adjacent in memory."""
     q = sources.q
@@ -625,7 +634,7 @@ class Inkling2Attention(nn.Module):
             else None
         )
         if buffer is not None:
-            self.wo_ud(output, output_tensor=buffer)
+            _project_output_into(self.wo_ud, output, buffer)
             return oneshot_all_reduce(buffer, parallel.attn_tp_group)
         output, _ = self.wo_ud(output)
         return all_reduce(output, parallel.attn_tp_group, multicast=multicast)
