@@ -2187,6 +2187,14 @@ class TokenizerWorkerRegistrationReq(BaseReq, kw_only=True):
     """Sent by each tokenizer worker on startup to register its IPC name with the router."""
 
     worker_ipc_name: str
+    uses_mm_shm: bool = False
+
+
+class TokenizerWorkerShmReq(BaseReq, kw_only=True):
+    """Worker-to-router handoff. The scheduler receives the original request."""
+
+    request: Union[TokenizedGenerateReqInput, TokenizedEmbeddingReqInput]
+    shm_names: list[str]
 
 
 class PauseContinueBroadcastReq(BaseReq, kw_only=True):

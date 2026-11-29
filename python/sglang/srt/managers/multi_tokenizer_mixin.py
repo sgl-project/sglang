@@ -53,6 +53,7 @@ from sglang.srt.managers.io_struct import (
     PauseContinueBroadcastReq,
     PauseGenerationReqInput,
     TokenizerWorkerRegistrationReq,
+    TokenizerWorkerShmReq,
     async_sock_recv,
     async_sock_send,
     flatten_output_ids,
@@ -77,6 +78,7 @@ from sglang.srt.utils import (
     kill_process_tree,
 )
 from sglang.srt.utils.network import await_zmq_send, get_zmq_socket
+from sglang.srt.utils.tokenizer_shm import TokenizerShmReaper
 
 if TYPE_CHECKING:
     from sglang.srt.managers.detokenizer_manager import DetokenizerManager
@@ -403,6 +405,8 @@ class MultiTokenizerRouter:
     Also broadcasts pause/continue to all tokenizer managers for consistent is_pause state.
     """
 
+    _shm_reaper: Optional[TokenizerShmReaper] = None
+
     def __init__(
         self,
         server_args: ServerArgs,
@@ -416,6 +420,9 @@ class MultiTokenizerRouter:
                 trace_modules=get_observability().trace_modules,
             )
         self.server_args = server_args
+        if sys.platform == "linux":
+            self._shm_reaper = TokenizerShmReaper(port_args.tokenizer_worker_ipc_name)
+        self._shm_reaper_task = None
         self.startup_time: Optional[Dict[str, Any]] = None
         context = zmq.asyncio.Context(3)
         self.recv_from_detokenizer = get_zmq_socket(
@@ -491,6 +498,12 @@ class MultiTokenizerRouter:
             recv_obj = await async_sock_recv(self.receive_from_worker)
 
             if isinstance(recv_obj, TokenizerWorkerRegistrationReq):
+                if (
+                    recv_obj.uses_mm_shm
+                    and self._shm_reaper is not None
+                    and self._shm_reaper_task is None
+                ):
+                    self._shm_reaper_task = asyncio.create_task(self._shm_reaper.run())
                 if recv_obj.worker_ipc_name not in self.all_worker_ipcs:
                     self.all_worker_ipcs.add(recv_obj.worker_ipc_name)
                     logger.info(
@@ -498,6 +511,11 @@ class MultiTokenizerRouter:
                         f"(total: {len(self.all_worker_ipcs)})"
                     )
                 continue
+
+            if isinstance(recv_obj, TokenizerWorkerShmReq):
+                if self._shm_reaper is not None:
+                    self._shm_reaper.adopt(recv_obj.shm_names)
+                recv_obj = recv_obj.request
 
             if isinstance(
                 recv_obj, (PauseGenerationReqInput, ContinueGenerationReqInput)
