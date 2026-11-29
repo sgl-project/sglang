@@ -513,18 +513,20 @@ class TestChatCompletionRequest(CustomTestCase):
         self.assertEqual(json.loads(sampling_params["json_schema"]), {})
 
     def test_legacy_schema_properties_must_be_an_object(self):
-        """A non-object legacy `properties` is a 400 at validation.
+        """A present non-object legacy `properties`, null included, is a 400.
 
         Accepting it let the grammar backend reject it later, which a streaming
         client saw as an SSE error under HTTP 200.
         """
-        with self.assertRaises(ValidationError):
-            self._chat_request(
-                response_format={
-                    "type": "json_schema",
-                    "schema": {"type": "object", "properties": ["strict"]},
-                }
-            )
+        for properties in (["strict"], None):
+            with self.subTest(properties=properties):
+                with self.assertRaises(ValidationError):
+                    self._chat_request(
+                        response_format={
+                            "type": "json_schema",
+                            "schema": {"type": "object", "properties": properties},
+                        }
+                    )
 
     def test_legacy_schema_keeps_boolean_strict_property(self):
         """Only a model-field `strict` subschema is taken as the strict switch;
