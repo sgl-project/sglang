@@ -17,12 +17,10 @@ use dynamo_multimodal::video_decode::{
 use dynamo_multimodal::{MmError, content_hash_bytes, token_layout};
 
 pub use spec::{MmDirFamily, spec_from_model_dir};
-pub use video::{
-    VideoConfig, VideoHints, VideoPolicy, VideoSampling, frame_indices, sample_video_frames,
-};
+pub use video::{VideoConfig, VideoHints, VideoPolicy, VideoSampling, frame_indices};
 
 use crate::ProcessorError;
-use video::{NEMOTRON_FPS, NEMOTRON_MAX_FRAMES};
+use video::{NEMOTRON_FPS, NEMOTRON_MAX_FRAMES, sample_video_frames};
 
 /// PIL raises `DecompressionBombError` above twice its default `MAX_IMAGE_PIXELS`.
 const PIL_DECOMPRESSION_BOMB_PIXELS: usize = 2 * 89_478_485;

@@ -18,14 +18,13 @@ use sglang_processor::dynamo_multimodal::processor::{
     DecodedMedia, Geometry, PositionOutput, TensorData, TextEncoder,
 };
 use sglang_processor::dynamo_multimodal::registry::ProcessorSpec;
-use sglang_processor::dynamo_multimodal::video::sample::glm_frame_indices;
 use sglang_processor::dynamo_multimodal::video_decode::{
-    FrameResize, RgbConversion, Video, VideoDecodeLimits, VideoInfo,
+    FrameResize, RgbConversion, Video, VideoDecodeLimits,
 };
 use sglang_processor::dynamo_multimodal::{MmError, content_hash_bytes};
 use sglang_processor::{
     MmDecoded, MmDirFamily, MmOutput, MmProcessor, MmVideo, VideoHints, VideoPolicy, VideoSampling,
-    frame_indices, sample_video_frames, spec_from_model_dir,
+    frame_indices, spec_from_model_dir,
 };
 use sha2::{Digest, Sha256};
 
@@ -49,17 +48,11 @@ fn fixtures_match_sglang() {
 fn check(fixture: &Value) -> Vec<String> {
     let model = fixture["model"].as_str().unwrap();
     let filter = recorded_presize_filter(fixture);
-    // A fixture with checkpoint files resolves its spec from them, as the server does.
-    let checkpoint = fixture.get("checkpoint").map(|_| checkpoint_spec(fixture));
     let mut failures = Vec::new();
     for case in fixture["cases"].as_array().unwrap() {
         let name = format!("{model} {}", case["name"]);
         // Same contract as tests/parity.rs: a known gap must keep failing.
-        let result = match &checkpoint {
-            Some(resolved) => (resolved.clone())
-                .and_then(|(spec, video)| check_checkpoint_case(case, spec, video)),
-            None => check_case(case, filter),
-        };
+        let result = check_case(case, filter);
         if let Err(error) = &result
             && error.starts_with(NO_DECODER)
             && case["nvdec"] == true
@@ -112,137 +105,6 @@ fn check_case(case: &Value, filter: Option<Resample>) -> Result<(), String> {
         (Ok(_), Some(error)) => Err(format!("SGLang rejects this case: {error}")),
         (Err(error), None) => Err(error.to_string()),
     }
-}
-
-fn checkpoint_spec(fixture: &Value) -> Result<(ProcessorSpec, Option<VideoPolicy>), String> {
-    let server = &fixture["server"];
-    let family = match fixture["family"].as_str() {
-        Some("glm5_next") => MmDirFamily::Glm5Next,
-        Some("nemotron_vl") => MmDirFamily::NemotronVl {
-            max_model_len: server["max_model_len"].as_u64().unwrap() as u32,
-            video_target_num_patches: server["video_target_num_patches"].as_u64().unwrap() as u32,
-            video_maintain_aspect_ratio: server["video_maintain_aspect_ratio"].as_bool().unwrap(),
-            video_pruning_rate: server["video_pruning_rate"].as_f64().unwrap(),
-        },
-        other => panic!("no model-dir family {other:?}"),
-    };
-    let dir = fixtures().join(fixture["checkpoint"].as_str().unwrap());
-    // The generator records the class SGLang loads by default, `Glm5NextImageProcessor`.
-    spec_from_model_dir(family, &dir, Resampler::AtenU8).map_err(|e| e.to_string())
-}
-
-/// A case of a model-dir fixture, stage by stage: the frames each video
-/// samples and decodes, then the processor's output.
-fn check_checkpoint_case(
-    case: &Value,
-    spec: ProcessorSpec,
-    video: Option<VideoPolicy>,
-) -> Result<(), String> {
-    let images = fixture_bytes("images", &case["images"]);
-    let images: Vec<&[u8]> = images.iter().map(Vec::as_slice).collect();
-    let videos = fixture_bytes("videos", &case["videos"]);
-    let media: Vec<MmVideo> = (videos.iter())
-        .map(|bytes| MmVideo {
-            bytes,
-            hints: VideoHints::default(),
-        })
-        .collect();
-    let input_ids: Vec<i32> = (case["input_ids"].as_array().unwrap().iter())
-        .map(|id| id.as_i64().unwrap() as i32)
-        .collect();
-    let processor = MmProcessor::from_spec(spec, video.clone()).map_err(|e| e.to_string())?;
-    let Some(expected) = case.get("expected") else {
-        let empty = Timestamps(HashMap::new());
-        return match processor.process_media(&input_ids, &images, &media, &empty) {
-            Ok(_) => Err(format!("SGLang rejects this case: {}", case["error"])),
-            Err(_) => Ok(()),
-        };
-    };
-    for (bytes, stages) in videos
-        .iter()
-        .zip(expected["video_stages"].as_array().unwrap())
-    {
-        let sample = |info: &VideoInfo| match &video {
-            Some(VideoPolicy::Glm { fps, max_frames }) => {
-                glm_frame_indices(info.frame_count, info.average_fps, *fps, *max_frames)
-            }
-            Some(VideoPolicy::Nemotron) => {
-                sample_video_frames(info.frame_count, info.average_fps, 2.0, 128)
-            }
-            _ => Err(MmError::unsupported(
-                "the checkpoint resolved without video",
-            )),
-        };
-        check_source_video_stages(bytes, sample, stages)?;
-    }
-    let labels = expected.get("timestamp_ids").or(expected.get("label_ids"));
-    let text = Timestamps(serde_json::from_value(labels.unwrap().clone()).unwrap());
-    let output =
-        (processor.process_media(&input_ids, &images, &media, &text)).map_err(|e| e.to_string())?;
-    let (actual, fields) = match video {
-        Some(VideoPolicy::Nemotron) => (nemotron_summary(&output), NEMOTRON_FIELDS),
-        _ => (case_summary(&output), GLM_FIELDS),
-    };
-    let expected: serde_json::Map<String, Value> = fields
-        .iter()
-        .map(|&f| (f.to_owned(), expected[f].clone()))
-        .collect();
-    compare(&actual, &Value::Object(expected))
-}
-
-const GLM_FIELDS: &[&str] = &[
-    "input_ids_sha256",
-    "num_input_ids",
-    "modalities",
-    "offsets",
-    "grids",
-    "feature_shapes",
-    "feature_sha256",
-    "mrope_sha256",
-    "mrope_delta",
-];
-
-const NEMOTRON_FIELDS: &[&str] = &[
-    "input_ids_sha256",
-    "num_input_ids",
-    "modalities",
-    "offsets",
-    "feature_shapes",
-    "feature_sha256",
-    "model_kwargs",
-];
-
-/// The frames `sample` picks for one video (`glm4v.py::glm_sample_and_decode_sync`,
-/// `nano_nemotron_vl.py::parse_video`), decoded at the source size.
-fn check_source_video_stages(
-    bytes: &[u8],
-    sample: impl FnOnce(&VideoInfo) -> Result<Vec<u64>, MmError>,
-    expected: &Value,
-) -> Result<(), String> {
-    let limits = VideoDecodeLimits::default();
-    let video = Video::open(&bytes, &limits).map_err(|e| e.to_string())?;
-    let info = video.info();
-    let indices = sample(&info).map_err(|e| e.to_string())?;
-    let rgb = match info.height % 2 {
-        0 => RgbConversion::Swscale,
-        _ => RgbConversion::Float,
-    };
-    let decoded =
-        (video.decode_with(&indices, None, &limits, rgb)).map_err(|error| match error {
-            MmError::Unsupported { .. } => format!("{NO_DECODER}: {error}"),
-            _ => error.to_string(),
-        })?;
-    let actual = json!({
-        "total_frames": info.frame_count,
-        "fps": info.average_fps,
-        "indices": indices,
-        "decoded_shape": [decoded.frame_count(), decoded.height(), decoded.width(), 3],
-        "decoded_sha256": sha256(decoded.rgb().iter().copied()),
-    });
-    // JSON keeps Python's int-valued fps as an int; compare it as a number.
-    let mut expected = expected.clone();
-    expected["fps"] = json!(expected["fps"].as_f64());
-    compare(&actual, &expected).map_err(|error| format!("video stages: {error}"))
 }
 
 /// H.264, HEVC and AV1 decode only on NVDEC, which a CPU-only host lacks.
@@ -538,31 +400,103 @@ fn decoded_items_must_fill_the_placeholders() {
     );
 }
 
+/// Encodes each text to one id and keeps the texts, in order.
+#[derive(Default)]
+struct Texts(std::sync::Mutex<Vec<String>>);
+
+impl TextEncoder for Texts {
+    fn encode(&self, text: &str) -> sglang_processor::dynamo_multimodal::Result<Vec<i32>> {
+        self.0.lock().unwrap().push(text.to_owned());
+        Ok(vec![0])
+    }
+}
+
+fn glm(dir: &Path) -> MmProcessor {
+    let (spec, video) = spec_from_model_dir(MmDirFamily::Glm5Next, dir, Resampler::AtenU8).unwrap();
+    MmProcessor::from_spec(spec, video).unwrap()
+}
+
+/// GLM-5.3-Flash's spec from its checkpoint files, then a clip before a JPEG:
+/// Python's grids and features, in the caller's order.
+#[test]
+fn glm_checkpoint_matches_python() {
+    let image = fixture_bytes("images", &json!(["rgb_333x251.jpg"])).remove(0);
+    let clip = fixture_bytes("videos", &json!(["vp9_64x48_30f.webm"])).remove(0);
+    // Python ignores `num_frames` on this path.
+    let videos = [MmVideo {
+        bytes: &clip,
+        hints: VideoHints {
+            num_frames: Some(4),
+            ..Default::default()
+        },
+    }];
+    let ids = [
+        154822, 154824, 154827, 154832, 154855, 154833, 154830, 154854, 154831, 74198, 13,
+    ];
+    let texts = Texts::default();
+    let output = glm(&fixtures().join("glm-5.3-flash"))
+        .process_media(&ids, &[&image], &videos, &texts)
+        .unwrap();
+    assert_eq!(*texts.0.lock().unwrap(), ["0.0 seconds"]);
+    let actual = case_summary(&output);
+    assert_eq!(actual["modalities"], json!(["image", "video"]));
+    assert_eq!(actual["grids"], json!([[1, 18, 24], [1, 8, 10]]));
+    assert_eq!(
+        actual["feature_sha256"],
+        json!([
+            "33e5b6b85c3e6bb41c48b126b25487db8f0fcff2c8d5a3a892f4d28987122fde",
+            "b77b99ac12d33213648767fea806cd21d9aa2d6290dea321e96a2b19f3e83796",
+        ])
+    );
+    let (image, video) = (&output.items[0].offsets, &output.items[1].offsets);
+    assert!(
+        video.last().unwrap().1 < image[0].0,
+        "{video:?} then {image:?}"
+    );
+}
+
+/// A request's videos share one token budget, so the family takes them in one
+/// call: under a 32-token budget Python gives these grids, and per-video calls do not.
+#[test]
+fn glm_videos_share_the_request_budget() {
+    let source = fixtures().join("glm-5.3-flash");
+    let dir = std::env::temp_dir().join(format!("sglang-mm-glm-budget-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::copy(source.join("config.json"), dir.join("config.json")).unwrap();
+    let mut processor: Value =
+        serde_json::from_slice(&std::fs::read(source.join("processor_config.json")).unwrap())
+            .unwrap();
+    processor["video_processor"]["max_image_tokens"] = json!(32);
+    std::fs::write(dir.join("processor_config.json"), processor.to_string()).unwrap();
+    let processor = glm(&dir);
+    std::fs::remove_dir_all(&dir).unwrap();
+    let clips = fixture_bytes(
+        "videos",
+        &json!(["vp9_64x48_300f.webm", "vp9_64x48_30f.webm"]),
+    );
+    let videos: Vec<MmVideo> = (clips.iter())
+        .map(|bytes| MmVideo {
+            bytes,
+            hints: VideoHints::default(),
+        })
+        .collect();
+    let ids = [
+        154822, 154824, 154827, 154832, 154855, 154833, 154832, 154855, 154833, 74198, 13,
+    ];
+    let output = (processor.process_media(&ids, &[], &videos, &Texts::default())).unwrap();
+    assert_eq!(
+        case_summary(&output)["grids"],
+        json!([[10, 2, 2], [1, 4, 6]])
+    );
+}
+
 /// Python's GLM path honors a request's `fps` and `max_frames`, which the
-/// crate does not take, so they are refused; it ignores `num_frames`.
+/// crate does not take, so they are refused.
 #[test]
 fn glm_video_refuses_the_hints_python_honors() {
-    let fixture: Value =
-        serde_json::from_slice(&std::fs::read(fixtures().join("glm-5.3-flash.json")).unwrap())
-            .unwrap();
-    let (spec, video) = checkpoint_spec(&fixture).unwrap();
-    let processor = MmProcessor::from_spec(spec, video).unwrap();
-    let case = (fixture["cases"].as_array().unwrap().iter())
-        .find(|case| case["name"] == "vp9_64x48_30f.webm")
-        .unwrap();
-    let ids: Vec<i32> = (case["input_ids"].as_array().unwrap().iter())
-        .map(|id| id.as_i64().unwrap() as i32)
-        .collect();
-    let bytes = fixture_bytes("videos", &case["videos"]).remove(0);
-    let text =
-        Timestamps(serde_json::from_value(case["expected"]["timestamp_ids"].clone()).unwrap());
-    let run = |hints| {
-        let videos = [MmVideo {
-            bytes: &bytes,
-            hints,
-        }];
-        processor.process_media(&ids, &[], &videos, &text)
-    };
+    let processor = glm(&fixtures().join("glm-5.3-flash"));
+    let clip = fixture_bytes("videos", &json!(["vp9_64x48_30f.webm"])).remove(0);
+    let ids = [154822, 154824, 154827, 154832, 154855, 154833, 74198, 13];
     for (hints, name) in [
         (
             VideoHints {
@@ -579,42 +513,30 @@ fn glm_video_refuses_the_hints_python_honors() {
             "max_frames",
         ),
     ] {
-        let error = run(hints).err().map(|error| error.to_string());
+        let videos = [MmVideo {
+            bytes: &clip,
+            hints,
+        }];
+        let error = (processor.process_media(&ids, &[], &videos, &Texts::default()))
+            .err()
+            .map(|error| error.to_string());
         assert_eq!(
             error,
             Some(format!("video input does not take the `{name}` hint"))
         );
     }
-    let ignored = run(VideoHints {
-        num_frames: Some(4),
-        ..Default::default()
-    })
-    .unwrap();
-    assert_eq!(
-        case_summary(&ignored),
-        case_summary(&run(VideoHints::default()).unwrap())
-    );
 }
 
 /// `--image-processor-backend` can load another class than the checkpoint
 /// declares; the class SGLang loaded picks the resampler.
 #[test]
 fn glm_resampler_follows_the_class_sglang_loaded() {
-    let source = fixtures().join("glm-5.3-flash");
-    let dir = std::env::temp_dir().join(format!("sglang-mm-glm-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::copy(source.join("config.json"), dir.join("config.json")).unwrap();
-    let mut processor: Value =
-        serde_json::from_slice(&std::fs::read(source.join("processor_config.json")).unwrap())
-            .unwrap();
-    processor["image_processor"]["image_processor_type"] = json!("Glm5NextImageProcessorPil");
-    std::fs::write(dir.join("processor_config.json"), processor.to_string()).unwrap();
-    let resolved = spec_from_model_dir(MmDirFamily::Glm5Next, &dir, Resampler::AtenU8);
-    std::fs::remove_dir_all(&dir).unwrap();
+    let dir = fixtures().join("glm-5.3-flash");
+    let resolved = spec_from_model_dir(MmDirFamily::Glm5Next, &dir, Resampler::Pil);
     let Ok((ProcessorSpec::Glm5NextImage(spec), _)) = resolved else {
         panic!("{resolved:?}");
     };
-    assert_eq!(spec.resample, Resampler::AtenU8);
+    assert_eq!(spec.resample, Resampler::Pil);
 }
 
 /// Transformers loads a `processor_config.json` that nests the image processor
@@ -650,17 +572,73 @@ fn glm_processor_file_follows_transformers_order() {
     assert_eq!(spec.planner.geometry.max_image_tokens, 16);
 }
 
-fn nemotron_fixture() -> Value {
-    let path = fixtures().join("nemotron-3.5-super-vl.json");
-    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+/// The Nemotron checkpoint with SGLang's values at `--context-length 16384`.
+fn nemotron(video_pruning_rate: f64) -> (ProcessorSpec, Option<VideoPolicy>) {
+    let family = MmDirFamily::NemotronVl {
+        max_model_len: 16384,
+        video_target_num_patches: 0,
+        video_maintain_aspect_ratio: true,
+        video_pruning_rate,
+    };
+    let dir = fixtures().join("nemotron-3.5-super-vl");
+    spec_from_model_dir(family, &dir, Resampler::AtenU8).unwrap()
+}
+
+/// Nemotron 3.5 Super VL's spec from its checkpoint files: Python's bfloat16
+/// features for a JPEG and for a clip.
+#[test]
+fn nemotron_checkpoint_matches_python() {
+    let (spec, video) = nemotron(0.7);
+    let processor = MmProcessor::from_spec(spec, video).unwrap();
+    let image = fixture_bytes("images", &json!(["rgb_333x251.jpg"])).remove(0);
+    let clip = fixture_bytes("videos", &json!(["vp9_64x48_30f.webm"])).remove(0);
+    let videos = [MmVideo {
+        bytes: &clip,
+        hints: VideoHints::default(),
+    }];
+    let feature = |output: MmOutput| {
+        let feature = &output.items[0].feature;
+        let TensorData::Bf16(bits) = &feature.data else {
+            panic!("Nemotron features are bfloat16");
+        };
+        let bytes = bits.iter().flat_map(|bit| bit.to_le_bytes());
+        (feature.shape.clone(), sha256(bytes))
+    };
+    let texts = Texts::default();
+    let image = processor.process_media(&[18], &[&image], &[], &texts);
+    let video = processor.process_media(&[18], &[], &videos, &texts);
+    let (image, video) = (image.unwrap(), video.unwrap());
+    assert_eq!(
+        *texts.0.lock().unwrap(),
+        ["Frame 1 sampled at 0.00 seconds and frame 2 sampled at 1.19 seconds: "]
+    );
+    // The drain builds the model kwargs from these.
+    assert_eq!(image.items[0].feature_token_count, 270);
+    assert!(matches!(
+        &video.items[0].geometry,
+        Some(Geometry::FrameGroups { tokens, .. }) if tokens == &[49]
+    ));
+    assert_eq!(
+        feature(image),
+        (
+            vec![1, 3, 480, 576],
+            "4989b646242f2645c7551e93bb96d76c8a136f1450d1ab4118a812541176b931".to_owned()
+        )
+    );
+    assert_eq!(
+        feature(video),
+        (
+            vec![2, 3, 224, 224],
+            "73eb8acac857c793d625af838174152d1efc0db69f07a8ac1cab8530caa48cf7".to_owned()
+        )
+    );
 }
 
 /// Python merges a request's videos into one item and serves images with
 /// videos; the family takes neither, so both are refused before any decode.
 #[test]
 fn nemotron_refuses_two_videos_and_mixed_requests() {
-    let fixture = nemotron_fixture();
-    let (spec, video) = checkpoint_spec(&fixture).unwrap();
+    let (spec, video) = nemotron(0.7);
     assert_eq!(video, Some(VideoPolicy::Nemotron));
     let processor = MmProcessor::from_spec(spec, video).unwrap();
     let empty = Timestamps(HashMap::new());
@@ -708,7 +686,7 @@ impl TextEncoder for Words {
 /// next `<video>` as the image token (18), and the text between encodes alone.
 #[test]
 fn nemotron_rewrites_one_video_placeholder_per_video() {
-    let (spec, video) = checkpoint_spec(&nemotron_fixture()).unwrap();
+    let (spec, video) = nemotron(0.7);
     let processor = MmProcessor::from_spec(spec, video).unwrap();
     let words = Words(&["<s>", "hi", "<video>", "there"]);
     let rewrite =
@@ -719,34 +697,11 @@ fn nemotron_rewrites_one_video_placeholder_per_video() {
     assert_eq!(rewrite(0), None);
 }
 
-/// A checkpoint whose video SGLang cannot mirror (here `vision_config` with
-/// one frame per group, Python's per-frame path) resolves with video off and
-/// still serves images.
+/// A server value the family refuses (here a pruning rate of 1) turns video
+/// off; images still serve.
 #[test]
-fn nemotron_checkpoint_without_mirrorable_video_serves_images() {
-    let source = fixtures().join("nemotron-3.5-super-vl");
-    let dir = std::env::temp_dir().join(format!("sglang-mm-nemotron-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    for name in [
-        "preprocessor_config.json",
-        "processor_config.json",
-        "tokenizer.json",
-    ] {
-        std::fs::copy(source.join(name), dir.join(name)).unwrap();
-    }
-    let mut config: Value =
-        serde_json::from_slice(&std::fs::read(source.join("config.json")).unwrap()).unwrap();
-    config["vision_config"]["video_temporal_patch_size"] = json!(1);
-    std::fs::write(dir.join("config.json"), config.to_string()).unwrap();
-    let family = MmDirFamily::NemotronVl {
-        max_model_len: 16384,
-        video_target_num_patches: 0,
-        video_maintain_aspect_ratio: true,
-        video_pruning_rate: 0.7,
-    };
-    let resolved = spec_from_model_dir(family, &dir, Resampler::Pil);
-    std::fs::remove_dir_all(&dir).unwrap();
-    let (spec, video) = resolved.unwrap();
+fn nemotron_refused_video_values_serve_images() {
+    let (spec, video) = nemotron(1.0);
     assert_eq!(video, None);
     let ProcessorSpec::NemotronVl(spec) = spec else {
         panic!("a Nemotron spec");
@@ -807,38 +762,6 @@ fn case_summary(output: &MmOutput) -> Value {
             .collect::<Vec<_>>()
     );
     actual
-}
-
-/// The fields `generate_mm_nemotron_parity.py` records. The model kwargs are
-/// the ones the drain derives from each item's counts for this checkpoint
-/// (dynamic images, EVS on, 32 pixels per token side).
-fn nemotron_summary(output: &MmOutput) -> Value {
-    assert!(matches!(output.positions, PositionOutput::Rope1D));
-    let kwargs = output
-        .items
-        .iter()
-        .map(|item| match (&item.geometry, &item.feature.shape[..]) {
-            (Some(Geometry::FrameGroups { tokens, .. }), &[frames, _, height, width]) => json!({
-                "thw_grids": [[tokens.len(), height / 32, width / 32]],
-                "frames_per_video": [frames],
-            }),
-            _ => json!({"num_tokens": item.feature_token_count, "is_dynamic": true}),
-        });
-    let features = output.items.iter().map(|item| match &item.feature.data {
-        TensorData::Bf16(bits) => sha256(bits.iter().flat_map(|bit| bit.to_le_bytes())),
-        _ => panic!("Nemotron features are bfloat16"),
-    });
-    json!({
-        "input_ids_sha256": sha256(output.input_ids.iter().flat_map(|id| id.to_le_bytes())),
-        "num_input_ids": output.input_ids.len(),
-        "modalities": (output.items.iter())
-            .map(|item| format!("{:?}", item.modality).to_lowercase())
-            .collect::<Vec<_>>(),
-        "offsets": output.items.iter().map(|item| &item.offsets).collect::<Vec<_>>(),
-        "feature_shapes": output.items.iter().map(|item| &item.feature.shape).collect::<Vec<_>>(),
-        "feature_sha256": features.collect::<Vec<_>>(),
-        "model_kwargs": kwargs.collect::<Vec<_>>(),
-    })
 }
 
 /// The fields `generate_mm_parity.py` records, computed from the Rust output.

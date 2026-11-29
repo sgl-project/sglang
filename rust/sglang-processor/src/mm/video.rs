@@ -180,7 +180,7 @@ pub fn frame_indices(total_frames: u64, num_frames: u64) -> Vec<u64> {
 
 /// `media_io.py::sample_video_frames`: up to `max_frames` frames at
 /// `min(desired_fps, average_fps)`, at least one, spread by an int `np.linspace`.
-pub fn sample_video_frames(
+pub(crate) fn sample_video_frames(
     total_frames: u64,
     average_fps: f64,
     desired_fps: f64,
