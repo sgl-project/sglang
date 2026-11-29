@@ -30,6 +30,11 @@ FRONT_ON_MAIN = os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_INDEX_FRONT", "1") == "
 FRONT_ON_MAIN_SMALL = (
     FOLD_INDEX_PROJECTION and os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_INDEX_FRONT_SMALL_MAIN", "1") == "1"
 )
+# With the front on main at SmallIndexFront widths, the MLA query forks after the index score
+# (SGLANG_NVIDIA_MEGAKERNEL_INDEX_FRONT_SMALL_QUERY_LATE, default "1"; "0" forks it behind the projection as C2 did). Beside
+# the 96-CTA query the score (152 CTAs, after the front) ran ~9.6 us past the front's end at 24 rows instead of ~4.4;
+# the query has ~20 us of slack before the core and runs beside the top-k push / exchange. Stream order only (bitwise).
+QUERY_AFTER_SCORE_SMALL = os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_INDEX_FRONT_SMALL_QUERY_LATE", "1") == "1"
 FOLDED_ROW_ALIGN = 64  # the projection's M tile: no partial weight tile
 # Verify widths (rows) up to which the folded projection and the index front run; wider widths project the
 # [qkv-a | gate] rows only and run the separate index chain. With FusedIndexFront alone, 16: in serving (GB300 TP8/DCP8,
