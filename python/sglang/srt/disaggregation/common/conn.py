@@ -881,7 +881,13 @@ class CommonKVManager(BaseKVManager):
                 "compatible metadata buffers."
             )
 
-    def update_status(self, bootstrap_room: int, status: KVPoll):
+    def update_status(
+        self,
+        bootstrap_room: int,
+        status: KVPoll,
+        *,
+        failure_reason: Optional[str] = None,
+    ):
         # Bootstrap thread and scheduler thread can both open the same room.
         with self._status_lock:
             current = self.request_status.get(bootstrap_room)
@@ -902,6 +908,11 @@ class CommonKVManager(BaseKVManager):
                     # Failed is terminal and sorts lowest, so max() must not see it.
                     self.request_status[bootstrap_room] = max(current, status)
                 return
+            if failure_reason is not None:
+                # A receiver can retire this room while a peer's failure is in flight.
+                # Publish the reason with the status, preserving a prior local cause.
+                with self.failure_lock:
+                    self.failure_records.setdefault(bootstrap_room, failure_reason)
             self.request_status[bootstrap_room] = KVPoll.Failed
             if self.deferred_bootstrap is None:
                 return
@@ -1235,10 +1246,11 @@ class CommonKVManager(BaseKVManager):
             self.update_status(bootstrap_room, KVPoll.Success)
             return
         if status == KVPoll.Failed:
-            self.record_failure(
-                bootstrap_room, failure_reason or self.DEFAULT_PREFILL_FAILURE_REASON
+            self.update_status(
+                bootstrap_room,
+                KVPoll.Failed,
+                failure_reason=failure_reason or self.DEFAULT_PREFILL_FAILURE_REASON,
             )
-            self.update_status(bootstrap_room, KVPoll.Failed)
             return
         logger.warning(
             "Ignoring non-terminal status %s for room %s from prefill rank %s",
@@ -2421,11 +2433,11 @@ class CommonKVManager(BaseKVManager):
                 room in self.request_status
                 and self.check_status(room) != KVPoll.Success
             ):
-                self.record_failure(
+                self.update_status(
                     room,
-                    f"Lost connection with prefill instance (bootstrap_addr: {failed_bootstrap_addr})",
+                    KVPoll.Failed,
+                    failure_reason=f"Lost connection with prefill instance (bootstrap_addr: {failed_bootstrap_addr})",
                 )
-                self.update_status(room, KVPoll.Failed)
                 affected_rooms.append(room)
 
         logger.error(
@@ -2862,6 +2874,7 @@ class CommonKVSender(BaseKVSender):
 
 class CommonKVReceiver(BaseKVReceiver):
     _prefill_wait_start: Optional[float] = None
+    _failure_reason: Optional[str] = None
     _owns_bootstrap_room: bool = True
     _lifecycle_lock = nullcontext()
 
@@ -2895,8 +2908,10 @@ class CommonKVReceiver(BaseKVReceiver):
             mgr.defer_decode_allocation and bootstrap_room in mgr.request_status
         )
         if not self._owns_bootstrap_room:
-            mgr.record_failure(bootstrap_room, "Duplicate decode bootstrap room")
-            mgr.update_status(bootstrap_room, KVPoll.Failed)
+            self._failure_reason = "Duplicate decode bootstrap room"
+            mgr.update_status(
+                bootstrap_room, KVPoll.Failed, failure_reason=self._failure_reason
+            )
             self.conclude_state = KVPoll.Failed
             return
         self.kv_mgr.addr_to_rooms_tracker[self.bootstrap_addr].add(self.bootstrap_room)
@@ -3328,19 +3343,23 @@ class CommonKVReceiver(BaseKVReceiver):
             )
         with self.kv_mgr._status_lock:
             self.kv_mgr.request_status.pop(self.bootstrap_room, None)
+            # Keep the reason on this receiver so it remains reportable after
+            # retirement, even if another request has already reused the room.
+            with self.kv_mgr.failure_lock:
+                self._failure_reason = self.kv_mgr.failure_records.pop(
+                    self.bootstrap_room, None
+                )
         self.kv_mgr.required_prefill_response_num_table.pop(self.bootstrap_room, None)
         self.kv_mgr.prefill_response_tracker.pop(self.bootstrap_room, None)
         self.kv_mgr.addr_to_rooms_tracker[self.bootstrap_addr].discard(
             self.bootstrap_room
         )
-        if self.kv_mgr.defer_decode_allocation:
-            self._owns_bootstrap_room = False
+        self._owns_bootstrap_room = False
 
     def failure_exception(self):
         self.conclude_state = KVPoll.Failed
         self.clear()
-        with self.kv_mgr.failure_lock:
-            failure_reason = self.kv_mgr.failure_records.pop(self.bootstrap_room, None)
+        failure_reason = self._failure_reason
         raise KVTransferError(
             self.bootstrap_room,
             failure_reason or "Failed due to an unknown reason from another rank",
@@ -3352,8 +3371,11 @@ class CommonKVReceiver(BaseKVReceiver):
             self.conclude_state = KVPoll.Failed
             return
         if self.conclude_state != KVPoll.Failed:
-            self.kv_mgr.record_failure(self.bootstrap_room, "Aborted by AbortReq.")
-            self.kv_mgr.update_status(self.bootstrap_room, KVPoll.Failed)
+            self.kv_mgr.update_status(
+                self.bootstrap_room,
+                KVPoll.Failed,
+                failure_reason="Aborted by AbortReq.",
+            )
             self.conclude_state = KVPoll.Failed
         self.ensure_abort_notified()
 

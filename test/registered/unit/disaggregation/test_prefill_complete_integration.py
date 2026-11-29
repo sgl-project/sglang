@@ -1449,7 +1449,9 @@ class TestAllocationIntegration(CustomTestCase):
             error.result(timeout=5)
             retirement.result(timeout=5)
         self.assertFalse(receiver._owns_bootstrap_room)
-        self.assertEqual(self.decode.failure_records[1], "HTTP error")
+        self.assertNotIn(1, self.decode.failure_records)
+        with self.assertRaisesRegex(KVTransferError, "HTTP error"):
+            receiver.failure_exception()
 
     def test_rebootstrap_dispatch_precedes_ready_without_allocating(self):
         receiver = self.receiver()
