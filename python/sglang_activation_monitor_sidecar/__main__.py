@@ -4,6 +4,8 @@ import argparse
 import logging
 import sys
 
+from . import DEFAULT_REQUEST_STATE_BYTES, DEFAULT_STATE_STORE_BYTES
+
 
 def log_capacity(service, engine_cacheable_tokens):
     capacity = service.store.capacity_tokens(service.scorers.values())
@@ -41,7 +43,14 @@ def main(argv=None):
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8001)
     parser.add_argument("--device", default="cpu")
-    parser.add_argument("--state-store-bytes", type=int, default=8 << 30)
+    parser.add_argument(
+        "--input-score-cache-bytes",
+        type=int,
+        help="Reserve bytes for cached input logits (default: up to 1 GiB above 8 GiB of recurrent history). Set to 0 to disable.",
+    )
+    parser.add_argument(
+        "--state-store-bytes", type=int, default=DEFAULT_STATE_STORE_BYTES
+    )
     parser.add_argument(
         "--state-store-protected-fraction",
         type=float,
@@ -54,7 +63,9 @@ def main(argv=None):
         help="GPU KV token capacity plus HiCache host token capacity (not TP-summed)",
     )
     parser.add_argument("--pending-bytes", type=int, default=64 << 20)
-    parser.add_argument("--request-state-bytes", type=int, default=1 << 30)
+    parser.add_argument(
+        "--request-state-bytes", type=int, default=DEFAULT_REQUEST_STATE_BYTES
+    )
     parser.add_argument(
         "--wait-seconds",
         type=float,
@@ -100,6 +111,7 @@ def main(argv=None):
     service = Sidecar(
         {name: build_scorer(path, args.device) for name, path in monitors.items()},
         state_store_bytes=args.state_store_bytes,
+        input_score_cache_bytes=args.input_score_cache_bytes,
         state_store_protected_fraction=args.state_store_protected_fraction,
         pending_bytes=args.pending_bytes,
         request_state_bytes=args.request_state_bytes,

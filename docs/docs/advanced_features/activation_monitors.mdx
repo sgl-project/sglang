@@ -174,8 +174,8 @@ export reduced features for the consumer to score. The endpoint is a ZeroMQ cons
 not an HTTP score API. The exporter
 does not wait for scoring or gate token delivery. `return_activation_monitors`
 only requests native scores; it does not retrieve results from the consumer.
-Export buffers are bounded by `--activation-monitor-sidecar-queue-bytes`;
-transport gaps and overflow are reported to the consumer.
+Each engine exporter has a **512 MiB** queue limit
+(`--activation-monitor-sidecar-queue-bytes`) and reports gaps and overflow to the consumer.
 
 Cached tokens carry a 16-byte computation ID shared by all exported probes.
 The ID follows full-token KV through moves, CPU backup, PD and HiCache; recomputing
@@ -278,25 +278,34 @@ curl -N 'http://localhost:8001/v1/monitor_scores/probe-example-1/stream?scope=in
 
 #### Size the history store
 
-The default history budget is **8 GiB of host RAM**, configurable with
-`--state-store-bytes`. At most half is protected for likely restart snapshots:
-rows before the originating engine's KV page boundaries and successfully reused
-history. The rest uses LRU; unused protected capacity remains available to other
+The default **9 GiB** history budget (`--state-store-bytes`) includes 8 GiB for
+recurrent history and 1 GiB for input scores. The scorer protects up to half of
+recurrent history for likely restart points, including rows before the
+originating engine's KV page boundaries and successfully reused history. The rest uses LRU; unused protected capacity remains available to other
 rows. Set `--state-store-protected-fraction` (default `0.5`) to adjust the maximum,
 or `0` for plain LRU. Engines without page-size metadata retain LRU insertion.
 This changes retention priority, not score computation or engine KV eviction.
 
+When you change the total budget, the scorer reserves up to 1 GiB of the
+space above 8 GiB for input scores. Use `--input-score-cache-bytes` to override
+that split, or set it to `0` to disable the archive. Only requests with
+input scoring enabled write to the archive. The scorer archives
+complete, aligned runs of 64 consecutive computation IDs within a scoring
+batch. Each block stores the token IDs and all probes' FP32 score columns.
+Partial blocks can still be served from recurrent history while it is retained.
+
 Set `--engine-cacheable-tokens` to the engine's GPU KV capacity plus HiCache host
 capacity, counting logical token slots once across TP ranks. The service logs the
-capacity of `--state-store-bytes` in token records and warns if it is too small or
+remaining recurrent capacity in token records and warns if it is too small or
 the engine capacity is unknown. Accounting includes every configured probe and
 packed-record overhead. Update this flag when engine caches change.
 
 Allow headroom: the two stores evict independently, so sufficient capacity does
 not guarantee that all reused KV has scoring history. Alert on increases in
 `store_evictions_total`; monitor `store_bytes` and `store_entries`. Eviction can
-lose history without a restart. This budget excludes active requests, transport
-buffers and CUDA allocations; bound process memory separately.
+lose history without a restart. Request state has a separate **2 GiB** limit
+(`--request-state-bytes`). Allow additional process memory for transport buffers
+and runtime allocations.
 
 #### Recover after history loss
 

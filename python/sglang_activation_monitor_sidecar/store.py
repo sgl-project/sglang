@@ -7,6 +7,8 @@ from dataclasses import dataclass
 
 import torch
 
+from .score_blocks import ScoreBlocks
+
 _PAIR = struct.Struct("!qq")
 
 
@@ -49,10 +51,15 @@ class PrefixStore:
 
     RECORD_OVERHEAD_BYTES = 512
 
-    def __init__(self, max_bytes, *, protected_fraction=0.0):
+    def __init__(self, max_bytes, *, protected_fraction=0.0, input_score_cache_bytes=0):
         if max_bytes < 0 or not 0 <= protected_fraction <= 1:
             raise ValueError("Invalid history budget or protected fraction")
-        self.max_bytes = max_bytes
+        if input_score_cache_bytes and not 0 < input_score_cache_bytes < max_bytes:
+            raise ValueError(
+                "Input score cache must be positive and smaller than the history budget when enabled"
+            )
+        self.score_blocks = ScoreBlocks(input_score_cache_bytes)
+        self.max_bytes = max_bytes - input_score_cache_bytes
         self.protected_fraction = protected_fraction
         self.record_overhead = self.RECORD_OVERHEAD_BYTES + (
             64 if protected_fraction else 0
@@ -146,6 +153,7 @@ class PrefixStore:
         *,
         page_size=None,
         history_window=1,
+        archive_input_scores=False,
     ):
         if len(origins) != len(tokens):
             raise ValueError("Computed rows require one origin per token")
@@ -216,6 +224,9 @@ class PrefixStore:
             ):
                 self._touch(key, promote=True)
                 self._rebalance()
+
+        if archive_input_scores and self.score_blocks.budget:
+            self.score_blocks.put(root, origins, start, tokens, scores)
 
     def missing(self, root, origins):
         return next(
@@ -296,4 +307,6 @@ class PrefixStore:
             result[monitor] = torch.frombuffer(data, dtype=dtype).reshape(
                 len(rows), *shape
             )
+        if self.score_blocks.budget:
+            self.score_blocks.fill(root, origins, start, tokens, result)
         return result
