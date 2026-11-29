@@ -9,6 +9,7 @@ import torch
 
 from sglang.kernels.ops.attention.fla.beam_replay_layout import (
     GDN_BEAM_REPLAY_WINDOW,
+    conv_records_per_state_slot,
     records_per_state_slot,
 )
 from sglang.srt.beam_search.fork import plan_state_forks
@@ -31,6 +32,67 @@ class GdnBeamReplayInputs(msgspec.Struct, frozen=True):
     group_ids: torch.Tensor | None = None
     slots: torch.Tensor | None = None
     window_rows: torch.Tensor | None = None
+    conv_replay_rows: torch.Tensor | None = None
+
+
+class Packed3TokBeamReplay:
+    """Slot-compressed 3-token SSM/GDN + Conv1D beam replay.
+
+    Packs step-1 rank-1 state updates and step-1 pre-conv vectors into disjoint
+    slices of temporal state slots, avoiding O(beam_width) Mamba slot
+    reservations and eliminating per-beam conv/SSM copies.
+    """
+
+    def __init__(
+        self,
+        leader_slot: torch.Tensor,
+        ssm_arena: torch.Tensor,
+        ssm_per_slot: int,
+        conv_arena: torch.Tensor,
+        conv_per_slot: int,
+        width: int,
+    ):
+        self.leader_slot = leader_slot.to(dtype=torch.int32).view(1)
+        self.width = width
+        device = leader_slot.device
+        idx = torch.arange(width, device=device)
+        self.ssm_records = (
+            ssm_arena[idx // ssm_per_slot].to(torch.int32) * ssm_per_slot
+            + (idx % ssm_per_slot).to(torch.int32)
+        )
+        self.conv_records = (
+            conv_arena[idx // conv_per_slot].to(torch.int32) * conv_per_slot
+            + (idx % conv_per_slot).to(torch.int32)
+        )
+        self.selected_ssm: torch.Tensor | None = None
+        self.selected_conv: torch.Tensor | None = None
+
+    def window_rows_for_decode(self, group: BeamGroup) -> torch.Tensor:
+        anchor = self.leader_slot.expand(self.width)
+        neg = anchor.new_full((self.width,), -1)
+        if group.num_generated == 1:
+            rec_out = self.ssm_records
+            parent0 = neg
+        else:
+            assert self.selected_ssm is not None
+            rec_out = neg
+            parent0 = self.selected_ssm
+        pad = anchor.new_full((self.width, GDN_BEAM_REPLAY_WINDOW - 1), -1)
+        return torch.cat(
+            (anchor[:, None], rec_out[:, None], parent0[:, None], pad), dim=1
+        )
+
+    def conv_rows_for_decode(self, group: BeamGroup) -> torch.Tensor:
+        anchor = self.leader_slot.expand(self.width)
+        neg = anchor.new_full((self.width,), -1)
+        if group.num_generated == 1:
+            return torch.stack((anchor, self.conv_records, neg), dim=1)
+        assert self.selected_conv is not None
+        return torch.stack((anchor, neg, self.selected_conv), dim=1)
+
+    def advance(self, parents: torch.Tensor) -> None:
+        self.selected_ssm = self.ssm_records[parents]
+        self.selected_conv = self.conv_records[parents]
 
 
 class GdnBeamReplayWindow:
@@ -122,6 +184,49 @@ def gdn_beam_replay_arena_size(
     ), per_slot
 
 
+def supports_packed_3tok_beam_replay(state: StateStorage) -> bool:
+    temporal = state.pool.mamba_cache.temporal
+    conv_list = state.pool.mamba_cache.conv
+    if not conv_list or temporal.ndim != 5:
+        return False
+    conv = conv_list[0]
+    if conv.ndim != 4 or not temporal[0].is_contiguous():
+        return False
+    hv, v, k = temporal.shape[-3:]
+    conv_dim = conv.shape[-2]
+    if (
+        (hv * v * k * temporal.element_size()) % conv.element_size() != 0
+        or (k * temporal.element_size()) % conv.element_size() != 0
+    ):
+        return False
+    return (
+        records_per_state_slot(v, k, temporal.element_size()) >= 2
+        and conv_records_per_state_slot(
+            hv, v, k, temporal.element_size(), conv_dim, conv.element_size()
+        )
+        >= 1
+    )
+
+
+def packed_3tok_beam_replay_arena_size(
+    width: int, state: StateStorage
+) -> tuple[int, int, int, int]:
+    temporal = state.pool.mamba_cache.temporal
+    conv = state.pool.mamba_cache.conv[0]
+    hv, v, k = temporal.shape[-3:]
+    conv_dim = conv.shape[-2]
+    ssm_per_slot = records_per_state_slot(v, k, temporal.element_size())
+    conv_per_slot = conv_records_per_state_slot(
+        hv, v, k, temporal.element_size(), conv_dim, conv.element_size()
+    )
+    return (
+        ceil(width / ssm_per_slot),
+        ssm_per_slot,
+        ceil(width / conv_per_slot),
+        conv_per_slot,
+    )
+
+
 def resolve_beam_state_optimizations(
     *, model_runner: ModelRunner, state: StateStorage | None, static_storage: bool
 ) -> tuple[bool, bool]:
@@ -155,6 +260,8 @@ def resolve_beam_state_optimizations(
     )
     if replay:
         logger.info("Enabled rank-one GDN beam replay.")
+        if supports_packed_3tok_beam_replay(state):
+            logger.info("Enabled slot-compressed 3-token recurrent+Conv beam replay.")
     elif requested_replay:
         logger.warning(
             "Rank-one beam replay requires packed Triton GDN and a compatible "
@@ -214,9 +321,19 @@ def _supports_terminal_read_only_state(
 def _supports_gdn_beam_replay(
     *, backend: AttentionBackend, state: StateStorage
 ) -> bool:
+    from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
+        Mamba2AttnBackend,
+    )
     from sglang.srt.layers.attention.linear.gdn_backend import GDNAttnBackend
 
-    if type(_linear_decode_backend(backend)) is not GDNAttnBackend:
+    linear = _linear_decode_backend(backend)
+    if type(linear) is Mamba2AttnBackend:
+        if (
+            get_exec().mamba.mamba_backend not in (None, "triton")
+            or get_exec().mamba.enable_mamba_cache_stochastic_rounding
+        ):
+            return False
+    elif type(linear) is not GDNAttnBackend:
         return False
     temporal = state.pool.mamba_cache.temporal
     v, k = temporal.shape[-2:]
@@ -242,9 +359,15 @@ def build_gdn_beam_replay_inputs(
         if entry.group.gdn_replay_window is not None
         and not entry.group.launch_complete()
     ]
-    if not inline and not windowed:
+    packed = [
+        entry
+        for entry in tail.entries
+        if entry.group.packed_3tok_replay is not None
+        and not entry.group.launch_complete()
+    ]
+    if not inline and not windowed and not packed:
         return None
-    group_ids = slots = window_rows = None
+    group_ids = slots = window_rows = conv_replay_rows = None
     if inline:
         host_ids = [-1] * num_rows
         inline_slots = []
@@ -258,7 +381,7 @@ def build_gdn_beam_replay_inputs(
             host_ids[start:end] = [group_id] * (end - start)
         group_ids = async_h2d(host_ids, dtype=torch.int32, device=device)
         slots = torch.cat(inline_slots)
-    if windowed:
+    if windowed or packed:
         ids = []
         metadata = []
         for entry in windowed:
@@ -268,13 +391,34 @@ def build_gdn_beam_replay_inputs(
                 range(tail.num_base_rows + entry.start, tail.num_base_rows + entry.end)
             )
             metadata.append(group.gdn_replay_window.rows_for_decode(group))
+        packed_ids = []
+        conv_metadata = []
+        for entry in packed:
+            group = entry.group
+            entry_ids = [entry.leader_idx]
+            entry_ids.extend(
+                range(tail.num_base_rows + entry.start, tail.num_base_rows + entry.end)
+            )
+            ids.extend(entry_ids)
+            packed_ids.extend(entry_ids)
+            metadata.append(group.packed_3tok_replay.window_rows_for_decode(group))
+            conv_metadata.append(group.packed_3tok_replay.conv_rows_for_decode(group))
         window_rows = torch.full(
             (num_rows, GDN_BEAM_REPLAY_WINDOW + 2), -1, device=device, dtype=torch.int32
         )
         window_rows.index_copy_(
             0, async_h2d(ids, dtype=torch.int64, device=device), torch.cat(metadata)
         )
-    return GdnBeamReplayInputs(group_ids, slots, window_rows)
+        if packed:
+            conv_replay_rows = torch.full(
+                (num_rows, 3), -1, device=device, dtype=torch.int32
+            )
+            conv_replay_rows.index_copy_(
+                0,
+                async_h2d(packed_ids, dtype=torch.int64, device=device),
+                torch.cat(conv_metadata),
+            )
+    return GdnBeamReplayInputs(group_ids, slots, window_rows, conv_replay_rows)
 
 
 def build_read_only_state_mask(

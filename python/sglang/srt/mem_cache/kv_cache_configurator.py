@@ -3460,7 +3460,13 @@ class KVCacheConfigurator:
         if self.mambaish_config is not None:
             ratio = self._calculate_mamba_ratio()
             mamba_cap = get_schedule().max_mamba_cache_size // ratio
-            if mamba_cap < max_num_reqs:
+            allow_packed_beam_oversub = (
+                envs.SGLANG_ENABLE_BEAM_GDN_RANK_ONE_REPLAY.get()
+                and get_schedule().max_mamba_cache_size is not None
+                and get_schedule().max_mamba_cache_size > 0
+                and get_memory().disable_radix_cache
+            )
+            if mamba_cap < max_num_reqs and not allow_packed_beam_oversub:
                 capped_by_mamba = True
                 logger.warning(
                     "max_running_requests is capped to %d by the mamba state "
@@ -3472,7 +3478,14 @@ class KVCacheConfigurator:
                     get_schedule().max_mamba_cache_size,
                     ratio,
                 )
-            max_num_reqs = min(max_num_reqs, mamba_cap)
+                max_num_reqs = min(max_num_reqs, mamba_cap)
+            elif mamba_cap < max_num_reqs and allow_packed_beam_oversub:
+                logger.info(
+                    "Allowing max_running_requests=%d > max_mamba_cache_size=%d "
+                    "for slot-compressed beam recurrent replay.",
+                    max_num_reqs,
+                    get_schedule().max_mamba_cache_size,
+                )
 
             if max_num_reqs <= 0:
                 raise RuntimeError(

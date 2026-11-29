@@ -41,6 +41,7 @@ class MambaSSUBackend(ABC):
         intermediate_state_indices: torch.Tensor | None = None,
         *,
         read_only_state_rows: torch.Tensor | None = None,
+        beam_replay_window_rows: torch.Tensor | None = None,
     ) -> None: ...
 
 
@@ -87,6 +88,7 @@ class TritonSSUBackend(MambaSSUBackend):
         intermediate_state_indices: torch.Tensor | None = None,
         *,
         read_only_state_rows: torch.Tensor | None = None,
+        beam_replay_window_rows: torch.Tensor | None = None,
     ) -> None:
         self._kernel(
             state,
@@ -110,6 +112,7 @@ class TritonSSUBackend(MambaSSUBackend):
             enable_stochastic_rounding=self._enable_stochastic_rounding,
             cache_philox_rounds=self._cache_philox_rounds,
             read_only_state_rows=read_only_state_rows,
+            beam_replay_window_rows=beam_replay_window_rows,
         )
 
 
@@ -154,9 +157,12 @@ class FlashInferSSUBackend(MambaSSUBackend):
         intermediate_state_indices: torch.Tensor | None = None,
         *,
         read_only_state_rows: torch.Tensor | None = None,
+        beam_replay_window_rows: torch.Tensor | None = None,
     ) -> None:
-        if read_only_state_rows is not None:
-            raise ValueError("Read-only Mamba state rows require the Triton backend.")
+        if read_only_state_rows is not None or beam_replay_window_rows is not None:
+            raise ValueError(
+                "Read-only or beam-replay Mamba state rows require the Triton backend."
+            )
         if retrieve_parent_token is not None:
             raise ValueError(
                 "FlashInfer backend does not support retrieve_parent_token. "
@@ -262,6 +268,7 @@ def selective_state_update(
     intermediate_state_indices: torch.Tensor | None = None,
     *,
     read_only_state_rows: torch.Tensor | None = None,
+    beam_replay_window_rows: torch.Tensor | None = None,
 ) -> None:
     """Dispatch selective-state-update to the configured backend.
 
@@ -316,4 +323,5 @@ def selective_state_update(
         retrieve_parent_token=retrieve_parent_token,
         intermediate_state_indices=intermediate_state_indices,
         read_only_state_rows=read_only_state_rows,
+        beam_replay_window_rows=beam_replay_window_rows,
     )

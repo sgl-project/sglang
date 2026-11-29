@@ -1078,6 +1078,14 @@ class GDNAttnBackend(MambaAttnBackendBase):
         beam = forward_batch.beam
         read_only_rows = None if beam is None else beam.read_only_state_rows
         beam_replay = None if beam is None else beam.gdn_replay
+        conv_replay_rows = None if beam_replay is None else beam_replay.conv_replay_rows
+        beam_conv_records = None
+        conv_records_per_slot = 0
+        if conv_replay_rows is not None:
+            beam_conv_records = ssm_states.view(conv_states.dtype).view(
+                ssm_states.shape[0], -1
+            )
+            conv_records_per_slot = beam_conv_records.shape[1] // conv_states.shape[1]
         # GDN ReplaySSM (slice 1a): per-layer ring slices + the once-per-forward
         # per-row write cursor. All None unless --enable-linear-replayssm, so the
         # legacy dispatch below is byte-identical when the flag is off.
@@ -1179,6 +1187,9 @@ class GDNAttnBackend(MambaAttnBackendBase):
                     head_v_dim=layer.head_v_dim,
                     activation=layer.activation,
                     read_only_state_rows=read_only_rows,
+                    beam_conv_replay_rows=conv_replay_rows,
+                    beam_conv_records=beam_conv_records,
+                    conv_records_per_slot=conv_records_per_slot,
                 )
                 if verify_real_tensors:
                     candidate_state = torch.index_select(
@@ -1237,6 +1248,15 @@ class GDNAttnBackend(MambaAttnBackendBase):
             {} if read_only_rows is None else {"read_only_state_rows": read_only_rows}
         )
         if not conv_already_applied:
+            conv_replay_kwargs = (
+                {}
+                if conv_replay_rows is None
+                else {
+                    "beam_conv_replay_rows": conv_replay_rows,
+                    "beam_conv_records": beam_conv_records,
+                    "conv_records_per_slot": conv_records_per_slot,
+                }
+            )
             mixed_qkv = causal_conv1d_update(
                 mixed_qkv,
                 conv_states,
@@ -1245,6 +1265,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 layer.activation,
                 conv_state_indices=cache_indices,
                 **state_write_options,
+                **conv_replay_kwargs,
             )
 
         # Skip split + reshape + separate gating kernel by consuming

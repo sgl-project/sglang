@@ -449,6 +449,7 @@ class MambaMixer2(torch.nn.Module):
         mup_vector: Optional[torch.Tensor] = None,
         use_triton_causal_conv: bool = False,
         read_only_state_rows: Optional[torch.Tensor] = None,
+        beam_replay=None,
     ):
         # Returns the projected result. When `output` is given it is also
         # written into that buffer (required by the cuda-graph split ops, which
@@ -643,7 +644,17 @@ class MambaMixer2(torch.nn.Module):
         # Process decode requests
         if has_decode:
             is_target_verify = metadata.is_target_verify
-            if read_only_state_rows is not None:
+            conv_replay_rows = (
+                None if beam_replay is None else beam_replay.conv_replay_rows
+            )
+            window_replay_rows = (
+                None if beam_replay is None else beam_replay.window_rows
+            )
+            if (
+                read_only_state_rows is not None
+                or conv_replay_rows is not None
+                or window_replay_rows is not None
+            ):
                 assert not has_prefill and not is_target_verify
 
             # 2. Convolution sequence transformation
@@ -681,7 +692,11 @@ class MambaMixer2(torch.nn.Module):
                     1, 2
                 ).view(num_decode_tokens, -1)
             else:
-                if use_triton_causal_conv or read_only_state_rows is not None:
+                if (
+                    use_triton_causal_conv
+                    or read_only_state_rows is not None
+                    or conv_replay_rows is not None
+                ):
                     ccu = causal_conv1d_update_triton
                 else:
                     ccu = causal_conv1d_update
@@ -690,6 +705,15 @@ class MambaMixer2(torch.nn.Module):
                     if read_only_state_rows is None
                     else {"read_only_state_rows": read_only_state_rows}
                 )
+                if conv_replay_rows is not None:
+                    beam_conv_records = ssm_state.view(conv_state.dtype).view(
+                        ssm_state.shape[0], -1
+                    )
+                    state_write_options["beam_conv_replay_rows"] = conv_replay_rows
+                    state_write_options["beam_conv_records"] = beam_conv_records
+                    state_write_options["conv_records_per_slot"] = (
+                        beam_conv_records.shape[1] // conv_state.shape[1]
+                    )
                 hidden_states_B_C_d = ccu(
                     hidden_states_B_C_d,
                     conv_state,
@@ -705,9 +729,8 @@ class MambaMixer2(torch.nn.Module):
             # 3. State Space Model sequence transformation
             n_groups = local_num_groups
             A_d = (
-                self.A[:, None, ...][:, :, None]
+                self.A.to(dtype=torch.float32)[:, None, ...][:, :, None]
                 .expand(-1, self.head_dim, self.ssm_state_size)
-                .to(dtype=torch.float32)
             )
             dt_d = dt_d[:, :, None].expand(-1, -1, self.head_dim)
             dt_bias = self.dt_bias[:, None, ...].expand(-1, self.head_dim)
@@ -752,6 +775,11 @@ class MambaMixer2(torch.nn.Module):
                     intermediate_state_indices=self.intermediate_state_indices,
                 )
             else:
+                ssu_kwargs = {}
+                if read_only_state_rows is not None:
+                    ssu_kwargs["read_only_state_rows"] = read_only_state_rows
+                if window_replay_rows is not None:
+                    ssu_kwargs["beam_replay_window_rows"] = window_replay_rows
                 selective_state_update(
                     ssm_state,
                     hidden_states_d,
@@ -765,7 +793,7 @@ class MambaMixer2(torch.nn.Module):
                     dt_softplus=True,
                     state_batch_indices=state_indices_tensor_d,
                     out=preallocated_ssm_out_d.view(num_decodes, -1, self.head_dim),
-                    read_only_state_rows=read_only_state_rows,
+                    **ssu_kwargs,
                 )
 
         # 4. gated MLP

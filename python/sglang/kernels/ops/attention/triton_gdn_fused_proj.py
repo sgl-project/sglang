@@ -377,6 +377,8 @@ def _fused_qkvzba_causal_conv1d_update_contiguous_kernel(
     conv_bias,
     conv_state_indices,
     read_only_state_rows,
+    beam_conv_replay_rows,
+    beam_conv_records,
     stride_qkvz_batch: tl.constexpr,
     stride_qkvz_dim: tl.constexpr,
     stride_ba_batch: tl.constexpr,
@@ -387,6 +389,7 @@ def _fused_qkvzba_causal_conv1d_update_contiguous_kernel(
     stride_weight_dim: tl.constexpr,
     stride_weight_width: tl.constexpr,
     stride_state_indices: tl.constexpr,
+    stride_conv_rec_slot: tl.constexpr,
     QKV_DIM: tl.constexpr,
     V_DIM: tl.constexpr,
     NUM_V_HEADS: tl.constexpr,
@@ -395,6 +398,8 @@ def _fused_qkvzba_causal_conv1d_update_contiguous_kernel(
     KERNEL_WIDTH: tl.constexpr,
     HAS_BIAS: tl.constexpr,
     HAS_READ_ONLY_STATE_ROWS: tl.constexpr,
+    HAS_BEAM_CONV_REPLAY: tl.constexpr,
+    CONV_RECORDS_PER_SLOT: tl.constexpr,
     SILU_ACTIVATION: tl.constexpr,
     PAD_SLOT_ID: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
@@ -412,6 +417,16 @@ def _fused_qkvzba_causal_conv1d_update_contiguous_kernel(
     state_slot = tl.load(conv_state_indices + batch_idx * stride_state_indices).to(
         tl.int64
     )
+    is_conv_replay = tl.full((), False, tl.int1)
+    conv_out_idx = tl.full((), -1, tl.int64)
+    conv_in_idx = tl.full((), -1, tl.int64)
+    if HAS_BEAM_CONV_REPLAY:
+        replay_row = beam_conv_replay_rows + batch_idx * 3
+        replay_anchor = tl.load(replay_row).to(tl.int64)
+        conv_out_idx = tl.load(replay_row + 1).to(tl.int64)
+        conv_in_idx = tl.load(replay_row + 2).to(tl.int64)
+        is_conv_replay = replay_anchor >= 0
+        state_slot = tl.where(is_conv_replay, replay_anchor, state_slot)
     # Treat every out-of-range index as padding so stale replay metadata cannot
     # turn an indexed state update into an OOB access.
     valid_slot = (
@@ -428,11 +443,38 @@ def _fused_qkvzba_causal_conv1d_update_contiguous_kernel(
     # Match the deployed direct-Triton update exactly. Its effective decode
     # state length is width-1 even when the physical cache tensor is wider.
     for pos in tl.static_range(KERNEL_WIDTH - 1):
-        state_value = tl.load(
-            state_base + pos * stride_state_pos,
-            mask=qkv_mask & valid_slot,
-            other=0.0,
-        )
+        if HAS_BEAM_CONV_REPLAY:
+            use_shifted = is_conv_replay & (conv_in_idx >= 0)
+            if pos < KERNEL_WIDTH - 2:
+                load_pos = tl.where(use_shifted, pos + 1, pos)
+                state_value = tl.load(
+                    state_base + load_pos * stride_state_pos,
+                    mask=qkv_mask & valid_slot,
+                    other=0.0,
+                )
+            else:
+                anchor_value = tl.load(
+                    state_base + pos * stride_state_pos,
+                    mask=qkv_mask & valid_slot & ~use_shifted,
+                    other=0.0,
+                )
+                rec_slot = conv_in_idx // CONV_RECORDS_PER_SLOT
+                rec_sub = conv_in_idx % CONV_RECORDS_PER_SLOT
+                rec_value = tl.load(
+                    beam_conv_records
+                    + rec_slot * stride_conv_rec_slot
+                    + rec_sub * QKV_DIM
+                    + dim_idx,
+                    mask=qkv_mask & valid_slot & use_shifted,
+                    other=0.0,
+                )
+                state_value = tl.where(use_shifted, rec_value, anchor_value)
+        else:
+            state_value = tl.load(
+                state_base + pos * stride_state_pos,
+                mask=qkv_mask & valid_slot,
+                other=0.0,
+            )
         weight_value = tl.load(
             conv_weight + dim_idx * stride_weight_dim + pos * stride_weight_width,
             mask=qkv_mask,
@@ -465,6 +507,19 @@ def _fused_qkvzba_causal_conv1d_update_contiguous_kernel(
 
     # The direct-Triton wrapper sets effective state_len=width-1 for decode.
     write_mask = qkv_mask & valid_slot
+    if HAS_BEAM_CONV_REPLAY:
+        rec_write_mask = write_mask & is_conv_replay & (conv_out_idx >= 0)
+        out_slot = conv_out_idx // CONV_RECORDS_PER_SLOT
+        out_sub = conv_out_idx % CONV_RECORDS_PER_SLOT
+        tl.store(
+            beam_conv_records
+            + out_slot * stride_conv_rec_slot
+            + out_sub * QKV_DIM
+            + dim_idx,
+            x,
+            mask=rec_write_mask,
+        )
+        write_mask &= ~is_conv_replay
     if HAS_READ_ONLY_STATE_ROWS:
         write_mask &= ~tl.load(read_only_state_rows + batch_idx)
     for pos in tl.static_range(KERNEL_WIDTH - 2):
@@ -560,6 +615,9 @@ def fused_qkvzba_causal_conv1d_update_contiguous(
     activation: str | None,
     pad_slot_id: int = -1,
     read_only_state_rows: torch.Tensor | None = None,
+    beam_conv_replay_rows: torch.Tensor | None = None,
+    beam_conv_records: torch.Tensor | None = None,
+    conv_records_per_slot: int = 0,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Decode-only fused Qwen3.5 projection unpack and Conv1D state update."""
     batch = mixed_qkvz.shape[0]
@@ -579,6 +637,26 @@ def fused_qkvzba_causal_conv1d_update_contiguous(
             read_only_state_rows.is_contiguous()
             and read_only_state_rows.device == mixed_qkvz.device
         )
+    has_beam_conv_replay = beam_conv_replay_rows is not None
+    stride_conv_rec_slot = 0
+    if has_beam_conv_replay:
+        assert beam_conv_records is not None and conv_records_per_slot >= 1
+        assert beam_conv_replay_rows.shape == (batch, 3)
+        assert beam_conv_replay_rows.dtype == torch.int32
+        assert (
+            beam_conv_replay_rows.is_contiguous()
+            and beam_conv_replay_rows.device == mixed_qkvz.device
+        )
+        assert (
+            beam_conv_records.ndim == 2
+            and beam_conv_records.dtype == conv_state.dtype
+        )
+        assert (
+            beam_conv_records.stride(1) == 1
+            and beam_conv_records.device == mixed_qkvz.device
+        )
+        assert beam_conv_records.shape[1] >= conv_records_per_slot * qkv_dim
+        stride_conv_rec_slot = beam_conv_records.stride(0)
     assert all(
         t.device == mixed_qkvz.device
         for t in (mixed_ba, conv_state, conv_weight, conv_state_indices)
@@ -626,6 +704,8 @@ def fused_qkvzba_causal_conv1d_update_contiguous(
         conv_bias,
         conv_state_indices,
         read_only_state_rows,
+        beam_conv_replay_rows,
+        beam_conv_records,
         mixed_qkvz.stride(0),
         mixed_qkvz.stride(1),
         mixed_ba.stride(0),
@@ -636,6 +716,7 @@ def fused_qkvzba_causal_conv1d_update_contiguous(
         conv_weight.stride(0),
         conv_weight.stride(1),
         conv_state_indices.stride(0),
+        stride_conv_rec_slot,
         QKV_DIM=qkv_dim,
         V_DIM=v_dim,
         NUM_V_HEADS=num_v_heads,
@@ -644,6 +725,8 @@ def fused_qkvzba_causal_conv1d_update_contiguous(
         KERNEL_WIDTH=conv_weight.shape[1],
         HAS_BIAS=conv_bias is not None,
         HAS_READ_ONLY_STATE_ROWS=read_only_state_rows is not None,
+        HAS_BEAM_CONV_REPLAY=has_beam_conv_replay,
+        CONV_RECORDS_PER_SLOT=max(1, conv_records_per_slot),
         SILU_ACTIVATION=activation in ("silu", "swish"),
         PAD_SLOT_ID=pad_slot_id,
         BLOCK_SIZE=block_size,

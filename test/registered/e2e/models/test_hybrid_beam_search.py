@@ -50,7 +50,7 @@ class TestHybridBeamSearch(CustomTestCase):
         )
         return result
 
-    def _run(self, cases, *, shared, replay):
+    def _run(self, cases, *, shared, replay, max_running_requests=72, max_mamba_cache_size=72):
         log = io.StringIO()
         with (
             envs.SGLANG_ENABLE_BEAM_SHARED_CONTEXT_ATTENTION.override(shared),
@@ -65,8 +65,8 @@ class TestHybridBeamSearch(CustomTestCase):
                     "--skip-tokenizer-init",
                     "--context-length=2048",
                     "--max-total-tokens=4096",
-                    "--max-running-requests=72",
-                    "--max-mamba-cache-size=72",
+                    f"--max-running-requests={max_running_requests}",
+                    f"--max-mamba-cache-size={max_mamba_cache_size}",
                     "--dtype=bfloat16",
                     "--mamba-ssm-dtype=bfloat16",
                     "--attention-backend=flashinfer",
@@ -86,6 +86,10 @@ class TestHybridBeamSearch(CustomTestCase):
         output = log.getvalue()
         self.assertNotIn("shared-context beam attention is unsupported", output)
         self.assertEqual("Enabled rank-one GDN beam replay." in output, replay)
+        if replay:
+            self.assertIn(
+                "Enabled slot-compressed 3-token recurrent+Conv beam replay.", output
+            )
         return results
 
     def test_shared_attention_and_replay_match_references(self):
@@ -103,6 +107,17 @@ class TestHybridBeamSearch(CustomTestCase):
         replay = self._run(cases, shared=True, replay=True)
         self.assertEqual(replay, shared)
         self.assertEqual(replay[(10, 1, 1)], replay[(10, WIDTH, 1)][:1])
+        # Oversubscribe request rows past mamba state slots: 64-beam 3-token
+        # search packs into 6 state slots, fitting easily inside a 24-slot pool.
+        oversub = self._run(
+            [(3, WIDTH, 0), (3, 1, 0), (3, WIDTH, 1)],
+            shared=True,
+            replay=True,
+            max_running_requests=128,
+            max_mamba_cache_size=24,
+        )
+        self.assertEqual(oversub[(3, WIDTH, 0)], shared[(3, WIDTH, 0)])
+        self.assertEqual(oversub[(3, 1, 0)], shared[(3, WIDTH, 0)][:1])
         ref = ordinary[(3, WIDTH, 0)]
         actual = shared[(3, WIDTH, 0)]
         self.assertEqual(ref[0][0], actual[0][0])

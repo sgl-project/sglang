@@ -34,7 +34,10 @@ from sglang.srt.beam_search.history import BeamNode, materialize_tokens
 from sglang.srt.beam_search.joint_select import FinalSelect, SelectResult
 
 if TYPE_CHECKING:
-    from sglang.srt.beam_search.recurrent import GdnBeamReplayWindow
+    from sglang.srt.beam_search.recurrent import (
+        GdnBeamReplayWindow,
+        Packed3TokBeamReplay,
+    )
 
 
 class BeamGroupState(enum.Enum):
@@ -77,6 +80,7 @@ class BeamGroup:
         read_only_terminal_state: bool = False,
         use_gdn_beam_replay: bool = False,
         gdn_replay_records_per_slot: int = 0,
+        packed_3tok_replay_spec: Optional[tuple[int, int, int, int]] = None,
     ):
         self.beam_width = beam_width
         self.num_candidates = 2 * beam_width
@@ -101,6 +105,8 @@ class BeamGroup:
         self.use_gdn_beam_replay = use_gdn_beam_replay
         self.gdn_replay_records_per_slot = gdn_replay_records_per_slot
         self.gdn_replay_window: GdnBeamReplayWindow | None = None
+        self.packed_3tok_replay_spec = packed_3tok_replay_spec
+        self.packed_3tok_replay: Packed3TokBeamReplay | None = None
         self._device_tokens: List[torch.Tensor] = []
         self._device_parents: List[torch.Tensor] = []
         self._device_final_tokens: Optional[torch.Tensor] = None
