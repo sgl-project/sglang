@@ -1165,7 +1165,11 @@ class TestAsyncHostCopyReadsItsOwnRound(CustomTestCase):
         bs = self.BS
         graphs = EaglePostVerifyGraphs(
             target_worker=SimpleNamespace(
-                model_runner=SimpleNamespace(watermark_state=None, model_config=None)
+                model_runner=SimpleNamespace(
+                    watermark_state=None,
+                    model_config=None,
+                    decode_cuda_graph_capture_bs=[bs],
+                )
             ),
             simulated_acc_len_rng=simulated_acc_len_generator(0),
         )
