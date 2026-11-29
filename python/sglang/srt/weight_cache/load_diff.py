@@ -162,6 +162,7 @@ def export(
     ops = _diff(constructed, after, ctx, modules_now, new_modules, problems)
     problems += _moved_problems(constructed, after, ctx)
     problems += _address_keys(after, ctx)
+    problems += _local_address_keys(after, ctx)
     problems += _address_tensors(after, ctx)
     if problems:
         raise SnapshotError("cannot hand the loaded model to a reader", problems)
@@ -488,6 +489,27 @@ def _address_keys(after: Walk, ctx: EncodeContext) -> List[str]:
     return problems
 
 
+def _local_address_keys(after: Walk, ctx: EncodeContext) -> List[str]:
+    """Every place of a process-local tensor whose path has a dict key that is
+    an address in a storage of the model or of a process-local tensor
+    (``cache[workspace.data_ptr()] = workspace``): a reader's addresses differ,
+    so it would not find the tensor there."""
+    ranges = list(ctx.addresses)
+    for tensor in after.local.values():
+        whole = tensor.untyped_storage()
+        if whole.nbytes() and tensor.device.type != "meta":
+            ranges.append((whole.data_ptr(), whole.data_ptr() + whole.nbytes()))
+    return [
+        f"{path_str(path)}: loading left an address as a key here; a reader "
+        "cannot get it"
+        for path in after.local
+        if any(
+            kind == "k" and type(key) is int and any(a <= key < b for a, b in ranges)
+            for kind, key in path[1:]
+        )
+    ]
+
+
 def _address_tensors(after: Walk, ctx: EncodeContext) -> List[str]:
     """Every tensor of 64-bit integers the model holds that holds an address
     inside a storage of the model (a table of pointers that a kernel follows,
@@ -567,15 +589,16 @@ def _localize(walk: Walk, device: torch.device) -> List[str]:
             walk.local[path] = walk.tensors.pop(path)
             walk.values[path] = ("l",)
             walk.homes.pop(id(tensor), None)
-    storages: Dict[tuple, tuple] = {}
     kinds: Dict[tuple, tuple] = {}  # a process-local storage -> (path, dtype, shape)
+    extents: List[tuple] = []  # (device, first byte, end, path) of each one with bytes
     for path, tensor in walk.local.items():
         if tensor.device.type != "cpu" and tensor.device != device:
             problems.append(
                 f"{path_str(path)}: a process-local tensor on {tensor.device}"
             )
-        elif tensor.untyped_storage().nbytes():  # an empty view of scratch too
-            whole = tensor.untyped_storage()
+            continue
+        whole = tensor.untyped_storage()
+        if whole.nbytes():  # an empty view of scratch too
             if not (
                 tensor.is_contiguous()
                 and tensor.storage_offset() == 0
@@ -585,33 +608,46 @@ def _localize(walk: Walk, device: torch.device) -> List[str]:
                     f"{path_str(path)}: a process-local tensor that is not the "
                     "whole of its storage"
                 )
-            storages.setdefault((tensor.device, whole.data_ptr()), path)
-            first = kinds.setdefault(
-                _local_key(tensor), (path, tensor.dtype, tuple(tensor.shape))
+            start = whole.data_ptr()
+            extents.append((tensor.device, start, start + whole.nbytes(), path))
+        first = kinds.setdefault(
+            _local_key(tensor), (path, tensor.dtype, tuple(tensor.shape))
+        )
+        if first[1:] != (tensor.dtype, tuple(tensor.shape)):
+            problems.append(
+                f"{path_str(path)}: a process-local tensor on the storage of "
+                f"the one at {path_str(first[0])} with another dtype or shape"
             )
-            if first[1:] != (tensor.dtype, tuple(tensor.shape)):
-                problems.append(
-                    f"{path_str(path)}: a process-local tensor on the storage of "
-                    f"the one at {path_str(first[0])} with another dtype or shape"
-                )
     for path, tensor in walk.tensors.items():
-        # Its whole storage would be sent, even for an empty view of the scratch.
-        if tensor.device.type != "meta" and tensor.untyped_storage().nbytes():
-            key = (tensor.device, tensor.untyped_storage().data_ptr())
-            if key in storages:
-                problems.append(
-                    f"{path_str(path)}: shares its storage with the process-local "
-                    f"tensor at {path_str(storages[key])}"
-                )
+        if tensor.device.type == "meta":
+            continue
+        # Its whole storage would be sent, even for an empty view or another
+        # storage object over some of the scratch's bytes.
+        whole = tensor.untyped_storage()
+        shared = kinds.get(_local_key(tensor), (None,))[0]
+        if shared is None and whole.nbytes():
+            start, end = whole.data_ptr(), whole.data_ptr() + whole.nbytes()
+            shared = next(
+                (
+                    p
+                    for d, a, b, p in extents
+                    if d == tensor.device and a < end and start < b
+                ),
+                None,
+            )
+        if shared is not None:
+            problems.append(
+                f"{path_str(path)}: shares its storage with the process-local "
+                f"tensor at {path_str(shared)}"
+            )
     return problems
 
 
 def _local_key(tensor: torch.Tensor) -> tuple:
-    """Which process-local allocation a tensor is: its storage, so that two
-    tensor objects over one (``x`` and ``x.detach()``) share one on a reader."""
-    if tensor.untyped_storage().nbytes():
-        return (str(tensor.device), tensor.untyped_storage().data_ptr())
-    return ("empty", id(tensor))
+    """Which process-local allocation a tensor is: its storage object, so that
+    two tensor objects over one (``x`` and ``x.detach()``, also of no bytes)
+    share one on a reader."""
+    return (str(tensor.device), tensor.untyped_storage()._cdata)
 
 
 def _locals(after: Walk) -> List[Local]:
@@ -1013,21 +1049,40 @@ def _unreachable(modules: Dict[str, nn.Module], m: Manifest) -> List[str]:
         for entry in registry.entries
     }
 
+    # What a step made, by the object it made it in: another path to the same
+    # object (two parameters sharing one dict) reaches it too.
+    tree_steps: Set[tuple] = set()
+    exact_steps: Set[tuple] = set()
+
     def has(path: tuple) -> bool:
         if path in exact or any(path[:n] in trees for n in range(1, len(path) + 1)):
             return True
+        obj = modules.get(path[0])
+        for n, step in enumerate(path[1:], 2):
+            if (id(obj), step) in tree_steps or (
+                n == len(path) and (id(obj), step) in exact_steps
+            ):
+                return True
+            try:
+                obj = step_into(obj, *step)
+            except (KeyError, IndexError, TypeError, AttributeError):
+                return False
+        return obj is not None
+
+    def make(path: tuple, tree: bool) -> None:
+        (trees if tree else exact).add(path)
         try:
-            resolve_path(modules, path)
+            holder = resolve_path(modules, path[:-1])
         except (KeyError, IndexError, TypeError):
-            return False
-        return True
+            return  # made under something made: found by path
+        (tree_steps if tree else exact_steps).add((id(holder), path[-1]))
 
     places = [decode_path(place.path) for place in m.places]
     places += [decode_path(path) for e in m.local for path in e.places]
     later = []
     for path in places:
         if has(path[:-1]):
-            exact.add(path)
+            make(path, tree=False)
         else:
             later.append(path)
     problems = []
@@ -1036,10 +1091,10 @@ def _unreachable(modules: Dict[str, nn.Module], m: Manifest) -> List[str]:
         if not has(path if op[0] == "fill" else path[:-1]):
             problems.append(f"{path_str(path)}: nothing here to {op[0]}")
         elif op[0] != "del":
-            trees.add(path)
+            make(path, tree=True)
     for path in later:
         if has(path[:-1]):
-            exact.add(path)
+            make(path, tree=False)
         else:
             problems.append(f"{path_str(path)}: no holder here for a tensor")
     return problems
@@ -1145,19 +1200,30 @@ def _build_tensors(
             storages[e.sid].untyped_storage(), e.offset, e.dtype, e.shape, e.stride
         )
         home = decode_path(e.home)
-        if is_global is not None and _global_holder(modules, home, is_global):
-            raise SnapshotError(
-                "cannot install", [f"{path_str(home)}: not a place to write"]
-            )
+        # Under a module-level object the reader's tensor is never taken: the
+        # placement after the operations decides whether the place is writable.
+        under_global = is_global is not None and _global_holder(
+            modules, home, is_global
+        )
         try:
             built = resolve_path(modules, home)
         except (KeyError, IndexError, TypeError):
             built = None
-        if not issubclass(type(built), torch.Tensor) or id(built) in used:
+        if (
+            under_global
+            or not issubclass(type(built), torch.Tensor)
+            or id(built) in used
+        ):
             built = None
-        # A tensor bound in a module's namespace keeps its bytes: the model
-        # gets a new tensor there instead of the swap.
-        keep = built is not None and module_level is not None and built in module_level
+        # A tensor bound in a module's namespace keeps its bytes (the model gets
+        # a new tensor there), unless it is one of the model's registrations.
+        registered = len(home) == 2 and home[1][0] == "p"
+        keep = (
+            built is not None
+            and not registered
+            and module_level is not None
+            and built in module_level
+        )
         tensor = _new_tensor(view, e.cls, e.requires_grad, built)
         if built is not None:
             used.add(id(built))
@@ -1287,9 +1353,12 @@ def _apply_changes(
     ]
     later = []
     for path, tensor in placed:
-        try:  # nothing is written when the holder or the index is missing
+        # Nothing is written when the holder or the index is missing, or when
+        # the holder is not writable yet (an operation may rebind it first);
+        # the second pass, after the operations, writes or refuses it.
+        try:
             _place(modules, path, tensor, boundaries, is_global)
-        except (KeyError, IndexError, TypeError):
+        except (KeyError, IndexError, TypeError, SnapshotError):
             later.append((path, tensor))
     for op in m.ops:
         path = decode_path(op[1])

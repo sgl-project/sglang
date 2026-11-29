@@ -269,6 +269,27 @@ class TestProcessLocal(CustomTestCase):
         model.workspace.unsqueeze_(0)
         self.assertEqual(list(model.offsets.shape), [8])
 
+    def test_another_storage_object_over_scratch_bytes_is_refused(self):
+        def sliced(owner):
+            part = owner.workspace.untyped_storage()[4:]
+            owner.tail = torch.empty(0, dtype=torch.uint8).set_(part)
+
+        self.refused(sliced, "shares its storage with the process-local")
+
+    def test_scratch_kept_under_its_address_is_refused(self):
+        def by_address(owner):
+            owner.by_address = {owner.workspace.data_ptr(): owner.workspace}
+
+        self.refused(by_address, "an address as a key")
+
+    def test_two_names_for_scratch_of_no_bytes_stay_one(self):
+        owner = Scratch()
+        constructed = load_diff.record_construction(owner)
+        owner.workspace = torch.empty(0)
+        owner.offsets = owner.workspace.detach()
+        out = export_of(owner, constructed)
+        self.assertEqual([e.same_as for e in out.manifest.local], [None, 0])
+
     def test_an_empty_view_of_scratch_is_refused(self):
         def declared(owner):
             owner.offsets = owner.workspace[:0]
@@ -555,6 +576,17 @@ class TestReaderRefuses(CustomTestCase):
             install(model, out.manifest, out.storages)
         self.assertEqual(SETTINGS.scale, 1)
 
+    def test_an_opaque_module_level_object_is_not_written(self):
+        _, out = export()
+        out.manifest.ops.append(
+            ["set", ["attn", [["a", "backend"], ["a", "scale"]]], 57]
+        )
+        model = reader()
+        model.attn.backend = module_level_backend  # a function of this module
+        with self.assertRaisesRegex(SnapshotError, "not a place to write"):
+            install(model, out.manifest, out.storages)
+        self.assertNotIn("scale", vars(module_level_backend))
+
     def test_a_tensor_home_under_a_module_level_object_is_refused(self):
         _, out = export()
         out.manifest.boundaries.clear()
@@ -648,6 +680,23 @@ class TestPreflight(CustomTestCase):
         with self.assertRaisesRegex(SnapshotError, "nothing here to set"):
             self.preflight(reader(), out)
 
+    def test_follows_what_an_operation_made_through_another_path(self):
+        # left and right hold one dict; the first operation makes "sub" in it.
+        owner = SharedOpts()
+        constructed = load_diff.record_construction(owner)
+        owner.left.opts["sub"] = {"scale": 1}
+        out = export_of(owner, constructed)
+        out.manifest.ops.append(
+            [
+                "set",
+                ["", [["p", "right"], ["a", "opts"], ["k", "sub"], ["k", "scale"]]],
+                2,
+            ]
+        )
+        with torch.device("meta"):
+            model = SharedOpts()
+        self.preflight(model, out)
+
     def test_refuses_a_module_the_reader_does_not_have(self):
         _, out = export()
         out.manifest.ops.append(["set", ["missing", [["a", "x"]]], 1])
@@ -656,6 +705,21 @@ class TestPreflight(CustomTestCase):
 
 
 MODULE_CACHE = {}
+SHARED_EMPTY = {}
+
+
+def module_level_backend():
+    """A function bound in this module's namespace."""
+
+
+class SharedOpts(nn.Module):
+    """Two parameters that hold one dict."""
+
+    def __init__(self):
+        super().__init__()
+        self.left = nn.Parameter(torch.ones(2), requires_grad=False)
+        self.right = nn.Parameter(torch.ones(2), requires_grad=False)
+        self.left.opts = self.right.opts = {}
 
 
 class Tables(nn.Module):
@@ -666,6 +730,7 @@ class Tables(nn.Module):
         self.weight = nn.Parameter(torch.ones(2), requires_grad=False)
         self.register_buffer("index", torch.arange(4, dtype=torch.int64))
         self.tables = ()
+        self.table = SHARED_EMPTY
         MODULE_CACHE["weight"] = self.weight
 
 
@@ -695,6 +760,16 @@ class TestReaderGuardKeepsValidLoads(CustomTestCase):
 
         _, model = self.round_trip(flag)
         self.assertTrue(model.weight.flag)
+        # The cache holds the installed parameter, not the skeleton's meta one.
+        self.assertIs(MODULE_CACHE["weight"], model.weight)
+        self.assertFalse(MODULE_CACHE["weight"].is_meta)
+
+    def test_a_module_level_dict_field_that_loading_rebinds(self):
+        def rebind(owner):
+            owner.table = {"w": owner.weight.detach() * 3}
+
+        owner, model = self.round_trip(rebind)
+        torch.testing.assert_close(model.table["w"], owner.table["w"])
 
     def test_an_export_under_a_meta_default_device(self):
         owner = Tables()
