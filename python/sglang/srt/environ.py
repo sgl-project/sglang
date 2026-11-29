@@ -2658,6 +2658,9 @@ class Envs:
     # layout and run the TP-sharded shared experts on it outside sequence-parallel
     # passes, gathering the whole weights only for sequence-parallel passes.
     SGLANG_K3_DWDP_TP_SPLIT = EnvBool(True)
+    # TP-split DWDP: sequence-parallel passes run the gathered shared-expert MLP on
+    # the current stream (not beside MegaMoE on the side stream).
+    SGLANG_K3_DWDP_SP_SHARED_SERIAL = EnvBool(True)
     # Use the ROCm radix-4 router for covered K3 top-k workloads.
     SGLANG_K3_RADIX4_TOPK = EnvBool(False)
     SGLANG_KIMI_K3_VIT_CUDA_GRAPH_CACHE_CAPACITY = EnvInt(2)

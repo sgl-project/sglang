@@ -7,6 +7,7 @@
 #   - Full-rank KDA gate (use_full_rank_gate)
 
 import contextlib
+import functools
 import logging
 import re
 from array import array
@@ -14,7 +15,7 @@ from collections.abc import Iterable
 from dataclasses import replace
 from functools import cached_property
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, List, Optional, Tuple
+from typing import TYPE_CHECKING, Callable, List, Optional, Tuple
 
 import torch
 from torch import nn
@@ -841,6 +842,8 @@ class KimiK3MoE(KimiK3MoEHipMixin, nn.Module):
         # attribute, not a second registration of a submodule.
         object.__setattr__(self, "_shared_mlp", self.shared_experts)
         self._sp_rows_pass = False
+        self._shared_serial = False
+        self._dwdp_sp_shared_serial = envs.SGLANG_K3_DWDP_SP_SHARED_SERIAL.get()
 
         # SBO (single batch overlap): shared experts are bf16 + tp1-replicated
         # (~264 MB/layer/rank), the routed path is a2a-latency bound in decode
@@ -1362,6 +1365,10 @@ class KimiK3MoE(KimiK3MoEHipMixin, nn.Module):
             return
         self._shared_experts_tp1 = sp_rows
         self._shared_experts_tp_comm = not sp_rows
+        # On this rank's ~2k SP rows the whole shared MLP is a short full-machine
+        # GEMM pair; on the side stream it competes with MegaMoE's persistent
+        # grid and stretches it, so it runs on the current stream instead.
+        self._shared_serial = sp_rows and self._dwdp_sp_shared_serial
         object.__setattr__(
             self,
             "_shared_mlp",
@@ -1443,7 +1450,7 @@ class KimiK3MoE(KimiK3MoEHipMixin, nn.Module):
                     shared_input = self._gather_shared_expert_inputs(hidden_states)
                     shared_input.record_stream(self.alt_stream)
                 return
-            if self._sbo_shared_overlap:
+            if self._sbo_shared_overlap and not self._shared_serial:
                 current_stream = torch.cuda.current_stream()
                 # Keep HCCL collectives on the current stream. The alternate
                 # stream only executes the shared-expert MLP.
@@ -3534,13 +3541,20 @@ class KimiK3DecoderLayer(nn.Module):
         positions: torch.Tensor,
         forward_batch: ForwardBatch,
         zero_allocator: BumpAllocator,
+        after_gather: Optional[Callable[[], None]] = None,
     ) -> torch.Tensor:
+        """``after_gather`` runs once the attention input is on every row (the SP
+        all-gather is enqueued), before the attention itself."""
         if not get_forward().sp_active:
+            if after_gather is not None:
+                after_gather()
             return self._attend(hidden_states, positions, forward_batch, zero_allocator)
         # Attention takes every row, and its output is a TP-partial sum.
         rows = k3_sp_collective.sp_all_gather(
             hidden_states, layernorm_sp.sp_num_tokens()
         )
+        if after_gather is not None:
+            after_gather()
         o_proj = self.self_attn.o_proj
         if getattr(o_proj, "_sp_use_cutlass", False) and (
             layernorm_sp.sp_fused_matmul_eligible(o_proj)
@@ -3609,17 +3623,23 @@ class KimiK3DecoderLayer(nn.Module):
             # TP-sharded on this rank's shard; nothing to gather.
             dwdp = None
         # Pure-TP DWDP starts the next layer's gather after this layer's attention
-        # all-gather, so the copy-engine pull does not share NVLink with it.
-        dwdp_after_gather = dwdp is not None and dwdp.tp_only
-        if dwdp is not None and not dwdp_after_gather:
-            dwdp.on_layer_start(self.layer_idx)
+        # all-gather (inside _run_self_attn under sequence parallelism), so the
+        # copy-engine pull does not share NVLink with it.
+        after_gather = None
+        if dwdp is not None:
+            if dwdp.tp_only:
+                after_gather = functools.partial(dwdp.on_layer_start, self.layer_idx)
+            else:
+                dwdp.on_layer_start(self.layer_idx)
         hidden_states = self.attn_boundary.prepare(
             hidden_states, forward_batch, capture_gathered=capture_gathered
         )
-        if dwdp_after_gather:
-            dwdp.on_layer_start(self.layer_idx)
         hidden_states = self._run_self_attn(
-            hidden_states, positions, forward_batch, zero_allocator
+            hidden_states,
+            positions,
+            forward_batch,
+            zero_allocator,
+            after_gather=after_gather,
         )
         hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
         # The batch's token count: positions are never sequence-sharded.
