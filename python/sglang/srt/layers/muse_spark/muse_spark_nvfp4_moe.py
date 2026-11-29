@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import cast
 
 import torch
@@ -79,6 +80,28 @@ def _align_fp4_moe_weights_for_flashinfer_trtllm(layer) -> None:
         g1_alphas = cast(torch.Tensor, layer.g1_alphas)
         g1_scale_c = (w2_input_scale_quant * g1_alphas).to(torch.float32)
     copy_or_rebind_param(layer, "g1_scale_c", g1_scale_c.contiguous())
+
+
+logger = logging.getLogger(__name__)
+_LOGGED_EXPERT_PATHS = set()
+
+
+def _log_expert_path(layer) -> None:
+    """Once per path on TP rank 0: which kernels the Muse Spark routed experts run
+    (every MoE layer shares the shape, so one line covers the model)."""
+    from sglang.srt.layers.muse_spark.muse_spark_fp4_moe import MuseSpark1xFp4Experts
+    from sglang.srt.runtime_context import get_parallel
+
+    if not isinstance(layer, MuseSpark1xFp4Experts) or get_parallel().tp_rank != 0:
+        return
+    path = (
+        "fused W4A16"
+        if layer.use_fused_w4a16
+        else f"Marlin W4A16, not the fused W4A16 kernels: {layer.fused_w4a16_blocker}"
+    )
+    if path not in _LOGGED_EXPERT_PATHS:
+        _LOGGED_EXPERT_PATHS.add(path)
+        logger.info("Muse Spark routed experts: %s", path)
 
 
 class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
@@ -199,13 +222,18 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
         backend = getattr(self, "_moe_runner_backend", None)
         if getattr(layer, "use_fused_w4a16", False):
             layer.set_post_expert_norm(layer.post_expert_norm)
-            layer.use_fused_w4a16 = (
-                layer._fused_w4a16_ready()
-                and self._process_weights_for_fused_w4a16(layer)
-            )
+            if not layer._fused_w4a16_ready():
+                layer.fused_w4a16_blocker = "the post-expert norm is not the fused form"
+            elif not self._process_weights_for_fused_w4a16(layer):
+                layer.fused_w4a16_blocker = (
+                    "the expert weight scales are outside the fused kernel's range"
+                )
+            layer.use_fused_w4a16 = layer.fused_w4a16_blocker is None
             if layer.use_fused_w4a16:
+                _log_expert_path(layer)
                 return None
         if backend is not None and backend.is_marlin():
+            _log_expert_path(layer)
             return self._process_weights_for_marlin(layer)
         input_scale = layer.gate_up_proj_input_scale.max().float()
         output_scale = layer.down_proj_input_scale.max().float()

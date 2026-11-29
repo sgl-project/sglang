@@ -158,16 +158,27 @@ class MuseSpark1xFp4Experts(nn.Module):
             )
         from sglang.srt.layers.muse_spark.fused.glue import hopper_kernels_enabled
 
-        self.use_fused_w4a16 = (
-            self.use_marlin
-            and self.params_dtype == torch.bfloat16
-            and num_local_experts != num_experts
-            and expert_tp_size == 1
-            and fused_w4a16_supported(
-                hidden_size, intermediate_size, num_local_experts, top_k
+        # Why these experts cannot run the fused W4A16 kernels, or None.
+        self.fused_w4a16_blocker: Optional[str] = None
+        if not self.use_marlin:
+            self.fused_w4a16_blocker = "the MoE runner is not Marlin"
+        elif self.params_dtype != torch.bfloat16:
+            self.fused_w4a16_blocker = "the activations are not BF16"
+        elif num_local_experts == num_experts:
+            self.fused_w4a16_blocker = "the experts are not expert-parallel"
+        elif expert_tp_size != 1:
+            self.fused_w4a16_blocker = "the experts are tensor-parallel"
+        elif not fused_w4a16_supported(
+            hidden_size, intermediate_size, num_local_experts, top_k
+        ):
+            self.fused_w4a16_blocker = (
+                f"hidden {hidden_size}, intermediate {intermediate_size}, "
+                f"{num_local_experts} local experts and top-k {top_k} on this device "
+                "are not the tuned SM90 shape (4096, 4096, 32 experts, top-k 8)"
             )
-            and hopper_kernels_enabled()
-        )
+        elif not hopper_kernels_enabled():
+            self.fused_w4a16_blocker = "SGLANG_MUSE_SPARK_HOPPER_KERNELS is off"
+        self.use_fused_w4a16 = self.fused_w4a16_blocker is None
         self.dynamic_guest_setup = self.dynamic_guests = None
 
         # post_expert_norm is unknown until set_post_expert_norm; start with the
