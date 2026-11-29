@@ -2650,6 +2650,17 @@ class Envs:
     # and the latent up_proj tail above the fused-GEMV range (k3_ar_fusion
     # gemm_ag_up_fits). Online weight updates are rejected while on.
     SGLANG_K3_SHARDED_MOE = EnvBool(True)
+    # Pure-TP --kda-dwdp-size (replicated shared experts only): below this many rows
+    # a layer's FFN does not wait for the next layer's shared-expert gather, which
+    # then overlaps the MoE instead of stalling a short attention.
+    SGLANG_K3_DWDP_TP_WAIT_MIN_TOKENS = EnvInt(8193)
+    # Pure-TP --kda-dwdp-size equal to the TP size: keep each rank's shard in its TP
+    # layout and run the TP-sharded shared experts on it outside sequence-parallel
+    # passes, gathering the whole weights only for sequence-parallel passes.
+    SGLANG_K3_DWDP_TP_SPLIT = EnvBool(True)
+    # TP-split DWDP: sequence-parallel passes run the gathered shared-expert MLP on
+    # the current stream (not beside MegaMoE on the side stream).
+    SGLANG_K3_DWDP_SP_SHARED_SERIAL = EnvBool(True)
     # Use the ROCm radix-4 router for covered K3 top-k workloads.
     SGLANG_K3_RADIX4_TOPK = EnvBool(False)
     SGLANG_KIMI_K3_VIT_CUDA_GRAPH_CACHE_CAPACITY = EnvInt(2)
