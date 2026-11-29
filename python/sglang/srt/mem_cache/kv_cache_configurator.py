@@ -12,10 +12,6 @@ import torch
 
 from sglang.kernels.ops.quantization.dsa_quant_k_cache import fp8_ds_mla_row_width
 from sglang.srt.arg_groups.kv_cache_hook import draft_rows_refusal
-from sglang.srt.arg_groups.memory_hook import (
-    GPU_TIER_20_35_GIB_MAX_MIB,
-    GPU_TIER_20_35_GIB_MIN_MIB,
-)
 from sglang.srt.arg_groups.model_override_base import resolving_view
 from sglang.srt.configs.attention_execution import attention_dcp_size
 from sglang.srt.configs.draft_parallel import DraftParallelLayout
@@ -141,51 +137,6 @@ from sglang.srt.utils.device import (
 from sglang.srt.utils.foundry_adapter import get_foundry_adapter
 
 logger = logging.getLogger(__name__)
-
-
-def assigned_gpu_memory_mib(device: str, gpu_id: int) -> Optional[float]:
-    """Total memory of the GPU this worker runs on, in MiB (None when unknown).
-
-    get_device_memory_capacity lists every GPU on the host and returns the smallest,
-    which is the wrong answer for a worker pinned with --base-gpu-id on a mixed host.
-    """
-    if device != "cuda" or is_hip() or not torch.cuda.is_available():
-        return None
-    return torch.cuda.get_device_properties(gpu_id).total_memory / (1 << 20)
-
-
-def default_decode_admission_limit(
-    limit: int,
-    *,
-    graph_cap: Optional[int],
-    is_generation: bool = True,
-    gpu_mem_mib: Optional[float] = None,
-    device: str = "cuda",
-) -> int:
-    """Default running limit within the decode CUDA graph range, on NVIDIA GPUs in the
-    20 to 35 GiB tier alone (sgl-project/sglang#53431).
-
-    graph_cap is the largest decode batch size captured as a CUDA graph (None when
-    decode never replays one). Larger decode batches run eagerly; when launch-bound,
-    the slower steps keep the batch above the graph range. This bounds how many
-    requests the scheduler admits, not the request pool, so a beam request wider than
-    the limit still fits (it counts as one request and takes beam_width pool rows).
-    Other tiers, other devices (ROCm also reports device "cuda";
-    assigned_gpu_memory_mib returns None for it), pipeline parallelism (stages can
-    differ in memory, graph buckets and micro-batch size, so there is no single limit
-    to agree on) and models that never replay a decode graph keep the limit they had.
-    """
-    if (
-        device != "cuda"
-        or not is_generation
-        or gpu_mem_mib is None
-        or graph_cap is None
-        or graph_cap <= 0
-        or get_parallel().pp_size > 1
-        or not GPU_TIER_20_35_GIB_MIN_MIB <= gpu_mem_mib < GPU_TIER_20_35_GIB_MAX_MIB
-    ):
-        return limit
-    return min(limit, graph_cap)
 
 
 def _should_elide_dsa_index_k(*, is_draft_worker: bool) -> bool:

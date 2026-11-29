@@ -22,11 +22,6 @@ from sglang.srt.model_executor.cuda_graph_config import Backend, Phase
 from sglang.srt.runtime_context import attn_dp_enabled_of, get_platform
 from sglang.srt.utils.device import get_device_memory_capacity
 
-# Bounds, in MiB, of the A10 / 4090 / 5090 tier in handle_gpu_memory_settings. The default
-# running-request limit in mem_cache/kv_cache_configurator.py applies to this tier only.
-GPU_TIER_20_35_GIB_MIN_MIB = 20 * 1024
-GPU_TIER_20_35_GIB_MAX_MIB = 35 * 1024
-
 logger = logging.getLogger(__name__)
 
 _DEFAULT_PP_PREFILL_CUDA_GRAPH_MAX_TOKENS = 8192
@@ -117,7 +112,7 @@ def handle_gpu_memory_settings(server_args: Any):
     # ------------------------------------------------------------------
 
     if gpu_mem is not None:
-        if gpu_mem < GPU_TIER_20_35_GIB_MIN_MIB:
+        if gpu_mem < 20 * 1024:
             # T4, 4080
             # (chunked_prefill_size 2k, max_bs 8)
             if cfg.chunked_prefill_size is None:
@@ -128,13 +123,13 @@ def handle_gpu_memory_settings(server_args: Any):
                 )
             if decode_cuda_graph_config.max_bs is None:
                 decode_cuda_graph_config.max_bs = 8
-        elif gpu_mem < GPU_TIER_20_35_GIB_MAX_MIB:
+        elif gpu_mem < 35 * 1024:
             # A10, 4090, 5090
             # (chunked_prefill_size 4k, max_bs 128 if tp < 4 else 160)
-            # Same ceiling as the 35 to 60 GiB tier below, so a larger card never gets a
-            # smaller one. Measured on RTX 4090 with Qwen2.5 1.5B and LoRA: decode above
-            # the old cap of 48 ran eager at ~15x the cost of a replay, and the slower
-            # steps kept the running batch above the graph range (#33483).
+            # Same ceiling as the 35 to 60 GiB tier below (#46132). Measured on
+            # RTX 4090 with Qwen2.5 1.5B (LoRA) and Qwen2.5 7B (base and LoRA):
+            # raising 48 -> 128 adds ~0.14 GB of graph memory with KV capacity
+            # unchanged and removes eager decode fallback above bs=48 (#33483).
             # 32GB Blackwell (RTX 5090) can hold decode cuda graphs well past
             # bs=24; the previous cap forced eager decode at bs>=32 and
             # collapsed high-concurrency throughput vs vLLM.
