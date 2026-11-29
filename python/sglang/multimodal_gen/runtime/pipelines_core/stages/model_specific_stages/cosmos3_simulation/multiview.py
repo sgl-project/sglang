@@ -396,6 +396,7 @@ def _resize_frames(
         dest[:, count : count + filled].copy_(
             cropped.round_().clamp_(0, 255).permute(1, 0, 2, 3)
         )
+        del cropped, resized
         count += filled
 
 

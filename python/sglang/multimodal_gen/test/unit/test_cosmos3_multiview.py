@@ -14,6 +14,7 @@ import os
 import tempfile
 import threading
 import unittest
+import weakref
 from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest import mock
@@ -1285,6 +1286,21 @@ class TestPixelHelpersAndPrompt(unittest.TestCase):
         with mock.patch.object(multiview_stage.TF, "resize", side_effect=record_source):
             fit_uint8_cthw(anchor, height=640, width=640)
         self.assertEqual(source_bytes, [3 * 768 * 768 * 4])
+
+        live_before_next = []
+        prior_resized = []
+
+        def track_release(tensor, *args, **kwargs):
+            if prior_resized:
+                live_before_next.append(prior_resized[-1]() is not None)
+            result = orig_resize(tensor, *args, **kwargs)
+            prior_resized.append(weakref.ref(result))
+            return result
+
+        multi_chunk = torch.zeros((3, 6, 16, 24), dtype=torch.uint8)
+        with mock.patch.object(multiview_stage.TF, "resize", side_effect=track_release):
+            fit_uint8_cthw(multi_chunk, height=8, width=12, chunk_frames=2)
+        self.assertEqual(live_before_next, [False, False])
 
     def test_load_media_fits_frames_as_they_decode(self):
         generator = torch.Generator().manual_seed(1)
