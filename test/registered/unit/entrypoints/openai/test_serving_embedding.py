@@ -50,6 +50,7 @@ if "sgl_kernel" not in sys.modules:
 
 from fastapi import Request
 
+from sglang.srt.configs.embedding_model_spec import resolve_embedding_model_spec
 from sglang.srt.entrypoints.openai.protocol import (
     EmbeddingRequest,
     MultimodalEmbeddingInput,
@@ -101,6 +102,20 @@ class _MockTemplateManager:
 
 
 class ServingEmbeddingTestCase(unittest.TestCase):
+    def test_token_classification_uses_classify_or_encode(self):
+        self.tokenizer_manager.model_config.embedding_model_spec = (
+            resolve_embedding_model_spec(
+                ["BertForTokenClassification"],
+                is_embedding_requested=False,
+                is_embedding_gemma=False,
+            )
+        )
+        for encoding in ("float", "base64"):
+            request = EmbeddingRequest(input="Alice", encoding_format=encoding)
+            self.assertIn(
+                "/v1/classify", self.serving_embedding._validate_request(request) or ""
+            )
+
     def setUp(self):
         """Set up test fixtures."""
         self.tokenizer_manager = _MockTokenizerManager()

@@ -94,7 +94,19 @@ When every declared architecture ends in `ForTokenClassification`, the checkpoin
 }
 ```
 
-SGLang does not yet include a model implementation for token classification heads, and the Transformers backend does not load them. These checkpoints also need `--is-embedding` at launch. Without it, they are served as generation models and `/v1/classify` returns `400 Bad Request`. In embedding mode, scores without one row per input token and one column per label return `500 Internal Server Error` instead of a result for the whole input.
+The native `BertForTokenClassification` implementation enables embedding mode automatically. To serve a fine-tuned named entity recognition model and classify a sentence, run:
+
+```bash Command
+sglang serve --model-path dslim/bert-base-NER --port 30000
+```
+
+```bash Command
+curl http://localhost:30000/v1/classify \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"dslim/bert-base-NER","input":"Alice visited Paris."}'
+```
+
+Other token classification architectures require a matching model implementation and `--is-embedding`. The Transformers backend does not load token classification heads.
 
 ## Example Usage
 

@@ -5,8 +5,8 @@ implementations, documentation, and benchmarks can consume the same contract
 without each reimplementing a partial list of embedding architectures.
 """
 
-from collections.abc import Sequence
-from dataclasses import dataclass
+from collections.abc import Collection, Sequence
+from dataclasses import dataclass, replace
 from enum import Enum
 from typing import Any
 
@@ -347,6 +347,13 @@ def resolved_embedding_plan(
     }
 
 
+def has_only_token_classifiers(architectures: Collection[str]) -> bool:
+    return bool(architectures) and all(
+        architecture.endswith("ForTokenClassification")
+        for architecture in architectures
+    )
+
+
 def resolve_embedding_model_spec(
     architectures: Sequence[str] | None,
     *,
@@ -383,16 +390,24 @@ def resolve_embedding_model_spec(
             return _native_embedding_spec(family, execution, pooling)
 
     # mixed declarations keep the non-token task
-    if architecture_set and all(
-        architecture.endswith("ForTokenClassification")
-        for architecture in architecture_set
-    ):
-        return _classification_spec(
+    if has_only_token_classifiers(architecture_set):
+        spec = _classification_spec(
             family="token_classification",
             task=EmbeddingTask.TOKEN_CLASSIFY,
-            # is_generation_model does not list these, so serving needs --is-embedding.
             requires_embedding_flag=True,
         )
+        if "BertForTokenClassification" in architecture_set:
+            return replace(
+                spec,
+                attention=AttentionPattern.BIDIRECTIONAL,
+                bidirectional_attention=True,
+                encoder_only_attention=True,
+                safe_disable_radix_cache=True,
+                safe_disable_chunked_prefill=True,
+                requires_embedding_flag=False,
+                auto_enable_embedding=True,
+            )
+        return spec
 
     if is_embedding_requested:
         return EmbeddingModelSpec(

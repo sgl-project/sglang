@@ -8,6 +8,7 @@ import jinja2
 from fastapi import Request
 from fastapi.responses import ORJSONResponse
 
+from sglang.srt.configs.embedding_model_spec import EmbeddingTask
 from sglang.srt.entrypoints.openai.protocol import (
     EmbeddingObject,
     EmbeddingRequest,
@@ -42,7 +43,11 @@ class OpenAIServingEmbedding(OpenAIServingBase):
         return "embd-"
 
     def _validate_request(self, request: EmbeddingRequest) -> Optional[str]:
-        """Validate that the input is not empty or whitespace only."""
+        if (
+            self.tokenizer_manager.model_config.embedding_model_spec.task
+            == EmbeddingTask.TOKEN_CLASSIFY
+        ):
+            return "Use /v1/classify for token predictions or /encode for per-token logits."
         if request.encoding_format not in ("float", "base64"):
             return (
                 "encoding_format must be either 'float' or 'base64', "

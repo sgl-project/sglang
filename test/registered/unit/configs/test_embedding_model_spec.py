@@ -21,6 +21,26 @@ register_cpu_ci(est_time=6, suite="base-a-test-cpu")
 
 
 class TestEmbeddingModelSpec(unittest.TestCase):
+    def test_native_bert_token_classifier_gets_full_bidirectional_inputs(self):
+        from sglang.srt.configs.model_config import is_generation_model
+
+        bert = "BertForTokenClassification"
+        other = "CustomBertForTokenClassification"
+        for architectures in ([bert], [bert, other], [other, bert]):
+            with self.subTest(architectures=architectures):
+                spec = resolve_embedding_model_spec(
+                    architectures,
+                    is_embedding_requested=False,
+                    is_embedding_gemma=False,
+                )
+                self.assertFalse(is_generation_model(architectures))
+                self.assertEqual(spec.task, EmbeddingTask.TOKEN_CLASSIFY)
+                self.assertEqual(spec.attention, AttentionPattern.BIDIRECTIONAL)
+                self.assertTrue(spec.auto_enable_embedding)
+                self.assertTrue(spec.safe_disable_radix_cache)
+                self.assertTrue(spec.safe_disable_chunked_prefill)
+        self.assertTrue(is_generation_model([bert, "UnknownForCausalLM"]))
+
     def test_embedding_gemma_declares_full_encoder_bcg_contract(self):
         spec = resolve_embedding_model_spec(
             ["Gemma3TextModel"],

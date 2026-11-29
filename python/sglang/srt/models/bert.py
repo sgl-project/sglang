@@ -10,7 +10,12 @@ from sglang.srt.layers.linear import (
     QKVParallelLinear,
     RowParallelLinear,
 )
-from sglang.srt.layers.pooler import CrossEncodingPooler, Pooler, PoolingType
+from sglang.srt.layers.pooler import (
+    CrossEncodingPooler,
+    EmbeddingPoolerOutput,
+    Pooler,
+    PoolingType,
+)
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.radix_attention import AttentionType, RadixAttention
 from sglang.srt.layers.utils.common import add_prefix
@@ -41,7 +46,9 @@ class BertEmbedding(nn.Module):
             torch.empty((1, config.max_position_embeddings)),
         )
 
-        self.position_embedding_type = config.position_embedding_type
+        self.position_embedding_type = getattr(
+            config, "position_embedding_type", "absolute"
+        )
         if self.position_embedding_type != "absolute":
             raise ValueError(
                 "Only 'absolute' position_embedding_type" + " is supported"
@@ -362,6 +369,15 @@ class BertModel(nn.Module):
             else Pooler(pooling_type=pooling_type, normalize=True)
         )
 
+    def encode(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        forward_batch: ForwardBatch,
+    ) -> torch.Tensor:
+        hidden_states = self.embeddings(input_ids, positions, forward_batch)
+        return self.encoder(hidden_states, forward_batch)
+
     @torch.no_grad()
     def forward(
         self,
@@ -372,15 +388,7 @@ class BertModel(nn.Module):
         get_embedding: bool = False,
     ) -> torch.Tensor:
         assert get_embedding == True
-        # Your tokenized IDs
-
-        hidden_states = self.embeddings(
-            input_ids=input_ids,
-            positions=positions,
-            forward_batch=forward_batch,
-        )
-
-        hidden_states = self.encoder(hidden_states, forward_batch=forward_batch)
+        hidden_states = self.encode(input_ids, positions, forward_batch)
 
         if not self.use_bert_pooler:
             hidden_states = self.pooler(hidden_states, forward_batch)
@@ -424,7 +432,9 @@ class Contriever(BertModel):
     pass
 
 
-class BertForSequenceClassification(nn.Module):
+class _BertForClassification(nn.Module):
+    use_bert_pooler = False
+
     def __init__(
         self,
         *,
@@ -438,11 +448,10 @@ class BertForSequenceClassification(nn.Module):
         self.bert = BertModel(
             config=config,
             quant_config=quant_config,
-            use_bert_pooler=True,
+            use_bert_pooler=self.use_bert_pooler,
             prefix=add_prefix("bert", prefix),
         )
         self.classifier = nn.Linear(config.hidden_size, config.num_labels)
-        self.pooler = CrossEncodingPooler(config, self.classifier, self.bert.pooler)
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
         self_weights = []
@@ -464,6 +473,14 @@ class BertForSequenceClassification(nn.Module):
                 weight_loader = getattr(param, "weight_loader", default_weight_loader)
                 weight_loader(param, loaded_weight)
 
+
+class BertForSequenceClassification(_BertForClassification):
+    use_bert_pooler = True
+
+    def __init__(self, *, config, **kwargs):
+        super().__init__(config=config, **kwargs)
+        self.pooler = CrossEncodingPooler(config, self.classifier, self.bert.pooler)
+
     def forward(
         self,
         input_ids: torch.Tensor,
@@ -484,4 +501,26 @@ class BertForSequenceClassification(nn.Module):
         return self.pooler(hidden_states, forward_batch)
 
 
-EntryClass = [BertModel, Contriever, BertForSequenceClassification]
+class BertForTokenClassification(_BertForClassification):
+    @torch.no_grad()
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        forward_batch: ForwardBatch,
+        input_embeds: Optional[torch.Tensor] = None,
+        get_embedding: bool = False,
+    ) -> EmbeddingPoolerOutput:
+        assert get_embedding
+        hidden = self.bert.encode(input_ids, positions, forward_batch)
+        lengths = forward_batch.extend_seq_lens_cpu
+        logits = self.classifier(hidden[: sum(lengths)])
+        return EmbeddingPoolerOutput(embeddings=list(logits.split(lengths)))
+
+
+EntryClass = [
+    BertModel,
+    Contriever,
+    BertForSequenceClassification,
+    BertForTokenClassification,
+]

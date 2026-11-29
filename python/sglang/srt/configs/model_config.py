@@ -29,7 +29,10 @@ from transformers.utils import cached_file
 from sglang.srt.arg_groups.model_override_base import resolving_view
 from sglang.srt.beam_search.trie_config import TRIE_OUTPUT_HEAD_FILENAME
 from sglang.srt.configs.bailing_hybrid import is_bailing_multi_gate_enabled
-from sglang.srt.configs.embedding_model_spec import resolve_embedding_model_spec
+from sglang.srt.configs.embedding_model_spec import (
+    has_only_token_classifiers,
+    resolve_embedding_model_spec,
+)
 from sglang.srt.configs.ernie55 import (
     ERNIE5_5_ARCHS,
     ERNIE5_5_MOE_ARCH,
@@ -2692,6 +2695,10 @@ def is_generation_model(model_architectures: List[str], is_embedding: bool = Fal
         or "EmbeddingNemotron3Model" in model_architectures
         or "Contriever" in model_architectures
         or "BertForSequenceClassification" in model_architectures
+        or (
+            "BertForTokenClassification" in model_architectures
+            and has_only_token_classifiers(model_architectures)
+        )
         or "XLMRobertaModel" in model_architectures
         or "XLMRobertaForSequenceClassification" in model_architectures
         or "Gemma2ForSequenceClassification" in model_architectures
