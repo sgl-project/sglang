@@ -4281,8 +4281,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         if is_generate and state.obj.return_sampling_mask:
             _add_sampling_mask_to_meta_info(meta_info, state, None, finished=True)
 
-        output_ids = state.output_ids
-        text = state.get_text()
+        meta_info["completion_tokens"] = 0 if drop_output else len(state.output_ids)
         if drop_output:
             output_ids, text = [], ""
             meta_info["routed_experts"] = ""
@@ -4310,9 +4309,13 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     )
                 else:
                     meta_info["output_token_sampling_mask_length"] = 0
-        meta_info["completion_tokens"] = len(output_ids)
-        if is_stream and self.incremental_streaming_output:
-            output_ids = [output_ids[-1]] if len(output_ids) > 0 else []
+        elif is_stream and self.incremental_streaming_output:
+            # Previous chunks already carry every committed token, including
+            # chunks still queued for coalescing in _wait_one_response.
+            output_ids, text = [], ""
+            _slice_streaming_output_meta_info(meta_info, state.last_output_offset)
+        else:
+            output_ids, text = state.output_ids, state.get_text()
         out = {
             "text": text,
             "output_ids": output_ids,
