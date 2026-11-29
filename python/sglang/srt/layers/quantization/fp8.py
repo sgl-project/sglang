@@ -3245,20 +3245,26 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             torch.cuda.empty_cache()
 
     def _lays_out_experts_for_aiter(self, intermediate_size_per_partition: int) -> bool:
-        """Whether the experts are padded for AITER's MoE: always with AITER, but when
-        deterministic mode moves block-FP8 experts to Triton, only where the scale grid
-        still needs it. A shard off the block grid (192 wide with 128 x 128 blocks at
-        TP1, scales unrefined) loads only padded to 256, which Triton also reads."""
+        """Whether the experts are padded for AITER's MoE: not when deterministic mode
+        moves block-FP8 experts to Triton. Triton reads the gate and up halves on the
+        scale grid unpadded, so a shard whose width is off the w13 grid even after TP
+        refinement (192 wide with 128 x 128 blocks at TP1, which only AITER's padded
+        layout serves) is refused at startup."""
         if not _use_aiter:
             return False
         if not self._deterministic_fp8_experts_on_triton():
             return True
         block_n = self.weight_block_size[0]
-        block_k = (self.w2_weight_block_size or self.weight_block_size)[1]
-        return (
-            intermediate_size_per_partition % block_n != 0
-            or intermediate_size_per_partition % block_k != 0
-        )
+        if intermediate_size_per_partition % block_n != 0:
+            raise ValueError(
+                "Deterministic inference runs block-FP8 MoE experts through the "
+                "Triton runner on ROCm, which needs the expert width per GPU "
+                f"({intermediate_size_per_partition}) to be a multiple of the "
+                f"weight scale block ({block_n}); this checkpoint is served only by "
+                "AITER's padded layout. Use a TP size that splits the experts on the "
+                "block grid, or drop --enable-deterministic-inference."
+            )
+        return False
 
     def _deterministic_fp8_experts_on_triton(self) -> bool:
         """Deterministic mode runs block-FP8 experts through the Triton runner on ROCm:
