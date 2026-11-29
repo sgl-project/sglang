@@ -8,6 +8,8 @@ and reporting its full-run metrics.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from itertools import accumulate
+from math import ceil
 from typing import Any, List, Optional, Protocol, Sequence, Tuple
 
 import numpy as np
@@ -118,22 +120,15 @@ def find_steady_state_window(
     )
 
 
-def _token_timestamps(output: RequestOutput) -> List[float]:
-    timestamps = [output.start_time + output.ttft]
-    for inter_token_latency in output.itl:
-        timestamps.append(timestamps[-1] + inter_token_latency)
-    return timestamps
-
-
 def _output_tokens_in_window(
     outputs: Sequence[RequestOutput],
     output_lens: Sequence[int],
     retokenized_output_lens: Sequence[int],
     window: SteadyStateWindow,
-) -> Tuple[float, float, List[Tuple[float, float]]]:
+    tokens_per_second: Optional[np.ndarray] = None,
+) -> Tuple[float, float]:
     output_tokens = 0.0
     retokenized_tokens = 0.0
-    token_events: List[Tuple[float, float]] = []
 
     for output, output_len, retokenized_len in zip(
         outputs, output_lens, retokenized_output_lens
@@ -141,22 +136,23 @@ def _output_tokens_in_window(
         if not output.success or output.latency <= 0:
             continue
 
-        timestamps = _token_timestamps(output)
-        timestamps_in_window = [
-            timestamp
-            for timestamp in timestamps
-            if window.start <= timestamp <= window.end
-        ]
-        fraction_in_window = len(timestamps_in_window) / len(timestamps)
+        num_events = 1 + len(output.itl)
+        event_weight = output_len / num_events
+        in_window = 0
+        for timestamp in accumulate(
+            output.itl, initial=output.start_time + output.ttft
+        ):
+            if window.start <= timestamp <= window.end:
+                in_window += 1
+                if tokens_per_second is not None:
+                    # A token on a second boundary belongs to the second just ended.
+                    bucket = max(0, ceil(timestamp - window.start) - 1)
+                    tokens_per_second[bucket] += event_weight
+        fraction_in_window = in_window / num_events
         output_tokens += output_len * fraction_in_window
         retokenized_tokens += retokenized_len * fraction_in_window
 
-        event_weight = output_len / len(timestamps)
-        token_events.extend(
-            (timestamp, event_weight) for timestamp in timestamps_in_window
-        )
-
-    return output_tokens, retokenized_tokens, token_events
+    return output_tokens, retokenized_tokens
 
 
 def calculate_steady_state_metrics(
@@ -198,11 +194,13 @@ def calculate_steady_state_metrics(
         )
         for output in outputs
     ]
-    total_output, total_output_retokenized, token_events = _output_tokens_in_window(
+    tokens_per_second = np.zeros(max(1, ceil(window.duration)))
+    total_output, total_output_retokenized = _output_tokens_in_window(
         outputs,
         output_lens,
         retokenized_output_lens,
         window,
+        tokens_per_second,
     )
 
     successful = [output for output in outputs if output.success and output.latency > 0]
@@ -218,17 +216,6 @@ def calculate_steady_state_metrics(
         )
         for output in successful
     )
-
-    duration_seconds = max(1, int(np.ceil(window.duration)))
-    tokens_per_second = np.zeros(duration_seconds)
-    for token_time, token_weight in token_events:
-        elapsed = max(0.0, token_time - window.start)
-        # A token exactly on a second boundary belongs to the second that just
-        # ended. In particular, a token at window.end must not be folded into
-        # a bucket that already contains the preceding second's tokens.
-        bucket = max(0, int(np.ceil(elapsed)) - 1)
-        bucket = min(bucket, duration_seconds - 1)
-        tokens_per_second[bucket] += token_weight
 
     return SteadyStateMetrics(
         concurrency_ratio=concurrency_ratio,
@@ -257,7 +244,7 @@ def steady_state_output_throughput(
 ) -> Tuple[float, float, float, int]:
     """Compatibility helper for callers interested only in output throughput."""
     window = find_steady_state_window(outputs, concurrency_ratio)
-    output_tokens, retokenized_tokens, _ = _output_tokens_in_window(
+    output_tokens, retokenized_tokens = _output_tokens_in_window(
         outputs, output_lens, retokenized_output_lens, window
     )
     return (

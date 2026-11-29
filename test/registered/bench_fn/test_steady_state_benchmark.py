@@ -105,6 +105,16 @@ class TestSteadyStateMetrics(unittest.TestCase):
         self.assertEqual((window.start, window.end), (3.0, 7.0))
         self.assertEqual(window.concurrency_threshold, 2)
 
+    def test_peak_counts_weighted_events_on_second_boundaries(self):
+        outputs = [
+            _request(10.0, 3.0, 0.0, [1.0, 1.0, 1.0], 7),
+            _request(10.0, 3.0, 0.0, [], 1),
+        ]
+        metrics = calculate_steady_state_metrics(outputs, _StringTokenizer(), 1.0)
+        # Both start events and the first one-second boundary fall in bucket 0.
+        self.assertEqual(metrics.peak_output_throughput, 1 + 2 * (7 / 4))
+        self.assertEqual(metrics.total_output, 8)
+
     def test_rejects_invalid_or_empty_input(self):
         with self.assertRaisesRegex(ValueError, "must be in"):
             find_steady_state_window([], concurrency_ratio=0.0)
