@@ -210,6 +210,7 @@ class TestSchedulerIdleStepCounters(CustomTestCase):
                                     object()
                                 ]
                         with (
+                            envs.SGLANG_ENABLE_PP_PD_PREFILL_EARLY_SEND.override(False),
                             get_parallel().override(
                                 pp_size=2,
                                 pp_async_batch_depth=depth,
