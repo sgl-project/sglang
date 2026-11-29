@@ -9,13 +9,10 @@ import torch
 
 from sglang.srt.mem_cache.base_prefix_cache import InsertParams
 from sglang.srt.mem_cache.cache_init_params import CacheInitParams
-from sglang.srt.mem_cache.kv.alloc.chain import ChainRoles
-from sglang.srt.mem_cache.kv.alloc.pricing import (
-    ChainSnapshot,
-    FloatChain,
-    TokenEnds,
-    snapshot_chain,
-)
+from sglang.srt.mem_cache.kv.alloc.band import Band
+from sglang.srt.mem_cache.kv.alloc.chain import ChainAllocator, ChainRoles
+from sglang.srt.mem_cache.kv.alloc.id_space import IdSpace, IdSpaceKind
+from sglang.srt.mem_cache.kv.alloc.pricing import ChainSnapshot, snapshot_chain
 from sglang.srt.mem_cache.kv.build import UnifiedBuildContext, build_unified_pools
 from sglang.srt.mem_cache.kv.decl import (
     FullLifetime,
@@ -38,7 +35,7 @@ from sglang.srt.mem_cache.unified_cache.components import ComponentType
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.runtime_context import mamba_cache_chunk_size, publish, reset_context
 from sglang.srt.server_args import ServerArgs
-from sglang.test.tree_slots import tree_slots_of
+from sglang.test.tree_slots import storage_tree_slots, tree_slots_of
 
 
 def chain_snapshot(allocator) -> ChainSnapshot:
@@ -50,21 +47,66 @@ def chain_snapshot(allocator) -> ChainSnapshot:
     )
 
 
-def token_ends(allocator) -> TokenEnds:
-    """The pricing constants of a chain of two token ends."""
-    return allocator._policy._ends(allocator)
+def largest_take(allocator, *sub_pools: str) -> int:
+    """The most units each of ``sub_pools`` (default: the token sub-pool and every
+    window) can take together now, by binary search over `units_fit`; a test oracle."""
+    owner, windows, state = allocator.sub_pool_roles()
+    if not sub_pools:
+        sub_pools = (owner, *windows)
+    low, high = 0, max(band.num_pages for band in allocator.bands)
+    while low < high:
+        mid = (low + high + 1) // 2
+        if allocator.units_fit(dict.fromkeys(sub_pools, mid)):
+            low = mid
+        else:
+            high = mid - 1
+    return low if sub_pools == (state,) else low * allocator.page_size
 
 
-def float_chain(allocator) -> FloatChain:
-    """The roles of a chain whose window floats between two ends."""
-    roles = allocator.roles
-    return FloatChain(owner=roles.owner, window=roles.window, state=roles.state)
+def open_float_side(flt, side: str, min_bytes: int) -> int:
+    """Move a float's live pages, as a planned layout does (`relocate_into`
+    of one packed block), so the gap on ``side`` holds at least ``min_bytes``;
+    return the bytes then open on that side."""
+    epp = flt.entry_bytes_per_page
+    lo, hi = flt._region_bounds_pages()
+    live = flt._live_pages()
+    pages = -(-min_bytes // epp)
+    if side == "low":
+        first = lo + pages
+        end = first + live
+    else:
+        end = hi - pages
+        first = end - live
+    assert lo <= first and end <= hi, "the region cannot open that much"
+    flt.relocate_into(first, end)
+    gap_low, gap_high = flt._gap_pages()
+    return (gap_low if side == "low" else gap_high) * epp
 
 
-def pin_every_band(allocator, busy) -> None:
-    """Register ``busy`` as a pin source over every band of a chain allocator,
-    as PD and HiCache register theirs over every sub-pool."""
-    allocator.add_pin_source(tuple(m.sub_pool_name for m in allocator.members), busy)
+HOLD = "test-hold"
+
+
+def hold_band(band, key=HOLD) -> None:
+    """Keep a band's live pages where they are: none of them moves, and the
+    band's extent keeps covering them, though it still reuses holes and
+    extends."""
+    first, end = band._span_range()
+    p2v = band.ids.physical_to_virtual[first:end].tolist()
+    band.fix_pages(key, [first + i for i, v in enumerate(p2v) if v >= 0])
+
+
+def release_band(band, key=HOLD) -> None:
+    band.unfix_pages(key)
+
+
+def hold_every_band(allocator, key=HOLD) -> None:
+    for band in allocator.members:
+        hold_band(band, key)
+
+
+def release_every_band(allocator, key=HOLD) -> None:
+    for band in allocator.members:
+        release_band(band, key)
 
 
 def setup_allocator_context():
@@ -136,7 +178,7 @@ def build_tri_pool(
         mamba2_cache_params=config,
         max_mamba_cache_size=8,
         model_context_len=256 * page_size,
-        extra_max_context_len=1,
+        req_to_token_row_width=256 * page_size + 1,
         max_num_reqs=4,
         enable_mamba_extra_buffer=False,
         enable_mamba_extra_buffer_lazy=False,
@@ -150,6 +192,9 @@ def build_tri_pool(
 class FakeKVCache:
     """buf[p] == virtual id stored at physical slot p (-1 free); moves copy it."""
 
+    # A private pool, indexed by the allocator's ids as they are.
+    requires_physical_write_loc = False
+
     def __init__(self, source, name=None):
         # A bare size for a pool no arena moves; else the band of ``source``
         # (a test arena) whose unit moves this buffer follows.
@@ -160,6 +205,13 @@ class FakeKVCache:
             source.follow(name, self)
         # buf[p] == virtual id currently stored at physical slot p (-1 if free).
         self.buf = torch.full((size,), -1, dtype=torch.int64)
+        self.allocator = None
+
+    def id_spaces(self):
+        return {IdSpaceKind.FULL: IdSpace(key=(IdSpaceKind.FULL, None))}
+
+    def attach_allocator(self, allocator):
+        self.allocator = allocator
 
     def move_units(
         self, dst_pages: torch.Tensor, src_pages: torch.Tensor, page_size: int
@@ -169,19 +221,24 @@ class FakeKVCache:
         src_loc = (src_pages[:, None] * page_size + slots).flatten()
         self.buf[dst_loc] = self.buf[src_loc].clone()
 
+    def move_kv_cache(self, dst_loc, src_loc):
+        self.buf[dst_loc] = self.buf[src_loc].clone()
+
 
 class FakeUnifiedSWAKVPool:
-    class _SubKV(FakeKVCache):
-        def __init__(self, arena, name):
-            super().__init__(arena, name)
-            self.allocator = None
-
-        def attach_allocator(self, allocator):
-            self.allocator = allocator
-
     def __init__(self, arena: KVArena):
-        self.full_kv_pool = self._SubKV(arena, "full")
-        self.swa_kv_pool = self._SubKV(arena, "swa")
+        self.full_kv_pool = FakeKVCache(arena, "full")
+        self.swa_kv_pool = FakeKVCache(arena, "swa")
+        self.full_to_swa_index_mapping = None
+
+    @property
+    def layer_router(self):
+        # Its sub-pools by name; no sub-pool plays a role under another name.
+        from sglang.srt.mem_cache.kv.router import KVLayerRouter
+
+        return KVLayerRouter.from_layer_maps(
+            self, [("full", self.full_kv_pool, {}), ("swa", self.swa_kv_pool, {})]
+        )
 
 
 class SpecArena(KVArena):
@@ -282,6 +339,119 @@ def stand_in_views(roles: ChainRoles, kvcache, state=None) -> Dict[str, object]:
     return views
 
 
+def build_paged_band_pair(
+    *,
+    page_size: int,
+    n_full_pages=16,
+    n_swa_pages=8,
+    full_layer_num=2,
+    swa_layer_num=2,
+):
+    """Peered full (grows up) and SWA (grows down) paged `Band`s over one CPU
+    arena; returns ``(arena, full, swa, full_kv, swa_kv)``."""
+    full_spec = MHASubPoolSpec(
+        name="full",
+        layer_num=full_layer_num,
+        head_num=2,
+        head_dim=4,
+        store_dtype=torch.float16,
+        grow_direction="up",
+    )
+    swa_spec = MHASubPoolSpec(
+        name="swa",
+        layer_num=swa_layer_num,
+        head_num=2,
+        head_dim=4,
+        store_dtype=torch.float16,
+        grow_direction="down",
+    )
+    total = (
+        n_full_pages * page_size * full_spec.entry_bytes()
+        + n_swa_pages * page_size * swa_spec.entry_bytes()
+    )
+    arena = arena_of(
+        total_bytes=total,
+        sub_pool_specs=[full_spec, swa_spec],
+        device="cpu",
+        enable_memory_saver=False,
+        page_size=page_size,
+    )
+    full_kv = FakeKVCache(arena, "full")
+    swa_kv = FakeKVCache(arena, "swa")
+    full = Band(
+        arena=arena,
+        sub_pool_name="full",
+        device="cpu",
+        is_id_owner=True,
+        page_size=page_size,
+    )
+    swa = Band(
+        arena=arena,
+        sub_pool_name="swa",
+        device="cpu",
+        is_id_owner=True,
+        page_size=page_size,
+    )
+    full.bind_peer(swa)
+    swa.bind_peer(full)
+    return arena, full, swa, full_kv, swa_kv
+
+
+def build_window_chain(
+    *,
+    n_full_slots=32,
+    n_swa_slots=16,
+    full_layer_num=4,
+    swa_layer_num=2,
+    head_num=2,
+    head_dim=4,
+    page_size=1,
+):
+    """A full + SWA `ChainAllocator` over a CPU arena and a stand-in KV pool;
+    returns ``(arena, allocator, kvcache)``."""
+    full_spec = MHASubPoolSpec(
+        name="full",
+        layer_num=full_layer_num,
+        head_num=head_num,
+        head_dim=head_dim,
+        store_dtype=torch.float16,
+        grow_direction="up",
+    )
+    swa_spec = MHASubPoolSpec(
+        name="swa",
+        layer_num=swa_layer_num,
+        head_num=head_num,
+        head_dim=head_dim,
+        store_dtype=torch.float16,
+        grow_direction="down",
+    )
+    total = (
+        n_full_slots * full_spec.entry_bytes() + n_swa_slots * swa_spec.entry_bytes()
+    )
+    arena = arena_of(
+        total_bytes=total,
+        sub_pool_specs=[full_spec, swa_spec],
+        device="cpu",
+        enable_memory_saver=False,
+        page_size=page_size,
+    )
+    kvcache = FakeUnifiedSWAKVPool(arena)
+    roles = ChainRoles(owner="full", window="swa")
+    allocator = ChainAllocator(
+        roles=roles,
+        arena=arena,
+        kvcache=kvcache,
+        views=stand_in_views(roles, kvcache),
+        device="cpu",
+        full_max_total_num_tokens=n_full_slots,
+        swa_max_total_num_tokens=n_swa_slots,
+        page_size=page_size,
+        need_sort=False,
+        forward_stream=None,
+    )
+    return arena, allocator, kvcache
+
+
 def tri_sub_pool_specs(
     full_layer_num=4, swa_layer_num=2, state_layer_num=2, head_num=2, head_dim=4
 ):
@@ -316,7 +486,7 @@ def tri_sub_pool_specs(
 def build_swa_cache(
     *,
     occupancy=96,
-    lazy=False,
+    lazy=True,
     page_size=1,
     ratio=(1, 1),
     total_bytes=None,
@@ -332,7 +502,7 @@ def build_swa_cache(
     )
     req_pool = ReqToTokenPool(
         size=4,
-        max_context_len=256 * page_size,
+        row_width=256 * page_size,
         device="cpu",
         enable_memory_saver=False,
     )
@@ -344,8 +514,8 @@ def build_swa_cache(
             token_to_kv_pool_allocator=allocator,
             page_size=page_size,
             sliding_window_size=128 * page_size if window is None else window,
-            tree_slots=tree_slots_of(
-                (ComponentType.FULL, ComponentType.SWA),
+            tree_slots=storage_tree_slots(
+                allocator.storage,
                 window=128 * page_size if window is None else window,
             ),
         )
@@ -386,13 +556,14 @@ def build_tri_cache(
             token_to_kv_pool_allocator=a,
             page_size=page_size,
             sliding_window_size=128 * page_size,
-            tree_slots=tree_slots_of(
-                (
+            tree_slots=storage_tree_slots(
+                a.storage,
+                window=128 * page_size,
+                components=(
                     (ComponentType.FULL, ComponentType.SWA, ComponentType.MAMBA)
                     if state_cache
                     else (ComponentType.FULL, ComponentType.SWA)
                 ),
-                window=128 * page_size,
             ),
             enable_session_radix_cache=sessions,
         )
@@ -440,6 +611,8 @@ class UnifiedGeometry(msgspec.Struct, frozen=True, kw_only=True):
     state_slots: int = 8
     byte_budget: Optional[int] = None
     context_len: int = 256
+    # The request table's row width; unset is context_len + 1.
+    req_to_token_row_width: Optional[int] = None
     max_num_reqs: int = 4
     lazy: bool = True
     # Paged extend and decode launch device kernels; their callers need "cuda".
@@ -490,13 +663,13 @@ def build_test_unified_pools(
     total_bytes=None,
     unified_total_bytes=None,
     model_context_len=None,
-    extra_max_context_len=0,
+    req_to_token_row_width=0,
     max_num_reqs=1,
     enable_memory_saver=False,
     post_capture_active=False,
     need_sort=False,
     forward_stream=None,
-    lazy_compaction=False,
+    lazy_compaction=True,
     is_draft_worker=False,
     enable_mamba_extra_buffer=False,
     enable_mamba_extra_buffer_lazy=False,
@@ -551,6 +724,7 @@ def build_test_unified_pools(
         window_tokens=swa_max_total_num_tokens,
         state_slots=max_mamba_cache_size,
         context_len=model_context_len,
+        req_to_token_row_width=req_to_token_row_width,
         floor_window=sliding_window_size,
         alignment=1,
     )
@@ -567,8 +741,6 @@ def build_test_unified_pools(
         head_num=head_num,
         head_dim=head_dim,
         max_num_reqs=max_num_reqs,
-        model_context_len=model_context_len or 0,
-        extra_max_context_len=extra_max_context_len,
         state_cache_params=mamba2_cache_params,
         enable_mamba_extra_buffer=enable_mamba_extra_buffer,
         enable_mamba_extra_buffer_lazy=enable_mamba_extra_buffer_lazy,
@@ -627,12 +799,18 @@ def build_unified_bundle(geometry: UnifiedGeometry):
         checkpoint_interval=mamba_cache_chunk_size() if g.state_layer_ids else None,
     )
     by_tokens = g.byte_budget is None or bool(g.state_layer_ids)
+    req_to_token_row_width = (
+        g.req_to_token_row_width
+        if g.req_to_token_row_width is not None
+        else g.context_len + 1
+    )
     sizing = KVSizingInputs(
         budget_bytes=g.byte_budget,
         full_tokens=g.full_tokens if by_tokens else None,
         window_tokens=g.swa_tokens if by_tokens and g.swa_layer_ids else None,
         state_slots=g.state_slots if g.state_layer_ids else 0,
         context_len=g.context_len,
+        req_to_token_row_width=req_to_token_row_width,
         floor_window=g.window if g.swa_layer_ids else None,
         alignment=1,
     )
@@ -646,8 +824,6 @@ def build_unified_bundle(geometry: UnifiedGeometry):
         head_num=g.head_num,
         head_dim=g.head_dim,
         max_num_reqs=g.max_num_reqs,
-        model_context_len=g.context_len,
-        extra_max_context_len=1,
         state_cache_params=cache_params,
         disable_overlap_schedule=True,
     )
@@ -662,7 +838,7 @@ def build_unified_bundle(geometry: UnifiedGeometry):
     )
 
 
-def build_mamba_pool(*, page_size=1, lazy=True, mla=False, ratio=(1, 1)):
+def build_mamba_pool(*, page_size=1, lazy=True, mla=False, ratio=(1, 1), state_slots=8):
     """Full + state composite over real CPU pools; returns the pool bundle and
     its allocator."""
     full_layers, state_layers = ratio
@@ -676,14 +852,17 @@ def build_mamba_pool(*, page_size=1, lazy=True, mla=False, ratio=(1, 1)):
             full_tokens=100 * page_size,
             context_len=256 * page_size,
             lazy=lazy,
+            state_slots=state_slots,
         )
     )
     return bundle, bundle.token_to_kv_pool_allocator
 
 
-def build_mamba_cache(*, page_size=1, lazy=True, mla=False, ratio=(1, 1)):
+def build_mamba_cache(
+    *, page_size=1, lazy=True, mla=False, ratio=(1, 1), state_slots=8
+):
     bundle, allocator = build_mamba_pool(
-        page_size=page_size, lazy=lazy, mla=mla, ratio=ratio
+        page_size=page_size, lazy=lazy, mla=mla, ratio=ratio, state_slots=state_slots
     )
     cache = UnifiedRadixCache(
         CacheInitParams(
@@ -838,7 +1017,7 @@ def _layer_maps(bundle) -> dict:
 def _capacity_summary(bundle) -> dict:
     allocator = bundle.token_to_kv_pool_allocator
     out = {
-        "available": allocator.available_size(),
+        "available": largest_take(allocator),
         "size_full": allocator.size_full,
         "draft_virtual_id_space": allocator.draft_virtual_id_space,
     }
