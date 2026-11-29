@@ -11,6 +11,7 @@ from sglang.srt.arg_groups.model_override_base import (
 )
 from sglang.srt.arg_groups.model_overrides import inkling_hip as _hip
 from sglang.srt.configs.inkling2 import INKLING2_ARCHS
+from sglang.srt.environ import envs
 from sglang.srt.mem_cache.kv_cache_dtype import mxfp8_kv_via_bf16
 from sglang.srt.runtime_context import get_platform
 
@@ -82,8 +83,12 @@ def _inkling_overrides(server_args: Any, hf_config: Any) -> dict:
         if megamoe and cfg.attn_dp_size == 1:
             overrides["disable_attn_tp_gather"] = True
         # NVFP4 experts need expert parallelism. ep_size == 1 is the field
-        # default; any other value is the user's and wins.
-        if cfg.ep_size == 1 and moe_ranks > 1:
+        # default; any other value is the user's and wins, as does the MoE TP opt-in.
+        if (
+            cfg.ep_size == 1
+            and moe_ranks > 1
+            and not envs.SGLANG_OPT_INKLING2_MOE_TP.get()
+        ):
             overrides["ep_size"] = moe_ranks
         # SM120 hosts may lack PCIe P2P, and the default assumes it works:
         # custom all-reduce would exchange IPC handles before finding out.
