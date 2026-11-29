@@ -200,6 +200,7 @@ def validate_image_merge_size(
     spatial_merge_size: Optional[int],
     *,
     require_saved_merge_size: bool = True,
+    check_saved_merge_size: bool = True,
 ) -> Optional[int]:
     """Ensure saved and configured image merge_size match model spatial_merge_size."""
     model_merge_size = normalize_spatial_merge_size(spatial_merge_size)
@@ -213,7 +214,7 @@ def validate_image_merge_size(
                 f"mm_process_config['image']['merge_size'] ({configured_merge_size!r}) "
                 f"must match model spatial_merge_size ({model_merge_size})"
             )
-    if require_saved_merge_size or not has_configured:
+    if check_saved_merge_size and (require_saved_merge_size or not has_configured):
         image_processor = getattr(processor, "image_processor", None)
         saved_merge_size = getattr(image_processor, "merge_size", _MISSING)
         if (

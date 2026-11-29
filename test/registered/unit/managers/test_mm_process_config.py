@@ -409,8 +409,13 @@ class TestBaseProcessorConfigExtraction(CustomTestCase):
                         ),
                     )
 
+        import asyncio
+        import tempfile
+
+        from sglang.srt.multimodal.media_io import ImageData
         from sglang.srt.multimodal.token_space_mm_process.models.qwen_vl import (
             QwenTokenSpaceProcessStrategy,
+            QwenTokenSpaceServingSpec,
         )
         from sglang.srt.multimodal.token_space_mm_process.processor import (
             TokenSpaceProcessor,
@@ -425,38 +430,113 @@ class TestBaseProcessorConfigExtraction(CustomTestCase):
             model_type="qwen3_vl",
         )
         ts_cls = TokenSpaceProcessor.for_strategy(QwenTokenSpaceProcessStrategy)
-        for saved_val in (None, 4):
-            with self.subTest(token_space_saved_merge_size=saved_val):
-                ts_hf_proc = object.__new__(Qwen3VLProcessor)
-                ts_hf_proc.image_processor = Qwen2VLImageProcessor(
-                    patch_size=16,
-                    merge_size=saved_val,
-                    size={"shortest_edge": 65536, "longest_edge": 1638400},
-                )
-                ts_hf_proc.tokenizer = SimpleNamespace(encode=lambda _text: [])
-                ts_core = ts_cls(
-                    ts_hf_cfg,
-                    ts_hf_proc,
-                    processor_config=MultimodalProcessorConfig(
-                        mm_process_config={"image": {"merge_size": 2}}
-                    ),
-                )
-                try:
-                    ts_serving = object.__new__(TokenSpaceSGLangProcessor)
-                    ts_serving._core = ts_core
-                    self.assertEqual(
-                        ts_serving.resolve_image_token_counts([square]), [64]
+        ts_serving_cls = TokenSpaceSGLangProcessor.for_strategy_and_serving_spec(
+            QwenTokenSpaceProcessStrategy, QwenTokenSpaceServingSpec
+        )
+        with tempfile.TemporaryDirectory() as td:
+            item_img_path = os.path.join(td, "item.png")
+            Image.new("RGB", (96, 64), color=(12, 34, 56)).save(item_img_path)
+            for saved_val in (None, 4):
+                with self.subTest(token_space_saved_merge_size=saved_val):
+                    ts_hf_proc = object.__new__(Qwen3VLProcessor)
+                    ts_hf_proc.image_processor = Qwen2VLImageProcessor(
+                        patch_size=16,
+                        merge_size=saved_val,
+                        do_resize=False,
+                        size={"shortest_edge": 1024, "longest_edge": 1638400},
                     )
-                finally:
-                    ts_core.shutdown()
-                with self.assertRaisesRegex(ValueError, "spatial_merge_size"):
-                    ts_cls(
+                    ts_hf_proc.tokenizer = SimpleNamespace(
+                        init_kwargs={}, encode=lambda _text: []
+                    )
+                    ts_core = ts_cls(
                         ts_hf_cfg,
                         ts_hf_proc,
                         processor_config=MultimodalProcessorConfig(
-                            mm_process_config={}
+                            mm_process_config={"image": {"merge_size": 2}}
                         ),
                     )
+                    try:
+                        ts_serving = object.__new__(TokenSpaceSGLangProcessor)
+                        ts_serving._core = ts_core
+                        self.assertEqual(
+                            ts_serving.resolve_image_token_counts([square]), [64]
+                        )
+                    finally:
+                        ts_core.shutdown()
+
+                    ts_item_core = ts_cls(
+                        ts_hf_cfg,
+                        ts_hf_proc,
+                        processor_config=MultimodalProcessorConfig(
+                            mm_process_config={},
+                            mm_io_worker_num=1,
+                            mm_processor_worker_num=1,
+                        ),
+                    )
+                    try:
+                        batch = asyncio.run(
+                            ts_item_core.process(
+                                [
+                                    ImageData(
+                                        item_img_path,
+                                        preprocess_kwargs={"merge_size": 2},
+                                    )
+                                ],
+                                input_ids=[151652, 151655, 151653],
+                                image_device="cpu",
+                                compute_mrope_positions=True,
+                            )
+                        )
+                        self.assertEqual(batch.image_grid_thw.tolist(), [[1, 4, 6]])
+                        self.assertEqual(
+                            batch.input_ids.tolist(),
+                            [
+                                [
+                                    151652,
+                                    151655,
+                                    151655,
+                                    151655,
+                                    151655,
+                                    151655,
+                                    151655,
+                                    151653,
+                                ]
+                            ],
+                        )
+                        for bad_item_kwargs in (
+                            {},
+                            {"merge_size": 1},
+                            {"merge_size": 4},
+                        ):
+                            with self.assertRaisesRegex(
+                                ValueError, "spatial_merge_size"
+                            ):
+                                asyncio.run(
+                                    ts_item_core.process(
+                                        [
+                                            ImageData(
+                                                item_img_path,
+                                                preprocess_kwargs=bad_item_kwargs,
+                                            )
+                                        ],
+                                        input_ids=[151652, 151655, 151653],
+                                        image_device="cpu",
+                                    )
+                                )
+                    finally:
+                        ts_item_core.shutdown()
+
+                    with get_context().override_server_args(
+                        mm_process_config={},
+                        allowed_media_domains=[],
+                    ):
+                        with self.assertRaisesRegex(ValueError, "spatial_merge_size"):
+                            ts_serving_cls(
+                                ts_hf_cfg,
+                                SimpleNamespace(base_gpu_id=0),
+                                ts_hf_proc,
+                                skip_mm_pool=True,
+                            )
 
         from tokenizers import Tokenizer
         from tokenizers.models import BPE

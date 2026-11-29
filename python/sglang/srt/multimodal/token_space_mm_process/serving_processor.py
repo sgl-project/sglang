@@ -13,10 +13,12 @@ from sglang.srt.multimodal.processors.processor_config import MultimodalProcesso
 from sglang.srt.multimodal.serving_preprocessing import (
     apply_npu_image_preprocess_patches,
     fast_image_processor_device,
+    get_vision_spatial_merge_size,
     normalize_spatial_merge_size,
     preprocessing_competes_with_the_scheduler,
     resolve_auto_mm_processor_worker_num,
     resolve_hf_image_token_counts,
+    validate_image_merge_size,
 )
 from sglang.srt.multimodal.token_space_mm_process.processor import (
     TokenSpaceProcessor,
@@ -116,6 +118,12 @@ class TokenSpaceSGLangProcessor:
             media_url_timeout=mm.media_url_timeout,
             allow_local_media_files=mm.allow_local_media_files,
             keep_mm_features_on_device=self._feature_transport.keep_mm_features_on_device,
+        )
+        validate_image_merge_size(
+            _processor,
+            (mm.mm_process_config or {}).get("image", {}),
+            get_vision_spatial_merge_size(hf_config),
+            require_saved_merge_size=TokenSpaceProcessor.require_saved_image_merge_size,
         )
         self._core = TokenSpaceProcessor.for_strategy(strategy_class)(
             hf_config,

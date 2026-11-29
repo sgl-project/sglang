@@ -48,6 +48,7 @@ class MultimodalProcessorMixin:
     # `self._processor`, so isolation does not depend on the subclass.
     supports_mm_processor_concurrency = True
     require_saved_image_merge_size = True
+    validate_saved_image_merge_size_at_init = True
     _spatial_merge_hf_config = None
     _spatial_merge_size = None
     _default_image_token_processor = None
@@ -84,6 +85,7 @@ class MultimodalProcessorMixin:
             self.image_config,
             get_vision_spatial_merge_size(self.hf_config),
             require_saved_merge_size=self.require_saved_image_merge_size,
+            check_saved_merge_size=self.validate_saved_image_merge_size_at_init,
         )
         self._default_image_token_processor = (
             self._processor
