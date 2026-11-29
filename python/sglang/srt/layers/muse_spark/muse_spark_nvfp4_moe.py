@@ -84,6 +84,9 @@ def _align_fp4_moe_weights_for_flashinfer_trtllm(layer) -> None:
 
 logger = logging.getLogger(__name__)
 _LOGGED_EXPERT_PATHS = set()
+# Devices with a repacked fused W4A16 layer; a model with one such layer allocates
+# the workspace at its first forward instead.
+_REPACKED_DEVICES = set()
 
 
 def _log_expert_path(layer) -> None:
@@ -175,6 +178,12 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
             layer.gate_up_proj_weight_scale,
             layer.down_proj_weight_scale,
         )
+        device = w13_scale.device
+        if device.index in _REPACKED_DEVICES:
+            # The kernels' shared workspace (~1 GiB): from the second fused layer on,
+            # whose hook starts after the staging context freed the first layer's
+            # native weights, so it never adds to a layer's two copies.
+            init_runtime(device, max_tokens())
         # one path on all ranks
         ok = torch.tensor(
             [int(scales_supported(w13_scale, w2_scale))], device=w13_scale.device
@@ -212,7 +221,7 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
             )
         setup = layer.dynamic_guest_setup
         torch.cuda.empty_cache()
-        init_runtime(w13.device, max_tokens())
+        _REPACKED_DEVICES.add(device.index)
         if setup is not None:
             setup.on_repacked()
         return True
