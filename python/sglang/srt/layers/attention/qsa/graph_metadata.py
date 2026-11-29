@@ -129,7 +129,9 @@ def _qsa_graph_row_metadata_kernel(
         tl.store(write_locs_ptr + row, write_loc)
 
         tl.store(logical_positions_ptr + row, current)
-        tl.store(state_slots_ptr + row, req * RING_SIZE + (current % RING_SIZE).to(tl.int64))
+        tl.store(
+            state_slots_ptr + row, req * RING_SIZE + (current % RING_SIZE).to(tl.int64)
+        )
         ring_base = row.to(tl.int64) * RATIO
         for k in tl.static_range(RATIO):
             member = tl.maximum(current - (RATIO - 1 - k), 0)

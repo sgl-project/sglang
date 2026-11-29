@@ -13,7 +13,9 @@ from sglang.test.test_utils import CustomTestCase
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 
-def _simulate_verify_passes(ratio: int, ring_size: int, window: int, steps: int = 120) -> int:
+def _simulate_verify_passes(
+    ratio: int, ring_size: int, window: int, steps: int = 120
+) -> int:
     """Mirror QSAIndexer write-then-compress order for a single request (req_pool_idx=1)."""
     ring_store = torch.full((2 * ring_size,), -1, dtype=torch.long)
     req_pool_indices = torch.tensor([0, 1], dtype=torch.long)
@@ -50,7 +52,9 @@ def _simulate_verify_passes(ratio: int, ring_size: int, window: int, steps: int 
                 ring_size=ring_size,
             )
             for idx, end_pos in enumerate(completed_ends):
-                expected = torch.arange(end_pos - ratio + 1, end_pos + 1, dtype=torch.long)
+                expected = torch.arange(
+                    end_pos - ratio + 1, end_pos + 1, dtype=torch.long
+                )
                 actual = ring_store[read_slots[idx]]
                 if not torch.equal(actual, expected):
                     corrupted_groups += 1
@@ -66,14 +70,18 @@ class TestQSAPendingRing(CustomTestCase):
         # 4-token boundary overwrite group members before compression.
         for window in (2, 3, 4):
             bad = _simulate_verify_passes(ratio=4, ring_size=4, window=window)
-            self.assertGreater(bad, 0, f"Expected overwrite for ring_size=4, window={window}")
+            self.assertGreater(
+                bad, 0, f"Expected overwrite for ring_size=4, window={window}"
+            )
 
     def test_widened_ring_prevents_overwrite_up_to_bound(self):
         # With ring_size=16 and compress_ratio=4, windows up to R - ratio + 1 = 13
         # never overwrite a group's members prior to compression.
         for window in range(1, 14):
             bad = _simulate_verify_passes(ratio=4, ring_size=16, window=window)
-            self.assertEqual(bad, 0, f"Unexpected overwrite for ring_size=16, window={window}")
+            self.assertEqual(
+                bad, 0, f"Unexpected overwrite for ring_size=16, window={window}"
+            )
 
     def test_extend_non_pending_tokens_dump_into_reserved_slot_zero_range(self):
         # Request 0 is reserved; tokens before the pending tail must map into [0, ring_size).

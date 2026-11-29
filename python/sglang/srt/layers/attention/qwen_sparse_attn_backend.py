@@ -54,7 +54,10 @@ from sglang.srt.layers.cp.utils import (
 )
 from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool, MHATokenToKVPool
 from sglang.srt.mem_cache.page_interleave_pool import PageInterleaveKVPoolMixin
-from sglang.srt.mem_cache.qsa_kv_pool import QSATokenToKVPool
+from sglang.srt.mem_cache.qsa_kv_pool import (
+    QSATokenToKVPool,
+    qsa_pending_ring_size,
+)
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_spec, get_stream
 from sglang.srt.utils import (
@@ -360,9 +363,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             if self.qsa_profile is not None
             else int(getattr(config, "indexer_compress_ratio", 4))
         )
-        self.pending_ring_size = getattr(
-            self.token_to_kv_pool, "qsa_pending_ring_size", max(16, self.compress_ratio * 4)
-        )
+        self.pending_ring_size = qsa_pending_ring_size(self.compress_ratio)
         self.req_to_token = getattr(req_pool, "req_to_token", None)
         self.req_to_token_pool = req_pool
         self.forward_metadata: Optional[QwenSparseAttnMetadata] = None
@@ -415,10 +416,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                 "Qwen QSA target verification supports only speculative_eagle_topk=1"
             )
         draft_tokens = int(getattr(spec_info, "draft_token_num", 0) or 0)
-        ring_size = getattr(
-            self.token_to_kv_pool, "qsa_pending_ring_size", self.pending_ring_size
-        )
-        max_verify_window = ring_size - self.compress_ratio + 1
+        max_verify_window = self.pending_ring_size - self.compress_ratio + 1
         if draft_tokens > max_verify_window:
             # A verify window of W tokens is collision-free in a ring of size R
             # iff W <= R - compress_ratio + 1.
@@ -853,9 +851,6 @@ class QwenSparseAttnBackend(AttentionBackend):
                     sequence_lengths=sequence_lengths,
                     token_slot_table=token_slot_table,
                 )
-            ring_size = getattr(
-                self.token_to_kv_pool, "qsa_pending_ring_size", self.pending_ring_size
-            )
             pending_ring_slots = build_pending_ring_slots(
                 token_to_batch_idx=token_to_batch_idx,
                 req_pool_indices=row_req_pool_indices,
@@ -863,7 +858,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                 logical_positions=ring_logical_positions,
                 compress_ratio=self.compress_ratio,
                 is_extend=group_member_rows is not None,
-                ring_size=ring_size,
+                ring_size=self.pending_ring_size,
             )
             if write_locs.numel():
                 if group_member_rows is not None:
@@ -881,7 +876,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                         group_end_positions=group_positions.long(),
                         sequence_ids=group_sequence_ids.long(),
                         compress_ratio=self.compress_ratio,
-                        ring_size=ring_size,
+                        ring_size=self.pending_ring_size,
                     )
         indexer_metadata = QSAIndexerMetadata(
             sequence_lengths=sequence_lengths,
@@ -1317,7 +1312,6 @@ class QwenSparseAttnBackend(AttentionBackend):
         metadata.graph_write_locs.copy_(write_locs.to(torch.int32))
 
         metadata.decode_logical_positions.copy_(current_positions.to(torch.int32))
-        ring_size = pool.qsa_pending_ring_size
         metadata.pending_ring_slots.copy_(
             build_pending_ring_slots(
                 token_to_batch_idx=metadata.token_to_batch_idx,
@@ -1326,7 +1320,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                 logical_positions=current_positions,
                 compress_ratio=ratio,
                 is_extend=False,
-                ring_size=ring_size,
+                ring_size=self.pending_ring_size,
             )
         )
         metadata.graph_ring_group_locs.copy_(
@@ -1335,7 +1329,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                 group_end_positions=current_positions,
                 sequence_ids=metadata.token_to_batch_idx.long(),
                 compress_ratio=ratio,
-                ring_size=ring_size,
+                ring_size=self.pending_ring_size,
             ).to(torch.int32)
         )
 

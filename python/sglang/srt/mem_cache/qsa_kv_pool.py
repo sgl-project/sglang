@@ -31,6 +31,15 @@ logger = logging.getLogger(__name__)
 QSA_ROPE_STATE_LAYER_ID = (1 << 32) - 2
 
 
+def qsa_pending_ring_size(compress_ratio: int) -> int:
+    """Slots per request in the pending index-key ring.
+
+    A verify / draft-extend window of W tokens is collision-free while
+    W <= ring_size - compress_ratio + 1 (#51009); 16 covers 13 tokens at ratio 4.
+    """
+    return max(16, 4 * int(compress_ratio))
+
+
 def _index_k_bytes(*, kv_heads: int, head_dim: int, dtype: torch.dtype) -> int:
     return kv_heads * head_dim * dtype.itemsize
 
@@ -191,15 +200,16 @@ class QSATokenToKVPool(HybridLinearKVPool):
         self.qsa_compressed_page_size = page_size // self.qsa_compress_ratio
         self.qsa_compressed_capacity = -(state_size // -self.qsa_compress_ratio)
         # Pre-compression index-K state is a per-request ring, not a per-token cache:
-        # only the pending group's ``ratio`` members must survive a forward,
-        # addressed as ``req_pool_idx * ratio + position % ratio``.
-        # Request slot 0 is never allocated, so rows [0, ratio) are the inert dump.
+        # addressed as ``req_pool_idx * R + position % R`` with R > ratio so a
+        # multi-token window cannot overwrite a group's members before it is
+        # compressed. Request slot 0 is never allocated, so rows [0, R) are the
+        # inert dump.
         if num_request_slots <= 0:
             raise ValueError(
                 f"QSA pending ring needs request slots, got {num_request_slots}"
             )
         self.qsa_num_request_slots = int(num_request_slots)
-        self.qsa_pending_ring_size = max(16, self.qsa_compress_ratio * 4)
+        self.qsa_pending_ring_size = qsa_pending_ring_size(self.qsa_compress_ratio)
         ring_slots = self.qsa_num_request_slots * self.qsa_pending_ring_size
         # These buffers participate in Mooncake PD transfer just like the base
         # KV and Mamba pools.  Keep their allocation in the same memory-saver
