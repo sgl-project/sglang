@@ -176,9 +176,17 @@ class IntervalController:
             and (self.trial is None or self.trial.written_offset is None)
         ):
             return None
-        if not self.timings.due(self.step, self.interval):
+        if not self._timing_due(self.step):
             return None
         return self.timings.begin(self.step, batch)
+
+    def _timing_due(self, step):
+        interval = self.interval
+        if self.trial is not None:
+            # A longer trial must not thin out the comparison samples simply
+            # because the placement checks happen less often.
+            interval = min(interval, self.trial.previous)
+        return self.timings.due(step, interval)
 
     def request(self, policy, interval):
         if policy not in _POLICIES:
@@ -497,7 +505,7 @@ class IntervalController:
         if (
             trial is not None
             and trial.written_offset is not None
-            and self.timings.due(self.step - 1, self.interval)
+            and self._timing_due(self.step - 1)
         ):
             ring = recorder.peek_interval_window()
             if recorder.recording and trial.accepts_window(ring, self.step):
