@@ -126,7 +126,10 @@ class NativeOutputValidityTest(unittest.TestCase):
                     Motubrain2PolicyModel.from_pretrained(bundle, config)
                 for bad_direct, msg in (
                     ({"mxfp8": "true"}, "boolean"),
-                    ({"mxfp8": True, "materialize_dtype": "fp32"}, "materialize_dtype=bf16"),
+                    (
+                        {"mxfp8": True, "materialize_dtype": "fp32"},
+                        "materialize_dtype=bf16",
+                    ),
                     ({"mxfp8": True, "compile": True}, "compile=False"),
                 ):
                     bad_cfg = Motubrain2PipelineConfig(
@@ -518,6 +521,7 @@ class NativeOutputValidityTest(unittest.TestCase):
             self.assertEqual(model.predict.call_count, before_bad_img)
 
             import io
+
             from PIL import Image
 
             png_buf = io.BytesIO()
@@ -609,9 +613,55 @@ class NativeOutputValidityTest(unittest.TestCase):
             bad_multipart = client.post(
                 "/v1/actions/generations",
                 data={"task": "pick", "state": json.dumps([0.0, 1.0])},
-                files={"images.head": ("head.png", png_buf.getvalue()[:48], "image/png")},
+                files={
+                    "images.head": ("head.png", png_buf.getvalue()[:48], "image/png")
+                },
             )
             self.assertEqual(bad_multipart.status_code, 400)
+
+            two_cam_cfg = Motubrain2PipelineConfig(
+                image_keys=("head", "wrist"),
+                state_dim=2,
+                output_action_dim=2,
+                action_horizon=2,
+                default_num_inference_steps=2,
+            )
+            two_cam_args = SimpleNamespace(
+                **{**vars(args), "pipeline_config": two_cam_cfg}
+            )
+            two_cam_app = create_app(two_cam_args)
+            from sglang.multimodal_gen.runtime.models.motubrain2.observation import (
+                Motubrain2Preprocessor,
+            )
+
+            two_cam_prep = Motubrain2Preprocessor(two_cam_cfg)
+
+            async def fake_two_cam_infer(payload, _server_args):
+                obs_data = dict(payload["input"]["observation"])
+                obs_data.setdefault("task", payload["input"]["task"])
+                prepared = two_cam_prep(obs_data)
+                self.assertEqual(set(prepared.inputs["cameras"]), {"head", "wrist"})
+                return {"actions": [[0.0, 0.0], [0.0, 0.0]]}
+
+            with patch(
+                "sglang.multimodal_gen.runtime.entrypoints.action.motubrain2.infer_action",
+                side_effect=fake_two_cam_infer,
+            ):
+                two_cam_client = TestClient(two_cam_app)
+                mixed_resp = two_cam_client.post(
+                    "/v1/actions/generations",
+                    data={
+                        "task": "pick",
+                        "state": json.dumps([0.0, 1.0]),
+                        "observation": json.dumps(
+                            {"cameras": {"wrist": [[[0, 0, 0]]]}}
+                        ),
+                    },
+                    files={
+                        "images.head": ("head.png", png_buf.getvalue(), "image/png")
+                    },
+                )
+            self.assertEqual(mixed_resp.status_code, 200)
 
     def test_stage_caches_only_identical_native_inputs(self):
         import numpy as np
@@ -911,7 +961,9 @@ class NativeOutputValidityTest(unittest.TestCase):
                 base.mkdir(parents=True, exist_ok=True)
                 target = base / "policy" if nested else base
                 target.mkdir(parents=True, exist_ok=True)
-                (target / "config.json").write_text(json.dumps({"action_dim": action_dim}))
+                (target / "config.json").write_text(
+                    json.dumps({"action_dim": action_dim})
+                )
                 if weights is not None:
                     (target / weights).touch()
                 if with_sampling:
@@ -1171,6 +1223,73 @@ class NativeOutputValidityTest(unittest.TestCase):
                 )
             )
 
+            for layout in ("flat", "policy"):
+                no_manifest = root / f"mxfp8_no_manifest_{layout}"
+                full_manifest = root / f"mxfp8_full_manifest_{layout}"
+                for target_dir, with_manifest in (
+                    (no_manifest, False),
+                    (full_manifest, True),
+                ):
+                    bdir = target_dir / "policy" if layout == "policy" else target_dir
+                    bdir.mkdir(parents=True)
+                    (bdir / "config.json").write_text(json.dumps({"action_dim": 2}))
+                    (bdir / "model-mxfp8.safetensors").touch()
+                    (bdir / "sampling.json").write_text(
+                        json.dumps({"solver": "cm", "steps": 4})
+                    )
+                    if with_manifest:
+                        (bdir / "manifest.json").write_text("{}")
+                    (target_dir / "profile.json").write_text(
+                        json.dumps(
+                            {
+                                "action": {
+                                    "fields": [{"name": "a", "kind": "absolute"}]
+                                },
+                                "views": [{"name": "head"}],
+                                "action_steps": 2,
+                                "latent_frames": 1,
+                            }
+                        )
+                    )
+                manifest_calls = []
+
+                def fake_manifest_snap(**kwargs):
+                    offline = bool(kwargs.get("local_files_only"))
+                    manifest_calls.append((offline, kwargs.get("allow_patterns")))
+                    return str(no_manifest if offline else full_manifest)
+
+                mx_cfg = Motubrain2PipelineConfig(
+                    wan=str(wan_dir),
+                    text_encoder="text",
+                    mxfp8=True,
+                )
+                with (
+                    self.subTest(mxfp8_manifest_layout=layout),
+                    patch.object(
+                        hf_diffusers_utils,
+                        "snapshot_download",
+                        side_effect=fake_manifest_snap,
+                    ),
+                ):
+                    resolved_bundle = mx_cfg.bundle_path(
+                        "GensPI/Motubrain2.0-Distill", revision=f"mx-{layout}"
+                    )
+                expected_bundle = (
+                    full_manifest / "policy" if layout == "policy" else full_manifest
+                )
+                expected_pat = (
+                    "policy/manifest.json" if layout == "policy" else "manifest.json"
+                )
+                self.assertEqual(resolved_bundle, expected_bundle)
+                self.assertTrue(
+                    any(
+                        not offline and patterns and expected_pat in patterns
+                        for offline, patterns in manifest_calls
+                    )
+                )
+
+            import argparse
+
             from sglang.multimodal_gen.runtime.entrypoints.cli.utils import (
                 add_resolved_pipeline_config_cli_args,
             )
@@ -1181,6 +1300,63 @@ class NativeOutputValidityTest(unittest.TestCase):
             from sglang.multimodal_gen.runtime.utils.argparse import (
                 FlexibleArgumentParser,
             )
+
+            pos_parser = argparse.ArgumentParser()
+            ServerArgs.add_cli_args(pos_parser)
+            with patch.object(
+                sys,
+                "argv",
+                ["sglang", "serve", "GensPI/Motubrain2.0-Distill", "--mxfp8"],
+            ):
+                add_resolved_pipeline_config_cli_args(pos_parser)
+            pos_ns = pos_parser.parse_args(
+                ["--model-path", "GensPI/Motubrain2.0-Distill", "--mxfp8"]
+            )
+            self.assertIs(pos_ns.mxfp8, True)
+
+            norm_parser = argparse.ArgumentParser()
+            ServerArgs.add_cli_args(norm_parser)
+            with patch.object(sys, "argv", ["pytest"]):
+                add_resolved_pipeline_config_cli_args(
+                    norm_parser,
+                    argv=("--model-path", "GensPI/Motubrain2.0-Distill", "--mxfp8"),
+                )
+            norm_ns = norm_parser.parse_args(
+                ["--model-path", "GensPI/Motubrain2.0-Distill", "--mxfp8"]
+            )
+            self.assertIs(norm_ns.mxfp8, True)
+
+            from sglang.cli import serve as cli_serve
+            from sglang.cli.serve_backends import ServeRequest
+
+            with (
+                patch.dict(
+                    sys.modules,
+                    {
+                        "sglang.multimodal_gen.apps.webui": SimpleNamespace(
+                            run_sgl_diffusion_webui=Mock()
+                        )
+                    },
+                ),
+                patch.object(sys, "argv", ["pytest"]),
+                patch(
+                    "sglang.multimodal_gen.runtime.entrypoints.cli.serve.execute_serve_cmd"
+                ) as exec_mock,
+            ):
+                cli_serve._run_diffusion(
+                    ServeRequest(
+                        argv=(
+                            "--model-path",
+                            "GensPI/Motubrain2.0-Distill",
+                            "--mxfp8",
+                        ),
+                        model_path="GensPI/Motubrain2.0-Distill",
+                        model_path_is_positional=True,
+                    )
+                )
+            parsed_cli, remaining_cli = exec_mock.call_args.args
+            self.assertIs(parsed_cli.mxfp8, True)
+            self.assertEqual(remaining_cli, [])
 
             with (
                 patch.dict(sys.modules, fake_mods),
@@ -1297,9 +1473,10 @@ class NativeOutputValidityTest(unittest.TestCase):
 
     def test_clip_wide_float_scaling_and_independent_native_archive(self):
         import io
+
         import numpy as np
-        from PIL import Image
         import torch
+        from PIL import Image
         from safetensors.torch import load
 
         from sglang.multimodal_gen.configs.pipeline_configs.motubrain2 import (
@@ -1475,9 +1652,7 @@ class NativeOutputValidityTest(unittest.TestCase):
         socket = {}
         self.assertTrue(torch.equal(request("left", connection_state=socket), first))
         self.assertTrue(
-            torch.equal(
-                request("left", seed=1, connection_state=socket), explicit_one
-            )
+            torch.equal(request("left", seed=1, connection_state=socket), explicit_one)
         )
         with self.assertRaisesRegex(ValueError, "after drawing noise"):
             request("left", reset=True, fail=True, connection_state=socket)

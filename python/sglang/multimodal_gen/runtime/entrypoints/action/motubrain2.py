@@ -1,13 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 """Serve Motubrain actions with a private continuation for each robot connection."""
 
-from contextlib import ExitStack
 import time
+from contextlib import ExitStack
 from typing import Any
 from uuid import uuid4
 
 import numpy as np
-from PIL import Image
 from fastapi import (
     APIRouter,
     HTTPException,
@@ -16,6 +15,7 @@ from fastapi import (
     WebSocket,
     WebSocketDisconnect,
 )
+from PIL import Image
 
 from sglang.multimodal_gen.configs.sample.motubrain2 import _ConnectionState
 from sglang.multimodal_gen.configs.sample.sampling_params import generate_request_id
@@ -160,6 +160,24 @@ def _multipart_camera_name(field_name: str, fallback_camera: str | None) -> str:
     return field_name
 
 
+def _merged_observation_images(observation: dict[str, Any]) -> dict[str, Any]:
+    cameras = observation.pop("cameras", None)
+    if cameras is not None and not isinstance(cameras, dict):
+        raise ValueError(
+            "observation.cameras must be a mapping from camera name to image"
+        )
+    images = observation.get("images")
+    if images is not None and not isinstance(images, dict):
+        raise ValueError(
+            "observation.images must be a mapping from camera name to image"
+        )
+    merged: dict[str, Any] = dict(cameras) if cameras is not None else {}
+    if images is not None:
+        merged.update(images)
+    observation["images"] = merged
+    return merged
+
+
 async def _multipart_motubrain2_payload(
     request: Request, uploads_dir: str
 ) -> dict[str, Any]:
@@ -214,14 +232,7 @@ async def _multipart_motubrain2_payload(
         parsed = action_api._parse_form_value(value)
         if key.startswith(("images.", "cameras.")):
             cam_key = _multipart_camera_name(key, fallback_camera)
-            existing_images = observation.get("images")
-            if existing_images is None:
-                existing_images = {}
-                observation["images"] = existing_images
-            elif not isinstance(existing_images, dict):
-                raise ValueError(
-                    "observation.images must be a mapping from camera name to image"
-                )
+            existing_images = _merged_observation_images(observation)
             existing_images[cam_key] = parsed
         elif key in _MULTIPART_OBSERVATION_KEYS or key.startswith(
             "observation.images."
@@ -250,13 +261,7 @@ async def _multipart_motubrain2_payload(
         parameters.update(extra)
 
     if uploaded_cameras:
-        images = observation.get("images")
-        if images is None:
-            images = {}
-        elif not isinstance(images, dict):
-            raise ValueError("observation.images must be a mapping from camera name to image")
-        else:
-            images = dict(images)
+        images = _merged_observation_images(observation)
         for camera_name, frames in uploaded_cameras.items():
             images[camera_name] = frames[0] if len(frames) == 1 else frames
         observation["images"] = images

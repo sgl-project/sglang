@@ -216,9 +216,7 @@ class Motubrain2PipelineConfig(PipelineConfig):
             or self.inference_seed < 0
             or self.inference_seed > _MAX_SEED
         ):
-            raise ValueError(
-                f"inference_seed must be an integer in [0, {_MAX_SEED}]"
-            )
+            raise ValueError(f"inference_seed must be an integer in [0, {_MAX_SEED}]")
         dtype, canonical_dtype = _canonical_materialize_dtype(self.materialize_dtype)
         self.materialize_dtype = canonical_dtype
         if self.mxfp8 and dtype != torch.bfloat16:
@@ -348,13 +346,9 @@ class Motubrain2PipelineConfig(PipelineConfig):
                 raise ValueError(
                     "Motubrain2 does not support generic --enable-torch-compile, set compile in pipeline config JSON for BF16"
                 )
-        self.load_serving_profile(
-            server_args.model_path, revision=server_args.revision
-        )
+        self.load_serving_profile(server_args.model_path, revision=server_args.revision)
 
-    def _effective_revision(
-        self, model_path: str, revision: Any
-    ) -> str | None:
+    def _effective_revision(self, model_path: str, revision: Any) -> str | None:
         if revision is _UNSET_REVISION:
             if self._loaded_model_path == model_path:
                 return self._loaded_revision
@@ -375,6 +369,8 @@ class Motubrain2PipelineConfig(PipelineConfig):
         if not (bundle / "config.json").is_file():
             return False
         if not (bundle / self._weight_filename()).is_file():
+            return False
+        if self.mxfp8 and not (bundle / "manifest.json").is_file():
             return False
         if require_sampling and not (bundle / "sampling.json").is_file():
             return False
@@ -475,9 +471,7 @@ class Motubrain2PipelineConfig(PipelineConfig):
                 self._resolved_roots[cache_key] = root
         return root
 
-    def bundle_path(
-        self, model_path: str, revision: Any = _UNSET_REVISION
-    ) -> Path:
+    def bundle_path(self, model_path: str, revision: Any = _UNSET_REVISION) -> Path:
         if self.bundle:
             return Path(self.bundle)
         root = self._resolved_model_root(
@@ -485,9 +479,7 @@ class Motubrain2PipelineConfig(PipelineConfig):
         )
         return self._bundle_dir(root)
 
-    def profile_path(
-        self, model_path: str, revision: Any = _UNSET_REVISION
-    ) -> Path:
+    def profile_path(self, model_path: str, revision: Any = _UNSET_REVISION) -> Path:
         if self.profile:
             return Path(self.profile)
         return (

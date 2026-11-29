@@ -68,9 +68,7 @@ def _collect_tensor_spans(
         if owner is not None:
             if isinstance(owner, (bytes, bytearray, memoryview)):
                 size = (
-                    int(owner.nbytes)
-                    if isinstance(owner, memoryview)
-                    else len(owner)
+                    int(owner.nbytes) if isinstance(owner, memoryview) else len(owner)
                 )
                 if size > 0:
                     ptr = int(base.ctypes.data)

@@ -6,8 +6,8 @@ from __future__ import annotations
 from typing import Any
 
 import numpy as np
-from PIL import Image
 import torch
+from PIL import Image
 
 from sglang.multimodal_gen.configs.sample.motubrain2 import (
     Motubrain2Observation,

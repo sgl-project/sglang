@@ -87,7 +87,7 @@ def _print_diffusion_help(_request: ServeRequest) -> None:
             prog="sglang serve",
             description="SGLang Diffusion Model Serving",
         )
-        add_multimodal_gen_serve_args(parser)
+        add_multimodal_gen_serve_args(parser, argv=_request.argv)
         parser.print_help()
     except ImportError:
         print(
@@ -135,7 +135,7 @@ def _run_diffusion(request: ServeRequest) -> None:
     )
 
     parser = argparse.ArgumentParser(description="SGLang Diffusion Model Serving")
-    add_multimodal_gen_serve_args(parser)
+    add_multimodal_gen_serve_args(parser, argv=request.argv)
     parsed_args, remaining_argv = parser.parse_known_args(list(request.argv))
     if request.model_path_is_positional:
         parsed_args._sglang_explicit_arg_names = {"model_path"}
