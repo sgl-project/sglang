@@ -357,6 +357,31 @@ def _config(m, n, k, tab=_GWC):
 _K = {}
 
 
+def prepare(device: torch.device) -> None:
+    """Compile every table configuration for this process (once), at load time:
+    the set is fixed by the tables, so no forward or CUDA graph capture compiles.
+    Each rank first builds its share into TileLang's disk cache, then loads all."""
+    if _K:
+        return
+    cfgs = sorted({_config(m, n, k) for n, k in _GWC for m in range(1, 257)} - {None})
+    cfgs += sorted(
+        {
+            c + (True,)
+            for t in (_GWR, _GWS)
+            for m in range(1, 257)
+            if (c := _config(m, 512, 8192, t))
+        }
+    )
+    with (
+        _build_scope(),
+        ThreadPoolExecutor(
+            16, initializer=torch.cuda.set_device, initargs=(device,)
+        ) as ex,
+    ):
+        list(ex.map(_build, cfgs[device.index :: torch.cuda.device_count()]))
+        _K.update(ex.map(_build, cfgs))
+
+
 def use(m, n, k, tab=_GWC):
     return _config(m, n, k, tab) is not None
 
@@ -367,26 +392,8 @@ def gemv(x, w, out=None, tab=_GWR):
         return torch.mm(x, w.t(), out=out)
     if out is None:
         out = x.new_empty((x.shape[0], w.shape[0]))
-    if not _K:
-        cfgs = sorted(
-            {_config(m, n, k) for n, k in _GWC for m in range(1, 257)} - {None}
-        )
-        cfgs += sorted(
-            {
-                c + (True,)
-                for t in (_GWR, _GWS)
-                for m in range(1, 257)
-                if (c := _config(m, 512, 8192, t))
-            }
-        )
-        with (
-            _build_scope(),
-            ThreadPoolExecutor(
-                16, initializer=torch.cuda.set_device, initargs=(x.device,)
-            ) as ex,
-        ):
-            list(ex.map(_build, cfgs[x.device.index :: torch.cuda.device_count()]))
-            _K.update(ex.map(_build, cfgs))
+    if not _K:  # callers outside the serving load path, e.g. kernel tests
+        prepare(x.device)
     f = out.dtype == torch.float32
     _K[
         _config(x.shape[0], *w.shape[::-1], tab) + (True,)

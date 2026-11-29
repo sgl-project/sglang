@@ -226,6 +226,8 @@ _cutedsl_bf16_gemm = None
 _use_cutedsl_bf16_gemm = None
 _hopper_bf16_gemv = None
 _use_hopper_bf16_gemv = None
+# Builds the SM90 small-M GEMV's kernels at load time, when that path is selected.
+_prepare_hopper_bf16_gemv = None
 _hopper_bf16_tiny_gemv = None
 _use_hopper_bf16_tiny_gemv = None
 _sm12x_bf16_gemv = None
@@ -489,6 +491,7 @@ def initialize_bf16_gemm_config() -> None:
     global _mm_bf16, _flashinfer_autotuner
     global _skip_aiter_unquant
     global _sm12x_bf16_gemv, _use_sm12x_bf16_gemv, _b12x_bf16_gemv
+    global _prepare_hopper_bf16_gemv
 
     _skip_aiter_unquant = (
         _is_gfx95 and get_exec().deterministic.enable_deterministic_inference
@@ -535,6 +538,9 @@ def initialize_bf16_gemm_config() -> None:
     ):
         from sglang.kernels.ops.gemm.hopper_bf16_small_m_gemv import (
             gemv as _hopper_bf16_gemv,
+        )
+        from sglang.kernels.ops.gemm.hopper_bf16_small_m_gemv import (
+            prepare as _prepare_hopper_bf16_gemv,
         )
         from sglang.kernels.ops.gemm.hopper_bf16_small_m_gemv import (
             use as _use_hopper_bf16_gemv,
@@ -1073,6 +1079,8 @@ class UnquantizedLinearMethod(LinearMethodBase):
         set_weight_attrs(weight, extra_weight_attrs)
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        if _prepare_hopper_bf16_gemv is not None and layer.weight.is_cuda:
+            _prepare_hopper_bf16_gemv(layer.weight.device)
         if _is_cpu and _is_cpu_amx_available:
             _amx_process_weight_after_loading(layer, ["weight"])
         else:

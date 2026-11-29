@@ -470,6 +470,11 @@ class MuseSpark1xRouter(nn.Module):
             .t()
             .contiguous(),
         )
+        if _hopper_kernels_enabled() and w.is_cuda:
+            # The router GEMV's kernels build here, at load, not in a forward.
+            from sglang.kernels.ops.gemm.hopper_bf16_small_m_gemv import prepare
+
+            prepare(w.device)
 
     def forward_split2(
         self, hidden_states: torch.Tensor, sp: bool = False
