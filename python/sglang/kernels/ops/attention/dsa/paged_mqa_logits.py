@@ -104,10 +104,12 @@ def aiter_paged_mqa_logits(
     kv_block_size: int,
     persistent_schedule: torch.Tensor | None = None,
     next_n: int = 1,
+    waves_per_eu: int | None = None,
 ) -> torch.Tensor:
     """With ``next_n > 1``, rows ``b * next_n + j`` form request ``b``:
     ``seq_lens[b]`` and ``block_tables[b]`` are per request, and row ``j``
-    scores columns ``<= seq_lens[b] - next_n + j``."""
+    scores columns ``<= seq_lens[b] - next_n + j``. ``waves_per_eu`` overrides
+    aiter's workgroups per CU; it only applies with ``persistent_schedule``."""
     from aiter.ops.triton.pa_mqa_logits import deepgemm_fp8_paged_mqa_logits
 
     q_fp8 = q_fp8.view(-1, next_n, q_fp8.shape[1], q_fp8.shape[2])
@@ -133,6 +135,11 @@ def aiter_paged_mqa_logits(
             if persistent_schedule is None
             else {"PersistentSchedule": persistent_schedule}
         ),
+        **(
+            {}
+            if persistent_schedule is None or waves_per_eu is None
+            else {"WavePerEU": waves_per_eu}
+        ),
     )
     return logits
 
@@ -148,6 +155,49 @@ def aiter_paged_mqa_logits_persistent_schedule(
 
     return deepgemm_fp8_paged_mqa_logits_persistent_schedule(
         seq_lens.shape[0], 1, seq_lens, max_seq_len
+    )
+
+
+# gfx950 hands workgroup i to die (XCD) i % 8.
+_GFX950_DIES = 8
+# Key ranges in the grouped work table: two resident rounds of the MI355X's 256 CUs
+# at 4 workgroups per CU and 6 draft rows per range, rounded up to whole dies.
+_GROUPED_SCHEDULE_SLOTS = 344
+# The grouped table is measured for 6 draft rows per request and up to 80 requests.
+GROUPED_SCHEDULE_NEXT_N = 6
+GROUPED_SCHEDULE_MAX_REQUESTS = 80
+# Workgroups per CU that the grouped table is sized and measured for.
+GROUPED_SCHEDULE_WAVES_PER_EU = 4
+
+
+def aiter_paged_mqa_logits_grouped_schedule(
+    request_lens: torch.Tensor, max_seq_len: int, next_n: int
+) -> torch.Tensor:
+    """Work table for ``aiter_paged_mqa_logits`` with ``next_n > 1`` (gfx950): each
+    request's keys are split by its real length, and the ``next_n`` rows that score
+    one key range run on one die, where they read the same index-K pages.
+
+    aiter's builder balances the ranges but lays the table out range by range, which
+    puts the rows of a range on ``next_n`` different dies; the table is regrouped
+    here die by die. Built on the device from ``request_lens``, so graph-safe."""
+    from aiter.ops.triton.pa_mqa_logits import (
+        deepgemm_fp8_paged_mqa_logits_persistent_schedule,
+    )
+
+    slots = _GROUPED_SCHEDULE_SLOTS
+    table = deepgemm_fp8_paged_mqa_logits_persistent_schedule(
+        request_lens.shape[0],
+        next_n,
+        request_lens,
+        max_seq_len,
+        NumCTAs=slots * next_n,
+    )
+    # entry [range, row] moves to workgroup ((range // 8) * next_n + row) * 8 + range % 8
+    return (
+        table.view(slots // _GFX950_DIES, _GFX950_DIES, next_n, 4)
+        .transpose(1, 2)
+        .contiguous()
+        .view(-1, 4)
     )
 
 

@@ -2,6 +2,7 @@
 
 from .paged_mqa_logits import (
     aiter_paged_mqa_logits,
+    aiter_paged_mqa_logits_grouped_schedule,
     aiter_paged_mqa_logits_persistent_schedule,
     aiter_paged_mqa_logits_verify,
     cutedsl_paged_mqa_logits,
@@ -19,6 +20,7 @@ def pick_dsl_expand(*args, **kwargs):
 __all__ = [
     "pick_dsl_expand",
     "aiter_paged_mqa_logits",
+    "aiter_paged_mqa_logits_grouped_schedule",
     "aiter_paged_mqa_logits_persistent_schedule",
     "aiter_paged_mqa_logits_verify",
     "cutedsl_paged_mqa_logits",
