@@ -234,6 +234,38 @@ class TestCaptureReplayLifecycle(_PublishedConfig):
         self.assertEqual(self.captures, 1)
         self.hook.assert_called_once_with()
 
+    def test_a_persistence_fallback_tunes_the_shape_it_captured(self):
+        # Foundry SAVE fell back inside capture(): the graph keeps the default,
+        # the store gains the tactic for the next SAVE.
+        self._startup(OP)
+        self.profiled.clear()
+        foundry = SimpleNamespace(enabled=True)
+        served = []
+
+        def capture():
+            self.captures += 1
+            foundry.enabled = False
+            served.append(self._choose(OTHER_OP))
+
+        with (
+            patch.object(autotune, "get_foundry_adapter", return_value=foundry),
+            patch.object(
+                autotune,
+                "uses_flashinfer_capture_replay",
+                side_effect=lambda runner: not foundry.enabled,
+            ),
+        ):
+            autotune.capture_with_flashinfer_replay(
+                self.runner, capture, lambda: self._choose(OTHER_OP), self.hook
+            )
+        self.assertEqual((served, self.captures), ([-1], 1))
+        self.assertEqual(sorted(self.profiled), [-1, 0, 1, 2])
+        self.hook.assert_called_once_with()
+        self._restart()
+        self._startup(OP)
+        self.assertEqual(self._capture(OTHER_OP), [1])
+        self.assertEqual((self.captures, self.profiled), (1, []))
+
 
 if __name__ == "__main__":
     unittest.main()
