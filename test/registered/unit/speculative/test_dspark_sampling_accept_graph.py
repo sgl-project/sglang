@@ -205,6 +205,7 @@ def test_replay_survives_the_chain_buffers_growing(monkeypatch):
     from sglang.srt.speculative import dflash_utils
 
     monkeypatch.setattr(dflash_utils, "_DFLASH_CHAIN_VERIFY_BUFFERS", {})
+    monkeypatch.setattr(dflash_utils, "_DFLASH_CHAIN_VERIFY_RETIRED", [])
     io, sampler, epi = _gpu_case(bs=1, graph_bs=1, vocab=2048, seed=21)
     graph = _graph(epi, sampler, monkeypatch)
     for step in range(2):  # eager warm-up, then capture + replay at capacity 1

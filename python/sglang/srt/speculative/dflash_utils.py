@@ -236,6 +236,8 @@ def _get_or_create_chain_verify_buffers(
     cached = _DFLASH_CHAIN_VERIFY_BUFFERS.get(key)
     cap_bs = 0 if cached is None else int(cached["cap_bs"])
     if cap_bs < bs:
+        if cached is not None:
+            _DFLASH_CHAIN_VERIFY_RETIRED.append(cached)
         new_cap = max(int(bs), cap_bs * 2 if cap_bs > 0 else int(bs))
         retrieve_index = torch.arange(
             new_cap * draft_token_num, dtype=torch.int64, device=device
@@ -266,9 +268,6 @@ def _get_or_create_chain_verify_buffers(
             "accept_index": accept_index,
             "accept_token_num": accept_token_num,
         }
-        old = _DFLASH_CHAIN_VERIFY_BUFFERS.get(key)
-        if old is not None:
-            _DFLASH_CHAIN_VERIFY_RETIRED.append(old)
         _DFLASH_CHAIN_VERIFY_BUFFERS[key] = cached
 
     assert cached is not None
