@@ -15,6 +15,7 @@ from sglang.srt.weight_cache import load_diff
 from sglang.srt.weight_cache.load_diff import check_install
 from sglang.srt.weight_cache.load_diff_format import (
     Manifest,
+    Place,
     SnapshotError,
     decode_manifest,
     encode_manifest,
@@ -254,12 +255,29 @@ class TestProcessLocal(CustomTestCase):
         constructed = load_diff.record_construction(owner)
         owner.offsets = owner.workspace.detach()  # another tensor, the same scratch
         out = export_of(owner, constructed)
-        (local,) = out.manifest.local
-        self.assertEqual(len(local.places), 2)
+        first, second = out.manifest.local
+        self.assertEqual((first.same_as, second.same_as), (None, 0))
         with torch.device("meta"):
             model = Scratch()
         install(model, out.manifest, out.storages)
-        self.assertIs(model.offsets, model.workspace)
+        # One scratch, two tensor objects, as on the owner.
+        self.assertIsNot(model.offsets, model.workspace)
+        self.assertEqual(
+            model.offsets.untyped_storage().data_ptr(),
+            model.workspace.untyped_storage().data_ptr(),
+        )
+        model.workspace.unsqueeze_(0)
+        self.assertEqual(list(model.offsets.shape), [8])
+
+    def test_an_empty_view_of_scratch_is_refused(self):
+        def declared(owner):
+            owner.offsets = owner.workspace[:0]
+
+        def ordinary(owner):
+            owner.tail = owner.workspace[:0]
+
+        self.refused(declared, "not the whole of its storage")
+        self.refused(ordinary, "shares its storage with the process-local")
 
     def test_one_scratch_as_two_kinds_is_refused(self):
         def reinterpreted(owner):
@@ -537,6 +555,22 @@ class TestReaderRefuses(CustomTestCase):
             install(model, out.manifest, out.storages)
         self.assertEqual(SETTINGS.scale, 1)
 
+    def test_a_tensor_home_under_a_module_level_object_is_refused(self):
+        _, out = export()
+        out.manifest.boundaries.clear()
+        # A plain tensor the swap could take: its class, dtype and shape.
+        tid = next(i for i, e in enumerate(out.manifest.tensors) if e.cls == "tensor")
+        entry = out.manifest.tensors[tid]
+        SETTINGS.cache = torch.ones(entry.shape, dtype=getattr(torch, entry.dtype))
+        self.addCleanup(vars(SETTINGS).pop, "cache")
+        home = ["attn", [["a", "settings"], ["a", "cache"]]]
+        out.manifest.tensors[tid] = msgspec.structs.replace(entry, home=home)
+        out.manifest.places.append(Place(home, tid))
+        model = reader()
+        with self.assertRaisesRegex(SnapshotError, "not a place to write"):
+            install(model, out.manifest, out.storages)
+        self.assertTrue(bool((SETTINGS.cache == 1).all()))
+
     def test_a_module_level_object_the_manifest_does_not_list_is_not_written(self):
         # The reader's own module-level objects, whatever the owner listed.
         _, out = export()
@@ -605,11 +639,69 @@ class TestPreflight(CustomTestCase):
         ):
             self.preflight(reader(), out)
 
+    def test_refuses_an_operation_below_a_registration_the_reader_lacks(self):
+        _, out = export()
+        # new_buffer is one of the registrations the manifest lists for attn.
+        out.manifest.ops.append(
+            ["set", ["attn", [["p", "new_buffer"], ["a", "opts"], ["a", "scale"]]], 1]
+        )
+        with self.assertRaisesRegex(SnapshotError, "nothing here to set"):
+            self.preflight(reader(), out)
+
     def test_refuses_a_module_the_reader_does_not_have(self):
         _, out = export()
         out.manifest.ops.append(["set", ["missing", [["a", "x"]]], 1])
         with self.assertRaisesRegex(SnapshotError, "missing: no such module here"):
             self.preflight(reader(), out)
+
+
+MODULE_CACHE = {}
+
+
+class Tables(nn.Module):
+    """Built with an empty tuple and a parameter a module-level cache holds."""
+
+    def __init__(self):
+        super().__init__()
+        self.weight = nn.Parameter(torch.ones(2), requires_grad=False)
+        self.register_buffer("index", torch.arange(4, dtype=torch.int64))
+        self.tables = ()
+        MODULE_CACHE["weight"] = self.weight
+
+
+class TestReaderGuardKeepsValidLoads(CustomTestCase):
+    """What walk_model never stops at is not a module-level object to the guard."""
+
+    def round_trip(self, loading):
+        owner = Tables()
+        constructed = load_diff.record_construction(owner)
+        loading(owner)
+        out = export_of(owner, constructed)
+        with torch.device("meta"):
+            model = Tables()
+        install(model, out.manifest, out.storages)
+        return owner, model
+
+    def test_a_tuple_that_loading_fills(self):
+        def fill(owner):
+            owner.tables = (owner.weight.detach() * 2,)
+
+        owner, model = self.round_trip(fill)
+        torch.testing.assert_close(model.tables[0], owner.tables[0])
+
+    def test_an_attribute_on_a_parameter_a_module_level_cache_holds(self):
+        def flag(owner):
+            owner.weight.flag = True
+
+        _, model = self.round_trip(flag)
+        self.assertTrue(model.weight.flag)
+
+    def test_an_export_under_a_meta_default_device(self):
+        owner = Tables()
+        constructed = load_diff.record_construction(owner)
+        with torch.device("meta"):
+            out = export_of(owner, constructed)
+        self.assertEqual(len(out.manifest.tensors), 2)
 
 
 class Item:

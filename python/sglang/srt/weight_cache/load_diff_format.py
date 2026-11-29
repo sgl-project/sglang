@@ -288,6 +288,24 @@ class ModuleLevel:
         return id(value) in self.ids
 
 
+def is_module_level_object(value: Any, module_level: ModuleLevel, module_ids) -> bool:
+    """Whether walk_model stops at ``value`` as a module-level object: one bound
+    in a Python module's namespace (``module_level``) that is not immutable,
+    data, a tensor, a module of the model (``module_ids``) or opaque. Writing
+    into one changes process-global state."""
+    kind = type(value)
+    if issubclass(kind, _ATOMS + (tuple, frozenset)) or value not in module_level:
+        return False
+    if kind is set:
+        return True
+    return not (
+        is_data_leaf(value)
+        or issubclass(kind, torch.Tensor)
+        or (issubclass(kind, nn.Module) and id(value) in module_ids)
+        or issubclass(kind, _OPAQUE)
+    )
+
+
 def is_data_leaf(value: Any) -> bool:
     kind = type(value)
     if kind in _ATOMS or kind in (torch.dtype, torch.device, torch.Size):
@@ -1175,12 +1193,16 @@ class Place(msgspec.Struct, array_like=True, frozen=True, forbid_unknown_fields=
 
 class Local(msgspec.Struct, array_like=True, frozen=True, forbid_unknown_fields=True):
     """A process-local tensor: every attribute that holds it, and its dtype
-    and shape; a reader makes it, zeroed, on the model's device or the CPU."""
+    and shape; a reader makes it, zeroed, on the model's device or the CPU.
+    ``same_as`` is the earlier entry whose storage it shares (another tensor
+    object over the same scratch, such as ``x.detach()``): a reader makes it
+    as another tensor object over that entry's storage."""
 
     dtype: str
     shape: List[Count]
     where: Literal["model", "cpu"]
     places: List[list]
+    same_as: Optional[Count] = None
 
 
 class Structure(
@@ -1296,6 +1318,11 @@ def validate_manifest(m: Manifest) -> None:
             entry.dtype in _DTYPES and len(entry.shape) <= MAX_DEPTH and entry.places
         ):
             problems.append(f"local[{i}]")
+        if entry.same_as is not None:
+            first = m.local[entry.same_as] if entry.same_as < i else None
+            kind = (entry.dtype, entry.shape, entry.where)
+            if first is None or (first.dtype, first.shape, first.where) != kind:
+                problems.append(f"local[{i}]: same_as")
         for place in entry.places:
             path = repr(place)
             if path in paths or not (_valid_path(place) and place[1]):
