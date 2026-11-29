@@ -10,6 +10,7 @@ from sglang.srt.entrypoints.openai.protocol import (
     ErrorResponse,
     TokenizeRequest,
     TokenizeResponse,
+    TokenizeResponseWithOffsets,
 )
 from sglang.srt.entrypoints.openai.serving_base import OpenAIServingBase
 from sglang.srt.entrypoints.openai.serving_chat import OpenAIServingChat
@@ -51,6 +52,41 @@ class OpenAIServingTokenize(OpenAIServingBase):
             ):
                 max_model_len = self.tokenizer_manager.model_config.context_len
 
+            if request.return_offsets_mapping:
+                if request.prompt is None:
+                    return self.create_error_response(
+                        "return_offsets_mapping requires a text prompt."
+                    )
+                if not getattr(tokenizer, "is_fast", False):
+                    return self.create_error_response(
+                        "This tokenizer does not support character offsets."
+                    )
+                if request.prompt == []:
+                    return TokenizeResponseWithOffsets(
+                        tokens=[],
+                        count=[],
+                        max_model_len=max_model_len,
+                        offset_mapping=[],
+                    )
+                try:
+                    encoded = tokenizer(
+                        request.prompt,
+                        add_special_tokens=request.add_special_tokens,
+                        return_offsets_mapping=True,
+                    )
+                except NotImplementedError as exc:
+                    raise ValueError(
+                        "This tokenizer does not support character offsets."
+                    ) from exc
+                tokens = encoded["input_ids"]
+                return TokenizeResponseWithOffsets(
+                    tokens=tokens,
+                    count=len(tokens)
+                    if isinstance(request.prompt, str)
+                    else [len(ids) for ids in tokens],
+                    max_model_len=max_model_len,
+                    offset_mapping=encoded["offset_mapping"],
+                )
             if request.messages is not None:
                 token_ids = self._tokenize_chat_request(request)
                 tokens = token_ids

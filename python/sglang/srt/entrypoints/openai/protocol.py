@@ -1905,6 +1905,10 @@ class TokenizeRequest(BaseModel):
         default=True,
         description="whether to add model-specific special tokens (e.g. BOS/EOS) during encoding.",
     )
+    return_offsets_mapping: bool = Field(
+        default=False,
+        description="Return a source character span for each token in a text prompt.",
+    )
     add_generation_prompt: Optional[bool] = Field(
         default=None,
         description=(
@@ -1922,7 +1926,7 @@ class TokenizeRequest(BaseModel):
 
     def to_chat_completion_request(self) -> ChatCompletionRequest:
         data = self.model_dump(
-            exclude={"prompt", "add_special_tokens"},
+            exclude={"prompt", "add_special_tokens", "return_offsets_mapping"},
             exclude_none=True,
         )
         extra = getattr(self, "__pydantic_extra__", None)
@@ -1944,6 +1948,10 @@ class TokenizeResponse(BaseModel):
     tokens: Union[List[int], List[List[int]]]
     count: Union[int, List[int]]
     max_model_len: int
+
+
+class TokenizeResponseWithOffsets(TokenizeResponse):
+    offset_mapping: list[tuple[int, int]] | list[list[tuple[int, int]]]
 
 
 class DetokenizeRequest(BaseModel):

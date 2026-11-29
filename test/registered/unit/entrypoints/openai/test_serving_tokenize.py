@@ -92,6 +92,41 @@ class TestTokenizeFormattingOptions(CustomTestCase):
         )
         return OpenAIServingTokenize(tm, templates)
 
+    def test_prompt_character_offsets(self):
+        serving = self._serving()
+        cases = [
+            ("你好  café 🙂", False, [[0, 2], [4, 8], [9, 10]]),
+            ("hi hello", True, [[0, 0], [0, 2], [3, 8]]),
+            (["hi", "🙂  Paris", ""], False, [[[0, 2]], [[0, 1], [3, 8]], []]),
+            ([], True, []),
+        ]
+        for prompt, special, offsets in cases:
+            with self.subTest(prompt=prompt, special=special):
+                request = TokenizeRequest(
+                    prompt=prompt,
+                    add_special_tokens=special,
+                    return_offsets_mapping=True,
+                )
+                response = asyncio.run(
+                    serving._handle_non_streaming_request(request, request, None)
+                ).model_dump(mode="json")
+                self.assertEqual(response["offset_mapping"], offsets)
+                regular = TokenizeRequest(prompt=prompt, add_special_tokens=special)
+                usual = asyncio.run(
+                    serving._handle_non_streaming_request(regular, regular, None)
+                ).model_dump(mode="json")
+                self.assertEqual(
+                    {k: v for k, v in response.items() if k != "offset_mapping"},
+                    usual,
+                )
+
+    def test_character_offsets_require_source_text(self):
+        status, message = _tokenize(
+            self._serving(), messages=HISTORY, return_offsets_mapping=True
+        )
+        self.assertEqual(status, 400)
+        self.assertIn("prompt", message)
+
     def test_formatting_options(self):
         turn = "<user> hi </s> <assistant> call lookup Paris hello </s>"
         expected = {
