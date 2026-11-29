@@ -12,7 +12,6 @@ from sglang.srt.disaggregation.prefill import (
 )
 from sglang.srt.dllm.config import DllmConfig
 from sglang.srt.dllm.mixin.scheduler import SchedulerDllmMixin
-from sglang.srt.environ import envs
 from sglang.srt.managers.req_types import FINISH_LENGTH
 from sglang.srt.managers.schedule_batch import Req, ReqKvInfo
 from sglang.srt.managers.schedule_policy import (
@@ -49,7 +48,7 @@ from sglang.srt.mem_cache.radix_cache import RadixCache
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
-from sglang.srt.runtime_context import get_context
+from sglang.srt.runtime_context import get_context, get_schedule
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.server_args import ServerArgs, set_global_server_args_for_scheduler
 from sglang.srt.session.streaming_session import SessionSlot, StreamingSession
@@ -77,6 +76,10 @@ def setUpModule():
         patcher = patch(target, return_value=WindowRetirement(0, 0, 1))
         patcher.start()
         unittest.addModuleCleanup(patcher.stop)
+
+
+def _logprob_cap(tokens: int):
+    return get_schedule().override(input_logprob_max_chunk_tokens=tokens)
 
 
 class _RecordingDelayer:
@@ -1339,13 +1342,13 @@ class TestPrefillAdder(CustomTestCase):
         self.assertEqual(result3, AddReqResult.OTHER)
 
     def test_input_logprob_cap_cuts_only_requests_reading_input_logprobs(self):
-        """SGLANG_INPUT_LOGPROB_MAX_CHUNK_TOKENS bounds the input-logprob rows of one
+        """The input-logprob chunk cap bounds the input-logprob rows of one
         batch; a prefill without input logprobs keeps the batch's chunk budget."""
         self.mock_token_allocator.available_size.return_value = 100000
         adder = self.create_adder(
             self.create_running_batch(), rem_input_tokens=100000, rem_chunk_tokens=4096
         )
-        with envs.SGLANG_INPUT_LOGPROB_MAX_CHUNK_TOKENS.override(1024):
+        with _logprob_cap(1024):
             cap = InputLogprobChunkCap.for_batch(4096)
 
         def req(rid, n, logprob):
@@ -1369,7 +1372,7 @@ class TestPrefillAdder(CustomTestCase):
         self.assertIs(adder.new_chunked_req, reqs[2])
         self.assertEqual(results[3], AddReqResult.OTHER)
         self.assertEqual(adder.rem_chunk_tokens, 4096 - 3024)
-        with envs.SGLANG_INPUT_LOGPROB_MAX_CHUNK_TOKENS.override(1024):
+        with _logprob_cap(1024):
             self.assertIsNone(InputLogprobChunkCap.for_batch(1024).room)
 
     def test_input_logprob_cap_below_the_first_chunk_is_rejected_at_startup(self):
@@ -1382,7 +1385,7 @@ class TestPrefillAdder(CustomTestCase):
         self.mock_tree_cache.supports_mamba.return_value = False
 
         def admit(cap_tokens, align, prefix_len, session_turn):
-            with envs.SGLANG_INPUT_LOGPROB_MAX_CHUNK_TOKENS.override(cap_tokens):
+            with _logprob_cap(cap_tokens):
                 cap = InputLogprobChunkCap.for_batch(4096)
             adder = self.create_adder(
                 self.create_running_batch(),
@@ -1411,7 +1414,7 @@ class TestPrefillAdder(CustomTestCase):
             return [r.extend_len for r in adder.can_run_list]
 
         def accepted_at_startup(cap_tokens, align):
-            with envs.SGLANG_INPUT_LOGPROB_MAX_CHUNK_TOKENS.override(cap_tokens):
+            with _logprob_cap(cap_tokens):
                 try:
                     InputLogprobChunkCap.check_fits_alignment(
                         chunked_prefill_size=4096,
@@ -1486,7 +1489,7 @@ class TestPrefillAdder(CustomTestCase):
         self.mock_tree_cache.supports_mamba.return_value = False
 
         def run(align, second_len):
-            with envs.SGLANG_INPUT_LOGPROB_MAX_CHUNK_TOKENS.override(1000):
+            with _logprob_cap(1000):
                 cap = InputLogprobChunkCap.for_batch(4096)
             adder = self.create_adder(
                 self.create_running_batch(),

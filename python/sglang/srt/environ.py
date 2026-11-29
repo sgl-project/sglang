@@ -2497,9 +2497,6 @@ class Envs:
     # Triton two_dot variant, 1.16-1.38x faster across GLM/DS shapes).
     SGLANG_OPT_Q8KV8_QPREP_VARIANT = EnvStr("auto")
 
-    # Chunk tokens per prefill batch for requests returning input logprobs (0: no cap).
-    SGLANG_INPUT_LOGPROB_MAX_CHUNK_TOKENS = EnvInt(0)
-
     # ===================================================================
     # Muse Spark
     # ===================================================================

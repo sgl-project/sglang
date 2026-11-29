@@ -336,8 +336,9 @@ class TestMuseSparkLaunchDefaults(CustomTestCase):
                 )
 
     def test_hopper_path_switches_follow_the_kill_switch(self):
-        """Mixed verify, the DFLASH draft fast path and the small-M GEMV are resolved
-        only for Muse Spark on SM90 with its Hopper kernels on."""
+        """Mixed verify, the DFLASH draft fast path, the small-M GEMV and the
+        input-logprob chunk cap are resolved only for Muse Spark on SM90 with its
+        Hopper kernels on; every other server keeps no cap."""
         switches = (
             "speculative_dflash_mixed_verify",
             "speculative_dflash_draft_fast_path",
@@ -356,6 +357,9 @@ class TestMuseSparkLaunchDefaults(CustomTestCase):
                 cfg = self.resolve(**options)
                 self.assertEqual(
                     [getattr(cfg, name) for name in switches], [expected] * 3
+                )
+                self.assertEqual(
+                    cfg.input_logprob_max_chunk_tokens, 16384 if expected else 0
                 )
 
     def test_minimal_local_recipe_resolves_through_the_full_pipeline(self):

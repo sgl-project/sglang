@@ -29,12 +29,7 @@ MUSE_SPARK_ENV_DEFAULTS = (
 
 # Hopper (SM90) serving path, applied with SGLANG_MUSE_SPARK_HOPPER_KERNELS on;
 # see docs/docs/advanced_features/muse_spark_hopper.mdx.
-MUSE_SPARK_SM90_ENV_DEFAULTS = (
-    (envs.SGLANG_OPT_CUDA_GRAPH_FILL_FAST_PATH, True),
-    # Input-logprob chunks run the logits tail eagerly with fp32 full-vocab
-    # logits per row; the stock chunk length bounds that memory.
-    (envs.SGLANG_INPUT_LOGPROB_MAX_CHUNK_TOKENS, 16384),
-)
+MUSE_SPARK_SM90_ENV_DEFAULTS = ((envs.SGLANG_OPT_CUDA_GRAPH_FILL_FAST_PATH, True),)
 
 # The Hopper serving path's resolved switches; they have no CLI, so the kill switch
 # above is their only control.
@@ -42,6 +37,9 @@ MUSE_SPARK_SM90_RESOLVED = dict(
     speculative_dflash_mixed_verify=True,
     speculative_dflash_draft_fast_path=True,
     hopper_bf16_small_m_gemv=True,
+    # Input-logprob chunks run the logits tail eagerly with fp32 full-vocab
+    # logits per row; the stock chunk length bounds that memory.
+    input_logprob_max_chunk_tokens=16384,
 )
 
 

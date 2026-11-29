@@ -253,6 +253,7 @@ class TestModelOverridableWhitelist(CustomTestCase):
                     "speculative_dflash_mixed_verify",
                     "speculative_dflash_draft_fast_path",
                     "hopper_bf16_small_m_gemv",
+                    "input_logprob_max_chunk_tokens",
                     "aux_hidden_state_capture",
                     "watermark_context_window",
                     "watermark_default_enabled",

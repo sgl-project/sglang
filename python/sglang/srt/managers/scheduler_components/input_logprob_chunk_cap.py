@@ -1,12 +1,12 @@
-"""SGLANG_INPUT_LOGPROB_MAX_CHUNK_TOKENS: the input-logprob rows one prefill batch admits."""
+"""input_logprob_max_chunk_tokens: the input-logprob rows one prefill batch admits."""
 
 from __future__ import annotations
 
 import math
 from typing import TYPE_CHECKING, Callable, Optional, TypeVar
 
-from sglang.srt.environ import envs
 from sglang.srt.managers.schedule_policy import AddReqResult, PrefillAdder
+from sglang.srt.runtime_context import get_schedule
 
 if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import Req
@@ -38,7 +38,7 @@ class InputLogprobChunkCap:
 
     @classmethod
     def for_batch(cls, chunked_prefill_size: Optional[int]) -> InputLogprobChunkCap:
-        cap = envs.SGLANG_INPUT_LOGPROB_MAX_CHUNK_TOKENS.get()
+        cap = get_schedule().input_logprob_max_chunk_tokens
         capped = (
             cap > 0 and chunked_prefill_size is not None and chunked_prefill_size > cap
         )
@@ -81,10 +81,10 @@ class InputLogprobChunkCap:
         )
         parts = f"{replay} encoder replay tokens plus {step}" if replay else step
         raise ValueError(
-            f"SGLANG_INPUT_LOGPROB_MAX_CHUNK_TOKENS={cap} is below the smallest first "
+            f"The input-logprob chunk cap ({cap} tokens) is below the smallest first "
             f"chunk of {replay + align} tokens: {parts}. A request returning input "
-            f"logprobs longer than {cap} tokens could never be scheduled. Set it to "
-            f"at least {replay + align}, or to 0 to disable the cap."
+            f"logprobs longer than {cap} tokens could never be scheduled. Muse Spark "
+            f"sets the cap on SM90; SGLANG_MUSE_SPARK_HOPPER_KERNELS=0 removes it."
         )
 
     def add_chunked_req(self, adder: PrefillAdder, req: Req) -> Optional[Req]:

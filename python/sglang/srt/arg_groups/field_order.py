@@ -599,5 +599,6 @@ POSITIONAL_FIELD_ORDER = (
     "speculative_dflash_mixed_verify",
     "speculative_dflash_draft_fast_path",
     "hopper_bf16_small_m_gemv",
+    "input_logprob_max_chunk_tokens",
 )
 # fmt: on
