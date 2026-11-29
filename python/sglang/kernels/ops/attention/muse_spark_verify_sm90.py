@@ -1,5 +1,6 @@
 """SM90 DFlash verify attention (paged FP8 KV; fused QK-norm, RoPE, KV write, norm gate), NVRTC source
-verify_attention.cuh. The verify tile follows https://github.com/gauravjain14/muse-okc-submissions (Apache-2.0)."""
+verify_attention.cuh. The verify tile follows https://github.com/gauravjain14/muse-okc-submissions (Apache-2.0);
+see kernels/jit/csrc/muse_spark/THIRD_PARTY_NOTICES."""
 
 import functools
 import struct

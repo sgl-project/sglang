@@ -1,7 +1,7 @@
 """SM90 NVFP4 W4A16 EP experts + post-norm (gate: MuseSpark1xFp4Experts.use_fused_w4a16); NVRTC kernels
 moe_w4a16.cuh, and moe_w4a16_big.cuh for SP batches from BIG_MIN.
-Adapted from https://github.com/gauravjain14/muse-okc-submissions (muse_moe_w4a16; Apache-2.0), which credits
-vjeux/okc-2026 and alygg77/okc-muse-spark-kernels.
+Adapted from https://github.com/gauravjain14/muse-okc-submissions (muse_moe_w4a16; Apache-2.0) and modified;
+its NOTICE and the changes are in kernels/jit/csrc/muse_spark/THIRD_PARTY_NOTICES.
 """
 
 from __future__ import annotations

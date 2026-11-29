@@ -1,5 +1,6 @@
 // Fused NVFP4 W4A16 MoE of SP batches >= 2049 tokens (SM90). decode() and the weight layout are moe_w4a16.cuh's,
-// adapted from https://github.com/gauravjain14/muse-okc-submissions (muse_moe_w4a16; Apache-2.0).
+// adapted from https://github.com/gauravjain14/muse-okc-submissions (muse_moe_w4a16; Apache-2.0); this kernel is
+// new in SGLang. The upstream NOTICE and the changes made here are in THIRD_PARTY_NOTICES in this directory.
 #include "ptx.cuh"
 namespace pfm {
 // NG guests: other ranks' experts, pulled per batch
