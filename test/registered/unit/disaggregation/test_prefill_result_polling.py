@@ -1640,7 +1640,9 @@ class TestPPPrefillEarlySend(CustomTestCase):
                 transfer_infos={7: infos},
                 decode_kv_args_table={
                     f"s{i}": SimpleNamespace(
-                        dst_kv_layer_ids=layers, dst_kv_ptrs=[0] * 2 * len(layers)
+                        dst_kv_layer_ids=layers,
+                        dst_kv_ptrs=[0] * 2 * len(layers),
+                        num_draft_entries=None,
                     )
                     for i, layers in enumerate(peer_layers)
                 },
@@ -1664,15 +1666,19 @@ class TestPPPrefillEarlySend(CustomTestCase):
         # Positional pairing (no layer ids): decode PP is 1 or matches prefill's,
         # so only a peer with exactly every layer's K and V pointers pulls the last
         # stage; any other count keeps the aux here (fails closed).
-        def positional(num_dst_ptrs):
+        def positional(num_dst_ptrs, num_draft=None):
             peer = manager([])
             peer.decode_kv_args_table["s0"].dst_kv_ptrs = [0] * num_dst_ptrs
+            peer.decode_kv_args_table["s0"].num_draft_entries = num_draft
             return MooncakeKVManager.decode_pulls_last_pp_stage(peer, 7, range(6, 8))
 
         self.assertTrue(positional(2 * 8))
         self.assertFalse(positional(2 * 2))  # a PP-matched rank's layers
         self.assertFalse(positional(3 * 8))  # an extra pointer per layer
-        self.assertFalse(positional(2 * 8 + 2))  # draft entries appended
+        self.assertFalse(positional(2 * 8 + 2))  # draft entries of an unknown count
+        # Draft entries the peer reports are not target layers.
+        self.assertTrue(positional(2 * 8 + 2, num_draft=2))
+        self.assertFalse(positional(2 * 2 + 2, num_draft=2))
 
     def test_gate_needs_the_flag_and_a_verified_layout(self):
         self.enterContext(
