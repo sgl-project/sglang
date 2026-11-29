@@ -24,8 +24,10 @@ from sglang.srt.hardware_backend.npu.eplb_interval.replay import (
     routing_overlap,
 )
 from sglang.srt.hardware_backend.npu.eplb_interval.timing import (
+    INSUFFICIENT_GAIN,
     MIN_PHASE_TIMINGS,
     MIN_TIMINGS,
+    P95_REGRESSION,
     ForwardTimings,
     IntervalTrial,
     RejectedTrial,
@@ -472,10 +474,7 @@ class IntervalController:
         if not keep:
             # A sparse trial is inconclusive. A future replay can try it
             # again once comparable traffic has accumulated.
-            if details["outcome"] in (
-                "forward P95 regression",
-                "insufficient amortized gain",
-            ):
+            if details["outcome"] in (P95_REGRESSION, INSUFFICIENT_GAIN):
                 self.rejected_trial = RejectedTrial(
                     trial.previous,
                     self.interval,

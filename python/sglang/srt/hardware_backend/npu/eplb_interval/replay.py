@@ -265,16 +265,20 @@ class IntervalReplay:
         return changed, incoming
 
     def result(self, *, allow_trial=False):
-        evidence = {
-            str(i): [asdict(self.first_scores[i]), asdict(self.scores[i])]
-            for i in self.layouts
-        }
         spans = (self.first_scores, self.scores)
+        target, reason = self._choose_interval(spans, allow_trial=allow_trial)
+        evidence = {
+            str(interval): [asdict(span[interval]) for span in spans]
+            for interval in self.layouts
+        }
+        return target, reason, evidence
+
+    def _choose_interval(self, spans, *, allow_trial):
         if any(
             2 * s[self.current].active_samples < s[self.current].sampled_forwards
             for s in spans
         ):
-            return None, "insufficient active traffic", evidence
+            return None, "insufficient active traffic"
         # Compare two chronological spans. These are routing proxies; do not
         # convert differences into device milliseconds without calibration.
         longer = max(self.layouts)
@@ -284,11 +288,7 @@ class IntervalReplay:
             and s[shorter].worst_share <= s[self.current].worst_share
             for s in spans
         ):
-            return (
-                shorter,
-                "lower held-out rank load; extra check cost needs timing",
-                evidence,
-            )
+            return shorter, "lower held-out rank load; extra check cost needs timing"
         pairs = [(s[self.current], s[longer]) for s in spans]
         load_limit = 1 + _ROUTING_LOAD_MARGIN if allow_trial else 1
         if all(
@@ -311,9 +311,5 @@ class IntervalReplay:
                 )
             else:
                 reason = "fewer checks with no higher sampled peak or slot churn"
-            return longer, reason, evidence
-        return (
-            self.current,
-            "no consistent advantage over current interval",
-            evidence,
-        )
+            return longer, reason
+        return self.current, "no consistent advantage over current interval"

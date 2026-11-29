@@ -1973,7 +1973,7 @@ class ModelRunner:
             output = self._forward_raw(forward_batch, pp_proxy_tensors)
             if interval_timing is not None:
                 interval_controller.timings.finish(
-                    interval_controller.step, interval_timing, output.can_run_graph
+                    interval_timing, output.can_run_graph
                 )
             if self.enable_elastic_ep:
                 output = self._maybe_rebalance_after_rank_fault(
