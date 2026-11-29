@@ -1088,7 +1088,24 @@ class Scheduler(
             "moe_top_k",
             "moe_topk",
         )
-        if any(hasattr(config_to_check, attr) for attr in moe_topk_attrs):
+        uses_moe = any(hasattr(config_to_check, attr) for attr in moe_topk_attrs)
+        spec = get_spec()
+        if (
+            not uses_moe
+            and not self.spec_algorithm.is_none()
+            and spec.speculative_draft_model_path is not None
+        ):
+            # A dense target can run an MoE draft (e.g. STANDALONE), whose
+            # layers read the same MoE flags. Without a speculative algorithm
+            # the draft is never loaded, so its config is not read.
+            draft_config = ModelConfig.from_server_args(
+                self.server_args,
+                model_path=spec.speculative_draft_model_path,
+                model_revision=spec.speculative_draft_model_revision,
+                is_draft_model=True,
+            ).hf_text_config
+            uses_moe = any(hasattr(draft_config, attr) for attr in moe_topk_attrs)
+        if uses_moe:
             initialize_moe_config()
 
         # Initialize GEMM-related configuration for FP8 and FP4 backends.
@@ -2152,13 +2169,6 @@ class Scheduler(
             # The main process waits for this process's crash dump.
             result_dict["rust_server_pid"] = os.getpid()
         result_dict["hicache_object_layout"] = self._hicache_l3_layout()
-
-        if get_serving().grpc_port is not None:
-            result_dict["kv_event_sources"] = (
-                self.kv_events_publisher.local_kv_event_sources(
-                    self.page_size * get_parallel().dcp_size
-                )
-            )
         return result_dict
 
     def release_host_resources(self) -> None:
@@ -5220,6 +5230,9 @@ class Scheduler(
         # Read at call time: a PD role switch rebuilds the PD queues.
         if self.disagg_prefill_bootstrap_queue is not None:
             lists[ListKind.PD_BOOTSTRAP] = self.disagg_prefill_bootstrap_queue.queue
+            lists[ListKind.PD_ROOM_WAITERS] = (
+                self.disagg_prefill_bootstrap_queue.room_waiters
+            )
         lists[ListKind.PD_SENDING] = self.disagg_prefill_transfer_queue
         if self.dllm_config is not None:
             # It also holds the requests the current round runs.
