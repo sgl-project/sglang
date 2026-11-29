@@ -255,7 +255,7 @@ class TestGGUFLoRA(CustomTestCase):
         packed = parameter.detach().clone()
         parameter.data = torch.empty(1, dtype=torch.uint8)
         pipeline = _pipeline(base)
-        pipeline.convert_to_lora_layers(snapshot_base=False)
+        pipeline.convert_to_lora_layers()
         wrapper = pipeline.modules["transformer"].proj
         self.assertIs(wrapper.base_layer.qweight, parameter)
         self.assertIsNone(wrapper.cpu_weight)
