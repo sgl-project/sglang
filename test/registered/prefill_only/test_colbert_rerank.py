@@ -26,8 +26,6 @@ class TestColBERTRerank(CustomTestCase):
                 "c1e84128e85ef755c096a95bdb06b47793b13acf",
                 "--dtype",
                 "float32",
-                "--attention-backend",
-                "torch_native",
                 "--max-total-tokens",
                 "2048",
                 "--mem-fraction-static",
