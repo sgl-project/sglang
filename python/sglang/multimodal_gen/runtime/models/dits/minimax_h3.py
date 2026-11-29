@@ -162,6 +162,7 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import 
 _xpu_indexed_scale_shift_bf16_ = None
 _xpu_indexed_gate_bf16_ = None
 _xpu_fused_qknorm_rope = None
+_xpu_rmsnorm_indexed_scale_shift = None
 if current_platform.is_xpu():
     from sgl_kernel import fused_inplace_qknorm_rope as _sgl_fused_qknorm_rope
     from sgl_kernel import silu_and_mul as _xpu_silu_and_mul
@@ -177,6 +178,15 @@ if current_platform.is_xpu():
         from sgl_kernel import indexed_gate_bf16_ as _xpu_indexed_gate_bf16_
         from sgl_kernel import (
             indexed_scale_shift_bf16_ as _xpu_indexed_scale_shift_bf16_,
+        )
+    except ImportError:
+        pass
+
+    # RMSNorm + indexed AdaLN in one kernel, with the eager chain's bf16 roundings;
+    # ships with sgl-project/sgl-kernel-xpu#623, older wheels keep the chain.
+    try:
+        from sgl_kernel import (
+            rmsnorm_indexed_scale_shift as _xpu_rmsnorm_indexed_scale_shift,
         )
     except ImportError:
         pass
@@ -485,6 +495,42 @@ def _rotate_half(x: torch.Tensor) -> torch.Tensor:
     return torch.cat((-x2, x1), dim=-1)
 
 
+def _can_use_xpu_rmsnorm_indexed_scale_shift(
+    x: torch.Tensor,
+    norm: nn.RMSNorm | RMSNorm,
+    shift: torch.Tensor,
+    scale: torch.Tensor,
+    indices: torch.Tensor,
+    *,
+    dtype: torch.dtype,
+) -> bool:
+    # Mirrors the input checks of sgl_kernel.rmsnorm_indexed_scale_shift (it raises).
+    weight = norm.weight
+    return (
+        x.is_xpu
+        and x.dtype == dtype == _BF16_DTYPE
+        and x.dim() == 2
+        and x.is_contiguous()
+        and x.shape[1] > 0
+        and weight is not None
+        and weight.device == x.device
+        and weight.dtype == x.dtype
+        and weight.shape == (x.shape[1],)
+        and weight.is_contiguous()
+        and shift.device == scale.device == indices.device == x.device
+        and shift.dtype == scale.dtype == x.dtype
+        and shift.dim() == scale.dim() == 2
+        and shift.shape == scale.shape
+        and shift.shape[1] == x.shape[1]
+        and (x.shape[0] == 0 or shift.shape[0] > 0)
+        and shift.stride(1) == scale.stride(1) == 1
+        and indices.dim() == 1
+        and indices.numel() == x.shape[0]
+        and indices.dtype in (torch.int32, torch.int64)
+        and indices.stride(0) == 1
+    )
+
+
 def _modulate_rmsnorm_scale_shift(
     x: torch.Tensor,
     norm: nn.RMSNorm | RMSNorm,
@@ -499,7 +545,8 @@ def _modulate_rmsnorm_scale_shift(
 
     The reference chain rounds after the norm and after every modulation op.
     ``fused`` (quality lossless / high) runs one fp32 pass with one rounding,
-    which moves the denoising trajectory at rounding level.
+    which moves the denoising trajectory at rounding level. On XPU at
+    quality="exact", the sgl-kernel op runs instead; it matches the chain bit for bit.
     """
     if (
         fused
@@ -510,6 +557,18 @@ def _modulate_rmsnorm_scale_shift(
     ):
         eps = norm.eps if norm.eps is not None else torch.finfo(x.dtype).eps
         return rmsnorm_indexed_scale_shift(x, norm.weight, shift, scale, indices, eps)
+    # After the fused path: on CRI at H3's shape the single-rounding Triton kernel
+    # is ~2x faster (0.64 vs 1.38 ms), so the XPU kernel only replaces the chain.
+    if (
+        _xpu_rmsnorm_indexed_scale_shift is not None
+        and _can_use_xpu_rmsnorm_indexed_scale_shift(
+            x, norm, shift, scale, indices, dtype=dtype
+        )
+    ):
+        eps = norm.eps if norm.eps is not None else torch.finfo(x.dtype).eps
+        return _xpu_rmsnorm_indexed_scale_shift(
+            x, norm.weight, shift, scale, indices, eps
+        )
     return _modulate_scale_shift(norm(x), shift, scale, indices, dtype=dtype)
 
 
