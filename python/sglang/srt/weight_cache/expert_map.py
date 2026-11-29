@@ -95,7 +95,8 @@ def check_expert_map(owner: Optional[ExpertMap]) -> Optional[torch.Tensor]:
                 f"size) is {there} on the owner and {here} here"
             ],
         )
-    theirs = torch.tensor(owner.rows, dtype=torch.int64)
+    # On the CPU like this process's map, also inside preflight's meta context.
+    theirs = torch.tensor(owner.rows, dtype=torch.int64, device="cpu")
     if torch.equal(theirs, mine):
         return None
     why = _why_not_another_layout()

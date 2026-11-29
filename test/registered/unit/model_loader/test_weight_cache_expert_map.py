@@ -444,6 +444,17 @@ class TestThroughLoadDiff(_Case):
                 model = _install(_skeleton(), manifest, storages)
             self._runs_the_experts_asked_for(model.rows.data)
 
+    def test_preflight_checks_the_map_without_a_byte(self):
+        # Preflight runs under the meta device; the map is compared on the CPU.
+        manifest, _ = _snapshot(_A)
+        with _process(_A, dispatch="dynamic"):
+            load_diff.preflight(skeleton=_skeleton(), manifest=manifest)
+        with _process(_B, dispatch="dynamic"):
+            load_diff.preflight(skeleton=_skeleton(), manifest=manifest)
+            self.assertEqual(_process_map(), _B)  # taken only by an install
+        with _process(_B), self.assertRaisesRegex(SnapshotError, "cannot take"):
+            load_diff.preflight(skeleton=_skeleton(), manifest=manifest)
+
     def test_a_refusal_comes_before_anything_is_attached(self):
         manifest, storages = _snapshot(_A)
         # An engine without a dispatch algorithm cannot follow another layout.
