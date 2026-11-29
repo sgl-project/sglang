@@ -135,15 +135,15 @@ def test_inkling2_swa_tiles_fit_one_wave_or_fall_back(fake_arch, arch, sms, qlen
 @pytest.mark.parametrize(
     "arch,expected",
     [
-        ("sm90", (128, 6)),
+        ("sm90", (128, 3)),
         ("sm120", (128, 2)),
         ("sm121", (128, 2)),
         ("sm100", (128, 2)),
         ("cpu", (128, 2)),
     ],
 )
-def test_inkling2_global_decode_multi_wave_is_sm90_only(fake_arch, arch, expected):
-    """The SM90 multi-wave rule must not leak onto other architectures."""
+def test_inkling2_global_decode_wave_splits_are_sm90_only(fake_arch, arch, expected):
+    """The SM90 3-CTA/SM wave-aligned rule must not leak onto other architectures."""
     fake_arch(arch)
     assert (
         inkling2_decode_attention_sm90._choose_decode_launch(

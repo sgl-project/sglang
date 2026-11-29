@@ -18,12 +18,10 @@ from sglang.kernels.ops.kvcache.mxfp8_dequant_paged import (
 
 MAX_SPLITS = 64
 # SM90 global decode (BLOCK_N=128, ~74 KB smem) fits 3 resident CTAs/SM for both
-# BF16 and MXFP8. Aligning split-KV CTA counts to full wave multiples avoids tail
-# waves; capping splits at 128 keeps combine_gate_sink's static_range(SPLITS_P) <= 128.
+# BF16 and MXFP8. Targeting one wave avoids tail waves; capping splits at 128
+# keeps combine_gate_sink's static_range(SPLITS_P) <= 128.
 DECODE_RESIDENT_CTAS = 3
-DECODE_TARGET_WAVES = 2
 DECODE_MAX_SPLITS = 128
-DECODE_MIN_TILES_MULTI_WAVE = 16
 
 
 def _choose_decode_launch(batch, heads_k, qlen, span, sms, window_size_left):
@@ -48,21 +46,7 @@ def _choose_decode_launch(batch, heads_k, qlen, span, sms, window_size_left):
         return baseline
 
     wave_splits = (DECODE_RESIDENT_CTAS * sms) // bh
-    if wave_splits <= 0:
-        splits = 1
-    elif wave_splits > DECODE_MAX_SPLITS:
-        splits = min(total_tiles, DECODE_MAX_SPLITS)
-    else:
-        splits = min(total_tiles, wave_splits)
-        for waves in range(DECODE_TARGET_WAVES, 1, -1):
-            cand = waves * wave_splits
-            if (
-                cand <= DECODE_MAX_SPLITS
-                and total_tiles >= cand * DECODE_MIN_TILES_MULTI_WAVE
-            ):
-                splits = cand
-                break
-    return block_n, max(1, min(splits, total_tiles))
+    return block_n, max(1, min(total_tiles, wave_splits, DECODE_MAX_SPLITS))
 
 
 def _sm12x_swa_launch_config(

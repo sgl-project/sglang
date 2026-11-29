@@ -75,8 +75,8 @@ class TestChooseDecodeLaunch(CustomTestCase):
 
     def test_h200_expected_splits(self):
         sms = 132
-        self.assertEqual(_choose_decode_launch(16, 8, 1, 32768, sms, None), (128, 6))
-        self.assertEqual(_choose_decode_launch(4, 8, 1, 131072, sms, None), (128, 24))
+        self.assertEqual(_choose_decode_launch(16, 8, 1, 32768, sms, None), (128, 3))
+        self.assertEqual(_choose_decode_launch(4, 8, 1, 131072, sms, None), (128, 12))
         self.assertEqual(_choose_decode_launch(64, 8, 1, 16384, sms, None), (128, 1))
         self.assertEqual(_choose_decode_launch(1, 2, 1, 32768, sms, None), (128, 128))
         # Short context must not regress block_n from 128 to 32 or exceed baseline.
