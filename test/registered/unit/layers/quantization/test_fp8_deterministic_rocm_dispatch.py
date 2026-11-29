@@ -22,10 +22,9 @@ from sglang.srt.layers.quantization.fp8_utils import Fp8GemmRunnerBackend  # noq
 
 
 class TestDeterministicRocmBlockFp8Dispatch(CustomTestCase):
-    def _dispatch(self, backend: str, deterministic: bool):
-        exec_cfg = SimpleNamespace(
-            deterministic=SimpleNamespace(enable_deterministic_inference=deterministic)
-        )
+    def _dispatch(
+        self, backend: str, deterministic: bool, weight_block_size=(128, 128)
+    ):
         platform = SimpleNamespace(
             is_blackwell=False, is_sm90=False, is_sm100=False, is_sm120=False
         )
@@ -46,7 +45,11 @@ class TestDeterministicRocmBlockFp8Dispatch(CustomTestCase):
                 mock.patch.object(fp8_utils, "get_platform", return_value=platform)
             )
             stack.enter_context(
-                mock.patch.object(fp8_utils, "get_exec", return_value=exec_cfg)
+                mock.patch.object(
+                    fp8_utils,
+                    "_deterministic_inference_enabled",
+                    return_value=deterministic,
+                )
             )
             stack.enter_context(
                 mock.patch.object(
@@ -56,7 +59,9 @@ class TestDeterministicRocmBlockFp8Dispatch(CustomTestCase):
                 )
             )
             linear = fp8_utils.dispatch_w8a8_block_fp8_linear(
-                weight_block_size=[128, 128]
+                weight_block_size=None
+                if weight_block_size is None
+                else list(weight_block_size)
             )
         return linear, aiter_linear
 
@@ -71,6 +76,19 @@ class TestDeterministicRocmBlockFp8Dispatch(CustomTestCase):
     def test_explicit_aiter_is_refused_in_deterministic_mode(self):
         with self.assertRaisesRegex(ValueError, "fp8-gemm-backend aiter"):
             self._dispatch("aiter", deterministic=True)
+
+    def test_explicit_aiter_is_kept_for_per_tensor_layers(self):
+        # Per-tensor FP8 layers ask for a block GEMM at construction but never run it.
+        linear, aiter_linear = self._dispatch(
+            "aiter", deterministic=True, weight_block_size=None
+        )
+        self.assertIs(linear, aiter_linear)
+
+    def test_no_published_exec_config_reads_as_normal_mode(self):
+        # Standalone layers (diffusion) are built without a published exec config.
+        unpublished = SimpleNamespace(is_config_namespace_published=lambda name: False)
+        with mock.patch.object(fp8_utils, "get_context", return_value=unpublished):
+            self.assertFalse(fp8_utils._deterministic_inference_enabled())
 
     def test_explicit_aiter_is_kept_in_normal_mode(self):
         linear, aiter_linear = self._dispatch("aiter", deterministic=False)
