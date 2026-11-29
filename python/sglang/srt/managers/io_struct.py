@@ -53,6 +53,7 @@ import zmq.asyncio
 from pydantic import PlainValidator
 
 from sglang.srt.activation_monitors.output import MonitorOutputChunk
+from sglang.srt.activation_monitors.request_id import new_generation_id
 from sglang.srt.beam_search.types import BeamSearchSequence
 from sglang.srt.environ import envs
 from sglang.srt.lora.lora_registry import LoRARef
@@ -441,9 +442,9 @@ class GenerateReqInput:
     def regenerate_rid(self):
         """Generate a new request ID and return it."""
         if isinstance(self.rid, list):
-            self.rid = [uuid.uuid4().hex for _ in range(len(self.rid))]
+            self.rid = [new_generation_id() for _ in range(len(self.rid))]
         else:
-            self.rid = uuid.uuid4().hex
+            self.rid = new_generation_id()
         return self.rid
 
     def _validate_rid_uniqueness(self):
@@ -647,7 +648,7 @@ class GenerateReqInput:
         else:
             self.sampling_params = self.sampling_params.copy()
         if self.rid is None:
-            self.rid = uuid.uuid4().hex
+            self.rid = new_generation_id()
         elif not isinstance(self.rid, str):
             raise ValueError("rid should be a string for a single request.")
         if self.return_logprob is None:
@@ -897,7 +898,7 @@ class GenerateReqInput:
     def _normalize_rid(self, num):
         """Normalize request IDs for batch processing."""
         if self.rid is None:
-            self.rid = [uuid.uuid4().hex for _ in range(num)]
+            self.rid = [new_generation_id() for _ in range(num)]
         elif isinstance(self.rid, str):
             # Unpadded on purpose: clients and the Rust server rebuild `<rid>_<i>`.
             new_rids = [f"{self.rid}_{i}" for i in range(num)]

@@ -194,7 +194,9 @@ remain unsupported with L3 storage; `page_unified` host layout is unsupported.
 
 ## Sidecar score service
 
-Start the consumer before the engine, using the same probe names and checkpoints:
+For a single scorer, start the consumer before the engine, using the same probe
+names and checkpoints. This example uses a caller-supplied ID and reads directly
+from that scorer.
 
 ```bash
 CUDA_VISIBLE_DEVICES=0 \
@@ -261,6 +263,48 @@ History and results live in the scorer process. KV computation IDs select the
 matching history; missing or evicted history makes scores unavailable.
 `scorer_instance_id`, also returned by `/health`, changes on restart: undelivered
 scores from the old instance are lost.
+
+#### Score lookups across serving replicas
+
+When independent launchers each run `--sidecar sglang_activation_monitor_sidecar`,
+omit `rid` from the generation request. Use the returned `meta_info.id` from
+`/generate` to read scores through any replica. For a standard single-choice
+OpenAI chat or completion response that preserves the generation ID, use its
+top-level `id`. Caller-supplied IDs such as `probe-example-1`
+and IDs from an engine with a separately started scorer resolve locally. Each
+scorer must be able to reach its peers on their private HTTP ports. Replicas
+that share a single scorer already read the same scores.
+
+To enable forwarding, mount your deployment's scorer list read-only at
+`/etc/sglang/monitor-replicas` before starting the launchers, or pass
+`--replica-file PATH` in the sidecar arguments. List one scorer IP and HTTP
+port per line, as in this three-replica example.
+
+```text
+10.0.0.7:8001
+10.0.0.8:8001
+[fd00::9]:8001
+```
+
+Have the deployment update this file atomically as replicas join or leave.
+The launcher derives the owner ID from the advertised IP and port. With a wildcard
+listener the launcher detects the IP or uses `SGLANG_HOST_IP`. If the address
+other replicas use differs from the listener (for example, a remapped port),
+pass `--advertise-address 10.0.0.7:9001` in that launcher's sidecar arguments
+and list that address in the file. The scorer warns at startup if it cannot
+find its advertised address in the file. With forwarding enabled it listens
+on all interfaces by default, so restrict the scorer port to the deployment's
+private network.
+
+When A generates a response, its request ID includes A's owner ID. A serves
+its own score GETs locally. When B receives the GET, it looks up that owner in
+its current scorer list and forwards one GET to the listed address. This also
+works for paginated reads and live streams resumed with a cursor.
+
+An unlisted owner gets the usual local lookup, which returns 404 for an
+unknown request. If B cannot read the membership file or connect to a listed
+owner, it returns 503. Scores remain available while the owner retains them.
+Without a configured replica file, score reads use the local scorer.
 
 #### Input-token scores
 

@@ -18,7 +18,6 @@ from fastapi.responses import (
     JSONResponse,
     PlainTextResponse,
     Response,
-    StreamingResponse,
 )
 
 from . import (
@@ -30,6 +29,7 @@ from . import (
 from .contract import Gap, RequestStart, Rows, decoder
 from .delivery import Scores, Snapshot
 from .pending import PendingRows
+from .score_http import ScoreStream, mount_score_routes
 from .scorers import ScoreResult
 from .store import PrefixStore, namespace
 
@@ -1145,21 +1145,11 @@ def create_app(
     tick_seconds=0.01,
     max_score_streams=256,
     max_snapshot_operations=64,
+    score_route=None,
 ):
     if max_score_streams <= 0 or max_snapshot_operations <= 0:
         raise ValueError("HTTP concurrency limits must be positive")
     leases = set()
-
-    class ScoreStream(StreamingResponse):
-        def __init__(self, events, release):
-            super().__init__(events, media_type="text/event-stream")
-            self.release = release
-
-        async def __call__(self, scope, receive, send):
-            try:
-                await super().__call__(scope, receive, send)
-            finally:
-                await self.release()
 
     @asynccontextmanager
     async def lifespan(app):
@@ -1263,7 +1253,6 @@ def create_app(
                 await asyncio.shield(work)
                 raise
 
-    @app.get("/v1/monitor_scores/{rid}")
     async def scores(
         rid: str, since: str | None = None, limit: int = 4096, scope: str = "output"
     ):
@@ -1271,7 +1260,6 @@ def create_app(
             value = await capture(rid, since=since, limit=limit, scope=scope)
             return Response(await encode(value), media_type="application/json")
 
-    @app.get("/v1/monitor_scores/{rid}/stream")
     async def score_stream(
         rid: str, since: str = "0", limit: int = 4096, scope: str = "output"
     ):
@@ -1338,20 +1326,14 @@ def create_app(
 
         return ScoreStream(events(), release)
 
-    @app.get("/v1/monitor_scores")
-    async def lookup(
-        rid: str,
-        stream: bool = False,
-        since: str | None = None,
-        limit: int = 4096,
-        scope: str = "output",
-    ):
-        # Query lookup also accepts IDs containing slashes or an empty string.
-        return (
-            await score_stream(rid, since or "0", limit, scope)
-            if stream
-            else await scores(rid, since, limit, scope)
-        )
+    mount_score_routes(
+        app,
+        scores,
+        score_stream,
+        score_route,
+        max_score_streams,
+        max_snapshot_operations,
+    )
 
     @app.get("/health")
     async def health():
