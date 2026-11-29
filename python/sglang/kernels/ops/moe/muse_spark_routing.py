@@ -101,7 +101,7 @@ def fused_muse_spark_routing_kernel_topk8(
     HAS_PACKED: tl.constexpr,
 ) -> None:
     """Optimized kernel for topk=8 (fully unrolled, fused sum accumulation)."""
-    token_id = tl.program_id(0)
+    token_id = tl.program_id(0).to(tl.int64)
     if token_id >= num_tokens:
         return
 
@@ -131,8 +131,8 @@ def fused_muse_spark_routing_kernel_topk8(
 
     gating_ptr = gating_output_ptr + token_id * stride_gm
     gating_scores = tl.load(
-        gating_ptr + expert_offs * stride_gn, mask=expert_mask, other=-float("inf")
-    )
+        gating_ptr + expert_offs * stride_gn, mask=expert_mask, other=0.0
+    ).to(tl.float32)
 
     if HAS_MULTIPLIER:
         gating_scores = gating_scores * router_output_multiplier
@@ -180,7 +180,8 @@ def fused_muse_spark_routing_kernel_topk8(
     if HAS_EPS:
         score_sum = score_sum + division_eps
 
-    inv_sum_scaled = route_scale / score_sum
+    safe_sum = tl.where(score_sum > 0.0, score_sum, 1.0)
+    inv_sum_scaled = tl.where(score_sum > 0.0, route_scale / safe_sum, 0.0)
 
     # Apply local expert mapping if provided (EP global→local ID remapping)
     if HAS_LOCAL_EXPERT_MAPPING:
@@ -246,7 +247,8 @@ def fused_muse_spark_routing_kernel_topk8(
 @triton.jit
 def _pack_id_weight(expert_id, weight):
     w_i16 = weight.to(tl.bfloat16).to(tl.int16, bitcast=True)
-    return (expert_id.to(tl.int32) << 16) | (w_i16.to(tl.int32) & 0xFFFF)
+    w_bits = tl.where(expert_id < 0, 0, w_i16.to(tl.int32) & 0xFFFF)
+    return (expert_id.to(tl.int32) << 16) | w_bits
 
 
 # =============================================================================
@@ -282,6 +284,7 @@ def fused_muse_spark_routing_kernel(
     division_eps,
     # Compile-time constants
     TOPK: tl.constexpr,
+    TOPK_PADDED: tl.constexpr,
     NUM_EXPERTS_PADDED: tl.constexpr,
     HAS_MULTIPLIER: tl.constexpr,
     HAS_EPS: tl.constexpr,
@@ -303,7 +306,7 @@ def fused_muse_spark_routing_kernel(
     8. Store results
     """
     # One program per token
-    token_id = tl.program_id(0)
+    token_id = tl.program_id(0).to(tl.int64)
 
     if token_id >= num_tokens:
         return
@@ -313,10 +316,11 @@ def fused_muse_spark_routing_kernel(
     if HAS_NUM_VALID:
         n_valid = tl.load(num_valid_tokens_ptr)
         if token_id >= n_valid:
-            pad_k = tl.arange(0, TOPK)
+            pad_k = tl.arange(0, TOPK_PADDED)
             tl.store(
                 topk_ids_ptr + token_id * stride_im + pad_k * stride_ik,
-                tl.full((TOPK,), -1, tl.int32),
+                tl.full((TOPK_PADDED,), -1, tl.int32),
+                mask=pad_k < TOPK,
             )
             return
 
@@ -330,8 +334,8 @@ def fused_muse_spark_routing_kernel(
     # Load gating output for this token [num_experts]
     gating_ptr = gating_output_ptr + token_id * stride_gm
     gating_scores = tl.load(
-        gating_ptr + expert_offs * stride_gn, mask=expert_mask, other=-float("inf")
-    )
+        gating_ptr + expert_offs * stride_gn, mask=expert_mask, other=0.0
+    ).to(tl.float32)
 
     # Step 1: Apply optional multiplier
     if HAS_MULTIPLIER:
@@ -392,10 +396,13 @@ def fused_muse_spark_routing_kernel(
     if HAS_EPS:
         score_sum = score_sum + division_eps
 
+    safe_sum = tl.where(score_sum > 0.0, score_sum, 1.0)
     # Normalize and store - only one pass needed now
     for k in range(TOPK):
         score_k = tl.load(out_weights_ptr + k * stride_wk)
-        normalized_weight = (score_k / score_sum) * route_scale
+        normalized_weight = tl.where(
+            score_sum > 0.0, (score_k / safe_sum) * route_scale, 0.0
+        )
         tl.store(out_weights_ptr + k * stride_wk, normalized_weight)
 
 
@@ -505,6 +512,7 @@ def fused_muse_spark_routing_op(
             route_scale,
             eps_val,
             TOPK=topk,
+            TOPK_PADDED=triton.next_power_of_2(topk),
             NUM_EXPERTS_PADDED=num_experts_padded,
             HAS_MULTIPLIER=has_multiplier,
             HAS_EPS=has_eps,
@@ -772,10 +780,11 @@ class FusedMuseSparkRouting(BaseFusedOp):
     ):
         """PyTorch reference implementation."""
         assert renormalize, "MuseSpark routing requires renormalize=True"
+        scores = gating_output.float()
         if self.router_output_multiplier is not None:
-            gating_output = gating_output * self.router_output_multiplier
+            scores = scores * self.router_output_multiplier
 
-        scores = torch.sigmoid(gating_output.float())
+        scores = torch.sigmoid(scores)
 
         scores_for_topk = scores + self.expert_bias.to(scores.device)
         _, topk_indices = fast_topk(scores_for_topk, topk, dim=-1)
@@ -803,14 +812,17 @@ class FusedMuseSparkRouting(BaseFusedOp):
             score_sum = row_sum(topk_scores, dim=-1, keepdim=True)
         else:
             score_sum = topk_scores.sum(dim=-1, keepdim=True)
-        if self.router_score_division_eps is not None:
-            topk_scores = (
-                topk_scores
-                / (score_sum + self.router_score_division_eps)
-                * self.route_scale
-            )
-        else:
-            topk_scores = topk_scores / score_sum * self.route_scale
+        denom = (
+            score_sum + self.router_score_division_eps
+            if self.router_score_division_eps is not None
+            else score_sum
+        )
+        safe_denom = torch.where(denom > 0.0, denom, torch.ones_like(denom))
+        topk_scores = torch.where(
+            denom > 0.0,
+            topk_scores / safe_denom * self.route_scale,
+            torch.zeros_like(topk_scores),
+        )
 
         if self.local_expert_mapping is not None:
             topk_indices = self.local_expert_mapping[topk_indices.long()]
@@ -847,6 +859,7 @@ class FusedMuseSparkRouting(BaseFusedOp):
         with renormalize=False and ``_finalize`` does the scaling.
         """
         assert renormalize, "MuseSpark routing requires renormalize=True"
+        gating_output = gating_output.float()
         if self.router_output_multiplier is not None:
             gating_output = gating_output * self.router_output_multiplier
 
