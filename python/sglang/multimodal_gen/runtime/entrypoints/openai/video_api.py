@@ -252,6 +252,7 @@ def _build_video_sampling_params(request_id: str, request: VideoGenerationsReque
         "task_type": request.task_type,
         "request_data_type": DataType.VIDEO,
         "num_outputs_per_prompt": max(1, min(int(num_outputs), 10)),
+        "allow_dynamic_batching": request.allow_dynamic_batching,
         "size": request.size,
         "width": request.width,
         "height": request.height,
@@ -451,6 +452,7 @@ async def create_video(
     task_type: Optional[str] = Form(None),
     n: Optional[int] = Form(1),
     num_outputs_per_prompt: Optional[int] = Form(None),
+    allow_dynamic_batching: Optional[bool] = Form(None),
     seconds: Optional[int] = Form(None),
     size: Optional[str] = Form(None),
     fps: Optional[int] = Form(None),
@@ -517,7 +519,6 @@ async def create_video(
                         video_reference,
                         request_id,
                         uploads_dir,
-                        prefer_remote_source=server_args.input_save_path is None,
                     )
                 elif video_path or video_url:
                     video_input_path = video_path or video_url
@@ -528,7 +529,6 @@ async def create_video(
                         input_reference,
                         request_id,
                         uploads_dir,
-                        prefer_remote_source=server_args.input_save_path is None,
                     )
                     image_sources = merge_image_input_list(reference_url)
                 elif reference_url and _is_probably_video_source(reference_url):
@@ -542,7 +542,6 @@ async def create_video(
                             image_sources,
                             request_id,
                             uploads_dir,
-                            prefer_remote_source=server_args.input_save_path is None,
                         )
                     except Exception as e:
                         raise HTTPException(
@@ -588,6 +587,9 @@ async def create_video(
                     model=form_value("model", model),
                     task_type=form_text_value("task_type", task_type),
                     n=form_value("n", n),
+                    allow_dynamic_batching=form_value(
+                        "allow_dynamic_batching", allow_dynamic_batching
+                    ),
                     num_outputs_per_prompt=form_value(
                         "num_outputs_per_prompt", num_outputs_per_prompt
                     ),
@@ -677,8 +679,6 @@ async def create_video(
                                 payload.get("reference_url"),
                                 request_id,
                                 uploads_dir,
-                                prefer_remote_source=server_args.input_save_path
-                                is None,
                             )
                         except Exception as e:
                             raise HTTPException(
