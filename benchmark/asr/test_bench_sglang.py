@@ -4,11 +4,35 @@ from unittest.mock import patch
 
 import httpx
 import numpy as np
-from bench_sglang import process_dataset, run_asr_transcription_stream_sync
+from bench_sglang import (
+    normalize_for_cer,
+    process_dataset,
+    run_asr_transcription_stream_sync,
+)
 from openai import OpenAI
 from tokenizers import Tokenizer
 from tokenizers.models import WordLevel
 from transformers import PreTrainedTokenizerFast
+
+
+class TestCharacterErrorRate(unittest.TestCase):
+    def test_transcript_normalization(self):
+        self.assertEqual(normalize_for_cer(" 言語、Ａ１２（３） ｶﾞ。"), "言語a123ガ")
+        self.assertNotEqual(normalize_for_cer("十二"), normalize_for_cer("12"))
+
+    def test_qwen_chat_prefix_is_only_removed_from_predictions(self):
+        output = "language Chinese<asr_text>你好，世界！"
+        self.assertEqual(normalize_for_cer(output, chat_output=True), "你好世界")
+        self.assertNotEqual(normalize_for_cer(output), "你好世界")
+        self.assertEqual(
+            normalize_for_cer("  Language None\n<asr_text>", chat_output=True), ""
+        )
+        self.assertEqual(
+            normalize_for_cer("<asr_text>こんにちは", chat_output=True), "こんにちは"
+        )
+        self.assertEqual(
+            normalize_for_cer("Language lessons", chat_output=True), "languagelessons"
+        )
 
 
 class TestAudioThroughput(unittest.TestCase):

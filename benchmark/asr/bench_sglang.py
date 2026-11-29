@@ -4,6 +4,7 @@ import base64
 import io
 import json
 import time
+import unicodedata
 from statistics import mean, median
 
 import httpx
@@ -12,8 +13,24 @@ import numpy as np
 import soundfile
 from datasets import load_dataset
 from evaluate import load
+from jiwer import cer
 from openai import AsyncOpenAI, OpenAI
 from transformers import AutoTokenizer
+
+
+def normalize_for_cer(text, *, chat_output=False):
+    # Qwen3-ASR chat completions include a language label before the transcript.
+    if chat_output:
+        metadata, tag, transcript = text.partition("<asr_text>")
+        metadata = metadata.strip().lower()
+        if tag and (not metadata or metadata.startswith("language ")):
+            text = transcript
+    text = unicodedata.normalize("NFKC", text).lower()
+    return "".join(
+        char
+        for char in text
+        if not char.isspace() and not unicodedata.category(char).startswith("P")
+    )
 
 
 def to_bytes(y, sr):
@@ -167,6 +184,7 @@ async def bound_asr(
     stream=False,
     base_url=None,
     show_stream=False,
+    error_rate="wer",
 ):
     async with sem:
         try:
@@ -186,9 +204,10 @@ async def bound_asr(
             # Calculate tokens for throughput metrics
             num_output_tokens = len(tokenizer(text, add_special_tokens=False).input_ids)
 
-            # Normalize for WER evaluation
-            # Whisper tokenizer has a normalize method
-            if hasattr(tokenizer, "normalize"):
+            if error_rate == "cer":
+                out = normalize_for_cer(text, chat_output=api_type == "chat")
+                ref = normalize_for_cer(reference)
+            elif hasattr(tokenizer, "normalize"):
                 out = tokenizer.normalize(text)
                 ref = tokenizer.normalize(reference)
             else:
@@ -212,6 +231,7 @@ async def process_dataset(
     stream=False,
     base_url=None,
     show_predictions=False,
+    error_rate="wer",
 ):
     sem = asyncio.Semaphore(concurrent_request)
     tokenizer = AutoTokenizer.from_pretrained(model_name)
@@ -234,6 +254,7 @@ async def process_dataset(
         stream=stream,
         base_url=base_url,
         show_stream=False,  # Don't show stream during warmup
+        error_rate=error_rate,
     )
 
     tasks = []
@@ -253,6 +274,7 @@ async def process_dataset(
                 stream=stream,
                 base_url=base_url,
                 show_stream=show_predictions and stream,
+                error_rate=error_rate,
             )
         )
 
@@ -298,6 +320,7 @@ def run_evaluation(args):
             stream=args.stream,
             base_url=args.base_url,
             show_predictions=args.show_predictions,
+            error_rate=args.error_rate,
         )
     )
 
@@ -313,13 +336,17 @@ def run_evaluation(args):
     audio_duration_s = sum(res[4] for res in results)
     rtfx = audio_duration_s / total_test_time
 
-    wer_metric = load("wer")
-    wer_score = 100 * wer_metric.compute(references=references, predictions=predictions)
+    if args.error_rate == "cer":
+        score = 100 * cer(references, predictions)
+    else:
+        score = 100 * load("wer").compute(
+            references=references, predictions=predictions
+        )
 
     print("-" * 30)
     print(f"Results for {args.model}:")
     print(f"Total Requests: {len(results)}")
-    print(f"WER: {wer_score:.4f}")
+    print(f"{args.error_rate.upper()}: {score:.4f}")
     print(f"Average Latency: {mean(latencies):.4f}s")
     print(f"Median Latency: {median(latencies):.4f}s")
     print(f"95th Latency: {np.percentile(latencies, 95):.4f}s")
@@ -337,7 +364,7 @@ def run_evaluation(args):
                 {
                     "model": args.model,
                     "dataset": args.dataset,
-                    "wer": wer_score,
+                    args.error_rate: score,
                     "avg_latency": mean(latencies),
                     "throughput": len(results) / total_test_time,
                     "token_throughput": total_tokens / total_test_time,
@@ -375,6 +402,12 @@ if __name__ == "__main__":
         help="HF dataset repo",
     )
     parser.add_argument("--split", default="validation", help="Dataset split")
+    parser.add_argument(
+        "--error-rate",
+        choices=["wer", "cer"],
+        default="wer",
+        help="Report word or character error rate as a percentage.",
+    )
     parser.add_argument(
         "--concurrency", type=int, default=4, help="Number of concurrent requests"
     )

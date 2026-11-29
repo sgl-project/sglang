@@ -1,6 +1,6 @@
 # ASR Benchmark
 
-This benchmark evaluates the performance and accuracy (Word Error Rate - WER) of Automatic Speech Recognition (ASR) models served via SGLang.
+This benchmark evaluates the throughput and transcription accuracy of Automatic Speech Recognition (ASR) models served via SGLang.
 
 ## Supported Models
 
@@ -15,7 +15,7 @@ Install the required dependencies:
 
 ```bash
 apt install ffmpeg
-pip install librosa soundfile datasets evaluate jiwer transformers openai torchcodec torch
+pip install librosa soundfile datasets evaluate 'jiwer>=4' transformers openai torchcodec torch
 ```
 
 ## Running the Benchmark
@@ -79,6 +79,7 @@ python bench_sglang.py \
 | `--model` | Model name on the server | `openai/whisper-large-v3` |
 | `--dataset` | HuggingFace dataset for evaluation | `D4nt3/esb-datasets-earnings22-validation-tiny-filtered` |
 | `--split` | Dataset split to use | `validation` |
+| `--error-rate` | Report word error rate (`wer`) or character error rate (`cer`) | `wer` |
 | `--concurrency` | Number of concurrent requests | `4` |
 | `--n-examples` | Number of examples to process (`-1` for all) | `-1` |
 | `--output` | Path to save results as JSON | `None` |
@@ -95,7 +96,7 @@ The benchmark outputs:
 | Metric | Description |
 |--------|-------------|
 | **Total Requests** | Number of successful ASR requests processed |
-| **WER** | Word Error Rate (lower is better), computed using the `evaluate` library |
+| **WER / CER** | Selected error rate as a percentage, summed over all successful transcriptions (lower is better) |
 | **Average Latency** | Mean time per request (seconds) |
 | **Median Latency** | 50th percentile latency (seconds) |
 | **95th Latency** | 95th percentile latency (seconds) |
@@ -107,6 +108,18 @@ All throughput metrics use the measured request batch. Tokenizer loading, datase
 preparation and warmup finish before timing starts. Failed requests contribute to
 elapsed time. The JSON output includes `successful_requests`, `audio_duration_s`,
 `benchmark_duration_s` and `rtfx` so the audio throughput can be recomputed.
+
+For languages usually written without spaces between words, such as Chinese
+and Japanese, pass `--error-rate cer`. Both APIs score the transcript. The
+benchmark removes the Qwen3-ASR language prefix from chat output before
+computing CER. It applies Unicode NFKC and lowercase to both sides, removes
+whitespace and punctuation, and counts Unicode code point edits separately for
+each recording. The percentage uses the total number of reference characters.
+If all normalized references are empty, jiwer counts each inserted character
+as 100% error and returns 0% for empty predictions.
+Digit spellings and Chinese script variants are compared as written. For
+example, `１２` and `12` match, while `十二` and `12` differ. The selected
+score is saved as `cer` or `wer` in the JSON output.
 
 ## Example Output
 
