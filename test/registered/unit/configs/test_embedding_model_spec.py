@@ -113,6 +113,7 @@ class TestEmbeddingModelSpec(unittest.TestCase):
         self.assertEqual(by_architecture["BertModel"]["family"], "bert")
         self.assertEqual(by_architecture["BertModel"]["attention"], "bidirectional")
         self.assertTrue(by_architecture["CLIPModel"]["supports_multimodal"])
+        self.assertTrue(by_architecture["CLIPModel"]["safe_disable_radix_cache"])
         self.assertEqual(
             by_architecture["Gemma3TextModel (use_bidirectional_attention=true)"][
                 "bcg_eligibility"

@@ -1157,6 +1157,42 @@ class DefaultModelLoader(BaseModelLoader):
                     quant_method.restore_weights_before_loading(module)
 
 
+class CLIPModelLoader(DefaultModelLoader):
+    """Select Transformers weights from CLIP repositories that also ship OpenCLIP."""
+
+    def _prepare_weights(
+        self,
+        model_name_or_path: str,
+        revision: Optional[str],
+        fall_back_to_pt: bool,
+        allow_patterns_overrides: Optional[list[str]] = None,
+        safetensors_index_file: Optional[str] = SAFE_WEIGHTS_INDEX_NAME,
+    ) -> Tuple[str, List[str], bool]:
+        if allow_patterns_overrides is None:
+            fmt = self.load_config.load_format
+            if fmt == LoadFormat.AUTO:
+                allow_patterns_overrides = ["model*.safetensors", "*.bin"]
+            elif fmt == LoadFormat.PT:
+                allow_patterns_overrides = ["*.pt", "*.bin"]
+            elif fmt in (
+                LoadFormat.SAFETENSORS,
+                LoadFormat.FASTSAFETENSORS,
+                LoadFormat.INSTANTTENSOR,
+            ):
+                allow_patterns_overrides = ["model*.safetensors"]
+        folder, files, safe = super()._prepare_weights(
+            model_name_or_path,
+            revision,
+            fall_back_to_pt,
+            allow_patterns_overrides,
+            safetensors_index_file,
+        )
+        files = [f for f in files if "open_clip" not in os.path.basename(f)]
+        if not files:
+            raise RuntimeError(f"Cannot find Transformers CLIP weights in {folder}")
+        return folder, files, safe
+
+
 class LayeredModelLoader(DefaultModelLoader):
     """Model loader that loads weights layer by layer so that one can quantize a
     layer before loading another to make the peak memory envelope smaller."""
@@ -4358,4 +4394,6 @@ def get_model_loader(
             weight_cache_transport=load_config.weight_cache_transport,
         )
 
+    if model_config and "CLIPModel" in (model_config.hf_config.architectures or ()):
+        return CLIPModelLoader(load_config)
     return DefaultModelLoader(load_config)

@@ -92,6 +92,12 @@ response = requests.post(url + "/v1/embeddings", json=payload).json()
 print("Embeddings:", [x.get("embedding") for x in response.get("data", [])])
 ```
 
+CLIP checkpoints in Transformers format, such as
+[`tomaarsen/TinyCLIP-39M-PixelArt`](https://huggingface.co/tomaarsen/TinyCLIP-39M-PixelArt),
+accept the same list of text and image inputs without a chat template. Each
+image or text gets its own embedding, in input order. Use cosine similarity
+between text and image vectors for retrieval.
+
 ## Matryoshka Embedding Example
 
 [Matryoshka Embeddings](https://sbert.net/examples/sentence_transformer/training/matryoshka/README.html#matryoshka-embeddings) or [Matryoshka Representation Learning (MRL)](https://arxiv.org/abs/2205.13147) is a technique used in training embedding models. It allows user to trade off between performance and cost.

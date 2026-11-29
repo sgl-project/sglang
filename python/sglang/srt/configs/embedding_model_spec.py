@@ -281,6 +281,8 @@ def _native_embedding_spec(
         auto_enable_embedding=True,
         bidirectional_attention=execution != EmbeddingExecution.DECODER_POOLING,
         bcg_prefill_policy=BCGPrefillPolicy.DEFAULT,
+        # CLIP's standalone text tower reads the full sequence in one SDPA call.
+        safe_disable_radix_cache=family == "clip",
     )
 
 

@@ -9,7 +9,6 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from transformers import CLIPConfig, CLIPTextConfig, CLIPVisionConfig
-from transformers.utils import SAFE_WEIGHTS_INDEX_NAME
 
 from sglang.srt.layers.activation import QuickGELU, get_act_fn
 from sglang.srt.layers.conv import Conv2dLayer
@@ -26,7 +25,6 @@ from sglang.srt.managers.req_types import MultimodalInputs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.runtime_context import get_parallel
-from sglang.srt.utils import flatten_nested_list
 
 
 def load_clip_weights(
@@ -610,7 +608,6 @@ class CLIPModel(nn.Module):
         self.text_model = text_model.text_model
         self.vision_model = vision_model.vision_model
         self.pooler = Pooler(pooling_type=PoolingType.LAST, normalize=True)
-        monkey_patch_weight_loader()
 
     def forward(
         self,
@@ -620,29 +617,37 @@ class CLIPModel(nn.Module):
         get_embedding: bool = True,
     ):
         assert get_embedding, "CLIPEmbeddingModel is only used for embedding"
-        mm_inputs = []
-        if forward_batch.mm_inputs is not None:
-            mm_inputs = forward_batch.mm_inputs
-        pixel_values_list = [
-            item.feature
-            for item in flatten_nested_list(
-                [mm_input.mm_items for mm_input in mm_inputs if mm_input is not None]
+        mm_inputs = forward_batch.mm_inputs or []
+        has_image = [bool(mm and mm.mm_items) for mm in mm_inputs]
+        if any(has_image):
+            pixels = torch.cat(
+                [item.feature for mm in mm_inputs if mm for item in mm.mm_items]
             )
-        ]
-        if len(pixel_values_list) != 0:
-            pixel_values = torch.concat(pixel_values_list)
-            vision_outputs = self.vision_model(pixel_values)
-            pooled_output = self.vision_model.post_layernorm(vision_outputs[:, 0, :])
-            image_embeds = self.visual_projection(pooled_output)
-            image_embeds = nn.functional.normalize(image_embeds, p=2, dim=1)
-            return EmbeddingPoolerOutput(embeddings=image_embeds)
+            states = self.vision_model(pixels)
+            pooled = self.vision_model.post_layernorm(states[:, 0])
+            images = F.normalize(self.visual_projection(pooled), dim=-1)
+            if all(has_image):
+                return EmbeddingPoolerOutput(embeddings=images)
 
-        else:
-            text_outputs = self.text_model(input_ids, position_ids=positions)
-            pooled_output = self.pooler(text_outputs[0], forward_batch)
-            return EmbeddingPoolerOutput(
-                embeddings=self.text_projection(pooled_output.embeddings)
+        sequences = input_ids.split(forward_batch.extend_seq_lens_cpu)
+        if any(has_image):
+            sequences = [seq for seq, image in zip(sequences, has_image) if not image]
+        # The CLIP text tower expects one causal sequence per row. Right
+        # padding cannot affect the last real token under causal attention.
+        padded = nn.utils.rnn.pad_sequence(sequences, batch_first=True)
+        states = self.text_model(padded)
+        pooled = torch.stack(
+            [row[seq.numel() - 1] for row, seq in zip(states, sequences)]
+        )
+        if self.pooler.normalize:
+            pooled = F.normalize(pooled, dim=-1)
+        texts = self.text_projection(pooled)
+        if any(has_image):
+            image_rows, text_rows = iter(images), iter(texts)
+            texts = torch.stack(
+                [next(image_rows) if image else next(text_rows) for image in has_image]
             )
+        return EmbeddingPoolerOutput(embeddings=texts)
 
     def pad_input_ids(self, input_ids: array, image_inputs: MultimodalInputs) -> array:
         # Clip embeddings models handle text/image separately, so we don't need to pad input ids
@@ -650,68 +655,6 @@ class CLIPModel(nn.Module):
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
         load_clip_weights(dict(self.named_parameters()), weights)
-
-
-# monkey patch weight loader to remove open_clip file
-def monkey_patch_weight_loader():
-    import glob
-    import os
-
-    from sglang.srt.model_loader.loader import DefaultModelLoader
-    from sglang.srt.model_loader.weight_utils import (
-        download_weights_from_hf,
-        filter_files_not_needed_for_inference,
-    )
-
-    def prepare_weights(
-        self,
-        model_name_or_path: str,
-        revision: Optional[str],
-        fall_back_to_pt: bool,
-        # Must mirror DefaultModelLoader._prepare_weights; the override pins
-        # allow_patterns to *.bin, so the caller's patterns and index are ignored.
-        allow_patterns_overrides: Optional[List[str]] = None,
-        safetensors_index_file: Optional[str] = SAFE_WEIGHTS_INDEX_NAME,
-    ) -> Tuple[str, List[str], bool]:
-        model_name_or_path = (
-            self._maybe_download_from_modelscope(model_name_or_path, revision)
-            or model_name_or_path
-        )
-
-        is_local = os.path.isdir(model_name_or_path)
-        use_safetensors = False
-        allow_patterns = ["*.bin"]
-
-        if not is_local:
-            hf_folder = download_weights_from_hf(
-                model_name_or_path,
-                self.load_config.download_dir,
-                allow_patterns,
-                revision,
-                ignore_patterns=self.load_config.ignore_patterns,
-            )
-        else:
-            hf_folder = model_name_or_path
-
-        hf_weights_files: List[str] = []
-        for pattern in allow_patterns:
-            hf_weights_files += glob.glob(os.path.join(hf_folder, pattern))
-
-        hf_weights_files = filter_files_not_needed_for_inference(hf_weights_files)
-
-        # remove open_clip file
-        hf_weights_files = [
-            file for file in hf_weights_files if "open_clip" not in file
-        ]
-
-        if len(hf_weights_files) == 0:
-            raise RuntimeError(
-                f"Cannot find any model weights with `{model_name_or_path}`"
-            )
-
-        return hf_folder, hf_weights_files, use_safetensors
-
-    setattr(DefaultModelLoader, "_prepare_weights", prepare_weights)
 
 
 EntryClass = [CLIPModel, CLIPVisionModel]
