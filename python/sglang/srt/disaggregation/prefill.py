@@ -1865,7 +1865,6 @@ class SchedulerDisaggregationPrefillMixin:
             and self.kv_checksum_computer is None
             and not self.enable_staging
             and not self.enable_unified_cache_external_linker
-            and not self.spec_algorithm.is_eagle()
             and not _is_npu
         )
 
@@ -1912,6 +1911,8 @@ class SchedulerDisaggregationPrefillMixin:
                 ):
                     self._pp_pd_send_last_chunk_early(req, launch_event, None)
             return
+        if self.spec_algorithm.is_eagle():
+            return  # The aux holds the draft hidden states, which only the result has.
         logits_output = result.logits_output
         if logits_output is not None and logits_output.customized_info is not None:
             return
