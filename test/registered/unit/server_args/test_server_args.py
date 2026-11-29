@@ -1271,6 +1271,13 @@ class TestModelPathCredentialRedaction(CustomTestCase):
         self.assertIn("redis://localhost:6379/tok", args.launch_command)
         self.assertNotIn("alice:secret", args.launch_command)
 
+    def test_repr_strips_url_userinfo(self):
+        """Logging the config object itself must not leak either."""
+        args = ServerArgs(model_path="redis://alice:secret@localhost:6379/model")
+        text = repr(args)
+        self.assertNotIn("alice:secret", text)
+        self.assertIn("redis://localhost:6379/model", text)
+
     def test_served_model_name_default_drops_credentials(self):
         from sglang.srt.arg_groups.model_override_base import resolving_view
 

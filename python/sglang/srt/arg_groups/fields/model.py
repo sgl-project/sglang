@@ -47,6 +47,9 @@ class Model(msgspec.Struct):
     # -------------------------------------------------------------------------
     # Model and tokenizer
     # -------------------------------------------------------------------------
+    # A connector URL here can embed credentials (redis://user:pass@host/model).
+    # Never log, print, or return it directly: wrap every display in
+    # redact_url_credentials, and keep the raw URL for the connector only.
     model_path: A[
         str,
         Arg(

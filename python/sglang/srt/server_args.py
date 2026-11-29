@@ -332,8 +332,15 @@ class ServerArgs:
 
     def __repr__(self) -> str:
         hidden = {*WATERMARK_SECRET_FIELD_NAMES, *SERVER_ARGS_SECRET_FIELD_NAMES}
+
+        def _shown(name: str) -> Any:
+            value = getattr(self, name)
+            if name in SERVER_ARGS_URL_FIELD_NAMES:
+                return redact_url_credentials(value)
+            return value
+
         values = ", ".join(
-            f"{field.name}={getattr(self, field.name)!r}"
+            f"{field.name}={_shown(field.name)!r}"
             for field in record_fields(type(self))
             if field.name not in hidden
         )
