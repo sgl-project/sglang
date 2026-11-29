@@ -1385,6 +1385,10 @@ class GroupCoordinator:
             else None
         )
         if pynccl_comm is not None:
+            # sizes is the same list on every rank, so all ranks switch together;
+            # equal sizes take one ReduceScatter, not one ncclReduce per rank.
+            if sizes is not None and all(s == sizes[0] for s in sizes):
+                sizes = None
             with pynccl_comm.change_state(enable=True):
                 pynccl_comm.reduce_scatter(output, input_, sizes=sizes)
         elif _is_cpu:
