@@ -1365,7 +1365,9 @@ class Pi05CoreModel(nn.Module):
             images, image_masks, tokens, token_masks
         )
         self._offload_prefix_image_encoder_after_embed()
-        prefix_position_ids = torch.cumsum(prefix_pad_masks, dim=1) - 1
+        # Masked tokens never reach a valid query; clamping keeps a missing first
+        # camera from indexing the rotary table at -1.
+        prefix_position_ids = (torch.cumsum(prefix_pad_masks, dim=1) - 1).clamp_(min=0)
         if prefix_full_attention_hint is True:
             prefix_full_attention = True
             attention_mask = None
