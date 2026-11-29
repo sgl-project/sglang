@@ -361,10 +361,6 @@ def test_dflash_preparation_refreshes_lengths_and_cache_slots():
     assert runner._replay_graph_key == runner_mod.ShapeKey(size=4)
 
 
-if __name__ == "__main__":
-    raise SystemExit(pytest.main([__file__]))
-
-
 def test_uno_replay_uses_final_host_lengths_without_adding_width():
     backend, runner, _ = make_backend(uno=True, width=8)
     batch = SimpleNamespace(
@@ -398,3 +394,7 @@ def test_uno_preplanned_replay_preserves_lora_graph_variant(variant):
         4, variant_label=variant, attention_variant=None
     )
     assert runner._replay_graph_key == variant
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__]))

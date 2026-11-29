@@ -130,6 +130,7 @@ class TestUnoDeviceSampling(CustomTestCase):
                         top_ps=torch.ones(2),
                         need_top_k_sampling=True,
                         need_top_p_sampling=False,
+                        need_min_p_sampling=False,
                     )
                     frontiers = torch.tensor([124, 252], dtype=torch.int32)
                     with (
