@@ -115,8 +115,9 @@ class TestSmallCopy(CustomTestCase):
         self.assertTrue(torch.equal(destinations[1], source))
         self.assertFalse(try_small_copy(destinations, [expanded, source._neg_view()]))
 
-    def test_grouped_copy_matches_the_copies(self):
-        """Every group shape of a grouped graph-input copy writes exactly the copies."""
+    def test_grouped_copy_fast_path_matches_the_copies(self):
+        """With the fill fast path, one dense integer dtype pair takes one foreach
+        launch; every group shape still writes exactly the copies."""
         from sglang.srt.model_executor.cuda_graph_buffer_registry import (
             _grouped_foreach_copy_,
         )

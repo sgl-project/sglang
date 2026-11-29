@@ -2877,7 +2877,7 @@ _DEPRECATED_ENVS: Dict[str, _DeprecatedEnv] = {
         "thread pools."
     ),
     "SGLANG_OPT_CUDA_GRAPH_FILL_FAST_PATH": _DeprecatedEnv(
-        note="The CUDA graph fill fast paths were removed; unset it."
+        note="The CUDA graph fill fast paths always run now; unset it."
     ),
 }
 
