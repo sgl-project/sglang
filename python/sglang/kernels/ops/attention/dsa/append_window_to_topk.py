@@ -38,7 +38,9 @@ def _append_window_to_topk_kernel(
     out_ptr,
     out_lengths_ptr,
     topk_stride,
+    seq_lens_stride,
     page_table_stride,
+    page_rows_stride,
     out_stride,
     live_rows,
     page_table_rows,
@@ -52,9 +54,11 @@ def _append_window_to_topk_kernel(
     BLOCK: tl.constexpr,
     WINDOW_BLOCK: tl.constexpr,
 ):
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     live = row < live_rows
-    seq_len = tl.maximum(tl.load(seq_lens_ptr + row, mask=live, other=0), 0)
+    seq_len = tl.maximum(
+        tl.load(seq_lens_ptr + row * seq_lens_stride, mask=live, other=0), 0
+    )
     topk_len = tl.minimum(tl.maximum(seq_len - WINDOW, 0), TOPK)
     window_len = tl.minimum(seq_len, WINDOW)
 
@@ -69,31 +73,43 @@ def _append_window_to_topk_kernel(
         )
         tl.store(out_ptr + row * out_stride + cols, values, mask=keep)
 
-    offs = tl.arange(0, WINDOW_BLOCK)
-    in_window = offs < WINDOW
-    position = seq_len - window_len + offs
-    valid = live & in_window & (offs < window_len)
-    if RAGGED:
-        # Ragged top-k indexes the request's flattened KV from its row offset.
-        slots = tl.load(page_rows_ptr + row, mask=live, other=0) + position
-    else:
-        if HAS_PAGE_ROWS:
-            page_row = tl.load(page_rows_ptr + row, mask=live, other=0).to(tl.int64)
+    if WINDOW > 0:
+        offs = tl.arange(0, WINDOW_BLOCK)
+        in_window = offs < WINDOW
+        position = seq_len - window_len + offs
+        valid = live & in_window & (offs < window_len)
+        if RAGGED:
+            # Ragged top-k indexes the request's flattened KV from its row offset.
+            slots = (
+                tl.load(page_rows_ptr + row * page_rows_stride, mask=live, other=0)
+                + position
+            )
         else:
-            page_row = row.to(tl.int64)
-        page_id = position // PAGE_SIZE
-        valid = valid & (page_row < page_table_rows) & (page_id < page_table_cols)
-        page = tl.load(
-            page_table_ptr + page_row * page_table_stride + page_id,
-            mask=valid,
-            other=0,
+            if HAS_PAGE_ROWS:
+                page_row = tl.load(
+                    page_rows_ptr + row * page_rows_stride, mask=live, other=0
+                ).to(tl.int64)
+            else:
+                page_row = row
+            page_id = position // PAGE_SIZE
+            valid = (
+                valid
+                & (page_row >= 0)
+                & (page_row < page_table_rows)
+                & (page_id >= 0)
+                & (page_id < page_table_cols)
+            )
+            page = tl.load(
+                page_table_ptr + page_row * page_table_stride + page_id,
+                mask=valid,
+                other=0,
+            )
+            slots = page * PAGE_SIZE + position % PAGE_SIZE
+        tl.store(
+            out_ptr + row * out_stride + topk_len + offs,
+            tl.where(valid, slots, -1),
+            mask=in_window,
         )
-        slots = page * PAGE_SIZE + position % PAGE_SIZE
-    tl.store(
-        out_ptr + row * out_stride + topk_len + offs,
-        tl.where(valid, slots, -1),
-        mask=in_window,
-    )
     tl.store(out_lengths_ptr + row, topk_len + window_len)
 
 
@@ -119,25 +135,48 @@ def append_window_to_topk(
     and the window is ``offset + position``; ``page_table`` and ``page_rows``
     are then unused.
     """
+    assert topk_slots.ndim == 2, f"topk_slots must be 2D, got {topk_slots.shape}"
+    assert window >= 0, f"window must be non-negative, got {window}"
+    assert alignment > 0, f"alignment must be positive, got {alignment}"
     num_rows, topk = topk_slots.shape
-    live_rows = seq_lens.numel()
-    if ragged_offsets is not None:
-        assert ragged_offsets.numel() >= live_rows, (
-            f"ragged_offsets has {ragged_offsets.numel()} rows, need {live_rows}"
-        )
-        page_rows = ragged_offsets.to(torch.int32)
-    elif page_rows is None:
-        assert page_table.shape[0] >= live_rows, (
-            f"page table has {page_table.shape[0]} rows for {live_rows} queries "
-            "and no row map"
-        )
-    else:
-        assert page_rows.numel() >= live_rows, (
-            f"page_rows has {page_rows.numel()} rows, need {live_rows}"
-        )
-    assert topk_slots.stride(1) == 1 and page_table.stride(1) == 1, (
-        "topk_slots and page_table must be row-major"
+    seq_lens_1d = seq_lens.reshape(-1)
+    live_rows = min(seq_lens_1d.numel(), num_rows)
+    ragged = ragged_offsets is not None
+    assert topk_slots.stride(1) == 1 or topk <= 1, (
+        "topk_slots must be contiguous in its last dimension"
     )
+    if ragged:
+        ragged_1d = ragged_offsets.reshape(-1)
+        assert ragged_1d.numel() >= live_rows, (
+            f"ragged_offsets has {ragged_1d.numel()} rows, need {live_rows}"
+        )
+        page_rows_1d: Optional[torch.Tensor] = ragged_1d.to(torch.int32)
+        page_table_ptr = topk_slots
+        page_table_stride = 0
+        page_table_rows = 0
+        page_table_cols = 0
+    else:
+        assert page_table.ndim == 2, f"page_table must be 2D, got {page_table.shape}"
+        assert page_table.stride(1) == 1 or page_table.shape[1] <= 1, (
+            "page_table must be contiguous in its last dimension"
+        )
+        if window > 0:
+            assert page_size > 0, f"page_size must be positive, got {page_size}"
+        if page_rows is None:
+            assert page_table.shape[0] >= live_rows, (
+                f"page table has {page_table.shape[0]} rows for {live_rows} queries "
+                "and no row map"
+            )
+            page_rows_1d = None
+        else:
+            page_rows_1d = page_rows.reshape(-1)
+            assert page_rows_1d.numel() >= live_rows, (
+                f"page_rows has {page_rows_1d.numel()} rows, need {live_rows}"
+            )
+        page_table_ptr = page_table
+        page_table_stride = page_table.stride(0)
+        page_table_rows = page_table.shape[0]
+        page_table_cols = page_table.shape[1]
 
     out_width = triton.cdiv(topk + window, alignment) * alignment
     out = torch.empty(
@@ -146,28 +185,33 @@ def append_window_to_topk(
     out_lengths = torch.empty(num_rows, dtype=torch.int32, device=topk_slots.device)
     if num_rows == 0:
         return out, out_lengths
+    if out_width == 0:
+        out_lengths.zero_()
+        return out, out_lengths
     _append_window_to_topk_kernel[(num_rows,)](
         topk_slots,
-        seq_lens,
-        page_table,
-        page_rows if page_rows is not None else seq_lens,
+        seq_lens_1d,
+        page_table_ptr,
+        page_rows_1d if page_rows_1d is not None else seq_lens_1d,
         out,
         out_lengths,
         topk_slots.stride(0),
-        page_table.stride(0),
+        seq_lens_1d.stride(0),
+        page_table_stride,
+        page_rows_1d.stride(0) if page_rows_1d is not None else 0,
         out.stride(0),
         live_rows,
-        page_table.shape[0],
-        page_table.shape[1],
+        page_table_rows,
+        page_table_cols,
         TOPK=topk,
         WINDOW=window,
         PAGE_SIZE=page_size,
-        HAS_PAGE_ROWS=page_rows is not None,
-        RAGGED=ragged_offsets is not None,
+        HAS_PAGE_ROWS=page_rows_1d is not None,
+        RAGGED=ragged,
         OUT_WIDTH=out_width,
         # 1024 over 8 warps keeps 4 elements per lane.
         BLOCK=min(1024, triton.next_power_of_2(out_width)),
-        WINDOW_BLOCK=triton.next_power_of_2(window),
+        WINDOW_BLOCK=max(1, triton.next_power_of_2(window)),
         num_warps=8,
     )
     return out, out_lengths
