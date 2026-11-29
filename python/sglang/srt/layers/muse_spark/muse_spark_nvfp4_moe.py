@@ -179,6 +179,10 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
             layer.down_proj_weight_scale,
         )
         device = w13_scale.device
+        # Return the previous fused layer's native experts (freed when its staging
+        # context exited) to the driver before this repack allocates; reused for the
+        # repacked copies instead, their segments fragment (~13 GB less free memory).
+        torch.cuda.empty_cache()
         if device.index in _REPACKED_DEVICES:
             # The kernels' shared workspace (~1 GiB): from the second fused layer on,
             # whose hook starts after the staging context freed the first layer's
