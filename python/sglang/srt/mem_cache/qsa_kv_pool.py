@@ -199,7 +199,8 @@ class QSATokenToKVPool(HybridLinearKVPool):
                 f"QSA pending ring needs request slots, got {num_request_slots}"
             )
         self.qsa_num_request_slots = int(num_request_slots)
-        ring_slots = self.qsa_num_request_slots * self.qsa_compress_ratio
+        self.qsa_pending_ring_size = max(16, self.qsa_compress_ratio * 4)
+        ring_slots = self.qsa_num_request_slots * self.qsa_pending_ring_size
         # These buffers participate in Mooncake PD transfer just like the base
         # KV and Mamba pools.  Keep their allocation in the same memory-saver
         # and Mooncake custom-pool regions; otherwise MNNVL cannot resolve the
@@ -312,7 +313,7 @@ class QSATokenToKVPool(HybridLinearKVPool):
         tensors = [*self.qsa_key_state_buffer_pool, self.qsa_rope_position_buffer]
         return self._get_paged_state_buf_infos(
             tensors,
-            self.qsa_compress_ratio,
+            self.qsa_pending_ring_size,
         )
 
     def get_qsa_pending_state_layer_ids(self):

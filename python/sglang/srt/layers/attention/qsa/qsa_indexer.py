@@ -268,6 +268,9 @@ class QSAIndexer(MultiPlatformOp):
     def _pending_ring_slots(
         self, metadata, logical_positions: torch.Tensor, is_extend: bool
     ) -> torch.Tensor:
+        ring_size = getattr(
+            metadata.token_to_kv_pool, "qsa_pending_ring_size", self.compress_ratio
+        )
         return build_pending_ring_slots(
             token_to_batch_idx=metadata.token_to_batch_idx,
             req_pool_indices=metadata.req_pool_indices,
@@ -275,16 +278,21 @@ class QSAIndexer(MultiPlatformOp):
             logical_positions=logical_positions,
             compress_ratio=self.compress_ratio,
             is_extend=is_extend,
+            ring_size=ring_size,
         )
 
     def _group_ring_slots(
         self, metadata, group_end_positions: torch.Tensor, sequence_ids: torch.Tensor
     ) -> torch.Tensor:
+        ring_size = getattr(
+            metadata.token_to_kv_pool, "qsa_pending_ring_size", self.compress_ratio
+        )
         return build_group_ring_slots(
             req_pool_indices=metadata.req_pool_indices,
             group_end_positions=group_end_positions,
             sequence_ids=sequence_ids,
             compress_ratio=self.compress_ratio,
+            ring_size=ring_size,
         )
 
     def update_key_state_and_compress(
