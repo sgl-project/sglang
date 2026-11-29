@@ -2520,6 +2520,12 @@ class Envs:
     # EP MoE combine sums each rank's own top-k rows per token, then all-reduces
     # the FP32 token sums.
     SGLANG_OPT_INKLING2_EP_PARTIAL_COMBINE = EnvBool(True)
+    # Run Inkling2's routed experts tensor-parallel across the MoE ranks (each rank
+    # holds a slice of every expert) instead of the default expert parallelism;
+    # balanced by construction, which shortens small-batch decode. MXFP8 only. An
+    # env var because ep_size 1 is also the field default, which the model override
+    # cannot tell from an explicit --ep 1.
+    SGLANG_OPT_INKLING2_MOE_TP = EnvBool(False)
     # With --moe-a2a-backend megamoe, Inkling2 forwards with fewer tokens (all
     # ranks) keep the routed expert kernels instead of DeepGEMM MegaMoE.
     SGLANG_OPT_INKLING2_MEGA_MOE_MIN_TOKENS = EnvInt(64)
