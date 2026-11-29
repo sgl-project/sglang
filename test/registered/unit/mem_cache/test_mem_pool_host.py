@@ -625,21 +625,31 @@ class TestLazyHostPoolRelease(CustomTestCase):
         self.assertEqual(pool.release_slots, [])
 
     def test_retained_indices_do_not_pin_old_free_list_storage(self):
-        for make_pool in (self._make_index_pool, self._make_mamba_pool):
+        # LogicalHostPool requires aligned free lengths. DeepSeekV4PagedHostPool
+        # rounds need_size up to slot_page_size.
+        cases = (
+            (self._make_index_pool, 1, 7, 3),
+            (self._make_mamba_pool, 1, 7, 3),
+            (self._make_logical_pool, 2, 6, 2),
+            (self._make_deepseek_v4_pool, 1, 5, 3),
+        )
+        for make_pool, retained_size, recycled_size, release_split in cases:
             with self.subTest(allocator=make_pool.__name__):
                 pool = make_pool()
-                retained = pool.alloc(1)
-                rest = pool.alloc(7)
-                pool.free(rest[:3])
-                pool.free(rest[3:])
+                retained = pool.alloc(retained_size)
+                rest = pool.alloc(recycled_size)
+                self.assertIsNotNone(retained)
+                self.assertIsNotNone(rest)
+                pool.free(rest[:release_split])
+                pool.free(rest[release_split:])
                 del rest
 
-                recycled = pool.alloc(7)  # Rebuilds free_slots with torch.cat.
+                recycled = pool.alloc(recycled_size)
                 self.assertIsNotNone(recycled)
                 self.assertEqual(pool.num_release_slots, 0)
 
-                self.assertEqual(retained.tolist(), [0])
-                self.assertEqual(recycled.tolist(), [1, 2, 3, 4, 5, 6, 7])
+                self.assertEqual(retained.tolist(), list(range(len(retained))))
+                self.assertEqual(recycled.tolist(), list(range(len(retained), 8)))
                 self.assertEqual(pool.available_size(), 0)
                 self.assertEqual(
                     retained.untyped_storage().nbytes(),

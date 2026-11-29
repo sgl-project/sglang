@@ -164,7 +164,7 @@ class LogicalHostPool:
         if need_size > len(self.free_slots):
             self._merge_release_slots()
 
-        select_index = self.free_slots[:need_size]
+        select_index = self.free_slots[:need_size].clone()
         self.free_slots = self.free_slots[need_size:]
         return select_index
 
@@ -487,7 +487,7 @@ class DeepSeekV4PagedHostPool(HiSparseHostPoolMixin, HostKVCache):
         if need_size > len(self.free_slots):
             self._merge_release_slots()
 
-        select_index = self.free_slots[:need_size]
+        select_index = self.free_slots[:need_size].clone()
         self.free_slots = self.free_slots[need_size:]
         return select_index
 
