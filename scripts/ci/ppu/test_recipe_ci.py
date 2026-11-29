@@ -6481,6 +6481,501 @@ class PresetCatalogContractTest(unittest.TestCase):
             },
         )
 
+    def test_cluster_keepalive_emits_safe_heartbeat_and_cleans_up_sleep(self):
+        import signal
+        import time
+
+        real_sleep = shutil.which("sleep")
+        self.assertIsNotNone(real_sleep)
+        injected = "/" + "nas" + "_aisw/fixture " + ".".join(("10", "4", "5", "6"))
+        with tempfile.TemporaryDirectory() as temp:
+            result = dict(fast_result(), model="glm-5.3")
+            root = Path(temp)
+            workspace = root / "checkout"
+            staging = root / "staging"
+            retained = root / "retained"
+            tools = root / "bin"
+            backend = workspace / ".ppu-infra/cluster-run/scripts"
+            payloads = workspace / "wheels"
+            for folder in (staging, retained, tools, backend, payloads):
+                folder.mkdir(parents=True)
+            scripts = workspace / "scripts/ci/ppu"
+            shutil.copytree(REPO_ROOT / "scripts/ci/ppu", scripts)
+            shutil.copytree(DEFAULT_POLICY_ROOT, workspace / "test/ppu/policy")
+            (scripts / "recipe_bundle.py").write_text("# Verified separately\n")
+            (payloads / "recipe-manifest.json").write_text(
+                json.dumps({"recipe_tree_sha256": result["recipe_tree_sha256"]})
+            )
+            summary = {
+                "outcome": "pass",
+                "parser_checked": True,
+                "sse_verified": True,
+                "cold_start_s": 3.0,
+                "queue_s": 0,
+                "layer_override": None,
+                "config_digest": result["config_digest"],
+            }
+            (workspace / "fixture.json").write_text(json.dumps(summary))
+            (tools / "git").write_text(
+                '#!/bin/bash\ncase "$1" in -C) echo 96e25147971f5d2a04d828f8ad508cae38a4fa8a;; '
+                f"*) echo {result['source_sha']};; esac\n"
+            )
+            kube_content = json.dumps(
+                {
+                    "status": {
+                        "containerStatuses": [
+                            {
+                                "name": "worker",
+                                "imageID": "docker-pullable://registry.internal/team/sglang"
+                                + result["runtime_image"],
+                            }
+                        ]
+                    }
+                }
+            )
+            (tools / "kubectl").write_text(
+                f"#!/bin/bash\nif [[ \"$*\" == *'get pod '* ]]; then echo '{kube_content}'; fi\n"
+            )
+            (tools / "timeout").write_text('#!/bin/bash\nshift\nexec "$@"\n')
+            for tool in tools.iterdir():
+                tool.chmod(0o700)
+            (backend / "submit.sh").write_text(
+                f'"{real_sleep}" 1.8\n'
+                'printf "%s\\n" "$INJECTED_FIXTURE"\n'
+                'printf "job_status=scheduled\\nstart_time=1\\ndeadline=2\\nqueue_duration_seconds=3\\n" >> "$GITHUB_OUTPUT"\n'
+            )
+            (backend / "monitor.sh").write_text(
+                'mkdir -p "$PPU_CI_WORKER_ARTIFACT_DIR/results"\n'
+                'cp fixture.json "$PPU_CI_WORKER_ARTIFACT_DIR/results/summary.json"\n'
+                'echo job_status=succeeded >> "$GITHUB_OUTPUT"\n'
+            )
+            (backend / "cleanup.sh").write_text(
+                'unlink "$SOURCE_STAGE_DIR"\necho job_status=succeeded >> "$GITHUB_OUTPUT"\n'
+            )
+            export_env = {
+                "PATH": os.pathsep.join(
+                    (
+                        str(tools),
+                        str(Path(sys.executable).parent),
+                        os.environ["PATH"],
+                    )
+                ),
+                "TIER": "fast_sanity",
+                "MODEL_KEY": "glm-5.3",
+                "RECIPE_PPU_COUNT": "8",
+                "PPU_PUBLIC_SUMMARY": str(root / "gha-summary"),
+                "GITHUB_WORKSPACE": str(workspace),
+                "RUNNER_TEMP": str(root / "runner-temp"),
+                "GITHUB_RUN_ID": "99",
+                "GITHUB_RUN_ATTEMPT": "1",
+                "PPU_CI_K8S_CONFIG_SHA256": "",
+                "PPU_CI_K8S_LOADED_CONFIG_SHA256": "",
+                "PPU_CI_PRIVATE_RESULTS_ROOT": str(retained),
+                "PPU_CI_K8S_PRIVATE_WORKER_ROOT": str(retained),
+                "PPU_CI_K8S_STAGE_ROOT": str(staging),
+                "PPU_CI_SOURCE_SHA": result["source_sha"],
+                "PPU_CI_JIT_ROOT": str(root / "jit"),
+                "PPU_CI_HF_CACHE_ROOT": str(root / "cache"),
+                "PPU_CI_GLM53_MODEL_REVISION": "c" * 40,
+                "PPU_CI_DSV4_FLASH_MODEL_REVISION": "d" * 40,
+                "PPU_CI_K8S_RUNTIME_DIGEST": "registry.internal/team/sglang"
+                + result["runtime_image"],
+                "PPU_CI_KEEPALIVE_INTERVAL_SECONDS": "1",
+                "INJECTED_FIXTURE": injected,
+            }
+            process = subprocess.run(
+                ["bash", str(scripts / "run_recipe_cluster.sh")],
+                cwd=workspace,
+                env=export_env,
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            self.assertEqual(process.returncode, 0, process.stdout + process.stderr)
+            self.assertIn(
+                "[ppu-ci] keepalive phase=cluster_submit elapsed_s=1", process.stdout
+            )
+            combined_public = process.stdout + process.stderr
+            self.assertNotIn(injected, combined_public)
+            self.assertNotIn("registry.internal", combined_public)
+            self.assertNotIn(str(retained), combined_public)
+
+            # Immediate fd-3 & keepalive PID cleanup proof on a 60s interval:
+            # if stop_keepalive failed to kill the single keepalive process,
+            # subprocess.run(..., capture_output=True) would hang until timeout=5.
+            (workspace / "ppu-public/recipe.json").unlink(missing_ok=True)
+            (backend / "submit.sh").write_text(
+                'printf "job_status=scheduled\\nstart_time=1\\ndeadline=2\\nqueue_duration_seconds=3\\n" >> "$GITHUB_OUTPUT"\n'
+            )
+            export_env["GITHUB_RUN_ID"] = "100"
+            export_env["PPU_CI_KEEPALIVE_INTERVAL_SECONDS"] = "60"
+            started_fast = time.monotonic()
+            fast_proc = subprocess.run(
+                ["bash", str(scripts / "run_recipe_cluster.sh")],
+                cwd=workspace,
+                env=export_env,
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            self.assertEqual(
+                fast_proc.returncode, 0, fast_proc.stdout + fast_proc.stderr
+            )
+            self.assertLess(time.monotonic() - started_fast, 4.0)
+
+            # Cancel (SIGTERM) while submit.sh traps TERM for 1.6s: finish() must
+            # stop keepalive before waiting for child so no extra ticks fire.
+            term_flag = root / "term-submit.ready"
+            (backend / "submit.sh").write_text(
+                f"trap '{real_sleep} 1.6; exit 0' TERM\n"
+                f'touch "{term_flag}"\n'
+                f'"{real_sleep}" 10 &\n'
+                "wait $!\n"
+            )
+            export_env["GITHUB_RUN_ID"] = "101"
+            export_env["PPU_CI_KEEPALIVE_INTERVAL_SECONDS"] = "1"
+            (workspace / "ppu-public/recipe.json").unlink(missing_ok=True)
+            proc = subprocess.Popen(
+                ["bash", str(scripts / "run_recipe_cluster.sh")],
+                cwd=workspace,
+                env=export_env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            deadline = time.monotonic() + 10.0
+            while not term_flag.exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertTrue(term_flag.exists())
+            time.sleep(0.2)
+            proc.send_signal(signal.SIGTERM)
+            stdout_term, stderr_term = proc.communicate(timeout=15)
+            self.assertNotIn(
+                "[ppu-ci] keepalive phase=cluster_submit",
+                stdout_term + stderr_term,
+            )
+
+    def test_evidence_gate_fails_closed_when_cluster_exits_zero_without_passing_evidence(
+        self,
+    ):
+        import yaml
+
+        nightly_wf = yaml.load(
+            (REPO_ROOT / ".github/workflows/nightly-test-ppu.yml").read_text(
+                encoding="utf-8"
+            ),
+            Loader=yaml.BaseLoader,
+        )
+        recipe_job = nightly_wf["jobs"]["recipe-sanity"]
+        self.assertIn(
+            "steps.evidence.outputs.approved == 'true'", recipe_job["outputs"]["result"]
+        )
+        nightly_step = next(
+            step for step in recipe_job["steps"] if step.get("id") == "evidence"
+        )
+        pr_wf = yaml.load(
+            (REPO_ROOT / ".github/workflows/pr-test-ppu.yml").read_text(
+                encoding="utf-8"
+            ),
+            Loader=yaml.BaseLoader,
+        )
+        legacy_step = next(
+            step
+            for step in pr_wf["jobs"]["ppu-legacy-sanity"]["steps"]
+            if step.get("id") == "evidence"
+        )
+
+        pass_recipe = dict(fast_result(), model="glm-5.3")
+        fail_recipe = {
+            **pass_recipe,
+            "outcome": "fail",
+            "failure_phase": "cluster_submit",
+        }
+        pass_legacy = {
+            "schema": "ppu-legacy-sanity/v1",
+            "source_sha": "a" * 40,
+            "board": "ZW-M890P",
+            "outcome": "pass",
+            "private_retention": True,
+            "cases": {
+                "dflash": {"status": "pass", "duration_s": 1.0},
+                "eagle3": {"status": "pass", "duration_s": 2.0},
+            },
+        }
+        fail_legacy = {
+            **pass_legacy,
+            "outcome": "fail",
+            "cases": {
+                "dflash": {"status": "fail", "duration_s": 1.0},
+                "eagle3": {"status": "not_run", "duration_s": None},
+            },
+        }
+        legacy_publisher_stub = (
+            "import argparse, sys\n"
+            "p = argparse.ArgumentParser()\n"
+            "p.add_argument('source')\n"
+            "p.add_argument('--verify-only', action='store_true')\n"
+            "p.parse_args()\n"
+            "sys.exit(0)\n"
+        )
+
+        # Direct CLI --cluster-outcome must fail closed if MODEL_KEY or TIER is missing.
+        with tempfile.TemporaryDirectory() as cli_tmp:
+            cli_ev = Path(cli_tmp) / "recipe.json"
+            cli_ev.write_text(json.dumps(pass_recipe), encoding="utf-8")
+            for omitted_key in ("MODEL_KEY", "TIER"):
+                cli_env = {
+                    "PATH": os.environ["PATH"],
+                    "PPU_CI_SOURCE_SHA": pass_recipe["source_sha"],
+                    "MODEL_KEY": "glm-5.3",
+                    "TIER": "fast_sanity",
+                }
+                del cli_env[omitted_key]
+                cli_proc = subprocess.run(
+                    [
+                        sys.executable,
+                        "-B",
+                        str(REPO_ROOT / "scripts/ci/ppu/recipe_publish.py"),
+                        "--verify-only",
+                        str(cli_ev),
+                        "--cluster-outcome",
+                        "success",
+                    ],
+                    env=cli_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                self.assertEqual(cli_proc.returncode, 1, omitted_key)
+
+        cases = (
+            (
+                "nightly_missing_on_success",
+                nightly_step["run"],
+                "ppu-public/recipe.json",
+                None,
+                "success",
+                "glm-5.3",
+                False,
+                1,
+                False,
+            ),
+            (
+                "nightly_fail_on_success",
+                nightly_step["run"],
+                "ppu-public/recipe.json",
+                fail_recipe,
+                "success",
+                "glm-5.3",
+                False,
+                1,
+                False,
+            ),
+            (
+                "nightly_wrong_model_on_success",
+                nightly_step["run"],
+                "ppu-public/recipe.json",
+                pass_recipe,
+                "success",
+                "kimi-k2.6",
+                False,
+                1,
+                False,
+            ),
+            (
+                "nightly_pass_on_success",
+                nightly_step["run"],
+                "ppu-public/recipe.json",
+                pass_recipe,
+                "success",
+                "glm-5.3",
+                False,
+                0,
+                True,
+            ),
+            (
+                "nightly_fail_on_failure",
+                nightly_step["run"],
+                "ppu-public/recipe.json",
+                fail_recipe,
+                "failure",
+                "glm-5.3",
+                False,
+                0,
+                True,
+            ),
+            (
+                "nightly_missing_on_failure",
+                nightly_step["run"],
+                "ppu-public/recipe.json",
+                None,
+                "failure",
+                "glm-5.3",
+                False,
+                0,
+                False,
+            ),
+            (
+                "nightly_old_candidate_pass",
+                nightly_step["run"],
+                "ppu-public/recipe.json",
+                pass_recipe,
+                "success",
+                "glm-5.3",
+                True,
+                0,
+                True,
+            ),
+            (
+                "nightly_old_candidate_fail_upload",
+                nightly_step["run"],
+                "ppu-public/recipe.json",
+                fail_recipe,
+                "failure",
+                "glm-5.3",
+                True,
+                0,
+                True,
+            ),
+            (
+                "legacy_missing_on_success",
+                legacy_step["run"],
+                "ppu-public/legacy.json",
+                None,
+                "success",
+                "glm-5.3",
+                False,
+                1,
+                False,
+            ),
+            (
+                "legacy_fail_on_success",
+                legacy_step["run"],
+                "ppu-public/legacy.json",
+                fail_legacy,
+                "success",
+                "glm-5.3",
+                False,
+                1,
+                False,
+            ),
+            (
+                "legacy_pass_on_success",
+                legacy_step["run"],
+                "ppu-public/legacy.json",
+                pass_legacy,
+                "success",
+                "glm-5.3",
+                False,
+                0,
+                True,
+            ),
+            (
+                "legacy_fail_on_failure",
+                legacy_step["run"],
+                "ppu-public/legacy.json",
+                fail_legacy,
+                "failure",
+                "glm-5.3",
+                False,
+                0,
+                True,
+            ),
+            (
+                "legacy_missing_on_failure",
+                legacy_step["run"],
+                "ppu-public/legacy.json",
+                None,
+                "failure",
+                "glm-5.3",
+                False,
+                0,
+                False,
+            ),
+            (
+                "legacy_old_candidate_pass",
+                legacy_step["run"],
+                "ppu-public/legacy.json",
+                pass_legacy,
+                "success",
+                "glm-5.3",
+                True,
+                0,
+                True,
+            ),
+            (
+                "legacy_old_candidate_fail_upload",
+                legacy_step["run"],
+                "ppu-public/legacy.json",
+                fail_legacy,
+                "failure",
+                "glm-5.3",
+                True,
+                0,
+                True,
+            ),
+        )
+        for (
+            label,
+            script_body,
+            rel_path,
+            payload,
+            cluster_outcome,
+            model_key,
+            use_old_stub,
+            expect_rc,
+            expect_approved,
+        ) in cases:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as temp:
+                ws = Path(temp)
+                scripts_dir = ws / "scripts/ci/ppu"
+                scripts_dir.mkdir(parents=True)
+                shutil.copytree(REPO_ROOT / "test/ppu/policy", ws / "test/ppu/policy")
+                for mod in ("recipe_publish.py", "recipe_diagnostics.py"):
+                    (scripts_dir / mod).write_text(
+                        (REPO_ROOT / "scripts/ci/ppu" / mod).read_text(
+                            encoding="utf-8"
+                        ),
+                        encoding="utf-8",
+                    )
+                if use_old_stub:
+                    (scripts_dir / "recipe_publish.py").write_text(
+                        legacy_publisher_stub, encoding="utf-8"
+                    )
+                if payload is not None:
+                    ev = ws / rel_path
+                    ev.parent.mkdir(parents=True, exist_ok=True)
+                    ev.write_text(json.dumps(payload), encoding="utf-8")
+                gh_out = ws / "gh-output"
+                gh_out.write_text("", encoding="utf-8")
+                proc_env = {
+                    "PATH": os.pathsep.join(
+                        (str(Path(sys.executable).parent), os.environ["PATH"])
+                    ),
+                    "CLUSTER_OUTCOME": cluster_outcome,
+                    "PPU_CI_SOURCE_SHA": "a" * 40,
+                    "PPU_CI_BOARD": "ZW-M890P",
+                    "MODEL_KEY": model_key,
+                    "TIER": "fast_sanity",
+                    "GITHUB_OUTPUT": str(gh_out),
+                }
+                if label in ("nightly_fail_on_success", "legacy_fail_on_success"):
+                    proc_env["PYTHONOPTIMIZE"] = "1"
+                proc = subprocess.run(
+                    ["bash", "-eo", "pipefail", "-c", script_body],
+                    cwd=ws,
+                    env=proc_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                self.assertEqual(proc.returncode, expect_rc, proc.stdout + proc.stderr)
+                out_text = gh_out.read_text(encoding="utf-8")
+                if expect_approved:
+                    self.assertIn("approved=true", out_text)
+                else:
+                    self.assertNotIn("approved=true", out_text)
+
 
 if __name__ == "__main__":
     unittest.main()

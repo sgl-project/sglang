@@ -55,12 +55,34 @@ record_runtime_image() {
 export JOB_NAME="" SOURCE_STAGE_DIR="" INPUT_JOB_STATUS=failed INPUT_WORKFLOW_STATUS=failure
 phase() { printf '%s\n' "$1" > "$raw/recipe-phase.txt"; }
 child=""
+keepalive_pid=""
+stop_keepalive() {
+    if [[ -n "$keepalive_pid" ]]; then
+        kill -TERM "$keepalive_pid" 2>/dev/null || true
+        wait "$keepalive_pid" 2>/dev/null || true
+        keepalive_pid=""
+    fi
+}
 run_backend() {
-    local rc=0
-    bash "$1" &
+    local label=$1 script=$2 rc=0 keepalive_s=${PPU_CI_KEEPALIVE_INTERVAL_SECONDS:-600}
+    [[ "$label" == cluster_submit || "$label" == cluster_worker ]] || return 2
+    [[ "$keepalive_s" =~ ^[1-9][0-9]*$ ]] || keepalive_s=600
+    bash "$script" &
     child=$!
+    python3 -B -c '
+import sys, time
+label, interval = sys.argv[1], int(sys.argv[2])
+elapsed = 0
+while True:
+    time.sleep(interval)
+    elapsed += interval
+    sys.stdout.write(f"[ppu-ci] keepalive phase={label} elapsed_s={elapsed}\n")
+    sys.stdout.flush()
+' "$label" "$keepalive_s" </dev/null >&3 2>/dev/null &
+    keepalive_pid=$!
     wait "$child" || rc=$?
     child=""
+    stop_keepalive
     return "$rc"
 }
 finish() {
@@ -68,6 +90,7 @@ finish() {
     trap - EXIT
     trap '' TERM INT
     set +e
+    stop_keepalive
     if [[ -n "$child" ]]; then
         kill -TERM "$child" 2>/dev/null
         wait "$child" 2>/dev/null
@@ -264,7 +287,7 @@ export SOURCE_STAGE_DIR="$stage_dir/source.tar.gz"
 tar -czf "$SOURCE_STAGE_DIR" --exclude='./.ppu-infra' --exclude='./.git/config' \
     --exclude='./.git/config.worktree' --exclude='./.git/hooks' \
     --exclude='./.git/modules' --exclude='./.git/worktrees' -C "$GITHUB_WORKSPACE" .
-run_backend "$infra/submit.sh"
+run_backend cluster_submit "$infra/submit.sh"
 [[ $(read_output job_status) == scheduled ]]
 export JOB_START_TIME JOB_DEADLINE
 JOB_START_TIME=$(read_output start_time)
@@ -274,7 +297,7 @@ queue_s=$(read_output queue_duration_seconds)
 [[ "$queue_s" =~ ^[0-9]+$ ]] || exit 1
 
 phase cluster_worker
-run_backend "$infra/monitor.sh"
+run_backend cluster_worker "$infra/monitor.sh"
 INPUT_JOB_STATUS=$(read_output job_status)
 [[ "$INPUT_JOB_STATUS" == succeeded ]]
 if [[ "$mode" != legacy ]]; then
