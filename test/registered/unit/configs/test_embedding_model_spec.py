@@ -21,6 +21,36 @@ register_cpu_ci(est_time=6, suite="base-a-test-cpu")
 
 
 class TestEmbeddingModelSpec(unittest.TestCase):
+    def test_distilbert_classifier_uses_full_bidirectional_prefill(self):
+        from sglang.srt.configs.model_config import is_generation_model
+        from sglang.srt.models.registry import ModelRegistry
+
+        architectures = ["DistilBertForSequenceClassification"]
+        spec = resolve_embedding_model_spec(
+            architectures, is_embedding_requested=False, is_embedding_gemma=False
+        )
+        self.assertEqual(spec.task, EmbeddingTask.CLASSIFY)
+        self.assertEqual(spec.attention, AttentionPattern.BIDIRECTIONAL)
+        self.assertTrue(spec.encoder_only_attention)
+        self.assertTrue(spec.auto_enable_embedding)
+        self.assertTrue(spec.safe_disable_radix_cache)
+        self.assertTrue(spec.safe_disable_chunked_prefill)
+        self.assertFalse(is_generation_model(architectures))
+        self.assertEqual(
+            ModelRegistry.resolve_model_cls(architectures)[1], architectures[0]
+        )
+        self.assertFalse(is_generation_model(["UnknownModel", *architectures]))
+        self.assertTrue(is_generation_model(["LlamaForCausalLM", *architectures]))
+        for other in ("EmbeddingGemma2Model", "EmbeddingNemotron3Model"):
+            self.assertEqual(
+                resolve_embedding_model_spec(
+                    [*architectures, other],
+                    is_embedding_requested=False,
+                    is_embedding_gemma=False,
+                ).task,
+                EmbeddingTask.CLASSIFY,
+            )
+
     def test_embedding_gemma_declares_full_encoder_bcg_contract(self):
         spec = resolve_embedding_model_spec(
             ["Gemma3TextModel"],

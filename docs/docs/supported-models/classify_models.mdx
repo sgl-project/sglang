@@ -78,6 +78,14 @@ When the model's `config.json` sets `"problem_type": "multi_label_classification
 
 `label` remains the top-scoring class for response compatibility. To select multiple labels, apply your chosen thresholds to the complete `probs` vector. Models with another or unspecified `problem_type` continue to use softmax.
 
+### DistilBERT sequence classification
+
+Serve a trained `DistilBertForSequenceClassification` checkpoint to score one or more texts with its classification head. For example, the SST-2 model returns `POSITIVE` or `NEGATIVE` and the probability for each label.
+
+```bash
+sglang serve --model-path distilbert/distilbert-base-uncased-finetuned-sst-2-english
+```
+
 ### Token classification
 
 When every declared architecture ends in `ForTokenClassification`, the checkpoint is treated as a token classifier. If the served model returns one row of class scores per input token, `/v1/classify` returns one prediction per token:
