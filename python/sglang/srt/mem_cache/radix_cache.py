@@ -29,6 +29,7 @@ from array import array
 from collections import defaultdict
 from typing import TYPE_CHECKING, Any, Iterator, List, Optional, Tuple, Union
 
+import numpy as np
 import torch
 
 logger = logging.getLogger(__name__)
@@ -191,15 +192,31 @@ class RadixKey:
         assert type(t0) is type(t1), (type(t0), type(t1))
         n = min(self._raw_len(), other._raw_len() - offset)
 
-        # Exponential search for the first diverging token: gallop in doubling
-        # windows (one C-level slice compare each), then binary-search the window
-        # holding the divergence -- no per-token Python loop on long shared prefixes.
+        # Doubling windows keep the work bounded when keys diverge early.
         matched_tokens = n
         lo = 0
         step = 1
         while lo < n:
             hi = lo + step if lo + step < n else n
-            if t0[lo:hi] != t1[offset + lo : offset + hi]:
+            if (
+                step >= 8192
+                and hi - lo >= 8192
+                and type(t0) is array
+                and t0.typecode == t1.typecode == "q"
+            ):
+                # For large windows, compare views instead of copying two slices.
+                count = hi - lo
+                left = np.frombuffer(
+                    t0, dtype=np.int64, count=count, offset=lo * t0.itemsize
+                )
+                right = np.frombuffer(
+                    t1, dtype=np.int64, count=count, offset=(offset + lo) * t1.itemsize
+                )
+                equal = left == right
+                if not equal.all():
+                    matched_tokens = lo + int(equal.argmin())
+                    break
+            elif t0[lo:hi] != t1[offset + lo : offset + hi]:
                 while hi - lo > 1:
                     mid = (lo + hi) // 2
                     if t0[lo:mid] == t1[offset + lo : offset + mid]:
