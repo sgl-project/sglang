@@ -13,6 +13,15 @@ from typing import Callable, Iterator, List, Optional, Sequence
 import torch
 
 
+from sglang.srt.utils.device import is_cuda
+
+
+def supports_device_recovery(device) -> bool:
+    """New recovery paths run on CUDA and in the CPU reference implementation."""
+    device_type = torch.device(device).type
+    return device_type == "cpu" or (device_type == "cuda" and is_cuda())
+
+
 class TransferRelease:
     """The logical end of a transfer whose completion the host observes: set
     where every rank observes it, so move and reuse decisions that read it agree

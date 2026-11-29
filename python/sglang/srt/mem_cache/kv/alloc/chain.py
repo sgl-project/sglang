@@ -1825,38 +1825,66 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
             yield from self._relief_plan(demands)
 
     def _pack_ends_on_device(self, demands: Dict[str, int]) -> Optional[TakePlan]:
-        """Lay the chain out for ``demands`` with no host read, when its least
-        rearrangement only packs ends that can pack on the device
-        (`Band.pack_on_device`): pack them, and return the plan's takes left
-        to realize. None, with nothing changed, otherwise.
-
-        Without a recorded transfer, a fixed page, or a float holding pending
-        pages, the plan and the layout are the ones a host relief makes after
-        settling. The choice reads counts and logical state alone, alike on
-        every rank."""
-        if self.full_attn_allocator.network_waiter is not None or any(
-            band.records_transfers
-            or band.usage.fixed
-            or (band.grow_direction == "float" and band._pending_until_retire)
+        """Realize a relief without host reads when its moves can run on device."""
+        bands = {band.sub_pool_name: band for band in self.bands}
+        pending_floats = tuple(
+            band
             for band in self.bands
+            if band.grow_direction == "float" and band._pending_until_retire
+        )
+        if (
+            self.full_attn_allocator.network_waiter is not None
+            or any(band.records_transfers or band.usage.fixed for band in self.bands)
+            or any(band._allocated_pages() == 0 for band in pending_floats)
         ):
             return None
         plan = first_plan(self.pricing_snapshot(), demands, growth=self._growth)
-        bands = {band.sub_pool_name: band for band in self.bands}
         if (
             plan is None
-            or plan.targets
             or not plan.flush
             or not all(bands[name].can_pack_on_device() for name in plan.flush)
         ):
             return None
+        target = None
+        if plan.targets:
+            if (
+                len(plan.targets) != 1
+                or len(self._windows) != 1
+                or any(band.usage.has_fences() for band in self.bands)
+            ):
+                return None
+            name, (first, end) = next(iter(plan.targets.items()))
+            target = bands[name]
+            assert isinstance(target, FloatBand)
+            if not target.can_relocate_on_device():
+                return None
+            if demands.get(name, 0):
+                # Host packing can leave readers on vacated end pages. The
+                # window would take those holes last. Keep that ordering.
+                target_lo, target_hi = target._span_bytes((first, end))
+                for end_name in plan.flush:
+                    packed_end = bands[end_name]
+                    lo, hi = packed_end._span_bytes()
+                    occupied = (
+                        packed_end.occupied_pages() * packed_end.entry_bytes_per_page
+                    )
+                    vacated = (
+                        (lo + occupied, hi)
+                        if packed_end.grow_direction == "up"
+                        else (lo, hi - occupied)
+                    )
+                    if max(target_lo, vacated[0]) < min(target_hi, vacated[1]):
+                        return None
+        elif pending_floats:
+            return None
+
         for name in plan.flush:
             bands[name].pack_on_device()
-        # The other ends settle too, as at a host relief's entry, so their
-        # takes choose among the same holes.
+        if target is not None:
+            target.relocate_on_device(first, end)
         for band in self.bands:
             band.settle_pending()
-        return msgspec.structs.replace(plan, flush=())
+        return msgspec.structs.replace(plan, flush=(), targets={})
 
     def _relief_plan(self, demands: Dict[str, int]):
         held = False

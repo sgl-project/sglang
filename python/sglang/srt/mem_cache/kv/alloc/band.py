@@ -80,6 +80,7 @@ from sglang.srt.mem_cache.kv.alloc.signals import (
     TransferRelease,
     keys_of,
     signal_fired,
+    supports_device_recovery,
     unreleased_transfers,
     wait_signals,
 )
@@ -3558,6 +3559,61 @@ class FloatBand(Band):
         return before - self._span_pages()
 
     # -- on-demand data movement --
+
+    def can_relocate_on_device(self) -> bool:
+        return (
+            supports_device_recovery(self.device)
+            and self.min_page_index >= 1
+            and not self.usage.fixed
+            and not self.records_transfers
+            and (self.usage.latest_forward is not None or not self.usage.forwards())
+        )
+
+    def relocate_on_device(self, first: int, end: int) -> None:
+        """Relocate a float without reading its holes or move pairs on the host.
+
+        The caller has excluded fixed pages, transfers and outstanding fences
+        across the chain. Live pages inside the target keep their bindings.
+        The latest forward orders the copy and reuse of the old span.
+        """
+        live = self._live_pages()
+        old_first, old_end = self._span_range()
+        self._settle_inflight_forward()
+        self.settle_pending()
+        self.usage.take_ready_vacated(urgent=True)
+
+        p2v = self.ids.physical_to_virtual
+        old = torch.arange(old_first, old_end, device=self.device)
+        new = torch.arange(first, end, device=self.device)
+        outside = (old < first) | (old >= end)
+        sent = self.num_pages
+        overlap = max(0, min(old_end, end) - max(old_first, first))
+        capacity = min(live, old_end - old_first - overlap)
+        if capacity:
+            src = torch.where(outside & (p2v[old_first:old_end] >= 0), old, sent)
+            src = torch.sort(src).values[:capacity]
+            dst = torch.where(p2v[first:end] < 0, new, sent)
+            dst = torch.sort(dst).values[:capacity]
+            moves = src != sent
+            src = torch.where(moves, src, 0)
+            dst = torch.where(moves, dst, 0)
+            self._count_move_batch()
+            self._move_pages(src, dst)
+            moved = remap_packed_pages(src, dst, self.ids.virtual_to_physical, p2v)
+            self._inverse_history.append((src, dst, moved))
+        for use in self.usage.uses:
+            if use.unit_tokens is None:
+                use.host_pages = None
+        self.low_wm_page, self.high_wm_page = first, end
+        num_holes = end - first - live
+        if num_holes:
+            candidates = torch.where(p2v[first:end] < 0, new, sent)
+            holes = torch.topk(candidates, num_holes, largest=False, sorted=True).values
+        else:
+            holes = new.new_empty(0)
+        self._set_free_pages(holes, host=None)
+        self._free_phys_sorted = holes
+        self._holes_dirty = True
 
     def relocate_into(self, first: int, end: int) -> int:
         """Move this float into the page block ``[first, end)``: live pages
