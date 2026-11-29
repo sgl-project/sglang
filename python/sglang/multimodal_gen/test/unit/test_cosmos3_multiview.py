@@ -2289,6 +2289,74 @@ class TestInputLoading(unittest.TestCase):
                 self.assertNotIn("keep_frames", decode.call_args_list[1].kwargs)
                 super_forward.assert_called_once()
 
+        from sglang.multimodal_gen.configs.pipeline_configs.base import PipelineConfig
+        from sglang.multimodal_gen.configs.task_type import DataType
+        from sglang.multimodal_gen.runtime.entrypoints.utils import CudaVideoEncoder
+
+        self.assertFalse(
+            CudaVideoEncoder.can_open("out.mp4", device=torch.device("cpu"))
+        )
+        self.assertFalse(
+            CudaVideoEncoder.can_open("out.avi", device=torch.device("cuda"))
+        )
+        self.assertFalse(
+            CudaVideoEncoder.can_open(
+                "out.mp4", device=torch.device("cuda"), output_compression=5
+            )
+        )
+        self.assertEqual(
+            CudaVideoEncoder.can_open("out.mp4", device=torch.device("cuda")),
+            "memfd_create" in vars(os),
+        )
+        calls = 0
+
+        def count_decoder(_module, _args, _out):
+            nonlocal calls
+            calls += 1
+
+        hook = stage.vae.decoder.register_forward_hook(count_decoder)
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                cpu_batch = SimpleNamespace(
+                    extra={
+                        multiview_stage.EXTRA_NUM_VIEWS: 2,
+                        multiview_stage.EXTRA_LATENT_FRAMES_PER_VIEW: 3,
+                        multiview_stage.EXTRA_PACKED_SHAPES: (
+                            tuple(latents.shape[1:]),
+                        ),
+                    },
+                    latents=latents.flatten(1),
+                    sampling_params=SimpleNamespace(
+                        quality="lossless", resolved_lidar=lambda: None
+                    ),
+                    action_latents=None,
+                    audio_latents=None,
+                    use_guardrails=False,
+                    is_warmup=True,
+                    save_output=True,
+                    return_file_paths_only=True,
+                    return_raw_frames=False,
+                    data_type=DataType.VIDEO,
+                    enable_frame_interpolation=False,
+                    enable_upscaling=False,
+                    fps=30,
+                    num_frames=18,
+                    output_compression=None,
+                    x264_preset=None,
+                    metrics=None,
+                    rollout_trajectory_data=None,
+                    output_file_path=lambda count, idx: os.path.join(tmp, "out.mp4"),
+                )
+                server_args = SimpleNamespace(
+                    enable_torch_compile=False, pipeline_config=PipelineConfig()
+                )
+                result = stage.forward(cpu_batch, server_args)
+        finally:
+            hook.remove()
+        self.assertEqual(calls, 6)
+        self.assertIsNone(result.output_file_paths)
+        self.assertEqual(tuple(result.output.shape), (1, 3, 18, 32, 48))
+
     def test_cfg_parallel_keeps_single_rank_decode_for_unsharded_vae(self):
         """Under CFG parallel, an unsharded VAE decodes only on the main rank and
         checks save completion locally without entering the decode collective."""

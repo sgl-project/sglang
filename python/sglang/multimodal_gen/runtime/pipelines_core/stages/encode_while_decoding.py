@@ -49,21 +49,39 @@ def can_encode_while_decoding(
 
 
 def output_rank_video_path(
-    batch: Req, server_args: ServerArgs, batch_size: int
+    batch: Req,
+    server_args: ServerArgs,
+    batch_size: int,
+    *,
+    device: torch.device | None = None,
 ) -> str | None:
     """Where the output rank can write the MP4 during the decode, on every rank."""
     if not can_encode_while_decoding(batch, server_args, batch_size):
         return None
-    return batch.output_file_path(1, 0)
+    save_file_path = batch.output_file_path(1, 0)
+    if device is not None:
+        from sglang.multimodal_gen.runtime.entrypoints.utils import CudaVideoEncoder
+
+        if not CudaVideoEncoder.can_open(
+            save_file_path,
+            device=device,
+            output_compression=batch.output_compression,
+        ):
+            return None
+    return save_file_path
 
 
 def streamed_video_output_path(
-    batch: Req, server_args: ServerArgs, batch_size: int
+    batch: Req,
+    server_args: ServerArgs,
+    batch_size: int,
+    *,
+    device: torch.device | None = None,
 ) -> str | None:
     """Where the output rank can write the MP4 during the decode, if anywhere."""
     if model_parallel_is_initialized() and get_replica_group().rank_in_group != 0:
         return None
-    return output_rank_video_path(batch, server_args, batch_size)
+    return output_rank_video_path(batch, server_args, batch_size, device=device)
 
 
 def output_rank_saved(saved: bool) -> bool:

@@ -2672,7 +2672,7 @@ class Cosmos3DecodingStage(PipelineStage):
         if not self._streams_frames(batch):
             return None
         save_file_path = streamed_video_output_path(
-            batch, server_args, int(batch.latents.shape[0])
+            batch, server_args, int(batch.latents.shape[0]), device=batch.latents.device
         )
         if save_file_path is None:
             return None
