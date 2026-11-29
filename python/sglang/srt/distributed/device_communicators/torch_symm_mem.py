@@ -62,6 +62,11 @@ class TorchSymmMemCommunicator:
         self.disabled = True
         self.buffer = None
         self.max_size = 0
+        # Opt-in: sizes at or above the cap go back to the default all-reduce,
+        # and two-shot can replace multimem where it measures faster.
+        cap_mb = envs.SGLANG_TORCH_SYMM_MEM_AR_MAX_MB.get()
+        self.all_reduce_cap = cap_mb << 20 if cap_mb > 0 else None
+        self.force_two_shot = envs.SGLANG_TORCH_SYMM_MEM_TWO_SHOT.get()
 
         if not torch_symm_mem_available:
             return
@@ -130,7 +135,8 @@ class TorchSymmMemCommunicator:
           - Communicator must be enabled.
           - dtype must be bfloat16 (matches kernel + buffer dtype).
           - Total byte size must be 4-byte aligned (hardware requirement).
-          - Payload must be smaller than the symmetric-memory max size.
+          - Payload must be smaller than the symmetric-memory max size and,
+            when set, than SGLANG_TORCH_SYMM_MEM_AR_MAX_MB.
 
         Returns:
             True if the symmetric-memory path can handle this tensor.
@@ -145,7 +151,10 @@ class TorchSymmMemCommunicator:
         # enforce 4-byte alignment
         if inp_size % 4 != 0:
             return False
-        return inp_size < self.max_size
+        max_size = self.max_size
+        if self.all_reduce_cap is not None:
+            max_size = min(max_size, self.all_reduce_cap)
+        return inp_size < max_size
 
     def all_reduce(
         self, inp: torch.Tensor, *, out: Optional[torch.Tensor] = None
@@ -170,8 +179,10 @@ class TorchSymmMemCommunicator:
         if out is None:
             out = torch.empty_like(inp)
         self.buffer[: inp.numel()].copy_(inp.view(-1))
-        if self.world_size in self._WORLD_SIZES_MULTIMEM.get(
-            self.device_capability, ()
+        if (
+            not self.force_two_shot
+            and self.world_size
+            in self._WORLD_SIZES_MULTIMEM.get(self.device_capability, ())
         ):
             torch.ops.symm_mem.multimem_all_reduce_(
                 self.buffer[: inp.numel()], "sum", self.group.group_name
