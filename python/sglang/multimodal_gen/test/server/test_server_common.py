@@ -168,8 +168,8 @@ def diffusion_server(
     port = int(os.environ.get("SGLANG_TEST_SERVER_PORT", default_port))
     extra_args = "--model-type diffusion"
     if is_in_ci():
-        # Capture the seed for reproducibility without emitting prompt text.
-        extra_args += " --log-requests --log-requests-level 1"
+        # Include the public test prompts and seed alongside the worker's sampling params.
+        extra_args += " --log-requests --log-requests-level 2"
     if overrides := os.environ.get("SGLANG_TEST_SERVE_ARGS"):
         extra_args += f" {overrides}"
 
