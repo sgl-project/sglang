@@ -62,12 +62,13 @@ def fused_engram_gate(
     clamp_value: float,
     input_ids: Optional[torch.Tensor] = None,
     image_token_id: Optional[int] = None,
+    *,
+    ascend_950: bool = False,
 ) -> torch.Tensor:
-    """Rows whose ``input_ids`` entry is ``image_token_id`` keep ``x`` unchanged."""
+    """Run the fused gate. Set ``ascend_950`` after checking device capability."""
     assert x.ndim == 3 and kv.ndim == 2
     t, hc, d = x.shape
-    ascend_950 = x.device.type == "npu"
-    assert ascend_950 or x.is_cuda
+    assert x.device.type == ("npu" if ascend_950 else "cuda")
     assert kv.shape == (t, (hc + 1) * d)
     assert q_weight.shape == k_weight.shape == (hc, d)
     assert input_ids is None or (
