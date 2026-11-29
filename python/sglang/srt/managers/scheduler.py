@@ -354,6 +354,10 @@ from sglang.srt.managers.utils import (
     make_abort_req,
     validate_input_length,
 )
+from sglang.srt.mem_cache.kv_cache_configurator import (
+    assigned_gpu_memory_mib,
+    default_decode_admission_limit,
+)
 from sglang.srt.mem_cache import kv_cache_builder
 from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
 from sglang.srt.mem_cache.capacity import shares_memory
@@ -1326,11 +1330,32 @@ class Scheduler(
                 min_free_slots=min_free_slots
             )
         if not get_parallel().pp_max_micro_batch_size:
+            micro_batch_limit = max(
+                self.max_running_requests // get_parallel().pp_size, 1
+            )
+            if get_schedule().max_running_requests is None:
+                capped = default_decode_admission_limit(
+                    micro_batch_limit,
+                    is_generation=self.is_generation,
+                    gpu_mem_mib=assigned_gpu_memory_mib(
+                        self.device, get_device().gpu_id
+                    ),
+                    device=self.device,
+                )
+                if capped < micro_batch_limit and get_parallel().tp_rank == 0:
+                    logger.info(
+                        "Admission limit defaults to %d requests (the request pool "
+                        "holds %d), the largest decode CUDA graph batch size, so "
+                        "decode does not fall back to eager. Raise "
+                        "--cuda-graph-max-bs-decode to admit more, or set "
+                        "--max-running-requests.",
+                        capped,
+                        self.max_running_requests,
+                    )
+                micro_batch_limit = capped
             get_context().override(
                 "scheduler.pp_max_micro_batch_size_default",
-                pp_max_micro_batch_size=max(
-                    self.max_running_requests // get_parallel().pp_size, 1
-                ),
+                pp_max_micro_batch_size=micro_batch_limit,
             )
 
         self.tp_group = get_parallel().tp_group

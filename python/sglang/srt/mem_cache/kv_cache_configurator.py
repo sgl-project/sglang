@@ -145,63 +145,68 @@ logger = logging.getLogger(__name__)
 
 
 def _decode_cuda_graph_max_bs() -> Optional[int]:
-    """Largest decode batch that replays a CUDA graph, or None when decode never does."""
+    """Largest decode batch that replays a CUDA graph, or None when decode never does.
+
+    Capture keeps only batch sizes that are a multiple of the graph alignment (see
+    get_batch_sizes_to_capture), so take the largest surviving bucket, not the largest
+    one listed.
+    """
     if get_disagg().disaggregation_mode == "prefill":
         return None
     decode = get_exec().graph.cuda_graph_config.decode
     if decode.backend == Backend.DISABLED:
         return None
+    alignment = get_cuda_graph_batch_size_alignment()
     if decode.bs:
-        return max(decode.bs)
-    return decode.max_bs
+        kept = [bs for bs in decode.bs if bs % alignment == 0]
+        return max(kept) if kept else None
+    if decode.max_bs is None:
+        return None
+    return decode.max_bs // alignment * alignment
 
 
-def _cap_to_decode_graph_range(
-    max_num_reqs: int,
+def assigned_gpu_memory_mib(device: str, gpu_id: int) -> Optional[float]:
+    """Total memory of the GPU this worker runs on, in MiB (None when unknown).
+
+    get_device_memory_capacity lists every GPU on the host and returns the smallest,
+    which is the wrong answer for a worker pinned with --base-gpu-id on a mixed host.
+    """
+    if device != "cuda" or is_hip() or not torch.cuda.is_available():
+        return None
+    return torch.cuda.get_device_properties(gpu_id).total_memory / (1 << 20)
+
+
+def default_decode_admission_limit(
+    limit: int,
     *,
     is_generation: bool = True,
-    gpu_mem_mib: Optional[int] = None,
+    gpu_mem_mib: Optional[float] = None,
     device: str = "cuda",
 ) -> int:
-    """Default the running-request limit to the decode CUDA graph range, on CUDA
-    GPUs in the 20 to 35 GiB tier alone (sgl-project/sglang#53431).
+    """Default admission limit (requests per micro-batch) within the decode CUDA graph
+    range, on NVIDIA GPUs in the 20 to 35 GiB tier alone (sgl-project/sglang#53431).
 
     Larger decode batches run eagerly; when launch-bound, the slower steps keep the
-    batch above the graph range. Other tiers, other devices (get_device_memory_capacity
-    reports host RAM for "cpu" and its own memory for npu, xpu and the rest) and
-    models that never replay a decode graph keep the KV-derived limit.
+    batch above the graph range. This bounds how many requests the scheduler admits,
+    not the request pool, so a beam request wider than the limit still fits (it counts
+    as one request and takes beam_width pool rows). Other tiers, other devices (ROCm
+    also reports device "cuda"; assigned_gpu_memory_mib returns None for it), pipeline
+    parallelism (stages can differ in memory, graph buckets and micro-batch size, so
+    there is no single limit to agree on) and models that never replay a decode graph
+    keep the limit they had.
     """
     if (
         device != "cuda"
         or not is_generation
         or gpu_mem_mib is None
+        or get_parallel().pp_size > 1
         or not GPU_TIER_20_35_GIB_MIN_MIB <= gpu_mem_mib < GPU_TIER_20_35_GIB_MAX_MIB
     ):
-        return max_num_reqs
+        return limit
     graph_cap = _decode_cuda_graph_max_bs()
-    if graph_cap is None:
-        return max_num_reqs
-    # Capture keeps only batch sizes that are a multiple of this alignment (doubled
-    # under two-batch overlap, times attn_tp for gathered buffers), so a range of 65
-    # replays up to 64. See get_batch_sizes_to_capture.
-    alignment = get_cuda_graph_batch_size_alignment()
-    graph_cap = graph_cap // alignment * alignment
-    if graph_cap <= 0:
-        return max_num_reqs
-    # The scheduler gives each pipeline microbatch max_running_requests // pp_size
-    # rows (scheduler.py, pp_max_micro_batch_size), and a microbatch replays the graph.
-    limit = graph_cap * get_parallel().pp_size
-    if max_num_reqs <= limit:
-        return max_num_reqs
-    logger.info(
-        "max_running_requests defaults to %d (was %d), the largest "
-        "decode CUDA graph batch size times the pipeline stages, so decode does "
-        "not fall back to eager. Raise --cuda-graph-max-bs-decode to allow more "
-        "running requests, or set --max-running-requests.",
-        limit,
-        max_num_reqs,
-    )
-    return limit
+    if graph_cap is None or graph_cap <= 0:
+        return limit
+    return min(limit, graph_cap)
 
 
 def _should_elide_dsa_index_k(*, is_draft_worker: bool) -> bool:
@@ -3581,12 +3586,6 @@ class KVCacheConfigurator:
         else:
             requested_per_worker = None
             max_num_reqs = min(estimated, token_capacity // 2)
-            max_num_reqs = _cap_to_decode_graph_range(
-                max_num_reqs,
-                is_generation=self.model_config.is_generation,
-                gpu_mem_mib=get_device_memory_capacity(self.device),
-                device=self.device,
-            )
 
         capped_by_mamba = False
         if self.mambaish_config is not None:

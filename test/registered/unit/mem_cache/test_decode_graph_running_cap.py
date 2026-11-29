@@ -1,4 +1,4 @@
-"""Default max_running_requests stays within the decode CUDA graph range on the 20 to 35 GiB tier (#33483).
+"""Default admission limit stays within the decode CUDA graph range on the 20 to 35 GiB tier (#33483).
 
 CPU-only.
 """
@@ -53,7 +53,7 @@ def _cap(
             )
         )
         gpu_mem = None if gpu_gib is None else int(gpu_gib * GIB)
-        return kvc._cap_to_decode_graph_range(
+        return kvc.default_decode_admission_limit(
             n, is_generation=is_generation, gpu_mem_mib=gpu_mem, device=device
         )
 
@@ -115,13 +115,52 @@ class TestCapMatchesWhatTheRunnerReplays(CustomTestCase):
     def test_range_smaller_than_the_alignment_leaves_limit_unchanged(self):
         self.assertEqual(_cap(4096, max_bs=3, alignment=8), 4096)
 
-    def test_pipeline_parallel_gets_one_graph_range_per_microbatch(self):
-        # The scheduler divides max_running_requests by pp_size for each microbatch.
-        self.assertEqual(_cap(4096, max_bs=128, pp=4), 512)
-        self.assertEqual(_cap(300, max_bs=128, pp=4), 300)
+    def test_bucket_list_uses_the_largest_surviving_bucket(self):
+        # Capture drops buckets that are not a multiple of the alignment, so [32, 65]
+        # at alignment 2 replays up to 32, not 64.
+        self.assertEqual(_cap(4096, bs=[32, 65], alignment=2), 32)
+        self.assertEqual(_cap(4096, bs=[3, 5], alignment=2), 4096)
+
+    def test_pipeline_parallel_keeps_the_kv_derived_limit(self):
+        # Stages can differ in memory, buckets and micro-batch size, so no single
+        # per-stage limit exists to agree on.
+        self.assertEqual(_cap(4096, max_bs=128, pp=2), 4096)
+        self.assertEqual(_cap(4096, max_bs=128, pp=4), 4096)
 
     def test_models_that_never_decode_with_a_graph_are_unchanged(self):
         self.assertEqual(_cap(4096, max_bs=128, is_generation=False), 4096)
+
+
+class TestAssignedGpuMemory(CustomTestCase):
+    def _mem(self, *, device="cuda", hip=False, available=True, gpu_id=0, total=None):
+        props = {0: 80 * GIB, 1: 24 * GIB}
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(kvc, "is_hip", return_value=hip))
+            stack.enter_context(
+                patch.object(kvc.torch.cuda, "is_available", return_value=available)
+            )
+            stack.enter_context(
+                patch.object(
+                    kvc.torch.cuda,
+                    "get_device_properties",
+                    side_effect=lambda i: SimpleNamespace(
+                        total_memory=props[i] * (1 << 20)
+                    ),
+                )
+            )
+            return kvc.assigned_gpu_memory_mib(device, gpu_id)
+
+    def test_reads_the_assigned_gpu_not_the_smallest_on_the_host(self):
+        # An H100 chosen with --base-gpu-id next to a 24 GiB card stays out of the tier.
+        self.assertEqual(self._mem(gpu_id=0), 80 * GIB)
+        self.assertEqual(self._mem(gpu_id=1), 24 * GIB)
+
+    def test_rocm_reports_no_memory_so_the_nvidia_tier_never_applies(self):
+        self.assertIsNone(self._mem(hip=True))
+
+    def test_other_devices_and_missing_cuda_report_no_memory(self):
+        self.assertIsNone(self._mem(device="cpu"))
+        self.assertIsNone(self._mem(available=False))
 
 
 if __name__ == "__main__":
