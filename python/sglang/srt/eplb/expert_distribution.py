@@ -166,7 +166,13 @@ class ExpertDistributionRecorder(ABC):
     def with_forward_pass(self, forward_pass_id: int, forward_batch: ForwardBatch):
         yield {}
 
-    def on_select_experts(self, topk_ids: torch.Tensor):
+    def on_select_experts(
+        self,
+        topk_ids: torch.Tensor,
+        *,
+        num_token_non_padded: Optional[torch.Tensor] = None,
+    ):
+        """Record routed IDs, excluding padded rows if a valid count is supplied."""
         pass
 
     def get_current_pass_count_buffer(self):
@@ -308,8 +314,26 @@ class _ExpertDistributionRecorderReal(ExpertDistributionRecorder):
                 forward_pass_id, gatherer_key, single_pass_data, outputs
             )
 
-    def on_select_experts(self, topk_ids: torch.Tensor):
-        self._on_hook("on_select_experts", topk_ids=topk_ids)
+    def on_select_experts(
+        self,
+        topk_ids: torch.Tensor,
+        *,
+        num_token_non_padded: Optional[torch.Tensor] = None,
+    ):
+        gatherer = self._get_active_gatherer()
+        if gatherer is None:
+            return
+        if num_token_non_padded is not None:
+            # Dispatch still needs valid expert IDs on padded rows.
+            rows = torch.arange(
+                topk_ids.shape[0],
+                dtype=num_token_non_padded.dtype,
+                device=topk_ids.device,
+            )
+            topk_ids = topk_ids.masked_fill((rows >= num_token_non_padded)[:, None], -1)
+        gatherer.on_select_experts(
+            layer_idx=self._current_layer_idx.value, topk_ids=topk_ids
+        )
 
     def get_current_pass_count_buffer(self):
         if not self._hook_enabled():
@@ -364,15 +388,20 @@ class _ExpertDistributionRecorderReal(ExpertDistributionRecorder):
             self._recording or torch.get_device_module().is_current_stream_capturing()
         )
 
-    def _on_hook(self, hook_name: str, **kwargs):
+    def _get_active_gatherer(self) -> Optional[_SinglePassGatherer]:
         if not self._hook_enabled():
-            return
-        gatherer = self._single_pass_gatherers[
-            self._accumulator.get_single_pass_gatherer_key(
-                self._current_debug_name.value
+            return None
+        key = self._accumulator.get_single_pass_gatherer_key(
+            self._current_debug_name.value
+        )
+        return self._single_pass_gatherers[key]
+
+    def _on_hook(self, hook_name: str, **kwargs):
+        gatherer = self._get_active_gatherer()
+        if gatherer is not None:
+            getattr(gatherer, hook_name)(
+                layer_idx=self._current_layer_idx.value, **kwargs
             )
-        ]
-        getattr(gatherer, hook_name)(layer_idx=self._current_layer_idx.value, **kwargs)
 
     def _reset(self):
         """Reset the expert distribution recorder."""

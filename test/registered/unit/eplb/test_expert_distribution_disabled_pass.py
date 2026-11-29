@@ -1,4 +1,4 @@
-"""Draft forwards must not occupy the target expert-distribution window (#48603)."""
+"""Exercise the recorder while disabled, active, and capturing a graph."""
 
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -173,6 +173,56 @@ class TestDisabledForwardPass(CustomTestCase):
             with recorder.with_forward_pass(1, _batch()):
                 ran.append(1)
         self.assertEqual(ran, [1])
+
+    def test_noop_recorder_does_not_construct_padding_mask(self):
+        recorder = _ExpertDistributionRecorderNoop()
+        ids = torch.tensor([[2, 3], [0, 1]], dtype=torch.int32)
+        count = torch.tensor(1, dtype=torch.int32)
+        with patch.object(torch, "arange") as arange:
+            recorder.on_select_experts(topk_ids=ids, num_token_non_padded=count)
+        arange.assert_not_called()
+
+    def test_inactive_recorder_does_not_construct_padding_mask(self):
+        recorder = self._make_recorder()
+        recorder._recording = False
+        ids = torch.tensor([[2, 3], [0, 1]], dtype=torch.int32)
+        count = torch.tensor(1, dtype=torch.int32)
+        device = SimpleNamespace(is_current_stream_capturing=lambda: False)
+        with (
+            patch.object(
+                expert_distribution,
+                "megamoe_prefill_only_recorder_enabled",
+                return_value=False,
+            ),
+            patch.object(torch, "get_device_module", return_value=device),
+            patch.object(torch, "arange") as arange,
+        ):
+            recorder.on_select_experts(topk_ids=ids, num_token_non_padded=count)
+        arange.assert_not_called()
+        recorder._single_pass_gatherers["primary"].on_select_experts.assert_not_called()
+
+    def test_padded_ids_are_recorded_during_capture_before_recording_starts(self):
+        recorder = self._make_recorder()
+        recorder._recording = False
+        gatherer = recorder._single_pass_gatherers["primary"]
+        ids = torch.tensor([[2, 3], [0, 1]], dtype=torch.int32)
+        count = torch.tensor(1, dtype=torch.int32)
+        device = SimpleNamespace(is_current_stream_capturing=lambda: True)
+        with (
+            patch.object(
+                expert_distribution,
+                "megamoe_prefill_only_recorder_enabled",
+                return_value=False,
+            ),
+            patch.object(torch, "get_device_module", return_value=device),
+        ):
+            recorder.on_select_experts(topk_ids=ids, num_token_non_padded=count)
+
+        gatherer.on_select_experts.assert_called_once()
+        recorded = gatherer.on_select_experts.call_args.kwargs
+        self.assertEqual(recorded["layer_idx"], 0)
+        self.assertEqual(recorded["topk_ids"].tolist(), [[2, 3], [-1, -1]])
+        self.assertEqual(ids.tolist(), [[2, 3], [0, 1]])
 
     def test_model_runner_disables_draft_before_entering_forward_pass(self):
         source = _model_runner_path().read_text()
