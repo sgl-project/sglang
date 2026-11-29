@@ -65,6 +65,9 @@ def _router_triton_kernel(
     stride_ik,
     stride_pm,
     stride_pk,
+    HAS_EP_REMAP: tl.constexpr = False,
+    EP_START: tl.constexpr = 0,
+    EP_END: tl.constexpr = 0,
 ) -> None:
     # Row-tiled: each program handles BLOCK_M rows; all reductions run along the
     # expert (N) axis. Tiling rows keeps CTAs large enough to stay occupancy-bound
@@ -219,6 +222,9 @@ def _router_triton_kernel(
         selected_vals = selected_vals / norm
     if APPLY_SCALE:
         selected_vals = selected_vals * routed_scaling_factor
+    if HAS_EP_REMAP:
+        in_local = (selected_idx >= EP_START) & (selected_idx < EP_END)
+        selected_idx = tl.where(in_local, selected_idx - EP_START, -1)
     if K_ROUTED < K:
         # The shared expert's contribution is independent of routed normalization.
         is_shared = (offs_k[None, :] >= K_ROUTED) & mask_k_total[None, :]
@@ -281,6 +287,8 @@ def moe_fused_gate(
     renormalize_epsilon: float = 0.0,
     packed_out: Optional[torch.Tensor] = None,
     sqrtsoftplus_log1p: bool = False,
+    ep_start: Optional[int] = None,
+    ep_end: Optional[int] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Triton fused router: scoring + bias + topk + (optional) renorm/scale.
 
@@ -322,6 +330,14 @@ def moe_fused_gate(
             "scores and bias must have same num_experts"
         )
     assert topk > num_fused_shared_experts, "topk must be > num_fused_shared_experts"
+    if ep_start is not None or ep_end is not None:
+        assert ep_start is not None and ep_end is not None, (
+            "ep_start and ep_end must both be specified"
+        )
+        assert 0 <= ep_start <= ep_end <= scores.size(1), (
+            f"invalid EP slice [{ep_start}, {ep_end}) for {scores.size(1)} experts"
+        )
+    has_ep_remap = ep_start is not None
     if input_ids is not None:
         assert bias_alt is not None and bias_alt_token_id is not None
         assert bias is not None and bias_alt.shape == bias.shape
@@ -481,6 +497,9 @@ def moe_fused_gate(
         stride_ik=indices.stride(1),
         stride_pm=packed_out.stride(0) if packed_out is not None else 0,
         stride_pk=packed_out.stride(1) if packed_out is not None else 0,
+        HAS_EP_REMAP=has_ep_remap,
+        EP_START=int(ep_start or 0),
+        EP_END=int(ep_end or 0),
         num_warps=num_warps,
         **extra,
     )

@@ -1678,6 +1678,9 @@ class Envs:
     SGLANG_DEEPEP_V2_ENABLE_PREFILL_EXPAND = EnvBool(None)
     SGLANG_DEEPEP_LL_COMBINE_SEND_NUM_SMS = EnvInt(32)
     SGLANG_BLACKWELL_OVERLAP_SHARED_EXPERTS_OUTSIDE_SBO = EnvBool(False)
+    # Disable fused StandardDispatcher EP local expert-ID remapping in
+    # moe_fused_gate (softmax path), falling back to eager PyTorch ops in dispatch.
+    SGLANG_DISABLE_FUSED_EP_REMAP = EnvBool(False)
     SGLANG_ENABLE_QWEN_DEEPEP_SHARED_OVERLAP = EnvBool(True)
     # Force dynamic Waterfill with runtime EP all-reduce instead of the default
     # static local-batch path.

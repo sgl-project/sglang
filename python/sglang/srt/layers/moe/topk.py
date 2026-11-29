@@ -54,6 +54,11 @@ from sglang.srt.layers.moe import (
     get_moe_a2a_backend,
     is_moe_input_scattered_across_dp_ranks,
 )
+from sglang.srt.layers.moe.ep_remap import (
+    EpRemapPolicy,
+    prepare_softmax_topk_kwargs,
+    resolve_ep_remap_policy,
+)
 from sglang.srt.layers.moe.utils import (
     MoeRunnerBackendLike,
     RoutingMethodType,
@@ -281,12 +286,17 @@ class TopKConfig:
     # Draft-side MoE blocks set this False so they never write the target's
     # process-global routed-experts capture buffer.
     allow_routed_experts_capture: bool = True
+    # Preserve global expert IDs when StandardDispatcher uses a custom mapping.
+    use_custom_local_expert_mapping: bool = False
     # Lazy materialization still needs the producer's solver and capture slot.
     layer_id: Optional[int] = None
     _correction_bias_dtype_cache: Optional[torch.Tensor] = field(
         default=None, init=False, repr=False, compare=False
     )
     _correction_bias_cache_key: Optional[Tuple] = field(
+        default=None, init=False, repr=False, compare=False
+    )
+    ep_remap_policy: Optional[EpRemapPolicy] = field(
         default=None, init=False, repr=False, compare=False
     )
 
@@ -360,6 +370,12 @@ class StandardTopKOutput(NamedTuple):
     @property
     def format(self) -> TopKOutputFormat:
         return TopKOutputFormat.STANDARD
+
+
+class StandardTopKOutputLocalMapped(StandardTopKOutput):
+    """Standard top-k output whose topk_ids are already mapped to local EP experts."""
+
+    __slots__ = ()
 
 
 # Standard top-k output plus the FlashInfer routed-MoE packed ids that
@@ -672,6 +688,16 @@ def resolve_routing_inputs(
     return num_token_non_padded, expert_location_dispatch_info
 
 
+def _resolve_ep_remap_policy(topk_config: TopKConfig) -> EpRemapPolicy:
+    return resolve_ep_remap_policy(
+        topk_config=topk_config,
+        is_cuda=_is_cuda,
+        use_aiter=_use_aiter,
+        is_xpu=_is_xpu,
+        is_expert_remapping_enabled_fn=is_expert_remapping_enabled,
+    )
+
+
 class TopK(BaseFusedOp):
     """
     Parameters:
@@ -753,6 +779,13 @@ class TopK(BaseFusedOp):
             allow_routed_experts_capture=allow_routed_experts_capture
             and not self.is_draft,
         )
+        if (
+            self.topk_config.output_format == TopKOutputFormat.STANDARD
+            and custom_routing_function is None
+        ):
+            self.topk_config.ep_remap_policy = _resolve_ep_remap_policy(
+                self.topk_config
+            )
 
     def routing_inputs(self):
         return resolve_routing_inputs(layer_id=self.layer_id, is_draft=self.is_draft)
@@ -787,23 +820,29 @@ class TopK(BaseFusedOp):
         self.topk_config.fused_gate_packed_ids &= (
             runner_backend is not None and runner_backend.is_flashinfer_mxfp4()
         )
-        if self.topk_config.output_format is not None:
-            return
-        if runner_backend is not None and (
-            runner_backend.is_flashinfer_trtllm()
-            and _can_bypass_trtllm_routing(self.topk_config)
-            or runner_backend.is_flashinfer_mxfp4()
-            and not self.is_fp4_experts
+        if self.topk_config.output_format is None:
+            if runner_backend is not None and (
+                runner_backend.is_flashinfer_trtllm()
+                and _can_bypass_trtllm_routing(self.topk_config)
+                or runner_backend.is_flashinfer_mxfp4()
+                and not self.is_fp4_experts
+            ):
+                output_format = (
+                    TopKOutputFormat.STANDARD
+                    if runner_backend.is_experimental_sgl_trtllm()
+                    and get_lora().enable_lora
+                    else TopKOutputFormat.BYPASSED
+                )
+            else:
+                output_format = TopKOutputFormat.STANDARD
+            self.topk_config.output_format = output_format
+        if (
+            self.topk_config.output_format == TopKOutputFormat.STANDARD
+            and self.topk_config.custom_routing_function is None
         ):
-            output_format = (
-                TopKOutputFormat.STANDARD
-                if runner_backend.is_experimental_sgl_trtllm()
-                and get_lora().enable_lora
-                else TopKOutputFormat.BYPASSED
+            self.topk_config.ep_remap_policy = _resolve_ep_remap_policy(
+                self.topk_config
             )
-        else:
-            output_format = TopKOutputFormat.STANDARD
-        self.topk_config.output_format = output_format
 
     def _apply_waterfill(self, topk_output: TopKOutput, num_tokens: int) -> TopKOutput:
         if self.enable_waterfill and self.waterfill_balancer is None:
@@ -1146,6 +1185,8 @@ def fused_topk_cpu(
     num_fused_shared_experts: int = 0,
     packed_out: Optional[torch.Tensor] = None,
     num_token_non_padded: Optional[torch.Tensor] = None,
+    ep_start: Optional[int] = None,
+    ep_end: Optional[int] = None,
 ):
     if num_fused_shared_experts != 0:
         raise ValueError(
@@ -1159,6 +1200,10 @@ def fused_topk_cpu(
         raise ValueError("packed_out is not supported for CPU fused topk")
     if num_token_non_padded is not None:
         raise ValueError("num_token_non_padded is not supported for CPU fused topk")
+    if ep_start is not None or ep_end is not None:
+        raise ValueError(
+            "EP local expert remapping is not supported for CPU fused topk"
+        )
     if correction_bias is not None and correction_bias.dtype != torch.float32:
         correction_bias = correction_bias.to(torch.float32)
 
@@ -1217,6 +1262,8 @@ def fused_topk(
     num_fused_shared_experts: int = 0,
     packed_out: Optional[torch.Tensor] = None,
     num_token_non_padded: Optional[torch.Tensor] = None,
+    ep_start: Optional[int] = None,
+    ep_end: Optional[int] = None,
 ):
     assert hidden_states.shape[0] == gating_output.shape[0], "Number of tokens mismatch"
 
@@ -1296,6 +1343,9 @@ def fused_topk(
                 topk,
                 scoring_func="softmax",
                 renormalize=renormalize,
+                num_token_non_padded=num_token_non_padded,
+                ep_start=ep_start,
+                ep_end=ep_end,
             )
         else:
             topk_softmax(
@@ -2833,6 +2883,8 @@ def select_experts(
     packed_topk = None
     # True when the router itself masked rows >= num_token_non_padded.
     padded_rows_masked = False
+    # True when the router itself remapped routed IDs to local EP slots.
+    ep_local_remapped = False
 
     simulate_uniform_experts = envs.SGLANG_SIMULATE_UNIFORM_EXPERTS.get()
     simulate_round_robin_experts = envs.SGLANG_SIMULATE_ROUND_ROBIN_EXPERTS.get()
@@ -3056,17 +3108,22 @@ def select_experts(
                         device=hidden_states.device,
                     )
 
-            # Qwen3MOE uses fused_topk
-            _fused_topk_kwargs = {}
-            # ===== TO BE REFACTORED ====
-            # Only the experimental fused topk+pack passes packed_out/num_token_non_padded;
-            # the default call keeps the upstream signature (fused_topk_cpu lacks these).
-            if packed_topk is not None:
-                _fused_topk_kwargs = dict(
-                    packed_out=packed_topk,
+            ep_policy = topk_config.ep_remap_policy or _resolve_ep_remap_policy(
+                topk_config
+            )
+            _fused_topk_kwargs, softmax_padded_masked, ep_local_remapped = (
+                prepare_softmax_topk_kwargs(
+                    policy=ep_policy,
+                    topk_config=topk_config,
+                    num_routed_experts=router_logits.shape[1],
+                    scoring_func=scoring_func,
                     num_token_non_padded=num_token_non_padded,
+                    expert_location_dispatch_info=expert_location_dispatch_info,
+                    routing_overridden=routing_overridden,
+                    packed_topk=packed_topk,
                 )
-            # ===== END TO BE REFACTORED ====
+            )
+            padded_rows_masked = softmax_padded_masked if packed_topk is None else False
             topk_weights, topk_ids = fused_topk(
                 hidden_states=hidden_states,
                 gating_output=router_logits,
@@ -3136,6 +3193,8 @@ def select_experts(
         return StandardTopKOutputPacked(
             topk_weights, topk_ids, router_logits, packed_topk
         )
+    if ep_local_remapped:
+        return StandardTopKOutputLocalMapped(topk_weights, topk_ids, router_logits)
     return StandardTopKOutput(topk_weights, topk_ids, router_logits)
 
 
