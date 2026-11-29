@@ -252,6 +252,7 @@ def main():
     parser.add_argument("artifact", nargs="?", type=Path)
     parser.add_argument("summary", nargs="?", type=Path)
     parser.add_argument("--verify-only", action="store_true")
+    parser.add_argument("--cluster-outcome", default=None)
     args = parser.parse_args()
     if not args.verify_only and (args.artifact is None or args.summary is None):
         parser.error("publishing requires the artifact and summary paths")
@@ -263,11 +264,30 @@ def main():
             validate(record)
             if record["source_sha"] != os.environ["PPU_CI_SOURCE_SHA"]:
                 raise ValueError("unmatched evidence source revision")
-            if (
-                record["schema"] == LEGACY_SCHEMA
-                and record["board"] != os.environ["PPU_CI_BOARD"]
-            ):
-                raise ValueError("unmatched legacy board")
+            if record["schema"] == LEGACY_SCHEMA:
+                if record["board"] != os.environ["PPU_CI_BOARD"]:
+                    raise ValueError("unmatched legacy board")
+            else:
+                expected_model = os.environ.get("MODEL_KEY")
+                expected_tier = os.environ.get("TIER")
+                if args.cluster_outcome is not None and (
+                    not expected_model or not expected_tier
+                ):
+                    raise ValueError("missing expected model or tier")
+                if expected_model and record["model"] != expected_model:
+                    raise ValueError("unmatched model key")
+                if expected_tier and record["tier"] != expected_tier:
+                    raise ValueError("unmatched recipe tier")
+            if args.cluster_outcome is not None:
+                if args.cluster_outcome not in {
+                    "success",
+                    "failure",
+                    "cancelled",
+                    "skipped",
+                }:
+                    raise ValueError("invalid cluster outcome")
+                if args.cluster_outcome == "success" and record["outcome"] != "pass":
+                    raise ValueError("cluster step succeeded without passing evidence")
         else:
             publish(record, args.artifact, args.summary, sys.stdout)
     except (ValueError, OSError, KeyError, TypeError, OverflowError, RecursionError):
