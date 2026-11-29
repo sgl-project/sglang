@@ -603,6 +603,37 @@ def handle_multi_item_scoring(server_args: Any):
     )
 
 
+# Models whose linear-attention layers are Kimi Delta Attention.
+_KDA_HYBRID_ARCHS = frozenset(
+    {
+        "KimiLinearForCausalLM",
+        "KimiK3ForConditionalGeneration",
+        "KimiK31ForConditionalGeneration",
+        "Glm5NextForConditionalGeneration",
+    }
+)
+
+
+def _check_deterministic_kda(cfg: Any) -> None:
+    """Kimi Delta Attention settings under which a request's result depends on its
+    batch or on where chunked prefill cuts it."""
+    if cfg.mamba_ssm_dtype == "bfloat16":
+        # A chunked prefill stores the recurrent state at each cut in the cache's
+        # dtype, while one extend carries fp32 through the same boundary.
+        raise ValueError(
+            "Deterministic inference with Kimi Delta Attention needs an fp32 "
+            "recurrent state; --mamba-ssm-dtype bfloat16 rounds it at chunked-prefill "
+            "cuts. Use --mamba-ssm-dtype float32."
+        )
+    if (cfg.linear_attn_prefill_backend or cfg.linear_attn_backend) == "flashinfer":
+        # A one-token extend alone runs on Triton and beside a longer extend on
+        # FlashInfer; the two round differently.
+        raise ValueError(
+            "Deterministic inference with Kimi Delta Attention does not support "
+            "--linear-attn-prefill-backend flashinfer. Use the triton prefill backend."
+        )
+
+
 def handle_deterministic_inference(server_args: Any):
     from sglang.srt.arg_groups.choices import (
         RADIX_SUPPORTED_DETERMINISTIC_ATTENTION_BACKEND,
@@ -645,6 +676,7 @@ def handle_deterministic_inference(server_args: Any):
 
         run_post_process_pass(server_args, _deterministic_sampling_backend)
         is_deepseek_model = False
+        model_arch = None
         if parse_connector_type(cfg.model_path) != ConnectorType.INSTANCE:
             try:
                 hf_config = model_config_of(server_args).hf_config
@@ -661,6 +693,9 @@ def handle_deterministic_inference(server_args: Any):
                 ]
             except Exception:
                 pass
+
+        if model_arch in _KDA_HYBRID_ARCHS:
+            _check_deterministic_kda(cfg)
 
         # Check attention backend
         run_post_process_pass(server_args, _deterministic_attention_backend)
