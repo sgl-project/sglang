@@ -2087,7 +2087,9 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             weight_block_size=self.weight_block_size,
             w2_weight_block_size=self.w2_weight_block_size,
             allow_fp8_blockwise_tail=self._supports_blockwise_fp8_tail(layer),
-            is_aiter_moe=_use_aiter and not self._deterministic_fp8_experts_on_triton(),
+            is_aiter_moe=self._lays_out_experts_for_aiter(
+                intermediate_size_per_partition
+            ),
             **extra_weight_attrs,
         )
 
@@ -3241,6 +3243,22 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                 requires_grad=False,
             )
             torch.cuda.empty_cache()
+
+    def _lays_out_experts_for_aiter(self, intermediate_size_per_partition: int) -> bool:
+        """Whether the experts are padded for AITER's MoE: always with AITER, but when
+        deterministic mode moves block-FP8 experts to Triton, only where the scale grid
+        still needs it. A shard off the block grid (192 wide with 128 x 128 blocks at
+        TP1, scales unrefined) loads only padded to 256, which Triton also reads."""
+        if not _use_aiter:
+            return False
+        if not self._deterministic_fp8_experts_on_triton():
+            return True
+        block_n = self.weight_block_size[0]
+        block_k = (self.w2_weight_block_size or self.weight_block_size)[1]
+        return (
+            intermediate_size_per_partition % block_n != 0
+            or intermediate_size_per_partition % block_k != 0
+        )
 
     def _deterministic_fp8_experts_on_triton(self) -> bool:
         """Deterministic mode runs block-FP8 experts through the Triton runner on ROCm:

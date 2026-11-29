@@ -64,6 +64,27 @@ class TestDeterministicFp8MoeRunner(CustomTestCase):
         self.assertFalse(self._on_triton(_method(), int4=True))
         self.assertFalse(self._on_triton(_method(), runner_auto=False))
 
+    def test_experts_padded_for_aiter_only_where_the_scale_grid_needs_it(self):
+        # (block sizes w13, w2), shard width, deterministic -> padded
+        for (w13, w2), width, det, padded in [
+            (([64, 128], [128, 64]), 192, True, False),  # TP>1, refined scales
+            (([128, 128], None), 192, True, True),  # TP1, unrefined scales
+            (([128, 128], None), 768, True, False),
+            (([64, 128], [128, 64]), 192, False, True),  # normal mode keeps AITER
+        ]:
+            method = _method()
+            method.weight_block_size, method.w2_weight_block_size = w13, w2
+            with (
+                self.subTest(w13=w13, width=width, det=det),
+                mock.patch.object(
+                    Fp8MoEMethod,
+                    "_deterministic_fp8_experts_on_triton",
+                    return_value=det,
+                ),
+                mock.patch.object(fp8_module, "_use_aiter", True),
+            ):
+                self.assertEqual(method._lays_out_experts_for_aiter(width), padded)
+
     def test_non_standard_dispatcher_is_refused(self):
         mori = _backend(none=False, value="mori")
         with self.assertRaisesRegex(ValueError, "moe-a2a-backend is mori"):
