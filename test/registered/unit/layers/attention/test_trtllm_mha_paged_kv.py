@@ -345,5 +345,64 @@ class TestTRTLLMHAFullAttnKVSplit(CustomTestCase):
             self.assertEqual(decode.get_device_sm_count(None), self.SMS)
 
 
+class TestTRTLLMHADecodeSeqLenSplits(CustomTestCase):
+    """SGLANG_TRTLLM_MHA_DECODE_SEQ_LEN_SPLITS groups full-attention decode
+    requests by KV length; sliding-window layers run as one call."""
+
+    SEQ_LENS = (7, 900, 3, 450, 60, 1000, 20, 300)
+    Q_LEN = 2
+
+    def _decode(self, *, window_left, hoist=False):
+        backend = TRTLLMHAAttnBackend.__new__(TRTLLMHAAttnBackend)
+        backend.decode_seq_len_splits = 4
+        backend.decode_split_hoist = hoist
+        backend._full_attn_kv_splits = 0
+        backend.q_data_type = torch.bfloat16
+        backend.max_kv_len = 1024
+        backend.workspace_buffer = backend._multi_ctas_kv_counter_buffer = None
+        bs = len(self.SEQ_LENS)
+        query = torch.randn(bs * self.Q_LEN, 4, 8).to(torch.bfloat16)
+        launches = []
+
+        def launch(**kwargs):
+            launches.append(kwargs["seq_lens"].tolist())
+            return kwargs["query"].clone()
+
+        decode = SimpleNamespace(trtllm_batch_decode_with_kv_cache=launch)
+        with patch.object(
+            trtllm_mha_backend,
+            "flashinfer",
+            SimpleNamespace(decode=decode),
+            create=True,
+        ):
+            out = backend._run_fixed_q_len_decode(
+                query,
+                None,
+                torch.arange(bs, dtype=torch.int32).unsqueeze(1),
+                torch.tensor(self.SEQ_LENS, dtype=torch.int32),
+                bmm1_scale=1.0,
+                bmm2_scale=1.0,
+                window_left=window_left,
+                sinks=None,
+                q_len_per_req=self.Q_LEN,
+            )
+        # Every request's rows come back in their original place.
+        self.assertTrue(torch.equal(out, query))
+        return launches
+
+    def test_full_attention_runs_sorted_length_groups(self):
+        self.assertEqual(
+            self._decode(window_left=-1),
+            [[3, 7], [20, 60], [300, 450], [900, 1000]],
+        )
+
+    def test_sliding_window_runs_one_call(self):
+        for hoist in (False, True):
+            with self.subTest(hoist=hoist):
+                self.assertEqual(
+                    self._decode(window_left=127, hoist=hoist), [list(self.SEQ_LENS)]
+                )
+
+
 if __name__ == "__main__":
     unittest.main()
