@@ -89,7 +89,11 @@ class IntervalController:
         self.last_trial = None
         self.rejected_trial = None
         self.missed_plans = 0
-        self.timings = ForwardTimings(colocated=self.role == "colocated")
+        self.timings = ForwardTimings(
+            colocated=self.role == "colocated",
+            decode_attention_dp=self.role == "decode"
+            and get_parallel().attn_dp_size == self.ep_size,
+        )
         self.recommended = None
         self.reason = "waiting for representative traffic"
         self.evidence = {}

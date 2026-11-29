@@ -27,6 +27,7 @@ INSUFFICIENT_COVERAGE = "insufficient coverage"
 INSUFFICIENT_GAIN = "insufficient amortized gain"
 P95_REGRESSION = "forward P95 regression"
 RETAINED = "retained"
+_DECODE_MODES = (ForwardMode.DECODE, ForwardMode.TARGET_VERIFY, ForwardMode.IDLE)
 
 
 def _context_bucket(seq_lens_sum, batch_size):
@@ -58,6 +59,7 @@ class TimingWindow:
     all_idle: int = 0
     missing_batch_metadata: int = 0
     incomplete_by_phase: dict[str, int] = field(default_factory=dict)
+    by_rank: tuple[TimingWindow, ...] = ()
 
     def by_phase(self):
         windows = {
@@ -148,6 +150,10 @@ class IntervalTrial:
                 details["outcome"] = "phase mix changed"
             elif P95_REGRESSION in outcomes:
                 details["outcome"] = P95_REGRESSION
+        if details["outcome"] == RETAINED and self.baseline.by_rank:
+            details.update(
+                _compare_decode_ranks(self.baseline.by_rank, observed.by_rank)
+            )
         details["routing_overlap"] = route_overlap
         if details["outcome"] != INSUFFICIENT_COVERAGE and (
             route_overlap is None or route_overlap < MIN_ROUTING_OVERLAP
@@ -227,8 +233,9 @@ class _ForwardTiming:
 
 
 class ForwardTimings:
-    def __init__(self, *, colocated=False):
+    def __init__(self, *, colocated=False, decode_attention_dp=False):
         self.colocated = colocated
+        self.decode_attention_dp = decode_attention_dp
         self.events = deque(maxlen=256)
         self.stride = 0
         self.block_end = 0
@@ -334,6 +341,11 @@ class ForwardTimings:
 
     def _summarize(self, ranks):
         observations = defaultdict(list)
+        by_rank = (
+            tuple(TimingWindow(defaultdict(list)) for _ in ranks)
+            if self.decode_attention_dp
+            else ()
+        )
         incomplete_by_phase = defaultdict(int)
         steps = set().union(*ranks)
         incomplete = 0
@@ -352,6 +364,13 @@ class ForwardTimings:
                 if self.colocated:
                     incomplete_by_phase[_forward_phase(shapes)] += 1
                 continue
+            if by_rank and all(shape[0] in _DECODE_MODES for shape in shapes):
+                # Independent attention replicas can receive the same work
+                # in a different order. Keep rank identity for the tail guard.
+                for window, row in zip(by_rank, samples):
+                    if row.shape[0] != ForwardMode.IDLE:
+                        window.samples[row.shape].append(row.milliseconds)
+                shapes = tuple(sorted(shapes))
             observations[shapes].append(max(row.milliseconds for row in samples))
         return TimingWindow(
             dict(observations),
@@ -359,6 +378,7 @@ class ForwardTimings:
             idle,
             missing_metadata,
             dict(incomplete_by_phase),
+            by_rank,
         )
 
 
@@ -483,6 +503,34 @@ def compare_trial(baseline, trial, baseline_tax, trial_tax, *, minimum=MIN_TIMIN
             None if worst_common_tail_ratio is None else worst_common_tail_ratio - 1
         ),
     }
+
+
+def _compare_decode_ranks(baseline, observed):
+    """Check placement-sensitive workload and tail changes on physical ranks."""
+    before_total = sum(window.active_complete for window in baseline)
+    after_total = sum(window.active_complete for window in observed)
+    if not before_total or not after_total:
+        return {"outcome": INSUFFICIENT_COVERAGE}
+    overlap = 0.0
+    outcomes = set()
+    for before, after in zip(baseline, observed):
+        for shape, rows in before.samples.items():
+            overlap += min(
+                len(rows) / before_total,
+                len(after.samples.get(shape, ())) / after_total,
+            )
+        if before.active_complete or after.active_complete:
+            _, result = compare_trial(before, after, 0, 0, minimum=MIN_PHASE_TIMINGS)
+            outcomes.add(result["outcome"])
+
+    outcome = RETAINED
+    if INSUFFICIENT_COVERAGE in outcomes:
+        outcome = INSUFFICIENT_COVERAGE
+    elif overlap < MIN_COVERAGE:
+        outcome = "rank workload mix changed"
+    elif P95_REGRESSION in outcomes:
+        outcome = P95_REGRESSION
+    return {"outcome": outcome, "rank_workload_overlap": overlap}
 
 
 def _compare_phase_tails(baseline, observed):
