@@ -55,7 +55,7 @@ from sglang.srt.model_executor.runner.flashinfer_autotune import (
     autotune_dummy_run_ctx,
     maybe_flashinfer_autotune_extend,
     run_flashinfer_autotune_forward,
-    should_run_flashinfer_autotune,
+    runs_flashinfer_tuning_pass,
 )
 from sglang.srt.runtime_context import (
     get_disagg,
@@ -291,7 +291,7 @@ class BaseRunner(ABC):
 
             prewarm_gdn_prefill_kernels(attn_backend=mr.attn_backend, model=mr.model)
 
-        if should_run_flashinfer_autotune(self.model_runner):
+        if runs_flashinfer_tuning_pass(self.model_runner):
             buffers, batch_size = self._autotune_buffers()
             assert buffers is not None, (
                 "_autotune_buffers() must return a reusable buffer set for autotune"
