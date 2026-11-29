@@ -173,6 +173,28 @@ class SWAComponent(TreeComponent):
         super().reset_session_state()
         self._session_leaf_covered_len = {}
 
+    def _find_reusable_session_leaf(
+        self, node: Optional[UnifiedTreeNode]
+    ) -> Optional[UnifiedTreeNode]:
+        root_node = self.tree_core.root_node
+        if node is None or node is root_node:
+            return None
+
+        # SWAComponent.create_match_validator() is stateful and assumes a
+        # top-down root-to-leaf walk.
+        path: list[UnifiedTreeNode] = []
+        cur = node
+        while cur is not None and cur is not root_node:
+            path.append(cur)
+            cur = cur.parent
+
+        validator = self.create_match_validator(match_device_only=False)
+        best: Optional[UnifiedTreeNode] = None
+        for cur in reversed(path):
+            if validator(cur):
+                best = cur
+        return best
+
     def _walk_session_coverage(
         self,
         leaf: UnifiedTreeNode,

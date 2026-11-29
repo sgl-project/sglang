@@ -150,6 +150,62 @@ class TestSessionUnifiedRadixCache(CustomTestCase):
         self.assertEqual(match_len(self.cache, [1, 2, 3, 4]), 4)
         self.assertEqual(self.full.session_ref(referenced), 1)
 
+    def test_swa_find_reusable_session_leaf_walks_top_down(self):
+        """SWAComponent.create_match_validator is stateful (top-down); walking
+        bottom-up produced both false positives after a gap and false negatives
+        for short root-adjacent prefixes."""
+        from sglang.srt.mem_cache.unified_cache.components.swa import SWAComponent
+
+        root = SimpleNamespace(parent=None, key=RadixKey(array("q")), component_data={})
+        swa = SWAComponent.__new__(SWAComponent)
+        swa.component_type = ComponentType.SWA
+        swa.sliding_window_size = 16
+        swa.gates_prefix_match = True
+        swa.tree_core = SimpleNamespace(root_node=root)
+
+        def _make_node(nid, parent, length, *, swa_live):
+            return SimpleNamespace(
+                id=nid,
+                parent=parent,
+                key=RadixKey(array("q", range(nid * 100, nid * 100 + length))),
+                evicted=False,
+                backuped=False,
+                component_data={
+                    ComponentType.FULL: SimpleNamespace(
+                        value=torch.arange(length, dtype=torch.int64), host_value=None
+                    ),
+                    ComponentType.SWA: SimpleNamespace(
+                        value=(
+                            torch.arange(length, dtype=torch.int64)
+                            if swa_live
+                            else None
+                        ),
+                        host_value=None,
+                    ),
+                },
+            )
+
+        # Case 1 (false positive before fix): C only has 4 SWA tokens after gap B,
+        # so C is NOT a valid match boundary; must fall back to A.
+        node_a = _make_node(1, root, 20, swa_live=True)
+        node_b = _make_node(2, node_a, 20, swa_live=False)
+        node_c = _make_node(3, node_b, 4, swa_live=True)
+        self.assertIs(swa._find_reusable_session_leaf(node_c), node_a)
+
+        # Case 2 (false negative before fix): A2 is directly under root (no gap),
+        # so A2 IS a valid match boundary despite len=8 < window=16.
+        node_a2 = _make_node(4, root, 8, swa_live=True)
+        node_b2 = _make_node(5, node_a2, 20, swa_live=False)
+        self.assertIs(swa._find_reusable_session_leaf(node_b2), node_a2)
+
+        # Case 3 (recovery after gap): C3 (len=10) is rejected after gap B3,
+        # but continuing to D3 (len=8) reaches 18 >= window=16 and recovers D3.
+        node_a3 = _make_node(6, root, 20, swa_live=True)
+        node_b3 = _make_node(7, node_a3, 20, swa_live=False)
+        node_c3 = _make_node(8, node_b3, 10, swa_live=True)
+        node_d3 = _make_node(9, node_c3, 8, swa_live=True)
+        self.assertIs(swa._find_reusable_session_leaf(node_d3), node_d3)
+
 
 if __name__ == "__main__":
     unittest.main()
