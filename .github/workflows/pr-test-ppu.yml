@@ -341,11 +341,34 @@ jobs:
       - name: Approve only the checked single-device evidence file
         id: evidence
         if: always() && steps.cluster.outcome != 'skipped'
+        env:
+          CLUSTER_OUTCOME: ${{ steps.cluster.outcome }}
         shell: bash
         run: |
           if [[ -f ppu-public/legacy.json && ! -L ppu-public/legacy.json ]] &&
             python3 -B scripts/ci/ppu/recipe_publish.py --verify-only ppu-public/legacy.json >/dev/null 2>&1; then
-            printf 'approved=true\n' >> "$GITHUB_OUTPUT"
+            if [[ "$CLUSTER_OUTCOME" != "success" ]] || python3 -B - ppu-public/legacy.json <<'PY' >/dev/null 2>&1
+          import json
+          import os
+          import sys
+          from pathlib import Path
+
+          record = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+          if (
+              record.get("outcome") != "pass"
+              or record.get("source_sha") != os.environ["PPU_CI_SOURCE_SHA"]
+              or record.get("board") != os.environ["PPU_CI_BOARD"]
+          ):
+              raise SystemExit(1)
+          PY
+            then
+              printf 'approved=true\n' >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+          if [[ "$CLUSTER_OUTCOME" == "success" ]]; then
+            echo "::error::Single-device cluster step exited 0 without checked passing public evidence"
+            exit 1
           fi
       - name: Upload checked single-device evidence
         if: always() && steps.evidence.outputs.approved == 'true'
