@@ -1417,6 +1417,22 @@ class _Scratch(nn.Module):
         self.offsets = self.workspace[:2]  # the same allocation
 
 
+class _Method:
+    """Stands in for a quantization method that holds kernel scratch."""
+
+    _process_local_fields = frozenset({"workspace"})
+
+    def __init__(self):
+        self.workspace = torch.zeros(4)
+
+
+class _MethodScratch(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.weight = nn.Parameter(torch.ones(4), requires_grad=False)
+        self.quant_method = _Method()
+
+
 def _publish_weight(model):
     return {"0": _raw(model.weight)}
 
@@ -1461,6 +1477,38 @@ class TestProcessLocalFields(CustomTestCase):
             validator.validate(
                 **_side(apart, _Scratch), attestation=self._attestation()
             )
+
+    def test_scratch_at_another_offset_differs(self):
+        def shifted(model):
+            model.offsets = model.workspace[2:4]  # same allocation, other bytes
+            return _publish_weight(model)
+
+        with self.assertRaisesRegex(ValidationError, "1 difference.*offsets"):
+            validator.validate(
+                **_side(shifted, _Scratch), attestation=self._attestation()
+            )
+
+    def test_scratch_that_a_list_also_holds_is_still_scratch(self):
+        def listed(load):
+            def run(model):
+                storages = load(model)
+                model.buffers_seen = [model.workspace]  # another reference
+                return storages
+
+            return run
+
+        owner = _side(listed(_owner_kernel_ran), _Scratch)
+        reader = _side(listed(_publish_weight), _Scratch)
+        validator.validate(**reader, attestation=validator.attest(**owner))
+
+    def test_scratch_of_a_quantization_method_is_scratch(self):
+        def owner_ran(model):
+            model.quant_method.workspace.fill_(5.0)
+            return _publish_weight(model)
+
+        owner = _side(owner_ran, _MethodScratch)
+        reader = _side(_publish_weight, _MethodScratch)
+        validator.validate(**reader, attestation=validator.attest(**owner))
 
     def test_preflight_reads_only_its_own_version(self):
         validator.preflight(attestation=self._attestation())

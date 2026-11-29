@@ -72,7 +72,6 @@ import numpy as np
 import torch
 from torch import nn
 
-from sglang.srt.weight_cache.schema import process_local_fields
 
 _VERSION = 1
 _MAX_DEPTH = 64  # what is nested deeper is not described
@@ -350,6 +349,28 @@ def _refusing(what: str) -> Iterator[None]:
 
 def _mro(cls: type) -> tuple:
     return _TYPE["__mro__"].__get__(cls)
+
+
+def _declared_local_fields(
+    value: Any, registered: frozenset = frozenset()
+) -> frozenset:
+    """The process-local fields of ``value`` (schema.process_local_fields), read
+    from its classes' dicts only, as the walk reads everything: the names they
+    declare in ``_process_local_fields``. A module's parameter, buffer or child
+    (``registered``) cannot be one."""
+    declared = frozenset()
+    for klass in _mro(type(value)):
+        names = _TYPE["__dict__"].__get__(klass).get("_process_local_fields")
+        if names is None:
+            continue
+        if type(names) is not frozenset or any(type(n) is not str for n in names):
+            raise _Unsupported("declares process-local fields that are not names")
+        declared |= names
+    if declared & registered:
+        raise _Unsupported(
+            f"declares registered tensors process-local: {sorted(declared & registered)}"
+        )
+    return declared
 
 
 def _isa(value: Any, classes: Any) -> bool:
@@ -741,6 +762,7 @@ class _Walk:
         # its own, so they are described by kind and aliasing, never by bytes.
         self.locals: list[tuple[str, torch.Tensor]] = []
         self._local_groups: dict[tuple[str, int], int] = {}
+        self._local_extents: set[tuple[str, int, int]] = set()
 
     def _put(self, table: dict, path: str, value: Any) -> None:
         if path in self.facts or path in self.leaves:
@@ -800,16 +822,26 @@ class _Walk:
             self._put(self.facts, path, shape)
 
     def _visit_fields(
-        self, slots: list, held: Optional[dict], path: str, depth: int
+        self,
+        slots: list,
+        held: Optional[dict],
+        path: str,
+        depth: int,
+        local_fields: frozenset = frozenset(),
     ) -> None:
         """The slots of an object, and its instance dict, which is one object
-        too: two objects may share it."""
+        too: two objects may share it. ``local_fields`` are the object's
+        process-local fields (schema.process_local_fields)."""
         fields = list(slots)
         if held is not None:
             if not self._seen(held, f"{path}::<fields>", "same fields as"):
                 fields.extend(dict.items(held))
         for name, item in sorted(fields, key=lambda field: _segment(field[0])):
-            self.visit(item, f"{path}::{_segment(name)}", depth)
+            where = f"{path}::{_segment(name)}"
+            if name in local_fields and _isa(item, torch.Tensor):
+                self._local(item, where)
+            else:
+                self.visit(item, where, depth)
 
     def _held(
         self, value: Any, path: str, depth: int, skip: frozenset = frozenset()
@@ -899,8 +931,9 @@ class _Walk:
                 self._put(self.facts, path, ["opaque", _type_name(type(value))])
                 self.opaque[path] = value
                 return
+            local_fields = _declared_local_fields(value)
             self._put(self.facts, path, ["object", _type_name(type(value))])
-            self._visit_fields(slots, held, path, depth)
+            self._visit_fields(slots, held, path, depth, local_fields)
 
     def _function(self, function: types.FunctionType, path: str, depth: int) -> None:
         code = msgspec.msgpack.encode(_code(function.__code__, depth, self.budget))
@@ -931,10 +964,6 @@ class _Walk:
         return _entries(table, self.budget)
 
     def _module(self, module: nn.Module, path: str, depth: int) -> None:
-        try:
-            local_fields = process_local_fields(module)
-        except ValueError as e:
-            raise _Unsupported(str(e)) from e
         slots, held, whole = _fields(module, self.budget)
         if not whole or held is None:
             raise _Unsupported("is a module with state that its fields do not show")
@@ -962,6 +991,7 @@ class _Walk:
                 if entry is not None:
                     name = _segment(name)
                     self.visit(entry, f"{path}.{name}" if path else name, depth)
+        local_fields = _declared_local_fields(module, frozenset(registered))
         for name in sorted(fields, key=_segment):
             if name in _REGISTRIES or (name == "training" and mode is not None):
                 continue
@@ -999,12 +1029,12 @@ class _Walk:
                 self.visit(value, where, depth)
 
     def _local(self, tensor: torch.Tensor, path: str) -> None:
-        """A process-local tensor: its dtype, shape, device kind and which other
-        process-local tensors share its allocation are facts; its bytes are not.
-        A reader's must hold zeros (validate) and overlap nothing published."""
+        """A process-local tensor: its dtype, shape, strides, offset, device kind
+        and which other process-local tensors share its allocation are facts; its
+        bytes are not. A reader's must hold zeros (validate) and overlap nothing
+        published."""
         storage = _T.untyped_storage(tensor)
         device, base = str(tensor.device), _S.data_ptr(storage)
-        first = (device, base) not in self._local_groups
         group = self._local_groups.setdefault((device, base), len(self._local_groups))
         self._put(
             self.facts,
@@ -1013,21 +1043,18 @@ class _Walk:
                 "process local",
                 str(tensor.dtype),
                 list(tensor.shape),
+                list(_T.stride(tensor)),
+                _T.storage_offset(tensor),
                 tensor.device.type,
                 group,
             ],
         )
         if self.budget.final:
             self.locals.append((path, tensor))
-            if first:
-                self.spans.append(
-                    (
-                        device,
-                        base,
-                        base + _S.nbytes(storage),
-                        f"the process-local {path}",
-                    )
-                )
+            extent = (device, base, base + _S.nbytes(storage))
+            if extent not in self._local_extents:
+                self._local_extents.add(extent)
+                self.spans.append((*extent, f"the process-local {path}"))
 
     def _tensor(self, tensor: torch.Tensor, path: str, depth: int) -> None:
         if not self.budget.final:
@@ -1194,6 +1221,41 @@ def _expert_map() -> Optional[dict[str, Any]]:
     return facts
 
 
+def _fold_local_references(walk: _Walk) -> None:
+    """Another reference to a process-local allocation (a list holding the
+    scratch, say) is the same scratch: its own allocation gets no digest and
+    no span of its own, and its fact names the process-local group instead."""
+    groups = {
+        index: walk._local_groups[key]
+        for key, (index, _) in walk._own.items()
+        if key in walk._local_groups
+    }
+    if not groups:
+        return
+    for index in groups:
+        walk.allocations.pop(f"own:{index}", None)
+        walk.users.pop(f"own:{index}", None)
+    local = set(walk._local_groups)
+    walk.spans = [
+        span
+        for span in walk.spans
+        if not (span[3].startswith("the allocation of ") and span[:2] in local)
+    ]
+    for path, fact in walk.facts.items():
+        if (
+            type(fact) is list
+            and fact[:1] == ["tensor"]
+            and len(fact) == 9
+            and fact[7][0] == "own"
+            and fact[7][1] in groups
+        ):
+            walk.facts[path] = [
+                *fact[:7],
+                ["process local", groups[fact[7][1]]],
+                fact[8],
+            ]
+
+
 def _describe(
     *, model: nn.Module, storages: dict[str, torch.Tensor], constructed: Any
 ) -> tuple[_Attestation, _Walk]:
@@ -1211,6 +1273,7 @@ def _describe(
         for name, storage in dict.items(storages):
             walk.allocations[f"published:{name}"] = storage
         walk.visit(model, "")
+        _fold_local_references(walk)
         problems.extend(_overlaps(walk.spans))
         for path, held in walk.opaque.items():
             if constructed.opaque.get(path, _NO) is not held:
