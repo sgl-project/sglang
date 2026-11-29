@@ -156,6 +156,10 @@ class TestDSparkQuaRotEmbeddingDispatch(CustomTestCase):
                         side_effect=AssertionError("target embedding must not be used")
                     )
                 )
+                # The verify window build writes the bonus into the anchor column;
+                # propose reads it from there.
+                anchor = proposer.draft_block_ids_view(bs=2, device="cpu")[:, 0]
+                anchor.copy_(torch.tensor([1, 2]))
                 with self.assertRaises(_ForwardBoundaryReached):
                     proposer.propose(
                         batch=SimpleNamespace(
