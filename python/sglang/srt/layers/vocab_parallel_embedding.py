@@ -513,6 +513,10 @@ class VocabParallelEmbedding(torch.nn.Module):
         maybe_detect_oob(
             input_, 0, self.num_embeddings, "VocabParallelEmbedding input id"
         )
+        # Decode widths: the owner rank's row read directly, no all-reduce (peer_embedding.py).
+        peer = getattr(self, "_peer_gather", None)
+        if peer is not None and peer.serves(input_):
+            return peer.embed(input_)
         output_parallel = self._embed_local_shard(input_)
         # Replicated attention-TP peers have matching shapes, so all of them
         # can skip the collective for an empty idle batch.

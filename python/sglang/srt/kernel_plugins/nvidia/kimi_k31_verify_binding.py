@@ -32,6 +32,20 @@ def covers_short_verify(forward_batch, query_width):
     return int(lengths.max()) + query_width <= 2048
 
 
+def _enable_peer_embedding(embed_tokens) -> None:
+    from sglang.srt.layers.peer_embedding import enable_peer_gather
+
+    parallel = get_parallel()
+    if int(parallel.tp_size) < 2:
+        return
+    enable_peer_gather(
+        embed_tokens,
+        group=parallel.tp_group.device_group,
+        rank=int(parallel.tp_rank),
+        world=int(parallel.tp_size),
+    )
+
+
 class K31VerifyHostBinding:
     # Pack each MLA layer's indexer wk and weights_proj after [qkv-a | gate] (the sparse binding asks the plugin).
     fold_index_projection = False
@@ -225,6 +239,9 @@ class K31VerifyHostBinding:
             )
         if (len(full_ids), len(linear_ids)) != (24, 69):
             raise ValueError("K31 verify requires 24 MLA and 69 KDA layers")
+        # The verify's and the DFlash draft block's embedding (the same module) read the owner rank's row
+        # over NVLink instead of an all-reduce; collective, before the table's address is taken below.
+        _enable_peer_embedding(backbone.embed_tokens)
         return VerifyWeights(
             tuple(records),
             backbone.embed_tokens.weight,
