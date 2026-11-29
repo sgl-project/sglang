@@ -41,7 +41,7 @@ from sglang.srt.model_executor.forward_mode import (
 )
 from sglang.srt.model_executor.runner.base_runner import BaseRunner
 from sglang.srt.runtime_context import get_exec, get_parallel, get_schedule
-from sglang.srt.sampling.sampling_batch_info import adjusts_logits
+from sglang.srt.sampling.sampling_pipeline import VerifyRoute
 from sglang.srt.utils.tensor_bridge import MlxTensorView, _export_evaluated_mlx
 
 logger = logging.getLogger(__name__)
@@ -104,7 +104,11 @@ def _plain_greedy(info):
     return (
         info is not None
         and info.is_all_greedy
-        and not adjusts_logits(info, has_grammar=bool(info.grammars))
+        and not VerifyRoute.derive(
+            info,
+            has_grammar=bool(info.grammars),
+            has_watermark=info.watermark is not None,
+        ).adjusts_logits
     )
 
 
