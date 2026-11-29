@@ -237,5 +237,28 @@ class TestBaseFallbackFreeSegments(unittest.TestCase):
         self.assertTrue(torch.equal(alloc.freed[0], row[0:6]))
 
 
+class TestPagedAllocatorPageSize(unittest.TestCase):
+    """A non-positive page_size must fail fast with a clear error instead of
+    crashing later in clear() (negative num_pages makes torch.arange raise
+    a RuntimeError; page_size=0 raises ZeroDivisionError in __init__)."""
+
+    def test_non_positive_page_size_rejected(self):
+        for page_size in (0, -1):
+            with (
+                self.subTest(page_size=page_size),
+                self.assertRaisesRegex(
+                    ValueError, f"page_size must be positive, got {page_size}"
+                ),
+            ):
+                PagedTokenToKVPoolAllocator(
+                    size=2048,
+                    page_size=page_size,
+                    dtype=torch.float16,
+                    device="cpu",
+                    kvcache=None,
+                    need_sort=False,
+                )
+
+
 if __name__ == "__main__":
     unittest.main()
