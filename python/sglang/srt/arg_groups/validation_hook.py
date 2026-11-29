@@ -529,7 +529,8 @@ def check_server_args(server_args: Any):
     if cfg.max_running_requests is not None and cfg.max_running_requests <= 0:
         raise ValueError(
             "--max-running-requests must be positive when set, got "
-            f"{cfg.max_running_requests}. Omit the flag for no limit."
+            f"{cfg.max_running_requests}. Omit the flag to use the "
+            "automatic limit."
         )
 
     # Check hisparse
