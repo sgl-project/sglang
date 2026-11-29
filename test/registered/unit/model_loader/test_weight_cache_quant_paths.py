@@ -372,24 +372,9 @@ _GPT_OSS = {
 }
 
 # Server arguments WeightCacheDaemon.__init__ copies into same-named attributes.
-_DAEMON_FIELDS = (
-    "model_path",
-    "tp_size",
-    "pp_size",
-    "ep_size",
-    "moe_dp_size",
-    "enable_dp_lm_head",
-    "attn_cp_size",
-    "moe_dense_tp_size",
-    "moe_a2a_backend",
-    "deepep_mode",
-    "load_format",
-    "dtype",
-    "quantization",
-    "model_loader_extra_config",
-    "trust_remote_code",
-    "revision",
-)
+# What the daemon copies from the resolved record; the rest it reads from
+# daemon.server_args, the record itself.
+_DAEMON_FIELDS = ("model_path", "tp_size", "pp_size")
 
 
 def _device_uuid(device_id: int = 0) -> str:
@@ -419,15 +404,9 @@ def _b200():
         yield
 
 
-def _daemon_model_config(daemon) -> ModelConfig:
-    """The ModelConfig WeightCacheDaemon.load() builds from its fields."""
-    return ModelConfig(
-        model_path=daemon.model_path,
-        trust_remote_code=daemon.trust_remote_code,
-        revision=daemon.revision,
-        dtype=daemon.dtype,
-        quantization=daemon.quantization,
-    )
+def _daemon_model_config(daemon):
+    """The ModelConfig the daemon builds: from its resolved record, as the engine."""
+    return ModelConfig.from_server_args(daemon.server_args)
 
 
 class TestDaemonReadsResolvedArgs(_CheckpointCase):
@@ -509,7 +488,7 @@ class TestDaemonReadsResolvedArgs(_CheckpointCase):
                 daemon = daemon_mod.WeightCacheDaemon(
                     server_args=child_args, gpu_id=0, tp_rank=0, pp_rank=0
                 )
-            self.assertEqual(daemon.dtype, "bfloat16")
+            self.assertEqual(resolving_view(daemon.server_args).dtype, "bfloat16")
             self.assertEqual(daemon.tp_size, 2)
             self.assertEqual(_daemon_model_config(daemon).dtype, torch.bfloat16)
 
