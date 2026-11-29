@@ -80,6 +80,7 @@ from .protocol import (
     get_ready_path,
     get_socket_path,
     load_spec_mismatches,
+    post_load_packings,
     recv_msg,
     resolve_cache_quantization,
     send_msg,
@@ -551,6 +552,8 @@ class WeightCacheDaemon:
                 for name, tensor in storages.items()
                 if tensor.device != device
             },
+            # How its kernels re-laid weights out; an engine compares its own.
+            "packings": post_load_packings(self.model),
         }
         return {
             name: (tensor, False)

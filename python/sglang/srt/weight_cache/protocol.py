@@ -196,6 +196,24 @@ def post_load_packing(model: Any, name: str) -> Optional[str]:
     return None if packing is None else packing(module, param_name)
 
 
+def post_load_packings(model: Any) -> Dict[str, str]:
+    """post_load_packing of every named parameter and buffer that declares one.
+
+    The daemon sends its own with a snapshot; an engine installs the daemon's
+    re-laid bytes without post-processing them and runs its own kernels on
+    them, so it compares these with its own before anything is mapped."""
+    names = dict.fromkeys(
+        name
+        for named in (model.named_parameters, model.named_buffers)
+        for name, _ in named(remove_duplicate=False)
+    )
+    return {
+        name: packing
+        for name in names
+        if (packing := post_load_packing(model, name)) is not None
+    }
+
+
 MAX_MSG_SIZE = 256 * 1024 * 1024  # 256 MiB
 
 # The socket protocol and the meaning of a fetch_state response. 2: the

@@ -521,7 +521,7 @@ class TestLoadSpec(CustomTestCase):
 
 
 # What a daemon serves for a model that holds nothing: no storage, no bytes.
-_EMPTY_SNAPSHOT = {"load_diff": b"", "storages": {}, "host": {}}
+_EMPTY_SNAPSHOT = {"load_diff": b"", "storages": {}, "host": {}, "packings": {}}
 
 
 class TestLoadSpecMismatches(CustomTestCase):

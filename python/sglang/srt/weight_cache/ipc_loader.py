@@ -42,6 +42,7 @@ from .protocol import (
     get_socket_path,
     handshake_with_daemon,
     load_spec_mismatches,
+    post_load_packings,
     recv_msg,
     resolve_cache_quantization,
     send_msg,
@@ -318,6 +319,22 @@ class WeightCacheModelLoader(BaseModelLoader):
 
         backend = self._transport_backend
         manifest = cache_data["manifest"]
+        # The daemon's kernels re-laid some weights out (post_load_packing) and
+        # this engine runs its own kernels on those bytes, without post-processing
+        # them: a weight of the same shape in another layout would compute wrong.
+        packings = post_load_packings(model)
+        differ = sorted(
+            name
+            for name in packings.keys() | manifest["packings"].keys()
+            if packings.get(name) != manifest["packings"].get(name)
+        )
+        if differ:
+            raise RuntimeError(
+                f"[WeightCacheModelLoader] {len(differ)} weight(s) were re-laid "
+                f"out for other kernels than this engine's (post_load_packing): "
+                f"{differ[:10]}{'...' if len(differ) > 10 else ''}. Start the "
+                f"daemon and the engine from the same build and kernel settings."
+            )
         storages = {
             name: backend.import_tensor(entry)
             for name, entry in cache_data["entries"].items()
@@ -396,6 +413,11 @@ class WeightCacheModelLoader(BaseModelLoader):
             and type(manifest.get("load_diff")) is bytes
             and isinstance(manifest.get("storages"), dict)
             and isinstance(manifest.get("host"), dict)
+            and isinstance(manifest.get("packings"), dict)
+            and all(
+                type(name) is str and type(packing) is str
+                for name, packing in manifest["packings"].items()
+            )
             and isinstance(entries, dict)
             and all(
                 type(name) is str
