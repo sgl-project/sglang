@@ -560,19 +560,23 @@ class TestTransferFramesAndHistory(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as root:
             path = os.path.join(root, "control.mp4")
+            replacement = os.path.join(root, "replacement.mp4")
             with open(path, "wb") as handle:
                 handle.write(b"clip-v1")
 
-            def _iter_frames(p, max_frames):
-                yield from clip.numpy()[:max_frames]
+            def _iter_source(source):
+                def _gen(p, max_frames):
+                    yield from source.numpy()[:max_frames]
 
-            def run_once(fit):
+                return _gen
+
+            def run_once(fit, source=clip, clip_path=path):
                 with mock.patch.object(
                     control_clip,
                     "iter_video_frames",
-                    side_effect=_iter_frames,
+                    side_effect=_iter_source(source),
                 ):
-                    decode = ControlClipDecode(path, max_frames=5)
+                    decode = ControlClipDecode(clip_path, max_frames=5)
                     try:
                         with torch.no_grad(), cache.scope():
                             return encode_decoding_control_latent(
@@ -596,11 +600,40 @@ class TestTransferFramesAndHistory(unittest.TestCase):
             # Different fit geometry misses the cache and encodes once.
             run_once(fit_b)
             self.assertEqual((vae.calls, cache.hits), (4, 1))
-            # Updated file bytes at the same path miss the cache.
-            with open(path, "wb") as handle:
+            # Unused trailing frames past max_frames reuse the cached prefix entry.
+            extended = torch.cat(
+                [clip, torch.full((4, 4, 4, 3), 255, dtype=torch.uint8)], dim=0
+            )
+            long_path = os.path.join(root, "control_long.mp4")
+            with open(long_path, "wb") as handle:
+                handle.write(b"clip-v1-with-trailing-frames")
+            suffix_latent, _ = run_once(fit_a, source=extended, clip_path=long_path)
+            self.assertEqual((vae.calls, cache.hits), (4, 2))
+            self.assertTrue(torch.equal(first_latent, suffix_latent))
+            # Atomic file replacement after decode starts must not poison the cache.
+            clip_v2 = torch.full_like(clip, 200)
+            with mock.patch.object(
+                control_clip,
+                "iter_video_frames",
+                side_effect=_iter_source(clip),
+            ):
+                replaced_decode = ControlClipDecode(path, max_frames=5)
+                replaced_decode.wait(5)
+            with open(replacement, "wb") as handle:
                 handle.write(b"clip-v2")
-            run_once(fit_a)
-            self.assertEqual((vae.calls, cache.hits), (6, 1))
+            os.replace(replacement, path)
+            try:
+                with torch.no_grad(), cache.scope():
+                    stale_check_latent, _ = encode_decoding_control_latent(
+                        vae, replaced_decode, fit=fit_a, device=device
+                    )
+            finally:
+                replaced_decode.close()
+            self.assertEqual((vae.calls, cache.hits), (4, 3))
+            self.assertTrue(torch.equal(stale_check_latent, first_latent))
+            updated_latent, _ = run_once(fit_a, source=clip_v2)
+            self.assertEqual((vae.calls, cache.hits), (6, 3))
+            self.assertFalse(torch.equal(updated_latent, first_latent))
 
         # In-memory clips without a staged file still hit @cached_vae_encode.
         mem_vae = _CountingVae().eval()

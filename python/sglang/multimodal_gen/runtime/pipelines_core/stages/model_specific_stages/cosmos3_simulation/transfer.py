@@ -460,6 +460,20 @@ def streams_control_encode(vae: Any) -> bool:
     return vae.use_feature_cache
 
 
+def _frame_digest(frames: torch.Tensor) -> bytes:
+    digest = hashlib.sha256()
+    for start in range(0, int(frames.shape[1]), 16):
+        chunk = (
+            frames[:, start : start + 16]
+            .permute(1, 2, 3, 0)
+            .detach()
+            .cpu()
+            .contiguous()
+        )
+        digest.update(memoryview(chunk.reshape(-1).view(torch.uint8).numpy()).cast("B"))
+    return digest.digest()
+
+
 def encode_decoding_control_latent(
     vae: Any,
     decode: ControlClipDecode,
@@ -499,68 +513,48 @@ def encode_decoding_control_latent(
         model_parallel_is_initialized() and get_world_size() > 1
     )
     if use_cache:
-        fit_key = None
-        if fit is None:
-            fit_key = ("identity",)
-        elif isinstance(fit, partial) and fit.func in (
-            resize_center_crop_uint8,
-            direct_resize_control,
-        ):
-            fit_key = (
-                fit.func.__name__,
-                fit.args,
-                tuple(sorted(fit.keywords.items())),
-            )
-        if (
-            fit_key is not None
-            and isinstance(decode, ControlClipDecode)
-            and os.path.isfile(decode.local_path)
-        ):
-            digest = hashlib.sha256()
-            with open(decode.local_path, "rb") as handle:
-                while chunk := handle.read(2 * 1024 * 1024):
-                    digest.update(chunk)
-            cache_args = (
-                "control_clip",
-                digest.digest(),
-                decode.max_frames,
-                fit_key,
-                bool(float32_normalization),
-                str(vae_dtype),
-            )
-            posterior = cached_vae_call(
-                vae, "encode_decoding_control_latent", cache_args, stream_posterior
-            )
-            latent = posterior.mode()
-            if encoded_frames == 0:
-                # Cache hit skipped streaming, so slice the exact causal prefix frames.
-                encoded_frames = vae.causal_prefix_frames(int(latent.shape[2]))
-                decode.wait(encoded_frames)
-                raw = decode.frames(0, encoded_frames)
-                frames = raw if fit is None else fit(raw)
-            else:
-                frames = (
-                    decode.frames(0, encoded_frames)
-                    if fit is None
-                    else torch.cat(fitted, dim=1)
-                )
-            return _normalized_latent(vae, latent), frames
-        # In-memory clips without a staged file reuse @cached_vae_encode on vae.encode.
         for latent_frames in count(1):
             stop = vae.causal_prefix_frames(latent_frames)
             if decode.wait(stop) < stop:
                 break
             encoded_frames = stop
-        frames = decode.frames(0, encoded_frames)
-        if fit is not None:
-            frames = fit(frames)
-        latent = encode_control_latent(
-            vae,
-            frames,
-            device=device,
-            float32_normalization=float32_normalization,
+        if encoded_frames == 0:
+            latent = stream_posterior().mode()
+            return _normalized_latent(vae, latent), decode.frames(0, 0)
+        raw = decode.frames(0, encoded_frames)
+        frames = raw if fit is None else fit(raw)
+        cache_args = (
+            "control_frames",
+            str(frames.dtype),
+            tuple(frames.shape),
+            _frame_digest(frames),
+            bool(float32_normalization),
+            str(vae_dtype),
         )
-        return latent, frames
+
+        def encode_consumed():
+            def consumed_groups() -> Iterator[torch.Tensor]:
+                start = 0
+                for latent_frames in count(1):
+                    stop = vae.causal_prefix_frames(latent_frames)
+                    if stop > encoded_frames:
+                        return
+                    yield normalize_control_pixels(
+                        upload_control_frames(frames[:, start:stop], device).unsqueeze(
+                            0
+                        ),
+                        dtype=vae_dtype,
+                        float32_first=float32_normalization,
+                    )
+                    start = stop
+
+            with torch.no_grad():
+                return vae.encode_causal_groups(consumed_groups())
+
+        posterior = cached_vae_call(
+            vae, "encode_decoding_control_latent", cache_args, encode_consumed
+        )
+        return _normalized_latent(vae, posterior.mode()), frames
 
     latent = stream_posterior().mode()
     frames = (
