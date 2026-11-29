@@ -208,7 +208,7 @@ def _may_send_last_chunk_early(req: Req) -> bool:
 
 
 # Layouts a token-exact PD check covered with SGLANG_ENABLE_PP_PD_PREFILL_EARLY_SEND
-# on: no MLA, and no transferred state but these. Others keep the result path.
+# on: no transferred state but these. Others keep the result path.
 _PP_PD_EARLY_SEND_STATE_TYPES: frozenset = frozenset()
 
 
@@ -1858,7 +1858,6 @@ class SchedulerDisaggregationPrefillMixin:
         kv_mgr = self.disagg_prefill_bootstrap_queue.kv_manager
         return (
             get_disagg().disaggregation_transfer_backend == "mooncake"
-            and not kv_mgr.is_mla_backend
             and set(kv_mgr.kv_args.state_types) <= _PP_PD_EARLY_SEND_STATE_TYPES
             and get_disagg().disaggregation_decode_allocation_policy
             != "prefill_complete"

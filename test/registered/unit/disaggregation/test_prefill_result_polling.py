@@ -1682,8 +1682,8 @@ class TestPPPrefillEarlySend(CustomTestCase):
         self.assertTrue(enabled())  # on by default
         with envs.SGLANG_ENABLE_PP_PD_PREFILL_EARLY_SEND.override(False):
             self.assertFalse(enabled())
+        self.assertTrue(enabled(is_mla=True))
         # Layouts no token-exact check covered keep the result path.
-        self.assertFalse(enabled(is_mla=True))
         for state_type in (StateType.SWA, StateType.DSA, StateType.MAMBA):
             with self.subTest(state_type=state_type):
                 self.assertEqual(
