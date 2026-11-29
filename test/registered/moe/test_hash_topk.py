@@ -1,5 +1,6 @@
 import sys
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -105,17 +106,14 @@ def test_hash_topk_padding_mask_after_waterfill(monkeypatch, waterfill):
     if waterfill:
         router.waterfill_balancer = SimpleNamespace(expand_topk=append_shared_expert)
 
-    apply_mask = hash_topk_module._zero_topk_weights_padded_region
-    mask_widths = []
-
-    def forward_mask(weights, num_token_non_padded):
-        mask_widths.append(weights.shape[1])
-        apply_mask(weights, num_token_non_padded)
-
-    monkeypatch.setattr(
-        hash_topk_module, "_zero_topk_weights_padded_region", forward_mask
-    )
-    with hash_topk_module.envs.SGLANG_OPT_USE_FUSED_HASH_TOPK.override(False):
+    with (
+        patch.object(
+            hash_topk_module,
+            "_zero_topk_weights_padded_region",
+            wraps=hash_topk_module._zero_topk_weights_padded_region,
+        ) as mask_weights,
+        hash_topk_module.envs.SGLANG_OPT_USE_FUSED_HASH_TOPK.override(False),
+    ):
         output = router(
             hidden_states=torch.empty(2, 4),
             router_logits=torch.ones(2, 4),
@@ -123,7 +121,9 @@ def test_hash_topk_padding_mask_after_waterfill(monkeypatch, waterfill):
             num_token_non_padded=torch.tensor(1),
         )
 
-    assert mask_widths == ([2, 3] if waterfill else [2])
+    assert [call.args[0].shape[1] for call in mask_weights.call_args_list] == (
+        [2, 3] if waterfill else [2]
+    )
     expected = [0.25, 0.25, 1.0] if waterfill else [0.25, 0.25]
     assert output.topk_weights[0].tolist() == expected
     assert not output.topk_weights[1].any()
