@@ -46,7 +46,6 @@ from sglang.srt.configs.model_config import (
 )
 from sglang.srt.distributed.utils import get_pp_indices
 from sglang.srt.environ import envs
-from sglang.srt.layers.dp_attention import get_cuda_graph_batch_size_alignment
 from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
     get_kv_cache_quant_method,
     resolve_kv_cache_quant,
@@ -144,27 +143,6 @@ from sglang.srt.utils.foundry_adapter import get_foundry_adapter
 logger = logging.getLogger(__name__)
 
 
-def _decode_cuda_graph_max_bs() -> Optional[int]:
-    """Largest decode batch that replays a CUDA graph, or None when decode never does.
-
-    Capture keeps only batch sizes that are a multiple of the graph alignment (see
-    get_batch_sizes_to_capture), so take the largest surviving bucket, not the largest
-    one listed.
-    """
-    if get_disagg().disaggregation_mode == "prefill":
-        return None
-    decode = get_exec().graph.cuda_graph_config.decode
-    if decode.backend == Backend.DISABLED:
-        return None
-    alignment = get_cuda_graph_batch_size_alignment()
-    if decode.bs:
-        kept = [bs for bs in decode.bs if bs % alignment == 0]
-        return max(kept) if kept else None
-    if decode.max_bs is None:
-        return None
-    return decode.max_bs // alignment * alignment
-
-
 def assigned_gpu_memory_mib(device: str, gpu_id: int) -> Optional[float]:
     """Total memory of the GPU this worker runs on, in MiB (None when unknown).
 
@@ -179,32 +157,33 @@ def assigned_gpu_memory_mib(device: str, gpu_id: int) -> Optional[float]:
 def default_decode_admission_limit(
     limit: int,
     *,
+    graph_cap: Optional[int],
     is_generation: bool = True,
     gpu_mem_mib: Optional[float] = None,
     device: str = "cuda",
 ) -> int:
-    """Default admission limit (requests per micro-batch) within the decode CUDA graph
-    range, on NVIDIA GPUs in the 20 to 35 GiB tier alone (sgl-project/sglang#53431).
+    """Default running limit within the decode CUDA graph range, on NVIDIA GPUs in the
+    20 to 35 GiB tier alone (sgl-project/sglang#53431).
 
-    Larger decode batches run eagerly; when launch-bound, the slower steps keep the
-    batch above the graph range. This bounds how many requests the scheduler admits,
-    not the request pool, so a beam request wider than the limit still fits (it counts
-    as one request and takes beam_width pool rows). Other tiers, other devices (ROCm
-    also reports device "cuda"; assigned_gpu_memory_mib returns None for it), pipeline
-    parallelism (stages can differ in memory, graph buckets and micro-batch size, so
-    there is no single limit to agree on) and models that never replay a decode graph
-    keep the limit they had.
+    graph_cap is the largest decode batch size captured as a CUDA graph (None when
+    decode never replays one). Larger decode batches run eagerly; when launch-bound,
+    the slower steps keep the batch above the graph range. This bounds how many
+    requests the scheduler admits, not the request pool, so a beam request wider than
+    the limit still fits (it counts as one request and takes beam_width pool rows).
+    Other tiers, other devices (ROCm also reports device "cuda";
+    assigned_gpu_memory_mib returns None for it), pipeline parallelism (stages can
+    differ in memory, graph buckets and micro-batch size, so there is no single limit
+    to agree on) and models that never replay a decode graph keep the limit they had.
     """
     if (
         device != "cuda"
         or not is_generation
         or gpu_mem_mib is None
+        or graph_cap is None
+        or graph_cap <= 0
         or get_parallel().pp_size > 1
         or not GPU_TIER_20_35_GIB_MIN_MIB <= gpu_mem_mib < GPU_TIER_20_35_GIB_MAX_MIB
     ):
-        return limit
-    graph_cap = _decode_cuda_graph_max_bs()
-    if graph_cap is None or graph_cap <= 0:
         return limit
     return min(limit, graph_cap)
 

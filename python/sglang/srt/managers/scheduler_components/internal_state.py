@@ -71,7 +71,9 @@ class SchedulerInternalStateController:
             pp_size=get_parallel().pp_size,
         )
         state["startup_time"] = scheduler.startup_time
-        state["effective_max_running_requests_per_dp"] = scheduler.max_running_requests
+        state["effective_max_running_requests_per_dp"] = (
+            scheduler.effective_max_running_requests
+        )
         state["last_gen_throughput"] = scheduler.metrics_reporter.last_gen_throughput
 
     def _add_memory_usage(self, state: Dict[str, Any]) -> None:

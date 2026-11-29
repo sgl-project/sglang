@@ -1317,12 +1317,21 @@ class Scheduler(
             _,
             _,
         ) = self.tp_worker.get_worker_info()
+        # The limit the scheduler enforces. It is the request pool unless the default
+        # admission cap applies (20 to 35 GiB NVIDIA GPUs, sgl-project/sglang#53431), so
+        # every reader of the running limit below uses this value, not the pool size.
+        self.effective_max_running_requests = self.max_running_requests
+        if (
+            not get_parallel().pp_max_micro_batch_size
+            and get_schedule().max_running_requests is None
+        ):
+            self.effective_max_running_requests = self._default_admission_limit()
         # DFlash auto-enables the legacy formula; other workloads opt in via
         # --min-free-slots-delay. Built independently of the prefill delayer.
         self.min_free_slots_delayer: Optional[MinFreeSlotsDelayer] = None
         min_free_slots = resolve_min_free_slots(
             get_schedule().min_free_slots_delay,
-            self.max_running_requests,
+            self.effective_max_running_requests,
             is_dflash_family=self.spec_algorithm.is_dflash_family(),
         )
         if min_free_slots is not None:
@@ -1330,32 +1339,11 @@ class Scheduler(
                 min_free_slots=min_free_slots
             )
         if not get_parallel().pp_max_micro_batch_size:
-            micro_batch_limit = max(
-                self.max_running_requests // get_parallel().pp_size, 1
-            )
-            if get_schedule().max_running_requests is None:
-                capped = default_decode_admission_limit(
-                    micro_batch_limit,
-                    is_generation=self.is_generation,
-                    gpu_mem_mib=assigned_gpu_memory_mib(
-                        self.device, get_device().gpu_id
-                    ),
-                    device=self.device,
-                )
-                if capped < micro_batch_limit and get_parallel().tp_rank == 0:
-                    logger.info(
-                        "Admission limit defaults to %d requests (the request pool "
-                        "holds %d), the largest decode CUDA graph batch size, so "
-                        "decode does not fall back to eager. Raise "
-                        "--cuda-graph-max-bs-decode to admit more, or set "
-                        "--max-running-requests.",
-                        capped,
-                        self.max_running_requests,
-                    )
-                micro_batch_limit = capped
             get_context().override(
                 "scheduler.pp_max_micro_batch_size_default",
-                pp_max_micro_batch_size=micro_batch_limit,
+                pp_max_micro_batch_size=max(
+                    self.effective_max_running_requests // get_parallel().pp_size, 1
+                ),
             )
 
         self.tp_group = get_parallel().tp_group
@@ -1390,6 +1378,38 @@ class Scheduler(
                 f"{'available_cpu_mem' if self.device == 'cpu' else 'available_gpu_mem'}="
                 f"{self.startup_available_gpu_memory_gb:.2f} GB"
             )
+
+    def _default_admission_limit(self) -> int:
+        """Default running limit on the 20 to 35 GiB NVIDIA tier: the largest decode
+        batch that replays a CUDA graph, as captured (so alignment and pool-size clamps
+        are already applied). The tensor-parallel ranks agree on the smallest limit,
+        since they run the same batches."""
+        graph_bs = self.tp_worker.get_decode_cuda_graph_bs()
+        limit = default_decode_admission_limit(
+            self.max_running_requests,
+            graph_cap=max(graph_bs) if graph_bs else None,
+            is_generation=self.is_generation,
+            gpu_mem_mib=assigned_gpu_memory_mib(self.device, get_device().gpu_id),
+            device=self.device,
+        )
+        if get_parallel().tp_size > 1:
+            agreed = torch.tensor(limit, dtype=torch.int64)
+            torch.distributed.all_reduce(
+                agreed,
+                op=torch.distributed.ReduceOp.MIN,
+                group=get_parallel().tp_group.cpu_group,
+            )
+            limit = int(agreed.item())
+        if limit < self.max_running_requests and get_parallel().tp_rank == 0:
+            logger.info(
+                "Admission limit defaults to %d requests (the request pool holds %d), "
+                "the largest decode CUDA graph batch size, so decode does not fall "
+                "back to eager. Raise --cuda-graph-max-bs-decode to admit more, or "
+                "set --max-running-requests.",
+                limit,
+                self.max_running_requests,
+            )
+        return limit
 
     def emit_metrics_constants(self) -> None:
         if not get_observability().enable_metrics:
@@ -2970,7 +2990,7 @@ class Scheduler(
             kv_events_config=get_observability().kv_events_config,
             tree_cache=self.tree_cache,
             send_metrics_from_scheduler=self.ipc_channels.send_metrics_from_scheduler,
-            max_running_requests=self.max_running_requests,
+            max_running_requests=self.effective_max_running_requests,
             max_total_num_tokens=self.max_total_num_tokens,
             get_stats=lambda: self.metrics_reporter.stats,
         )
@@ -3000,7 +3020,7 @@ class Scheduler(
             disaggregation_mode=self.disaggregation_mode,
             # The worker reports logical DCP capacity; add KV shard widening.
             max_total_num_tokens=global_tokens,
-            max_running_requests=self.max_running_requests,
+            max_running_requests=self.effective_max_running_requests,
             pool_stats_observer=self.pool_stats_observer,
             tp_worker=self.tp_worker,
             token_to_kv_pool_allocator=self.token_to_kv_pool_allocator,
@@ -4838,7 +4858,7 @@ class Scheduler(
             num_mixed_decode_tokens,
             self.priority_scheduling_preemption_threshold,
             max_prefill_bs=int(self.max_prefill_bs),
-            max_running_requests=self.max_running_requests,
+            max_running_requests=self.effective_max_running_requests,
             prefill_max_requests=get_schedule().prefill_max_requests,
             prefill_delayer_single_pass=prefill_delayer_single_pass,
             dllm_config=self.dllm_config,

@@ -4424,7 +4424,9 @@ class SchedulerDisaggregationDecodeMixin:
 
         curr_batch_size = running_batch.batch_size()
 
-        batch_size = min(self.req_to_token_pool.size, self.max_running_requests)
+        batch_size = min(
+            self.req_to_token_pool.size, self.effective_max_running_requests
+        )
 
         num_not_used_batch = batch_size - curr_batch_size
 
