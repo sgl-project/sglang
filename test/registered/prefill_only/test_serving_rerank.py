@@ -1,6 +1,6 @@
 import asyncio
 import unittest
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 from sglang.srt.entrypoints.openai.protocol import V1RerankReqInput
 from sglang.srt.managers.tokenizer_manager_score_mixin import ScoreResult
@@ -116,6 +116,31 @@ class TestOpenAIServingRerankUnit(unittest.TestCase):
         self.assertAlmostEqual(res[1].score, 0.2)
         self.assertAlmostEqual(res[2].score, 0.1)
 
+    def test_rerank_response_formats(self):
+        from sglang.srt.entrypoints.http_server import v1_rerank_request
+        from sglang.srt.runtime_context import get_context
+
+        req = V1RerankReqInput(query="q", documents=["a", "b"], top_n=1)
+        raw = Mock()
+        handle = AsyncMock()
+        raw.app.state.openai_serving_rerank.handle_request = handle
+        handle.return_value = self.handler._build_rerank_response([-1.2, 2.5], req)
+        with get_context().override_server_args():
+            self.assertIs(asyncio.run(v1_rerank_request(req, raw)), handle.return_value)
+        with get_context().override_server_args(rerank_response_format="results"):
+            best = {"index": 1, "relevance_score": 2.5}
+            self.assertEqual(
+                asyncio.run(v1_rerank_request(req, raw)),
+                {"results": [dict(best, document={"text": "b"})]},
+            )
+            req.return_documents = False
+            handle.return_value = self.handler._build_rerank_response([-1.2, 2.5], req)
+            self.assertEqual(
+                asyncio.run(v1_rerank_request(req, raw)), {"results": [best]}
+            )
+            handle.return_value = self.handler.create_error_response("Invalid request")
+            self.assertIs(asyncio.run(v1_rerank_request(req, raw)), handle.return_value)
+
     def test_helper_is_qwen3_reranker_template(self):
         self.assertTrue(
             _is_qwen3_reranker_template(
@@ -204,6 +229,7 @@ class TestOpenAIServingRerankUnit(unittest.TestCase):
         returned = res[0].model_dump()["document"]
         self.assertEqual(returned[0], {"type": "text", "text": "a cat"})
         self.assertEqual(returned[1]["image_url"]["url"], "http://host/cat.png")
+        self.assertEqual(res[0].as_result()["document"], {"content": req.documents[0]})
 
     def test_build_rerank_response_top_n(self):
         """Test that top_n limits the number of returned results"""

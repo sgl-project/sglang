@@ -99,6 +99,14 @@ for item in response_json:
 - `top_n` (optional): Maximum number of documents to return. Defaults to returning all documents. If specified value is greater than the total number of documents, all documents will be returned.
 - `return_documents` (optional): Whether to return documents in the response. Defaults to `True`.
 
+Clients such as Dify's OpenAI-compatible reranker expect a `results` array with a `relevance_score` for each document. Launch the server with `--rerank-response-format results` to use that response shape on `/v1/rerank`.
+
+```json
+{"results": [{"index": 1, "relevance_score": 0.98, "document": {"text": "The giant panda is native to China."}}]}
+```
+
+The scores come directly from the served checkpoint and may be raw logits. Text documents appear in `document.text` and multimodal content parts in `document.content`. Set `return_documents` to `false` to omit the document. The default format is the list shown above.
+
 ## Qwen3-Reranker (decoder-only yes/no rerank)
 
 ### Launch Command

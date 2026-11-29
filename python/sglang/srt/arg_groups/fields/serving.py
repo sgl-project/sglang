@@ -201,6 +201,14 @@ class Serving(msgspec.Struct):
         bool,
         "Return sampled output token ids on the response-level sglext extension for every chat completion request, as if return_output_ids_in_sglext were set on the request.",
     ] = False
+    rerank_response_format: A[
+        str,
+        Arg(
+            help="Response shape for /v1/rerank. 'list' returns a list with score fields. "
+            "'results' wraps ranked items in a results object with relevance_score fields.",
+            choices=["list", "results"],
+        ),
+    ] = "list"
     reasoning_parser: A[Optional[str], Arg(no_cli=True, resolvable=True)] = None
     default_chat_template_kwargs: A[
         Optional[Dict[str, Any]],

@@ -1877,6 +1877,13 @@ class RerankResponse(BaseModel):
     index: int
     meta_info: Optional[dict] = None
 
+    def as_result(self) -> dict[str, Any]:
+        result: dict[str, Any] = {"index": self.index, "relevance_score": self.score}
+        if self.document is not None:
+            key = "text" if isinstance(self.document, str) else "content"
+            result["document"] = {key: self.document}
+        return result
+
     @model_serializer(mode="wrap")
     def _serialize(self, handler):
         data = handler(self)

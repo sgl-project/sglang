@@ -2124,9 +2124,12 @@ async def v1_cancel_responses(response_id: str, raw_request: Request):
 )
 async def v1_rerank_request(request: V1RerankReqInput, raw_request: Request):
     """Endpoint for reranking documents based on query relevance."""
-    return await raw_request.app.state.openai_serving_rerank.handle_request(
+    response = await raw_request.app.state.openai_serving_rerank.handle_request(
         request, raw_request
     )
+    if get_serving().rerank_response_format == "results" and isinstance(response, list):
+        return {"results": [item.as_result() for item in response]}
+    return response
 
 
 ##### Ollama-compatible API endpoints #####
