@@ -4,6 +4,7 @@ import numpy as np
 import orjson
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field
 
 from sglang.srt.entrypoints.openai.protocol import (
     ChatCompletionResponse,
@@ -100,6 +101,22 @@ def _chat_response_with_top_logprobs(logprob: float) -> ChatCompletionResponse:
 
 
 class TestModelJSONResponse(unittest.TestCase):
+    def test_keeps_custom_json_dumps_and_utf8_content_length(self):
+        class CustomResponse(BaseModel, extra="allow"):
+            label: str = Field(serialization_alias="display")
+            missing: str | None = None
+
+        model = CustomResponse(label="你好🌱")
+        response = model_json_response(model)
+        expected = '{"display":"你好🌱","missing":null}'.encode()
+        self.assertEqual(response.body, expected)
+        self.assertEqual(response.headers["content-length"], str(len(expected)))
+        dump = model.model_dump_json
+        model.model_dump_json = lambda **kwargs: dump(exclude_none=True, **kwargs)
+        self.assertEqual(
+            model_json_response(model).body, '{"display":"你好🌱"}'.encode()
+        )
+
     def test_matches_fastapi_encoding(self):
         response = _chat_response_with_top_logprobs(-3.5)
         expected = JSONResponse(jsonable_encoder(response)).body
