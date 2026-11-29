@@ -763,6 +763,7 @@ class AiterAttnBackend(AttentionBackend):
     # declare here to avoid CI failure in test_aiter_fp8_q_unified_attention.py
     use_mla_auto_kv_splits: bool = False
     use_aiter_triton_mla_decode: bool = False
+    deterministic_mla_kv_splits: Optional[int] = None
 
     # Set in __init__; declared here for tests that build the backend without it
     # (test_aiter_fp8_kv_scales_paths.py).
@@ -979,10 +980,13 @@ class AiterAttnBackend(AttentionBackend):
         # same value, one that covers any extend: at most one chunk.
         self.deterministic_prefill_max_q = None
         # Deterministic mode: MLA decode gets a fixed KV split count, since aiter's own
-        # pick follows the batch size and total KV length.
+        # pick follows the batch size and total KV length. Not under speculative
+        # decoding, where deterministic mode keeps the target off aiter decode and a
+        # draft on aiter keeps aiter's own splits.
         self.deterministic_mla_kv_splits = (
             _DETERMINISTIC_MLA_KV_SPLITS
             if get_exec().deterministic.enable_deterministic_inference
+            and get_spec().speculative_algorithm is None
             else None
         )
         if get_exec().deterministic.enable_deterministic_inference:
@@ -1263,6 +1267,17 @@ class AiterAttnBackend(AttentionBackend):
                         "attention heads per GPU (after padding), but this model has "
                         f"{self.num_head}. Use --decode-attention-backend triton "
                         "or a TP size that gives 16 or fewer heads per GPU."
+                    )
+                # The resolved dtype: --kv-cache-dtype auto takes an FP8-KV
+                # checkpoint's, and fp8 MLA decode may dispatch to Gluon or the
+                # persistent kernel, neither with the fixed split count.
+                if may_run_mla_decode and self.kv_cache_dtype == fp8_dtype:
+                    raise ValueError(
+                        "Deterministic inference runs aiter MLA decode only with a "
+                        "bf16 KV cache, but the KV cache resolved to fp8 (an FP8-KV "
+                        "checkpoint with --kv-cache-dtype auto, or an fp8 setting). "
+                        "Use --kv-cache-dtype bf16 or --decode-attention-backend "
+                        "triton."
                     )
                 _use_mla_ps_kernel = False
                 fast_mode = False

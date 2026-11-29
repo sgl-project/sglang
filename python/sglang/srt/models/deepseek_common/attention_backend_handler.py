@@ -181,6 +181,9 @@ def handle_attention_trtllm_mla(attn, forward_batch):
 
 
 def handle_attention_aiter(attn, forward_batch):
+    # Decode reads the compressed MLA cache, also inside a breakable decode graph.
+    if forward_batch.forward_mode.is_decode_or_idle():
+        return AttnForwardMethod.MLA
     # During PCG/BCG capture on ROCm, aiter fp8 MLA prefill has no capture
     # kernels; route through the MHA path (radix_attention swaps attn_mqa for
     # its attn_mha companion) so capture/replay use valid head/dim metadata.

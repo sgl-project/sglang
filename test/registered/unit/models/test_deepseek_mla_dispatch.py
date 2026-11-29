@@ -253,6 +253,30 @@ class TestKVShardedMLADispatch(CustomTestCase):
                 )
 
 
+class TestAiterGraphCaptureDispatch(CustomTestCase):
+    """Inside a piecewise or breakable graph aiter prefill takes the MHA path,
+    but decode must stay on absorbed MLA: the KV cache holds compressed rows."""
+
+    def _dispatch(self, forward_mode, in_breakable):
+        batch = SimpleNamespace(forward_mode=forward_mode)
+        with (
+            mock.patch.object(
+                abh, "is_in_breakable_cuda_graph", return_value=in_breakable
+            ),
+            mock.patch.object(abh, "is_in_tc_piecewise_cuda_graph", return_value=False),
+        ):
+            return abh.handle_attention_aiter(_fake_attn("aiter"), batch)
+
+    def test_decode_in_breakable_graph_uses_absorbed_mla(self):
+        for mode in (ForwardMode.DECODE, ForwardMode.IDLE):
+            self.assertEqual(self._dispatch(mode, True), AttnForwardMethod.MLA)
+
+    def test_extend_in_breakable_graph_keeps_mha(self):
+        self.assertEqual(
+            self._dispatch(ForwardMode.EXTEND, True), AttnForwardMethod.MHA
+        )
+
+
 class TestMLUAttentionRouting(CustomTestCase):
     def test_mlu_attention_routing(self):
         # Expected methods are ordered by threshold: unset, then 10.
