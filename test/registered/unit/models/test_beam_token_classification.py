@@ -254,7 +254,9 @@ class TestBeamTokenClassificationWeightUpdates(CustomTestCase):
                 model_path="dummy", device="cpu", weight_cache_mode="off"
             )
         )
-        self.enterContext(get_parallel().override(tp_rank=0))
+        self.enterContext(
+            get_parallel().override(tp_size=1, pp_size=1, pp_rank=0, tp_rank=0)
+        )
         self.enterContext(patch("sglang.srt.models.beam.BeamModel", _TinyBackbone))
         self.enterContext(
             patch("sglang.srt.model_loader.loader.is_cuda_alike", return_value=False)
