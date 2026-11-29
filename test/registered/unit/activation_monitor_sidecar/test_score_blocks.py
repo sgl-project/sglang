@@ -1,3 +1,5 @@
+import sys
+
 import pytest
 import torch
 from sglang_activation_monitor_sidecar.store import PrefixStore
@@ -78,3 +80,7 @@ def test_archive_must_leave_room_for_history():
     for reserve in (-1, 1024, 1025):
         with pytest.raises(ValueError, match="Input score cache"):
             PrefixStore(1024, input_score_cache_bytes=reserve)
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__]))
