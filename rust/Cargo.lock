@@ -2025,6 +2025,9 @@ name = "ipnet"
 version = "2.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d98f6fed1fde3f8c21bc40a1abb88dd75e67924f9cffc3ef95607bad8017f8e2"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "is-macro"
@@ -4082,25 +4085,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "sglang-grpc"
-version = "0.1.0"
-dependencies = [
- "async-stream",
- "prost-types",
- "pyo3",
- "serde_json",
- "sglang-runtime-v1-types",
- "tokenizers 0.21.4",
- "tokio",
- "tokio-stream",
- "tonic",
- "tonic-prost",
- "tracing",
- "tracing-subscriber",
- "uuid",
-]
-
-[[package]]
 name = "sglang-mm"
 version = "0.1.0"
 dependencies = [
@@ -4108,12 +4092,15 @@ dependencies = [
  "blake3",
  "half",
  "image",
+ "ipnet",
+ "libc",
  "numpy",
  "pyo3",
  "rayon",
  "serde",
  "serde_json",
  "ureq",
+ "url",
 ]
 
 [[package]]
@@ -4142,16 +4129,6 @@ dependencies = [
  "tokenizers 0.23.2",
  "tracing",
  "uuid",
-]
-
-[[package]]
-name = "sglang-runtime-v1-types"
-version = "0.1.0"
-dependencies = [
- "prost",
- "prost-types",
- "tonic",
- "tonic-prost",
 ]
 
 [[package]]

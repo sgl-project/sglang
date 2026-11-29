@@ -544,7 +544,7 @@ class TestTokenSpaceSGLangProcessor(CustomTestCase):
         self.addCleanup(processor.shutdown)
         self.assertEqual(
             media_url_security_config(),
-            (["media.example.com"], 7, 3.0, False, [allowed_dir]),
+            (["media.example.com"], 7, 3.0, False, False, [allowed_dir]),
         )
 
     def test_serving_offsets_come_from_mm_spans(self):
