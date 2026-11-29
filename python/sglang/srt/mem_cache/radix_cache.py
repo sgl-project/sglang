@@ -190,51 +190,23 @@ class RadixKey:
 
         t0, t1 = self.token_ids, other.token_ids
         assert type(t0) is type(t1), (type(t0), type(t1))
+        # A bigram row i spans raw tokens [i, i + 2), so rows [lo, hi) compare raw
+        # [lo, hi + 1); the shared boundary token keeps a page from matching early.
+        extra = 1 if self.is_bigram else 0
+        n = min(self._raw_len(), other._raw_len() - offset) - extra
+        if n <= 0:
+            return 0
 
-        len0 = self._raw_len()
-        len1 = other._raw_len()
-
-        if self.is_bigram:
-            max_rows = min(
-                len0 - 1 if len0 > 0 else 0,
-                (len1 - offset) - 1 if len1 > offset else 0,
-            )
-            if max_rows <= 0:
-                return 0
-            if page_size > 1:
-                num_pages = max_rows // page_size
-                lo_page = 0
-                step_pages = 1
-                while lo_page < num_pages:
-                    hi_page = (
-                        lo_page + step_pages
-                        if lo_page + step_pages < num_pages
-                        else num_pages
-                    )
-                    lo_tok = lo_page * page_size
-                    hi_tok = hi_page * page_size + 1
-                    if t0[lo_tok:hi_tok] != t1[offset + lo_tok : offset + hi_tok]:
-                        while hi_page - lo_page > 1:
-                            mid_page = (lo_page + hi_page) // 2
-                            mid_tok = mid_page * page_size + 1
-                            if (
-                                t0[lo_tok:mid_tok]
-                                == t1[offset + lo_tok : offset + mid_tok]
-                            ):
-                                lo_page = mid_page
-                                lo_tok = mid_page * page_size
-                            else:
-                                hi_page = mid_page
-                        return lo_page * page_size
-                    lo_page = hi_page
-                    step_pages *= 2
-                return num_pages * page_size
-
-            n = min(len0, len1 - offset)
+        # Exponential search: gallop in doubling windows (one C-level slice
+        # compare each), then binary-search the window holding the divergence.
+        if page_size == 1:
+            # Find the first diverging raw token; r matching raw tokens give
+            # r - 1 matching bigram rows. Skips the page loop's multiplies.
+            raw_n = n + extra
             lo = 0
             step = 1
-            while lo < n:
-                hi = lo + step if lo + step < n else n
+            while lo < raw_n:
+                hi = lo + step if lo + step < raw_n else raw_n
                 if t0[lo:hi] != t1[offset + lo : offset + hi]:
                     while hi - lo > 1:
                         mid = (lo + hi) // 2
@@ -242,56 +214,31 @@ class RadixKey:
                             lo = mid
                         else:
                             hi = mid
-                    return max(0, min(lo - 1, len(self), len(other) - offset))
+                    return lo - extra if lo else 0
                 lo = hi
                 step *= 2
-            return max(0, min(n - 1, len(self), len(other) - offset))
+            return n
 
-        n = min(len0, len1 - offset)
-        if n <= 0:
-            return 0
-
-        if page_size > 1:
-            num_pages = n // page_size
-            lo_page = 0
-            step_pages = 1
-            while lo_page < num_pages:
-                hi_page = (
-                    lo_page + step_pages
-                    if lo_page + step_pages < num_pages
-                    else num_pages
-                )
-                lo_tok = lo_page * page_size
-                hi_tok = hi_page * page_size
-                if t0[lo_tok:hi_tok] != t1[offset + lo_tok : offset + hi_tok]:
-                    while hi_page - lo_page > 1:
-                        mid_page = (lo_page + hi_page) // 2
-                        mid_tok = mid_page * page_size
-                        if t0[lo_tok:mid_tok] == t1[offset + lo_tok : offset + mid_tok]:
-                            lo_page = mid_page
-                            lo_tok = mid_tok
-                        else:
-                            hi_page = mid_page
-                    return lo_page * page_size
-                lo_page = hi_page
-                step_pages *= 2
-            return num_pages * page_size
-
+        num_pages = n // page_size
         lo = 0
         step = 1
-        while lo < n:
-            hi = lo + step if lo + step < n else n
-            if t0[lo:hi] != t1[offset + lo : offset + hi]:
+        while lo < num_pages:
+            hi = lo + step if lo + step < num_pages else num_pages
+            lo_tok = lo * page_size
+            hi_tok = hi * page_size + extra
+            if t0[lo_tok:hi_tok] != t1[offset + lo_tok : offset + hi_tok]:
                 while hi - lo > 1:
                     mid = (lo + hi) // 2
-                    if t0[lo:mid] == t1[offset + lo : offset + mid]:
+                    mid_tok = mid * page_size + extra
+                    if t0[lo_tok:mid_tok] == t1[offset + lo_tok : offset + mid_tok]:
                         lo = mid
+                        lo_tok = mid * page_size
                     else:
                         hi = mid
-                return lo
+                return lo * page_size
             lo = hi
             step *= 2
-        return n
+        return num_pages * page_size
 
     def child_key(self, page_size: int = 1):
         """Hashable dict-key for the first ``page_size`` logical units, namespaced by ``extra_key``."""
