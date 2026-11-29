@@ -16,7 +16,7 @@
 import dataclasses
 import logging
 from enum import Enum, auto
-from typing import Optional
+from typing import List, Optional, Union
 
 from sglang.srt.entrypoints.openai.protocol import CompletionRequest
 
@@ -75,15 +75,31 @@ def set_completion_template(template_name: str) -> None:
         completion_template_name = template_name
 
 
-def generate_completion_prompt_from_request(request: CompletionRequest) -> str:
+def generate_completion_prompt_from_request(
+    request: CompletionRequest,
+) -> Union[str, List[str], List[int], List[List[int]]]:
     global completion_template_name
     # suffix defaults to None; without this check it would be formatted
     # into the FIM template as the literal text "None".
     if not request.suffix:
         return request.prompt
 
-    return generate_completion_prompt(
-        request.prompt, request.suffix, completion_template_name
+    prompt = request.prompt
+    if isinstance(prompt, str):
+        return generate_completion_prompt(
+            prompt, request.suffix, completion_template_name
+        )
+    # A batch of text prompts: format each prompt on its own, instead of
+    # formatting the Python repr of the whole list into one prompt.
+    if isinstance(prompt, list) and all(isinstance(p, str) for p in prompt):
+        return [
+            generate_completion_prompt(p, request.suffix, completion_template_name)
+            for p in prompt
+        ]
+    # Token-id prompts cannot be put inside a text FIM template.
+    raise ValueError(
+        "suffix is only supported for text prompts when a completion "
+        "template is set; got token-id prompt(s)."
     )
 
 
