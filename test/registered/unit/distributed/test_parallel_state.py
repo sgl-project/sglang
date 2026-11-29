@@ -37,6 +37,7 @@ not the per-rank group membership logic.
 from __future__ import annotations
 
 import sys
+from contextlib import nullcontext
 from unittest.mock import Mock, patch
 
 import pytest
@@ -116,6 +117,72 @@ def test_deterministic_reduce_scatterv_selects_rank_shard(monkeypatch, rank, siz
     torch.testing.assert_close(output, reduced.narrow(0, offset, chunk))
     torch.testing.assert_close(input_, original)
     coordinator.all_reduce.assert_called_once()
+
+
+class _FakeReduceScatterComm:
+    """Single-process stand-in for PyNcclCommunicator.reduce_scatter: the peer
+    sum is faked as input + 100, each branch places its slice like NCCL does."""
+
+    def __init__(self, rank: int, world_size: int):
+        self.rank = rank
+        self.world_size = world_size
+        self.collectives = []
+
+    def change_state(self, enable):
+        return nullcontext()
+
+    def reduce_scatter(self, output, input_tensor, sizes=None):
+        reduced = input_tensor + 100
+        if sizes is None:
+            # ncclReduceScatter: recvcount = output.numel(), rank-major blocks.
+            assert input_tensor.numel() == output.numel() * self.world_size
+            self.collectives.append("ReduceScatter")
+            output.copy_(
+                reduced.narrow(0, self.rank * output.shape[0], output.shape[0])
+            )
+        else:
+            self.collectives.append("grouped Reduce")
+            offset = sum(sizes[: self.rank])
+            output.copy_(reduced.narrow(0, offset, sizes[self.rank]))
+
+
+@pytest.mark.parametrize("rank", range(4))
+@pytest.mark.parametrize(
+    "sizes, collective",
+    [
+        ([3, 3, 3, 3], "ReduceScatter"),
+        ([0, 0, 0, 0], "ReduceScatter"),
+        ([1, 3, 2, 0], "grouped Reduce"),
+    ],
+)
+@pytest.mark.parametrize("preallocated_output", [False, True])
+def test_reduce_scatterv_uses_fixed_size_collective_for_equal_sizes(
+    monkeypatch, rank, sizes, collective, preallocated_output
+):
+    """Equal per-rank sizes (MAX_LEN padding, DP CUDA graphs) must reach the
+    single ReduceScatter with an unchanged output slice; unequal sizes keep the
+    variable-size path. Dropping the collapse silently falls back to one
+    ncclReduce per rank, which is correct but 2-3x slower per MoE layer.
+    Most callers pass their own output buffer."""
+    monkeypatch.setenv("SGLANG_ENABLE_DETERMINISTIC_INFERENCE", "0")
+    coordinator = parallel_state.GroupCoordinator.__new__(
+        parallel_state.GroupCoordinator
+    )
+    coordinator.rank_in_group = rank
+    coordinator.world_size = 4
+    comm = _FakeReduceScatterComm(rank=rank, world_size=4)
+    coordinator.require_pynccl_comm = Mock(return_value=comm)
+    rows = sum(sizes)
+    input_ = torch.arange(rows * 3, dtype=torch.float32).view(rows, 3)
+    given = torch.empty(sizes[rank], 3) if preallocated_output else None
+
+    output = coordinator.reduce_scatterv(input_, output=given, sizes=sizes)
+
+    expected = (input_ + 100).narrow(0, sum(sizes[:rank]), sizes[rank])
+    torch.testing.assert_close(output, expected)
+    if preallocated_output:
+        assert output is given
+    assert comm.collectives == [collective]
 
 
 @pytest.mark.parametrize(
