@@ -123,6 +123,11 @@ class EmbeddingModelSpec:
 
 _EMBEDDING_ARCHITECTURES = {
     "BertModel": ("bert", EmbeddingExecution.ENCODER_ONLY, PoolingStrategy.CLS),
+    "MPNetModel": (
+        "mpnet",
+        EmbeddingExecution.ENCODER_ONLY,
+        PoolingStrategy.MODEL_DEFINED,
+    ),
     "CLIPModel": ("clip", EmbeddingExecution.MULTIMODAL, PoolingStrategy.LAST),
     "Contriever": (
         "contriever",
@@ -281,6 +286,8 @@ def _native_embedding_spec(
         auto_enable_embedding=True,
         bidirectional_attention=execution != EmbeddingExecution.DECODER_POOLING,
         bcg_prefill_policy=BCGPrefillPolicy.DEFAULT,
+        safe_disable_radix_cache=family == "mpnet",
+        safe_disable_chunked_prefill=family == "mpnet",
     )
 
 

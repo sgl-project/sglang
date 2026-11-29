@@ -17,6 +17,7 @@ import json
 import logging
 import math
 import os
+from dataclasses import replace
 from enum import Enum, IntEnum, auto
 from functools import cached_property, lru_cache
 from pathlib import Path
@@ -29,7 +30,10 @@ from transformers.utils import cached_file
 from sglang.srt.arg_groups.model_override_base import resolving_view
 from sglang.srt.beam_search.trie_config import TRIE_OUTPUT_HEAD_FILENAME
 from sglang.srt.configs.bailing_hybrid import is_bailing_multi_gate_enabled
-from sglang.srt.configs.embedding_model_spec import resolve_embedding_model_spec
+from sglang.srt.configs.embedding_model_spec import (
+    PoolingStrategy,
+    resolve_embedding_model_spec,
+)
 from sglang.srt.configs.ernie55 import (
     ERNIE5_5_ARCHS,
     ERNIE5_5_MOE_ARCH,
@@ -800,6 +804,27 @@ class ModelConfig:
         if is_embedding_nemotron3(self.hf_config):
             # A bare Ministral3 backbone configured as a mean-pooled embedder.
             self.hf_config.architectures = ["EmbeddingNemotron3Model"]
+        mpnet_archs = self.hf_config.architectures or []
+        if "MPNetModel" in mpnet_archs or (
+            is_embedding and "MPNetForMaskedLM" in mpnet_archs
+        ):
+            if is_embedding:
+                mpnet_archs = [
+                    "MPNetModel" if arch == "MPNetForMaskedLM" else arch
+                    for arch in mpnet_archs
+                ]
+            if len(mpnet_archs) > 1:
+                from sglang.srt.models.registry import ModelRegistry
+
+                # Backend overrides and embedding capabilities must use the same
+                # encoder that the loader chooses from the declared alternatives.
+                _, selected = ModelRegistry.resolve_model_cls(mpnet_archs)
+                mpnet_archs = [selected]
+            self.hf_config.architectures = mpnet_archs
+            if mpnet_archs[0] == "MPNetModel":
+                from sglang.srt.configs.mpnet import configure_mpnet_embeddings
+
+                configure_mpnet_embeddings(self.hf_config, self.model_path, revision)
         self.joint_head_config = None
         if self.hf_config.architectures == ["Qwen3_5ForConditionalGeneration"]:
             self.joint_head_config = load_joint_head_config(self.model_path, revision)
@@ -817,6 +842,12 @@ class ModelConfig:
             is_embedding_requested=bool(is_embedding),
             is_embedding_gemma=self.is_embedding_gemma,
         )
+        if self.embedding_model_spec.family == "mpnet":
+            self.embedding_model_spec = replace(
+                self.embedding_model_spec,
+                pooling=PoolingStrategy[self.hf_config.mpnet_pooling_type],
+                normalize=self.hf_config.mpnet_normalize,
+            )
 
         rope_scaling = getattr(self.hf_text_config, "rope_parameters", None) or getattr(
             self.hf_text_config, "rope_scaling", {}
@@ -2601,7 +2632,12 @@ def _get_and_verify_dtype(
         dtype = dtype.lower()
         if dtype == "auto":
             if config_dtype == torch.float32:
-                if model_type.startswith("gemma"):
+                if model_type == "mpnet" and getattr(
+                    config, "mpnet_pooling_type", None
+                ):
+                    # Trained MPNet retrieval vectors can be sensitive to downcasting.
+                    torch_dtype = torch.float32
+                elif model_type.startswith("gemma"):
                     if model_type == "gemma":
                         gemma_version = ""
                     else:
@@ -2689,6 +2725,7 @@ def is_generation_model(model_architectures: List[str], is_embedding: bool = Fal
         or "Qwen3Model" in model_architectures
         or "CLIPModel" in model_architectures
         or "BertModel" in model_architectures
+        or "MPNetModel" in model_architectures
         or "EmbeddingNemotron3Model" in model_architectures
         or "Contriever" in model_architectures
         or "BertForSequenceClassification" in model_architectures

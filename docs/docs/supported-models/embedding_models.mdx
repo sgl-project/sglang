@@ -38,6 +38,18 @@ sglang serve --model-path nvidia/Nemotron-3-Embed-1B-BF16
 
 It is not supported on ROCm. SGLang disables radix cache and chunked prefill for this model, and skips the KV cache allocation when the prefill attention backend is FA3 or FA4. Prepend the task prefix to each input text as described in the model card, for example `query: ...` or `passage: ...`.
 
+### MPNet
+
+On NVIDIA CUDA, serve Sentence Transformers MPNet checkpoints with the Triton prefill backend. These checkpoints often declare `MPNetForMaskedLM` in their Hugging Face config, so request embeddings explicitly.
+
+```bash
+sglang serve --model-path sentence-transformers/all-mpnet-base-v2 --is-embedding
+```
+
+The server reads the checkpoint's pooling and normalization modules. For example, `all-mpnet-base-v2` uses normalized mean pooling, while `multi-qa-mpnet-base-dot-v1` uses the first token and preserves vector magnitude for dot-product retrieval. Each request runs as one bidirectional prefill.
+
+For these FP32 checkpoints, `--dtype auto` preserves the checkpoint dtype. Explicit FP16 inference can change individual vectors and the order of close retrieval scores. If you also enable `--enable-deterministic-inference`, set `TRITON_F32_DEFAULT=ieee` before starting the server to retain IEEE precision in batch-invariant matrix multiplications.
+
 ### Client Request
 
 ```python

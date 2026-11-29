@@ -1824,6 +1824,7 @@ class TritonAttnBackend(AttentionBackend):
         sinks=None,
         score_mod=None,
         aux_tensors=None,
+        use_ieee_dot=False,
     ):
         if (
             k is not None
@@ -1956,6 +1957,7 @@ class TritonAttnBackend(AttentionBackend):
                 sinks,
                 score_mod=score_mod,
                 aux_tensors=aux_tensors,
+                use_ieee_dot=use_ieee_dot,
             )
 
         custom_mask, mask_indptr = self._custom_mask_for_layer(layer)
@@ -2092,6 +2094,7 @@ class TritonAttnBackend(AttentionBackend):
             aux_tensors=aux_tensors,
             extend_seq_lens_cpu=forward_batch.extend_seq_lens_cpu,
             bf16_dot=self.draft_bf16_dot,
+            use_ieee_dot=use_ieee_dot,
         )
         return o
 
@@ -2333,6 +2336,7 @@ class TritonAttnBackend(AttentionBackend):
         sinks: Optional[torch.Tensor],
         score_mod=None,
         aux_tensors=None,
+        use_ieee_dot=False,
     ):
         """
         Unified 1-stage extend attention for deterministic inference.
@@ -2469,6 +2473,7 @@ class TritonAttnBackend(AttentionBackend):
             page_size=self.page_size,
             score_mod=score_mod,
             aux_tensors=aux_tensors,
+            use_ieee_dot=use_ieee_dot,
         )
 
         return o

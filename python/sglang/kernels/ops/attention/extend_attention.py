@@ -394,6 +394,13 @@ def build_unified_kv_indices(
 
 
 @triton.jit
+def _attention_dot(a, b, USE_IEEE_DOT: tl.constexpr):
+    if USE_IEEE_DOT:
+        return tl.dot(a, b, input_precision="ieee")
+    return tl.dot(a, b)
+
+
+@triton.jit
 def _fwd_kernel(
     Q_Extend,
     K_Extend,
@@ -461,6 +468,7 @@ def _fwd_kernel(
     PAGE_SIZE: tl.constexpr = 1,
     IDENTITY_KV_INDICES: tl.constexpr = False,
     BF16_DOT: tl.constexpr = False,
+    USE_IEEE_DOT: tl.constexpr = False,
     SCORE_MOD: tl.constexpr = None,
     Aux0=None,
     aux0_stride_t=0,
@@ -641,9 +649,9 @@ def _fwd_kernel(
             # BF16_DOT asks for the same upcast so that q and the dots stay BF16.
             # TODO: drop IS_GFX1250 here once the gfx1250 fp8 tl.dot issue is resolved.
             if IS_GFX1250 or BF16_DOT:
-                qk = tl.dot(q, k.to(q.dtype))
+                qk = _attention_dot(q, k.to(q.dtype), USE_IEEE_DOT)
             else:
-                qk = tl.dot(q.to(k.dtype), k)
+                qk = _attention_dot(q.to(k.dtype), k, USE_IEEE_DOT)
             if BLOCK_DPE > 0:
                 if PAGE_SIZE == 1:
                     offs_kpe = (
@@ -664,9 +672,9 @@ def _fwd_kernel(
                     other=0.0,
                 )
                 if IS_GFX1250 or BF16_DOT:
-                    qk += tl.dot(qpe, kpe.to(qpe.dtype))
+                    qk += _attention_dot(qpe, kpe.to(qpe.dtype), USE_IEEE_DOT)
                 else:
-                    qk += tl.dot(qpe.to(kpe.dtype), kpe)
+                    qk += _attention_dot(qpe.to(kpe.dtype), kpe, USE_IEEE_DOT)
             if USE_EXP2:
                 qk *= sm_scale * k_scale * LOG2E
             else:
@@ -734,11 +742,11 @@ def _fwd_kernel(
                 # on gfx1250; on other platforms restore the original p.to(v.dtype) cast.
                 # TODO: remove this branch once the gfx1250 bf16 P·V issue is resolved.
                 if IS_GFX1250:
-                    dot = tl.dot(p, v.to(tl.float32), out_dtype=tl.float32)
+                    dot = _attention_dot(p, v.to(tl.float32), USE_IEEE_DOT)
                 elif BF16_DOT:
-                    dot = tl.dot(p.to(q.dtype), v.to(q.dtype))
+                    dot = _attention_dot(p.to(q.dtype), v.to(q.dtype), USE_IEEE_DOT)
                 else:
-                    dot = tl.dot(p.to(v.dtype), v)
+                    dot = _attention_dot(p.to(v.dtype), v, USE_IEEE_DOT)
                 acc = acc * re_scale[:, None] + dot * v_scale
 
             e_max = n_e_max
@@ -821,7 +829,7 @@ def _fwd_kernel(
                 K_Extend + offs_k, mask=(mask_n[None, :]) & (mask_d[:, None]), other=0.0
             )
 
-            qk = tl.dot(q, k, out_dtype=tl.float32)
+            qk = _attention_dot(q, k, USE_IEEE_DOT)
             if BLOCK_DPE > 0:
                 offs_kpe = (
                     (cur_seq_extend_start_idx + start_n + offs_n[None, :]) * stride_kbs
@@ -833,7 +841,7 @@ def _fwd_kernel(
                     mask=mask_n[None, :],
                     other=0.0,
                 )
-                qk += tl.dot(qpe, kpe)
+                qk += _attention_dot(qpe, kpe, USE_IEEE_DOT)
 
             if USE_EXP2:
                 qk *= sm_scale * LOG2E
@@ -892,9 +900,9 @@ def _fwd_kernel(
                 # on gfx1250; on other platforms restore the original p.to(v.dtype) cast.
                 # TODO: remove this branch once the gfx1250 bf16 P·V issue is resolved.
                 if IS_GFX1250:
-                    dot = tl.dot(p, v.to(tl.float32), out_dtype=tl.float32)
+                    dot = _attention_dot(p, v.to(tl.float32), USE_IEEE_DOT)
                 else:
-                    dot = tl.dot(p.to(v.dtype), v)
+                    dot = _attention_dot(p.to(v.dtype), v, USE_IEEE_DOT)
                 acc = acc * re_scale[:, None] + dot
 
             e_max = n_e_max
@@ -974,6 +982,7 @@ def extend_attention_fwd(
     extend_seq_lens_cpu=None,
     identity_kv_indices: bool = False,
     bf16_dot: bool = False,
+    use_ieee_dot: bool = False,
 ):
     """
     q_extend, k_extend, v_extend, o_extend: contiguous tensors
@@ -1258,6 +1267,7 @@ def extend_attention_fwd(
         PAGE_SIZE=page_size,
         IDENTITY_KV_INDICES=identity_kv_indices,
         BF16_DOT=bf16_dot,
+        USE_IEEE_DOT=use_ieee_dot,
         SCORE_MOD=score_mod,
         Aux0=aux0,
         aux0_stride_t=aux0_stride_t,
@@ -1314,6 +1324,7 @@ def _fwd_kernel_unified(
     HAS_SINK: tl.constexpr,
     IS_GFX1250: tl.constexpr = False,
     PAGE_SIZE: tl.constexpr = 1,
+    USE_IEEE_DOT: tl.constexpr = False,
     SCORE_MOD: tl.constexpr = None,
     Aux0=None,
     aux0_stride_t=0,
@@ -1501,9 +1512,9 @@ def _fwd_kernel_unified(
             # On all other platforms keep the original q.to(k.dtype) downcast.
             # TODO: remove this branch once the gfx1250 fp8 tl.dot issue is resolved.
             if IS_GFX1250:
-                qk = tl.dot(q, k.to(q.dtype))
+                qk = _attention_dot(q, k.to(q.dtype), USE_IEEE_DOT)
             else:
-                qk = tl.dot(q.to(k.dtype), k)
+                qk = _attention_dot(q.to(k.dtype), k, USE_IEEE_DOT)
             if BLOCK_DPE > 0:
                 if PAGE_SIZE == 1:
                     offs_kpe = (
@@ -1524,9 +1535,9 @@ def _fwd_kernel_unified(
                     other=0.0,
                 )
                 if IS_GFX1250:
-                    qk += tl.dot(qpe, kpe.to(qpe.dtype))
+                    qk += _attention_dot(qpe, kpe.to(qpe.dtype), USE_IEEE_DOT)
                 else:
-                    qk += tl.dot(qpe.to(kpe.dtype), kpe)
+                    qk += _attention_dot(qpe.to(kpe.dtype), kpe, USE_IEEE_DOT)
 
             qk *= sm_scale_withk
 
@@ -1584,9 +1595,9 @@ def _fwd_kernel_unified(
             # on gfx1250; on other platforms restore the original p.to(v.dtype) cast.
             # TODO: remove this branch once the gfx1250 bf16 P·V issue is resolved.
             if IS_GFX1250:
-                dot = tl.dot(p, v.to(tl.float32), out_dtype=tl.float32)
+                dot = _attention_dot(p, v.to(tl.float32), USE_IEEE_DOT)
             else:
-                dot = tl.dot(p.to(v.dtype), v)
+                dot = _attention_dot(p.to(v.dtype), v, USE_IEEE_DOT)
             acc = acc * re_scale[:, None] + dot
 
             e_max = n_e_max
@@ -1633,6 +1644,7 @@ def extend_attention_fwd_unified(
     page_size: int = 1,
     score_mod=None,
     aux_tensors=None,
+    use_ieee_dot: bool = False,
 ):
     """
     Unified 1-stage extend attention for deterministic inference.
@@ -1747,6 +1759,7 @@ def extend_attention_fwd_unified(
         HAS_SINK=HAS_SINK,
         IS_GFX1250=_is_gfx1250,
         PAGE_SIZE=page_size,
+        USE_IEEE_DOT=use_ieee_dot,
         SCORE_MOD=score_mod,
         Aux0=aux0,
         aux0_stride_t=aux0_stride_t,
