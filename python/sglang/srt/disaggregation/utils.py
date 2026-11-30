@@ -36,10 +36,7 @@ from sglang.srt.distributed.communication_tags import P2PTag
 from sglang.srt.distributed.parallel_state import GroupCoordinator
 from sglang.srt.distributed.pp_sync_window import PPSyncSendWindow
 from sglang.srt.environ import envs
-from sglang.srt.runtime_context import (
-    get_disagg,
-    get_spec,
-)
+from sglang.srt.runtime_context import get_disagg, get_spec
 from sglang.srt.utils import is_npu
 from sglang.srt.utils.msgpack_utils import enc_hook, ext_hook
 
@@ -429,6 +426,15 @@ def answered_by_prefill(
         f"{req.sampling_params.max_new_tokens} tokens"
     )
     return True
+
+
+def tail_transfer_input_len(
+    prompt_len: int, tail_tokens: int, *, is_rebootstrap: bool = False
+) -> int:
+    """Rebootstrap restores all KV; new tail requests may send metadata only."""
+    if is_rebootstrap:
+        return prompt_len
+    return max(0, prompt_len - tail_tokens)
 
 
 def pre_alloc_fill_len(req: Req) -> int:
