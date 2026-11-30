@@ -86,7 +86,6 @@ from sglang.srt.eplb.eplb_manager import EPLBManager
 from sglang.srt.eplb.expert_distribution import (
     ExpertDistributionMetrics,
     ExpertDistributionRecorder,
-    _is_model_capture_mode,
     get_global_expert_distribution_recorder,
     set_global_expert_distribution_recorder,
     should_advance_eplb_counter,
@@ -2050,18 +2049,12 @@ class ModelRunner:
             interval_controller = getattr(
                 self.eplb_manager, "active_interval_controller", None
             )
-            interval_capture = (
-                interval_controller is not None and _is_model_capture_mode()
-            )
-            interval_timing = (
-                interval_controller.sample_forward(forward_batch)
-                if interval_controller is not None and not interval_capture
-                else None
-            )
-            output = self._forward_raw(forward_batch, pp_proxy_tensors)
-            if interval_timing is not None:
-                interval_controller.timings.finish(
-                    interval_timing, output.can_run_graph
+            interval_capture = False
+            if interval_controller is None:
+                output = self._forward_raw(forward_batch, pp_proxy_tensors)
+            else:
+                output, interval_capture = interval_controller.track_forward(
+                    self._forward_raw, forward_batch, pp_proxy_tensors
                 )
             if self.enable_elastic_ep:
                 output = self._maybe_rebalance_after_rank_fault(

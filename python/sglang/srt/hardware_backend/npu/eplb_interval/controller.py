@@ -10,8 +10,10 @@ import torch
 import torch.distributed as dist
 
 from sglang.srt.eplb import eplb_algorithms
+from sglang.srt.eplb.expert_distribution import _is_model_capture_mode
 from sglang.srt.eplb.expert_location import (
     ModelConfigForExpertLocation,
+    get_eplb_group,
     get_global_expert_location_metadata,
 )
 from sglang.srt.hardware_backend.npu.eplb_interval.planner import (
@@ -191,6 +193,20 @@ class IntervalController:
         if not self._timing_due(self.step):
             return None
         return self.timings.begin(self.step, batch)
+
+    def track_forward(self, forward, batch, pp_proxy_tensors):
+        capturing = _is_model_capture_mode()
+        timing = None if capturing else self.sample_forward(batch)
+        output = forward(batch, pp_proxy_tensors)
+        if timing is not None:
+            self.timings.finish(timing, output.can_run_graph)
+        return output, capturing
+
+    @staticmethod
+    def rebalance_counts(recorder):
+        counts = recorder.peek_interval_window().sum_steps()
+        dist.all_reduce(counts, group=get_eplb_group())
+        return counts
 
     def _timing_due(self, step):
         if self.trial is None:

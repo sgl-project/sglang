@@ -167,7 +167,7 @@ class EPLBManager:
         recorder = get_global_expert_distribution_recorder()
         if self.interval_controller is not None:
             # The supported planner uses the window sum and an unconditional check.
-            logical_count = recorder.counts_for_interval_rebalance()
+            logical_count = self.interval_controller.rebalance_counts(recorder)
         else:
             record = recorder.dump_record(output_mode="object")
             if not self._check_rebalance_needed(
@@ -238,7 +238,6 @@ class EPLBManager:
         logger.info(msg)
         if self.interval_controller is not None:
             return elapsed_ms, expert_location_metadata
-        return elapsed_ms
 
     def snapshot_logical_count(self):
         """Dump logical counts while the pre-scale map is installed: the recorder

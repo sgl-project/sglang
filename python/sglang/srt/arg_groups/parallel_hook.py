@@ -22,6 +22,7 @@ from sglang.srt.arg_groups.overrides import (
     _dp_lm_head_validation,
     _tp_lm_head_all_to_all_default,
     declare_resolution,
+    resolution_result,
     run_post_process_pass,
     should_report_expert_balancedness,
 )
@@ -937,12 +938,6 @@ def handle_expert_distribution_metrics(server_args: Any):
         )
 
         resolve_interval(server_args, cfg)
-    elif cfg.eplb_rebalance_num_iterations is None:
-        declare_resolution(
-            server_args,
-            "_handle_expert_distribution_metrics",
-            eplb_rebalance_num_iterations=1000,
-        )
     if should_report_expert_balancedness(server_args) and (
         cfg.expert_distribution_recorder_mode is None
     ):
@@ -956,7 +951,9 @@ def handle_expert_distribution_metrics(server_args: Any):
         declare_resolution(
             server_args,
             "_handle_expert_distribution_metrics",
-            expert_distribution_recorder_buffer_size=cfg.eplb_rebalance_num_iterations,
+            expert_distribution_recorder_buffer_size=resolution_result(
+                server_args, "eplb_rebalance_num_iterations"
+            ),
         )
 
 

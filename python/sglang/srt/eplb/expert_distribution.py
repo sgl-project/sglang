@@ -412,14 +412,6 @@ class _ExpertDistributionRecorderReal(ExpertDistributionRecorder):
         """Borrow this rank's rolling logical counts until the next forward."""
         return self._accumulator.interval_window()
 
-    def counts_for_interval_rebalance(self):
-        """DeepSeek placement consumes only the sum over forwards."""
-        counts = self.peek_interval_window().sum_steps()
-        torch.distributed.all_reduce(
-            counts, group=self._accumulator._communication_group
-        )
-        return counts
-
     @property
     def recording(self):
         return self._recording

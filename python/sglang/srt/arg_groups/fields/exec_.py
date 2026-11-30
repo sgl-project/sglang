@@ -1066,7 +1066,11 @@ class ExecMoe(msgspec.Struct):
     enable_eplb: A[bool, "Enable EPLB algorithm"] = False
     eplb_algorithm: A[str, "Chosen EPLB algorithm"] = "auto"
     eplb_rebalance_num_iterations: A[
-        Optional[int], "Target forwards between EPLB checks (fixed default: 1000)."
+        Optional[int],
+        Arg(
+            help="Target forwards between EPLB checks (fixed default: 1000).",
+            fallback=1000,
+        ),
     ] = None
     eplb_interval_policy: A[
         Literal["fixed", "recommend", "auto"],
