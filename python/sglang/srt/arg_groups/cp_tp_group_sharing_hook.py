@@ -185,6 +185,21 @@ def resolve_cp_tp_group_sharing(server_args: Any, model: Any) -> None:
                 f"{name}={count} must be divisible by --tp-size={cfg.tp_size}."
             )
 
+    # KCP opts out of CP-TP group sharing: it runs the DCP topology where
+    # KDA weights stay replicated on every rank (the SSM pool is optionally
+    # head-sharded over the CP group via SGLANG_KCP_SSM_HEAD_SHARD). Keep
+    # the prefill CUDA graph ban: the KCP summary exchange has
+    # batch-dependent sizes.
+    if envs.SGLANG_ENABLE_GLM_ZIGZAG_KCP.get():
+        declare_resolution(
+            server_args,
+            "resolve_cp_tp_group_sharing",
+            cuda_graph_config=with_phase(
+                cfg.cuda_graph_config, Phase.PREFILL, backend=Backend.DISABLED
+            ),
+        )
+        return
+
     fields = {"enable_cp_tp_group_sharing": True}
     if arch == "Qwen4ExpForConditionalGeneration" or is_kimi_linear:
         # These sequence collectives still have batch-dependent sizes.
