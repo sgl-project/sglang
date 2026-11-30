@@ -2602,6 +2602,9 @@ class Envs:
     SGLANG_DSA_INDEXER_BF16_LOGITS = EnvBool(False)
     SGLANG_ENABLE_PCG_DSV2_DUAL_STREAM = EnvBool(False)
     SGLANG_DSA_TOPK_BROADCAST = EnvBool(False)
+    # DSA draft decode outside a chain draft: the draft steps' attention backends hold one graph
+    # metadata object per batch size, so replay fills it once instead of copying it per step.
+    SGLANG_OPT_DSA_DRAFT_SHARED_STEP_METADATA = EnvBool(True)
     # DCP8 decode: the indexer's local top-k, candidate exchange, merge and
     # localization in one kernel (DcpFusedTopK, SM100, multicast).
     SGLANG_ENABLE_DSA_DCP_FUSED_TOPK = EnvBool(False)
