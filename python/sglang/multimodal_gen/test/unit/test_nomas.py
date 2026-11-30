@@ -47,7 +47,10 @@ from sglang.multimodal_gen.runtime.loader.nomas_weights import (
 from sglang.multimodal_gen.runtime.loader.transformer_load_utils import (
     resolve_transformer_quant_load_spec,
 )
-from sglang.multimodal_gen.runtime.models.dits.nomas import NomasTransformer3DModel
+from sglang.multimodal_gen.runtime.models.dits.nomas import (
+    NomasTransformer3DModel,
+    _add_camera_residual,
+)
 from sglang.multimodal_gen.runtime.models.schedulers.scheduling_flow_match_euler_discrete import (
     FlowMatchEulerDiscreteScheduler,
 )
@@ -280,8 +283,9 @@ def condition(device="cpu", dtype=torch.float32, padded=True):
     not torch.cuda.is_available() or torch.version.hip is not None,
     reason="requires CUDA graph capture",
 )
+@pytest.mark.parametrize("with_camera", [False, True])
 @torch.inference_mode()
-def test_offline_graph_replays_with_current_action_mask():
+def test_offline_graph_replays_with_current_action_mask(with_camera):
     from functools import partial
 
     from msgspec.structs import replace
@@ -290,9 +294,17 @@ def test_offline_graph_replays_with_current_action_mask():
     runner = model.offline_graph(warmup=True)
     results = []
     shape = (2, 2, 2)
-    for index, padded in enumerate((True, False, True)):
+    padding = (True, False, True, True, True) if with_camera else (True, False, True)
+    for index, padded in enumerate(padding):
         event = condition("cuda", torch.bfloat16, padded)
-        event = replace(event, camera_embedding=None, camera_has_mask=None)
+        if not with_camera:
+            event = replace(event, camera_embedding=None, camera_has_mask=None)
+        elif index == 2:
+            event = replace(event, camera_embedding=-event.camera_embedding)
+        elif index == 3:
+            event = replace(
+                event, camera_has_mask=torch.zeros_like(event.camera_has_mask)
+            )
 
         def generate(graph_predict=None):
             session = NomasLatentSession(model, cache_capacity=0, seed=11, steps=2)
@@ -305,8 +317,9 @@ def test_offline_graph_replays_with_current_action_mask():
         assert len(runner.entries) == 1
         assert torch.equal(result, expected)
         results.append(result)
-    assert torch.equal(results[0], results[2])
-    assert not torch.equal(results[0], results[1])
+    assert torch.equal(results[0], results[-1])
+    for changed in results[1:-1]:
+        assert not torch.equal(results[0], changed)
     model.release_cuda_graphs()
     assert not runner.entries and model.offline_graph(warmup=False) is None
 
@@ -730,6 +743,7 @@ def test_segment_context_reuse_matches_rebuilding_every_prediction(monkeypatch, 
 
     def rebuild(*args, **kwargs):
         kwargs.pop("_context", None)
+        kwargs.pop("_camera_residuals", None)
         return predict(*args, **kwargs)
 
     monkeypatch.setattr(model, "predict", rebuild)
@@ -1117,6 +1131,42 @@ def test_camera_chunk_of_one_reads_each_frames_value_without_attention(monkeypat
         atol=1e-6,
         rtol=1e-6,
     )
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_camera_residual_preserves_block_strides_and_dtype(dtype):
+    img = torch.randn(1, 24, 15, dtype=torch.bfloat16).transpose(1, 2)
+    values = torch.randn(1, 3, 24, dtype=dtype)
+    expected = img + values.repeat_interleave(5, dim=1)
+    actual = _add_camera_residual(img, values)
+    assert actual.stride() == img.stride()
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@torch.inference_mode()
+def test_camera_residuals_are_rebuilt_for_each_segment():
+    from msgspec.structs import replace
+
+    model = tiny_model()
+    first = condition()
+    second = replace(
+        first, camera_embedding=-first.camera_embedding, camera_has_mask=None
+    )
+
+    def run():
+        session = NomasLatentSession(model, cache_capacity=32, seed=7, steps=3)
+        cached = session.generate_segment((2, 2, 2), first)
+        final = session.generate_segment((2, 2, 2), second, cache_segment=False)
+        return cached, final
+
+    with patch.object(model, "prepare_camera_residuals", return_value=None):
+        expected = run()
+    projection = model.action_modules[0].proj_keyboard
+    with patch.object(projection, "forward", wraps=projection.forward) as calls:
+        actual = run()
+    assert calls.call_count == 2
+    for result, reference in zip(actual, expected, strict=True):
+        torch.testing.assert_close(result, reference, rtol=0, atol=0)
 
 
 def test_action_windows_and_camera_gate_follow_upstream():
