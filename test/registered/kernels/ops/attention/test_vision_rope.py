@@ -34,6 +34,48 @@ class TestVisionRoPE(CustomTestCase):
         torch.testing.assert_close(actual_q, reference(q), rtol=0, atol=atol)
         torch.testing.assert_close(actual_k, reference(k), rtol=0, atol=atol)
 
+    def test_vision_rope_int32_offset_overflow(self):
+        torch.manual_seed(4)
+        qkv_projections = 3
+        num_heads = 12
+        head_dim = 128
+        token_stride = qkv_projections * num_heads * head_dim
+        int32_max = torch.iinfo(torch.int32).max
+        first_overflow_row = int32_max // token_stride + 1
+        tokens = first_overflow_row + 1
+        qkv = torch.randn(
+            tokens,
+            qkv_projections,
+            num_heads,
+            head_dim,
+            device="cuda",
+            dtype=torch.bfloat16,
+        )
+        q, k, _ = qkv.unbind(1)
+        self.assertGreater((tokens - 1) * q.stride(0), int32_max)
+        angles = torch.randn(tokens, head_dim // 2, device="cuda")
+        freqs = torch.polar(torch.ones_like(angles), angles)
+
+        actual_q, actual_k = apply_fused_qk_complex_rope(q, k, freqs)
+        torch.cuda.synchronize()
+
+        # Check the beginning and both sides of the overflow boundary.
+        first_rows = torch.arange(16, device="cuda")
+        last_rows = torch.arange(tokens - 16, tokens, device="cuda")
+        rows = torch.cat((first_rows, last_rows))
+        freqs_expanded = freqs[rows].unsqueeze(-2)
+        for source, actual in zip((q, k), (actual_q, actual_k)):
+            self.assertTrue(torch.isfinite(actual).all())
+            pairs = source[rows].float().reshape(-1, num_heads, head_dim // 2, 2)
+            rotated = torch.view_as_complex(pairs) * freqs_expanded
+            expected = torch.view_as_real(rotated).flatten(-2).to(source.dtype)
+            torch.testing.assert_close(
+                actual[rows],
+                expected,
+                rtol=0,
+                atol=2 * torch.finfo(source.dtype).eps,
+            )
+
     def test_vision_rope_inplace(self):
         # VisionAttention hands the applier contiguous q/k, which is what the
         # in-place kernel requires; mirror that rather than qkv.unbind views.
