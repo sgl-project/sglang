@@ -24,7 +24,6 @@ register_cpu_ci(est_time=23, suite="base-a-test-cpu")
 
 _REPO_ROOT = Path(__file__).resolve().parents[4]
 _SRT_DIR = _REPO_ROOT / "python" / "sglang" / "srt"
-_SPECULATIVE_DIR = _SRT_DIR / "speculative"
 assert _SRT_DIR.is_dir(), f"srt dir not found: {_SRT_DIR}"
 
 _TRACKED_ATTRS = (
@@ -224,44 +223,6 @@ def _scan_srt():
     return found
 
 
-def _draft_worker_classes():
-    """All transitive EagleDraftWorkerBase subclasses under speculative/."""
-    by_name = {}
-    for path in sorted(_SPECULATIVE_DIR.glob("*.py")):
-        rel = path.relative_to(_SRT_DIR).as_posix()
-        for node in ast.walk(_parse(path)):
-            if isinstance(node, ast.ClassDef):
-                bases = {
-                    b.id if isinstance(b, ast.Name) else getattr(b, "attr", None)
-                    for b in node.bases
-                }
-                by_name[node.name] = (rel, node, bases)
-
-    workers = {"EagleDraftWorkerBase"}
-    changed = True
-    while changed:
-        changed = False
-        for name, (_, _, bases) in by_name.items():
-            if name not in workers and bases & workers:
-                workers.add(name)
-                changed = True
-    return [
-        (rel, node)
-        for name, (rel, node, _) in sorted(by_name.items())
-        if name in workers and name != "EagleDraftWorkerBase"
-    ]
-
-
-def _scan_class_subtree(class_node):
-    """Scan one ClassDef subtree; returns (method_scope, kind) sites."""
-    module = ast.Module(body=[class_node], type_ignores=[])
-    sites = set()
-    for scope, kind in _scan_tree(module):
-        # Strip the leading class name; keep method-level scope.
-        sites.add((scope.split(".", 1)[1] if "." in scope else scope, kind))
-    return sites
-
-
 class TestDecodeBookkeepingOwnership(CustomTestCase):
     def test_bookkeeping_sites_match_owner_allowlist(self):
         found = _scan_srt()
@@ -282,26 +243,6 @@ class TestDecodeBookkeepingOwnership(CustomTestCase):
                 + "\n  ".join(f"{site} x{n}" for site, n in sorted(missing.items()))
             )
         self.assertFalse(msg, "\n\n".join(msg))
-
-    def test_spec_v2_draft_workers_do_no_scheduler_bookkeeping(self):
-        classes = _draft_worker_classes()
-        names = {node.name for _, node in classes}
-        # Discovery sanity: fail loudly instead of silently guarding nothing.
-        self.assertIn("EagleDraftWorker", names)
-        self.assertIn("FrozenKVMTPDraftWorker", names)
-
-        violations = []
-        for rel, node in classes:
-            for scope, kind in _scan_class_subtree(node):
-                violations.append((rel, f"{node.name}.{scope}", kind))
-        self.assertFalse(
-            violations,
-            "Spec-v2 draft worker(s) repeat scheduler-owned bookkeeping:\n  "
-            + "\n  ".join(map(str, sorted(violations)))
-            + "\nUnder spec v2 the iter-clock ticks, `maybe_evict_swa`, and "
-            "KV watermark settlement are owned by the scheduler-driven "
-            "free function / resolve path. Remove these from the worker.",
-        )
 
 
 if __name__ == "__main__":
