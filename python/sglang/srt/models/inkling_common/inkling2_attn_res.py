@@ -7,7 +7,7 @@ from torch import nn
 _USE_TRITON_ATTN_RES = None
 
 
-def _attn_res_impl():
+def attn_res_impl():
     global _USE_TRITON_ATTN_RES
     if _USE_TRITON_ATTN_RES is None:
         from sglang.srt.models.inkling_common.inkling2_arch import (
@@ -49,7 +49,7 @@ def block_attn_res(
         if scaled_queries is not None
         else queries.float() * (hidden_size**-0.5)
     )
-    return _attn_res_impl()(
+    return attn_res_impl()(
         [x.contiguous() for x in sources],
         partial_addend.contiguous() if partial_addend is not None else None,
         effective_queries.contiguous(),
