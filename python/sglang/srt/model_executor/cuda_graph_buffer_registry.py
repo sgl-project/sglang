@@ -31,10 +31,13 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
 
 import torch
 
+from sglang.srt.environ import envs
+from sglang.srt.layers.dp_attention import dp_capacity_for
 from sglang.srt.model_executor.input_buffers import (
     INDEX_SEMANTIC_BUFFERS,
     share_input_buffer,
 )
+from sglang.srt.runtime_context import get_parallel
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -56,6 +59,18 @@ def _grouped_foreach_copy_(dsts: List[torch.Tensor], srcs: List[torch.Tensor]) -
             for dst, src in zip(group_dsts, group_srcs):
                 dst.copy_(src)
 
+    if dsts and dsts[0].is_cuda:
+        fast_path = envs.SGLANG_OPT_CUDA_GRAPH_FILL_FAST_PATH.get()
+        if fast_path and _has_foreach_copy and _one_dense_int_pair(dsts, srcs):
+            # One foreach launch already writes what the small copy would; that kernel
+            # pays off only across dtype pairs, and costs per-pair host checks.
+            torch._foreach_copy_(dsts, srcs)
+            return
+        from sglang.kernels.ops.memory.small_copy import try_small_copy
+
+        if try_small_copy(dsts, srcs):
+            return
+
     groups: Dict[Tuple[torch.dtype, torch.dtype], Tuple[List, List]] = {}
     for dst, src in zip(dsts, srcs):
         key = (dst.dtype, src.dtype)
@@ -65,6 +80,28 @@ def _grouped_foreach_copy_(dsts: List[torch.Tensor], srcs: List[torch.Tensor]) -
         groups[key][1].append(src)
     for group_dsts, group_srcs in groups.values():
         _foreach_copy(group_dsts, group_srcs)
+
+
+def _one_dense_int_pair(dsts: List[torch.Tensor], srcs: List[torch.Tensor]) -> bool:
+    # One integer / bool (dst, src) dtype pair over contiguous tensors.
+    pair = (dsts[0].dtype, srcs[0].dtype)
+    if any(dtype.is_floating_point or dtype.is_complex for dtype in pair):
+        return False
+    return all(
+        (dst.dtype, src.dtype) == pair and dst.is_contiguous() and src.is_contiguous()
+        for dst, src in zip(dsts, srcs)
+    )
+
+
+def same_tensor_view(a: torch.Tensor, b: torch.Tensor) -> bool:
+    """Whether ``a`` and ``b`` view the same elements of the same storage."""
+    return (
+        a.data_ptr() == b.data_ptr()
+        and a.device == b.device
+        and a.dtype == b.dtype
+        and a.shape == b.shape
+        and a.stride() == b.stride()
+    )
 
 
 class PaddingPolicy(Enum):
@@ -187,6 +224,12 @@ class GraphSlot:
 
     # runtime
     buffer: Optional[torch.Tensor] = field(default=None, repr=False)
+    # (buffer, n, view): the last head view, reused while the buffer and the row
+    # count repeat (steady-state decode). One entry, so a slot whose count varies
+    # every step (eager or prefill) does not accumulate views.
+    _last_head: Optional[Tuple[torch.Tensor, int, torch.Tensor]] = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
     def __post_init__(self) -> None:
         if self.axis not in ("bs", "tokens", "none"):
@@ -209,6 +252,21 @@ class GraphSlot:
         if self.axis == "tokens":
             return raw_num_tokens
         return self.buffer.shape[0] if self.buffer is not None else 0
+
+    def head(self, n: int) -> torch.Tensor:
+        """The buffer's leading ``n`` rows as ``fill_from`` writes them
+        (``slice_fn`` when set; the whole buffer for axis ``"none"``)."""
+        last = self._last_head
+        if last is not None and last[0] is self.buffer and last[1] == n:
+            return last[2]
+        if self.slice_fn is not None:
+            view = self.slice_fn(self.buffer, n)
+        elif self.axis == "none":
+            view = self.buffer
+        else:
+            view = self.buffer[:n]
+        self._last_head = (self.buffer, n, view)
+        return view
 
     def slice_for(self, padded_bs: int, padded_num_tokens: int) -> torch.Tensor:
         """Return the ``[:padded_n]`` slice of the buffer consumed by callers.
@@ -387,8 +445,10 @@ class CudaGraphBufferRegistry:
         raw_num_tokens: int,
         padded_num_tokens: int,
         pp_proxy_tensors: Optional[Any] = None,
+        skip_slots: frozenset = frozenset(),
     ) -> None:
-        """Copy FB → registry buffers.
+        """Copy FB → registry buffers; ``skip_slots`` are left untouched (their
+        content was staged by ``copy_slots``).
 
         Phase 1 — reset the padded tail per slot ``padding_policy``.
         Phase 2 — grouped D2D copy of all enabled slots from FB (or from a
@@ -412,13 +472,19 @@ class CudaGraphBufferRegistry:
             pp_proxy_tensors=pp_proxy_tensors,
         )
 
-        # Phase 1: reset padded regions where it matters.
-        for slot in self._slots.values():
-            if not slot.enabled or slot.buffer is None:
-                continue
-            raw_n = slot._raw_n(raw_bs, raw_num_tokens)
-            padded_n = slot._padded_n(padded_bs, padded_num_tokens)
-            slot.reset_padding(raw_n, padded_n)
+        # Phase 1: reset padded regions where it matters (none when neither
+        # axis is padded: reset_padding is then a no-op for every slot).
+        if (
+            not envs.SGLANG_OPT_CUDA_GRAPH_FILL_FAST_PATH.get()
+            or raw_bs < padded_bs
+            or raw_num_tokens < padded_num_tokens
+        ):
+            for slot in self._slots.values():
+                if not slot.enabled or slot.buffer is None or slot.name in skip_slots:
+                    continue
+                raw_n = slot._raw_n(raw_bs, raw_num_tokens)
+                padded_n = slot._padded_n(padded_bs, padded_num_tokens)
+                slot.reset_padding(raw_n, padded_n)
 
         # Phase 2: collect (dst, src) pairs and dispatch a grouped copy.
         gpu_dsts: List[torch.Tensor] = []
@@ -426,7 +492,12 @@ class CudaGraphBufferRegistry:
         cpu_dsts: List[torch.Tensor] = []
         cpu_srcs: List[torch.Tensor] = []
         for slot in self._slots.values():
-            if not slot.enabled or slot.buffer is None or not slot.copy_from_fb:
+            if (
+                not slot.enabled
+                or slot.buffer is None
+                or not slot.copy_from_fb
+                or slot.name in skip_slots
+            ):
                 continue
             if slot.source_fn is not None:
                 # Structured / side-sourced slot: source comes from a nested FB
@@ -444,13 +515,7 @@ class CudaGraphBufferRegistry:
                     # Non-tensor FB fields (e.g. dicts, dataclasses) are not
                     # auto-copied — caller handles via source_fn or post_fill.
                     continue
-                raw_n = slot._raw_n(raw_bs, raw_num_tokens)
-                if slot.slice_fn is not None:
-                    dst = slot.slice_fn(slot.buffer, raw_n)
-                elif slot.axis == "none":
-                    dst = slot.buffer
-                else:
-                    dst = slot.buffer[:raw_n]
+                dst = slot.head(slot._raw_n(raw_bs, raw_num_tokens))
             # foreach_copy_ requires same-device tensors per call — bucket
             # by device.
             if dst.device.type == "cpu":
@@ -466,9 +531,32 @@ class CudaGraphBufferRegistry:
 
         # Phase 3: post-fill hooks (compute-then-write slots).
         for slot in self._slots.values():
-            if not slot.enabled or slot.buffer is None or slot.post_fill is None:
+            if (
+                not slot.enabled
+                or slot.buffer is None
+                or slot.post_fill is None
+                or slot.name in skip_slots
+            ):
                 continue
             slot.post_fill(slot.buffer, forward_batch, ctx)
+
+    def copy_slots(self, sources: Dict[str, torch.Tensor]) -> None:
+        """``fill_from`` for an unpadded batch, by slot name: no padding reset or hooks,
+        and no copy for a source that already is the slot's view."""
+        dsts: List[torch.Tensor] = []
+        srcs: List[torch.Tensor] = []
+        for name, src in sources.items():
+            slot = self._slots[name]
+            dst = (
+                slot.head(src.shape[0])
+                if slot.slice_fn is None and slot.axis != "none"
+                else slot.buffer[: src.shape[0]]
+            )
+            if not same_tensor_view(dst, src):
+                dsts.append(dst)
+                srcs.append(src)
+        if dsts:
+            _grouped_foreach_copy_(dsts, srcs)
 
     def extract_buffer(
         self,
@@ -523,7 +611,7 @@ def build_decode_registry(
     require_mlp_tp_gather: bool = False,
     # Per-bucket attn-TP sharded (SP) predicate; defaults to replicated.
     attn_tp_sharded_fn: Callable[[int], bool] = lambda num_tokens: False,
-    dp_size: int = 1,
+    num_dp_ranks: int = 1,
     register_global_num_tokens: bool = True,
     share_pool: bool = True,
     source: Optional[Any] = None,
@@ -646,6 +734,7 @@ def build_decode_registry(
     if enable_num_token_non_padded:
         from sglang.srt.model_executor.forward_batch_info import (
             compute_local_num_token_non_padded,
+            compute_local_num_token_non_padded_cpu,
         )
 
         def _num_token_non_padded_post_fill(buf, fb, ctx):
@@ -664,6 +753,17 @@ def build_decode_registry(
             sharded = not enable_prefill_cp and attn_tp_sharded_fn(
                 ctx.padded_num_tokens
             )
+            if fb.global_num_token_non_padded_cpu is not None:
+                # Every writer of the device scalar sets the host count with it,
+                # so one fill replaces the subtract, clamp and copy launches.
+                buf.fill_(
+                    compute_local_num_token_non_padded_cpu(
+                        global_num_token_non_padded=fb.global_num_token_non_padded_cpu,
+                        num_tokens_per_dp=ctx.padded_num_tokens,
+                        sharded=sharded,
+                    )
+                )
+                return
             buf.copy_(
                 compute_local_num_token_non_padded(
                     global_num_token_non_padded=fb.global_num_token_non_padded,
@@ -690,10 +790,14 @@ def build_decode_registry(
         def _global_num_tokens_post_fill(buf, fb, ctx):
             # Only the gathered (DP) path writes a value; otherwise left as init.
             if require_gathered_buffer:
-                buf.fill_(ctx.padded_num_tokens)
+                # Retired slots (the contiguous tail) must contribute no tokens.
+                live = min(get_parallel().num_dp_ranks, buf.shape[0])
+                buf[:live].fill_(ctx.padded_num_tokens)
+                buf[live:].zero_()
 
+        _dp_capacity = dp_capacity_for(num_dp_ranks)
         _global_shape = (
-            (lambda _bs, _mt: (dp_size,))
+            (lambda _bs, _mt: (_dp_capacity,))
             if require_mlp_tp_gather
             else (lambda _bs, _mt: (1,))
         )
@@ -761,7 +865,8 @@ def build_decode_registry(
                 def _fn(_fb, ctx):
                     ppx = ctx.pp_proxy_tensors
                     # .get(): a proxy entry can be absent (e.g. topk_indices
-                    # when a DSA model runs a dense attention backend);
+                    # when a DSA model runs a dense attention backend, or
+                    # residual when a model folds it into hidden_states);
                     # returning None skips the copy for that slot.
                     return None if ppx is None else ppx.tensors.get(key)
 
@@ -830,16 +935,17 @@ def build_prefill_registry(
     enable_prefill_cp: bool = False,
     # Per-bucket attn-TP sharded (SP) predicate; defaults to replicated.
     attn_tp_sharded_fn: Callable[[int], bool] = lambda num_tokens: False,
-    register_input_embeds: bool = True,
+    register_input_embeds: Optional[bool] = None,
     share_pool: bool = True,
     source: Optional[Any] = None,
 ) -> CudaGraphBufferRegistry:
     """Registry mirroring the **token-axis** FB-shared buffers for the
     piecewise / breakable / full (prefill) cuda-graph runners.
 
-    ``register_input_embeds`` (default ``True``) registers the multimodal
-    ``input_embeds`` slot; the eager extend path passes ``False`` so it is
-    carried from the batch (a read input) rather than written in-graph.
+    ``register_input_embeds`` defaults to ``is_multimodal``. The EAGLE3 draft
+    passes True because the draft model itself is text-only. The eager extend
+    path passes ``False`` so embeddings are carried from the batch rather
+    than written in-graph.
 
     Padding policies match the inline copy/zero in
     ``PiecewiseCudaGraphRunner.load_batch``: ``input_ids`` / ``positions``
@@ -892,6 +998,9 @@ def build_prefill_registry(
             padding_policy=PaddingPolicy.ZERO,
         ),
     ]
+    if register_input_embeds is None:
+        register_input_embeds = is_multimodal
+
     if is_multimodal:
         slots.append(
             GraphSlot(
@@ -903,17 +1012,17 @@ def build_prefill_registry(
                 slice_fn=lambda buf, n: buf[:, :n],
             )
         )
-        if register_input_embeds:
-            slots.append(
-                GraphSlot(
-                    "input_embeds",
-                    lambda _bs2, mt: (mt, hidden_size),
-                    embed_dtype,
-                    axis="tokens",
-                    padding_policy=PaddingPolicy.ZERO,
-                    copy_from_fb=False,
-                )
+    if register_input_embeds:
+        slots.append(
+            GraphSlot(
+                "input_embeds",
+                lambda _bs2, mt: (mt, hidden_size),
+                embed_dtype,
+                axis="tokens",
+                padding_policy=PaddingPolicy.ZERO,
+                copy_from_fb=False,
             )
+        )
     if enable_mamba_track:
         slots.append(GraphSlot("mamba_track_indices", _bs, torch.int64, axis="bs"))
         slots.append(GraphSlot("mamba_track_mask", _bs, torch.bool, axis="bs"))
@@ -1011,7 +1120,6 @@ def build_eager_registry(
     is_encoder_decoder: bool = False,
     encoder_len_fill_value: int = 0,
     encoder_lens_dtype: torch.dtype = torch.int32,
-    dp_size: int = 1,
 ) -> CudaGraphBufferRegistry:
     """One fixed-max input registry for the ``EagerRunner``, serving BOTH eager
     decode and eager prefill.
@@ -1042,7 +1150,7 @@ def build_eager_registry(
         register_global_num_tokens=False,
         require_gathered_buffer=False,
         require_mlp_tp_gather=False,
-        dp_size=dp_size,
+        num_dp_ranks=get_parallel().num_dp_ranks,
         share_pool=True,
         source=None,
     )

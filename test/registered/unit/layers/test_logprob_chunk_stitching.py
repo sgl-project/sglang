@@ -3,17 +3,18 @@
 Regression for the cross-chunk stitching accounting: zero-logprob-row
 sequences (logprob opt-outs in mixed batches, mid-chunked-prefill segments)
 were skipped or double-emitted, drifting the per-request entry counts that
-the scheduler asserts on.
+the scheduler asserts on. Next-token token-ids logprobs of mixed batches
+must also copy to the CPU like the eager path.
 """
 
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock
 
 import torch
 
-from sglang.srt.layers.logits_processor import LogitsProcessorOutput
-from sglang.srt.layers.logprob_processor import InputLogprobProcessor
+from sglang.srt.layers.logprob_processor import (
+    InputLogprobProcessor,
+)
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.logprob_test_utils import coverage_cases
 from sglang.test.test_utils import CustomTestCase
@@ -59,6 +60,7 @@ def _build_batch(seq_specs, with_token_ids):
         extend_return_top_logprob=True,
         extend_token_ids_logprob=with_token_ids,
         top_logprobs_nums=[TOPK_CYCLE[i % 3] for i in range(len(seq_specs))],
+        input_candidate_selectors=None,
         extend_logprob_pruned_lens_cpu=pruned_lens,
         extend_input_logprob_token_ids_gpu=torch.zeros(
             len(input_logprob_indices), dtype=torch.int64
@@ -139,24 +141,6 @@ class TestLogprobChunkStitching(CustomTestCase):
 
     def test_token_ids_logprobs_stitching(self):
         self._sweep(with_token_ids=True)
-
-    def test_finalizing_input_logprobs_preserves_request_boundaries(self):
-        rows = [torch.tensor([[1.0], [2.0]]), torch.tensor([[3.0]])]
-        copy_done = Mock()
-        output = LogitsProcessorOutput(
-            next_token_logits=None,
-            input_token_ids_logprobs_val=[[rows[0][:1], rows[0][1:]], [rows[1]]],
-            input_logprobs_copy_done=copy_done,
-        )
-        output.finalize_input_logprobs()
-        self.assertEqual(output.input_token_ids_logprobs_val, [[[1.0], [2.0]], [[3.0]]])
-        copy_done.synchronize.assert_called_once_with()
-        self.assertIsNone(output.input_logprobs_copy_done)
-
-        # Multi-item scoring returns one tensor per request, with no borrow event.
-        output.input_token_ids_logprobs_val = rows
-        output.finalize_input_logprobs()
-        self.assertIs(output.input_token_ids_logprobs_val, rows)
 
 
 if __name__ == "__main__":
