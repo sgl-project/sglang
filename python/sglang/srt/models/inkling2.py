@@ -619,9 +619,14 @@ class Inkling2ForConditionalGeneration(nn.Module):
         # EPD: encoders build only the vision tower, language servers only the LLM.
         self.encoder_only = get_disagg().encoder_only
         self.language_only = get_disagg().language_only
-        # Encoder data parallelism replicates the vision tower; the LLM rejects DP.
-        if get_parallel().dp_size != 1 and not self.encoder_only:
-            raise ValueError("Inkling2 does not support data parallel inference")
+        # --dp-size replicas each get their own TP group, so they need nothing here.
+        # Attention DP splits tokens inside the TP group, but the experts reduce
+        # over the whole group (moe_dp_size == 1) without gathering them first.
+        if get_parallel().attn_dp_enabled and not self.encoder_only:
+            raise ValueError(
+                "Inkling2 does not support attention data parallelism; "
+                "use --dp-size replicas instead of --attn-dp-size"
+            )
         if get_exec().comm.enable_scattered_sconv:
             raise ValueError("Inkling2 requires full-width convolution states")
         self.config, self.text_config, self.quant_config = (
