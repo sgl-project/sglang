@@ -13,7 +13,7 @@ import torch
 from sglang.srt.models.unlimited_ocr_v2_support.window_params import KEY_LOOKAHEAD
 
 if TYPE_CHECKING:
-    from sglang.srt.managers.schedule_batch import Req
+    from sglang.srt.managers.req import Req
     from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 
 logger = logging.getLogger(__name__)

@@ -2534,7 +2534,7 @@ class MMReceiverBase(ABC):
             on_dispatch_error(dispatch_error)
 
     def create_req(self, recv_req: TokenizedGenerateReqInput):
-        from sglang.srt.managers.schedule_batch import Req
+        from sglang.srt.managers.req import Req
 
         req = Req(
             recv_req.rid,

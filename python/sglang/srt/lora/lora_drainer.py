@@ -18,7 +18,7 @@ from typing import Dict, List, Optional
 
 import msgspec
 
-from sglang.srt.managers.schedule_batch import Req
+from sglang.srt.managers.req import Req
 
 logger = logging.getLogger(__name__)
 
