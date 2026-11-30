@@ -160,11 +160,17 @@ def get_gen_prefix_cache_path(
         suffix += "_fast"
 
     backend = getattr(tokenizer, "backend_tokenizer", None)
-    backend_config = (
-        backend.to_str()
-        if backend is not None
-        else json.dumps(tokenizer.get_vocab(), sort_keys=True)
-    )
+    if backend is not None:
+        backend_config = backend.to_str()
+    else:
+        # Allow slow tokenizers with byte tokens and keep them distinct from text.
+        entries = (
+            ("bytes", token.hex(), token_id)
+            if isinstance(token, bytes)
+            else ("text", token, token_id)
+            for token, token_id in tokenizer.get_vocab().items()
+        )
+        backend_config = json.dumps(sorted(entries))
     tokenizer_type = type(tokenizer)
     identity = json.dumps(
         (

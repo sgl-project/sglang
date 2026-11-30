@@ -11,6 +11,7 @@ from tokenizers import Tokenizer, models, pre_tokenizers
 from transformers import PreTrainedTokenizerFast
 
 from sglang.benchmark.datasets.generated_shared_prefix import (
+    get_gen_prefix_cache_path,
     sample_generated_shared_prefix_requests,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -27,6 +28,24 @@ def make_tokenizer(prefix):
 
 
 class TestSharedPrefixTokenizerCache(CustomTestCase):
+    def test_slow_tokenizer_mixed_vocabulary_has_canonical_cache_key(self):
+        class SlowTokenizer:
+            def __init__(self, vocabulary):
+                self.vocabulary = vocabulary
+
+            def get_vocab(self):
+                return self.vocabulary
+
+        def cache_key(items):
+            return get_gen_prefix_cache_path(
+                42, 1, 2, 4, 3, 2, SlowTokenizer(dict(items))
+            )
+
+        vocabulary = [(b"\xff", 1), ("ff", 2)]
+        self.assertEqual(cache_key(vocabulary), cache_key(reversed(vocabulary)))
+        self.assertNotEqual(cache_key(vocabulary), cache_key([("ff", 1), (b"\xff", 2)]))
+        self.assertNotEqual(cache_key([(b"ff", 1)]), cache_key([("ff", 1)]))
+
     def test_distinct_tokenizers_do_not_share_cached_prompts(self):
         self.addCleanup(random.setstate, random.getstate())
         self.addCleanup(np.random.set_state, np.random.get_state())
