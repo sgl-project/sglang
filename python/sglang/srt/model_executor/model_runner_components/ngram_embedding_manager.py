@@ -31,7 +31,8 @@ else:
 if TYPE_CHECKING:
     from sglang.srt.layers.engram import EngramHasher
     from sglang.srt.layers.engram_staging import EngramRowStager
-    from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
+    from sglang.srt.managers.req import Req
+    from sglang.srt.managers.schedule_batch import ScheduleBatch
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 
 
@@ -93,11 +94,7 @@ class NgramEmbeddingManager:
             # Sized to mirror req_to_token (indexed by req_pool_idx).
             token_table = torch.empty(
                 req_to_token_pool.req_to_token.shape[0],
-                (
-                    req_to_token_pool.req_to_token.shape[1]
-                    if _is_npu
-                    else model_config.context_len
-                ),
+                req_to_token_pool.row_width,
                 dtype=torch.int32,
                 device=device,
             )
