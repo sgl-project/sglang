@@ -1139,6 +1139,9 @@ class Envs:
     # gfx950 ROCm Muse Spark: FP32 MoE router logits outside the shared router + pooler front run the vendored
     # tlx.ops.router_gemm (plain Triton) on an [E, K] copy of each router weight, 8 MiB per MoE layer.
     SGLANG_USE_TLX_ROUTER_GEMM = EnvBool(False)
+    # gfx950 ROCm Muse Spark: the decode / target-verify QK norm, RoPE and FP8 KV-cache store run the vendored
+    # tlx.ops.qk_norm_rope_kv_cache (plain Triton) at any row count instead of the Triton qk_norm_rope_cache.
+    SGLANG_USE_TLX_QK_NORM_ROPE = EnvBool(False)
     # Set by someone bisecting a numerical or performance regression to an
     # online-FP8 linear on gfx1250, to take the Triton tile out of the picture
     # without rebuilding. The tile is on by default because hipBLASLt ships no
