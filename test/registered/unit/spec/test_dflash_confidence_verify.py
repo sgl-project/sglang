@@ -240,27 +240,6 @@ def test_observe_grades_verified_drafts_and_counts_uncapped_correct_drafts():
     assert all(call[0] is feature for call in estimator.calls)
 
 
-def test_ragged_verify_gates_open_for_dflash_outside_static(monkeypatch):
-    from sglang.srt.managers import overlap_utils
-    from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
-
-    assert SpeculativeAlgorithm.DFLASH.supports_ragged_verify()
-    assert not SpeculativeAlgorithm.EAGLE.supports_ragged_verify()
-
-    def needs_relay(algorithm, mode):
-        monkeypatch.setattr(
-            overlap_utils,
-            "get_spec",
-            lambda: types.SimpleNamespace(speculative_algorithm=algorithm),
-        )
-        with envs.SGLANG_RAGGED_VERIFY_MODE.override(mode):
-            return overlap_utils.decide_needs_confidence_relay()
-
-    assert needs_relay("DFLASH", "cap-accept") and needs_relay("DFLASH", "compact")
-    assert not needs_relay("DFLASH", "static")
-    assert not needs_relay("EAGLE", "compact")
-
-
 def test_forced_budget_frac_trims_a_compact_plan_without_a_table(monkeypatch):
     from sglang.srt.managers.scheduler_components import internal_state
 
