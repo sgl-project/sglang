@@ -19,6 +19,7 @@ import torch
 from sglang.srt.layers.quantization.compressed_tensors.compressed_tensors import (
     CompressedTensorsConfig,
 )
+from sglang.srt.layers.quantization.gptq.gptq import _CheckpointTensorManifest
 from sglang.srt.models.qwen3_omni_moe import Qwen3OmniMoeForConditionalGeneration
 from sglang.test.test_utils import CustomTestCase
 
@@ -62,22 +63,24 @@ WNA16_GROUP = {
 }
 
 
-def _omni_scheme():
-    """Scheme lookup with the model's mapper applied, as the loader applies it."""
+def _omni_mapper():
     hf_config = SimpleNamespace(
         thinker_config=SimpleNamespace(audio_config=SimpleNamespace(encoder_layers=32))
     )
+    return Qwen3OmniMoeForConditionalGeneration.get_hf_to_sglang_mapper(hf_config)
+
+
+def _omni_scheme(ignore=OMNI_AWQ_IGNORE):
+    """Scheme lookup with the model's mapper applied, as the loader applies it."""
     quant_config = CompressedTensorsConfig.from_config(
         {
             "quant_method": "compressed-tensors",
             "format": "pack-quantized",
             "config_groups": {"group_0": WNA16_GROUP},
-            "ignore": list(OMNI_AWQ_IGNORE),
+            "ignore": list(ignore),
         }
     )
-    quant_config.apply_weight_name_mapper(
-        Qwen3OmniMoeForConditionalGeneration.get_hf_to_sglang_mapper(hf_config)
-    )
+    quant_config.apply_weight_name_mapper(_omni_mapper())
     return lambda name: quant_config.get_scheme_dict(torch.nn.Linear(1, 1), name)
 
 
@@ -129,23 +132,70 @@ class TestQwen3OmniQuantNames(CustomTestCase):
             with self.subTest(name=name):
                 self.assertIsNotNone(self.scheme(name))
 
-    def test_fused_vision_qkv_entry_is_not_renamed_again(self):
-        """An ignore entry already naming `attn.qkv_proj` keeps that name."""
-        mapper = Qwen3OmniMoeForConditionalGeneration.get_hf_to_sglang_mapper(
-            SimpleNamespace(
-                thinker_config=SimpleNamespace(
-                    audio_config=SimpleNamespace(encoder_layers=32)
-                )
-            )
+    def test_vision_qkv_is_renamed_in_every_name_form(self):
+        """Unfused `attn.qkv` becomes `attn.qkv_proj` as a whole component only."""
+        mapper = _omni_mapper()
+        cases = {
+            # module names (ignore lists)
+            "thinker.visual.blocks.0.attn.qkv": "visual.blocks.0.attn.qkv_proj",
+            # already fused: must not become attn.qkv_proj_proj
+            "thinker.visual.blocks.0.attn.qkv_proj": "visual.blocks.0.attn.qkv_proj",
+            # tensor names (GPTQ checkpoint manifest, modelslim keys)
+            "thinker.visual.blocks.0.attn.qkv.weight": (
+                "visual.blocks.0.attn.qkv_proj.weight"
+            ),
+            "thinker.visual.blocks.0.attn.qkv.qweight": (
+                "visual.blocks.0.attn.qkv_proj.qweight"
+            ),
+            "thinker.visual.blocks.0.attn.qkv_proj.weight": (
+                "visual.blocks.0.attn.qkv_proj.weight"
+            ),
+            # bare substring entries (fp8 / GPTQ `entry in prefix` matching)
+            "attn.qkv": "attn.qkv_proj",
+            "attn.qkv_proj": "attn.qkv_proj",
+            # regex entries
+            "re:visual.*attn.qkv$": "re:visual.*attn.qkv_proj$",
+            r"re:.*attn\.qkv$": r"re:.*attn\.qkv_proj$",
+            "re:.*attn.qkv_proj$": "re:.*attn.qkv_proj$",
+            # text model and audio tower are untouched by the vision rule
+            "thinker.model.layers.0.self_attn.qkv_proj": (
+                "model.language_model.layers.0.self_attn.qkv_proj"
+            ),
+            "thinker.audio_tower.layers.0.self_attn.q_proj": (
+                "audio_tower.layers.0.attn.qkv_proj"
+            ),
+            "thinker.audio_tower.layers.0.self_attn.q_proj.weight": (
+                "audio_tower.layers.0.attn.qkv_proj.weight"
+            ),
+            "thinker.audio_tower.layers.0.self_attn.out_proj": (
+                "audio_tower.layers.0.attn.proj"
+            ),
+        }
+        for orig, expected in cases.items():
+            with self.subTest(name=orig):
+                self.assertEqual(mapper.apply_list([orig]), [expected])
+
+    def test_regex_ignore_keeps_every_vision_qkv_bf16(self):
+        scheme = _omni_scheme(ignore=["re:visual.*attn.qkv$"])
+        for name in ("visual.blocks.0.attn.qkv_proj", "visual.blocks.7.attn.qkv_proj"):
+            with self.subTest(name=name):
+                self.assertIsNone(scheme(name))
+        self.assertIsNotNone(scheme("model.language_model.layers.0.self_attn.qkv_proj"))
+
+    def test_gptq_manifest_sees_dense_vision_qkv(self):
+        """A GPTQ checkpoint storing BF16 vision QKV is classified dense after mapping."""
+        manifest = _CheckpointTensorManifest.from_tensor_names(
+            [
+                "thinker.visual.blocks.0.attn.qkv.weight",
+                "thinker.model.layers.0.self_attn.q_proj.qweight",
+            ]
+        ).with_weight_name_mapper(_omni_mapper())
+        self.assertEqual(
+            manifest.classify_module("visual.blocks.0.attn.qkv_proj"), "dense"
         )
         self.assertEqual(
-            mapper.apply_list(
-                [
-                    "thinker.visual.blocks.0.attn.qkv_proj",
-                    "thinker.visual.blocks.0.attn.qkv",
-                ]
-            ),
-            ["visual.blocks.0.attn.qkv_proj", "visual.blocks.0.attn.qkv_proj"],
+            manifest.classify_module("model.language_model.layers.0.self_attn.q_proj"),
+            "quantized",
         )
 
     def test_text_model_names_are_renamed_to_language_model(self):

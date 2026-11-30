@@ -14,6 +14,7 @@
 # ==============================================================================
 """Inference-only Qwen3-VL model compatible with HuggingFace weights."""
 
+import re
 from typing import Iterable, List, Optional, Tuple
 
 import numpy as np
@@ -506,6 +507,19 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(Qwen3VLMoeForConditionalGenera
         return audio_features
 
 
+# The vision tower's unfused `attn.qkv` as a whole name component, in every form
+# a quant config hands the mapper: a module name (`blocks.0.attn.qkv`), a tensor
+# name (`blocks.0.attn.qkv.weight`), a bare substring entry (`attn.qkv`) or a
+# regex entry (`re:visual.*attn.qkv$`, `re:.*attn\.qkv$`). The fused
+# `attn.qkv_proj` and the text model's `self_attn.*` do not match.
+_VISION_QKV_RE = re.compile(r"(?<!\w)(attn\\?\.qkv)(?!\w)")
+
+
+class _Qwen3OmniQuantNameMapper(WeightsMapper):
+    def _map_name(self, key: str) -> Optional[str]:
+        return super()._map_name(_VISION_QKV_RE.sub(r"\1_proj", key, count=1))
+
+
 class Qwen3OmniMoeForConditionalGeneration(PreTrainedModel):
     @staticmethod
     def get_hf_to_sglang_mapper(config) -> WeightsMapper:
@@ -519,7 +533,7 @@ class Qwen3OmniMoeForConditionalGeneration(PreTrainedModel):
             for shard in ("q_proj", "k_proj", "v_proj"):
                 audio_attn[ckpt + shard] = sglang + "qkv_proj"
             audio_attn[ckpt + "out_proj"] = sglang + "proj"
-        return WeightsMapper(
+        return _Qwen3OmniQuantNameMapper(
             orig_to_new_substr=audio_attn,
             orig_to_new_prefix={
                 "thinker.model.": "model.language_model.",
@@ -527,9 +541,6 @@ class Qwen3OmniMoeForConditionalGeneration(PreTrainedModel):
                 "thinker.visual.": "visual.",
                 "thinker.audio_tower.": "audio_tower.",
             },
-            # Rename only a complete trailing `attn.qkv` component, so a name
-            # already in fused form (`attn.qkv_proj`) is left as it is.
-            orig_to_new_suffix={".attn.qkv": ".attn.qkv_proj"},
         )
 
     def __init__(
