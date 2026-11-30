@@ -1286,16 +1286,23 @@ class TestWarmupModeNormalization(unittest.TestCase):
                 self.assertIn("not validated", warning.call_args[0][0])
 
     def test_bcg_does_not_warn_for_a_validated_model(self):
-        sa = ServerArgs.__new__(ServerArgs)
-        sa.model_path = "black-forest-labs/FLUX.1-dev"
-        sa.model_id = None
-        sa.pipeline_config = FluxPipelineConfig()
-        sa.enable_breakable_cuda_graph = True
-        sa.warmup_resolutions = ["1024x1024"]
-        with patch.object(server_args_module.logger, "warning") as warning:
-            sa._adjust_breakable_cuda_graph_support()
-        self.assertTrue(sa.enable_breakable_cuda_graph)
-        warning.assert_not_called()
+        # LTX-2.5 resolves its own config, and a local copy keeps only the repo name.
+        for model_path, config in (
+            ("black-forest-labs/FLUX.1-dev", FluxPipelineConfig()),
+            ("Lightricks/LTX-2.5-Diffusers", LTX25PipelineConfig()),
+            ("/models/LongCat-Image", LongCatImagePipelineConfig()),
+        ):
+            with self.subTest(model_path=model_path):
+                sa = ServerArgs.__new__(ServerArgs)
+                sa.model_path = model_path
+                sa.model_id = None
+                sa.pipeline_config = config
+                sa.enable_breakable_cuda_graph = True
+                sa.warmup_resolutions = ["1024x1024"]
+                with patch.object(server_args_module.logger, "warning") as warning:
+                    sa._adjust_breakable_cuda_graph_support()
+                self.assertTrue(sa.enable_breakable_cuda_graph)
+                warning.assert_not_called()
 
     def test_disagg_role_disables_server_warmup(self):
         from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
@@ -3094,6 +3101,23 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
         self.assertTrue(args.dit_cpu_offload)
         self.assertFalse(args.vae_cpu_offload)
 
+    def test_auto_cosmos3_nano_streams_a_dit_that_overflows_the_card(self):
+        """With no placement flags, Cosmos3-Nano OOMed on every request with 24 GiB
+        free and on the default video request with 32 GiB free."""
+        for memory_gb in (24, 32):
+            with self.subTest(memory_gb=memory_gb):
+                args = self._from_dict_with_pipeline_config(
+                    Cosmos3Config(model_path="nvidia/Cosmos3-Nano"),
+                    memory_gb=memory_gb,
+                    dit_parameter_count=15_200_000_000,
+                    kwargs={
+                        "model_path": "nvidia/Cosmos3-Nano",
+                        "performance_mode": "auto",
+                    },
+                )
+
+                self.assertEqual(args.residency_mode("transformer"), LAYERWISE_OFFLOAD)
+
     def test_auto_cosmos3_super_keeps_dit_resident_on_high_memory_gpu(self):
         # Super is a single-DiT pipeline like Nano, so above the threshold the
         # component-offload round trip is pure per-request copy cost.
@@ -4095,12 +4119,15 @@ class TestModelIdResolution(unittest.TestCase):
         self.assertIs(info.pipeline_config_cls, QwenImagePipelineConfig)
 
     def test_hf_cache_snapshot_path_resolves_registered_nvfp4_model(self):
-        path = (
-            "/root/.cache/huggingface/hub/"
-            "models--black-forest-labs--FLUX.2-dev-NVFP4/"
-            "snapshots/142b87e70bc3006937b7093d89ff287b5f59f071"
-        )
-        info = _get_config_info(path)
+        with tempfile.TemporaryDirectory() as hub:
+            path = os.path.join(
+                hub,
+                "models--black-forest-labs--FLUX.2-dev-NVFP4",
+                "snapshots",
+                "142b87e70bc3006937b7093d89ff287b5f59f071",
+            )
+            os.makedirs(path)
+            info = _get_config_info(path)
         self.assertIsNotNone(info)
 
     def test_sana_wm_model_path_resolves_registry(self):
@@ -4119,6 +4146,48 @@ class TestPerRoleParallelism(unittest.TestCase):
 
     def _from_dict(self, kwargs):
         return _from_dict_without_model_resolution(kwargs)
+
+    def test_stage_role_rebuilds_defaults_and_isolates_model_config(self):
+        def config(kwargs):
+            if "pipeline_config" in kwargs:
+                return kwargs["pipeline_config"]
+            return (
+                ZImagePipelineConfig()
+                if kwargs["model_path"] == "/image"
+                else WanT2V480PConfig()
+            )
+
+        with (
+            patch.object(PipelineConfig, "from_kwargs", side_effect=config),
+            patch.object(ServerArgs, "_model_default_uses_cfg", return_value=True),
+            mock_cuda_platform(),
+        ):
+            source = ServerArgs.from_kwargs(
+                model_path="/video",
+                stage_deployment="pools.json",
+                num_gpus=2,
+                attention_backend="TORCH_SDPA",
+                disagg_timeout=17,
+            )
+            worker = source.for_stage_role("text", num_gpus=1)
+            self.assertEqual(worker.num_gpus, 1)
+            self.assertEqual(
+                worker.tp_size * worker.sp_degree * worker.cfg_parallel_degree, 1
+            )
+            self.assertEqual(worker.attention_backend, "TORCH_SDPA")
+            self.assertIsNot(worker.pipeline_config, source.pipeline_config)
+            image = source.for_stage_role("image", model_path="/image", num_gpus=1)
+            self.assertIsInstance(image.pipeline_config, ZImagePipelineConfig)
+            self.assertIsInstance(source.pipeline_config, WanT2V480PConfig)
+            self.assertFalse(image.is_arg_explicitly_set("attention_backend"))
+            self.assertEqual(image.disagg_timeout, 17)
+            self.assertEqual(image.stage_deployment, "pools.json")
+            overridden = source.for_stage_role(
+                "image", model_path="/image", pipeline_config=image.pipeline_config
+            )
+            self.assertIsNot(overridden.pipeline_config, image.pipeline_config)
+            self.assertEqual(source.num_gpus, 2)
+            self.assertIsNone(source.stage_role)
 
     def test_role_derivation_recalculates_automatic_topology(self):
         with (

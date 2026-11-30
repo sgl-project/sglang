@@ -975,6 +975,9 @@ class DocSplitOptions(BaseModel):
 
 class ChatCompletionRequest(PDRoutingFields):
     _response_parser_prefix: str = PrivateAttr(default="")
+    # Set by an encoder that closed the final assistant turn's reasoning before
+    # the continued text, so the continuation parses as answer text.
+    _prompt_closed_reasoning: bool = PrivateAttr(default=False)
     _response_parser_grammar_start: Optional[str] = PrivateAttr(default=None)
     _response_parser_json_response_format: bool = PrivateAttr(default=False)
     _response_parser_tool_grammar: bool = PrivateAttr(default=False)
@@ -1265,12 +1268,21 @@ class ChatCompletionRequest(PDRoutingFields):
         if json_schema:
             return values
 
-        if schema:
+        if schema is not None:
+            if not isinstance(schema, dict):
+                raise ValueError("response_format.schema must be a JSON object")
             name_ = schema.get("title", "Schema")
             strict_ = None
-            if "properties" in schema and "strict" in schema["properties"]:
-                item = schema["properties"].pop("strict", None)
-                strict_ = bool(item and item.get("default", False))
+            # A missing key is fine; an explicit null is as invalid as a list.
+            properties = schema.get("properties", {})
+            if not isinstance(properties, dict):
+                raise ValueError(
+                    "response_format.schema.properties must be a JSON object"
+                )
+            # Only a model field's subschema doubles as the strict switch.
+            if isinstance(properties.get("strict"), dict):
+                item = properties.pop("strict")
+                strict_ = bool(item.get("default", False))
 
             response_format["json_schema"] = {
                 "name": name_,
