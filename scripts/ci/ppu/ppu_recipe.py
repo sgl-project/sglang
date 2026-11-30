@@ -249,8 +249,6 @@ ALLOWED_PRESET_SLOTS = frozenset(
         "decode_nographs",
         "dp_ep_low_latency",
         "eval_longctx",
-        "fast_sanity",
-        "model_sanity",
         "pd_decode",
         "pd_prefill",
         "prefill",
@@ -258,6 +256,9 @@ ALLOWED_PRESET_SLOTS = frozenset(
         "tp8",
     }
 )
+# Retired CI tier slot names accepted only when expanding historical non-strict
+# base snapshots in ``ppu_recipe.py diff`` (always rejected on head validation).
+_LEGACY_DIFF_PRESET_SLOTS = frozenset({"fast_sanity", "model_sanity"})
 CANONICAL_PRESET_TOPOLOGY_KIND: dict[str, str] = {
     "prefill": "single_node",
     "decode": "single_node",
@@ -3294,6 +3295,7 @@ def validate_serving_recipe_structure(
     context: str,
     allow_internal_visibility: bool = False,
     validate_expansions: bool = True,
+    allowed_preset_slots: frozenset[str] | None = None,
 ) -> None:
     """Validate structure, env allowlist, JSON flags, and redaction for ``ppu-serving/v1``."""
     _check_keys(
@@ -3613,8 +3615,11 @@ def validate_serving_recipe_structure(
         raise ValidationError(
             f"{context}.presets: pd_prefill and pd_decode must be declared as a pair"
         )
+    effective_preset_slots = (
+        ALLOWED_PRESET_SLOTS if allowed_preset_slots is None else allowed_preset_slots
+    )
     for pname, pcfg in presets_blk.items():
-        if pname not in ALLOWED_PRESET_SLOTS:
+        if pname not in effective_preset_slots:
             raise ValidationError(f"{context}.presets: unknown preset slot {pname!r}")
         _check_keys(
             pcfg,
@@ -4193,6 +4198,7 @@ def iter_recipe_catalog_entries(
     recipe: dict[str, Any] | None = None,
     *,
     allow_internal_visibility: bool = False,
+    allowed_preset_slots: frozenset[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Expand every compatible ``variant x preset`` entry (including each variant baseline)."""
     rdoc = recipe if recipe is not None else _load_yaml(recipe_path)
@@ -4201,6 +4207,7 @@ def iter_recipe_catalog_entries(
         context=str(recipe_path),
         allow_internal_visibility=allow_internal_visibility,
         validate_expansions=False,
+        allowed_preset_slots=allowed_preset_slots,
     )
     entries: list[dict[str, Any]] = []
     pd_prefill_by_key: dict[tuple[str, str], dict[str, Any]] = {}
@@ -4871,9 +4878,7 @@ def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
                 )
                 tiers = sorted(gate_tiers_by_key.get(gate_key, set()))
                 preset_cell = (
-                    _md_code(preset_name)
-                    if preset_name is not None
-                    else f"{_md_code('default')} (baseline)"
+                    _md_code(preset_name) if preset_name is not None else "— (baseline)"
                 )
                 catalog_rows.append(
                     [
@@ -4946,7 +4951,7 @@ def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
         "## Configuration Resolution Rules",
         "",
         "- **Resolution order**: `model.base_args` / `model.base_env` -> `variants.<variant>` (default: `default`) -> `hardware_overrides.<hardware>` -> enabled `features` (`ppu.default_features` overridden by `presets.<preset>.select.features`) -> optional `presets.<preset>` (`remove_args`, `tp`, `json_args`, `args`, `env`) -> policy switches (`--disable-radix-cache`, `--load-format dummy`, `--json-model-override-args`) -> runner-owned flags (`--enable-metrics`, `--model-path`, `--tokenizer-path`, `--served-model-name`, `--host`, `--port`).",
-        "- **Default preset behavior**: When a policy does not specify `preset`, CI runs the recipe's default baseline configuration. Named presets (such as `prefill`, `decode`, `decode_ep`, `pd_prefill`/`pd_decode`, `tp8`, or `model_sanity`) are only applied when explicitly selected by a policy tier/stage or `--preset`.",
+        "- **Default preset behavior**: When a policy does not specify `preset`, CI runs the recipe's default baseline configuration. Named presets (such as `prefill`, `decode`, `decode_ep`, `pd_prefill`/`pd_decode`, or `tp8`) are only applied when explicitly selected by a policy tier/stage or `--preset`.",
         "- **Weights & layers in `fast_sanity`**: Policies declare `dummy_weights` and optional `layer_override`; current models start directly with full-layer dummy weights (`--load-format dummy`) unless `layer_override` is set.",
         "- **Shared server in `model_sanity`**: All stages in `model_sanity` (`sanity`, `evalscope`, `bench`) run against one shared server process with real weights, matching `preset`, and `cache: enabled`. On `OAM-810E`, policies without a checked-in golden run full GSM8K + microbench and report `baseline_established: false` until the golden is landed.",
         "- **2-machine `OAM-810E` PR gate**: General code PRs run only the `pr_default: true` `OAM-810E` core subset (<=3 policies covering W8A8 MoE, W4A8, and BF16); PRs modifying a model's recipe/policy/golden also run that model's `OAM-810E` `fast_sanity`.",
@@ -5217,6 +5222,11 @@ def _collect_resolved_diff_entries(
                     }
 
         if recipes_dir.is_dir():
+            recipe_preset_slots = (
+                ALLOWED_PRESET_SLOTS
+                if strict
+                else (ALLOWED_PRESET_SLOTS | _LEGACY_DIFF_PRESET_SLOTS)
+            )
             for rec_path in sorted(
                 (p for p in recipes_dir.rglob("*.yaml") if not p.name.startswith(".")),
                 key=lambda p: p.relative_to(snapshot_root).as_posix(),
@@ -5229,7 +5239,11 @@ def _collect_resolved_diff_entries(
                         or rec_doc.get("ppu", {}).get("framework") != "sglang"
                     ):
                         continue
-                    for item in iter_recipe_catalog_entries(rec_path, rec_doc):
+                    for item in iter_recipe_catalog_entries(
+                        rec_path,
+                        rec_doc,
+                        allowed_preset_slots=recipe_preset_slots,
+                    ):
                         resolved = item["resolved"]
                         gate_key = (
                             rec_rel,

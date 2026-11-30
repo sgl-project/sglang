@@ -30,12 +30,9 @@ model:
     - --watchdog-timeout
     - "7200"
     - --trust-remote-code
+    - --page-size
+    - "64"
+    - --mamba-radix-cache-strategy
+    - extra_buffer
 variants:
   default: {precision: mxfp4}
-presets:
-  model_sanity:
-    args:
-      - --page-size
-      - "64"
-      - --mamba-radix-cache-strategy
-      - extra_buffer

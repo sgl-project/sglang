@@ -103,7 +103,7 @@ presets:
         deepep: false
     env:
       SGLANG_OPT_FLASHMLA_SPARSE_PREFILL: "0"
-  model_sanity:
+  dp_ep_low_latency:
     hardware: zhenwu_810e
     variants: [w8a8_810e]
     select:
