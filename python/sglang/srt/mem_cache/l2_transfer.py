@@ -54,6 +54,7 @@ class L2Transfer(NamedTuple):
     # Controller ids -> the rows the device pool indexes (a unified sub-pool's
     # id space); None when they index it as they are.
     device_translate: Optional[Callable[[torch.Tensor], torch.Tensor]] = None
+    paired_load: bool = False
 
 
 class TransferCompletion(NamedTuple):
@@ -248,6 +249,16 @@ class L2TransferEngine:
                         and transfer.layer_mapper is None
                         and layer_id >= transfer.host_pool.layer_num
                     ):
+                        continue
+                    if transfer.paired_load:
+                        transfer.host_pool.load_to_device_per_layer(
+                            transfer.device_pool,
+                            transfer.host_indices,
+                            transfer.device_indices,
+                            local_layer_id,
+                            self.io_backend,
+                            paired_load=True,
+                        )
                         continue
                     transfer.host_pool.load_to_device_per_layer_physical(
                         transfer.device_pool,

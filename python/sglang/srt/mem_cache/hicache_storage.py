@@ -209,6 +209,7 @@ class PoolTransfer:
     # BLOCK_GROUPS geometry: FULL pages per block and keys (pages) per group.
     block_pages: int = 0
     group_pages: int = 0
+    paired_load: bool = False
 
     def __post_init__(self):
         self.name = host_pool_name(self.name)

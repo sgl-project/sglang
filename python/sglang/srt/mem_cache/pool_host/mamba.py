@@ -438,6 +438,7 @@ class MambaPoolHost(HostKVCache):
         layer_id: int,
         num_layers: int,
         io_backend: str,
+        paired_load: bool = False,
     ) -> None:
         if src_indices.numel() == 0:
             return
@@ -456,6 +457,7 @@ class MambaPoolHost(HostKVCache):
                 layer_id,
                 num_layers,
                 io_backend,
+                paired_load,
             )
             dst.index_copy_(0, dst_indices.to(dst.device), staged)
             return
@@ -474,6 +476,7 @@ class MambaPoolHost(HostKVCache):
                 layer_id=layer_id,
                 item_size=item_size,
                 src_layout_dim=item_size * num_layers,
+                **({"paired_load": True} if paired_load else {}),
             )
         elif io_backend == "direct":
             transfer_kv_per_layer_direct_pf_lf(
@@ -652,6 +655,7 @@ class MambaPoolHost(HostKVCache):
         io_backend="kernel",
         *,
         is_draft: bool = False,
+        paired_load: bool = False,
     ):
         temporal_layers = (
             self.temporal_device_layers
@@ -679,6 +683,7 @@ class MambaPoolHost(HostKVCache):
                 layer_id=layer_id,
                 num_layers=self.num_mamba_layers,
                 io_backend=io_backend,
+                paired_load=paired_load,
             )
         for conv_idx in range(len(self.conv_state_shapes)):
             self._copy_tensor_pf_lf(
@@ -689,6 +694,7 @@ class MambaPoolHost(HostKVCache):
                 layer_id=layer_id,
                 num_layers=self.num_mamba_layers,
                 io_backend=io_backend,
+                paired_load=paired_load,
             )
 
     def backup_from_device_all_layer(
