@@ -330,7 +330,7 @@ class DeepseekMHARocmForwardMixin:
         k_pe: torch.Tensor,
         forward_batch: ForwardBatch,
     ):
-        if _use_mla_kv_rows:
+        if _use_mla_kv_rows or self.kv_cache_dtype == "mxfp4_ds_mla":
             get_kv_layers().layer(self.attn_mha.layer_id).store_mla(
                 self.attn_mha,
                 KVWriteLoc.for_batch(forward_batch),

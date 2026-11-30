@@ -162,6 +162,21 @@ if TYPE_CHECKING:
     from sglang.srt.speculative.spec_info import SpecInput
 
 
+def _validate_mxfp4_k_scales(model: torch.nn.Module) -> None:
+    from sglang.srt.layers.radix_attention import RadixAttention
+
+    for module in model.modules():
+        if isinstance(module, RadixAttention) and module.k_scale_float not in (
+            None,
+            1.0,
+        ):
+            raise ValueError(
+                f"mxfp4_ds_mla does not support non-identity per-tensor k_scale "
+                f"(layer {module.layer_id}: {module.k_scale_float}); "
+                "its 400-byte KV rows use inline block-32 E8M0 scales."
+            )
+
+
 def prepare_kv_for_attention(
     attn_mla,
     forward_batch: ForwardBatch,
@@ -810,6 +825,7 @@ class DeepseekSparseAttnBackend(
     # kv_indptr/qo_indptr are preallocated at (req pool + 1); an extend batch
     # can never carry more seqs than the pool.
     extend_dummy_seqs_capped_by_req_pool: bool = True
+    dsa_kv_cache_store_mxfp4: bool = False
     # Only the gfx950 FP4 prefill logits read the host copy of the indexer ks
     dsa_fp4_index_k: bool = False
     # Decode/verify/draft graph replay rebuilds metadata from static buffers
@@ -874,6 +890,11 @@ class DeepseekSparseAttnBackend(
         self.dsa_kv_cache_store_fp8 = (
             model_runner.token_to_kv_pool.dsa_kv_cache_store_fp8
         )
+        self.dsa_kv_cache_store_mxfp4 = (
+            model_runner.token_to_kv_pool.dsa_kv_cache_store_mxfp4
+        )
+        if self.dsa_kv_cache_store_mxfp4:
+            _validate_mxfp4_k_scales(model_runner.model)
         self.kv_scale_ue8m0 = model_runner.token_to_kv_pool.kv_scale_ue8m0
         self.dsa_index_topk = get_dsa_index_topk(hf_config)
         kimi_k31 = is_kimi_k31(hf_config)
@@ -3145,6 +3166,7 @@ class DeepseekSparseAttnBackend(
                     if self.dsa_index_kpool <= 1
                     else None
                 ),
+                kv_format="mxfp4" if self.dsa_kv_cache_store_mxfp4 else "auto",
             ).squeeze(0)
         elif dsa_impl in (
             "flashmla_sparse",
@@ -4484,6 +4506,7 @@ class DeepseekSparseAttnBackend(
             sm_scale=sm_scale,
             d_v=v_head_dim,
             workspace=workspace,
+            kv_format="mxfp4" if self.dsa_kv_cache_store_mxfp4 else "auto",
         ).squeeze(0)
 
     def _forward_triton_dcp(
@@ -5359,7 +5382,17 @@ class DeepseekSparseAttnBackend(
                 )
                 and batch_max_kv_len
                 <= envs.SGLANG_DSA_PREFILL_DENSE_ATTN_KV_LEN_THRESHOLD.get()  # Short enough for MHA
-                and self.token_to_kv_pool.dtype in [torch.bfloat16, torch.float8_e4m3fn]
+                and (
+                    self.token_to_kv_pool.dtype in [torch.bfloat16, torch.float8_e4m3fn]
+                    or self.dsa_kv_cache_store_mxfp4
+                )
+                and (
+                    not self.dsa_kv_cache_store_mxfp4
+                    or (
+                        forward_batch.extend_prefix_lens_cpu is not None
+                        and not any(forward_batch.extend_prefix_lens_cpu)
+                    )
+                )
                 and sum_seq_lens
                 <= forward_batch.get_max_chunk_capacity()  # Fits in chunk
                 and (not is_dsa_enable_prefill_cp())  # CP not enabled
