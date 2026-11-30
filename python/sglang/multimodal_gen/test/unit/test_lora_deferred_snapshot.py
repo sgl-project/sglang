@@ -48,6 +48,8 @@ def test_cuda_unmerge_needs_no_extra_host_storage(
     existing CUDA weight needs no additional host storage.
     """
     budget = HostPinBudget(available_bytes=1 << 20, reserve_bytes=0)
+    # Restore ownership is independent of the machine's current host headroom.
+    monkeypatch.setattr(lora_linear, "host_copies_would_not_fit", lambda _: False)
     monkeypatch.setattr(
         lora_linear, "_snapshot_pin_budget", lambda: budget if pin_snapshot else None
     )
