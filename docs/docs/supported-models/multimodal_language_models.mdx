@@ -452,13 +452,15 @@ If higher serving performance is required and a certain degree of accuracy loss 
 
 ## Nemotron 3.5 Parse
 
+See the [Nemotron 3.5 Parse cookbook](/cookbook/autoregressive/NVIDIA/Nemotron3.5-Parse) for setup, chat requests, and Markdown/JSON export.
+
 On NVIDIA CUDA, launch the BF16 checkpoint on one GPU. The checkpoint's custom
 configuration and image processor require `--trust-remote-code`.
 
 ```bash
-python3 -m sglang.launch_server \
-  --model-path nvidia/Nemotron-3.5-Parse --trust-remote-code \
-  --served-model-name nemotron-parse --context-length 16384 --host 127.0.0.1 --port 30000
+sglang serve \
+  --model-path nvidia/Nemotron-3.5-Parse \
+  --trust-remote-code
 ```
 
 <Note>
@@ -499,7 +501,7 @@ raw_output = response.json()["text"]
 print(raw_output)
 ```
 
-Use the checkpoint's [postprocessing helpers](https://huggingface.co/nvidia/Nemotron-3.5-Parse#postprocessing)
+Use the checkpoint's [postprocessing helpers](https://huggingface.co/nvidia/Nemotron-3.5-Parse#tables-and-postprocessing)
 to render Markdown and extract structured blocks. Coordinates are normalized to
 the page content; scale x by the original image width and y by its height.
 The checkpoint's auxiliary MTP head is not used by this integration.
