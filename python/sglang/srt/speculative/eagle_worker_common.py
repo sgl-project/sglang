@@ -37,8 +37,8 @@ from sglang.srt.speculative.eagle_utils import (
     eagle_prepare_for_verify,
     eagle_sample,
 )
+from sglang.srt.speculative.host_verify_tree import HostVerifyTree
 from sglang.srt.speculative.spec_utils import (
-    GrammarTree,
     commit_mamba_states_after_verify,
     move_accept_tokens_to_target_kvcache,
     record_stream_each,
@@ -148,12 +148,12 @@ def make_post_verify_io(
             step_penalties=sampling_info.step_penalties,
             logit_bias=sampling_info.logit_bias,
             sampling_seed=sampling_info.sampling_seed,
-            is_all_greedy=bool(sampling_info.is_all_greedy),
-            need_top_k_sampling=bool(sampling_info.need_top_k_sampling),
-            need_top_p_sampling=bool(sampling_info.need_top_p_sampling),
-            need_min_p_sampling=bool(sampling_info.need_min_p_sampling),
+            is_all_greedy=bool(sampling_info.facts.all_greedy),
+            need_top_k_sampling=bool(sampling_info.facts.need_top_k),
+            need_top_p_sampling=bool(sampling_info.facts.need_top_p),
+            need_min_p_sampling=bool(sampling_info.facts.need_min_p),
             **watermark_view_fields(sampling_info.watermark),
-            max_top_k=sampling_info.max_top_k,
+            max_top_k=sampling_info.facts.max_top_k,
             device=torch.device(device),
         ),
         grammar_mask=grammar_mask,
@@ -188,7 +188,7 @@ def accept_draft_tree(
     # The provider's sampling view carries no custom logit processors.
     if (
         envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get()
-        and not batch.sampling_info.has_custom_logit_processor
+        and not verify.facts.custom_logit_processor
     ):
         # Without its forced length on the device, eagle_sample would leave the fused
         # chain for the tree kernels and draw the length on the host instead.
@@ -229,6 +229,7 @@ def accept_draft_tree(
         simulated_acc_len_rng=simulated_acc_len_rng,
         sparse_bonus_argmax=sparse_bonus_argmax,
     )
+    verify.restrict_tree_accept_to_first_row(accept_lens, accept_index)
     return VerifyAccept(
         tokens=predict, accept_lens=accept_lens, accept_index=accept_index
     )
@@ -797,7 +798,6 @@ def run_eagle_verify(
             req_to_token_pool,
             batch,
             target_worker,
-            route=verify.route,
         )
 
     # Cover post-prepare rebinds: draft_token, plan_stream-allocated out_cache_loc.
@@ -832,13 +832,13 @@ def run_eagle_verify(
         )
 
     # Must stay ahead of the target verify launch below.
-    grammar_tree = (
-        GrammarTree.from_device(
+    host_tree = (
+        HostVerifyTree.from_device(
             verify_input.retrieve_next_token,
             verify_input.retrieve_next_sibling,
             verify_input.draft_token.view(verify_input.retrieve_next_token.shape),
         )
-        if batch.has_grammar
+        if verify.needs_host_tree
         else None
     )
 
@@ -855,8 +855,8 @@ def run_eagle_verify(
     )
     logits_output = forward_batch_output.logits_output
 
-    verify.build_grammar_mask(
-        grammar_tree, logits_output=logits_output, barrier=grammar_barrier
+    verify.build_row_inputs(
+        host_tree, logits_output=logits_output, barrier=grammar_barrier
     )
     kvcache = token_to_kv_pool_allocator.get_kvcache()
     clears_c128 = isinstance(kvcache, DeepSeekV4TokenToKVPool)
@@ -867,7 +867,6 @@ def run_eagle_verify(
         if post_verify_graphs is None or clears_c128
         else post_verify_graphs.run(
             batch=batch,
-            route=verify.route,
             verify_input=verify_input,
             logits_output=logits_output,
             can_run_cuda_graph=can_run_cuda_graph,

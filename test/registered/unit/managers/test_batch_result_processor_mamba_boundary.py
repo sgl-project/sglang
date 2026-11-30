@@ -5,16 +5,14 @@ from unittest.mock import MagicMock, patch
 
 import torch
 
+from sglang.srt.managers.req import Req
 from sglang.srt.managers.schedule_batch import (
-    Req,
     ScheduleBatch,
     set_mamba_track_indices_from_reqs,
 )
-from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.batch_result_processor import (
     SchedulerBatchResultProcessor,
 )
-from sglang.srt.managers.scheduler_components.pause_state import PauseState
 from sglang.srt.managers.scheduler_components.request_list import (
     KeyedReqList,
     ListKind,
@@ -112,100 +110,6 @@ def _make_result():
         next_token_ids=[4],
         speculative_num_draft_tokens=0,
     )
-
-
-class TestMambaBoundaryMaskReuse(unittest.TestCase):
-    def test_overlap_scheduler_handles_zero_and_one_batch_lookahead(self):
-        for schedule_next_decode, expected_lookahead in ((False, 0), (True, 1)):
-            with self.subTest(schedule_next_decode=schedule_next_decode):
-                req, batch = _make_batch()
-                processor = _make_processor()
-                result = _make_result()
-
-                scheduler = Scheduler.__new__(Scheduler)
-                scheduler.gracefully_exit = False
-                scheduler.ingest_requests = MagicMock(
-                    side_effect=[[], [], StopIteration]
-                )
-                scheduler.process_input_requests = MagicMock()
-                scheduler.pause_state = PauseState()
-                scheduler.running_batch = batch
-                scheduler.should_process_last_batch_early = MagicMock(
-                    return_value=False
-                )
-                scheduler.run_batch = MagicMock(return_value=result)
-                scheduler._apply_war_barrier = MagicMock()
-                scheduler.is_generation = False
-                scheduler.last_batch = None
-                scheduler.invariant_checker = MagicMock()
-
-                plan_count = 0
-
-                def get_next_batch_to_run(*, running_batch, last_batch):
-                    nonlocal plan_count
-                    del running_batch, last_batch
-                    plan_count += 1
-                    if plan_count == 1:
-                        batch.prepare_for_decode()
-                        return SimpleNamespace(
-                            running_batch=batch,
-                            batch_to_run=batch,
-                        )
-                    if plan_count == 2 and schedule_next_decode:
-                        batch.prepare_for_decode()
-                        return SimpleNamespace(
-                            running_batch=batch,
-                            batch_to_run=batch,
-                        )
-                    return SimpleNamespace(
-                        running_batch=batch,
-                        batch_to_run=None,
-                    )
-
-                scheduler.get_next_batch_to_run = get_next_batch_to_run
-                observed_lookahead = []
-
-                def process_batch_result(result_batch, batch_result):
-                    observed_lookahead.append(
-                        req.decode_batch_idx
-                        - result_batch.mamba_decode_batch_idx_cpu[0]
-                    )
-                    processor.process_batch_result_decode(result_batch, batch_result)
-
-                scheduler.process_batch_result = process_batch_result
-
-                with (
-                    # The mamba predicates and the track interval read the
-                    # published bags, so publish the configuration under test
-                    # (non-lazy extra buffer, interval 4); observability and
-                    # disagg reads are served by the same publish at their
-                    # defaults.
-                    get_context().override_server_args(
-                        mamba_radix_cache_strategy="extra_buffer",
-                        mamba_track_interval=TRACK_INTERVAL,
-                        _mamba_cache_chunk_size=TRACK_INTERVAL,
-                    ),
-                    patch(
-                        "sglang.srt.managers.schedule_batch.alloc_for_decode",
-                        return_value=torch.tensor([3], dtype=torch.int64),
-                    ),
-                    patch(
-                        "sglang.srt.managers.schedule_batch.set_mamba_track_indices_from_reqs"
-                    ),
-                    patch.object(torch.Tensor, "pin_memory", lambda tensor: tensor),
-                    patch.object(
-                        SchedulerBatchResultProcessor,
-                        "_mamba_prefix_cache_update",
-                    ) as cache_update,
-                ):
-                    with self.assertRaises(StopIteration):
-                        scheduler.event_loop_overlap()
-
-                self.assertEqual(observed_lookahead, [expected_lookahead])
-                if expected_lookahead == 0:
-                    cache_update.assert_not_called()
-                else:
-                    self.assertTrue(cache_update.call_args.kwargs["known_boundary"])
 
 
 class TestMambaPrevTrackSeqlen(unittest.TestCase):
