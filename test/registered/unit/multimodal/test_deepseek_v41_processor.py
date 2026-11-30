@@ -155,7 +155,9 @@ class TestDeepseekV41ImageProcessor(CustomTestCase):
                     expected_grids,
                 )
         ids, images = self._prompt([_image("wide"), _text(literal)])
-        with self.assertRaisesRegex(ValueError, "placeholders and images must match"):
+        with self.assertRaisesRegex(
+            ValueError, "1 image placeholders but 2 image inputs"
+        ):
             self._process(ids, images * 2)
 
     def test_text_prompt_counts_placeholders_by_spelling(self):
@@ -167,6 +169,23 @@ class TestDeepseekV41ImageProcessor(CustomTestCase):
                 f"see {IMAGE_TOKEN} literal {IMAGE_TOKEN}",
                 [ImageData(url=_png("wide"))],
             )
+
+    def test_text_prompt_rejects_images_without_placeholders(self):
+        for placeholders in (0, 1):
+            with self.subTest(placeholders=placeholders):
+                prompt = "see " + IMAGE_TOKEN * placeholders
+                images = [ImageData(url=_png(name)) for name in ("wide", "tall")]
+                with self.assertRaisesRegex(
+                    ValueError, f"{placeholders} image placeholders but 2 image inputs"
+                ):
+                    self._process(prompt, images)
+
+    def test_empty_tokenized_prompt_rejects_images_before_loading(self):
+        images = [ImageData(url=_png("wide"))]
+        with self.assertRaisesRegex(
+            ValueError, "0 image placeholders but 1 image input"
+        ):
+            self._process([], images)
 
 
 if __name__ == "__main__":
