@@ -3441,7 +3441,7 @@ fn events_core(page_size: usize) -> UnifiedTreeCore<Vec<i64>> {
 }
 
 #[test]
-fn store_events_only_carry_request_namespace_overrides_in_dynamo_format() {
+fn store_events_mark_request_namespace_overrides_only_in_dynamo_format() {
     assert!(std::mem::size_of::<KvCacheEvent<i64>>() <= 104);
     for dynamo_format in [false, true] {
         for (cache_salt, request_salt) in [
@@ -3470,7 +3470,10 @@ fn store_events_only_carry_request_namespace_overrides_in_dynamo_format() {
                 let expected_override = dynamo_format && cache_salt != request_salt;
                 assert_eq!(namespace.cache_salt(), cache_salt);
                 assert_eq!(has_request_cache_salt, expected_override);
-                assert_eq!(namespace.as_ref().request_cache_salt(), request_salt);
+                assert_eq!(
+                    has_request_cache_salt.then(|| namespace.as_ref().request_cache_salt()),
+                    expected_override.then_some(request_salt),
+                );
             }
         }
     }

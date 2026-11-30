@@ -3713,8 +3713,10 @@ def test_swa_host_only_prefix_matches_with_a_request_window(backend, request_win
 
 @pytest.mark.parametrize("backend", ["python", "rust"])
 @pytest.mark.parametrize("event_mode", ["disabled", "default", "dynamo"])
-def test_new_nodes_keep_the_inserting_caller_metadata(backend, event_mode, monkeypatch):
-    """Extending a cached path must not inherit its older caller metadata."""
+def test_device_insert_preserves_cache_identity_and_event_metadata(
+    backend, event_mode, monkeypatch
+):
+    """Check isolation and mode-specific events; copy avoidance is benchmarked."""
     monkeypatch.setattr(events, "MM_ROUTING_LABELS", events.MmRoutingLabels())
     core = _tree_core(
         backend,
@@ -3755,10 +3757,10 @@ def test_new_nodes_keep_the_inserting_caller_metadata(backend, event_mode, monke
 @pytest.mark.parametrize("backend", ["python", "rust"])
 @pytest.mark.parametrize("user_salt", [msgspec.UNSET, None, "caller-a"])
 @pytest.mark.parametrize("event_mode", ["disabled", "default", "dynamo"])
-def test_host_insert_publishes_the_caller_namespace(
+def test_host_insert_preserves_cache_identity_and_event_metadata(
     backend, user_salt, event_mode, monkeypatch
 ):
-    """Host-only insertion must retain explicit unsalted and tenant metadata."""
+    """Check isolation and mode-specific events; copy avoidance is benchmarked."""
     monkeypatch.setattr(events, "MM_ROUTING_LABELS", events.MmRoutingLabels())
     core = _tree_core(
         backend,
