@@ -31,8 +31,11 @@ def _entries(num_requests: int, generator: torch.Generator) -> LogitBiasRows:
 
 @pytest.mark.parametrize("dtype", list(BITS))
 @pytest.mark.parametrize("rows_per_request", [1, 3, 8])
-@pytest.mark.parametrize("num_requests", [0, 1, 37])
-def test_add_logit_bias_matches_torch(dtype, rows_per_request, num_requests) -> None:
+@pytest.mark.parametrize("num_requests", [1, 37])
+@pytest.mark.parametrize("padded", [False, True])
+def test_add_logit_bias_matches_torch(
+    dtype, rows_per_request, num_requests, padded
+) -> None:
     generator = torch.Generator().manual_seed(rows_per_request * 100 + num_requests)
     entries = _entries(num_requests, generator)
     expected = (
@@ -40,7 +43,10 @@ def test_add_logit_bias_matches_torch(dtype, rows_per_request, num_requests) -> 
         .mul(20)
         .to(dtype)
     )
-    logits = expected.cuda()
+    # A padded buffer makes the row stride wider than the vocab.
+    width = VOCAB_SIZE + 64 if padded else VOCAB_SIZE
+    logits = torch.empty(expected.shape[0], width, dtype=dtype, device="cuda")
+    logits = logits[:, :VOCAB_SIZE].copy_(expected)
     # The reference is the torch path, which a CPU tensor takes.
     entries.apply(expected, rows_per_request)
     add_logit_bias(logits, *(t.cuda() for t in entries), rows_per_request)

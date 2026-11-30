@@ -7,7 +7,8 @@ import triton.language as tl
 _BLOCK_SIZE = 256
 
 
-@triton.jit
+# The entry count changes every step: specializing on it would recompile mid-serving.
+@triton.jit(do_not_specialize=["num_entries"])
 def _add_logit_bias_kernel(
     logits_ptr,
     rows_ptr,
@@ -44,9 +45,9 @@ def add_logit_bias(
     ``logits[rows[i] * rows_per_request + k, token_ids[i]]`` in place, rounding the
     fp32 sum once to the logits dtype.
 
-    CUDA; 2D fp32, bf16, or fp16 logits of any strides; integer ``rows`` and
-    ``token_ids``. The entries of one row must have distinct token ids: duplicates
-    race.
+    CUDA; 2D fp32, bf16, or fp16 logits of any strides; contiguous 1D ``rows``,
+    ``token_ids`` (integer), and ``values``. Indices are not bounds-checked. The
+    entries of one row must have distinct token ids: duplicates race.
     """
     num_entries = rows.numel()
     if num_entries == 0:
