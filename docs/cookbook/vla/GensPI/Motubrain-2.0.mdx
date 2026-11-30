@@ -13,10 +13,10 @@ The serving pipeline coordinates four components through the native `motubrain2`
 - **Joint video-action policy**: denoises video latents and continuous actions together using the sampler, diffusion shifts, and default step count stored in the checkpoint bundle (`sampling.json`).
 - **Video VAE**: Wan 2.2 VAE (`Wan-AI/Wan2.2-TI2V-5B-Diffusers` or a local checkpoint configured via `wan`, automatically resolving the `vae` subfolder when `wan_subfolder` is omitted).
 - **Text encoder**: T5Gemma (`text_dim` 3584, `max_token_len` 109), configured via `text_encoder` and cached across repeated instructions within the worker conditioning-cache budget.
-- **Optional geometry encoder**: DA3 DinoV2 (`da3`), required when the checkpoint `config.json` declares `feature_layers` (such as Astribot deployments) and omitted for non-geometry checkpoints.
+- **Optional geometry encoder**: DA3 DinoV2 (`da3`), required when the checkpoint `config.json` declares `feature_layers` (true for all three published checkpoints) and omitted for non-geometry checkpoints.
 
 <Note>
-**Runtime and asset prerequisites.** The three BF16 policy checkpoints ([`GensPI/Motubrain2.0-Distill`](https://huggingface.co/GensPI/Motubrain2.0-Distill), [`GensPI/Motubrain2.0-Base`](https://huggingface.co/GensPI/Motubrain2.0-Base), and [`GensPI/Motubrain2.0-Base-AgileX-Piper`](https://huggingface.co/GensPI/Motubrain2.0-Base-AgileX-Piper)) are publicly downloadable on Hugging Face (`config.json`, `model.safetensors`, and `sampling.json`). The `motubrain2` inference package (`https://github.com/shengshu-ai/Motubrain-2.0`), robot profiles (`profile.json`), normalization statistics, and standalone MXFP8 bundles (`model-mxfp8.safetensors` and `manifest.json`) require separate access from the model owner. Install `motubrain2` into the SGLang Python environment before starting the server.
+**Runtime and asset prerequisites.** The three BF16 policy checkpoints ([`GensPI/Motubrain2.0-Distill`](https://huggingface.co/GensPI/Motubrain2.0-Distill/tree/main), [`GensPI/Motubrain2.0-Base`](https://huggingface.co/GensPI/Motubrain2.0-Base/tree/main), and [`GensPI/Motubrain2.0-Base-AgileX-Piper`](https://huggingface.co/GensPI/Motubrain2.0-Base-AgileX-Piper/tree/main)) are publicly downloadable on Hugging Face (`config.json`, `model.safetensors`, and `sampling.json`). The `motubrain2` release repository ([`shengshu-ai/Motubrain-2.0`](https://github.com/shengshu-ai/Motubrain-2.0)) currently requires read access and `motubrain2` is unpublished on PyPI, so there is no public `pip install motubrain2` command yet. Each model's robot profile (`profile.json`), embodiment-matched PT3 normalization statistics, and complete standalone MXFP8 checkpoint (quantized weights `model-mxfp8.safetensors`, manifest `manifest.json`, model config `config.json`, and sampling config `sampling.json`) will be published to its respective `GensPI` Hugging Face repository and are pending upload. Install `motubrain2` into the SGLang Python environment before starting the server.
 </Note>
 
 Registered Hugging Face model identifiers recognized by `sglang serve`:
@@ -30,15 +30,15 @@ Registered Hugging Face model identifiers recognized by `sglang serve`:
   </thead>
   <tbody>
     <tr>
-      <td style={{padding: "9px 12px"}}><a href="https://huggingface.co/GensPI/Motubrain2.0-Distill"><code>GensPI/Motubrain2.0-Distill</code></a></td>
+      <td style={{padding: "9px 12px"}}><a href="https://huggingface.co/GensPI/Motubrain2.0-Distill/tree/main"><code>GensPI/Motubrain2.0-Distill</code></a></td>
       <td style={{padding: "9px 12px"}}>Public BF16 distilled action policy checkpoint (also registered as <code>GensPI/Motubrain2.0-Distill-serving</code>)</td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px"}}><a href="https://huggingface.co/GensPI/Motubrain2.0-Base"><code>GensPI/Motubrain2.0-Base</code></a></td>
+      <td style={{padding: "9px 12px"}}><a href="https://huggingface.co/GensPI/Motubrain2.0-Base/tree/main"><code>GensPI/Motubrain2.0-Base</code></a></td>
       <td style={{padding: "9px 12px"}}>Public BF16 base action policy checkpoint (also registered as <code>GensPI/Motubrain2.0-Base-serving</code>)</td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px"}}><a href="https://huggingface.co/GensPI/Motubrain2.0-Base-AgileX-Piper"><code>GensPI/Motubrain2.0-Base-AgileX-Piper</code></a></td>
+      <td style={{padding: "9px 12px"}}><a href="https://huggingface.co/GensPI/Motubrain2.0-Base-AgileX-Piper/tree/main"><code>GensPI/Motubrain2.0-Base-AgileX-Piper</code></a></td>
       <td style={{padding: "9px 12px"}}>Public BF16 AgileX Piper embodiment checkpoint (also registered as <code>GensPI/Motubrain2.0-Base-AgileX-Piper-serving</code>)</td>
     </tr>
     <tr>
@@ -52,17 +52,17 @@ Camera names, observation frame counts, state width, and output action dimension
 
 References:
 
-- [GensPI/Motubrain2.0-Distill (BF16 weights)](https://huggingface.co/GensPI/Motubrain2.0-Distill)
-- [GensPI/Motubrain2.0-Base (BF16 weights)](https://huggingface.co/GensPI/Motubrain2.0-Base)
-- [GensPI/Motubrain2.0-Base-AgileX-Piper (BF16 weights)](https://huggingface.co/GensPI/Motubrain2.0-Base-AgileX-Piper)
-- [Motubrain 2.0 runtime and assets](https://github.com/shengshu-ai/Motubrain-2.0)
+- [GensPI/Motubrain2.0-Distill (BF16 weights and upcoming profile, PT3 stats, and MXFP8 assets)](https://huggingface.co/GensPI/Motubrain2.0-Distill/tree/main)
+- [GensPI/Motubrain2.0-Base (BF16 weights and upcoming profile, PT3 stats, and MXFP8 assets)](https://huggingface.co/GensPI/Motubrain2.0-Base/tree/main)
+- [GensPI/Motubrain2.0-Base-AgileX-Piper (BF16 weights and upcoming profile, PT3 stats, and MXFP8 assets)](https://huggingface.co/GensPI/Motubrain2.0-Base-AgileX-Piper/tree/main)
+- [Motubrain 2.0 release repository](https://github.com/shengshu-ai/Motubrain-2.0)
 - [Action Models overview](/cookbook/vla/intro)
 - [Robotics & Physical AI index](/cookbook/use-cases/robotics-physical-ai)
 - [Action generation API](/docs/sglang-diffusion/api/openai_api#action-generation-sglang-extension)
 
 ## 2. Installation
 
-Install SGLang with the diffusion extra from source, then install the `motubrain2` inference package into the same Python environment (including its native `geometry` extra for geometry-enabled Distill and Base checkpoints, along with separate access for the T5Gemma text encoder as noted on the [Distill model card](https://huggingface.co/GensPI/Motubrain2.0-Distill)). See the [SGLang Diffusion installation guide](/docs/sglang-diffusion/installation) for base environment prerequisites.
+Install SGLang with the diffusion extra from source, then install the `motubrain2` inference package from [`shengshu-ai/Motubrain-2.0`](https://github.com/shengshu-ai/Motubrain-2.0) into the same Python environment once you have repository read access (there is no public `pip install motubrain2` command while the repository requires read access and `motubrain2` remains unpublished on PyPI). Include the native `geometry` extra for checkpoints whose `config.json` declares `feature_layers` (all three published checkpoints), and arrange separate access for the T5Gemma text encoder as noted on the [Distill model card](https://huggingface.co/GensPI/Motubrain2.0-Distill/tree/main). See the [SGLang Diffusion installation guide](/docs/sglang-diffusion/installation) for base environment prerequisites.
 
 ```bash Command
 git clone https://github.com/sgl-project/sglang.git
@@ -349,9 +349,9 @@ decoded_valid = tensors["decoded_valid"]
 
 ### 5.1 BF16 Default and Standalone MXFP8
 
-Default BF16 serving loads `model.safetensors` and runs on SGLang's pinned FlashInfer 0.7.4 environment. The public Hugging Face `GensPI/Motubrain2.0-*` repositories publish BF16 weights only (`model.safetensors`) and omit `model-mxfp8.safetensors` and `manifest.json`.
+Default BF16 serving loads `model.safetensors` and runs on SGLang's pinned FlashInfer 0.7.4 environment. Currently the public `GensPI/Motubrain2.0-*` Hugging Face repositories publish BF16 weights (`config.json`, `model.safetensors`, and `sampling.json`), while each model's robot profile, matched PT3 normalization statistics, and complete standalone MXFP8 checkpoint (quantized weights `model-mxfp8.safetensors`, manifest `manifest.json`, model config `config.json`, and sampling config `sampling.json`) will be published to its respective `GensPI` Hugging Face repository.
 
-To serve a complete local standalone MXFP8 bundle obtained from the model owner, pass `--mxfp8` (or `--mxfp8 true`) on `sglang serve`, or set `"mxfp8": true` in the pipeline JSON (pass `--mxfp8 false` on the CLI to override a JSON file setting), inside an environment where SGLang, `motubrain2[mxfp8]`, and FlashInfer 0.7.5 align:
+To serve a complete local standalone MXFP8 bundle once available, pass `--mxfp8` (or `--mxfp8 true`) on `sglang serve`, or set `"mxfp8": true` in the pipeline JSON (pass `--mxfp8 false` on the CLI to override a JSON file setting), inside an environment where SGLang, `motubrain2[mxfp8]`, and FlashInfer 0.7.5 align:
 
 ```bash Command
 sglang serve /path/to/motubrain2/Distill-mxfp8 \
@@ -397,7 +397,7 @@ Reusing velocities across denoising steps can alter predicted video latents and 
 
 - **CPU unit and transport tests**: verified in `python/sglang/multimodal_gen/test/unit/test_motubrain2_action_api.py` using a test-double backend on CPU, covering HTTP JSON, MessagePack, multipart upload acceptance and rejection, metadata payload construction, per-request WebSocket validation, RTC validation, and startup plus per-request error handling.
 - **Opt-in server end-to-end tests**: `python/sglang/multimodal_gen/test/server/test_motubrain2_action.py` spawns the action server (`MOTUBRAIN2_RUN_SERVE_E2E=1`, requiring the native `motubrain2` package on a compute node) and verifies `GET /v1/actions/metadata` retrieval, cross-socket WebSocket session isolation and reconnect, and RTC continuation across transports.
-- **Author-reported single-NVIDIA-B200 native parity replays**:
-  - **BF16**: Distill and Base matched native `motubrain2` outputs across `video`, `action`, `decoded_action`, and `decoded_valid` on recorded Astribot observations (`Base-AgileX-Piper` has no reported BF16 replay).
-  - **Standalone MXFP8**: Distill, Base, and Base-AgileX-Piper matched native `motubrain2` MXFP8 outputs across all four tensors on a recorded observation with seed 42.
-- **Public hardware benchmark matrix**: pending public release of the `motubrain2` runtime, robot profiles, and normalization assets. End-to-end latency and memory figures will be added once reproducible public runs are collected on target GPUs.
+- **Author-reported single-NVIDIA-B200 live HTTP parity replays**:
+  - **Coverage**: Distill (Astribot, `24 x 25` action chunks), Base (Astribot, `24 x 25` action chunks), and Base-AgileX-Piper (AgileX PiPER, `24 x 16` action chunks) were each verified in both BF16 and standalone MXFP8 over the live HTTP server, including Base-AgileX-Piper BF16 under both the default DiT Cache disabled and explicit DiT Cache enabled configurations.
+  - **Protocol and parity**: each test replayed the embodiment's three recorded RGB camera views, robot state, camera extrinsics, and language instruction with fixed seed 42. Both the regular HTTP action chunk response and the four separately requested native outputs (`video`, `action`, `decoded_action`, and `decoded_valid`) matched native `motubrain2` inference byte for byte under identical precision and DiT Cache settings.
+- **Single-GPU latency and peak memory benchmarks**: pending a fuller benchmark pass by the model authors to confirm test conditions and reporting metrics, alongside public upload of the `motubrain2` runtime, robot profiles, and PT3 normalization assets.
