@@ -64,3 +64,7 @@ def test_mla_k_components_follow_gathered_token_order(monkeypatch, tp_size):
     assert gathered_shapes == [(rows, 2), (rows, 4)]
     torch.testing.assert_close(k_latent[:, 0], 2 * qkv[:, 2:4])
     torch.testing.assert_close(k_rope[:, 0], qkv[:, 4:])
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
