@@ -552,6 +552,101 @@ class TestDSAMetadataKernels(CustomTestCase):
             static_extend_len=True,
         )
 
+    def _bounded_vs_unbounded(self, launch, buffers):
+        """Run ``launch(bounded_grid=...)`` twice on copies of ``buffers`` filled with one
+        sentinel; returns the two output dicts."""
+        outs = []
+        for bounded in (False, True):
+            bufs = {k: v.clone().fill_(-7) for k, v in buffers.items()}
+            launch(bufs, bounded_grid=bounded)
+            outs.append(bufs)
+        return outs
+
+    def test_bounded_grid_writes_the_same_cells(self):
+        """The bounded grid (SGLANG_OPT_DSA_METADATA_BOUNDED_GRID) caps programs per row and
+        strides each over its row's live blocks: every output cell, stale tails included,
+        must equal the one-program-per-block grid's, in decode and draft extend. 64 rows of
+        a 65536-wide table give 128 programs per row over up to 512 blocks."""
+        bs, width, page = 64, 65536, 64
+        lens = [0, 1, 127, 128, 129, 4095, 4096, 65535, 65536, 30001, 513, 64]
+        seq_lens_values = [
+            lens[i % len(lens)] if i < len(lens) else (i * 977) % width + 1
+            for i in range(bs)
+        ]
+        seq_lens = torch.tensor(seq_lens_values, dtype=torch.int64, device=self.device)
+        req_pool_indices = (
+            torch.arange(bs, dtype=torch.int64, device=self.device) * 2 + 1
+        )
+        req_to_token = _make_req_to_token(2 * bs + 2, width, self.device)
+        i32 = dict(dtype=torch.int32, device=self.device)
+
+        for wide in (False, True):
+            buffers = dict(
+                cache_seqlens=torch.empty(bs, **i32),
+                cu_seqlens_k=torch.empty(bs + 1, **i32),
+                dsa_cache_seqlens=torch.empty(bs, **i32),
+                dsa_cu_seqlens_k=torch.empty(bs + 1, **i32),
+                real_page_table=torch.empty((bs, width // page), **i32),
+            )
+            if wide:
+                buffers["page_table_1"] = torch.empty((bs, width), **i32)
+
+            def decode(b, *, bounded_grid):
+                fused_dsa_decode_metadata(
+                    seq_lens=seq_lens,
+                    req_pool_indices=req_pool_indices,
+                    req_to_token=req_to_token,
+                    page_table_1=b.get("page_table_1"),
+                    bs=bs,
+                    max_len=width,
+                    dsa_index_topk=2048,
+                    physical_page_size=page,
+                    bounded_grid=bounded_grid,
+                    **{k: v for k, v in b.items() if k != "page_table_1"},
+                )
+
+            ref, out = self._bounded_vs_unbounded(decode, buffers)
+            for k in ref:
+                _assert_equal(out[k], ref[k], f"decode {k} (wide={wide})")
+
+        next_n = 7
+        rows = bs * next_n
+        extend_seq_lens = torch.full((bs,), next_n, **i32)
+        for wide in (False, True):
+            buffers = dict(
+                cache_seqlens=torch.empty(bs, **i32),
+                cu_seqlens_k=torch.empty(bs + 1, **i32),
+                seqlens_expanded=torch.empty(rows, **i32),
+                dsa_cache_seqlens=torch.empty(rows, **i32),
+                dsa_cu_seqlens_k=torch.empty(rows + 1, **i32),
+                real_page_table=torch.empty((rows, width // page), **i32),
+            )
+            if wide:
+                buffers["page_table_1"] = torch.empty((rows, width), **i32)
+
+            def draft_extend(b, *, bounded_grid):
+                fused_dsa_draft_extend_metadata(
+                    seq_lens=seq_lens,
+                    extend_seq_lens=extend_seq_lens,
+                    req_pool_indices=req_pool_indices,
+                    req_to_token=req_to_token,
+                    page_table_1=b.get("page_table_1"),
+                    bs=bs,
+                    total_len=rows,
+                    max_seqlen_k=width,
+                    dsa_index_topk=2048,
+                    physical_page_size=page,
+                    max_extend_len=next_n,
+                    max_total_len=rows,
+                    static_extend_len=True,
+                    bounded_grid=bounded_grid,
+                    **{k: v for k, v in b.items() if k != "page_table_1"},
+                )
+
+            ref, out = self._bounded_vs_unbounded(draft_extend, buffers)
+            for k in ref:
+                _assert_equal(out[k], ref[k], f"draft extend {k} (wide={wide})")
+
 
 if __name__ == "__main__":
     unittest.main()
