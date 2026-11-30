@@ -399,11 +399,7 @@ class TestTransferFramesAndHistory(unittest.TestCase):
                 released.acquire()
                 yield frame
 
-        with (
-            mock.patch.object(control_clip, "iter_video_frames", frames),
-            # Room for two frames, so the buffer doubles twice.
-            mock.patch.object(control_clip, "INITIAL_BUFFER_BYTES", 2 * 4 * 6 * 3),
-        ):
+        with mock.patch.object(control_clip, "iter_video_frames", frames):
             decode = ControlClipDecode("clip.mp4", max_frames=7)
             released.release(3)
             self.assertEqual(decode.wait(3), 3)
@@ -427,6 +423,31 @@ class TestTransferFramesAndHistory(unittest.TestCase):
             sliced = short_decode.frames(0, 17)
             self.assertLessEqual(sliced.untyped_storage().nbytes(), 32 << 20)
             short_decode.close()
+
+        frame_512 = torch.full((512, 512, 3), 7, dtype=torch.uint8).numpy()
+
+        def long_frames(path, max_frames):
+            for _ in range(min(65, max_frames)):
+                yield frame_512
+
+        empty_bytes: list[int] = []
+        orig_empty = control_clip.torch.empty
+
+        def record_empty(size, *args, **kwargs):
+            tensor = orig_empty(size, *args, **kwargs)
+            empty_bytes.append(tensor.untyped_storage().nbytes())
+            return tensor
+
+        with (
+            mock.patch.object(control_clip, "iter_video_frames", long_frames),
+            mock.patch.object(control_clip.torch, "empty", side_effect=record_empty),
+        ):
+            long_decode = ControlClipDecode("long.mp4", max_frames=65)
+            self.assertEqual(long_decode.wait(), 65)
+            long_sliced = long_decode.frames(0, 65)
+            self.assertEqual(long_sliced.untyped_storage().nbytes(), 65 * 512 * 512 * 3)
+            self.assertEqual(empty_bytes, [])
+            long_decode.close()
 
         tiny_clip = torch.zeros((5, 32, 32, 3), dtype=torch.uint8)
 

@@ -8,6 +8,7 @@ copied once and a reader can take the early ones while the later ones decode.
 import threading
 from contextlib import ExitStack, closing
 
+import numpy as np
 import torch
 
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import RequestResource
@@ -16,9 +17,6 @@ from sglang.multimodal_gen.runtime.utils.vision import (
     local_video_path,
     rgb_hwc_uint8,
 )
-
-# Initial decode buffer size before doubling on demand for longer clips.
-INITIAL_BUFFER_BYTES = 16 << 20
 
 
 class ControlClipDecode(RequestResource):
@@ -37,6 +35,9 @@ class ControlClipDecode(RequestResource):
         self._staged = ExitStack()
         self.local_path = self._staged.enter_context(local_video_path(path))
         self._changed = threading.Condition()
+        self._raw = bytearray()
+        self._frame_shape: tuple[int, int, int] | None = None
+        self._frame_bytes = 0
         self._buffer: torch.Tensor | None = None
         self._decoded = 0
         self._ended = False
@@ -69,7 +70,30 @@ class ControlClipDecode(RequestResource):
 
     def frames(self, start: int, stop: int) -> torch.Tensor:
         with self._changed:
-            return self._buffer[start:stop].permute(3, 0, 1, 2)
+            if self._frame_shape is None:
+                return torch.empty((3, 0, 0, 0), dtype=torch.uint8)
+            start_idx, stop_idx, _ = slice(start, stop).indices(self._decoded)
+            count = max(0, stop_idx - start_idx)
+            if count == 0:
+                return torch.empty(
+                    (3, 0, self._frame_shape[0], self._frame_shape[1]),
+                    dtype=torch.uint8,
+                )
+            if self._ended:
+                if self._buffer is None:
+                    self._buffer = torch.frombuffer(self._raw, dtype=torch.uint8).view(
+                        self._decoded, *self._frame_shape
+                    )
+                return self._buffer[start_idx:stop_idx].permute(3, 0, 1, 2)
+            byte_start = start_idx * self._frame_bytes
+            byte_stop = stop_idx * self._frame_bytes
+            out = torch.empty((count, *self._frame_shape), dtype=torch.uint8)
+            with (
+                memoryview(self._raw) as raw_view,
+                memoryview(out.numpy()).cast("B") as dst_view,
+            ):
+                dst_view[:] = raw_view[byte_start:byte_stop]
+            return out.permute(3, 0, 1, 2)
 
     def close(self) -> None:
         with self._changed:
@@ -83,37 +107,33 @@ class ControlClipDecode(RequestResource):
                 iter_video_frames(self.local_path, max_frames=self.max_frames)
             ) as decoded_frames:
                 for index, frame in enumerate(decoded_frames):
-                    pixels = rgb_hwc_uint8(frame)
-                    self._buffer_with_room(index, pixels.shape).numpy()[index] = pixels
-                    with self._changed:
-                        self._decoded = index + 1
-                        self._changed.notify_all()
-                        if self._closed:
-                            break
+                    pixels = np.ascontiguousarray(rgb_hwc_uint8(frame))
+                    frame_shape = (
+                        int(pixels.shape[0]),
+                        int(pixels.shape[1]),
+                        int(pixels.shape[2]),
+                    )
+                    with memoryview(pixels).cast("B") as raw_view:
+                        with self._changed:
+                            if self._closed:
+                                break
+                            if self._frame_shape is None:
+                                self._frame_shape = frame_shape
+                                self._frame_bytes = pixels.nbytes
+                            elif frame_shape != self._frame_shape:
+                                raise ValueError(
+                                    f"Control video frames must all decode to "
+                                    f"{list(self._frame_shape)}, got {list(frame_shape)}."
+                                )
+                            self._raw.extend(raw_view)
+                            self._decoded = index + 1
+                            self._changed.notify_all()
+                            if self._closed:
+                                break
         except BaseException as error:
-            self._error = error
+            with self._changed:
+                self._error = error
         finally:
             with self._changed:
                 self._ended = True
                 self._changed.notify_all()
-
-    def _buffer_with_room(
-        self, index: int, frame_shape: tuple[int, ...]
-    ) -> torch.Tensor:
-        # Read unlocked: this runs on the decode thread, the only writer of ``_buffer``.
-        buffer = self._buffer
-        if buffer is not None and index < buffer.shape[0]:
-            return buffer
-        if buffer is None:
-            frame_bytes = frame_shape[0] * frame_shape[1] * frame_shape[2]
-            capacity = max(1, INITIAL_BUFFER_BYTES // frame_bytes)
-        else:
-            capacity = 2 * buffer.shape[0]
-        grown = torch.empty(
-            (min(capacity, self.max_frames), *frame_shape), dtype=torch.uint8
-        )
-        if buffer is not None:
-            grown[:index].copy_(buffer[:index])
-        with self._changed:
-            self._buffer = grown
-        return grown
