@@ -171,3 +171,69 @@ def test_mask_kept_when_not_block_diagonal(flatten_batch, cu, s):
     cu_seqlens = torch.tensor(cu, dtype=torch.int32)
 
     assert backend._maskless_seq_lens(s=s, bsz=1, cu_seqlens=cu_seqlens) is None
+
+
+# SM120/SM121 (consumer Blackwell, all RTX 50 series) has neither fa3 nor fa4.
+# The platform default used to fall through to the fused triton kernel, which is
+# 1.5-1.7x slower than the SDPA flash path for single-image prefill on that arch.
+@pytest.mark.parametrize(
+    ("capability", "expected"),
+    [
+        ((8, 9), "triton_attn"),  # Ada: the fused kernel stays
+        ((10, 0), "fa4"),  # datacenter Blackwell is unaffected
+        ((12, 0), "sdpa"),  # RTX 50 series
+        ((12, 1), "sdpa"),
+    ],
+)
+def test_cuda_default_backend_by_capability(monkeypatch, capability, expected):
+    monkeypatch.setattr(vision, "is_cuda", lambda: True)
+    monkeypatch.setattr(vision, "get_device_capability", lambda: capability)
+    monkeypatch.setattr(
+        vision, "get_mm", lambda: SimpleNamespace(mm_attention_backend=None)
+    )
+
+    backend = vision.VisionAttention._determine_attention_backend(None, None)
+
+    assert backend == expected
+
+
+def test_consumer_blackwell_keeps_fused_kernel_for_vit_cuda_graph(monkeypatch):
+    """The ViT CUDA-graph runner only captures triton_attn/fa3/fa4, so an
+    opt-in graph build must not be handed the sdpa backend."""
+    monkeypatch.setattr(vision, "is_cuda", lambda: True)
+    monkeypatch.setattr(vision, "get_device_capability", lambda: (12, 0))
+    monkeypatch.setattr(
+        vision, "get_mm", lambda: SimpleNamespace(mm_attention_backend=None)
+    )
+    monkeypatch.setattr(
+        vision,
+        "envs",
+        SimpleNamespace(SGLANG_VIT_ENABLE_CUDA_GRAPH=SimpleNamespace(get=lambda: True)),
+    )
+
+    backend = vision.VisionAttention._determine_attention_backend(None, None)
+
+    assert backend == "triton_attn"
+
+
+def test_multi_image_batch_keeps_fused_varlen_kernel():
+    """SDPA can only serve a multi-image batch through a dense [1, s, s] mask,
+    which is hundreds of MB at s ~ 2e4. Keep the fused varlen kernel for it."""
+    backend = vision.VisionSdpaAttention(
+        head_dim=SDPA_HEAD_DIM,
+        num_heads=SDPA_NUM_HEADS,
+        num_kv_heads=SDPA_NUM_HEADS,
+        flatten_batch=False,
+    )
+    expected = torch.zeros(7, SDPA_NUM_HEADS, SDPA_HEAD_DIM)
+    fused = Mock()
+    fused.forward.return_value = expected
+    backend._varlen_backend = fused
+    q, k, v = _sdpa_qkv(7)
+    cu_seqlens = torch.tensor([0, 5, 7], dtype=torch.int32)
+
+    output = backend(q=q, k=k, v=v, bsz=1, cu_seqlens=cu_seqlens)
+
+    assert fused.forward.call_count == 1
+    assert fused.forward.call_args.kwargs["cu_seqlens"] is cu_seqlens
+    assert output is expected

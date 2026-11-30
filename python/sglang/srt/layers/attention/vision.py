@@ -425,6 +425,14 @@ class VisionSdpaAttention(nn.Module):
         # [1, h, s, head_size] --> [s, h, head_size]
         return output[0].transpose(0, 1).reshape(-1, self.num_heads, self.head_size)
 
+    def _varlen_fallback(self) -> VisionTritonAttention:
+        """Fused varlen kernel for batches SDPA can only do with a dense mask."""
+        backend = getattr(self, "_varlen_backend", None)
+        if backend is None:
+            backend = VisionTritonAttention()
+            self._varlen_backend = backend
+        return backend
+
     def forward(
         self,
         q: torch.Tensor,
@@ -453,6 +461,28 @@ class VisionSdpaAttention(nn.Module):
             seq_lens = self._maskless_seq_lens(s=s, bsz=bsz, cu_seqlens=cu_seqlens)
             if seq_lens is not None:
                 return self._sdpa_per_sequence(q=q, k=k, v=v, seq_lens=seq_lens)
+            if cu_seqlens is not None:
+                # Several images in one batch leave only a dense [1, s, s] patch
+                # mask for SDPA, plus the full score matrix under
+                # softmax_in_single_precision. That is hundreds of MB at s ~ 2e4,
+                # so keep the fused varlen kernel, which walks each sequence
+                # separately.
+                forwarded = {
+                    key: value
+                    for key, value in kwargs.items()
+                    if key not in ("seq_len", "softmax_scale", "attention_mask")
+                }
+                return self._varlen_fallback().forward(
+                    q=q,
+                    k=k,
+                    v=v,
+                    bsz=bsz,
+                    seq_len=s,
+                    cu_seqlens=cu_seqlens,
+                    attention_mask=None,
+                    softmax_scale=self.scale,
+                    **forwarded,
+                )
 
         # [b, 1, s, s]
         if attention_mask is None:
@@ -1341,6 +1371,7 @@ class VisionAttention(nn.Module):
         Platform defaults:
         - CUDA (Hopper SM90): "fa3"
         - CUDA (Blackwell SM100/SM103): "fa4"
+        - CUDA (Consumer Blackwell SM120/SM121): "sdpa"
         - CUDA (other): "triton_attn"
         - Ascend NPU: "ascend_attn"
         - Other platforms: device-specific optimized backend or "sdpa"
@@ -1363,6 +1394,18 @@ class VisionAttention(nn.Module):
                 backend = "fa3"
             elif major == 10:
                 backend = "fa4"
+            elif major >= 12:
+                # Consumer Blackwell (SM120/121) has neither fa3 nor fa4; it used
+                # to fall through to the fused triton kernel. SDPA's flash path
+                # is 1.5-1.7x faster there for single-image prefill (head_dim 64,
+                # non-causal), so prefer it and keep the triton kernel for the
+                # batched multi-image case (see VisionSdpaAttention.forward).
+                # The ViT CUDA-graph runner only captures triton_attn/fa3/fa4, so
+                # an opt-in graph build has to keep the fused kernel.
+                if envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.get():
+                    backend = "triton_attn"
+                else:
+                    backend = "sdpa"
             else:
                 backend = "triton_attn"
         elif _is_npu:
