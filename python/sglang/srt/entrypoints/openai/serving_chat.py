@@ -3314,7 +3314,7 @@ class OpenAIServingChat(OpenAIServingBase):
             image_data, video_data, audio_data, modalities = [], [], [], []
             # A partially expanded request still sends every media item of the
             # conversation, for the token-space processor to match to its IDs.
-            if request.mm_token_expansion_start_len:
+            if is_multimodal or request.mm_token_expansion_start_len:
                 image_data, video_data, audio_data, modalities = _collect_message_media(
                     request.messages
                 )

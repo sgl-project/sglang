@@ -2209,6 +2209,19 @@ class ServingChatTestCase(CustomTestCase):
         self.assertEqual(adapted.video_data, ["turn2.mp4"])
         self.assertEqual(adapted.audio_data, ["turn2.wav"])
 
+    def test_input_ids_at_start_zero_keep_every_turn_media_on_a_multimodal_model(self):
+        """A pre-tokenized client's first turn sends one placeholder per media
+        item at expansion start 0; its media must reach the processor."""
+        self.tm.model_config.is_multimodal = True
+        adapted = self._convert_input_ids_request()
+
+        self.assertEqual(adapted.mm_token_expansion_start_len, 0)
+        self.assertEqual(
+            [image.url for image in adapted.image_data], ["turn1.png", "turn2.png"]
+        )
+        self.assertEqual(adapted.video_data, ["turn2.mp4"])
+        self.assertEqual(adapted.audio_data, ["turn2.wav"])
+
     def test_process_messages_records_template_reasoning_state(self):
         self.chat.default_chat_template_kwargs = {"thinking": True}
         self.template_manager.reasoning_config = ReasoningToggleConfig(
