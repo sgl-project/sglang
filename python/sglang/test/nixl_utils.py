@@ -1,6 +1,10 @@
 from sglang.srt.disaggregation.nixl.buffers import BufferKeys, BufferKind, NixlBufferKey
 from sglang.srt.disaggregation.nixl.conn import PeerBuffers
-from sglang.srt.disaggregation.nixl.transport import NixlTransport, Registration
+from sglang.srt.disaggregation.nixl.transport import (
+    NixlBufferExport,
+    NixlTransport,
+    Registration,
+)
 
 
 def _device(key: NixlBufferKey, gpu_id: int) -> int:
@@ -41,11 +45,14 @@ def attach_nixl_transport(
     manager._local_keys = local_keys
     manager._peers = {
         name: PeerBuffers(
-            remote=transport.import_registration(
-                agent_name=name,
-                metadata=name.encode("ascii"),
-                bases=peer_bases,
-                devices={key: _device(key, peer_gpu_id) for key in peer_bases},
+            remote=transport.import_buffers(
+                desc=NixlBufferExport(
+                    agent_name=name,
+                    metadata=name.encode("ascii"),
+                    bases=list(peer_bases.values()),
+                    devices=[_device(key, peer_gpu_id) for key in peer_bases],
+                ),
+                keys=list(peer_bases),
             ),
             keys=peer_keys,
         )

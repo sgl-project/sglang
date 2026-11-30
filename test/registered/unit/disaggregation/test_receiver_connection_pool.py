@@ -36,6 +36,7 @@ from sglang.srt.disaggregation.nixl.conn import (
     NixlKVManager,
 )
 from sglang.test.mori_stub import mori_stub
+from sglang.test.nixl_utils import attach_nixl_transport
 from sglang.test.test_utils import CustomTestCase
 
 
@@ -191,12 +192,23 @@ class TestReceiverControlMessages(CustomTestCase):
         }
         manager.transport = SimpleNamespace(
             session_id="mooncake-peer",
-            agent_name="nixl-peer",
-            agent_metadata=b"agent-desc",
             engine_key="mori-peer",
             engine_desc_blob=b"engine-desc",
             mem_desc_blobs=lambda keys: [mori_descs[key.kind] for key in keys],
         )
+        if backend == "nixl":
+            # NIXL builds its registration from what its transport exports.
+            attach_nixl_transport(
+                manager,
+                SimpleNamespace(
+                    name="nixl-peer",
+                    get_agent_metadata=lambda: b"agent-desc",
+                    register_memory=lambda descs, mem_type: descs,
+                ),
+                kv=[0x1000],
+                aux=[0x2000],
+                state=[[0x3000]],
+            )
         receiver = CommonKVReceiver(manager, "prefill:8998", 17)
         receiver.required_dst_info_num = 3
         receiver.bootstrap_infos = [

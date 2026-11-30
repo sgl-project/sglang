@@ -28,8 +28,10 @@ from sglang.srt.disaggregation.nixl.conn import (
     TransferInfo,
 )
 from sglang.srt.disaggregation.nixl.transport import (
+    NixlBufferExport,
     NixlHandle,
     NixlTransport,
+    Registration,
     StridedRun,
 )
 from sglang.srt.disaggregation.transport.base import Result, Status
@@ -1009,6 +1011,30 @@ class TestNixlStaging(CustomTestCase):
         self.assertEqual(agent.get_xfer_descs_calls, [])
 
 
+class RegionSetAgent:
+    """NIXL memory registrations as a set: dropping a region it does not hold
+    fails, as NIXL_ERR_NOT_FOUND does."""
+
+    name = "decode"
+
+    def __init__(self):
+        self.regions = set()
+
+    def get_agent_metadata(self):
+        return b"metadata"
+
+    def register_memory(self, descs, mem_type):
+        self.regions.update(descs)
+        return descs
+
+    def get_reg_descs(self, descs, mem_type):
+        return descs
+
+    def deregister_memory(self, descs):
+        for desc in descs:
+            self.regions.remove(desc)
+
+
 class TestNixlTransportWrites(CustomTestCase):
     def test_failed_registration_is_registered_again_on_retry(self):
         """A registration NIXL rejected must not count as registered: retrying
@@ -1023,6 +1049,52 @@ class TestNixlTransportWrites(CustomTestCase):
         transport.register(key, 0x1000, 64, 0)
 
         self.assertEqual(len(agent.register_memory_calls), 2)
+
+    def test_zero_length_key_is_exported_without_a_nixl_registration(self):
+        """A zero-length buffer keeps its place in an export while NIXL holds no
+        registration for it, so unregistering it must not ask NIXL to drop one."""
+        agent = RegionSetAgent()
+        transport = NixlTransport(agent=agent)
+        live = NixlBufferKey(BufferKind.STATE, 0, 0)
+        empty = NixlBufferKey(BufferKind.STATE, 0, 1)
+        transport.register_all(
+            [
+                Registration(key=live, ptr=0x4000, length=128, device=0),
+                Registration(key=empty, ptr=0x5000, length=0, device=0),
+            ]
+        )
+        self.assertEqual(agent.regions, {(0x4000, 128, 0, "")})
+        self.assertEqual(
+            transport.export_buffers([live, empty]).bases, (0x4000, 0x5000)
+        )
+
+        transport.deregister([live, empty])
+
+        self.assertEqual(agent.regions, set())
+
+    def test_release_leaves_a_later_import_of_the_agent_loaded(self):
+        """Releasing an import unloads its agent and drops its prepared dlists.
+        Releasing it again once the agent is imported anew must leave that
+        import loaded and prepared."""
+        agent = ReloadFakeAgent()
+        transport = NixlTransport(agent=agent)
+        key = NixlBufferKey(BufferKind.KV, 0)
+        export = NixlBufferExport(
+            agent_name="decode", metadata=b"decode", bases=[0x3000], devices=[0]
+        )
+        run = StridedRun(key=key, offset=0, length=16, stride=16, count=4)
+
+        released = transport.import_buffers(desc=export, keys=[key])
+        transport.prepare(remote=released, layout="kv", runs=[run])
+        transport.release_remote(released)
+        self.assertFalse(agent.check_remote_metadata("decode"))
+        self.assertFalse(transport.is_prepared(remote=released, layout="kv"))
+
+        current = transport.import_buffers(desc=export, keys=[key])
+        transport.prepare(remote=current, layout="kv", runs=[run])
+        transport.release_remote(released)
+        self.assertTrue(agent.check_remote_metadata("decode"))
+        self.assertTrue(transport.is_prepared(remote=current, layout="kv"))
 
 
 class DlistCaptureAgent:
@@ -1451,6 +1523,7 @@ class TestNixlUnifiedMemory(CustomTestCase):
         mgr.kv_args.draft_rows_dcp_collapsed = False
         self.agent.name = "decode"
         self.agent.get_agent_metadata = lambda: b"metadata"
+        mgr.register_buffer_to_engine()
         message = mgr.build_receiver_registration_message()[1:]
         peer = KVArgsRegisterInfo.from_zmq(message)
         self.assertEqual(peer.dst_unified_layout, mgr._unified_wire_layout())
@@ -1508,6 +1581,75 @@ class TestNixlUnifiedMemory(CustomTestCase):
                     self.agent.add_remote_agent.assert_not_called()
                     mgr._prepare_payload_xfer.assert_not_called()
                     mgr._prepare_state_xfer.assert_not_called()
+
+
+class TestNixlRegistrationExport(CustomTestCase):
+    def test_registration_keeps_every_buffer_the_transport_exports(self):
+        """A peer parsing the decode's registration must find every buffer at its
+        place with its address and memory kind: mixed KV kinds, the staging ring,
+        and the state tensors NIXL never registers (zero-length, zero-pointer)."""
+        mgr = object.__new__(NixlKVManager)
+        agent = StagingFakeAgent()
+        agent.name = "decode"
+        agent.get_agent_metadata = lambda: b"metadata"
+        mgr.transport = NixlTransport(agent=agent)
+        mgr.enable_unified_memory = mgr.exchange_aux_item_lens = False
+        mgr.local_ip, mgr.rank_port = "127.0.0.1", 5555
+        mgr.attn_tp_size, mgr.dcp_size, mgr.dcp_rank = 1, 1, 0
+        mgr.kv_args = SimpleNamespace(
+            gpu_id=3,
+            engine_rank=0,
+            kv_data_ptrs=[0x1000, 0x2000],
+            kv_data_lens=[64, 64],
+            kv_item_lens=[16, 16],
+            kv_data_mem_kinds=["VRAM", "DRAM"],
+            kv_layer_ids=[],
+            aux_data_ptrs=[0x3000],
+            aux_data_lens=[64],
+            aux_item_lens=[64],
+            # A live tensor, a zero-length one and a zero-pointer one.
+            state_data_ptrs=[[0x4000, 0x5000, 0]],
+            state_data_lens=[[128, 0, 128]],
+            state_item_lens=[[32, 0, 32]],
+            state_layer_ids=[[]],
+            draft_rows_dcp_collapsed=False,
+        )
+        mgr._local_keys = BufferKeys.for_buffers(
+            mgr.kv_args.kv_data_ptrs,
+            mgr.kv_args.aux_data_ptrs,
+            mgr.kv_args.state_data_ptrs,
+        )
+        mgr._staging_keys = {}
+        mgr.register_buffer_to_engine()
+        mgr.enable_staging = True
+        mgr._staging_ctx = SimpleNamespace(
+            allocator=SimpleNamespace(
+                get_base_ptr=lambda: 0x9000, get_total_size=lambda: 4096
+            )
+        )
+        mgr._register_staging_memory(0x9000, 4096)
+
+        peer = KVArgsRegisterInfo.from_zmq(
+            mgr.build_receiver_registration_message()[1:]
+        )
+
+        self.assertEqual(
+            (peer.agent_name, peer.agent_metadata), ("decode", b"metadata")
+        )
+        self.assertEqual(peer.dst_kv_ptrs, [0x1000, 0x2000])
+        self.assertEqual(peer.dst_kv_mem_kinds, ["VRAM", "DRAM"])
+        self.assertEqual(peer.dst_aux_ptrs, [0x3000])
+        self.assertEqual(peer.dst_state_data_ptrs, [[0x4000, 0x5000, 0]])
+        self.assertEqual(peer.staging_base_ptr, 0x9000)
+        self.assertEqual(peer.gpu_id, 3)
+        self.assertEqual(
+            agent.register_memory_calls,
+            [
+                ([(0x1000, 64, 3, ""), (0x4000, 128, 3, "")], "VRAM"),
+                ([(0x2000, 64, 0, ""), (0x3000, 64, 0, "")], "DRAM"),
+                ([(0x9000, 4096, 3, "")], "VRAM"),
+            ],
+        )
 
 
 if __name__ == "__main__":

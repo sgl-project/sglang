@@ -52,6 +52,7 @@ from sglang.srt.disaggregation.nixl.buffers import (
     group_units,
 )
 from sglang.srt.disaggregation.nixl.transport import (
+    NixlBufferExport,
     NixlHandle,
     NixlRemoteBuffers,
     NixlTransport,
@@ -2218,10 +2219,17 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         )
         self.transport.register_all(
             [
-                Registration(key=key, ptr=ptr, length=lens[key], device=devices[key])
+                Registration(
+                    key=key,
+                    ptr=ptr,
+                    # A zero-pointer state tensor is recorded empty: NIXL never
+                    # registers it and nothing writes it.
+                    length=(
+                        0 if ptr == 0 and key.kind == BufferKind.STATE else lens[key]
+                    ),
+                    device=devices[key],
+                )
                 for key, ptr in keyed_ptrs
-                # A zero-pointer state tensor stays unregistered; nothing writes it.
-                if ptr != 0 or key.kind != BufferKind.STATE
             ]
         )
 
@@ -2242,12 +2250,15 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         if decode_kv_args.staging_base_ptr:
             bases[PEER_STAGING_KEY] = decode_kv_args.staging_base_ptr
             devices[PEER_STAGING_KEY] = decode_kv_args.gpu_id
-        remote = self.transport.import_registration(
+        # The export the decode's transport made, rebuilt from the registration
+        # frames that carry it.
+        export = NixlBufferExport(
             agent_name=decode_kv_args.agent_name,
             metadata=decode_kv_args.agent_metadata,
-            bases=bases,
-            devices=devices,
+            bases=list(bases.values()),
+            devices=[devices[key] for key in bases],
         )
+        remote = self.transport.import_buffers(desc=export, keys=list(bases))
         return PeerBuffers(remote=remote, keys=keys)
 
     def _add_remote_peer(self, decode_kv_args: KVArgsRegisterInfo):
@@ -3783,35 +3794,44 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         threading.Thread(target=bootstrap_thread_guarded).start()
 
     def build_receiver_registration_message(self) -> List[bytes]:
-        packed_kv_data_ptrs = b"".join(
-            struct.pack("Q", ptr) for ptr in self.kv_args.kv_data_ptrs
+        export_keys = self._local_keys.flat()
+        num_keys = len(export_keys)
+        # Include staging allocator metadata if available
+        if self.enable_staging and self._staging_ctx.allocator is not None:
+            _alloc = self._staging_ctx.allocator
+            export_keys.append(self._staging_keys[_alloc.get_base_ptr()])
+            staging_total_size_str = str(_alloc.get_total_size()).encode("ascii")
+        else:
+            staging_total_size_str = b""
+        # The export travels as the agent name and metadata frames, each
+        # buffer's address, the staging ring's, and the KV memory kinds.
+        export = self.transport.export_buffers(export_keys)
+        kv_data_ptrs, aux_data_ptrs, state_data_ptrs = self._local_keys.unflatten(
+            export.bases[:num_keys]
         )
-        packed_kv_data_mem_kinds = _pack_kv_mem_kinds(self.kv_args.kv_data_mem_kinds)
+        staging_base_ptrs = export.bases[num_keys:]
+        packed_kv_data_ptrs = b"".join(struct.pack("Q", ptr) for ptr in kv_data_ptrs)
+        packed_kv_data_mem_kinds = _pack_kv_mem_kinds(
+            export.mem_kinds[: len(kv_data_ptrs)]
+        )
         packed_kv_item_lens = b"".join(
             struct.pack("Q", item_len) for item_len in self.kv_args.kv_item_lens
         )
         packed_kv_layer_ids = b"".join(
             struct.pack("I", layer_id) for layer_id in self.kv_args.kv_layer_ids
         )
-        packed_aux_data_ptrs = b"".join(
-            struct.pack("Q", ptr) for ptr in self.kv_args.aux_data_ptrs
-        )
-        packed_state_data_ptrs = pack_int_lists(self.kv_args.state_data_ptrs or [], "Q")
+        packed_aux_data_ptrs = b"".join(struct.pack("Q", ptr) for ptr in aux_data_ptrs)
+        packed_state_data_ptrs = pack_int_lists(state_data_ptrs, "Q")
         packed_state_item_lens = pack_int_lists(self.kv_args.state_item_lens or [], "I")
         packed_state_data_lens = pack_int_lists(self.kv_args.state_data_lens or [], "Q")
         packed_state_dim_per_tensor = pack_int_lists(
             getattr(self.kv_args, "state_dim_per_tensor", []) or [], "I"
         )
         packed_state_layer_ids = pack_int_lists(self.kv_args.state_layer_ids, "I")
+        packed_staging_base_ptr = (
+            struct.pack("Q", staging_base_ptrs[0]) if staging_base_ptrs else b""
+        )
 
-        # Include staging allocator metadata if available
-        if self.enable_staging and self._staging_ctx.allocator is not None:
-            _alloc = self._staging_ctx.allocator
-            packed_staging_base_ptr = struct.pack("Q", _alloc.get_base_ptr())
-            staging_total_size_str = str(_alloc.get_total_size()).encode("ascii")
-        else:
-            packed_staging_base_ptr = b""
-            staging_total_size_str = b""
         if self.kv_args.kv_item_lens:
             dst_kv_item_len = self.kv_args.kv_item_lens[0]
             dst_num_slots = num_kv_slots(
@@ -3826,8 +3846,8 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             "None".encode("ascii"),
             self.local_ip.encode("ascii"),
             str(self.rank_port).encode("ascii"),
-            self.transport.agent_name.encode("ascii"),
-            self.transport.agent_metadata,
+            export.agent_name.encode("ascii"),
+            export.metadata,
             packed_kv_data_ptrs,
             packed_aux_data_ptrs,
             # Always sent, empty unless exchange_aux_item_lens.
@@ -3839,6 +3859,8 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 else b""
             ),
             packed_state_data_ptrs,
+            # With the memory kinds, how the peer learns each buffer's device;
+            # from kv_args, as an export of host-only buffers names no GPU.
             str(self.kv_args.gpu_id).encode("ascii"),
             str(self.attn_tp_size).encode("ascii"),
             str(self.kv_args.engine_rank).encode("ascii"),
