@@ -5,6 +5,8 @@ Covers:
   - The profiler predicate runs before the async forward is enqueued, matching
     Scheduler.run_batch() so step-bounded profiling stops on the right step.
   - A retract-mode pause processes the in-flight MLX job before retracting.
+  - Prompt-logprob requests are refused at admission on MLX, whatever
+    --mlx-enable-sampling is; output-only logprob requests are admitted.
 
 Skips on non-Apple-Silicon platforms and when ``mlx`` is missing (importing
 scheduler_mixin requires ``mlx.core``).
@@ -15,6 +17,8 @@ from __future__ import annotations
 import importlib.util
 import platform
 import unittest
+from http import HTTPStatus
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from sglang.srt.managers.scheduler_components.pause_state import PauseState
@@ -496,6 +500,89 @@ class TestRetractPauseDrainsInflightJob(unittest.TestCase):
         )
         self.assertEqual(queue_after_pause, [0])
         self.assertEqual(len(scheduler.result_queue), 0)
+
+
+@unittest.skipUnless(_IS_APPLE_SILICON and _HAS_MLX, _SKIP_REASON)
+class TestMlxPromptLogprobAdmission(unittest.TestCase):
+    """MLX prefill returns no input logprobs, with or without --mlx-enable-sampling."""
+
+    def _admit(self, *, logprob_start_len, mlx_enable_sampling):
+        from array import array
+
+        from sglang.srt.disaggregation.mode import DisaggregationMode
+        from sglang.srt.managers.io_struct import TokenizedGenerateReqInput
+        from sglang.srt.managers.scheduler import Scheduler
+        from sglang.srt.runtime_context import get_context, get_parallel
+        from sglang.srt.sampling.sampling_params import SamplingParams
+        from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+        scheduler = Scheduler.__new__(Scheduler)
+        scheduler.enable_session_radix_cache = False
+        scheduler.model_config = SimpleNamespace(
+            hf_eos_token_id={1}, token_id_vocab_size=128
+        )
+        scheduler.disaggregation_mode = DisaggregationMode.NULL
+        scheduler.metrics_reporter = SimpleNamespace(enable_metrics=False)
+        scheduler.tokenizer = None
+        scheduler.dllm_config = None
+        scheduler.uocr_runtime = None
+        scheduler.spec_algorithm = SpeculativeAlgorithm.NONE
+        scheduler.max_req_input_len = 64
+        scheduler._embedding_preserve_last_token_id = None
+        scheduler.grammar_manager = MagicMock()
+        scheduler.grammar_manager.process_req_with_grammar.return_value = False
+        for name in (
+            "_maybe_namespace_elastic_radix_cache",
+            "_record_kv_event_lora_name",
+            "init_req_max_new_tokens",
+            "_bind_pp_arrival_prefetch",
+            "invariant_checker",
+            "_add_request_to_queue",
+        ):
+            setattr(scheduler, name, MagicMock())
+
+        recv_req = TokenizedGenerateReqInput(
+            rid="r",
+            input_text="",
+            input_ids=array("q", [5, 6, 7]),
+            input_embeds=None,
+            mm_inputs=None,
+            token_type_ids=None,
+            sampling_params=SamplingParams(max_new_tokens=4),
+            return_logprob=True,
+            logprob_start_len=logprob_start_len,
+            top_logprobs_num=0,
+            token_ids_logprob=None,
+            stream=False,
+            bootstrap_port=1,
+        )
+        with (
+            get_context().override_server_args(mlx_enable_sampling=mlx_enable_sampling),
+            get_parallel().override(tp_rank=0),
+            patch("sglang.srt.managers.scheduler.use_mlx", return_value=True),
+        ):
+            scheduler.handle_generate_request(recv_req)
+
+        scheduler._add_request_to_queue.assert_called_once()
+        return scheduler._add_request_to_queue.call_args.args[0]
+
+    def test_prompt_logprobs_rejected_and_output_logprobs_admitted(self):
+        """A prompt-logprob request must come back as a 400 whether or not
+        --mlx-enable-sampling is set; an output-only one must be admitted."""
+        from sglang.srt.managers.req_types import FINISH_ABORT
+
+        for mlx_enable_sampling in (False, True):
+            with self.subTest(mlx_enable_sampling=mlx_enable_sampling):
+                req = self._admit(
+                    logprob_start_len=0, mlx_enable_sampling=mlx_enable_sampling
+                )
+                self.assertIsInstance(req.to_finish, FINISH_ABORT)
+                self.assertEqual(req.to_finish.status_code, HTTPStatus.BAD_REQUEST)
+                self.assertIn("Prompt input logprobs", req.to_finish.message)
+
+        req = self._admit(logprob_start_len=-1, mlx_enable_sampling=False)
+        self.assertIsNone(req.to_finish)
+        self.assertTrue(req.return_logprob)
 
 
 if __name__ == "__main__":

@@ -435,8 +435,8 @@ class TestRunnerSelectTokens(CustomTestCase):
         self.assertIs(enabled._rng_key, key_before)
 
     def test_disabled_sampling_computes_greedy_logprobs_when_requested(self):
-        """Regression test for #41211: output logprobs (and /v1/score) must
-        work on the default MLX backend even when --mlx-enable-sampling is off."""
+        """Output logprobs (and /v1/score) must work on the default MLX
+        backend, with --mlx-enable-sampling off."""
         from sglang.srt.hardware_backend.mlx.sampling import (
             MlxLogprobSpec,
             lazy_logprob_arrays,
@@ -475,10 +475,18 @@ class TestRunnerSelectTokens(CustomTestCase):
         expect_top0 = sorted(ref[0], reverse=True)[:3]
         for got, exp in zip(lazy_lp.top_val[0].tolist()[:3], expect_top0):
             self.assertAlmostEqual(got, exp, places=5)
-        self.assertAlmostEqual(lazy_lp.token_ids_val[0].tolist()[0], ref[0][1], places=5)
-        self.assertAlmostEqual(lazy_lp.token_ids_val[0].tolist()[1], ref[0][5], places=5)
-        self.assertAlmostEqual(lazy_lp.token_ids_val[1].tolist()[0], ref[1][2], places=5)
-        self.assertAlmostEqual(lazy_lp.token_ids_val[1].tolist()[1], ref[1][7], places=5)
+        self.assertAlmostEqual(
+            lazy_lp.token_ids_val[0].tolist()[0], ref[0][1], places=5
+        )
+        self.assertAlmostEqual(
+            lazy_lp.token_ids_val[0].tolist()[1], ref[0][5], places=5
+        )
+        self.assertAlmostEqual(
+            lazy_lp.token_ids_val[1].tolist()[0], ref[1][2], places=5
+        )
+        self.assertAlmostEqual(
+            lazy_lp.token_ids_val[1].tolist()[1], ref[1][7], places=5
+        )
 
     def test_discarded_chunk_without_trunk_stays_greedy_and_consumes_no_rng(self):
         """A needs_logits=False chunk on a model without a headless trunk
@@ -715,7 +723,7 @@ class TestWorkerSamplingExtras(CustomTestCase):
         self.assertIsNone(MlxTpModelWorker._logprob_spec_for(rows, ["x"]))
 
     def test_logprob_rows_work_without_mlx_enable_sampling(self):
-        """Regression test for #41211: _logprob_rows must not return None when
+        """A logprob request must keep its per-request spec when
         --mlx-enable-sampling is off."""
         from sglang.srt.runtime_context import get_context
 
