@@ -1103,6 +1103,25 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     ):
         self.auto_create_handle_loop()
 
+        # Admission and fan-out need the effective n and beam mode. Leave other
+        # defaults at tokenization, preserving their existing validation order.
+        if isinstance(obj, GenerateReqInput) and self.preferred_sampling_params:
+            parallel_defaults = {
+                key: self.preferred_sampling_params[key]
+                for key in ("n", "beam_width")
+                if key in self.preferred_sampling_params
+            }
+            # Copy each mapping rather than changing caller-owned parameters.
+            if isinstance(obj.sampling_params, list):
+                obj.sampling_params = [
+                    {**parallel_defaults, **params} for params in obj.sampling_params
+                ]
+            else:
+                obj.sampling_params = {
+                    **parallel_defaults,
+                    **(obj.sampling_params or {}),
+                }
+
         # Normalize the request
         obj.normalize_batch_and_arguments()
         self._set_default_priority(obj)
@@ -3125,13 +3144,17 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         # Abort the request if the client is disconnected.
         async def abort_request():
             await asyncio.sleep(2)
-            # Request normalization can fail before allocating request IDs.
-            if obj.rid is None:
-                return
-            rids = [obj.rid] if obj.is_single else obj.rid
-            for rid in rids:
-                if rid in self.rid_to_state:
-                    self.abort_request(rid)
+            # Admission can fail before normalization or state registration.
+            # Raw IDs alone do not establish ownership of an existing request.
+            requests = (
+                [obj]
+                if getattr(obj, "is_single", False)
+                else obj.__dict__.get("_sub_obj_cache", {}).values()
+            )
+            for req in requests:
+                state = self.rid_to_state.get(req.rid)
+                if state is not None and state.obj is req:
+                    self.abort_request(req.rid)
 
         background_tasks = BackgroundTasks()
         background_tasks.add_task(abort_request)

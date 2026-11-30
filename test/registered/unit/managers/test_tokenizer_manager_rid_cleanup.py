@@ -15,6 +15,7 @@ Covers:
 """
 
 import asyncio
+import copy
 import itertools
 import pickle
 import sys
@@ -1207,6 +1208,7 @@ def _make_tm_for_generate(case, enable_lora=False) -> TokenizerManager:
         log_requests_target=None,
     )
     tm.tokenizer = None
+    tm.preferred_sampling_params = None
     tm.is_pause = False
     tm.is_pause_cond = asyncio.Condition()
     tm._elastic_shrink_pause_event = asyncio.Event()
@@ -1243,12 +1245,187 @@ def _make_generate_obj(rid, is_single):
 
 
 class TestStreamAdmissionCleanup(CustomTestCase):
-    def test_rejected_mixed_batch_finishes_background_cleanup(self):
-        """Rejecting mixed n>1 streams before RID allocation must not crash cleanup."""
+    def test_preferred_defaults_control_admission_and_dispatch(self):
+        """Defaults must decide fan-out without changing caller-owned parameters."""
+
+        async def drive(params, defaults, text, expected):
+            tm = _make_tm_for_generate(self)
+            tm.preferred_sampling_params = defaults
+            tm.sampling_params_class = SamplingParams
+            tm.model_config = SimpleNamespace(
+                token_id_vocab_size=128,
+                hidden_size=128,
+                joint_head_config=None,
+                pointer_head=None,
+            )
+            tm.max_req_len = 100
+            tm.max_req_input_len = 100
+            tm.num_reserved_tokens = 0
+            tm.validate_total_tokens = True
+            tm.is_generation = True
+            tm.tokenized_generate_req_type = TokenizedGenerateReqInput
+            tm.fake_bootstrap_room_counter = 0
+            caller_params = copy.deepcopy(params)
+            server_defaults = copy.deepcopy(defaults)
+            obj = GenerateReqInput(text=text, sampling_params=params)
+
+            async def tokenize(req):
+                input_ids = [1] * 80
+                tm._validate_one_request(req, input_ids)
+                return tm._create_tokenized_object(req, req.text, input_ids)
+
+            async def wait(req, request, state):
+                yield {"text": req.text}
+
+            # Use the real batch handler; only tokenization and scheduler I/O
+            # are replaced. The sampling object is constructed by production code.
+            tm._tokenize_one_request = tokenize
+            tm._send_one_request = AsyncMock()
+            tm._wait_one_response = wait
+            outputs = [out async for out in tm.generate_request(obj)]
+            sent = [call.args[0] for call in tm._send_one_request.call_args_list]
+            actual = [
+                (
+                    item.input_text,
+                    item.sampling_params.n,
+                    item.sampling_params.beam_width,
+                    item.sampling_params.max_new_tokens,
+                )
+                for item in sent
+            ]
+            self.assertEqual(actual, expected)
+            # Prefix warmups must not appear as user-visible responses.
+            responses = [item for item in expected if item[3] != 0]
+            flattened = outputs[0] if isinstance(outputs[0], list) else outputs
+            self.assertEqual(flattened, [{"text": item[0]} for item in responses])
+            self.assertEqual(params, caller_params)
+            self.assertEqual(defaults, server_defaults)
+
+        explicit = [
+            {"n": 2, "beam_width": 2, "max_new_tokens": 7},
+            {"n": 2, "max_new_tokens": 9},
+        ]
+        beam_defaults = {"n": 2, "beam_width": 2, "max_new_tokens": 13}
+        cases = [
+            (
+                explicit,
+                beam_defaults,
+                ["first", "second"],
+                [("first", 2, 2, 7), ("second", 2, 2, 9)],
+            ),
+            (
+                explicit[::-1],
+                beam_defaults,
+                ["first", "second"],
+                [("first", 2, 2, 9), ("second", 2, 2, 7)],
+            ),
+            (
+                [{"n": 2}, {}],
+                beam_defaults,
+                ["first", "second"],
+                [("first", 2, 2, 13), ("second", 2, 2, 13)],
+            ),
+            (
+                [{}, {"n": 2}],
+                beam_defaults,
+                ["first", "second"],
+                [("first", 2, 2, 13), ("second", 2, 2, 13)],
+            ),
+            ({"n": 2}, beam_defaults, "single", [("single", 2, 2, 13)]),
+            # Only n/beam defaults move before input-length validation. Other
+            # defaults must retain their existing tokenization-time semantics.
+            (
+                {},
+                {"n": 2, "beam_width": 2, "max_new_tokens": 100},
+                "single",
+                [("single", 2, 2, 100)],
+            ),
+            (
+                None,
+                beam_defaults,
+                ["first", "second"],
+                [("first", 2, 2, 13), ("second", 2, 2, 13)],
+            ),
+            (
+                {"n": 1, "beam_width": None},
+                beam_defaults,
+                "single",
+                [("single", 1, None, 13)],
+            ),
+            (
+                {"beam_width": 1},
+                beam_defaults,
+                "single",
+                [("single", 2, 1, 0), ("single", 2, 1, 13), ("single", 2, 1, 13)],
+            ),
+            (
+                None,
+                {"n": 2, "max_new_tokens": 13},
+                "single",
+                [
+                    ("single", 2, None, 0),
+                    ("single", 2, None, 13),
+                    ("single", 2, None, 13),
+                ],
+            ),
+            (
+                [{"n": 1}, {"n": 1, "beam_width": 1}],
+                beam_defaults,
+                ["first", "second"],
+                [("first", 1, 2, 13), ("second", 1, 1, 13)],
+            ),
+        ]
+        for params, defaults, text, expected in cases:
+            with self.subTest(params=params, defaults=defaults, text=text):
+                asyncio.run(drive(params, defaults, text, expected))
+
+    def test_preferred_beam_defaults_preserve_explicit_overrides(self):
+        """An explicit ordinary mode overrides the server default and is rejected in a mixed n>1 batch."""
+
+        async def drive(params):
+            tm = _make_tm_for_generate(self)
+            tm.preferred_sampling_params = {"beam_width": 2}
+            caller_params = copy.deepcopy(params)
+            obj = GenerateReqInput(text=["first", "second"], sampling_params=params)
+            with self.assertRaisesRegex(ValueError, "separate batches"):
+                await tm.generate_request(obj).__anext__()
+            self.assertFalse(tm.rid_to_state)
+            self.assertEqual(obj.text, ["first", "second"])
+            self.assertEqual(params, caller_params)
+
+        for override in (None, 1):
+            params = [{"n": 2}, {"n": 2, "beam_width": override}]
+            for ordered in (params, params[::-1]):
+                with self.subTest(override=override, params=ordered):
+                    asyncio.run(drive(ordered))
+
+    def test_preferred_parallel_count_must_match_after_defaulting(self):
+        """An inherited n participates in the existing equal-count validation."""
+
+        async def drive(params):
+            tm = _make_tm_for_generate(self)
+            tm.preferred_sampling_params = {"n": 2, "beam_width": 2}
+            obj = GenerateReqInput(text=["first", "second"], sampling_params=params)
+            with self.assertRaisesRegex(ValueError, "parallel_sample_num"):
+                await tm.generate_request(obj).__anext__()
+            self.assertFalse(tm.rid_to_state)
+
+        params = [{"n": 1}, {}]
+        for ordered in (params, params[::-1]):
+            with self.subTest(params=ordered):
+                asyncio.run(drive(ordered))
+
+    def test_rejected_mixed_batch_cleanup_preserves_unowned_states(self):
+        """Early rejection owns no existing request state, regardless of raw RID shape."""
 
         async def drive(params, rid):
             tm = _make_tm_for_generate(self)
             tm._dispatch_to_scheduler = Mock()
+            existing = {
+                name: _make_req_state(name)
+                for name in ("a", "b", "ab", "first", "second")
+            }
+            tm.rid_to_state.update(existing)
             obj = GenerateReqInput(
                 text=["first", "second"],
                 sampling_params=params,
@@ -1259,19 +1436,46 @@ class TestStreamAdmissionCleanup(CustomTestCase):
             with self.assertRaisesRegex(ValueError, "separate batches"):
                 await tm.generate_request(obj).__anext__()
             self.assertEqual(obj.rid, rid)
-            self.assertFalse(tm.rid_to_state)
+            self.assertEqual(tm.rid_to_state, existing)
             with patch(
                 "sglang.srt.managers.tokenizer_manager.asyncio.sleep", new=AsyncMock()
             ):
                 await background()
-            self.assertFalse(tm.rid_to_state)
+            self.assertEqual(tm.rid_to_state, existing)
+            self.assertFalse(any(state.abort_sent for state in existing.values()))
             tm._dispatch_to_scheduler.assert_not_called()
 
         params = [{"n": 2, "beam_width": 2}, {"n": 2}]
         for ordered in (params, params[::-1]):
-            for rid in (None, ["first", "second"]):
+            for rid in (None, "ab", ["first", "second"]):
                 with self.subTest(params=ordered, rid=rid):
                     asyncio.run(drive(ordered, rid))
+
+    def test_duplicate_rid_cleanup_preserves_registered_owner(self):
+        """Normalization alone does not grant ownership when registration fails."""
+
+        async def drive(text, rid):
+            tm = _make_tm_for_generate(self)
+            tm._dispatch_to_scheduler = Mock()
+            owner = GenerateReqInput(text=text, rid=copy.deepcopy(rid))
+            owner.normalize_batch_and_arguments()
+            tm._init_req_state(owner)
+            existing = dict(tm.rid_to_state)
+            obj = GenerateReqInput(text=text, rid=copy.deepcopy(rid), stream=True)
+            background = tm.create_abort_task(obj)
+            with self.assertRaisesRegex(ValueError, "Duplicate request ID"):
+                await tm.generate_request(obj).__anext__()
+            with patch(
+                "sglang.srt.managers.tokenizer_manager.asyncio.sleep", new=AsyncMock()
+            ):
+                await background()
+            self.assertEqual(tm.rid_to_state, existing)
+            self.assertFalse(any(state.abort_sent for state in existing.values()))
+            tm._dispatch_to_scheduler.assert_not_called()
+
+        for text, rid in (("single", "shared"), (["first", "second"], ["a", "b"])):
+            with self.subTest(text=text):
+                asyncio.run(drive(text, rid))
 
     def test_background_cleanup_aborts_ids_assigned_after_task_creation(self):
         """Creating cleanup before normalization must still abort admitted requests."""
