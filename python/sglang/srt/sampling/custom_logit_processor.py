@@ -25,7 +25,7 @@ UOCR_PAGE_GUARD_PROCESSOR = "sglang:uocr-page-guard"
 ROW_PREFIX_KEY = "__row_prefix__"
 
 
-def row_output_ids(req: "Req", params: Dict[str, Any]) -> array:
+def output_ids_with_row_prefix(req: "Req", params: Dict[str, Any]) -> array:
     """The output a row's processor reads: the request's committed output, then
     the row's draft prefix at speculative verify."""
     row_prefix = params.get(ROW_PREFIX_KEY)
@@ -142,7 +142,7 @@ class ThinkingBudgetLogitProcessor(CustomLogitProcessor):
             ):
                 continue
             req: Req = param_dict.get("__req__")
-            output_ids = row_output_ids(req, param_dict)
+            output_ids = output_ids_with_row_prefix(req, param_dict)
             cur_ids: list[int] = [*req.origin_input_ids, *output_ids]
 
             # Check if out of thinking stage
@@ -484,7 +484,7 @@ class DeepseekOCRNoRepeatNGramLogitProcessor(CustomLogitProcessor):
             if req is None:
                 continue
 
-            output_ids = row_output_ids(req, params)
+            output_ids = output_ids_with_row_prefix(req, params)
             rep = _repeat_stop_params(params)
             forced = _repeat_stop(output_ids, rep, vocab_size=vocab_size)
             if forced is None:
