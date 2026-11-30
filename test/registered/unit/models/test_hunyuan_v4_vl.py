@@ -5199,9 +5199,12 @@ def test_dfly_kv_budget_charges_the_buffers_the_worker_allocates(tmp_path, monke
         execution.stage_capture(batch_size=5)
 
 
-def test_dfly_target_prefill_runs_the_sparse_mla_path(single_rank):
+def test_dfly_target_prefill_runs_the_sparse_mla_path(single_rank, monkeypatch):
     """A short BF16 prefill qualifies for one-shot MHA, whose attention never
     reaches the DFly snapshot; the DFly target plans and dispatches it as MLA."""
+    from sglang.srt.layers.attention import dsa_backend as dsa_backend_module
+
+    monkeypatch.setattr(dsa_backend_module, "_is_cuda", True)
     backend = SimpleNamespace(
         _is_in_breakable_cuda_graph=lambda: False,
         _is_in_tc_piecewise_cuda_graph=lambda: False,

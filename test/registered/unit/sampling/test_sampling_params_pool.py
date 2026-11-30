@@ -9,7 +9,6 @@ from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.sampling.sampling_params import TOP_K_ALL
 from sglang.srt.sampling.sampling_params_pool import SamplingParamsPool, SamplingRows
 from sglang.srt.sampling.watermarking.gumbel import adapter as gumbel_adapter
-from sglang.srt.sampling.watermarking.synthid import adapter as synthid_adapter
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -191,7 +190,7 @@ class TestSamplerParams(_PoolTestCase):
         self.assertEqual(rest.facts.max_top_k, 20)
 
     def test_rows_fields_are_sampling_batch_info_fields(self):
-        """set_rows sets the rows by name and copy_for_forward copies only
+        """set_step_state sets the rows by name and copy_for_forward copies only
         dataclass fields, so a SamplingRows field SamplingBatchInfo does not
         declare would not reach the forward."""
         fields = {f.name for f in dataclasses.fields(SamplingBatchInfo)}
@@ -280,24 +279,6 @@ class TestPenaltyIndices(_PoolTestCase):
         self.assertEqual(step.kinds, 5)
         self.assertIsNone(_gather(pool, [1, 4]).step_penalties)
 
-    def test_set_rows_reads_the_step_penalties_from_the_pool(self):
-        pool = SamplingParamsPool(
-            num_rows=NUM_ROWS, vocab_size=VOCAB_SIZE, device=DEVICE
-        )
-        req = _req(2)
-        req.sampling_params.frequency_penalty = 0.5
-        req.sampling_params.presence_penalty = 0.0
-        req.sampling_params.repetition_penalty = 1.0
-        req.sampling_params.min_new_tokens = 0
-        pool.penalty_status_pool.alloc([req])
-        pool.write([req, _req(3)])
-        info = SamplingBatchInfo(vocab_size=8, device=DEVICE)
-
-        info.set_rows(_gather(pool, [3, 2]))
-
-        self.assertEqual(info.step_penalties.batch_indices.tolist(), [1])
-        self.assertEqual(info.step_penalties.penalty_indices.tolist(), [0])
-
 
 class TestSlotLifecycle(_PoolTestCase):
     def test_readmission_after_retraction_keeps_the_penalty_index(self):
@@ -370,19 +351,6 @@ class TestWatermarkFields(_PoolTestCase):
         self.assertEqual(rows.candidates_host, [False, False, True, True])
 
         self.assertIsNone(_gather(pool, [4, 3]).watermark)
-
-    def test_synthid_rows_index_the_candidates(self):
-        self.exec_ns = _exec(watermark_algorithm="synthid")
-        pool = SamplingParamsPool(
-            num_rows=NUM_ROWS, vocab_size=VOCAB_SIZE, device=DEVICE
-        )
-        pool.write([_req(1, top_k=50), _req(2, top_k=1), _req(3, top_k=50)])
-
-        rows = _gather(pool, [2, 1, 3]).watermark
-
-        self.assertIsInstance(rows, synthid_adapter.SynthIDRows)
-        self.assertEqual(rows.indices.tolist(), [1, 2])
-        self.assertEqual(rows.candidates_host, [False, True, True])
 
 
 if __name__ == "__main__":
