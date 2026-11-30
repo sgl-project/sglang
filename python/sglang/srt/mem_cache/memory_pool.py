@@ -86,7 +86,15 @@ from sglang.srt.mem_cache.layout.token_major import (
 )
 from sglang.srt.mem_cache.utils import maybe_init_custom_mem_pool
 from sglang.srt.platforms import current_platform
-from sglang.srt.runtime_context import get_exec, get_flags, get_parallel, get_platform
+from sglang.srt.runtime_context import (
+    attention_backends,
+    get_disagg,
+    get_exec,
+    get_flags,
+    get_memory,
+    get_parallel,
+    get_platform,
+)
 from sglang.srt.utils import (
     ceil_align,
     cpu_has_amx_support,
@@ -4899,6 +4907,8 @@ class MLATokenToKVPool(KVCache, MLAKVView):
     fp8_cast_on_write = False
     # Seg-packed pages for aiter's gfx1250 non-persistent asm MLA decode.
     mla_seg_page_layout = False
+    # That decode scales its fp8 Q per tensor instead of casting it unscaled.
+    mla_asm_dynamic_q = False
 
     def __init__(
         self,
@@ -4949,6 +4959,10 @@ class MLATokenToKVPool(KVCache, MLAKVView):
         )
         self.kv_scale_buffer = None
         self.mla_seg_page_layout = self._want_mla_seg_page_layout()
+        self.mla_asm_dynamic_q = (
+            self.mla_seg_page_layout
+            and not envs.SGLANG_AITER_MLA_GFX1250_ASM_STATIC_Q.get()
+        )
 
         self._create_buffers()
 
@@ -4983,6 +4997,31 @@ class MLATokenToKVPool(KVCache, MLAKVView):
                 f"{type(self).__name__} dtype={self.dtype} "
                 f"page_size={self.page_size} kv_lora_rank={self.kv_lora_rank} "
                 f"qk_rope_head_dim={self.qk_rope_head_dim} use_dsa={self.use_dsa}"
+            )
+        # Only the aiter backend and this pool's own copy paths know the layout;
+        # other attention backends and the host-pool transfers copy token rows.
+        backends = attention_backends()
+        if backends != ("aiter", "aiter"):
+            raise ValueError(
+                "SGLANG_AITER_MLA_GFX1250_ASM=1 needs the aiter attention backend "
+                "for both prefill and decode; set --attention-backend aiter (got "
+                f"prefill={backends[0]!r}, decode={backends[1]!r})."
+            )
+        disagg = get_disagg()
+        host_pool_features = {
+            "--enable-hierarchical-cache": get_memory().enable_hierarchical_cache,
+            "--disaggregation-decode-enable-offload-kvcache": (
+                disagg.disaggregation_decode_enable_offload_kvcache
+            ),
+            "--disaggregation-decode-retraction-backup host_pool": (
+                disagg.disaggregation_decode_retraction_backup == "host_pool"
+            ),
+        }
+        enabled = [name for name, on in host_pool_features.items() if on]
+        if enabled:
+            raise ValueError(
+                "SGLANG_AITER_MLA_GFX1250_ASM=1 does not support host KV pools yet; "
+                f"disable {', '.join(enabled)}."
             )
         logger.info("MLA KV pool uses seg-packed 64-token pages for asm decode")
         return True

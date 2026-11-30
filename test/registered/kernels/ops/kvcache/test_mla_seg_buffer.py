@@ -1,0 +1,310 @@
+"""Seg-packed MLA KV pages for the gfx1250 asm MLA decode (mla_seg_buffer)."""
+
+import sys
+from types import SimpleNamespace
+from unittest import mock
+
+import pytest
+import torch
+
+from sglang.kernels.ops.kvcache.mla_buffer import set_mla_kv_buffer_triton
+from sglang.kernels.ops.kvcache.mla_seg_buffer import (
+    build_mla_page_table,
+    quant_pad_mla_q,
+    seg_get_mla_kv_buffer,
+    seg_set_mla_kv_buffer,
+)
+from sglang.kernels.ops.quantization.fp8_kernel import is_fp8_fnuz
+from sglang.test.ci.ci_register import register_amd_ci
+
+register_amd_ci(est_time=15, stage="base-a-jit-kernel-unit", runner_config="amd")
+
+DEVICE = "cuda"
+PAGE = 64
+NOPE = 512
+ROPE = 64
+DIM = NOPE + ROPE
+NUM_PAGES = 32
+FP8 = torch.float8_e4m3fnuz if is_fp8_fnuz() else torch.float8_e4m3fn
+
+
+def _seg_ref_write(kv_buffer, loc, nope, rope):
+    """Token rows -> seg-packed pages, one token at a time."""
+    flat = kv_buffer.view(-1)
+    for i, t in enumerate(loc.tolist()):
+        if t == 0:
+            continue
+        page, slot = divmod(t, PAGE)
+        base = page * PAGE * DIM
+        flat[base + slot * NOPE : base + (slot + 1) * NOPE] = nope[i].reshape(-1)
+        rope_base = base + PAGE * NOPE + slot * ROPE
+        flat[rope_base : rope_base + ROPE] = rope[i].reshape(-1)
+
+
+def _rows(n, dtype=torch.uint8):
+    nope = torch.randint(1, 255, (n, 1, NOPE), dtype=torch.uint8, device=DEVICE)
+    rope = torch.randint(1, 255, (n, 1, ROPE), dtype=torch.uint8, device=DEVICE)
+    return nope.view(dtype), rope.view(dtype)
+
+
+def _empty_pool():
+    return torch.zeros((NUM_PAGES * PAGE, 1, DIM), dtype=torch.uint8, device=DEVICE)
+
+
+# One full page, a partial page, and a scattered set that skips the dummy slot.
+LOCS = [
+    list(range(PAGE, 2 * PAGE)),
+    list(range(3 * PAGE, 3 * PAGE + 10)),
+    [0, 5, 70, 191, 640, 1000, 2047],
+]
+
+
+@pytest.mark.parametrize("locs", LOCS)
+def test_seg_write_matches_reference_layout(locs):
+    loc = torch.tensor(locs, dtype=torch.int64, device=DEVICE)
+    nope, rope = _rows(len(locs))
+    out, ref = _empty_pool(), _empty_pool()
+
+    seg_set_mla_kv_buffer(out, loc, nope, rope, PAGE)
+    _seg_ref_write(ref, loc, nope, rope)
+
+    torch.testing.assert_close(out, ref, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("locs", LOCS)
+def test_seg_read_roundtrip(locs):
+    loc = torch.tensor([t for t in locs if t != 0], dtype=torch.int64, device=DEVICE)
+    nope, rope = _rows(loc.numel())
+    kv = _empty_pool()
+    seg_set_mla_kv_buffer(kv, loc, nope, rope, PAGE)
+
+    got_nope = torch.empty_like(nope)
+    got_rope = torch.empty_like(rope)
+    seg_get_mla_kv_buffer(kv, loc, got_nope, got_rope, PAGE)
+
+    torch.testing.assert_close(got_nope, nope, rtol=0, atol=0)
+    torch.testing.assert_close(got_rope, rope, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("locs", LOCS)
+def test_seg_read_matches_token_major_path(locs):
+    loc = torch.tensor(locs, dtype=torch.int64, device=DEVICE)
+    nope, rope = _rows(len(locs))
+    token_major, seg = _empty_pool(), _empty_pool()
+    set_mla_kv_buffer_triton(token_major, loc, nope, rope)
+    seg_set_mla_kv_buffer(seg, loc, nope, rope, PAGE)
+
+    got_nope = torch.empty_like(nope)
+    got_rope = torch.empty_like(rope)
+    seg_get_mla_kv_buffer(seg, loc, got_nope, got_rope, PAGE)
+
+    want = token_major[loc]
+    torch.testing.assert_close(got_nope, want[..., :NOPE], rtol=0, atol=0)
+    torch.testing.assert_close(got_rope, want[..., NOPE:], rtol=0, atol=0)
+
+
+def test_seg_read_casts_to_output_dtype():
+    loc = torch.arange(PAGE + 1, 2 * PAGE + 7, dtype=torch.int64, device=DEVICE)
+    nope = torch.randn((loc.numel(), 1, NOPE), device=DEVICE).to(FP8)
+    rope = torch.randn((loc.numel(), 1, ROPE), device=DEVICE).to(FP8)
+    kv = _empty_pool()
+    seg_set_mla_kv_buffer(kv, loc, nope.view(torch.uint8), rope.view(torch.uint8), PAGE)
+
+    got_nope = torch.empty(nope.shape, dtype=torch.bfloat16, device=DEVICE)
+    got_rope = torch.empty(rope.shape, dtype=torch.bfloat16, device=DEVICE)
+    seg_get_mla_kv_buffer(kv.view(FP8), loc, got_nope, got_rope, PAGE)
+
+    torch.testing.assert_close(got_nope, nope.to(torch.bfloat16), rtol=0, atol=0)
+    torch.testing.assert_close(got_rope, rope.to(torch.bfloat16), rtol=0, atol=0)
+
+
+def test_pool_cpu_backup_keeps_partial_page():
+    """The retraction backup path: rows gathered out of a partly filled page
+    and scattered back must keep their rope segment."""
+    from sglang.srt.mem_cache.memory_pool import MLATokenToKVPool
+
+    pool = SimpleNamespace(kv_cache_dim=DIM, kv_lora_rank=NOPE, page_size=PAGE)
+    loc = torch.arange(2 * PAGE, 3 * PAGE + 10, dtype=torch.int64, device=DEVICE)
+    nope, rope = _rows(loc.numel())
+    src = _empty_pool()
+    seg_set_mla_kv_buffer(src, loc, nope, rope, PAGE)
+
+    rows = MLATokenToKVPool._seg_gather_rows(pool, src, loc).cpu().to(DEVICE)
+    dst = _empty_pool()
+    MLATokenToKVPool._seg_write(pool, dst, loc, rows[..., :NOPE], rows[..., NOPE:])
+
+    torch.testing.assert_close(dst, src, rtol=0, atol=0)
+
+
+def _page_table_ref(req_to_token, req_pool_indices, seq_lens):
+    indptr, indices, last = [0], [], []
+    for rp, seq in zip(req_pool_indices.tolist(), seq_lens.tolist()):
+        seq = max(seq, 1)
+        n = -(-seq // PAGE)
+        indices += (req_to_token[rp, torch.arange(n) * PAGE] // PAGE).tolist()
+        indptr.append(indptr[-1] + n)
+        last.append(seq - (n - 1) * PAGE)
+    return indptr, indices, last
+
+
+def _make_req_to_token(num_reqs, max_tokens):
+    req_to_token = torch.zeros((num_reqs, max_tokens), dtype=torch.int32)
+    pages = torch.randperm(NUM_PAGES * 8 - 1)[: num_reqs * (max_tokens // PAGE)] + 1
+    pages = pages.view(num_reqs, -1)
+    slots = torch.arange(PAGE, dtype=torch.int32)
+    for r in range(num_reqs):
+        req_to_token[r] = (pages[r, :, None] * PAGE + slots).reshape(-1).int()
+    return req_to_token.to(DEVICE)
+
+
+def _page_table_buffers(num_reqs, max_tokens):
+    return (
+        torch.zeros(num_reqs + 1, dtype=torch.int32, device=DEVICE),
+        torch.zeros(num_reqs * (max_tokens // PAGE), dtype=torch.int32, device=DEVICE),
+        torch.ones(num_reqs, dtype=torch.int32, device=DEVICE),
+    )
+
+
+@pytest.mark.parametrize(
+    "seq_lens", [[1], [64], [65, 1, 300], [0, 129, 640, 63, 64, 1000]]
+)
+def test_page_table_matches_reference(seq_lens):
+    num_reqs, max_tokens = 8, 1024
+    req_to_token = _make_req_to_token(num_reqs, max_tokens)
+    bs = len(seq_lens)
+    req_pool_indices = torch.randperm(num_reqs)[:bs].to(DEVICE)
+    seq = torch.tensor(seq_lens, dtype=torch.int64, device=DEVICE)
+    kv_indptr, kv_indices, last_page_len = _page_table_buffers(num_reqs, max_tokens)
+
+    build_mla_page_table(
+        req_to_token, req_pool_indices, seq, PAGE, kv_indptr, kv_indices, last_page_len
+    )
+
+    indptr, indices, last = _page_table_ref(req_to_token.cpu(), req_pool_indices, seq)
+    assert kv_indptr[: bs + 1].tolist() == indptr
+    assert kv_indices[: indptr[-1]].tolist() == indices
+    assert last_page_len[:bs].tolist() == last
+
+
+def test_page_table_cuda_graph_replay():
+    """Built from graph-static inputs, a replay must follow the new batch."""
+    num_reqs, max_tokens, bs = 8, 1024, 4
+    req_to_token = _make_req_to_token(num_reqs, max_tokens)
+    req_pool_indices = torch.arange(bs, device=DEVICE)
+    seq = torch.tensor([1, 64, 65, 300], dtype=torch.int64, device=DEVICE)
+    kv_indptr, kv_indices, last_page_len = _page_table_buffers(num_reqs, max_tokens)
+
+    def build():
+        build_mla_page_table(
+            req_to_token,
+            req_pool_indices,
+            seq,
+            PAGE,
+            kv_indptr,
+            kv_indices,
+            last_page_len,
+        )
+
+    build()
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        build()
+
+    req_pool_indices.copy_(torch.tensor([7, 2, 5, 0], device=DEVICE))
+    seq.copy_(torch.tensor([1000, 1, 129, 64], device=DEVICE))
+    graph.replay()
+    torch.cuda.synchronize()
+
+    indptr, indices, last = _page_table_ref(req_to_token.cpu(), req_pool_indices, seq)
+    assert kv_indptr[: bs + 1].tolist() == indptr
+    assert kv_indices[: indptr[-1]].tolist() == indices
+    assert last_page_len[:bs].tolist() == last
+
+
+@pytest.mark.parametrize("tokens,heads", [(1, 16), (5, 128), (0, 64)])
+def test_quant_pad_q_static_scale(tokens, heads):
+    q = torch.randn((tokens, heads, DIM), dtype=torch.bfloat16, device=DEVICE) * 4
+    scale = torch.ones(1, dtype=torch.float32, device=DEVICE)
+
+    q_fp8, q_scale = quant_pad_mla_q(q, FP8, scale)
+
+    assert q_fp8.shape == q.shape and q_fp8.dtype == FP8
+    assert q_fp8.stride(1) == 768 and q_scale is scale
+    fp8_max = torch.finfo(FP8).max
+    ref = q.float().clamp(-fp8_max, fp8_max).to(FP8)
+    torch.testing.assert_close(q_fp8.float(), ref.float(), rtol=0, atol=0)
+
+
+def test_quant_pad_q_dynamic_scale():
+    q = torch.randn((3, 16, DIM), dtype=torch.bfloat16, device=DEVICE) * 1000
+
+    q_fp8, q_scale = quant_pad_mla_q(q, FP8, None)
+
+    fp8_max = torch.finfo(FP8).max
+    expected_scale = q.abs().amax().float() / fp8_max
+    torch.testing.assert_close(q_scale.reshape(()), expected_scale)
+    assert q_fp8.float().abs().max() <= fp8_max
+    torch.testing.assert_close(
+        q_fp8.float() * q_scale, q.float(), rtol=0.07, atol=q_scale.item()
+    )
+
+
+def _seg_layout_pool():
+    from sglang.srt.mem_cache.memory_pool import MLATokenToKVPool
+
+    pool = object.__new__(MLATokenToKVPool)
+    pool.dtype = torch.float8_e4m3fn
+    pool.page_size = PAGE
+    pool.kv_lora_rank = NOPE
+    pool.qk_rope_head_dim = ROPE
+    pool.use_dsa = False
+    pool.kv_cache_dim = DIM
+    return pool
+
+
+def _startup_guard(
+    backends=("aiter", "aiter"), hicache=False, offload=False, backup=None
+):
+    from sglang.srt.environ import envs
+    from sglang.srt.mem_cache import memory_pool
+
+    memory = SimpleNamespace(enable_hierarchical_cache=hicache)
+    disagg = SimpleNamespace(
+        disaggregation_decode_enable_offload_kvcache=offload,
+        disaggregation_decode_retraction_backup=backup,
+    )
+    with (
+        envs.SGLANG_AITER_MLA_GFX1250_ASM.override(True),
+        mock.patch.object(memory_pool, "_is_hip", True),
+        mock.patch.object(memory_pool, "is_gfx1250_supported", lambda: True),
+        mock.patch.object(memory_pool, "attention_backends", lambda: backends),
+        mock.patch.object(memory_pool, "get_memory", lambda: memory),
+        mock.patch.object(memory_pool, "get_disagg", lambda: disagg),
+    ):
+        return _seg_layout_pool()._want_mla_seg_page_layout()
+
+
+def test_startup_guard_accepts_aiter():
+    assert _startup_guard() is True
+
+
+@pytest.mark.parametrize(
+    "backends", [("triton", "triton"), ("triton", "aiter"), ("aiter", "triton")]
+)
+def test_startup_guard_rejects_other_backends(backends):
+    with pytest.raises(ValueError, match="--attention-backend aiter"):
+        _startup_guard(backends=backends)
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [dict(hicache=True), dict(offload=True), dict(backup="host_pool")],
+)
+def test_startup_guard_rejects_host_pools(kwargs):
+    with pytest.raises(ValueError, match="host KV pools"):
+        _startup_guard(**kwargs)
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))

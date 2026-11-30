@@ -5047,6 +5047,12 @@ class AiterAttnBackend(AttentionBackend):
                         )
 
                 else:
+                    if self.gfx1250_mla_asm_decode:
+                        # mla_prefill_fwd reads the pool as token-major rows.
+                        raise RuntimeError(
+                            "Absorbed MLA extend is not supported with "
+                            "SGLANG_AITER_MLA_GFX1250_ASM=1"
+                        )
                     if self.head_pad_mode == "zero":
                         # 12 heads/rank (Kimi-K3 TP8): zero-pad q to 16 heads,
                         # run the aiter MLA prefill kernel, slice 12 back.
@@ -5836,14 +5842,17 @@ class AiterAttnBackend(AttentionBackend):
         """
         if not getattr(self.token_to_kv_pool, "mla_seg_page_layout", False):
             return False
-        prefill_backend = getattr(model_runner, "prefill_attention_backend_str", None)
-        decode_backend = getattr(model_runner, "decode_attention_backend_str", None)
-        if prefill_backend != "aiter" or decode_backend != "aiter":
-            # Other backends read the pool as token-major rows.
-            raise ValueError(
-                "SGLANG_AITER_MLA_GFX1250_ASM=1 needs the aiter attention backend "
-                "for both prefill and decode; set --attention-backend aiter (got "
-                f"prefill={prefill_backend!r}, decode={decode_backend!r})."
+        from aiter.ops.triton.fusions.fused_kv_cache import (
+            fused_qk_rope_cat_and_cache_mla,
+        )
+
+        if (
+            "seg_page_size"
+            not in inspect.signature(fused_qk_rope_cat_and_cache_mla).parameters
+        ):
+            raise RuntimeError(
+                "SGLANG_AITER_MLA_GFX1250_ASM=1 needs an aiter build with "
+                "ROCm/aiter#7133 (seg_page_size in fused_qk_rope_cat_and_cache_mla)."
             )
         if not (
             is_gfx1250_supported()
@@ -5882,9 +5891,9 @@ class AiterAttnBackend(AttentionBackend):
         )
         self.asm_mla_kv_scale_one = torch.ones(1, dtype=torch.float32, device=dev)
         self.asm_mla_q_scale = (
-            self.asm_mla_kv_scale_one
-            if envs.SGLANG_AITER_MLA_GFX1250_ASM_STATIC_Q.get()
-            else None
+            None
+            if self.token_to_kv_pool.mla_asm_dynamic_q
+            else self.asm_mla_kv_scale_one
         )
         self.asm_mla_cu_num = get_device_core_count(model_runner.gpu_id)
         self.asm_mla_fixed_splits = envs.SGLANG_AITER_MLA_GFX1250_ASM_SPLITS.get()

@@ -1282,6 +1282,11 @@ class Envs:
     # gfx1250: run fp8 MLA decode on aiter's non-persistent page-64 asm kernel.
     # The kernel reads seg-packed KV pages, so this also switches the MLA pool
     # to that layout; every pool reader and writer must go through the pool.
+    # Startup raises unless: --attention-backend aiter for prefill and decode,
+    # fp8_e4m3 KV, page size 64, a 512 + 64 latent, 8/16/32/64/128 heads per
+    # rank, no speculative decoding, DCP, sliding window or sinks, and no host
+    # KV pool (HiCache, decode KV offload, host_pool retraction). Under PD
+    # disaggregation the prefill server must set it too: pages move verbatim.
     SGLANG_AITER_MLA_GFX1250_ASM = EnvBool(False)
     # KV splits per sequence for that kernel; 0 sizes it from the batch size.
     SGLANG_AITER_MLA_GFX1250_ASM_SPLITS = EnvInt(0)
