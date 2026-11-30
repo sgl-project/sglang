@@ -9,6 +9,7 @@ import torch
 
 from sglang.srt.utils.device import async_h2d
 
+from ..batch_layout import seed_and_commit_masks
 from ..config import (
     MAX_WATERMARK_CONTEXT_WINDOW,
     MAX_WATERMARKED_CONTEXTS_PER_REQUEST,
@@ -158,11 +159,7 @@ def build_prefill(
     *,
     features: ExecFeatures,
 ) -> GumbelPrefill:
-    seeds = [
-        index < num_prefill_rows and req.extend_is_final
-        for index, req in enumerate(reqs)
-    ]
-    commits = [index >= num_prefill_rows or seeds[index] for index in range(len(reqs))]
+    seeds, commits = seed_and_commit_masks(reqs, num_prefill_rows)
     context_window = features.watermark_context_window
     histories = [
         (
@@ -305,12 +302,12 @@ class GumbelSample(SampleWatermark):
     def commit(self, token_ids: torch.Tensor) -> None:
         req_pool_indices = self.forward_batch.req_pool_indices[: token_ids.shape[0]]
         prefill = self.forward_batch.sampling_info.watermark_prefill
-        if prefill is not None and prefill.commit_rows is not None:
-            if prefill.commit_rows.numel() == 0:
-                return
-            req_pool_indices = req_pool_indices[prefill.commit_rows]
-            token_ids = token_ids[prefill.commit_rows]
-        self.state.append(req_pool_indices, token_ids)
+        if prefill is None or prefill.commit_rows is None:
+            self.state.append(req_pool_indices, token_ids)
+        elif prefill.commit_rows.numel() > 0:
+            self.state.append(
+                req_pool_indices[prefill.commit_rows], token_ids[prefill.commit_rows]
+            )
 
 
 class GumbelVerify(VerifyWatermark):

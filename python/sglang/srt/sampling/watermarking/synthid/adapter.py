@@ -11,6 +11,7 @@ from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils.async_probe import sanitize_nan_logits
 from sglang.srt.utils.device import async_h2d, is_cuda, rows_where
 
+from ..batch_layout import seed_and_commit_masks
 from ..config import SYNTHID_CONFIG_FIELDS, WatermarkRequestConfig
 from ..interface import NO_WATERMARK_VIEW_FIELDS, SampleWatermark, VerifyWatermark
 from .algorithm import SynthIDConfig
@@ -120,19 +121,12 @@ def build_prefill(
     *,
     features: ExecFeatures,
 ) -> Optional[SynthIDPrefill]:
+    seeds, commits = seed_and_commit_masks(reqs, num_prefill_rows)
     watermarked = [
         index for index, candidate in enumerate(rows.candidates_host) if candidate
     ]
-    seed_rows = [
-        index
-        for index in watermarked
-        if index < num_prefill_rows and reqs[index].extend_is_final
-    ]
-    commit_rows = [
-        index
-        for index in watermarked
-        if index >= num_prefill_rows or reqs[index].extend_is_final
-    ]
+    seed_rows = [index for index in watermarked if seeds[index]]
+    commit_rows = [index for index in watermarked if commits[index]]
     all_commit = len(commit_rows) == len(watermarked)
     if not seed_rows and all_commit:
         return None
