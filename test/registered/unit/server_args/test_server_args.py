@@ -3115,6 +3115,33 @@ class TestHiCacheArgs(CustomTestCase):
                 expected_decode_backend,
             )
 
+    def test_host_memory_mode_default_on_shared_memory_gpu(self):
+        """On a GPU that shares memory with the host, an unset mode resolves
+        to buffer_only with a small staging buffer when a storage backend is
+        set; an explicit mode or size, no backend, or a discrete GPU keeps
+        the given or default sizing."""
+        file = {"hicache_storage_backend": "file"}
+        cases = [
+            # (integrated, overrides, expected mode, expected hicache_size)
+            (True, file, "buffer_only", 4),
+            (True, dict(file, hicache_size=8), "buffer_only", 8),
+            (True, {}, "cache", 0),
+            (True, dict(file, hicache_host_memory_mode="cache"), "cache", 0),
+            (False, file, "cache", 0),
+        ]
+        for integrated, overrides, expected, expected_size in cases:
+            with self.subTest(integrated=integrated, overrides=overrides):
+                with override_platform(is_integrated_gpu=integrated):
+                    args = self._make_args(enable_hierarchical_cache=True, **overrides)
+                self.assertEqual(
+                    resolution_result(args, "hicache_host_memory_mode"), expected
+                )
+                self.assertEqual(
+                    resolution_result(args, "hicache_ratio"),
+                    1.2 if expected == "buffer_only" else 2.0,
+                )
+                self.assertEqual(resolution_result(args, "hicache_size"), expected_size)
+
     def test_buffer_only_accepts_both_tree_cores(self):
         for backend in ("python", "rust"):
             args = self._make_args(
@@ -3668,14 +3695,19 @@ class TestInt8KvCacheCompatibility(CustomTestCase):
             self._check()
 
     def test_the_reader_rope_width_and_compute_dtype_are_required(self):
-        """The sparse attention reading the INT8 record takes a 64-wide RoPE
-        and a BF16 query: a NoPE DSA model or an FP16 run fails at startup,
-        not on the first forward."""
-        with override_platform(is_npu=True):
-            with self.assertRaisesRegex(ValueError, "qk_rope_head_dim=0"):
-                self._check(arch="Glm5NextForConditionalGeneration", qk_rope_head_dim=0)
+        """The packed readers accept RoPE0 and RoPE64 with a BF16 query."""
+        with override_platform(is_npu=True), envs.SGLANG_NPU_USE_MLAPO.override(False):
+            self._check(arch="Glm5NextForConditionalGeneration", qk_rope_head_dim=0)
+            with self.assertRaisesRegex(ValueError, "qk_rope_head_dim=32"):
+                self._check(qk_rope_head_dim=32)
             with self.assertRaisesRegex(ValueError, "bfloat16 model dtype"):
                 self._check(dtype=torch.float16)
+
+    def test_rope0_requires_the_regular_int8_kv_writer(self):
+        with override_platform(is_npu=True), envs.SGLANG_NPU_USE_MLAPO.override(True):
+            self._check()
+            with self.assertRaisesRegex(ValueError, "SGLANG_NPU_USE_MLAPO"):
+                self._check(arch="Glm5NextForConditionalGeneration", qk_rope_head_dim=0)
 
     def test_mlapo_is_accepted(self):
         """MLAProlog writes the INT8 record; it checks the projection weights
@@ -4361,6 +4393,12 @@ class TestDeepEPv2Args(CustomTestCase):
             rl_on_policy_target="fsdp",
         )
         args._model_config.hf_config.architectures = ["Qwen3MoeForCausalLM"]
+        # On SM100 and SM120 the deterministic attention fallback reads the
+        # attention arch and head dims to choose between flashinfer and triton.
+        model_config = args._model_config
+        model_config.attention_arch = AttentionArch.MHA
+        model_config.head_dim = model_config.v_head_dim = 128
+        model_config.swa_head_dim = model_config.swa_v_head_dim = 128
         with (
             envs.SGLANG_VLM_CACHE_SIZE_MB.override(envs.SGLANG_VLM_CACHE_SIZE_MB.get()),
             envs.SGLANG_ENABLE_DETERMINISTIC_INFERENCE.override(
