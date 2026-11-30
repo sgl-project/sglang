@@ -4021,6 +4021,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
                 && *tail_namespace == namespace
                 && *tail_has_request_cache_salt == has_request_cache_salt
                 && (!has_request_cache_salt
+                    || tail_namespace.ptr_eq(&namespace)
                     || tail_namespace.as_ref().request_cache_salt()
                         == namespace.as_ref().request_cache_salt())
                 && *tail_session_id == session_id

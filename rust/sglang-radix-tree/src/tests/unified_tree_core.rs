@@ -3751,22 +3751,29 @@ fn salted_event_hash_walk_is_iterative_and_on_demand() {
 
 #[test]
 fn event_coalescing_respects_request_cache_salt() {
-    for (first, second) in [
-        ((false, Some("tenant-a")), (false, Some("tenant-b"))),
-        ((false, None), (true, None)),
-        ((true, None), (true, Some("tenant-a"))),
-        ((true, Some("tenant-a")), (true, Some("tenant-b"))),
-        ((true, Some("tenant-a")), (true, Some("tenant-a"))),
+    for (first, second, shared) in [
+        ((false, Some("tenant-a")), (false, Some("tenant-b")), false),
+        ((false, None), (true, None), false),
+        ((true, None), (true, Some("tenant-a")), false),
+        ((true, Some("tenant-a")), (true, Some("tenant-b")), false),
+        ((true, Some("tenant-a")), (true, Some("tenant-a")), false),
+        ((true, Some("tenant-a")), (true, Some("tenant-a")), true),
+        ((false, None), (true, None), true),
     ] {
         let mut tc = events_core(2);
+        let namespace =
+            KeyNamespace::new(None, Some("sglang-mm-v1:internal")).with_request_cache_salt(first.1);
         let store = |index, (has_salt, salt)| KvCacheEvent::BlockStored {
             block_hashes: vec![index as i64 + 1],
             parent_block_hash: (index == 1).then_some(1),
             token_ids: vec![index as i64 * 2, index as i64 * 2 + 1],
             block_size: 2,
             medium: StorageMedium::Gpu,
-            namespace: KeyNamespace::new(None, Some("sglang-mm-v1:internal"))
-                .with_request_cache_salt(salt),
+            namespace: if shared {
+                namespace.clone()
+            } else {
+                namespace.as_ref().with_request_cache_salt(salt).to_owned()
+            },
             has_request_cache_salt: has_salt,
             session_id: None,
         };
@@ -3778,7 +3785,7 @@ fn event_coalescing_respects_request_cache_salt() {
         assert_eq!(
             tc.take_events().len(),
             if same_metadata { 1 } else { 2 },
-            "caller salts {first:?} and {second:?}"
+            "caller salts {first:?} and {second:?}, shared namespace: {shared}"
         );
     }
 }

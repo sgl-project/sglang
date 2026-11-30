@@ -1127,22 +1127,29 @@ fn request_cache_salt_is_metadata_not_cache_identity() {
         let labeled = internal.with_request_cache_salt(user_salt);
         assert_eq!(labeled, internal);
         let owned = labeled.to_owned();
-        assert_eq!(owned, owned.clone());
-        assert_eq!(owned, internal.to_owned());
+        let shared = owned.clone();
+        assert!(owned.ptr_eq(&shared));
+        assert_eq!(owned, shared);
+        let engine_namespace = internal.to_owned();
+        assert!(!owned.ptr_eq(&engine_namespace));
+        assert_eq!(owned, engine_namespace);
         assert_eq!(owned.request_cache_salt(), user_salt.map(Arc::from));
         let mut plain_hash = DefaultHasher::new();
         let mut labeled_hash = DefaultHasher::new();
         internal.hash(&mut plain_hash);
         owned.hash(&mut labeled_hash);
         assert_eq!(plain_hash.finish(), labeled_hash.finish());
-        assert_eq!(
-            owned.as_ref().to_owned().request_cache_salt(),
-            owned.request_cache_salt()
-        );
+        let separate = owned.as_ref().to_owned();
+        assert!(!owned.ptr_eq(&separate));
+        assert_eq!(owned, separate);
+        assert_eq!(separate.request_cache_salt(), owned.request_cache_salt());
     }
     assert_eq!(KeyNamespace::default().request_cache_salt(), None);
+    assert!(KeyNamespace::default().ptr_eq(&KeyNamespace::default()));
     let metadata_only = KeyNamespace::default().with_request_cache_salt(Some("tenant-a"));
     assert_eq!(metadata_only, KeyNamespace::default());
+    assert!(!metadata_only.ptr_eq(&KeyNamespace::default()));
+    assert!(!KeyNamespace::default().ptr_eq(&metadata_only));
     assert_eq!(KeyNamespaceRef::default().request_cache_salt(), None);
     assert_eq!(KeyNamespaceRef::new(None, None).request_cache_salt(), None);
 }
