@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Numerical contract for request-static H3 denoise metadata."""
+"""Numerical contracts of the H3 denoise loop: request-static metadata, the
+serving target-row update, and the rollout through the shared controllers."""
 
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -10,12 +11,27 @@ import torch
 from sglang.multimodal_gen.configs.models.dits.minimax_h3 import (
     MINIMAX_H3_ADALN_MODALITY_NUM,
 )
+from sglang.multimodal_gen.configs.pipeline_configs.minimax_h3 import (
+    MiniMaxH3PipelineConfig,
+)
+from sglang.multimodal_gen.configs.post_training.rl_rollout import (
+    AUDIO_STREAM,
+    PRIMARY_STREAM,
+)
+from sglang.multimodal_gen.configs.sample.minimax_h3 import MiniMaxH3SamplingParams
 from sglang.multimodal_gen.runtime.managers.forward_context import get_forward_context
+from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.denoise_loop import (
     MiniMaxH3DenoiseBranch,
     _build_local_embedding_layout,
     _minimax_h3_update_target_rows_,
     minimax_h3_denoise_loop,
+)
+from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.minimax_h3_rollout import (
+    finalize_minimax_h3_rollout,
+    minimax_h3_rollout_step_kwargs,
+    prepare_minimax_h3_rollout,
+    record_minimax_h3_rollout_env,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.packed_sequence import (
     minimax_h3_packed_sequence,
@@ -28,6 +44,11 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.m
 )
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.time_request import (
     minimax_h3_time_shift_sigmas,
+)
+from sglang.multimodal_gen.runtime.post_training.rollout_hooks import rollout_scope
+
+_SP_IDENTITY_PIPELINE_CONFIG = SimpleNamespace(
+    shard_latents_for_sp=lambda batch, latents: (latents, False)
 )
 
 
@@ -416,3 +437,189 @@ def test_grouped_outputs_share_prompt_refinement():
 
     assert model.calls == 1
     assert first.static_kwargs["prompt_embeds"] is second.static_kwargs["prompt_embeds"]
+
+
+@pytest.fixture
+def single_sp_rank(monkeypatch):
+    monkeypatch.setattr(
+        "sglang.multimodal_gen.runtime.post_training.sp_utils.get_sp_world_size",
+        lambda: 1,
+    )
+
+
+def _step_velocities(branch: MiniMaxH3DenoiseBranch, step: int):
+    """The (video target, audio) velocities of a DiT that ignores its inputs."""
+    generator = torch.Generator().manual_seed(100 + step)
+    return (
+        torch.randn(int(branch.update_mask.sum()), 96, generator=generator),
+        torch.randn(branch.audio_pos.numel(), 32, generator=generator),
+    )
+
+
+def _run_t2va_loop(batch: Req):
+    """The denoising stage's rollout calls around the loop, on a t2va layout."""
+    branch = _branch("t2va")
+    # On the shift-2.5 grid 1 - fp32(1 - sigma) differs from fp32(sigma), so a
+    # rollout ODE step built from other operands than the loop's shows up.
+    sigmas = {
+        name: minimax_h3_time_shift_sigmas(num_steps=4, shift_scale=shift)
+        for name, shift in (("video", 2.5), ("audio", 3.0))
+    }
+    noise = torch.Generator().manual_seed(1)
+    initial_video = torch.randn(branch.img_pos.numel(), 96, generator=noise)
+    initial_audio = torch.randn(branch.audio_pos.numel(), 32, generator=noise)
+    with rollout_scope(batch):
+        sigmas_video, sigmas_audio = prepare_minimax_h3_rollout(
+            batch,
+            sigmas_video=sigmas["video"],
+            sigmas_audio=sigmas["audio"],
+            initial_video_rows=initial_video,
+            initial_audio_rows=initial_audio,
+            device=torch.device("cpu"),
+            pipeline_config=_SP_IDENTITY_PIPELINE_CONFIG,
+        )
+        video_rows, audio_rows = minimax_h3_denoise_loop(
+            model=SimpleNamespace(prepare_adaln_plans=lambda _: None),
+            model_forward=lambda _model, _kwargs, step: _step_velocities(branch, step),
+            positive=branch,
+            initial_video_rows=initial_video,
+            initial_audio_rows=initial_audio,
+            keyframe_cond_rows=None,
+            sigmas_video=sigmas_video,
+            sigmas_audio=sigmas_audio,
+            device=torch.device("cpu"),
+            **minimax_h3_rollout_step_kwargs(
+                batch,
+                sigmas_video=sigmas_video,
+                sigmas_audio=sigmas_audio,
+                device=torch.device("cpu"),
+            ),
+        )
+        finalize_minimax_h3_rollout(
+            batch,
+            video_rows=video_rows,
+            audio_rows=audio_rows,
+            positive=branch,
+            num_inference_steps=len(sigmas_video) - 1,
+            pipeline_config=_SP_IDENTITY_PIPELINE_CONFIG,
+        )
+    return branch, sigmas_video, sigmas_audio, video_rows, audio_rows
+
+
+def _rollout_request(**rollout_args) -> Req:
+    batch = Req(
+        sampling_params=MiniMaxH3SamplingParams(
+            prompt="test",
+            task="t2va",
+            rollout=True,
+            rollout_return_dit_trajectory=True,
+            **rollout_args,
+        )
+    )
+    batch.generator = [torch.Generator().manual_seed(0)]
+    return batch
+
+
+def test_ode_rollout_is_the_serving_loop_bit_for_bit(single_sp_rank):
+    """An ODE rollout of both streams must leave every row exactly where serving
+    does: the controllers run the loop's own update on ODE steps, not their Euler
+    form, and each stream's trajectory ends on its final rows."""
+    *_, serving_video, serving_audio = _run_t2va_loop(
+        Req(sampling_params=MiniMaxH3SamplingParams(prompt="test"))
+    )
+    batch = _rollout_request(
+        rollout_extra_streams=(AUDIO_STREAM,),
+        rollout_sde_type="ode",
+        rollout_log_prob_no_const=True,
+    )
+    branch, _, _, video, audio = _run_t2va_loop(batch)
+
+    assert torch.equal(video, serving_video)
+    assert torch.equal(audio, serving_audio)
+    streams = batch.rollout_trajectory_data.streams
+    for stream, rows, target_slice in (
+        (PRIMARY_STREAM, video, branch.video_target_slice),
+        (AUDIO_STREAM, audio, branch.audio_target_slice),
+    ):
+        latents = streams[stream].dit_trajectory.latents
+        assert torch.equal(latents[0, -1], rows[target_slice])
+
+
+@pytest.mark.parametrize(
+    "sde_type, extra_streams", [("cps", ()), ("ode", (AUDIO_STREAM,))]
+)
+def test_stopped_rollout_records_each_step_and_lands_on_x0(
+    single_sp_rank, sde_type, extra_streams
+):
+    """A stop at step i cuts both grids and ends on x_i's x0 prediction, also on the
+    ODE path, whose update reads the cut grid. The recorded x_0..x_i are distinct
+    although the loop updates its rows in place."""
+    stop_step_index = 1
+    batch = _rollout_request(
+        rollout_extra_streams=extra_streams,
+        rollout_sde_type=sde_type,
+        rollout_noise_level=1.0,
+        rollout_log_prob_no_const=True,
+        rollout_stop_step_index=stop_step_index,
+    )
+    branch, sigmas_video, sigmas_audio, video, _ = _run_t2va_loop(batch)
+
+    assert len(sigmas_audio) == stop_step_index + 2
+    streams = batch.rollout_trajectory_data.streams
+    assert set(streams) == {PRIMARY_STREAM, *extra_streams}
+    latents = streams[PRIMARY_STREAM].dit_trajectory.latents[0]
+    assert latents.shape[0] == stop_step_index + 2
+    for index in range(stop_step_index + 1):
+        assert not torch.equal(latents[index], latents[index + 1])
+    velocity, _ = _step_velocities(branch, stop_step_index)
+    sigma_i = sigmas_video[stop_step_index]
+    x0_prediction = latents[stop_step_index] + sigma_i * velocity
+    torch.testing.assert_close(latents[-1], x0_prediction, rtol=0, atol=1e-5)
+    assert torch.equal(video[branch.video_target_slice], latents[-1])
+
+
+def test_env_carries_reference_rows_only_for_a_request_that_pins_them():
+    """miles_diffusion's H3 replay reads reference rows whenever h3_reference_visual
+    is present and then writes both kinds, so a request that pins condition rows
+    exports both (an absent kind empty) and a t2va request neither; a key missing
+    from the pipeline config's registration would be dropped silently."""
+
+    def recorded_env(reference_visual_rows):
+        batch = Req(
+            sampling_params=MiniMaxH3SamplingParams(
+                prompt="test", rollout=True, rollout_return_denoising_env=True
+            )
+        )
+        with rollout_scope(batch):
+            record_minimax_h3_rollout_env(
+                batch,
+                text_embeddings=torch.zeros(3, 8),
+                packed={},
+                token_tags=torch.zeros(3, dtype=torch.long),
+                reference_visual_rows=reference_visual_rows,
+                reference_audio_rows=None,
+                imgvid_noise_aug=0.999,
+                audio_noise_aug=1.0,
+                pipeline_config=MiniMaxH3PipelineConfig(),
+            )
+            return batch._rollout_denoising_env_state.pos_cond_kwargs
+
+    assert set(recorded_env(None)) == {
+        "encoder_hidden_states",
+        "h3_packed_layout",
+        "h3_token_tags",
+    }
+    reference_visual = torch.randn(4, 96)
+    env = recorded_env(reference_visual)
+    assert env["h3_reference_visual"] is reference_visual
+    assert env["h3_reference_audio"].shape == (0, 32)
+    assert env["h3_reference_visual_timestep"] == 0.999
+    assert env["h3_reference_audio_timestep"] == 1.0
+
+
+def test_rollout_accepts_t2va_and_ref2va_only():
+    """fl2va pins keyframe rows whose replay miles_diffusion has not validated."""
+    for task in ("t2va", "ref2va"):
+        MiniMaxH3SamplingParams(prompt="test", rollout=True, task=task)
+    with pytest.raises(ValueError, match="t2va or ref2va"):
+        MiniMaxH3SamplingParams(prompt="test", rollout=True, task="fl2va")
