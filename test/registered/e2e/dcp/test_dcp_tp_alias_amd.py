@@ -1,6 +1,7 @@
 """ROCm TP8/DCP8: DCP reuses TP unless TP's QuickAllReduce is enabled.
 
-Every DCP collective matches exact references, eagerly and from CUDA graph replays."""
+The tested DCP collectives (all-gather, reduce-scatter, all-to-all, all-reduce) match exact references,
+eagerly and from CUDA graph replays."""
 
 from __future__ import annotations
 
@@ -15,7 +16,7 @@ from sglang.srt.utils import is_hip
 from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.test_utils import CustomTestCase, terminate_and_kill_process_tree
 
-register_amd_ci(est_time=90, suite="base-c-test-large-8-gpu-amd-mi35x")
+register_amd_ci(est_time=140, suite="base-c-test-large-8-gpu-amd-mi35x")
 
 WORLD = 8
 ROWS = 4
