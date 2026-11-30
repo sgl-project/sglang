@@ -32,7 +32,9 @@ from sglang.srt.sampling.custom_logit_processor import (
 from sglang.srt.sampling.sampling_batch_info import (
     ProcessorEntry,
     SamplingBatchInfo,
+    SamplingFacts,
 )
+from sglang.srt.sampling.sampling_params_pool import SamplingRows
 from sglang.test.test_utils import CustomTestCase
 
 
@@ -66,13 +68,8 @@ class TestApplyCustomLogitProcessor(CustomTestCase):
             top_ps=torch.ones(batch_size),
             top_ks=torch.zeros(batch_size, dtype=torch.int32),
             min_ps=torch.zeros(batch_size),
-            is_all_greedy=False,
-            is_any_greedy=False,
-            need_top_p_sampling=False,
-            need_top_k_sampling=False,
-            need_min_p_sampling=False,
             vocab_size=4,
-            has_custom_logit_processor=True,
+            facts=SamplingFacts(custom_logit_processor=True),
             custom_params=params,
             custom_logit_processor={
                 0: ProcessorEntry(
@@ -133,7 +130,9 @@ class TestCustomLogitProcessorRows(CustomTestCase):
                     "sglang.srt.sampling.sampling_batch_info.get_exec",
                     return_value=exec_context,
                 ):
-                    info.set_step_state(reqs)
+                    rows = SamplingRows(**dict.fromkeys(SamplingRows._fields))
+                    rows = rows._replace(facts=SamplingFacts())
+                    info.set_step_state(reqs, rows, num_prefill_rows=0)
                 logits = torch.full((3, 4), -1.0)
                 apply_custom_logit_processor(logits, info)
                 want = [float(rid) if rid in opted_in else -1.0 for rid in order]
