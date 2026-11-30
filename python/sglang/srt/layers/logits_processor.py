@@ -556,6 +556,10 @@ class LogitsProcessor(nn.Module):
         # Set before graph capture by a speculative worker that finishes the TP
         # gather itself (see finish_deferred_gather / deferred_argmax).
         self.defer_verify_gather = False
+        # Whether a target-verify forward has returned an ungathered vocab shard
+        # (recorded at capture): its full logits are then gathered into a new
+        # matrix before sampling, which the DFLASH sampling pre-warm reserves.
+        self.verify_gather_deferred = False
         self.defer_plain_gather = envs.SGLANG_OPT_DFLASH_DEFER_PLAIN_GATHER.get()
         self._sharded_verify_eligible = (
             _runtime_optimized_vocab_shards_enabled()
@@ -1256,6 +1260,7 @@ class LogitsProcessor(nn.Module):
                 self.defer_verify_gather
                 and logits_metadata.forward_mode.is_target_verify()
             ):
+                self.verify_gather_deferred = True
                 return logits
             return self._gather_softcap_fused(
                 logits, logits_metadata, use_logits_buffer
@@ -1267,6 +1272,7 @@ class LogitsProcessor(nn.Module):
                 logits, local_hidden_states, lm_head, logits_metadata
             )
         ):
+            self.verify_gather_deferred = True
             return logits
 
         used_tp_lm_head_all_to_all = False
