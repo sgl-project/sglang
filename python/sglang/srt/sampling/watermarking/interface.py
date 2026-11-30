@@ -21,8 +21,10 @@ if TYPE_CHECKING:
 
 
 class WatermarkRows(Protocol):
-    """One step's per-row watermark policy, built by the scheduler at each
-    launch from the step's rows of ``SamplingParamsPool``.
+    """One step's per-row watermark policy, built by the scheduler from the
+    step's rows of ``SamplingParamsPool``. A running batch's decode launches
+    share one (``DecodeRows``), so it holds no per-launch state and its tensors
+    are never edited in place.
 
     Exists only if at least one row is a candidate (enabled and top_k > 1); the
     batch carries None otherwise. Only the algorithm's own engine reads its

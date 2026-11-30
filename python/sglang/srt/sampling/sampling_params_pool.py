@@ -40,8 +40,10 @@ if TYPE_CHECKING:
 
 
 class SamplingRows(NamedTuple):
-    """One launch's state read from its rows of `SamplingParamsPool`, in batch
-    order; field names match `SamplingBatchInfo`'s."""
+    """The state read from a batch's rows of `SamplingParamsPool`, in batch
+    order; field names match `SamplingBatchInfo`'s. A running batch's decode
+    launches share one gather (`DecodeRows`), so its tensors are never edited in
+    place; only `step_penalties` is per launch."""
 
     temperatures: torch.Tensor  # [bs, 1] fp32
     top_ps: torch.Tensor  # [bs] fp32
@@ -83,6 +85,13 @@ class SamplingRows(NamedTuple):
             watermark=None,
             logit_bias=None,
         )
+
+    def for_another_launch(self) -> SamplingRows:
+        """The same rows for another launch of the same requests in the same
+        slots; only `step_penalties` holds per-launch state."""
+        if self.step_penalties is None:
+            return self
+        return self._replace(step_penalties=self.step_penalties.for_another_launch())
 
 
 class SamplingParamsTable:

@@ -65,6 +65,7 @@ from sglang.srt.disaggregation.decode_schedule_batch_mixin import (
     ScheduleBatchDisaggregationDecodeMixin,
 )
 from sglang.srt.environ import envs
+from sglang.srt.managers.decode_rows import DecodeRows
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_ABORT, MM_PAD_SHIFT_VALUE, TokenIdRows
 from sglang.srt.managers.scheduler_components.new_token_ratio_tracker import (
@@ -434,6 +435,11 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     # The requests this batch was launched with; the in-flight counts are kept
     # over these.
     launched_reqs: Optional[Tuple[Req, ...]] = None
+
+    # The last decode step's rows of this running batch, which the next decode
+    # step of the same requests in the same slots reuses. Only ever replaced,
+    # never mutated: in-flight launches still read the rows they launched with.
+    decode_rows: Optional[DecodeRows] = None
 
     # For DP attention
     inner_idle_batch: Optional[ScheduleBatch] = None
@@ -1796,6 +1802,8 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             # Filter out all requests. Stale tensors are left as-is: is_empty()
             # keys off reqs, so callers drop the batch before a forward reads them.
             self.reqs = []
+            # Release the requests the decode rows hold.
+            self.decode_rows = None
             self.return_hidden_states = False
             self.return_hidden_states_mode = CaptureHiddenMode.NULL
             return
