@@ -124,7 +124,7 @@ def test_qsa_tp_prefill_selection_matches_unsharded(monkeypatch):
 
     monkeypatch.setattr(qsa_indexer, "qsa_all_to_all", exchange)
     actual = QSAIndexer.select_prefill_tokens_tp(
-        indexer, q, positions, metadata, layout
+        indexer, q[layout.indexer_slice], positions, metadata, layout
     )
     expected = kernel.torch_expand_qsa_block_indices(
         full_blocks[4096:].cpu(),

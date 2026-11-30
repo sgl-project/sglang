@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Optional, Tuple
 
 import torch
+import torch.nn.functional as F
 
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.layers.attention.qsa.kernel import (
@@ -33,6 +34,7 @@ from sglang.srt.layers.cp.utils import (
 )
 from sglang.srt.layers.layernorm import GemmaRMSNorm
 from sglang.srt.layers.linear import ReplicatedLinear
+from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.srt.layers.rotary_embedding.utils import apply_rotary_emb
 from sglang.srt.layers.utils.multi_platform import MultiPlatformOp
 from sglang.srt.utils import is_npu
@@ -209,13 +211,30 @@ class QSAIndexer(MultiPlatformOp):
             )
             return q, token_k, True
         q_raw = qk[:, : self.index_n_heads * self.index_head_dim]
+        return self._prepare_q(q_raw, positions, pool), token_k, False
+
+    def _prepare_q(self, q_raw, positions, pool):
         q = self.q_layernorm(q_raw.reshape(-1, self.index_head_dim)).reshape(
             -1, self.index_n_heads, self.index_head_dim
         )
         q = self.apply_rope(positions, q)
         if pool is not None:
             q = q.to(pool.qsa_compressed_dtype)
-        return q, token_k, False
+        return q
+
+    def _project_prefill_qk_tp(self, hidden_states, positions, pool, query_slice):
+        if not isinstance(self.index_qk_proj.quant_method, UnquantizedLinearMethod):
+            q, token_k, _ = self.project_qk(hidden_states, positions, pool=pool)
+            return q[query_slice], token_k
+
+        q_width = self.index_n_heads * self.index_head_dim
+        k_width = self.index_kv_heads * self.index_head_dim
+        q_weight, k_weight = self.index_qk_proj.weight.split((q_width, k_width), dim=0)
+        q_raw = F.linear(hidden_states[query_slice], q_weight)
+        token_k = F.linear(hidden_states, k_weight).reshape(
+            -1, self.index_kv_heads, self.index_head_dim
+        )
+        return self._prepare_q(q_raw, positions[..., query_slice], pool), token_k
 
     def normalize_compressed_keys(
         self, compressed_keys: torch.Tensor, block_positions: torch.Tensor
@@ -534,7 +553,7 @@ class QSAIndexer(MultiPlatformOp):
             del logits, block_indices, selected
         return output
 
-    def select_prefill_tokens_tp(self, q, logical_positions, metadata, layout):
+    def select_prefill_tokens_tp(self, local_q, logical_positions, metadata, layout):
         """Score one contiguous query shard against the replicated compressed K."""
         shard_rows = layout.rows_per_rank
         local = layout.indexer_slice
@@ -545,7 +564,7 @@ class QSAIndexer(MultiPlatformOp):
             self.layer_id, local_positions, query_sequence_ids=local_request_ids
         )
         local_blocks = self.select_prefill_tokens(
-            q[local],
+            local_q,
             keys,
             starts,
             ends,
@@ -805,17 +824,27 @@ class QSAIndexer(MultiPlatformOp):
         if is_gfx95_supported():
             # Pad to the kernel's 16-wide MFMA here so the decode wrapper need not copy Q.
             q_heads_padded = ((self.index_n_heads + 15) // 16) * 16
-        q, token_k, state_stored = self.project_qk(
-            hidden_states,
-            positions,
-            pool=indexer_metadata.token_to_kv_pool,
-            cache_loc=state_slots,
-            q_heads_padded=(
-                q_heads_padded
-                if (forward_mode.is_decode() or is_target_verify or is_draft_extend)
-                else None
-            ),
-        )
+        layout = indexer_metadata.prefill_tp_layout
+        if layout is None:
+            q, token_k, state_stored = self.project_qk(
+                hidden_states,
+                positions,
+                pool=indexer_metadata.token_to_kv_pool,
+                cache_loc=state_slots,
+                q_heads_padded=(
+                    q_heads_padded
+                    if (forward_mode.is_decode() or is_target_verify or is_draft_extend)
+                    else None
+                ),
+            )
+        else:
+            q, token_k = self._project_prefill_qk_tp(
+                hidden_states,
+                positions,
+                indexer_metadata.token_to_kv_pool,
+                layout.indexer_slice,
+            )
+            state_stored = False
         self.update_key_state_and_compress(
             token_k,
             logical_positions,
@@ -839,7 +868,6 @@ class QSAIndexer(MultiPlatformOp):
                 defer_expansion=q.is_cuda and indexer_metadata.defer_block_expansion,
             )
 
-        layout = indexer_metadata.prefill_tp_layout
         if layout is not None:
             return self.select_prefill_tokens_tp(
                 q, logical_positions, indexer_metadata, layout
