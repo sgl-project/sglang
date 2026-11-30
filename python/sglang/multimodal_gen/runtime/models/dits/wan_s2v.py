@@ -220,6 +220,8 @@ class WanSelfAttention(nn.Module):
             supported_attention_backends=supported_attention_backends,
             skip_sequence_parallel=skip_sequence_parallel,
             is_cross_attention=is_cross_attention,
+            # blocks.<N>. in the name lets per-block attention configs (sage_v3_bf16_blocks) find the layer.
+            prefix=add_prefix("attn", prefix),
         )
         self.ulysses_attn = UlyssesAttention(
             num_heads=self.local_num_heads,
