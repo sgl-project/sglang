@@ -324,6 +324,61 @@ def test_offline_graph_replays_with_current_action_mask(with_camera):
     assert not runner.entries and model.offline_graph(warmup=False) is None
 
 
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None,
+    reason="requires CUDA",
+)
+@torch.inference_mode()
+def test_offline_graph_uses_current_per_layer_history():
+    from functools import partial
+
+    from msgspec.structs import replace
+
+    model = tiny_model("cuda", "flex").bfloat16()
+    runner = model.offline_graph(warmup=True)
+    shape = (2, 2, 2)
+    second = replace(
+        condition("cuda", torch.bfloat16, True),
+        camera_embedding=None,
+        camera_has_mask=None,
+    )
+    finals = []
+    for i, padded in enumerate((True, False, True)):
+        first = replace(
+            condition("cuda", torch.bfloat16, padded),
+            camera_embedding=None,
+            camera_has_mask=None,
+        )
+
+        def generate(predict):
+            session = NomasLatentSession(model, cache_capacity=16, seed=17, steps=2)
+            if predict is not None:
+                predict = partial(predict, cache=session.cache)
+            first_latent = session.generate_segment(
+                shape, first, cache_segment=True, graph_predict=predict
+            )
+            assert session.cache.valid_length == 16
+            history = [
+                {k: t.clone() for k, t in v.items()} for v in session.cache.layers
+            ]
+            second_latent = session.generate_segment(
+                shape, second, cache_segment=False, graph_predict=predict
+            )
+            return first_latent, history, second_latent
+
+        ref, reference_cache, last = generate(None)
+        out, cache, actual = generate(partial(runner.predict, warmup=i == 0))
+        assert torch.equal(ref, out) and torch.equal(last, actual)
+        assert len(runner.entries) == 1
+        for ref_layer, layer in zip(reference_cache, cache, strict=True):
+            for name in ("k", "v"):
+                assert torch.equal(ref_layer[name], layer[name])
+        finals.append(actual)
+    assert torch.equal(finals[0], finals[2]) and not torch.equal(finals[0], finals[1])
+    model.release_cuda_graphs()
+    assert not runner.entries and model.offline_graph(warmup=False) is None
+
+
 def tiny_decoder():
     torch.manual_seed(5)
     arch = NomasVAEArchConfig(
