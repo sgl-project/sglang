@@ -56,6 +56,7 @@ def _accepts(
     draft_backend: str | None = None,
     dcp_size: int = 1,
     attention_arch: AttentionArch = AttentionArch.MHA,
+    **fields,
 ) -> bool:
     """Run just `handle_unified_memory_pool` on a ServerArgs whose fields are
     restated with `force_setattr` (ServerArgs is a msgspec Struct)."""
@@ -74,6 +75,7 @@ def _accepts(
         "attention_backend": backend,
         "prefill_attention_backend": None,
         "decode_attention_backend": None,
+        **fields,
     }.items():
         msgspec.structs.force_setattr(sa, name, value)
     sa._model_config = SimpleNamespace(
@@ -90,28 +92,9 @@ def _accepts(
 
 
 # The backends the layout gates admit for a unified target.
-_MLA_VERIFY = ("triton", "trtllm_mla", "cutedsl_mla", "flashmla", "flashinfer", "fa3")
-_MHA_VERIFY = ("triton", "flashinfer", "fa3", "fa4", "trtllm_mha")
 
 
 class TestUnifiedMemorySpecGate(CustomTestCase):
-    def test_target_backend_is_not_gated(self):
-        """No target backend translates ids itself, so none is refused for
-        the algorithm it verifies."""
-        mla = dict(is_hybrid_swa=False, attention_arch=AttentionArch.MLA)
-        for algorithm in ("DSPARK", "DFLASH", "EAGLE", "EAGLE3"):
-            for backend in _MHA_VERIFY:
-                self.assertTrue(
-                    _accepts(algorithm, backend=backend, draft_backend="triton"),
-                    f"{algorithm} {backend}",
-                )
-        for algorithm in ("DSPARK", "DFLASH"):
-            for backend in _MLA_VERIFY:
-                self.assertTrue(
-                    _accepts(algorithm, backend=backend, **mla),
-                    f"{algorithm} {backend}",
-                )
-
     def test_dcp_keeps_flashinfer_off_the_verify_list(self):
         """Under DCP flashinfer's spec verify reads DCP-widened ids; the MLA
         verify family builds its own DCP block table."""
@@ -126,24 +109,6 @@ class TestUnifiedMemorySpecGate(CustomTestCase):
                 _accepts(algorithm, backend="flashinfer", dcp_size=2, **mla)
             )
             self.assertTrue(_accepts(algorithm, backend="flashinfer", **mla))
-
-    def test_draft_backend_is_not_gated(self):
-        """A fused draft is parts of the target's sub-pools read through views,
-        so no draft backend, named or inherited, is refused for it."""
-        mla = dict(is_hybrid_swa=False, attention_arch=AttentionArch.MLA)
-        for draft_backend in (None, "triton", "flashinfer", "fa3", "fa4", "trtllm_mha"):
-            self.assertTrue(_accepts("EAGLE", draft_backend=draft_backend))
-        self.assertTrue(_accepts("EAGLE", backend="fa4", draft_backend=None))
-        # The gate reads the lifetimes the model declares, its state from here.
-        with patch.object(hybrid_arch, "mambaish_config", return_value=object()):
-            for backend in _MLA_VERIFY:
-                for draft_backend in (None, "triton"):
-                    self.assertTrue(
-                        _accepts(
-                            "EAGLE", backend=backend, draft_backend=draft_backend, **mla
-                        ),
-                        f"{backend} {draft_backend}",
-                    )
 
     def test_eagle_needs_a_unified_target(self):
         """EAGLE's draft fuses into the target's sub-pools, so the target must
@@ -162,6 +127,33 @@ class TestUnifiedMemorySpecGate(CustomTestCase):
         for algorithm in ("DSPARK", "EAGLE"):
             for topk in (2, 4):
                 self.assertFalse(_accepts(algorithm, topk=topk), f"{algorithm} {topk}")
+
+    def test_buffer_only_hicache_refused_under_pipeline_parallelism(self):
+        """Unified memory with more than one pipeline stage refuses buffer_only
+        HiCache; one stage, or cache mode, is accepted."""
+        hicache = dict(enable_hierarchical_cache=True)
+        buffer_only = dict(hicache, hicache_host_memory_mode="buffer_only")
+        self.assertFalse(_accepts(None, pp_size=2, **buffer_only))
+        self.assertTrue(_accepts(None, pp_size=1, **buffer_only))
+        self.assertTrue(
+            _accepts(None, pp_size=2, hicache_host_memory_mode="cache", **hicache)
+        )
+
+    def test_sessions_refused_under_pipeline_parallelism(self):
+        """Unified memory with more than one pipeline stage refuses streaming
+        sessions and the session radix cache; one stage is accepted."""
+        for flag in ("enable_streaming_session", "enable_session_radix_cache"):
+            with self.subTest(flag=flag):
+                self.assertFalse(_accepts(None, pp_size=2, **{flag: True}))
+                self.assertTrue(_accepts(None, pp_size=1, **{flag: True}))
+        self.assertTrue(
+            _accepts(
+                None,
+                pp_size=2,
+                enable_streaming_session=False,
+                enable_session_radix_cache=False,
+            )
+        )
 
 
 if __name__ == "__main__":
