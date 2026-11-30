@@ -37,6 +37,7 @@ class HybridAttnBackend(AttentionBackend):
         self.prefill_backend = prefill_backend
         self.decode_backend = decode_backend
         self.data_type = model_runner.kv_cache_dtype
+        self._token_to_kv_pool = None
         self.token_to_kv_pool = model_runner.token_to_kv_pool
         self.req_to_token_pool = model_runner.req_to_token_pool
         self.runner_ids = model_runner.runner_ids
@@ -53,6 +54,21 @@ class HybridAttnBackend(AttentionBackend):
         self.extend_dummy_seqs_capped_by_req_pool = getattr(
             prefill_backend, "extend_dummy_seqs_capped_by_req_pool", False
         )
+
+    @property
+    def token_to_kv_pool(self):
+        return self._token_to_kv_pool
+
+    @token_to_kv_pool.setter
+    def token_to_kv_pool(self, pool) -> None:
+        # A frozen-KV MTP draft swaps its backend's pool for the target's around
+        # each forward (target_kv_pool_view). The children do the KV reads and
+        # derive their layer router from their own pool, so the swap must reach
+        # them too, not only this wrapper.
+        self._token_to_kv_pool = pool
+        for child in (self.prefill_backend, self.decode_backend):
+            if getattr(child, "token_to_kv_pool", None) is not pool:
+                child.token_to_kv_pool = pool
 
     def window_capacity_children(self) -> list:
         return [self.prefill_backend, self.decode_backend]
