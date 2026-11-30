@@ -91,7 +91,7 @@ class KVCacheTestCase(CustomTestCase):
         limits=Limits(),
     ):
         req = ReqToTokenPool(
-            size=8, max_context_len=128, device="cpu", enable_memory_saver=False
+            size=8, row_width=128, device="cpu", enable_memory_saver=False
         )
         pool = MHATokenToKVPool(
             size=64,

@@ -82,7 +82,7 @@ def cuda_owner(backend, extra, namespace, engine_id):
             size=64, dtype=torch.float16, device="cuda", kvcache=pool, need_sort=False
         )
         req = ReqToTokenPool(
-            size=4, max_context_len=32, device="cuda", enable_memory_saver=False
+            size=4, row_width=32, device="cuda", enable_memory_saver=False
         )
         allocator.state = req.state
         params = CacheInitParams(

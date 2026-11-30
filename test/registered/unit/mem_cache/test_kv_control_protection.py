@@ -595,6 +595,7 @@ class TestKVControlPinRuntime(cache_fixtures.KVCacheTestCase):
             sleeps = []
             scheduler = SimpleNamespace(
                 kv_control_service=service,
+                input_blocker=None,
                 idle_sleeper=SimpleNamespace(
                     maybe_sleep=lambda **kwargs: sleeps.append(kwargs["timeout_ms"])
                 ),
