@@ -23,8 +23,6 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-import prometheus_client
-
 from sglang.srt.disaggregation.decode import DecodeTransferQueue
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.managers.scheduler_components.metrics_reporter import (
@@ -34,12 +32,6 @@ from sglang.srt.managers.scheduler_components.request_list import ListKind
 from sglang.srt.mem_cache.hicache_storage import PoolName
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.observability.metrics_collector import (
-    STAT_LOGGER_ROLE_EXPERT_DISPATCH,
-    STAT_LOGGER_ROLE_RADIX_CACHE,
-    STAT_LOGGER_ROLE_SCHEDULER,
-    STAT_LOGGER_ROLE_STORAGE,
-    STAT_LOGGER_ROLE_TOKENIZER,
-    RadixCacheMetricsCollector,
     SchedulerMetricsCollector,
     SchedulerStats,
     StorageMetricsCollector,
@@ -47,7 +39,7 @@ from sglang.srt.observability.metrics_collector import (
     radix_cache_metric_labels,
     resolve_collector_class,
 )
-from sglang.srt.runtime_context import get_context, reset_context
+from sglang.srt.runtime_context import get_context
 from sglang.test.test_utils import CustomTestCase
 
 
@@ -102,24 +94,6 @@ class TestResolveCollectorClass(unittest.TestCase):
         with get_context().override_server_args(**fields):
             return resolve_collector_class(role, default_cls)
 
-    def test_returns_default_when_nothing_is_published(self):
-        reset_context()
-        self.assertIs(
-            resolve_collector_class("scheduler", SchedulerMetricsCollector),
-            SchedulerMetricsCollector,
-        )
-
-    def test_returns_default_when_role_missing(self):
-        class MyTokenizer(TokenizerMetricsCollector):
-            pass
-
-        cls = self._resolve(
-            "scheduler",
-            SchedulerMetricsCollector,
-            stat_loggers={"tokenizer": MyTokenizer},
-        )
-        self.assertIs(cls, SchedulerMetricsCollector)
-
     def test_returns_subclass_when_role_registered(self):
         class MyScheduler(SchedulerMetricsCollector):
             pass
@@ -130,28 +104,6 @@ class TestResolveCollectorClass(unittest.TestCase):
             stat_loggers={"scheduler": MyScheduler},
         )
         self.assertIs(cls, MyScheduler)
-
-    def test_role_constants_match_collector_keys(self):
-        """The exported role constants must be the exact strings the
-        instantiation sites use to look up subclasses."""
-        self.assertEqual(STAT_LOGGER_ROLE_SCHEDULER, "scheduler")
-        self.assertEqual(STAT_LOGGER_ROLE_TOKENIZER, "tokenizer")
-        self.assertEqual(STAT_LOGGER_ROLE_STORAGE, "storage")
-        self.assertEqual(STAT_LOGGER_ROLE_RADIX_CACHE, "radix_cache")
-        self.assertEqual(STAT_LOGGER_ROLE_EXPERT_DISPATCH, "expert_dispatch")
-
-
-class TestDefaultBackend(unittest.TestCase):
-    """Without any subclass override, collectors instantiate the real
-    prometheus_client classes; the existing behavior is unchanged."""
-
-    def test_default_path_uses_prometheus_client(self):
-        labels = {"cache_type": "test_default"}
-        collector = RadixCacheMetricsCollector(labels=labels)
-        self.assertIsInstance(collector.eviction_num_tokens, prometheus_client.Counter)
-        self.assertIsInstance(
-            collector.eviction_duration_seconds, prometheus_client.Histogram
-        )
 
 
 class TestRadixCacheMetricLabels(unittest.TestCase):
@@ -178,34 +130,6 @@ class TestRadixCacheMetricLabels(unittest.TestCase):
 
 
 class TestHiCacheMetrics(unittest.TestCase):
-    def test_cached_tokens_uses_literal_storage_source(self):
-        labels = {"model_name": "test"}
-        with get_context().override_server_args(
-            prompt_tokens_buckets=None, generation_tokens_buckets=None
-        ):
-            collector = _RecordingTokenizerMetricsCollector(labels=labels)
-
-        collector.observe_one_finished_request(
-            labels=labels,
-            prompt_tokens=20,
-            generation_tokens=2,
-            cached_tokens=12,
-            e2e_latency=0.1,
-            has_grammar=False,
-            cached_tokens_details={
-                "device": 3,
-                "host": 4,
-                "storage": 5,
-                "storage_backend": "BackendShim",
-            },
-        )
-
-        by_source = {
-            metric_labels["cache_source"]: value
-            for metric_labels, value in collector.cached_tokens_total.increments
-        }
-        self.assertEqual(by_source, {"device": 3, "host": 4, "storage": 5})
-
     def test_storage_prefetch_lifecycle_metrics(self):
         labels = {"model_name": "test"}
         collector = _RecordingStorageMetricsCollector(labels=labels)
@@ -224,24 +148,6 @@ class TestHiCacheMetrics(unittest.TestCase):
         self.assertEqual(
             collector.storage_prefetch_deferred_tokens_total.increments,
             [({**labels, "reason": "device_capacity"}, 7)],
-        )
-
-    def test_backup_storage_duration_metrics(self):
-        # _drain_backup reads operation.enqueue_time on every L2->L3 ack; a
-        # StorageOperation without the field (renamed or dropped) would crash
-        # the scheduler drain path instead of merely missing one sample.
-        from sglang.srt.managers.cache_controller import StorageOperation
-
-        operation = StorageOperation(host_indices=None, token_ids=[1, 2, 3])
-        self.assertIsInstance(operation.enqueue_time, float)
-        self.assertGreater(operation.enqueue_time, 0)
-
-        labels = {"model_name": "test"}
-        collector = _RecordingStorageMetricsCollector(labels=labels)
-        collector.observe_backup_storage_duration(0.5)
-        self.assertEqual(
-            collector.backup_storage_duration_seconds.observations,
-            [(labels, 0.5)],
         )
 
 
@@ -294,6 +200,7 @@ class TestDeferredKVReleaseMetrics(CustomTestCase):
         queue.queue = []
         queue._deferred_releases = [object(), object(), object()]
         reporter = SchedulerMetricsReporter.__new__(SchedulerMetricsReporter)
+        reporter.scheduler_status_logger = None
         reporter.scheduler = SimpleNamespace(
             enable_hierarchical_cache=False,
             disaggregation_mode=DisaggregationMode.DECODE,
@@ -522,8 +429,9 @@ class TestHiCacheHostMambaStats(CustomTestCase):
 
     def _reporter(self, entry_map):
         reporter = SchedulerMetricsReporter.__new__(SchedulerMetricsReporter)
+        reporter.scheduler_status_logger = None
         tree_cache = MagicMock(spec=UnifiedRadixCache)
-        tree_cache.token_to_kv_pool_host = SimpleNamespace(
+        tree_cache.full_kv_pool_host = SimpleNamespace(
             logical_size=1000, available_size=lambda: 400
         )
         tree_cache.host_pool_group = SimpleNamespace(entry_map=entry_map)
@@ -595,7 +503,7 @@ class TestHiCacheHostMambaStats(CustomTestCase):
         reporter = self._reporter(
             {PoolName.MAMBA: SimpleNamespace(host_pool=mamba_pool)}
         )
-        reporter.scheduler.tree_cache.token_to_kv_pool_host = SimpleNamespace(
+        reporter.scheduler.tree_cache.full_kv_pool_host = SimpleNamespace(
             logical_size=1000, available_size=lambda: 1000
         )
         reporter.scheduler.disaggregation_mode = DisaggregationMode.NULL

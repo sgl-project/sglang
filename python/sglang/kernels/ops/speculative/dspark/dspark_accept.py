@@ -121,9 +121,7 @@ def _accept_sampling_core(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     bs = candidates.shape[0]
     device = candidates.device
-    plain = (
-        not sampling_info.need_top_k_sampling and not sampling_info.need_top_p_sampling
-    )
+    plain = not sampling_info.facts.truncates
     if (
         _SPLIT_ACCEPT
         and plain
