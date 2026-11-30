@@ -2321,6 +2321,11 @@ class Scheduler(
             "startup_time": self.startup_time,
         }
 
+        if get_parallel().load_balance_method == "decode_session_tokens":
+            result_dict["decode_graph_batch_sizes"] = (
+                self.tp_worker.get_decode_cuda_graph_bs()
+            )
+
         if self.rust_server is not None:
             # The main process waits for this process's crash dump.
             result_dict["rust_server_pid"] = os.getpid()
