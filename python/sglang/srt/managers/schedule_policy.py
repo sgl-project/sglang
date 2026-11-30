@@ -1373,6 +1373,27 @@ class PrefillAdder:
     def ceil_paged_tokens(self, tokens: int) -> int:
         return -(-tokens // self.page_size) * self.page_size
 
+    @staticmethod
+    def _image_atomic_extend_len(req: Req, prefix_len: int, extend_len: int) -> int:
+        """Extend a chunk cut so no image beginning in it is split."""
+        mm_inputs = getattr(req, "multimodal_inputs", None)
+        if mm_inputs is None:
+            return extend_len
+
+        image_spans = sorted(
+            (begin, end)
+            for item in mm_inputs.mm_items
+            if item.is_image() and item.offsets is not None
+            for begin, end in item.offsets
+        )
+        chunk_end = prefix_len + extend_len
+        for im_begin, im_end in image_spans:
+            if prefix_len <= im_begin < chunk_end <= im_end:
+                # Offsets are inclusive. Advancing the end may reach another
+                # image, so spans are visited in prompt order.
+                chunk_end = im_end + 1
+        return min(chunk_end, len(req.full_untruncated_fill_ids)) - prefix_len
+
     def floor_chunked_tokens(self, trunc_len: int, remaining: int) -> int:
         """Round a *truncated* chunk down to the mamba kernel chunk grid.
 
@@ -1834,19 +1855,22 @@ class PrefillAdder:
         )
         if _rem_tokens is None:
             return req
-        truncated = cand_extend_input_len > _rem_tokens
         new_len = self.floor_chunked_tokens(
             min(cand_extend_input_len, _rem_tokens), cand_extend_input_len
         )
+        new_len = self._image_atomic_extend_len(req, req.prefix_len, new_len)
+        truncated = cand_extend_input_len > new_len
         if new_len <= 0:
             # No progress this pass: wait rather than run an empty chunk.
             return req
         request_slot_reserve = self._request_slot_reserve_for_req(
             req, extend_input_len=new_len
         )
-        # The memory budget chose this chunk (`fit_chunk`); only a request
-        # slot reserve, which it does not see, is checked again.
-        if request_slot_reserve and not self.memory_budget.can_allocate_prefill(
+        # The memory budget chose the nominal chunk. Check again for a request
+        # slot reserve it does not see, or rows added to keep an image atomic.
+        if (
+            request_slot_reserve or new_len > _rem_tokens
+        ) and not self.memory_budget.can_allocate_prefill(
             state_slots=self._state_slots_for_req(req),
             request_rows=self._request_rows_for_req(req),
             paged_input=(
@@ -2075,6 +2099,7 @@ class PrefillAdder:
 
             # Chunked prefill
             trunc_len = self.floor_chunked_tokens(chunk_limit, cand_extend_input_len)
+            trunc_len = self._image_atomic_extend_len(req, req.prefix_len, trunc_len)
             if trunc_len <= 0:
                 return AddReqResult.OTHER
 
@@ -2090,7 +2115,8 @@ class PrefillAdder:
 
             req.extend_end = req.prefix_len + trunc_len
             self.can_run_list.append(req)
-            self.new_chunked_req = req
+            if trunc_len < cand_extend_input_len:
+                self.new_chunked_req = req
             self._update_prefill_budget(
                 0,
                 trunc_len,
@@ -2426,8 +2452,13 @@ class PrefillAdder:
                 extend_len = end - prefix_len
             if extend_len <= 0:
                 return AddReqResult.OTHER
-            is_chunked = True
-            max_new_tokens = 0
+            extend_len = self._image_atomic_extend_len(req, prefix_len, extend_len)
+            is_chunked = extend_len < len(req.full_untruncated_fill_ids) - prefix_len
+            max_new_tokens = (
+                0
+                if is_chunked
+                else min(req.sampling_params.max_new_tokens, CLIP_MAX_NEW_TOKENS)
+            )
             tile_tokens = extend_len
 
         if (
