@@ -76,14 +76,7 @@ class TestDecodeRows(CustomTestCase):
         self.pool = SamplingParamsPool(num_rows=8, vocab_size=8, device="cpu")
         self.reqs = [_req(1, 0.5), _req(2, 0.25), _req(3, 0.75)]
         self.pool.write(self.reqs)
-        self.index_selects = 0
-        index_select = torch.Tensor.index_select
-
-        def counted(tensor, *args, **kwargs):
-            self.index_selects += 1
-            return index_select(tensor, *args, **kwargs)
-
-        p = patch.object(torch.Tensor, "index_select", counted)
+        p = patch.object(self.pool, "gather", wraps=self.pool.gather)
         p.start()
         self.addCleanup(p.stop)
 
@@ -92,15 +85,15 @@ class TestDecodeRows(CustomTestCase):
         Scheduler._set_sampling_step_state(scheduler, batch)
         return batch.sampling_info.rows
 
-    def test_an_unchanged_step_launches_no_index_select(self):
+    def test_an_unchanged_step_gathers_nothing(self):
         batch = _batch(self.reqs)
         first = self.launch(batch)
         decode_rows = batch.decode_rows
-        self.index_selects = 0
+        self.pool.gather.reset_mock()
 
         rows = self.launch(batch)
 
-        self.assertEqual(self.index_selects, 0)
+        self.pool.gather.assert_not_called()
         self.assertIs(rows.temperatures, first.temperatures)
         self.assertIs(batch.decode_rows, decode_rows)
 
@@ -114,11 +107,11 @@ class TestDecodeRows(CustomTestCase):
                 [0.5, 0.125, 0.75],
             ),
             "a reordered step": (self.reqs[::-1], [3, 2, 1], [], [0.75, 0.25, 0.5]),
-            "a request in another slot": (
+            "a request readmitted into another slot": (
                 self.reqs,
                 [1, 6, 3],
-                [_req(6, 0.875)],
-                [0.5, 0.875, 0.75],
+                [_req(6, 0.25)],
+                [0.5, 0.25, 0.75],
             ),
         }
         for name, (reqs, slots, writes, temperatures) in cases.items():

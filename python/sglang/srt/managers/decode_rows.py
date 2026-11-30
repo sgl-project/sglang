@@ -11,7 +11,7 @@ if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
 
 
-@dataclasses.dataclass(frozen=True)
+@dataclasses.dataclass(frozen=True, eq=False)
 class DecodeRows:
     """What a decode step reads from its requests' slots. The next decode step
     of the same requests, in the same order and each in the same slot, reuses

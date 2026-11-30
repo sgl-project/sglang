@@ -2054,7 +2054,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
 
     # The last decode step's rows of this running batch, which the next decode
     # step of the same requests in the same slots reuses. Only ever replaced,
-    # never mutated: an in-flight overlap launch keeps reading the old one.
+    # never mutated: in-flight launches still read the rows they launched with.
     decode_rows: Optional[DecodeRows] = None
 
     # For DP attention
