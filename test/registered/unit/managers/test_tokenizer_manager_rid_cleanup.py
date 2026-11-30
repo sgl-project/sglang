@@ -2163,6 +2163,33 @@ class TestAbortBeforeDispatch(CustomTestCase):
                     prepared
                 )
 
+    def test_scheduler_exit_fails_request_held_by_pause(self):
+        """A request held by a pause must fail with 503 when the scheduler exits,
+        not wait for a continue that may never come."""
+        tm = self._make_tm(self)
+        tm.asyncio_tasks = set()
+        rid = "held_by_pause"
+        obj = GenerateReqInput(text="prompt", rid=rid, sampling_params={})
+
+        async def drive():
+            tm.is_pause = True
+            task = asyncio.create_task(tm.generate_request(obj).__anext__())
+            while rid not in tm.rid_to_state:
+                await asyncio.sleep(0)
+            # No await between creating the state and the gate.
+            self.assertTrue(tm.rid_to_state[rid].waiting_at_pause_gate)
+            tm.event_loop = asyncio.get_running_loop()
+            tm.report_scheduler_exit("SGLang scheduler actor died")
+            return await asyncio.wait_for(task, timeout=2)
+
+        with self.assertRaises(HTTPException) as ctx:
+            asyncio.run(drive())
+
+        self.assertEqual(ctx.exception.status_code, 503)
+        self.assertIn("scheduler actor died", ctx.exception.detail)
+        self.assertNotIn(rid, tm.rid_to_state)
+        tm._dispatch_to_scheduler.assert_not_called()
+
     @patch(
         "sglang.srt.managers.tokenizer_manager.wrap_shm_features",
         side_effect=lambda obj, **kwargs: obj,

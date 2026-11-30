@@ -1145,9 +1145,17 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             self.request_logger.log_received_request(obj, self.tokenizer, request)
 
             async with self.is_pause_cond:
-                await self.is_pause_cond.wait_for(lambda: not self.is_pause)
+                # A scheduler exit also opens the gate: nothing may ever continue.
+                await self.is_pause_cond.wait_for(
+                    lambda: not self.is_pause or self.scheduler_exit_error is not None
+                )
                 for state in request_states.values():
                     state.waiting_at_pause_gate = False
+            if self.scheduler_exit_error is not None:
+                raise fastapi.HTTPException(
+                    status_code=HTTPStatus.SERVICE_UNAVAILABLE,
+                    detail=self.scheduler_exit_error,
+                )
 
             await self._await_elastic_shrink_gate(obj)
             # Again: a shrink may have narrowed the width while this request waited.
@@ -4264,6 +4272,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             "message": self.scheduler_exit_error,
             "status_code": HTTPStatus.SERVICE_UNAVAILABLE,
         }
+        paused = False
         for rid, state in list(self.rid_to_state.items()):
             if state.dispatched:
                 # Its waiter already holds the state, so finishing it here is safe.
@@ -4273,9 +4282,21 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             else:
                 # Its handler may be suspended before dispatch (in tokenization,
                 # at the pause gate) and will look the state up again. Leave the
-                # state; _skip_dispatch_if_aborted keeps the request from the
-                # scheduler and _wait_one_response fails it with 503.
+                # state: a request at the gate fails with 503 once past it; one
+                # past it is kept from the scheduler by _skip_dispatch_if_aborted
+                # and failed with 503 by _wait_one_response.
                 state.abort_sent = True
+                paused = paused or state.waiting_at_pause_gate
+        if paused:
+            # notify_all needs the condition's lock, which only a task can await.
+            task = self.event_loop.create_task(self._wake_pause_gate())
+            self.asyncio_tasks.add(task)
+            task.add_done_callback(self.asyncio_tasks.discard)
+
+    async def _wake_pause_gate(self) -> None:
+        """Let requests held by a pause see scheduler_exit_error and fail."""
+        async with self.is_pause_cond:
+            self.is_pause_cond.notify_all()
 
     def _handle_abort_req(self, recv_obj: AbortReq):
         if is_health_check_generate_req(recv_obj):
