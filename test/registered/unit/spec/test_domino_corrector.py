@@ -255,6 +255,20 @@ class TestRolloutKernelDispatch(unittest.TestCase):
             self.assertEqual(decides.call_count, 2)
 
 
+class TestWideHead(unittest.TestCase):
+    def test_converted_once_per_weight_version(self):
+        model, *_ = _corrector_case()
+        weight = torch.randn(5, 10, dtype=torch.bfloat16)
+        first = model._wide_head(weight, 6, torch.float32)
+        torch.testing.assert_close(first, weight[:, :6].float())
+        self.assertIs(model._wide_head(weight, 6, torch.float32), first)
+        # an in-place update moves the version: converted again
+        weight.mul_(2)
+        second = model._wide_head(weight, 6, torch.float32)
+        self.assertIsNot(second, first)
+        torch.testing.assert_close(second, weight[:, :6].float())
+
+
 class TestCorrectorContext(unittest.TestCase):
     def test_window_across_extend_verify_slot_reuse_and_pd_transfer(self):
         ctx = CorrectorContext(
