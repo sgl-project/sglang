@@ -1438,12 +1438,14 @@ class AiterAttnBackend(AttentionBackend):
             verify_qlen=1 if self.num_draft_tokens is None else self.num_draft_tokens,
         )
 
-    def _check_mla_fp8_q_asm_verify_window(self, verify_qlen: int) -> None:
+    def _check_mla_fp8_q_asm_verify_window(
+        self, *, num_tokens: int, batch_size: int
+    ) -> None:
         # The opt-in was selected for one window; 2-4 tokens are wrong (ROCm/aiter#7007).
-        if self.use_mla_fp8_q_asm and verify_qlen != self.num_draft_tokens:
+        if self.use_mla_fp8_q_asm and num_tokens != batch_size * self.num_draft_tokens:
             raise ValueError(
                 f"fp8-Q asm MLA was selected for a {self.num_draft_tokens}-token "
-                f"verify window, got {verify_qlen}"
+                f"verify window, got {num_tokens} tokens for {batch_size} requests"
             )
 
     def _mla_ps_kernel_enabled(self) -> bool:
@@ -2448,7 +2450,6 @@ class AiterAttnBackend(AttentionBackend):
             and (use_fp8_q_asm or max_q_len > _MLA_ASM_PS_MAX_QLEN)
             and q.dtype != fp8_dtype
         ):
-            # Only an opted-in call takes the static saturating quant; others keep main's query handling.
             if use_fp8_q_asm:
                 # Every opt-in decode step reads an fp8 query; saturate instead of NaN.
                 q, kwargs["q_scale"] = self._quantize_q_fp8(q)
@@ -3088,6 +3089,12 @@ class AiterAttnBackend(AttentionBackend):
             if forward_batch.forward_mode.is_target_verify()
             else None
         )
+        if self.use_mla and forward_batch.forward_mode.is_target_verify():
+            # MLA graph verify plans with num_draft_tokens, so check the exact token count.
+            self._check_mla_fp8_q_asm_verify_window(
+                num_tokens=forward_batch.input_ids.shape[0],
+                batch_size=forward_batch.batch_size,
+            )
         self._apply_cuda_graph_metadata(
             bs=forward_batch.batch_size,
             req_pool_indices=forward_batch.req_pool_indices,
@@ -3418,7 +3425,9 @@ class AiterAttnBackend(AttentionBackend):
         elif forward_batch.forward_mode.is_target_verify():
             if self.use_mla:
                 draft_num = spec_info.draft_token_num
-                self._check_mla_fp8_q_asm_verify_window(draft_num)
+                self._check_mla_fp8_q_asm_verify_window(
+                    num_tokens=bs * draft_num, batch_size=bs
+                )
                 device = forward_batch.seq_lens.device
                 use_asm_cprr_verify = self._asm_cprr_supports_verify_shape(draft_num)
                 if self.dcp_world_size > 1 and not use_asm_cprr_verify:
@@ -4319,7 +4328,6 @@ class AiterAttnBackend(AttentionBackend):
                 device=self.device,
             )
             if self.use_mla:
-                self._check_mla_fp8_q_asm_verify_window(verify_tokens_per_req)
                 use_asm_cprr_verify = self._asm_cprr_supports_verify_shape(
                     self.num_draft_tokens
                 )

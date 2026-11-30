@@ -74,7 +74,7 @@ class TestFp8QAsmMlaNumerics(CustomTestCase):
         be.attn_dp_enabled = False
         be.page_size = 1
         be.q_scale = torch.tensor([q_scale_value], dtype=torch.float32, device=device)
-        be.forward_metadata = SimpleNamespace(num_kv_splits=32)
+        be.forward_metadata = SimpleNamespace(num_kv_splits=be.max_split_per_batch)
         # The route plans with the PERSIST=1 modes whatever the module modes are.
         modes = be._mla_decode_metadata_modes()
 

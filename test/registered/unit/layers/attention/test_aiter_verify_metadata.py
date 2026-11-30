@@ -250,26 +250,56 @@ class TestFp8QAsmVerifyMetadataModes(CustomTestCase):
                     self.assertEqual(planned, [modes])
 
     def test_graph_verify_rejects_a_window_other_than_the_selected_one(self):
-        """CUDA-graph verify plans with the selected window, so a batch with another window must raise,
-        not run on metadata planned for the wrong length."""
+        """CUDA-graph verify plans with the selected window, so a batch whose token count is not
+        that window per request must raise, including one the per-request floor division hides."""
         backend = _dcp_verify_backend(asm_cprr=False)
         backend.dcp_world_size = 1
         backend.use_mla_fp8_q_asm = True
+        for num_tokens in (_BATCH_SIZE * 4, _BATCH_SIZE * _DRAFT_TOKENS + 1):
+            with (
+                self.subTest(num_tokens=num_tokens),
+                patch.object(
+                    aiter_backend,
+                    "reset_verify_attn_plan_cache",
+                    lambda: None,
+                    create=True,
+                ),
+                self.assertRaisesRegex(
+                    ValueError,
+                    f"8-token verify window, got {num_tokens} tokens for 2 requests",
+                ),
+            ):
+                backend.init_forward_metadata_out_graph(
+                    SimpleNamespace(
+                        forward_mode=ForwardMode.TARGET_VERIFY,
+                        batch_size=_BATCH_SIZE,
+                        input_ids=torch.zeros(num_tokens, dtype=torch.int64),
+                        seq_lens_cpu=_DCP_SEQ_LENS,
+                    )
+                )
         with (
+            self.subTest(control="the selected window"),
+            patch.object(
+                aiter_backend, "reset_verify_attn_plan_cache", lambda: None, create=True
+            ),
             patch.object(
                 aiter_backend, "create_flashinfer_kv_indices_triton", _NoopKernel()
             ),
-            self.assertRaisesRegex(ValueError, "8-token verify window, got 4"),
         ):
-            backend._apply_cuda_graph_metadata(
-                bs=_BATCH_SIZE,
-                req_pool_indices=torch.arange(_BATCH_SIZE, dtype=torch.int32),
-                seq_lens=_DCP_SEQ_LENS.clone(),
-                seq_lens_sum=int(_DCP_SEQ_LENS.sum()),
-                forward_mode=ForwardMode.TARGET_VERIFY,
-                spec_info=None,
-                seq_lens_cpu=None,
-                verify_tokens_per_req=4,
+            backend.init_forward_metadata_out_graph(
+                SimpleNamespace(
+                    forward_mode=ForwardMode.TARGET_VERIFY,
+                    batch_size=_BATCH_SIZE,
+                    input_ids=torch.zeros(
+                        _BATCH_SIZE * _DRAFT_TOKENS, dtype=torch.int64
+                    ),
+                    req_pool_indices=torch.arange(_BATCH_SIZE, dtype=torch.int32),
+                    seq_lens=_DCP_SEQ_LENS.clone(),
+                    seq_lens_sum=int(_DCP_SEQ_LENS.sum()),
+                    seq_lens_cpu=_DCP_SEQ_LENS,
+                    spec_info=None,
+                    out_cache_loc=None,
+                )
             )
 
     def test_eager_verify_rejects_a_window_other_than_the_selected_one(self):
@@ -292,7 +322,9 @@ class TestFp8QAsmVerifyMetadataModes(CustomTestCase):
                 lambda: None,
                 create=True,
             ),
-            self.assertRaisesRegex(ValueError, "8-token verify window, got 4"),
+            self.assertRaisesRegex(
+                ValueError, "8-token verify window, got 8 tokens for 2 requests"
+            ),
         ):
             backend.init_forward_metadata(forward_batch)
 
@@ -651,6 +683,9 @@ class TestFp8QAsmLaunchMatchesPlan(CustomTestCase):
             run_graph=draft_extend_run_graph,
         )
         q = torch.zeros(qlen, 12, 576, dtype=torch.bfloat16)
+        layer = _layer()
+        # A distinct non-unit KV scale, which draft extend passes on as its query scale.
+        layer.k_scale = layer.v_scale = torch.tensor(0.5)
         # The opt-in runs under PERSIST=0 (module modes off);
         # the default route needs PERSIST=1, whose modes the auto KV split block sets.
         module_fast_mode, module_intra_batch_mode = (
@@ -693,20 +728,18 @@ class TestFp8QAsmLaunchMatchesPlan(CustomTestCase):
                     q,
                     torch.zeros(qlen, 1, 576, dtype=torch.bfloat16),
                     torch.zeros(qlen, 1, 512, dtype=torch.bfloat16),
-                    _layer(),
+                    layer,
                     forward_batch,
                     save_kv_cache=False,
                 )
             else:
-                be._forward_mla_decode(q, _layer(), mock.Mock(), k_descale=1.0)
+                be._forward_mla_decode(q, layer, mock.Mock(), k_descale=layer.k_scale)
         # What aiter's kernel receives, past SGLang's head-pad wrapper.
-        return kernel.call_args, be, bool(kv[0].float().any())
+        return kernel.call_args, be, kv[0].clone()
 
     def test_opt_in_launches_with_the_planned_schedule(self):
-        """Under PERSIST=0 the module modes are off, but the opt-in plans with the PERSIST=1 schedule.
-        Its launch must take the same modes and the statically quantized fp8 query.
-        Control: with the opt-in off, PERSIST=1 launches keep the module intra_batch_mode,
-        omit fast_mode, and keep the caller's split count."""
+        """Under PERSIST=0 the opt-in must launch with its planned PERSIST=1 schedule and an fp8 query;
+        with the opt-in off, PERSIST=1 launches keep the module schedule."""
         for verify in (False, True):
             for auto_kv_splits, planned in (
                 (False, (False, True)),
@@ -719,6 +752,10 @@ class TestFp8QAsmLaunchMatchesPlan(CustomTestCase):
                     kwargs = call.kwargs
                     self.assertEqual(
                         (kwargs["fast_mode"], kwargs["intra_batch_mode"]), planned
+                    )
+                    # mla_decode_fwd reads -1 as a real split count; None lets aiter pick.
+                    self.assertEqual(
+                        kwargs["num_kv_splits"], None if auto_kv_splits else 32
                     )
                     self.assertEqual(call.args[0].dtype, fp8_dtype)
                     self.assertIs(kwargs["q_scale"], be.q_scale)
@@ -739,18 +776,18 @@ class TestFp8QAsmLaunchMatchesPlan(CustomTestCase):
                     self.assertEqual(kwargs["num_kv_splits"], num_kv_splits)
 
     def test_draft_extend_keeps_its_query_and_kv_row_0(self):
-        """Draft extend on an opt-in instance under PERSIST=0 must reach aiter as on main:
-        its bf16 query and incoming scale, and KV row 0 untouched, from both draft-extend call sites."""
+        """Both draft-extend call sites on an opt-in instance under PERSIST=0 reach aiter as on main:
+        bf16 query, incoming scale, KV row 0 untouched."""
         for run_graph in (True, False):
             with self.subTest(run_graph=run_graph):
-                call, be, row0_kept = self._launch(
+                call, _, kv_row0 = self._launch(
                     verify=False,
                     auto_kv_splits=False,
                     draft_extend_run_graph=run_graph,
                 )
                 self.assertEqual(call.args[0].dtype, torch.bfloat16)
-                self.assertIsNot(call.kwargs["q_scale"], be.q_scale)
-                self.assertTrue(row0_kept)
+                self.assertEqual(call.kwargs["q_scale"].item(), 0.5)
+                self.assertTrue(torch.equal(kv_row0.float(), torch.ones(1, 576)))
 
     def test_opt_in_skips_fast_mode_on_an_older_aiter(self):
         """An aiter whose mla_decode_fwd has no fast_mode must not get one."""
@@ -759,13 +796,6 @@ class TestFp8QAsmLaunchMatchesPlan(CustomTestCase):
         )
         self.assertNotIn("fast_mode", call.kwargs)
         self.assertTrue(call.kwargs["intra_batch_mode"])
-
-    def test_opt_in_auto_kv_splits_reach_the_kernel_as_none(self):
-        """mla_decode_fwd reads -1 as a real split count; None lets aiter pick."""
-        for verify in (False, True):
-            with self.subTest(verify=verify):
-                call, _, _ = self._launch(verify=verify, auto_kv_splits=True)
-                self.assertIsNone(call.kwargs["num_kv_splits"])
 
 
 class TestFp8QAsmQueryCast(CustomTestCase):
@@ -834,12 +864,8 @@ class TestFp8QAsmQueryCast(CustomTestCase):
         )
 
     def test_only_opt_in_calls_quantize_with_the_static_q_scale(self):
-        """Decode and verify on the opt-in take the saturating quant kernel and the resident q scale,
-        and zero KV row 0 for the persistent kernel.
-        A call without the opt-in (draft extend, even with persist metadata under PERSIST=1)
-        keeps its bf16 query and, under PERSIST=0, leaves KV row 0 alone.
-        Off the opt-in, a >4-token window keeps the plain cast at a fresh unit scale.
-        An fp8 query keeps its own scale."""
+        """Only an opted-in call quantizes a bf16 query with the resident scale and zeroes KV row 0;
+        other calls keep main's cast, scale and row 0."""
         for qlen in (1, 8):
             with self.subTest(qlen=qlen):
                 q, q_in, scale, _, be, quant, row0_zeroed = self._run_decode(
