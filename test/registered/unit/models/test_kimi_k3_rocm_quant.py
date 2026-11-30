@@ -379,16 +379,6 @@ class TestMergeKdaInprojFp8(CustomTestCase):
         }
         self.assertIsNone(k3_merge_kda_inproj_fp8(qkvg_sizes=_QKVG_SIZES, **mods))
 
-    def test_tail_for_a_non_fp8_projection_raises(self):
-        """A reserved tail the merge cannot fill must fail the load, not serve
-        uninitialized rows."""
-        mods = _kda_inproj_linears()
-        mods["b_proj"] = SimpleNamespace(
-            weight=torch.zeros(3, 16, dtype=torch.bfloat16), quant_method=None
-        )
-        with self.assertRaises(RuntimeError):
-            k3_merge_kda_inproj_fp8(**mods)
-
     @staticmethod
     def _process(linear) -> None:
         """What QuarkW8A8Fp8.process_weights_after_loading leaves: an [in, out] view."""
@@ -534,6 +524,14 @@ class TestKdaAttentionInprojFp8(CustomTestCase):
         bf16 = self._kda_attention()
         KimiK3DeltaAttention._merge_bfa_weights(bf16)
         self.assertEqual(bf16._bfa_f_b_w.dtype, torch.bfloat16)
+
+    def test_reserved_tail_missing_after_load_raises(self):
+        """A layer built with the tail runs the merged forward, which has no split
+        without those rows; the load must fail with the same-setting hint instead."""
+        attn = self._kda_attention(_kda_inproj_linears(tail=0))
+
+        with self.assertRaisesRegex(RuntimeError, "same"):
+            KimiK3DeltaAttention._merge_bfa_weights(attn)
 
     def test_rerun_keeps_the_merge(self):
         """A second post_load_weights must keep the FP8 merge, not fall back to the
