@@ -28,7 +28,11 @@ from sglang.kernels.ops.attention.beam_shared_context_variable_width_stream_k im
     build_stream_k_plan,
     work_units,
 )
-from sglang.srt.beam_search import shared_context_attention, trie_output_head
+from sglang.srt.beam_search import (
+    beam_decode_cuda_graph_runner,
+    shared_context_attention,
+    trie_output_head,
+)
 from sglang.srt.beam_search.batch_tail import BeamTailEntry
 from sglang.srt.beam_search.beam_decode_cuda_graph_runner import (
     BeamGraphInputs,
@@ -205,12 +209,12 @@ _TRIE_CONFIG = TrieOutputHeadConfig(
 )
 
 
-def _model_runner(compact_head=True):
+def _model_runner(compact_head=True, lora=False):
     """The model runner fields the forward-input builders and the beam graph
     inputs read."""
     return SimpleNamespace(
         beam_trie_compact_enabled=compact_head,
-        lora_manager=None,
+        lora_manager=object() if lora else None,
         model_config=SimpleNamespace(context_len=8),
         req_to_token_pool=SimpleNamespace(
             req_to_token=torch.zeros(4, 8, dtype=torch.int32)
@@ -328,6 +332,27 @@ def _rows_in_tiles(layout):
 
 
 class TestVariableWidthBeamGraphInputs(CustomTestCase):
+    def test_a_fixed_width_or_lora_server_gets_no_variable_width_graphs(self):
+        """A server with a fixed width keeps the fixed-width graphs, whose beams are
+        eager decode's, and a LoRA server gets no beam graphs at all."""
+        # (fixed width, LoRA) -> the shared-context input's class; None: no graphs.
+        cases = (((2, False), FixedWidthSharedContextInput), ((None, True), None))
+        for (fixed_width, lora), input_class in cases:
+            with (
+                self.subTest(fixed_width=fixed_width, lora=lora),
+                _shared_context_server(fixed_width=fixed_width),
+                patch.object(
+                    beam_decode_cuda_graph_runner,
+                    "get_beam_trie_config",
+                    return_value=_TRIE_CONFIG,
+                ),
+            ):
+                inputs = BeamGraphInputs.create(_model_runner(lora=lora))
+            if input_class is None:
+                self.assertIsNone(inputs)
+            else:
+                self.assertIsInstance(inputs.shared_context_input, input_class)
+
     def test_only_graphs_without_a_fixed_width_run_the_variable_width_layout(self):
         """A server keeps the per-width buckets, and with them its kernel, unless
         its beam decode graphs take any width: with the graphs off, or with a
