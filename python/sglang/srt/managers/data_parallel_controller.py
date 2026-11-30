@@ -55,7 +55,10 @@ from sglang.srt.managers.io_struct import (
     wrap_as_pickle,
 )
 from sglang.srt.managers.load_snapshot import create_load_snapshot_reader
-from sglang.srt.managers.prefill_session_placement import PrefillSessionPlacement
+from sglang.srt.managers.prefill_session_placement import (
+    PrefillQueueLoad,
+    PrefillSessionPlacement,
+)
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.scheduler import run_scheduler_process
 from sglang.srt.managers.utils import is_health_check_generate_req
@@ -129,23 +132,47 @@ class LoadBalanceMethod(Enum):
 
 
 class DPBudget:
-    def __init__(self, num_dp_ranks: int):
+    def __init__(self, num_dp_ranks: int, track_dispatches: bool = False):
         self.num_dp_ranks = num_dp_ranks
         self.total_requests = [0] * num_dp_ranks
         self.total_tokens = [0] * num_dp_ranks
         self.capacity = [0] * num_dp_ranks
         self.last_timestamp = [0.0] * num_dp_ranks
+        self.prefill_queue: PrefillQueueLoad | None = None
+        self.track_dispatches = track_dispatches
+        self.sent_sequences = [0] * num_dp_ranks
+        self.sent_tokens = [0] * num_dp_ranks
+
+    def note_dispatched(self, rank: int, input_tokens: int):
+        """Track receipt separately from the existing optimistic load update."""
+        self.sent_sequences[rank] += 1
+        self.sent_tokens[rank] += input_tokens
+        return self.sent_sequences[rank], self.sent_tokens[rank]
 
     def update_budget(self, loads):
         """Update budget from shm snapshots, skipping stale reads."""
         for load in loads:
-            if load.timestamp == self.last_timestamp[load.dp_rank]:
+            if load.timestamp <= self.last_timestamp[load.dp_rank]:
                 continue
             self.last_timestamp[load.dp_rank] = load.timestamp
             self.total_requests[load.dp_rank] = (
                 load.num_running_reqs + load.num_waiting_reqs
             )
             self.total_tokens[load.dp_rank] = load.num_total_tokens
+            pending = pending_tokens = 0
+            if self.track_dispatches and load.dp_dispatch_ack_seq is not None:
+                # A fresh snapshot can still predate requests in the input IPC
+                # queue. Keep their prompt estimates until the worker confirms
+                # that processing them is reflected in its load report.
+                rank = load.dp_rank
+                pending = max(0, self.sent_sequences[rank] - load.dp_dispatch_ack_seq)
+                pending_tokens = max(
+                    0, self.sent_tokens[rank] - load.dp_dispatch_ack_cum_tokens
+                )
+                self.total_requests[rank] += pending
+                self.total_tokens[rank] += pending_tokens
+            if self.prefill_queue is not None:
+                self.prefill_queue.update(load, pending, pending_tokens)
             self.capacity[load.dp_rank] = load.max_total_num_tokens
 
     def dispatch(self, method: LoadBalanceMethod, estimated_tokens: int = 0):
@@ -239,11 +266,18 @@ class DataParallelController:
             self.max_dp_size - self.launch_dp_size
         )
 
-        self.dp_budget = DPBudget(get_parallel().num_dp_ranks)
+        self.dp_budget = DPBudget(
+            self.max_dp_size,
+            track_dispatches=self.load_balance_method
+            == LoadBalanceMethod.PREFILL_SESSION_TOKENS,
+        )
         if self.load_balance_method == LoadBalanceMethod.PREFILL_SESSION_TOKENS:
+            self.dp_budget.prefill_queue = PrefillQueueLoad(self.max_dp_size)
             self.prefill_sessions = PrefillSessionPlacement(
-                self.launch_dp_size,
+                self.max_dp_size,
                 slots_per_rank=envs.SGLANG_PREFILL_SESSION_SLOTS_PER_RANK.get(),
+                skew_ratio=envs.SGLANG_PREFILL_DP_SKEW_RATIO.get(),
+                skew_min_gap=envs.SGLANG_PREFILL_DP_SKEW_MIN_GAP.get(),
             )
         self.load_snapshot_reader = create_load_snapshot_reader(
             port_args,
@@ -967,7 +1001,7 @@ class DataParallelController:
             ):
                 raise DPRoutingUnavailable(f"DP rank {rank} is not active.")
             logger.debug(f"Direct routing to DP rank {rank}")
-            sock_send(self.workers[rank], req)
+            self._send_selected_worker(rank, req)
             return True
         return False
 
@@ -1059,11 +1093,22 @@ class DataParallelController:
             self.dp_budget.total_requests,
             self.dp_budget.capacity,
             forced_rank=req.routed_dp_rank,
+            queue=self.dp_budget.prefill_queue,
         )
         self.dp_budget.total_tokens[rank] += input_tokens
         self.dp_budget.total_requests[rank] += 1
+        if self.dp_budget.prefill_queue is not None:
+            self.dp_budget.prefill_queue.dispatched(rank, input_tokens)
         if not already_sent:
-            sock_send(self.workers[rank], req)
+            self._send_selected_worker(rank, req)
+
+    def _send_selected_worker(self, rank: int, req: Req):
+        if self.dp_budget.track_dispatches and not is_health_check_generate_req(req):
+            inputs = req.input_ids if req.input_ids is not None else req.input_embeds
+            req.dp_dispatch_seq, req.dp_dispatch_cum_tokens = (
+                self.dp_budget.note_dispatched(rank, len(inputs))
+            )
+        sock_send(self.workers[rank], req)
 
     def event_loop(self):
         while True:
