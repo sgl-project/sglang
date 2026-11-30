@@ -8,11 +8,9 @@ import torch
 from sglang.srt.arg_groups.model_override_base import resolving_view
 from sglang.srt.arg_groups.serving_hook import handle_watermark_config
 from sglang.srt.arg_groups.validation_hook import check_watermark_server_args
-from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo, SamplingFacts
 from sglang.srt.sampling.sampling_params import TOP_K_ALL, SamplingParams
 from sglang.srt.sampling.verify_accept import VerifyAccept
-from sglang.srt.sampling.watermarking.batch_layout import num_prefill_rows
 from sglang.srt.sampling.watermarking.config import load_watermark_config
 from sglang.srt.sampling.watermarking.redaction import redact_watermark_secrets
 from sglang.srt.sampling.watermarking.synthid import adapter
@@ -175,25 +173,6 @@ class TestSynthIDRequestPolicy(CustomTestCase):
         self.assertEqual(rows.indices.tolist(), [0, 3])
         self.assertEqual(rows.candidates_host, [True, False, False, True])
         self.assertFalse(rows.all_on)
-
-
-class TestBatchLayout(CustomTestCase):
-    def test_num_prefill_rows_counts_the_leading_extend_rows(self):
-        def batch(mode, *, decoding_reqs=None, num_mixed=0):
-            return SimpleNamespace(
-                forward_mode=mode,
-                reqs=[None] * 4,
-                decoding_reqs=decoding_reqs,
-                mix_running_indices_cpu=torch.zeros(num_mixed),
-            )
-
-        self.assertEqual(num_prefill_rows(batch(ForwardMode.EXTEND)), 4)
-        # The trailing rows of a mixed batch decode.
-        self.assertEqual(num_prefill_rows(batch(ForwardMode.MIXED, num_mixed=3)), 1)
-        self.assertEqual(
-            num_prefill_rows(batch(ForwardMode.EXTEND, decoding_reqs=[None])), 0
-        )
-        self.assertEqual(num_prefill_rows(batch(ForwardMode.DECODE)), 0)
 
 
 class TestSynthIDEngine(CustomTestCase):

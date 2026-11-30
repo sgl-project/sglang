@@ -2269,6 +2269,17 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     def is_empty(self):
         return len(self.reqs) == 0
 
+    def num_prefill_rows(self) -> int:
+        """The leading rows of the batch that prefill; the rest decode. 0 unless the
+        batch extends."""
+        if not self.forward_mode.is_extend_without_speculative():
+            return 0
+        if self.forward_mode.is_mixed():
+            return len(self.reqs) - len(self.mix_running_indices_cpu)
+        if self.decoding_reqs is not None:
+            return 0
+        return len(self.reqs)
+
     def add_inflight_step(self) -> None:
         self.launched_reqs = tuple(self.reqs)
         for req in self.launched_reqs:
