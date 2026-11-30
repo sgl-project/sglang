@@ -4,6 +4,7 @@ import asyncio
 import concurrent.futures
 import dataclasses
 import logging
+import secrets
 import threading
 import time
 from collections import defaultdict
@@ -366,6 +367,7 @@ class AbortAck(msgspec.Struct, frozen=True):
 class DeferredAbortAckState(msgspec.Struct):
     generation: int
     prefill_ranks: Set[int]
+    expected_ranks: Optional[frozenset[int]] = None
 
 
 class SendRecord:
@@ -601,7 +603,9 @@ class CommonKVManager(BaseKVManager):
             # ACKed. The generation rejects an old request's late ACK after room
             # reuse.
             self._deferred_abort_ack_tracker: Dict[int, DeferredAbortAckState] = {}
-            self._deferred_abort_generation = 0
+            # Separate generations even when a listener restarts and reuses
+            # a previously advertised room and address.
+            self._deferred_abort_generation = secrets.randbits(61)
             # Heartbeat interval should be at least 2 seconds
             self.heartbeat_interval = max(
                 envs.SGLANG_DISAGGREGATION_HEARTBEAT_INTERVAL.get(), 2.0
@@ -1243,13 +1247,16 @@ class CommonKVManager(BaseKVManager):
             prefill_rank,
         )
 
-    def register_deferred_abort_room(self, bootstrap_room: int) -> int:
+    def register_deferred_abort_room(
+        self, bootstrap_room: int, expected_ranks: Optional[frozenset[int]] = None
+    ) -> int:
         """Arm a new generation for a held room and return its wire id."""
         self._deferred_abort_generation += 1
         generation = self._deferred_abort_generation
         self._deferred_abort_ack_tracker[bootstrap_room] = DeferredAbortAckState(
             generation=generation,
             prefill_ranks=set(),
+            expected_ranks=expected_ranks,
         )
         return generation
 
@@ -1258,7 +1265,11 @@ class CommonKVManager(BaseKVManager):
     ) -> None:
         """Record an ACK only for the generation currently holding the room."""
         state = self._deferred_abort_ack_tracker.get(bootstrap_room)
-        if state is not None and state.generation == generation:
+        if (
+            state is not None
+            and state.generation == generation
+            and (state.expected_ranks is None or prefill_rank in state.expected_ranks)
+        ):
             state.prefill_ranks.add(prefill_rank)
 
     def handle_abort_ack_message(self, msg: List[bytes]) -> bool:
@@ -1290,6 +1301,11 @@ class CommonKVManager(BaseKVManager):
         state = self._deferred_abort_ack_tracker.get(bootstrap_room)
         if generation is not None and (state is None or state.generation != generation):
             return False
+        if state is not None and state.expected_ranks is not None:
+            return (
+                len(state.expected_ranks) == required_acks
+                and state.expected_ranks <= state.prefill_ranks
+            )
         acks = state.prefill_ranks if state is not None else ()
         return len(acks) >= required_acks
 
@@ -3006,6 +3022,15 @@ class CommonKVReceiver(BaseKVReceiver):
                             else:
                                 # For non-MLA: all target_tp_ranks are selected real ranks
                                 bootstrap_info["is_dummy"] = False
+                            bootstrap_info["prefill_ack_rank"] = (
+                                target_tp_rank
+                                * (
+                                    self.prefill_info.pp_size
+                                    * self.prefill_info.attn_cp_size
+                                )
+                                + target_pp_rank * self.prefill_info.attn_cp_size
+                                + target_cp_rank
+                            )
                             logger.debug(
                                 f"Fetched bootstrap info: {bootstrap_info} for DP {self.prefill_dp_rank} CP {target_cp_rank} TP {target_tp_rank} PP {target_pp_rank}"
                             )
@@ -3356,8 +3381,13 @@ class CommonKVReceiver(BaseKVReceiver):
         if self.kv_mgr.enable_deferred_decode_kv_release and (
             force_arm or self.init_time is not None
         ):
+            expected_ranks = frozenset(
+                info["prefill_ack_rank"]
+                for info in self.bootstrap_infos
+                if "prefill_ack_rank" in info
+            )
             self._abort_generation = self.kv_mgr.register_deferred_abort_room(
-                self.bootstrap_room
+                self.bootstrap_room, expected_ranks
             )
         for bootstrap_info in self.bootstrap_infos:
             # Best-effort notification to prefill side that this request was aborted.

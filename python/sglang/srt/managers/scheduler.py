@@ -6877,23 +6877,24 @@ class Scheduler(
         if not envs.SGLANG_ENABLE_CANCEL_RETIREMENT_RECEIPTS.get():
             return "feature_disabled"
         parallel = get_parallel()
+        decode = self.disaggregation_mode == DisaggregationMode.DECODE
+        distributed_decode = (
+            decode
+            and parallel.dcp_size in (2, 4)
+            and parallel.tp_size == parallel.attn_tp_size == parallel.dcp_size
+            and envs.SGLANG_RUST_SERVER.get()
+        )
         if any(
             getattr(parallel, name) != 1
-            for name in (
-                "nnodes",
-                "tp_size",
-                "dp_size",
-                "pp_size",
-                "attn_cp_size",
-                "dcp_size",
-                "attn_dp_size",
-            )
+            for name in ("nnodes", "dp_size", "pp_size", "attn_cp_size", "attn_dp_size")
+        ) or (
+            not distributed_decode and (parallel.tp_size != 1 or parallel.dcp_size != 1)
         ):
             return "distributed_scheduler"
-        if self.disaggregation_mode == DisaggregationMode.DECODE:
+        if decode:
             queue = self.disagg_decode_transfer_queue
             if (
-                self.rust_server is None
+                (self.rust_server is None and not distributed_decode)
                 or self.transfer_backend != TransferBackend.MOONCAKE
                 or queue is None
                 or not queue.enable_deferred_kv_release
@@ -6946,6 +6947,14 @@ class Scheduler(
     def _reply_cancellation_retirement(
         self, recv_req: CancellationRetirementReq, status: str, reason: str = ""
     ) -> bool:
+        if (
+            self.disaggregation_mode == DisaggregationMode.DECODE
+            and get_parallel().dcp_size > 1
+            and self.rust_server is None
+        ):
+            # The control request is broadcast. Only the listener-owning rank
+            # can answer it, after the transfer queue's all-rank release proof.
+            return True
         try:
             self.send_control_output(
                 CancellationRetirementOutput(

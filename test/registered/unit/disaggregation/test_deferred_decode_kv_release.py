@@ -276,11 +276,24 @@ class TestCommonAbortAckDispatch(CustomTestCase):
         self.assertTrue(claimed)
         self.assertTrue(mgr.is_abort_release_safe(103, required_acks=1))
 
+    def test_only_bootstrapped_peers_count_for_the_armed_generation(self):
+        mgr = _make_manager()
+        room = 103
+        old = mgr.register_deferred_abort_room(room, frozenset({0, 7}))
+        current = mgr.register_deferred_abort_room(room, frozenset({0, 7}))
+        for rank, generation in ((0, current), (0, current), (3, current), (7, old)):
+            mgr.note_abort_ack(room, rank, generation)
+        self.assertFalse(mgr.is_abort_release_safe(room, 2, generation=current))
+        mgr.note_abort_ack(room, 7, current)
+        self.assertTrue(mgr.is_abort_release_safe(room, 2, generation=current))
+
     def _make_notifying_receiver(self, mgr, room, init_time):
         receiver = _TestReceiver.__new__(_TestReceiver)
         receiver.kv_mgr = mgr
         receiver.bootstrap_room = room
-        receiver.bootstrap_infos = [{"rank_ip": "10.0.0.2", "rank_port": 6000}]
+        receiver.bootstrap_infos = [
+            {"rank_ip": "10.0.0.2", "rank_port": 6000, "prefill_ack_rank": 0}
+        ]
         receiver.init_time = init_time
         receiver.abort_notified = False
         receiver.conclude_state = None
@@ -450,7 +463,9 @@ class TestAbortArmsTrackerBeforeSend(CustomTestCase):
         recv.init_time = init_time
         recv.abort_notified = False
         recv._abort_generation = None
-        recv.bootstrap_infos = [{"rank_ip": "10.0.0.9", "rank_port": 7000}]
+        recv.bootstrap_infos = [
+            {"rank_ip": "10.0.0.9", "rank_port": 7000, "prefill_ack_rank": 0}
+        ]
         armed_at_send = []
         sock = SimpleNamespace(
             send_multipart=lambda parts: armed_at_send.append(
@@ -635,6 +650,46 @@ class TestResolveDeferredReleases(CustomTestCase):
             q.resolve_deferred_releases()
             self.assertEqual(release.call_count, 2)
             self.assertEqual(list(q._deferred_releases.items()), [])
+
+    def test_dcp_requires_drain_and_local_release_on_every_rank(self):
+        for dcp_size in (2, 4):
+            for remote_released in (False, True):
+                with self.subTest(dcp_size=dcp_size, remote_released=remote_released):
+                    mgr = _make_manager()
+                    q = _make_queue()
+                    q.gloo_group = object()
+                    room = 210
+                    dreq = _make_decode_req(room, 1, mgr)
+                    generation = mgr.register_deferred_abort_room(room, frozenset({0}))
+                    dreq.kv_receiver.abort_generation = generation
+                    move([dreq], q.queue)
+                    q._defer_release(dreq)
+
+                    def reduce(tensor, **_):
+                        if tensor.tolist() == [1] and not remote_released:
+                            tensor.zero_()
+
+                    with (
+                        patch.object(dist, "get_world_size", return_value=dcp_size),
+                        patch.object(dist, "all_reduce", side_effect=reduce),
+                        patch.object(
+                            decode_mod,
+                            "get_parallel",
+                            return_value=SimpleNamespace(dcp_size=dcp_size),
+                        ),
+                        decode_mod.envs.SGLANG_ENABLE_CANCEL_RETIREMENT_RECEIPTS.override(
+                            True
+                        ),
+                    ):
+                        mgr.note_abort_ack(room, 0, generation - 1)
+                        q.resolve_deferred_releases()
+                        q.scheduler.request_retirer.release.assert_not_called()
+                        mgr.note_abort_ack(room, 0, generation)
+                        q.resolve_deferred_releases()
+                    q.scheduler.request_retirer.release.assert_called_once()
+                    self.assertEqual(
+                        dreq.req.decode_retirement_drained, remote_released
+                    )
 
     def test_holds_until_drained_then_releases(self):
         mgr = _make_manager()

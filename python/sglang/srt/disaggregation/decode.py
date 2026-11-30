@@ -4078,6 +4078,7 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                 )
         # Each release takes its entry out; a failed one is abandoned, not retried,
         # so the ranks' lists stay the same.
+        local_confirmed = []
         for decode_req, start_time, idx, room, drained, required_acks in to_release:
             if not drained:
                 logger.warning(
@@ -4104,13 +4105,29 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                 # Isolate a failed release so the rest still run.
                 self.scheduler.request_retirer.abandon(decode_req.req, error)
                 outcome = "error"
-            decode_req.req.decode_retirement_drained = (
-                outcome == "drained" and drain_confirmed
-            )
+            local_confirmed.append(int(outcome == "drained" and drain_confirmed))
             self._observe_deferred_kv_release(
                 duration_seconds=max(0.0, now - start_time),
                 outcome=outcome,
             )
+
+        # Only publish a positive receipt once every Decode rank has both
+        # verified its own generation's ACKs and completed its local release.
+        # The release list was agreed above, so the rank ordering is identical.
+        if (
+            local_confirmed
+            and envs.SGLANG_ENABLE_CANCEL_RETIREMENT_RECEIPTS.get()
+            and get_parallel().dcp_size > 1
+        ):
+            local_confirmed = all_reduce_flags(
+                flags=local_confirmed,
+                group=self.gloo_group,
+                op=torch.distributed.ReduceOp.MIN,
+            )
+        for (decode_req, *_), confirmed in zip(
+            to_release, local_confirmed, strict=True
+        ):
+            decode_req.req.decode_retirement_drained = bool(confirmed)
 
 
 class SchedulerDisaggregationDecodeMixin:
