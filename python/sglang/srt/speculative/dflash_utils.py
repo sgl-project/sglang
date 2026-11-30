@@ -22,7 +22,7 @@ from sglang.srt.layers.sampling_renorm import (
     top_k_renorm_prob,
     top_p_renorm_prob,
 )
-from sglang.srt.managers.schedule_batch import Req
+from sglang.srt.managers.req import Req
 from sglang.srt.model_executor.runner_utils.pool import borrow_graph_pool
 from sglang.srt.runtime_context import get_spec
 from sglang.srt.sampling.penalties import uses_penalty
@@ -41,6 +41,8 @@ _DFLASH_ATTENTION_MODES = frozenset({"gqa", "mha", "mla"})
 logger = logging.getLogger(__name__)
 
 _DFLASH_CHAIN_VERIFY_BUFFERS: dict[tuple[Optional[int], int], dict[str, Any]] = {}
+# Buffers a growth replaced: a CUDA graph captured on them keeps writing there.
+_DFLASH_CHAIN_VERIFY_RETIRED: list[dict[str, Any]] = []
 _DFLASH_VERIFY_SKIP_CUSTOM_MASK_BACKENDS = frozenset(
     {
         "FlashInferAttnBackend",
@@ -234,6 +236,8 @@ def _get_or_create_chain_verify_buffers(
     cached = _DFLASH_CHAIN_VERIFY_BUFFERS.get(key)
     cap_bs = 0 if cached is None else int(cached["cap_bs"])
     if cap_bs < bs:
+        if cached is not None:
+            _DFLASH_CHAIN_VERIFY_RETIRED.append(cached)
         new_cap = max(int(bs), cap_bs * 2 if cap_bs > 0 else int(bs))
         retrieve_index = torch.arange(
             new_cap * draft_token_num, dtype=torch.int64, device=device

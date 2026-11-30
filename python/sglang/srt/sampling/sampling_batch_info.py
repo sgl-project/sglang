@@ -22,7 +22,7 @@ from sglang.srt.sampling.watermarking.runtime import build_watermark_prefill
 from sglang.srt.utils.device import async_h2d
 
 if TYPE_CHECKING:
-    from sglang.srt.managers.schedule_batch import Req
+    from sglang.srt.managers.req import Req
     from sglang.srt.sampling.sampling_params_pool import SamplingRows
 
 

@@ -35,7 +35,7 @@ from sglang.srt.utils.device import async_h2d_tensor
 from sglang.srt.utils.log_utils import print_warning_once
 
 if TYPE_CHECKING:
-    from sglang.srt.managers.schedule_batch import Req
+    from sglang.srt.managers.req import Req
     from sglang.srt.sampling.watermarking.interface import WatermarkRows
 
 
