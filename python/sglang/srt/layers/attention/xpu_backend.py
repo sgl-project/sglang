@@ -401,7 +401,7 @@ class XPUAttentionBackend(AttentionBackend):
             return
 
         workspace_kwargs = dict(
-            max_seq_len=self.max_context_len,
+            max_seq_len=self.max_kv_len,
             num_batches=batch_size,
             num_heads=self.num_local_heads,
             page_size=self.page_size,
