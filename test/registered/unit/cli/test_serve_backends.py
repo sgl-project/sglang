@@ -677,7 +677,7 @@ class TestCliGuide(CustomTestCase):
 
     def test_no_command_for_this_machine_falls_back(self):
         for name, device, gpus, message in (
-            ("unknown GPU", "NVIDIA A100-SXM4-80GB", 4, "4x NVIDIA A100"),
+            ("unknown GPU", "Tesla V100-SXM2-32GB", 4, "4x Tesla V100"),
             ("no GPU", None, 0, "this machine (no GPU)"),
         ):
             with self.subTest(name):
@@ -865,11 +865,14 @@ class TestCliGuide(CustomTestCase):
             ("NVIDIA GeForce RTX 5090", ("rtx5090",)),
             ("NVIDIA H20-3e", ("h20-3e",)),
             ("NVIDIA H200", ("h200",)),
+            ("NVIDIA H100_SXM", ("h100",)),
             ("NVIDIA H20", ()),
             ("NVIDIA L20", ("l20",)),
             ("NVIDIA GH200 480GB", ()),
             ("AMD Instinct MI355X", ("mi355x",)),
-            ("NVIDIA A100-SXM4-80GB", ()),
+            ("NVIDIA A100-SXM4-80GB", ("a100",)),
+            ("NVIDIA A100 80GB PCIe", ("a100",)),
+            ("NVIDIA RTX A1000 6GB Laptop GPU", ()),
             (None, ()),
         ):
             with self.subTest(device):

@@ -3,6 +3,7 @@
 
 import json
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -32,8 +33,8 @@ EDIT_PROMPT = (
 )
 EDITOR_HEADER = "# Edit, save and quit; lines starting with # are ignored.\n"
 
-# Cookbook hardware ids by device name, most specific first; some pages
-# spell the same GPU differently.
+# Cookbook hardware ids by device name, most specific first, in every page's spelling;
+# a trailing digit is another GPU, so A100 is not A1000.
 _HARDWARE = (
     ("GB300", ("gb300",)),
     ("B300", ("b300",)),
@@ -47,6 +48,7 @@ _HARDWARE = (
     ("H200", ("h200",)),
     ("H100", ("h100",)),
     ("H800", ("h800",)),
+    ("A100", ("a100",)),
     ("L20", ("l20",)),
     ("MI355X", ("mi355x",)),
     ("MI350X", ("mi350x",)),
@@ -284,7 +286,7 @@ def _detect_gpus() -> tuple[str | None, int]:
 
 def _hardware_ids(device_name: str | None) -> tuple[str, ...]:
     for name, hardware in _HARDWARE:
-        if device_name and name in device_name.upper():
+        if device_name and re.search(rf"{re.escape(name)}(?!\d)", device_name.upper()):
             return hardware
     return ()
 
