@@ -1624,9 +1624,9 @@ class FlashAttentionBackend(AttentionBackend):
             k_rope = k_rope.to(self.kv_cache_dtype) if k_rope is not None else None
         return q, q_rope, k_rope, k_descale, v_descale
 
-    def get_fused_kv_write_buffers(self, layer, forward_batch):
+    def get_fused_kv_write_buffers(self, layer, forward_batch, *, dtype=torch.bfloat16):
         if (
-            self.kv_cache_dtype != torch.bfloat16
+            self.kv_cache_dtype != dtype
             or self.use_mla
             or layer.is_cross_attention
             or self.runner_ids.is_translating

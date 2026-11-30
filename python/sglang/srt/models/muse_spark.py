@@ -403,6 +403,28 @@ class MuseSpark1xAttention(nn.Module):
             else None
         )
 
+        self._verify_prepare = None
+        if (
+            envs.SGLANG_ENABLE_MUSE_SPARK_VERIFY_ATTENTION.get()
+            and self._fused_qk_norm is not None
+            and self.use_o_gate
+            and (self.num_heads, self.num_kv_heads, self.head_dim) == (16, 2, 64)
+            and is_cuda()
+            and torch.cuda.get_device_capability()[0] == 9
+        ):
+            from sglang.srt.layers.muse_spark.verify_attention import build_prepare
+
+            self._verify_prepare = build_prepare(
+                torch.cuda.current_device(), self.rotary_emb is not None, self.norm_eps
+            )
+            logger.debug(
+                "Layer %d verify attention: %s",
+                layer_idx,
+                "one-launch paged FP8 path"
+                if self._verify_prepare
+                else "existing path",
+            )
+
     def _fused_kv_store(
         self, forward_batch: ForwardBatch
     ) -> Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
@@ -446,6 +468,14 @@ class MuseSpark1xAttention(nn.Module):
         if hidden_states.shape[0] == 0:
             return hidden_states
         qkv, _ = self.qkv_proj(hidden_states)
+        if (
+            self._verify_prepare is not None
+            and forward_batch.forward_mode.is_target_verify()
+        ):
+            output = self._verify_prepare(self, qkv, positions, forward_batch)
+            if output is not None:
+                output, _ = self.o_proj(output)
+                return output
         split_sizes = [self.q_size, self.kv_size, self.kv_size]
         if self.use_o_gate:
             q, k, v, o_gate = qkv.split(split_sizes + [self.q_size], dim=-1)
