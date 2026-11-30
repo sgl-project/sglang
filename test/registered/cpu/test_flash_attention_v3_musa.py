@@ -6,8 +6,8 @@ from sglang.kernels.ops.attention.flash_attention_v3 import (
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=1, suite="stage-a-test-cpu-intel")
-register_cpu_ci(est_time=1, suite="base-b-test-cpu-arm64")
+register_cpu_ci(est_time=1, suite="extra-test-cpu-intel")
+register_cpu_ci(est_time=1, suite="extra-test-cpu-arm64")
 
 
 def test_mate_fa3_adapters(monkeypatch):
