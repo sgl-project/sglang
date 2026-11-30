@@ -700,7 +700,6 @@ class Scheduler(
                 )
                 cache_controller.forward_on_fence_stream = self.enable_overlap
         self.emit_metrics_constants()
-        self.maybe_init_hccl_dp_prewarm()
 
         if (c := self.tp_worker.model_runner.canary_manager) is not None:
             c.attach_radix_cache(self.tree_cache)
@@ -1229,6 +1228,8 @@ class Scheduler(
             self.tp_worker.model_runner.token_to_kv_pool_allocator.prewarm_compaction()
 
         self.init_all_attention_backends()
+        # HCCL must initialize before graph warmup first runs custom AiCPU metadata.
+        self.maybe_init_hccl_dp_prewarm()
         self.init_all_cuda_graphs()
 
         model_runner = self.tp_worker.model_runner

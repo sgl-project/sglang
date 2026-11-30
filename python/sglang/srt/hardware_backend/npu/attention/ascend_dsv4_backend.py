@@ -2649,6 +2649,10 @@ class DeepseekV4AscendAttnBackend(
             and self._supports_shared_read_metadata(model_runner)
             and get_disagg().disaggregation_mode != "prefill"
         )
+        # Host metadata planning must still run outside capture on every replay.
+        self._prepare_device_metadata_in_graph = (
+            self.prepare_in_graph and not self.needs_cpu_seq_lens
+        )
 
         # The prefill graph records compressor / indexer kernels, so their
         # metadata must live in stable, capacity-sized buffers.  See
@@ -3158,7 +3162,10 @@ class DeepseekV4AscendAttnBackend(
         fm = self.forward_metadata
         bs = fm.block_tables.shape[0]
         ctx = SimpleNamespace(fm=fm, bs=bs, forward_batch=forward_batch)
-        # Capture buffer refreshes; kernel metadata generation stays outside replay.
+        # Keep device planning before the final shared-map reads and read-done.
+        if self._prepare_device_metadata_in_graph:
+            fm.actual_seq_lengths_kv.clamp_(min=1)
+            self._refresh_graph_kernel_metadata(ctx)
         self._refresh_cycle_state_block_table(ctx)
         if self._dsv4_has_c4:
             # Warmup replaces this field with indexer output; capture the fixed buffer.
@@ -3690,7 +3697,11 @@ class DeepseekV4AscendAttnBackend(
             else:
                 mask = ctx.live_seq_lens_cpu[: ctx.bs].to(torch.int64) > 0
             mask_buf.copy_(mask.to(mask_buf.dtype))
-        fm.actual_seq_lengths_kv.copy_(attn_seq_lens.clamp(min=1))
+        if self._prepare_device_metadata_in_graph:
+            # The graph clamps these staged lengths before device planning.
+            fm.actual_seq_lengths_kv.copy_(attn_seq_lens)
+        else:
+            fm.actual_seq_lengths_kv.copy_(attn_seq_lens.clamp(min=1))
 
     def _refresh_cycle_state_block_table(self, ctx) -> None:
         """Arch35 cache_mode=2 request-bank table: one bank id per request."""
@@ -4087,7 +4098,8 @@ class DeepseekV4AscendAttnBackend(
             self._refresh_graph_explicit_state_block_tables(ctx)
             self._refresh_graph_swa_metadata_direct(ctx)
         self._refresh_graph_dspark_sparse_metadata(ctx)
-        self._refresh_graph_kernel_metadata(ctx)
+        if not self._prepare_device_metadata_in_graph:
+            self._refresh_graph_kernel_metadata(ctx)
 
         self.forward_metadata = ctx.fm
 
