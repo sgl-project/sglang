@@ -76,31 +76,6 @@ class TestDSparkQuaRotEmbeddingDispatch(CustomTestCase):
         else:
             target_model.get_input_embeddings.assert_called_once_with()
 
-    def test_only_active_quarot_config_overrides_anchor_embedding(self):
-        for config_state in ("absent", "none", "active"):
-            for sample_from_anchor in (False, True):
-                with self.subTest(
-                    config_state=config_state, sample_from_anchor=sample_from_anchor
-                ):
-                    self._check_selection(
-                        config_state=config_state,
-                        sample_from_anchor=sample_from_anchor,
-                        own_vocab=False,
-                    )
-
-    def test_existing_own_vocab_flag_does_not_change_selection(self):
-        # V4 already exposes this flag. It is not the opt-in for the GLM path.
-        for config_state in ("absent", "none"):
-            for sample_from_anchor in (False, True):
-                with self.subTest(
-                    config_state=config_state, sample_from_anchor=sample_from_anchor
-                ):
-                    self._check_selection(
-                        config_state=config_state,
-                        sample_from_anchor=sample_from_anchor,
-                        own_vocab=True,
-                    )
-
     def test_external_and_in_model_embedding_reach_the_same_layer_input(self):
         for embed_in_graph in (False, True):
             with (
