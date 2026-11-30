@@ -481,6 +481,7 @@ class TestResponseTemplateAdapters(CustomTestCase):
             ("</think>|(?=<unregistered>)", [], None),
             (r"</think>\s*|(?=<tool_call>)", [], None),
             ("</think>(?=<tool_call>)", [], None),
+            ("(?=<tool_call>)", [], None),
         ):
             with self.subTest(pattern=pattern):
                 field["close_pattern"] = pattern

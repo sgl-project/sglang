@@ -355,8 +355,11 @@ def reasoning_end_markers(pattern: str) -> tuple[str, str | None]:
             end = branch
         else:
             return "", None
-    # Overlapping markers would make the regex branch order significant.
-    if ahead is not None and (end.startswith(ahead) or ahead.startswith(end)):
+    # A lookahead alone leaves no closer to count; overlapping markers would make
+    # the regex branch order significant.
+    if not end or (
+        ahead is not None and (end.startswith(ahead) or ahead.startswith(end))
+    ):
         return "", None
     return end, ahead
 

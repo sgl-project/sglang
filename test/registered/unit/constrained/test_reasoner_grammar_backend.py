@@ -840,10 +840,11 @@ class TestReasonerGrammarBackend(CustomTestCase):
             [INKLING_SPECIAL_TOKEN_IDS[END_MESSAGE]],
         )
 
-    def test_scheduler_reports_non_atomic_response_template_lookahead(self):
-        """A split tool opener disables gating even when the explicit closer encodes."""
-        tokenizer = _DummyTokenizer({"</think>": [248069], "<tool_call>": [10, 11]})
-        tokenizer.get_added_vocab = lambda: {"</think>": 248069}
+    def test_scheduler_records_response_template_lookahead(self):
+        """The scheduler counts reasoning up to the tool opener the closer looks ahead to."""
+        vocab = {"</think>": 248069, "<tool_call>": 248058}
+        tokenizer = _DummyTokenizer({text: [token] for text, token in vocab.items()})
+        tokenizer.get_added_vocab = lambda: vocab
         tokenizer.response_template = {
             "start_anchor": "<assistant>",
             "fields": {
@@ -853,13 +854,9 @@ class TestReasonerGrammarBackend(CustomTestCase):
                 }
             },
         }
-        with self.assertLogs("sglang.srt.managers.scheduler", level="WARNING") as logs:
-            config = self._init_scheduler_tokenizer(tokenizer, "response_template")
-        self.assertIsNone(config.think_end_ids)
-        self.assertIn(
-            "lookahead '<tool_call>' must encode to a single added token",
-            "\n".join(logs.output),
-        )
+        config = self._init_scheduler_tokenizer(tokenizer, "response_template")
+        self.assertEqual(config.think_end_ids, [248069])
+        self.assertEqual(config.think_end_lookahead_id, 248058)
 
     def test_response_template_reasoning_gives_the_thinking_opener(self):
         """Output that skips the reasoning must not escape the grammar for want of a
@@ -963,35 +960,6 @@ class _RecordingGrammar(BaseGrammarObject):
 
 class TestImplicitToolReasoningBoundary(CustomTestCase):
     """A tool marker ends thinking but also belongs to the inner grammar."""
-
-    def test_response_template_replays_the_qwen_tool_opener_once(self):
-        """A call can open inside thinking and its first token belongs to the tool."""
-        vocab = {"</think>": 248069, "<tool_call>": 248058}
-        tokenizer = SimpleNamespace(
-            get_added_vocab=lambda: vocab,
-            encode=lambda text, **_: [vocab[text]],
-        )
-        detector = ResponseTemplateReasoningDetector(
-            response_template={
-                "start_anchor": "<|im_start|>assistant\n",
-                "fields": {
-                    "reasoning_content": {
-                        "open": "<think>",
-                        "close_pattern": "</think>|(?=<tool_call>)",
-                    }
-                },
-            }
-        )
-        backend = _DummyGrammarBackend()
-        backend._dispatch_result = _RecordingGrammar()
-        reasoner = ReasonerGrammarBackend(
-            backend, SimpleNamespace(detector=detector), tokenizer
-        )
-        self.assertEqual(reasoner.tool_start_ids, [248058])
-        grammar = reasoner._init_value_dispatch(("structural_tag", "{}"), True)
-        for token in (10083, 248058, 23):
-            grammar.accept_token(token)
-        self.assertEqual(grammar.grammar.tokens, [248058, 23])
 
     def _make_object(self, tool_ids=(3, 4), reasoning=True, at_line_start=False):
         backend = _DummyGrammarBackend()

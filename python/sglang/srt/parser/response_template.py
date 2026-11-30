@@ -656,6 +656,8 @@ class ResponseTemplateReasoningDetector:
         )
 
     def get_think_end_token_ids(self, tokenizer) -> list[int]:
+        # A lookahead that is not one token cannot be matched by the scheduler's
+        # counter, so the reasoning end is not tracked by token at all.
         if not self.think_end_token or (
             self.tool_start_token and self.get_think_end_lookahead_id(tokenizer) is None
         ):
@@ -666,10 +668,7 @@ class ResponseTemplateReasoningDetector:
         if self.tool_start_token is None:
             return None
         # An added token stays atomic next to the preceding reasoning text.
-        get_added_vocab = getattr(tokenizer, "get_added_vocab", None)
-        if get_added_vocab is None:
-            return None
-        token_id = get_added_vocab().get(self.tool_start_token)
+        token_id = tokenizer.get_added_vocab().get(self.tool_start_token)
         if token_id is not None and tokenizer.encode(
             self.tool_start_token, add_special_tokens=False
         ) == [token_id]:
