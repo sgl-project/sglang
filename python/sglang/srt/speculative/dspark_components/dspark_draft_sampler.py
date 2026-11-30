@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 import time
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 import torch
 
@@ -19,13 +19,20 @@ from sglang.srt.speculative.dspark_components.dspark_block_accept_estimator impo
 from sglang.srt.speculative.dspark_components.dspark_draft import (
     DraftNoise,
     DraftParams,
+    ForceGreedy,
     draft_markov_block,
-    resolve_draft_params,
+    resolve_draft_params_by_slot,
     select_draft_hidden_without_anchor,
     step_logits_width,
 )
+from sglang.srt.speculative.online_acceptance_estimator import (
+    OnlineAcceptanceEstimator,
+)
 from sglang.srt.speculative.spec_tp_sync import SpecTpSync, SpecTpSyncSite
 from sglang.srt.utils import is_xpu
+
+if TYPE_CHECKING:
+    from sglang.srt.sampling.sampling_params_pool import SamplingParamsTable
 
 logger = logging.getLogger(__name__)
 
@@ -47,8 +54,10 @@ class DsparkDraftSampler:
         noise: DraftNoise,
         tp_sync: SpecTpSync,
         greedy_draft: bool,
+        sampling_params_table: SamplingParamsTable,
         sharded_accept: bool = False,
         out=None,
+        acceptance_estimator: Optional[OnlineAcceptanceEstimator] = None,
         markov_walker: Optional[MarkovWalker] = None,
     ):
         self.model = model
@@ -73,7 +82,15 @@ class DsparkDraftSampler:
                 (self.max_bs, self.gamma + 1), dtype=torch.int64, device=device
             )
         confidence_head = model.confidence_head
-        if confidence_head is None:
+        self.acceptance_estimator = acceptance_estimator
+        self.acceptance_features_out: Optional[torch.Tensor] = None
+        if acceptance_estimator is not None:
+            self.acceptance_features_out = torch.empty(
+                (self.max_bs, self.gamma), dtype=torch.float32, device=device
+            )
+            self.confidence_out = torch.empty_like(self.acceptance_features_out)
+            self.confidence_raw_out = None
+        elif confidence_head is None:
             self.confidence_out = self.confidence_raw_out = None
         else:
             self.confidence_out = torch.empty(
@@ -88,7 +105,9 @@ class DsparkDraftSampler:
         self.sharded_accept = sharded_accept
         self._noise = noise
         self._tp_sync = tp_sync
-        # Staged before each replay.
+        self.sampling_params_table = sampling_params_table
+        self._force_greedy = ForceGreedy(device)
+        # Written by the graph from the batch's slots; the proposer reads them after.
         self.params = DraftParams(
             temperatures=torch.ones((self.max_bs,), dtype=torch.float32, device=device),
             greedy_mask=torch.ones((self.max_bs,), dtype=torch.bool, device=device),
@@ -117,12 +136,11 @@ class DsparkDraftSampler:
                 dtype=self.markov_head.step_logits_dtype(torch.bfloat16),
                 device=self.out.device,
             ),
+            specialize=acceptance_estimator is None,
         )
         self._draft_strategy = bound_strategy.strategy
         self.step_logits = bound_strategy.step_logits
         self._markov_walker = markov_walker
-        # With the int8 walker: step temperatures are 0 from this row on.
-        self._staged_bs = 0
         if markov_walker is not None:
             self._init_markov_walker(markov_walker)
 
@@ -160,18 +178,17 @@ class DsparkDraftSampler:
             )
         return self.step_logits
 
-    def stage_sampling_params(self, *, bs: int, sampling_info) -> None:
-        """Must run before the draft graph replay that reads these buffers."""
-        resolve_draft_params(sampling_info=sampling_info, bs=bs, out=self.params)
-        if self._markov_walker is not None:
-            # The graph walks the padded bucket but staging writes [:bs]; the int8
-            # kernel would sample a stale T > 0 padding row for nothing.
-            if self._staged_bs > bs:
-                self.params.step_temperatures[bs : self._staged_bs].zero_()
-            self._staged_bs = bs
+    def prepare_step(self, *, bs: int, sampling_info) -> None:
+        self._force_greedy.set(sampling_info.facts.all_greedy)
 
-    def __call__(self, hidden_states, input_ids):
+    def __call__(self, hidden_states, input_ids, req_pool_indices):
         bs = hidden_states.shape[0] // self.query_token_num
+        resolve_draft_params_by_slot(
+            self.sampling_params_table,
+            req_pool_indices[:bs],
+            force_greedy=self._force_greedy.flag,
+            out=self.params,
+        )
         if self.sample_from_anchor:
             model_hidden = hidden_states
             sample_hidden = hidden_states.view(bs, self.gamma, -1)
@@ -189,7 +206,14 @@ class DsparkDraftSampler:
             batch_size=bs,
             stock=self._markov_block,
         )
-        if self.confidence_out is not None:
+        if self.acceptance_estimator is not None:
+            self.acceptance_estimator.predict(
+                logits=self.step_logits[:bs],
+                temperatures=self.params.step_temperatures[:bs],
+                features_out=self.acceptance_features_out[:bs],
+                predictions_out=self.confidence_out[:bs],
+            )
+        elif self.confidence_out is not None:
             confidence, confidence_raw = self.model.compute_confidence(
                 anchor_tokens=anchor,
                 draft_tokens=draft_tokens,
@@ -255,8 +279,10 @@ def maybe_build_draft_sampler(
     noise: DraftNoise,
     greedy_draft: bool,
     tp_sync: SpecTpSync,
+    sampling_params_table: SamplingParamsTable,
     sharded_accept: bool = False,
     out=None,
+    acceptance_estimator: Optional[OnlineAcceptanceEstimator] = None,
 ) -> Optional[DsparkDraftSampler]:
     """Build the graph-folded draft sampler, or None (reason logged) when the
     proposal must stay eager."""
@@ -279,6 +305,7 @@ def maybe_build_draft_sampler(
             device=device,
             seed=noise.key,
             megakernel=megakernel_draft_sampler(draft_model) is not None,
+            online_estimator=acceptance_estimator is not None,
             tp_rank=tp_rank,
         )
     sampler = DsparkDraftSampler(
@@ -289,8 +316,10 @@ def maybe_build_draft_sampler(
         noise=noise,
         tp_sync=tp_sync,
         greedy_draft=greedy_draft,
+        sampling_params_table=sampling_params_table,
         sharded_accept=sharded_accept,
         out=out,
+        acceptance_estimator=acceptance_estimator,
         markov_walker=markov_walker,
     )
     if tp_rank == 0:
@@ -303,7 +332,7 @@ def maybe_build_draft_sampler(
 
 
 def _int8_markov_walk_unsupported_reason(
-    *, draft_model, megakernel: bool
+    *, draft_model, megakernel: bool, online_estimator: bool
 ) -> Optional[str]:
     """None when the int8 kernel computes this drafter's default walk, up to the
     int8 weights and bf16 rounding; MarkovWalker checks the GPU, rank and gamma."""
@@ -311,7 +340,11 @@ def _int8_markov_walk_unsupported_reason(
         return "the NVIDIA megakernel plugin runs the draft sampler"
     if block_accept_estimate_enabled():
         return "the block-accept estimator reads greedy rows' step logits"
+    if online_estimator:
+        return "the online acceptance estimator reads greedy rows' step logits"
     head = draft_model.markov_head
+    if head.step_logits_activation is not None:
+        return "the walk samples base + bias, not its activation"
     if head.vocab_shard is not None:
         return "markov_w2 is vocab-sharded over the TP ranks"
     # The fused greedy step's test: the bias is exactly W2 W1[prev].
@@ -339,10 +372,13 @@ def _build_int8_markov_walker(
     device,
     seed: int,
     megakernel: bool,
+    online_estimator: bool,
     tp_rank: int,
 ) -> MarkovWalker:
     reason = _int8_markov_walk_unsupported_reason(
-        draft_model=draft_model, megakernel=megakernel
+        draft_model=draft_model,
+        megakernel=megakernel,
+        online_estimator=online_estimator,
     )
     if reason is not None:
         raise ValueError(
