@@ -467,7 +467,7 @@ jobs:
       max-parallel: 1
       matrix:
         test_config:
-          - name: multi_node_accuracy_odd_day
+          - name: glm_5_3_w8a8_1p1d_32p_dcp_gpqa
             prefill_size: 2
             decode_size: 2
             router_size: 1
@@ -500,7 +500,7 @@ jobs:
       max-parallel: 1
       matrix:
         test_config:
-          - name: multi_node_accuracy_even_day
+          - name: glm_5_3_w8a8_1p1d_32p_pcp_gpqa
             prefill_size: 2
             decode_size: 2
             router_size: 1
