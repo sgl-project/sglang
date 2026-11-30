@@ -545,9 +545,16 @@ class Step5Detector(BaseReasoningFormatDetector):
         )
 
     def _parse_streaming_increment_impl(self, new_text: str) -> StreamingParseResult:
-        # The template opens the think block; text after it ends cannot reopen it.
+        # The template opens the think block; text after it ends cannot reopen it,
+        # and only a leading <think> is the model's own opening tag.
         if not self._in_reasoning:
             return StreamingParseResult(normal_text=new_text)
+        pending = self._buffer + new_text
+        if not (
+            pending.startswith(self.think_start_token)
+            or self.think_start_token.startswith(pending)
+        ):
+            self.stripped_think_start = True
         return super()._parse_streaming_increment_impl(new_text)
 
 
