@@ -1,9 +1,11 @@
 import asyncio
 import json
 import os
+import sys
 import time
 from argparse import Namespace
 from dataclasses import dataclass
+from itertools import islice
 from typing import AsyncGenerator, Dict, List
 
 from transformers import PreTrainedTokenizerBase
@@ -42,9 +44,10 @@ class MooncakeDataset(BaseDataset):
             )
 
         with open(local_path, "r") as f:
-            all_requests_data = [json.loads(line) for line in f if line.strip()]
-
-        return all_requests_data[: self.num_requests]
+            requests = (json.loads(line) for line in f if line.strip())
+            if self.num_requests >= 0:
+                return list(islice(requests, min(self.num_requests, sys.maxsize)))
+            return list(requests)[: self.num_requests]
 
 
 async def get_mooncake_request_over_time(
