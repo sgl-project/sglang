@@ -39,6 +39,8 @@ class TestNixlEPTP(CustomTestCase):
                 "low_latency",
                 "--tp",
                 "8",
+                "--moe-runner-backend",
+                "triton",
                 "--mem-fraction-static",
                 "0.78",
             ],
