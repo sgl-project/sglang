@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import logging
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Callable, Optional
 
@@ -52,6 +53,8 @@ from sglang.srt.speculative.eagle_utils import get_draft_input_from_target_hidde
 from sglang.srt.speculative.spec_utils import resolve_num_tokens_per_req
 from sglang.srt.utils.device_timer import device_timer_ctx
 
+logger = logging.getLogger(__name__)
+
 if TYPE_CHECKING:
     from sglang.srt.speculative.eagle_worker_v2 import EagleDraftWorker
 
@@ -99,6 +102,11 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
 
     # Set in __init__; the defaults keep a runner built without it on the stock path.
     keep_hidden_in_place: bool = False
+    # SGLANG_OPT_SPEC_DRAFT_EXTEND_TOP1_IN_GRAPH (set in __init__): graph-written top-1 rows.
+    top1_in_graph: bool = False
+    top1_index: Optional[torch.Tensor] = None
+    top1_p: Optional[torch.Tensor] = None
+    seed_topk: Optional[torch.Tensor] = None
     in_graph_metadata_prep_done: Optional[torch.cuda.Event] = None
     _runtime_optimization: bool = False
     kv_reuse_guard = None
@@ -305,6 +313,7 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
         # Resolve the always-present graph dispatch before capture. Specialized
         # batch sizes are used only to select compatible graph variants.
         self.draft_runtime = self.eagle_worker.draft_runtime
+        self._init_top1_in_graph()
         self.specialized_batches = self.draft_runtime.bind_extend_graphs(self)
         self.attention_graph_variants = self.draft_runtime.graph_variants(
             model_runner.model,
@@ -415,6 +424,63 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
             )
 
         return is_bs_supported
+
+    def _init_top1_in_graph(self) -> None:
+        """SGLANG_OPT_SPEC_DRAFT_EXTEND_TOP1_IN_GRAPH: the stock top-1 draft proposal and the
+        DSA seed rows of the selected positions are written by the graph into runner-owned
+        rows, which the next draft round reads or relays before the next replay."""
+        from sglang.srt.speculative.eagle_megakernel import STOCK_EAGLE_DRAFT_RUNTIME
+        from sglang.srt.utils import is_hip
+        from sglang.srt.utils.log_utils import log_info_on_rank0
+
+        self.top1_in_graph = (
+            envs.SGLANG_OPT_SPEC_DRAFT_EXTEND_TOP1_IN_GRAPH.get()
+            and self.draft_runtime is STOCK_EAGLE_DRAFT_RUNTIME
+            and self.eagle_worker.topk == 1
+            and not get_spec().speculative_use_rejection_sampling
+            and not is_hip()
+        )
+        self.top1_index = self.top1_p = self.seed_topk = None
+        if not self.top1_in_graph:
+            if envs.SGLANG_OPT_SPEC_DRAFT_EXTEND_TOP1_IN_GRAPH.get():
+                log_info_on_rank0(
+                    logger,
+                    "SGLANG_OPT_SPEC_DRAFT_EXTEND_TOP1_IN_GRAPH: set but inactive (needs the "
+                    "stock draft runtime, topk 1, no rejection sampling, CUDA)",
+                )
+            return
+        # [max_bs, 1]: the argmax the stock sampler takes, and its constant probability.
+        self.top1_index = torch.zeros(
+            (self.max_bs, 1), dtype=torch.int64, device=self.device
+        )
+        self.top1_p = torch.ones(
+            (self.max_bs, 1), dtype=torch.float32, device=self.device
+        )
+        if self.buffers.dsa_seed_topk_capture is not None:
+            self.seed_topk = torch.empty(
+                (self.max_bs, self.buffers.dsa_seed_topk_capture.shape[1]),
+                dtype=self.buffers.dsa_seed_topk_capture.dtype,
+                device=self.device,
+            )
+        log_info_on_rank0(
+            logger,
+            "SGLANG_OPT_SPEC_DRAFT_EXTEND_TOP1_IN_GRAPH: draft-extend graphs write the top-1 "
+            "draft proposal"
+            + (" and the DSA seed rows" if self.seed_topk is not None else ""),
+        )
+
+    def _capture_top1(self, out, *, bs: int, num_tokens: int) -> None:
+        # The ops the eager path runs after replay (argmax, the seed rows at select_index).
+        torch.argmax(
+            out.next_token_logits, dim=-1, keepdim=True, out=self.top1_index[:bs]
+        )
+        if self.seed_topk is not None:
+            torch.index_select(
+                self.buffers.dsa_seed_topk_capture[:num_tokens],
+                0,
+                self.buffers.select_index[:bs],
+                out=self.seed_topk[:bs],
+            )
 
     def _run_capture_tail_hooks(self, out, forward_batch, num_tokens: int) -> None:
         """The model runner's capture tail hooks, after the draft-extend forward of a
@@ -542,6 +608,8 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
             forward_batch.out_cache_loc = output_cache_loc_backup
             forward_batch.spec_info.hidden_states = hidden_states_backup
             self._run_capture_tail_hooks(ret, forward_batch, num_tokens)
+            if self.top1_in_graph:
+                self._capture_top1(ret, bs=bs, num_tokens=num_tokens)
             return ret
 
         def run_once():

@@ -1479,10 +1479,17 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             f"draft_extend_for_decode (cuda_graph={can_run_decode_cuda_graph})",
         )
 
+        # SGLANG_OPT_SPEC_DRAFT_EXTEND_TOP1_IN_GRAPH: the replay already wrote the top-1 proposal
+        # and the seed rows into runner-owned rows, read or relayed before the next replay.
+        graph_runner = self.cuda_graph_runner_for_draft_extend
+        top1_from_graph = can_run_decode_cuda_graph and graph_runner.top1_in_graph
+
         # Gather the per-request last-position indexer top-k as the next loop's
         # seed (select_index already picks the last accepted position per req).
         dsa_seed_topk_indices = None
-        if self.seed_dsa_topk_from_draft_extend:
+        if self.seed_dsa_topk_from_draft_extend and top1_from_graph:
+            dsa_seed_topk_indices = graph_runner.seed_topk[: graph_runner.raw_bs]
+        elif self.seed_dsa_topk_from_draft_extend:
             if can_run_decode_cuda_graph:
                 dsa_extend_topk_capture = self.cuda_graph_runner_for_draft_extend.buffers.dsa_seed_topk_capture
             else:
@@ -1532,12 +1539,22 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 ret_topk_p, ret_topk_index = fast_topk(probs, self.topk, dim=-1)
             return None, ret_topk_p, ret_topk_index
 
-        ret_draft_probs, ret_topk_p, ret_topk_index = self.draft_runtime.extend_tokens(
-            runner=self.cuda_graph_runner_for_draft_extend,
-            batch=batch,
-            stock=stock_extend_tokens,
-            active=can_run_decode_cuda_graph,
-        )
+        if top1_from_graph:
+            raw_bs = graph_runner.raw_bs
+            ret_draft_probs, ret_topk_p, ret_topk_index = (
+                None,
+                graph_runner.top1_p[:raw_bs],
+                graph_runner.top1_index[:raw_bs],
+            )
+        else:
+            ret_draft_probs, ret_topk_p, ret_topk_index = (
+                self.draft_runtime.extend_tokens(
+                    runner=self.cuda_graph_runner_for_draft_extend,
+                    batch=batch,
+                    stock=stock_extend_tokens,
+                    active=can_run_decode_cuda_graph,
+                )
+            )
         ret_hidden_states = draft_logits_output.hidden_states
 
         # Construct the return values

@@ -1925,6 +1925,9 @@ class Envs:
     # With SGLANG_OPT_SPEC_MULTI_CTA_SAMPLING: the AIR top-p radix passes keep their shared-memory
     # mantissa sums in two uint32 words (native atomics, not a 64-bit CAS loop); bit-identical.
     SGLANG_OPT_SPEC_AIR_TOP_P_NATIVE_ATOMICS = EnvBool(False)
+    # Stock top-1 EAGLE draft extend under CUDA graphs: the graph writes the top-1 proposal and the
+    # DSA seed rows of the selected positions, instead of eager argmax / ones / gather after replay.
+    SGLANG_OPT_SPEC_DRAFT_EXTEND_TOP1_IN_GRAPH = EnvBool(False)
     # DP attention, vocabulary-parallel LM head: the logits path gathers every DP group's hidden
     # rows by multimem stores of one writer rank per group into a TP-group symmetric buffer,
     # instead of an all-reduce of a zero-filled buffer (NCCL ring past world 16); bit-identical.
