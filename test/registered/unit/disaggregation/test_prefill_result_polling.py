@@ -1026,6 +1026,7 @@ class _EarlySendScheduler(SchedulerDisaggregationPrefillMixin):
     """Just enough Scheduler state for run_batch to reach the forward launch."""
 
     _on_step_launch = Scheduler._on_step_launch
+    forward_launch_stream = Scheduler.forward_launch_stream
 
     def __init__(self):
         self.scheduler_stage_metrics = None
@@ -1041,6 +1042,9 @@ class _EarlySendScheduler(SchedulerDisaggregationPrefillMixin):
         self.transfer_backend = TransferBackend.MOONCAKE
         self.enable_staging = False
         self.enable_overlap = False
+        self.device_module = SimpleNamespace(Event=Mock)
+        self.schedule_stream = object()
+        self.forward_stream = object()
         self.token_to_kv_pool_allocator = SimpleNamespace(page_size=64)
         self.send_kv_chunk = Mock()
 
@@ -1055,6 +1059,63 @@ class _Request(SimpleNamespace):
 
 
 class TestCachedPrefixEarlySend(CustomTestCase):
+    def setUp(self):
+        super().setUp()
+        # run_batch reads the PP size through forward_launch_stream.
+        self.enterContext(published_topology())
+
+    def test_early_send_waits_on_forward_stream_when_forwards_launch_there(self):
+        """When forwards launch on forward_stream (also when schedule_stream
+        aliases it) an earlier one may still write the prefix pages, so the
+        transfer waits on it; forwards on the schedule stream have finished."""
+        shapes = {
+            # name: (enable_overlap, pp_size, aliased, records)
+            "no_overlap": (False, 1, False, False),
+            "overlap": (True, 1, False, True),
+            "pp": (False, 2, False, True),
+            "overlap_aliased": (True, 1, True, True),
+        }
+        for name, (overlap, pp_size, aliased, records) in shapes.items():
+            scheduler = _EarlySendScheduler()
+            scheduler.enable_overlap = overlap
+            if aliased:
+                scheduler.schedule_stream = scheduler.forward_stream
+            req = _Request(
+                prefix_len=128,
+                host_hit_length=0,
+                start_send_idx=0,
+                pending_bootstrap=False,
+                early_send_prefix_end=None,
+                disagg_kv_sender=SimpleNamespace(),
+            )
+            batch = SimpleNamespace(
+                reqs=[req],
+                add_inflight_step=Mock(),
+                hicache_consumer_index=-1,
+                extend_num_tokens=32,
+                forward_mode=SimpleNamespace(
+                    is_prebuilt=lambda: False, is_extend=lambda: True
+                ),
+                chunked_req=None,
+            )
+            with (
+                self.subTest(shape=name),
+                patch(
+                    "sglang.srt.managers.scheduler.get_parallel",
+                    return_value=SimpleNamespace(pp_size=pp_size),
+                ),
+            ):
+                with envs.SGLANG_DISAGG_PREFILL_EARLY_SEND_CACHED_PREFIX.override(True):
+                    with self.assertRaises(_ForwardLaunched):
+                        Scheduler.run_batch(scheduler, batch)
+                wait_event = getattr(
+                    req.disagg_kv_sender, "_early_send_wait_event", None
+                )
+                if records:
+                    wait_event.record.assert_called_once_with(scheduler.forward_stream)
+                else:
+                    self.assertIsNone(wait_event)
+
     def test_batch_that_starts_a_hicache_load_back_does_not_early_send(self):
         """A request can match pages whose HiCache load-back was submitted in the same
         build; early-sending them would read KV the H2D has not written yet (#44070)."""
@@ -1066,6 +1127,7 @@ class TestCachedPrefixEarlySend(CustomTestCase):
                 start_send_idx=0,
                 pending_bootstrap=False,
                 early_send_prefix_end=None,
+                disagg_kv_sender=SimpleNamespace(),
             )
             batch = SimpleNamespace(
                 reqs=[req],

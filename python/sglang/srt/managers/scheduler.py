@@ -702,6 +702,9 @@ class Scheduler(
                 cache_controller.write_fence_stream = (
                     self.tp_worker.model_runner.forward_stream
                 )
+                # Not forward_launch_stream: under PP a current-stream writer (a
+                # Mamba no_buffer state copy into a freed slot) can still race the
+                # write-back; overlap rules that writer out.
                 cache_controller.forward_on_fence_stream = self.enable_overlap
         self.emit_metrics_constants()
         self.maybe_init_hccl_dp_prewarm()
@@ -1255,18 +1258,15 @@ class Scheduler(
                 ),
             )
         device_module = torch.get_device_module(model_runner.device)
+        self.forward_stream = model_runner.forward_stream
         self.schedule_stream = (
             None
             if use_mlx()
             else device_module.Stream(priority=envs.SGLANG_PLB_STREAM_PRIORITY.get())
         )
         # Match run_batch / _pp_launch_batch so warmup allocations stay reusable.
-        forward_stream = (
-            model_runner.forward_stream
-            if self.forward_on_own_stream or use_mlx()
-            else self.schedule_stream
-        )
-        with device_module.stream(forward_stream):
+        warmup_stream = self.forward_stream if use_mlx() else self.forward_launch_stream
+        with device_module.stream(warmup_stream):
             prewarm_graph_pool_borrow()
             if self.draft_worker is None:
                 model_runner.prewarm_sampling()
@@ -1323,7 +1323,7 @@ class Scheduler(
             self.max_req_input_len,
             self.random_seed,
             self.device,
-            self.forward_stream,
+            _,
             _,
             _,
             _,
@@ -1831,11 +1831,17 @@ class Scheduler(
             )
 
     @property
-    def forward_on_own_stream(self) -> bool:
-        """Whether forwards run on forward_stream (run_batch's overlap branch,
-        _pp_launch_batch), so later schedule_stream work must be ordered after
-        them. Torch streams only: MLX has no schedule_stream."""
-        return self.enable_overlap or get_parallel().pp_size > 1
+    def forward_launch_stream(self) -> "CudaStream":
+        """The stream forwards are launched on: the schedule stream, unless
+        overlap (run_batch) or PP (_pp_launch_batch) launches them on
+        forward_stream. run_event_loop may alias schedule_stream to
+        forward_stream, so ask `is self.forward_stream` for "an earlier forward
+        may still be running" and `is not self.schedule_stream` for "a wait
+        would not be a self-wait". Torch streams only: on MLX without PP this is
+        None (no schedule_stream)."""
+        if self.enable_overlap or get_parallel().pp_size > 1:
+            return self.forward_stream
+        return self.schedule_stream
 
     def _gpu_work_on_forward_stream(self) -> bool:
         # Muse Spark's monokernel launches need every one of their workgroups resident
@@ -2198,7 +2204,9 @@ class Scheduler(
 
         if self.device == "cpu":
             self.schedule_stream.synchronize = lambda: None  # No-op for CPU
-        elif (is_cuda() or _is_hip) and self.forward_on_own_stream:
+        elif (
+            is_cuda() or _is_hip
+        ) and self.forward_launch_stream is self.forward_stream:
             # CUDA/HIP streams come from a fixed round-robin pool. Redraw if this
             # stream aliases forward_stream, which would eliminate scheduler
             # overlap. Only CUDA/HIP streams expose a ``cuda_stream`` handle;
@@ -2233,8 +2241,8 @@ class Scheduler(
     def wait_for_launched_forward(self) -> None:
         """Order later schedule_stream work after every launched forward, not only
         after its shared reads; an in_place pause can leave one reading the weights."""
-        if self.forward_on_own_stream:
-            self.schedule_stream.wait_stream(self.forward_stream)
+        if self.forward_launch_stream is not self.schedule_stream:
+            self.schedule_stream.wait_stream(self.forward_launch_stream)
 
     def increment_scheduler_iterations(self) -> None:
         if get_observability().enable_metrics:
@@ -7246,10 +7254,9 @@ class Scheduler(
     ) -> UnloadLoRAAdapterReqOutput:
         """Unload the lora adapter."""
 
-        if self.forward_on_own_stream:
-            # The unload zeroes the adapter's pool slot on this stream; a step
-            # launched before this request may still run that adapter.
-            self.schedule_stream.wait_stream(self.forward_stream)
+        # The unload zeroes the adapter's pool slot on this stream; a step
+        # launched before this request may still run that adapter.
+        self.wait_for_launched_forward()
         result = self.tp_worker.unload_lora_adapter(recv_req)
         return result
 

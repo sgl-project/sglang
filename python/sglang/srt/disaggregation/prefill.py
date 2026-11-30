@@ -1914,13 +1914,14 @@ class SchedulerDisaggregationPrefillMixin:
             # the full range; only skip this optional early-send optimization.
             return
         # Early-send issues the KV read before this step's forward is enqueued,
-        # but under overlap scheduling the PRIOR step's prefill forward may still
-        # be writing these prefix pages on forward_stream. Record a completion
-        # event now so the transfer worker can wait on those writes before the
-        # RDMA read, instead of racing them.
-        if self.enable_overlap:
+        # but when forwards run on their own stream an earlier one (the prior
+        # step under overlap, an in-flight microbatch under PP) may still be
+        # writing these prefix pages. Record a completion event there so the
+        # transfer worker can wait on those writes before the RDMA read, instead
+        # of racing them.
+        if self.forward_launch_stream is self.forward_stream:
             ev = self.device_module.Event()
-            ev.record(self.forward_stream)
+            ev.record(self.forward_launch_stream)
             req.disagg_kv_sender._early_send_wait_event = ev
         self.send_kv_chunk(req, last_chunk=False, end_idx=cached_end)
 
