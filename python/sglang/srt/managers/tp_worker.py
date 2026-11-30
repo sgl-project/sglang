@@ -645,6 +645,19 @@ class TpModelWorker(BaseTpWorker):
         if self.model_runner._elastic_cuda_graph_enabled():
             self.model_runner.maybe_join_ep_ranks()
 
+    def _delays_sample(self, forward_batch: ForwardBatch) -> bool:
+        """Under overlap, a non-speculative batch samples only after the last
+        batch's result is processed when a grammar or a custom logit processor
+        reads it."""
+        if not self.enable_overlap or self.enable_spec:
+            return False
+        facts = forward_batch.sampling_info.facts
+        if facts.grammar:
+            return True
+        if forward_batch.is_prefill_only:
+            return False
+        return facts.custom_logit_processor or envs.SGLANG_ENABLE_DELAY_SAMPLE.get()
+
     def forward_batch_generation(
         self,
         batch: Optional[ScheduleBatch],
@@ -776,22 +789,7 @@ class TpModelWorker(BaseTpWorker):
                 self._maybe_finalize_elastic_cuda_graph_scale()
                 return batch_result
 
-            # Delay sampling only for normal generation requests: a grammar or
-            # a custom logit processor reads the last batch's processed result.
-            if (
-                self.enable_overlap
-                and not self.enable_spec
-                and (
-                    forward_batch.sampling_info.facts.grammar
-                    or (
-                        (
-                            envs.SGLANG_ENABLE_DELAY_SAMPLE.get()
-                            or forward_batch.sampling_info.facts.custom_logit_processor
-                        )
-                        and not forward_batch.is_prefill_only
-                    )
-                )
-            ):
+            if self._delays_sample(forward_batch):
 
                 def sample_batch_func():
                     batch_result.next_token_ids = self.model_runner.sample(
