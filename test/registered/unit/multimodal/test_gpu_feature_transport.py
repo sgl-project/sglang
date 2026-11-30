@@ -600,10 +600,10 @@ class TestSchedulerMmTransportBoundary(CustomTestCase):
         scheduler._request_dispatcher.assert_not_called()
 
     def test_vmm_materialization_abort_reports_internal_error(self):
-        from sglang.srt.managers import req as req_module
+        from sglang.srt.managers.req import Req
         from sglang.srt.managers.req_types import MultimodalInputs
 
-        req = object.__new__(req_module.Req)
+        req = object.__new__(Req)
         req.rid = "request-id"
         req.multimodal_inputs = MultimodalInputs(mm_items=[])
         req.session = None
@@ -613,8 +613,9 @@ class TestSchedulerMmTransportBoundary(CustomTestCase):
         req.logprob_start_len = 0
         req.to_finish = None
 
-        with patch.object(
-            req_module, "get_parallel", return_value=SimpleNamespace(tp_rank=1)
+        with patch(
+            "sglang.srt.managers.req.get_parallel",
+            return_value=SimpleNamespace(tp_rank=1),
         ):
             req.set_finish_with_abort(
                 "reconstruction failed",
