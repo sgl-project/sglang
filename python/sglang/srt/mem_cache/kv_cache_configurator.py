@@ -190,15 +190,24 @@ def replayssm_ring_memory_charge(
     request_scoped: bool,
     max_running_requests: int,
     attn_dp_size: int,
+    pre_alloc_size: int = 0,
+    verify_batch_size: int = 0,
 ) -> tuple[int, int]:
     """Return ``(fixed_bytes, per_slot_bytes)`` for the ReplaySSM ring.
 
     GDN replay is request scratch. KDA replay stays on every mamba slot unless
-    host-only checkpoints are on, in which case the ring follows live requests:
-    ``max(1, max_running_requests // attn_dp_size) + 1`` (the pool's padding slot).
+    host-only checkpoints are on, in which case the ring follows live requests.
+    Request-indexed rings cover PD transfer rows and padded verify batches,
+    plus the pool's padding slot.
     """
     if request_scoped and per_req_bytes:
-        slots = max(1, max_running_requests // attn_dp_size) + 1
+        slots = (
+            max(
+                max(1, max_running_requests // attn_dp_size) + pre_alloc_size,
+                verify_batch_size,
+            )
+            + 1
+        )
         return per_req_bytes * slots, 0
     return 0, per_req_bytes
 
@@ -3451,6 +3460,32 @@ class KVCacheConfigurator:
 
         return int(rest_memory * (1 << 30))  # return in bytes
 
+    def _mamba_running_request_capacity(self) -> int:
+        capacity = get_schedule().max_mamba_cache_size // self._calculate_mamba_ratio()
+        if get_exec().mamba.decode_state_free_radix:
+            # Transfer requests hold persistent state, but no tree checkpoint.
+            capacity -= self._req_pool_pre_alloc_size()
+        return max(0, capacity)
+
+    def _mamba_verify_state_capacity(self) -> int:
+        from sglang.srt.layers.attention.linear.utils import (
+            max_verify_batch_size,
+            pp_spec_stable_rows_enabled,
+        )
+
+        running = min(
+            max(1, get_schedule().max_running_requests // self.attn_dp_size),
+            self._mamba_running_request_capacity(),
+        )
+        if running == 0:
+            return 0
+        rows = max_verify_batch_size(running)
+        # Match HybridMambaDecodeReqToTokenPool: ordinary verify indexes by
+        # batch row; PP-spec indexes by request row, including transfer rows.
+        if pp_spec_stable_rows_enabled():
+            rows = max(rows, running + self._req_pool_pre_alloc_size())
+        return rows
+
     def _calculate_mamba_ratio(self) -> int:
         if get_memory().disable_radix_cache or get_exec().mamba.decode_state_free_radix:
             return 1
@@ -3539,18 +3574,25 @@ class KVCacheConfigurator:
         capped_by_mamba = False
         if self.mambaish_config is not None:
             ratio = self._calculate_mamba_ratio()
-            mamba_cap = get_schedule().max_mamba_cache_size // ratio
+            mamba_cap = self._mamba_running_request_capacity()
+            reserved = (
+                self._req_pool_pre_alloc_size()
+                if get_exec().mamba.decode_state_free_radix
+                else 0
+            )
             if mamba_cap < max_num_reqs:
                 capped_by_mamba = True
                 logger.warning(
                     "max_running_requests is capped to %d by the mamba state "
                     "cache (max_mamba_cache_size=%d, %d state slots per "
-                    "request). To raise it: increase --mamba-full-memory-ratio "
+                    "request, %d requests reserved for PD transfer). "
+                    "To raise it: increase --mamba-full-memory-ratio "
                     "or --max-mamba-cache-size, or halve the state size with "
                     "--mamba-ssm-dtype bfloat16.",
                     mamba_cap,
                     get_schedule().max_mamba_cache_size,
                     ratio,
+                    reserved,
                 )
             max_num_reqs = min(max_num_reqs, mamba_cap)
 
@@ -3558,8 +3600,10 @@ class KVCacheConfigurator:
                 raise RuntimeError(
                     f"Hybrid (mamba/linear-attention) state cache is too small to serve "
                     f"any requests. max_mamba_cache_size={get_schedule().max_mamba_cache_size}, "
-                    f"mamba_ratio={ratio}, resulting max_num_reqs={max_num_reqs}. "
-                    f"Try: (1) reduce --max-running-requests, "
+                    f"mamba_ratio={ratio}, PD transfer requests={reserved}, "
+                    f"resulting max_num_reqs={max_num_reqs}. "
+                    f"Try: (1) increase --max-mamba-cache-size or reduce "
+                    f"--disaggregation-decode-extra-slots, "
                     f"(2) increase --mem-fraction-static, or "
                     f"(3) use GPUs with more memory."
                 )
@@ -3895,11 +3939,20 @@ class KVCacheConfigurator:
         request_scoped = replayssm_active and (
             self.hybrid_kda_config is None or host_only_mamba_checkpoint()
         )
+        ring_verify_rows = 0
+        if request_scoped and get_disagg().disaggregation_mode == "decode":
+            from sglang.srt.layers.attention.linear.utils import max_verify_batch_size
+
+            ring_verify_rows = max_verify_batch_size(
+                max(1, get_schedule().max_running_requests // self.attn_dp_size)
+            )
         replayssm_fixed_bytes, replayssm_ring_per_slot = replayssm_ring_memory_charge(
             replayssm_ring_per_req,
             request_scoped=request_scoped,
             max_running_requests=get_schedule().max_running_requests,
             attn_dp_size=self.attn_dp_size,
+            pre_alloc_size=self._req_pool_pre_alloc_size() if request_scoped else 0,
+            verify_batch_size=ring_verify_rows,
         )
         extra_per_slot = replayssm_ring_per_slot + int(
             self.extra_mamba_cache_bytes_per_req * pp_layer_scale
@@ -3941,6 +3994,8 @@ class KVCacheConfigurator:
                     max(1, get_schedule().max_running_requests // self.attn_dp_size),
                     get_schedule().max_mamba_cache_size // ratio,
                 )
+                if get_exec().mamba.decode_state_free_radix:
+                    capped_reqs = self._mamba_verify_state_capacity()
                 intermediate_size = self._spec_intermediate_bytes(
                     capped_reqs + 1, stage_per_req, pp_layer_scale
                 )
@@ -3952,13 +4007,21 @@ class KVCacheConfigurator:
                 "mamba_pool.from_max_running_requests",
                 max_mamba_cache_size=max(
                     1, get_schedule().max_running_requests // self.attn_dp_size
+                )
+                + (
+                    self._req_pool_pre_alloc_size()
+                    if get_exec().mamba.decode_state_free_radix
+                    else 0
                 ),
             )
             # Reserve intermediate memory based on capped max_num_reqs (+1: the
             # pool's padding slot). Skipped under replayssm and on PD prefill.
             if reserves_spec_state:
+                scratch_rows = get_schedule().max_mamba_cache_size
+                if get_exec().mamba.decode_state_free_radix:
+                    scratch_rows = self._mamba_verify_state_capacity()
                 intermediate_size = self._spec_intermediate_bytes(
-                    get_schedule().max_mamba_cache_size + 1,
+                    scratch_rows + 1,
                     stage_per_req,
                     pp_layer_scale,
                 )

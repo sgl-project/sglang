@@ -598,6 +598,9 @@ class TestExtraMambaCacheSizing(CustomTestCase):
         dp_size=1,
         draft_tokens=None,
         tuple_bytes_per_req=None,
+        state_free=False,
+        pre_alloc_size=3,
+        replay_ring_bytes_per_req=None,
         **schedule,
     ):
         from sglang.srt import runtime_context as rc
@@ -607,35 +610,58 @@ class TestExtraMambaCacheSizing(CustomTestCase):
         fake = SimpleNamespace(
             mambaish_config=SimpleNamespace(
                 mamba2_cache_params=SimpleNamespace(
-                    layers=[0, 1, 2, 3], mamba_cache_per_req=4 << 20
+                    layers=[0, 1, 2, 3],
+                    mamba_cache_per_req=4 << 20,
+                    replayssm_ring_bytes_per_req=lambda **kwargs: (
+                        replay_ring_bytes_per_req or 0
+                    ),
                 )
             ),
             extra_mamba_cache_bytes_per_req=extra_bytes,
             extra_mamba_cache_bytes_per_request_row=row_bytes,
-            _req_pool_pre_alloc_size=lambda: 3,
+            _req_pool_pre_alloc_size=lambda: pre_alloc_size,
             allocate_intermediate_ssm=True,
             fused_entry_bytes=lambda name: None,
             spec_algorithm=SimpleNamespace(is_none=lambda: draft_tokens is None),
             attn_dp_size=dp_size,
             pp_size=pp_size,
             model_config=SimpleNamespace(num_hidden_layers=4),
-            _calculate_mamba_ratio=lambda: 2,
+            _calculate_mamba_ratio=lambda: 1 if state_free else 2,
             _linear_lossless_verify_enabled=lambda: tuple_bytes_per_req is not None,
+            hybrid_gdn_config=object()
+            if replay_ring_bytes_per_req is not None
+            else None,
+            hybrid_kda_config=None,
         )
         fake._spec_intermediate_bytes = MethodType(
             KVCacheConfigurator._spec_intermediate_bytes, fake
         )
+        for name in (
+            "_mamba_running_request_capacity",
+            "_mamba_verify_state_capacity",
+        ):
+            # Also run on pre-fix source: it never calls these helpers.
+            method = getattr(KVCacheConfigurator, name, None)
+            if method is not None:
+                setattr(fake, name, MethodType(method, fake))
         args = dict(
             disable_radix_cache=False,
             max_mamba_cache_size=None,
             max_running_requests=256 if draft_tokens is not None else None,
             mamba_full_memory_ratio=0.5,
-            enable_linear_replayssm_spec=False,
+            enable_linear_replayssm_spec=replay_ring_bytes_per_req is not None,
             speculative_num_draft_tokens=draft_tokens,
         )
+        if state_free:
+            args.update(
+                disaggregation_mode="decode",
+                disaggregation_decode_enable_radix_cache=True,
+            )
         args.update(schedule)
-        # The tuple verify's per-request scratch, as memory_pool prices it.
+        from sglang.srt.environ import envs
+
         with (
+            envs.SGLANG_DECODE_STATE_FREE_RADIX.override(state_free),
             rc.get_context().override_server_args(**args),
             patch(
                 "sglang.srt.mem_cache.kv_cache_configurator.spec_intermediate_bytes_per_req",
@@ -644,6 +670,94 @@ class TestExtraMambaCacheSizing(CustomTestCase):
         ):
             remaining = KVCacheConfigurator._handle_max_mamba_cache(fake, 120 / 1024)
             return get_schedule().max_mamba_cache_size, remaining * (1 << 30)
+
+    def test_state_free_decode_reserves_persistent_transfer_slots(self):
+        """Receiving requests retain state but cannot consume the running quota."""
+        from sglang.srt import runtime_context as rc
+        from sglang.srt.environ import envs
+        from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
+
+        for dp_size in (1, 2):
+            with self.subTest(dp_size=dp_size):
+                running = 8 // dp_size
+                slots, remaining = self._size(
+                    0,
+                    state_free=True,
+                    pre_alloc_size=2,
+                    dp_size=dp_size,
+                    max_running_requests=8,
+                )
+                self.assertEqual(slots, running + 2)
+                self.assertEqual(remaining, (120 - 4 * (slots + 1)) << 20)
+
+        config = object.__new__(KVCacheConfigurator)
+        config.mambaish_config = object()
+        config.attn_dp_size = 1
+        config.model_config = SimpleNamespace(context_len=4096)
+        args = dict(
+            disaggregation_mode="decode",
+            disaggregation_decode_enable_radix_cache=True,
+            disaggregation_decode_extra_slots=2,
+            disable_radix_cache=False,
+            enable_unified_memory=False,
+            max_mamba_cache_size=8,
+            max_running_requests=8,
+        )
+        with (
+            envs.SGLANG_DECODE_STATE_FREE_RADIX.override(True),
+            rc.get_context().override_server_args(**args),
+        ):
+            self.assertEqual(config.resolve_max_num_reqs(65536), 6)
+            with rc.get_context().override_server_args(
+                **{**args, "max_mamba_cache_size": 2}
+            ):
+                with self.assertRaisesRegex(RuntimeError, "state cache is too small"):
+                    config.resolve_max_num_reqs(65536)
+
+    def test_state_free_decode_scratch_excludes_transfer_rows_unless_pp_spec(self):
+        """With 4 MiB state and two drafts, scratch costs 8 MiB per row.
+
+        Two receiving requests consume persistent slots but never verify.
+        Batch padding and PP-spec's request-row indexing still need scratch.
+        """
+        from sglang.srt.environ import envs
+
+        # Fixed slots, padded verify rows, PP-spec, tuple MiB, slots, free MiB.
+        cases = (
+            (None, 8, False, None, 10, 4),  # 8 running + 2 transfer slots.
+            (8, 6, False, None, 8, 28),  # No transfer scratch.
+            (8, 8, False, None, 8, 12),  # Verify padding needs two more rows.
+            (8, 6, True, None, 8, 12),  # PP-spec indexes all 8 request rows.
+            (8, 6, False, 1, 8, 77),  # Tuple scratch replaces full snapshots.
+        )
+        for fixed_slots, verify_rows, pp_spec, tuple_mib, slots, remaining in cases:
+            with (
+                self.subTest(
+                    fixed_slots=fixed_slots,
+                    verify_rows=verify_rows,
+                    pp_spec=pp_spec,
+                    tuple_mib=tuple_mib,
+                ),
+                envs.SGLANG_ENABLE_PP_SPEC.override(pp_spec),
+                patch(
+                    "sglang.srt.layers.attention.linear.utils.max_verify_batch_size",
+                    return_value=verify_rows,
+                ),
+            ):
+                self.assertEqual(
+                    self._size(
+                        0,
+                        state_free=True,
+                        pre_alloc_size=2,
+                        draft_tokens=2,
+                        tuple_bytes_per_req=(
+                            tuple_mib << 20 if tuple_mib is not None else None
+                        ),
+                        max_running_requests=8,
+                        max_mamba_cache_size=fixed_slots,
+                    ),
+                    (slots, remaining << 20),
+                )
 
     def test_auto_capacity_reserves_backend_state(self):
         self.assertEqual(self._size(0), (9, 80 << 20))
@@ -660,6 +774,29 @@ class TestExtraMambaCacheSizing(CustomTestCase):
                 )
                 self.assertEqual(slots, (40 - rows - 4) // 4)
                 self.assertEqual(remaining, (120 - rows - 4 * (slots + 1)) * mib)
+
+        # Request-indexed replay must cover transfer rows and verify padding.
+        # 4 MiB per persistent slot, 1 MiB per ring row, plus each padding row.
+        for dp_size, expected in ((1, (10, 65 * mib)), (2, (6, 83 * mib))):
+            with (
+                self.subTest(replay_ring_dp=dp_size),
+                patch(
+                    "sglang.srt.layers.attention.linear.utils.max_verify_batch_size",
+                    return_value=8,
+                ),
+            ):
+                self.assertEqual(
+                    self._size(
+                        0,
+                        state_free=True,
+                        pre_alloc_size=2,
+                        dp_size=dp_size,
+                        draft_tokens=2,
+                        replay_ring_bytes_per_req=mib,
+                        max_running_requests=8,
+                    ),
+                    expected,
+                )
 
     def test_fixed_capacity_charges_padding_and_partitioned_state(self):
         for pp_size in (1, 2):
