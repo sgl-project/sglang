@@ -43,9 +43,12 @@ class BeamSharedContextFlashInferAttnBackend(FlashInferAttnBackend):
     def __init__(self, model_runner, *args, **kwargs):
         super().__init__(model_runner, *args, **kwargs)
         shared_context_attention.supports_shared_context(model_runner)
+        self.shared_context_kernel = shared_context_attention.resolve_attention_kernel(
+            model_runner
+        )
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
-        if not shared_context_attention.has_metadata(forward_batch):
+        if not shared_context_attention.has_shared_context(forward_batch):
             return super().init_forward_metadata(forward_batch)
         self.forward_metadata = DecodeMetadata([])
 
@@ -59,7 +62,7 @@ class BeamSharedContextFlashInferAttnBackend(FlashInferAttnBackend):
         save_kv_cache=True,
     ):
         if (
-            not shared_context_attention.has_metadata(forward_batch)
+            not shared_context_attention.has_shared_context(forward_batch)
             or layer.is_cross_attention
         ):
             return super().forward_decode(
@@ -84,4 +87,5 @@ class BeamSharedContextFlashInferAttnBackend(FlashInferAttnBackend):
             forward_batch=forward_batch,
             k_buffer=k_buffer,
             v_buffer=v_buffer,
+            shared_context_kernel=self.shared_context_kernel,
         )

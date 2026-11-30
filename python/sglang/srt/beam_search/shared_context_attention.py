@@ -18,7 +18,7 @@ from __future__ import annotations
 import itertools
 import logging
 import weakref
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Callable, Optional
 
 import msgspec
 import torch
@@ -52,7 +52,34 @@ def enabled() -> bool:
     return envs.SGLANG_ENABLE_BEAM_SHARED_CONTEXT_ATTENTION.get()
 
 
-def has_metadata(forward_batch: ForwardBatch) -> bool:
+def resolve_attention_kernel(model_runner: ModelRunner) -> Callable:
+    """The kernel the attention backend runs for every bucket, picked at its startup."""
+    if envs.SGLANG_USE_BEAM_SHARED_CONTEXT_SPLIT_KV.get():
+        from sglang.srt.configs.model_config import AttentionArch
+        from sglang.srt.layers.radix_attention import RadixAttention
+
+        if model_runner.model_config.attention_arch == AttentionArch.MHA and all(
+            module.head_dim == module.v_head_dim
+            for module in model_runner.model.modules()
+            if isinstance(module, RadixAttention)
+        ):
+            from sglang.kernels.ops.attention.beam_shared_context_split_kv import (
+                shared_context_attention_split_kv,
+            )
+
+            return shared_context_attention_split_kv
+        logger.warning(
+            "Split-KV beam attention requires MHA with matching K/V head dimensions; "
+            "using the default shared-context kernel."
+        )
+    from sglang.kernels.ops.attention.beam_shared_context import (
+        shared_context_attention,
+    )
+
+    return shared_context_attention
+
+
+def has_shared_context(forward_batch: ForwardBatch) -> bool:
     return (
         forward_batch.beam is not None
         and forward_batch.beam.attention_metadata is not None
@@ -231,6 +258,7 @@ def forward(
     forward_batch: ForwardBatch,
     k_buffer: torch.Tensor,
     v_buffer: torch.Tensor,
+    shared_context_kernel: Callable,
 ) -> torch.Tensor:
     assert forward_batch.beam is not None
     metadata = forward_batch.beam.attention_metadata
@@ -241,12 +269,8 @@ def forward(
     flat_q = q.contiguous().view(metadata.num_rows, q_heads, head_dim)
     value_dim = layer.v_head_dim
     output = q.new_empty((metadata.num_rows, q_heads, value_dim))
-    from sglang.kernels.ops.attention.beam_shared_context import (
-        shared_context_attention,
-    )
-
     for bucket in metadata.buckets:
-        shared_context_attention(
+        shared_context_kernel(
             flat_q,
             k_buffer,
             v_buffer,

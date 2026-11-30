@@ -246,11 +246,17 @@ class FlashInferMLAAttnBackend(AttentionBackend):
         # Parse constants
         self.device = model_runner.device
         self.skip_prefill = skip_prefill
+        self.shared_context_kernel = (
+            shared_context_attention.resolve_attention_kernel(model_runner)
+            if shared_context_attention.enabled()
+            else None
+        )
         # The paged MLA wrappers fix the mask when they plan a batch.
         self.causal = _planned_causal(model_runner.model)
         # Pool refs — captured at construction so they survive deletion of the
         # corresponding ForwardBatch fields.
         self.req_to_token_pool = model_runner.req_to_token_pool
+        self.max_kv_len = self.req_to_token_pool.row_width
         self.token_to_kv_pool = model_runner.token_to_kv_pool
         self.runner_ids = model_runner.runner_ids
         self.enable_chunk_kv = (
@@ -445,7 +451,7 @@ class FlashInferMLAAttnBackend(AttentionBackend):
             )
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
-        if shared_context_attention.has_metadata(forward_batch):
+        if shared_context_attention.has_shared_context(forward_batch):
             self.forward_metadata = DecodeMetadata(self.decode_wrapper)
             return
         if forward_batch.forward_mode.is_decode_or_idle():
@@ -539,7 +545,7 @@ class FlashInferMLAAttnBackend(AttentionBackend):
 
         if kv_indices_buf is None:
             cuda_graph_kv_indices = torch.zeros(
-                (max_bs * self.req_to_token_pool.row_width,),
+                (max_bs * self.max_kv_len,),
                 dtype=torch.int32,
                 device="cuda",
             )
@@ -853,13 +859,15 @@ class FlashInferMLAAttnBackend(AttentionBackend):
 
         k_buffer = self.kv_layers.read(layer.layer_id).key().to(q.dtype)
         k_nope = k_buffer[:, :, : layer.v_head_dim]
-        if shared_context_attention.has_metadata(forward_batch):
+        if shared_context_attention.has_shared_context(forward_batch):
+            assert self.shared_context_kernel is not None
             return shared_context_attention.forward(
                 q=torch.cat((q_nope, q_rope), dim=-1),
                 layer=layer,
                 forward_batch=forward_batch,
                 k_buffer=k_buffer,
                 v_buffer=k_nope,
+                shared_context_kernel=self.shared_context_kernel,
             )
 
         o = q_nope.new_empty(q_nope.shape)
@@ -1274,7 +1282,7 @@ class FlashInferMLAMultiStepDraftBackend:
         self.forward_metadata = None
 
         # Cached variables for generate_draft_decode_kv_indices
-        self.req_to_token_pool = model_runner.req_to_token_pool
+        self.max_kv_len = self.attn_backends[0].max_kv_len
         self.page_size = get_schedule().page_size
         self.runner_ids = model_runner.runner_ids
 
@@ -1365,7 +1373,7 @@ class FlashInferMLAMultiStepDraftBackend:
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         kv_indices_width = draft_kv_indices_buffer_width(
-            forward_batch.batch_size, self.topk, self.req_to_token_pool.row_width
+            forward_batch.batch_size, self.topk, self.max_kv_len
         )
         kv_indices = torch.zeros(
             (self.speculative_num_steps, kv_indices_width),
@@ -1388,7 +1396,7 @@ class FlashInferMLAMultiStepDraftBackend:
         # Row holds topk per-branch sequences (generate_draft_decode_kv_indices), so
         # it needs the topk factor, matching the eager init_forward_metadata.
         kv_indices_width = draft_kv_indices_buffer_width(
-            max_bs, self.topk, self.req_to_token_pool.row_width
+            max_bs, self.topk, self.max_kv_len
         )
         self.cuda_graph_kv_indices = torch.zeros(
             (self.speculative_num_steps, kv_indices_width),

@@ -728,9 +728,8 @@ class MambaMixer2(torch.nn.Module):
 
             # 3. State Space Model sequence transformation
             n_groups = local_num_groups
-            A_d = (
-                self.A.to(dtype=torch.float32)[:, None, ...][:, :, None]
-                .expand(-1, self.head_dim, self.ssm_state_size)
+            A_d = self.A.to(dtype=torch.float32)[:, None, ...][:, :, None].expand(
+                -1, self.head_dim, self.ssm_state_size
             )
             dt_d = dt_d[:, :, None].expand(-1, -1, self.head_dim)
             dt_bias = self.dt_bias[:, None, ...].expand(-1, self.head_dim)

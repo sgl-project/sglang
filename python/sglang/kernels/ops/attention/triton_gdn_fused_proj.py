@@ -5,7 +5,6 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.ops.attention.fla.beam_replay_layout import GDN_BEAM_REPLAY_WINDOW
-
 from sglang.kernels.ops.attention.linear.fused_gdn_gating import _gdn_gating_values
 from sglang.srt.environ import envs
 from sglang.srt.utils import is_hip
@@ -465,7 +464,9 @@ def _fused_qkvzba_causal_conv1d_update_contiguous_kernel(
             q = pos + hist_len
             from_rec = is_conv_replay & (q >= (KERNEL_WIDTH - 1))
             rec_off = q - (KERNEL_WIDTH - 1)
-            rec_idx = tl.where(rec_off == 0, hist0, tl.where(rec_off == 1, hist1, hist2))
+            rec_idx = tl.where(
+                rec_off == 0, hist0, tl.where(rec_off == 1, hist1, hist2)
+            )
             anchor_pos = tl.where(is_conv_replay, q, pos)
             anchor_value = tl.load(
                 state_base + anchor_pos * stride_state_pos,
@@ -654,8 +655,7 @@ def fused_qkvzba_causal_conv1d_update_contiguous(
             and beam_conv_replay_rows.device == mixed_qkvz.device
         )
         assert (
-            beam_conv_records.ndim == 2
-            and beam_conv_records.dtype == conv_state.dtype
+            beam_conv_records.ndim == 2 and beam_conv_records.dtype == conv_state.dtype
         )
         assert (
             beam_conv_records.stride(1) == 1
