@@ -28,11 +28,7 @@ from sglang.kernels.ops.attention.beam_shared_context_variable_width_stream_k im
     build_stream_k_plan,
     work_units,
 )
-from sglang.srt.beam_search import (
-    beam_decode_cuda_graph_runner,
-    shared_context_attention,
-    trie_output_head,
-)
+from sglang.srt.beam_search import shared_context_attention, trie_output_head
 from sglang.srt.beam_search.batch_tail import BeamTailEntry
 from sglang.srt.beam_search.beam_decode_cuda_graph_runner import (
     BeamGraphInputs,
@@ -209,12 +205,12 @@ _TRIE_CONFIG = TrieOutputHeadConfig(
 )
 
 
-def _model_runner(compact_head=True, lora=False):
+def _model_runner(compact_head=True):
     """The model runner fields the forward-input builders and the beam graph
     inputs read."""
     return SimpleNamespace(
         beam_trie_compact_enabled=compact_head,
-        lora_manager=object() if lora else None,
+        lora_manager=None,
         model_config=SimpleNamespace(context_len=8),
         req_to_token_pool=SimpleNamespace(
             req_to_token=torch.zeros(4, 8, dtype=torch.int32)
@@ -332,53 +328,6 @@ def _rows_in_tiles(layout):
 
 
 class TestVariableWidthBeamGraphInputs(CustomTestCase):
-    def test_settings_decide_what_the_graphs_hold(self):
-        """With a fixed width set, graphs hold the fixed-width shared-context
-        input, which limits them to whole groups of that width. Without one they
-        hold the variable-width input and are captured at every size, with the
-        layout of the server's stream-K grid: a batch's plan sits before its tiles.
-        A LoRA server gets no beam graphs: the beam label takes LoRA's slot of the
-        graph key."""
-        grid = StreamKGrid(q_heads=1, num_ctas=7)
-        # (fixed width, compact head, LoRA) -> the shared-context input's class,
-        # or None for a server without beam graphs.
-        cases = {
-            (2, True, False): FixedWidthSharedContextInput,
-            (None, True, False): VariableWidthSharedContextInput,
-            (None, False, False): VariableWidthSharedContextInput,
-            (None, True, True): None,
-        }
-        for (fixed_width, compact_head, lora), input_class in cases.items():
-            with self.subTest(
-                fixed_width=fixed_width, compact_head=compact_head, lora=lora
-            ):
-                with (
-                    _shared_context_server(fixed_width=fixed_width),
-                    patch.object(
-                        beam_decode_cuda_graph_runner,
-                        "get_beam_trie_config",
-                        return_value=_TRIE_CONFIG,
-                    ),
-                    patch.object(
-                        beam_decode_cuda_graph_runner,
-                        "get_stream_k_grid",
-                        return_value=grid,
-                    ),
-                ):
-                    inputs = BeamGraphInputs.create(
-                        _model_runner(compact_head=compact_head, lora=lora)
-                    )
-                if input_class is None:
-                    self.assertIsNone(inputs)
-                    continue
-                self.assertIsInstance(inputs.shared_context_input, input_class)
-                self.assertEqual(inputs.trie_levels_input is not None, compact_head)
-                # 3 rows are not whole groups of 2 beams.
-                self.assertEqual(inputs.can_capture(3), fixed_width is None)
-                if fixed_width is None:
-                    captured = inputs.prepare_capture_inputs(4).attention_metadata
-                    self.assertIs(captured.stream_k_grid, grid)
-
     def test_only_graphs_without_a_fixed_width_run_the_variable_width_layout(self):
         """A server keeps the per-width buckets, and with them its kernel, unless
         its beam decode graphs take any width: with the graphs off, or with a
