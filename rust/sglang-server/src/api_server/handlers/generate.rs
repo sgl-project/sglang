@@ -17,6 +17,7 @@ use crate::utils::error::Error;
 use super::handle::{
     CoreHandle, ExpectedResponse, LastOutput, RuntimeCall, translate_runtime_error,
 };
+use super::request_journal::{self, Journal, Outcome};
 use crate::api_server::core::{
     BodySnapshot, CoreError, CoreEvent, InFlight, LoggedHeaders, OpenAiRequest, RawBody,
     ReceivedAs, RequestMetrics, RequestRecord, prefetch,
@@ -655,6 +656,12 @@ fn generation_event(item: ResponseItem) -> CoreEvent {
 
 type Entries = HashMap<String, HashMap<Rid, Entry>>;
 
+#[derive(Default)]
+struct GenerationRegistry {
+    abortable: Entries,
+    journal: Journal,
+}
+
 /// How an explicit cancellation ends the calls it selects.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AbortEnding {
@@ -690,7 +697,7 @@ pub(super) enum Cancellation {
 /// Public-ID lookup for explicit cancellation. Internal IDs remain unique;
 /// this index never replaces the runtime's request identity or admission gate.
 #[derive(Clone, Default)]
-pub(super) struct Generations(Arc<Mutex<Entries>>);
+pub(super) struct Generations(Arc<Mutex<GenerationRegistry>>);
 
 struct Entry {
     admission: RequestAdmission,
@@ -702,15 +709,16 @@ impl Generations {
     /// Whether any client generation is between registration and its
     /// terminal response.
     pub(super) fn is_empty(&self) -> bool {
-        self.0.lock().unwrap().is_empty()
+        self.0.lock().unwrap().abortable.is_empty()
     }
 
     fn register(&self, rid: Rid, abort_tx: flume::Sender<AbortSource>) -> Generation {
         let admission = RequestAdmission::pending();
         let (cancelled, cancellation) = oneshot::channel();
-        self.0
-            .lock()
-            .unwrap()
+        let mut registry = self.0.lock().unwrap();
+        let execution = registry.journal.register(rid.client_facing());
+        registry
+            .abortable
             .entry(rid.client_facing().into())
             .or_default()
             .insert(
@@ -724,6 +732,7 @@ impl Generations {
             registry: self.clone(),
             rid,
             admission,
+            execution,
             cancellation,
             observed: None,
             abort_all: false,
@@ -746,10 +755,11 @@ impl Generations {
     /// The entries an abort of `rid`, or of all, selects, taken out of the
     /// index.
     fn detach(&self, rid: Option<&str>) -> Vec<HashMap<Rid, Entry>> {
-        let mut entries = self.0.lock().unwrap();
+        let mut registry = self.0.lock().unwrap();
+        let entries = &mut registry.abortable;
         match rid {
             Some(rid) => entries.remove(rid).into_iter().collect(),
-            None => std::mem::take(&mut *entries).into_values().collect(),
+            None => std::mem::take(entries).into_values().collect(),
         }
     }
 
@@ -794,14 +804,29 @@ impl Generations {
         matched
     }
 
-    fn remove(&self, rid: &Rid) {
-        let mut entries = self.0.lock().unwrap();
+    fn finish(&self, rid: &Rid, execution: Option<u64>, outcome: Outcome) {
+        let mut registry = self.0.lock().unwrap();
+        let entries = &mut registry.abortable;
         if let Some(group) = entries.get_mut(rid.client_facing()) {
             group.remove(rid);
             if group.is_empty() {
                 entries.remove(rid.client_facing());
             }
         }
+        if let Some(execution) = execution {
+            registry
+                .journal
+                .finish(rid.client_facing(), execution, outcome);
+        }
+    }
+
+    pub(super) fn snapshot(
+        &self,
+        rids: &[String],
+        after: Option<u64>,
+        limit: usize,
+    ) -> Result<request_journal::Snapshot, request_journal::ReadError> {
+        self.0.lock().unwrap().journal.snapshot(rids, after, limit)
     }
 }
 
@@ -811,6 +836,7 @@ pub(super) struct Generation {
     registry: Generations,
     rid: Rid,
     pub(super) admission: RequestAdmission,
+    execution: Option<u64>,
     cancellation: oneshot::Receiver<(Cancellation, bool)>,
     /// The cancellation once observed. Preparation, submission and the
     /// response stream may each observe it, and a oneshot receiver must not
@@ -853,9 +879,11 @@ impl Generation {
         self.observed
     }
 
-    pub(super) fn complete(&mut self) {
+    pub(super) fn complete(&mut self, outcome: Outcome) {
         self.admission.complete();
-        self.registry.remove(&self.rid);
+        if self.armed {
+            self.registry.finish(&self.rid, self.execution, outcome);
+        }
         self.armed = false;
     }
 }
@@ -863,7 +891,12 @@ impl Generation {
 impl Drop for Generation {
     fn drop(&mut self) {
         if self.armed {
-            self.registry.remove(&self.rid);
+            let outcome = if self.try_cancelled().is_some() {
+                Outcome::Cancelled
+            } else {
+                Outcome::Failed
+            };
+            self.registry.finish(&self.rid, self.execution, outcome);
             if self.admission.cancel_requires_abort() {
                 let _ = self.abort_tx.send(AbortSource::Guard(self.rid.clone()));
             }

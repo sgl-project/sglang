@@ -4176,6 +4176,96 @@ class AbortResponse(msgspec.Struct, kw_only=True, frozen=True):
         return encode_AbortResponse(self)
 
 
+class RequestStatusCursor(msgspec.Struct, kw_only=True, frozen=True):
+    """sglang.api.v1.RequestStatusCursor: JSON object (unknown keys ignored)."""
+
+    instance_id: str = ""
+    dp_rank: int = 0
+    sequence: int = 0
+
+    @classmethod
+    def from_json_value(cls, value: Any) -> "RequestStatusCursor":
+        """Decode a parsed JSON value; raises JsonContractError on a contract violation."""
+        return decode_RequestStatusCursor(value)
+
+    def to_json_value(self) -> Dict[str, Any]:
+        """Encode to a JSON-ready value (json.dumps-compatible)."""
+        return encode_RequestStatusCursor(self)
+
+
+class GetRequestStatusRequest(msgspec.Struct, kw_only=True, frozen=True):
+    """sglang.api.v1.GetRequestStatusRequest: JSON object (unknown keys ignored)."""
+
+    rids: List[str] = []
+    dp_rank: Optional[int] = None
+    after: Optional[RequestStatusCursor] = None
+    limit: Optional[int] = None
+
+    @classmethod
+    def from_json_value(cls, value: Any) -> "GetRequestStatusRequest":
+        """Decode a parsed JSON value; raises JsonContractError on a contract violation."""
+        return decode_GetRequestStatusRequest(value)
+
+    def to_json_value(self) -> Dict[str, Any]:
+        """Encode to a JSON-ready value (json.dumps-compatible)."""
+        return encode_GetRequestStatusRequest(self)
+
+
+class ActiveRequestStatus(msgspec.Struct, kw_only=True, frozen=True):
+    """sglang.api.v1.ActiveRequestStatus: JSON object (unknown keys ignored)."""
+
+    rid: str = ""
+    execution_id: int = 0
+
+    @classmethod
+    def from_json_value(cls, value: Any) -> "ActiveRequestStatus":
+        """Decode a parsed JSON value; raises JsonContractError on a contract violation."""
+        return decode_ActiveRequestStatus(value)
+
+    def to_json_value(self) -> Dict[str, Any]:
+        """Encode to a JSON-ready value (json.dumps-compatible)."""
+        return encode_ActiveRequestStatus(self)
+
+
+class TerminalRequestStatus(msgspec.Struct, kw_only=True, frozen=True):
+    """sglang.api.v1.TerminalRequestStatus: JSON object (unknown keys ignored)."""
+
+    rid: str = ""
+    execution_id: int = 0
+    sequence: int = 0
+    outcome: str = ""
+
+    @classmethod
+    def from_json_value(cls, value: Any) -> "TerminalRequestStatus":
+        """Decode a parsed JSON value; raises JsonContractError on a contract violation."""
+        return decode_TerminalRequestStatus(value)
+
+    def to_json_value(self) -> Dict[str, Any]:
+        """Encode to a JSON-ready value (json.dumps-compatible)."""
+        return encode_TerminalRequestStatus(self)
+
+
+class GetRequestStatusResponse(msgspec.Struct, kw_only=True, frozen=True):
+    """sglang.api.v1.GetRequestStatusResponse: JSON object (unknown keys ignored)."""
+
+    instance_id: str = ""
+    dp_rank: int = 0
+    snapshot_unix_seconds: float = 0.0
+    active: List[ActiveRequestStatus] = []
+    terminal: List[TerminalRequestStatus] = []
+    next_cursor: Optional[RequestStatusCursor] = None
+    has_more: bool = False
+
+    @classmethod
+    def from_json_value(cls, value: Any) -> "GetRequestStatusResponse":
+        """Decode a parsed JSON value; raises JsonContractError on a contract violation."""
+        return decode_GetRequestStatusResponse(value)
+
+    def to_json_value(self) -> Dict[str, Any]:
+        """Encode to a JSON-ready value (json.dumps-compatible)."""
+        return encode_GetRequestStatusResponse(self)
+
+
 class HealthCheckRequest(msgspec.Struct, kw_only=True, frozen=True):
     """sglang.api.v1.HealthCheckRequest: JSON object (unknown keys ignored)."""
 
@@ -12073,6 +12163,133 @@ def decode_AbortResponse(value: Any) -> AbortResponse:
 def encode_AbortResponse(v: AbortResponse) -> Dict[str, Any]:
     d: Dict[str, Any] = {}
     d["success"] = v.success
+    return d
+
+
+def decode_RequestStatusCursor(value: Any) -> RequestStatusCursor:
+    m = _expect_map(value, expected="struct RequestStatusCursor")
+    kw: Dict[str, Any] = {}
+    for key, x in m.items():
+        if key == "instance_id":
+            kw["instance_id"] = _expect_str(x, expected="a string")
+        elif key == "dp_rank":
+            kw["dp_rank"] = _expect_uint(x, expected="u32")
+        elif key == "sequence":
+            kw["sequence"] = _expect_uint(x, expected="u64")
+    return RequestStatusCursor(**kw)
+
+
+def encode_RequestStatusCursor(v: RequestStatusCursor) -> Dict[str, Any]:
+    d: Dict[str, Any] = {}
+    d["instance_id"] = v.instance_id
+    d["dp_rank"] = v.dp_rank
+    d["sequence"] = v.sequence
+    return d
+
+
+def decode_GetRequestStatusRequest(value: Any) -> GetRequestStatusRequest:
+    m = _expect_map(value, expected="struct GetRequestStatusRequest")
+    kw: Dict[str, Any] = {}
+    for key, x in m.items():
+        if key == "rids":
+            kw["rids"] = [] if x is None else [_expect_str(e, expected="a string") for e in _expect_seq(x, expected="a sequence")]
+        elif key == "dp_rank":
+            kw["dp_rank"] = None if x is None else _expect_uint(x, expected="u32")
+        elif key == "after":
+            kw["after"] = None if x is None else decode_RequestStatusCursor(x)
+        elif key == "limit":
+            kw["limit"] = None if x is None else _expect_uint(x, expected="u32")
+    return GetRequestStatusRequest(**kw)
+
+
+def encode_GetRequestStatusRequest(v: GetRequestStatusRequest) -> Dict[str, Any]:
+    d: Dict[str, Any] = {}
+    if v.rids:
+        d["rids"] = list(v.rids)
+    if v.dp_rank is not None:
+        d["dp_rank"] = v.dp_rank
+    if v.after is not None:
+        d["after"] = encode_RequestStatusCursor(v.after)
+    if v.limit is not None:
+        d["limit"] = v.limit
+    return d
+
+
+def decode_ActiveRequestStatus(value: Any) -> ActiveRequestStatus:
+    m = _expect_map(value, expected="struct ActiveRequestStatus")
+    kw: Dict[str, Any] = {}
+    for key, x in m.items():
+        if key == "rid":
+            kw["rid"] = _expect_str(x, expected="a string")
+        elif key == "execution_id":
+            kw["execution_id"] = _expect_uint(x, expected="u64")
+    return ActiveRequestStatus(**kw)
+
+
+def encode_ActiveRequestStatus(v: ActiveRequestStatus) -> Dict[str, Any]:
+    d: Dict[str, Any] = {}
+    d["rid"] = v.rid
+    d["execution_id"] = v.execution_id
+    return d
+
+
+def decode_TerminalRequestStatus(value: Any) -> TerminalRequestStatus:
+    m = _expect_map(value, expected="struct TerminalRequestStatus")
+    kw: Dict[str, Any] = {}
+    for key, x in m.items():
+        if key == "rid":
+            kw["rid"] = _expect_str(x, expected="a string")
+        elif key == "execution_id":
+            kw["execution_id"] = _expect_uint(x, expected="u64")
+        elif key == "sequence":
+            kw["sequence"] = _expect_uint(x, expected="u64")
+        elif key == "outcome":
+            kw["outcome"] = _expect_str(x, expected="a string")
+    return TerminalRequestStatus(**kw)
+
+
+def encode_TerminalRequestStatus(v: TerminalRequestStatus) -> Dict[str, Any]:
+    d: Dict[str, Any] = {}
+    d["rid"] = v.rid
+    d["execution_id"] = v.execution_id
+    d["sequence"] = v.sequence
+    d["outcome"] = v.outcome
+    return d
+
+
+def decode_GetRequestStatusResponse(value: Any) -> GetRequestStatusResponse:
+    m = _expect_map(value, expected="struct GetRequestStatusResponse")
+    kw: Dict[str, Any] = {}
+    for key, x in m.items():
+        if key == "instance_id":
+            kw["instance_id"] = _expect_str(x, expected="a string")
+        elif key == "dp_rank":
+            kw["dp_rank"] = _expect_uint(x, expected="u32")
+        elif key == "snapshot_unix_seconds":
+            kw["snapshot_unix_seconds"] = _expect_float(x, expected="f64")
+        elif key == "active":
+            kw["active"] = [] if x is None else [decode_ActiveRequestStatus(e) for e in _expect_seq(x, expected="a sequence")]
+        elif key == "terminal":
+            kw["terminal"] = [] if x is None else [decode_TerminalRequestStatus(e) for e in _expect_seq(x, expected="a sequence")]
+        elif key == "next_cursor":
+            kw["next_cursor"] = None if x is None else decode_RequestStatusCursor(x)
+        elif key == "has_more":
+            kw["has_more"] = _expect_bool(x, expected="a boolean")
+    return GetRequestStatusResponse(**kw)
+
+
+def encode_GetRequestStatusResponse(v: GetRequestStatusResponse) -> Dict[str, Any]:
+    d: Dict[str, Any] = {}
+    d["instance_id"] = v.instance_id
+    d["dp_rank"] = v.dp_rank
+    d["snapshot_unix_seconds"] = float(v.snapshot_unix_seconds)
+    if v.active:
+        d["active"] = [encode_ActiveRequestStatus(e) for e in v.active]
+    if v.terminal:
+        d["terminal"] = [encode_TerminalRequestStatus(e) for e in v.terminal]
+    if v.next_cursor is not None:
+        d["next_cursor"] = encode_RequestStatusCursor(v.next_cursor)
+    d["has_more"] = v.has_more
     return d
 
 

@@ -116,6 +116,13 @@ impl SglangService for Mock {
         Err(Status::unimplemented("get_load"))
     }
 
+    async fn get_request_status(
+        &self,
+        _: Request<api::GetRequestStatusRequest>,
+    ) -> Result<Response<api::GetRequestStatusResponse>, Status> {
+        Err(Status::unimplemented("get_request_status"))
+    }
+
     async fn list_models(
         &self,
         _: Request<api::ListModelsRequest>,

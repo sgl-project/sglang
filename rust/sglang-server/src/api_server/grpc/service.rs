@@ -111,6 +111,7 @@ impl GrpcService {
                 generation_policy: GenerationPolicy::default(),
             },
             server_args: Arc::new(ServerArgs {
+                api_keys: args.api_keys,
                 model_config: crate::message::config::ModelConfig {
                     context_len: 4096,
                     vocab_size: 32_000,
@@ -307,6 +308,43 @@ impl SglangService for GrpcService {
         )
         .await?;
         Ok(Response::new(response))
+    }
+
+    async fn get_request_status(
+        &self,
+        request: Request<api::GetRequestStatusRequest>,
+    ) -> Result<Response<api::GetRequestStatusResponse>, Status> {
+        use crate::api_server::handlers::RequestStatusError;
+        use crate::api_server::http::auth::bearer_matches;
+
+        let key = self
+            .server_args
+            .api_keys
+            .admin_api_key
+            .as_deref()
+            .ok_or_else(|| Status::failed_precondition("an admin API key is required"))?;
+        let authorization = request
+            .metadata()
+            .get("authorization")
+            .and_then(|value| value.to_str().ok());
+        if !bearer_matches(authorization, key) {
+            return Err(Status::unauthenticated("invalid admin API key"));
+        }
+        self.core
+            .request_status(request.into_inner())
+            .map(Response::new)
+            .map_err(|error| match error {
+                RequestStatusError::Invalid(message) => Status::invalid_argument(message),
+                RequestStatusError::InstanceChanged => Status::failed_precondition(
+                    "engine instance changed; reconcile from a new snapshot",
+                ),
+                RequestStatusError::Expired => {
+                    Status::out_of_range("terminal history expired; reconcile from a new snapshot")
+                }
+                RequestStatusError::TooManyActive => {
+                    Status::resource_exhausted("too many active matches")
+                }
+            })
     }
 
     async fn set_internal_state(
@@ -1550,6 +1588,83 @@ mod tests {
             .output_ids
             .as_ref()
             .map_or(&[], |ids| ids.ids.as_slice())
+    }
+
+    fn status_request(body: api::GetRequestStatusRequest) -> Request<api::GetRequestStatusRequest> {
+        let mut request = Request::new(body);
+        request
+            .metadata_mut()
+            .insert("authorization", "Bearer sk-admin".parse().unwrap());
+        request
+    }
+
+    #[tokio::test]
+    async fn request_status_replays_completion_between_polls_and_rejects_old_instance() {
+        let harness = Harness::new(2, false, Duration::from_secs(1));
+        let body = api::GetRequestStatusRequest {
+            rids: vec!["tracked".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            harness
+                .service
+                .get_request_status(Request::new(body.clone()))
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::Unauthenticated,
+        );
+        let start = harness
+            .service
+            .get_request_status(status_request(body.clone()))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(start.active.is_empty());
+        let mut stream = harness
+            .service
+            .generate(Request::new(text_request("prompt", "tracked")))
+            .await
+            .unwrap()
+            .into_inner();
+        let intake = harness.next_generation().await;
+        assert!(intake.admission.try_accept());
+        let active = harness
+            .service
+            .get_request_status(status_request(body.clone()))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(active.active.len(), 1);
+        intake
+            .sink
+            .try_send(ResponseItem::Done(chunk(&intake.rid, "ok", 1, true)))
+            .unwrap();
+        assert_eq!(frame(stream.next().await.unwrap().unwrap()).text, "ok");
+        let replay = api::GetRequestStatusRequest {
+            after: start.next_cursor,
+            ..body
+        };
+        let done = harness
+            .service
+            .get_request_status(status_request(replay.clone()))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(done.active.is_empty());
+        assert_eq!(done.terminal.len(), 1);
+        assert_eq!(done.terminal[0].execution_id, active.active[0].execution_id);
+        assert_eq!(done.terminal[0].outcome, "completed");
+        let restarted = Harness::new(2, false, Duration::from_secs(1));
+        assert_eq!(
+            restarted
+                .service
+                .get_request_status(status_request(replay))
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::FailedPrecondition,
+        );
     }
 
     #[tokio::test]
