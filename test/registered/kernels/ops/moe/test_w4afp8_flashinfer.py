@@ -23,6 +23,7 @@ from sglang.srt.layers.moe.token_dispatcher.standard import StandardDispatchOutp
 from sglang.srt.layers.moe.topk import StandardTopKOutput
 from sglang.srt.layers.moe.utils import MoeA2ABackend, MoeRunnerBackend
 from sglang.srt.layers.quantization.w4afp8 import W4AFp8Config, W4AFp8MoEMethod
+from sglang.srt.runtime_context import get_context
 
 # Python's stdlib also has a `test` package; load the existing reference by path.
 _spec = importlib.util.spec_from_file_location(
@@ -39,6 +40,13 @@ def require_sm90_flashinfer():
     pytest.importorskip("flashinfer.fused_moe")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
         pytest.skip("Requires SM90")
+
+
+@pytest.fixture(autouse=True)
+def server_args():
+    # The runner sizes FlashInfer's tune range from the prefill chunk.
+    with get_context().override_server_args(chunked_prefill_size=8192):
+        yield
 
 
 def make_layer(ep_size=1, ep_rank=0, hidden=6144, intermediate=None, experts=256):
@@ -71,15 +79,15 @@ def make_layer(ep_size=1, ep_rank=0, hidden=6144, intermediate=None, experts=256
     a1 = torch.tensor([0.75], device="cuda")
     a2 = torch.tensor([1.25], device="cuda")
     methods = []
-    config = MoeRunnerConfig(
-        activation="silu", is_gated=True, routed_scaling_factor=1.5
-    )
     for backend in (MoeRunnerBackend.CUTLASS, MoeRunnerBackend.FLASHINFER_CUTLASS):
         method = W4AFp8MoEMethod(W4AFp8Config())
         layer = torch.nn.Module()
         layer.moe_tp_size = 8 if ep_size == 1 else 1
         layer.moe_tp_rank = 3 if ep_size == 1 else 0
         layer.moe_ep_size, layer.moe_ep_rank = ep_size, ep_rank
+        config = MoeRunnerConfig(
+            activation="silu", is_gated=True, routed_scaling_factor=1.5, layer=layer
+        )
         with (
             torch.device("cuda"),
             patch(
@@ -138,6 +146,7 @@ def test_real_gate_up_loader(tp_size, tp_rank):
             moe_runner_config=config,
             quant_method=SimpleNamespace(load_up_proj_weight_first=True),
             moe_tp_size=tp_size,
+            moe_tp_rank=tp_rank,
             use_padded_loading=False,
             use_presharded_weights=False,
             use_triton_kernels=False,
@@ -151,7 +160,7 @@ def test_real_gate_up_loader(tp_size, tp_rank):
         )
         up = gate + 64
         for shard, values in (("w1", gate), ("w3", up)):
-            FusedMoE._load_w13(layer, out, 0, shard, values, tp_rank)
+            FusedMoE._load_w13(layer, out, 0, shard, values)
         torch.testing.assert_close(out[:4], up[tp_rank * 4 : (tp_rank + 1) * 4])
         torch.testing.assert_close(out[4:], gate[tp_rank * 4 : (tp_rank + 1) * 4])
 
@@ -160,7 +169,6 @@ def test_payload_and_fail_fast():
     methods, _, config = make_layer(8, 3)
     method, layer = methods[1]
     q = method.flashinfer_quant_info
-    assert (q.moe_tp_size, q.moe_tp_rank, q.moe_ep_size, q.moe_ep_rank) == (1, 0, 8, 3)
     assert len(q.quant_scales) == 8
     assert [t.numel() for t in q.quant_scales[2:]] == [6144, 2048, 0, 0, 32, 32]
     assert all(t.is_contiguous() for t in q.quant_scales)
@@ -179,7 +187,7 @@ def test_payload_and_fail_fast():
             return_value=MoeA2ABackend.FLASHINFER,
         ),
     ):
-        with pytest.raises(ValueError, match="none or deepep"):
+        with pytest.raises(ValueError, match="supports only --moe-a2a-backend none"):
             method._validate_flashinfer_config()
     for name, value in (
         ("activation", "gelu"),
@@ -268,7 +276,7 @@ def test_direct_flashinfer_and_empty_expert_replay(ep_size, ep_rank, finalize):
                 use_w4_group_scaling=True,
                 use_packed_weights=True,
                 use_fused_finalize=finalize,
-                tune_max_num_tokens=8,
+                tune_max_num_tokens=runner._cutlass_moe_tune_max_num_tokens(8),
             )
             direct.mul_(config.routed_scaling_factor)
             torch.testing.assert_close(output, direct, rtol=0, atol=0)
