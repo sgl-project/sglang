@@ -71,7 +71,6 @@ logger = init_logger(__name__)
 class Pi05CheckpointManifest:
     model_path: str
     safetensor_files: list[str] = field(default_factory=list)
-    component_keys: dict[str, list[str]] = field(default_factory=dict)
     skipped_lm_head_keys: list[str] = field(default_factory=list)
 
 
@@ -124,6 +123,7 @@ class Pi05PolicyModel(nn.Module):
         device: torch.device,
         dtype: torch.dtype,
         manifest: Pi05CheckpointManifest,
+        quantization_config: dict | None = None,
     ):
         super().__init__()
         self.config = config
@@ -151,6 +151,37 @@ class Pi05PolicyModel(nn.Module):
                 runtime_role=self.runtime_role,
                 prefix_tensor_parallel=prefix_tensor_parallel,
             )
+        self._fp8_projection_names = []
+        if quantization_config is not None:
+            from sglang.multimodal_gen.runtime.vla.pi05_quantization import (
+                replace_projections,
+                validate_quantization_config,
+            )
+
+            components = validate_quantization_config(quantization_config)
+            if (
+                self.runtime_role != "all"
+                or prefix_tensor_parallel
+                or (
+                    model_parallel_is_initialized()
+                    and get_sequence_parallel_world_size() > 1
+                )
+                or any(
+                    value
+                    for key, value in vars(config).items()
+                    if key.startswith("offload_") and not key.endswith("empty_cache")
+                )
+                or device.type != "cuda"
+                or current_platform.is_rocm()
+                or torch.cuda.get_device_capability(device) < (8, 9)
+                or dtype != torch.bfloat16
+            ):
+                raise ValueError(
+                    "Pi0.5 ModelOpt FP8 requires single-GPU resident BF16 inference"
+                )
+            self._fp8_projection_names = replace_projections(
+                self.core_model, components, quantized=True
+            )
         self.core_model.eval()
         if device.type == "cuda":
             if self._use_componentwise_empty_init():
@@ -167,6 +198,12 @@ class Pi05PolicyModel(nn.Module):
             self._load_weights()
             self.core_model.to(device)
             self._set_prefix_output_device()
+        if self._fp8_projection_names:
+            from sglang.multimodal_gen.runtime.vla.pi05_quantization import (
+                finalize_fp8_weights,
+            )
+
+            finalize_fp8_weights(self.core_model, self._fp8_projection_names)
         if self.runtime_role != "all":
             logger.info("Pi05 split runtime role on rank: %s", self.runtime_role)
         self.action_expert = Pi05ActionExpert(config, self.core_model)
@@ -443,7 +480,13 @@ class Pi05PolicyModel(nn.Module):
             force_diffusers_model=False,
             allow_patterns=["*.json", "*.model", "*.safetensors", "*.txt"],
         )
-        cls._apply_checkpoint_config(local_path, config)
+        config_path = Path(local_path) / "config.json"
+        quantization_config = None
+        if config_path.exists():
+            with config_path.open(encoding="utf-8") as f:
+                checkpoint_config = json.load(f)
+            config.load_checkpoint_config(checkpoint_config)
+            quantization_config = checkpoint_config.get("quantization_config")
         device = torch.device(current_platform.device_type)
         dtype = dtype or cls._dtype_from_config(config.materialize_dtype)
         manifest = cls._inspect_checkpoint(local_path, config)
@@ -459,6 +502,7 @@ class Pi05PolicyModel(nn.Module):
             device=device,
             dtype=dtype,
             manifest=manifest,
+            quantization_config=quantization_config,
         )
 
     @staticmethod
@@ -473,81 +517,42 @@ class Pi05PolicyModel(nn.Module):
         raise ValueError(f"Unsupported Pi05 dtype: {dtype_name}")
 
     @staticmethod
-    def _apply_checkpoint_config(
-        model_path: str,
-        config: Pi05PipelineConfig,
-    ) -> None:
-        config_path = Path(model_path) / "config.json"
-        if not config_path.exists():
-            return
-        with open(config_path, encoding="utf-8") as f:
-            payload = json.load(f)
-
-        config.paligemma_variant = payload.get(
-            "paligemma_variant", config.paligemma_variant
-        )
-        config.action_expert_variant = payload.get(
-            "action_expert_variant", config.action_expert_variant
-        )
-        config.action_horizon = int(payload.get("chunk_size", config.action_horizon))
-        config.n_action_steps = int(
-            payload.get("n_action_steps", config.n_action_steps)
-        )
-        config.action_dim = int(payload.get("max_action_dim", config.action_dim))
-        config.state_dim = int(payload.get("max_state_dim", config.state_dim))
-        config.default_num_inference_steps = int(
-            payload.get("num_inference_steps", config.default_num_inference_steps)
-        )
-        config.max_token_len = int(
-            payload.get("tokenizer_max_length", config.max_token_len)
-        )
-        config.time_embedding_min_period = float(
-            payload.get("min_period", config.time_embedding_min_period)
-        )
-        config.time_embedding_max_period = float(
-            payload.get("max_period", config.time_embedding_max_period)
-        )
-        if "image_resolution" in payload:
-            resolution = tuple(payload["image_resolution"])
-            config.image_size = (int(resolution[0]), int(resolution[1]))
-        input_features = payload.get("input_features") or {}
-        image_keys = []
-        for key, feature in input_features.items():
-            if feature.get("type") == "VISUAL":
-                image_keys.append(key.rsplit(".", 1)[-1])
-            elif feature.get("type") == "STATE":
-                shape = feature.get("shape") or []
-                if shape:
-                    config.state_dim = int(shape[0])
-        config.empty_cameras = int(payload.get("empty_cameras", 0) or 0)
-        image_keys.extend(f"empty_camera_{i}" for i in range(config.empty_cameras))
-        if image_keys:
-            config.image_keys = tuple(image_keys)
-
-        output_features = payload.get("output_features") or {}
-        action_feature = output_features.get("action") or {}
-        action_shape = action_feature.get("shape") or []
-        if action_shape:
-            config.output_action_dim = int(action_shape[0])
-
-    @staticmethod
     def _inspect_checkpoint(
         model_path: str,
         config: Pi05PipelineConfig,
     ) -> Pi05CheckpointManifest:
         path = Path(model_path)
-        safetensor_files = sorted(str(p) for p in path.glob("*.safetensors"))
-        component_keys = {name: [] for name in config.loader_component_map}
+        weight_files = set(path.glob("*.safetensors"))
+        default = Pi05PipelineConfig()
+        for name in ("policy_preprocessor.json", "policy_postprocessor.json"):
+            processor_path = path / name
+            try:
+                if processor_path.is_file():
+                    with processor_path.open(encoding="utf-8") as f:
+                        processor = json.load(f)
+                    state_files = weight_files & {
+                        path / step["state_file"]
+                        for step in processor.get("steps", [])
+                        if step.get("state_file")
+                    }
+                    for state_file in state_files:
+                        with safe_open(state_file, framework="pt", device="cpu") as f:
+                            keys = f.keys()
+                        if any(
+                            Pi05PolicyModel._component_for_source_key(key, default)
+                            is not None
+                            for key in keys
+                        ):
+                            raise ValueError(f"{state_file.name} holds model weights")
+                    weight_files -= state_files
+            except Exception as e:
+                logger.warning(
+                    "Ignoring LeRobot processor config %s: %s", processor_path, e
+                )
+        # LeRobot stores normalization state beside the neural network weights.
+        # Its pre/postprocessor files can contain the same tensor names.
+        safetensor_files = sorted(str(p) for p in weight_files)
         skipped_lm_head_keys: list[str] = []
-
-        try:
-            from safetensors import safe_open
-        except ImportError:
-            return Pi05CheckpointManifest(
-                model_path=model_path,
-                safetensor_files=safetensor_files,
-                component_keys=component_keys,
-            )
 
         for filename in safetensor_files:
             with safe_open(filename, framework="pt", device="cpu") as f:
@@ -557,16 +562,10 @@ class Pi05PolicyModel(nn.Module):
                         and key == "paligemma_with_expert.gemma_expert.lm_head.weight"
                     ):
                         skipped_lm_head_keys.append(key)
-                        continue
-                    for component, prefixes in config.loader_component_map.items():
-                        if any(key.startswith(prefix) for prefix in prefixes):
-                            component_keys[component].append(key)
-                            break
 
         return Pi05CheckpointManifest(
             model_path=model_path,
             safetensor_files=safetensor_files,
-            component_keys=component_keys,
             skipped_lm_head_keys=skipped_lm_head_keys,
         )
 
@@ -610,16 +609,17 @@ class Pi05PolicyModel(nn.Module):
             )
         return list(dict.fromkeys(candidates))
 
-    def _component_for_source_key(self, key: str) -> str | None:
+    @staticmethod
+    def _component_for_source_key(key: str, config: Pi05PipelineConfig) -> str | None:
         if key in {
             "paligemma_with_expert.paligemma.lm_head.weight",
             "paligemma_with_expert.paligemma.model.lm_head.weight",
         }:
             return "paligemma"
-        candidates = self._candidate_weight_keys(key)
+        candidates = Pi05PolicyModel._candidate_weight_keys(key)
         if not candidates:
             return None
-        for component, prefixes in self.config.loader_component_map.items():
+        for component, prefixes in config.loader_component_map.items():
             if any(
                 candidate.startswith(prefix)
                 for candidate in candidates
@@ -632,7 +632,7 @@ class Pi05PolicyModel(nn.Module):
         components = self._ROLE_COMPONENTS[self.runtime_role]
         if components is None:
             return True
-        component = self._component_for_source_key(key)
+        component = self._component_for_source_key(key, self.config)
         return component in components
 
     def _should_read_source_key(self, key: str) -> bool:
@@ -775,6 +775,13 @@ class Pi05PolicyModel(nn.Module):
                     unexpected += 1
                     continue
                 target_key, shard_id = target_weight
+                if target_key.endswith(".weight") and target_key[:-7] in getattr(
+                    self, "_fp8_projection_names", []
+                ):
+                    if shard_id is not None or tensor.dtype != torch.float8_e4m3fn:
+                        raise ValueError(
+                            "Pi0.5 FP8 requires fused E4M3 checkpoint weights"
+                        )
                 target = self._target_tensor_for_key(
                     target_key,
                     target_state,

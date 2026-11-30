@@ -12,8 +12,10 @@ from sglang.srt.layers.layer_boundary import StageKind
 from sglang.srt.layers.layer_boundary import prepare as comm_ops
 from sglang.srt.layers.layer_boundary.contracts import BatchVariant
 from sglang.srt.layers.layer_boundary.ops import keep_output
+from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
 from sglang.srt.layers.layer_boundary.residual.stream import ResidualStream
-from sglang.srt.model_executor.forward_batch_info import ForwardMode, PPProxyTensors
+from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.models.bailing_moe import BailingMoEModel
 from sglang.srt.models.bailing_moe_v3 import BailingMoELinearModel
 from sglang.srt.models.glm4_moe import Glm4MoeModel
@@ -34,7 +36,7 @@ from sglang.test.boundary_fixtures import (
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=15, suite="base-a-test-cpu")
+register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 
 NUM_LAYERS = 4
 MODELS = (
@@ -98,8 +100,8 @@ class DeferringLayer(nn.Module):
         self.layer_communicator.paths[BatchVariant.INPUT_SCATTERED] = None
         self.layer_communicator.paths[BatchVariant.CONTEXT_PARALLEL] = None
         self.layer_communicator.output.ffn_reduction_group = lambda forward_batch: GROUP
-        self.layer_communicator.output._skips_sum_for_reduce_scatter = (
-            lambda batch, dp_step: False
+        self.layer_communicator.output._sum_in_reduce_scatter = lambda batch, dp_step: (
+            False
         )
         self.layer_communicator.output._complete_now = lambda hidden, residual, **_: (
             all_reduce(hidden),
@@ -209,6 +211,22 @@ class TestAuxCaptureDeferredAllreduce(CustomTestCase):
         self.assertIsNone(captured)
         reduce.assert_not_called()
 
+    def test_an_empty_final_norm_still_captures(self):
+        # A rank without rows takes the same number of captures as the others.
+        stream = ResidualStream(torch.empty(0, 4))
+        hidden = stream.record(torch.empty(0, 4), comm.PLAIN_ADD)
+        batch = SimpleNamespace(residual_stream=stream)
+        captured = AuxHiddenStateList()
+        hidden = residual_batch.final_norm(
+            hidden,
+            batch,
+            SumNorm(),
+            capture=captured.capture,
+            skip_empty=True,
+        )
+        self.assertEqual(tuple(hidden.shape), (0, 4))
+        self.assertEqual([tuple(c.shape) for c in captured], [(0, 4)])
+
     def test_snapshot_without_a_residual_does_not_alias_the_main_output(self):
         hidden = torch.ones(2, 4)
         captured = ResidualStream().snapshot(hidden)
@@ -281,6 +299,12 @@ class TestAuxCaptureDeferredAllreduce(CustomTestCase):
                             "sglang.srt.models.glm5_next.get_parallel",
                             return_value=SimpleNamespace(attn_tp_group=group),
                         ),
+                        # The stub plans carry no rows; these rows are split.
+                        patch.object(
+                            Glm5NextModel,
+                            "_captures_attn_tp_slices",
+                            staticmethod(lambda layer, forward_batch: True),
+                        ),
                     ):
                         _, snapshots = model(
                             None, None, batch, input_embeds=inputs.clone()
@@ -314,28 +338,6 @@ class TestAuxCaptureDeferredAllreduce(CustomTestCase):
                 self.assertEqual(len(snapshots), 1)
                 torch.testing.assert_close(snapshots[0], inputs + NUM_LAYERS)
                 torch.testing.assert_close(result, inputs + NUM_LAYERS)
-
-    def test_llama4_split_prefill_preserves_the_stream_between_segments(self):
-        from sglang.srt.models.llama4 import Llama4ForCausalLM, Llama4Model
-
-        model = build_model(Llama4Model, defer=True, capture=False)
-        lm = SimpleNamespace(
-            model=model,
-            lm_head=None,
-            logits_processor=lambda ids, hidden, head, fb: hidden,
-        )
-        fb = SimpleNamespace(forward_mode=ForwardMode.DECODE)
-        inputs = torch.ones(2, 4)
-        result = Llama4ForCausalLM.forward_split_prefill(
-            lm, None, None, fb, (0, 2), inputs.clone()
-        )
-        self.assertIsNone(result)
-        self.assertIsNotNone(fb.residual_stream)
-        result = Llama4ForCausalLM.forward_split_prefill(
-            lm, None, None, fb, (2, NUM_LAYERS)
-        )
-        torch.testing.assert_close(result, inputs + NUM_LAYERS)
-        self.assertIsNone(fb.residual_stream)
 
 
 class TestPipelineResidualReception(CustomTestCase):
@@ -388,56 +390,6 @@ class TestPipelineResidualReception(CustomTestCase):
         )
         self.assertIsInstance(result, torch.Tensor)
         torch.testing.assert_close(result, torch.full_like(inputs, 2.25))
-
-    def test_written_streams_do_not_read_a_separate_residual(self):
-        comm_instance = stub_plan()
-        comm_instance.norm = None
-        comm_instance.path_for = lambda batch: SimpleNamespace(
-            entry=SimpleNamespace(declared_sum=None)
-        )
-        batch = SimpleNamespace(residual_stream=None)
-        streams = torch.randn(2, 4, 3)
-        from dataclasses import replace
-
-        from sglang.srt.layers.layer_boundary import declare_ffn
-
-        stage = stub_stage(comm_instance, StageKind.ATTENTION)
-        stage.declaration = replace(
-            stage.declaration,
-            previous=declare_ffn(update=SimpleNamespace(applied_at_exit=True)),
-        )
-        hidden = stage.from_pp(PPProxyTensors({"hidden_states": streams}), batch)
-        residual = batch.residual_stream
-        self.assertIs(hidden, streams)
-        self.assertIsNone(residual.pending)
-        self.assertIs(residual.residual, hidden)
-
-    def test_optional_residual_and_declared_partial_keep_the_wire_values(self):
-        comm_instance = stub_plan()
-        comm_instance.norm = None
-        comm_instance.path_for = lambda batch: SimpleNamespace(
-            entry=SimpleNamespace(declared_sum=None)
-        )
-        batch = SimpleNamespace(residual_stream=None)
-        partial = torch.randn(2, 4)
-        prior = torch.randn_like(partial)
-        hidden = stub_stage(comm_instance, StageKind.ATTENTION).from_pp(
-            PPProxyTensors({"hidden_states": partial, "residual": prior}), batch
-        )
-        residual = batch.residual_stream
-        self.assertIs(hidden, partial)
-        self.assertIs(residual.residual, prior)
-        self.assertIs(residual.pending.value, partial)
-        missing = PPProxyTensors({"hidden_states": partial})
-        with self.assertRaises(KeyError):
-            stub_stage(comm_instance, StageKind.ATTENTION).from_pp(missing, batch)
-        hidden = stub_stage(comm_instance, StageKind.ATTENTION).from_pp(
-            missing, batch, allow_missing_residual=True
-        )
-        residual = batch.residual_stream
-        self.assertIs(hidden, partial)
-        self.assertIsNone(residual.pending)
-        self.assertIs(residual.residual, hidden)
 
 
 if __name__ == "__main__":

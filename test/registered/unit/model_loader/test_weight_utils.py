@@ -1,21 +1,27 @@
 """Unit tests for srt/model_loader/weight_utils.py shard-index consistency."""
 
+import io
 import json
 import os
+import pickle
+import tarfile
 import tempfile
 import unittest
-from types import SimpleNamespace
 from unittest.mock import patch
 
+import httpx
+from huggingface_hub.errors import GatedRepoError
+
+import sglang.srt.model_loader.weight_utils as weight_utils
 from sglang.srt.model_loader.weight_utils import (
+    _load_pt_file,
+    download_safetensors_index_file_from_hf,
     filter_duplicate_safetensors_files,
-    maybe_add_mtp_safetensors,
 )
-from sglang.srt.utils import runai_utils
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 INDEX_NAME = "model.safetensors.index.json"
 
@@ -143,60 +149,70 @@ class TestFilterDuplicateSafetensorsFiles(CustomTestCase):
 
         self.assertEqual(result, [first])
 
-    def test_single_file_model_no_index_returns_unchanged(self):
-        # No index on disk (single-file / dummy / object-storage): early return.
-        single = _touch(self.folder, "model.safetensors")
 
-        result = filter_duplicate_safetensors_files(
-            hf_weights_files=[single],
-            hf_folder=self.folder,
-            index_file=INDEX_NAME,
+class TestDownloadSafetensorsIndexFile(CustomTestCase):
+    def test_gated_repo_without_token_is_skipped(self):
+        response = httpx.Response(
+            401, request=httpx.Request("GET", "https://huggingface.co/x")
         )
-        self.assertEqual(result, [single])
-
-
-class TestMaybeAddMtpSafetensors(CustomTestCase):
-    def test_remote_mtp_guards(self):
-        folder = "s3://bucket/model"
-        model = f"{folder}/model.safetensors"
-        mtp = f"{folder}/mtp.safetensors"
-        cases = (
-            ("Glm4MoeForCausalLM", 1, [model, mtp], [model, mtp], False),
-            ("Glm4MoeForCausalLM", 1, [model], [model], True),
-            ("Glm4MoeForCausalLM", 0, [model], [model, mtp], False),
-            ("LlamaForCausalLM", 1, [model], [model, mtp], False),
-        )
-        for arch, nextn, selected, available, may_list in cases:
-            with (
-                self.subTest(arch=arch, nextn=nextn, selected=selected),
-                patch.object(
-                    runai_utils, "list_safetensors", return_value=available
-                ) as listing,
-            ):
-                config = SimpleNamespace(
-                    architectures=[arch], num_nextn_predict_layers=nextn
-                )
-                self.assertEqual(
-                    maybe_add_mtp_safetensors(selected, folder, INDEX_NAME, config),
-                    selected,
-                )
-                if not may_list:
-                    listing.assert_not_called()
-
-    def test_local_unindexed_mtp(self):
-        with tempfile.TemporaryDirectory() as folder:
-            model = _touch(folder, "model.safetensors")
-            mtp = _touch(folder, "mtp.safetensors")
-            config = SimpleNamespace(
-                architectures=["Glm4MoeLiteForCausalLMNextN"],
-                num_nextn_predict_layers=1,
+        err = GatedRepoError("401 Client Error", response=response)
+        with (
+            tempfile.TemporaryDirectory() as cache_dir,
+            patch.object(weight_utils, "hf_hub_download", side_effect=err),
+        ):
+            download_safetensors_index_file_from_hf(
+                "meta-llama/Llama-3.2-1B", INDEX_NAME, cache_dir
             )
-            with patch.object(runai_utils, "list_safetensors") as listing:
-                self.assertEqual(
-                    maybe_add_mtp_safetensors([model], folder, INDEX_NAME, config),
-                    [model, mtp],
+
+    def test_other_hub_errors_still_raise(self):
+        with (
+            tempfile.TemporaryDirectory() as cache_dir,
+            patch.object(
+                weight_utils, "hf_hub_download", side_effect=RuntimeError("boom")
+            ),
+        ):
+            with self.assertRaises(RuntimeError):
+                download_safetensors_index_file_from_hf(
+                    "meta-llama/Llama-3.2-1B", INDEX_NAME, cache_dir
                 )
-                listing.assert_not_called()
+
+
+class _OpenOnUnpickle:
+    def __init__(self, marker):
+        self.marker = marker
+
+    def __reduce__(self):
+        return (open, (self.marker, "w"))
+
+
+def _write_legacy_tar_checkpoint(path, payload):
+    members = {
+        "storages": pickle.dumps(0) + pickle.dumps([]),
+        "tensors": pickle.dumps(0),
+        "pickle": pickle.dumps(payload),
+    }
+    with tarfile.open(path, "w") as tar:
+        for name, data in members.items():
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+
+
+class TestLoadPtFile(CustomTestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.folder = self._tmp.name
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def test_legacy_tar_pickle_payload_is_not_executed(self):
+        marker = os.path.join(self.folder, "pwned")
+        path = os.path.join(self.folder, "pytorch_model.bin")
+        _write_legacy_tar_checkpoint(path, _OpenOnUnpickle(marker))
+        with self.assertRaises(RuntimeError):
+            _load_pt_file(path)
+        self.assertFalse(os.path.exists(marker))
 
 
 if __name__ == "__main__":

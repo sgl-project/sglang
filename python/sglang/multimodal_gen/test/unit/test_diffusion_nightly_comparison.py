@@ -1,7 +1,10 @@
 import importlib.util
 import io
+import json
 from pathlib import Path
+from types import SimpleNamespace
 
+import pytest
 from PIL import Image
 
 REPO_ROOT = Path(__file__).resolve().parents[5]
@@ -157,6 +160,57 @@ def test_health_wait_fails_fast_when_the_server_exits(monkeypatch):
         raise AssertionError("wait_for_health should fail once the server exits")
 
 
+@pytest.mark.parametrize(
+    "serve_args, output_root",
+    [("", "outputs"), ("--output-path 'model outputs'", "model outputs")],
+)
+def test_sglang_archives_perf_dumps_from_server_output_root(
+    monkeypatch, tmp_path, serve_args, output_root
+):
+    monkeypatch.chdir(tmp_path)
+    log_dir = tmp_path / "comparison-logs"
+    log_dir.mkdir()
+    monkeypatch.setattr(runner, "_cleanup_sglang_processes", lambda: None)
+    monkeypatch.setattr(runner, "_require_ports_available", lambda ports: None)
+    monkeypatch.setattr(runner, "wait_for_health", lambda *args, **kwargs: None)
+    monkeypatch.setattr(runner, "kill_server", lambda proc: None)
+    monkeypatch.setattr(
+        runner.subprocess,
+        "Popen",
+        lambda *args, **kwargs: SimpleNamespace(stdout=io.StringIO()),
+    )
+
+    def record_request(*args, perf_dump_path):
+        path = Path(perf_dump_path)
+        assert path.is_relative_to(tmp_path / output_root)
+        path.write_text('{"total_duration_ms": 250}')
+        return 0.5
+
+    monkeypatch.setattr(runner, "send_request", record_request)
+    case = dict(
+        id="sample",
+        model="example/model",
+        task="text-to-image",
+        num_gpus=1,
+        prompt="test",
+    )
+    result = runner.run_single(
+        case,
+        "sglang",
+        {"serve_args": serve_args},
+        30000,
+        log_dir,
+        measurement_repeats=2,
+    )
+
+    assert result["error"] is None
+    assert result["first_request_latency_s"] == 0.5
+    assert result["server_latency_samples_s"] == [0.25, 0.25]
+    for sample in ("first", "measured", "measured_2"):
+        dump = log_dir / f"perf_sample_{sample}.json"
+        assert json.loads(dump.read_text())["total_duration_ms"] == 250
+
+
 def test_perf_dump_summary_uses_medians():
     perf_dumps = [
         {
@@ -224,13 +278,15 @@ def test_dashboard_uses_historical_median_and_shows_server_breakdown():
     }
     history = [
         {
+            "methodology": "client-e2e-v1",
+            "warmup_requests": 1,
             "results": [
                 {
                     "case_id": "example",
                     "framework": "sglang",
                     "latency_s": value,
                 }
-            ]
+            ],
         }
         for value in (10.0, 30.0, 9.8)
     ]
@@ -249,3 +305,89 @@ def test_dashboard_uses_historical_median_and_shows_server_breakdown():
     assert "Methodology `client-e2e-v1`" in markdown
     assert "## SGLang Server-Side Breakdown" in markdown
     assert "| model | 10.00 | 0.10 | 9.80 | 0.10 | 196.00 |" in markdown
+
+
+@pytest.mark.parametrize(
+    "current_metadata,history_metadata,comparable",
+    [
+        ({}, {}, True),
+        ({"methodology": "client-e2e-v1", "warmup_requests": 1}, {}, False),
+        ({}, {"methodology": "client-e2e-v1", "warmup_requests": 1}, False),
+        (
+            {"methodology": "client-e2e-v1", "warmup_requests": 1},
+            {"methodology": "client-e2e-v2", "warmup_requests": 1},
+            False,
+        ),
+        (
+            {"methodology": "client-e2e-v1", "warmup_requests": 1},
+            {"methodology": "client-e2e-v1", "warmup_requests": 0},
+            False,
+        ),
+        (
+            {"methodology": "client-e2e-v1", "warmup_requests": 1},
+            {"methodology": "client-e2e-v1", "warmup_requests": 1},
+            True,
+        ),
+    ],
+)
+def test_dashboard_compares_only_matching_measurements(
+    current_metadata, history_metadata, comparable, tmp_path
+):
+    current = {
+        **current_metadata,
+        "results": [
+            {
+                "case_id": "example",
+                "framework": "sglang",
+                "model": "example/model",
+                "latency_s": 12.0,
+            }
+        ],
+    }
+    history = [
+        {
+            **history_metadata,
+            "results": [
+                {"case_id": "example", "framework": "sglang", "latency_s": 10.0}
+            ],
+        }
+    ]
+    charts_dir = tmp_path / "charts"
+
+    markdown, alerts = dashboard.generate_dashboard(
+        current, history, str(charts_dir) if not comparable else None
+    )
+
+    assert bool(alerts) == comparable
+    assert ("Performance Regression Detected" in markdown) == comparable
+    assert ("Excluded 1 historical run(s)" in markdown) != comparable
+    assert not charts_dir.exists()
+
+
+def test_dashboard_filters_before_limiting_baseline_window():
+    metadata = {"methodology": "client-e2e-v1", "warmup_requests": 1}
+    current = {
+        **metadata,
+        "results": [
+            {
+                "case_id": "example",
+                "framework": "sglang",
+                "model": "example/model",
+                "latency_s": 12.0,
+            }
+        ],
+    }
+    incompatible = {
+        "results": [{"case_id": "example", "framework": "sglang", "latency_s": 30.0}]
+    }
+    comparable = {
+        **metadata,
+        "results": [{"case_id": "example", "framework": "sglang", "latency_s": 10.0}],
+    }
+    history = [incompatible] * dashboard.HISTORICAL_BASELINE_RUNS + [comparable]
+
+    markdown, alerts = dashboard.generate_dashboard(current, history)
+
+    assert len(alerts) == 1
+    assert "+20.0% vs 1-run median" in alerts[0]
+    assert "1-run median 10.00s" in markdown

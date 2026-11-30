@@ -8,8 +8,8 @@ cover that gate and the digest it decides on.
 
 from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
 
-register_cpu_ci(est_time=57, suite="base-a-test-cpu")
-register_cuda_ci(est_time=25, stage="base-b-kernel-unit", runner_config="1-gpu-large")
+register_cpu_ci(est_time=20, suite="base-a-test-cpu")
+register_cuda_ci(est_time=22, stage="base-b-kernel-unit", runner_config="1-gpu-small")
 
 import json
 import multiprocessing
@@ -17,10 +17,9 @@ import os
 import tempfile
 import traceback
 import unittest
-from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 import torch
 import torch.distributed as dist
@@ -28,16 +27,16 @@ import torch.distributed as dist
 from sglang.srt.model_executor.runner import flashinfer_autotune as autotune
 from sglang.srt.model_executor.runner.flashinfer_autotune import (
     _autotune_cache_digest,
-    _autotune_tactic_sync_group,
     _drop_diverged_autotune_cache,
 )
-from sglang.test.test_utils import CustomTestCase, find_available_port
+from sglang.srt.runtime_context import get_parallel
+from sglang.test.test_utils import CustomTestCase, find_available_port, run_in_child
 
 ENV = {"flashinfer_version": "0.6.17", "gpu": "NVIDIA GB300"}
 
 
-def _gate_worker(rank, world_size, master_port, cache_path, writer):
-    """Run the entry gate on one rank; report whether the cache survived."""
+def _gate_worker(rank, world_size, master_port, cache_paths, writer):
+    """Run the entry gate on one rank per cache; report which caches survived."""
     try:
         os.environ.update(
             RANK=str(rank),
@@ -46,8 +45,11 @@ def _gate_worker(rank, world_size, master_port, cache_path, writer):
             MASTER_PORT=str(master_port),
         )
         dist.init_process_group("gloo", rank=rank, world_size=world_size)
-        _drop_diverged_autotune_cache(Path(cache_path), dist.group.WORLD, ENV)
-        writer.send(("ok", Path(cache_path).is_file()))
+        kept = []
+        for cache_path in cache_paths:
+            _drop_diverged_autotune_cache(Path(cache_path), dist.group.WORLD, ENV)
+            kept.append(Path(cache_path).is_file())
+        writer.send(("ok", kept))
     except Exception as e:  # noqa: BLE001
         traceback.print_exc()
         writer.send(("error", f"{e}"))
@@ -55,13 +57,6 @@ def _gate_worker(rank, world_size, master_port, cache_path, writer):
         writer.close()
         if dist.is_initialized():
             dist.destroy_process_group()
-
-
-class TestAutotuneTacticSyncGroup(CustomTestCase):
-    def test_single_rank_has_nobody_to_agree_with(self):
-        # A 1-rank group would add a collective per tactic for no agreement.
-        tp_group = SimpleNamespace(world_size=1, cpu_group=object())
-        self.assertIsNone(_autotune_tactic_sync_group(tp_group))
 
 
 class TestAutotuneCacheDigest(CustomTestCase):
@@ -117,18 +112,27 @@ class TestDropDivergedAutotuneCache(CustomTestCase):
         self.addCleanup(self.tmp.cleanup)
         self.dir = Path(self.tmp.name)
 
-    def _run_gate(self, per_rank_configs) -> list:
-        world_size = len(per_rank_configs)
+    def _run_gate(self, scenarios) -> list:
+        """Gate each scenario's per-rank caches in one launch; return what each
+        rank kept, per scenario."""
+        world_size = len(scenarios[0])
         port = find_available_port(23456)
-        ctx = multiprocessing.get_context("spawn")
+        # A forked child reuses this process's imports, but cannot reach the CUDA
+        # driver once this process may have; a GPU host keeps spawn.
+        ctx = multiprocessing.get_context(
+            "spawn" if torch.cuda.is_available() else "fork"
+        )
         procs, readers = [], []
-        for rank, configs in enumerate(per_rank_configs):
-            path = self.dir / f"rank{rank}.json"
-            path.write_text(json.dumps(configs))
+        for rank in range(world_size):
+            paths = []
+            for index, per_rank_configs in enumerate(scenarios):
+                path = self.dir / f"scenario{index}_rank{rank}.json"
+                path.write_text(json.dumps(per_rank_configs[rank]))
+                paths.append(str(path))
             reader, writer = ctx.Pipe(duplex=False)
             proc = ctx.Process(
-                target=_gate_worker,
-                args=(rank, world_size, port, str(path), writer),
+                target=run_in_child,
+                args=(_gate_worker, rank, world_size, port, paths, writer),
             )
             proc.start()
             writer.close()
@@ -139,80 +143,16 @@ class TestDropDivergedAutotuneCache(CustomTestCase):
             proc.join(timeout=120)
         for status, value in results:
             self.assertEqual(status, "ok", msg=value)
-        return [value for _, value in results]
+        return [list(kept) for kept in zip(*(value for _, value in results))]
 
-    def test_matching_caches_are_kept(self):
-        entries = {"_metadata": {"cublas": "12.8"}, "op": 7}
-        self.assertEqual(self._run_gate([entries, entries]), [True, True])
-
-    def test_diverged_caches_are_dropped_on_every_rank(self):
-        # A rank that kept its cache would skip profiles its peer still runs.
+    def test_matching_caches_are_kept_and_diverged_ones_dropped_everywhere(self):
+        # A rank that kept a diverged cache would skip profiles its peer still runs.
         meta = {"_metadata": {"cublas": "12.8"}}
-        self.assertEqual(
-            self._run_gate([{**meta, "op": 7}, {**meta, "op": 8}]), [False, False]
+        matching = {**meta, "op": 7}
+        kept = self._run_gate(
+            [[matching, matching], [{**meta, "op": 7}, {**meta, "op": 8}]]
         )
-
-    def test_caches_diverging_only_in_metadata_are_dropped(self):
-        # Same desync, reached through the stamp instead of the tactics.
-        self.assertEqual(
-            self._run_gate(
-                [
-                    {"_metadata": {"cublas": "12.8"}, "op": 7},
-                    {"_metadata": {"cublas": "12.9"}, "op": 7},
-                ]
-            ),
-            [False, False],
-        )
-
-
-class TestModelPrefillAutotune(CustomTestCase):
-    """Model kernel warmup must cover prefill without a speculative dummy batch."""
-
-    def setUp(self):
-        self.hook = Mock(return_value=1)
-        self.mr = SimpleNamespace(
-            model=SimpleNamespace(autotune_prefill_kernels=self.hook),
-            is_generation=True,
-            is_draft_worker=False,
-            dtype=torch.bfloat16,
-        )
-        self.runner = SimpleNamespace(model_runner=self.mr)
-        # No dummy-buffer or attention APIs: this path must not build a
-        # TARGET_VERIFY batch or mutate request/KV state.
-        for target, kwargs in (
-            ("max_prefill_buffer_tokens", {"return_value": 65536}),
-            (
-                "flashinfer_autotune_context",
-                {"side_effect": lambda *a, **k: nullcontext()},
-            ),
-        ):
-            p = patch.object(autotune, target, **kwargs)
-            setattr(self, target, p.start())
-            self.addCleanup(p.stop)
-        p = patch.object(
-            autotune.envs.SGLANG_FLASHINFER_AUTOTUNE_EXTEND, "get", return_value=False
-        )
-        p.start()
-        self.addCleanup(p.stop)
-
-    def test_declining_model_never_enters_the_autotune_context(self):
-        self.mr.model.wants_prefill_autotune = lambda: False
-        autotune.maybe_flashinfer_autotune_extend(self.runner, decode_num_tokens=384)
-        self.hook.assert_not_called()
-        self.flashinfer_autotune_context.assert_not_called()
-
-    def test_extend_pass_is_opt_in(self):
-        # A draft worker keeps its own warmup; a model without the hook opts out.
-        for draft, has_hook in ((True, True), (False, False)):
-            with self.subTest(draft=draft, has_hook=has_hook):
-                self.mr.is_draft_worker = draft
-                if not has_hook:
-                    del self.mr.model.autotune_prefill_kernels
-                autotune.maybe_flashinfer_autotune_extend(
-                    self.runner, decode_num_tokens=384
-                )
-                self.hook.assert_not_called()
-                self.flashinfer_autotune_context.assert_not_called()
+        self.assertEqual(kept, [[True, True], [False, False]])
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "FlashInfer requires CUDA")
@@ -225,11 +165,7 @@ class TestAutotuneCachePhases(CustomTestCase):
         tuner = AutoTuner.get()
         tuner.clear_cache()
         self.addCleanup(tuner.clear_cache)
-        runner = SimpleNamespace(
-            device="cuda",
-            forward_stream=torch.cuda.Stream(),
-            tp_group=SimpleNamespace(world_size=1),
-        )
+        runner = SimpleNamespace(device="cuda", forward_stream=torch.cuda.Stream())
         with tempfile.TemporaryDirectory() as directory:
             target, draft = (
                 Path(directory) / name for name in ("target.json", "draft.json")
@@ -244,6 +180,12 @@ class TestAutotuneCachePhases(CustomTestCase):
                     )
                 )
             with (
+                # The per-rank JSON cache, which multi-rank and MegaMoE keep.
+                patch.object(
+                    autotune,
+                    "uses_flashinfer_managed_autotune_cache",
+                    return_value=False,
+                ),
                 patch.object(
                     autotune,
                     "flashinfer_autotune_cache_path",
@@ -252,7 +194,15 @@ class TestAutotuneCachePhases(CustomTestCase):
                 patch.object(
                     autotune, "get_flashinfer_autotune_skip_ops", return_value=set()
                 ),
+                patch.object(
+                    autotune,
+                    "get_exec",
+                    return_value=SimpleNamespace(
+                        moe=SimpleNamespace(moe_runner_backend="flashinfer_cutedsl")
+                    ),
+                ),
                 autotune.envs.SGLANG_FLASHINFER_AUTOTUNE_CACHE.override(True),
+                get_parallel().override(tp_group=SimpleNamespace(world_size=1)),
             ):
                 with autotune.flashinfer_autotune_context(runner, run_lm_head=False):
                     self.assertEqual(

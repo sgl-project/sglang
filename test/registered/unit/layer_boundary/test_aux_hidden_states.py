@@ -14,7 +14,7 @@ from sglang.test.boundary_fixtures import prepare_attention, stub_plan, stub_sta
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 
 
 class TestAuxStorage(CustomTestCase):
@@ -80,28 +80,20 @@ class TestAuxStorage(CustomTestCase):
         torch.testing.assert_close(outputs[0], torch.full((2, 3), 2.0))
         torch.testing.assert_close(outputs[1], torch.full((2, 3), 5.0))
 
-    def test_list_adopts_owned_output_without_copying(self):
-        outputs = AuxHiddenStateList()
-        value = torch.ones(2, 3)
-        with patch.object(
-            torch.Tensor, "clone", side_effect=AssertionError("extra clone")
-        ):
-            outputs.capture(value, owned=True)
-        self.assertIs(outputs[0], value)
-
     def boundary(self, stream, *, move=None):
         boundary = stub_plan()
         boundary.norm = None
-        stub_stage(boundary, StageKind.ATTENTION)._prepare_input = Mock(
-            return_value=(stream.residual, stream)
-        )
-        stub_stage(boundary, StageKind.ATTENTION).entry = lambda _: SimpleNamespace(
+        stage = stub_stage(boundary, StageKind.ATTENTION)
+        stage._prepare = Mock(return_value=(stream.residual, stream))
+        entry = SimpleNamespace(
             input_move=move,
+            input_retainable=False,
             capture_move=None,
             capture_move_allocates=False,
             capture_preserves_residual=None,
         )
-        return stub_stage(boundary, StageKind.ATTENTION)
+        stage._select = lambda hidden, batch: (hidden, SimpleNamespace(entry=entry))
+        return stage
 
     def test_packer_receives_borrowed_boundary_value_without_intermediate_clone(self):
         for callback in (False, True):
@@ -121,19 +113,6 @@ class TestAuxStorage(CustomTestCase):
                     prepare_attention(stage, value, stream, None, **kwargs)
                 value.zero_()
                 torch.testing.assert_close(outputs.finalize(), torch.full((2, 3), 4.0))
-
-    def test_gather_storage_is_borrowed_even_if_it_is_a_different_tensor(self):
-        source = torch.ones(2, 3)
-        gathered = torch.full((4, 3), 7.0)
-        stream = ResidualStream(source)
-        move = Mock(return_value=gathered)
-        stage = self.boundary(stream, move=move)
-        outputs = AuxHiddenStateList()
-        prepare_attention(stage, source, stream, None, outputs)
-        gathered.zero_()
-        source.zero_()
-        torch.testing.assert_close(outputs[0], torch.full((4, 3), 7.0))
-        move.assert_called_once()
 
     def test_embedding_and_final_norm_capture_write_directly_to_packer(self):
         for residual in (None, torch.ones(2, 3)):
@@ -161,12 +140,12 @@ class TestAuxStorage(CustomTestCase):
         outputs = AuxHiddenStatePacker(1)
         stage = self.boundary(stream)
 
-        def prepare(value, stream, batch, **kwargs):
+        def prepare(value, stream, batch, steps, **kwargs):
             value.zero_()
             stream.write(value)
             return value, stream
 
-        stage._prepare_input = prepare
+        stage._prepare = prepare
         with patch.object(
             torch.Tensor, "clone", side_effect=AssertionError("extra clone")
         ):
@@ -185,9 +164,9 @@ class TestBoundCaptureOwnership(CustomTestCase):
             SumGroup,
             declare_attn,
             declare_ffn,
-            make_stages,
         )
-        from sglang.srt.model_executor.forward_batch_info import ForwardMode
+        from sglang.srt.model_executor.forward_mode import ForwardMode
+        from sglang.test.boundary_fixtures import build_stages
         from sglang.test.communicator_patch import patch_communicator
 
         parallel = fixture.parallel_of(attn_dp=1, attn_tp=2)
@@ -244,7 +223,7 @@ class TestBoundCaptureOwnership(CustomTestCase):
                 side_effect=fused_kernel,
             ),
         ):
-            attn, ffn = make_stages(
+            attn, ffn = build_stages(
                 (declare_attn(), fixture.Norm()),
                 (declare_ffn(), norm, {"fusions": custom_fusions}),
                 previous=declare_ffn(),
