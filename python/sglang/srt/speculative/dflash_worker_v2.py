@@ -169,7 +169,16 @@ from sglang.srt.speculative.spec_utils import (
     check_simulate_acc_token_mode,
     draft_pp_context,
     draft_tp_context,
+    sample_simulated_acc_len,
     simulated_acc_len_generator,
+)
+from sglang.srt.speculative.verify_row_shard import (
+    gather_full_logits,
+    gather_request_values,
+    local_forced_row_argmax,
+    local_greedy_predict,
+    row_shard_enabled,
+    selector_sampling_accept_local,
 )
 from sglang.srt.utils import (
     async_h2d,
@@ -890,6 +899,159 @@ class DFlashWorkerV2(BaseSpecWorker):
         if self._aux_overlap:
             logger.info("DFLASH aux graph runs on a side stream beside the draft prep")
         self._init_verify_planner()
+        self._row_shard_logged = 0
+        self._row_shard_seen: set = set()
+        self._verify_row_shard = self._maybe_enable_verify_row_shard()
+
+    def _maybe_enable_verify_row_shard(self) -> bool:
+        """Row-shard the target-verify sampling over the attention-TP group (the
+        LM head's dp-lm-head vocab shards). Must run before the graphs capture."""
+        target_lp = self._target_logits_processor
+        if (
+            target_lp is None
+            or not row_shard_enabled()
+            or self._verify_planner is not None
+            or self.lilicorr is not None
+            or self._runtime is not None
+            or not hasattr(target_lp, "enable_verify_row_shard")
+        ):
+            return False
+        lm_head = unwrap_lora_layer(self.target_worker.model_runner.model.lm_head)
+        shard_width = getattr(lm_head, "num_embeddings_per_partition", None)
+        if shard_width is None:
+            return False
+        enabled = target_lp.enable_verify_row_shard(
+            block_size=int(self.block_size), shard_width=int(shard_width)
+        )
+        if enabled and self._target_tp_rank == 0:
+            logger.info(
+                "DFLASH verify sampling row-sharded over attention TP %d: verify "
+                "logits row all-to-all (shard width %d, block %d) replaces the vocab "
+                "all-gather; each rank samples its own requests",
+                get_parallel().attn_tp_size,
+                int(shard_width),
+                int(self.block_size),
+            )
+        return enabled
+
+    def _row_shard_sampling_ok(self, verify: VerifyStep, layout) -> bool:
+        """Whether this verify batch can sample on row-sharded logits (rank-uniform:
+        reads only the batch every attention-TP rank shares)."""
+        batch = verify.batch
+        if layout is not None or batch.has_grammar or batch.return_logprob:
+            return False
+        sampling_info = batch.sampling_info
+        # Penalties, logit bias, grammar, custom processors, the watermark and
+        # sampling masks edit or read full rows.
+        if (
+            sampling_info.facts.edits_logits
+            or sampling_info.sampling_mask_batch_indices is not None
+        ):
+            return False
+        if self._selector_sample is not None:
+            return True
+        # The stock non-selector sampling kernel reads full rows; greedy reads argmax.
+        return (
+            sampling_info.facts.all_greedy or not is_dflash_sampling_verify_available()
+        )
+
+    def _accept_block_row_shard(
+        self,
+        *,
+        local_logits: torch.Tensor,
+        shard,
+        candidates: torch.Tensor,
+        sampling_info,
+        draft_input,
+        prefix_lens: torch.Tensor,
+        bs: int,
+    ) -> BlockAccept:
+        """``_accept_block`` on row-sharded verify logits: each attention-TP rank
+        samples its own requests; the per-request results are all-gathered."""
+        block_size = int(self.block_size)
+        if self._selector_sample is None:
+            target_predict = local_greedy_predict(local_logits, shard, bs)
+            return self._accept_block(
+                candidates=candidates,
+                next_token_logits=None,
+                sampling_info=sampling_info,
+                draft_input=draft_input,
+                prefix_lens=prefix_lens,
+                bs=bs,
+                target_predict=target_predict,
+            )
+        candidate_ids, q_rows = self._selector_sample
+        correct_local, bonus_local, self._draft_probs_buf = (
+            selector_sampling_accept_local(
+                local_logits=local_logits,
+                shard=shard,
+                candidates=candidates,
+                candidate_ids=candidate_ids,
+                q_rows=q_rows,
+                sampling_info=sampling_info,
+                draft_input=draft_input,
+                draft_probs_buf=self._draft_probs_buf,
+                block_verification=self._block_verification,
+            )
+        )
+        values = [correct_local, bonus_local]
+        forced_num_accept_tokens = None
+        sim_real = (
+            SIMULATE_ACC_LEN > 0 and SIMULATE_ACC_TOKEN_MODE == "real-draft-token"
+        )
+        if SIMULATE_ACC_LEN > 0:
+            # The round's one draw; apply_dflash_simulated_acceptance takes it.
+            forced_num_accept_tokens = sample_simulated_acc_len(
+                SIMULATE_ACC_LEN,
+                SIMULATE_ACC_METHOD,
+                block_size,
+                generator=self._simulated_acc_len_rng,
+            )
+            if sim_real:
+                values.append(
+                    local_forced_row_argmax(
+                        local_logits, shard, bs, forced_num_accept_tokens - 1
+                    )
+                )
+        gathered = gather_request_values(torch.stack(values), shard, bs)
+        num_correct_drafts = gathered[0].to(torch.int32)
+        bonus_tokens = gathered[1].contiguous()
+        cap_trim_lens = torch.zeros_like(num_correct_drafts)
+        self._tp_sync.sync(SpecTpSyncSite.DFLASH_SELECTOR, num_correct_drafts)
+        self._tp_sync.sync(SpecTpSyncSite.DFLASH_SELECTOR, bonus_tokens)
+        accept_tokens, accept_lens = block_accept_tokens(
+            candidates, num_correct_drafts, bonus_tokens
+        )
+        new_seq_lens = None
+        if SIMULATE_ACC_LEN > 0:
+            new_seq_lens = apply_dflash_simulated_acceptance(
+                candidates=candidates,
+                target_predict=None,
+                num_correct_drafts=num_correct_drafts,
+                accept_lens=accept_lens,
+                bonus_tokens=bonus_tokens,
+                accept_tokens=accept_tokens,
+                simulate_acc_len=SIMULATE_ACC_LEN,
+                simulate_acc_method=SIMULATE_ACC_METHOD,
+                simulate_acc_token_mode=SIMULATE_ACC_TOKEN_MODE,
+                next_token_logits=None,
+                generator=self._simulated_acc_len_rng,
+                prefix_lens=prefix_lens,
+                new_seq_lens=None,
+                forced_num_accept_tokens=forced_num_accept_tokens,
+                target_bonus_tokens=(gathered[2].contiguous() if sim_real else None),
+            )
+            cap_trim_lens = None
+        if new_seq_lens is None:
+            new_seq_lens = prefix_lens + accept_lens.to(prefix_lens.dtype)
+        return BlockAccept(
+            num_correct_drafts=num_correct_drafts,
+            bonus_tokens=bonus_tokens,
+            accept_lens=accept_lens,
+            tokens=accept_tokens,
+            cap_trim_lens=cap_trim_lens,
+            new_seq_lens=new_seq_lens,
+        )
 
     def _init_verify_planner(self) -> None:
         """Confidence-scheduled verify (SGLANG_RAGGED_VERIFY_MODE cap-accept or
@@ -3872,13 +4034,39 @@ class DFlashWorkerV2(BaseSpecWorker):
             kv_weight_version_record = target_out.kv_weight_version_record
         logits_output = target_out.logits_output
         can_run_cuda_graph = target_out.can_run_cuda_graph
+        row_shard = getattr(logits_output, "next_token_logits_row_shard", None)
+        sharded = False
+        if row_shard is not None:
+            logits_output.next_token_logits_row_shard = None
+            sharded = self._row_shard_sampling_ok(verify, layout)
+            if row_shard.rank == 0 and self._row_shard_logged < 2:
+                kind = "sharded" if sharded else "gathered"
+                if kind not in self._row_shard_seen:
+                    self._row_shard_seen.add(kind)
+                    self._row_shard_logged += 1
+                    logger.info(
+                        "DFLASH verify row shard %s: bs=%d, requests/rank=%d, local rows "
+                        "%s, selector=%s",
+                        kind,
+                        bs,
+                        row_shard.requests_per_rank,
+                        tuple(logits_output.next_token_logits.shape),
+                        self._selector_sample is not None,
+                    )
+            if not sharded:
+                # Reads or edits full logits: rebuild the stock [bs * block, V].
+                logits_output.next_token_logits = gather_full_logits(
+                    logits_output.next_token_logits, row_shard, bs * block_size
+                )
         target_lp = self._target_logits_processor
         # Deferred vocab shard: the accept reads its argmax only, or its top-k
         # support (sparse verify), or the gather finishes.
         argmax_on_shard = False
         sparse_on_shard = False
-        if target_lp is not None and target_lp.is_deferred_shard(
-            logits_output.next_token_logits
+        if (
+            not sharded
+            and target_lp is not None
+            and target_lp.is_deferred_shard(logits_output.next_token_logits)
         ):
             argmax_on_shard = self._can_skip_verify_logits(verify)
             # A staged selector sample implies a sampled (not all-greedy) batch.
@@ -3898,6 +4086,8 @@ class DFlashWorkerV2(BaseSpecWorker):
                     logits_output.next_token_logits
                 )
 
+        # A row-sharded batch runs no stage (`_row_shard_sampling_ok`): adjust hands
+        # back this rank's rows and the batch's sampling info.
         logits, info = verify.adjust(
             logits_output,
             host_tree=host_tree,
@@ -3918,17 +4108,32 @@ class DFlashWorkerV2(BaseSpecWorker):
                 target_predict = target_lp.deferred_argmax(logits).view(
                     bs, int(self.block_size)
                 )
-        accept = self._accept_block(
-            candidates=draft_tokens,
-            next_token_logits=None if argmax_on_shard or sparse_on_shard else logits,
-            sampling_info=info,
-            draft_input=draft_input,
-            prefix_lens=prefix_lens,
-            bs=bs,
-            target_predict=target_predict,
-            cutoff_verify_lens=None if layout is None else layout.verify_lens,
-            sparse_support=sparse_support,
-        )
+        if sharded:
+            # Nothing after the accept reads the logits (`_row_shard_sampling_ok`).
+            logits_output.next_token_logits = None
+            accept = self._accept_block_row_shard(
+                local_logits=logits,
+                shard=row_shard,
+                candidates=draft_tokens,
+                sampling_info=info,
+                draft_input=draft_input,
+                prefix_lens=prefix_lens,
+                bs=bs,
+            )
+        else:
+            accept = self._accept_block(
+                candidates=draft_tokens,
+                next_token_logits=None
+                if argmax_on_shard or sparse_on_shard
+                else logits,
+                sampling_info=info,
+                draft_input=draft_input,
+                prefix_lens=prefix_lens,
+                bs=bs,
+                target_predict=target_predict,
+                cutoff_verify_lens=None if layout is None else layout.verify_lens,
+                sparse_support=sparse_support,
+            )
         accept = verify.commit(accept, logits_output=logits_output)
         if argmax_on_shard or sparse_on_shard:
             # Nothing after the accept reads the shard (`_can_skip_verify_logits`,
