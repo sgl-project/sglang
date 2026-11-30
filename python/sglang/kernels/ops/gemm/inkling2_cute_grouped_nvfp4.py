@@ -1893,9 +1893,7 @@ def routed_swap_matmul(
     # reads are needed, including during CUDA graph capture. Larger/unknown
     # groups retain the original schedule and compute tile.
     token_tile = (
-        32
-        if max_expert_rows is not None and 0 < max_expert_rows <= 32
-        else 128
+        32 if max_expert_rows is not None and 0 < max_expert_rows <= 32 else 128
     )
     _compile(experts, n, k, token_tile)(
         weight,
