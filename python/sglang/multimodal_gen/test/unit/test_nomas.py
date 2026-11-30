@@ -1298,14 +1298,15 @@ def test_offline_request_with_several_outputs_runs_one_sample_per_output():
     assert not torch.equal(outputs[0].latents, outputs[1].latents)
 
 
-def _fp8_linear(in_features, out_features, device=None):
+def _fp8_linear(in_features, out_features, device=None, quant_config=None):
     with torch.device(device or "cpu"):
         return Fp8Linear(
             in_features,
             out_features,
             bias=False,
             params_dtype=torch.bfloat16,
-            quant_config=Fp8Config(
+            quant_config=quant_config
+            or Fp8Config(
                 is_checkpoint_fp8_serialized=True,
                 weight_block_size=[128, 128],
                 activation_block_size=(128, 128),
@@ -1339,6 +1340,47 @@ def test_pixelumm_fp8_linear_quantized_reference(tokens):
     # FP8 GEMM scales each K block before FP32 accumulation; BF16 rounding
     # can differ from multiplying fully dequantized operands once.
     torch.testing.assert_close(output, reference, rtol=0.008, atol=0.008)
+
+
+@pytest.mark.skipif(
+    not is_nvidia_cuda or torch.cuda.get_device_capability() < (8, 9),
+    reason="requires NVIDIA SM89+ FP8 tensor cores",
+)
+@torch.inference_mode()
+def test_pixelumm_fp8_gate_up_share_only_the_current_input():
+    torch.manual_seed(17)
+    gate = _fp8_linear(256, 256, "cuda").eval()
+    up = _fp8_linear(256, 128, "cuda", gate.quant_method.quant_config).eval()
+    for layer in (gate, up):
+        weight = torch.randn_like(layer.weight, dtype=torch.bfloat16)
+        layer.weight.data, scales = _quantize_block_fp8_activation(weight)
+        layer.weight_scale_inv.data = scales[::128].contiguous()
+
+    x = torch.randn(2, 256, 65, device="cuda", dtype=torch.bfloat16).transpose(1, 2)
+    quantizer = _quantize_block_fp8_activation
+    with patch(
+        f"{quantizer.__module__}.{quantizer.__name__}", wraps=quantizer
+    ) as quant:
+
+        def check(value, expected_calls):
+            reference = gate(value), up(value)
+            quant.reset_mock()
+            result = gate.project_pair(value, up)
+            assert quant.call_count == expected_calls
+            for actual, expected in zip(result, reference, strict=True):
+                torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+        check(x, 1)
+        check(x + 1, 1)
+        check(x, 1)
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            check(x.float(), 1)
+            check(x[:, :0].float(), 0)
+        with up.register_forward_pre_hook(lambda _, args: (args[0] + 1,)):
+            check(x, 2)
+        up.train()
+        with pytest.raises(RuntimeError, match="requires eval"):
+            gate.project_pair(x, up)
 
 
 @pytest.mark.skipif(not is_nvidia_cuda, reason="requires CUDA transfers")
