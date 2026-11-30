@@ -371,6 +371,22 @@ register_kernel(
 )
 register_kernel(
     KernelSpec(
+        op="attention.step5_dsa_indexer_norm_rope",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.attention.step5_dsa_indexer:step5_dsa_indexer_norm_rope",
+        capabilities=CUDA_ONLY,
+    )
+)
+register_kernel(
+    KernelSpec(
+        op="attention.step5_dsa_append_ring",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.attention.step5_dsa_indexer:step5_dsa_append_ring",
+        capabilities=CUDA_ONLY,
+    )
+)
+register_kernel(
+    KernelSpec(
         op="attention.step5_dsa_select_blocks",
         backend=KernelBackend.TRITON,
         target="sglang.kernels.ops.attention.step5_dsa_indexer:step5_dsa_select_blocks",
