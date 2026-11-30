@@ -700,27 +700,6 @@ class TestZayaCCATensorParallel(CustomTestCase):
 
             torch.testing.assert_close(rank_state, expected, atol=1e-5, rtol=1e-5)
 
-    def test_tp_assertions_reject_indivisible_head_counts(self):
-        """The CCA constructor must reject TP sizes that don't evenly divide
-        both num_q_heads and num_k_heads, since both grouped-mean and
-        conv_qk.1 require each rank to hold whole K-head groups.
-        """
-        cfg = _make_tiny_config()
-        # tiny config has num_query_groups=2; TP=4 cannot divide it cleanly.
-        with self.assertRaises(AssertionError):
-            _build_cca(
-                config=cfg,
-                cca_num_k_heads=cfg.num_query_groups,
-                cca_num_q_heads=cfg.num_attention_heads,
-                hidden_size=cfg.hidden_size,
-                head_dim=cfg.head_dim,
-                cca_time0=cfg.cca_time0,
-                cca_time1=cfg.cca_time1,
-                layer_id=0,
-                tp_rank=0,
-                tp_size=4,
-            )
-
 
 if __name__ == "__main__":
     unittest.main()

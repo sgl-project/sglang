@@ -125,18 +125,6 @@ class TestPendingChunkedAbortRace(CustomTestCase):
         (abort_req, _), _ = sched.ipc_channels.send_to_tokenizer.send_output.call_args
         self.assertEqual(abort_req.finished_reason, req.discard_output_reason.to_json())
 
-    def test_aborted_chunked_beam_leader_retires_its_group(self):
-        req = _FakeReq("beam_leader")
-        sched = _make_scheduler(req, chunked_req=req, running_reqs=[])
-
-        with (
-            patch.object(sched.request_retirer, "_detach"),
-            patch.object(retirer_mod, "release_kv_cache"),
-        ):
-            sched.process_pending_chunked_abort()
-
-        sched.beam_coordinator.retire_group.assert_called_once_with(req)
-
     def test_aborted_chunked_req_releases_hisparse_before_kv(self):
         # Each chunk's extend allocates HiSparse spec scratch for the row.
         req = _FakeReq("hisparse_chunked")

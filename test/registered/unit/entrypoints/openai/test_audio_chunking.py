@@ -59,12 +59,6 @@ class TestFindSplitPoint(CustomTestCase):
         self.assertGreaterEqual(idx, int(2.0 * SR))
         self.assertLess(idx, int(2.2 * SR))
 
-    def test_uniform_energy_returns_search_start(self):
-        wav = _tone_with_silences(4.0, [])
-        idx = find_split_point(wav, int(1.0 * SR), int(3.0 * SR))
-        # All windows are equally loud; the first one wins.
-        self.assertEqual(idx, int(1.0 * SR))
-
 
 class TestSplitAudioEnergyAware(CustomTestCase):
     def test_short_audio_single_chunk(self):

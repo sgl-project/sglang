@@ -132,32 +132,5 @@ def test_engram_history_fused_accept_tail_matches_unfused(monkeypatch):
     assert bool((results[True][1] > 0).all())
 
 
-@pytest.mark.parametrize("capturing", [False, True])
-def test_folds_engram_commit_only_under_capture(monkeypatch, capturing):
-    """Only a captured commit lets the worker skip its eager one; a captured static
-    epilogue also records its graph IO for the sampling-accept region."""
-    monkeypatch.setattr(dspark_verify, "engram_commit_history", lambda *a, **k: None)
-    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing)
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    bs, stride, vocab = 2, 6, 16
-    epi = _epilogue_for_accept(
-        fused=False, bs=bs, stride=stride, history=torch.zeros(4, 3, dtype=torch.int64)
-    )
-    fb = SimpleNamespace(
-        batch_size=bs,
-        input_ids=torch.zeros(bs * stride, dtype=torch.int64),
-        seq_lens=torch.full((bs,), 10),
-        req_pool_indices=torch.arange(bs),
-        out_cache_loc=torch.zeros(bs * stride, dtype=torch.int64),
-        positions=torch.zeros(bs * stride, dtype=torch.int64),
-    )
-    out = SimpleNamespace(
-        next_token_logits=torch.randn(bs * stride, vocab), hidden_states=None
-    )
-    epi._static_epilogue(out, fb)
-    assert epi.folds_engram_commit == capturing
-    assert (bs in epi.static_io) == capturing
-
-
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

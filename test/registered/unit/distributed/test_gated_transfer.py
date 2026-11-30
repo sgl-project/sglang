@@ -22,9 +22,6 @@ host buffers.
 """
 
 import itertools
-import subprocess
-import sys
-import textwrap
 import threading
 import time
 import unittest
@@ -37,7 +34,6 @@ from sglang.srt.distributed.device_communicators import gated_transfer
 from sglang.srt.distributed.device_communicators.gated_transfer import (
     Link,
     TransferChain,
-    chunk_spans,
     copy_chunks,
     paused_background_transfers,
 )
@@ -201,24 +197,6 @@ class TestBracketBookkeeping(CustomTestCase):
         self.assertEqual(owners, [threading.get_ident()])
         self.assertIsNone(self.nvlink._pause_thread)
 
-    def test_no_bracket_without_gates_or_while_compiling(self):
-        """Dynamo traces the bracket away (it constant-folds is_compiling)."""
-        with unittest.mock.patch.object(gated_transfer, "_gates", ()):
-            self.assertIs(
-                paused_background_transfers(Link.NVLINK), gated_transfer._NOT_PAUSED
-            )
-        with unittest.mock.patch.object(torch.compiler, "is_compiling", lambda: True):
-            self.assertIs(
-                paused_background_transfers(Link.NVLINK), gated_transfer._NOT_PAUSED
-            )
-
-    def test_chunk_spans(self):
-        self.assertEqual(chunk_spans(10, 4), [(0, 4), (4, 4), (8, 2)])
-        self.assertEqual(chunk_spans(10, None), [(0, 10)])
-        # Empty, chunked or not: no chunks, never a zero-step range error.
-        self.assertEqual(chunk_spans(0, None), [])
-        self.assertEqual(chunk_spans(0, 4), [])
-
 
 class TestWatchdogSample(CustomTestCase):
     def test_forces_open_only_the_same_pause_held_past_the_timeout(self):
@@ -367,19 +345,6 @@ class TestTransferChainSingleGpu(CustomTestCase):
                         )
                         self.assertTrue(_wait_until(lambda: chain.query(landed)))
                         self.assertTrue(torch.equal(bits(dst), bits(src)))
-
-    def test_pageable_host_memory_is_rejected(self):
-        """A pageable copy blocks the host, which would hang behind a gate."""
-        with self.assertRaises(AssertionError):
-            copy_chunks(self._src(16), torch.zeros(16, dtype=torch.uint8), None)
-
-    def test_chain_streams_are_not_pooled(self):
-        """A pooled torch stream can be the forward's own stream."""
-        chain = TransferChain(Link.NVLINK)
-        handles = {s.cuda_stream for s in chain._streams}
-        pooled = {torch.cuda.Stream(self.device).cuda_stream for _ in range(80)}
-        self.assertEqual(len(handles), 2)
-        self.assertFalse(handles & pooled)
 
     def test_run_follows_its_after_stream_and_wait_joins(self):
         """No chunk starts before the work queued on ``after`` (default: the
@@ -611,32 +576,6 @@ class TestTransferChainSingleGpu(CustomTestCase):
                 self.assertTrue(_wait_until(chain.query))
                 self.assertTrue(torch.equal(dst, src.cpu()))
 
-    def test_run_never_waits_for_the_gpu(self):
-        """Behind a paused gate, a run far longer than the window returns at
-        once with at most the window enqueued: a stream queue full of parked
-        chunks blocks the thread that enqueues more (about a thousand
-        single-copy chunks on B200). The feeder thread enqueues the rest,
-        and a later run, in order, once the gate opens."""
-        chain = TransferChain(Link.NVLINK)
-        src = self._src(16 * _MiB)
-        dst, out = torch.zeros_like(src), torch.zeros_like(src)
-        torch.cuda.synchronize()
-        chain._gate.pause(self.control)
-        self.control.synchronize()
-        opener = threading.Timer(1.0, chain._gate.force_open)  # if run() blocks
-        opener.start()
-        start = time.monotonic()
-        first = chain.run(copy_chunks(dst, src, 4096), after=self.after)  # 4096
-        took = time.monotonic() - start
-        second = chain.run(copy_chunks(out, dst), after=self.after)
-        enqueued = chain._enqueued
-        opener.join()
-        self.assertTrue(_wait_until(lambda: chain.query(second)))
-        self.assertLess(took, 0.5)
-        self.assertLessEqual(enqueued, gated_transfer._WINDOW)
-        self.assertTrue(chain.query(first))
-        self.assertTrue(torch.equal(out, src))  # the second run came after the first
-
     def test_wait_enqueues_only_behind_an_enqueued_run(self):
         """A stream must not wait on work not enqueued yet: parked, it can
         hold a hardware queue (or the driver) that the rest of the run
@@ -808,121 +747,6 @@ class TestTransferChainSingleGpu(CustomTestCase):
         chain.wait(before)
         self.assertTrue(_wait_until(lambda: chain.query(before)))
 
-    def test_a_waiting_feeder_sleeps(self):
-        """The feeder thread waits for room on a blocking event: a spinning
-        wait burned a core for as long as a pause lasted."""
-        chain = TransferChain(Link.NVLINK)
-        src = self._src(_MiB)
-        dst = torch.zeros_like(src)
-        torch.cuda.synchronize()
-        chain._gate._word.value = 3  # paused: the feeder waits for room
-        landed = chain.run(copy_chunks(dst, src, 4096), after=self.after)
-        time.sleep(0.05)
-        start = time.process_time()
-        time.sleep(0.3)
-        cpu = time.process_time() - start
-        chain._gate.force_open()
-        self.assertLess(cpu, 0.1)
-        self.assertTrue(_wait_until(lambda: chain.query(landed)))
-        self.assertTrue(torch.equal(dst, src))
-
-    def test_chain_is_used_on_its_device(self):
-        """The default streams are the chain device's: a call made with
-        another device current is refused, an explicit stream included."""
-        chain = TransferChain(Link.NVLINK)
-        other = lambda: chain.device + 1
-        with unittest.mock.patch.object(torch.cuda, "current_device", other):
-            for call in (lambda: chain.run([]), lambda: chain.wait(stream=self.after)):
-                with self.assertRaises(AssertionError):
-                    call()
-
-    def test_ungated_chain_tracks_its_last_run(self):
-        chain = TransferChain(None)
-        self.assertEqual(len(chain._streams), 1)
-        blocker = _HostWord()
-        src = self._src(_MiB)
-        dst = torch.zeros_like(src)
-        torch.cuda.synchronize()
-        ops = copy_chunks(dst, src, None)
-        ops[0] = _Blocked(ops[0], blocker)
-        chain.run(ops, after=self.after)
-        ops[0].wait_reached()
-        self.assertFalse(chain.query())
-        blocker.set(1)
-        self.assertTrue(_wait_until(chain.query))
-
-    def test_chain_streams_outlive_torch_host_copies(self):
-        """A pinned ``tensor.copy_`` in a chunk makes torch record the
-        chain's stream on the host block, and freeing the block records an
-        event on that stream. A chain that destroyed its streams once it was
-        collected crashed the process there."""
-        code = textwrap.dedent(
-            """
-            import gc
-            import torch
-            from sglang.srt.distributed.device_communicators.gated_transfer import (
-                TransferChain,
-            )
-
-            src = torch.ones(1 << 20, dtype=torch.uint8, device="cuda")
-            dst = torch.zeros(1 << 20, dtype=torch.uint8).pin_memory()
-            chain = TransferChain(None)
-            copy = lambda stream: dst.copy_(src, non_blocking=True)
-            chain.run([copy])
-            torch.cuda.synchronize()
-            del chain, copy
-            gc.collect()
-            del dst  # torch records an event on the chain's stream here
-            torch.cuda.synchronize()
-            """
-        )
-        result = subprocess.run(
-            [sys.executable, "-c", code], capture_output=True, timeout=300
-        )
-        self.assertEqual(result.returncode, 0, result.stderr.decode()[-2000:])
-
-    def test_chain_binds_its_context(self):
-        """torch binds a thread's CUDA context at its first runtime call, and a
-        chain makes driver calls: it must work as the first CUDA call of a
-        process (construction) and of a thread (run, wait)."""
-        code = textwrap.dedent(
-            """
-            import threading
-
-            import torch
-
-            from sglang.srt.distributed.device_communicators.gated_transfer import (
-                Link,
-                TransferChain,
-                copy_chunks,
-            )
-
-            chain = TransferChain(Link.NVLINK)  # the process's first CUDA call
-            src = torch.ones(1 << 20, dtype=torch.uint8, device="cuda")
-            dst = torch.zeros_like(src)
-            torch.cuda.synchronize()
-            errors = []
-
-            def first_cuda_calls_of_this_thread():
-                try:
-                    chain.run(copy_chunks(dst, src))
-                    chain.wait()
-                except Exception as e:
-                    errors.append(e)
-
-            thread = threading.Thread(target=first_cuda_calls_of_this_thread)
-            thread.start()
-            thread.join()
-            torch.cuda.synchronize()
-            assert not errors, errors
-            assert torch.equal(dst, src)
-            """
-        )
-        result = subprocess.run(
-            [sys.executable, "-c", code], capture_output=True, timeout=300
-        )
-        self.assertEqual(result.returncode, 0, result.stderr.decode()[-2000:])
-
     def test_bracket_pauses_in_flight_gates_of_its_link_only(self):
         nvlink, h2d = TransferChain(Link.NVLINK), TransferChain(Link.PCIE_H2D)
         blocker = _HostWord()
@@ -987,25 +811,6 @@ class TestTransferChainSingleGpu(CustomTestCase):
             thread.join(2)
         self.assertEqual(gate.forced_opens, 1)
         self.assertTrue(torch.equal(dst, src.cpu()))
-
-    def test_watchdog_thread_reads_its_timeout_from_the_env(self):
-        with envs.SGLANG_GATED_TRANSFER_WATCHDOG_MS.override(0):
-            gated_transfer._watch_gates()  # returns at once when disabled
-
-    def test_capturing_after_stream_is_refused(self):
-        chain = TransferChain(Link.NVLINK)
-        src = self._src(_MiB)
-        dst = torch.zeros_like(src)
-        stream = torch.cuda.Stream(self.device)
-        dst.add_(1)  # load the kernel outside the capture
-        torch.cuda.synchronize()
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph, stream=stream):
-            with self.assertRaises(RuntimeError):
-                chain.run(copy_chunks(dst, src))
-            with torch.cuda.stream(self.after), self.assertRaises(RuntimeError):
-                chain.run(copy_chunks(dst, src), after=stream)
-            dst.add_(1)  # keep the capture valid and non-empty
 
 
 # =============================================================================

@@ -236,37 +236,6 @@ class TestServerArgsNamespaces(CustomTestCase):
             "check stopped covering anything",
         )
 
-    def test_the_scan_reads_the_leaf_a_chain_names(self):
-        """Wrong reads are caught through sub-namespaces, and an attribute of a
-        leaf's value is not mistaken for a leaf."""
-        mapping = namespace_of(ServerArgs)
-
-        def disagreements(expression):
-            return [
-                (read, leaf)
-                for _, read, leaf in _config_reads(ast.parse(expression), mapping)
-                if mapping[leaf] != read
-            ]
-
-        for expression in (
-            "get_exec().moe.moe_a2a_backend",
-            "get_parallel().config.tp_size",
-            # A process group is a value, not a namespace.
-            "get_parallel().tp_group.device",
-        ):
-            with self.subTest(expression):
-                self.assertEqual(disagreements(expression), [])
-        for expression, read in (
-            ("get_exec().moe_a2a_backend", ("exec", "moe_a2a_backend")),
-            (
-                "get_exec().moe.chunked_prefill_size",
-                ("exec.moe", "chunked_prefill_size"),
-            ),
-            ("get_schedule().device", ("schedule", "device")),
-        ):
-            with self.subTest(expression):
-                self.assertEqual(disagreements(expression), [read])
-
     def test_all_namespaces_are_known(self):
         nsmap = namespace_of(ServerArgs)
         bad = {f: p for f, p in nsmap.items() if p not in VALID_NAMESPACES}

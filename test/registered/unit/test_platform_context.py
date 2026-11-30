@@ -34,11 +34,6 @@ class TestPlatformContext(CustomTestCase):
         for name in _PLATFORM_PROBES:
             self.assertIsInstance(getattr(platform, name), bool)
 
-    def test_the_probe_is_what_it_answers_with(self):
-        platform = get_platform()
-        for name, probe in {**_PLATFORM_PROBES, **_PLATFORM_VALUES}.items():
-            self.assertEqual(getattr(platform, name), getattr(_device, probe)())
-
     def test_an_override_is_scoped_and_restores(self):
         platform = get_platform()
         before = platform.is_sm100

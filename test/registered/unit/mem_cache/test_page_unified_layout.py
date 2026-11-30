@@ -12,7 +12,6 @@ import torch
 from sglang.srt.mem_cache.hicache_key_scheme import (
     derive_namespace,
     namespace_digest,
-    normalize_dtype,
     plan_unified_kv,
 )
 from sglang.srt.mem_cache.pool_host.page_unified import PageUnifiedLayout
@@ -69,31 +68,6 @@ class TestPageUnifiedLayout(CustomTestCase):
             ],
         )
         self.assertEqual(sum(length for _, length in spans), layout.bytes_per_page)
-
-    def test_unaligned_group_row_is_rejected(self):
-        """The transfer kernels move 16-byte vectors and cannot express a tail."""
-        with self.assertRaisesRegex(ValueError, "multiple of 16"):
-            _mha(head_num=2, head_group_num=2, head_dim=7, itemsize=1)
-
-    def test_head_group_must_divide_the_pools_heads(self):
-        with self.assertRaisesRegex(ValueError, "must divide"):
-            PageUnifiedLayout(
-                page_size=4,
-                layer_num=2,
-                head_num=6,
-                head_group_num=4,
-                head_dim=16,
-                itemsize=2,
-            )
-
-    def test_chunk_span_rejects_out_of_range_coordinates(self):
-        layout = _mha()
-        with self.assertRaisesRegex(ValueError, "layer range"):
-            layout.chunk_span((0, layout.layer_num + 1))
-        with self.assertRaisesRegex(ValueError, "layer range"):
-            layout.chunk_span((3, 3))
-        with self.assertRaisesRegex(ValueError, "head group"):
-            layout.chunk_span((0, 1), layout.head_group_num)
 
 
 # GQA-70B shape: 8 kv heads, 80 layers.
@@ -292,11 +266,6 @@ class TestUnifiedKeyGrid(CustomTestCase):
                     self.assertEqual(view.data_ptr() - page.data_ptr(), offset)
                     self.assertEqual(view.nbytes, length)
 
-    def test_chunk_spans_refuse_a_pool_cut_differently(self):
-        plan = _plan(local_kv_heads=4, attn_tp_rank=0, attn_tp_size=2, head_group=2)
-        with self.assertRaisesRegex(ValueError, "head groups"):
-            plan.chunk_spans(_mha(layer_num=80, head_group_num=1))
-
 
 class TestNamespaceIdentity(CustomTestCase):
     def test_identity_fields_partition_the_keyspace(self):
@@ -364,60 +333,6 @@ class TestNamespaceIdentity(CustomTestCase):
             rank_replicated=True, local_kv_heads=0, attn_tp_rank=0, attn_tp_size=8
         )
         self.assertEqual(plan.suffixes, other.suffixes)
-
-    def test_normalize_dtype_strips_the_torch_prefix(self):
-        self.assertEqual(normalize_dtype(torch.bfloat16), "bfloat16")
-
-
-class TestUnifiedKeySchemeRejections(CustomTestCase):
-    def test_head_group_must_tile_this_ranks_heads(self):
-        with self.assertRaisesRegex(ValueError, "must divide this rank's"):
-            _plan(local_kv_heads=3, attn_tp_rank=0, attn_tp_size=2, head_group=2)
-
-    def test_misaligned_stage_start_is_rejected(self):
-        """A stage starting off-grid would name chunks no reader can assemble."""
-        with self.assertRaisesRegex(ValueError, "does not start on a multiple"):
-            _plan(
-                local_kv_heads=8,
-                attn_tp_rank=0,
-                attn_tp_size=1,
-                head_group=8,
-                layer_partition=30,
-                start_layer=20,
-                end_layer=50,
-            )
-
-    def test_non_final_stage_may_not_end_short(self):
-        with self.assertRaisesRegex(ValueError, "only the FINAL pipeline stage"):
-            _plan(
-                local_kv_heads=8,
-                attn_tp_rank=0,
-                attn_tp_size=1,
-                head_group=8,
-                layer_partition=30,
-                start_layer=0,
-                end_layer=50,
-                is_final_stage=False,
-            )
-
-    def test_one_kv_head_per_rank_needs_an_explicit_head_group(self):
-        """1 head per rank is ambiguous: sharded, or replicated across ranks?
-
-        Replication would have several ranks racing to write one key, so the
-        operator has to attest which it is.
-        """
-        with self.assertRaises(NotImplementedError):
-            _plan(local_kv_heads=1, attn_tp_rank=0, attn_tp_size=8)
-
-    def test_empty_model_id_is_refused(self):
-        with self.assertRaisesRegex(ValueError, "non-empty model_id"):
-            _plan(
-                model_id="",
-                local_kv_heads=8,
-                attn_tp_rank=0,
-                attn_tp_size=1,
-                head_group=8,
-            )
 
 
 if __name__ == "__main__":

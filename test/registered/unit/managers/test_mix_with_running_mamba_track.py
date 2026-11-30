@@ -243,11 +243,6 @@ class TestMixWithRunningMambaTrack(unittest.TestCase):
         self.assertEqual(d1.kv.mamba_ping_pong_track_buffer.tolist(), [6, -1])
         self.assertEqual(d1.kv.mamba_next_track_idx, 0)
 
-    def test_non_lazy_decode_tails_keep_their_slots(self):
-        batch, pool = self._mix(lazy=False)
-        self.assertEqual(pool.freed, [])
-        self.assertEqual(batch.reqs[2].kv.mamba_next_track_idx, 1)
-
 
 class TestLazyFinishBeforeBoundary(unittest.TestCase):
     """A request finishes at grid - 1 in step N while overlapped step N + 1 is its

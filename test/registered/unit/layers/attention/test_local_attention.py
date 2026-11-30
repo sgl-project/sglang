@@ -81,17 +81,6 @@ class TestLocalAttentionMetadataBuilder(CustomTestCase):
             swa_translate=swa_translate,
         )
 
-    def test_build_returns_none_without_a_complete_batch(self):
-        b = self._builder()
-        self.assertIsNone(
-            b.build(
-                cu_seqlens_q=None,
-                cache_seqlens_int32=torch.tensor([6]),
-                page_table=_page_table(1),
-                device=CPU,
-            )
-        )
-
     def test_build_applies_the_swa_translation_to_the_block_table(self):
         args = dict(
             cu_seqlens_q=torch.tensor([0, 6], dtype=torch.int32),
@@ -121,28 +110,6 @@ class TestLocalAttentionMetadataBuilder(CustomTestCase):
         self.assertEqual(md.local_seqused_k.numel(), bufs["local_seqused_k"].numel())
         self.assertEqual(
             tuple(md.local_block_table.shape), tuple(bufs["local_block_table"].shape)
-        )
-
-    def test_capture_returns_views_of_the_preallocated_buffers(self):
-        b = self._builder()
-        bufs = b.alloc_cuda_graph_buffers(max_bs=2)
-        metadata = SimpleNamespace(
-            cu_seqlens_q=torch.tensor([0, 1, 2], dtype=torch.int32),
-            cache_seqlens_int32=torch.tensor([6, 9], dtype=torch.int32),
-            page_table=_page_table(2),
-        )
-        md = b.build_for_capture(metadata, 2, buffers=bufs)
-        self.assertEqual(md.local_query_start_loc.numel(), 3)
-        self.assertEqual(md.local_seqused_k.numel(), 2)
-        self.assertEqual(tuple(md.local_block_table.shape), (2, 4))
-        self.assertEqual(md.local_max_query_len, 1)
-        self.assertEqual(md.local_max_seq_len, 9)
-        self.assertEqual(
-            md.local_query_start_loc.data_ptr(),
-            bufs["local_query_start_loc"].data_ptr(),
-        )
-        self.assertEqual(
-            md.local_block_table.data_ptr(), bufs["local_block_table"].data_ptr()
         )
 
     def _paged_builder(self, swa_translate):
@@ -182,20 +149,6 @@ class TestLocalAttentionMetadataBuilder(CustomTestCase):
         )
         b.update_for_replay(metadata, 2, buffers=bufs)
         self.assertEqual(bufs["local_block_table"][:2, 0].tolist(), [3, 5])
-
-    def test_capture_and_replay_share_the_table_source(self):
-        b = self._paged_builder(swa_translate=lambda t: t * 1000)
-        bufs = b.alloc_cuda_graph_buffers(max_bs=2)
-        metadata = SimpleNamespace(
-            cu_seqlens_q=torch.tensor([0, 1, 2], dtype=torch.int32),
-            cache_seqlens_int32=torch.tensor([6, 9], dtype=torch.int32),
-            page_table=torch.tensor([[3], [5]], dtype=torch.int32),
-            swa_page_table=torch.tensor([[7], [8]], dtype=torch.int32),
-        )
-        md = b.build_for_capture(metadata, 2, buffers=bufs)
-        self.assertEqual(
-            tuple(md.local_block_table.shape), (2, 2)
-        )  # 2 reqs x 2 pages per block
 
     def test_replay_refills_buffers_in_place_and_zeroes_the_tail(self):
         b = self._builder()

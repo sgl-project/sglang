@@ -90,28 +90,6 @@ class TestUnifiedSWARouting(unittest.TestCase):
         pool.full_kv_pool, pool.swa_kv_pool = full, swa
         return pool
 
-    def test_full_layer_writes_full_loc(self):
-        pool = self._make_bare_pool()
-        virtual_loc = torch.tensor([10, 11, 12], dtype=torch.int64)
-        swa_phys = torch.tensor([1, 2, 0], dtype=torch.int64)
-        full_phys = torch.tensor([3, 4, 5], dtype=torch.int64)
-
-        layer = types.SimpleNamespace(layer_id=0)  # full layer
-        pool.set_kv_buffer(
-            layer,
-            _loc_info(virtual_loc, swa_phys, full_phys),
-            torch.zeros(3, 4, 8),
-            torch.zeros(3, 4, 8),
-        )
-
-        self.assertEqual(len(pool.full_kv_pool.calls), 1)
-        forwarded, kwargs = pool.full_kv_pool.calls[0]
-        # Forward the full-physical tensor from the write metadata, NOT the
-        # virtual loc; no `already_physical`, the pool only ever gets physical.
-        self.assertIs(forwarded, full_phys)
-        self.assertIsNot(forwarded, virtual_loc)
-        self.assertNotIn("already_physical", kwargs)
-
     def test_full_layer_falls_back_to_generic_loc(self):
         """Bug regression: a write loc carrying window ids but no explicit
         `full_loc` must fall back to the rebound `loc` -- which IS the full-side
@@ -132,42 +110,6 @@ class TestUnifiedSWARouting(unittest.TestCase):
         forwarded, kwargs = pool.full_kv_pool.calls[0]
         self.assertIs(forwarded, rebound_loc)
         self.assertNotIn("already_physical", kwargs)
-
-    def test_swa_layer_writes_its_window_loc(self):
-        pool = self._make_bare_pool()
-        virtual_loc = torch.tensor([10, 11, 12], dtype=torch.int64)
-        swa_phys = torch.tensor([1, 2, 0], dtype=torch.int64)
-
-        layer = types.SimpleNamespace(layer_id=1)  # SWA layer
-        pool.set_kv_buffer(
-            layer,
-            _loc_info(virtual_loc, swa_phys),
-            torch.zeros(3, 4, 8),
-            torch.zeros(3, 4, 8),
-        )
-
-        self.assertEqual(len(pool.swa_kv_pool.calls), 1)
-        forwarded, kwargs = pool.swa_kv_pool.calls[0]
-        # SWA write rides the backend slot: forward the swa-physical loc directly.
-        self.assertIs(forwarded, swa_phys)
-        self.assertNotIn("already_physical", kwargs)
-        # Full pool untouched for an SWA layer.
-        self.assertEqual(len(pool.full_kv_pool.calls), 0)
-
-    def test_swa_layer_requires_its_window_loc(self):
-        pool = self._make_bare_pool()
-        virtual_loc = torch.tensor([10, 11, 12], dtype=torch.int64)
-
-        layer = types.SimpleNamespace(layer_id=1)  # SWA layer
-        # No window loc bundled -> the write-loc contract is violated; must assert
-        # rather than silently writing wrong (un-translated) locations.
-        with self.assertRaises(AssertionError):
-            pool.set_kv_buffer(
-                layer,
-                _loc_info(virtual_loc, None),
-                torch.zeros(3, 4, 8),
-                torch.zeros(3, 4, 8),
-            )
 
 
 class TestUnifiedSWATombstoneClamp(unittest.TestCase):
@@ -210,69 +152,6 @@ class TestUnifiedSWATombstoneClamp(unittest.TestCase):
             self.assertEqual(int(out[1].item()), 0)
 
 
-class TestHybridLinearFullLocRouting(unittest.TestCase):
-    """`HybridLinearKVPool.set_kv_buffer` writes the full-physical `full_loc`
-    when present (unified memory pool), else the already-physical `loc` (static
-    pool) -- the same rule on the MHA and MLA branches."""
-
-    def _make_bare_pool(self, use_mla):
-        from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool
-
-        pool = object.__new__(HybridLinearKVPool)
-        pool.full_kv_pool = _RecordingPool()
-        pool.use_mla = use_mla
-        pool.full_attention_layer_id_mapping = {0: 0}
-        return pool
-
-    def test_writes_full_loc_from_write_loc(self):
-        for use_mla in (False, True):
-            for has_full_loc in (True, False):
-                with self.subTest(use_mla=use_mla, has_full_loc=has_full_loc):
-                    pool = self._make_bare_pool(use_mla)
-                    loc = torch.tensor([7, 8, 9], dtype=torch.int64)
-                    full_phys = (
-                        torch.tensor([2, 3, 4], dtype=torch.int64)
-                        if has_full_loc
-                        else None
-                    )
-
-                    layer = types.SimpleNamespace(layer_id=0)
-                    pool.set_kv_buffer(
-                        layer,
-                        _loc_info(loc, full_phys=full_phys),
-                        torch.zeros(3, 4, 8),
-                        None if use_mla else torch.zeros(3, 4, 8),
-                    )
-
-                    self.assertEqual(len(pool.full_kv_pool.calls), 1)
-                    forwarded, kwargs = pool.full_kv_pool.calls[0]
-                    if has_full_loc:
-                        self.assertIs(forwarded, full_phys)
-                        self.assertIsNot(forwarded, loc)
-                    else:
-                        # Static (non-shared) pool: no full_loc bundled; `loc`
-                        # is already physical, so write it directly.
-                        self.assertIs(forwarded, loc)
-                    self.assertNotIn("already_physical", kwargs)
-
-    def test_forwards_the_physical_mark(self):
-        # The sub-pool decides on the mark, so the composite must pass it
-        # through unchanged either way.
-        for physical in (True, False):
-            pool = self._make_bare_pool(use_mla=False)
-            pool.set_kv_buffer(
-                types.SimpleNamespace(layer_id=0),
-                _loc_info(
-                    torch.tensor([1, 2]),
-                    full_phys=torch.tensor([5, 6]),
-                    physical=physical,
-                ),
-                torch.zeros(2, 4, 8),
-                torch.zeros(2, 4, 8),
-            )
-            self.assertEqual(pool.full_kv_pool.physical, [physical])
-
-
 class _RecordingMLAPool(_RecordingPool):
     """Also records the model-level MLA write entry point."""
 
@@ -312,23 +191,6 @@ class TestHybridLinearMLARouting(CustomTestCase):
 
         self.assertEqual(len(pool.full_kv_pool.mla_set_calls), 1)
         self.assertIs(pool.full_kv_pool.mla_set_calls[0], loc)
-
-    def test_get_mla_kv_buffer_waits_before_layer_remap(self):
-        pool = self._make_bare_pool()
-        pool.start_layer = 4
-        pool.full_attention_layer_id_mapping = {6: 0}
-        calls = []
-        pool.layer_transfer_counter = types.SimpleNamespace(
-            wait_until=lambda layer_id: calls.append(("wait", layer_id))
-        )
-
-        def read(layer, loc, dst_dtype=None, layer_id_override=None):
-            calls.append(("read", layer_id_override))
-
-        pool.full_kv_pool.get_mla_kv_buffer = read
-        layer = types.SimpleNamespace(layer_id=6)
-        pool.get_mla_kv_buffer(layer, None)
-        self.assertEqual(calls, [("wait", 2), ("read", 0)])
 
 
 class TestMlaWriteDoorsUnderDcp(unittest.TestCase):

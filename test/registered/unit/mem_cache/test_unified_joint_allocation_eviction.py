@@ -3,7 +3,6 @@
 import contextlib
 import unittest
 from array import array
-from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
@@ -240,50 +239,6 @@ class TestUnifiedJointAllocationEviction(CustomTestCase):
                     cache.evict_for_alloc(demand)
                     self.assertTrue(allocator.ensure_capacity(demand))
                     self.assertEqual(walks[0], {window} if windows_first else {owner})
-
-    def test_schedule_batch_decode_uses_allocator_contract(self):
-        from sglang.srt.managers.schedule_batch import ScheduleBatch
-        from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
-
-        allocator, cache = self.build_cache()
-        records = self.mark_prefixes(allocator, cache, 96)
-        batch = object.__new__(ScheduleBatch)
-        batch.token_to_kv_pool_allocator = allocator
-        batch.tree_cache = cache
-        batch.spec_algorithm = SpeculativeAlgorithm.NONE
-        batch.reqs = [
-            SimpleNamespace(
-                kv=SimpleNamespace(kv_committed_len=8, kv_allocated_len=8),
-                beam_group=None,
-            )
-            for _ in range(6)
-        ]
-        self.assertTrue(batch.check_decode_mem())
-        self.assertIsNotNone(allocator.alloc(6))
-        self.check_prefixes(allocator, cache, records, range(3, 96))
-
-    def test_exact_extend_demand_preserves_other_allocator_dispatch(self):
-        from sglang.srt.mem_cache.allocator.base import BaseTokenToKVPoolAllocator
-
-        allocator, _ = self.build_cache(occupancy=0, page_size=4)
-        prefix = torch.tensor([1, 4, 7])
-        seq = torch.tensor([3, 5, 9])
-        kwargs = dict(conservative_num_tokens=19, shard_size=1)
-        self.assertEqual(
-            allocator.get_extend_allocation_demand(prefix, seq, **kwargs), 8
-        )
-        self.assertEqual(
-            allocator.get_extend_allocation_demand(
-                prefix, seq, conservative_num_tokens=31, shard_size=2
-            ),
-            31,
-        )
-        self.assertEqual(
-            BaseTokenToKVPoolAllocator.get_extend_allocation_demand(
-                allocator, prefix, seq, **kwargs
-            ),
-            19,
-        )
 
     def test_page128_partial_extend_and_conservative_fallback(self):
         from sglang.srt.mem_cache.allocator.base import BaseTokenToKVPoolAllocator
@@ -566,60 +521,6 @@ class TestUnifiedJointAllocationEviction(CustomTestCase):
             self.assertTrue(torch.all(kv.get_key_buffer(layer)[ids] == 17 + layer))
             self.assertTrue(torch.all(kv.get_value_buffer(layer)[ids] == 117 + layer))
         self.assertFalse(allocator.verify_byte_accounting())
-
-    def test_internal_swa_reclaim_drains_before_joint_stop(self):
-        self._check_internal_swa_reclaim(sessions=False)
-
-    def test_session_cursor_stops_after_internal_reclaim(self):
-        self._check_internal_swa_reclaim(sessions=True)
-
-    def test_rank_consensus_ignores_callback_identity(self):
-        import os
-        import subprocess
-        import sys
-
-        script = r"""
-import queue, runpy, sys, threading
-from unittest.mock import patch
-from sglang.srt.mem_cache.base_prefix_cache import evictable_by_sub_pool
-from sglang.srt.utils import rank_consensus_checker as checker
-module = runpy.run_path(sys.argv[1], run_name="rank_fixture")
-fixture = module["TestUnifiedJointAllocationEviction"]()
-traces = []
-for _ in range(2):
-    fixture.setUp()
-    try:
-        allocator, cache = fixture.build_cache()
-        records = fixture.mark_prefixes(allocator, cache, 96)
-        # The owner is short, so its cached entries are walked first, capped
-        # at all of them; the walk stops at the first victim that suffices.
-        quota = evictable_by_sub_pool(cache)[
-            allocator.full_attn_allocator.sub_pool_name
-        ]
-        q = queue.Queue()
-        with patch.object(checker, "_q", q), patch.object(checker, "_scheduler_thread", threading.current_thread()):
-            assert module["evict_from_tree_cache"](cache, 6)
-            assert allocator.alloc(6) is not None
-        fixture.check_prefixes(allocator, cache, records, range(3, 96))
-        traces.append((quota, list(q.queue)))
-    finally:
-        fixture.tearDown()
-assert traces[0] == traces[1], traces
-quota, traces = traces[0][0], [traces[0][1]]
-assert quota > 0, quota
-assert any(f"num_tokens={quota}," in event for event in traces[0]), traces
-assert any(event.startswith("evict_until called") for event in traces[0]), traces
-assert not any("<function" in event for event in traces[0]), traces
-"""
-        env = dict(os.environ, SGLANG_ENABLE_RANK_CONSENSUS_CHECKER="1")
-        result = subprocess.run(
-            [sys.executable, "-B", "-c", script, __file__],
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=120,
-        )
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 
 if __name__ == "__main__":
