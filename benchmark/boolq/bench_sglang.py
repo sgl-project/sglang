@@ -45,7 +45,7 @@ def main(args):
     answer = []
     for i in range(len(lines_test[:num_questions])):
         questions.append(get_example(lines_test, i, False))
-        answer.append(str(lines_test[i]["answer"]))
+        answer.append(str(lines_test[i]["answer"]).strip().casefold())
     arguments = [{"question": q} for q in questions]
 
     #####################################
@@ -75,7 +75,7 @@ def main(args):
 
     preds = []
     for i in range(len(states)):
-        preds.append(states[i]["answer"])
+        preds.append(states[i]["answer"].strip().casefold())
 
     # Compute accuracy
     acc = np.mean(np.array(preds) == np.array(answer))
