@@ -314,8 +314,12 @@ def npu_w8a8_mxfp8_linear(
     if input.dtype == torch.float8_e4m3fn and input_scale is not None:
         # Pre-quantized MXFP8 activation from fused norm/swiglu+mx_quant op.
         original_dtype = torch.bfloat16
-        x_fp8 = input if input.ndim == 2 else input.view(-1, orig_shape[-1])
-        x_scale = input_scale
+        if input.ndim == 2:
+            x_fp8 = input
+            x_scale = input_scale
+        else:
+            x_fp8 = input.reshape(-1, orig_shape[-1])
+            x_scale = input_scale.reshape(-1, *input_scale.shape[input.ndim - 1 :])
     else:
         original_dtype = input.dtype
         if original_dtype not in (torch.float16, torch.bfloat16):
