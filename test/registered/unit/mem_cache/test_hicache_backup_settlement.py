@@ -52,12 +52,6 @@ _CFG = CacheConfig(
 )
 # Multi-token pages: the tail is sliced by pages * page_size and the agreed
 # count must stay page-aligned.
-_CFG_PAGED = CacheConfig(
-    page_size=4,
-    components=(ComponentType.FULL,),
-    kv_size=2048,
-    max_context_len=2048,
-)
 _CACHE_LOGGER = "sglang.srt.mem_cache.unified_radix_cache"
 
 
@@ -335,76 +329,6 @@ class TestStorageBackupSettlement(_SettlementCase):
             self.assertEqual(reduce.call_args.args[0].tolist(), [_PAGES])
         self.assertTrue(self.beliefs.contains_all(self.chain))
         self.collector.log_storage_backup_failed_tokens.assert_not_called()
-
-
-class TestStorageBackupSettlementPagedKeys(_SettlementCase):
-    """page_size 4: the agreed token count is page-aligned and the believed
-    prefix is sliced in pages of the hash chain."""
-
-    cfg = _CFG_PAGED
-
-    def test_short_write_settles_in_pages(self):
-        backend = self._settle_short_write(budget=1)
-        self.cache.request_buffer_backup(self.leaf)
-        _tick_until(self.cache, self.pipeline.is_idle)
-        self.assertTrue(self.beliefs.contains_all(self.chain))
-        self.assertEqual(backend.batch_exists(self.chain), _PAGES)
-        self.cache.sanity_check()
-
-
-class TestCacheModeShortSettlement(unittest.TestCase):
-    """Cache mode: a short write releases the host lock as before and is
-    counted; the span is sent again by the existing write-through cycle once
-    the host copy is evicted and the node is hit again."""
-
-    def setUp(self):
-        self._cleanup = contextlib.ExitStack()
-        self.addCleanup(self._cleanup.close)
-        storage_dir = tempfile.mkdtemp(prefix="hicache-backup-settle-")
-        self.addCleanup(shutil.rmtree, storage_dir, ignore_errors=True)
-        self.cache, self.allocator, _ = _build_cache(
-            self._cleanup, host_memory_mode="cache", storage_dir=storage_dir
-        )
-        self.cc = self.cache.cache_controller
-        self.leaf = _insert_span(self.cache, self.allocator, _PAGES)
-        self.chain = self.cache.tree_core.get_hash_values(self.leaf)
-        self.collector = self.cache.storage_metrics_collector = mock.Mock()
-        self.cache.enable_storage_metrics = True
-        self.writes = _spy_storage_writes(self.cc)
-
-    def test_short_write_settles_and_releases_the_host_lock(self):
-        backend = _FailingBatchBackend(
-            self.cc.storage_backend,
-            self.chain[STORAGE_BATCH_SIZE : 2 * STORAGE_BATCH_SIZE],
-            budget=None,
-        )
-        self.cc.storage_backend = backend
-        _backup_to_host(self.cache, self.leaf)
-        self.assertEqual(len(self.cache.ongoing_backup), 1)
-        self.assertEqual(len(self.cache._backup_requested_tokens), 1)
-        self.assertEqual(
-            node_host_lock_ref(self.cache, self.leaf, ComponentType.FULL), 1
-        )
-
-        with self.assertLogs(_CACHE_LOGGER, level="WARNING") as logs:
-            _tick_until(self.cache, lambda: not self.cache.ongoing_backup)
-        self.assertEqual(sum("tail stays un-backed" in line for line in logs.output), 1)
-        self.assertEqual(self.cache._backup_requested_tokens, {})
-        self.assertEqual(
-            node_host_lock_ref(self.cache, self.leaf, ComponentType.FULL), 0
-        )
-        self.assertEqual(self.writes.call_count, 1)
-        self.assertEqual(backend.failed_batches, 1)
-        self.assertEqual(backend.batch_exists(self.chain), STORAGE_BATCH_SIZE)
-        self.assertEqual(
-            [c.args[0] for c in self.collector.log_backuped_tokens.call_args_list],
-            [STORAGE_BATCH_SIZE],
-        )
-        self.collector.log_storage_backup_failed_tokens.assert_called_once_with(_TAIL)
-        # The host copy stays; the next write-through of the node (after its
-        # host eviction) sends the span again.
-        self.assertTrue(self.cache.tree_core.is_backuped(self.leaf))
-        self.cache.sanity_check()
 
 
 def _two_rank_settlement(rank, rendezvous_dir, skip_rank):

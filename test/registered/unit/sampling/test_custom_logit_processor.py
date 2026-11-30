@@ -32,7 +32,9 @@ from sglang.srt.sampling.custom_logit_processor import (
 from sglang.srt.sampling.sampling_batch_info import (
     ProcessorEntry,
     SamplingBatchInfo,
+    SamplingFacts,
 )
+from sglang.srt.sampling.sampling_params_pool import SamplingRows
 from sglang.test.test_utils import CustomTestCase
 
 
@@ -66,13 +68,8 @@ class TestApplyCustomLogitProcessor(CustomTestCase):
             top_ps=torch.ones(batch_size),
             top_ks=torch.zeros(batch_size, dtype=torch.int32),
             min_ps=torch.zeros(batch_size),
-            is_all_greedy=False,
-            is_any_greedy=False,
-            need_top_p_sampling=False,
-            need_top_k_sampling=False,
-            need_min_p_sampling=False,
             vocab_size=4,
-            has_custom_logit_processor=True,
+            facts=SamplingFacts(custom_logit_processor=True),
             custom_params=params,
             custom_logit_processor={
                 0: ProcessorEntry(
@@ -106,7 +103,8 @@ class TestCustomLogitProcessorRows(CustomTestCase):
         and the gathered-rows path."""
         processor_str = _WriteRowId.to_str()
         exec_context = SimpleNamespace(
-            features=SimpleNamespace(enable_custom_logit_processor=True)
+            features=SimpleNamespace(enable_custom_logit_processor=True),
+            deterministic=SimpleNamespace(enable_deterministic_inference=False),
         )
         # Row j holds request order[j].
         order = [2, 0, 1]
@@ -118,8 +116,11 @@ class TestCustomLogitProcessorRows(CustomTestCase):
                             processor_str if rid in opted_in else None
                         ),
                         grammar=None,
+                        return_sampling_mask=False,
                         sampling_params=SimpleNamespace(
-                            custom_params={"row": rid}, logit_bias=None
+                            custom_params={"row": rid},
+                            logit_bias=None,
+                            sampling_seed=None,
                         ),
                     )
                     for rid in order
@@ -129,7 +130,9 @@ class TestCustomLogitProcessorRows(CustomTestCase):
                     "sglang.srt.sampling.sampling_batch_info.get_exec",
                     return_value=exec_context,
                 ):
-                    info.set_plugin_state(reqs)
+                    rows = SamplingRows(**dict.fromkeys(SamplingRows._fields))
+                    rows = rows._replace(facts=SamplingFacts())
+                    info.set_step_state(reqs, rows)
                 logits = torch.full((3, 4), -1.0)
                 apply_custom_logit_processor(logits, info)
                 want = [float(rid) if rid in opted_in else -1.0 for rid in order]
