@@ -224,7 +224,7 @@ class TestSynthIDEngine(CustomTestCase):
         original = logits.clone()
 
         sample = engine.bind_sample(forward_batch)
-        self.assertIsNone(sample.fused_sample(logits, keep_logits=True))
+        self.assertIsNone(sample.sample_if_fused(logits, keep_logits=True))
         logprob_logits = sample.apply(logits, keep_logits=True)
 
         torch.testing.assert_close(logprob_logits, original, rtol=0, atol=0)
