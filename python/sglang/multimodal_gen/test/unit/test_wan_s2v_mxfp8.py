@@ -2,6 +2,9 @@
 """Wan2.2-S2V loads AutoRound MXFP8 checkpoints: the DiT gives every linear its
 module path as quant prefix, so the checkpoint's block list selects them."""
 
+import tempfile
+from unittest.mock import patch
+
 import pytest
 import torch
 import torch.nn as nn
@@ -10,6 +13,7 @@ from sglang.multimodal_gen.runtime.layers.linear import (
     LinearBase,
     UnquantizedLinearMethod,
 )
+from sglang.multimodal_gen.runtime.layers.quantization import auto_round_mxfp8 as arm
 from sglang.multimodal_gen.runtime.layers.quantization.auto_round_mxfp8 import (
     AutoRoundMXFP8Config,
     _flatten_block_names,
@@ -83,9 +87,80 @@ def test_checkpoint_block_list_quantizes_every_block_and_injector_linear():
     assert len(quantized) == _NUM_LAYERS * 10 + len(_INJECT_LAYERS) * 4
 
 
-def test_adain_linears_stay_bf16_and_dequantize_on_load():
-    """The checkpoint stores the injector AdaLN linears as MXFP8 too; they are
-    diffusers nn.Linear, so the loader must dequantize them into bf16."""
+# quantization_config.json of intel-ai/Wan2.2-S2V-14B-MXFP8-AutoRound @ 5611babd97 (as published).
+_PUBLISHED_CONFIG = {
+    "bits": 8,
+    "data_type": "mx_fp",
+    "group_size": 32,
+    "sym": True,
+    "enable_quanted_input": False,
+    "autoround_version": "0.13.0",
+    "block_name_to_quantize": _CHECKPOINT_BLOCKS,
+    "quant_method": "auto-round",
+    "packing_format": "auto_round:llm_compressor",
+}
+# The same file with the five act_* keys the W8A8 override adds (exp6 quant_config.json).
+_COMPLETED_CONFIG = {
+    **_PUBLISHED_CONFIG,
+    "act_bits": 8,
+    "act_data_type": "mx_fp",
+    "act_group_size": 32,
+    "act_sym": True,
+    "act_dynamic": True,
+}
+
+
+def test_completed_config_is_discovered_from_the_transformer_config():
+    """The loader reads quantization_config from the transformer's own config.json
+    (the overlay copy), so the completed dict must resolve to the MXFP8 config there."""
+    from sglang.multimodal_gen.runtime.layers.quantization.auto_round_mxfp8 import (
+        AutoRoundMXFP8Config,
+    )
+    from sglang.multimodal_gen.runtime.utils.quantization_utils import get_quant_config
+
+    with (
+        tempfile.TemporaryDirectory() as component_dir,
+        patch.object(
+            arm.current_platform,
+            "is_xpu",
+            return_value=True,
+        ),
+    ):
+        cfg = get_quant_config(
+            {"quantization_config": _COMPLETED_CONFIG}, component_dir
+        )
+    assert isinstance(cfg, AutoRoundMXFP8Config)
+    assert cfg.block_names == (
+        "blocks",
+        "audio_injector.injector",
+        "audio_injector.injector_pre_norm_feat",
+        "audio_injector.injector_pre_norm_vec",
+        "audio_injector.injector_adain_layers",
+    )
+
+
+def test_published_config_without_act_keys_is_refused():
+    """Without the act_* keys AutoRound means weight-only (W8A16); the W8A8 loader must
+    refuse it, so the completed config is the only way in (plan 2, the W8A8 override)."""
+    from sglang.multimodal_gen.runtime.layers.quantization.auto_round_mxfp8 import (
+        AutoRoundMXFP8Config,
+    )
+
+    with (
+        patch.object(
+            arm.current_platform,
+            "is_xpu",
+            return_value=True,
+        ),
+        pytest.raises(ValueError, match="act_bits"),
+    ):
+        AutoRoundMXFP8Config.from_config(dict(_PUBLISHED_CONFIG))
+
+
+def test_fp8_scale_pair_dequantizes_block32_to_fp32():
+    """The loader's fp8 + UE8M0 helper returns fp32 (the cast to bf16 is the
+    loader's later step); the injector AdaLN linears are diffusers nn.Linear,
+    so they never see a quant method and get this value."""
     config = AutoRoundMXFP8Config(block_names=_flatten_block_names(_CHECKPOINT_BLOCKS))
     model = _tiny_s2v_dit(config)
     plain_in_blocks = sorted(
