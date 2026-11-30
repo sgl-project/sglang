@@ -8,10 +8,14 @@ standing in for the VMM allocations:
   - the packing plan: slots, alignment, allocation sizes, aliasing
   - the daemon's export path (WeightCacheDaemon._export_state ->
     VmmFdTransportBackend.prepare_export): values, ties, and freeing every
-    original as its allocation is filled
+    original as its allocation is filled, including originals that only
+    several garbage collections free, and the warning when the collections
+    stop at their limit
   - the packing plan's sizes and the free device memory, logged before
     anything is allocated or copied, and the warning when the free memory is
     below the largest allocation
+  - a copied original that something else still references, reported as soon
+    as its allocation is filled and again after packing
   - the fetch_state exchange over a socketpair, then rebuilding every tensor
     on the engine side
   - engine-side layout validation
@@ -35,6 +39,7 @@ import subprocess
 import sys
 import threading
 import time
+import types
 import unittest
 import weakref
 from types import SimpleNamespace
@@ -44,9 +49,14 @@ import torch
 from torch.multiprocessing.reductions import StorageWeakRef
 
 from sglang.srt.utils import cuda_vmm_utils
-from sglang.srt.weight_cache import ipc_loader, transport
+from sglang.srt.weight_cache import daemon as daemon_module
+from sglang.srt.weight_cache import ipc_loader, load_diff, load_diff_format, transport
 from sglang.srt.weight_cache.daemon import WeightCacheDaemon
-from sglang.srt.weight_cache.protocol import CacheConfig, recv_msg, send_msg
+from sglang.srt.weight_cache.protocol import (
+    PROTOCOL_VERSION,
+    recv_msg,
+    send_msg,
+)
 from sglang.srt.weight_cache.transport import (
     TORCH_IPC_BACKEND,
     VMM_FD_BACKEND,
@@ -197,44 +207,64 @@ class _TinyModel(torch.nn.Module):
         )
 
 
-def _cache_config() -> CacheConfig:
-    return CacheConfig(
-        model_path="tiny",
-        model_arch="TinyModel",
-        tp_size=1,
-        tp_rank=0,
-        pp_size=1,
-        pp_rank=0,
-        dp_size=1,
-        ep_size=1,
-        moe_dp_size=1,
-        moe_dp_rank=0,
-        moe_ep_rank=0,
-        attn_dp_size=1,
-        enable_dp_lm_head=False,
-        attn_cp_size=1,
-        moe_dense_tp_size=None,
-        moe_a2a_backend="none",
-        quant_method="",
-        quant_config_hash="",
-        dtype="torch.float32",
-        revision="",
-        device_capability="",
-        torch_version="2.0.0",
-    )
+# The daemon serves a request whose LoadSpec dict equals its own.
+_CACHE_CONFIG = {"checkpoint_id": "tiny", "tp_rank": 0}
+
+
+class _ConvWithBoundLoader(torch.nn.Module):
+    """As GLM-5.3-Flash's qkv_conv1d: the weight's weight_loader is a method
+    bound to the layer, so the weight and its layer form a reference cycle."""
+
+    def __init__(self):
+        super().__init__()
+        self.weight = torch.nn.Parameter(torch.randn(6, 1, 4), requires_grad=False)
+        self.weight.weight_loader = self.weight_loader
+
+    def weight_loader(self, param, loaded_weight):
+        param.data.copy_(loaded_weight)
 
 
 def _make_daemon(model, backend) -> WeightCacheDaemon:
     """A daemon with a loaded model, without the GPU/distributed setup."""
     daemon = WeightCacheDaemon.__new__(WeightCacheDaemon)
+    daemon.load_spec = types.SimpleNamespace(role="target")  # export reads only the role
     daemon.model = model
     daemon.gpu_id = 0
+    daemon.tp_rank = 0
     daemon.transport_name = backend.name
     daemon.transport_backend = backend
     daemon.state_entries = {}
-    daemon.config = _cache_config()
+    daemon.manifest = None
+    daemon.config = _CACHE_CONFIG
     daemon.preloaded_weights_bytes = 0
     return daemon
+
+
+def _snapshot(daemon, constructed):
+    """The daemon's load-diff snapshot of its model, as WeightCacheDaemon.load
+    makes it before exporting: the storages to export, by name (on the CPU
+    here). Nothing was loaded since ``constructed`` was recorded."""
+    with mock.patch.object(
+        daemon_module.current_platform, "get_device", return_value=CPU
+    ):
+        return daemon._snapshot(constructed)
+
+
+def _manifest(daemon):
+    """The load-diff manifest that the daemon serves, decoded."""
+    return load_diff_format.decode_manifest(daemon.manifest["load_diff"])
+
+
+def _exported(model, backend):
+    """A daemon with ``model`` and its snapshot, ready to export it through
+    ``backend``: the daemon, the storages to export by id, and copies of
+    them. The caller drops its own reference to ``model`` afterwards."""
+    constructed = load_diff.record_construction(model)
+    daemon = _make_daemon(model, backend)
+    state = _snapshot(daemon, constructed)
+    del constructed, model
+    expected = {sid: tensor.clone() for sid, (tensor, _) in state.items()}
+    return daemon, state, expected
 
 
 def _slot_key(entry):
@@ -355,29 +385,24 @@ class TestVmmExportAndImport(CustomTestCase):
         model_ref = weakref.ref(model)
         # Model/loader callbacks can create cycles that refcounting cannot free.
         model.python_cycle = [model]
-        names = list(model.state_dict()) + ["cache"]
-        tensors = dict(model.named_parameters(remove_duplicate=False))
-        tensors.update(model.named_buffers(remove_duplicate=False))
-        expected = {name: tensors[name].detach().clone() for name in names}
-        originals = {
-            name: StorageWeakRef(tensors[name].untyped_storage())
-            for name in names
-            if tensors[name].untyped_storage().nbytes()
-        }
-        del tensors
-
         # One slot per allocation, so packing runs over several allocations.
         backend = VmmFdTransportBackend(
             device=CPU, granularity=GRANULARITY, max_alloc_bytes=SLOT_ALIGNMENT
         )
+        daemon, state, expected = _exported(model, backend)
+        del model
+        names = list(state)
+        originals = {
+            name: StorageWeakRef(tensor.untyped_storage())
+            for name, (tensor, _) in state.items()
+        }
+
         freed_at_each_empty_cache = []
         with _host_vmm() as empty_cache:
             empty_cache.side_effect = lambda: freed_at_each_empty_cache.append(
                 {name for name, ref in originals.items() if ref.expired()}
             )
-            daemon = _make_daemon(model, backend)
-            del model
-            daemon._export_state()
+            daemon._export_state(state)
         self.assertIsNone(model_ref())
         self.assertIsNone(daemon.model)
         entries = daemon.state_entries
@@ -448,20 +473,14 @@ class TestVmmExportAndImport(CustomTestCase):
         self.assertEqual(_open_fd_count(), before)  # both sides closed every fd
 
         for name in names:
-            tensor = imported[name]
-            self.assertEqual(tensor.shape, expected[name].shape, name)
-            self.assertEqual(tensor.dtype, expected[name].dtype, name)
-            self.assertEqual(tensor.stride(), expected[name].stride(), name)
-            torch.testing.assert_close(tensor, expected[name], rtol=0, atol=0)
-        storage_ptr = {
-            name: imported[name].untyped_storage().data_ptr()
-            for name in names
-            if imported[name].numel()
-        }
-        self.assertEqual(storage_ptr["embed.weight"], storage_ptr["head.weight"])
-        self.assertEqual(
-            len(set(storage_ptr.values())), len(storage_ptr) - 1
-        )  # only the tie shares
+            torch.testing.assert_close(imported[name], expected[name], rtol=0, atol=0)
+        # One storage each: the tied weights are one tensor of the snapshot.
+        storage_ptr = {imported[name].untyped_storage().data_ptr() for name in names}
+        self.assertEqual(len(storage_ptr), len(names))
+        registered = {r.module: r.entries for r in _manifest(daemon).registered}
+        embed = {e.name: e.tid for e in registered["embed"]}
+        head = {e.name: e.tid for e in registered["head"]}
+        self.assertEqual(embed["weight"], head["weight"])
 
         client.close()
         backend.close()
@@ -476,13 +495,13 @@ class TestVmmExportAndImport(CustomTestCase):
         owner_ref = weakref.ref(cached_layer)
         original = StorageWeakRef(model.cache.untyped_storage())
         cache = {"example": cached_layer}
-        daemon = _make_daemon(
+        daemon, state, _ = _exported(
             model,
             VmmFdTransportBackend(device=CPU, granularity=GRANULARITY),
         )
         del model, cached_layer
         with mock.patch.object(factory, "_ROPE_DICT", cache), _host_vmm():
-            daemon._export_state()
+            daemon._export_state(state)
         self.assertFalse(cache)
         self.assertIsNone(owner_ref())
         self.assertTrue(original.expired())
@@ -506,7 +525,7 @@ class TestVmmExportAndImport(CustomTestCase):
         moe_layer = torch.nn.Module()
         moe_layer.experts = model.proj
         registry = {"model.layers.0.mlp": moe_layer}
-        daemon = _make_daemon(
+        daemon, state, _ = _exported(
             model,
             VmmFdTransportBackend(device=CPU, granularity=GRANULARITY),
         )
@@ -517,12 +536,117 @@ class TestVmmExportAndImport(CustomTestCase):
             ),
             _host_vmm(),
         ):
-            daemon._export_state()
+            daemon._export_state(state)
         self.assertEqual(
             [name for name, ref in originals.items() if not ref.expired()], []
         )
         self.assertEqual(registry, {})
         daemon.transport_backend.close()
+
+    def test_a_cached_rotary_module_the_model_does_not_use_is_freed(self):
+        # Its buffer is not exported, so packing never sees it and cannot
+        # report it; clearing the cache frees it.
+        from sglang.srt.layers.rotary_embedding import factory
+
+        unused = torch.nn.Module()
+        unused.register_buffer("cos_sin_cache", torch.randn(256), persistent=False)
+        original = StorageWeakRef(unused.cos_sin_cache.untyped_storage())
+        cache = {"unused": unused}
+        backend = VmmFdTransportBackend(device=CPU, granularity=GRANULARITY)
+        self.addCleanup(backend.close)
+        daemon, state, _ = _exported(_TinyModel(), backend)
+        del unused
+        with mock.patch.object(factory, "_ROPE_DICT", cache), _host_vmm():
+            daemon._export_state(state)
+        self.assertTrue(original.expired())
+
+    def test_a_viewed_parameter_in_a_reference_cycle_is_released_before_packing(
+        self,
+    ):
+        # As in GLM-5.3-Flash's linear attention: a plain attribute holds a
+        # view of a conv weight whose weight_loader is bound to its layer, and
+        # the model is only freed by the cycle collector (its root keeps a
+        # lambda over itself). The collection that frees the view cannot free
+        # the weight: the view holds it from C++ until then.
+        model = _TinyModel()
+        model.conv = _ConvWithBoundLoader()
+        model.attn = torch.nn.Module()
+        model.attn.conv_weights = model.conv.weight.squeeze(1)
+        model.self_ref = [model]
+        original = StorageWeakRef(model.conv.weight.untyped_storage())
+        backend = VmmFdTransportBackend(device=CPU, granularity=GRANULARITY)
+        self.addCleanup(backend.close)
+        daemon, state, _ = _exported(model, backend)
+        del model
+        # Only the daemon's own collections run, as in an idle daemon; an
+        # automatic one triggered by the test's allocations would hide this.
+        gc.disable()
+        self.addCleanup(gc.enable)
+        with _host_vmm():
+            daemon._export_state(state)
+        self.assertTrue(original.expired())
+
+    def test_reference_cycles_that_take_several_passes_are_freed(self):
+        # A chain of two such cycles: the first weight's view lives in the
+        # model, the second weight's view in the first weight's layer. Each
+        # pass of the collector frees one link, so two passes are not enough.
+        model = _TinyModel()
+        model.first = _ConvWithBoundLoader()
+        model.second = _ConvWithBoundLoader()
+        model.attn = torch.nn.Module()
+        model.attn.conv_weights = model.first.weight.squeeze(1)
+        model.first.next_conv_weights = model.second.weight.squeeze(1)
+        model.self_ref = [model]
+        originals = [
+            StorageWeakRef(model.first.weight.untyped_storage()),
+            StorageWeakRef(model.second.weight.untyped_storage()),
+        ]
+        backend = VmmFdTransportBackend(device=CPU, granularity=GRANULARITY)
+        self.addCleanup(backend.close)
+        daemon, state, _ = _exported(model, backend)
+        del model
+        # Only the daemon's own collections run, as in an idle daemon.
+        gc.disable()
+        self.addCleanup(gc.enable)
+        with _host_vmm():
+            daemon._export_state(state)
+        self.assertEqual([ref.expired() for ref in originals], [True, True])
+
+    def test_hitting_the_collection_limit_is_reported(self):
+        from sglang.srt.weight_cache import daemon as daemon_module
+
+        # A chain of four such cycles needs five passes; allow two.
+        model = _TinyModel()
+        convs = [_ConvWithBoundLoader() for _ in range(4)]
+        model.attn = torch.nn.Module()
+        model.attn.conv_weights = convs[0].weight.squeeze(1)
+        for this, after in zip(convs, convs[1:]):
+            this.next_conv_weights = after.weight.squeeze(1)
+        model.convs = torch.nn.ModuleList(convs)
+        model.self_ref = [model]
+        del convs, this, after
+        backend = VmmFdTransportBackend(device=CPU, granularity=GRANULARITY)
+        self.addCleanup(backend.close)
+        daemon, state, _ = _exported(model, backend)
+        del model
+        gc.disable()
+        self.addCleanup(gc.enable)
+        with (
+            mock.patch.object(daemon_module, "_MAX_GC_PASSES", 2),
+            _host_vmm(),
+            self.assertLogs("sglang.srt.weight_cache", "WARNING") as logs,
+        ):
+            daemon._export_state(state)
+        limit, first, summary = logs.output
+        self.assertIn("2 garbage collections still found", limit)
+        # The weights that the remaining cycles hold stay next to their
+        # copies, and packing names them.
+        for line in (first, summary):
+            self.assertIn(
+                "3 copied slot(s) (288 packed bytes) still have source storages "
+                "referenced elsewhere",
+                line,
+            )
 
     def test_export_log_reports_the_allocations(self):
         # vmm_fd entries carry no handle blob, so a handle-size estimate would
@@ -530,25 +654,23 @@ class TestVmmExportAndImport(CustomTestCase):
         backend = VmmFdTransportBackend(
             device=CPU, granularity=GRANULARITY, max_alloc_bytes=SLOT_ALIGNMENT
         )
-        daemon = _make_daemon(_TinyModel(), backend)
+        daemon, state, _ = _exported(_TinyModel(), backend)
         with (
             _host_vmm(),
             self.assertLogs("sglang.srt.weight_cache.daemon", "INFO") as logs,
         ):
-            daemon._export_state()
-        (line,) = [msg for msg in logs.output if "non-persistent buffers" in msg]
+            daemon._export_state(state)
+        (line,) = [msg for msg in logs.output if "Exported" in msg]
         self.assertGreater(backend.num_allocations, 1)
-        self.assertTrue(
-            line.endswith(
-                f"transport=vmm_fd, {backend.num_allocations} allocation(s), "
-                f"{backend.exported_bytes / (1 << 30):.2f} GiB"
-            ),
+        self.assertIn(
+            f"transport=vmm_fd, {backend.num_allocations} allocation(s), "
+            f"{backend.exported_bytes / (1 << 30):.2f} GiB, response ",
             line,
         )
         self.assertNotIn("metadata size", line)
         backend.close()
 
-    def test_state_dict_hook_output_is_exported_not_the_live_tensor(self):
+    def test_what_the_model_holds_is_exported_whatever_state_dict_gives(self):
         model = torch.nn.Linear(2, 3, bias=False)
         live_weight = model.weight.detach().clone()
 
@@ -559,20 +681,22 @@ class TestVmmExportAndImport(CustomTestCase):
         backend = VmmFdTransportBackend(
             device=CPU, granularity=GRANULARITY, max_alloc_bytes=1 << 20
         )
+        daemon, state, _ = _exported(model, backend)
         with _host_vmm():
-            daemon = _make_daemon(model, backend)
-            daemon._export_state()
-        entry = daemon.state_entries["weight"]
+            daemon._export_state(state)
+        view = _manifest(daemon).tensors[0]
+        entry = daemon.state_entries[str(view.sid)]
         pointer = (
             backend._reservation.base
             + backend._alloc_offsets[entry["alloc_index"]]
             + entry["offset"]
         )
-        exported = view_from_entry(
-            _cpu_storage(pointer, entry["storage_nbytes"]), entry, CPU
+        storage = _cpu_storage(pointer, entry["storage_nbytes"])
+        exported = load_diff_format.make_view(
+            storage, view.offset, view.dtype, view.shape, view.stride
         )
-        torch.testing.assert_close(exported, live_weight * 2, rtol=0, atol=0)
-        # The live parameter was not repointed at the hook's output.
+        # Inference reads the parameter, not what a state_dict hook makes of it.
+        torch.testing.assert_close(exported, live_weight, rtol=0, atol=0)
         torch.testing.assert_close(model.weight.detach(), live_weight, rtol=0, atol=0)
 
 
@@ -710,6 +834,199 @@ class TestPackPlanLog(CustomTestCase):
         self.assertEqual(events[:2], ["empty_cache", "mem_get_info"])
         self.assertIn("pack plan", events[2])
         self.assertLessEqual({"reserve", "map", "copy"}, set(events[3:]))
+
+
+class TestRetainedOriginals(CustomTestCase):
+    """A copied original that something else still references cannot be
+    freed. prepare_export names it as soon as its allocation is filled, again
+    after packing if it is still referenced then, and packs the same bytes
+    either way."""
+
+    @staticmethod
+    def _state():
+        torch.manual_seed(0)
+        # 1 KiB each: with a 512-byte cap, every storage gets its own allocation.
+        return {f"t{i}": (torch.randn(256), True) for i in range(4)}
+
+    def _backend(self):
+        backend = VmmFdTransportBackend(
+            device=CPU, granularity=GRANULARITY, max_alloc_bytes=SLOT_ALIGNMENT
+        )
+        self.addCleanup(backend.close)
+        return backend
+
+    def test_an_original_still_referenced_elsewhere_is_reported(self):
+        state = self._state()
+        expected = {name: tensor.clone() for name, (tensor, _) in state.items()}
+        cache = {"layer": state["t2"][0]}  # e.g. a module-level cache
+        original = StorageWeakRef(cache["layer"].untyped_storage())
+        backend = self._backend()
+        with _host_vmm(), self.assertLogs(transport.logger, "WARNING") as logs:
+            entries = backend.prepare_export(state)
+        first, summary = logs.output
+        self.assertIn(
+            "after filling allocation 3 of 4, 1 copied slot(s) (1024 packed bytes) "
+            "still have source storages referenced elsewhere, e.g. t2;",
+            first,
+        )
+        self.assertIn(
+            "after packing, 1 copied slot(s) (1024 packed bytes) still have", summary
+        )
+        for name, entry in entries.items():
+            pointer = (
+                backend._reservation.base
+                + backend._alloc_offsets[entry["alloc_index"]]
+                + entry["offset"]
+            )
+            packed = view_from_entry(
+                _cpu_storage(pointer, entry["storage_nbytes"]), entry, CPU
+            )
+            torch.testing.assert_close(packed, expected[name], rtol=0, atol=0)
+        # The check holds no reference of its own.
+        self.assertFalse(original.expired())
+        cache.clear()
+        self.assertTrue(original.expired())
+
+    def test_the_report_comes_before_the_next_allocation(self):
+        events = []
+
+        class RecordingReservation(_HostReservation):
+            def map(self, offset, size, *, retain_handle):
+                events.append("map")
+                return super().map(offset, size, retain_handle=retain_handle)
+
+        def recording_warning(msg, *args):
+            events.append(msg % args)
+
+        state = self._state()
+        held = state["t1"][0]
+        with (
+            _host_vmm(),
+            mock.patch.object(cuda_vmm_utils, "VmmReservation", RecordingReservation),
+            mock.patch.object(
+                transport.logger, "warning", side_effect=recording_warning
+            ),
+        ):
+            self._backend().prepare_export(state)
+        first = next(i for i, event in enumerate(events) if "elsewhere" in event)
+        self.assertIn("after filling allocation 2 of 4", events[first])
+        self.assertEqual(events[:first], ["map", "map"])
+        self.assertEqual(events[first + 1 : first + 3], ["map", "map"])
+        self.assertIn("after packing,", events[-1])
+        del held
+
+    def test_no_report_when_every_original_is_freed(self):
+        state = self._state()
+        originals = [StorageWeakRef(t.untyped_storage()) for t, _ in state.values()]
+        with _host_vmm(), self.assertNoLogs(transport.logger, "WARNING"):
+            self._backend().prepare_export(state)
+        self.assertTrue(all(ref.expired() for ref in originals))
+
+    def test_a_leftover_view_keeps_its_original(self):
+        state = self._state()
+        leftover = state["t0"][0][10:20]  # e.g. a loop variable left behind
+        with _host_vmm(), self.assertLogs(transport.logger, "WARNING") as logs:
+            self._backend().prepare_export(state)
+        self.assertIn(
+            "after filling allocation 1 of 4, 1 copied slot(s) (1024 packed bytes) "
+            "still have source storages referenced elsewhere, e.g. t0;",
+            logs.output[0],
+        )
+        del leftover
+
+    def test_tied_names_are_one_storage(self):
+        weight = torch.randn(256)
+        state = {
+            "embed.weight": (weight, True),
+            "head.weight": (weight, True),
+            "other": (torch.randn(256), True),
+        }
+        with _host_vmm(), self.assertLogs(transport.logger, "WARNING") as logs:
+            self._backend().prepare_export(state)
+        self.assertIn(
+            "after filling allocation 1 of 2, 1 copied slot(s) (1024 packed bytes) "
+            "still have source storages referenced elsewhere, e.g. embed.weight;",
+            logs.output[0],
+        )
+        del weight
+
+    @staticmethod
+    def _bytes_on(storage, begin, end):
+        """A uint8 tensor on ``storage[begin:end]``, a storage of its own that
+        keeps ``storage`` alive."""
+        return torch.empty(0, dtype=torch.uint8).set_(storage[begin:end])
+
+    def test_every_storage_over_the_same_memory_is_tracked(self):
+        # Two storages over one buffer, starting at the same address (only one
+        # of them is copied) or overlapping (one slot, two sources). Either can
+        # keep the buffer alive.
+        for start in (0, 16):
+            for keep_names in ((), ("b",), ("a", "b")):
+                with self.subTest(start=start, keep_names=keep_names):
+                    storage = torch.arange(64, dtype=torch.uint8).untyped_storage()
+                    state = {
+                        "a": (self._bytes_on(storage, 0, 48), False),
+                        "b": (self._bytes_on(storage, start, start + 48), False),
+                    }
+                    refs = {
+                        name: StorageWeakRef(t.untyped_storage())
+                        for name, (t, _) in state.items()
+                    }
+                    backing = StorageWeakRef(storage)
+                    held = [state[name][0] for name in keep_names]
+                    del storage
+
+                    backend = self._backend()
+                    with (
+                        _host_vmm(),
+                        mock.patch.object(backend, "_warn_retained") as warn,
+                    ):
+                        backend.prepare_export(state)
+                    reports = [
+                        (len(call.args[1]), sum(slot.nbytes for slot in call.args[1]))
+                        for call in warn.call_args_list
+                    ]
+                    self.assertEqual(
+                        reports, [(1, 48 + start)] * 2 if keep_names else []
+                    )
+                    self.assertEqual(
+                        [not refs[name].expired() for name in ("a", "b")],
+                        [name in keep_names for name in ("a", "b")],
+                    )
+                    held.clear()
+                    self.assertTrue(all(ref.expired() for ref in refs.values()))
+                    self.assertTrue(backing.expired())
+
+    def test_an_owner_released_by_a_later_allocation_is_not_in_the_summary(self):
+        state = self._state()
+        # t1's storage object keeps t0's storage until t1 is copied and
+        # released: a storage object keeps its attributes while it lives.
+        state["t1"][0].untyped_storage().test_owner = state["t0"][0].untyped_storage()
+        original = StorageWeakRef(state["t0"][0].untyped_storage())
+        with _host_vmm(), self.assertLogs(transport.logger, "WARNING") as logs:
+            self._backend().prepare_export(state)
+        self.assertTrue(original.expired())
+        (warning,) = logs.output
+        self.assertIn("after filling allocation 1 of 4", warning)
+
+    def test_the_daemon_reports_a_cache_it_does_not_know(self):
+        model = _TinyModel()
+        unknown_cache = [model.proj]
+        backend = VmmFdTransportBackend(device=CPU, granularity=GRANULARITY)
+        self.addCleanup(backend.close)
+        daemon, state, _ = _exported(model, backend)
+        del model
+        with _host_vmm(), self.assertLogs(transport.logger, "WARNING") as logs:
+            daemon._export_state(state)
+        first, summary = logs.output
+        # proj.weight (6 x 4) and proj.bias (6) in float32, one storage each.
+        self.assertIn(
+            "after filling allocation 1 of 1, 2 copied slot(s) (120 packed bytes) "
+            "still have source storages referenced elsewhere",
+            first,
+        )
+        self.assertIn("after packing, 2 copied slot(s) (120 packed bytes)", summary)
+        del unknown_cache
 
 
 class TestValidateVmmLayout(CustomTestCase):
@@ -988,19 +1305,13 @@ class TestAttachAfterAFailedAttach(CustomTestCase):
 
     def setUp(self):
         torch.manual_seed(0)
-        model = _TinyModel()
-        tensors = dict(model.named_parameters(remove_duplicate=False))
-        tensors.update(model.named_buffers(remove_duplicate=False))
-        self.expected = {name: t.detach().clone() for name, t in tensors.items()}
-        del tensors
         # One slot per allocation, so that a fetch passes several fds.
         backend = VmmFdTransportBackend(
             device=CPU, granularity=GRANULARITY, max_alloc_bytes=SLOT_ALIGNMENT
         )
-        self.daemon = _make_daemon(model, backend)
-        del model
+        self.daemon, state, self.expected = _exported(_TinyModel(), backend)
         with _host_vmm():
-            self.daemon._export_state()
+            self.daemon._export_state(state)
         self.addCleanup(backend.close)
         self.driver = _FdExportDriver()
         for patcher in (
@@ -1061,7 +1372,11 @@ class TestAttachAfterAFailedAttach(CustomTestCase):
                     raise AssertionError("the client did not close its socket")
             send_fd(sock, fd, index)
 
-        request = {"type": "fetch_state", "config": _cache_config().to_dict()}
+        request = {
+            "type": "fetch_state",
+            "protocol_version": PROTOCOL_VERSION,
+            "config": _CACHE_CONFIG,
+        }
         send_msg(client_sock, request)
         if break_off == "after_request":
             client_sock.close()
@@ -1190,47 +1505,6 @@ class TestTransportSelection(CustomTestCase):
         self.assertEqual(args.weight_cache_transport, "vmm_fd")
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             parser.parse_args(["--model-path", "m", "--weight-cache-transport", "x"])
-
-
-class TestLoadedModelKeepsItsMappings(CustomTestCase):
-    def test_a_parameter_outliving_the_model_stays_mapped(self):
-        """The imported tensors do not own the transport's mappings, and a
-        parameter can outlive the model object, so the loader must not release
-        the mappings when the model goes away."""
-        from sglang.srt.configs.load_config import LoadConfig, LoadFormat
-
-        closed = []
-
-        class _Recording(TorchIpcTransportBackend):
-            def import_tensor(self, entry):
-                return torch.full(entry["shape"], 3.0)
-
-            def close(self):
-                closed.append(self)
-
-        loader = ipc_loader.WeightCacheModelLoader(
-            load_config=LoadConfig(load_format=LoadFormat.IPC_CACHE)
-        )
-        backend = loader._transport_backend = _Recording()
-        meta_model = torch.nn.Linear(2, 3, bias=False, device="meta")
-        with mock.patch.object(
-            ipc_loader, "_initialize_model", return_value=meta_model
-        ):
-            model = loader._load_zero_copy_mode(
-                SimpleNamespace(dtype=torch.float32),
-                None,
-                {"weight": {"shape": [3, 2], "is_param": True}},
-                None,
-            )
-        weight = model.weight
-        del model, meta_model
-        gc.collect()
-        try:
-            self.assertEqual(closed, [])
-            self.assertIn(backend, ipc_loader._LOADED_MODEL_TRANSPORTS)
-            self.assertEqual(weight.sum().item(), 18.0)
-        finally:
-            ipc_loader._LOADED_MODEL_TRANSPORTS.remove(backend)
 
 
 @unittest.skipUnless(_HAS_PROCFS, "needs Linux procfs")

@@ -13,10 +13,12 @@ from abc import ABC, abstractmethod
 from typing import Any, Dict, List, MutableMapping, Optional, Sequence, Tuple
 
 import torch
+from torch.multiprocessing.reductions import StorageWeakRef
 
 from sglang.srt.utils import MultiprocessingSerializer, is_npu
 
 from .protocol import send_msg
+from .schema import SnapshotManifest
 from .vmm_layout import pack_slot, plan_vmm_pack, validate_vmm_layout, view_from_entry
 
 logger = logging.getLogger(__name__)
@@ -127,6 +129,84 @@ def _prefix_offsets(sizes: Sequence[int]) -> List[int]:
     return offsets
 
 
+class WeightTransport(ABC):
+    """Moves one rank's storages from an owner to a reader, and withdraws them.
+
+    It knows nothing about models or other ranks. A reader's transport is made by
+    the loader's lookup for one load, so it may hold that load's session, such as
+    the daemon connection that vmm_fd sends its file descriptors over.
+    """
+
+    @abstractmethod
+    def publish(self, *, storages: Dict[str, torch.Tensor]) -> Dict[str, Any]:
+        """Owner: make ``storages`` readable; returns the manifest's ``source``.
+
+        It may consume ``storages`` (vmm_fd repacks them), so nothing reads them after.
+        """
+
+    @abstractmethod
+    def fetch(
+        self, *, manifest: SnapshotManifest, device: torch.device
+    ) -> Dict[str, torch.Tensor]:
+        """Reader: every storage of ``manifest`` as uint8 bytes, all or nothing.
+
+        Returns once the bytes are visible on the current stream; raises otherwise,
+        leaving no mapped tensors exposed and the transport safe to close. Maps a
+        storage only if it is "shared_ro" and on this GPU (``device_uuid``), and
+        then read-only; copies the rest, and checks ``digest`` when it is set.
+        """
+
+    @abstractmethod
+    def close(self) -> None:
+        """Withdraw what publish or fetch set up. Idempotent."""
+
+    @property
+    @abstractmethod
+    def zero_copy(self) -> bool:
+        """Reader, after fetch: whether any storage maps memory another process holds.
+
+        Such weights must not be written in place.
+        """
+
+
+def _weak_storage_refs(state_tensors, plan) -> List[List[Tuple[Any, Any]]]:
+    """A weak reference to every distinct non-empty storage behind
+    ``state_tensors``, with its slot, grouped by the allocation the slot is
+    packed into.
+
+    This covers every storage, not only the ones a slot copies: two storages
+    can start at the same address, and either can keep the memory alive. It
+    adds no strong reference to any storage beyond the plan's own.
+    """
+    slot_at = {
+        (slot.alloc_index, slot.offset, slot.nbytes): slot
+        for slot in plan.slots
+        if slot.nbytes
+    }
+    refs = [[] for _ in plan.alloc_sizes]
+    seen = set()
+    for name, (tensor, _) in state_tensors.items():
+        storage = tensor.untyped_storage()
+        if storage.nbytes() and storage._cdata not in seen:
+            seen.add(storage._cdata)
+            entry = plan.entries[name]
+            slot = slot_at[
+                (entry["alloc_index"], entry["offset"], entry["storage_nbytes"])
+            ]
+            refs[slot.alloc_index].append((StorageWeakRef(storage), slot))
+    return refs
+
+
+def _distinct_slots(records) -> list:
+    """The slots of ``(weak storage ref, slot)`` records, each once, in order."""
+    slots, seen = [], set()
+    for _, slot in records:
+        if id(slot) not in seen:
+            seen.add(id(slot))
+            slots.append(slot)
+    return slots
+
+
 class WeightCacheTransportBackend(ABC):
     name: str
 
@@ -145,8 +225,10 @@ class WeightCacheTransportBackend(ABC):
         entries: Dict[str, Dict[str, Any]],
         pid: int,
         preloaded_weights_bytes: int = 0,
+        extra: Optional[Dict[str, Any]] = None,
     ) -> None:
-        """Send a successful fetch_state response."""
+        """Send a successful fetch_state response, with the fields of
+        ``extra`` (the protocol version, the load-diff manifest)."""
 
     @abstractmethod
     def recv_fetch_state_response(
@@ -215,6 +297,7 @@ class TorchIpcTransportBackend(WeightCacheTransportBackend):
         entries: Dict[str, Dict[str, Any]],
         pid: int,
         preloaded_weights_bytes: int = 0,
+        extra: Optional[Dict[str, Any]] = None,
     ) -> None:
         send_msg(
             conn,
@@ -225,6 +308,7 @@ class TorchIpcTransportBackend(WeightCacheTransportBackend):
                 "pid": pid,
                 "transport_backend": self.name,
                 "preloaded_weights_bytes": preloaded_weights_bytes,
+                **(extra or {}),
             },
         )
 
@@ -251,9 +335,8 @@ class VmmFdTransportBackend(WeightCacheTransportBackend):
     the tensors on top. CUDA frees a ``cuMemCreate`` allocation only after all
     of its mappings and handles are released, so the engine's mappings keep
     its weights valid even if the daemon exits. ``close`` unmaps them and
-    frees the address range; the IPC loader calls it only when a load fails,
-    since the tensors of a loaded model do not own the mappings (they stay
-    until the process exits).
+    frees the address range. The IPC loader only closes it before any tensors
+    may reference its mappings. After that the mappings stay until process exit.
     """
 
     name = VMM_FD_BACKEND
@@ -328,8 +411,10 @@ class VmmFdTransportBackend(WeightCacheTransportBackend):
 
         Consumes the source mapping; each slot retains its source storages until
         copied. The caller releases the model and other source owners first so
-        copied originals can be reclaimed before the next allocation. Partial
-        packing failures leave the daemon unusable and it exits.
+        copied originals can be reclaimed before the next allocation. Copied
+        originals that something else still references are reported as soon as
+        their allocation is filled. Partial packing failures leave the daemon
+        unusable and it exits.
         """
         from sglang.srt.utils.cuda_vmm_utils import VmmReservation, tensor_from_pointer
 
@@ -342,6 +427,12 @@ class VmmFdTransportBackend(WeightCacheTransportBackend):
             granularity=self._granularity,
             max_alloc_bytes=self._max_alloc_bytes,
         )
+        # A copied original that is still referenced from somewhere else (a
+        # module-level cache, a leftover view) is not freed, so packing holds it
+        # next to its copy. Weak references to every input storage show which
+        # ones as soon as their allocation is filled, instead of when device
+        # memory runs out.
+        storage_refs = _weak_storage_refs(state_tensors, plan)
         state_tensors.clear()
         if not plan.alloc_sizes:
             return plan.entries
@@ -361,6 +452,7 @@ class VmmFdTransportBackend(WeightCacheTransportBackend):
         slots_by_alloc = [[] for _ in plan.alloc_sizes]
         for slot in plan.slots:
             slots_by_alloc[slot.alloc_index].append(slot)
+        retained = []
         for alloc_index, size in enumerate(plan.alloc_sizes):
             self._handles.append(
                 self._reservation.map(offsets[alloc_index], size, retain_handle=True)
@@ -377,6 +469,24 @@ class VmmFdTransportBackend(WeightCacheTransportBackend):
             # the driver so that they can back the next allocation.
             torch.cuda.synchronize(self._device)
             torch.cuda.empty_cache()
+            alive = [
+                record
+                for record in storage_refs[alloc_index]
+                if not record[0].expired()
+            ]
+            storage_refs[alloc_index] = []
+            if alive and not retained:
+                self._warn_retained(
+                    plan,
+                    _distinct_slots(alive),
+                    f"after filling allocation {alloc_index + 1} of "
+                    f"{len(plan.alloc_sizes)}",
+                )
+            retained.extend(alive)
+        # An owner can also let go while later allocations are filled.
+        retained = [record for record in retained if not record[0].expired()]
+        if retained:
+            self._warn_retained(plan, _distinct_slots(retained), "after packing")
 
         self._alloc_sizes = list(plan.alloc_sizes)
         self._alloc_offsets = offsets
@@ -435,6 +545,28 @@ class VmmFdTransportBackend(WeightCacheTransportBackend):
                 largest_alloc,
             )
 
+    @staticmethod
+    def _warn_retained(plan, slots, when: str) -> None:
+        """Warn that ``slots`` were copied but still have source storages that
+        something else references. This tracks storage ownership; memory held
+        some other way is not seen."""
+        names = {}
+        for name, entry in plan.entries.items():
+            key = (entry["alloc_index"], entry["offset"], entry["storage_nbytes"])
+            names.setdefault(key, name)
+        examples = [
+            names[(slot.alloc_index, slot.offset, slot.nbytes)] for slot in slots[:3]
+        ]
+        logger.warning(
+            "[weight_cache] vmm_fd: %s, %d copied slot(s) (%d packed bytes) still "
+            "have source storages referenced elsewhere, e.g. %s; their memory may "
+            "stay allocated next to the packed copies.",
+            when,
+            len(slots),
+            sum(slot.nbytes for slot in slots),
+            ", ".join(examples),
+        )
+
     def _export_fds(self) -> List[int]:
         """Export a fresh POSIX fd per allocation; the caller closes them."""
         from sglang.srt.utils.cuda_vmm_utils import _get_cuda_driver, check_drv
@@ -465,6 +597,7 @@ class VmmFdTransportBackend(WeightCacheTransportBackend):
         entries: Dict[str, Dict[str, Any]],
         pid: int,
         preloaded_weights_bytes: int = 0,
+        extra: Optional[Dict[str, Any]] = None,
     ) -> None:
         fds = self._export_fds()
         try:
@@ -478,6 +611,7 @@ class VmmFdTransportBackend(WeightCacheTransportBackend):
                     "transport_backend": self.name,
                     "preloaded_weights_bytes": preloaded_weights_bytes,
                     "allocation_sizes": list(self._alloc_sizes),
+                    **(extra or {}),
                 },
             )
             send_fds(conn, fds)
@@ -586,11 +720,17 @@ class VmmFdTransportBackend(WeightCacheTransportBackend):
     def close(self) -> None:
         """Unmap every allocation and free the address range; the daemon also
         releases its allocation handles. Tensors built on these mappings must
-        not be used afterwards."""
+        not be used afterwards. Work already queued on the device (a failed
+        load's checks) finishes first."""
         self._storages.clear()
         self._handles = []
         reservation, self._reservation = self._reservation, None
         if reservation is not None:
+            if self._device is not None and self._device.type == "cuda":
+                try:
+                    torch.cuda.synchronize(self._device)
+                except RuntimeError:
+                    logger.exception("vmm_fd: could not synchronize before unmapping")
             reservation.close()
 
 
