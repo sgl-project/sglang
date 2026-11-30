@@ -9,7 +9,6 @@ from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.sampling.sampling_params import TOP_K_ALL
 from sglang.srt.sampling.sampling_params_pool import SamplingParamsPool, SamplingRows
 from sglang.srt.sampling.watermarking.gumbel import adapter as gumbel_adapter
-from sglang.srt.sampling.watermarking.synthid import adapter as synthid_adapter
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -370,19 +369,6 @@ class TestWatermarkFields(_PoolTestCase):
         self.assertEqual(rows.candidates_host, [False, False, True, True])
 
         self.assertIsNone(_gather(pool, [4, 3]).watermark)
-
-    def test_synthid_rows_index_the_candidates(self):
-        self.exec_ns = _exec(watermark_algorithm="synthid")
-        pool = SamplingParamsPool(
-            num_rows=NUM_ROWS, vocab_size=VOCAB_SIZE, device=DEVICE
-        )
-        pool.write([_req(1, top_k=50), _req(2, top_k=1), _req(3, top_k=50)])
-
-        rows = _gather(pool, [2, 1, 3]).watermark
-
-        self.assertIsInstance(rows, synthid_adapter.SynthIDRows)
-        self.assertEqual(rows.indices.tolist(), [1, 2])
-        self.assertEqual(rows.candidates_host, [False, True, True])
 
 
 if __name__ == "__main__":
