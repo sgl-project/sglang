@@ -861,6 +861,13 @@ class NemotronHModel(nn.Module):
             and get_exec().graph.cuda_graph_backend_prefill == Backend.BREAKABLE
         )
 
+    @property
+    def requires_exact_prefill_graph_bucket(self) -> bool:
+        # The captured BF16 cuBLAS GEMMs (attention projections, router) and
+        # the autotuned MoE/FP8 GEMMs pick kernels by M. A replay padded to a
+        # larger bucket therefore gives different logits than eager.
+        return True
+
     def forward(
         self,
         input_ids: torch.Tensor,

@@ -196,6 +196,14 @@ _MAX_PREFILL_CUDA_GRAPH_PADDING_FACTOR = 2
 _CHUNKED_PREFIX_VARIANTS = (1, 2, 4, 8, 16)
 
 
+def _model_requires_exact_prefill_bucket(model: torch.nn.Module) -> bool:
+    try:
+        layer_model = _resolve_transformer_layer_model(model)
+    except RuntimeError:
+        return False
+    return bool(getattr(layer_model, "requires_exact_prefill_graph_bucket", False))
+
+
 def get_prefill_num_tokens_to_capture(capture_tokens: Sequence[int]) -> list[int]:
     """Align capture and replay buckets to the same TP/CP token-shard widths.
 
@@ -413,6 +421,10 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                 "prefer_eager_mixed_prefill_under_dp_attention",
                 False,
             )
+        )
+        # A model whose captured kernels depend on M replays exact sizes only.
+        self.require_exact_bucket = _model_requires_exact_prefill_bucket(
+            model_runner.model
         )
         # bs in prefill carries the captured shape (token count for
         # tc_piecewise) — one shape knob per phase.
@@ -1558,7 +1570,12 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             return True
         if num_tokens > self.max_num_tokens:
             return False
-        # No exact-shape check: load_batch bucket-pads; only reject
+        if (
+            getattr(self, "require_exact_bucket", False)
+            and num_tokens not in self.capture_num_tokens
+        ):
+            return False
+        # Otherwise no exact-shape check: load_batch bucket-pads; only reject
         # disproportionate padding waste.
         padded_num_tokens = self._pad_to_bucket(num_tokens, self.capture_num_tokens)
         is_below_minimum_capture = 0 < num_tokens < self.capture_num_tokens[0]
