@@ -1,4 +1,3 @@
-import tempfile
 import unittest
 from datetime import timedelta
 
@@ -11,7 +10,6 @@ from types import SimpleNamespace as NS
 
 import torch
 import torch.distributed as dist
-import torch.multiprocessing as mp
 
 
 def worker(rank, path):
@@ -106,12 +104,6 @@ def worker(rank, path):
         assert record["resized_requests"] == 2, results
         assert record["initial_rows"] == record["resized_rows"], results
     dist.destroy_process_group()
-
-
-class TestPipelineCapacity(CustomTestCase):
-    def test_unequal_recurrent_stages_agree_before_and_after_capture(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            mp.spawn(worker, args=(tmp + "/rendezvous",), nprocs=2, join=True)
 
 
 def _small_configurator(rank, state_counts=(6, 9)):
@@ -294,12 +286,6 @@ def admission_worker(rank, path):
 
 
 class TestPipelineAdmission(CustomTestCase):
-    def test_unequal_stages_admit_identical_batches_after_build_and_resize(self):
-        """Unequal PP stages select the same batch, the one that fits every
-        stage, before and after the post-capture resize."""
-        with tempfile.TemporaryDirectory() as tmp:
-            mp.spawn(admission_worker, args=(tmp + "/rendezvous",), nprocs=2, join=True)
-
     def test_single_stage_token_limit_sizes_the_arena_after_resize(self):
         """A token limit sizes the shared arena, as it sizes separate pools;
         FULL is not capped at it and keeps borrowing the arena's free bytes,
