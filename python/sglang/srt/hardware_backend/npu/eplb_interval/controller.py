@@ -38,6 +38,7 @@ from sglang.srt.runtime_context import get_disagg, get_exec, get_parallel
 
 logger = logging.getLogger(__name__)
 _POLICIES = ("fixed", "recommend", "auto")
+_ROUTE_SAMPLE_BATCH = 32
 
 
 class _WindowReadiness(IntEnum):
@@ -121,6 +122,7 @@ class IntervalController:
         self.planner.discard()
         self.replay = None
         self.sampled_routes = None
+        self.pending_route_rows = []
         self.next_sample = self.step + self.window
         self.last_sample = self.step
         self.written_at_sample = None
@@ -214,20 +216,31 @@ class IntervalController:
             return
 
         # Changing the check interval must not change the routing sample rate.
-        if (
-            not self.forward_sampler.due(self.step - 1, interval)
-            or not recorder.recording
-        ):
+        take_sample = self.forward_sampler.due(self.step - 1, interval)
+        written = self.step + offset
+        # This is the last forward where the oldest queued row is still live.
+        pending = self.pending_route_rows
+        flush_due = bool(pending) and written - pending[0] >= self.window
+        if not take_sample and not flush_due:
             return
         ring = recorder.peek_interval_window()
-        if ring.generation != generation or ring.samples_written - self.step != offset:
+        if ring.generation != generation or ring.samples_written != written:
+            pending.clear()
             return
-        row = ring.latest()
-        if self.sampled_routes is None:
-            self.sampled_routes = torch.zeros_like(row, dtype=torch.int64)
-        self.sampled_routes.add_(row)
+        if take_sample and recorder.recording:
+            pending.append(written - 1)
+        if flush_due or len(pending) >= min(self.window, _ROUTE_SAMPLE_BATCH):
+            self._flush_routes(ring)
 
-    def _routing_snapshot(self):
+    def _flush_routes(self, ring):
+        if self.pending_route_rows:
+            self.sampled_routes = ring.accumulate_samples(
+                self.pending_route_rows, self.sampled_routes
+            )
+            self.pending_route_rows.clear()
+
+    def _routing_snapshot(self, ring):
+        self._flush_routes(ring)
         if self.sampled_routes is not None:
             return self.sampled_routes[self.routed_layers].cpu()
         return None
@@ -330,7 +343,7 @@ class IntervalController:
 
         done = self.replay.observe(samples, block, self.group, next_layout)
         if done:
-            self._complete_replay(ring.generation)
+            self._complete_replay(ring)
             self.reset_observation()
             return
         self._schedule_next_sample(ring)
@@ -348,7 +361,7 @@ class IntervalController:
         self.written_at_sample = ring.samples_written
         self.next_sample = self.step + self.replay.next_block()
 
-    def _complete_replay(self, recorder_generation):
+    def _complete_replay(self, ring):
         result = (
             self.replay.result(allow_trial=self.policy == "auto")
             if self.rank == 0
@@ -368,14 +381,14 @@ class IntervalController:
             and target != self.interval
             and len(self.check_costs) >= 2
         ):
-            self._try_start_trial(target, recorder_generation)
+            self._try_start_trial(target, ring)
         if self.rank == 0:
             logger.info("EPLB interval decision: %s", self.status())
 
-    def _try_start_trial(self, target, recorder_generation):
+    def _try_start_trial(self, target, ring):
         baseline = self.timings.collect(self.group, self.rank, self.ep_size)
         rejected = self.rejected_trial
-        routing_counts = self._routing_snapshot()
+        routing_counts = self._routing_snapshot(ring)
         previous_mix = None
         overlap = None
         if rejected and (rejected.previous, rejected.candidate) == (
@@ -412,7 +425,7 @@ class IntervalController:
             baseline=baseline,
             baseline_tax=mean(self.check_costs) / self.interval,
             first_check=self.checks + 1,
-            recorder_generation=recorder_generation,
+            recorder_generation=ring.generation,
             routing_counts=routing_counts,
         )
         self.interval = target
@@ -490,7 +503,9 @@ class IntervalController:
 
         observed = self.timings.collect(self.group, self.rank, self.ep_size)
         overlap = routing_overlap(
-            trial.routing_counts, self._routing_snapshot(), self.group
+            trial.routing_counts,
+            self._routing_snapshot(recorder.peek_interval_window()),
+            self.group,
         )
         check_tax = trial.check_ms / (periods * self.interval)
         decision = None

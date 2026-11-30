@@ -3,6 +3,7 @@ import random
 import torch
 
 _SUM_CHUNK_BYTES = 8 << 20
+_MIN_SAMPLES_PER_REDUCTION = 8
 
 
 class IntervalWindow:
@@ -64,11 +65,24 @@ class IntervalWindow:
         # local sums private even when no chunk has changed.
         return self._chunk_sums.sum(dim=0)
 
-    def latest(self):
-        """Borrow the last appended row until the next forward."""
-        if not self.samples_written:
-            raise ValueError("The recorder window is empty")
-        return self._buffer[(self.samples_written - 1) % len(self._buffer)]
+    def accumulate_samples(self, rows, totals):
+        """Add still-live rows identified by their zero-based write counters."""
+        slots = [row % len(self._buffer) for row in rows]
+        if len(slots) < _MIN_SAMPLES_PER_REDUCTION:
+            for slot in slots:
+                row = self._buffer[slot]
+                if totals is None:
+                    totals = row.to(dtype=torch.int64)
+                else:
+                    totals.add_(row)
+            return totals
+
+        # A direct host-to-device tensor constructor can synchronize the stream.
+        indices = torch.tensor(
+            slots, dtype=torch.long, device="cpu", pin_memory=not self._buffer.is_cpu
+        ).to(self._buffer.device, non_blocking=True)
+        counts = self._buffer.index_select(0, indices).sum(dim=0, dtype=torch.int64)
+        return counts if totals is None else totals.add_(counts)
 
     def sample_recent(self, steps: int, sample_count: int, seed: int = 0):
         """Stratified rows from the last block, in chronological order."""
