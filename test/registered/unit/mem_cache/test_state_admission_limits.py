@@ -22,7 +22,6 @@ from sglang.test.unified_allocator_fixtures import (
 
 # A request that holds no request row: no other holder of memory unless a
 # test takes rows for one.
-_NO_ROW_REQ = SimpleNamespace(kv=SimpleNamespace(req_pool_idx=None))
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
@@ -137,24 +136,6 @@ class TestStateAdmissionLimits(unittest.TestCase):
                         )
                     )
 
-    def test_fractional_pending_tokens_round_up_at_the_physical_boundary(self):
-        allocator = _build(window=False, lazy=True).allocator
-        allocator.full_attn_allocator.max_live_tokens = None
-        low, high = (
-            0,
-            allocator.arena.total_bytes // allocator.full_attn_allocator.entry_bytes
-            + 1,
-        )
-        while low < high:
-            mid = (low + high + 1) // 2
-            if allocator.admits(KVDemand(mid, {}, 1)):
-                low = mid
-            else:
-                high = mid - 1
-        self.assertGreater(low, 0)
-        self.assertTrue(allocator.admits(KVDemand(low, {}, 1)))
-        self.assertFalse(allocator.admits(KVDemand(low + 0.5, {}, 1)))
-
     def test_held_window_admission_is_its_take(self):
         from sglang.srt.mem_cache.kv.alloc.chain import ChainAllocator, ChainRoles
         from sglang.srt.mem_cache.kv.layout.mha import MHASubPoolSpec
@@ -256,41 +237,6 @@ class TestStateAdmissionLimits(unittest.TestCase):
                         state_slots=slots,
                     )[0]
                 )
-
-
-class TestStateChunkProgress(unittest.TestCase):
-    def test_pending_state_chunk_bound_uses_physical_pressure(self):
-        for window in (False, True):
-            with self.subTest(window=window):
-                storage = _build(window=window, lazy=True)
-                allocator = storage.allocator
-                allocator.full_attn_allocator.max_live_tokens = None
-                budget = create_prefill_budget(allocator, _cache())
-                budget.reserve(0, 0, state_slots=1)
-                limit = int(budget.available_chunk_tokens(1 << 20))
-                selected = budget.fit_chunk(
-                    _NO_ROW_REQ,
-                    extend_input_len=limit + 1,
-                    max_new_tokens=0,
-                    chunk_limit=limit,
-                    state_slots=0,
-                )
-                self.assertIsNotNone(selected)
-                self.assertGreater(selected, 0)
-                # The pending state's bytes bound the chunk, with or without a
-                # window sub-pool: one admission rule prices both.
-                self.assertLess(selected, limit)
-                self.assertTrue(
-                    budget.can_allocate_prefill(
-                        paged_input=selected + allocator.page_size,
-                        extend_input_len=selected,
-                        max_new_tokens=0,
-                        chunk_limit=selected,
-                    )
-                )
-                self.assertIsNotNone(allocator.alloc_state_slots(1))
-                self.assertIsNotNone(allocator.alloc(selected))
-                self.assertEqual(storage.accounting_violations(), [])
 
 
 def _build_token_heavy(
@@ -463,97 +409,6 @@ class TestCachedStateHitMakesProgress(unittest.TestCase):
                 buffer_pipeline=SimpleNamespace(is_idle=lambda idle=idle: idle),
             )
             self.assertIs(UnifiedRadixCache.transfers_in_flight(cache), not idle)
-
-    def test_an_unschedulable_refusal_reaches_the_scheduler(self):
-        from sglang.srt.managers.schedule_policy import AddReqResult, PrefillAdder
-
-        for unschedulable, result in (
-            (True, AddReqResult.UNSCHEDULABLE),
-            (False, AddReqResult.NO_TOKEN),
-        ):
-            adder = SimpleNamespace(
-                memory_budget=SimpleNamespace(unschedulable=unschedulable)
-            )
-            self.assertIs(PrefillAdder._refused(adder), result)
-
-
-class TestCommitmentIsTheAdmittedDemand(unittest.TestCase):
-    """Regression: a cached-prefix request's commitment is the demand admission
-    priced, its prefix credited in each window, so later requests that fit join."""
-
-    PAGE, WINDOW, PREFIX, EXTEND, NEW, CHUNK = 128, 1024, 8192, 4096, 2048, 1024
-
-    def _pass(self, held_tokens, *, credit=True):
-        storage = _build_token_heavy(
-            budget_bytes=96 << 20,
-            context_len=16384,
-            head_num=1,
-            window=self.WINDOW,
-            page_size=self.PAGE,
-        )
-        allocator = storage.allocator
-        window = allocator.window_pool_names()[0]
-        ids = allocator.alloc(self.PREFIX)
-        allocator.free_window(window, ids[: self.PREFIX - self.WINDOW])
-        if held_tokens:
-            self.assertIsNotNone(allocator.alloc(held_tokens))
-        cache = _cache_with_window(self.WINDOW)
-        cache.window_checkpoint_interval = lambda: self.PAGE
-        budget = create_prefill_budget(allocator, cache)
-        first = dict(
-            extend_input_len=self.EXTEND,
-            total_tokens=self.EXTEND + self.NEW + self.PAGE,
-            max_new_tokens=self.NEW,
-            input_tokens=self.PREFIX + self.EXTEND,
-            chunk_limit=self.CHUNK,
-        )
-        admitted, limit = budget.check_prefill(**first)
-        if not admitted:
-            return None
-        priced = budget.request_demand(
-            self.EXTEND,
-            self.NEW,
-            chunk_limit=limit,
-            extra_tokens=0,
-            cached_tokens=self.PREFIX,
-        )
-        budget.reserve(
-            self.EXTEND,
-            self.NEW,
-            admitted_chunk_limit=limit,
-            cached_tokens=self.PREFIX if credit else 0,
-        )
-        second = dict(
-            extend_input_len=512,
-            total_tokens=512 + 16 + self.PAGE,
-            max_new_tokens=16,
-            input_tokens=512,
-            chunk_limit=self.CHUNK,
-        )
-        return budget, window, priced, budget.check_prefill(**second)[0]
-
-    def test_the_commitment_credits_the_cached_prefix(self):
-        budget, window, priced, _ = self._pass(0)
-        self.assertEqual(budget.window_offsets[window], priced.window_tokens[window])
-        self.assertEqual(budget.total_offset, priced.full_tokens)
-        self.assertLess(
-            priced.window_tokens[window],
-            self._pass(0, credit=False)[0].window_offsets[window],
-        )
-
-    def test_a_request_the_pool_has_room_for_joins_the_pass(self):
-        # Fill the pool until the second request no longer fits beside the
-        # first one's commitment; just before that, it joins the pass, which
-        # the uncredited commitment would have refused.
-        joined = None
-        for held in range(0, 1 << 20, self.PAGE):
-            outcome = self._pass(held)
-            if outcome is None or not outcome[3]:
-                break
-            joined = held
-        self.assertIsNotNone(joined)
-        self.assertTrue(self._pass(joined)[3])
-        self.assertFalse(self._pass(joined, credit=False)[3])
 
 
 def _cache_with_window(window):

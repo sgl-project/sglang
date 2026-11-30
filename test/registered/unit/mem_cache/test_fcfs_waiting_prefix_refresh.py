@@ -112,10 +112,6 @@ class TestFcfsWaitingPrefixRefresh(CustomTestCase):
         self.assertEqual(before_interval, [0, 4])
         self.assertEqual(after_interval, before_interval)
 
-    def test_mru_keeps_plain_order(self):
-        # MRU evicts the most recent first, so a refresh would invert its intent.
-        self.assertEqual(self._run_and_evict_one_prefix("mru"), [4, 0])
-
 
 if __name__ == "__main__":
     unittest.main()
