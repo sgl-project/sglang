@@ -28,7 +28,6 @@ register_npu_ci(
 )
 
 GLM_5_3_PCP_PD_SEP_PREFILL_ENVS = {
-    "ASCEND_MF_TRANSFER_PROTOCOL": "sdma",
     "SGLANG_SET_CPU_AFFINITY": "1",
     "TRANSFORMERS_VERBOSITY": "error",
     "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True",
@@ -64,7 +63,6 @@ GLM_5_3_PCP_PD_SEP_PREFILL_ENVS = {
 }
 
 GLM_5_3_PCP_PD_SEP_DECODE_ENVS = {
-    "ASCEND_MF_TRANSFER_PROTOCOL": "sdma",
     "SGLANG_SET_CPU_AFFINITY": "1",
     "TRANSFORMERS_VERBOSITY": "error",
     "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True",

@@ -56,7 +56,6 @@ KIMI_K3_W4A8_32P_ENVS = {
 # standalone deployment scripts. The store endpoint travels in the extra-config
 # JSON and MC_TENT_CONF, both built per node in setUpClass.
 KIMI_K3_W4A8_32P_L3_ENVS = {
-    "ASCEND_MF_TRANSFER_PROTOCOL": "sdma",
     "MC_USE_TENT": "1",
     "MF_PROTOCOL": "device_sdma",
     "MF_STORE_PROTOCOL": "device_sdma",

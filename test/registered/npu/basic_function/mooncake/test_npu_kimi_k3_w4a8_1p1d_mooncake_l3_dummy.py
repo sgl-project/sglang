@@ -221,19 +221,21 @@ class TestNPUKimiK3W4A8_1P1D_Dummy(TestNpuAccuracyMultiNodePdSepTestCaseBase):
             }
         )
         mooncake_envs = {
-            # TENT transport over the NPU device path, shared by the PD
-            # transfer and the L3 store client.
-            "ASCEND_MF_TRANSFER_PROTOCOL": "sdma",
+            # TENT transport over the NPU device path for the PD KV transfer.
             "MC_USE_TENT": "1",
             "MF_PROTOCOL": "device_sdma",
-            "MF_STORE_PROTOCOL": "device_sdma",
             "MF_TRANSFER_TIMEOUT": "10000",
             "ENABLE_ASCEND_TRANSFER_WITH_MOONCAKE": "true",
-            "SGLANG_HICACHE_MOONCAKE_REUSE_TE": "0",
             "MC_TENT_CONF": write_memfabric_tent_conf(),
             "LD_LIBRARY_PATH": append_ld_library_path(
                 ("memfabric_hybrid", "lib"), ("mooncake", None)
             ),
+        }
+        # L3 store client, prefill only: MemFabric TENT transport over the NPU
+        # device path, independent of the PD Mooncake transfer engine.
+        store_envs = {
+            "MF_STORE_PROTOCOL": "device_sdma",
+            "SGLANG_HICACHE_MOONCAKE_REUSE_TE": "0",
         }
         dummy_override = _build_dummy_override()
 
@@ -264,9 +266,9 @@ class TestNPUKimiK3W4A8_1P1D_Dummy(TestNpuAccuracyMultiNodePdSepTestCaseBase):
                 "--json-model-override-args",
                 dummy_override,
             ],
-            "prefill_envs": {**COMMON_ENVS, **mooncake_envs},
+            "prefill_envs": {**COMMON_ENVS, **mooncake_envs, **store_envs},
             # Both pools register TENT transfer buffers, so the decode node
-            # needs the same Mooncake envs as prefill.
+            # gets the same PD-transfer envs; the L3 store envs stay on prefill.
             "decode_envs": {**COMMON_ENVS, **mooncake_envs},
             "router_args": ["--request-timeout-secs", "10800"],
             "router_envs": {},

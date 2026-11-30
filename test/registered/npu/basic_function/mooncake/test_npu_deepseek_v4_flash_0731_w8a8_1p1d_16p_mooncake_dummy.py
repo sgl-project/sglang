@@ -5,16 +5,31 @@ structurally truncated, randomly initialized copy so the same prefill/decode
 code paths run on one node per pool:
 
 * ``--load-format dummy`` skips the checkpoint and random-initializes weights;
-* ``--json-model-override-args`` shrinks the decoder (fewer layers, fewer
-  routed experts, smaller MoE intermediate) and turns quantization off, so the
-  random weights are plain bf16 instead of the modelslim w8a8 layout.
+* ``--json-model-override-args`` shrinks the routed-expert layout (fewer routed
+  experts, smaller MoE intermediate) and turns quantization off, so the random
+  weights are plain bf16 instead of the modelslim w8a8 layout. The decoder keeps
+  all 43 layers: DSPARK captures target hidden states from layers 40-42, so the
+  layer layout cannot be truncated under the dummy run.
+
+DSPARK speculative decoding stays enabled. Its draft is the same checkpoint and
+inherits ``--load-format dummy`` (no separate draft quantization), so the draft
+stages are also randomly initialized while the full 43-layer config is kept.
 
 It does NOT measure accuracy. It covers PD hand-off, basic serving, and the
-L2 host / L3 Mooncake HiCache tiers via the shared-prefix (GSP) hit-rate check.
+L2 host / L3 Mooncake HiCache tiers through the production GSP workload
+(6 groups x 32 prompts x 32k input at concurrency 32) and the production pool
+geometry (``--hicache-ratio 1.5``, 140k device tokens).
+
+The parallel strategy is copied from the production release case instead of
+being simplified for the dummy run: prefill is TP8 + PP2 with prefill CP
+(``--enable-prefill-cp``) and attention DP8, decode is TP16 with attention DP16.
+Only the weights, the expert/MoE sizes and the quantization are dummied out, so
+the PP prefill event loop, CP attention and DP/EP HiCache paths stay identical
+to the real-weight run.
 
 Resource assumption: ``prefill_size=1``, ``decode_size=1``, ``router_size=1``
-(16 cards per A3 node, TP16 per pool). Tune the ``DUMMY_*`` knobs below if the
-truncated model still does not fit.
+(16 cards per A3 node; TP8 x PP2 on prefill, TP16 on decode). Tune the
+``DUMMY_*`` knobs below if the dummy model still does not fit.
 """
 
 import json
@@ -62,10 +77,9 @@ NPU_TEST_RESOURCE_INFO = {
 }
 
 # --- Truncation knobs -------------------------------------------------------
-# V4 keeps every decoder layer on the MoE path, and the checkpoint's first eight
-# compress_ratios are [0, 0, 4, 128, 4, 128, 4, 128], so both the C4 and C128
-# attention paths (plus the SWA one) are still built.
-DUMMY_NUM_LAYERS = 8
+# Only the routed-expert layout is shrunk. The full 43-layer decoder stays in
+# place because DSPARK captures target hidden states from layers 40-42 and its
+# draft stages cannot be re-indexed through --json-model-override-args.
 DUMMY_NUM_EXPERTS = 32
 DUMMY_MOE_INTERMEDIATE_SIZE = 512
 
@@ -88,10 +102,21 @@ COMMON_ENVS = {
     "SGLANG_OPT_USE_TILELANG_MHC_PRE": "False",
     "SGLANG_OPT_DEEPGEMM_HC_PRENORM": "False",
     "SGLANG_OPT_USE_TILELANG_MHC_POST": "False",
+    # DSPARK, mirrored from the production case. The dummy draft carries no
+    # quantization scales, so the quant audit is off instead of the production
+    # SGLANG_DSPARK_QUANT_AUDIT=1.
+    "FORCE_DRAFT_MODEL_NON_QUANT": "1",
+    "SGLANG_ENABLE_SPEC_V2": "1",
+    "SGLANG_ENABLE_OVERLAP_PLAN_STREAM": "1",
     "USE_NPU_MOE_GATING_TOP_K": "1",
+    "SGLANG_RAGGED_VERIFY_MODE": "static",
+    "SGLANG_DSPARK_ENABLE_MULTI_STREAM": "0",
+    "SGLANG_DSPARK_QUANT_AUDIT": "0",
+    "SGLANG_DSPARK_QUANT_AUDIT_STRICT": "0",
     "DEEP_NORMAL_MODE_USE_INT8_QUANT": "1",
     "SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT": "1800",
     "SGLANG_DISAGGREGATION_WAITING_TIMEOUT": "1800",
+    "SGLANG_DISAGGREGATION_ALL_CP_RANKS_TRANSFER": "1",
 }
 
 # Prefill node environment variables.
@@ -103,11 +128,15 @@ PREFILL_ENVS = {
     "DEEPEP_NORMAL_LONG_SEQ_ROUND": "8",
     "DEEPEP_NORMAL_COMBINE_ENABLE_LONG_SEQ": "1",
     "SGLANG_ENABLE_TP_MEMORY_INBALANCE_CHECK": "0",
-    "SGLANG_ENABLE_WAR_BARRIER": "0",
-    "SGLANG_FORCE_COARSE_WAR_BARRIER": "0",
+    "SGLANG_ENABLE_WAR_BARRIER": "1",
+    "SGLANG_FORCE_COARSE_WAR_BARRIER": "1",
     "SGLANG_PROFILE_WITH_STACK": "False",
     # Send cached prefix to decode early for radix-cache hits.
     "SGLANG_DISAGG_PREFILL_EARLY_SEND_CACHED_PREFIX": "1",
+    # L3 store client, prefill only: MemFabric TENT transport over the NPU
+    # device path, independent of the PD Mooncake transfer engine.
+    "MF_STORE_PROTOCOL": "device_sdma",
+    "SGLANG_HICACHE_MOONCAKE_REUSE_TE": "0",
 }
 
 # Decode node environment variables.
@@ -123,9 +152,8 @@ DECODE_ENVS = {
     "SGLANG_DISAGG_PREFILL_EARLY_SEND_CACHED_PREFIX": "1",
 }
 
-# Shared launch arguments. TP16 without PP on both pools: the Mooncake transfer
-# backend validates the prefill/decode KV entry layout positionally, and a
-# PP-sliced prefill list would no longer line up with the decode one.
+# Shared launch arguments. TP/PP/DP live on the per-pool lists because they
+# must mirror the production deployment exactly.
 COMMON_ARGS = [
     "--page-size",
     128,
@@ -139,10 +167,7 @@ COMMON_ARGS = [
     # Random weights: the real checkpoint is not read.
     "--load-format",
     "dummy",
-    "--tp-size",
-    16,
     "--disable-prefill-cuda-graph",
-    "--disable-decode-cuda-graph",
     "--kv-cache-dtype",
     "bfloat16",
     "--moe-a2a-backend",
@@ -153,13 +178,36 @@ COMMON_ARGS = [
     "--load-balance-method",
     "round_robin",
     "--max-running-requests",
-    16,
+    256,
     "--watchdog-timeout",
     9000,
 ]
 
+# DSPARK speculative decoding, shared by both pools. The draft is the same
+# checkpoint and inherits --load-format dummy (no draft quantization), so its
+# stages are randomly initialized while the full 43-layer config is kept.
+SPECULATIVE_ARGS = [
+    "--speculative-algorithm",
+    "DSPARK",
+    "--speculative-draft-model-path",
+    DEEPSEEK_V4_FLASH_0731_W8A8_MODEL_PATH,
+    "--speculative-draft-load-format",
+    "dummy",
+    "--speculative-draft-attention-backend",
+    "ascend",
+    "--speculative-num-draft-tokens",
+    6,
+]
+
 PREFILL_ARGS = [
     *COMMON_ARGS,
+    # Mirrors the production prefill: TP8 x PP2, attention DP8 and prefill CP.
+    # The PP2 path (event_loop_pp_disagg_prefill) and CP attention are what the
+    # real-weight release run exercises.
+    "--tp-size",
+    8,
+    "--pp-size",
+    2,
     "--mem-fraction-static",
     0.62,
     "--disaggregation-mode",
@@ -170,19 +218,31 @@ PREFILL_ARGS = [
     "normal",
     "--attn-dp-size",
     8,
+    "--enable-prefill-cp",
+    "--cp-strategy",
+    "interleave",
     "--max-prefill-tokens",
-    65536,
+    70000,
+    "--prefill-max-requests",
+    256,
+    "--tokenizer-worker-num",
+    16,
     "--chunked-prefill-size",
-    32768,
-    # Device pool used for the HiCache tier math below: 64k tokens, so the L2
-    # bench (3 x 32k prefixes) overflows it and the L3 bench overflows
-    # device + 1.2x host.
+    8192,
+    "--disable-decode-cuda-graph",
+    # Same HiCache device pool as the production release case; the L3 bench
+    # overflows it (and the 1.5x host pool) on every prefill rank.
     "--max-total-tokens",
-    65536,
+    140000,
+    *SPECULATIVE_ARGS,
 ]
 
 DECODE_ARGS = [
     *COMMON_ARGS,
+    # Mirrors the production decode: TP16 with attention DP16 and decode CUDA
+    # graphs (the production case keeps them enabled for the DSPARK verify).
+    "--tp-size",
+    16,
     "--mem-fraction-static",
     0.71,
     "--disaggregation-mode",
@@ -193,10 +253,18 @@ DECODE_ARGS = [
     "low_latency",
     "--attn-dp-size",
     16,
+    "--cuda-graph-bs-decode",
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
     # Large enough to hold every concurrent bench sequence after the PD
     # hand-off; the decodes do not need to force any eviction.
     "--max-total-tokens",
     196608,
+    *SPECULATIVE_ARGS,
 ]
 
 # HiCache runs only on the prefill pool: that is where shared prefixes are
@@ -207,12 +275,9 @@ HICACHE_ARGS = [
     "--hicache-io-backend",
     "kernel_ascend",
     "--enable-cache-report",
-    # 1.2x the device pool: large enough that the L2 host bench can retain the
-    # prefixes the device evicts.
+    # Same pool geometry and layout as the production release case.
     "--hicache-ratio",
-    1.2,
-    "--hicache-mem-layout",
-    "layer_first",
+    1.5,
     "--hicache-write-policy",
     "write_through",
     "--hicache-storage-prefetch-policy",
@@ -225,42 +290,25 @@ HICACHE_ARGS = [
 def _build_dummy_override():
     """Build the model-override JSON that shrinks V4-Flash for a dummy run.
 
-    Per-layer lists (``compress_ratios`` and the source/Engram layer ids) are
-    cut to the truncated layer count so every layer the model builds has a
-    matching entry. Engram is disabled: the dummy run does not exercise it and
-    it would otherwise build host tables for layers that no longer exist.
+    Only the routed-expert layout is reduced. The decoder keeps its full layer
+    list (and therefore its ``compress_ratios``, source and Engram layers)
+    because DSPARK captures target hidden states from layers 40-42; truncating
+    the layer list would leave those captures without a producer.
     """
     with open(
         os.path.join(DEEPSEEK_V4_FLASH_0731_W8A8_MODEL_PATH, "config.json"),
         encoding="utf-8",
     ) as f:
         raw = json.load(f)
-    text = raw.get("text_config", raw)
-
-    ratios = list(text.get("compress_ratios") or [])
-    num_layers = min(DUMMY_NUM_LAYERS, len(ratios)) if ratios else DUMMY_NUM_LAYERS
-    ratios = ratios[:num_layers]
-
-    def _keep(layer_ids):
-        return [layer_id for layer_id in (layer_ids or []) if layer_id < num_layers]
 
     override = {
-        "num_hidden_layers": num_layers,
-        "compress_ratios": ratios,
         "n_routed_experts": DUMMY_NUM_EXPERTS,
         "moe_intermediate_size": DUMMY_MOE_INTERMEDIATE_SIZE,
-        "kv_source_layer_ids": _keep(text.get("kv_source_layer_ids")),
-        "index_source_layer_ids": _keep(text.get("index_source_layer_ids")),
-        "engram_layer_ids": [],
-        "engram_num_embeddings": [],
         # The real w8a8 checkpoint is quantized through --quantization modelslim
         # on the command line; pin the config value off so a variant that also
         # carries quantization_config stays bf16 under --load-format dummy.
         "quantization_config": None,
     }
-    candidate = text.get("candidate_source_layer_id", -1)
-    if candidate is not None and candidate >= num_layers:
-        override["candidate_source_layer_id"] = -1
 
     if "text_config" in raw:
         return json.dumps({"text_config": override, "quantization_config": None})
@@ -272,9 +320,11 @@ class TestNPUDeepSeekV4Flash0731W8A8PDSEPDummy(
 ):
     """DSV4-Flash-w8a8 1P1D: PD hand-off + L2/L3 HiCache, no accuracy."""
 
-    # The asserted tiers are set per bench by _run_gsp_tier_bench: a uniform
-    # shared-prefix workload cannot hit L2 and L3 at the same time, so each
-    # tier gets a working set sized for it.
+    # Mirrors the production release HiCache check: the L2 host and L3 storage
+    # tiers must both see traffic, and every one of the 6 x 32 requests must
+    # succeed (a dropped request skews the hit-rate accounting).
+    min_hit_rate_pcts = {"host": 0, "storage": 0}
+    expected_successful_requests = 6 * 32
 
     @classmethod
     def setUpClass(cls):
@@ -289,15 +339,11 @@ class TestNPUDeepSeekV4Flash0731W8A8PDSEPDummy(
             }
         )
         mooncake_envs = {
-            # TENT transport over the NPU device path, shared by the PD
-            # transfer and the L3 store client.
-            "ASCEND_MF_TRANSFER_PROTOCOL": "sdma",
+            # TENT transport over the NPU device path for the PD KV transfer.
             "MC_USE_TENT": "1",
             "MF_PROTOCOL": "device_sdma",
-            "MF_STORE_PROTOCOL": "device_sdma",
             "MF_TRANSFER_TIMEOUT": "10000",
             "ENABLE_ASCEND_TRANSFER_WITH_MOONCAKE": "true",
-            "SGLANG_HICACHE_MOONCAKE_REUSE_TE": "0",
             "MC_TENT_CONF": write_memfabric_tent_conf(),
             "LD_LIBRARY_PATH": append_ld_library_path(
                 ("memfabric_hybrid", "lib"), ("mooncake", None)
@@ -322,7 +368,7 @@ class TestNPUDeepSeekV4Flash0731W8A8PDSEPDummy(
             ],
             "prefill_envs": {**PREFILL_ENVS, **mooncake_envs},
             # Both pools register TENT transfer buffers, so the decode node
-            # needs the same Mooncake envs as prefill.
+            # gets the same PD-transfer envs; the L3 store envs stay on prefill.
             "decode_envs": {**DECODE_ENVS, **mooncake_envs},
             "router_args": ["--request-timeout-secs", "10800"],
             "router_envs": {},
@@ -378,76 +424,31 @@ class TestNPUDeepSeekV4Flash0731W8A8PDSEPDummy(
             len(chunks), 1, "streaming completion returned no incremental chunks"
         )
 
-    def _run_gsp_tier_bench(self, tiers, *, seed, **bench_kwargs):
-        """Run one GSP bench and assert only the requested HiCache tiers.
+    def test_npu_deepseek_v4_flash_0731_w8a8_1p1d_16p_l2_l3_hit_rate(self):
+        """Run the production 32k GSP bench; assert the L2 and L3 hit rates.
 
-        L2 and L3 cannot both be hit by one uniform shared-prefix workload with
-        a fixed device/host split: keeping a prefix in host until reuse needs
-        ``working_set <= device + host``, while forcing traffic to L3 needs
-        ``working_set > device + host``. Each tier therefore gets its own bench.
+        Same workload as the real-weight release case: 6 groups x 32 prompts
+        sharing a 28800-token system prompt plus a 3200-token question,
+        concurrency 32, 1k output. The 192 unique prefixes plus their question
+        suffixes overflow the 140k-token device pool and the 1.5x host pool on
+        every prefill rank, so prefix reuse keeps hitting both the L2 host tier
+        and the L3 Mooncake store.
         """
         metrics = run_bench_serving(
             host=self.host,
             port=self.port,
             model_path=self.model_config.get("model_path"),
             dataset_name="generated-shared-prefix",
-            seed=seed,
+            input_len=32000,
+            output_len=1024,
+            max_concurrency=32,
+            gsp_num_groups=6,
+            gsp_prompts_per_group=32,
+            seed=100,
+            warmup_requests=16,
             cache_report=True,
-            **bench_kwargs,
         )
-        previous = getattr(self, "min_hit_rate_pcts", None)
-        expected_requests = bench_kwargs.get("num_prompts")
-        if expected_requests:
-            successful = int(metrics.get("successful_requests") or 0)
-            self.assertEqual(
-                successful,
-                expected_requests,
-                f"only {successful}/{expected_requests} benchmark requests succeeded; "
-                "a failed request would make the hit-rate numbers meaningless",
-            )
-        self.min_hit_rate_pcts = tiers
-        try:
-            assert_metrics(self, metrics)
-        finally:
-            self.min_hit_rate_pcts = previous
-
-    def test_npu_deepseek_v4_flash_0731_w8a8_1p1d_l2_host_hit_rate(self):
-        """Hot prefixes overflow L1 but stay in the L2 host pool for reuse."""
-        # 3 groups x ~32k prefix = ~96k, above the 64k device pool. Two
-        # neighbouring prefixes (~64k) fit the 1.2x host pool, so a prefix
-        # evicted by the other two is reused from host.
-        self._run_gsp_tier_bench(
-            {"host": 0},
-            seed=7,
-            num_prompts=24,
-            input_len=32768,
-            output_len=32,
-            max_concurrency=3,
-            gsp_num_groups=3,
-            gsp_prompts_per_group=8,
-            repeat_rate=0.98,
-            warmup_requests=2,
-        )
-
-    def test_npu_deepseek_v4_flash_0731_w8a8_1p1d_l3_storage_hit_rate(self):
-        """A working set above device+host forces hits from the L3 store."""
-        # Attention DP gives the prefill pool one scheduler/cache per DP rank
-        # (8 here), and round-robin dispatch hands each rank every 8th prompt.
-        # With 4 prompts per group that is ~6 distinct 32k prefixes per rank,
-        # ~192k, above one rank's 64k device + 1.2x host pool (~141k), so
-        # evicted prefixes are dropped to the Mooncake store and read back.
-        self._run_gsp_tier_bench(
-            {"storage": 0},
-            seed=11,
-            num_prompts=48,
-            input_len=32768,
-            output_len=32,
-            max_concurrency=4,
-            gsp_num_groups=12,
-            gsp_prompts_per_group=4,
-            repeat_rate=0.98,
-            warmup_requests=2,
-        )
+        assert_metrics(self, metrics)
 
 
 if __name__ == "__main__":

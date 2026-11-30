@@ -155,7 +155,7 @@ DEEPSEEK_V4_FLASH_0731_W8A8_PD_SEP_PREFILL_ARGS = [
     "--max-running-requests",
     256,
     "--chunked-prefill-size",
-    131072,
+    8192,
     "--attn-dp-size",
     8,
     "--tokenizer-worker-num",
