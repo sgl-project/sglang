@@ -10,7 +10,6 @@ from typing import TYPE_CHECKING, Generator, Iterator, List, Optional, Tuple
 import msgspec
 import torch
 
-from sglang.kernels.ops.attention.dsv4.candidate_blocks import amax_block_keys
 from sglang.kernels.ops.attention.dsv4.candidate_scores import (
     can_use_candidate_scores,
     candidate_scores,
@@ -315,21 +314,6 @@ def score_tiles(
     )
 
 
-def select_prefill_block_ids(
-    logits: torch.Tensor,
-    lens: torch.Tensor,
-    nblocks: torch.Tensor,
-    out: torch.Tensor,
-    *,
-    offsets: Optional[torch.Tensor] = None,
-    selector: TopKSelector,
-) -> None:
-    """Select size-8 blocks by their maximum score, keeping the newest block."""
-    out_dtype = torch.float32 if selector.backend.is_sgl_kernel() else logits.dtype
-    keys = amax_block_keys(logits, lens, out_dtype=out_dtype)
-    selector.ragged(keys, nblocks, out=out, offsets=offsets)
-
-
 def dense_prefill_topk(
     data: DeepGEMMPrefillData,
     kv: Tuple[torch.Tensor, torch.Tensor],
@@ -341,7 +325,7 @@ def dense_prefill_topk(
     ``out``, one ``out`` row per scored row, ``-1`` padded, unordered."""
     lens = data.compress_lens
     # Score columns are request-relative, so a zero offset emits request-local positions.
-    zero_offsets = None if selector.backend.is_flashinfer() else torch.zeros_like(lens)
+    zero_offsets = selector.zero_offsets(lens)
     for tile, logits in score_tiles(data, kv):
         selector.ragged(
             logits,

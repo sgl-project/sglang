@@ -1396,7 +1396,9 @@ class DeepseekV4AttnBackend(
         cfg = model_runner.model_config.hf_text_config
         self.is_dsv41: bool = getattr(cfg, "model_type", None) == "deepseek_v41"
         self.dsa_topk_backend: DSATopKBackend = DSATopKBackend.resolve(model_runner)
-        low_ratio_topk_selector = TopKSelector(self.dsa_topk_backend)
+        low_ratio_topk_selector = TopKSelector(
+            self.dsa_topk_backend, device=self.device
+        )
         self.prefill_candidates, self.decode_candidates = make_candidate_indexer(
             token_to_kv_pool=self.token_to_kv_pool,
             req_to_token=self.req_to_token,

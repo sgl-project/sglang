@@ -33,7 +33,6 @@ from .scoring import (
     get_index_k_cache,
     quantize_index_q,
     score_tiles,
-    select_prefill_block_ids,
 )
 from .types import (
     CandidateMetadata,
@@ -62,9 +61,8 @@ class _SparseTable(CandidateMetadata, msgspec.Struct):
     # [rows] int32: length of each row of the sparse logits: the published blocks
     # laid out block by block, the newest possibly partial (`candidate_row_lens`)
     valid_lens: torch.Tensor
-    # recorded on the side stream once the fields above are complete; None when
-    # built on the current stream
-    ready: Optional[torch.cuda.Event]
+    # recorded on the stream that built the fields above once they are complete
+    ready: torch.cuda.Event
 
 
 class _SparsePrefillTable(_SparseTable):
@@ -298,17 +296,16 @@ class SparseTableBackend:
             metadata.max_compressed_seq_len,
             indices=indices,
         )
-        overlap = self.selector.can_overlap_streams
-        if overlap:
+        alt_stream = self.alt_stream
+        if alt_stream is not None:
             main_stream = torch.cuda.current_stream()
-            assert self.alt_stream is not None
-            self.alt_stream.wait_stream(main_stream)
+            alt_stream.wait_stream(main_stream)
             # The block-selection chain reads logits after the main stream moves on.
-            logits.record_stream(self.alt_stream)
+            logits.record_stream(alt_stream)
         # TODO(candidate): one kernel for both selections below (dense logits read once)
         self.selector.paged_from_metadata(logits, metadata, inputs.out_page_indices)
         # per row: block count for the block top-k, sparse-row length for the consumers
-        with torch.cuda.stream(self.alt_stream) if overlap else nullcontext():
+        with torch.cuda.stream(alt_stream) if alt_stream is not None else nullcontext():
             nblocks, row_valid_lens = candidate_row_lens(seq_lens, self.topk_blocks)
             blocks = self.selector.amax_blocks(
                 logits, seq_lens, nblocks, self.topk_blocks
@@ -328,14 +325,12 @@ class SparseTableBackend:
                 data.q_fp4.dtype,
                 self._get_request_ids(inputs, data.q_fp4.shape[0], blocks.device),
             )
-            if overlap:
+            if alt_stream is not None:
                 # consume_decode reads these on the main stream
                 for t in (blocks, schedule, phys_blocks, row_valid_lens):
                     t.record_stream(main_stream)
-                ready = torch.cuda.Event()
-                ready.record(self.alt_stream)
-            else:
-                ready = None
+            ready = torch.cuda.Event()
+            ready.record(alt_stream or torch.cuda.current_stream())
             return _SparseTable(
                 blocks=blocks,
                 schedule=schedule,
@@ -419,8 +414,7 @@ class SparseTableBackend:
     ) -> None:
         assert published is not None
         data = get_deep_gemm_decode_data(inputs, self.token_to_kv_pool)
-        if published.ready is not None:
-            torch.cuda.current_stream().wait_event(published.ready)
+        torch.cuda.current_stream().wait_event(published.ready)
         logits = sparse_logits(
             data.q_fp4,
             data.q_sf,
@@ -517,20 +511,17 @@ def select_prefill_rows(
     blocks from one pass over this query-row view's dense scores; one row of
     each output per scored row, with ``nblocks`` matching the view."""
     lens_all = data.compress_lens
-    zero_offsets = (
-        None if selector.backend.is_flashinfer() else torch.zeros_like(lens_all)
-    )
+    zero_offsets = selector.zero_offsets(lens_all)
     for tile, logits in score_tiles(data, kv):
         lens = lens_all[tile]
         tile_zeros = None if zero_offsets is None else zero_offsets[tile]
         selector.ragged(logits, lens, out=out_positions[tile], offsets=tile_zeros)
-        select_prefill_block_ids(
+        selector.amax_blocks_ragged(
             logits,
             lens,
             nblocks[tile],
-            out_blocks[tile],
+            out=out_blocks[tile],
             offsets=tile_zeros,
-            selector=selector,
         )
 
 

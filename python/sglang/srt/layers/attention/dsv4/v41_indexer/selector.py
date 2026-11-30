@@ -10,7 +10,7 @@ torch has no V4.1 top-k of its own and runs them too, as on main, with
 
 from __future__ import annotations
 
-from typing import Optional, Sequence, Tuple
+from typing import Optional, Sequence, Tuple, Union
 
 import torch
 
@@ -40,7 +40,11 @@ class TopKSelector:
     """Selections are int32, ``-1`` padded and unordered, written into contiguous
     outputs with one row per score row."""
 
-    def __init__(self, backend: DSATopKBackend) -> None:
+    def __init__(
+        self,
+        backend: DSATopKBackend,
+        device: Optional[Union[torch.device, str]] = None,
+    ) -> None:
         if backend.is_sgl_kernel() or backend.is_torch():
             # V4.1 has no torch top-k: torch runs sgl-kernel's selections, as on main,
             # where its PagedIndexerMetadata.use_topk_v2 stays off.
@@ -52,9 +56,15 @@ class TopKSelector:
         # FlashInfer's CUB top-k scratch is one buffer per device, so two of its
         # selections must not run on different streams at once.
         self.can_overlap_streams = self.backend.is_sgl_kernel()
-        # Cached 1x1 zero page table for FlashInfer position-only selections,
+        # Only sgl-kernel's paged top-k v2 consumes a precomputed routing plan.
+        self.needs_topk_plan = self.backend.is_sgl_kernel()
+        # Persistent 1x1 zero page table for FlashInfer position-only selections,
         # expanded to [rows, 1] with stride (0, 1) so no copy is allocated per call.
-        self._zero_page: Optional[torch.Tensor] = None
+        self._zero_page: Optional[torch.Tensor] = (
+            torch.zeros((1, 1), dtype=torch.int32, device=device or "cuda")
+            if self.backend.is_flashinfer()
+            else None
+        )
 
     def dense(
         self, scores: torch.Tensor, k: int, *, sorted: bool = False
@@ -117,6 +127,11 @@ class TopKSelector:
             return
         self._positions(scores, lens, out)
 
+    def zero_offsets(self, lens: torch.Tensor) -> Optional[torch.Tensor]:
+        """Batch-level zero offsets reused across prefill tiles for sgl-kernel's
+        fp32 ragged top-k; None under FlashInfer, which skips offset addition."""
+        return torch.zeros_like(lens) if self.backend.is_sgl_kernel() else None
+
     def amax_blocks(
         self,
         logits: torch.Tensor,
@@ -128,12 +143,29 @@ class TopKSelector:
         each row's first ``seq_lens`` positions, the newest block always kept."""
         if self.backend.is_sgl_kernel():
             return amax_topk_blocks(logits, seq_lens, nblocks, topk_blocks)
-        keys = amax_block_keys(logits, seq_lens, out_dtype=logits.dtype)
         blocks = torch.empty(
             (logits.shape[0], topk_blocks), dtype=torch.int32, device=logits.device
         )
-        self._positions(keys, nblocks, blocks)
+        self.amax_blocks_ragged(logits, seq_lens, nblocks, out=blocks)
         return blocks
+
+    def amax_blocks_ragged(
+        self,
+        logits: torch.Tensor,
+        seq_lens: torch.Tensor,
+        nblocks: torch.Tensor,
+        *,
+        out: torch.Tensor,
+        offsets: Optional[torch.Tensor] = None,
+    ) -> None:
+        """Write each row's top size-8 block ids into ``out`` without a top-k v2 plan
+        (prefill tiles); ``offsets`` is an optional zero buffer for sgl-kernel."""
+        if self.backend.is_sgl_kernel():
+            keys = amax_block_keys(logits, seq_lens)
+            self.ragged(keys, nblocks, out=out, offsets=offsets)
+            return
+        keys = amax_block_keys(logits, seq_lens, out_dtype=logits.dtype)
+        self._positions(keys, nblocks, out)
 
     def paged_from_metadata(
         self,
@@ -202,14 +234,6 @@ class TopKSelector:
         ordered = torch.where(blocks < 0, padding, blocks).sort(dim=-1).values
         return ordered.masked_fill_(ordered == padding, -1)
 
-    def _get_zero_page(self, device: torch.device) -> torch.Tensor:
-        if self._zero_page is not None and self._zero_page.device == device:
-            return self._zero_page
-        zero_page = torch.zeros((1, 1), dtype=torch.int32, device=device)
-        if not torch.cuda.is_current_stream_capturing():
-            self._zero_page = zero_page
-        return zero_page
-
     def _positions(
         self, scores: torch.Tensor, lens: torch.Tensor, out: torch.Tensor
     ) -> None:
@@ -217,8 +241,8 @@ class TopKSelector:
         # FlashInfer's ragged transform it reads DeepGEMM's padded score rows in place.
         rows, width = scores.shape
         page_size = 1 << max(width - 1, 0).bit_length()
-        zero_page = self._get_zero_page(scores.device)
-        self._paged(scores, lens, zero_page.expand(rows, 1), out, page_size)
+        assert self._zero_page is not None
+        self._paged(scores, lens, self._zero_page.expand(rows, 1), out, page_size)
 
     def _paged(
         self,

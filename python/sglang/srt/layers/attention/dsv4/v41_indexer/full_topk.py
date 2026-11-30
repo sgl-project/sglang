@@ -200,8 +200,7 @@ class FullTopKIndexer:
             token_to_kv_pool=self.token_to_kv_pool,
             req_to_token=self.req_to_token,
             compute_topk_plan=(
-                self.selector.backend.is_sgl_kernel()
-                and not self.use_deep_select_decode
+                self.selector.needs_topk_plan and not self.use_deep_select_decode
             ),
         )
         if d is None:

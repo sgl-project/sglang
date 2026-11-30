@@ -428,7 +428,16 @@ class TestDSV41TopKSelector(CustomTestCase):
                         blocks = selector.amax_blocks(
                             scores, lens, nblocks, topk_blocks
                         )
+                        ragged_out = torch.full_like(blocks, -2)
+                        selector.amax_blocks_ragged(
+                            scores,
+                            lens,
+                            nblocks,
+                            out=ragged_out,
+                            offsets=selector.zero_offsets(lens),
+                        )
                     self.assert_picks(blocks, want)
+                    self.assert_picks(ragged_out, want)
 
     @torch.inference_mode()
     def test_dense_matches_reference(self):

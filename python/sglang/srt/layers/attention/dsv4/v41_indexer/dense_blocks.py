@@ -32,7 +32,6 @@ from .scoring import (
     prefill_requests,
     score_tiles,
     select_decode,
-    select_prefill_block_ids,
     write_decode,
     write_prefill,
 )
@@ -131,7 +130,7 @@ class DenseBlocksBackend:
             inputs=inputs,
             token_to_kv_pool=self.token_to_kv_pool,
             req_to_token=self.req_to_token,
-            compute_topk_plan=self.selector.backend.is_sgl_kernel(),
+            compute_topk_plan=self.selector.needs_topk_plan,
         )
         if d is None:
             return None
@@ -167,7 +166,7 @@ class DenseBlocksBackend:
             token_to_kv_pool=self.token_to_kv_pool,
             req_to_token=self.req_to_token,
             candidate_mask=published.decode_mask if published is not None else None,
-            compute_topk_plan=self.selector.backend.is_sgl_kernel(),
+            compute_topk_plan=self.selector.needs_topk_plan,
         )
         if d is None:
             return
@@ -399,21 +398,18 @@ def _publish_prefill_blocks(
         fast_block_topk and block_size == CANDIDATE_BLOCK_SIZE and width
     )
     zero_offsets = (
-        torch.zeros_like(data.compress_lens)
-        if use_fast_blocks and not selector.backend.is_flashinfer()
-        else None
+        selector.zero_offsets(data.compress_lens) if use_fast_blocks else None
     )
     for tile, logits in score_tiles(data, kv):
         if use_fast_blocks:
             lens = data.compress_lens[tile]
             nblocks, _ = candidate_row_lens(lens, width)
-            select_prefill_block_ids(
+            selector.amax_blocks_ragged(
                 logits,
                 lens,
                 nblocks,
-                blocks[tile],
+                out=blocks[tile],
                 offsets=None if zero_offsets is None else zero_offsets[tile],
-                selector=selector,
             )
         else:
             _publish_tile_blocks(

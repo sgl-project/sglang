@@ -431,8 +431,6 @@ def topk_transform_flashinfer_fused(
         _flashinfer_tie_break_value,
     )
 
-    if page_tables.stride(-1) != 1:
-        page_tables = page_tables.contiguous()
     flashinfer.top_k_page_table_transform(
         scores,
         page_tables,
