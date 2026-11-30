@@ -126,7 +126,6 @@ docker run --runtime=runc -u root -it -d --name ${name} --net=host --privileged=
     -v /usr/lib64:/usr/lib64   \
     -v /lib64:/lib64 \
     -v /usr/local/bin/npu-smi:/usr/local/bin/npu-smi \
-    -v /usr/local/sbin/npu-smi:/usr/local/sbin/npu-smi \
     -v /home/:/home/ \
     -v /etc/hixlep:/etc/hixlep \
     -w /workspace \
@@ -185,7 +184,7 @@ docker run --runtime=runc -u root -it -d --name ${name} --net=host --privileged=
 <Tabs>
   <Tab title="A3 Series">
 
-This is the A3 single-node command. Replace the SGLang source and model checkpoint paths with paths available in your environment.
+This script supports both single-node and multi-node deployments. Configure `NODE_IPS`, `NODE_RANK`, `HCCL_IF`, and `GLOO_SOCKET_IFNAME` as described above. Replace the SGLang source and model checkpoint paths with paths available in your environment.
 
 ```bash command
 # Host settings
@@ -308,7 +307,7 @@ python3 -m sglang.launch_server \
   </Tab>
   <Tab title="950PR/DT Series">
 
-The A5 command below uses a unified non-PD deployment: prefill and decode run in the same service. Configure the node and HCCL interface values as described above. For a multi-node deployment, run the same script on each node and set that node's `NODE_RANK`.
+This script runs prefill and decode together in one SGLang service; it does not use PD disaggregation. Each node has 8 NPUs. Before launching, update the script's model path, node IP list, node rank, and HCCL and GLOO interfaces as described above. Set `NNODES` from the number of IP addresses in `NODE_IPS`; the script calculates `TP_SIZE` and `DP_SIZE` from the total number of NPUs. For a multi-node deployment, run the configured script on every node, using the same `NODE_IPS` list and the appropriate `NODE_RANK`, `HCCL_IF`, and `GLOO_SOCKET_IFNAME` for each node.
 
 ```bash
 
@@ -493,15 +492,12 @@ The A5 results were obtained with DSPark and decode graph enabled.
 ## Performance
 
 For benchmark tools and serving-load examples, see [Performance Testing on Ascend NPU](/docs/hardware-platforms/ascend-npus/evaluation/performance_testing).
-This tutorial does not provide DeepSeek-V4.1-Flash A5 performance results.
+This tutorial does not provide DeepSeek-V4.1-Flash A3 or A5 performance results.
 
 ## Performance tuning
 
 Use the Ascend [optimization and parameter tuning guide](/docs/hardware-platforms/ascend-npus/optimization/parameter_tuning)
-to understand the launch parameters and tune them for your workload. See
-[Feature Compatibility](/docs/hardware-platforms/ascend-npus/optimization/parameter_tuning#feature-compatibility)
-for supported feature combinations.
-
+to understand the launch parameters and tune them for your workload.
 ## FAQ
 
 For common Ascend environment, installation, and runtime issues, see the [Ascend NPU FAQ](/docs/hardware-platforms/ascend-npus/faq).
