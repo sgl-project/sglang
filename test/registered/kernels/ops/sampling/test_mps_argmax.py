@@ -1,7 +1,6 @@
 """MPS greedy sampling is opt-in and leaves eager Torch dispatch unchanged."""
 
 import unittest
-from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
@@ -27,16 +26,11 @@ class TestMpsArgmaxDispatch(CustomTestCase):
         from sglang.srt.layers.logits_processor import LogitsProcessorOutput
         from sglang.srt.layers.sampler import Sampler
         from sglang.srt.runtime_context import get_context
+        from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 
         sampler = Sampler.__new__(Sampler)
         torch.nn.Module.__init__(sampler)
-        info = SimpleNamespace(
-            is_all_greedy=True,
-            has_custom_logit_processor=False,
-            sampling_mask_batch_indices=None,
-            sampling_support_logprobs_capture_indices=None,
-            grammars=None,
-        )
+        info = SamplingBatchInfo.greedy(bs=1, vocab_size=3, device="mps")
         logits = torch.tensor([[1.0, 3.0, 3.0]], device="mps")
         with (
             get_context().override_server_args(

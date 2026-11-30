@@ -1145,7 +1145,6 @@ class TestCompiledGraph(CustomTestCase):
         """Only unmodified greedy sampling may enqueue read-only lookahead."""
         import mlx.core as mx
 
-        from sglang.srt.constrained.base_grammar_backend import BaseGrammarObject
         from sglang.srt.hardware_backend.mps.compiled_graph import CompiledMlxGraph
         from sglang.srt.hardware_backend.mps.compiled_runner import (
             CompiledMlxRunner,
@@ -1154,8 +1153,10 @@ class TestCompiledGraph(CustomTestCase):
         from sglang.srt.model_executor.forward_batch_info import ForwardBatch
         from sglang.srt.model_executor.forward_mode import ForwardMode
         from sglang.srt.runtime_context import get_context
-        from sglang.srt.sampling.penalties import PenaltyStatusPool, StepPenalties
-        from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
+        from sglang.srt.sampling.sampling_batch_info import (
+            SamplingBatchInfo,
+            SamplingFacts,
+        )
 
         self.enterContext(get_context().override_server_args(device="mps"))
 
@@ -1182,9 +1183,7 @@ class TestCompiledGraph(CustomTestCase):
             seq_lens_sum=2,
             out_cache_loc=torch.tensor([5], device="mps"),
         )
-        batch.sampling_info = SamplingBatchInfo(
-            vocab_size=4, is_all_greedy=True, device="mps"
-        )
+        batch.sampling_info = SamplingBatchInfo.greedy(bs=1, vocab_size=4, device="mps")
         graph = CompiledMlxGraph(model=model, example_inputs=_batch_inputs(batch))
         self.addCleanup(graph.close)
         runner = object.__new__(CompiledMlxRunner)
@@ -1237,27 +1236,19 @@ class TestCompiledGraph(CustomTestCase):
         with get_context().override_server_args(disable_overlap_schedule=True):
             runner.enable_lookahead()
 
-        indices = torch.tensor([0], device="mps")
-        penalties = StepPenalties(
-            pool=PenaltyStatusPool(vocab_size=4, device="mps"),
-            batch_size=1,
-            batch_indices=indices,
-            penalty_indices=indices,
-            kinds=1,
-        )
         for sampling_options in (
-            {"is_all_greedy": False},
-            {"grammars": [BaseGrammarObject()]},
-            {"logit_bias": torch.ones(1, 4, device="mps")},
-            {"step_penalties": penalties},
-            {"has_custom_logit_processor": True},
-            {"watermark": object()},
+            {"all_greedy": False},
+            {"grammar": True},
+            {"logit_bias": True},
+            {"penalties": True},
+            {"custom_logit_processor": True},
+            {"watermark": True},
         ):
             with self.subTest(sampling_options=tuple(sampling_options)):
                 batch.sampling_info = SamplingBatchInfo(
                     vocab_size=4,
                     device="mps",
-                    **{"is_all_greedy": True, **sampling_options},
+                    facts=SamplingFacts(**{"all_greedy": True, **sampling_options}),
                 )
                 runner._prefetch(
                     graph=graph,
@@ -1269,9 +1260,7 @@ class TestCompiledGraph(CustomTestCase):
                 )
                 self.assertIsNone(runner._pending)
                 self.assertEqual(runner.prefetch_count, 0)
-        batch.sampling_info = SamplingBatchInfo(
-            vocab_size=4, is_all_greedy=True, device="mps"
-        )
+        batch.sampling_info = SamplingBatchInfo.greedy(bs=1, vocab_size=4, device="mps")
 
         def record_launch(*args, **kwargs):
             events.append("launch")
