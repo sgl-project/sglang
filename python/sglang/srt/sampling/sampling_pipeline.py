@@ -426,7 +426,7 @@ class VerifyStep(msgspec.Struct):
         its first token (see `restrict_tree_accept_to_first_row`). The accept
         core's `correct_len` stays whole: the acceptance estimators read it.
         Replaces `commit_lens`, `bonus`, and `new_seq_lens` with new tensors:
-        DSpark's are views of its graph buffers."""
+        the accept's may be views of static graph or ring buffers."""
         if self.first_row_only_indices is None:
             return
         first_row_only = torch.zeros_like(accept.commit_lens, dtype=torch.bool)

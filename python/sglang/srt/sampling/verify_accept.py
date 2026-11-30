@@ -36,10 +36,9 @@ class VerifyAccept(msgspec.Struct, frozen=True):
 class ChainAccept(msgspec.Struct):
     """A chain verify's (DFlash, DSpark) accept, per request: the first
     ``correct_len`` drafts match the target, ``bonus`` follows them, and the
-    first ``commit_lens`` tokens of ``out_tokens`` [bs, width] commit. A
-    request ``VerifyStep.restrict_chain_accept_to_first_row`` cuts commits one
-    token, not ``correct_len + 1``; ``correct_len`` stays the accept kernel's,
-    for the acceptance estimators."""
+    first ``commit_lens`` tokens of ``out_tokens`` [bs, width] commit:
+    ``correct_len + 1``, or one for a request that
+    ``VerifyStep.restrict_chain_accept_to_first_row`` cuts."""
 
     correct_len: torch.Tensor
     bonus: torch.Tensor
