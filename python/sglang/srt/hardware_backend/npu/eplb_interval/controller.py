@@ -2,9 +2,7 @@
 
 import logging
 import time
-from collections import deque
 from enum import IntEnum
-from statistics import mean
 
 import torch
 import torch.distributed as dist
@@ -84,21 +82,23 @@ class IntervalController:
         self.last_check_ms = None
         self.last_check_wall = None
         self.seconds_between_checks = None
-        self.check_costs = deque(maxlen=9)
+        self.baseline_check_ms = 0.0
+        self.baseline_checks = 0
         self.last_applied = 0
         self.pending = None
         self.control_message = torch.zeros(2, dtype=torch.int64, device="cpu")
         self.routed_layers = slice(None)
         self.trial = None
         self.last_trial = None
-        self.rejected_trial = None
+        self.rejected_trials = {}
         self.missed_plans = 0
         self.forward_sampler = ForwardSampler()
         self.short_trial_sampler = ForwardSampler()
         self.timings = ForwardTimings(
             colocated=self.role == "colocated",
-            decode_attention_dp=self.role == "decode"
-            and get_parallel().attn_dp_size == self.ep_size,
+            full_attention_dp=self.role in ("colocated", "decode")
+            and get_parallel().attn_dp_size == self.ep_size
+            and get_parallel().attn_cp_size == 1,
         )
         self.recommended = None
         self.reason = "waiting for representative traffic"
@@ -149,11 +149,12 @@ class IntervalController:
     def _clear_measurements(self):
         # Forward timings and check costs must cover the same workload.
         self.timings.events.clear()
-        self.check_costs.clear()
+        self.baseline_check_ms = 0.0
+        self.baseline_checks = 0
 
     def _invalidate_baseline(self):
         self._clear_measurements()
-        self.rejected_trial = None
+        self.rejected_trials.clear()
 
     def restart(self):
         self._abort_trial("manager reset")
@@ -169,6 +170,7 @@ class IntervalController:
             "role": self.role,
             "policy": self.policy,
             "effective_interval": self.interval,
+            "max_candidate_interval": self.max_candidate_interval,
             "recorder_window": self.window,
             "pending": self.pending,
             "recommended_interval": self.recommended,
@@ -346,7 +348,10 @@ class IntervalController:
             return
         if self.replay.pending_periods:
             self.replay.install(self.planner.receive(self.routed_layers))
-        samples = ring.sample_recent(block, 8, seed=self.step).cpu()[
+        # Keep long blocks from becoming much sparser without increasing the
+        # copy size on the short prefill observation path.
+        sample_count = max(8, min(32, (block + 127) // 128))
+        samples = ring.sample_recent(block, sample_count, seed=self.step).cpu()[
             :, self.routed_layers
         ]
 
@@ -378,68 +383,77 @@ class IntervalController:
         self.next_sample = self.step + self.replay.next_block()
 
     def _complete_replay(self, ring):
+        current = self.interval
         result = (
             self.replay.result(allow_trial=self.policy == "auto")
             if self.rank == 0
             else None
         )
         target, self.reason, self.evidence = self._broadcast_decision(result)
-        if self.check_costs and target is not None:
-            # Cost of checking more often, stated in service ms/forward.
-            # This is a break-even estimate, not a measured speedup.
-            self.evidence["estimated_extra_ms_per_forward"] = mean(self.check_costs) * (
-                1 / target - 1 / self.interval
-            )
-        self.recommended = target
         if (
             self.policy == "auto"
             and target is not None
-            and target != self.interval
-            and len(self.check_costs) >= 2
+            and target != current
+            and self.baseline_checks >= 2
         ):
-            self._try_start_trial(target, ring)
+            target = self._try_start_trial(target, ring)
+        self.recommended = target
+        if self.baseline_checks and target is not None:
+            # Extra check cost at the candidate's frequency, in ms/forward.
+            self.evidence["estimated_extra_ms_per_forward"] = (
+                self.baseline_check_ms / self.baseline_checks
+            ) * (1 / target - 1 / current)
         if self.rank == 0:
             logger.info("EPLB interval decision: %s", self.status())
 
     def _try_start_trial(self, target, ring):
         baseline = self.timings.collect(self.group, self.rank, self.ep_size)
-        rejected = self.rejected_trial
-        routing_counts = self._routing_snapshot(ring)
-        previous_mix = None
-        overlap = None
-        if rejected and (rejected.previous, rejected.candidate) == (
-            self.interval,
-            target,
-        ):
-            previous_mix = rejected.batch_mix
-            overlap = routing_overlap(
-                rejected.routing_counts, routing_counts, self.group
-            )
         decision = None
         if self.rank == 0:
             decision = (
                 baseline_hold_reason(
-                    baseline, previous_mix, overlap, colocated=self.role == "colocated"
+                    baseline, None, colocated=self.role == "colocated"
                 ),
                 {
                     **baseline.coverage(),
                     "repeatable_shape_samples": baseline.samples_in_repeated_shapes(),
                 },
-                overlap,
             )
-        hold_reason, coverage, rejected_overlap = self._broadcast_decision(decision)
+        hold_reason, coverage = self._broadcast_decision(decision)
         self.evidence["baseline_timing_coverage"] = coverage
-        if rejected_overlap is not None:
-            self.evidence["rejected_routing_overlap"] = rejected_overlap
         if hold_reason is not None:
             self.reason += f"; {hold_reason}"
-            return
+            return target
 
-        self.rejected_trial = None
+        routing_counts = self._routing_snapshot(ring)
+        excluded = set()
+        while (rejected := self.rejected_trials.get(target)) is not None:
+            overlap = routing_overlap(
+                rejected.routing_counts, routing_counts, self.group
+            )
+            hold_reason, overlap = self._broadcast_decision(
+                (baseline_hold_reason(baseline, rejected.batch_mix, overlap), overlap)
+                if self.rank == 0
+                else None
+            )
+            self.evidence["rejected_routing_overlap"] = overlap
+            if hold_reason is None:
+                break
+            excluded.add(target)
+            alternate = (
+                self.replay.result(allow_trial=True, excluded=excluded)[0]
+                if self.rank == 0
+                else None
+            )
+            target = self._broadcast_decision(alternate)
+            if target in excluded or target is None or target == self.interval:
+                self.reason = hold_reason
+                return self.interval
+
         self.trial = IntervalTrial(
             previous=self.interval,
             baseline=baseline,
-            baseline_tax=mean(self.check_costs) / self.interval,
+            baseline_tax=self.baseline_check_ms / self.replay.step,
             first_check=self.checks + 1,
             recorder_generation=ring.generation,
             routing_counts=routing_counts,
@@ -448,13 +462,12 @@ class IntervalController:
         self.timings.events.clear()
         self.last_applied = self.step
         self.reason = "trial in progress; comparing matched forward shapes"
+        return target
 
     def finish_check(self, elapsed_ms, recorder, proposed=None):
         elapsed = torch.tensor(elapsed_ms, dtype=torch.float64, device="cpu")
         dist.all_reduce(elapsed, op=dist.ReduceOp.MAX, group=self.group)
         self.last_check_ms = elapsed.item()
-        if self.checks:
-            self.check_costs.append(self.last_check_ms)
         self.last_check = self.step
         now = time.monotonic()
         if self.last_check_wall is not None:
@@ -465,6 +478,8 @@ class IntervalController:
             self._evaluate_trial(self.trial, recorder)
             return
         if self.replay is not None:
+            self.baseline_check_ms += self.last_check_ms
+            self.baseline_checks += 1
             if self.step == self.next_sample:
                 self._observe(recorder, proposed)
                 if self.replay is None:
@@ -481,6 +496,10 @@ class IntervalController:
         if self.policy != "fixed" and self.step >= self.next_sample:
             self._start_replay(recorder.peek_interval_window())
 
+    @property
+    def max_candidate_interval(self):
+        return min(2**31 - 1, self.anchor_interval * 4)
+
     def _start_replay(self, ring):
         # Start immediately after a real installation: the baseline arm
         # now has exactly the deployed layout AND the deployed phase.
@@ -491,14 +510,11 @@ class IntervalController:
                 get_global_expert_location_metadata(), self.routed_layers
             ),
             self.ep_size,
-            min(2**31 - 1, self.anchor_interval * 4),
+            self.max_candidate_interval,
             coordinator=self.rank == 0,
             min_timed_forwards=self.minimum_forwards if self.policy == "auto" else 0,
         )
-        if self.policy == "auto":
-            # Baseline timings and check costs must describe the traffic
-            # used to build this replay's routing profile.
-            self._clear_measurements()
+        self._clear_measurements()
         self.recorder_generation = ring.generation
         self._schedule_next_sample(ring)
 
@@ -541,14 +557,14 @@ class IntervalController:
             **details,
         }
         self.evidence["device_trial"] = details
-        if not keep:
+        if keep:
+            self.rejected_trials.clear()
+        else:
             # A sparse trial is inconclusive. A future replay can try it
             # again once comparable traffic has accumulated.
             if details["outcome"] in (P95_REGRESSION, INSUFFICIENT_GAIN):
-                self.rejected_trial = RejectedTrial(
-                    trial.previous,
-                    self.interval,
-                    observed.shape_fractions() if self.rank == 0 else None,
+                self.rejected_trials[self.interval] = RejectedTrial(
+                    trial.baseline.shape_fractions() if self.rank == 0 else None,
                     trial.routing_counts,
                 )
             self.interval = trial.previous

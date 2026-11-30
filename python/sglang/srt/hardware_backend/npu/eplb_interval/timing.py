@@ -144,9 +144,7 @@ class IntervalTrial:
             elif P95_REGRESSION in outcomes:
                 details["outcome"] = P95_REGRESSION
         if details["outcome"] == RETAINED and self.baseline.by_rank:
-            details.update(
-                _compare_decode_ranks(self.baseline.by_rank, observed.by_rank)
-            )
+            details.update(_compare_rank_tails(self.baseline.by_rank, observed.by_rank))
         details["routing_overlap"] = route_overlap
         if details["outcome"] != INSUFFICIENT_COVERAGE and (
             route_overlap is None or route_overlap < MIN_ROUTING_OVERLAP
@@ -162,8 +160,6 @@ class IntervalTrial:
 
 @dataclass
 class RejectedTrial:
-    previous: int
-    candidate: int
     batch_mix: dict | None
     routing_counts: torch.Tensor | None
 
@@ -245,9 +241,9 @@ class ForwardSampler:
 
 
 class ForwardTimings:
-    def __init__(self, *, colocated=False, decode_attention_dp=False):
+    def __init__(self, *, colocated=False, full_attention_dp=False):
         self.colocated = colocated
-        self.decode_attention_dp = decode_attention_dp
+        self.full_attention_dp = full_attention_dp
         self.events = deque(maxlen=256)
 
     @staticmethod
@@ -260,7 +256,8 @@ class ForwardTimings:
         size = batch.batch_size
         prefill_shape = ()
         if mode in (ForwardMode.EXTEND, ForwardMode.MIXED):
-            queries, prefixes = batch.extend_seq_lens_cpu, batch.extend_prefix_lens_cpu
+            queries = getattr(batch, "extend_seq_lens_cpu", None)
+            prefixes = getattr(batch, "extend_prefix_lens_cpu", None)
             if not isinstance(queries, (list, tuple)) or not isinstance(
                 prefixes, (list, tuple)
             ):
@@ -277,16 +274,18 @@ class ForwardTimings:
                 visible_keys += q * p + q * (q + 1) // 2
             prefill_shape = (query_tokens, _context_bucket(visible_keys, query_tokens))
             if colocated and mode == ForwardMode.MIXED:
-                prefill = batch.mixed_prefill_reqs
+                prefill = getattr(batch, "mixed_prefill_reqs", None)
                 if not isinstance(prefill, int) or not 0 <= prefill <= size:
                     return None
                 prefill_shape += (prefill,)
-        seq_lens_sum = batch.seq_lens_sum
+        seq_lens_sum = getattr(batch, "seq_lens_sum", None)
         pending = None
         if not isinstance(seq_lens_sum, int):
-            lengths = batch.seq_lens
+            lengths = getattr(batch, "seq_lens_cpu", None)
             if lengths is None or lengths.ndim != 1 or lengths.numel() < size:
-                return None
+                lengths = getattr(batch, "seq_lens", None)
+                if lengths is None or lengths.ndim != 1 or lengths.numel() < size:
+                    return None
             lengths = lengths[:size]
             if lengths.device.type == "cpu":
                 seq_lens_sum = int(lengths.sum())
@@ -340,7 +339,7 @@ class ForwardTimings:
         observations = defaultdict(list)
         by_rank = (
             tuple(TimingWindow(defaultdict(list)) for _ in ranks)
-            if self.decode_attention_dp
+            if self.full_attention_dp
             else ()
         )
         incomplete_by_phase = defaultdict(int)
@@ -361,9 +360,12 @@ class ForwardTimings:
                 if self.colocated:
                     incomplete_by_phase[_forward_phase(shapes)] += 1
                 continue
-            if by_rank and all(shape[0] in _DECODE_MODES for shape in shapes):
+            if by_rank and (
+                self.colocated or all(shape[0] in _DECODE_MODES for shape in shapes)
+            ):
                 # Independent attention replicas can receive the same work
-                # in a different order. Keep rank identity for the tail guard.
+                # in a different order. Keep exact local shapes and rank identity
+                # for the tail guard.
                 for window, row in zip(by_rank, samples):
                     if row.shape[0] != ForwardMode.IDLE:
                         window.samples[row.shape].append(row.milliseconds)
@@ -418,6 +420,12 @@ def baseline_hold_reason(
         for phase, window in sorted(baseline.by_phase().items()):
             if not _has_baseline_samples(window, MIN_PHASE_TIMINGS):
                 return f"waiting for comparable {phase} baseline samples"
+        if any(
+            window.active_complete
+            and not _has_baseline_samples(window, MIN_PHASE_TIMINGS)
+            for window in baseline.by_rank
+        ):
+            return "waiting for comparable per-rank baseline samples"
     if rejected_mix:
         overlap = sum(
             min(weight, rejected_mix.get(shape, 0))
@@ -526,7 +534,7 @@ def compare_trial(baseline, trial, baseline_tax, trial_tax, *, minimum=MIN_TIMIN
     }
 
 
-def _compare_decode_ranks(baseline, observed):
+def _compare_rank_tails(baseline, observed):
     """Check placement-sensitive workload and tail changes on physical ranks."""
     before_total = sum(window.active_complete for window in baseline)
     after_total = sum(window.active_complete for window in observed)

@@ -55,6 +55,7 @@ class IntervalScore:
     identical_layout_and_dispatch: bool = True
     peak: float = 0
     worst_share: float = 0
+    max_rank_load: int = 0
     checks: int = 0
     changed_slots: int = 0
     incoming_slots: int = 0
@@ -81,7 +82,7 @@ def _measure_loads(loads, steps):
             sum(peak * width for peak, width in zip(sample_peaks, widths))
             for sample_peaks in peaks.sum(dim=-1).tolist()
         ]
-    return peak_loads, shares.tolist(), active
+    return peak_loads, shares.tolist(), peaks.amax(dim=(1, 2)).tolist(), active
 
 
 class IntervalReplay:
@@ -157,11 +158,12 @@ class IntervalReplay:
         if group is not None:
             dist.reduce(loads, dst=0, group=group)
         if self.coordinator:
-            peaks, shares, active = _measure_loads(loads, steps)
+            peaks, shares, max_loads, active = _measure_loads(loads, steps)
             for period, score in self.scores.items():
                 index = indices[self.installed_at[period]]
                 score.peak += peaks[index]
                 score.worst_share = max(score.worst_share, shares[index])
+                score.max_rank_load = max(score.max_rank_load, max_loads[index])
                 score.active_samples += active
                 score.sampled_forwards += samples.shape[0]
                 score.represented_forwards += steps
@@ -234,16 +236,18 @@ class IntervalReplay:
         ).item()
         return changed, incoming
 
-    def result(self, *, allow_trial=False):
+    def result(self, *, allow_trial=False, excluded=()):
         spans = (self.first_scores, self.scores)
-        target, reason = self._choose_interval(spans, allow_trial=allow_trial)
+        target, reason = self._choose_interval(
+            spans, allow_trial=allow_trial, excluded=excluded
+        )
         evidence = {
             str(interval): [asdict(span[interval]) for span in spans]
             for interval in self.layouts
         }
         return target, reason, evidence
 
-    def _choose_interval(self, spans, *, allow_trial):
+    def _choose_interval(self, spans, *, allow_trial, excluded):
         if any(
             2 * s[self.current].active_samples < s[self.current].sampled_forwards
             for s in spans
@@ -253,33 +257,54 @@ class IntervalReplay:
         # convert differences into device milliseconds without calibration.
         longer = max(self.layouts)
         shorter = min(self.layouts)
-        if shorter < self.current and all(
-            s[shorter].peak < s[self.current].peak * (1 - _ROUTING_LOAD_MARGIN)
-            and s[shorter].worst_share <= s[self.current].worst_share
-            for s in spans
-        ):
-            return shorter, "lower held-out rank load; extra check cost needs timing"
         pairs = [(s[self.current], s[longer]) for s in spans]
         load_limit = 1 + _ROUTING_LOAD_MARGIN if allow_trial else 1
-        if all(
+        # A tiny batch can concentrate all its routes on one rank. Compare
+        # absolute peak demand here and report the maximum share for diagnosis.
+        can_extend = longer not in excluded and all(
             candidate.checks < current.checks
             and candidate.changed_slots <= current.changed_slots
             and candidate.incoming_slots <= current.incoming_slots
             and candidate.peak <= current.peak * load_limit
-            and candidate.worst_share <= current.worst_share * load_limit
+            and candidate.max_rank_load <= current.max_rank_load * load_limit
+            for current, candidate in pairs
+        )
+        can_shorten = (
+            shorter < self.current
+            and shorter not in excluded
+            and all(
+                s[shorter].peak < s[self.current].peak * (1 - _ROUTING_LOAD_MARGIN)
+                and s[shorter].max_rank_load <= s[self.current].max_rank_load
+                for s in spans
+            )
+        )
+        # If both directions qualify, require a clear improvement in both
+        # load scores before trying a higher check frequency.
+        if can_shorten and (
+            not can_extend
+            or all(
+                s[shorter].max_rank_load
+                < s[self.current].max_rank_load * (1 - _ROUTING_LOAD_MARGIN)
+                for s in spans
+            )
+        ):
+            return shorter, "lower held-out rank load; extra check cost needs timing"
+        if can_extend and all(
+            candidate.identical_layout_and_dispatch for _, candidate in pairs
+        ):
+            return (
+                longer,
+                "fewer checks with identical layout and dispatch throughout both spans",
+            )
+        if can_extend and all(
+            candidate.peak <= current.peak
+            and candidate.max_rank_load <= current.max_rank_load
             for current, candidate in pairs
         ):
-            if all(candidate.identical_layout_and_dispatch for _, candidate in pairs):
-                reason = "fewer checks with identical layout and dispatch throughout both spans"
-            elif any(
-                candidate.peak > current.peak
-                or candidate.worst_share > current.worst_share
-                for current, candidate in pairs
-            ):
-                reason = (
-                    "fewer checks with similar sampled rank load; device trial required"
-                )
-            else:
-                reason = "fewer checks with no higher sampled peak or slot churn"
-            return longer, reason
+            return longer, "fewer checks with no higher sampled rank load or slot churn"
+        if can_extend:
+            return (
+                longer,
+                "fewer checks with similar sampled rank load; device trial required",
+            )
         return self.current, "no consistent advantage over current interval"
