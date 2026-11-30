@@ -57,7 +57,7 @@ class K31VerifyHostBinding:
 
     def weights_view(self, context_length, *, query_width=8):
         # optional plugin: imported only when the megakernel is installed
-        from sglang.srt._vendor.sgl_nvidia_mega.kimi_k31.verify_binding import (
+        from sgl_nvidia_mega.kimi_k31.verify_binding import (
             VerifyLayerWeights,
             VerifyWeights,
         )
@@ -92,7 +92,7 @@ class K31VerifyHostBinding:
                 padding = 0
                 if self.fold_index_projection:
                     # One GEMM then yields the index key and head gate; the rows pad to the plugin's alignment.
-                    from sglang.srt._vendor.sgl_nvidia_mega.kimi_k31.verify_binding import (
+                    from sgl_nvidia_mega.kimi_k31.verify_binding import (
                         folded_index_layout,
                     )
 
@@ -291,7 +291,7 @@ class K31VerifyHostBinding:
         built.configure_aux(ids)
 
     def pool_view(self, pool, req_pool):
-        from sglang.srt._vendor.sgl_nvidia_mega.kimi_k31.verify_binding import (
+        from sgl_nvidia_mega.kimi_k31.verify_binding import (
             KdaVerifyPools,
             VerifyLayerPools,
             VerifyPoolView,
@@ -359,7 +359,7 @@ class K31VerifyHostBinding:
     def forward(
         self, built, step, input_ids, positions, forward_batch, *args, **kwargs
     ):
-        from sglang.srt._vendor.sgl_nvidia_mega.kimi_k31.verify_binding import (
+        from sgl_nvidia_mega.kimi_k31.verify_binding import (
             KdaVerifyStep,
             VerifyStepView,
         )

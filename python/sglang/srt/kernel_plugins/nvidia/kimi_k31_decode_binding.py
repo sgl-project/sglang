@@ -65,7 +65,7 @@ class K31DecodeHostBinding:
         self, built, step, input_ids, positions, forward_batch, *args, **kwargs
     ):
         # optional plugin: imported only when the megakernel is installed
-        from sglang.srt._vendor.sgl_nvidia_mega.kimi_k31.dsa_binding import (
+        from sgl_nvidia_mega.kimi_k31.dsa_binding import (
             IndexDecodeStep,
             KdaDecodeStep,
             MlaDecodeStep,
