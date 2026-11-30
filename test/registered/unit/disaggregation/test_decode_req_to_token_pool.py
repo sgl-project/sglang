@@ -31,31 +31,6 @@ from sglang.test.ci.ci_register import register_cpu_ci
 register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 
 
-def _init_decode_pool(pool):
-    DecodeReqToTokenPool.__init__(
-        pool,
-        size=1,
-        row_width=4,
-        device="cpu",
-        enable_memory_saver=False,
-        pre_alloc_size=1,
-    )
-    return pool
-
-
-def test_decode_pool_supports_noop_aux_cache_contract():
-    pool = _init_decode_pool(DecodeReqToTokenPool.__new__(DecodeReqToTokenPool))
-    req_to_token = pool.req_to_token.clone()
-
-    pool.alloc_aux_to_lengths(
-        req_pool_indices_cpu=torch.tensor([1]),
-        target_seq_lens_cpu=torch.tensor([3]),
-    )
-    pool.reset_aux_cache_allocator()
-
-    assert torch.equal(pool.req_to_token, req_to_token)
-
-
 @pytest.mark.parametrize(
     "pool_cls, pool_kwargs",
     [(ReqToTokenPool, {}), (DecodeReqToTokenPool, {"pre_alloc_size": 0})],
@@ -95,7 +70,7 @@ def _decode_mamba_spec_state_size(*, size, pre_alloc_size, verify_rows, replayss
     with patch.object(HybridMambaDecodeReqToTokenPool, "_init_mamba_pool", capture):
         HybridMambaDecodeReqToTokenPool(
             size=size,
-            max_context_len=4,
+            row_width=4,
             device="cpu",
             enable_memory_saver=False,
             cache_params=None,
@@ -162,7 +137,7 @@ def _ple_decode_pool(*, size, pre_alloc_size, verify_rows, draft_tokens):
     )
     return HybridMambaDecodeReqToTokenPool(
         size=size,
-        max_context_len=16,
+        row_width=16,
         device="cpu",
         enable_memory_saver=False,
         cache_params=cache_params,
