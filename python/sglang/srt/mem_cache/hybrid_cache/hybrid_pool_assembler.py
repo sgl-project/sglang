@@ -931,8 +931,12 @@ def build_deepseek_v4_hicache_stack(
         swa_num_host_pages=swa_num_host_pages,
         c128_num_host_pages=c128_num_host_pages,
         num_draft_swa_layers=len(mtp_swa_device_buffers),
-        sidecar_draft_swa_layer_bytes=_sidecar_draft_swa_layer_bytes(
-            params, swa_num_host_pages=swa_num_host_pages
+        sidecar_draft_swa_layer_bytes=(
+            _sidecar_draft_swa_layer_bytes(
+                params, swa_num_host_pages=swa_num_host_pages
+            )
+            if swa_info is not None
+            else ()
         ),
     )
 
