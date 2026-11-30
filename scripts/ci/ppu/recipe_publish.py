@@ -9,9 +9,22 @@ import re
 import sys
 from pathlib import Path
 
+_SCRIPT_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+
 from recipe_diagnostics import PHASES
 
 MODEL_POLICY_ROOT = Path(__file__).resolve().parents[3] / "test/ppu/policy/models"
+
+
+def _model_policy_root():
+    override = os.environ.get("PPU_CI_POLICY_ROOT")
+    if override:
+        return Path(override)
+    return MODEL_POLICY_ROOT
+
+
 ALLOWED_ROUTES = {
     "native-build + sglang-release-runtime",
     "prebuilt-image",
@@ -271,7 +284,7 @@ def _policy_contract(policy_path: Path) -> dict[str, object]:
     chip = header["chip"]
     variant = header["variant"]
 
-    repo_root = MODEL_POLICY_ROOT.parents[3]
+    repo_root = Path(policy_path).resolve().parents[4]
     recipes_root = (repo_root / "test/ppu/recipes").resolve()
     recipe_path = repo_root / recipe_rel
     if recipe_path.is_symlink() or not recipe_path.is_file():
@@ -346,7 +359,7 @@ def validate(payload):
     tier_fields = {"fast_sanity": FAST, "model_sanity": NIGHTLY}.get(tier)
     if tier_fields is None or set(payload) - (meta | BASE | tier_fields):
         raise ValueError("unexpected result field")
-    policy_path = MODEL_POLICY_ROOT / f"{payload['model']}.yaml"
+    policy_path = _model_policy_root() / f"{payload['model']}.yaml"
     if (
         payload["schema"] != "ppu-sanity/v1"
         or not re.fullmatch(r"[a-z0-9][a-z0-9.-]*", payload["model"])
@@ -546,7 +559,7 @@ def main():
                 "OAM-810E",
             }:
                 raise ValueError("invalid board check arguments")
-            contract = _policy_header(MODEL_POLICY_ROOT / f"{model_key}.yaml")
+            contract = _policy_header(_model_policy_root() / f"{model_key}.yaml")
             if contract["expected_board"] != board:
                 raise ValueError("policy hardware mismatches requested board")
         except (ValueError, OSError, RecursionError):

@@ -34,7 +34,7 @@ on:
   workflow_call:
     outputs:
       sanity-result:
-        value: ${{ inputs.tier == 'cluster_preflight' && jobs.cluster-preflight.outputs.result || jobs.recipe-sanity.outputs.result }}
+        value: ${{ inputs.tier == 'cluster_preflight' && jobs.cluster-preflight.outputs.result || jobs.recipe-sanity-finish.outputs.result }}
     inputs:
       ref:
         type: string
@@ -104,10 +104,19 @@ jobs:
       github.repository == 't-head/sglang-for-sail' &&
       (github.event_name != 'pull_request_target' || inputs.tier == 'fast_sanity' ||
        github.event.action != 'labeled' ||
-       contains(fromJSON('["run-ci","run-ci-ppu-nightly"]'), github.event.label.name))
+       contains(fromJSON('["run-ci","run-ci-ppu-nightly","run-ci-ppu-multinode"]'), github.event.label.name))
     uses: ./.github/workflows/ppu-approval.yml
     with:
       label: ${{ inputs.tier == 'fast_sanity' && 'run-ci-ppu' || 'run-ci-ppu-nightly' }}
+      ref: ${{ inputs.target_ref || inputs.ref || '' }}
+
+  pr-gate-multinode:
+    if: >-
+      github.repository == 't-head/sglang-for-sail' &&
+      inputs.tier != 'cluster_preflight'
+    uses: ./.github/workflows/ppu-approval.yml
+    with:
+      label: run-ci-ppu-multinode
       ref: ${{ inputs.target_ref || inputs.ref || '' }}
 
   cluster-preflight:
@@ -132,16 +141,22 @@ jobs:
           path: .ppu-infra
           persist-credentials: false
       - id: check
-        run: python3 -B scripts/ci/ppu/recipe_cluster_config.py --check
+        env:
+          PPU_CI_MODEL_FILTER: ${{ inputs.model_filter || '' }}
+        run: python3 -I -B scripts/ci/ppu/recipe_cluster_config.py --check
 
   plan:
-    needs: pr-gate
+    needs: [pr-gate, pr-gate-multinode]
     if: inputs.tier != 'cluster_preflight' && needs.pr-gate.outputs.approved == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     outputs:
       source-sha: ${{ steps.plan.outputs.source }}
+      all-models: ${{ steps.plan.outputs.all_models }}
       models: ${{ steps.plan.outputs.models }}
+      has-single-node: ${{ steps.plan.outputs.has_single_node }}
+      multinode-models: ${{ steps.plan.outputs.multinode_models }}
+      has-multi-node: ${{ steps.plan.outputs.has_multi_node }}
       input-artifact-id: ${{ steps.plan.outputs.artifact }}
       input-run-id: ${{ steps.plan.outputs.run_id }}
       skip-wheel-install: ${{ steps.plan.outputs.skip_wheel_install }}
@@ -163,6 +178,11 @@ jobs:
         id: plan
         env:
           APPROVED_SHA: ${{ needs.pr-gate.outputs.sha }}
+          MULTINODE_APPROVED: ${{ needs.pr-gate-multinode.outputs.approved }}
+          MULTINODE_APPROVED_SHA: ${{ needs.pr-gate-multinode.outputs.sha }}
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_ACTION: ${{ github.event.action || '' }}
+          TRIGGER_LABEL: ${{ github.event.label.name || '' }}
           INPUT_REF: ${{ inputs.ref || '' }}
           INPUT_TARGET_REF: ${{ inputs.target_ref || '' }}
           MODEL_FILTER: ${{ inputs.model_filter || '' }}
@@ -191,8 +211,82 @@ jobs:
               --jq '.[].filename' > "$changed_files_tmp"
             select_args+=(--changed-files-file "$changed_files_tmp")
           fi
-          models=$(python3 -B scripts/ci/ppu/recipe_select.py "${select_args[@]}")
+          # Call the existing selector interface once so older PR heads remain compatible.
+          all_models=$(python3 -B scripts/ci/ppu/recipe_select.py "${select_args[@]}")
           rm -f "${changed_files_tmp:-}"
+          models=$(jq -c '{include: [.include[] | select((.nnodes // 1) == 1)]}' <<< "$all_models")
+          multinode_models=$(jq -c '{include: [.include[] | select((.nnodes // 1) > 1)]}' <<< "$all_models")
+          has_single_node=$(jq -r 'if (.include | length) > 0 then "true" else "false" end' <<< "$models")
+          has_multi_node=$(jq -r 'if (.include | length) > 0 then "true" else "false" end' <<< "$multinode_models")
+          if [[ "$has_multi_node" == true ]]; then
+            multinode_ok=false
+            if [[ "${MULTINODE_APPROVED:-}" == true && "${MULTINODE_APPROVED_SHA:-}" == "$source" ]]; then
+              multinode_ok=true
+            fi
+            if [[ "$multinode_ok" != true ]]; then
+              if [[ -n "$PR_HEAD" && -z "$MODEL_FILTER" && "$has_single_node" == true ]]; then
+                echo "::notice::Skipping multi-node models on PR because label run-ci-ppu-multinode is not approved for this revision"
+                multinode_models='{"include":[]}'
+                has_multi_node=false
+                all_models="$models"
+              else
+                echo "::error::Multi-node models require the run-ci-ppu-multinode approval label for revision $source" >&2
+                exit 1
+              fi
+            elif [[ "$EVENT_NAME" == pull_request_target && "$EVENT_ACTION" == labeled && "$TRIGGER_LABEL" == run-ci-ppu-multinode && -z "$MODEL_FILTER" && "$has_single_node" == true && "$PR_HEAD" =~ ^[0-9a-f]{40}$ ]]; then
+              job_prefix="Model Sanity ("
+              [[ "$TIER" == fast_sanity ]] && job_prefix="Fast Sanity ("
+              prior_single_run=0
+              if candidate_runs=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/nightly-test-ppu.yml/runs?event=pull_request_target&head_sha=$PR_HEAD&per_page=20" 2>/dev/null |
+                  jq -r --arg cur "$GITHUB_RUN_ID" '.workflow_runs[] | select((.id | tostring) != $cur and .conclusion != "cancelled" and .conclusion != "skipped") | "\(.id)\t\(.status // "")"'); then
+                while IFS=$'\t' read -r cand_run cand_status; do
+                  [[ "$cand_run" =~ ^[0-9]+$ ]] || continue
+                  if scheduled_single=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/runs/$cand_run/jobs?per_page=100" 2>/dev/null |
+                      jq -r --arg prefix "$job_prefix" --arg cur "$GITHUB_RUN_ID" --arg cid "$cand_run" --arg cstatus "$cand_status" '
+                        [if type == "array" then .[].jobs[] else .jobs[] end] as $jobs
+                        | [$jobs[]
+                           | select((.name | startswith($prefix)) or (.name | contains("matrix.model")))
+                           | select((.name | test(", [0-9]+x8\\)$")) | not)] as $single_jobs
+                        | [$single_jobs[]
+                           | select(.name | startswith($prefix))
+                           | select(.conclusion != "skipped" and .conclusion != "cancelled")] as $active_single
+                        | [$jobs[]
+                           | select(.name | startswith($prefix))
+                           | select(.name | test(", [0-9]+x8\\)$"))
+                           | select(.conclusion != "skipped" and .conclusion != "cancelled")] as $gang_jobs
+                        | (any($jobs[]; (.name == "pr-gate" or (.name | startswith("pr-gate /"))) and .status == "completed" and .conclusion == "success")) as $gate_ok
+                        | (any($jobs[]; .name == "plan" and .status == "completed" and .conclusion == "success")) as $plan_ok
+                        | (any($jobs[]; .name == "plan" and (.status != "completed" or .conclusion == "success"))) as $plan_alive
+                        | if ($active_single | length) > 0 then
+                            ($active_single | length)
+                          elif ($cstatus != "completed"
+                                and ($cid | tonumber) < ($cur | tonumber)
+                                and ($single_jobs | length) == 0
+                                and ($gang_jobs | length) == 0
+                                and (($gate_ok and $plan_alive) or $plan_ok)) then
+                            1
+                          else
+                            0
+                          end'); then
+                    if [[ "$scheduled_single" =~ ^[1-9][0-9]*$ ]]; then
+                      prior_single_run=$scheduled_single
+                      break
+                    fi
+                  fi
+                done <<< "$candidate_runs"
+              fi
+              if [[ "$prior_single_run" =~ ^[1-9][0-9]*$ ]]; then
+                echo "::notice::Incremental run-ci-ppu-multinode approval on $PR_HEAD: skipping duplicate single-node matrix already scheduled by another run"
+                models='{"include":[]}'
+                has_single_node=false
+                all_models="$multinode_models"
+              fi
+            fi
+          fi
+          if [[ "$has_single_node" != true && "$has_multi_node" != true ]]; then
+            echo "::error::No models selected for tier $TIER" >&2
+            exit 1
+          fi
           SKIP_WHEEL_INSTALL=false
           if [[ "$SKIP_BUILD" == true ]]; then
             if [[ -n "$WHEEL_ID" ]]; then
@@ -228,8 +322,8 @@ jobs:
               done
             fi
           fi
-          printf 'source=%s\nmodels=%s\nartifact=%s\nrun_id=%s\nskip_wheel_install=%s\n' \
-            "$source" "$models" "$WHEEL_ID" "$WHEEL_RUN" "$SKIP_WHEEL_INSTALL" >> "$GITHUB_OUTPUT"
+          printf 'source=%s\nall_models=%s\nmodels=%s\nhas_single_node=%s\nmultinode_models=%s\nhas_multi_node=%s\nartifact=%s\nrun_id=%s\nskip_wheel_install=%s\n' \
+            "$source" "$all_models" "$models" "$has_single_node" "$multinode_models" "$has_multi_node" "$WHEEL_ID" "$WHEEL_RUN" "$SKIP_WHEEL_INSTALL" >> "$GITHUB_OUTPUT"
 
   ppu-build:
     needs: plan
@@ -327,6 +421,7 @@ jobs:
     needs: [plan, ppu-build, evalscope-wheels]
     if: >-
       !cancelled() && needs.plan.result == 'success' &&
+      needs.plan.outputs.has-single-node == 'true' &&
       (inputs.tier == 'fast_sanity' || needs.evalscope-wheels.result == 'success') &&
       (needs.ppu-build.result == 'success' ||
        ((needs.plan.outputs.input-artifact-id != '' || needs.plan.outputs.skip-wheel-install == 'true') &&
@@ -343,6 +438,8 @@ jobs:
       MODEL_KEY: ${{ matrix.model }}
       PPU_CI_BOARD: ${{ matrix.board || 'ZW-M890P' }}
       RECIPE_PPU_COUNT: ${{ matrix.ppu_count || 8 }}
+      RECIPE_NNODES: '1'
+      PPU_CI_ALLOW_MULTINODE_HOST_ACCESS: 'false'
       PPU_CI_SOURCE_SHA: ${{ needs.plan.outputs.source-sha }}
       PPU_CI_RUNTIME_IMAGE_TAG: ${{ inputs.image_tag || '' }}
       PPU_CI_RUNTIME_IMAGE_DIGEST: ${{ inputs.image_digest || '' }}
@@ -380,12 +477,26 @@ jobs:
           ref: 96e25147971f5d2a04d828f8ad508cae38a4fa8a
           path: .ppu-infra
           persist-credentials: false
+      - name: Fetch trusted cluster orchestrator
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .ppu-trusted-ci
+          sparse-checkout: |
+            scripts/ci/ppu
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
       - name: Orchestrate PPU Pod with private logs
         id: cluster
         shell: bash
         run: |
           export PPU_PUBLIC_SUMMARY="$GITHUB_STEP_SUMMARY"
-          exec bash scripts/ci/ppu/run_recipe_cluster.sh
+          exec bash .ppu-trusted-ci/scripts/ci/ppu/run_recipe_cluster.sh
+      - name: Guarantee cluster cleanup on cancel or interrupt
+        if: always() && steps.cluster.outcome != 'skipped'
+        shell: bash
+        run: bash .ppu-trusted-ci/scripts/ci/ppu/cleanup_recipe_cluster.sh
       - name: Approve only the checked public evidence file
         id: evidence
         if: always() && steps.cluster.outcome != 'skipped'
@@ -393,9 +504,10 @@ jobs:
           CLUSTER_OUTCOME: ${{ steps.cluster.outcome }}
         shell: bash
         run: |
+          export PPU_CI_POLICY_ROOT="$GITHUB_WORKSPACE/test/ppu/policy/models"
           if [[ -f ppu-public/recipe.json && ! -L ppu-public/recipe.json ]] &&
-            python3 -B scripts/ci/ppu/recipe_publish.py --verify-only ppu-public/recipe.json >/dev/null 2>&1; then
-            if [[ "$CLUSTER_OUTCOME" != "success" ]] || python3 -B - ppu-public/recipe.json <<'PY' >/dev/null 2>&1
+            python3 -I -B .ppu-trusted-ci/scripts/ci/ppu/recipe_publish.py --verify-only ppu-public/recipe.json >/dev/null 2>&1; then
+            if [[ "$CLUSTER_OUTCOME" != "success" ]] || python3 -I -B - ppu-public/recipe.json <<'PY' >/dev/null 2>&1
           import json
           import os
           import sys
@@ -427,9 +539,167 @@ jobs:
           path: ppu-public/recipe.json
           if-no-files-found: error
 
+  recipe-sanity-multinode:
+    outputs:
+      result: ${{ steps.cluster.outcome == 'success' && steps.evidence.outcome == 'success' && steps.evidence.outputs.approved == 'true' && 'success' || 'failure' }}
+    name: ${{ inputs.tier == 'fast_sanity' && 'Fast Sanity' || 'Model Sanity' }} (${{ matrix.model }}, ${{ matrix.nnodes }}x8)
+    needs: [pr-gate-multinode, plan, ppu-build, evalscope-wheels, recipe-sanity]
+    if: >-
+      always() && !cancelled() && needs.plan.result == 'success' &&
+      needs.plan.outputs.has-multi-node == 'true' &&
+      needs.pr-gate-multinode.outputs.approved == 'true' &&
+      needs.pr-gate-multinode.outputs.sha == needs.plan.outputs.source-sha &&
+      needs.recipe-sanity.result != 'cancelled' &&
+      (inputs.tier == 'fast_sanity' || needs.evalscope-wheels.result == 'success') &&
+      (needs.ppu-build.result == 'success' ||
+       ((needs.plan.outputs.input-artifact-id != '' || needs.plan.outputs.skip-wheel-install == 'true') &&
+        needs.ppu-build.result == 'skipped'))
+    runs-on: k8s-runner-group-cpu-thead
+    container:
+      image: ghcr.io/actions/actions-runner:latest
+    timeout-minutes: ${{ inputs.tier == 'fast_sanity' && 75 || 360 }}
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix: ${{ fromJSON(needs.plan.outputs.multinode-models) }}
+    env:
+      MODEL_KEY: ${{ matrix.model }}
+      PPU_CI_BOARD: ${{ matrix.board || 'ZW-M890P' }}
+      RECIPE_PPU_COUNT: ${{ matrix.ppu_count || 8 }}
+      RECIPE_NNODES: ${{ matrix.nnodes || 2 }}
+      PPU_CI_ALLOW_MULTINODE_HOST_ACCESS: 'true'
+      PPU_CI_SOURCE_SHA: ${{ needs.plan.outputs.source-sha }}
+      PPU_CI_RUNTIME_IMAGE_TAG: ${{ inputs.image_tag || '' }}
+      PPU_CI_RUNTIME_IMAGE_DIGEST: ${{ inputs.image_digest || '' }}
+      PPU_CI_SKIP_WHEEL_INSTALL: ${{ needs.plan.outputs.skip-wheel-install }}
+      PPU_CI_K8S_RUNTIME_DIGEST: ${{ secrets.PPU_CI_K8S_RUNTIME_DIGEST }}
+      PPU_CI_RECIPE_IMAGE_REPO: ${{ secrets.PPU_CI_RECIPE_IMAGE_REPO }}
+      PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS: ${{ secrets.PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
+          ref: ${{ needs.plan.outputs.source-sha }}
+          persist-credentials: false
+          allow-unsafe-pr-checkout: ${{ github.event_name == 'pull_request_target' }}
+      - name: Fetch exact candidate bundle
+        if: needs.plan.outputs.skip-wheel-install != 'true'
+        uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ needs.plan.outputs.input-artifact-id || needs.ppu-build.outputs.wheel-artifact-id }}
+          run-id: ${{ needs.plan.outputs.input-run-id || github.run_id }}
+          github-token: ${{ github.token }}
+          merge-multiple: true
+          path: wheels
+      - name: Fetch the isolated evaluator wheelhouse
+        if: inputs.tier != 'fast_sanity'
+        uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ needs.evalscope-wheels.outputs.artifact-id }}
+          merge-multiple: true
+          path: evalscope-wheels
+      - name: Fetch pinned Cluster Run backend
+        uses: actions/checkout@v4
+        with:
+          repository: t-head/ci-infra
+          ref: 96e25147971f5d2a04d828f8ad508cae38a4fa8a
+          path: .ppu-infra
+          persist-credentials: false
+      - name: Fetch trusted cluster orchestrator
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .ppu-trusted-ci
+          sparse-checkout: |
+            scripts/ci/ppu
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Orchestrate multi-node PPU Pods with private logs
+        id: cluster
+        shell: bash
+        run: |
+          export PPU_PUBLIC_SUMMARY="$GITHUB_STEP_SUMMARY"
+          exec bash .ppu-trusted-ci/scripts/ci/ppu/run_recipe_cluster.sh
+      - name: Guarantee cluster cleanup on cancel or interrupt
+        if: always() && steps.cluster.outcome != 'skipped'
+        shell: bash
+        run: bash .ppu-trusted-ci/scripts/ci/ppu/cleanup_recipe_cluster.sh
+      - name: Approve only the checked public evidence file
+        id: evidence
+        if: always() && steps.cluster.outcome != 'skipped'
+        env:
+          CLUSTER_OUTCOME: ${{ steps.cluster.outcome }}
+        shell: bash
+        run: |
+          export PPU_CI_POLICY_ROOT="$GITHUB_WORKSPACE/test/ppu/policy/models"
+          if [[ -f ppu-public/recipe.json && ! -L ppu-public/recipe.json ]] &&
+            python3 -I -B .ppu-trusted-ci/scripts/ci/ppu/recipe_publish.py --verify-only ppu-public/recipe.json >/dev/null 2>&1; then
+            if [[ "$CLUSTER_OUTCOME" != "success" ]] || python3 -I -B - ppu-public/recipe.json <<'PY' >/dev/null 2>&1
+          import json
+          import os
+          import sys
+          from pathlib import Path
+
+          record = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+          if (
+              record.get("outcome") != "pass"
+              or record.get("source_sha") != os.environ["PPU_CI_SOURCE_SHA"]
+              or record.get("model") != os.environ["MODEL_KEY"]
+              or record.get("tier") != os.environ["TIER"]
+          ):
+              raise SystemExit(1)
+          PY
+            then
+              printf 'approved=true\n' >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+          if [[ "$CLUSTER_OUTCOME" == "success" ]]; then
+            echo "::error::PPU cluster step exited 0 without checked passing public evidence"
+            exit 1
+          fi
+      - name: Upload checked public evidence
+        if: always() && steps.evidence.outputs.approved == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.TIER }}-${{ matrix.model }}-${{ github.run_attempt }}
+          path: ppu-public/recipe.json
+          if-no-files-found: error
+
+  recipe-sanity-finish:
+    outputs:
+      result: ${{ steps.summary.outputs.result }}
+    needs: [plan, recipe-sanity, recipe-sanity-multinode]
+    if: always() && inputs.tier != 'cluster_preflight' && needs.plan.result == 'success'
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - id: summary
+        env:
+          SINGLE_RESULT: ${{ needs.recipe-sanity.result }}
+          MULTI_RESULT: ${{ needs.recipe-sanity-multinode.result }}
+          HAS_SINGLE: ${{ needs.plan.outputs.has-single-node }}
+          HAS_MULTI: ${{ needs.plan.outputs.has-multi-node }}
+        run: |
+          result=success
+          if [[ "$SINGLE_RESULT" == cancelled || "$MULTI_RESULT" == cancelled ]]; then
+            result=cancelled
+          elif [[ "$SINGLE_RESULT" == failure || "$MULTI_RESULT" == failure ]]; then
+            result=failure
+          elif [[ "$HAS_SINGLE" == true && "$SINGLE_RESULT" != success ]]; then
+            result=failure
+          elif [[ "$HAS_MULTI" == true && "$MULTI_RESULT" != success ]]; then
+            result=failure
+          elif [[ "$SINGLE_RESULT" != success && "$MULTI_RESULT" != success ]]; then
+            result=failure
+          fi
+          printf 'result=%s\n' "$result" >> "$GITHUB_OUTPUT"
+          [[ "$result" == success ]]
+
   notify-summary:
     name: Notify Nightly summary
-    needs: [pr-gate, plan, ppu-build, evalscope-wheels, recipe-sanity]
+    needs: [pr-gate, plan, ppu-build, evalscope-wheels, recipe-sanity, recipe-sanity-multinode, recipe-sanity-finish]
     if: >-
       always() && !cancelled() && github.repository == 't-head/sglang-for-sail' &&
       (inputs.tier || 'model_sanity') == 'model_sanity' &&
@@ -483,8 +753,8 @@ jobs:
           NOTIFY_PLAN_RESULT: ${{ needs.plan.result }}
           NOTIFY_BUILD_RESULT: ${{ needs.ppu-build.result }}
           NOTIFY_EVAL_RESULT: ${{ needs.evalscope-wheels.result }}
-          NOTIFY_MATRIX_RESULT: ${{ needs.recipe-sanity.result }}
-          NOTIFY_MATRIX: ${{ needs.plan.outputs.models }}
+          NOTIFY_MATRIX_RESULT: ${{ needs.recipe-sanity-finish.result }}
+          NOTIFY_MATRIX: ${{ needs.plan.outputs.all-models }}
           NOTIFY_SOURCE_SHA: ${{ needs.plan.outputs.source-sha }}
           PPU_CI_NOTIFY_TARGETS_JSON: ${{ secrets.PPU_CI_NOTIFY_TARGETS_JSON }}
           PPU_CI_NOTIFY_WEBHOOK_URL: ${{ secrets.PPU_CI_NOTIFY_WEBHOOK_URL }}
