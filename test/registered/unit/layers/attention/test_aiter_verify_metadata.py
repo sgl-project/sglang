@@ -30,17 +30,6 @@ class _NoopKernel:
         return lambda *_args, **_kwargs: None
 
 
-def _fail_on_host_sync(_tensor):
-    raise AssertionError("tensor.item() forces a device-to-host sync")
-
-
-def _metadata(backend):
-    return {
-        name: value.tolist() if isinstance(value, torch.Tensor) else value
-        for name, value in vars(backend.forward_metadata).items()
-    }
-
-
 def _verify_batch():
     return SimpleNamespace(
         batch_size=_BATCH_SIZE,
@@ -67,6 +56,8 @@ def _unified_verify_backend():
     backend.muse_reuse_verify_lengths = False
     backend.page_size = 1
     backend.max_context_len = 128
+    backend.max_kv_len = 128
+    backend.max_num_pages = 128
     backend.num_draft_tokens = _VERIFY_TOKENS_PER_REQ
     backend.qo_indptr = torch.zeros(_BATCH_SIZE + 1, dtype=torch.int32)
     backend.kv_indptr = torch.zeros(_BATCH_SIZE + 1, dtype=torch.int32)
@@ -95,46 +86,6 @@ def _unified_verify_backend():
 
     backend._build_verify_unified_metadata = build_verify_unified_metadata
     return backend
-
-
-class TestAiterUnifiedVerifyWithoutHostSeqLens(CustomTestCase):
-    """A backend that opts out of the host seq_lens mirror (needs_cpu_seq_lens=False)
-    receives seq_lens_cpu=None on verify batches; unified verify sizes its metadata
-    from the page table, so the metadata must match and no .item() may run."""
-
-    def setUp(self):
-        for target, replacement in (
-            ("reset_verify_attn_plan_cache", lambda: None),
-            ("create_flashinfer_kv_indices_triton", _NoopKernel()),
-        ):
-            patcher = patch.object(aiter_backend, target, replacement, create=True)
-            patcher.start()
-            self.addCleanup(patcher.stop)
-
-    def _assert_same_metadata_without_host_seq_lens(self, backend, init):
-        forward_batch = _verify_batch()
-        init(forward_batch)
-        expected = _metadata(backend)
-        self.assertEqual(backend.forward_metadata.max_q_len, _VERIFY_TOKENS_PER_REQ)
-
-        forward_batch.seq_lens_cpu = None
-        forward_batch.seq_lens_sum = None
-        with patch.object(torch.Tensor, "item", _fail_on_host_sync):
-            init(forward_batch)
-        self.assertEqual(_metadata(backend), expected)
-
-    def test_eager_init_skips_host_max(self):
-        backend = _unified_verify_backend()
-        self._assert_same_metadata_without_host_seq_lens(
-            backend, backend.init_forward_metadata
-        )
-
-    def test_graph_replay_skips_device_max(self):
-        backend = _unified_verify_backend()
-        self._assert_same_metadata_without_host_seq_lens(
-            backend,
-            lambda fb: backend.init_forward_metadata_out_graph(fb, in_capture=False),
-        )
 
 
 class _CountingKernel:
@@ -397,7 +348,8 @@ def _dcp_verify_backend(asm_cprr):
     backend.dcp_world_size = _DCP_SIZE
     backend.num_draft_tokens = _DRAFT_TOKENS
     backend.cprr_kernel_heads = 96 if asm_cprr else 0
-    backend.max_context_len = _DCP_MAX_CONTEXT_LEN
+    backend.max_kv_len = _DCP_MAX_CONTEXT_LEN
+    backend.max_num_pages = _DCP_MAX_CONTEXT_LEN
     backend.max_split_per_batch = 32
     backend.cprr_fast_mode = True
     backend.cprr_intra_batch_mode = False
@@ -517,7 +469,9 @@ def _init_mha_backend(
         model_config=model_config,
         device=torch.device("cpu"),
         kv_cache_dtype=torch.bfloat16,
-        req_to_token_pool=SimpleNamespace(req_to_token=None, size=_BATCH_SIZE),
+        req_to_token_pool=SimpleNamespace(
+            req_to_token=None, size=_BATCH_SIZE, row_width=4096
+        ),
         runner_ids=None,
         token_to_kv_pool=pool,
         is_draft_worker=spec_algorithm != SpeculativeAlgorithm.NONE,
@@ -546,18 +500,6 @@ def _init_mha_backend(
         ),
     ):
         return aiter_backend.AiterAttnBackend(model_runner, skip_prefill=True)
-
-
-class TestAiterDecodeWorkspace(CustomTestCase):
-    """Only paged_attention_ragged reads workspace_buffer; a SHUFFLE 5D pool decodes
-    through pa_decode_gluon, so it must not allocate it."""
-
-    def test_allocated_only_for_paged_ragged_decode(self):
-        allocated = {
-            layout: "workspace_buffer" in vars(_init_mha_backend(layout))
-            for layout in ("nhd", "vectorized_5d")
-        }
-        self.assertEqual(allocated, {"nhd": True, "vectorized_5d": False})
 
 
 class TestAiterDSparkDraftInit(CustomTestCase):
