@@ -11,7 +11,7 @@ if str(TEST_ROOT) not in sys.path:
 
 from registered.ep.test_mooncake_ep_small import TestTP as _TestTP
 
-register_cuda_ci(est_time=660, suite="stage-c-test-deepep-4-gpu")
+register_cuda_ci(est_time=660, stage="extra-b", runner_config="4-gpu-h100")
 
 
 class TestMooncakeEPTP(_TestTP):
