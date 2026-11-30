@@ -113,6 +113,38 @@ class TestNorm:
         torch.testing.assert_close(x, ref_x, atol=atol, rtol=rtol)
         torch.testing.assert_close(residual, ref_residual, atol=atol, rtol=rtol)
 
+    @pytest.mark.parametrize("shape", [(3, 33), (2, 3, 33)], ids=["2d", "3d"])
+    def test_fused_add_rmsnorm_strided_residual(self, shape):
+        """Updating every other residual row must preserve the rows in between."""
+        dtype = torch.bfloat16
+        generator = torch.Generator().manual_seed(0)
+        x = torch.randn(shape, dtype=dtype, generator=generator)
+        storage = torch.randn(
+            *shape[:-1], 2, shape[-1], dtype=dtype, generator=generator
+        )
+        residual = storage[..., 1, :]
+        untouched = storage[..., 0, :].clone()
+        weight = torch.ones(shape[-1], dtype=dtype)
+        expected, expected_residual = self._forward_native(x, weight, eps, residual)
+
+        torch.ops.sgl_kernel.fused_add_rmsnorm_cpu(x, residual, weight, eps)
+
+        torch.testing.assert_close(storage[..., 0, :], untouched, rtol=0, atol=0)
+        torch.testing.assert_close(residual, expected_residual, rtol=0, atol=0)
+        torch.testing.assert_close(
+            x, expected, rtol=precision[dtype], atol=precision[dtype]
+        )
+
+    def test_fused_add_rmsnorm_rejects_strided_hidden_dimension(self):
+        """Reject unsupported column strides before writing to the residual."""
+        x = torch.ones(3, 33, dtype=torch.bfloat16)
+        storage = torch.zeros(3, 66, dtype=x.dtype)
+        with pytest.raises(RuntimeError, match="contiguous at last dimension"):
+            torch.ops.sgl_kernel.fused_add_rmsnorm_cpu(
+                x, storage[:, ::2], torch.ones(33, dtype=x.dtype), eps
+            )
+        assert torch.count_nonzero(storage) == 0
+
     @pytest.mark.parametrize("dtype", DTYPES, ids=DTYPE_IDS)
     @pytest.mark.parametrize("hidden_size", [2048, 256, 33])
     @pytest.mark.parametrize("batch_size", [32, 121])
@@ -165,7 +197,9 @@ class TestNorm:
         torch.testing.assert_close(ref_out, out, atol=atol, rtol=rtol)
 
         ref_x = x.clone()
-        residual = torch.randn([batch_size, hidden_size], dtype=dtype)
+        residual = make_non_contiguous(
+            torch.randn([batch_size, hidden_size], dtype=dtype)
+        )
         ref_residual = residual.clone()
 
         torch.ops.sgl_kernel.gemma_fused_add_rmsnorm_cpu(x, residual, weight, eps)
@@ -407,7 +441,7 @@ class TestLayerNorm:
         torch.testing.assert_close(output, expected, atol=atol, rtol=rtol)
 
         if input_dtype in DTYPES and parameter_dtype == input_dtype:
-            residual = torch.randn(shape, dtype=input_dtype)
+            residual = make_non_contiguous(torch.randn(shape, dtype=input_dtype))
             expected_residual = residual.clone()
             output = torch.ops.sgl_kernel.fused_add_layernorm_cpu(
                 x, residual, weight, bias, eps
