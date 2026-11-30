@@ -49,6 +49,7 @@ def run_resolution_pipeline(server_args: Any) -> None:
     )
 
     cfg = resolving_view(server_args)
+    native_mxfp4 = server_args.kv_cache_dtype == "mxfp4_ds_mla"
 
     from sglang.srt.arg_groups.validation_hook import validate_removed_options
 
@@ -125,6 +126,19 @@ def run_resolution_pipeline(server_args: Any) -> None:
     run_hook(validate_prefill_cp_platform, server_args)
     run_hook(handle_hardware_runtime_validation, server_args)
     if cfg.model_path.lower() in ["none", "dummy"]:
+        if (
+            native_mxfp4
+            or cfg.kv_cache_dtype == "mxfp4_ds_mla"
+            or cfg.speculative_draft_kv_cache_dtype == "mxfp4_ds_mla"
+        ):
+            from sglang.srt.mem_cache.mxfp4_validation import validate_mxfp4_args
+            from sglang.srt.platforms import current_platform
+            from sglang.srt.runtime_context import get_platform
+
+            validate_mxfp4_args(
+                cfg,
+                is_hip=get_platform().is_hip and not current_platform.is_out_of_tree(),
+            )
         from sglang.srt.arg_groups.boundary_reduction import resolve_boundary_reduction
 
         run_post_process_pass(server_args, resolve_boundary_reduction)
@@ -415,5 +429,28 @@ def run_resolution_pipeline(server_args: Any) -> None:
     # Validate after all batch-size declarations are visible.
     run_hook(validate_deepep_v2_speculative_draft, server_args)
     run_hook(validate_deepep_v2_dispatch_token_budget, server_args)
+
+    if (
+        native_mxfp4
+        or cfg.kv_cache_dtype == "mxfp4_ds_mla"
+        or cfg.speculative_draft_kv_cache_dtype == "mxfp4_ds_mla"
+    ):
+        from sglang.srt.arg_groups.model_override_base import model_config_of
+        from sglang.srt.mem_cache.mxfp4_validation import (
+            validate_mxfp4_args,
+            validate_mxfp4_model,
+        )
+        from sglang.srt.platforms import current_platform
+        from sglang.srt.runtime_context import get_platform
+
+        validate_mxfp4_args(
+            cfg, is_hip=get_platform().is_hip and not current_platform.is_out_of_tree()
+        )
+        if native_mxfp4 or cfg.kv_cache_dtype == "mxfp4_ds_mla":
+            validate_mxfp4_model(model_config_of(server_args))
+            if cfg.kv_cache_dtype != "mxfp4_ds_mla":
+                raise ValueError(
+                    "The requested mxfp4_ds_mla KV cache dtype was overridden."
+                )
 
     server_args._resolution_finished = True
