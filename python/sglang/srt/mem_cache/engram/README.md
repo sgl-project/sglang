@@ -29,6 +29,19 @@ embedding dtypes or distributed model state. Qwen4-Exp selects the embedding
 class directly from `enable_hi_engram`; hashing, scales, projections, request
 history, collectives and prefetch scheduling remain in the model.
 
+With `--enable-ple-nvlink`, Qwen4-Exp uses
+[`PeerVocabParallelEmbedding`](peer_embedding.py) to look up global row IDs
+directly from GPU memory over NVLink. By default, Qwen4-Exp shards each PLE
+table across the full TP group. For example, with TP size 8 and attention DP
+size 2, all eight GPUs share one copy. Set `SGLANG_USE_ATTN_TP_NGRAM=1` to
+give each four-GPU attention-TP group its own sharded copy.
+
+After loading the weights, the model calls `finish_loading()` on all ranks in
+the sharing group before the first lookup. The lookup returns BF16 vectors
+from BF16 or FP8 E4M3 rows, and the model applies the embedding scale.
+`--enable-ple-nvlink` currently does not support loading from an existing
+`--load-format presharded` cache.
+
 ## Usage
 
 Install the CUDA-enabled wheel from

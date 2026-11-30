@@ -45,6 +45,7 @@ def _qwen4_exp_overrides(server_args: Any, hf_config: Any) -> dict:
         overrides["ple_offload_embedding"] = (
             get_platform().is_cuda
             and model_config_of(server_args).dtype == torch.bfloat16
+            and not cfg.enable_ple_nvlink
         )
 
     text_config = getattr(hf_config, "text_config", hf_config)
