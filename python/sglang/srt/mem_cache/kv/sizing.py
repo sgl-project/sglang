@@ -202,7 +202,7 @@ def _bs1_floor_terms(plan, context_len, floor_window, strategy):
     return tuple(terms)
 
 
-def _state_targets(inp, running, states, frozen, strategy, share_slots):
+def _state_targets(plan, inp, running, states, frozen, strategy, share_slots):
     units = {}
     for sub_pool in states:
         count = inp.state_slots
@@ -275,7 +275,9 @@ def _state_and_token_targets(
     share_slots = {s.name: share // s.spec.entry_bytes() for s in states}
 
     def solve(share_slots):
-        units = _state_targets(inp, running, states, frozen, strategy, share_slots)
+        units = _state_targets(
+            plan, inp, running, states, frozen, strategy, share_slots
+        )
         full, window = _token_targets(
             plan, inp, chain, running, states, windows, units, frozen
         )

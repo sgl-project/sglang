@@ -93,7 +93,7 @@ def _configurator(plan, context_len=CONTEXT):
         _unified_plan=plan,
         _unified_sized=None,
         _unified_window_and_state=lambda: (window is not None, True),
-        _unified_request_rows=lambda **_kwargs: (0, 0),
+        _unified_pre_alloc_rows=lambda **_kwargs: 0,
         model_config=SimpleNamespace(
             context_len=context_len,
             sliding_window_size=None if window is None else window.lifetime.window,
@@ -137,6 +137,14 @@ class TestFusedStateSlotCount(CustomTestCase):
     @classmethod
     def setUpClass(cls):
         setup_allocator_context()
+        # A request row of the context alone: the fixed allocations then don't
+        # depend on the decode write-ahead the published args resolve.
+        row_width = patch(
+            "sglang.srt.mem_cache.kv_cache_configurator.get_req_to_token_row_width",
+            side_effect=lambda context_len: context_len,
+        )
+        row_width.start()
+        cls.addClassCleanup(row_width.stop)
 
     def _assert_fits(self, plan, sized, budget=BUDGET):
         window = plan.primary_window()
