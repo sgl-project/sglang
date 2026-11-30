@@ -239,6 +239,25 @@ class _DeviceRows:
         self.ids = ids
 
 
+def dsa_suffix_pages_payload(
+    req_to_token: torch.Tensor,
+    req_pool_idx: int,
+    prefix_len: int,
+    seq_len: int,
+    page_size: int,
+    *,
+    device_rows: bool,
+):
+    """The DSA indexer pages of tokens [prefix_len, seq_len): device rows the send
+    copies to the host asynchronously, or (``device_rows`` off) a host array."""
+    if not device_rows:
+        return suffix_page_indices(
+            req_to_token, req_pool_idx, prefix_len, seq_len, page_size
+        )
+    tokens = req_to_token[req_pool_idx, prefix_len:seq_len]
+    return _DeviceRows(tokens[::page_size] // page_size)
+
+
 def _rows_on_host(payload):
     if isinstance(payload, list):
         return [_rows_on_host(part) for part in payload]
@@ -2314,12 +2333,21 @@ class SchedulerDisaggregationPrefillMixin:
                 # (decode_prefix_len, page-aligned), and its rows for a prefix
                 # still being restored point at no page yet: send only the
                 # suffix, positionally matching decode's _dsa_pages_payload.
-                return suffix_page_indices(
+                return dsa_suffix_pages_payload(
                     self.req_to_token_pool.req_to_token,
                     req.kv.req_pool_idx,
                     req.disagg_decode_prefix_len,
                     seq_len,
                     page_size,
+                    # Sharded senders read DSA pages on this thread (metrics) before
+                    # the worker waits on indices_event, and unified memory moves
+                    # rows under a transfer: both keep the host array.
+                    device_rows=(
+                        host_indices
+                        and envs.SGLANG_ENABLE_PD_PREFILL_DSA_PAGES_ASYNC_D2H.get()
+                        and not get_parallel().enable_kv_cache_sharding
+                        and not get_memory().enable_unified_memory
+                    ),
                 )
 
             def _dsa_tail_payload():
