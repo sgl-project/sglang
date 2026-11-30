@@ -5,6 +5,7 @@ import unittest
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.utils import is_gfx95_supported
 from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.test_utils import CustomTestCase
@@ -48,7 +49,13 @@ class TestQwen35GdnOnlineMxfp4(CustomTestCase):
             _dynamic_mxfp4_quant_orig,
         )
 
-        for (n, k), m, had in itertools.product(SHAPES, ROWS, (False, True)):
+        # The rocm720 images turn the rotation off (docker/rocm.Dockerfile).
+        rotations = (
+            (False, True)
+            if envs.SGLANG_ROCM_GDN_ONLINE_MXFP4_HADAMARD.get()
+            else (False,)
+        )
+        for (n, k), m, had in itertools.product(SHAPES, ROWS, rotations):
             with self.subTest(n=n, k=k, m=m, hadamard=had):
                 torch.manual_seed(m)
                 w = torch.randn(n, k, device="cuda", dtype=torch.bfloat16) * 0.02
