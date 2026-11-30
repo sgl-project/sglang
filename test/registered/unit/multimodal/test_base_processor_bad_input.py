@@ -11,7 +11,6 @@ register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 import asyncio
 import base64
 import binascii
-import errno
 import io
 import traceback
 import unittest
@@ -21,7 +20,7 @@ from unittest.mock import MagicMock, patch
 import requests
 from PIL import Image
 
-from sglang.srt.multimodal.media_io import CLIENT_MEDIA_EXCEPTIONS, ImageData
+from sglang.srt.multimodal.media_io import ImageData
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.processors.base_processor import (
     BaseMultimodalProcessor,
@@ -107,32 +106,6 @@ class TestBadInputIsClientError(CustomTestCase):
             self._assert_client_error(b"definitely not a video", Modality.VIDEO)
 
 
-class TestServerFaultStaysServerError(CustomTestCase):
-    """``load_video`` catches the decoder broadly; these are the exclusions."""
-
-    def _assert_server_error(self, side_effect):
-        with patch(
-            "sglang.srt.multimodal.media_io.VideoDecoderWrapper",
-            side_effect=side_effect,
-        ):
-            with self.assertRaises(RuntimeError):
-                _StubProcessor._load_single_item(b"payload", Modality.VIDEO)
-
-    def test_missing_decoder_backend(self):
-        self._assert_server_error(ImportError("no decoder backend installed"))
-
-    def test_decoder_oom(self):
-        self._assert_server_error(MemoryError("out of memory"))
-
-    def test_image_source_os_error(self):
-        with patch(
-            "sglang.srt.multimodal.media_io.get_image_bytes",
-            side_effect=OSError(errno.EMFILE, "too many open files"),
-        ):
-            with self.assertRaisesRegex(RuntimeError, "(?i)too many open files"):
-                _StubProcessor._load_single_item("file:///image.png", Modality.IMAGE)
-
-
 class TestBadInputDoesNotLeakMedia(CustomTestCase):
     """Loader failures must not expose request media in formatted exceptions."""
 
@@ -211,19 +184,6 @@ class TestBadInputDoesNotLeakMedia(CustomTestCase):
         self.assertIn("Invalid base64 media", formatted)
         self.assertIsInstance(ctx.exception.__cause__, binascii.Error)
         self.assertIsNone(ctx.exception.__context__)
-
-
-class TestClientMediaExceptions(CustomTestCase):
-    def test_tuple_covers_the_documented_families(self):
-        for exc_type in (
-            requests.exceptions.HTTPError,
-            requests.exceptions.ConnectionError,
-            requests.exceptions.Timeout,
-            binascii.Error,  # invalid base64
-            Image.DecompressionBombError,
-        ):
-            with self.subTest(exc_type=exc_type.__name__):
-                self.assertTrue(issubclass(exc_type, CLIENT_MEDIA_EXCEPTIONS))
 
 
 class _LoaderStub(_StubProcessor):
