@@ -20,14 +20,14 @@ from sglang.srt.sampling.custom_logit_processor import (
 )
 from sglang.srt.sampling.grammar_mask import build_grammar_mask
 from sglang.srt.sampling.penalties import StepPenalties
-from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
+from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo, SamplingFacts
+from sglang.srt.sampling.sampling_params_pool import SamplingRows
 from sglang.srt.sampling.sampling_pipeline import (
     SamplingPipeline,
-    VerifyRoute,
     VerifyStep,
     _adjust_before_watermark,
 )
-from sglang.srt.sampling.watermarking.interface import SampleWatermarkOutput
+from sglang.test.sampling_test_utils import dense_logit_bias_rows
 from sglang.test.test_utils import CustomTestCase
 
 VOCAB_SIZE = 32
@@ -45,6 +45,12 @@ def _tables_step(additive, scaling=None):
 def _make_info(**overrides):
     """Create a SamplingBatchInfo with sane defaults for testing."""
     return SamplingBatchInfo(vocab_size=VOCAB_SIZE, device=DEVICE, **overrides)
+
+
+def _rows(**overrides):
+    """Gathered rows with no seeds, penalties, or watermark unless given."""
+    rows = SamplingRows(**dict.fromkeys(SamplingRows._fields))
+    return rows._replace(**{"facts": SamplingFacts(), **overrides})
 
 
 def _serial_batched_fill(entries, vocab_mask):
@@ -86,11 +92,14 @@ class TestSamplingPipelineOrder(CustomTestCase):
             return "logits" if logits is logits_output.next_token_logits else "logprob"
 
         class Watermark:
+            request_filtered_rows = None
+
+            def sample_if_fused(self, logits, *, keep_logits):
+                return None
+
             def apply(self, logits, *, keep_logits):
                 events.append("watermark")
-                return SampleWatermarkOutput(
-                    sampling_info=info, logprob_logits=logprob_logits
-                )
+                return logprob_logits
 
             def commit(self, token_ids):
                 events.append("watermark commit")
@@ -111,7 +120,7 @@ class TestSamplingPipelineOrder(CustomTestCase):
             positions=torch.tensor([0]),
             forward_mode=SimpleNamespace(is_decode=lambda: True),
         )
-        info.has_custom_logit_processor = True
+        info.facts = SamplingFacts(custom_logit_processor=True)
         module = "sglang.srt.sampling.sampling_pipeline"
         with (
             patch(
@@ -154,24 +163,31 @@ class TestSamplingPipelineOrder(CustomTestCase):
 
     def test_verify_runs_the_watermark_before_the_custom_processor(self):
         """Verify runs sampling's order; the custom processor also processes the
-        unwatermarked logits the watermark keeps for the logprobs."""
+        unwatermarked logits the watermark keeps for the logprobs, both with the
+        rows' draft prefixes."""
         events = []
         logits = torch.zeros(2, 4)
         watermarked = torch.zeros(2, 4)
+        row_prefixes = [[], [0]]
 
         def apply_watermark(logits, *, sampling_info, **kwargs):
             events.append("watermark")
-            return watermarked, sampling_info
+            return watermarked
 
         step = VerifyStep(
             batch=SimpleNamespace(
-                sampling_info=_make_info(has_custom_logit_processor=True),
+                sampling_info=_make_info(
+                    facts=SamplingFacts(custom_logit_processor=True)
+                ),
                 req_pool_indices=None,
                 return_logprob=False,
             ),
-            route=VerifyRoute(adjusts_logits=True, need_truncated_sampling=False),
-            watermark=SimpleNamespace(apply=apply_watermark),
+            facts=SamplingFacts(custom_logit_processor=True),
+            watermark=SimpleNamespace(
+                apply=apply_watermark, request_filtered_rows=None
+            ),
             watermark_full_mask=True,
+            row_prefixes=row_prefixes,
         )
 
         module = "sglang.srt.sampling.sampling_pipeline"
@@ -183,7 +199,9 @@ class TestSamplingPipelineOrder(CustomTestCase):
             patch(
                 f"{module}.apply_custom_logit_processor",
                 side_effect=lambda t, info, **kwargs: events.append(
-                    "custom " + ("logits" if t is logits else "watermarked")
+                    "custom "
+                    + ("logits" if t is logits else "watermarked")
+                    + ("" if kwargs["row_prefixes"] is row_prefixes else " no prefix")
                 ),
             ),
         ):
@@ -193,6 +211,53 @@ class TestSamplingPipelineOrder(CustomTestCase):
         self.assertEqual(
             events, ["logit_bias", "watermark", "custom watermarked", "custom logits"]
         )
+
+    def test_sampler_draws_request_filtered_rows_unfiltered(self):
+        """Rows whose request filters the watermark already ran reach the sampler
+        with top_p=1 and min_p=0; the batch keeps its params."""
+        filters = dict(
+            top_ps=torch.tensor([0.75, 0.5]), min_ps=torch.tensor([0.25, 0.125])
+        )
+
+        class Watermark:
+            request_filtered_rows = torch.tensor([0])
+
+            def sample_if_fused(self, logits, *, keep_logits):
+                return None
+
+            def apply(self, logits, *, keep_logits=False, **kwargs):
+                return logits
+
+            def commit(self, token_ids):
+                pass
+
+        drawn_with = []
+
+        def sampler(logits_output, sampler_info, *args, **kwargs):
+            drawn_with.append(sampler_info)
+            return torch.tensor([0, 0])
+
+        info = _make_info(**filters)
+        pipeline = SamplingPipeline(
+            sampler=sampler,
+            watermark=SimpleNamespace(bind_sample=lambda forward_batch: Watermark()),
+        )
+        pipeline.sample(
+            LogitsProcessorOutput(next_token_logits=torch.zeros(2, 4)),
+            SimpleNamespace(
+                sampling_info=info,
+                return_logprob=False,
+                top_logprobs_nums=None,
+                token_ids_logprobs=None,
+                positions=torch.zeros(2),
+                forward_mode=SimpleNamespace(is_decode=lambda: True),
+            ),
+            observer=None,
+            graph_token_ids=None,
+        )
+        self.assertEqual(drawn_with[0].top_ps.tolist(), [1.0, 0.5])
+        self.assertEqual(drawn_with[0].min_ps.tolist(), [0.0, 0.125])
+        self.assertEqual(info.top_ps.tolist(), [0.75, 0.5])
 
     def test_observer_sees_production_constraint_boundary(self):
         events = []
@@ -209,7 +274,7 @@ class TestSamplingPipelineOrder(CustomTestCase):
         info = _make_info()
         info.step_penalties = _tables_step(torch.ones(1, VOCAB_SIZE))
         info.grammars = [grammar]
-        info.logit_bias = torch.full((1, VOCAB_SIZE), 2.0)
+        info.logit_bias = dense_logit_bias_rows(torch.full((1, VOCAB_SIZE), 2.0))
         logits = torch.zeros(1, VOCAB_SIZE)
 
         state = _adjust_before_watermark(logits, info, observer=Observer())
@@ -236,7 +301,9 @@ class TestSamplingPipelineOrder(CustomTestCase):
                 torch.linspace(1.0, 1.5, VOCAB_SIZE).unsqueeze(0),
             )
             info.grammars = [grammar]
-            info.logit_bias = torch.linspace(0.0, 1.0, VOCAB_SIZE).unsqueeze(0)
+            info.logit_bias = dense_logit_bias_rows(
+                torch.linspace(0.0, 1.0, VOCAB_SIZE).unsqueeze(0)
+            )
             return info
 
         ordinary = make_info()
@@ -395,18 +462,18 @@ class TestStepBuilds(CustomTestCase):
             self._make_req(top_k=3, mask_mode="support"),
         ]
         info = _make_info()
-        info.set_step_state(reqs)
+        info.set_step_state(reqs, _rows(), num_prefill_rows=0)
         self.assertEqual(info.sampling_mask_batch_indices.tolist(), [1, 2, 3])
         self.assertEqual(
             info.sampling_support_logprobs_capture_indices.tolist(), [1, 2]
         )
         self.assertEqual(info.sampling_mask_top_ks, [1, 7, 50, 3])
 
-        info.set_step_state(reqs[:2])
+        info.set_step_state(reqs[:2], _rows(), num_prefill_rows=0)
         self.assertEqual(info.sampling_mask_batch_indices.tolist(), [1])
         self.assertIsNone(info.sampling_support_logprobs_capture_indices)
 
-        info.set_step_state(reqs[:1])
+        info.set_step_state(reqs[:1], _rows(), num_prefill_rows=0)
         self.assertIsNone(info.sampling_mask_batch_indices)
         self.assertIsNone(info.sampling_mask_top_ks)
 
@@ -430,8 +497,8 @@ class TestStepBuilds(CustomTestCase):
             max_page_tokens=3,
         )
         info = _make_info()
-        info.set_step_state([req])
-        self.assertTrue(info.has_custom_logit_processor)
+        info.set_step_state([req], _rows(), num_prefill_rows=0)
+        self.assertTrue(info.facts.custom_logit_processor)
         logits = torch.zeros(1, VOCAB_SIZE)
         apply_custom_logit_processor(logits, info)
         self.assertEqual(torch.isfinite(logits[0]).nonzero().flatten().tolist(), [1])
@@ -440,20 +507,42 @@ class TestStepBuilds(CustomTestCase):
     def test_grammars_are_set_only_when_a_request_has_one(self):
         reqs = [self._make_req(), self._make_req()]
         info = _make_info()
-        info.set_step_state(reqs)
+        info.set_step_state(reqs, _rows(), num_prefill_rows=0)
         self.assertIsNone(info.grammars)
+        self.assertFalse(info.facts.grammar)
 
         grammar = object()
         reqs[1].grammar = grammar
-        info.set_step_state(reqs)
+        info.set_step_state(reqs, _rows(), num_prefill_rows=0)
         self.assertEqual(info.grammars, [None, grammar])
+        self.assertTrue(info.facts.grammar)
+
+    def test_stage_facts_follow_the_rows_and_keep_the_param_facts(self):
+        info = _make_info()
+        greedy = SamplingFacts(all_greedy=True)
+        info.set_step_state([self._make_req()], _rows(facts=greedy), num_prefill_rows=0)
+        self.assertEqual(info.facts, greedy)
+
+        penalties = object()
+        rows = _rows(
+            facts=greedy,
+            step_penalties=penalties,
+            watermark=object(),
+            sampling_seed=torch.zeros(1, dtype=torch.int64),
+        )
+        info.set_step_state([self._make_req()], rows, num_prefill_rows=0)
+        self.assertIs(info.step_penalties, penalties)
+        self.assertEqual(
+            info.facts,
+            SamplingFacts(all_greedy=True, watermark=True, penalties=True, seeded=True),
+        )
 
     def test_external_processor_still_requires_the_enable_flag(self):
         req = self._make_req()
         req.custom_logit_processor = DisallowedTokensLogitsProcessor.to_str()
         info = _make_info()
-        info.set_step_state([req])
-        self.assertFalse(info.has_custom_logit_processor)
+        info.set_step_state([req], _rows(), num_prefill_rows=0)
+        self.assertFalse(info.facts.custom_logit_processor)
         self.assertIsNone(info.custom_logit_processor)
 
     def test_custom_logit_processor_grouping(self):
@@ -469,9 +558,9 @@ class TestStepBuilds(CustomTestCase):
         req2.sampling_params.custom_params = None
 
         info = _make_info()
-        info.set_step_state([req1, req2])
+        info.set_step_state([req1, req2], _rows(), num_prefill_rows=0)
 
-        self.assertTrue(info.has_custom_logit_processor)
+        self.assertTrue(info.facts.custom_logit_processor)
         self.assertIsNotNone(info.custom_logit_processor)
         self.assertEqual(len(info.custom_logit_processor), 1)
         key = list(info.custom_logit_processor.keys())[0]

@@ -144,7 +144,7 @@ from sglang.srt.utils.poll_timer import PollTimer
 if TYPE_CHECKING:
     from sglang.srt.managers.kv_hints import KvHintsEnvelope
     from sglang.srt.managers.cache_controller import HiCacheAck
-    from sglang.srt.managers.schedule_batch import Req, ReqKvInfo
+    from sglang.srt.managers.req import Req, ReqKvInfo
     from sglang.srt.mem_cache.cache_init_params import CacheInitParams
     from sglang.srt.mem_cache.unified_cache.unified_tree_core_interface import (
         BaseEvictionResult,
@@ -631,6 +631,16 @@ class UnifiedRadixCache(BasePrefixCache):
                 further_window_components=further_windows,
                 storage_prefetch_threshold=storage_prefetch_threshold,
             )
+            staging_tokens = self.host_pool_group.anchor_entry.host_pool.logical_size
+            context_len = get_model().context_length or 0
+            if staging_tokens < context_len:
+                logger.warning(
+                    "HiCache buffer_only staging buffer holds %d tokens, fewer "
+                    "than the %d-token context: storage hits longer than the "
+                    "buffer are recomputed. Raise --hicache-size to load them.",
+                    staging_tokens,
+                    context_len,
+                )
             self.buffer_pipeline = self.component_of(TREE_TOKEN).create_buffer_pipeline(
                 context_length=get_model().context_length or 0,
                 swa_component=swa,
