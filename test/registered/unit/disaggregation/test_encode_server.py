@@ -173,6 +173,50 @@ class TestGrpcSend(CustomTestCase):
         servicer.encoder.release_request.assert_not_called()
 
 
+class TestPushEmbeddingToPrefill(CustomTestCase):
+    def _run(self, backend, ports, sent_results):
+        enc = SimpleNamespace(
+            transfer_backend=backend,
+            send=AsyncMock(side_effect=sent_results),
+            release_request=AsyncMock(),
+        )
+        request = {
+            "req_id": "r",
+            "prefill_host": "h",
+            "embedding_port": ports,
+        }
+        return enc, request
+
+    def test_zmq_to_tokenizer_missing_embedding_raises(self):
+        from sglang.srt.disaggregation.encoder.runtime import (
+            _push_embedding_to_prefill,
+        )
+
+        enc, request = self._run("zmq_to_tokenizer", 1, [False])
+        with self.assertRaises(MMError):
+            asyncio.run(_push_embedding_to_prefill(enc, request))
+        enc.release_request.assert_awaited_once()
+
+    def test_zmq_to_scheduler_missing_embedding_on_one_port_raises(self):
+        from sglang.srt.disaggregation.encoder.runtime import (
+            _push_embedding_to_prefill,
+        )
+
+        enc, request = self._run("zmq_to_scheduler", [6001, 6002], [True, False])
+        with self.assertRaises(MMError):
+            asyncio.run(_push_embedding_to_prefill(enc, request))
+        enc.release_request.assert_awaited_once()
+
+    def test_all_ports_sent_does_not_raise(self):
+        from sglang.srt.disaggregation.encoder.runtime import (
+            _push_embedding_to_prefill,
+        )
+
+        enc, request = self._run("zmq_to_scheduler", [6001, 6002], [True, True])
+        asyncio.run(_push_embedding_to_prefill(enc, request))
+        enc.release_request.assert_awaited_once()
+
+
 class TestEncoderCacheIdentity(CustomTestCase):
     def test_direct_embedding_reuses_combined_identity(self):
         """A prefix-cache hit returns the embedding without re-encoding or rebuilding its key."""
