@@ -88,6 +88,10 @@ if is_cuda() or is_hip() or is_xpu():
         fused_qkvzba_causal_conv1d_update_contiguous,
         fused_qkvzba_split_reshape_cat_contiguous,
     )
+    from sglang.kernels.ops.speculative.ragged_verify_kernels import (
+        expand_ragged_verify_rows,
+        gather_ragged_verify_rows,
+    )
 
 MAX_FUSED_QKV_SPLIT_DIM = 8192
 _fused_decode_proj_conv_logged = False
@@ -365,7 +369,7 @@ def _validate_gdn_linear_attn_backends(backends: LinearAttnBackends) -> None:
 
 
 def _validate_gdn_target_verify_layout(
-    model_runner: ModelRunner, *, verify_kernel_is_aiter: bool = False
+    model_runner: ModelRunner, *, supports_compact_verify: bool
 ) -> None:
     """Validate compact ragged verify layout compatibility on GDN targets.
 
@@ -378,9 +382,7 @@ def _validate_gdn_target_verify_layout(
         return
     if not model_runner.spec_algorithm.supports_ragged_verify():
         return
-    if ragged_verify_compact_enabled() and (
-        verify_kernel_is_aiter or is_cpu() or is_npu() or is_xpu()
-    ):
+    if ragged_verify_compact_enabled() and not supports_compact_verify:
         raise ValueError(
             "SGLANG_RAGGED_VERIFY_MODE=compact is not supported with this GDN "
             "verify backend. Use SGLANG_RAGGED_VERIFY_MODE=static or cap-accept."
@@ -751,8 +753,11 @@ class GDNAttnBackend(MambaAttnBackendBase):
     def __init__(self, model_runner: ModelRunner):
         backends = model_runner.linear_attn_backends
         _validate_gdn_linear_attn_backends(backends)
+        self.supports_ragged_verify_graph = (
+            is_cuda() or is_hip()
+        ) and not backends.verify.is_aiter()
         _validate_gdn_target_verify_layout(
-            model_runner, verify_kernel_is_aiter=backends.verify.is_aiter()
+            model_runner, supports_compact_verify=self.supports_ragged_verify_graph
         )
         super().__init__(model_runner)
         self.enable_mis = get_exec().features.enable_mis
@@ -769,13 +774,6 @@ class GDNAttnBackend(MambaAttnBackendBase):
         validate_gdn_mis_backend(backends.prefill)
         self.linear_attn_backends = backends
         self.kernel_dispatcher = self._create_kernel_dispatcher(backends)
-        if (
-            self.kernel_dispatcher.verify_kernel_is_aiter
-            or is_cpu()
-            or is_npu()
-            or is_xpu()
-        ):
-            self.supports_ragged_verify_graph = False
         # Sized past the pool for attn_tp-padded warmup/MLP-sync batches (see helper).
         self.verify_intermediate_state_indices = (
             build_verify_intermediate_state_indices(
@@ -1664,7 +1662,6 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 # [bs, draft_token_num] layout: scatter ragged tokens to their
                 # step slots, gather back after (pad steps are never committed).
                 batch_size = query_start_loc.shape[0] - 1
-                num_dense_tokens = batch_size * draft_token_num
                 dense_token_indices = forward_metadata.ragged_dense_token_indices
                 if (
                     dense_token_indices is None
@@ -1676,10 +1673,8 @@ class GDNAttnBackend(MambaAttnBackendBase):
                         draft_token_num=draft_token_num,
                     )
                     forward_metadata.ragged_dense_token_indices = dense_token_indices
-                dense = mixed_qkv.new_zeros(num_dense_tokens + 1, mixed_qkv.shape[-1])
-                dense.index_copy_(0, dense_token_indices, mixed_qkv)
-                mixed_qkv_dense = dense[:num_dense_tokens].view(
-                    batch_size, draft_token_num, -1
+                mixed_qkv_dense = expand_ragged_verify_rows(
+                    mixed_qkv, query_start_loc, draft_token_num
                 )
             mixed_qkv_reshaped = mixed_qkv_dense.transpose(1, 2)
             mixed_qkv_processed = self.kernel_dispatcher.verify_conv_update(
@@ -1701,11 +1696,9 @@ class GDNAttnBackend(MambaAttnBackendBase):
             if dense_token_indices is None:
                 mixed_qkv = mixed_qkv_flat
             else:
-                padded_flat = mixed_qkv_flat.new_zeros(
-                    batch_size * draft_token_num + 1, mixed_qkv_flat.shape[-1]
+                mixed_qkv = gather_ragged_verify_rows(
+                    mixed_qkv_flat, dense_token_indices
                 )
-                padded_flat[: batch_size * draft_token_num] = mixed_qkv_flat
-                mixed_qkv = padded_flat[dense_token_indices]
         else:
             if forward_metadata.has_mamba_track_mask:
                 mixed_qkv_to_track = mixed_qkv[

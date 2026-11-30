@@ -216,24 +216,30 @@ class TestGDNRaggedVerifySupport(CustomTestCase):
 
     def test_gdn_target_accepts_compact_verify_on_varlen_backends(self):
         with envs.SGLANG_RAGGED_VERIFY_MODE.override("compact"):
-            _validate_gdn_target_verify_layout(self._runner())
-            _validate_gdn_target_verify_layout(self._runner(ragged_verify=False))
-            _validate_gdn_target_verify_layout(self._runner(is_draft_worker=True))
+            _validate_gdn_target_verify_layout(
+                self._runner(), supports_compact_verify=True
+            )
+            _validate_gdn_target_verify_layout(
+                self._runner(ragged_verify=False), supports_compact_verify=False
+            )
+            _validate_gdn_target_verify_layout(
+                self._runner(is_draft_worker=True), supports_compact_verify=False
+            )
 
-    def test_gdn_target_refuses_compact_verify_on_aiter(self):
+    def test_gdn_target_refuses_compact_verify_on_unsupported_backend(self):
         with (
             envs.SGLANG_RAGGED_VERIFY_MODE.override("compact"),
             self.assertRaisesRegex(ValueError, "SGLANG_RAGGED_VERIFY_MODE=compact"),
         ):
             _validate_gdn_target_verify_layout(
-                self._runner(), verify_kernel_is_aiter=True
+                self._runner(), supports_compact_verify=False
             )
 
     def test_dense_verify_layouts_pass(self):
         for mode in ("static", "cap-accept"):
             with self.subTest(mode=mode), envs.SGLANG_RAGGED_VERIFY_MODE.override(mode):
                 _validate_gdn_target_verify_layout(
-                    self._runner(), verify_kernel_is_aiter=True
+                    self._runner(), supports_compact_verify=False
                 )
 
 

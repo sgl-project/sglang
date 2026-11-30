@@ -8,6 +8,83 @@ import triton
 import triton.language as tl
 
 
+@triton.jit
+def _copy_ragged_verify_rows_kernel(
+    src,
+    dst,
+    indices,
+    src_rows,
+    src_row_stride,
+    src_col_stride,
+    index_stride,
+    WIDTH: tl.constexpr,
+    DRAFT_WIDTH: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    if DRAFT_WIDTH:
+        # One writer per dense (request, step), including its unused steps.
+        req = row // DRAFT_WIDTH
+        start = tl.load(indices + req * index_stride)
+        end = tl.load(indices + (req + 1) * index_stride)
+        src_row = start + row % DRAFT_WIDTH
+        valid = (src_row < end) & (src_row < src_rows)
+    else:
+        # The sentinel equals src_rows. Each ghost token has its own output.
+        src_row = tl.load(indices + row * index_stride).to(tl.int64)
+        valid = src_row < src_rows
+    values = tl.load(
+        src + src_row * src_row_stride + cols * src_col_stride,
+        mask=valid & (cols < WIDTH),
+        other=0,
+    )
+    tl.store(dst + row * WIDTH + cols, values, mask=cols < WIDTH)
+
+
+def _copy_ragged_verify_rows(
+    src: torch.Tensor, indices: torch.Tensor, out_rows: int, draft_width: int
+) -> torch.Tensor:
+    width = src.shape[1]
+    out = src.new_empty((out_rows, width))
+    if out.numel() and src.numel():
+        block = min(512, triton.next_power_of_2(width))
+        _copy_ragged_verify_rows_kernel[(out_rows, triton.cdiv(width, block))](
+            src,
+            out,
+            indices,
+            src.shape[0],
+            *src.stride(),
+            indices.stride(0),
+            width,
+            draft_width,
+            block,
+        )
+    elif out.numel():
+        out.zero_()
+    return out
+
+
+def expand_ragged_verify_rows(
+    packed: torch.Tensor, query_start_loc: torch.Tensor, draft_token_num: int
+) -> torch.Tensor:
+    """Expand packed tokens to zero-padded [request, draft step, feature] rows."""
+    bs = query_start_loc.numel() - 1
+    dense = _copy_ragged_verify_rows(
+        packed, query_start_loc, bs * draft_token_num, draft_token_num
+    )
+    return dense.view(bs, draft_token_num, packed.shape[1])
+
+
+def gather_ragged_verify_rows(
+    dense: torch.Tensor, dense_token_indices: torch.Tensor
+) -> torch.Tensor:
+    """Gather dense rows to packed order, writing zeros for graph bucket tails."""
+    return _copy_ragged_verify_rows(
+        dense, dense_token_indices, dense_token_indices.numel(), 0
+    )
+
+
 def pad_verify_lens_to_bucket(
     *,
     verify_lens: torch.Tensor,

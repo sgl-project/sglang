@@ -11,6 +11,11 @@ import torch
 from sglang.kernels.ops.attention.linear.gdn_replayssm_spec_decode import (
     commit_gdn_replayssm_after_verify,
 )
+from sglang.kernels.ops.speculative.ragged_verify_kernels import (
+    expand_ragged_verify_rows,
+    gather_ragged_verify_rows,
+)
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.linear.gdn_backend import (
     GDNAttnBackend,
     GDNKernelDispatcher,
@@ -186,18 +191,7 @@ def _make_backend_stub(
         replayssm_rawk=replayssm_rawk,
         replayssm_beta=replayssm_beta,
     )
-    layer_cache = MambaPool.SpeculativeState(
-        conv=[conv[0]],
-        temporal=temporal[0],
-        intermediate_conv_window=[intermediate_conv[0]],
-        intermediate_ssm=None if intermediate_ssm is None else intermediate_ssm[0],
-        replayssm_d=None if replayssm_d is None else replayssm_d[0],
-        replayssm_k=None if replayssm_k is None else replayssm_k[0],
-        replayssm_g=None if replayssm_g is None else replayssm_g[0],
-        replayssm_rawv=None if replayssm_rawv is None else replayssm_rawv[0],
-        replayssm_rawk=None if replayssm_rawk is None else replayssm_rawk[0],
-        replayssm_beta=None if replayssm_beta is None else replayssm_beta[0],
-    )
+    layer_cache = spec_state.at_layer_idx(0)
 
     mamba_pool = SimpleNamespace(
         replayssm_is_kda=False,
@@ -209,6 +203,9 @@ def _make_backend_stub(
     )
 
     backend = object.__new__(GDNAttnBackend)
+    backend._replayssm_verify_num_stages = (
+        envs.SGLANG_GDN_REPLAYSSM_VERIFY_NUM_STAGES.get()
+    )
     backend.prefill_graph_metadata = None
     backend.mis_metadata = None
     backend._use_strided_target_verify_qkv = False
@@ -521,13 +518,13 @@ def test_gdn_compact_ragged_verify_replayssm_cuda_graph():
         req_pool_indices=cache_idx,
     )
 
-    # Warmup & capture (fresh ForwardMetadata for capture so hoisted scatter
-    # indices are recorded inside the captured graph, matching _capture_metadata).
+    # The runner prepares in-graph metadata before each warmup and capture.
+    backend.init_forward_metadata_in_graph(fb)
     _ = backend.forward_extend(layer, fb, mixed_qkv_buf, a_buf, b_buf)
     torch.cuda.synchronize()
-    backend.forward_metadata.ragged_dense_token_indices = None
     g = torch.cuda.CUDAGraph()
     with torch.cuda.graph(g):
+        backend.init_forward_metadata_in_graph(fb)
         out_buf = backend.forward_extend(layer, fb, mixed_qkv_buf, a_buf, b_buf)
     torch.cuda.synchronize()
 
@@ -560,6 +557,26 @@ def test_gdn_compact_ragged_verify_replayssm_cuda_graph():
                 draft_token_num=draft_token_num,
             )
             torch.testing.assert_close(out[s:e], ref_out, rtol=1e-2, atol=1e-2)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_ragged_conv_layout_copies():
+    # An empty request, non-contiguous features, and two unused bucket rows.
+    packed = torch.randn(5, 1026, device="cuda", dtype=torch.bfloat16)[:, ::2]
+    packed[3:] = float("nan")
+    starts = torch.tensor([0, 2, 2, 3], device="cuda", dtype=torch.int32)
+    dense = expand_ragged_verify_rows(packed, starts, 4)
+    expected = packed.new_zeros((3, 4, 513))
+    expected[0, :2] = packed[:2]
+    expected[2, 0] = packed[2]
+    assert torch.equal(dense, expected)
+
+    indices = ragged_verify_dense_scatter_indices(
+        query_start_loc=starts, seq_len=5, draft_token_num=4
+    )
+    gathered = gather_ragged_verify_rows(dense.flatten(0, 1), indices)
+    assert torch.equal(gathered[:3], packed[:3])
+    assert torch.equal(gathered[3:], torch.zeros_like(gathered[3:]))
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
