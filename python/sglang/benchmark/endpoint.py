@@ -76,21 +76,26 @@ def launch_or_reuse_server(launch_server_func: Callable, server_args: ServerArgs
     )
     proc.start()
 
-    start_time = time.time()
-    while time.time() - start_time < DEFAULT_TIMEOUT:
-        # Fail fast if the server died during startup (e.g. OOM).
-        if not proc.is_alive():
-            raise RuntimeError(
-                f"Server process exited during startup (exit code "
-                f"{proc.exitcode}); see the traceback above for the cause."
-            )
-        if server_is_up(base_url):
-            return proc, base_url
-        time.sleep(10)
+    try:
+        start_time = time.time()
+        while time.time() - start_time < DEFAULT_TIMEOUT:
+            # Fail fast if the server died during startup (e.g. OOM).
+            if not proc.is_alive():
+                raise RuntimeError(
+                    f"Server process exited during startup (exit code "
+                    f"{proc.exitcode}); see the traceback above for the cause."
+                )
+            if server_is_up(base_url):
+                return proc, base_url
+            time.sleep(10)
 
-    # Timed out: kill the half-started server so it does not linger as an orphan.
-    kill_process_tree(proc.pid)
-    raise TimeoutError("Server failed to start within the timeout period.")
+        raise TimeoutError("Server failed to start within the timeout period.")
+    except BaseException:
+        # Until readiness succeeds, the caller has no endpoint to close.
+        if proc.is_alive():
+            kill_process_tree(proc.pid)
+            proc.join()
+        raise
 
 
 @dataclasses.dataclass
