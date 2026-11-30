@@ -7,6 +7,10 @@ from sglang.test.ascend.e2e.test_npu_multi_node_utils import NIC_NAME
 from sglang.test.ascend.e2e.test_npu_performance_utils import (
     GLM_5_3_W8A8_MODEL_PATH,
 )
+from sglang.test.ascend.test_ascend_utils import (
+    append_ld_library_path,
+    write_memfabric_tent_conf,
+)
 from sglang.test.ci.ci_register import register_npu_ci
 
 register_npu_ci(
@@ -17,7 +21,6 @@ register_npu_ci(
 )
 
 GLM_5_3_DCP_PD_SEP_PREFILL_ENVS = {
-    "ASCEND_MF_TRANSFER_PROTOCOL": "sdma",
     "SGLANG_SET_CPU_AFFINITY": "1",
     "TRANSFORMERS_VERBOSITY": "error",
     "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True",
@@ -40,7 +43,6 @@ GLM_5_3_DCP_PD_SEP_PREFILL_ENVS = {
 }
 
 GLM_5_3_DCP_PD_SEP_DECODE_ENVS = {
-    "ASCEND_MF_TRANSFER_PROTOCOL": "sdma",
     "SGLANG_SET_CPU_AFFINITY": "1",
     "TRANSFORMERS_VERBOSITY": "error",
     "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True",
@@ -79,7 +81,7 @@ GLM_5_3_DCP_PD_SEP_PREFILL_ARGS = [
     "--quantization",
     "modelslim",
     "--disaggregation-transfer-backend",
-    "ascend",
+    "mooncake",
     "--max-running-requests",
     64,
     "--served-model-name",
@@ -120,19 +122,20 @@ GLM_5_3_DCP_PD_SEP_PREFILL_ARGS = [
     "--enable-hierarchical-cache",
     "--hicache-io-backend",
     "kernel_ascend",
-    "--hicache-size",
-    80,
+    "--hicache-ratio",
+    1.2,
     "--enable-cache-report",
-    # EPLB
-    "--enable-eplb",
-    "--expert-distribution-recorder-mode",
-    "stat",
-    "--ep-num-redundant-experts",
-    16,
-    "--eplb-rebalance-num-iterations",
-    100000,
-    "--expert-distribution-recorder-buffer-size",
-    50,
+    # EPLB is disabled for now: the community build rejects EPLB when pp-size > 1,
+    # and the prefill side runs pp-size=4. Restore this block once that conflict is resolved.
+    # "--enable-eplb",
+    # "--expert-distribution-recorder-mode",
+    # "stat",
+    # "--ep-num-redundant-experts",
+    # 16,
+    # "--eplb-rebalance-num-iterations",
+    # 100000,
+    # "--expert-distribution-recorder-buffer-size",
+    # 50,
 ]
 
 GLM_5_3_DCP_PD_SEP_DECODE_ARGS = [
@@ -172,7 +175,7 @@ GLM_5_3_DCP_PD_SEP_DECODE_ARGS = [
     "--cuda-graph-max-bs-decode",
     8,
     "--disaggregation-transfer-backend",
-    "ascend",
+    "mooncake",
     "--watchdog-timeout",
     9000,
     "--context-length",
@@ -193,16 +196,17 @@ GLM_5_3_DCP_PD_SEP_DECODE_ARGS = [
     "--speculative-num-draft-tokens",
     4,
     "--enable-cache-report",
-    # EPLB
-    "--enable-eplb",
-    "--expert-distribution-recorder-mode",
-    "stat",
-    "--ep-num-redundant-experts",
-    32,
-    "--eplb-rebalance-num-iterations",
-    100000,
-    "--expert-distribution-recorder-buffer-size",
-    1000,
+    # EPLB is disabled for now, matching the prefill side: the community build
+    # rejects EPLB when pp-size > 1. Restore this block once that conflict is resolved.
+    # "--enable-eplb",
+    # "--expert-distribution-recorder-mode",
+    # "stat",
+    # "--ep-num-redundant-experts",
+    # 32,
+    # "--eplb-rebalance-num-iterations",
+    # 100000,
+    # "--expert-distribution-recorder-buffer-size",
+    # 1000,
 ]
 
 GLM_5_3_DCP_PD_SEP_MODEL_CONFIG = {
@@ -222,12 +226,12 @@ GLM_5_3_DCP_PD_SEP_MODEL_CONFIG = {
 }
 
 
-# DCP variant with EPLB
+# DCP variant (EPLB currently disabled, see the commented blocks above)
 # 4-node PD separation, prefill dp8 + pp4, decode tp32/dp8/dcp4,
-# EPLB enabled on both P and D with GLM-5.3-w8a8
+# GLM-5.3-w8a8
 # MoE A2A backend: ascend_ops (prefill=alltoallv, decode=low_latency) on both P and D
 class TestNPUGLM5_3_W8A8_1P1D_DCP_GPQA(TestNpuAccuracyMultiNodePdSepTestCaseBase):
-    """Test NPU accuracy for GLM-5.3-w8a8 PD separation 1p1d with DCP and EPLB on gpqa_diamond"""
+    """Test NPU accuracy for GLM-5.3-w8a8 PD separation 1p1d with DCP on gpqa_diamond"""
 
     model_config = GLM_5_3_DCP_PD_SEP_MODEL_CONFIG
     # Run evalscope only once (no retry on accuracy miss)
@@ -252,8 +256,37 @@ class TestNPUGLM5_3_W8A8_1P1D_DCP_GPQA(TestNpuAccuracyMultiNodePdSepTestCaseBase
         "top_p": 0.95,
     }
 
+    @classmethod
+    def setUpClass(cls):
+        # The Mooncake disaggregation transfer backend runs on both the prefill
+        # and the decode node, so both get the TENT config and the
+        # memfabric/mooncake library path of this pod.
+        mooncake_envs = {
+            # TENT transport over the NPU device path.
+            "MC_USE_TENT": "1",
+            "MF_PROTOCOL": "device_sdma",
+            "MF_TRANSFER_TIMEOUT": "10000",
+            "ENABLE_ASCEND_TRANSFER_WITH_MOONCAKE": "true",
+            "MC_TENT_CONF": write_memfabric_tent_conf(),
+            "LD_LIBRARY_PATH": append_ld_library_path(
+                ("memfabric_hybrid", "lib"), ("mooncake", None)
+            ),
+        }
+        cls.model_config = {
+            **GLM_5_3_DCP_PD_SEP_MODEL_CONFIG,
+            "prefill_envs": {
+                **GLM_5_3_DCP_PD_SEP_MODEL_CONFIG["prefill_envs"],
+                **mooncake_envs,
+            },
+            "decode_envs": {
+                **GLM_5_3_DCP_PD_SEP_MODEL_CONFIG["decode_envs"],
+                **mooncake_envs,
+            },
+        }
+        super().setUpClass()
+
     def test_npu_glm_5_3_w8a8_1p1d_dcp_gpqa(self):
-        """Run NPU accuracy test for GLM-5.3-w8a8 PD separation 1p1d with DCP and EPLB on gpqa_diamond"""
+        """Run NPU accuracy test for GLM-5.3-w8a8 PD separation 1p1d with DCP on gpqa_diamond"""
         self.run_accuracy()
 
 
