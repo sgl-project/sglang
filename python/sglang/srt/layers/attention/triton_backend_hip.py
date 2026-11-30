@@ -104,11 +104,7 @@ def init_inkling2_state(backend, model_runner, max_bs) -> None:
         # KV splits of 32 keys, up to 128 per request (swept on MI350X)
         backend.decode_split_min_tokens = _DECODE_SPLIT_MIN_TOKENS
         backend.max_kv_splits = max(backend.max_kv_splits, _DECODE_SPLIT_MAX)
-    # Inkling2's local layers attend the current token and the sliding_window_size - 1
-    # before it (FA4's window_size=(w - 1, 0)), but the window sub-pool, and so each
-    # rail, is w - 1 long: a decode rail ending at the current token would drop the
-    # oldest key. The sub-pool keeps it (it retains w - 1 keys behind the new token),
-    # so read rails of the full window; extend masks the extra prefix key by position.
+    # the sub-pool's window is w - 1 keys behind the new token; decode reads all w
     window = getattr(
         getattr(model_runner.model_config.hf_config, "text_config", None),
         "sliding_window_size",
