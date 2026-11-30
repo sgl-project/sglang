@@ -2448,7 +2448,7 @@ class AiterAttnBackend(AttentionBackend):
             and (use_fp8_q_asm or max_q_len > _MLA_ASM_PS_MAX_QLEN)
             and q.dtype != fp8_dtype
         ):
-            # Only decode and target verify pass use_fp8_q_asm; draft extend keeps its query.
+            # Only an opted-in call takes the static saturating quant; others keep main's query handling.
             if use_fp8_q_asm:
                 # Every opt-in decode step reads an fp8 query; saturate instead of NaN.
                 q, kwargs["q_scale"] = self._quantize_q_fp8(q)
