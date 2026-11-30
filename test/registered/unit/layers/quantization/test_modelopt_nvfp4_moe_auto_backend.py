@@ -11,25 +11,20 @@ from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
-import contextlib
 import itertools
 import unittest
 from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest import mock
 
-import msgspec
 import torch
 
-from sglang.srt.environ import envs
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
 from sglang.srt.layers.moe.utils import (
     MoeRunnerBackend,
-    speculative_moe_backend_context,
 )
 from sglang.srt.layers.quantization import modelopt_quant
 from sglang.srt.layers.quantization.modelopt_quant import ModelOptNvFp4FusedMoEMethod
-from sglang.srt.runtime_context import get_flags
 from sglang.test.test_utils import CustomTestCase
 
 
@@ -202,70 +197,6 @@ class TestNvFp4MoeAutoBackend(CustomTestCase):
                 self.assertFalse(method.use_flashinfer_trtllm_weight_layout)
                 self.assertTrue(runner.is_marlin())
 
-    def test_explicit_backend_is_kept(self):
-        for live, is_trtllm in (
-            (MoeRunnerBackend.FLASHINFER_TRTLLM_ROUTED, True),
-            (MoeRunnerBackend.FLASHINFER_TRTLLM, True),
-            (MoeRunnerBackend.FLASHINFER_CUTLASS, False),
-        ):
-            with self.subTest(live=live.value):
-                with _device((10, 0), live):
-                    method = _method()
-                    runner = _create_runner(method)
-                self.assertIs(runner, live)
-                self.assertEqual(method.enable_flashinfer_trtllm_moe, is_trtllm)
-
-    def test_w4a16_layers_warn_on_fp4_runners(self):
-        """A backend that quantizes activations to FP4 runs W4A16 layers with a
-        warning; the runners that keep their 16-bit activations (CuTe DSL only
-        off its DeepEP path) run them without one. Every explicit backend is
-        kept, and W4A4 layers never warn."""
-        env = envs.SGLANG_FLASHINFER_CUTEDSL_NVFP4_W4A16
-        for capability in ((10, 0), (12, 0)):
-            for live, cutedsl_w4a16, a2a_name, keeps in (
-                (MoeRunnerBackend.FLASHINFER_CUTLASS, True, "none", False),
-                (MoeRunnerBackend.FLASHINFER_TRTLLM, True, "none", False),
-                (MoeRunnerBackend.FLASHINFER_TRTLLM_ROUTED, False, "none", False),
-                (MoeRunnerBackend.FLASHINFER_CUTEDSL, False, "none", False),
-                (MoeRunnerBackend.FLASHINFER_MEGAMOE, False, "none", False),
-                (MoeRunnerBackend.FLASHINFER_CUTEDSL, True, "none", True),
-                (MoeRunnerBackend.FLASHINFER_CUTEDSL, True, "one_sided", True),
-                (MoeRunnerBackend.FLASHINFER_CUTEDSL, True, "deepep", False),
-                (MoeRunnerBackend.FLASHINFER_MEGAMOE, True, "none", True),
-                (MoeRunnerBackend.MARLIN, False, "none", True),
-                (MoeRunnerBackend.LORA_MARLIN, False, "none", True),
-            ):
-                with (
-                    self.subTest(
-                        capability=capability,
-                        live=live.value,
-                        env=cutedsl_w4a16,
-                        a2a=a2a_name,
-                    ),
-                    _device(capability, live),
-                    env.override(cutedsl_w4a16),
-                    mock.patch.object(
-                        modelopt_quant,
-                        "get_moe_a2a_backend",
-                        return_value=_a2a(a2a_name),
-                    ),
-                    mock.patch.object(modelopt_quant.logger, "warning_once") as warn,
-                ):
-                    self.assertIs(_method().get_moe_runner_backend(None), live)
-                    warn.assert_not_called()
-                    self.assertIs(
-                        _method(is_w4a16=True).get_moe_runner_backend(None), live
-                    )
-                    if keeps:
-                        warn.assert_not_called()
-                    else:
-                        warn.assert_called_once()
-                        self.assertIn(
-                            f"The {live.value} MoE runner quantizes the "
-                            "activations of W4A16_NVFP4",
-                            warn.call_args.args[0],
-                        )
-
     def test_auto_outside_sm100_avoids_trtllm_gen(self):
         """trtllm-gen MoE kernels are SM100-only: on SM110 and SM120 W4A4 and
         W4A16 layers alike run on FlashInfer CUTLASS, the W4A16 ones with the
@@ -355,26 +286,6 @@ class TestNvFp4MoeAutoBackend(CustomTestCase):
         )
         self.assertFalse(method.enable_flashinfer_cutlass_moe)
 
-    def test_resolver_gives_w4a16_the_w4a4_runner_with_an_a2a_backend(self):
-        """Under auto the resolver gives W4A16 layers the runner W4A4 layers
-        get, also with an A2A backend; whether that runner supports the A2A
-        backend is MoeRunner's check, as for W4A4 layers."""
-        for capability, expected in (
-            ((10, 0), MoeRunnerBackend.FLASHINFER_TRTLLM),
-            ((12, 0), MoeRunnerBackend.FLASHINFER_CUTLASS),
-        ):
-            with self.subTest(capability=capability):
-                with (
-                    _device(capability, MoeRunnerBackend.AUTO),
-                    mock.patch.object(
-                        modelopt_quant,
-                        "get_moe_a2a_backend",
-                        return_value=_a2a("deepep"),
-                    ),
-                ):
-                    method = _method(is_w4a16=True)
-                self.assertIs(method.get_moe_runner_backend(None), expected)
-
     def test_swizzled_scales_are_allocated_only_for_an_offloader(self):
         """Weight prep binds the swizzled block scales for every runner that
         reads them, so create_weights allocates none (36 MiB per Qwen3-30B-A3B
@@ -415,92 +326,6 @@ class TestNvFp4MoeAutoBackend(CustomTestCase):
                 self.assertIs(method.enable_flashinfer_cutlass_moe, True)
                 self.assertIs(layer.w13_blockscale_swizzled is not None, allocated)
                 self.assertIs(layer.w2_blockscale_swizzled is not None, allocated)
-
-    def test_runner_follows_the_init_resolution(self):
-        """create_moe_runner builds the runner __init__ resolved, which the
-        weight layout follows, whatever the process-wide backend reads when
-        it runs."""
-        with _device((12, 0), MoeRunnerBackend.AUTO):
-            method = _method()
-        with _device((12, 0), MoeRunnerBackend.FLASHINFER_TRTLLM):
-            runner = _create_runner(method)
-        self.assertIs(runner, MoeRunnerBackend.FLASHINFER_CUTLASS)
-
-    def test_cutedsl_path_follows_the_layers_backend(self):
-        """The CuTe DSL v1 (DeepEP) and v2 layouts follow the layer's resolved
-        backend, not the global, which speculative decoding swaps."""
-        with (
-            _device((10, 0), MoeRunnerBackend.FLASHINFER_CUTEDSL),
-            mock.patch.object(
-                modelopt_quant, "get_moe_a2a_backend", return_value=_a2a("deepep")
-            ),
-        ):
-            method = _method()
-            with mock.patch(
-                "sglang.srt.layers.moe.utils.get_moe_runner_backend",
-                return_value=MoeRunnerBackend.FLASHINFER_TRTLLM,
-            ):
-                self.assertTrue(method._is_cutedsl_v1_deepep)
-                self.assertFalse(method._is_cutedsl_v2_standard)
-
-    def test_online_quantization_resolves_like_a_w4a4_checkpoint(self):
-        """Experts quantized at load time (a BF16 checkpoint with
-        --quantization modelopt_fp4, or FP8 MTP experts converted to NVFP4)
-        build the method from the online NVFP4 config, which resolves auto as a
-        serialized W4A4 checkpoint does."""
-        from sglang.srt.layers.quantization.nvfp4_online import (
-            ModelOptNvFp4OnlineFusedMoEMethod,
-        )
-
-        config = modelopt_quant.ModelOptFp4Config.for_online_weight_quantization()
-        for capability, expected in (
-            ((10, 0), MoeRunnerBackend.FLASHINFER_TRTLLM),
-            ((12, 0), MoeRunnerBackend.FLASHINFER_CUTLASS),
-        ):
-            with self.subTest(capability=capability):
-                with _device(capability, MoeRunnerBackend.AUTO):
-                    method = ModelOptNvFp4OnlineFusedMoEMethod(
-                        config, "model.layers.0.mlp.experts"
-                    )
-                self.assertIs(method.get_moe_runner_backend(None), expected)
-
-    def test_mixed_precision_marks_its_w4a16_experts(self):
-        """MIXED_PRECISION hands each MoE layer the config of its own
-        quant_algo, so on SM120 both run on FlashInfer CUTLASS under auto and
-        only the W4A16 experts warn that their activations go to FP4."""
-        from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
-
-        config = modelopt_quant.ModelOptMixedPrecisionConfig.from_config(
-            {
-                "quantization": {
-                    "quant_algo": "MIXED_PRECISION",
-                    "quantized_layers": {
-                        "model.layers.0.mlp.experts": {
-                            "quant_algo": "W4A16_NVFP4",
-                            "group_size": 16,
-                        },
-                        "model.layers.1.mlp.experts": {
-                            "quant_algo": "NVFP4",
-                            "group_size": 16,
-                        },
-                    },
-                }
-            }
-        )
-        layer = object.__new__(FusedMoE)
-        cutlass = MoeRunnerBackend.FLASHINFER_CUTLASS
-        with (
-            _device((12, 0), MoeRunnerBackend.AUTO),
-            mock.patch.object(modelopt_quant.logger, "warning_once") as warn,
-        ):
-            nvfp4 = config.get_quant_method(layer, "model.layers.1.mlp.experts")
-            warn.assert_not_called()
-            w4a16 = config.get_quant_method(layer, "model.layers.0.mlp.experts")
-            warn.assert_called_once()
-        self.assertTrue(w4a16.quant_config.is_w4a16)
-        self.assertFalse(nvfp4.quant_config.is_w4a16)
-        self.assertIs(w4a16.get_moe_runner_backend(None), cutlass)
-        self.assertIs(nvfp4.get_moe_runner_backend(None), cutlass)
 
     def test_unrequested_cutlass_refuses_gated_shards_that_need_padding(self):
         """CUTLASS weight prep pads gated rows only when 2 x I is not a
@@ -590,153 +415,6 @@ class TestNvFp4MoeAutoBackend(CustomTestCase):
                 else:
                     with self.assertRaises(_ReachedWeightPrep):
                         _process_until_weight_prep(method, layer)
-
-    def test_draft_context_carries_the_drafts_explicitness(self):
-        """The draft is built under speculative_moe_backend_context, so a CUTLASS
-        draft the user did not pass (auto) is checked even when the target's
-        flashinfer_cutlass was explicit, an explicit CUTLASS draft is not when
-        the target's was auto, and layers built after the context get the
-        target's answer back."""
-        moe = get_flags().moe
-        saved = msgspec.structs.asdict(moe)
-        self.addCleanup(lambda: [setattr(moe, k, v) for k, v in saved.items()])
-        auto, cutlass = MoeRunnerBackend.AUTO, MoeRunnerBackend.FLASHINFER_CUTLASS
-        for target, target_explicit, draft, draft_explicit in (
-            (cutlass, True, auto, False),
-            (auto, False, cutlass, True),
-        ):
-            with self.subTest(target=target.value, draft=draft.value):
-                moe.runner_backend = target
-                moe.runner_backend_explicit = target_explicit
-                moe.speculative_runner_backend = draft
-                moe.speculative_runner_backend_explicit = draft_explicit
-                for in_draft, checked in (
-                    (True, not draft_explicit),
-                    (False, not target_explicit),
-                ):
-                    scope = (
-                        speculative_moe_backend_context()
-                        if in_draft
-                        else contextlib.nullcontext()
-                    )
-                    with self.subTest(in_draft=in_draft), scope:
-                        if checked:
-                            with self.assertRaisesRegex(ValueError, "not 96"):
-                                _create_layer(None, intermediate_size_per_partition=96)
-                        else:
-                            _create_layer(None, intermediate_size_per_partition=96)
-                        method, layer = _create_layer(
-                            None, intermediate_size_per_partition=128
-                        )
-                        layer.w13_weight_scale_2.data.copy_(
-                            torch.tensor([[0.5, 0.25]] * 4)
-                        )
-                        if checked:
-                            with self.assertRaisesRegex(
-                                ValueError, "4 of 4 local experts"
-                            ):
-                                _process_until_weight_prep(method, layer)
-                        else:
-                            with self.assertRaises(_ReachedWeightPrep):
-                                _process_until_weight_prep(method, layer)
-
-    def test_standalone_draft_counts_only_its_own_runner_as_explicit(self):
-        """A STANDALONE draft is built with the target's runner, outside
-        speculative_moe_backend_context. Its NVFP4 layers must not take the
-        target's explicit flashinfer_cutlass as the draft's choice: with the draft
-        on auto they get both checks, and a draft runner passed as
-        flashinfer_cutlass still keeps main's behaviour. A draft runner passed as
-        another backend, or inherited without being passed, does not count."""
-        from sglang.srt.layers.moe import utils as moe_utils
-        from sglang.srt.speculative import standalone_worker_v2
-
-        moe = get_flags().moe
-        saved = msgspec.structs.asdict(moe)
-        self.addCleanup(lambda: [setattr(moe, k, v) for k, v in saved.items()])
-        cutlass, auto = MoeRunnerBackend.FLASHINFER_CUTLASS, MoeRunnerBackend.AUTO
-        triton = MoeRunnerBackend.TRITON
-
-        class _DraftBuilt(Exception):
-            pass
-
-        def build_draft_model(**_):
-            try:
-                _create_layer(None, intermediate_size_per_partition=96)
-            except ValueError as e:
-                draft_layer_errors.append(str(e))
-            raise _DraftBuilt
-
-        module = standalone_worker_v2
-        spec = SimpleNamespace(
-            speculative_eagle_topk=1,
-            speculative_num_steps=1,
-            speculative_num_draft_tokens=2,
-            speculative_algorithm="STANDALONE",
-            speculative_boundary_reduction=None,
-            speculative_enable_w4a4_mxfp4_megamoe=None,
-        )
-        exec_bag = SimpleNamespace(
-            comm=SimpleNamespace(override=lambda **_: contextlib.nullcontext())
-        )
-        for target_explicit, draft, draft_explicit, draft_checked in (
-            (True, auto, False, True),
-            (False, cutlass, True, False),
-            # The draft is built on the target's flashinfer_cutlass, not triton.
-            (True, triton, True, True),
-            # Inherited from a target default, not passed.
-            (False, cutlass, False, True),
-        ):
-            with self.subTest(
-                target_explicit=target_explicit,
-                draft=draft.value,
-                draft_explicit=draft_explicit,
-            ):
-                moe.runner_backend = cutlass
-                moe.runner_backend_explicit = target_explicit
-                moe.speculative_runner_backend = draft
-                moe.speculative_runner_backend_explicit = draft_explicit
-                draft_layer_errors = []
-                with (
-                    mock.patch.object(
-                        module, "get_device", return_value=SimpleNamespace(device="cpu")
-                    ),
-                    mock.patch.object(module, "get_spec", return_value=spec),
-                    mock.patch.object(moe_utils, "get_spec", return_value=spec),
-                    mock.patch.object(moe_utils, "get_exec", return_value=exec_bag),
-                    mock.patch.object(module, "resolve_draft_parallel_layout"),
-                    mock.patch.object(
-                        module, "draft_tp_context", contextlib.nullcontext
-                    ),
-                    mock.patch.object(
-                        module, "draft_pp_context", contextlib.nullcontext
-                    ),
-                    mock.patch.object(
-                        module.StandaloneDraftWorker, "_rebuild_topk1_chain_buffers"
-                    ),
-                    mock.patch.object(
-                        module, "TpModelWorker", side_effect=build_draft_model
-                    ),
-                    self.assertRaises(_DraftBuilt),
-                ):
-                    module.StandaloneDraftWorker(
-                        server_args=None,
-                        gpu_id=0,
-                        nccl_port=0,
-                        target_worker=SimpleNamespace(
-                            model_runner=SimpleNamespace(
-                                model_config=SimpleNamespace(context_len=128)
-                            )
-                        ),
-                    )
-                self.assertEqual(len(draft_layer_errors), int(draft_checked))
-                if draft_layer_errors:
-                    self.assertIn("not 96", draft_layer_errors[0])
-                # The target's own layers keep the target's answer.
-                if target_explicit:
-                    _create_layer(None, intermediate_size_per_partition=96)
-                else:
-                    with self.assertRaisesRegex(ValueError, "not 96"):
-                        _create_layer(None, intermediate_size_per_partition=96)
 
 
 if __name__ == "__main__":

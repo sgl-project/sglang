@@ -12,6 +12,7 @@ from sglang.multimodal_gen.configs.pipeline_configs.pi05 import Pi05PipelineConf
 from sglang.multimodal_gen.runtime.models.vlas.pi05_core import (
     Pi05CoreModel,
     Pi05SiglipVisionModel,
+    PiGemmaModel,
     create_sinusoidal_pos_embedding,
     make_att_2d_masks,
 )
@@ -793,3 +794,62 @@ def test_normalized_float_image_is_not_normalized_twice():
         preprocessed[:, (0, 3)],
         torch.full((3, 2, 4), -1.0),
     )
+
+
+class _RecordingLayer(nn.Module):
+    def __init__(self, index: int, calls: list):
+        super().__init__()
+        self.index = index
+        self.calls = calls
+        self.self_attn = SimpleNamespace(projection_dtype=torch.float32)
+
+    def forward(self, hidden_states, past_key_values=None, **kwargs):
+        self.calls.append(("forward", self.index))
+        past_key_values.update(hidden_states, hidden_states, self.index)
+        return hidden_states + 1
+
+    def cache_kv(
+        self, hidden_states, past_key_values, position_embeddings, adarms_cond
+    ):
+        self.calls.append(("cache_kv", self.index))
+        past_key_values.update(hidden_states, hidden_states, self.index)
+
+
+def _recording_prefix_model(calls: list) -> PiGemmaModel:
+    model = PiGemmaModel.__new__(PiGemmaModel)
+    nn.Module.__init__(model)
+    model.config = SimpleNamespace(
+        num_hidden_layers=3,
+        output_attentions=False,
+        output_hidden_states=False,
+        use_cache=True,
+    )
+    model.layers = nn.ModuleList(_RecordingLayer(i, calls) for i in range(3))
+
+    def norm(hidden_states, cond):
+        calls.append(("norm",))
+        return hidden_states, None
+
+    model.norm = norm
+    model.rotary_emb = lambda hidden_states, position_ids: (None, None)
+    model.layerwise_cpu_offload_enabled = False
+    return model
+
+
+def test_prefix_kv_cache_only_stops_after_the_last_layer_kv():
+    """Only K/V is consumed, so the last layer skips its output and the final norm."""
+    calls = []
+    model = _recording_prefix_model(calls)
+    output = model(
+        inputs_embeds=torch.zeros(1, 2, 4),
+        position_ids=torch.arange(2)[None],
+        use_cache=True,
+        kv_cache_only=True,
+    )
+    assert calls == [("forward", 0), ("forward", 1), ("cache_kv", 2)]
+    assert output.last_hidden_state is None
+    assert len(output.past_key_values) == 3
+
+    calls.clear()
+    model(inputs_embeds=torch.zeros(1, 2, 4), use_cache=True)
+    assert calls == [("forward", 0), ("forward", 1), ("forward", 2), ("norm",)]
