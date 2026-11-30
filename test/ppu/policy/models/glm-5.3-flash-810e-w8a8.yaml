@@ -12,7 +12,7 @@ tiers:
   fast_sanity:
     dummy_weights: true
     cache: enabled
-    preset: fast_sanity
+    preset: decode
     pr_default: false
     probe:
       prompt: "Compute 6 * 7 and reply with the integer only."
@@ -23,7 +23,7 @@ tiers:
       - id: sanity
         kind: sanity
         cache: enabled
-        preset: model_sanity
+        preset: prefill
         probe:
           prompt: "Compute 6 * 7 and reply with the integer only."
           expected_substring: "42"
@@ -33,7 +33,7 @@ tiers:
       - id: eval-gsm8k
         kind: evalscope
         cache: enabled
-        preset: model_sanity
+        preset: prefill
         dataset: gsm8k@2026-11
         limit: null
         seed: 42
@@ -46,7 +46,7 @@ tiers:
       - id: bench-micro
         kind: bench
         cache: enabled
-        preset: model_sanity
+        preset: prefill
         cache_mode: sanity_throughput_guard
         engine: sglang_bench
         input:

@@ -89,7 +89,7 @@ variants:
       - "auto"
       - --ple-offload-embedding
 presets:
-  model_sanity:
+  decode:
     hardware: zhenwu_m890
     variants: [default]
     args:

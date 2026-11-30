@@ -52,14 +52,10 @@ variants:
       - "deep_gemm"
       - --quantization
       - "w8a8_int8"
-presets:
-  fast_sanity:
-    hardware: zhenwu_810e
-    variants: [w8a8_810e]
-    args:
       - --mem-fraction-static
       - "0.9"
-  model_sanity:
+presets:
+  dp_ep_low_latency:
     hardware: zhenwu_810e
     variants: [w8a8_810e]
     args:
