@@ -109,6 +109,9 @@ class InsertParams:
     # Prepare held the running request's state back from the tree; the request
     # keeps its tracked checkpoint for a later insert.
     mamba_checkpoint_deferred: bool = False
+    # KDA tail-backoff: (S, source slot, fence, publisher cached prefix)
+    # of an extra host-only state the checkpoint inserts at depth S (Python-only).
+    kda_tail: Optional[tuple] = None
 
     # DSV4 NPU C128 sidecar pages, one page id per physical C128 page group.
     c128_value: Optional[torch.Tensor] = None

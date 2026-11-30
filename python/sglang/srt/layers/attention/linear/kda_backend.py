@@ -1,4 +1,5 @@
 import importlib.util
+from itertools import accumulate
 from typing import Optional, Tuple, Union
 
 import torch
@@ -28,6 +29,7 @@ from sglang.srt.layers.attention.linear.utils import (
 )
 from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardMetadata
 from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
+from sglang.srt.mem_cache import kda_tail_backoff
 from sglang.srt.utils import is_cpu, is_cuda, is_hip, is_npu
 from sglang.srt.utils.device import is_gfx95_supported
 from sglang.srt.utils.log_utils import rank0_log
@@ -517,6 +519,9 @@ class KDAAttnBackend(MambaAttnBackendBase):
                 "(EAGLE tree verify / retrieve_parent_token is unsupported)."
             )
         self.kernel_dispatcher = self._create_kernel_dispatcher(backends)
+        kda_tail_backoff.register_kda_prefill_kernel(
+            getattr(self.kernel_dispatcher.extend_kernel, "uses_state_checkpoints", False)
+        )
         if prefill_backend.is_flashinfer():
             _validate_flashinfer_kda_prefill(
                 chunk_size=self.mamba_chunk_size,
@@ -780,6 +785,8 @@ class KDAAttnBackend(MambaAttnBackendBase):
                     self.forward_metadata.mamba_track_mask_indices
                 ]
             )
+            if getattr(forward_batch, "kda_tail", None) is not None:
+                self._append_kda_tail(forward_batch)
             if (
                 self.kernel_dispatcher.extend_kernel.uses_state_checkpoints
                 and forward_batch.forward_mode.is_extend_without_speculative()
@@ -799,6 +806,69 @@ class KDAAttnBackend(MambaAttnBackendBase):
                     self.device,
                     self.mamba_chunk_size,
                 )
+
+    def _append_kda_tail(self, forward_batch: ForwardBatch) -> None:
+        """KDA tail-backoff: append each tail (row, S) as an extra
+        chunk-boundary snapshot (SSM via the FlashInfer checkpoint list, conv via
+        the tracked conv rows) into its destination slot. The snapshot rows sit
+        past the batch rows in h_track_buf, so the existing copy
+        ``ssm_states[track_ssm_h_dst] = h_track_buf[track_ssm_h_batch_src]``
+        moves them. Sets the batch's applied flag only when planned."""
+        rows, seqlens, dst, applied = forward_batch.kda_tail
+        md = self.forward_metadata
+        if (
+            not rows
+            or not md.has_mamba_track_mask
+            or self.prefill_graph_metadata is not None
+            or not forward_batch.forward_mode.is_extend_without_speculative()
+            or not self._has_cpu_prefill_track_metadata(forward_batch)
+            or not self.kernel_dispatcher.extend_kernel.uses_state_checkpoints
+            or md.track_ssm_h_src is None
+            or md.track_conv_indices is None
+        ):
+            return
+        chunk = self.mamba_chunk_size
+        extend_lens = forward_batch.extend_seq_lens_cpu
+        prefix_lens = forward_batch.extend_prefix_lens_cpu
+        bs = forward_batch.batch_size
+        starts = list(accumulate(extend_lens, initial=0))
+        h_offsets = list(
+            accumulate(((n + chunk - 1) // chunk for n in extend_lens), initial=0)
+        )
+        conv_len = self.conv_states_shape[-1]
+        h_src, conv_pos, checkpoints = [], [], []
+        for row, s in zip(rows, seqlens):
+            rel = s - prefix_lens[row]
+            # A chunk boundary strictly inside the extend (never its last token).
+            assert 0 < rel < extend_lens[row] and rel % chunk == 0, (
+                f"kda tail-backoff: bad tail row={row} S={s} "
+                f"prefix={prefix_lens[row]} extend={extend_lens[row]} chunk={chunk}"
+            )
+            h_src.append(h_offsets[row] + rel // chunk)
+            base = starts[row] + rel - conv_len
+            conv_pos.append([base + k for k in range(conv_len)])
+            # +1: the h-path convention (state after rel // chunk chunks).
+            checkpoints.append((row, s + 1))
+        n = len(rows)
+        to_device = self._track_indices_to_device
+        dst = self._translate_mamba_indices(dst).to(torch.int64)
+        md.track_ssm_h_src = torch.cat([md.track_ssm_h_src, to_device(h_src)])
+        md.track_ssm_h_dst = torch.cat([md.track_ssm_h_dst.to(torch.int64), dst])
+        md.track_ssm_h_batch_src = torch.cat(
+            [md.track_ssm_h_batch_src, to_device(list(range(bs, bs + n)))]
+        )
+        md.track_conv_indices = torch.cat(
+            [
+                md.track_conv_indices,
+                to_device(conv_pos).to(md.track_conv_indices.dtype),
+            ]
+        )
+        md.conv_states_mask_indices = torch.cat(
+            [md.conv_states_mask_indices.to(torch.int64), dst]
+        )
+        md.kda_tail_checkpoints = tuple(checkpoints)
+        md.kda_tail_n = n
+        applied[0] = True
 
     def forward_decode(
         self,
@@ -1217,8 +1287,17 @@ class KDAAttnBackend(MambaAttnBackendBase):
                 f"--linear-attn-prefill-backend triton or "
                 f"--mamba-radix-cache-strategy no_buffer"
             )
+            if self.forward_metadata.kda_tail_n:
+                # Tail snapshots only come from the FlashInfer checkpoint list.
+                assert extend_kernel.uses_state_checkpoints, (
+                    f"kda tail-backoff needs FlashInfer KDA prefill, got "
+                    f"{type(extend_kernel).__name__}"
+                )
             h_track_buf = torch.empty(
-                (track_chunk_idx.shape[0], *ssm_states.shape[1:]),
+                (
+                    track_chunk_idx.shape[0] + self.forward_metadata.kda_tail_n,
+                    *ssm_states.shape[1:],
+                ),
                 dtype=torch.float32,
                 device=ssm_states.device,
             )

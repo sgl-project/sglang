@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Callable, Optional, Sequence
 import torch
 
 from sglang.srt.mem_cache import host_checkpoint_fence as _hostckpt_fence
+from sglang.srt.mem_cache import kda_tail_backoff as _kda_tail
 
 from sglang.srt.mem_cache.base_prefix_cache import (
     DecLockRefParams,
@@ -302,6 +303,10 @@ class MambaComponent(TreeComponent):
         insert_params.mamba_host_value = host_indices
         insert_params.mamba_host_src = None
         insert_params.mamba_host_src_fence = None
+        if _kda_tail.young_enabled():
+            _kda_tail.note_host_commit(
+                host_indices, is_tail=insert_params.kda_tail == "self"
+            )
 
     def _backup_mamba_slot(
         self,
@@ -357,6 +362,103 @@ class MambaComponent(TreeComponent):
         if _hostckpt_fence.STATS_ENABLED:
             _hostckpt_fence.note_ckpt((time.perf_counter() - t0) * 1e3, fence is not None)
 
+    def _stash_kda_tail(
+        self, req: Req, insert_params: InsertParams, fence, token_ids_len: int, cache_len
+    ) -> None:
+        """KDA tail-backoff: at a PD prefill worker's prompt-complete
+        publish, hand the extra state at S (in the other ping-pong slot, written
+        by the same completed forward, so the same producer fence orders its copy)
+        to the tree insert."""
+        s = req.kv.kda_tail_seqlen
+        applied = req.kv.kda_tail_applied
+        req.kv.kda_tail_seqlen = None
+        req.kv.kda_tail_applied = None
+        if s is None:
+            return
+        if not applied or not applied[0]:
+            _kda_tail.note_skip("not_applied")
+            return
+        if not (
+            self.cache.enable_mamba_extra_buffer
+            and get_disagg().disaggregation_mode == "prefill"
+            and token_ids_len >= len(req.origin_input_ids)
+        ):
+            _kda_tail.note_skip("not_publish")
+            return
+        if cache_len is None or not (0 < s < cache_len):
+            _kda_tail.note_skip("depth")
+            return
+        pool = self.cache.req_to_token_pool
+        keep_idx = pool.get_mamba_ping_pong_keep_idx(req)
+        other = pool.get_mamba_ping_pong_other_idx(keep_idx)
+        empty = req.kv.mamba_ping_pong_empty
+        if other == keep_idx or empty is None or empty[other]:
+            _kda_tail.note_skip("no_slot")
+            return
+        insert_params.kda_tail = (
+            s,
+            req.kv.mamba_ping_pong_track_buffer[other],
+            fence,
+            int(req.cached_tokens or 0),
+        )
+
+    def publish_kda_tail(self, insert_params: InsertParams, key, value) -> None:
+        """Insert the stashed tail state host-only at ``key`` (whose KV is already
+        in the tree on the request's path). Never raises: a failed extra state
+        only loses the optimization."""
+        s, slot, fence, base = insert_params.kda_tail
+        insert_params.kda_tail = None
+        t0 = time.perf_counter()
+        tp = InsertParams(
+            key=key,
+            value=value,
+            prev_prefix_len=len(key),
+            inserted_len=len(key),
+            priority=insert_params.priority,
+            session_id=insert_params.session_id,
+            rotation_base=insert_params.rotation_base,
+            kda_tail="self",  # marks the young-eviction commit as a tail state
+        )
+        try:
+            self._stash_host_checkpoint_source(tp, slot, fence)
+            if self.materialize_host_only_checkpoint(tp, key):
+                _kda_tail.note_exists()
+                return
+            host_index = int(tp.mamba_host_value.reshape(-1)[0])
+            result = self.cache.insert(tp)
+            inserted = result is not None and not result.mamba_exist
+            self._release_unused_host_checkpoint(result, tp)
+            if not inserted:
+                _kda_tail.note_declined()
+                return
+            _kda_tail.note_published(
+                host_index, s, base, (time.perf_counter() - t0) * 1e3,
+                self._host_state_bytes(),
+            )
+        except Exception as exc:  # noqa: BLE001 - optimization only
+            if tp.mamba_host_value is not None and tp.mamba_host_src is None:
+                # Copied but not committed.
+                try:
+                    with _kda_tail.free_reason("unused"):
+                        self.free_host_values([tp.mamba_host_value])
+                except Exception:
+                    pass
+            _kda_tail.note_failed(exc)
+
+    def _host_state_bytes(self) -> int:
+        n = getattr(self, "_state_bytes", None)
+        if n is None:
+            n = 0
+            host_pool = self._mamba_pool_host
+            if host_pool is not None:
+                try:
+                    bufs = [host_pool.temporal_buffer, *host_pool.conv_buffer]
+                    n = int(sum(b[0].numel() * b.element_size() for b in bufs if b.numel()))
+                except Exception:
+                    n = 0
+            self._state_bytes = n
+        return n
+
     def _stash_host_checkpoint_source(
         self, insert_params: InsertParams, slot: torch.Tensor, fence=None
     ) -> None:
@@ -407,7 +509,8 @@ class MambaComponent(TreeComponent):
             return
         inserted = insert_result is not None and not insert_result.mamba_exist
         if not inserted:
-            self.free_host_values([insert_params.mamba_host_value])
+            with _kda_tail.free_reason("unused"):
+                self.free_host_values([insert_params.mamba_host_value])
 
     def _commit_host_only_checkpoint(
         self,
@@ -1111,6 +1214,7 @@ class MambaComponent(TreeComponent):
                 if slot_id < 0:
                     return 0
                 self._stash_host_checkpoint_source(insert_params, src_slot, fence)
+                self._stash_kda_tail(req, insert_params, fence, token_ids_len, cache_len)
                 return cache_len
             # Donate the mamba index to the radix cache instead of copying.
             if self.quantizes_checkpoints:
@@ -1554,6 +1658,7 @@ class MambaComponent(TreeComponent):
         if self._mamba_pool_host is None:
             return
         for host_value in host_values:
+            _kda_tail.note_host_free(host_value)
             self.cache.host_pool_group.free(host_value, pool=PoolName.MAMBA)
 
     def apply_component_action(self, action: ComponentAction) -> None:
@@ -1561,15 +1666,16 @@ class MambaComponent(TreeComponent):
             result = BaseEvictionResult()
             # Drain even if the walk raises so tombstoned slots are not leaked;
             # the walk runs behind the tree-core interface (Rust runs it natively).
-            try:
-                self.tree_core.evict_excess_path_states(
-                    action.tail_node_id,
-                    result.device_frees,
-                    result.host_frees,
-                    result.cache_actions,
-                )
-            finally:
-                self.cache._apply_eviction_result(result)
+            with _kda_tail.free_reason("pathcap"):
+                try:
+                    self.tree_core.evict_excess_path_states(
+                        action.tail_node_id,
+                        result.device_frees,
+                        result.host_frees,
+                        result.cache_actions,
+                    )
+                finally:
+                    self.cache._apply_eviction_result(result)
             return
         if isinstance(action, FreeComponentDeviceSlot):
             for indices in action.indices:

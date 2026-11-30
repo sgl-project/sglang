@@ -54,6 +54,20 @@ def build_flashinfer_kda_checkpoint_plan(
             num_tracked_checkpoints
         )
         num_tracked_checkpoints += 1
+    # KDA tail-backoff: extra snapshots, ordinals after the unaligned
+    # rows (track_ssm_h_batch_src appends their h_track_buf rows in this order).
+    for row, track_len in getattr(metadata, "kda_tail_checkpoints", ()):
+        completed_chunks = (track_len - prefix_lens[row]) // chunk_size
+        assert 0 < completed_chunks <= checkpoint_counts[row], (
+            f"Invalid KDA tail checkpoint: row={row}, track_len={track_len}, "
+            f"extend_len={extend_lens[row]}, chunk_size={chunk_size}"
+        )
+        slot = checkpoint_starts[row] + completed_chunks - 1
+        assert checkpoint_destinations[slot] == -1, (
+            f"KDA tail checkpoint collides with a tracked checkpoint: row={row}"
+        )
+        checkpoint_destinations[slot] = num_tracked_checkpoints
+        num_tracked_checkpoints += 1
 
     assert num_tracked_checkpoints == metadata.track_ssm_h_batch_src.numel(), (
         "KDA checkpoint rows disagree with the prefill tracking metadata"

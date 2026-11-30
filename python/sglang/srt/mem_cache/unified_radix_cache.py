@@ -35,6 +35,7 @@ from sglang.srt.managers.scheduler_components.shm_tag_exchange import (
     fold_u64,
     get_shm_exchange,
 )
+from sglang.srt.mem_cache import kda_tail_backoff as _kda_tail
 from sglang.srt.mem_cache.allocator.page_interleave import (
     page_interleave_shard_size,
 )
@@ -1802,6 +1803,12 @@ class UnifiedRadixCache(BasePrefixCache):
             new_indices[req.kv.cache_protected_len :],
         )
 
+        if insert_params.kda_tail is not None:
+            # KDA tail-backoff: insert the extra state at S while the
+            # request's old lock still pins its matched prefix, so the per-path
+            # cap (tail = S) keeps that state and the state at b is off root->S.
+            self._publish_kda_tail(req, insert_params, token_ids, new_indices)
+
         self.unlock(req.lock)
         # Opt-in: leave the matched-prefix mamba evictable during decode (it is
         # already COW'd to the request's own slot, never read from this node again).
@@ -1849,6 +1856,27 @@ class UnifiedRadixCache(BasePrefixCache):
             and up_to >= len(req.origin_input_ids)
         ):
             self.checkpoint_into_tree(req, up_to=up_to, **kwargs)
+
+    def _publish_kda_tail(self, req, insert_params, token_ids, new_indices) -> None:
+        mamba = self.components.get(ComponentType.MAMBA)
+        s = insert_params.kda_tail[0]
+        if mamba is None or req.finished() or not (0 < s < len(new_indices)):
+            insert_params.kda_tail = None
+            _kda_tail.note_skip("tree")
+            return
+        key = RadixKey(
+            token_ids[:s],
+            req.extra_key,
+            is_bigram=self.tree_core.is_eagle,
+            cache_salt=req.cache_salt,
+        ).page_aligned(self.page_size)
+        if len(key) != s:
+            # The state is valid only at exactly S tokens.
+            insert_params.kda_tail = None
+            _kda_tail.note_skip("keylen")
+            return
+        values = new_indices[:s].to(dtype=torch.int64, copy=True)
+        mamba.publish_kda_tail(insert_params, key, values)
 
     @rank_consensus(same_params=["req.rid"])
     def advance_unpublished_req(self, req: Req) -> None:
@@ -1966,8 +1994,9 @@ class UnifiedRadixCache(BasePrefixCache):
             # The tree never holds host values in buffer mode, and staging
             # is operation-owned (freed at each ack): nothing is evictable.
             return 0
-        result = self.tree_core.drive_host_eviction(component_type, num_tokens)
-        self._apply_eviction_result(result)
+        with _kda_tail.free_reason(f"lru_{component_type}"):
+            result = self.tree_core.drive_host_eviction(component_type, num_tokens)
+            self._apply_eviction_result(result)
         return result.tracker.get(component_type, 0)
 
     # ---- Decode retraction ----
@@ -2517,6 +2546,12 @@ class UnifiedRadixCache(BasePrefixCache):
         # Commit the loaded KV back onto the node + apply its emitted actions.
         self._commit_load_back(node_id, device_indices, kv_xfer, comp_xfers)
         self.name_loaded_window_rows_by_owner(aux_xfers)
+        if _kda_tail.configured():
+            for xfer in aux_xfers:
+                if getattr(xfer, "name", None) == PoolName.MAMBA:
+                    _kda_tail.note_load_back(
+                        xfer.host_indices, getattr(req, "rid", None)
+                    )
 
         receipt = _OngoingLoadBack(
             node_id,
