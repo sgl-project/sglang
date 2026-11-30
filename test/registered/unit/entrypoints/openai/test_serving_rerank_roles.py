@@ -201,6 +201,23 @@ class TestServingRerankTemplateRoles(CustomTestCase):
             ],
         )
 
+    def test_system_selector_in_output_expression_receives_instruct(self):
+        """A system filter inside `{{ ... }}` still receives the request instruct."""
+        template = (
+            '{% set q = messages | selectattr("role", "eq", "query") | map(attribute="content") | first %}'
+            '{% set d = messages | selectattr("role", "eq", "document") | map(attribute="content") | first %}'
+            'Note that the answer can only be "yes" or "no". '
+            '<Instruct>: {{ messages | selectattr("role", "eq", "system") | map(attribute="content") | first | default("fallback") }}'
+            "<Query>: {{ q }}<Document>: {{ d }}"
+        )
+        request = V1RerankReqInput(
+            query="capital of France", documents=["Paris"], instruct="Any instruction"
+        )
+
+        prompts = self._prompts(template, request)
+
+        self.assertIn("<Instruct>: Any instruction<Query>", prompts[0])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
