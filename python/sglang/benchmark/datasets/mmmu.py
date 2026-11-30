@@ -79,33 +79,33 @@ def sample_mmmu_requests(
 
     for i, example in enumerate(sample_dataset):
         try:
-            # Extract image_1
-            image = example.get("image_1")
-
-            if image is not None:
-                if hasattr(image, "save"):
-                    # Convert RGBA images to RGB before encoding
-                    if image.mode == "RGBA":
-                        image = image.convert("RGB")
-
-                    # Encode image to base64 (save as PNG to support palette/alpha modes)
-                    buffered = io.BytesIO()
-                    image.save(buffered, format="PNG")
-                    img_str = pybase64.b64encode(buffered.getvalue()).decode("utf-8")
-                    image_data = f"data:image/png;base64,{img_str}"
-                else:
+            images = []
+            image_data = []
+            # The MMMU schema provides up to seven numbered image columns.
+            for image_index in range(1, 8):
+                image = example.get(f"image_{image_index}")
+                if image is None:
                     continue
+                if not hasattr(image, "save"):
+                    raise ValueError(f"Invalid image in image_{image_index}")
+                if image.mode == "RGBA":
+                    image = image.convert("RGB")
 
-                # Extract the question
-                question = example.get("question")
+                buffered = io.BytesIO()
+                image.save(buffered, format="PNG")
+                img_str = pybase64.b64encode(buffered.getvalue()).decode("utf-8")
+                images.append(image)
+                image_data.append(f"data:image/png;base64,{img_str}")
 
-                # Construct the prompt
-                text_prompt = f"Question: {question}\n\nAnswer: "
-                output_len = fixed_output_len if fixed_output_len is not None else 256
-                data_row = create_mm_data_row(
-                    text_prompt, [image], [image_data], output_len, processor, backend
-                )
-                filtered_dataset.append(data_row)
+            if not images:
+                continue
+            question = example.get("question")
+            text_prompt = f"Question: {question}\n\nAnswer: "
+            output_len = fixed_output_len if fixed_output_len is not None else 256
+            data_row = create_mm_data_row(
+                text_prompt, images, image_data, output_len, processor, backend
+            )
+            filtered_dataset.append(data_row)
 
         except Exception as e:
             print(f"Error processing example {i}: {e}")
