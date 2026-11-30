@@ -289,9 +289,7 @@ def _custom_logit_processor_stage(
 def _sanitize_stage(
     logits: torch.Tensor, *, logprob_logits: Optional[torch.Tensor]
 ) -> None:
-    """The last stage, in place, on the logits the sampler or accept core reads
-    and on `logprob_logits`: `sanitize_nan_logits`, which probes for NaN and
-    heals only under SGLANG_SANITIZE_NAN_LOGITS."""
+    """The last stage, in place, on the logits the sampler or accept core reads."""
     sanitize_nan_logits(logits, "sampling: logits after the stages")
     if logprob_logits is not None:
         sanitize_nan_logits(logprob_logits, "sampling: logprob logits after the stages")

@@ -571,7 +571,6 @@ class TestStepBuilds(CustomTestCase):
             SamplingFacts(all_greedy=True, watermark=True, penalties=True, seeded=True),
         )
 
-        # The sanitize turns off every fast path that skips the stages.
         with envs.SGLANG_SANITIZE_NAN_LOGITS.override(True):
             info.set_step_state(
                 [self._make_req()], _rows(facts=greedy), num_prefill_rows=0
