@@ -571,6 +571,29 @@ class TestBenchmarkDatasetsAPI(CustomTestCase):
                 expected_prompt_len += len(self.tokenizer.encode(json.dumps(tools)))
             self.assertEqual(row.prompt_len, expected_prompt_len)
 
+    def test_openai_sampler_limits_usable_requests(self):
+        path = self.tmpdir_path / "mixed-openai.jsonl"
+        records = [
+            {},
+            {"messages": []},
+            {"messages": [{"role": "user", "content": "first"}]},
+            None,
+            {"messages": "not a message list"},
+            {"messages": [{"role": "user", "content": "second"}]},
+            {"messages": [{"role": "user", "content": "third"}]},
+        ]
+        path.write_text("invalid-json\n" + "\n".join(map(json.dumps, records)))
+
+        for limit, expected in [
+            (2, ["first", "second"]),
+            (0, ["first", "second", "third"]),
+        ]:
+            with self.subTest(limit=limit):
+                rows = sample_openai_requests(
+                    dataset_path=str(path), num_requests=limit, tokenizer=self.tokenizer
+                )
+                self.assertEqual([row.prompt[0]["content"] for row in rows], expected)
+
     def test_generated_shared_prefix_sampler(self):
         args = make_args(gsp_num_groups=2, gsp_prompts_per_group=2)
         rows = sample_generated_shared_prefix_requests(

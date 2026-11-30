@@ -50,18 +50,25 @@ def sample_openai_requests(
     - "temperature": optional temperature value
     - "top_p": optional top_p value
     - Other OpenAI API parameters are also extracted and passed through
+
+    The request limit counts only objects with a nonempty messages list.
     """
     dataset = []
     with open(dataset_path, "r") as f:
         for line in f:
+            if not line.strip():
+                continue
+            try:
+                data = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+
+            messages = data.get("messages") if isinstance(data, dict) else None
+            if not isinstance(messages, list) or not messages:
+                continue
+            dataset.append(data)
             if num_requests > 0 and len(dataset) >= num_requests:
                 break
-            if line.strip():
-                try:
-                    dataset.append(json.loads(line))
-                except json.JSONDecodeError:
-                    # Skip invalid JSON lines
-                    continue
 
     # Fields that should NOT be passed through extra_request_body
     # These are either handled separately or are metadata
@@ -71,9 +78,7 @@ def sample_openai_requests(
 
     filtered_dataset: List[DatasetRow] = []
     for data in dataset:
-        messages = data.get("messages", [])
-        if not messages:
-            continue
+        messages = data["messages"]
 
         # Use max_tokens from the request, or fall back to fixed_output_len
         output_len = fixed_output_len or data.get("max_tokens", 256)
