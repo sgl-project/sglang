@@ -262,9 +262,17 @@ register_kernel(
 )
 register_kernel(
     KernelSpec(
+        op="sampling.gather_logit_bias",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.sampling.logit_bias:gather_logit_bias",
+        capabilities=frozenset({CapabilityRequirement.CUDA, CapabilityRequirement.HIP}),
+    )
+)
+register_kernel(
+    KernelSpec(
         op="sampling.add_logit_bias",
         backend=KernelBackend.TRITON,
         target="sglang.kernels.ops.sampling.logit_bias:add_logit_bias",
-        capabilities=CUDA_ONLY,
+        capabilities=frozenset({CapabilityRequirement.CUDA, CapabilityRequirement.HIP}),
     )
 )
