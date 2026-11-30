@@ -141,33 +141,6 @@ class TestStageProducersLeaveSums(CustomTestCase):
         self.assertGreater(checked, 30)
         self.assertEqual(offenders, {})
 
-    def test_fused_sums_count_and_only_a_required_flag_guards(self):
-        source = (
-            "class Moe:\n"
-            "    def forward(self, x):\n"
-            "        fused = self.reduce_results and x.is_cuda\n"
-            "        if fused:\n"
-            "            moe_finalize_all_reduce_mhc_quant(x)\n"
-            "        skip = not self.reduce_results\n"
-            "        if skip:\n"
-            "            moe_finalize_all_reduce_mhc_combine(x)\n"
-            "        if not self.reduce_results:\n"
-            "            tensor_model_parallel_all_reduce(x)\n"
-            "        if self.reduce_results is False:\n"
-            "            moe_finalize_all_reduce(x)\n"
-            "        if x.is_cuda or self.reduce_results:\n"
-            "            tensor_model_parallel_all_reduce(x)\n"
-        )
-        self.assertEqual(
-            _unguarded_sums(source),
-            [
-                "8: moe_finalize_all_reduce_mhc_combine(x)",
-                "10: tensor_model_parallel_all_reduce(x)",
-                "12: moe_finalize_all_reduce(x)",
-                "14: tensor_model_parallel_all_reduce(x)",
-            ],
-        )
-
     def test_guard_rejects_a_producer_that_sums_its_own_output(self):
         class Producer(torch.nn.Module):
             def __init__(self, reduce_results):

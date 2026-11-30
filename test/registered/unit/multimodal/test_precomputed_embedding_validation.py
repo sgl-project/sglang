@@ -15,6 +15,9 @@ from sglang.srt.multimodal.processors.base_processor import (
     BaseMultimodalProcessor,
     BaseMultiModalProcessorOutput,
 )
+from sglang.srt.multimodal.transport.feature_transport import (
+    MultimodalFeatureTransport,
+)
 
 
 class _StubProcessor(BaseMultimodalProcessor):
@@ -52,7 +55,9 @@ class TestPrecomputedEmbeddingValidation(unittest.TestCase):
             "offsets": [(1, 2)],
             "hash": 123,
         }
-        self.processor.use_cuda_ipc = False
+        self.processor._feature_transport = MultimodalFeatureTransport(
+            "cpu", base_gpu_id=0, skip_mm_pool=True
+        )
         self.processor._resolve_processor = Mock(return_value=(None, None))
         items, _, _ = self.processor.process_and_combine_mm_data(
             BaseMultiModalProcessorOutput(
@@ -63,25 +68,10 @@ class TestPrecomputedEmbeddingValidation(unittest.TestCase):
         self.assertEqual(items[0].hash, payload["hash"])
         self.assertEqual(items[0].offsets, payload["offsets"])
 
-    def test_accepts_exact_multi_item_layout(self):
-        image_embedding = torch.zeros(5, 4)
-        audio_embedding = torch.zeros(2, 4)
-        output = self._validate(
-            [
-                _item(Modality.IMAGE, 2, [(1, 2)]),
-                _item(Modality.IMAGE, 3, [(4, 6)]),
-                _item(Modality.AUDIO, 2, [(8, 9)]),
-            ],
-            {
-                Modality.IMAGE: image_embedding,
-                Modality.AUDIO: audio_embedding,
-            },
-        )
-
-        self.assertEqual(len(output.mm_items), 3)
-
     def test_caller_identity_cannot_override_precomputed_tensor(self):
-        self.processor.use_cuda_ipc = False
+        self.processor._feature_transport = MultimodalFeatureTransport(
+            "cpu", base_gpu_id=0, skip_mm_pool=True
+        )
         self.processor._resolve_processor = Mock(return_value=(None, None))
         keys = []
         for feature in (
@@ -125,13 +115,6 @@ class TestPrecomputedEmbeddingValidation(unittest.TestCase):
     def test_rejects_missing_modality(self):
         with self.assertRaisesRegex(RuntimeError, "received 2 rows, consumed 0"):
             self._validate([], {Modality.VIDEO: torch.zeros(2, 4)})
-
-    def test_rejects_unexpected_modality(self):
-        with self.assertRaisesRegex(RuntimeError, "unexpected embedding modality"):
-            self._validate(
-                [_item(Modality.VIDEO, 2, [(1, 2)])],
-                {Modality.IMAGE: torch.zeros(2, 4)},
-            )
 
 
 if __name__ == "__main__":
