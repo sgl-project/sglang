@@ -52,6 +52,9 @@ class TopKSelector:
         # FlashInfer's CUB top-k scratch is one buffer per device, so two of its
         # selections must not run on different streams at once.
         self.can_overlap_streams = self.backend.is_sgl_kernel()
+        # Cached 1x1 zero page table for FlashInfer position-only selections,
+        # expanded to [rows, 1] with stride (0, 1) so no copy is allocated per call.
+        self._zero_page: Optional[torch.Tensor] = None
 
     def dense(
         self, scores: torch.Tensor, k: int, *, sorted: bool = False
@@ -59,6 +62,11 @@ class TopKSelector:
         """``(values, int64 indices)`` over the last dim of torch-scored rows."""
         if self.backend.is_sgl_kernel():
             return scores.topk(k, dim=-1, sorted=sorted)
+        if scores.shape[0] == 0 or k == 0:
+            return (
+                scores.new_empty(scores.shape[0], k),
+                scores.new_empty((scores.shape[0], k), dtype=torch.int64),
+            )
         import flashinfer
 
         # FlashInfer's graph-safe CUB path cannot sort, and it is the only graph-safe
@@ -82,14 +90,16 @@ class TopKSelector:
         lens: torch.Tensor,
         *,
         out: torch.Tensor,
-        offsets: torch.Tensor,
+        offsets: Optional[torch.Tensor] = None,
     ) -> None:
         """Each row's top-k among its first ``lens`` columns, plus ``offsets``."""
         if self.backend.is_sgl_kernel():
             _sgl_kernel_ragged(scores, lens, out=out, offsets=offsets)
             return
         self._positions(scores, lens, out)
-        out.copy_(torch.where(out >= 0, out + offsets[:, None], -1))
+        if offsets is not None:
+            invalid = out < 0
+            out.add_(offsets.to(torch.int32)[:, None]).masked_fill_(invalid, -1)
 
     def raw(
         self,
@@ -118,11 +128,11 @@ class TopKSelector:
         each row's first ``seq_lens`` positions, the newest block always kept."""
         if self.backend.is_sgl_kernel():
             return amax_topk_blocks(logits, seq_lens, nblocks, topk_blocks)
-        keys = amax_block_keys(logits, seq_lens)
+        keys = amax_block_keys(logits, seq_lens, out_dtype=logits.dtype)
         blocks = torch.empty(
             (logits.shape[0], topk_blocks), dtype=torch.int32, device=logits.device
         )
-        self.raw(keys, nblocks, out=blocks, plan=None)
+        self._positions(keys, nblocks, blocks)
         return blocks
 
     def paged_from_metadata(
@@ -181,16 +191,24 @@ class TopKSelector:
             out_raw_indices=columns,
         )
         for blocks, out in rest:
-            out.copy_(_through_table(columns, blocks, CANDIDATE_BLOCK_SIZE))
+            _through_table(columns, blocks, CANDIDATE_BLOCK_SIZE, out=out)
 
     def order_candidates(self, blocks: torch.Tensor) -> torch.Tensor:
         """Published candidate block ids in the order a consumer lays out its columns:
         ascending for FlashInfer, whose index tie-break then follows positions."""
-        if self.backend.is_sgl_kernel():
+        if self.backend.is_sgl_kernel() or blocks.shape[-1] <= 1:
             return blocks
         padding = torch.iinfo(blocks.dtype).max
         ordered = torch.where(blocks < 0, padding, blocks).sort(dim=-1).values
-        return ordered.masked_fill(ordered == padding, -1)
+        return ordered.masked_fill_(ordered == padding, -1)
+
+    def _get_zero_page(self, device: torch.device) -> torch.Tensor:
+        if self._zero_page is not None and self._zero_page.device == device:
+            return self._zero_page
+        zero_page = torch.zeros((1, 1), dtype=torch.int32, device=device)
+        if not torch.cuda.is_current_stream_capturing():
+            self._zero_page = zero_page
+        return zero_page
 
     def _positions(
         self, scores: torch.Tensor, lens: torch.Tensor, out: torch.Tensor
@@ -199,7 +217,7 @@ class TopKSelector:
         # FlashInfer's ragged transform it reads DeepGEMM's padded score rows in place.
         rows, width = scores.shape
         page_size = 1 << max(width - 1, 0).bit_length()
-        zero_page = torch.zeros((1, 1), dtype=torch.int32, device=scores.device)
+        zero_page = self._get_zero_page(scores.device)
         self._paged(scores, lens, zero_page.expand(rows, 1), out, page_size)
 
     def _paged(
@@ -212,6 +230,13 @@ class TopKSelector:
         *,
         out_raw_indices: Optional[torch.Tensor] = None,
     ) -> None:
+        if scores.shape[0] == 0 or out.shape[1] == 0:
+            return
+        if scores.shape[1] == 0:
+            out.fill_(-1)
+            if out_raw_indices is not None:
+                out_raw_indices.fill_(-1)
+            return
         topk_transform_flashinfer_fused(
             scores,
             lens.reshape(-1).to(torch.int32),
@@ -227,7 +252,7 @@ def _sgl_kernel_ragged(
     lens: torch.Tensor,
     *,
     out: torch.Tensor,
-    offsets: torch.Tensor,
+    offsets: Optional[torch.Tensor] = None,
 ) -> None:
     """DeepSelect for bf16 scores, top-k v2 for fp32."""
     if scores.dtype == torch.bfloat16:
@@ -242,14 +267,19 @@ def _sgl_kernel_ragged(
             idx_oob_fill_value=-1,
         )
         return
+    if offsets is None:
+        offsets = torch.zeros_like(lens)
     topk_transform_ragged_v2(scores, lens, out_offsets=offsets, out_indices=out)
 
 
 def _through_table(
-    columns: torch.Tensor, table: torch.Tensor, page_size: int
-) -> torch.Tensor:
-    """Column ``j`` as ``table[b, j // page_size] * page_size + j % page_size``; ``-1``
-    stays ``-1``."""
-    pages = table.gather(1, (columns.clamp_min(0) // page_size).long())
-    slots = pages * page_size + columns % page_size
-    return torch.where(columns >= 0, slots, -1).to(torch.int32)
+    columns: torch.Tensor,
+    table: torch.Tensor,
+    page_size: int,
+    *,
+    out: torch.Tensor,
+) -> None:
+    """Write column ``j`` as ``table[b, j // page_size] * page_size + j % page_size``
+    into ``out``; ``-1`` stays ``-1``."""
+    torch.gather(table, 1, (columns.clamp_min(0) // page_size).long(), out=out)
+    out.mul_(page_size).add_(columns % page_size).masked_fill_(columns < 0, -1)

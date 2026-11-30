@@ -395,7 +395,6 @@ def _publish_prefill_blocks(
     blocks = torch.full(
         (data.num_rows, width), -1, dtype=torch.int32, device=selected.device
     )
-    zero_offsets = torch.zeros_like(data.compress_lens) if fast_block_topk else None
     for tile, logits in score_tiles(data, kv):
         if fast_block_topk and block_size == CANDIDATE_BLOCK_SIZE and width:
             lens = data.compress_lens[tile]
@@ -405,7 +404,6 @@ def _publish_prefill_blocks(
                 lens,
                 nblocks,
                 blocks[tile],
-                offsets=zero_offsets[tile],
                 selector=selector,
             )
         else:
@@ -455,7 +453,7 @@ def _select_candidate_positions(
     *,
     selector: TopKSelector,
 ) -> None:
-    selector.ragged(logits, lens, out=out, offsets=torch.zeros_like(lens))
+    selector.ragged(logits, lens, out=out)
     columns = positions.gather(1, out.clamp_min(0).long()) + starts[:, None]
     out.copy_(columns.masked_fill(out < 0, -1))
 

@@ -431,9 +431,11 @@ def topk_transform_flashinfer_fused(
         _flashinfer_tie_break_value,
     )
 
+    if page_tables.stride(-1) != 1:
+        page_tables = page_tables.contiguous()
     flashinfer.top_k_page_table_transform(
         scores,
-        page_tables.contiguous(),
+        page_tables,
         seq_lens.contiguous(),
         out_page_indices.shape[1],
         deterministic=envs.SGLANG_DSA_TOPK_FLASHINFER_DETERMINISTIC.get(),

@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Generator, Iterator, List, Optional, Tuple
 import msgspec
 import torch
 
-from sglang.kernels.ops.attention.dsv4.candidate_blocks import amax8_varlen
+from sglang.kernels.ops.attention.dsv4.candidate_blocks import amax_block_keys
 from sglang.kernels.ops.attention.dsv4.candidate_scores import (
     can_use_candidate_scores,
     candidate_scores,
@@ -321,16 +321,12 @@ def select_prefill_block_ids(
     nblocks: torch.Tensor,
     out: torch.Tensor,
     *,
-    offsets: torch.Tensor,
     selector: TopKSelector,
 ) -> None:
     """Select size-8 blocks by their maximum score, keeping the newest block."""
-    width = (logits.shape[1] + CANDIDATE_BLOCK_SIZE - 1) // CANDIDATE_BLOCK_SIZE
-    keys = logits.new_empty(
-        (logits.shape[0], (width + 3) // 4 * 4), dtype=torch.float32
-    )
-    amax8_varlen(logits, lens, out=keys)
-    selector.ragged(keys, nblocks, out=out, offsets=offsets)
+    out_dtype = torch.float32 if selector.backend.is_sgl_kernel() else logits.dtype
+    keys = amax_block_keys(logits, lens, out_dtype=out_dtype)
+    selector.ragged(keys, nblocks, out=out)
 
 
 def dense_prefill_topk(
@@ -343,10 +339,8 @@ def dense_prefill_topk(
     """Request-local compressed positions of the data's query rows into
     ``out``, one ``out`` row per scored row, ``-1`` padded, unordered."""
     lens = data.compress_lens
-    # Score columns are request-relative, so a zero offset emits request-local positions.
-    zero_offsets = torch.zeros_like(lens)
     for tile, logits in score_tiles(data, kv):
-        selector.ragged(logits, lens[tile], out=out[tile], offsets=zero_offsets[tile])
+        selector.ragged(logits, lens[tile], out=out[tile])
         # Free this tile's logits before the generator scores the next one.
         del logits
 

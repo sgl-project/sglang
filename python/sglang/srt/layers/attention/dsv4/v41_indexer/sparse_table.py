@@ -4,6 +4,7 @@ a consumer scores only those blocks out of the index-K pool."""
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from typing import TYPE_CHECKING, List, Optional, Tuple
 
 import msgspec
@@ -61,8 +62,9 @@ class _SparseTable(CandidateMetadata, msgspec.Struct):
     # [rows] int32: length of each row of the sparse logits: the published blocks
     # laid out block by block, the newest possibly partial (`candidate_row_lens`)
     valid_lens: torch.Tensor
-    # recorded on the side stream once the fields above are complete
-    ready: torch.cuda.Event
+    # recorded on the side stream once the fields above are complete; None when
+    # built on the current stream
+    ready: Optional[torch.cuda.Event]
 
 
 class _SparsePrefillTable(_SparseTable):
@@ -122,7 +124,7 @@ class SparseTableBackend:
         self.page_size = page_size
         self.topk_blocks = candidate_topk_blocks
         self.selector = selector
-        self.alt_stream = torch.cuda.Stream()
+        self.alt_stream = torch.cuda.Stream() if selector.can_overlap_streams else None
         self._cached_row_ids: Optional[torch.Tensor] = None
         # captured graphs keep reading the buffers they saw
         self._retired_cached_row_ids: list = []
@@ -296,17 +298,17 @@ class SparseTableBackend:
             metadata.max_compressed_seq_len,
             indices=indices,
         )
-        main_stream = torch.cuda.current_stream()
-        block_stream = (
-            self.alt_stream if self.selector.can_overlap_streams else main_stream
-        )
-        block_stream.wait_stream(main_stream)
-        # The block-selection chain reads logits after the main stream moves on.
-        logits.record_stream(block_stream)
+        overlap = self.selector.can_overlap_streams
+        if overlap:
+            main_stream = torch.cuda.current_stream()
+            assert self.alt_stream is not None
+            self.alt_stream.wait_stream(main_stream)
+            # The block-selection chain reads logits after the main stream moves on.
+            logits.record_stream(self.alt_stream)
         # TODO(candidate): one kernel for both selections below (dense logits read once)
         self.selector.paged_from_metadata(logits, metadata, inputs.out_page_indices)
         # per row: block count for the block top-k, sparse-row length for the consumers
-        with torch.cuda.stream(block_stream):
+        with torch.cuda.stream(self.alt_stream) if overlap else nullcontext():
             nblocks, row_valid_lens = candidate_row_lens(seq_lens, self.topk_blocks)
             blocks = self.selector.amax_blocks(
                 logits, seq_lens, nblocks, self.topk_blocks
@@ -326,11 +328,14 @@ class SparseTableBackend:
                 data.q_fp4.dtype,
                 self._get_request_ids(inputs, data.q_fp4.shape[0], blocks.device),
             )
-            # consume_decode reads these on the main stream
-            for t in (blocks, schedule, phys_blocks, row_valid_lens):
-                t.record_stream(main_stream)
-            ready = torch.cuda.Event()
-            ready.record(block_stream)
+            if overlap:
+                # consume_decode reads these on the main stream
+                for t in (blocks, schedule, phys_blocks, row_valid_lens):
+                    t.record_stream(main_stream)
+                ready = torch.cuda.Event()
+                ready.record(self.alt_stream)
+            else:
+                ready = None
             return _SparseTable(
                 blocks=blocks,
                 schedule=schedule,
@@ -414,7 +419,8 @@ class SparseTableBackend:
     ) -> None:
         assert published is not None
         data = get_deep_gemm_decode_data(inputs, self.token_to_kv_pool)
-        torch.cuda.current_stream().wait_event(published.ready)
+        if published.ready is not None:
+            torch.cuda.current_stream().wait_event(published.ready)
         logits = sparse_logits(
             data.q_fp4,
             data.q_sf,
@@ -511,18 +517,14 @@ def select_prefill_rows(
     blocks from one pass over this query-row view's dense scores; one row of
     each output per scored row, with ``nblocks`` matching the view."""
     lens_all = data.compress_lens
-    zero_offsets = torch.zeros_like(lens_all)
     for tile, logits in score_tiles(data, kv):
         lens = lens_all[tile]
-        selector.ragged(
-            logits, lens, out=out_positions[tile], offsets=zero_offsets[tile]
-        )
+        selector.ragged(logits, lens, out=out_positions[tile])
         select_prefill_block_ids(
             logits,
             lens,
             nblocks[tile],
             out_blocks[tile],
-            offsets=zero_offsets[tile],
             selector=selector,
         )
 

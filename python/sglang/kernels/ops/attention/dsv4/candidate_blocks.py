@@ -123,8 +123,10 @@ def amax_block_keys(
     logits: torch.Tensor,
     seq_lens: torch.Tensor,
     max_seq_len: Optional[int] = None,
+    *,
+    out_dtype: torch.dtype = torch.float32,
 ) -> torch.Tensor:
-    """fp32 block keys of :func:`amax8_varlen` for the first ``ceil(seq_lens[b] / 8)``
+    """Block keys of :func:`amax8_varlen` for the first ``ceil(seq_lens[b] / 8)``
     columns of each row; a top-k must read no further, as nothing past them is
     initialised. The row stride is a multiple of 4, as top-k v2 needs."""
     if max_seq_len is None:
@@ -132,7 +134,7 @@ def amax_block_keys(
     keys = logits.new_empty(
         logits.shape[0],
         -(-max_seq_len // (4 * CANDIDATE_BLOCK_SIZE)) * 4,
-        dtype=torch.float32,
+        dtype=out_dtype,
     )
     amax8_varlen(logits, seq_lens, out=keys)
     return keys
