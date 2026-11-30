@@ -53,6 +53,9 @@ class TestHandlePdRoleSwitch(unittest.TestCase):
         rc.get_context().set_server_args(sa)
         s.server_args = sa
         s.is_fully_idle = MagicMock(return_value=idle)
+        s.disagg_decode_transfer_queue = SimpleNamespace(
+            has_pending_deferred_releases=lambda: False
+        )
         s.request_lists = MagicMock(return_value={})
         teardown_patcher = patch.object(role_switch, "teardown_disaggregation")
         s.teardown_disaggregation = teardown_patcher.start()
@@ -67,6 +70,28 @@ class TestHandlePdRoleSwitch(unittest.TestCase):
         s.metrics_reporter = SimpleNamespace(prefill_busy_clock=PrefillBusyClock())
         s.total_prefill_busy_us = 0
         return s
+
+    def test_pending_decode_release_blocks_prepare_and_switch(self):
+        s = self._scheduler(DisaggregationMode.DECODE)
+        pending = [object()]
+        s.disagg_decode_transfer_queue.has_pending_deferred_releases = lambda: bool(
+            pending
+        )
+        for prepare_only in (True, False):
+            out = Scheduler.handle_pd_role_switch(
+                s, PdRoleSwitchReqInput(new_role="prefill", prepare_only=prepare_only)
+            )
+            self.assertFalse(out.success)
+            self.assertTrue(out.safe_to_restore)
+            self.assertIn("decode KV releases", out.message)
+            s.teardown_disaggregation.assert_not_called()
+
+        pending.clear()
+        out = Scheduler.handle_pd_role_switch(
+            s, PdRoleSwitchReqInput(new_role="prefill")
+        )
+        self.assertTrue(out.success)
+        s.teardown_disaggregation.assert_called_once()
 
     def test_rejected_when_not_idle(self):
         s = self._scheduler(DisaggregationMode.PREFILL, idle=False)
