@@ -465,6 +465,14 @@ class C128SidecarComponent(TreeComponent):
             for page_ids in action.indices:
                 self.allocator.release_c128_pages(page_ids)
             return
+        if isinstance(action, FreeComponentHostSlot):
+            self.cache.cache_controller.append_host_mem_release(
+                extra_pools=[
+                    PoolTransfer(name=self.pool_name, host_indices=indices)
+                    for indices in action.host_indices
+                ]
+            )
+            return
         raise AssertionError(
             f"C128SidecarComponent: unhandled action {type(action).__name__}"
         )
