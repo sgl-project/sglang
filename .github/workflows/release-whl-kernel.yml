@@ -382,9 +382,13 @@ jobs:
             echo "::error::Python ${PYTHON_VERSION} is not installed"
             exit 1
           }
-          python_bin="$(readlink -f "$interpreter")"
-          echo "PYTHON=${python_bin}" >> "$GITHUB_ENV"
-          "$python_bin" --version
+          if [[ "$interpreter" != /* ]]; then
+            echo "::error::Python ${PYTHON_VERSION} did not resolve to an absolute path: ${interpreter}"
+            exit 1
+          fi
+          # Keep the final symlink so a venv interpreter retains pyvenv.cfg.
+          echo "PYTHON=${interpreter}" >> "$GITHUB_ENV"
+          "$interpreter" --version
 
       - name: Verify MUSA build toolchain
         run: |
@@ -423,6 +427,35 @@ jobs:
       - name: Rename MUSA wheels
         run: |
           bash scripts/ci/musa/rename_wheels_musa.sh ${{ matrix.musa-version }} python/sglang/kernels/aot/dist
+
+      - name: Verify MUSA wheel Python ABI tags
+        run: |
+          "$PYTHON" - <<'PY'
+          from email.parser import Parser
+          from pathlib import Path
+          from zipfile import ZipFile
+
+          wheels = sorted(Path("python/sglang/kernels/aot/dist").glob("*.whl"))
+          if len(wheels) != 1:
+              raise SystemExit(f"expected one MUSA kernel wheel, found {len(wheels)}")
+
+          wheel = wheels[0]
+          _, python_tag, abi_tag, _ = wheel.stem.rsplit("-", 3)
+          if (python_tag, abi_tag) != ("cp312", "cp312"):
+              raise SystemExit(f"unexpected wheel filename tags: {wheel.name}")
+
+          with ZipFile(wheel) as archive:
+              wheel_metadata = next(
+                  name for name in archive.namelist() if name.endswith(".dist-info/WHEEL")
+              )
+              metadata = Parser().parsestr(archive.read(wheel_metadata).decode())
+          wheel_tags = metadata.get_all("Tag", [])
+          if not wheel_tags or not all(
+              tag.startswith("cp312-cp312-") for tag in wheel_tags
+          ):
+              raise SystemExit(f"unexpected WHEEL metadata tags: {wheel_tags}")
+          print(f"Verified {wheel.name}: {wheel_tags}")
+          PY
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
