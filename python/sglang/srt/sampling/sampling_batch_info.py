@@ -14,8 +14,9 @@ from sglang.srt.sampling.custom_logit_processor import (
     UOCR_PAGE_GUARD_PROCESSOR,
     CustomLogitProcessor,
 )
-from sglang.srt.sampling.logit_bias import build_logit_bias
+from sglang.srt.sampling.logit_bias import LogitBiasRows
 from sglang.srt.sampling.penalties import StepPenalties
+from sglang.srt.sampling.sampling_params import TOP_K_ALL
 from sglang.srt.sampling.watermarking.interface import WatermarkRows
 from sglang.srt.utils.device import async_h2d
 
@@ -38,9 +39,9 @@ class ProcessorEntry:
 
 class SamplingFacts(msgspec.Struct, frozen=True):
     """Facts over one launch's sampling, derived once. The param facts come from
-    the host side of `SamplingParamsPool` in `gather`, the stage facts from the
-    step state (`set_step_state`). The defaults describe a sampled batch with no
-    truncation and no stage."""
+    `from_top_ks` (over the host side of `SamplingParamsPool` in `gather`), the
+    stage facts from the step state (`set_step_state`). The defaults describe a
+    sampled batch with no truncation and no stage."""
 
     # Every row is greedy (top_k 1); `SamplingRows.empty` sets it for no rows.
     all_greedy: bool = False
@@ -62,6 +63,21 @@ class SamplingFacts(msgspec.Struct, frozen=True):
     custom_logit_processor: bool = False
     # Some row samples with its own seed (deterministic mode seeds every row).
     seeded: bool = False
+
+    @classmethod
+    def from_top_ks(
+        cls, lo: int, hi: int, *, need_top_p: bool, need_min_p: bool
+    ) -> SamplingFacts:
+        """The param facts of rows whose top_ks span [lo, hi]."""
+        return cls(
+            all_greedy=hi <= 1,
+            any_greedy=lo <= 1,
+            need_top_p=need_top_p,
+            need_top_k=(lo, hi) != (TOP_K_ALL, TOP_K_ALL),
+            need_min_p=need_min_p,
+            npu_top_k_top_p_eligible=lo >= 1 and hi <= 1024,
+            max_top_k=hi if lo >= 1 and hi < TOP_K_ALL else None,
+        )
 
     @property
     def truncates(self) -> bool:
@@ -98,9 +114,10 @@ class SamplingBatchInfo:
     step_penalties: Optional[StepPenalties] = None
     # Per-row watermark policy, None unless some row is a watermark candidate.
     watermark: Optional[WatermarkRows] = None
+    # The rows' logit_bias entries, None unless some row has a logit_bias.
+    logit_bias: Optional[LogitBiasRows] = None
 
     # The stages' inputs, built from the step's requests.
-    logit_bias: Optional[torch.Tensor] = None
     # The step's grammar objects, None when no request has one (see grammar_mask.py).
     grammars: Optional[List[Optional[BaseGrammarObject]]] = None
     custom_params: Optional[List[Optional[Dict[str, Any]]]] = None
@@ -120,15 +137,27 @@ class SamplingBatchInfo:
     rids_int: Optional[torch.Tensor] = None
     bootstrap_room_ids_int: Optional[torch.Tensor] = None
 
+    @classmethod
+    def greedy(cls, bs: int, *, vocab_size: int, device) -> SamplingBatchInfo:
+        """`bs` argmax rows at temperature 1 with no stage, built rather than gathered
+        from `SamplingParamsPool`: for a step that decides greedily whatever its
+        requests ask."""
+        return cls(
+            vocab_size=vocab_size,
+            device=device,
+            temperatures=torch.ones((bs, 1), dtype=torch.float32, device=device),
+            top_ps=torch.ones(bs, dtype=torch.float32, device=device),
+            top_ks=torch.ones(bs, dtype=torch.int32, device=device),
+            min_ps=torch.zeros(bs, dtype=torch.float32, device=device),
+            facts=SamplingFacts.from_top_ks(1, 1, need_top_p=False, need_min_p=False),
+        )
+
     def set_step_state(self, reqs: List[Req], rows: SamplingRows) -> None:
         """Set one launch's state: the gathered `rows`, the stages' inputs built from
         `reqs`, then the facts over both."""
         for name, value in zip(rows._fields, rows):
             setattr(self, name, value)
 
-        self.logit_bias = build_logit_bias(
-            reqs, vocab_size=self.vocab_size, device=self.device
-        )
         grammars = [r.grammar for r in reqs]
         self.grammars = grammars if any(grammars) else None
 
