@@ -5,6 +5,7 @@ import logging
 import operator
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
+import msgspec
 import torch
 
 from sglang.srt.constrained.base_grammar_backend import BaseGrammarObject
@@ -35,40 +36,75 @@ class ProcessorEntry:
     indices: torch.Tensor
 
 
+class SamplingFacts(msgspec.Struct, frozen=True):
+    """Facts over one launch's sampling, derived once. The param facts come from
+    the host side of `SamplingParamsPool` in `gather`, the stage facts from the
+    step state (`set_step_state`). The defaults describe a sampled batch with no
+    truncation and no stage."""
+
+    # Every row is greedy (top_k 1); `SamplingRows.empty` sets it for no rows.
+    all_greedy: bool = False
+    any_greedy: bool = False
+    # Some row truncates with top-k, top-p, or min-p.
+    need_top_k: bool = False
+    need_top_p: bool = False
+    need_min_p: bool = False
+    # Whether torch_npu.npu_top_k_top_p takes every row.
+    npu_top_k_top_p_eligible: bool = False
+    # The largest top_k, or None when some row samples from the whole vocabulary.
+    max_top_k: Optional[int] = None
+
+    # Which stages run this step, each set when some row has one.
+    grammar: bool = False
+    watermark: bool = False
+    penalties: bool = False
+    logit_bias: bool = False
+    custom_logit_processor: bool = False
+    # Some row samples with its own seed (deterministic mode seeds every row).
+    seeded: bool = False
+
+    @property
+    def truncates(self) -> bool:
+        return self.need_top_k or self.need_top_p or self.need_min_p
+
+    @property
+    def edits_logits(self) -> bool:
+        """Whether some stage edits the logits the sampler or accept reads."""
+        return (
+            self.grammar
+            or self.watermark
+            or self.penalties
+            or self.logit_bias
+            or self.custom_logit_processor
+        )
+
+
 @dataclasses.dataclass
 class SamplingBatchInfo:
-    vocab_size: int
+    """One launch's sampling inputs, grouped by writer: apart from the constants
+    and the forward-time ids, `set_step_state` writes every field at each launch."""
 
-    # The sampler params, set by the scheduler at each launch (set_rows).
+    # Constants, set at construction.
+    vocab_size: int
+    device: str = "cuda"
+
+    # The rows gathered by slot from `SamplingParamsPool`, in batch order.
     temperatures: Optional[torch.Tensor] = None
     top_ps: Optional[torch.Tensor] = None
     top_ks: Optional[torch.Tensor] = None
     min_ps: Optional[torch.Tensor] = None
-    is_all_greedy: bool = False
-    is_any_greedy: bool = False
-    need_top_p_sampling: bool = False
-    need_top_k_sampling: bool = False
-    need_min_p_sampling: bool = False
-    npu_top_k_top_p_eligible: bool = False
-    max_top_k: Optional[int] = None
-
-    # Hashed request ids for the KV canary's token oracle; set in ForwardBatch.
-    rids_int: Optional[torch.Tensor] = None
-    bootstrap_room_ids_int: Optional[torch.Tensor] = None
-
-    # Set by the scheduler at each launch (set_rows).
-    step_penalties: Optional[StepPenalties] = None
-
-    # Set by the scheduler at each launch (set_step_state).
-    has_custom_logit_processor: bool = False
-    custom_params: Optional[List[Optional[Dict[str, Any]]]] = None
-    custom_logit_processor: Optional[Dict[int, ProcessorEntry]] = None
-
-    # Set by the scheduler at each launch (set_rows).
     # Per-row seeds, or None to sample unseeded; deterministic mode seeds every row.
     sampling_seed: Optional[torch.Tensor] = None
+    step_penalties: Optional[StepPenalties] = None
+    # Per-row watermark policy, None unless some row is a watermark candidate.
+    watermark: Optional[WatermarkRows] = None
 
-    # Set by the scheduler at each launch (set_step_state).
+    # The stages' inputs, built from the step's requests.
+    logit_bias: Optional[torch.Tensor] = None
+    # The step's grammar objects, None when no request has one (see grammar_mask.py).
+    grammars: Optional[List[Optional[BaseGrammarObject]]] = None
+    custom_params: Optional[List[Optional[Dict[str, Any]]]] = None
+    custom_logit_processor: Optional[Dict[int, ProcessorEntry]] = None
     # Rows of the requests that return sampling masks, and each support-mode row's
     # index among them; None when no row has one. They limit capture to those rows.
     sampling_mask_batch_indices: Optional[torch.Tensor] = None
@@ -76,26 +112,20 @@ class SamplingBatchInfo:
     # Per-row top_k of mask requests (1 elsewhere); bounds the capture width.
     sampling_mask_top_ks: Optional[List[int]] = None
 
-    # Per-row watermark policy, None unless some row is a watermark candidate;
-    # set by the scheduler at each launch (set_rows).
-    watermark: Optional[WatermarkRows] = None
+    # The facts over the rows and the stages' inputs, built last.
+    facts: SamplingFacts = SamplingFacts()
 
-    # Device
-    device: str = "cuda"
+    # Hashed request ids for the KV canary's token oracle; ForwardBatch.init_new
+    # sets them, and its padding extends them.
+    rids_int: Optional[torch.Tensor] = None
+    bootstrap_room_ids_int: Optional[torch.Tensor] = None
 
-    # Set by the scheduler at each launch (set_step_state).
-    logit_bias: Optional[torch.Tensor] = None
-    # The step's grammar objects, None when no request has one (see grammar_mask.py).
-    grammars: Optional[List[Optional[BaseGrammarObject]]] = None
-
-    def set_rows(self, rows: SamplingRows) -> None:
-        """Set the step's state from its rows of `SamplingParamsPool`."""
+    def set_step_state(self, reqs: List[Req], rows: SamplingRows) -> None:
+        """Set one launch's state: the gathered `rows`, the stages' inputs built from
+        `reqs`, then the facts over both."""
         for name, value in zip(rows._fields, rows):
             setattr(self, name, value)
 
-    def set_step_state(self, reqs: List[Req]) -> None:
-        """Build the stages' step state from the step's requests: logit_bias, the
-        grammars, the custom logit processors, and the sampling-mask rows."""
         self.logit_bias = build_logit_bias(
             reqs, vocab_size=self.vocab_size, device=self.device
         )
@@ -104,7 +134,7 @@ class SamplingBatchInfo:
 
         # Group the step's requests by custom logit processor.
         enable_custom_processor = get_exec().features.enable_custom_logit_processor
-        self.has_custom_logit_processor = any(
+        has_custom_logit_processor = any(
             r.custom_logit_processor
             and (
                 enable_custom_processor
@@ -112,7 +142,7 @@ class SamplingBatchInfo:
             )
             for r in reqs
         )
-        if self.has_custom_logit_processor:
+        if has_custom_logit_processor:
             rows_by_processor: Dict[str, List[int]] = {}
             for i, r in enumerate(reqs):
                 if r.custom_logit_processor is not None:
@@ -154,6 +184,16 @@ class SamplingBatchInfo:
             else None
         )
 
+        self.facts = msgspec.structs.replace(
+            self.facts,
+            grammar=self.grammars is not None,
+            watermark=self.watermark is not None,
+            penalties=self.step_penalties is not None,
+            logit_bias=self.logit_bias is not None,
+            custom_logit_processor=has_custom_logit_processor,
+            seeded=self.sampling_seed is not None,
+        )
+
     def copy_for_forward(self):
         if type(self) is SamplingBatchInfo:
             # The same fields as dataclasses.replace (no __post_init__, no init=False
@@ -163,13 +203,6 @@ class SamplingBatchInfo:
         else:
             new = dataclasses.replace(self)
         return new
-
-
-def need_truncated_sampling(info: SamplingBatchInfo) -> bool:
-    """Whether some row truncates its distribution with top-k, top-p, or min-p."""
-    return (
-        info.need_top_k_sampling or info.need_top_p_sampling or info.need_min_p_sampling
-    )
 
 
 _FIELD_NAMES = tuple(f.name for f in dataclasses.fields(SamplingBatchInfo))
