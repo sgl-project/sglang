@@ -12,13 +12,15 @@ from sglang.kernels.ops.speculative.reject_sampling import (
     chain_speculative_sampling_triton,
     speculative_sampling_classic_kernel,
 )
+from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 from sglang.srt.speculative.dspark_components.dspark_draft import DraftBlockResult
 from sglang.srt.speculative.dspark_components.dspark_verify import (
     accept_draft_tokens,
 )
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 
 register_cuda_ci(est_time=120, stage="base-b-kernel-unit", runner_config="1-gpu-small")
+register_amd_ci(est_time=65, stage="base-a-jit-kernel-unit", runner_config="amd")
 
 DEVICE = "cpu" if os.environ.get("TRITON_INTERPRET") == "1" else "cuda"
 
@@ -469,10 +471,7 @@ def test_dflash_family_accept_uses_block_verification(any_greedy):
                 greedy_draft=False,
             ),
             sampling_info=SimpleNamespace(
-                is_all_greedy=False,
-                is_any_greedy=any_greedy,
-                need_top_k_sampling=False,
-                need_top_p_sampling=False,
+                facts=SamplingFacts(any_greedy=any_greedy),
                 temperatures=torch.ones(batch, 1, device=DEVICE),
             ),
             draft_input=SimpleNamespace(max_top_k=1, uniform_top_k_value=None),
@@ -525,10 +524,7 @@ def test_ragged_cutoff_preserves_distribution(block):
             greedy_draft=False,
         ),
         sampling_info=SimpleNamespace(
-            is_all_greedy=False,
-            is_any_greedy=False,
-            need_top_k_sampling=False,
-            need_top_p_sampling=False,
+            facts=SamplingFacts(),
             temperatures=torch.ones(batch, 1, device=DEVICE),
         ),
         draft_input=SimpleNamespace(max_top_k=1, uniform_top_k_value=None),
