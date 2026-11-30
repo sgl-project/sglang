@@ -1,6 +1,7 @@
 #include <sgl_kernel/tensor.h>
 #include <sgl_kernel/utils.h>
 
+#include <sgl_kernel/activation.cuh>
 #include <sgl_kernel/math.cuh>
 #include <sgl_kernel/type.cuh>
 #include <sgl_kernel/utils.cuh>
@@ -29,16 +30,6 @@ SGL_DEVICE float silu(const float val) {
   return half * (1.0f + __tanhf(half));
 #else
   return val * __frcp_rn(1.0f + __expf(-val));
-#endif
-}
-
-SGL_DEVICE float2 mul2(const float2 a, const float2 b) {
-  // Packed fp32x2 multiply: one FMUL2 on SM100+ (nvcc does not auto-vectorize
-  // the scalar form). Same round-to-nearest results as two scalar FMULs.
-#if SGL_ARCH_BLACKWELL_OR_GREATER
-  return __fmul2_rn(a, b);
-#else
-  return float2{a.x * b.x, a.y * b.y};
 #endif
 }
 
@@ -298,7 +289,7 @@ struct QuantTrait {
     constexpr float kMaxValue = WTrait::kMaxValue;
     constexpr float kMaxValueInv = 1.f / kMaxValue;
 
-    const T* token_in = params.input.get<const T>(expert_idx, token_idx);
+    const T* token_in = assume_global(params.input.get<const T>(expert_idx, token_idx));
     const uint32_t group_offset = group_idx * kGroupSize;
 
     // PDL wait/trigger is owned by the launching kernel (once around all work),
@@ -314,8 +305,7 @@ struct QuantTrait {
         if constexpr (kDenseSiluAndMul) {
           // Match dense activation.cuh: round the product, not SiLU, to T.
           const auto up_f32 = cast<float2>(up[i]);
-          in[i] = cast<T2>(
-              float2{(gate.x / (1.0f + expf(-gate.x))) * up_f32.x, (gate.y / (1.0f + expf(-gate.y))) * up_f32.y});
+          in[i] = cast<T2>(float2{activation::silu(gate.x) * up_f32.x, activation::silu(gate.y) * up_f32.y});
         } else {
           const auto act = cast<T2>(float2{detail::silu(gate.x), detail::silu(gate.y)});
           in[i] = __hmul2(act, up[i]);
@@ -345,15 +335,20 @@ struct QuantTrait {
         scale_inv = __uint_as_float(static_cast<uint32_t>(exp) << 23);
       }
       const float quant_scale = inv_scale_ue8m0(exp);
-      const auto scale2 = cast<T2>(float2{quant_scale, quant_scale});
+      if constexpr (std::is_same_v<T, bf16_t>) {
+        // The power-of-two multiplier and every product are exact in BF16.
+        const auto scale2 = cast<T2>(float2{quant_scale, quant_scale});
 #pragma unroll
-      for (uint32_t i = 0; i < kVecSize / 2; ++i) {
-        if constexpr (std::is_same_v<T, bf16_t>) {
+        for (uint32_t i = 0; i < kVecSize / 2; ++i) {
           out[i] = static_cast<Q2>(__hmul2(in[i], scale2));
-        } else {
-          // FP16 scaling can overflow even for finite inputs (zero * inf).
-          const auto max_clip = cast<T>(kMaxValue);
-          out[i] = static_cast<Q2>(__hmin2(__hmul2(in[i], scale2), T2{max_clip, max_clip}));
+        }
+      } else {
+        // The multiplier of a small-amax group (up to 2^42) overflows FP16, so
+        // scale in FP32; the result equals the FP16 product wherever that is finite.
+        const auto quant_scale2 = float2{quant_scale, quant_scale};
+#pragma unroll
+        for (uint32_t i = 0; i < kVecSize / 2; ++i) {
+          out[i] = WTrait::quant(math::mul_f32x2(cast<float2>(in[i]), quant_scale2));
         }
       }
     } else {
@@ -365,7 +360,7 @@ struct QuantTrait {
       const float2 quant_scale2 = {quant_scale, quant_scale};
 #pragma unroll
       for (uint32_t i = 0; i < kVecSize / 2; ++i) {
-        const auto scaled = detail::mul2(cast<float2>(in[i]), quant_scale2);
+        const auto scaled = math::mul_f32x2(cast<float2>(in[i]), quant_scale2);
         if constexpr (std::is_same_v<T, bf16_t> && std::is_same_v<Q, fp8_e4m3_t>) {
           out[i] = Q2{scaled};
         } else {
@@ -397,7 +392,7 @@ struct QuantTrait {
     constexpr float kMaxValue = WTrait::kMaxValue;
     constexpr float kMaxValueInv = 1.f / kMaxValue;
 
-    const fp32_t* token_in = params.input.get<const fp32_t>(expert_idx, token_idx);
+    const fp32_t* token_in = assume_global(params.input.get<const fp32_t>(expert_idx, token_idx));
     const uint32_t group_offset = group_idx * kGroupSize;
 
     in_vec_t in_vecs[kNumSubVecs];
@@ -434,7 +429,7 @@ struct QuantTrait {
     const float2 quant_scale2 = {quant_scale, quant_scale};
 #pragma unroll
     for (uint32_t i = 0; i < kVecSize / 2; ++i) {
-      out[i] = WTrait::quant(detail::mul2(float2{in(2 * i), in(2 * i + 1)}, quant_scale2));
+      out[i] = WTrait::quant(math::mul_f32x2(float2{in(2 * i), in(2 * i + 1)}, quant_scale2));
     }
 
     out.store(params.output.get<Q>(expert_idx, token_idx) + group_offset, lane_id);
@@ -721,10 +716,19 @@ template <
     bool kRowMajor,
     bool kAligned,
     bool kFuseSiluAndMul,
-    bool kUsePDL>
+    bool kUsePDL,
+    bool kDenseSiluAndMul = false>
 struct PerTokenGroupQuantMaskedKernel {
-  using Trait =
-      QuantTrait<InputType, QuantType, kGroupSize, kUe8m0, kPackedScale, kRowMajor, kAligned, kFuseSiluAndMul>;
+  using Trait = QuantTrait<
+      InputType,
+      QuantType,
+      kGroupSize,
+      kUe8m0,
+      kPackedScale,
+      kRowMajor,
+      kAligned,
+      kFuseSiluAndMul,
+      kDenseSiluAndMul>;
 
   // expected_m: optional host-side expected-tokens-per-expert hint (the same
   // hint SGLang passes to deep_gemm's masked grouped GEMM); <= 0 means
