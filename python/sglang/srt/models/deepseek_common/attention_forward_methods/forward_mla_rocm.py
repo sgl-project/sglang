@@ -513,7 +513,7 @@ def _dcp_fused_kv_write_matches_pool() -> bool:
     """Whether the fused kernel's KV write is the pool's own: fp8 DSA rows."""
     pool = get_token_to_kv_pool()
     return (
-        pool.supports_external_mla_kv_write and pool.use_dsa and pool.dtype == fp8_dtype
+        pool.use_dsa and pool.supports_external_mla_kv_write and pool.dtype == fp8_dtype
     )
 
 

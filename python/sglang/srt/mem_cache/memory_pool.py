@@ -2097,6 +2097,8 @@ class KvBufferDesc:
 
 class KVCache(abc.ABC):
     layer_shard_enabled: bool = False
+    # Only the MLA pool's own door can be written by an external kernel.
+    supports_external_mla_kv_write: bool = False
     post_capture_active: bool = False
     rows_are_dcp_collapsed: bool = False
 
