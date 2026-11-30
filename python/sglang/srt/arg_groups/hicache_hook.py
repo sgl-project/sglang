@@ -8,8 +8,13 @@ from typing import Any
 
 from sglang.srt.arg_groups.model_override_base import resolving_view, use_mla_backend
 from sglang.srt.arg_groups.overrides import declare_resolution
+from sglang.srt.runtime_context import get_platform
 
 logger = logging.getLogger(__name__)
+
+UNIFIED_KEY_SCHEME_STORAGE_BACKENDS = ("file", "mooncake")
+# buffer_only staging size when the GPU shares memory with the host.
+_SHARED_MEMORY_STAGING_GB = 4
 
 
 def handle_hicache(server_args: Any):
@@ -59,6 +64,16 @@ def handle_hicache(server_args: Any):
                 "--enable-unified-cache-external-linker does not use "
                 "--hicache-storage-backend."
             )
+        if (
+            config is None
+            and cfg.hicache_storage_backend_extra_config
+            and cfg.unified_cache_external_linker_backend in ("mooncake", "mori")
+        ):
+            raise ValueError(
+                "--hicache-storage-backend-extra-config as the external linker "
+                "config was removed in SGLang 1.0; pass the same options as a "
+                "JSON object to --unified-cache-external-linker-config."
+            )
         return
 
     # Skip all normalization when neither hicache nor decode-offload path is active.
@@ -72,6 +87,7 @@ def handle_hicache(server_args: Any):
     ):
         return
 
+    resolve_hicache_host_memory_mode(server_args)
     validate_hicache_host_memory_mode(server_args)
 
     if cfg.disaggregation_decode_host_receive_threshold < 1:
@@ -116,6 +132,7 @@ def handle_hicache_ratio_default(server_args: Any):
     An explicit --hicache-ratio or --hicache-size is honored as given, so it
     resolves --hicache-host-memory-fraction to None (auto-sizing off).
     """
+    resolve_hicache_host_memory_mode(server_args)
     cfg = resolving_view(server_args)
     fraction = cfg.hicache_host_memory_fraction
     if fraction is not None and not 0 < fraction <= 1:
@@ -129,6 +146,54 @@ def handle_hicache_ratio_default(server_args: Any):
         fields["hicache_host_memory_fraction"] = None
     if fields:
         declare_resolution(server_args, "_handle_hicache_ratio_default", **fields)
+
+
+def _gpu_shares_host_memory(server_args: Any) -> bool:
+    cfg = resolving_view(server_args)
+    return cfg.device in (None, "cuda") and get_platform().is_integrated_gpu
+
+
+def resolve_hicache_host_memory_mode(server_args: Any):
+    """Default --hicache-host-memory-mode when the user left it unset.
+
+    On a GPU that shares memory with the host, an L2 host tier is carved from
+    the same memory as the GPU KV pool, so with an L3 backend the host pool
+    should only stage transfers (buffer_only).
+    """
+    cfg = resolving_view(server_args)
+    if cfg.hicache_host_memory_mode is not None:
+        return
+    mode = "cache"
+    fields = {}
+    if cfg.enable_hierarchical_cache and _gpu_shares_host_memory(server_args):
+        if cfg.hicache_storage_backend is None:
+            logger.warning(
+                "HiCache on a GPU that shares memory with the host: the host "
+                "tier competes with the GPU KV pool instead of adding to it. "
+                "Consider --hicache-storage-backend."
+            )
+        elif cfg.disaggregation_mode != "decode" and cfg.dcp_size <= 1:
+            mode = "buffer_only"
+            if cfg.hicache_ratio is None and cfg.hicache_size <= 0:
+                # A ratio of the GPU pool would still carve tens of GB from
+                # the shared memory; a fixed staging buffer is enough.
+                fields["hicache_size"] = _SHARED_MEMORY_STAGING_GB
+            logger.info(
+                "HiCache on a GPU that shares memory with the host: defaulting "
+                "--hicache-host-memory-mode to buffer_only%s; pass "
+                "--hicache-host-memory-mode cache to keep a host tier.",
+                (
+                    f" with a {_SHARED_MEMORY_STAGING_GB} GB staging buffer"
+                    if "hicache_size" in fields
+                    else ""
+                ),
+            )
+    declare_resolution(
+        server_args,
+        "resolve_hicache_host_memory_mode",
+        hicache_host_memory_mode=mode,
+        **fields,
+    )
 
 
 def resolve_hicache_dcp_compatibility(server_args: Any):
@@ -227,10 +292,11 @@ def resolve_hicache_key_scheme(server_args: Any):
             "--hicache-storage-key-scheme unified names L3 objects, so it needs "
             "--hicache-storage-backend."
         )
-    if cfg.hicache_storage_backend != "file":
+    if cfg.hicache_storage_backend not in UNIFIED_KEY_SCHEME_STORAGE_BACKENDS:
         raise NotImplementedError(
-            f"--hicache-storage-key-scheme unified supports only the file "
-            f"backend; got {cfg.hicache_storage_backend!r}."
+            f"--hicache-storage-key-scheme unified supports the "
+            f"{', '.join(UNIFIED_KEY_SCHEME_STORAGE_BACKENDS)} backends; got "
+            f"{cfg.hicache_storage_backend!r}."
         )
     if cfg.speculative_algorithm is not None:
         # Draft layers are appended to the host pool's layer axis but are not

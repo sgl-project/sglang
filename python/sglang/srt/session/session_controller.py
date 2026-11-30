@@ -26,7 +26,7 @@ from sglang.srt.managers.io_struct import (
     OpenSessionReqOutput,
     TokenizedGenerateReqInput,
 )
-from sglang.srt.managers.schedule_batch import Req
+from sglang.srt.managers.req import Req
 from sglang.srt.utils.log_utils import log_info_on_rank0
 
 if TYPE_CHECKING:
@@ -273,6 +273,7 @@ class Session:
             cache_salt=req.cache_salt,
             http_worker_ipc=req.http_worker_ipc,
             time_stats=req.time_stats,
+            filler_seed=req.filler_seed,
         )
         if last_req is not None:
             new_req.multimodal_inputs = last_req.multimodal_inputs
