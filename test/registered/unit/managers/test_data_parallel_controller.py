@@ -42,7 +42,10 @@ from sglang.srt.managers.io_struct import (
     TokenizedGenerateReqInput,
 )
 from sglang.srt.managers.load_snapshot import LoadSnapshot
-from sglang.srt.managers.prefill_session_placement import PrefillSessionPlacement
+from sglang.srt.managers.prefill_session_placement import (
+    PrefillQueueLoad,
+    PrefillSessionPlacement,
+)
 from sglang.srt.managers.scheduler_components.request_receiver import (
     SchedulerRequestReceiver,
 )
@@ -730,6 +733,103 @@ class TestPrefillSessionTokens(CustomTestCase):
         ]
         self.assertEqual(len(targets), 1)
         return targets[0]
+
+    def test_burst_counts_explicit_and_unacknowledged_sends_once(self):
+        ctl = self.make_controller(slots_per_rank=0)
+        ctl.dp_budget = DPBudget(2, track_dispatches=True)
+        queue = ctl.dp_budget.prefill_queue = PrefillQueueLoad(2)
+        ctl.dp_budget.update_budget([_load(dp_rank=r, timestamp=1) for r in range(2)])
+        for _ in range(4):
+            self.dispatch(ctl, None, 10, force=0)
+        self.assertEqual(queue.waiting, [4, 0])
+        ctl.dp_budget.update_budget(
+            [
+                _load(
+                    dp_rank=0,
+                    timestamp=3,
+                    num_waiting_reqs=1,
+                    num_waiting_uncached_tokens=10,
+                    dp_dispatch_ack_seq=1,
+                    dp_dispatch_ack_cum_tokens=10,
+                )
+            ]
+        )
+        self.assertEqual((queue.waiting[0], queue.uncached[0]), (4, 40))
+        ctl.dp_budget.update_budget([_load(dp_rank=0, timestamp=2)])
+        self.assertEqual(queue.waiting[0], 4)
+        ctl.dp_budget.update_budget(
+            [
+                _load(
+                    dp_rank=0,
+                    timestamp=4,
+                    dp_dispatch_ack_seq=4,
+                    dp_dispatch_ack_cum_tokens=40,
+                )
+            ]
+        )
+        self.assertEqual((queue.waiting[0], queue.uncached[0]), (0, 0))
+
+    def test_thresholds_apply_after_cold_slot_selection(self):
+        for ratio, gap, expected in [(3, 4, 0), (2, 4, 1), (2, 6, 0)]:
+            placement = PrefillSessionPlacement(3, skew_ratio=ratio, skew_min_gap=gap)
+            queue = PrefillQueueLoad(3)
+            queue.waiting[:] = [8, 3, 3]
+            for sid in (None, "first"):
+                rank = placement.select(
+                    sid, 10, 0, [0, 1, 2], [0] * 3, [0] * 3, [100] * 3, queue=queue
+                )
+                self.assertEqual(rank, expected)
+            self.assertEqual(placement.sessions["first"].rank, expected)
+            self.assertEqual(placement.retained[expected], 10)
+            self.assertEqual(sum(map(len, placement.occupied)), 1)
+
+    def test_existing_session_spills_only_for_strict_predicted_gain(self):
+        placement = PrefillSessionPlacement(3)
+        queue = PrefillQueueLoad(3)
+
+        def pick(size, forced=None):
+            return placement.select(
+                "key",
+                size,
+                0,
+                [0, 1, 2],
+                [0] * 3,
+                [0] * 3,
+                [1000] * 3,
+                forced_rank=forced,
+                queue=queue,
+            )
+
+        self.assertEqual(pick(100, 0), 0)
+        queue.waiting[:] = [12, 1, 1]
+        queue.uncached[:] = [150, 100, 150]
+        self.assertEqual(pick(100), 0)  # No service rate yet.
+        queue.us_per_token[:] = [1, 1, 1]
+        self.assertEqual(pick(100), 0)  # 150 us home versus 200 us away.
+        queue.uncached[0] = 200
+        self.assertEqual(pick(100), 0)  # Preserve affinity on a tie.
+        queue.uncached[0] += 1
+        self.assertEqual(pick(100), 1)
+        self.assertEqual(placement.retained, [0, 100, 0])
+        self.assertEqual(pick(100, 0), 0)
+
+    def test_zero_median_and_constrained_alternatives(self):
+        queue = PrefillQueueLoad(3)
+        placement = PrefillSessionPlacement(3, slots_per_rank=0)
+
+        def pick(capacity):
+            return placement.select(
+                None, 10, 0, [0, 1, 2], [0, 11, 12], [0] * 3, capacity, queue=queue
+            )
+
+        queue.waiting[:] = [3, 0, 0]
+        self.assertEqual(pick([100] * 3), 0)
+        queue.waiting[0] = 4
+        self.assertEqual(pick([100] * 3), 1)
+        self.assertEqual(pick([100, 15, 16]), 0)
+        for ratio in (float("nan"), float("inf"), 0.5):
+            with self.assertRaises(ValueError):
+                PrefillSessionPlacement(3, skew_ratio=ratio)
 
     def test_cold_slots_and_follow_up_growth_use_online_information(self):
         ctl = self.make_controller()
