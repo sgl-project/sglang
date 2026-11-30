@@ -39,6 +39,9 @@ Coverage:
   the Triton kernel is not invoked below that threshold and the torch path
   alone still produces the correct result.
 - Shape-assertion guards (wrong head_dim, unsupported clean_logits=True).
+- KPool (GLM-5.3-Flash) indexer: `IndexerKPool._get_topk_paged` routes to the torch
+  kernel and skips the DeepGEMM schedule metadata (decode and next_n=2 per-token
+  rows, padded query/table rows); the DeepGEMM arm is unchanged.
 
 Pure-PyTorch + Triton on any CUDA GPU -- no specific SM arch required.
 """
@@ -581,6 +584,134 @@ class TestDSAPagedMqaLogitsTorch(CustomTestCase):
             self._torch_only(bad_q, kv, w, sl, pt, None, msl, clean_logits=False)
         with self.assertRaises(AssertionError):
             self._torch_only(q, kv, w, sl, pt, None, msl, clean_logits=True)
+
+
+class TestDSAKPoolTorchArm(CustomTestCase):
+    """`IndexerKPool._get_topk_paged` / the KPool schedule-metadata gate under the torch backend."""
+
+    @classmethod
+    def setUpClass(cls):
+        if not torch.cuda.is_available():
+            raise unittest.SkipTest("CUDA required")
+        cls.device = torch.device("cuda")
+
+    def _run(self, backend, *, seq_lens, next_n=1, tilelang=False):
+        from sglang.srt.layers.attention.dsa import dsa_indexer_kpool as mod
+
+        n_real = len(seq_lens) * next_n
+        q, kv, w, sl, pt, msl = _build_inputs(
+            len(seq_lens),
+            seq_lens,
+            kv_dtype_view=torch.uint8,
+            device=self.device,
+        )
+        q3 = q[:, 0].repeat_interleave(next_n, dim=0)
+        w3 = w.repeat_interleave(next_n, dim=0).unsqueeze(2)
+        sl_tok = sl.repeat_interleave(next_n)
+        pt_tok = pt.repeat_interleave(next_n, dim=0)
+        pad = 2
+        q_padded = torch.cat([q3, q3[:pad]]).to(FP8_DTYPE)
+        w_padded = torch.cat([w3, w3[:pad]])
+        pt_padded = torch.cat([pt_tok, pt_tok[:pad]])
+        sl_padded = torch.cat([sl_tok, sl_tok[:pad]])
+        kv_buf = kv.reshape(kv.shape[0], -1)
+
+        seen = {}
+
+        def get_decode_metadata(**kwargs):
+            seen["build_schedule_metadata"] = kwargs["build_schedule_metadata"]
+            return sl_padded, sl_padded.view(-1, 1), pt_padded, None, None
+
+        def topk(**kwargs):
+            seen["logits"] = kwargs["logits"]
+            return kwargs["logits"]
+
+        stub = mock.Mock()
+        stub.paged_mqa_logits_backend = backend
+        stub._get_index_k_read_buffer = lambda pool, layer_id: kv_buf
+        stub._should_use_tilelang_paged_mqa_logits = lambda q_fp8: tilelang
+        stub._get_kpool_decode_metadata = get_decode_metadata
+        stub._kpool_fused_topk_mapping = lambda metadata: (None, None, None)
+        stub._topk_from_kpool_logits = topk
+
+        metadata = mock.Mock()
+        metadata.get_page_table_64.return_value = pt_padded
+        metadata.get_seqlens_int32.return_value = sl_tok
+        metadata.get_seqlens_expanded.return_value = sl_tok
+        forward_batch = mock.Mock()
+        forward_batch.forward_mode.is_target_verify.return_value = next_n > 1
+        forward_batch.forward_mode.is_draft_extend_v2.return_value = False
+
+        dg = mock.Mock()
+        dg.fp8_paged_mqa_logits.return_value = torch.zeros(1, device=self.device)
+        pool = mock.Mock(index_page_size=PAGE_SIZE)
+        with (
+            mock.patch.object(mod, "deep_gemm", dg),
+            mock.patch.object(mod, "get_token_to_kv_pool", lambda: pool),
+            mock.patch.object(mod, "get_exec", mock.Mock()),
+        ):
+            mod.IndexerKPool._get_topk_paged(
+                stub, forward_batch, 0, q_padded, w_padded, metadata
+            )
+        return seen, dg, (q3, kv, w3.squeeze(2), sl_tok, pt_tok, msl, n_real)
+
+    def _check_torch(self, next_n):
+        from sglang.srt.layers.attention.dsa.paged_mqa_logits_backend import (
+            DSAPagedMQALogitsBackend,
+        )
+
+        seen, dg, (q3, kv, w2, sl_tok, pt_tok, msl, n_real) = self._run(
+            DSAPagedMQALogitsBackend.TORCH,
+            seq_lens=[70, 200, 129],
+            next_n=next_n,
+            tilelang=True,
+        )
+        dg.fp8_paged_mqa_logits.assert_not_called()
+        self.assertFalse(seen["build_schedule_metadata"])
+        logits = seen["logits"]
+        self.assertEqual(logits.shape[0], n_real)
+        ref = _loopy_reference(
+            q3.unsqueeze(1).to(FP8_DTYPE),
+            kv,
+            w2,
+            sl_tok,
+            pt_tok,
+            msl,
+        )
+        _compare(ref, logits[:, :msl], sl_tok)
+
+    def test_torch_arm_decode_skips_deepgemm(self):
+        self._check_torch(next_n=1)
+
+    def test_torch_arm_next_n_2_per_token_rows(self):
+        self._check_torch(next_n=2)
+
+    def test_deepgemm_arm_unchanged(self):
+        from sglang.srt.layers.attention.dsa.paged_mqa_logits_backend import (
+            DSAPagedMQALogitsBackend,
+        )
+
+        seen, dg, _ = self._run(DSAPagedMQALogitsBackend.DEEPGEMM, seq_lens=[70, 200])
+        dg.fp8_paged_mqa_logits.assert_called_once()
+        self.assertTrue(seen["build_schedule_metadata"])
+
+    def test_kpool_schedule_metadata_gate(self):
+        from sglang.srt.layers.attention.dsa.dsa_backend_kpool import (
+            DeepseekSparseAttnBackendKPoolMixin,
+        )
+        from sglang.srt.layers.attention.dsa.paged_mqa_logits_backend import (
+            DSAPagedMQALogitsBackend,
+        )
+
+        gate = (
+            DeepseekSparseAttnBackendKPoolMixin._build_kpool_paged_mqa_schedule_metadata
+        )
+        for sm_major in (9, 10, 12):
+            stub = mock.Mock(device_sm_major=sm_major, num_q_heads=32)
+            stub.paged_mqa_logits_backend = DSAPagedMQALogitsBackend.TORCH
+            self.assertFalse(gate(stub))
+            stub.paged_mqa_logits_backend = DSAPagedMQALogitsBackend.DEEPGEMM
+            self.assertTrue(gate(stub))
 
 
 if __name__ == "__main__":

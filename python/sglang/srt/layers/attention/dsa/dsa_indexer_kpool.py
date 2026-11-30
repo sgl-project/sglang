@@ -18,6 +18,9 @@ from sglang.srt.layers.attention.dsa.dsa_topk_backend import TopkTransformMethod
 from sglang.srt.layers.attention.dsa.paged_mqa_logits_backend import (
     DSAPagedMQALogitsBackend,
 )
+from sglang.srt.layers.attention.dsa.torch_paged_mqa_logits import (
+    fp8_paged_mqa_logits_torch_dsa,
+)
 from sglang.srt.layers.attention.dsa.utils import (
     aiter_can_use_preshuffle_paged_mqa,
     dsa_use_prefill_cp,
@@ -1004,8 +1007,10 @@ class IndexerKPool(MultiPlatformOp):
         assert len(weights.shape) == 3
         weights = weights.squeeze(2)
         use_aiter_paged_mqa = self.paged_mqa_logits_backend.is_aiter()
+        use_torch_paged_mqa = self.paged_mqa_logits_backend.is_torch()
         use_tilelang_paged_mqa = (
             not use_aiter_paged_mqa
+            and not use_torch_paged_mqa
             and self._should_use_tilelang_paged_mqa_logits(q_fp8)
         )
 
@@ -1020,7 +1025,9 @@ class IndexerKPool(MultiPlatformOp):
             block_tables=block_tables,
             seqlens_32=seqlens_32,
             blocksize=blocksize,
-            build_schedule_metadata=not (use_aiter_paged_mqa or use_tilelang_paged_mqa),
+            build_schedule_metadata=not (
+                use_aiter_paged_mqa or use_tilelang_paged_mqa or use_torch_paged_mqa
+            ),
         )
         pool_max_seq_len = pool_block_tables.shape[1] * blocksize
         if use_aiter_paged_mqa:
@@ -1056,6 +1063,18 @@ class IndexerKPool(MultiPlatformOp):
                 pool_seqlens,
                 pool_block_tables,
                 pool_schedule_metadata,
+                pool_max_seq_len,
+                clean_logits=False,
+            )
+        elif use_torch_paged_mqa:
+            # The index-K buffer is uint8; the Triton kernel converts the loaded bytes numerically.
+            logits = fp8_paged_mqa_logits_torch_dsa(
+                q_fp8.unsqueeze(1),
+                kv_cache_fp8.view(torch.float8_e4m3fn),
+                weights,
+                pool_context_lens[: q_fp8.shape[0]],
+                pool_block_tables[: q_fp8.shape[0]],
+                None,
                 pool_max_seq_len,
                 clean_logits=False,
             )
