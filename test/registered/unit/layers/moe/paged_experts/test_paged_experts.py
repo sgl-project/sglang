@@ -11,11 +11,15 @@ from unittest.mock import patch
 
 import torch
 
+from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.layers.moe.paged_experts import (
     PagedExpertsMoEMethod,
     disk_tier,
     expert_cache,
     formats,
+)
+from sglang.srt.layers.moe.paged_experts import method as paged_method
+from sglang.srt.layers.moe.paged_experts import (
     sizing,
 )
 from sglang.srt.layers.moe.paged_experts.disk_tier import TieredExpertStore
@@ -46,7 +50,11 @@ from sglang.srt.layers.moe.paged_experts.store import (
     HostExpertStore,
     same_bytes,
 )
-from sglang.srt.layers.moe.token_dispatcher.standard import StandardDispatchOutput
+from sglang.srt.layers.moe.token_dispatcher.standard import (
+    StandardDispatcher,
+    StandardDispatchOutput,
+    _map_topk_ids_to_local_experts,
+)
 from sglang.srt.layers.moe.topk import StandardTopKOutput
 from sglang.srt.model_executor.runner.base_cuda_graph_runner import freeze_gc
 from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
@@ -175,7 +183,7 @@ def _create(method, layer, contract):
     ):
         method.create_weights(
             layer=layer,
-            num_experts=E,
+            num_experts=method.num_experts,
             hidden_size=H,
             intermediate_size_per_partition=H,
             params_dtype=torch.float32,
@@ -295,6 +303,144 @@ class TestPagedForward(CustomTestCase):
                         self.assertLess(
                             method.base_method.rows, 2 * d.topk_output.topk_ids.numel()
                         )
+
+
+class _StaticRankLayer(torch.nn.Module):
+    _map_global_expert_id_to_local_expert_id = (
+        FusedMoE._map_global_expert_id_to_local_expert_id
+    )
+    _weight_loader_impl = staticmethod(_copy_row)
+
+    def __init__(self, rank):
+        super().__init__()
+        self._expert_storage_rank = rank
+        self._num_global_routed = E
+        self.num_local_experts = self._num_local_routed = E // 2
+        self._has_fused_shared = False
+        self.top_k = TOP_K
+
+
+class TestPagedExpertParallelForward(CustomTestCase):
+    def test_requires_static_eager_ep2(self):
+        parallel = SimpleNamespace(
+            nnodes=1,
+            tp_size=2,
+            ep_size=2,
+            pp_size=1,
+            dp_size=1,
+            moe_tp_size=1,
+            moe_dp_size=1,
+            attn_cp_size=1,
+            attn_dp_size=1,
+        )
+        moe = SimpleNamespace(
+            init_expert_location="trivial",
+            ep_num_redundant_experts=0,
+            ep_dispatch_algorithm=None,
+            elastic_ep_backend=None,
+            enable_eplb=False,
+            paged_experts_enable_disk=False,
+            paged_experts_host_memory_gb=None,
+            paged_experts_num_resident=K,
+            enable_fused_moe_sum_all_reduce=False,
+        )
+        layer = SimpleNamespace(
+            params_dtype=torch.bfloat16, num_fused_shared_experts=0, top_k=TOP_K
+        )
+        graphs_disabled = True
+        with patch.multiple(
+            paged_method,
+            get_parallel=lambda: parallel,
+            get_exec=lambda: SimpleNamespace(moe=moe),
+            get_lora=lambda: SimpleNamespace(enable_lora=False, lora_paths=None),
+            get_spec=lambda: SimpleNamespace(speculative_algorithm=None),
+            get_moe_runner_backend=lambda: SimpleNamespace(is_triton=lambda: True),
+            get_moe_a2a_backend=lambda: SimpleNamespace(is_none=lambda: True),
+            is_cuda=lambda: True,
+            _load_format=lambda: "safetensors",
+            check_cuda_graph_backend=lambda phase, backend: True,
+            cuda_graph_fully_disabled=lambda: graphs_disabled,
+        ):
+            fmt = UnquantizedFormat()
+            paged_method.check_paged_experts_compat(layer, fmt)
+
+            graphs_disabled = False
+            with self.assertRaisesRegex(RuntimeError, "CUDA graphs disabled"):
+                paged_method.check_paged_experts_compat(layer, fmt)
+            graphs_disabled = True
+
+            moe.ep_num_redundant_experts = 1
+            with self.assertRaisesRegex(RuntimeError, "static expert placement"):
+                paged_method.check_paged_experts_compat(layer, fmt)
+
+    def test_matches_unpaged_with_rank_local_host_rows(self):
+        _, _, full = _paged_layer(load=False)
+
+        class _Base(_LinearMoE):
+            def create_weights(self, layer, num_experts, **kwargs):
+                for name in vars(full):
+                    layer.register_parameter(
+                        name,
+                        torch.nn.Parameter(
+                            torch.empty(num_experts, H, H), requires_grad=False
+                        ),
+                    )
+
+        ranks = []
+        for rank in range(2):
+            layer = _StaticRankLayer(rank)
+            method = PagedExpertsMoEMethod(
+                _Base(), UnquantizedFormat(), E // 2, K, expert_parallel=True
+            )
+            _create(method, layer, _SkippingContract())
+            self.assertEqual(layer.num_local_experts, E // 2)
+            self.assertEqual(layer._num_global_routed, E)
+            self.assertEqual(layer._num_local_routed, E // 2)
+            for name, weights in vars(full).items():
+                param = getattr(layer, name)
+                self.assertEqual(param.shape[0], K)
+                for expert, weight in enumerate(weights):
+                    param.weight_loader(param, weight, name, "w1", expert)
+            _load(method, layer)
+            for name, weights in vars(full).items():
+                torch.testing.assert_close(
+                    method.store.host[name], weights.chunk(2)[rank]
+                )
+
+            state = SimpleNamespace(
+                moe_ep_rank=rank,
+                num_experts=E,
+                num_local_routed_experts=layer.num_local_experts,
+                num_local_shared_experts=0,
+            )
+            with patch(
+                "sglang.srt.layers.moe.token_dispatcher.standard.get_device",
+                return_value=torch.device("cpu"),
+            ):
+                mapping = StandardDispatcher._build_local_expert_mapping(state)
+            ranks.append((method, layer, mapping))
+
+        # Rank 0 has no work first. Rank 1 then has no work, and both
+        # ranks finally handle a mix of resident, paged and nonlocal experts.
+        for routes in (
+            [[8, 9], [10, 11], [12, 13], [14, -1]],
+            [[1, 2], [3, -1]],
+            [[0, 15], [4, 9], [5, 8], [6, 10], [7, 11]],
+        ):
+            step = _step(len(routes))
+            topk_ids = torch.tensor(routes, dtype=torch.int32)
+            topk = step.topk_output._replace(topk_ids=topk_ids)
+            step = step._replace(topk_output=topk)
+            total = torch.zeros_like(step.hidden_states)
+            for method, layer, mapping in ranks:
+                local_ids = _map_topk_ids_to_local_experts(topk_ids, mapping)
+                local = step._replace(topk_output=topk._replace(topk_ids=local_ids))
+                method.base_method.rows = 0
+                total += method.apply(layer, local).hidden_states
+                owned = local_ids[local_ids >= 0]
+                if owned.unique().numel() <= K:
+                    self.assertEqual(method.base_method.rows, owned.numel())
+            torch.testing.assert_close(total, _reference(full, step))
 
 
 class _FakeCombining(CombiningContract):

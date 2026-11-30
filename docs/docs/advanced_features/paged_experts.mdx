@@ -84,7 +84,13 @@ requests, and breakable prefill graphs run the paged MoE layers as eager breaks.
   | ModelOpt NVFP4 | Marlin | pass `--moe-runner-backend marlin`; runs W4A16 |
 
   Other quantization methods and MoE runners are rejected at startup.
-- **Single GPU:** tensor, expert, pipeline and data parallelism, EPLB, fused shared experts
+- **Parallelism:** use one GPU, or a single node with two NVIDIA GPUs and static expert placement
+  (`--tp 2 --ep-size 2`). For EP2 use an unquantized BF16 checkpoint with one tensor per expert,
+  `--moe-runner-backend triton`, `--moe-a2a-backend none`, an explicit
+  `--paged-experts-num-resident K` per rank, and both `--cuda-graph-backend-prefill disabled` and
+  `--cuda-graph-backend-decode disabled`. Each rank keeps its own experts in pinned host memory.
+  Keep the disk tier, host memory budget, LoRA, and attention CP/DP disabled for EP2.
+  Pipeline parallelism, data parallelism, EPLB, fused shared experts
   (use `--disable-shared-experts-fusion`) and `--enable-fused-moe-sum-all-reduce` are rejected
   at startup.
 - **Speculative decoding** is rejected at startup.
