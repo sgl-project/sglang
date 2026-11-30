@@ -2258,7 +2258,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
 
         if uses_native_fp4:
             o = self._finalize_nvfp4_output(o, forward_batch)
-        return o.view(-1, layer.tp_q_head_num * layer.head_dim)
+        return o.reshape(-1, layer.tp_q_head_num * layer.head_dim)
 
 
 class TRTLLMHAAttnMultiStepDraftBackend(FlashInferMultiStepDraftBackend):

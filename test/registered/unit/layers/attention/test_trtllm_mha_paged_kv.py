@@ -596,6 +596,7 @@ class TestTRTLLMHAEncoderOnlyVerifyFold(CustomTestCase):
             (1, 7, 1, 2, False, False),
             (1, 7, 2, 4, True, False),
             (1, 7, 4, 8, True, True),
+            (1, 8, 2, 1, True, False),
             (4, 7, 1, 2, False, False),
             (4, 7, 2, 4, False, True),
             (4, 7, 2, 4, True, False),
