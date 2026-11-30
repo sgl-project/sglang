@@ -2482,8 +2482,6 @@ class LowRatioCompressAscendBackendMixin:
         forward_batch=None,
     ) -> None:
         """Allocate the aclgraph-persistent low-ratio buffers for one bs bucket."""
-        # t = bs * tokens_per_req
-
         t = bs * tokens_per_req if num_tokens is None else int(num_tokens)
 
         for ratio in self._dsv41_low_ratios():
@@ -2572,7 +2570,6 @@ class LowRatioCompressAscendBackendMixin:
             return
         # Variable-size dispatch tables: probe one tensor per attention type.
         ds41 = _ds41_ops()
-
         cu_seqlens_q = getattr(metadata, "actual_seq_lengths_q_pa", None)
         if cu_seqlens_q is None:
             cu_seqlens_q = (
@@ -4511,23 +4508,6 @@ class DeepseekV4AscendAttnBackend(
                     ).to(torch.int32)
             else:
                 fm.actual_seq_lengths_kv = forward_batch.seq_lens.to(torch.int32)
-        #
-        # if (
-        #     self.is_hybrid_swa
-        #     and fm.block_tables_swa is None
-        #     and self._dsv4_has_low_ratio
-        #     and forward_batch.forward_mode.is_target_verify()
-        # ):
-        #     # Leave one page of slack for the potentially lagging host bound.
-        #     hint = forward_batch.max_seq_len_host
-        #     max_len = hint + self.page_size if hint else None
-        #     full_locs = self.req_to_token[
-        #         forward_batch.req_pool_indices, : max_len : self.page_size
-        #     ]
-        #     fm.block_tables_swa = (
-        #         self.full_to_swa_index_mapping[full_locs] // self.page_size
-        #     ).to(torch.int32)
-
         fm.swa_page_table = (
             fm.block_tables_swa if fm.block_tables_swa is not None else fm.block_tables
         )
