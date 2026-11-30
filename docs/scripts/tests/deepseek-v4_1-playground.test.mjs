@@ -85,6 +85,16 @@ test("A5 Playground Python mode uses the configured setup and launch hooks", () 
   assert.ok(command.includes("--model-path /models/dsv4.1"));
 });
 
+test("A5 Playground uses a shell-safe rendezvous address with default inputs", () => {
+  const defaultValues = Object.fromEntries(
+    Object.entries(config.placeholders).map(([key, placeholder]) => [key, placeholder.default]),
+  );
+  const command = renderCommandLines(cell, cell.flags, cell.env, selection, defaultValues, null, "python");
+
+  assert.ok(command.includes("--dist-init-addr 127.0.0.1:5567"));
+  assert.doesNotMatch(command, /--dist-init-addr <node-ip>:5567/);
+});
+
 test("A5 Cookbook exposes only Python mode and has no A5 Docker recipe", () => {
   assert.deepEqual(config.runModes(selection), ["python"]);
   assert.equal(config.dockerImages.a5, undefined);

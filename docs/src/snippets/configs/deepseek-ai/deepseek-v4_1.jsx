@@ -22,7 +22,6 @@ export const config = {
   // RTX PRO 6000 (SM120, Blackwell workstation) is not in the shared catalog.
   hardware: [
     { id: "rtxpro6000", label: "RTX PRO 6000", vram: "96GB", vendor: "blackwell" },
-    { id: "a5", label: "Ascend A5", vram: "96GB", vendor: "ascend" },
   ],
 
   variants: [
@@ -54,7 +53,7 @@ export const config = {
     HF_TOKEN:  { target: "command", label: "HF token (Docker)", default: "<your-hf-token>" },
     A3_MODEL_PATH: { target: "command", label: "A3 model path", default: "/path/to/DeepSeek-V4.1-Flash-1017-w8a8", showWhen: (s) => s.hw === "a3" },
     MODEL_PATH: { target: "command", label: "A5 model path", default: "/path/to/dsv4.1-1017", showWhen: (s) => s.hw === "a5" },
-    NODE0_IP: { target: "command", label: "A5 node IP", default: "<node-ip>", showWhen: (s) => s.hw === "a5" },
+    NODE0_IP: { target: "command", label: "A5 node IP", default: "127.0.0.1", showWhen: (s) => s.hw === "a5" },
     NODE_RANK: { target: "command", label: "A5 node rank", default: "0", showWhen: (s) => s.hw === "a5" },
     HCCL_INTERFACE: { target: "command", label: "A5 HCCL interface", default: "lo", showWhen: (s) => s.hw === "a5" },
     GLOO_INTERFACE: { target: "command", label: "A5 GLOO interface", default: "data0.3001", showWhen: (s) => s.hw === "a5" },
@@ -64,7 +63,7 @@ export const config = {
 
   curl: (sel) => `curl http://{{CURL_HOST}}:${sel.hw === "a3" ? "8001" : "{{CURL_PORT}}"}/v1/chat/completions \\
 -H 'Content-Type: application/json' \\
--d '{ "model": "${sel.hw === "a5" ? "dsv4" : sel.hw === "a3" ? "{{A3_MODEL_PATH}}" : "{{MODEL_NAME}}"}", "messages": [{"role":"user","content":"Hello"}] }'`,
+-d '{ "model": "${sel.hw === "a5" ? "dsv41" : sel.hw === "a3" ? "{{A3_MODEL_PATH}}" : "{{MODEL_NAME}}"}", "messages": [{"role":"user","content":"Hello"}] }'`,
 
   dockerImages: {
     h200:  "lmsysorg/sglang:latest",
@@ -102,22 +101,22 @@ if [[ -f /usr/local/memfabric_hybrid/set_env.sh ]]; then source /usr/local/memfa
 
     attention: {
       knobs: [
-        { id: "tp", label: "TP", values: [null, 2, 4, 8], showWhen: (s) => s.hw !== "a5" },
+        { id: "tp", label: "TP", values: [null, 2, 4, 8] },
       ],
     },
 
     // No backend chooser: `flashinfer_mxfp4` is selected automatically and is the
     // only MoE runner this model has run on. EP tracks TP.
     moe: {
-      ep: { label: "EP", values: [null, 1, 4, 8], showWhen: (s) => s.hw !== "a5" },
+      ep: { label: "EP", values: [null, 1, 4, 8] },
     },
 
     // Both parsers default to None; without them the DSML tool-call block and the
     // thinking block arrive as raw text inside `content`.
     parsers: {
       items: [
-        { id: "reasoning", label: "Reasoning Parser", flag: "--reasoning-parser auto", showWhen: (s) => s.hw !== "a5" },
-        { id: "toolCall",  label: "Tool Call Parser", flag: "--tool-call-parser auto", showWhen: (s) => s.hw !== "a5" },
+        { id: "reasoning", label: "Reasoning Parser", flag: "--reasoning-parser auto" },
+        { id: "toolCall",  label: "Tool Call Parser", flag: "--tool-call-parser auto" },
       ],
     },
 
@@ -127,7 +126,7 @@ if [[ -f /usr/local/memfabric_hybrid/set_env.sh ]]; then source /usr/local/memfa
       options: [
         { id: "current", label: "Inherited from base" },
         { id: "off",     label: "Off (greedy)" },
-        { id: "dspark", label: "DSpark", showWhen: (s) => s.hw !== "a5",
+        { id: "dspark", label: "DSpark", showWhen: (s) => s.hw !== "a3" && s.hw !== "a5",
           flags: ["--speculative-algorithm DSPARK", "--speculative-dspark-block-size 5"] },
         { id: "dspark-a5", label: "DSpark (Ascend)", showWhen: (s) => s.hw === "a5",
           flags: ["--speculative-algorithm DSPARK", "--speculative-draft-attention-backend ascend",
@@ -164,7 +163,7 @@ if [[ -f /usr/local/memfabric_hybrid/set_env.sh ]]; then source /usr/local/memfa
     // GPU → CPU KV offload (L2 only; no storage tier). Hidden on MI355X: not
     // validated on ROCm for this model yet.
     hicache: {
-      excludesHw: ["mi355x", "a5"],
+      excludesHw: ["mi355x"],
       writePolicies: [
         { id: "auto",                    label: "Auto" },
         { id: "write_through",           label: "Write-through" },
@@ -786,7 +785,7 @@ if [[ -f /usr/local/memfabric_hybrid/set_env.sh ]]; then source /usr/local/memfa
         "--node-rank {{NODE_RANK}}",
         "--dist-init-addr {{NODE0_IP}}:5567",
         "--model-path {{MODEL_PATH}}",
-        "--served-model-name dsv4",
+        "--served-model-name dsv41",
         "--host 0.0.0.0",
         "--port 30000",
         "--tp-size 8",
