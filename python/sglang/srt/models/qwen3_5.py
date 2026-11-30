@@ -1646,6 +1646,8 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
             _use_aiter
             and self.attn_output_gate
             and fused_qk_gemma_rmsnorm_rope_gate is not None
+            # RL on-policy forces the native RoPE to match the trainer bitwise.
+            and not self.rotary_emb._force_native
         ):
             # One fused Triton kernel (norm + partial RoPE + gate) in place of
             # fused_qk_gemma_rmsnorm_with_gate + rotary_emb. Enabled on any aiter
