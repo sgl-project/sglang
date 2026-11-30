@@ -555,6 +555,9 @@ class Req(ReqDllmMixin):
 
         # State indicating whether the reasoning phase has finished (only meaningful when require_reasoning is True)
         self._is_reasoning_over = False
+        # output_ids index just past the think-end marker (0: no reasoning seen);
+        # stop strings and stop regexes only match the answer after it.
+        self._reasoning_end_idx = 0
         self.reasoning_tokens = 0
         self._think_end_matcher: Optional[TokenSequenceMatcher] = None
         self._think_end_match_len = 0
@@ -1275,6 +1278,23 @@ class Req(ReqDllmMixin):
         self.detokenize_header_sent = True
         return due
 
+    def _in_reasoning(self) -> bool:
+        """Whether the newest output token is still inside the reasoning section.
+
+        User stop strings and stop regexes apply to the answer only: models often
+        quote the stop string while thinking, and matching it there ends the
+        request before any answer is produced.
+        """
+        if self._is_reasoning_over:
+            return False
+        if self.require_reasoning:
+            # Without a matcher the think-end marker is never tracked (it could not
+            # be encoded), so the reasoning never ends: keep stop matching on.
+            return self._think_end_matcher is not None
+        # A model that opens its own reasoning section, once its output starts
+        # with the start tag.
+        return self._think_start_match_len > 0
+
     def _stop_match_tail_len(self, new_accepted_len: int) -> int:
         max_len_tail_str = max(
             self.sampling_params.stop_str_max_len + 1,
@@ -1282,9 +1302,11 @@ class Req(ReqDllmMixin):
         )
         # Cover all newly accepted tokens so an early stop string is not missed
         # when speculative decoding accepts multiple tokens per step.
-        return min(
+        tail_len = min(
             max_len_tail_str + max(new_accepted_len - 1, 0), len(self.output_ids)
         )
+        # Never look back into the reasoning section.
+        return max(min(tail_len, len(self.output_ids) - self._reasoning_end_idx), 0)
 
     def tail_str(self, new_accepted_len: int = 1) -> str:
         # Check stop strings and stop regex patterns together
@@ -1295,10 +1317,12 @@ class Req(ReqDllmMixin):
             return ""
 
         tail_len = self._stop_match_tail_len(new_accepted_len)
+        if tail_len == 0:
+            return ""
         return self.tokenizer.decode(self.output_ids[-tail_len:])
 
     def check_match_stop_str_prefix(self) -> bool:
-        if not self.sampling_params.stop_strs:
+        if not self.sampling_params.stop_strs or self._in_reasoning():
             return False
 
         tail_str = self.tail_str()
@@ -1382,6 +1406,22 @@ class Req(ReqDllmMixin):
         # The full tail window is already known to match by the caller.
         return len(self.output_ids)
 
+    def _stop_str_offset_from_end(
+        self, stop_str: str, new_accepted_len: int
+    ) -> Optional[int]:
+        """Characters from the matched stop string to the end of the kept output.
+
+        Only set when a reasoning section precedes the answer: it may quote the stop
+        string too, and the detokenizer must trim at the occurrence that ended the
+        request, not at the first one in the text.
+        """
+        if self._reasoning_end_idx == 0:
+            return None
+        start = len(self.output_ids) - self._stop_match_tail_len(new_accepted_len)
+        text = self.tokenizer.decode(self.output_ids[start : self.finished_len])
+        pos = text.find(stop_str)
+        return None if pos == -1 else len(text) - pos
+
     def _check_str_based_finish(self, new_accepted_len: int = 1):
         if (
             len(self.sampling_params.stop_strs) > 0
@@ -1393,9 +1433,14 @@ class Req(ReqDllmMixin):
             if len(self.sampling_params.stop_strs) > 0:
                 for stop_str in self.sampling_params.stop_strs:
                     if stop_str in tail_str:
-                        self.finished_reason = FINISH_MATCHED_STR(matched=stop_str)
                         self.finished_len = self._locate_str_stop_finished_len(
                             new_accepted_len, stop_str=stop_str
+                        )
+                        self.finished_reason = FINISH_MATCHED_STR(
+                            matched=stop_str,
+                            offset_from_end=self._stop_str_offset_from_end(
+                                stop_str, new_accepted_len
+                            ),
                         )
                         return True
 
@@ -1515,8 +1560,9 @@ class Req(ReqDllmMixin):
 
         # Stop string beats EOS/stop-token matched in the same step (speculative
         # decoding can accept >1 token): token-based would trim only the last
-        # token and leak the stop string.
-        if self._check_str_based_finish(new_accepted_len):
+        # token and leak the stop string. Inside the reasoning section user stop
+        # strings and regexes do not apply.
+        if not self._in_reasoning() and self._check_str_based_finish(new_accepted_len):
             self._cap_finished_len_at_max_new_tokens()
             return
 
@@ -1734,6 +1780,10 @@ class Req(ReqDllmMixin):
             if matched == len(self._think_end_matcher):
                 self.reasoning_tokens += position + 1
                 self._is_reasoning_over = True
+                # The tokens are already appended to output_ids.
+                self._reasoning_end_idx = len(self.output_ids) - (
+                    len(token_id) - 1 - position
+                )
                 return
 
         self._think_end_match_len = matched

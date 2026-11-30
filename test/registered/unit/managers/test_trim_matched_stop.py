@@ -17,11 +17,21 @@ register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 GPT_OSS_CALL_TOKEN = 200012
 
 
-def _trim(output, matched, no_stop_trim, *, gpt_oss=False, tool_close=()):
+def _trim(
+    output,
+    matched,
+    no_stop_trim,
+    *,
+    gpt_oss=False,
+    tool_close=(),
+    offset_from_end=None,
+):
     stub = SimpleNamespace(
         is_tool_call_parser_gpt_oss=gpt_oss, tool_close_token_ids=frozenset(tool_close)
     )
     finished_reason = None if matched is None else {"matched": matched}
+    if offset_from_end is not None:
+        finished_reason["matched_offset_from_end"] = offset_from_end
     return DetokenizerManager.trim_matched_stop(
         stub, output, finished_reason, no_stop_trim
     )
@@ -43,6 +53,37 @@ class TestTrimMatchedStop(unittest.TestCase):
         # no_stop_trim=True: keep through the stop, drop the over-generated tail.
         self.assertEqual(
             _trim("ans\n\nQuestion: A", "Question", True), "ans\n\nQuestion"
+        )
+
+    def test_str_first_occurrence_within_last_token(self):
+        # One token can hold the stop string twice ("\n\n\n\n" is a single token
+        # in the Qwen vocab): the first occurrence is the hit.
+        self.assertEqual(
+            _trim("The answer is 42\n\n\n\n", "\n\n", False), "The answer is 42"
+        )
+
+    def test_str_reasoning_quote_trims_at_reported_hit(self):
+        # The reasoning quotes the stop string; the scheduler reports where the
+        # occurrence that ended the request starts, so the answer survives.
+        output = 'think "Question" </think>ans\n\nQuestion: A'
+        offset = len("Question: A")
+        self.assertEqual(
+            _trim(output, "Question", False, offset_from_end=offset),
+            'think "Question" </think>ans\n\n',
+        )
+        self.assertEqual(
+            _trim(output, "Question", True, offset_from_end=offset),
+            'think "Question" </think>ans\n\nQuestion',
+        )
+
+    def test_str_reported_offset_must_point_at_stop(self):
+        # A reported position that does not hold the stop string falls back to
+        # the first occurrence.
+        output = 'think "Question" </think>ans\n\nQuestion: A'
+        self.assertEqual(_trim(output, "Question", False, offset_from_end=3), 'think "')
+        self.assertEqual(
+            _trim(output, "Question", False, offset_from_end=len(output) + 1),
+            'think "',
         )
 
     # --- stop token ---

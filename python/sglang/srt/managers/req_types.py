@@ -509,15 +509,22 @@ class FINISH_MATCHED_TOKEN(BaseFinishReason):
 
 
 class FINISH_MATCHED_STR(BaseFinishReason):
-    def __init__(self, matched: str):
+    def __init__(self, matched: str, offset_from_end: Optional[int] = None):
         super().__init__()
         self.matched = matched
+        # Characters from the start of the stop string that ended the request to
+        # the end of the kept output. Set only when a reasoning section, which may
+        # quote the stop string, precedes the answer.
+        self.offset_from_end = offset_from_end
 
     def to_json(self):
-        return {
+        result = {
             "type": "stop",  # to match OpenAI API's return value
             "matched": self.matched,
         }
+        if self.offset_from_end is not None:
+            result["matched_offset_from_end"] = self.offset_from_end
+        return result
 
 
 class FINISHED_MATCHED_REGEX(BaseFinishReason):

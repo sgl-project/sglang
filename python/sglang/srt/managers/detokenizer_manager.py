@@ -185,7 +185,16 @@ class DetokenizerManager(MultiHttpWorkerDetokenizerMixin):
 
         # Trim stop str.
         if isinstance(matched, str) and isinstance(output, str):
-            pos = output.find(matched)
+            pos = -1
+            offset_from_end = finished_reason.get("matched_offset_from_end")
+            if offset_from_end is not None:
+                # A reasoning section before the answer may quote the stop string;
+                # trim where the occurrence that ended the request starts.
+                pos = len(output) - offset_from_end
+                if pos < 0 or not output.startswith(matched, pos):
+                    pos = -1
+            if pos == -1:
+                pos = output.find(matched)
             if pos == -1:
                 return output
             end = pos + len(matched)
