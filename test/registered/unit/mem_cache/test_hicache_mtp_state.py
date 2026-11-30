@@ -110,6 +110,40 @@ def test_dspark_draft_swa_rows_decide_the_hicache_layout(
         assert target.mtp_draft_device_pools == ()
 
 
+def test_linker_only_keeps_packed_for_differing_draft_rows(monkeypatch):
+    target_pool = _dsv4_pool_stub(544 * 128)
+    draft_pool = _dsv4_pool_stub(608 * 128)
+    monkeypatch.setattr(spec, "_can_pack_hicache_mtp", lambda *_: True)
+    monkeypatch.setattr(
+        spec,
+        "get_memory",
+        lambda: SimpleNamespace(
+            enable_hierarchical_cache=False,
+            enable_unified_cache_external_linker=True,
+        ),
+    )
+    monkeypatch.setattr(
+        spec,
+        "get_disagg",
+        lambda: SimpleNamespace(disaggregation_decode_retraction_backup=None),
+    )
+    target = SimpleNamespace(spec_algorithm=None, token_to_kv_pool=target_pool)
+    runner = SimpleNamespace(
+        model_config=SimpleNamespace(num_nextn_predict_layers=0),
+        token_to_kv_pool=draft_pool,
+        runner_ids=SimpleNamespace(is_fused_draft=False),
+    )
+    worker = SimpleNamespace(
+        target_worker=SimpleNamespace(model_runner=target),
+        _draft_model_runners=lambda: (runner,),
+    )
+
+    plan = spec.BaseSpecWorker._build_hicache_draft_plan(worker)
+
+    assert plan.mode == spec.HiCacheDraftMode.PACKED
+    assert target.mtp_draft_device_pools == (draft_pool,)
+
+
 @pytest.mark.parametrize("missing_target", [False, True])
 def test_separate_state_requires_compatible_slot_ownership(monkeypatch, missing_target):
     target_pool = None if missing_target else object()

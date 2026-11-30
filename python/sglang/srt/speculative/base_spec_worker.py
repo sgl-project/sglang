@@ -330,11 +330,11 @@ class BaseSpecWorker(ABC):
         target_model_runner.mtp_draft_device_pools = ()
         target_model_runner.mtp_draft_mamba_pools = ()
         spec_algorithm = target_model_runner.spec_algorithm
-        if not (
-            get_memory().enable_hierarchical_cache
-            or get_memory().enable_unified_cache_external_linker
-            or get_disagg().disaggregation_decode_retraction_backup == "host_pool"
-        ):
+        memory = get_memory()
+        host_pools_enabled = memory.enable_hierarchical_cache or (
+            get_disagg().disaggregation_decode_retraction_backup == "host_pool"
+        )
+        if not (host_pools_enabled or memory.enable_unified_cache_external_linker):
             return HiCacheDraftPlan()
 
         draft_runners = self._draft_model_runners()
@@ -356,8 +356,14 @@ class BaseSpecWorker(ABC):
                 mode=HiCacheDraftMode.FUSED, device_pools=draft_pools
             )
         pack_eligible = _can_pack_hicache_mtp(spec_algorithm, draft_runners)
-        if pack_eligible and not _packed_swa_rows_match_target(
-            target_model_runner.token_to_kv_pool, draft_pools
+        # A linker-only plan has no host pages; its device group can hold a
+        # draft whose rows differ from the target's, so keep it packed there.
+        if (
+            pack_eligible
+            and host_pools_enabled
+            and not _packed_swa_rows_match_target(
+                target_model_runner.token_to_kv_pool, draft_pools
+            )
         ):
             logger.info(
                 "HiCache draft SWA rows differ from the target's; using a "
