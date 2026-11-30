@@ -2,9 +2,7 @@ import logging
 from abc import ABC
 from contextlib import contextmanager
 
-import torch
-
-from sglang.srt.utils.device import is_xpu
+from sglang.srt.utils.device import get_device_module, is_xpu
 
 try:
     import torch_memory_saver
@@ -22,6 +20,20 @@ except ImportError as e:
     pass
 
 logger = logging.getLogger(__name__)
+
+
+def _saver_drains_before_unmap() -> bool:
+    """Whether torch_memory_saver drains the device itself before ``tms_pause``.
+
+    The XPU backend has done this since v0.0.10, over the devices a tag actually
+    lives on (``_xpu_sync_affected_devices``); the minimum supported release,
+    0.0.9.post1, synchronizes nowhere on any backend. Detected by capability
+    rather than by platform so that a backend which grows the same guard stops
+    paying for the extra synchronize without a change here.
+    """
+    return hasattr(_memory_saver, "_sync_affected_devices") or hasattr(
+        _memory_saver, "_xpu_sync_affected_devices"
+    )
 
 _warned_xpu_cuda_graph = False
 
@@ -128,9 +140,11 @@ class _TorchMemorySaverAdapterReal(TorchMemorySaverAdapter):
         return _memory_saver.disable()
 
     def pause(self, tag: str):
-        if self.enabled:
+        if self.enabled and not _saver_drains_before_unmap():
             # Finish asynchronous device work before unmapping its backing pages.
-            torch.get_device_module().synchronize()
+            # Device-wide on purpose: the work can sit on a stream this thread is
+            # not using, and only a device-wide wait covers those.
+            get_device_module().synchronize()
         return _memory_saver.pause(tag=tag)
 
     def resume(self, tag: str):

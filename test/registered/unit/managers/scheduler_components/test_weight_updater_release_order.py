@@ -39,7 +39,11 @@ ALL_TAGS = [
 class TestReleaseMemoryOccupationSynchronize(CustomTestCase):
     def _release(self, tags):
         events = []
-        memory_saver = MagicMock(enabled=True)
+        # spec keeps the capability probe in torch_memory_saver_adapter from
+        # seeing private attributes a bare MagicMock would invent: this fake
+        # provides no drain, so the adapter must synchronize before pausing.
+        memory_saver = MagicMock(spec=["enabled", "pause"])
+        memory_saver.enabled = True
         memory_saver.pause.side_effect = lambda tag: events.append(("pause", tag))
         with patch.object(
             weight_updater_module,
@@ -80,14 +84,15 @@ class TestReleaseMemoryOccupationSynchronize(CustomTestCase):
                 "torch.distributed.barrier",
                 lambda *args, **kwargs: events.append(("barrier", None)),
             ),
+            patch.object(adapter_module, "get_device_module") as adapter_device,
             patch.object(
-                weight_updater_module.torch,
-                "get_device_module",
-            ) as get_device_module,
+                weight_updater_module.torch, "get_device_module"
+            ) as release_device,
         ):
-            get_device_module.return_value.synchronize.side_effect = lambda: (
-                events.append(("sync", None))
-            )
+            for device in (adapter_device, release_device):
+                device.return_value.synchronize.side_effect = lambda: events.append(
+                    ("sync", None)
+                )
             out = manager.release_memory_occupation(
                 ReleaseMemoryOccupationReqInput(tags=tags)
             )
@@ -115,12 +120,27 @@ class TestReleaseMemoryOccupationSynchronize(CustomTestCase):
                 self.assertTrue(out.success)
                 self.assertEqual(events, expected + [sync, barrier])
 
-    def test_disabled_backend_preserves_pause_delegation(self):
+    def test_backend_that_drains_itself_is_not_synchronized(self):
+        # v0.0.10+ XPU synchronizes the affected devices inside tms_pause, so the
+        # adapter must not add a device-wide drain on top of it.
         adapter = adapter_module._TorchMemorySaverAdapterReal()
-        memory_saver = MagicMock(enabled=False)
+        memory_saver = MagicMock(spec=["enabled", "pause", "_xpu_sync_affected_devices"])
+        memory_saver.enabled = True
         with (
             patch.object(adapter_module, "_memory_saver", memory_saver, create=True),
-            patch.object(adapter_module.torch, "get_device_module") as get_device,
+            patch.object(adapter_module, "get_device_module") as get_device,
+        ):
+            adapter.pause(GPU_MEMORY_TYPE_WEIGHTS)
+        get_device.assert_not_called()
+        memory_saver.pause.assert_called_once_with(tag=GPU_MEMORY_TYPE_WEIGHTS)
+
+    def test_disabled_backend_preserves_pause_delegation(self):
+        adapter = adapter_module._TorchMemorySaverAdapterReal()
+        memory_saver = MagicMock(spec=["enabled", "pause"])
+        memory_saver.enabled = False
+        with (
+            patch.object(adapter_module, "_memory_saver", memory_saver, create=True),
+            patch.object(adapter_module, "get_device_module") as get_device,
         ):
             adapter.pause(GPU_MEMORY_TYPE_WEIGHTS)
         get_device.assert_not_called()
