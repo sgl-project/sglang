@@ -466,8 +466,24 @@ def _compact_control_frames(raw: torch.Tensor) -> torch.Tensor:
     return raw
 
 
-def _frame_digest(frames: torch.Tensor) -> bytes:
-    digest = hashlib.sha256()
+def _fit_control_in_chunks(
+    frames_at: Callable[[int, int], torch.Tensor],
+    total_frames: int,
+    *,
+    fit: Callable[[torch.Tensor], torch.Tensor],
+    chunk_frames: int,
+) -> torch.Tensor:
+    return torch.cat(
+        [
+            fit(frames_at(start, min(start + chunk_frames, total_frames)))
+            for start in range(0, total_frames, chunk_frames)
+        ],
+        dim=1,
+    )
+
+
+def _frame_digest(frames: torch.Tensor, *, digest: Any | None = None) -> bytes:
+    hasher = hashlib.sha256() if digest is None else digest
     for start in range(0, int(frames.shape[1]), 16):
         chunk = (
             frames[:, start : start + 16]
@@ -476,8 +492,8 @@ def _frame_digest(frames: torch.Tensor) -> bytes:
             .cpu()
             .contiguous()
         )
-        digest.update(memoryview(chunk.reshape(-1).view(torch.uint8).numpy()).cast("B"))
-    return digest.digest()
+        hasher.update(memoryview(chunk.reshape(-1).view(torch.uint8).numpy()).cast("B"))
+    return hasher.digest()
 
 
 def encode_decoding_control_latent(
@@ -521,46 +537,61 @@ def encode_decoding_control_latent(
         and not (model_parallel_is_initialized() and get_world_size() > 1)
     )
     if use_cache:
+        digest = hashlib.sha256()
+        group_bounds: list[tuple[int, int]] = []
+        frame_channels = 0
+        frame_dtype: torch.dtype | None = None
+        frame_hw: tuple[int, int] | None = None
         for latent_frames in count(1):
             stop = vae.causal_prefix_frames(latent_frames)
             if decode.wait(stop) < stop:
                 break
+            group = decode.frames(encoded_frames, stop)
+            if fit is not None:
+                group = fit(group)
+                fitted.append(group)
+            frame_channels = int(group.shape[0])
+            frame_dtype = group.dtype
+            frame_hw = (int(group.shape[2]), int(group.shape[3]))
+            _frame_digest(group, digest=digest)
+            group_bounds.append((encoded_frames, stop))
             encoded_frames = stop
         if encoded_frames == 0:
             latent = stream_posterior().mode()
             return _normalized_latent(vae, latent), decode.frames(0, 0)
-        raw = decode.frames(0, encoded_frames)
-        frames = _compact_control_frames(raw) if fit is None else fit(raw)
         cache_args = (
             "control_frames",
-            str(frames.dtype),
-            tuple(frames.shape),
-            _frame_digest(frames),
+            str(frame_dtype),
+            (frame_channels, encoded_frames, *frame_hw),
+            digest.digest(),
             bool(float32_normalization),
             str(vae_dtype),
         )
 
         def encode_consumed():
             def consumed_groups() -> Iterator[torch.Tensor]:
-                start = 0
-                for latent_frames in count(1):
-                    stop = vae.causal_prefix_frames(latent_frames)
-                    if stop > encoded_frames:
-                        return
+                group_tensors = (
+                    iter(fitted)
+                    if fit is not None
+                    else (decode.frames(start, stop) for start, stop in group_bounds)
+                )
+                for group in group_tensors:
                     yield normalize_control_pixels(
-                        upload_control_frames(frames[:, start:stop], device).unsqueeze(
-                            0
-                        ),
+                        upload_control_frames(group, device).unsqueeze(0),
                         dtype=vae_dtype,
                         float32_first=float32_normalization,
                     )
-                    start = stop
 
             with torch.no_grad():
                 return vae.encode_causal_groups(consumed_groups())
 
         posterior = cached_vae_call(
             vae, "encode_decoding_control_latent", cache_args, encode_consumed
+        )
+        frames = (
+            _compact_control_frames(decode.frames(0, encoded_frames))
+            if fit is None
+            else torch.cat(fitted, dim=1)
         )
         return _normalized_latent(vae, posterior.mode()), frames
 
@@ -751,13 +782,22 @@ class CosmosDreamsControlVideoStage(PipelineStage):
             requested_frames=int(batch.num_frames),
             manifest=manifest,
         )
-        frames = clip[:, :total_frames]
         fit = control_fit(batch, source_hw)
+        fitted_frames = (
+            clip[:, :total_frames]
+            if fit is None
+            else _fit_control_in_chunks(
+                lambda start, stop: clip[:, start:stop],
+                total_frames,
+                fit=fit,
+                chunk_frames=manifest.temporal_compression_factor,
+            )
+        )
         record_transfer_plan(
             self,
             batch,
             manifest=manifest,
-            frames=frames if fit is None else fit(frames),
+            frames=fitted_frames,
             source=control_path,
         )
         return batch
@@ -848,8 +888,16 @@ class CosmosDreamsTransferPrepareStage(PipelineStage):
             )
             if latent is None:
                 # Trimmed first: a frame the rollout never sees is not resized.
-                raw = decode.frames(0, total_frames)
-                frames = _compact_control_frames(raw) if fit is None else fit(raw)
+                frames = (
+                    _compact_control_frames(decode.frames(0, total_frames))
+                    if fit is None
+                    else _fit_control_in_chunks(
+                        decode.frames,
+                        total_frames,
+                        fit=fit,
+                        chunk_frames=self.manifest.temporal_compression_factor,
+                    )
+                )
         finally:
             decode.close()
         if int(frames.shape[1]) != total_frames:

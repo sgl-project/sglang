@@ -753,6 +753,46 @@ class TestTransferFramesAndHistory(unittest.TestCase):
         self.assertTrue(torch.equal(zero_latent, first_latent))
         self.assertTrue(torch.equal(zero_frames, first_frames))
 
+        long_clip = (
+            (torch.arange(9 * 4 * 4 * 3) % 256).to(torch.uint8).reshape(9, 4, 4, 3)
+        )
+        fit_sizes: list[int] = []
+
+        def recording_fit(group):
+            fit_sizes.append(int(group.shape[1]))
+            return resize_center_crop_uint8(group, height=4, width=4)
+
+        chunked_vae = _CountingVae().eval()
+        chunked_cache = ConditioningCache(64 * 1024 * 1024)
+        for _ in range(2):
+            with mock.patch.object(
+                control_clip,
+                "iter_video_frames",
+                side_effect=_iter_source(long_clip),
+            ):
+                long_decode = ControlClipDecode("long.mp4", max_frames=9)
+                try:
+                    with torch.no_grad(), chunked_cache.scope():
+                        chunked_latent, chunked_frames = encode_decoding_control_latent(
+                            chunked_vae,
+                            long_decode,
+                            fit=recording_fit,
+                            device=device,
+                        )
+                finally:
+                    long_decode.close()
+        self.assertEqual(fit_sizes, [1, 4, 4, 1, 4, 4])
+        self.assertEqual((chunked_vae.calls, chunked_cache.hits), (3, 1))
+        self.assertTrue(
+            torch.equal(
+                chunked_frames,
+                resize_center_crop_uint8(
+                    long_clip.permute(3, 0, 1, 2).contiguous(), height=4, width=4
+                ),
+            )
+        )
+        self.assertEqual(tuple(chunked_latent.shape), (1, 1, 3, 4, 4))
+
     def test_long_prompt_is_truncated_like_training(self):
         tokenizer = _FakeTokenizer()
         tokenizer.template_ids = list(range(5000))
