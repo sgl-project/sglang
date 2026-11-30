@@ -340,6 +340,15 @@ class TestNPUKimiK3W4A8_1P1D_Dummy(TestNpuAccuracyMultiNodePdSepTestCaseBase):
             **bench_kwargs,
         )
         previous = getattr(self, "min_hit_rate_pcts", None)
+        expected_requests = bench_kwargs.get("num_prompts")
+        if expected_requests:
+            successful = int(metrics.get("successful_requests") or 0)
+            self.assertEqual(
+                successful,
+                expected_requests,
+                f"only {successful}/{expected_requests} benchmark requests succeeded; "
+                "a failed request would make the hit-rate numbers meaningless",
+            )
         self.min_hit_rate_pcts = tiers
         try:
             assert_metrics(self, metrics)
