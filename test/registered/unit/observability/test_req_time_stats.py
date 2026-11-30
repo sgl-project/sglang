@@ -42,6 +42,18 @@ def _meta_info(stats: rts.SchedulerReqTimeStats) -> dict:
 
 
 class TestOutputMetaInfo(CustomTestCase):
+    def test_decode_handoff_stamp_survives_both_ipc_codecs(self):
+        stats = rts.SchedulerReqTimeStats(enable_metrics=True)
+        stats.set_decode_first_token_time(12.5)
+        stats.set_decode_first_token_time(13.0)
+
+        with mock.patch.object(rts, "global_diff_realtime_monotonic", 1_000_000.0):
+            sent = _round_trip(stats.to_output_time_stats())
+
+        self.assertEqual(sent.decode_first_token_time, 1_000_012.5)
+        self.assertIsNone(sent.prefill_finished_time)
+        self.assertNotIn("prefill_finished_time", sent.to_meta_info())
+
     def test_first_token_latency_requires_valid_timestamps(self):
         for created, first, expected in (
             (1.0, 1.5, 0.5),
