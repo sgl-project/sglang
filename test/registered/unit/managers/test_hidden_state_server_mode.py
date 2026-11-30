@@ -8,7 +8,7 @@ from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 
 class TestHiddenStateServerMode(CustomTestCase):
@@ -21,7 +21,8 @@ class TestHiddenStateServerMode(CustomTestCase):
         override.install()
         self.addCleanup(override.restore)
         manager = TokenizerManager.__new__(TokenizerManager)
-        manager.context_len = 128
+        manager.max_req_len = 128
+        manager.max_req_input_len = 122
         manager.num_reserved_tokens = 0
         manager.allow_auto_truncate = False
         manager.validate_total_tokens = False
