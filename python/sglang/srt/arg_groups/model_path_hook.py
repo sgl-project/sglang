@@ -275,10 +275,15 @@ def handle_load_format(server_args: Any):
             "that selects IPC loading automatically."
         )
 
-    # Speculative decoding loads an extra draft model whose weights the
-    # daemon does not export, so refuse the combination up front instead of
-    # failing deep inside draft-worker load (draft-model daemon TBD).
-    if cfg.weight_cache_mode != "off" and cfg.speculative_algorithm is not None:
+    # DSpark reads its draft from disk; the cache serves only its target.
+    if (
+        cfg.weight_cache_mode != "off"
+        and cfg.speculative_algorithm is not None
+        and not (
+            cfg.quantization == "minimax_m3_nvfp4"
+            and cfg.speculative_algorithm == "DSPARK"
+        )
+    ):
         raise ValueError(
             "--weight-cache-mode is not supported together with speculative "
             "decoding (--speculative-algorithm): the weight cache daemon does "

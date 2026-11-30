@@ -134,11 +134,22 @@ def _fp8_round_trips_via_ipc(quant_config: Any) -> bool:
     return _get_quant_field(quant_config, "weight_block_size") is not None
 
 
+def _minimax_m3_round_trips_via_ipc(_quant_config: Any) -> bool:
+    from sglang.srt.runtime_context import get_exec, get_platform
+
+    return (
+        get_platform().is_blackwell
+        and get_exec().moe.moe_runner_backend == "flashinfer_trtllm_routed"
+        and get_exec().moe.moe_a2a_backend == "none"
+    )
+
+
 # quant_method name -> predicate(quant_config) -> bool (True == verified safe).
 # A method absent from this registry is unsupported and hard-errors.
 IPC_QUANT_ALLOWLIST = {
     "": lambda _quant_config: True,  # unquantized
     "fp8": _fp8_round_trips_via_ipc,  # only block-wise FP8 verified
+    "minimax_m3_nvfp4": _minimax_m3_round_trips_via_ipc,
 }
 
 

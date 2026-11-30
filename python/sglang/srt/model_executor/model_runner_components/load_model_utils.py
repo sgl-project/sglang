@@ -337,6 +337,7 @@ def build_load_config(
 def maybe_enable_ipc_weight_cache(
     *,
     load_config: LoadConfig,
+    is_draft_worker: bool = False,
 ) -> None:
     """Switch ``load_config`` onto the IPC weight-cache path, in place.
 
@@ -345,6 +346,9 @@ def maybe_enable_ipc_weight_cache(
     so a second call (e.g. a weight reload) can't overwrite the captured
     fallback format.
     """
+    if is_draft_worker:
+        load_config.weight_cache_mode = "off"
+        return
     if get_model().weight_cache_mode == "off":
         return
 
@@ -417,7 +421,7 @@ def load_model_with_memory_saver(
 
     # In zero-copy IPC mode, the weights are shared with the daemon via
     # CUDA IPC and must not be offloaded/reloaded by the memory saver.
-    is_ipc_zero_copy = get_model().weight_cache_mode != "off"
+    is_ipc_zero_copy = load_config.weight_cache_mode != "off"
     if is_ipc_zero_copy and enable_cpu_backup:
         logger.warning(
             "[ModelRunner] Disabling weights CPU backup in zero-copy IPC mode — "

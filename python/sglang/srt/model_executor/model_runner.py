@@ -1467,6 +1467,7 @@ class ModelRunner:
 
         maybe_enable_ipc_weight_cache(
             load_config=self.load_config,
+            is_draft_worker=self.is_draft_worker,
         )
         if self.device == "cpu":
             self.model_config = adjust_config_with_unaligned_cpu_tp(

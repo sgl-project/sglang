@@ -566,7 +566,9 @@ class TestLoadSpecMismatches(CustomTestCase):
 
     def test_daemon_serves_only_a_matching_engine(self):
         daemon = WeightCacheDaemon.__new__(WeightCacheDaemon)
-        daemon.load_spec = types.SimpleNamespace(role="target")  # export reads only the role
+        daemon.load_spec = types.SimpleNamespace(
+            role="target"
+        )  # export reads only the role
         daemon.gpu_id = 0
         daemon.config = _make_message()
         daemon.state_entries = {}
@@ -603,7 +605,9 @@ class TestEngineFetchesFromTheDaemon(CustomTestCase):
 
     def _fetch(self, daemon_config, *, handle_connection=None, model_config=None):
         daemon = WeightCacheDaemon.__new__(WeightCacheDaemon)
-        daemon.load_spec = types.SimpleNamespace(role="target")  # export reads only the role
+        daemon.load_spec = types.SimpleNamespace(
+            role="target"
+        )  # export reads only the role
         daemon.gpu_id = 0
         daemon.config = daemon_config
         daemon.state_entries = {}
@@ -831,6 +835,86 @@ class TestDaemonLaunchConfiguration(CustomTestCase):
 
 
 class TestIpcQuantAllowlist(CustomTestCase):
+    def test_minimax_gate_rejects_unverified_weight_layouts(self):
+        from unittest import mock
+
+        for blackwell, runner, a2a, supported in (
+            (True, "flashinfer_trtllm_routed", "none", True),
+            (False, "flashinfer_trtllm_routed", "none", False),
+            (True, "triton", "none", False),
+            (True, "flashinfer_trtllm_routed", "megamoe", False),
+        ):
+            with self.subTest(blackwell=blackwell, runner=runner, a2a=a2a):
+                with (
+                    mock.patch(
+                        "sglang.srt.runtime_context.get_platform",
+                        return_value=SimpleNamespace(is_blackwell=blackwell),
+                    ),
+                    mock.patch(
+                        "sglang.srt.runtime_context.get_exec",
+                        return_value=SimpleNamespace(
+                            moe=SimpleNamespace(
+                                moe_runner_backend=runner, moe_a2a_backend=a2a
+                            )
+                        ),
+                    ),
+                ):
+                    if supported:
+                        check_ipc_quant_support(
+                            "minimax_m3_nvfp4", None, where="client"
+                        )
+                    else:
+                        with self.assertRaises(UnsupportedQuantForIPCError):
+                            check_ipc_quant_support(
+                                "minimax_m3_nvfp4", None, where="client"
+                            )
+
+    def test_dspark_draft_keeps_its_disk_loader(self):
+        """A draft must not request the cached target's weights."""
+        from unittest import mock
+
+        from sglang.srt.configs.load_config import LoadConfig, LoadFormat
+        from sglang.srt.model_executor.model_runner_components import load_model_utils
+
+        target = LoadConfig(weight_cache_mode="client")
+        draft = LoadConfig(weight_cache_mode="client", load_format="safetensors")
+        with mock.patch.object(
+            load_model_utils,
+            "get_model",
+            return_value=SimpleNamespace(weight_cache_mode="client"),
+        ):
+            load_model_utils.maybe_enable_ipc_weight_cache(
+                load_config=target, is_draft_worker=False
+            )
+            load_model_utils.maybe_enable_ipc_weight_cache(
+                load_config=draft, is_draft_worker=True
+            )
+        self.assertEqual(target.load_format, LoadFormat.IPC_CACHE)
+        self.assertEqual(draft.load_format, LoadFormat.SAFETENSORS)
+        self.assertEqual(draft.weight_cache_mode, "off")
+
+    def test_only_minimax_dspark_bypasses_speculative_cache_rejection(self):
+        from sglang.srt.arg_groups.model_path_hook import handle_load_format
+        from sglang.srt.server_args import ServerArgs
+
+        for quant, algorithm, supported in (
+            ("minimax_m3_nvfp4", "DSPARK", True),
+            ("minimax_m3_nvfp4", "DFLASH", False),
+            ("fp8", "DSPARK", False),
+        ):
+            args = ServerArgs(
+                model_path="/unused",
+                load_format="safetensors",
+                quantization=quant,
+                speculative_algorithm=algorithm,
+                weight_cache_mode="client",
+            )
+            if supported:
+                handle_load_format(args)
+            else:
+                with self.assertRaisesRegex(ValueError, "speculative"):
+                    handle_load_format(args)
+
     def test_unquantized_is_supported(self):
         self.assertTrue(is_ipc_quant_supported("", None))
 

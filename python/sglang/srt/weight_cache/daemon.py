@@ -1086,6 +1086,7 @@ if __name__ == "__main__":
     from sglang.srt.server_args import prepare_server_args
 
     server_args = prepare_server_args(server_argv)
+    server_args.resolve_once()
     daemon_args = WeightCacheDaemonArgs.from_cli_args(worker_ns)
     if daemon_args.gpu_id is not None or daemon_args.tp_rank is not None:
         gpu_id = (
