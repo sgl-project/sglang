@@ -1,3 +1,8 @@
+# Contains short excerpts of DeepGEMM (https://github.com/deepseek-ai/DeepGEMM) used as patch
+# anchors: deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh and
+# deep_gemm/include/deep_gemm/scheduler/mega_moe.cuh of sgl-deep-gemm 0.2.9
+# (sgl-project/DeepGEMM d66c3ada77), and adds the fences of deepseek-ai/DeepGEMM#525
+# (09e7d8e7ed). DeepGEMM is licensed under the MIT License, Copyright (c) 2025 DeepSeek.
 """DeepGEMM #525 MegaMoE acquire -> TMA fences for sgl-deep-gemm 0.2.9 (image v2).
 
 Upstream DeepGEMM #525 (09e7d8e7ed) adds ``fence.proxy.async.global`` after the
