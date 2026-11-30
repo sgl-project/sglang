@@ -2,6 +2,7 @@ import math
 import unittest
 
 import torch
+from torch.utils._python_dispatch import TorchDispatchMode
 
 from sglang.srt.layers.attention.minimax_sparse_ops.msa_plan import (
     build_msa_v1_page_table,
@@ -21,6 +22,19 @@ def _reference(req_to_token, req_pool_indices, max_seqlen_k):
         for p in range(pages):
             out[r, p] = int(req_to_token[row, p * _PAGE]) // _PAGE
     return out
+
+
+class _LargestOutput(TorchDispatchMode):
+    def __init__(self):
+        super().__init__()
+        self.numel = 0
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        out = func(*args, **(kwargs or {}))
+        for t in out if isinstance(out, (tuple, list)) else (out,):
+            if isinstance(t, torch.Tensor):
+                self.numel = max(self.numel, t.numel())
+        return out
 
 
 class TestBuildMsaV1PageTable(CustomTestCase):
@@ -44,6 +58,15 @@ class TestBuildMsaV1PageTable(CustomTestCase):
                     torch.testing.assert_close(
                         got, _reference(table, idx, max_seqlen_k), rtol=0, atol=0
                     )
+
+    def test_no_full_row_copy(self):
+        # Gathering whole rows before the columns copied 64 GiB for the
+        # 1M-context extend-autotune batch; only rows x pages may be built.
+        table = torch.zeros((64, 65536), dtype=torch.int32)
+        idx = torch.arange(64, dtype=torch.int32)
+        with _LargestOutput() as mode:
+            build_msa_v1_page_table(table, idx, max_seqlen_k=256)
+        self.assertLessEqual(mode.numel, 64 * 2)
 
 
 if __name__ == "__main__":
