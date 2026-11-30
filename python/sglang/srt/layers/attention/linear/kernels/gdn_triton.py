@@ -68,8 +68,6 @@ class TritonGDNKernel(LinearAttnKernelBase):
         num_v_heads: int,
         head_v_dim: int,
         read_only_state_rows: Optional[torch.Tensor] = None,
-        beam_replay_group_ids: Optional[torch.Tensor] = None,
-        beam_replay_slots: Optional[torch.Tensor] = None,
         beam_replay_window_rows: Optional[torch.Tensor] = None,
         **kwargs,
     ) -> torch.Tensor:
@@ -114,11 +112,9 @@ class TritonGDNKernel(LinearAttnKernelBase):
             and replayssm_g is not None
             and replayssm_write_pos is not None
         ):
-            assert (
-                read_only_state_rows is None
-                and beam_replay_group_ids is None
-                and beam_replay_window_rows is None
-            ), "ReplaySSM decode needs private state"
+            assert read_only_state_rows is None and beam_replay_window_rows is None, (
+                "ReplaySSM decode needs private state"
+            )
             fused_recurrent_linear_replayssm_decode(
                 mixed_qkv=mixed_qkv,
                 a=a,
@@ -150,8 +146,6 @@ class TritonGDNKernel(LinearAttnKernelBase):
             ssm_state_indices=cache_indices,
             use_qk_l2norm_in_kernel=True,
             read_only_state_rows=read_only_state_rows,
-            beam_replay_group_ids=beam_replay_group_ids,
-            beam_replay_slots=beam_replay_slots,
             beam_replay_window_rows=beam_replay_window_rows,
         )
 

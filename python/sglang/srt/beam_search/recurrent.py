@@ -28,25 +28,26 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-class GdnBeamReplayInputs(msgspec.Struct, frozen=True):
-    group_ids: torch.Tensor | None = None
-    slots: torch.Tensor | None = None
-    window_rows: torch.Tensor | None = None
-    conv_replay_rows: torch.Tensor | None = None
+class BeamReplayInputs(msgspec.Struct, frozen=True):
+    window_rows: torch.Tensor
+    conv_replay_rows: torch.Tensor
+
+
+class PackedBeamReplayPlan(msgspec.Struct, frozen=True):
+    checkpoint_slots: int
+    steps: int
+    ssm_slots: int
+    ssm_per_slot: int
+    conv_slots: int
+    conv_per_slot: int
+
+    @property
+    def member_slots(self) -> int:
+        return self.checkpoint_slots + self.ssm_slots + self.conv_slots
 
 
 class PackedTokBeamReplay:
-    """Slot-compressed SSM/GDN + Conv1D beam replay for arbitrary fixed length N.
-
-    - For N <= GDN_BEAM_REPLAY_WINDOW + 2 (N in {3, 4, 5}):
-      Retains only the leader's immutable prefill slot (no per-beam checkpoint
-      slots and zero state copies), packing all (N - 2) * width rank-1 SSM/GDN
-      updates and pre-conv vectors into disjoint slices of temporal slots.
-    - For N > GDN_BEAM_REPLAY_WINDOW + 2 (N >= 6):
-      Replays up to GDN_BEAM_REPLAY_WINDOW packed SSM/GDN + Conv1D updates
-      between periodic in-kernel checkpoint folds (every W + 1 steps),
-      eliminating all per-step conv_only state copies.
-    """
+    """Pack bounded recurrent and Conv1D histories between dense state folds."""
 
     def __init__(
         self,
@@ -88,13 +89,10 @@ class PackedTokBeamReplay:
     ) -> torch.Tensor:
         depth = self.depth(group.num_generated)
         state_slots = self.checkpoints[self.anchor_rows]
-        padding = state_slots.new_full(
-            (self.width, GDN_BEAM_REPLAY_WINDOW - depth), -1
-        )
+        padding = state_slots.new_full((self.width, GDN_BEAM_REPLAY_WINDOW - depth), -1)
         rec_out = (
             records[depth]
-            if depth < self.num_record_steps
-            and not group.terminal_state_is_read_only()
+            if depth < self.num_record_steps and not group.terminal_state_is_read_only()
             else torch.full_like(state_slots, -1)
         )
         return torch.cat(
@@ -146,59 +144,54 @@ class PackedTokBeamReplay:
         return None
 
 
-def packed_tok_beam_replay_record_steps(max_new_tokens: int) -> int:
-    return min(GDN_BEAM_REPLAY_WINDOW, max_new_tokens - 2)
-
-
-def supports_packed_tok_beam_replay(state: StateStorage) -> bool:
+def _record_capacity(state: StateStorage) -> tuple[int, int] | None:
     temporal = state.pool.mamba_cache.temporal
     conv_list = state.pool.mamba_cache.conv
     if not conv_list or temporal.ndim != 5:
-        return False
+        return None
     conv = conv_list[0]
     if conv.ndim != 4 or not temporal[0].is_contiguous():
-        return False
+        return None
     hv, v, k = temporal.shape[-3:]
     conv_dim = conv.shape[-2]
-    if (
-        (hv * v * k * temporal.element_size()) % conv.element_size() != 0
-        or (k * temporal.element_size()) % conv.element_size() != 0
-    ):
-        return False
-    return (
-        records_per_state_slot(v, k, temporal.element_size()) >= 2
-        and conv_records_per_state_slot(
-            hv, v, k, temporal.element_size(), conv_dim, conv.element_size()
-        )
-        >= 1
-    )
-
-
-def packed_tok_beam_replay_arena_size(
-    width: int, num_record_steps: int, state: StateStorage
-) -> tuple[int, int, int, int]:
-    temporal = state.pool.mamba_cache.temporal
-    conv = state.pool.mamba_cache.conv[0]
-    hv, v, k = temporal.shape[-3:]
-    conv_dim = conv.shape[-2]
+    if (hv * v * k * temporal.element_size()) % conv.element_size() != 0 or (
+        k * temporal.element_size()
+    ) % conv.element_size() != 0:
+        return None
     ssm_per_slot = records_per_state_slot(v, k, temporal.element_size())
     conv_per_slot = conv_records_per_state_slot(
         hv, v, k, temporal.element_size(), conv_dim, conv.element_size()
     )
-    total_records = num_record_steps * width
     return (
-        ceil(total_records / ssm_per_slot),
-        ssm_per_slot,
-        ceil(total_records / conv_per_slot),
-        conv_per_slot,
+        (ssm_per_slot, conv_per_slot) if ssm_per_slot >= 2 and conv_per_slot else None
     )
+
+
+def plan_packed_beam_replay(
+    *, width: int, max_new_tokens: int, state: StateStorage, fresh_slots: int
+) -> PackedBeamReplayPlan | None:
+    steps = min(GDN_BEAM_REPLAY_WINDOW, max_new_tokens - 2)
+    if steps <= 0 or (capacity := _record_capacity(state)) is None:
+        return None
+    ssm_per, conv_per = capacity
+    checkpoints = width - 1 if max_new_tokens > GDN_BEAM_REPLAY_WINDOW + 2 else 0
+    plan = PackedBeamReplayPlan(
+        checkpoints,
+        steps,
+        ceil(steps * width / ssm_per),
+        ssm_per,
+        ceil(steps * width / conv_per),
+        conv_per,
+    )
+    if checkpoints:
+        return plan if fresh_slots + plan.member_slots <= state.slots.size else None
+    return plan if plan.member_slots < width - 1 else None
 
 
 def resolve_beam_state_optimizations(
     *, model_runner: ModelRunner, state: StateStorage | None, static_storage: bool
 ) -> tuple[bool, bool]:
-    requested_replay = envs.SGLANG_ENABLE_BEAM_GDN_RANK_ONE_REPLAY.get()
-    if not (envs.SGLANG_ENABLE_BEAM_TERMINAL_READ_ONLY_STATE.get() or requested_replay):
+    if not envs.SGLANG_ENABLE_BEAM_STATE_REPLAY.get():
         return False, False
     read_only = (
         state is not None
@@ -220,19 +213,17 @@ def resolve_beam_state_optimizations(
         )
 
     replay = (
-        requested_replay
-        and read_only
+        read_only
         and state is not None
         and _supports_gdn_beam_replay(backend=model_runner.attn_backend, state=state)
+        and _record_capacity(state) is not None
     )
     if replay:
-        logger.info("Enabled rank-one GDN beam replay.")
-        if supports_packed_tok_beam_replay(state):
-            logger.info("Enabled slot-compressed recurrent+Conv beam replay.")
-    elif requested_replay:
+        logger.info("Enabled slot-compressed recurrent+Conv beam replay.")
+    elif read_only:
         logger.warning(
-            "Rank-one beam replay requires packed Triton GDN and a compatible "
-            "static state cache; using the standard state path."
+            "Packed beam replay requires a compatible recurrent state layout; "
+            "only terminal writeback is skipped."
         )
     return read_only, replay
 
@@ -316,53 +307,30 @@ def _supports_gdn_beam_replay(
     )
 
 
-def build_gdn_beam_replay_inputs(
+def build_beam_replay_inputs(
     *, tail: BeamTail, num_rows: int, device: torch.device
-) -> GdnBeamReplayInputs | None:
-    inline = [entry for entry in tail.entries if entry.group.use_gdn_beam_replay]
-    packed = [
-        entry
-        for entry in tail.entries
-        if entry.group.packed_tok_replay is not None
-        and not entry.group.launch_complete()
-    ]
-    if not inline and not packed:
-        return None
-    group_ids = slots = window_rows = conv_replay_rows = None
-    if inline:
-        host_ids = [-1] * num_rows
-        inline_slots = []
-        for group_id, entry in enumerate(inline):
-            kv = entry.group.leader.kv
-            assert kv.mamba_pool_idx is not None and kv.beam_mamba_slots is not None
-            inline_slots.extend((kv.mamba_pool_idx.view(1), kv.beam_mamba_slots[:1]))
-            host_ids[entry.leader_idx] = group_id
-            start = tail.num_base_rows + entry.start
-            end = tail.num_base_rows + entry.end
-            host_ids[start:end] = [group_id] * (end - start)
-        group_ids = async_h2d(host_ids, dtype=torch.int32, device=device)
-        slots = torch.cat(inline_slots)
-    if packed:
-        packed_ids = []
-        ssm_metadata = []
-        conv_metadata = []
-        for entry in packed:
-            group = entry.group
-            packed_ids.append(entry.leader_idx)
-            packed_ids.extend(
-                range(tail.num_base_rows + entry.start, tail.num_base_rows + entry.end)
-            )
-            ssm_metadata.append(group.packed_tok_replay.window_rows_for_decode(group))
-            conv_metadata.append(group.packed_tok_replay.conv_rows_for_decode(group))
-        row_ids = async_h2d(packed_ids, dtype=torch.int64, device=device)
-        width = GDN_BEAM_REPLAY_WINDOW + 2
-        window_rows = torch.full((num_rows, width), -1, device=device, dtype=torch.int32)
-        window_rows.index_copy_(0, row_ids, torch.cat(ssm_metadata))
-        conv_replay_rows = torch.full(
-            (num_rows, width), -1, device=device, dtype=torch.int32
+) -> BeamReplayInputs | None:
+    ids, ssm, conv = [], [], []
+    for entry in tail.entries:
+        group = entry.group
+        if group.packed_tok_replay is None or group.launch_complete():
+            continue
+        ids.append(entry.leader_idx)
+        ids.extend(
+            range(tail.num_base_rows + entry.start, tail.num_base_rows + entry.end)
         )
-        conv_replay_rows.index_copy_(0, row_ids, torch.cat(conv_metadata))
-    return GdnBeamReplayInputs(group_ids, slots, window_rows, conv_replay_rows)
+        ssm.append(group.packed_tok_replay.window_rows_for_decode(group))
+        conv.append(group.packed_tok_replay.conv_rows_for_decode(group))
+    if not ids:
+        return None
+    row_ids = async_h2d(ids, dtype=torch.int64, device=device)
+    shape = (num_rows, GDN_BEAM_REPLAY_WINDOW + 2)
+
+    def scatter(parts: list[torch.Tensor]) -> torch.Tensor:
+        rows = torch.full(shape, -1, device=device, dtype=torch.int32)
+        return rows.index_copy_(0, row_ids, torch.cat(parts))
+
+    return BeamReplayInputs(scatter(ssm), scatter(conv))
 
 
 def build_read_only_state_mask(

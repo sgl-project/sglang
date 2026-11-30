@@ -1,6 +1,5 @@
 """The unified buffer's byte budget and its bs=1 floor, from a plan."""
 
-import os
 from typing import Optional, Sequence, Tuple
 
 import msgspec
@@ -346,19 +345,9 @@ def size_plan(
             explicit_chain,
             frozen,
         )
-        allow_packed_beam_oversub = (
-            inp.state_slots is not None
-            and not inp.radix_cache
-            and os.environ.get("SGLANG_ENABLE_BEAM_GDN_RANK_ONE_REPLAY", "").lower()
-            in ("1", "true")
-        )
         capacity = min(
             [full // 2]
-            + (
-                []
-                if allow_packed_beam_oversub
-                else [units[s.name] // strategy.slots_per_request() for s in states]
-            )
+            + [units[s.name] // strategy.slots_per_request() for s in states]
         )
         if candidate <= capacity and chain >= floor:
             low = candidate

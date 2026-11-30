@@ -760,8 +760,9 @@ class Envs:
     # ===================================================================
     # Shared-prompt decode attention for wide beam batches (FlashInfer MHA only).
     SGLANG_ENABLE_BEAM_SHARED_CONTEXT_ATTENTION = EnvBool(False)
-    SGLANG_ENABLE_BEAM_TERMINAL_READ_ONLY_STATE = EnvBool(False)
-    SGLANG_ENABLE_BEAM_GDN_RANK_ONE_REPLAY = EnvBool(False)
+    SGLANG_ENABLE_BEAM_STATE_REPLAY = EnvBoolWithAlias(
+        False, deprecated_name="SGLANG_ENABLE_BEAM_GDN_RANK_ONE_REPLAY"
+    )
     # Replay the trie beam selection step as a CUDA graph.
     SGLANG_ENABLE_BEAM_TRIE_SELECTION_GRAPH = EnvBool(False)
 
@@ -2786,7 +2787,11 @@ class _DeprecatedEnv:
 # ad-hoc warnings. For a rename where the old name must keep working through a
 # descriptor, use EnvBoolWithAlias / EnvIntWithAlias instead. Once the
 # deprecation period ends, move the entry to REMOVED_ENVS.
-_DEPRECATED_ENVS: Dict[str, _DeprecatedEnv] = {}
+_DEPRECATED_ENVS: Dict[str, _DeprecatedEnv] = {
+    "SGLANG_ENABLE_BEAM_TERMINAL_READ_ONLY_STATE": _DeprecatedEnv(
+        note="Use SGLANG_ENABLE_BEAM_STATE_REPLAY for packed replay and terminal writeback elision."
+    ),
+}
 
 
 def _handle_deprecated_envs():

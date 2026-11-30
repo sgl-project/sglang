@@ -239,8 +239,6 @@ def fused_recurrent_gated_delta_rule_packed_decode_kernel(
     ht,
     ssm_state_indices,
     read_only_state_rows,
-    beam_replay_group_ids,
-    beam_replay_slots,
     beam_update_records,
     beam_replay_window_rows,
     scale,
@@ -261,7 +259,6 @@ def fused_recurrent_gated_delta_rule_packed_decode_kernel(
     SOFTPLUS_THRESHOLD: tl.constexpr,
     USE_QK_L2NORM_IN_KERNEL: tl.constexpr,
     HAS_READ_ONLY_STATE_ROWS: tl.constexpr,
-    HAS_BEAM_REPLAY: tl.constexpr,
     BEAM_REPLAY_WINDOW: tl.constexpr,
     RECORDS_PER_SLOT: tl.constexpr,
 ):
@@ -288,24 +285,6 @@ def fused_recurrent_gated_delta_rule_packed_decode_kernel(
     if HAS_READ_ONLY_STATE_ROWS:
         read_only = tl.load(read_only_state_rows + i_n)
     read_idx = state_idx
-    if HAS_BEAM_REPLAY:
-        group = tl.load(beam_replay_group_ids + i_n)
-        has_anchor = group >= 0
-        anchor_idx = tl.load(
-            beam_replay_slots + group * 2, mask=has_anchor, other=-1
-        ).to(tl.int64)
-        is_leader = state_idx == anchor_idx
-        leader_record = tl.load(
-            beam_replay_slots + group * 2 + 1, mask=is_leader, other=0
-        ).to(tl.int64)
-        read_idx = tl.where(has_anchor, anchor_idx, state_idx)
-        record_slot = tl.where(is_leader, leader_record, state_idx)
-        record = (
-            beam_update_records
-            + record_slot * stride_record_slot
-            + i_hv * stride_record_head
-            + tl.where(is_leader, V + K + 1, 0)
-        )
     write_idx = state_idx
     if BEAM_REPLAY_WINDOW:
         window_row = beam_replay_window_rows + i_n * (BEAM_REPLAY_WINDOW + 2)
@@ -318,11 +297,6 @@ def fused_recurrent_gated_delta_rule_packed_decode_kernel(
     p_h0 = h0 + read_idx * stride_init_state_token
     p_h0 = p_h0 + i_hv * V * K + o_v[:, None] * K + o_k[None, :]
     b_h = tl.load(p_h0, mask=mask_h, other=0).to(tl.float32)
-    if HAS_BEAM_REPLAY:
-        if has_anchor & read_only:
-            b_h = _replay_gdn_state(
-                b_h, record, o_v, o_k, mask_v, mask_k, V, K, h0.dtype.element_ty
-            )
     if BEAM_REPLAY_WINDOW:
         if windowed:
             for step in tl.static_range(BEAM_REPLAY_WINDOW):
@@ -381,13 +355,6 @@ def fused_recurrent_gated_delta_rule_packed_decode_kernel(
 
     p_ht = ht + write_idx * stride_final_state_token
     p_ht = p_ht + i_hv * V * K + o_v[:, None] * K + o_k[None, :]
-    if HAS_BEAM_REPLAY:
-        if has_anchor & ~read_only:
-            tl.store(record + o_v, b_v, mask=mask_v)
-            if i_v == 0:
-                tl.store(record + V + o_k, b_k, mask=mask_k)
-                tl.store(record + V + K, decay)
-        mask_h &= ~has_anchor
     if BEAM_REPLAY_WINDOW:
         if record_out >= 0:
             output_record = _gdn_beam_record_ptr(
@@ -422,18 +389,9 @@ def fused_recurrent_gated_delta_rule_packed_decode(
     use_qk_l2norm_in_kernel: bool = False,
     *,
     read_only_state_rows: Optional[torch.Tensor] = None,
-    beam_replay_group_ids: Optional[torch.Tensor] = None,
-    beam_replay_slots: Optional[torch.Tensor] = None,
     beam_replay_window_rows: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Update a dense cache, or record/replay a single GDN state update.
-
-    Each group supplies ``[anchor_slot, leader_record_slot]``. The anchor is
-    immutable; records reuse member slots' dense backing storage, with the
-    leader's record beside the first member's. Negative group IDs take the
-    normal dense path. Windowed rows carry ``[checkpoint, new_record, history...]``;
-    each history entry is a packed address in a reserved state slot, or -1.
-    """
+    """Window rows carry ``[checkpoint, new_record, history...]``; -1 pads history."""
     if mixed_qkv.ndim != 2:
         raise ValueError(
             f"`mixed_qkv` must be a 2D tensor (got ndim={mixed_qkv.ndim})."
@@ -490,15 +448,6 @@ def fused_recurrent_gated_delta_rule_packed_decode(
     HV, V, K = initial_state.shape[-3:]
     beam_update_records = None
     stride_record_slot = stride_record_head = 0
-    if beam_replay_group_ids is not None:
-        assert beam_replay_slots is not None
-        assert beam_replay_group_ids.shape == (B,)
-        assert beam_replay_slots.ndim == 1 and beam_replay_slots.numel() % 2 == 0
-        for indices in (beam_replay_group_ids, beam_replay_slots):
-            assert indices.dtype in (torch.int32, torch.int64)
-            assert indices.is_contiguous() and indices.device == dev
-    else:
-        assert beam_replay_slots is None
     if beam_replay_window_rows is not None:
         assert beam_replay_window_rows.shape == (B, 2 + GDN_BEAM_REPLAY_WINDOW)
         assert beam_replay_window_rows.dtype == torch.int32
@@ -507,7 +456,7 @@ def fused_recurrent_gated_delta_rule_packed_decode(
             and beam_replay_window_rows.device == dev
         )
     per_slot = 0
-    if beam_replay_group_ids is not None or beam_replay_window_rows is not None:
+    if beam_replay_window_rows is not None:
         assert initial_state.stride(-2) == K
         beam_update_records = initial_state.view(torch.float32)
         stride_record_slot, stride_record_head = beam_update_records.stride()[:2]
@@ -583,8 +532,6 @@ def fused_recurrent_gated_delta_rule_packed_decode(
         ht=initial_state,
         ssm_state_indices=ssm_state_indices,
         read_only_state_rows=read_only_state_rows,
-        beam_replay_group_ids=beam_replay_group_ids,
-        beam_replay_slots=beam_replay_slots,
         beam_update_records=beam_update_records,
         beam_replay_window_rows=beam_replay_window_rows,
         scale=scale,
@@ -605,7 +552,6 @@ def fused_recurrent_gated_delta_rule_packed_decode(
         SOFTPLUS_THRESHOLD=20.0,
         USE_QK_L2NORM_IN_KERNEL=use_qk_l2norm_in_kernel,
         HAS_READ_ONLY_STATE_ROWS=read_only_state_rows is not None,
-        HAS_BEAM_REPLAY=beam_replay_group_ids is not None,
         BEAM_REPLAY_WINDOW=0
         if beam_replay_window_rows is None
         else GDN_BEAM_REPLAY_WINDOW,

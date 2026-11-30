@@ -1253,7 +1253,7 @@ class Mamba2AttnBackend(MambaAttnBackendBase):
         layer_cache = self.state_layer_cache(layer_id)
         beam = forward_batch.beam
         read_only_rows = None if beam is None else beam.read_only_state_rows
-        beam_replay = None if beam is None else beam.gdn_replay
+        beam_replay = None if beam is None else beam.replay
         state_write_options = {}
         if read_only_rows is not None:
             state_write_options["read_only_state_rows"] = read_only_rows

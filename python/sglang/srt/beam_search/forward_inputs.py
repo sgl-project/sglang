@@ -22,8 +22,8 @@ import torch
 
 from sglang.srt.beam_search import shared_context_attention
 from sglang.srt.beam_search.recurrent import (
-    GdnBeamReplayInputs,
-    build_gdn_beam_replay_inputs,
+    BeamReplayInputs,
+    build_beam_replay_inputs,
     build_read_only_state_mask,
 )
 from sglang.srt.beam_search.trie_output_head import build_trie_row_levels
@@ -40,7 +40,7 @@ class BeamForwardInputs(msgspec.Struct):
     # Shared-context attention metadata for all-beam decode batches.
     attention_metadata: Optional[BeamAttentionMetadata] = None
     read_only_state_rows: Optional[torch.Tensor] = None
-    gdn_replay: Optional[GdnBeamReplayInputs] = None
+    replay: Optional[BeamReplayInputs] = None
 
 
 def build_beam_forward_inputs(
@@ -54,7 +54,7 @@ def build_beam_forward_inputs(
         read_only_rows = build_read_only_state_mask(
             tail=tail, num_rows=len(batch.req_pool_indices), device=batch.device
         )
-        replay = build_gdn_beam_replay_inputs(
+        replay = build_beam_replay_inputs(
             tail=tail, num_rows=len(batch.req_pool_indices), device=batch.device
         )
     if (

@@ -1077,7 +1077,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
         cache_indices = self.forward_metadata.mamba_cache_indices
         beam = forward_batch.beam
         read_only_rows = None if beam is None else beam.read_only_state_rows
-        beam_replay = None if beam is None else beam.gdn_replay
+        beam_replay = None if beam is None else beam.replay
         conv_replay_rows = None if beam_replay is None else beam_replay.conv_replay_rows
         beam_conv_records = None
         conv_records_per_slot = 0
@@ -1272,8 +1272,6 @@ class GDNAttnBackend(MambaAttnBackendBase):
         # the packed mixed_qkv directly in a single fused Triton kernel.
         if self.kernel_dispatcher.supports_packed_decode:
             if beam_replay is not None:
-                state_write_options["beam_replay_group_ids"] = beam_replay.group_ids
-                state_write_options["beam_replay_slots"] = beam_replay.slots
                 state_write_options["beam_replay_window_rows"] = beam_replay.window_rows
             core_attn_out = self.kernel_dispatcher.packed_decode(
                 mixed_qkv=mixed_qkv,

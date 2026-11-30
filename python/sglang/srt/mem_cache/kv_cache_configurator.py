@@ -3461,7 +3461,7 @@ class KVCacheConfigurator:
             ratio = self._calculate_mamba_ratio()
             mamba_cap = get_schedule().max_mamba_cache_size // ratio
             allow_packed_beam_oversub = (
-                envs.SGLANG_ENABLE_BEAM_GDN_RANK_ONE_REPLAY.get()
+                envs.SGLANG_ENABLE_BEAM_STATE_REPLAY.get()
                 and get_schedule().max_mamba_cache_size is not None
                 and get_schedule().max_mamba_cache_size > 0
                 and get_memory().disable_radix_cache
