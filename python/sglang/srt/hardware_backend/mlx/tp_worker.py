@@ -268,7 +268,7 @@ class MlxTpModelWorker(TpModelWorker):
         self, batch: ScheduleBatch
     ) -> dict[str, tuple[int, tuple[int, ...] | None]] | None:
         """Per-request (top_logprobs_num, token_ids) for logprob output."""
-        if not self._sampling_active(batch) or not batch.return_logprob:
+        if not batch.return_logprob:
             return None
         tops = batch.top_logprobs_nums or [0] * len(batch.reqs)
         tids = batch.token_ids_logprobs or [None] * len(batch.reqs)

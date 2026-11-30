@@ -434,6 +434,52 @@ class TestRunnerSelectTokens(CustomTestCase):
         self.assertEqual(toks.tolist(), expected)
         self.assertIs(enabled._rng_key, key_before)
 
+    def test_disabled_sampling_computes_greedy_logprobs_when_requested(self):
+        """Regression test for #41211: output logprobs (and /v1/score) must
+        work on the default MLX backend even when --mlx-enable-sampling is off."""
+        from sglang.srt.hardware_backend.mlx.sampling import (
+            MlxLogprobSpec,
+            lazy_logprob_arrays,
+        )
+
+        logits = mx.random.normal(shape=(2, 16), key=mx.random.key(7))
+        expected_toks = mx.argmax(logits, axis=-1).tolist()
+        expected_lp = logits.astype(mx.float32) - mx.logsumexp(
+            logits.astype(mx.float32), axis=-1, keepdims=True
+        )
+        caches = [[self._FakeCache(4)], [self._FakeCache(9)]]
+        disabled = self._runner(enable_sampling=False)
+
+        # Without logprob_spec: fast greedy path returns None logprobs.
+        toks_no_lp, lazy_none = disabled._select_tokens_with_logprobs(
+            logits, ["a", "b"], caches
+        )
+        self.assertEqual(toks_no_lp.tolist(), expected_toks)
+        self.assertIsNone(lazy_none)
+
+        # With logprob_spec (e.g. /generate return_logprob=True or /v1/score):
+        # computes exact greedy logprobs without requiring --mlx-enable-sampling.
+        spec = MlxLogprobSpec(top_ks=(3, 0), token_ids=((1, 5), (2, 7)))
+        toks, lazy_lp = disabled._select_tokens_with_logprobs(
+            logits, ["a", "b"], caches, logprob_spec=spec
+        )
+        self.assertEqual(toks.tolist(), expected_toks)
+        self.assertIsNotNone(lazy_lp)
+        mx.eval(*lazy_logprob_arrays(lazy_lp), expected_lp)
+        ref = expected_lp.tolist()
+
+        for row, tok in enumerate(expected_toks):
+            self.assertAlmostEqual(
+                float(lazy_lp.chosen[row].item()), ref[row][tok], places=5
+            )
+        expect_top0 = sorted(ref[0], reverse=True)[:3]
+        for got, exp in zip(lazy_lp.top_val[0].tolist()[:3], expect_top0):
+            self.assertAlmostEqual(got, exp, places=5)
+        self.assertAlmostEqual(lazy_lp.token_ids_val[0].tolist()[0], ref[0][1], places=5)
+        self.assertAlmostEqual(lazy_lp.token_ids_val[0].tolist()[1], ref[0][5], places=5)
+        self.assertAlmostEqual(lazy_lp.token_ids_val[1].tolist()[0], ref[1][2], places=5)
+        self.assertAlmostEqual(lazy_lp.token_ids_val[1].tolist()[1], ref[1][7], places=5)
+
     def test_discarded_chunk_without_trunk_stays_greedy_and_consumes_no_rng(self):
         """A needs_logits=False chunk on a model without a headless trunk
         must not sample: consuming RNG for a discarded token would make
@@ -667,6 +713,22 @@ class TestWorkerSamplingExtras(CustomTestCase):
         self.assertEqual(spec.top_ks, (0, 0, 3))
         self.assertEqual(spec.token_ids, ((7, 9), None, None))
         self.assertIsNone(MlxTpModelWorker._logprob_spec_for(rows, ["x"]))
+
+    def test_logprob_rows_work_without_mlx_enable_sampling(self):
+        """Regression test for #41211: _logprob_rows must not return None when
+        --mlx-enable-sampling is off."""
+        from sglang.srt.runtime_context import get_context
+
+        override = get_context().override_server_args(mlx_enable_sampling=False)
+        override.install()
+        try:
+            batch = self._batch(sinfo=None, n=2, return_logprob=True)
+            batch.top_logprobs_nums = [2, 0]
+            batch.token_ids_logprobs = [[1, 3], [4, 5]]
+            rows = self._worker()._logprob_rows(batch)
+            self.assertEqual(rows, {"r0": (2, (1, 3)), "r1": (0, (4, 5))})
+        finally:
+            override.restore()
 
     @unittest.skipUnless(
         importlib.util.find_spec("xgrammar") is not None, "requires xgrammar"
