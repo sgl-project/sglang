@@ -56,6 +56,8 @@ Some models may require `--trust-remote-code`.
 
 ## Nemotron 3.5 multimodal reranking
 
+See the [Nemotron 3.5 Rerank cookbook](/cookbook/autoregressive/NVIDIA/Nemotron3.5-Rerank) for setup and text, image, and combined-document examples.
+
 The native implementation enables embedding mode automatically and uses the checkpoint's query/document template. Prefix caching and chunked prefill are disabled because its attention is bidirectional. No custom template or remote model code is required.
 
 ROCm is not supported: its default AITER prefill path uses causal attention, and alternative ROCm backends have not been validated for this model.
@@ -65,7 +67,7 @@ Launch on an NVIDIA GPU with enough memory for the BF16 checkpoint:
 ```bash
 python3 -m sglang.launch_server \
   --model-path nvidia/Nemotron-3.5-Rerank-8B-BF16 \
-  --context-length 32768 --port 30000
+  --context-length 32768
 ```
 
 Queries must contain only text. Each document can be a string or a list of text and image content parts, with at most one image per document. Unsupported image inputs return HTTP 400.
