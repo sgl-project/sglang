@@ -405,8 +405,16 @@ def handle_other_validations(server_args: Any):
 
     # Handle optimistic prefill validation
     if cfg.optimistic_prefill_attempts > 0 and cfg.disaggregation_mode == "prefill":
-        if cfg.pp_size > 1:
-            logger.warning("Optimistic prefill does not support pp_size > 1")
+        # Under PP only prefill_complete resolves parked requests on a PP-wide
+        # consensus; the other policies' yield paths act on per-stage polls.
+        if (
+            cfg.pp_size > 1
+            and cfg.disaggregation_decode_allocation_policy != "prefill_complete"
+        ):
+            logger.warning(
+                "Optimistic prefill supports pp_size > 1 only with "
+                "--disaggregation-decode-allocation-policy prefill_complete"
+            )
             declare_resolution(
                 server_args,
                 "_handle_other_validations",
@@ -584,6 +592,14 @@ def handle_missing_default_values(server_args: Any):
             "_handle_missing_default_values",
             _speculative_draft_quantization_explicitly_set=cfg.speculative_draft_model_quantization
             is not None,
+        )
+    if cfg._moe_runner_backend_explicitly_set is None:
+        # The record, not the view: hooks and passes declare backends over auto
+        # later; a rebuilt record keeps the first resolution's answer.
+        declare_resolution(
+            server_args,
+            "_handle_missing_default_values",
+            _moe_runner_backend_explicitly_set=server_args.moe_runner_backend != "auto",
         )
     if cfg.speculative_draft_model_quantization is None:
         declare_resolution(
