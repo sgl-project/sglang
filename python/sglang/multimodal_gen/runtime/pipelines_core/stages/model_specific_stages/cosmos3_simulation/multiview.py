@@ -284,8 +284,11 @@ def _resize_chunk_frames(
         raise ValueError(
             f"concurrent_loaders must be positive, got {concurrent_loaders}"
         )
-    # staging uint8 [H, W, 3] + source float32 [3, H, W] + resized float32 [3, Rh, Rw]
-    per_frame_bytes = orig_h * orig_w * 3 * (1 + 4) + resize_h * resize_w * 3 * 4
+    # uint8 staging, float32 source, separable antialiased temp, and resized float32
+    separable_pixels = max(orig_h * resize_w, resize_h * orig_w)
+    per_frame_bytes = (
+        orig_h * orig_w * 3 * (1 + 4) + (separable_pixels + resize_h * resize_w) * 3 * 4
+    )
     per_loader_budget = COSMOS3_MULTIVIEW_RESIZE_SCRATCH_BYTES // concurrent_loaders
     by_bytes = per_loader_budget // max(per_frame_bytes, 1)
     return max(1, min(chunk_frames, by_bytes))

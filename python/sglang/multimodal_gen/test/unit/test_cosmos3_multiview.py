@@ -1259,7 +1259,10 @@ class TestPixelHelpersAndPrompt(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "positive"):
             fit_uint8_cthw(clip, height=480, width=832, chunk_frames=0)
         resize_h, resize_w = multiview_stage._fit_geometry(720, 1280, 480, 832)
-        per_frame = 720 * 1280 * 3 * (1 + 4) + resize_h * resize_w * 3 * 4
+        separable_pixels = max(720 * resize_w, resize_h * 1280)
+        per_frame = (
+            720 * 1280 * 3 * (1 + 4) + (separable_pixels + resize_h * resize_w) * 3 * 4
+        )
         single_chunk = multiview_stage._resize_chunk_frames(
             720, 1280, resize_h, resize_w, 16, concurrent_loaders=1
         )
@@ -1267,6 +1270,10 @@ class TestPixelHelpersAndPrompt(unittest.TestCase):
             720, 1280, resize_h, resize_w, 16, concurrent_loaders=7
         )
         self.assertLess(seven_chunk, single_chunk)
+        self.assertLessEqual(
+            single_chunk * per_frame,
+            multiview_stage.COSMOS3_MULTIVIEW_RESIZE_SCRATCH_BYTES,
+        )
         self.assertLessEqual(
             7 * seven_chunk * per_frame,
             multiview_stage.COSMOS3_MULTIVIEW_RESIZE_SCRATCH_BYTES,
