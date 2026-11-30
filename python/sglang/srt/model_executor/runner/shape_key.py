@@ -28,3 +28,5 @@ class ShapeKey:
     attention_variant: Optional[str] = None
     # Target-verify logits format (vocab shards or full logits); None is the only one.
     logits_variant: Optional[str] = None
+    # Speculative graph variant (decode_graph_variants.py).
+    spec_variant: Optional[str] = None

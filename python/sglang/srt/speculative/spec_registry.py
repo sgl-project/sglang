@@ -13,8 +13,16 @@ import torch
 from sglang.srt.arg_groups.model_override_base import resolving_view
 
 if TYPE_CHECKING:
+    from sglang.srt.layers.attention.linear.verify_extension import (
+        LinearAttnStateLayout,
+        LinearAttnVerifyExtension,
+    )
     from sglang.srt.managers.overlap_utils import FutureMap
     from sglang.srt.managers.schedule_batch import ScheduleBatch
+    from sglang.srt.model_executor.runner.decode_graph_variants import (
+        DecodeGraphRunnerInfo,
+        DecodeGraphVariants,
+    )
     from sglang.srt.server_args import ServerArgs
     from sglang.srt.speculative.spec_info import SpecInput
 
@@ -112,6 +120,10 @@ class CustomSpecAlgo:
         # scheduler's grammar barrier), letting spec + grammar decode overlap.
         return False
 
+    def supports_mm_inputs(self) -> bool:
+        # False: multimodal requests are refused and the warmup stays on text.
+        return True
+
     def has_draft_kv(self) -> bool:
         # Conservative default: the larger KV reserve.
         return True
@@ -145,6 +157,21 @@ class CustomSpecAlgo:
 
     def handle_server_args(self, server_args: ServerArgs) -> None:
         pass
+
+    def create_decode_graph_variants(
+        self, info: DecodeGraphRunnerInfo
+    ) -> Optional[DecodeGraphVariants]:
+        """Graph variants of a decode / target-verify runner, for example one
+        target-verify graph per verify width (``decode_graph_variants.py``).
+        None: one graph per batch size at the static width."""
+        return None
+
+    def create_linear_attn_verify_extension(
+        self, state: LinearAttnStateLayout
+    ) -> Optional[LinearAttnVerifyExtension]:
+        """Target-verify kernels for a GDN backend (``verify_extension.py``).
+        None: the backend's own."""
+        return None
 
     def resolve_max_speculative_num_draft_tokens(
         self, server_args: ServerArgs

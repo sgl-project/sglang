@@ -3735,6 +3735,13 @@ class Scheduler(
 
         # Handle multimodal inputs
         if recv_req.mm_inputs is not None:
+            if not self.spec_algorithm.supports_mm_inputs():
+                self._reject_bad_request(
+                    req,
+                    f"Speculative algorithm {self.spec_algorithm.name} does not "
+                    "support multimodal inputs.",
+                )
+                return
             try:
                 image_inputs = self._get_multimodal_inputs(recv_req.mm_inputs)
             except _MultimodalInputProcessingError as error:

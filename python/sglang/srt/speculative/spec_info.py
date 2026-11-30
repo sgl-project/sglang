@@ -170,6 +170,9 @@ class SpeculativeAlgorithm(Enum):
         # STANDALONE inherits the EAGLE V2 worker's verify path, barrier included.
         return self.is_eagle() or self.is_standalone() or self.is_dflash_family()
 
+    def supports_mm_inputs(self) -> bool:
+        return True
+
     def has_draft_kv(self) -> bool:
         """Whether the draft phase writes KV chains. NGRAM does not (its tree
         lives only in the verify mask), so per-decode KV sizing needs no
@@ -236,6 +239,13 @@ class SpeculativeAlgorithm(Enum):
 
     def need_topk(self) -> bool:
         return self.is_eagle() or self.is_standalone()
+
+    # Plugin hooks (see CustomSpecAlgo); the builtins have none.
+    def create_decode_graph_variants(self, info) -> None:
+        return None
+
+    def create_linear_attn_verify_extension(self, state) -> None:
+        return None
 
     def handle_server_args(self, server_args: ServerArgs) -> None:
         """Hook for per-algorithm server args mutation.

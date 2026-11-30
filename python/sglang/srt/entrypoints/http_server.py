@@ -208,6 +208,7 @@ from sglang.srt.parser.reasoning_parser import ReasoningParser
 from sglang.srt.parser.template_manager import TemplateManager
 from sglang.srt.sampling.watermarking.redaction import redact_watermark_secrets
 from sglang.srt.server_args import PortArgs, ServerArgs
+from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.utils import (
     delete_directory,
     freeze_gc,
@@ -523,6 +524,7 @@ from sglang.srt.runtime_context import (
     get_observability,
     get_parallel,
     get_serving,
+    get_spec,
     publish,
 )
 
@@ -2390,13 +2392,17 @@ def _vlm_warmup_generate_request(
 
 def _is_vlm_warmup_model(model_info: dict) -> bool:
     # A language-only worker may advertise VLM capability for encoder
-    # disaggregation, but its local warmup must stay on the text path.
+    # disaggregation, but its local warmup must stay on the text path. So must
+    # a speculative algorithm that refuses multimodal requests.
     return (
         bool(model_info.get("has_image_understanding", False))
         and not get_disagg().language_only
         and not get_disagg().language_model_only
         and not get_exec().features.enable_encoder_swa_bounded_replay
         and not is_mps()
+        and SpeculativeAlgorithm.from_string(
+            get_spec().speculative_algorithm
+        ).supports_mm_inputs()
     )
 
 

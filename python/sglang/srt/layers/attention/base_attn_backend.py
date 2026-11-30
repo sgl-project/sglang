@@ -114,6 +114,10 @@ class AttentionBackend(ABC):
     decode_attention_backend_str: Optional[str] = None
 
     supports_ragged_verify_graph: bool = False
+    # Whether one batch size may be captured at several widths and forward
+    # modes (decode_graph_variants.py): a replay must plan its metadata from
+    # the forward's own shape and keep nothing per batch size.
+    supports_decode_graph_variants: bool = False
     # Bind-time cap on the window sub-pools one runner's layers attend through.
     max_window_sub_pools: int = 1
 

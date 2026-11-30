@@ -53,6 +53,11 @@ from sglang.srt.layers.attention.linear.utils import (
     pp_spec_stable_rows_enabled,
     select_verify_intermediate_state_indices,
 )
+from sglang.srt.layers.attention.linear.verify_extension import (
+    LinearAttnStateLayout,
+    LinearAttnVerifyExtension,
+    LinearAttnVerifyLayout,
+)
 from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardMetadata
 from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
 from sglang.srt.mem_cache.kv.decl import STATE_PART
@@ -63,6 +68,7 @@ from sglang.srt.model_executor.model_runner import ModelRunner
 from sglang.srt.runtime_context import (
     get_exec,
     get_memory,
+    get_parallel,
     get_schedule,
     mamba_cache_chunk_size,
 )
@@ -702,6 +708,14 @@ class GDNAttnBackend(MambaAttnBackendBase):
     # forward_extend then runs the graph-safe chain on these static tables.
     prefill_graph_metadata: Optional[GDNPrefillGraphMetadata] = None
 
+    # A replay strides the query starts and tree links by its own verify width.
+    supports_decode_graph_variants: bool = True
+
+    # The speculative algorithm's target-verify kernels (verify_extension.py)
+    # and the layout of the verify they handle in the current forward, if any.
+    verify_extension: Optional[LinearAttnVerifyExtension] = None
+    _verify_extension_layout: Optional[LinearAttnVerifyLayout] = None
+
     def _create_kernel_dispatcher(self, backends):
         self._round_beta_to_input_dtype = (
             not is_cpu()
@@ -754,6 +768,69 @@ class GDNAttnBackend(MambaAttnBackendBase):
         self.prefill_graph_max_seqs = min(
             self.req_to_token_pool.size, envs.SGLANG_GDN_PREFILL_GRAPH_MAX_SEQS.get()
         )
+        self.verify_extension = self._create_verify_extension(model_runner)
+
+    def _create_verify_extension(
+        self, model_runner: ModelRunner
+    ) -> Optional[LinearAttnVerifyExtension]:
+        """The speculative algorithm's target-verify kernels. Only the verify
+        through per-step state snapshots calls them, so not for ReplaySSM or
+        the lossless tuple verify (a linear chain, which has no tree links)."""
+        pool = self.state_pool
+        mamba_cache = pool.mamba_cache
+        if (
+            not isinstance(mamba_cache, MambaPool.SpeculativeState)
+            or pool.replayssm_spec_fold
+            or pool.replayssm_cache_base is not None
+            or mamba_cache.intermediate_ssm_u is not None
+        ):
+            return None
+        snapshots = mamba_cache.intermediate_ssm
+        return model_runner.spec_algorithm.create_linear_attn_verify_extension(
+            LinearAttnStateLayout(
+                conv_state_len=self.conv_states_shape[-1],
+                conv_dtype=mamba_cache.conv[0].dtype,
+                ssm_dtype=mamba_cache.temporal.dtype,
+                num_v_heads=mamba_cache.temporal.shape[-3],
+                has_state_snapshots=snapshots is not None,
+                device=torch.device(self.device),
+                snapshot_shape=() if snapshots is None else tuple(snapshots.shape),
+                # Prefix-cache state tracking and a PP stage's delayed commit
+                # read the snapshots themselves.
+                can_commit_state=(
+                    not get_exec().mamba.enable_mamba_extra_buffer
+                    and get_parallel().pp_size == 1
+                ),
+            )
+        )
+
+    def init_cuda_graph_state(self, max_bs: int, max_num_tokens: int):
+        super().init_cuda_graph_state(max_bs, max_num_tokens)
+        if self.verify_extension is not None:
+            self.verify_extension.init_cuda_graph_state(max_bs, max_num_tokens)
+
+    def init_forward_metadata_in_graph(self, forward_batch: ForwardBatch):
+        super().init_forward_metadata_in_graph(forward_batch)
+        if self.verify_extension is not None:
+            self._begin_verify_extension(forward_batch, in_graph=True)
+
+    def _begin_verify_extension(self, forward_batch: ForwardBatch, *, in_graph: bool):
+        metadata = self.forward_metadata
+        layout = None
+        if (
+            forward_batch.forward_mode.is_target_verify()
+            and metadata.retrieve_parent_token is not None
+        ):
+            layout = LinearAttnVerifyLayout(
+                next_token=metadata.retrieve_next_token,
+                next_sibling=metadata.retrieve_next_sibling,
+                parent_token=metadata.retrieve_parent_token,
+                cache_indices=metadata.mamba_cache_indices,
+                query_start_loc=metadata.query_start_loc,
+                width=forward_batch.spec_info.draft_token_num,
+            )
+        self._verify_extension_layout = layout
+        self.verify_extension.begin_forward(layout, in_graph=in_graph)
 
     def _assert_lossless_verify_kernel(self):
         """Only the Triton verify kernel writes the (u, k, g) tuple ring.
@@ -1022,6 +1099,8 @@ class GDNAttnBackend(MambaAttnBackendBase):
                     ),
                 )
         self._init_prefill_conv_block_table(forward_batch)
+        if self.verify_extension is not None:
+            self._begin_verify_extension(forward_batch, in_graph=False)
 
     def _init_prefill_conv_block_table(self, forward_batch: ForwardBatch) -> None:
         metadata = self.forward_metadata
@@ -1617,19 +1696,30 @@ class GDNAttnBackend(MambaAttnBackendBase):
             mixed_qkv_reshaped = mixed_qkv.view(
                 batch_size, draft_token_num, -1
             ).transpose(1, 2)
-            mixed_qkv_processed = self.kernel_dispatcher.verify_conv_update(
-                mixed_qkv_reshaped,
-                conv_states,
-                layer.conv_weights,
-                layer.bias,
-                layer.activation,
-                conv_state_indices=cache_indices[:batch_size],
-                intermediate_conv_window=intermediate_conv_window_cache,
-                intermediate_state_indices=intermediate_state_indices[:batch_size],
-                retrieve_next_token=retrieve_next_token,
-                retrieve_next_sibling=retrieve_next_sibling,
-                retrieve_parent_token=retrieve_parent_token,
-            )
+            mixed_qkv_processed = None
+            if self._verify_extension_layout is not None:
+                mixed_qkv_processed = self.verify_extension.conv_update(
+                    layer,
+                    mixed_qkv_reshaped,
+                    conv_states=conv_states,
+                    cache_indices=cache_indices[:batch_size],
+                    intermediate_conv_window=intermediate_conv_window_cache,
+                    intermediate_state_indices=intermediate_state_indices[:batch_size],
+                )
+            if mixed_qkv_processed is None:
+                mixed_qkv_processed = self.kernel_dispatcher.verify_conv_update(
+                    mixed_qkv_reshaped,
+                    conv_states,
+                    layer.conv_weights,
+                    layer.bias,
+                    layer.activation,
+                    conv_state_indices=cache_indices[:batch_size],
+                    intermediate_conv_window=intermediate_conv_window_cache,
+                    intermediate_state_indices=intermediate_state_indices[:batch_size],
+                    retrieve_next_token=retrieve_next_token,
+                    retrieve_next_sibling=retrieve_next_sibling,
+                    retrieve_parent_token=retrieve_parent_token,
+                )
             mixed_qkv = mixed_qkv_processed.transpose(1, 2).view(seq_len, -1)
         else:
             if forward_metadata.has_mamba_track_mask:
@@ -1731,26 +1821,42 @@ class GDNAttnBackend(MambaAttnBackendBase):
                     "recurrent target_verify fallback requires intermediate_ssm, "
                     "which is not allocated under --enable-linear-replayssm-spec"
                 )
-                core_attn_out = self.kernel_dispatcher.target_verify(
-                    A_log=layer.A_log,
-                    dt_bias=layer.dt_bias,
-                    q=query,
-                    k=key,
-                    v=value,
-                    a=a,
-                    b=b,
-                    ssm_states=ssm_states,
-                    cache_indices=cache_indices,
-                    query_start_loc=query_start_loc,
-                    intermediate_states_buffer=intermediate_state_cache,
-                    intermediate_state_indices=intermediate_state_indices,
-                    cache_steps=forward_batch.spec_info.draft_token_num,
-                    retrieve_parent_token=retrieve_parent_token,
-                    stable_rows=pp_spec_stable_rows_enabled(),
-                    u_states_buffer=u_tuple_cache,
-                    k_states_buffer=k_tuple_cache,
-                    g_states_buffer=g_tuple_cache,
-                )
+                core_attn_out = None
+                if self._verify_extension_layout is not None:
+                    core_attn_out = self.verify_extension.recurrent_update(
+                        layer,
+                        query=query,
+                        key=key,
+                        value=value,
+                        a=a,
+                        b=b,
+                        ssm_states=ssm_states,
+                        cache_indices=cache_indices,
+                        query_start_loc=query_start_loc,
+                        intermediate_states=intermediate_state_cache,
+                        intermediate_state_indices=intermediate_state_indices,
+                    )
+                if core_attn_out is None:
+                    core_attn_out = self.kernel_dispatcher.target_verify(
+                        A_log=layer.A_log,
+                        dt_bias=layer.dt_bias,
+                        q=query,
+                        k=key,
+                        v=value,
+                        a=a,
+                        b=b,
+                        ssm_states=ssm_states,
+                        cache_indices=cache_indices,
+                        query_start_loc=query_start_loc,
+                        intermediate_states_buffer=intermediate_state_cache,
+                        intermediate_state_indices=intermediate_state_indices,
+                        cache_steps=forward_batch.spec_info.draft_token_num,
+                        retrieve_parent_token=retrieve_parent_token,
+                        stable_rows=pp_spec_stable_rows_enabled(),
+                        u_states_buffer=u_tuple_cache,
+                        k_states_buffer=k_tuple_cache,
+                        g_states_buffer=g_tuple_cache,
+                    )
         else:
             if self.kernel_dispatcher.extend_kernel.defers_prefill_gates:
                 g = beta = None
