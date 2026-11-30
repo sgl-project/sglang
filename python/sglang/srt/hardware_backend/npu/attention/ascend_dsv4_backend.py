@@ -23,8 +23,15 @@ from sglang.srt.hardware_backend.npu.attention.dsv4_prefill_graph import (
     MAX_PREFILL_GRAPH_REQS,
     Dsv4PrefillGraphMetadata,
 )
+from sglang.srt.hardware_backend.npu.attention.dsv41_a3_paged_indexer import (
+    A3_CANDIDATE_BLOCK_SIZE,
+    A3_INDEX_PAGE_SIZE,
+    build_a3_candidate_page_plan,
+    is_short_a3_extend,
+    score_a3_hot_extend,
+)
 from sglang.srt.hardware_backend.npu.dsv4.dsv4_rope import Dsv4NpuRoPE, rope_cos_sin
-from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+from sglang.srt.hardware_backend.npu.utils import is_npu_arch22, is_npu_arch35
 from sglang.srt.layers.cp.base import get_cp_strategy
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
@@ -1439,6 +1446,9 @@ class LowRatioCompressAscendBackendMixin:
                 layer, x, q_lora, pos, forward_batch, candidate=True
             )
             fm.dsv41_candidate_blocks = blocks
+            if self._dsv41_a3_paged_extend_indexer:
+                # Publishers can reuse the storage while replacing its contents.
+                fm.dsv41_a3_candidate_page_plan = None
         elif indexer.uses_candidates:
             topk = self._dsv41_index_qsli_topk(layer, x, q_lora, pos, forward_batch)
         else:
@@ -1703,14 +1713,73 @@ class LowRatioCompressAscendBackendMixin:
             )
         q_packed, descale_q, w = self._dsv41_index_q(layer, x, q_lora, pos)
         if not is_npu_arch35():
-            indices, _ = _dsv41_a3_ops().sparse_indexer(
+            ops = _dsv41_a3_ops()
+            k = self.token_to_kv_pool.get_index_k(layer.layer_id)
+            topk = self._dsv4_index_topk
+            kwargs = self._dsv41_a3_index_kwargs(forward_batch, ratio)
+            if (
+                self._dsv41_a3_paged_extend_indexer
+                and forward_batch.forward_mode == ForwardMode.EXTEND
+                and ratio == 1
+                and topk == 512
+                and indexer.candidate_block_size == A3_CANDIDATE_BLOCK_SIZE
+                and candidate_indices.shape == (t, 1, 2048)
+                and candidate_indices.dtype == torch.int32
+                and candidate_indices.is_contiguous()
+                and (candidate_lengths is None or candidate_lengths.numel() == 0)
+                and k.ndim == 4
+                and k.shape[0] > 0
+                and k.shape[1:] == (A3_INDEX_PAGE_SIZE, 1, 128)
+                and k.dtype == torch.bfloat16
+                and k.is_contiguous()
+                and q_packed.shape[0] == t
+                and is_short_a3_extend(
+                    forward_batch.extend_prefix_lens_cpu,
+                    forward_batch.extend_seq_lens_cpu,
+                    t,
+                )
+                and self._dsv41_a3_query_tokens(forward_batch) == t
+                and not torch.npu.is_current_stream_capturing()
+            ):
+                cu_q = kwargs["cu_seqlens_q"]
+                kv_lengths = kwargs["seqused_k"]
+                page_table = kwargs["block_table"]
+                if (
+                    kv_lengths.ndim == 1
+                    and kv_lengths.numel() == len(forward_batch.extend_seq_lens_cpu)
+                    and cu_q.shape == (kv_lengths.numel() + 1,)
+                    and page_table.ndim == 2
+                    and page_table.shape[0] >= kv_lengths.numel()
+                    and page_table.shape[1] > 0
+                ):
+                    plan = getattr(fm, "dsv41_a3_candidate_page_plan", None)
+                    if plan is None or plan.num_key_pages != k.shape[0]:
+                        plan = build_a3_candidate_page_plan(
+                            candidate_indices, cu_q, kv_lengths, page_table, k.shape[0]
+                        )
+                        fm.dsv41_a3_candidate_page_plan = plan
+                    return score_a3_hot_extend(
+                        ops.indexer,
+                        ops.sparse_indexer,
+                        q_packed,
+                        k,
+                        w,
+                        candidate_indices,
+                        plan,
+                        topk,
+                        {
+                            **kwargs,
+                            "candidate_block_size": indexer.candidate_block_size,
+                        },
+                    )
+            indices, _ = ops.sparse_indexer(
                 q_packed,
-                self.token_to_kv_pool.get_index_k(layer.layer_id),
+                k,
                 w,
-                self._dsv4_index_topk,
+                topk,
                 candidate_indices,
                 candidate_block_size=indexer.candidate_block_size,
-                **self._dsv41_a3_index_kwargs(forward_batch, ratio),
+                **kwargs,
             )
             return indices.view(t, -1)
         page_table = getattr(fm, f"c{ratio}_index_page_table", None)
@@ -2820,6 +2889,9 @@ class DeepseekV4AscendAttnBackend(
         )
         self._dsv41_candidate_topk_blocks = int(getattr(hf, "candidate_topk_blocks", 0))
         self._dsv41_candidate_block_size = int(getattr(hf, "candidate_block_size", 0))
+        self._dsv41_a3_paged_extend_indexer = (
+            envs.SGLANG_OPT_DSV41_A3_PAGED_EXTEND_INDEXER.get() and is_npu_arch22()
+        )
         # A candidate publisher is only useful with a later consumer layer;
         # resolved lazily because a draft worker empties the ratio list below.
         self._dsv41_index_source_layers = tuple(
