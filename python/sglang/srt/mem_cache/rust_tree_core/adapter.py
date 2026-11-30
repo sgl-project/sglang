@@ -31,6 +31,7 @@ from sglang.srt.mem_cache.events import (
     KvEventLoraNames,
     enable_mm_routing_labels,
     event_namespace_seed,
+    is_bidir_extra_key,
     mm_routing_spans,
 )
 from sglang.srt.mem_cache.evict_policy import StateCostStrategy
@@ -132,7 +133,8 @@ def _kv_event_from_tagged(
         )
         seed = (
             kv_event_namespace_seed(extra_key=event[8], cache_salt=None)
-            if not dynamo_format and lora_name is not None
+            if not dynamo_format
+            and (lora_name is not None or is_bidir_extra_key(event[8]))
             else None
         )
         parent = event[2]
@@ -161,7 +163,8 @@ def _kv_event_from_tagged(
     if tag == "block_removed":
         seed = (
             kv_event_namespace_seed(extra_key=event[3], cache_salt=None)
-            if not dynamo_format and lora_names.get(event[3]) is not None
+            if not dynamo_format
+            and (lora_names.get(event[3]) is not None or is_bidir_extra_key(event[3]))
             else None
         )
         return BlockRemoved(

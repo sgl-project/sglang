@@ -47,16 +47,36 @@ logger = logging.getLogger(__name__)
 # Length of LoRARef.lora_id, a uuid4 or uuid5 hex string. Req adds the id to the
 # end of extra_key, so the last 32 characters of extra_key are the id.
 _LORA_ID_LEN = 32
+_BIDIR_EXTRA_KEY_SENTINEL = "\x1fsglang_bidir"
+_BIDIR_EXTRA_KEY_PREFIX = f"{_BIDIR_EXTRA_KEY_SENTINEL}:"
+_BIDIR_EXTRA_KEY_ESCAPE = f"{_BIDIR_EXTRA_KEY_SENTINEL}-"
+
+
+def encode_bidir_extra_key(state_hash: str, caller_key: Optional[str]) -> str:
+    caller = caller_key or ""
+    return f"{_BIDIR_EXTRA_KEY_PREFIX}{state_hash}|{len(caller)}|{caller}"
+
+
+def escape_causal_extra_key(extra_key: Optional[str]) -> Optional[str]:
+    if extra_key is not None and extra_key.startswith(_BIDIR_EXTRA_KEY_SENTINEL):
+        return f"{_BIDIR_EXTRA_KEY_ESCAPE}{extra_key}"
+    return extra_key
+
+
+def unescape_causal_extra_key(extra_key: Optional[str]) -> Optional[str]:
+    if extra_key is not None and extra_key.startswith(
+        f"{_BIDIR_EXTRA_KEY_ESCAPE}{_BIDIR_EXTRA_KEY_SENTINEL}"
+    ):
+        return extra_key[len(_BIDIR_EXTRA_KEY_ESCAPE) :]
+    return extra_key
+
+
+def is_bidir_extra_key(extra_key: Optional[str]) -> bool:
+    return bool(extra_key and extra_key.startswith(_BIDIR_EXTRA_KEY_PREFIX))
 
 
 def _normalize_lora_extra_key(extra_key: Optional[str]) -> Optional[str]:
-    # A bidir namespace is "bidir<digest>|<len>|<caller key>";
-    # one entry per caller key keeps the table bounded across states.
-    if (
-        not extra_key
-        or not extra_key.startswith("bidir")
-        or extra_key.startswith("bidir-")
-    ):
+    if not is_bidir_extra_key(extra_key):
         return extra_key
     parts = extra_key.split("|", 2)
     return parts[2] if len(parts) == 3 and parts[1].isdigit() else extra_key
@@ -275,7 +295,11 @@ def event_namespace_seed(
     if dynamo_format:
         return kv_event_namespace_seed(extra_key=extra_key, cache_salt=cache_salt)
     return kv_event_namespace_seed(
-        extra_key=extra_key if lora_names.get(extra_key) is not None else None,
+        extra_key=(
+            extra_key
+            if lora_names.get(extra_key) is not None or is_bidir_extra_key(extra_key)
+            else None
+        ),
         cache_salt=None,
     )
 

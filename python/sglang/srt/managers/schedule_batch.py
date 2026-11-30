@@ -132,6 +132,11 @@ from sglang.srt.mem_cache.common import (
     evict_from_tree_cache,
     match_kv_cache,
 )
+from sglang.srt.mem_cache.events import (
+    encode_bidir_extra_key,
+    escape_causal_extra_key,
+    unescape_causal_extra_key,
+)
 from sglang.srt.mem_cache.kv.advance import TrackingAdvance
 from sglang.srt.mem_cache.kv.alloc.demand import windows_retire_by_forward
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
@@ -441,21 +446,6 @@ class ReqKvInfo:
         self.kv_committed_len = 0
 
 
-def _causal_extra_key(extra_key: Optional[str]) -> Optional[str]:
-    # A bidir namespace is "bidir" plus a hex digest;
-    # a causal key with that prefix moves behind a non-hex "-", one-to-one.
-    if extra_key is not None and extra_key.startswith("bidir"):
-        return f"bidir-{extra_key}"
-    return extra_key
-
-
-def _raw_causal_extra_key(extra_key: Optional[str]) -> Optional[str]:
-    # Invert _causal_extra_key to recover the caller's causal key.
-    if extra_key is not None and extra_key.startswith("bidir-bidir"):
-        return extra_key[len("bidir-") :]
-    return extra_key
-
-
 class Req(ReqDllmMixin):
     """The input and output status of a request."""
 
@@ -613,14 +603,13 @@ class Req(ReqDllmMixin):
             ) + lora_id  # lora_id is concatenated to the extra key
 
         if bidir_prefix_len >= 0:
-            # State KV depends on the whole state block: states never share radix nodes.
+            # State KV depends on the whole state block, so states never share radix nodes.
             state_hash = hashlib.sha256(
                 array("q", origin_input_ids[:bidir_prefix_len]).tobytes()
             ).hexdigest()
-            caller_key = extra_key or ""
-            extra_key = f"bidir{state_hash}|{len(caller_key)}|{caller_key}"
+            extra_key = encode_bidir_extra_key(state_hash, extra_key)
         else:
-            extra_key = _causal_extra_key(extra_key)
+            extra_key = escape_causal_extra_key(extra_key)
 
         self.extra_key = extra_key
         self.cache_salt = cache_salt or None
@@ -1709,7 +1698,7 @@ class Req(ReqDllmMixin):
             "bootstrap_port": self.bootstrap_port,
             "bootstrap_room": self.bootstrap_room,
             "priority": self.priority,
-            "extra_key": _raw_causal_extra_key(self.extra_key),
+            "extra_key": unescape_causal_extra_key(self.extra_key),
             "cache_salt": self.cache_salt,
             "routing_key": self.routing_key,
             "routed_dp_rank": self.disagg_prefill_dp_rank,
@@ -1753,10 +1742,12 @@ class Req(ReqDllmMixin):
         self.origin_input_ids = array(
             "q", [0]
         )  # set it to one token to skip the long prefill
-        # The boundary indexed the dropped prompt; the one-token stub runs causal,
-        # under the key a causal request with the same caller key gets.
+        # The boundary indexed the dropped prompt, so the one-token stub runs
+        # causally under the caller key.
         if self.bidir_prefix_len >= 0:
-            self.extra_key = _causal_extra_key(self.extra_key.split("|", 2)[2] or None)
+            self.extra_key = escape_causal_extra_key(
+                self.extra_key.split("|", 2)[2] or None
+            )
         self.bidir_prefix_len = -1
         self.return_logprob = False
         self.logprob_start_len = -1

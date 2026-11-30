@@ -145,6 +145,131 @@ class TestNamespacedBlockHash(CustomTestCase):
             namespaced_block_hash(-5, namespace_seed=seed), -1810974732006142875
         )
 
+    def test_bidir_extra_key_preserves_causal_and_isolates_default_kv_events(self):
+        import sys
+        import types
+        from array import array
+        from types import SimpleNamespace
+
+        from sglang.srt.managers.schedule_batch import Req
+        from sglang.srt.mem_cache.events import (
+            KvEventLoraNames,
+            escape_causal_extra_key,
+            event_namespace_seed,
+            is_bidir_extra_key,
+            unescape_causal_extra_key,
+        )
+        from sglang.srt.sampling.sampling_params import SamplingParams
+
+        # Printable causal extra_key values stay unchanged across upgrades.
+        for key in ("bidirectional-translation", "bidir", "bidir-foo"):
+            req = Req(
+                rid=f"c-{key}",
+                origin_input_text="",
+                origin_input_ids=array("q", [1, 2, 3]),
+                sampling_params=SamplingParams(),
+                extra_key=key,
+                bidir_prefix_len=-1,
+            )
+            self.assertEqual(req.extra_key, key)
+            self.assertFalse(is_bidir_extra_key(req.extra_key))
+
+        # Adversarial control-prefixed causal keys escape injectively and invert.
+        raw_ctrl = "\x1fsglang_bidir:abcd|0|"
+        escaped = escape_causal_extra_key(raw_ctrl)
+        self.assertFalse(is_bidir_extra_key(escaped))
+        self.assertEqual(unescape_causal_extra_key(escaped), raw_ctrl)
+
+        bidir_req = Req(
+            rid="b-1",
+            origin_input_text="",
+            origin_input_ids=array("q", [1, 2, 3, 4]),
+            sampling_params=SamplingParams(),
+            extra_key="bidirectional-translation",
+            bidir_prefix_len=4,
+        )
+        self.assertTrue(is_bidir_extra_key(bidir_req.extra_key))
+
+        lora_names = KvEventLoraNames()
+        causal_seed = event_namespace_seed(None, None, False, lora_names)
+        bidir_seed = event_namespace_seed(bidir_req.extra_key, None, False, lora_names)
+        self.assertIsNone(causal_seed)
+        self.assertIsNotNone(bidir_seed)
+        self.assertNotEqual(
+            namespaced_block_hash(123, namespace_seed=bidir_seed),
+            namespaced_block_hash(123, namespace_seed=causal_seed),
+        )
+
+        # Rust adapter default-format events mirror event_namespace_seed.
+        fake_ext = types.ModuleType("sglang.srt.mem_cache.rust_tree_core.extension")
+        fake_ext.bindings = SimpleNamespace()
+        with patch.dict(
+            sys.modules, {"sglang.srt.mem_cache.rust_tree_core.extension": fake_ext}
+        ):
+            from sglang.srt.mem_cache.rust_tree_core.adapter import (
+                _kv_event_from_tagged,
+            )
+
+            stored_c = _kv_event_from_tagged(
+                ("block_stored", [123], None, [1, 2], 2, "GPU", None, None, None),
+                lora_names,
+                False,
+            )
+            stored_b = _kv_event_from_tagged(
+                (
+                    "block_stored",
+                    [123],
+                    None,
+                    [1, 2],
+                    2,
+                    "GPU",
+                    None,
+                    None,
+                    bidir_req.extra_key,
+                ),
+                lora_names,
+                False,
+            )
+            removed_c = _kv_event_from_tagged(
+                ("block_removed", [123], "GPU", None), lora_names, False
+            )
+            removed_b = _kv_event_from_tagged(
+                ("block_removed", [123], "GPU", bidir_req.extra_key), lora_names, False
+            )
+        self.assertEqual(stored_c.block_hashes, [123])
+        self.assertEqual(removed_c.block_hashes, [123])
+        self.assertEqual(
+            stored_b.block_hashes,
+            [namespaced_block_hash(123, namespace_seed=bidir_seed)],
+        )
+        self.assertEqual(removed_b.block_hashes, stored_b.block_hashes)
+
+        # LoRA table keeps one normalized entry across distinct bidir states.
+        lora_id = "a" * 32
+        b1 = Req(
+            rid="bl1",
+            origin_input_text="",
+            origin_input_ids=array("q", [1, 2]),
+            sampling_params=SamplingParams(),
+            lora_id=lora_id,
+            bidir_prefix_len=2,
+        )
+        b2 = Req(
+            rid="bl2",
+            origin_input_text="",
+            origin_input_ids=array("q", [3, 4]),
+            sampling_params=SamplingParams(),
+            lora_id=lora_id,
+            bidir_prefix_len=2,
+        )
+        from sglang.srt.runtime_context import get_parallel
+
+        lora_names.register(b1, "adapter-x")
+        self.assertEqual(lora_names.get(b2.extra_key), "adapter-x")
+        with get_parallel().override(tp_rank=0):
+            b1.set_finish_with_abort("aborted")
+        self.assertEqual(b1.extra_key, lora_id)
+
 
 class TestReplay(CustomTestCase):
     def test_router_serves_buffered_batches_then_end_seq(self):
