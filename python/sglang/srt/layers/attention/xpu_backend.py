@@ -399,11 +399,11 @@ class XPUAttentionBackend(AttentionBackend):
         self.dcp_metadata = dcp_metadata
 
     def _host_max_seq_len(self, forward_batch: ForwardBatch) -> int:
-        # Without a host mirror (needs_cpu_seq_lens=False), bound by the context
-        # length: an over-wide page table, but no D2H sync (as FA3 does).
+        # Without a host mirror (needs_cpu_seq_lens=False), bound by the KV table
+        # width: an over-wide page table, but no D2H sync (as FA3 does).
         seq_lens_cpu = forward_batch.seq_lens_cpu
         if seq_lens_cpu is None or seq_lens_cpu.numel() == 0:
-            return self.max_context_len
+            return self.max_kv_len
         return seq_lens_cpu.max().item()
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
@@ -1880,12 +1880,14 @@ class XPUAttentionBackend(AttentionBackend):
         req_pool_indices = req_pool_indices[:bs]
 
         metadata = self.decode_cuda_graph_metadata[bs]
-        max_len = (
-            seq_lens_cpu.max().item()
-            if seq_lens_cpu is not None
-            else seq_lens.max().item()
-        )
-        metadata.max_seq_len_k = max_len + kv_len_offset
+        has_encoder = self.is_encoder_decoder and forward_batch.encoder_lens is not None
+        if seq_lens_cpu is not None:
+            metadata.max_seq_len_k = seq_lens_cpu.max().item() + kv_len_offset
+        elif in_capture or has_encoder:
+            metadata.max_seq_len_k = seq_lens.max().item() + kv_len_offset
+        else:
+            # No host lens at replay: bound by the KV table width, no D2H sync.
+            metadata.max_seq_len_k = self.max_kv_len + kv_len_offset
 
         # target-verify and draft-extend pack multiple query rows per request;
         # rebuild cu_seqlens_q as a strided ramp (0, q, 2q, ...). Plain/draft
@@ -1904,7 +1906,7 @@ class XPUAttentionBackend(AttentionBackend):
         else:
             metadata.max_seq_len_q = 1
 
-        if self.is_encoder_decoder and forward_batch.encoder_lens is not None:
+        if has_encoder:
             kv_seqlens = (seq_lens + kv_len_offset).to(torch.int32)
             metadata.cache_seqlens_int32.copy_(kv_seqlens)
             metadata.cu_seqlens_k[0] = 0
