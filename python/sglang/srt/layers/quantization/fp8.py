@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import functools
 import logging
 import math
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Union
@@ -1628,6 +1629,62 @@ def _refined_block_scale_loader(weight_loader, *, repeats: tuple[int, int]):
     return load
 
 
+@functools.lru_cache(maxsize=1)
+def _rocm_deterministic_fp8_moe_on_triton() -> bool:
+    """gfx950 with AITER, deterministic inference and the auto MoE runner: AITER's
+    FP8 MoE gives a token a result that depends on its batch, while the Triton runner
+    uses one fixed config in deterministic mode. False off gfx950, so other platforms
+    (gfx1250, CUDA) keep their behaviour."""
+    if not (_is_hip and _use_aiter and _is_gfx95_supported):
+        return False
+    from sglang.srt.runtime_context import get_exec
+
+    return (
+        get_exec().deterministic.enable_deterministic_inference
+        and get_moe_runner_backend().is_auto()
+    )
+
+
+def _block_fp8_experts_on_triton(
+    *, block_quant: bool, is_fp4_expert: bool, use_mxfp8: bool
+) -> bool:
+    """Whether this layer's experts run on Triton for deterministic mode: block-FP8
+    only. Per-tensor FP8, MXFP4 / MXFP8 experts and INT4 weights keep their runner."""
+    return (
+        _rocm_deterministic_fp8_moe_on_triton()
+        and block_quant
+        and not is_fp4_expert
+        and not use_mxfp8
+        and not _use_hip_int4
+    )
+
+
+def _check_rocm_deterministic_block_fp8_moe(
+    *, intermediate_size_per_partition: int, block_n: int
+) -> None:
+    """Startup check for block-FP8 experts moved to Triton by deterministic mode."""
+    a2a_backend = get_moe_a2a_backend()
+    if not a2a_backend.is_none():
+        # Other dispatchers hand the runner a layout Triton has no adapter for.
+        raise ValueError(
+            "Deterministic inference runs block-FP8 MoE experts through the Triton "
+            "runner on gfx950, which needs the standard token dispatcher, but "
+            f"--moe-a2a-backend is {a2a_backend.value}. Drop --moe-a2a-backend or "
+            "--enable-deterministic-inference."
+        )
+    if intermediate_size_per_partition % block_n != 0:
+        # Triton reads the gate and up halves on the scale grid unpadded; a shard off
+        # that grid (192 wide with 128 x 128 blocks at TP1) loads only padded for AITER.
+        raise ValueError(
+            "Deterministic inference runs block-FP8 MoE experts through the Triton "
+            "runner on gfx950, which needs the expert width per GPU "
+            f"({intermediate_size_per_partition}) to be a multiple of the weight scale "
+            f"block ({block_n}); this checkpoint is served only by AITER's padded "
+            "layout. Use a TP size that splits the experts on the block grid, or drop "
+            "--enable-deterministic-inference."
+        )
+
+
 class Fp8MoEMethod(FusedMoEMethodBase):
     """MoE method for FP8.
     Supports loading FP8 checkpoints with static weight scale and
@@ -1754,7 +1811,6 @@ class Fp8MoEMethod(FusedMoEMethodBase):
         weight_block_size: Optional[List[int]] = None,
         w2_weight_block_size: Optional[List[int]] = None,
         allow_fp8_blockwise_tail: bool = False,
-        is_aiter_moe: Optional[bool] = None,
         **extra_weight_attrs,
     ):
         """
@@ -1767,9 +1823,11 @@ class Fp8MoEMethod(FusedMoEMethodBase):
 
         tp_size = layer.moe_tp_size
         w13_num_shards = 2 if layer.moe_runner_config.is_gated else 1
-        # Whether the experts are laid out (padded) for AITER's MoE runner.
-        if is_aiter_moe is None:
-            is_aiter_moe = _use_aiter
+        # Whether the experts are laid out (padded) for AITER's MoE runner; not when
+        # deterministic mode runs block-FP8 experts on Triton (gfx950 only).
+        is_aiter_moe = _use_aiter and not _block_fp8_experts_on_triton(
+            block_quant=block_quant, is_fp4_expert=is_fp4_expert, use_mxfp8=use_mxfp8
+        )
 
         w13_up_dim, w2_up_dim, weight_padded = get_moe_weight_sizes(
             intermediate_size_per_partition,
@@ -2072,6 +2130,15 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             hidden_size=hidden_size,
             intermediate_size_per_partition=intermediate_size_per_partition,
         )
+        if _block_fp8_experts_on_triton(
+            block_quant=self.block_quant,
+            is_fp4_expert=self.is_fp4_expert,
+            use_mxfp8=self.use_mxfp8,
+        ):
+            _check_rocm_deterministic_block_fp8_moe(
+                intermediate_size_per_partition=intermediate_size_per_partition,
+                block_n=self.weight_block_size[0],
+            )
         Fp8MoEMethod.create_fp8_moe_weight_(
             layer=layer,
             num_experts=num_experts,
@@ -2087,9 +2154,6 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             weight_block_size=self.weight_block_size,
             w2_weight_block_size=self.w2_weight_block_size,
             allow_fp8_blockwise_tail=self._supports_blockwise_fp8_tail(layer),
-            is_aiter_moe=self._lays_out_experts_for_aiter(
-                intermediate_size_per_partition
-            ),
             **extra_weight_attrs,
         )
 
@@ -3244,57 +3308,6 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             )
             torch.cuda.empty_cache()
 
-    def _lays_out_experts_for_aiter(self, intermediate_size_per_partition: int) -> bool:
-        """Whether the experts are padded for AITER's MoE: not when deterministic mode
-        moves block-FP8 experts to Triton. Triton reads the gate and up halves on the
-        scale grid unpadded, so a shard whose width is off the w13 grid even after TP
-        refinement (192 wide with 128 x 128 blocks at TP1, which only AITER's padded
-        layout serves) is refused at startup."""
-        if not _use_aiter:
-            return False
-        if not self._deterministic_fp8_experts_on_triton():
-            return True
-        block_n = self.weight_block_size[0]
-        if intermediate_size_per_partition % block_n != 0:
-            raise ValueError(
-                "Deterministic inference runs block-FP8 MoE experts through the "
-                "Triton runner on ROCm, which needs the expert width per GPU "
-                f"({intermediate_size_per_partition}) to be a multiple of the "
-                f"weight scale block ({block_n}); this checkpoint is served only by "
-                "AITER's padded layout. Use a TP size that splits the experts on the "
-                "block grid, or drop --enable-deterministic-inference."
-            )
-        return False
-
-    def _deterministic_fp8_experts_on_triton(self) -> bool:
-        """Deterministic mode runs block-FP8 experts through the Triton runner on ROCm:
-        with AITER's FP8 MoE a token's result depends on its batch, while the Triton
-        runner uses one fixed config in deterministic mode. Only when the runner is
-        auto and AITER would take the layer, with the standard dispatcher; other
-        dispatchers have no Triton adapter and are refused at startup."""
-        from sglang.srt.runtime_context import get_exec
-
-        if not (
-            _is_hip
-            and _use_aiter
-            and get_exec().deterministic.enable_deterministic_inference
-            and get_moe_runner_backend().is_auto()
-            and self.block_quant
-            and not self.is_fp4_expert
-            and not self.use_mxfp8
-            and not _use_hip_int4
-        ):
-            return False
-        a2a_backend = get_moe_a2a_backend()
-        if not a2a_backend.is_none():
-            raise ValueError(
-                "Deterministic inference runs block-FP8 MoE experts through the "
-                "Triton runner on ROCm, which needs the standard token dispatcher, "
-                f"but --moe-a2a-backend is {a2a_backend.value}. Drop "
-                "--moe-a2a-backend or --enable-deterministic-inference."
-            )
-        return True
-
     def _resolve_moe_runner_backend(self) -> MoeRunnerBackend:
         moe_runner_backend = get_moe_runner_backend()
 
@@ -3315,7 +3328,11 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                 _is_hip
                 and (_use_aiter or _use_hip_int4)
                 and get_moe_a2a_backend().supports_aiter()
-                and not self._deterministic_fp8_experts_on_triton()
+                and not _block_fp8_experts_on_triton(
+                    block_quant=self.block_quant,
+                    is_fp4_expert=self.is_fp4_expert,
+                    use_mxfp8=self.use_mxfp8,
+                )
             ):
                 moe_runner_backend = MoeRunnerBackend.AITER
             else:
