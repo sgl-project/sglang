@@ -2091,6 +2091,30 @@ def run_distributed_test(func, world_size=2, backend="nccl", **kwargs):
         raise AssertionError("\n".join(errors))
 
 
+def run_in_child(target, *args):
+    """Run ``target(*args)`` as the body of a child process, forked or spawned.
+
+    A forked child inherits the parent's imports, so it starts at once where a
+    spawned one imports torch and sglang again.
+    """
+    # After a fork the parent's OpenMP pool is gone and a parallel op in the
+    # child would wait on its threads forever; under spawn this only costs
+    # intra-op threads the tests do not need.
+    torch.set_num_threads(1)
+    target(*args)
+
+
+def _forked_rank(rank, fn, args):
+    run_in_child(fn, rank, *args)
+
+
+def fork_ranks(fn, *, args=(), nprocs):
+    """``torch.multiprocessing.spawn(fn, args, nprocs)`` with forked children."""
+    torch.multiprocessing.start_processes(
+        _forked_rank, args=(fn, args), nprocs=nprocs, start_method="fork"
+    )
+
+
 def _distributed_worker(rank, world_size, backend, port, func, result_queue, kwargs):
     import traceback
 

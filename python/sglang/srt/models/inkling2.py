@@ -27,6 +27,7 @@ from sglang.srt.managers.mm_utils import (
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_loader.weight_utils import default_weight_loader
+from sglang.srt.models import inkling2_hip
 from sglang.srt.models.inkling_common.inkling2_attn import (
     AttentionSources,
     Inkling2Attention,
@@ -68,6 +69,7 @@ class Inkling2DecoderLayer(nn.Module):
         self.config = config
         self.layer_id = layer_id
         self.is_local = layer_id in config.local_layer_ids
+        self.fused_norms = get_platform().is_hip
         self.attn = Inkling2Attention(
             config, layer_id, self.is_local, prefix=add_prefix("attn", prefix)
         )
@@ -278,7 +280,11 @@ class Inkling2DecoderLayer(nn.Module):
             self._forward(state, positions, forward_batch, pass_idx, messages)
 
     def _forward(self, state, positions, forward_batch, pass_idx, messages):
-        attn_input, mlp_msg = self._attention_input_sm120(state, messages)
+        fused_norms = self.fused_norms and messages is None
+        if fused_norms:
+            attn_input, mlp_msg = inkling2_hip.attention_input(self, state), None
+        else:
+            attn_input, mlp_msg = self._attention_input_sm120(state, messages)
         if attn_input is None:
             attn_input = self._attention_input(
                 state.attention_input(self.layer_id), messages
@@ -296,11 +302,12 @@ class Inkling2DecoderLayer(nn.Module):
             if forward_batch.forward_mode.is_target_verify() or messages is not None
             else self.mlp.local_input_rows(tokens, combine=not routed)
         )
-        mlp_input = (
-            self._mlp_input_sm120(state, attention, messages, mlp_msg)
-            if rows is None
-            else None
-        )
+        if fused_norms:
+            mlp_input = inkling2_hip.mlp_input(self, state, attention)
+        elif rows is None:
+            mlp_input = self._mlp_input_sm120(state, attention, messages, mlp_msg)
+        else:
+            mlp_input = None
         if mlp_input is None:
             mlp_input = state.mlp_input(self.layer_id, attention, rows)
             if messages is not None:
