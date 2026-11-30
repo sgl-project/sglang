@@ -7243,3 +7243,38 @@ fn joint_lru_pending_swa_backup_on_a_full_leaf_strips_only_swa() {
         tc.sanity_check(&[], &[]);
     }
 }
+
+// A joint walk evicts the SWA victim it picked, even a branch tail the SWA walk
+// alone would pass over.
+#[test]
+fn joint_lru_evicts_the_picked_branch_tail() {
+    let mut tc: UnifiedTreeCore<Vec<i64>> = UnifiedTreeCore::new(
+        CacheInitParams {
+            eviction_policy: "joint_lru".to_owned(),
+            joint_lru: true,
+            swa_sliding_window_size: Some(2),
+            page_size: 1,
+            ..Default::default()
+        },
+        vec![FULL, SWA],
+    );
+    let (mut idle, mut busy) = (vec![], vec![]);
+    let idle_tail = swa_extend(&mut tc, &mut idle, &[1, 2]);
+    let busy_head = swa_extend(&mut tc, &mut busy, &[5, 6]);
+    let busy_tail = swa_extend(&mut tc, &mut busy, &[7, 8]);
+    for node in [idle_tail, busy_head, busy_tail] {
+        store_swa_device(&mut tc, node);
+    }
+    tc.match_prefix(&match_params(&idle));
+    tc.match_prefix(&match_params(&busy));
+    let idle_tail_id = tc.arena.node(idle_tail).id;
+
+    tc.start_joint_eviction();
+    assert_eq!(tc.next_joint_eviction_victim(), Some((SWA, idle_tail_id)));
+    let (leaf, _) = tc.evict_device_next_node(SWA, &swa_tracker());
+    assert_eq!(leaf, None);
+    assert!(!tc.arena.has_device_value(idle_tail, SWA));
+    assert!(tc.arena.has_device_value(busy_head, SWA));
+    tc.end_joint_eviction();
+    tc.sanity_check(&[], &[]);
+}

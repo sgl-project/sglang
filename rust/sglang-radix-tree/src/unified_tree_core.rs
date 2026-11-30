@@ -3002,7 +3002,10 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         );
         // SWA victims evict through the SWA walk without collapsing Full leaves.
         self.evict_device_start(SWA, usize::MAX);
-        self.component_state_mut(SWA).evict_device_strip_only = true;
+        let swa = self.component_state_mut(SWA);
+        swa.evict_device_strip_only = true;
+        // The joint order picks each SWA victim, so the walk must not skip past one.
+        swa.evict_device_spares_tails = false;
         let mut heap = BinaryHeap::new();
         for idx in self.evictable_device_leaves.iter() {
             let rank = self.arena.node(idx).id;
