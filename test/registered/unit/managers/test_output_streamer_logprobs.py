@@ -1,14 +1,20 @@
 import unittest
 from array import array
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from sglang.srt.disaggregation.utils import DisaggregationMode
 from sglang.srt.managers.io_struct import RequestOutputStats
 from sglang.srt.managers.schedule_batch import Req
+from sglang.srt.managers.scheduler_components.batch_result_processor import (
+    SchedulerBatchResultProcessor,
+)
 from sglang.srt.managers.scheduler_components.output_streamer import (
     OutputSink,
     _GenerationStreamAccumulator,
+    _scheduler_decode_latency,
 )
+from sglang.srt.observability.req_time_stats import SchedulerReqTimeStats
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -24,6 +30,40 @@ _REQUEST_STATS = RequestOutputStats(
     video_tokens=0,
     time_stats=None,
 )
+
+
+class TestSchedulerDecodeLatency(unittest.TestCase):
+    def test_decode_handoff_timestamps_take_precedence(self):
+        stats = SchedulerReqTimeStats(enable_metrics=True)
+        req = SimpleNamespace(
+            output_ids=[],
+            time_stats=stats,
+            return_logprob=False,
+            return_sampling_mask=False,
+        )
+        processor = SimpleNamespace(_maybe_update_reasoning_tokens=lambda *_: None)
+        stats.prefill_finished_time = 10.0
+        with patch(
+            "sglang.srt.managers.scheduler_components.output_streamer.time.perf_counter",
+            return_value=17.0,
+        ):
+            self.assertEqual(_scheduler_decode_latency(stats), 7.0)
+        with patch(
+            "sglang.srt.observability.req_time_stats.time.perf_counter",
+            return_value=12.0,
+        ):
+            SchedulerBatchResultProcessor.commit_handoff_token(processor, req, 42)
+        self.assertEqual(req.output_ids, [42])
+        with patch(
+            "sglang.srt.managers.scheduler_components.output_streamer.time.perf_counter",
+            return_value=17.0,
+        ):
+            stats.prefill_finished_time = 0.0  # PD decode has no local prefill.
+            self.assertEqual(_scheduler_decode_latency(stats), 5.0)
+            stats.prefill_finished_time = 10.0
+            self.assertEqual(_scheduler_decode_latency(stats), 5.0)
+            stats.enable_metrics = False
+            self.assertIsNone(_scheduler_decode_latency(stats))
 
 
 class _FakeReq:
