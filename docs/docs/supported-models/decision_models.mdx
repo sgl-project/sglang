@@ -216,9 +216,11 @@ python -m sglang.launch_server \
   --host 127.0.0.1 --port 30000
 ```
 
-The boundary is `bidir_prefix_len`, a `/generate` field holding the number of prompt tokens in the state block. Build the prompt on the client as state tokens followed by question tokens, so the boundary falls on a token edge, and read the answer from the label logprobs at the last position, as `/v1/score` does:
+The boundary is `bidir_prefix_len`, a `/generate` field holding the number of prompt tokens in the state block. Build the prompt on the client as state tokens followed by question tokens in the checkpoint's trained chat format with thinking disabled, so the boundary falls on a token edge, and normalize the option-letter logprobs (`A`, `B`, and so on) returned at the answer position:
 
 ```python Example
+import json
+import math
 import requests
 from transformers import AutoTokenizer
 
@@ -226,9 +228,29 @@ MODEL = "baselabs/elephant-1"
 URL = "http://127.0.0.1:30000"
 tokenizer = AutoTokenizer.from_pretrained(MODEL)
 
-state_ids = tokenizer.encode("I was charged twice this month, please refund one of them.", add_special_tokens=False)
-question_ids = tokenizer.encode("\n\nIs the customer asking for a refund? Answer yes or no.\nAnswer:", add_special_tokens=False)
-label_ids = [tokenizer.encode(" yes", add_special_tokens=False)[0], tokenizer.encode(" no", add_special_tokens=False)[0]]
+state_json = json.dumps(
+    {"ticket": "I was charged twice for a single order. Please refund the duplicate charge."},
+    indent=2,
+)
+state_text = (
+    "<|im_start|>system\n"
+    "Apply the question to the state. Choose exactly one of the listed options. "
+    "Respond with only its uppercase letter, with no explanation or reasoning.<|im_end|>\n"
+    "<|im_start|>user\n"
+    f"<state>\n{state_json}\n</state>\n\n"
+)
+question_text = (
+    "Question: Which support team should handle this ticket?\n\n"
+    "Options:\n"
+    "A. billing: payment issues and refunds\n"
+    "B. technical: software faults\n\n"
+    "Answer with one letter: A, B.<|im_end|>\n"
+    "<|im_start|>assistant\n<think>\n\n</think>\n\n"
+)
+state_ids = tokenizer.encode(state_text, add_special_tokens=False)
+question_ids = tokenizer.encode(question_text, add_special_tokens=False)
+choices = ["billing", "technical"]
+slot_ids = [tokenizer.encode(letter, add_special_tokens=False)[0] for letter in ("A", "B")]
 
 result = requests.post(
     f"{URL}/generate",
@@ -237,14 +259,18 @@ result = requests.post(
         "bidir_prefix_len": len(state_ids),
         "sampling_params": {"max_new_tokens": 0},
         "return_logprob": True,
-        "token_ids_logprob": label_ids,
+        "token_ids_logprob": slot_ids,
     },
     timeout=60,
 ).json()
-print(result["meta_info"]["output_token_ids_logprobs"][0])
+lp = {tid: val for val, tid, _ in result["meta_info"]["output_token_ids_logprobs"][0]}
+values = [lp[tid] for tid in slot_ids]
+weights = [math.exp(v - max(values)) for v in values]
+probs = dict(zip(choices, [w / sum(weights) for w in weights]))
+print(probs)
 ```
 
-Questions over the same state share its KV cache: a finished request keeps the KV of its whole state block, and the radix cache reuses a state block only when it matches in full, so send the same `state_ids` and the same `bidir_prefix_len` for every question, and keep the prompt inside `--chunked-prefill-size`, because a block-bidirectional prompt is never split across chunks. Where the server cuts chunks on a fixed alignment, the prompt must also fit `--chunked-prefill-size` rounded down to it. A prompt the empty KV pool cannot hold whole is refused, and on a PD prefill server so is one it cannot hold beside the handoff token. Under PD disaggregation, a router in front of the servers must forward `bidir_prefix_len`: the sglang-router PD router drops it and serves the request causally, even with an invalid boundary. The decode server omits the label logprobs (`token_ids_logprob`) and the in-tree `sgl-router` PD path merges only `input_token_logprobs` into the decode response, so PD clients read the labels from the prefill server's response. A PD decode server that would rebootstrap a retracted bidir request, as a pause in retract mode does, aborts it with a retryable 503 instead. On a hybrid checkpoint the cached GDN state sits on a 64-token grid, so while the state's last grid checkpoint is cached a hit recomputes at most the last 63 state tokens before the question; without it (never taken, or evicted) the hit resumes from an earlier checkpoint or recomputes the state from the start. `bidir_prefix_len` is refused with another attention backend, with `--page-size` above 1, with sliding-window (SWA) KV pools, including those a speculative draft model adds, with `--enable-deterministic-inference`, with DCP, with `--enable-two-batch-overlap`, with the `--shortest-prefill-boundary-halving-chunks` prefill token budget, through the Rust HTTP frontend (`SGLANG_RUST_SERVER=1`), with legacy `session_params`, and with multimodal input; a prompt that `--allow-auto-truncate` would cut is refused instead of truncated. With parallel sampling (`n > 1`), pass `bidir_prefix_len` as a scalar or omit it, because per-prompt lists are rejected. `/v1/score`, `/v1/decisions`, and `/v1/systemone` do not take the field. The trained readout (`readout: "slot_lm"` in `config.json`) is not implemented either, so the logprobs above come from the language-model head.
+Questions over the same state share its KV cache: a finished request keeps the KV of its whole state block, and the radix cache reuses a state block only when it matches in full, so send the same `state_ids` and the same `bidir_prefix_len` for every question, and keep the prompt inside `--chunked-prefill-size`, because a block-bidirectional prompt is never split across chunks. Where the server cuts chunks on a fixed alignment, the prompt must also fit `--chunked-prefill-size` rounded down to it. A prompt the empty KV pool cannot hold whole is refused, and on a PD prefill server so is one it cannot hold beside the handoff token. Under PD disaggregation, a router in front of the servers must forward `bidir_prefix_len`: the sglang-router PD router drops it and serves the request causally, even with an invalid boundary. The decode server omits the label logprobs (`token_ids_logprob`) and the in-tree `sgl-router` PD path merges only `input_token_logprobs` into the decode response, so PD clients read the labels from the prefill server's response. A PD decode server that would rebootstrap a retracted bidir request, as a pause in retract mode does, aborts it with a retryable 503. On a hybrid checkpoint, a state-only prefill (`len(prompt) == bidir_prefix_len` with `max_new_tokens == 0`) caches the GDN state directly at `bidir_prefix_len`, while requests that also carry question tokens cache GDN state on a 64-token grid inside the state block so a warm hit recomputes at most the last 63 state tokens before the question (or resumes from an earlier checkpoint or the start when evicted). Decode steps keep the cached state-block GDN checkpoint intact. On non-SSM EAGLE, EAGLE3, and NEXTN servers, bigram radix keys match at most `bidir_prefix_len - 1` tokens, so warm state reuse stays disabled and requests fall back safely to full state recomputation (hybrid SSM checkpoints such as `elephant-1` and `mammoth-1` do not use bigram radix keys and retain state reuse). When prefill CUDA graphs are enabled, batches carrying a `bidir_prefix_len` request run eagerly while causal batches keep using captured graphs. `bidir_prefix_len` is refused with another attention backend, with `--page-size` above 1, with sliding-window or chunked-local attention models (including speculative draft window pools), with non-causal, encoder-decoder, or diffusion models, with FlexKV (`--enable-flexkv` or `--radix-cache-backend flexkv`), with `--enable-deterministic-inference`, with DCP, with `--enable-two-batch-overlap`, with the `--shortest-prefill-boundary-halving-chunks` prefill token budget, through the Rust HTTP frontend (`SGLANG_RUST_SERVER=1`), with legacy `session_params`, and with multimodal input. A prompt that `--allow-auto-truncate` would cut is refused without truncation. With parallel sampling (`n > 1`), pass `bidir_prefix_len` as a scalar or omit it, because per-prompt lists are rejected. `/v1/score`, `/v1/decisions`, and `/v1/systemone` do not take the field, and the example above reads the option-letter slot logprobs directly from the language-model head (uncalibrated `slot_lm` readout).
 
 ## System One compatible API
 
