@@ -188,8 +188,9 @@ def build_prefill(
 
 
 def _retracted_context_hashes(req: Req, features: ExecFeatures) -> list[int]:
-    """The distinct contexts the retracted request watermarked, in order;
-    ``init_from_prompt`` keeps as many as the state holds."""
+    """The distinct contexts the retracted request watermarked, in order, at most
+    ``MAX_WATERMARKED_CONTEXTS_PER_REQUEST``; ``init_from_prompt`` keeps as many
+    as the state holds."""
     request_config = req.sampling_params.watermark
     _, context_window, request_enabled = resolve_watermark_request(
         request_config,
