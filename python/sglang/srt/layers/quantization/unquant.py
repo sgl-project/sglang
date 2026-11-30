@@ -1096,6 +1096,11 @@ class UnquantizedLinearMethod(LinearMethodBase):
         x: torch.Tensor,
         bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        projection = layer.__dict__.get("projection_kernel")
+        if projection is not None:
+            output = projection(x, layer.weight, bias)
+            if output is not None:
+                return output
         # _skip_aiter_unquant marks deterministic mode; the TLX plan also varies with M.
         if (
             _use_tlx_gemm

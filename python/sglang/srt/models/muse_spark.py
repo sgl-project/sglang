@@ -27,6 +27,12 @@ from sglang.kernels.ops.communication.muse_spark_all_gather_norm_residual import
     all_gather_norm_residual,
     all_gather_norm_residual_supported,
 )
+from sglang.kernels.ops.gemm.decode_projection import (
+    decode_dense,
+    decode_router,
+    decode_router_split2,
+    prebuild_decode_projection,
+)
 from sglang.kernels.ops.gemm.muse_spark_router_gemv_cutedsl import (
     router_gemv_cute,
     router_gemv_cute_eligible,
@@ -184,6 +190,20 @@ def _uses_gptq_int4_experts(
 # Decode batches up to this many tokens keep the fp32 router GEMM.
 _FP32_ROUTER_MAX_TOKENS = 8
 
+_decode_projection_kernel = (
+    not _is_cpu and envs.SGLANG_ENABLE_MUSE_SPARK_DECODE_PROJECTION_KERNEL.get()
+)
+
+
+def _projection_gemm(
+    x: torch.Tensor, weight: torch.Tensor, bias: Optional[torch.Tensor]
+) -> torch.Tensor:
+    if _decode_projection_kernel:
+        output = decode_dense(x, weight, bias)
+        if output is not None:
+            return output
+    return bf16_gemm_dispatch(x, weight, bias)
+
 
 @functools.lru_cache(maxsize=1)
 def _split_bf16_router_supported() -> bool:
@@ -227,6 +247,8 @@ class MuseSpark1xRouter(nn.Module):
         self._split2_hi = None
         self._split2_lo = None
         self._split2_key = None
+        if _decode_projection_kernel:
+            prebuild_decode_projection()
 
     @torch.no_grad()
     def _build_split2(self) -> None:
@@ -242,12 +264,20 @@ class MuseSpark1xRouter(nn.Module):
 
     def forward_split2(self, hidden_states: torch.Tensor) -> torch.Tensor:
         self._build_split2()
+        if _decode_projection_kernel:
+            acc = decode_router_split2(hidden_states, self._split2_hi, self._split2_lo)
+            if acc is not None:
+                return acc
         x = hidden_states.to(torch.bfloat16)
         acc = torch.mm(x, self._split2_hi, out_dtype=torch.float32)
         acc += torch.mm(x, self._split2_lo, out_dtype=torch.float32)
         return acc
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        if _decode_projection_kernel:
+            logits = decode_router(hidden_states, self.weight)
+            if logits is not None:
+                return logits
         # Decode-sized FP32 logits: one CuTe GEMV instead of cuBLAS split-K + reduce.
         if router_gemv_cute_eligible(hidden_states, self.weight):
             return router_gemv_cute(hidden_states, self.weight)
@@ -323,6 +353,9 @@ class MuseSpark1xAttention(nn.Module):
             parallel_group="attn_tp",
             use_dp_attention_reduce=True,
         )
+        if _decode_projection_kernel:
+            self.qkv_proj.projection_kernel = decode_dense
+            self.o_proj.projection_kernel = decode_dense
         self.rotary_emb = (
             get_rope(
                 self.head_dim,
@@ -754,7 +787,7 @@ class MuseSpark1xMoE(nn.Module):
                 if self._defers_unpool_gather(comm, output.shape[0]):
                     return gemm_local(comm, output, self.post_expert_proj.weight)
                 return gemm_ag(comm, output, self.post_expert_proj.weight)
-            output = bf16_gemm_dispatch(output, self.post_expert_proj.weight, None)
+            output = _projection_gemm(output, self.post_expert_proj.weight, None)
         return output
 
     def _defers_unpool_gather(self, comm, num_tokens: int) -> bool:
@@ -842,7 +875,7 @@ class MuseSpark1xMoE(nn.Module):
             ):
                 expert_input = gemm_ag(comm, hidden_states, self.pre_expert_proj.weight)
             else:
-                expert_input = bf16_gemm_dispatch(
+                expert_input = _projection_gemm(
                     hidden_states, self.pre_expert_proj.weight, None
                 )
         if prepare_early:

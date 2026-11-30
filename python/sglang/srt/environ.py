@@ -2520,6 +2520,11 @@ class Envs:
     # ===================================================================
     # Fuse the unpooler all-gather into the FFN-boundary norm-residual kernel.
     SGLANG_ENABLE_MUSE_SPARK_AG_NORM_FUSION = EnvBool(True)
+    # SM90 with 132 SMs: decode-sized (256 rows or fewer) dense projections and
+    # router products on TMA + WGMMA tile kernels. Every table entry is compared
+    # bit for bit with the existing GEMM on the device at start and dropped if
+    # it differs.
+    SGLANG_ENABLE_MUSE_SPARK_DECODE_PROJECTION_KERNEL = EnvBool(False)
     # Muse Spark on MI355X (gfx950): AgentX fast paths, all on by default. Each
     # variable is the off-switch of one optimization; the paths are shape-gated, so
     # they only engage on the Muse Spark shapes they were measured on.
