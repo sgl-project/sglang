@@ -68,7 +68,12 @@ class DecodeHiCachePreallocMixin:
     """HiCache hooks for ``DecodePreallocQueue``: issue prefetch + reserve tokens."""
 
     def _build_decode_prefix_match(
-        self, req: Req, result: Any, *, max_prefix_len: Optional[int] = None
+        self,
+        req: Req,
+        result: Any,
+        *,
+        max_prefix_len: Optional[int] = None,
+        prefix_align: int = 1,
     ) -> DecodePrefixMatch:
         """Convert a ``match_kv_cache`` result into ``DecodePrefixMatch``.
 
@@ -110,6 +115,21 @@ class DecodeHiCachePreallocMixin:
                         else None
                     ),
                 )
+
+        if prefix_align > 1:
+            # Floor to the prefill's wider DCP page (a DCP fan-in sends whole
+            # prefill pages); keep L1 + L2 aligned on their own so an L3
+            # decline never leaves an unaligned prefix.
+            l1_l2_excess = (l1_prefix_len + l2_host_hit_length) % prefix_align
+            if l1_l2_excess:
+                trim_l2 = min(l2_host_hit_length, l1_l2_excess)
+                l2_host_hit_length -= trim_l2
+                l1_l2_excess -= trim_l2
+                if l1_l2_excess:
+                    prefix_indices = prefix_indices[: l1_prefix_len - l1_l2_excess]
+                l3_storage_hit_length = 0
+            else:
+                l3_storage_hit_length -= l3_storage_hit_length % prefix_align
 
         return DecodePrefixMatch(
             prefix_indices=prefix_indices,

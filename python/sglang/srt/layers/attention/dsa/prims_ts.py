@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import logging
 import time
-from typing import Optional
+from typing import Optional, Sequence
 
 import torch
 
@@ -25,8 +25,14 @@ _EXACT_PLAN_MAX_ROWS = 1024
 _SUPPORTED_DEVICE_CAPABILITIES = ((10, 0), (10, 3), (10, 7))
 
 
-def _plan_capacity(rows: int) -> Optional[int]:
-    """None plans exactly ``rows`` fixed rows; otherwise the packed row capacity."""
+def _plan_capacity(
+    rows: int, min_packed_capacity: Optional[int] = None
+) -> Optional[int]:
+    """None plans exactly ``rows`` fixed rows; otherwise the packed row capacity.
+    ``min_packed_capacity`` always packs, from that capacity up (token-sharded
+    prefill: a few kept plans cover every per-rank row count)."""
+    if min_packed_capacity is not None:
+        return max(min_packed_capacity, 1 << (max(rows, 1) - 1).bit_length())
     if rows <= _EXACT_PLAN_MAX_ROWS:
         return None
     return 1 << (rows - 1).bit_length()
@@ -85,9 +91,16 @@ class PrimsTSSparseMLA:
         # packed plans' [0, rows] query offsets, keyed like _plans
         self._qo_indptr: dict[tuple[int, int, int, bool], torch.Tensor] = {}
 
-    def _plan_args(self, *, rows: int, heads: int, width: int):
+    def _plan_args(
+        self,
+        *,
+        rows: int,
+        heads: int,
+        width: int,
+        min_packed_capacity: Optional[int] = None,
+    ):
         """The plan key and FlashInfer plan arguments of a ``rows``-row launch."""
-        capacity = _plan_capacity(rows)
+        capacity = _plan_capacity(rows, min_packed_capacity)
         packed = capacity is not None
         key = (capacity if packed else rows, heads, width, packed)
         args = (self.device, 1 if packed else rows, heads)
@@ -122,10 +135,22 @@ class PrimsTSSparseMLA:
             time.perf_counter() - start,
         )
 
-    def _wrapper(self, *, rows: int, heads: int, width: int):
+    def _wrapper(
+        self,
+        *,
+        rows: int,
+        heads: int,
+        width: int,
+        min_packed_capacity: Optional[int] = None,
+    ):
         from flashinfer.attention.prims_ts import BatchSparseMLADecodePagedTSWrapper
 
-        key, args, kwargs = self._plan_args(rows=rows, heads=heads, width=width)
+        key, args, kwargs = self._plan_args(
+            rows=rows,
+            heads=heads,
+            width=width,
+            min_packed_capacity=min_packed_capacity,
+        )
         wrapper = self._plans.get(key)
         if wrapper is not None:
             return wrapper, self._qo_indptr.get(key)
@@ -141,6 +166,36 @@ class PrimsTSSparseMLA:
             self._qo_indptr[key] = torch.zeros(2, dtype=torch.int32, device=self.device)
         return wrapper, self._qo_indptr.get(key)
 
+    def preplan_packed(
+        self,
+        *,
+        capacities: Sequence[int],
+        heads: int,
+        width: int,
+        min_packed_capacity: int,
+    ) -> list[int]:
+        """Plan (and JIT-compile) the packed plans of ``capacities`` for
+        ``heads`` x ``width`` now; returns the capacities that were new. Must
+        run eagerly (not under graph capture)."""
+        new = []
+        for capacity in capacities:
+            key = (
+                _plan_capacity(capacity, min_packed_capacity),
+                heads,
+                width,
+                True,
+            )
+            if key in self._plans:
+                continue
+            self._wrapper(
+                rows=capacity,
+                heads=heads,
+                width=width,
+                min_packed_capacity=min_packed_capacity,
+            )
+            new.append(capacity)
+        return new
+
     def forward(
         self,
         *,
@@ -150,18 +205,25 @@ class PrimsTSSparseMLA:
         lengths: torch.Tensor,
         sm_scale: float,
         kv_scale: float,
+        min_packed_capacity: Optional[int] = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """q [rows, H, 576] E4M3; kv_cache raw rows viewable as [N, 576] E4M3;
         indices [rows, K] int32 cache rows (-1 holes); lengths [rows] int32 <= K.
         Returns BF16 [rows, H, 512] and natural-log LSE [rows, H] (-inf, zero
-        output for a row with no keys)."""
+        output for a row with no keys). ``min_packed_capacity`` forces a packed
+        plan of at least that capacity."""
         rows, heads, head_dim = q.shape
         out = torch.empty((rows, heads, 512), dtype=torch.bfloat16, device=q.device)
         lse = torch.empty((rows, heads), dtype=torch.float32, device=q.device)
         if rows == 0:
             return out, lse
         width = indices.shape[1]
-        wrapper, qo_indptr = self._wrapper(rows=rows, heads=heads, width=width)
+        wrapper, qo_indptr = self._wrapper(
+            rows=rows,
+            heads=heads,
+            width=width,
+            min_packed_capacity=min_packed_capacity,
+        )
         kv_rows = kv_cache.view(torch.float8_e4m3fn).view(-1, head_dim)
         # The per-tensor KV descale multiplies both the QK logits and the
         # weighted V sum; the query is cast unscaled.

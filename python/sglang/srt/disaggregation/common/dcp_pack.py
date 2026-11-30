@@ -155,3 +155,129 @@ def init_dcp_pack_buffers(
         max_tokens,
     )
     return buffers
+
+
+class _FanOutPackStaging:
+    """Pinned host and device staging of one pack buffer's batched fan-out
+    gather (row indices, then the entry metadata), plus the event its worker
+    waits on. A worker refills the host side only after that event, so one
+    set per pack buffer suffices."""
+
+    def __init__(self, device: torch.device, capacity: int):
+        self.capacity = capacity
+        self.host = torch.empty(capacity, dtype=torch.int64, pin_memory=True)
+        self.host_np = self.host.numpy()
+        self.dev = torch.empty(capacity, dtype=torch.int64, device=device)
+        self.event = torch.cuda.Event()
+
+
+def _fan_out_pack_metadata(
+    entries: Sequence[Tuple[int, int, int, int, int]],
+    offsets: Sequence[int],
+    unit: int,
+) -> npt.NDArray[np.int64]:
+    from sglang.kernels.ops.kvcache.pd_dcp_gather import PAGED_PACK_META_FIELDS
+
+    meta = np.empty((len(entries), PAGED_PACK_META_FIELDS), dtype=np.int64)
+    for i, ((ptr, row_bytes, row_stride, page_stride, page_rows), off) in enumerate(
+        zip(entries, offsets)
+    ):
+        meta[i] = (
+            ptr,
+            row_bytes // unit,
+            off // unit,
+            row_stride // unit,
+            page_stride // unit,
+            page_rows,
+        )
+    return meta
+
+
+def pack_fan_out_rows(
+    pack_buffer: StagingBuffer,
+    src_rows: npt.NDArray[np.int64],
+    entries: Sequence[Tuple[int, int, int, int, int]],
+) -> Optional[List[int]]:
+    """Gather ``src_rows`` of every entry into ``pack_buffer`` with ONE kernel.
+
+    ``entries`` holds ``(src_ptr, row_bytes, row_stride, page_stride,
+    page_rows)`` in bytes; row ``r`` of an entry starts at ``src_ptr + (r //
+    page_rows) * page_stride + (r % page_rows) * row_stride`` (token-linear KV
+    rows and paged DSA index-K keys/scales alike). The pack is entry-major,
+    rows in ``src_rows`` order. The indices and metadata go up from pinned
+    memory on the pack's gather stream, and the gather completes with one
+    event: no wait on the worker's or the forward's stream. Returns each
+    entry's pack pointer, or None when the rows do not fit (the caller then
+    packs per peer).
+    """
+    from sglang.kernels.ops.kvcache.pd_dcp_gather import (
+        copy_paged_rows_into_pack,
+        paged_pack_unit_bytes,
+    )
+
+    n = int(src_rows.size)
+    offsets, offset = [], 0
+    for _, row_bytes, _, _, _ in entries:
+        offsets.append(offset)
+        offset += n * int(row_bytes)
+    if not pack_buffer.fits(offset):
+        logger.warning(
+            "PD DCP fan-out pack of %d rows x %d entries needs %d bytes (have %d); "
+            "packing per peer",
+            n,
+            len(entries),
+            offset,
+            pack_buffer.get_size(),
+        )
+        return None
+    base = pack_buffer.get_ptr()
+    if n == 0 or not entries:
+        return [base + off for off in offsets]
+    unit = paged_pack_unit_bytes(
+        [base, pack_buffer.get_size()]
+        + offsets
+        + [x for entry in entries for x in entry[:4]]
+    )
+    meta = _fan_out_pack_metadata(entries, offsets, unit)
+    # Metadata starts 16-byte aligned so the kernel's pointer specialization
+    # does not change with the row count.
+    meta_off = -(-n // 2) * 2
+    need = meta_off + meta.size
+    staging = getattr(pack_buffer, "_fan_out_staging", None)
+    if staging is None or staging.capacity < need:
+        staging = _FanOutPackStaging(pack_buffer.device, max(need, 1 << 16))
+        pack_buffer._fan_out_staging = staging
+    staging.host_np[:n] = src_rows
+    staging.host_np[meta_off:need] = meta.ravel()
+    pack = pack_buffer.buffer
+    if unit == 4:
+        pack = pack.narrow(0, 0, pack_buffer.get_size() // 4 * 4).view(torch.int32)
+    stream = pack_buffer.get_gather_stream()
+    with device_stream_context(stream):
+        staging.dev[:need].copy_(staging.host[:need], non_blocking=True)
+        copy_paged_rows_into_pack(staging.dev[meta_off:need], staging.dev[:n], pack, n)
+        staging.event.record(stream)
+    staging.event.synchronize()
+    return [base + off for off in offsets]
+
+
+def prejit_fan_out_pack(device: torch.device) -> None:
+    """Compile the fan-out pack kernel (both copy units) ahead of the first
+    send, on private scratch tensors (never a live pack buffer)."""
+    from sglang.kernels.ops.kvcache.pd_dcp_gather import copy_paged_rows_into_pack
+
+    row_bytes, rows = 64, 2
+    src = torch.zeros(rows * row_bytes, dtype=torch.uint8, device=device)
+    out = torch.empty(4 * rows * row_bytes, dtype=torch.uint8, device=device)
+    row_indices = torch.arange(rows, dtype=torch.int64, device=device)
+    for unit in (4, 1):
+        pack = out.view(torch.int32) if unit == 4 else out
+        meta = _fan_out_pack_metadata(
+            [(src.data_ptr(), row_bytes, row_bytes, row_bytes * rows, rows)],
+            [0],
+            unit,
+        )
+        copy_paged_rows_into_pack(
+            torch.as_tensor(meta.ravel(), device=device), row_indices, pack, rows
+        )
+    torch.cuda.synchronize(device)

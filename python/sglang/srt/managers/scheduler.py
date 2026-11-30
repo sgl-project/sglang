@@ -126,6 +126,7 @@ from sglang.srt.distributed.parallel_state import (
 )
 from sglang.srt.dllm.mixin.scheduler import SchedulerDllmMixin
 from sglang.srt.environ import envs, freeze_env_reads
+from sglang.srt.utils import gpu_headroom
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.hardware_backend.mlx.runtime import use_mlx
 from sglang.srt.hf_transformers import (
@@ -344,6 +345,7 @@ from sglang.srt.managers.scheduler_components.weight_updater import (
 from sglang.srt.managers.scheduler_input_blocker import SchedulerInputBlocker
 from sglang.srt.managers.scheduler_pp_mixin import SchedulerPPMixin
 from sglang.srt.managers.shortest_prefill_load import ShortestPrefillLoadScaling
+from sglang.srt.mem_cache import host_checkpoint_fence as _hostckpt_fence
 from sglang.srt.managers.utils import (
     EmbeddingBatchResult,
     GenerationBatchResult,
@@ -2238,6 +2240,9 @@ class Scheduler(
         # Clearing matters: a phase that skips the publish then falls back to coarse.
         if not self._war_barrier_enabled:
             return
+        # The point host-only checkpoint copies of completed forwards
+        # may be ordered on instead of the barrier (host_checkpoint_fence).
+        _hostckpt_fence.record_pre_war_event(self.schedule_stream)
         runner = self.model_worker.last_shared_read_runner
         ev = runner.shared_read_done_event
         runner.shared_read_done_event = None
@@ -2306,6 +2311,8 @@ class Scheduler(
             tmp_batch, tmp_result = self.result_queue.popleft()
             self.process_batch_result(tmp_batch, tmp_result)
 
+        _kpd_stats = _hostckpt_fence.STATS_ENABLED
+        _t_loop = 0.0
         while True:
             if self.gracefully_exit:
                 break
@@ -2333,6 +2340,8 @@ class Scheduler(
                     self.token_to_kv_pool_allocator.flush_opportunistic()
 
             # Get the next batch to run
+            if _kpd_stats:
+                _t_gnb = time.perf_counter()
             plan = self.get_next_batch_to_run(
                 running_batch=self.running_batch, last_batch=self.last_batch
             )
@@ -2341,6 +2350,8 @@ class Scheduler(
             self.cur_batch_for_debug = batch
 
             # Launch the current batch
+            if _kpd_stats:
+                _t_run = time.perf_counter()
             if batch:
                 batch_result = self.run_batch(batch)
                 # Fence result processing behind this forward's shared reads.
@@ -2351,12 +2362,26 @@ class Scheduler(
                 self._sched_idled = True
 
             # Process the last batch
+            if _kpd_stats:
+                _t_pbr = time.perf_counter()
             if self.last_batch:
                 if not process_last_batch_early:
                     pop_and_process()
             elif batch is None:
                 # When the server is idle, do self-check and re-init some states
                 self.on_idle()
+            if _kpd_stats:
+                _t_end = time.perf_counter()
+                _hostckpt_fence.note_iteration(
+                    (_t_run - _t_gnb) * 1e3,
+                    (_t_pbr - _t_run) * 1e3,
+                    (_t_end - _t_pbr) * 1e3,
+                    (_t_end - _t_loop) * 1e3 if _t_loop else 0.0,
+                    bool(batch is not None and batch.forward_mode.is_extend()),
+                    get_parallel().attn_tp_rank == 0,
+                    f" [DP{get_parallel().attn_dp_rank}]",
+                )
+                _t_loop = _t_end
 
             # Run sample of the current batch
             # It depends on the result of the last batch (e.g., grammar), so we run it after the last batch is processed.
@@ -5548,6 +5573,8 @@ class Scheduler(
         pp_proxy_tensors: Optional[PPProxyTensors] = None,
     ) -> Union[GenerationBatchResult, EmbeddingBatchResult]:
         """Run a batch."""
+        # Keep driver-side headroom (env-gated, off by default).
+        gpu_headroom.maybe_release()
         launch = self._on_step_launch(batch)
 
         if self.forward_sleep_time is not None:
@@ -6063,6 +6090,7 @@ class Scheduler(
         self,
         batch: ScheduleBatch,
         result: Union[GenerationBatchResult, EmbeddingBatchResult],
+        flush_backups: bool = True,
     ):
         self.deferred_responses.stream_released()
         # Flush async trace ops here: in overlap mode this CPU work runs while
@@ -6090,12 +6118,15 @@ class Scheduler(
         if batch.forward_mode.is_decode():
             self.batch_result_processor.process_batch_result_decode(batch, result)
         elif batch.forward_mode.is_extend():
-            if batch.is_dllm():
-                self.process_batch_result_dllm(batch, result)
-            elif self.disaggregation_mode == DisaggregationMode.PREFILL:
-                self.process_batch_result_disagg_prefill(batch, result)
-            else:
-                self.batch_result_processor.process_batch_result_prefill(batch, result)
+            with _hostckpt_fence.producer_done_scope(result):
+                if batch.is_dllm():
+                    self.process_batch_result_dllm(batch, result)
+                elif self.disaggregation_mode == DisaggregationMode.PREFILL:
+                    self.process_batch_result_disagg_prefill(batch, result)
+                else:
+                    self.batch_result_processor.process_batch_result_prefill(
+                        batch, result
+                    )
         elif batch.forward_mode.is_prebuilt():
             # An inner idle batch ran a forward (`_run_batch_prebuilt`), and
             # its launch is this result's: the host sees that forward end
@@ -6109,7 +6140,10 @@ class Scheduler(
         self._on_step_processed(batch, result)
 
         # Submit this batch's queued host backups before the next scheduler step.
-        self.tree_cache.flush_pending_backups()
+        # A result processed ahead of the next launch leaves the submit
+        # to the caller, after that launch (the copies fence on forward_stream).
+        if flush_backups:
+            self.tree_cache.flush_pending_backups()
 
         if not pd_prefill:
             self._record_step_counters(batch, result)

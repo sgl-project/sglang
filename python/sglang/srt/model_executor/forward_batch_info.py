@@ -507,6 +507,8 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     mamba_track_seqlens: Optional[torch.Tensor] = None  # shape: [b], int64
     mamba_prefill_track_mask_cpu: Optional[List[bool]] = None
     mamba_track_seqlens_cpu: Optional[List[int]] = None
+    # KDA tail-backoff: (batch rows, depths S, device destination slots).
+    kda_tail: Optional[tuple] = None
     # Deferred mamba init ops: COW pairs and clear indices (performed on forward stream)
     mamba_cow_src_indices: Optional[torch.Tensor] = None
     mamba_cow_dst_indices: Optional[torch.Tensor] = None
@@ -1082,6 +1084,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                 if batch.mamba_track_seqlens_cpu is not None
                 else None
             ),
+            kda_tail=getattr(batch, "kda_tail", None),
             mamba_cow_src_indices=batch.mamba_cow_src_indices,
             mamba_cow_dst_indices=batch.mamba_cow_dst_indices,
             mamba_clear_indices=batch.mamba_clear_indices,
@@ -2261,7 +2264,12 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                 logits_output.hidden_states = logits_output.hidden_states[:num_tokens]
             elif self.forward_mode.is_target_verify():  # verify
                 num_tokens = bs * self.spec_info.num_tokens_per_req
-                if logits_output.next_token_logits is not None:
+                # Row-sharded verify logits are this rank's rows of the padded
+                # batch (VerifyRowShard), not a row prefix; keep them whole.
+                if (
+                    logits_output.next_token_logits is not None
+                    and logits_output.next_token_logits_row_shard is None
+                ):
                     logits_output.next_token_logits = logits_output.next_token_logits[
                         :num_tokens
                     ]

@@ -100,6 +100,9 @@ class InsertParams:
     # waits until the insert key is known, so a leaf that already has mamba
     # never pays the D2H.
     mamba_host_src: Optional[torch.Tensor] = None
+    # The pre-WAR-barrier event the host copy is fenced on (its
+    # producer forward has completed), or None for the stock ordering.
+    mamba_host_src_fence: Optional[object] = None
     # Both mamba values stay empty and the leaf already holds the checkpoint.
     allow_missing_mamba: bool = False
     # The ping-pong slot prepare picked; cleanup keeps that same slot.
@@ -107,6 +110,9 @@ class InsertParams:
     # Prepare held the running request's state back from the tree; the request
     # keeps its tracked checkpoint for a later insert.
     mamba_checkpoint_deferred: bool = False
+    # KDA tail-backoff: (S, source slot, fence, publisher cached prefix)
+    # of an extra host-only state the checkpoint inserts at depth S (Python-only).
+    kda_tail: Optional[tuple] = None
 
     # DSV4 NPU C128 sidecar pages, one page id per physical C128 page group.
     c128_value: Optional[torch.Tensor] = None

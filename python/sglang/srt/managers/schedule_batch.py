@@ -12,6 +12,7 @@ from sglang.srt.runtime_context import (
     mamba_checkpoint_grid,
     mamba_track_grid,
 )
+from sglang.srt.mem_cache import kda_tail_backoff as _kda_tail_backoff
 from sglang.srt.utils.common import ceil_align, flatten_arrays_to_pinned_cpu
 from sglang.srt.utils.device import async_h2d, is_pin_memory_available
 from sglang.srt.utils.weight_versions import (
@@ -318,6 +319,12 @@ class ReqKvInfo:
     mamba_cow_src_index: Optional[torch.Tensor] = None
     # Deferred clear: newly allocated mamba slot needs zeroing on forward stream
     mamba_needs_clear: bool = False
+    # KDA tail-backoff: depth S of the extra state the publishing extend
+    # snapshots into the other ping-pong slot (None: none pending).
+    kda_tail_seqlen: Optional[int] = None
+    # One-element list the KDA backend sets True once the forward is planned to
+    # write that state; the publish checks it, so a skipped snapshot is never named.
+    kda_tail_applied: Optional[list] = None
 
     def window_dead_lo(self, page_size: int) -> int:
         # Lowest position this request may free itself in any window: above the
@@ -437,6 +444,8 @@ class ReqKvInfo:
         self.mamba_prev_track_seqlen = None
         self.mamba_cow_src_index = None
         self.mamba_needs_clear = False
+        self.kda_tail_seqlen = None
+        self.kda_tail_applied = None
         self.kv_committed_len = 0
 
 
@@ -1779,6 +1788,9 @@ class _MambaRadixCacheV2TrackEntry(NamedTuple):
     track_mask: bool
     track_position: int
     track_seqlen: int
+    # KDA tail-backoff: extra snapshot depth and ping-pong position.
+    tail_seqlen: Optional[int] = None
+    tail_position: int = -1
 
 
 def _gather_mamba_track_indices(
@@ -2123,6 +2135,9 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     # Lazy + spec: this iteration's per-req scatter positions, -1 for none
     # (see mamba_lazy_spec_prepare).
     mamba_lazy_spec_track_positions_cpu: Optional[List[int]] = None  # shape: [b]
+    # KDA tail-backoff for this extend: (batch rows, depths S, device
+    # destination slot ids), or None. See mem_cache/kda_tail_backoff.py.
+    kda_tail: Optional[tuple] = None
     # Deferred mamba init ops: COW pairs and clear indices (performed on forward stream)
     mamba_cow_src_indices: torch.Tensor = None
     mamba_cow_dst_indices: torch.Tensor = None
@@ -2491,9 +2506,17 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         mamba_track_mask_cpu = []
         mamba_track_positions_cpu = []
         mamba_track_seqlens_cpu = []
+        kda_tail_rows, kda_tail_seqlens, kda_tail_positions = [], [], []
+        self.kda_tail = None
 
+        match_log = (
+            _kda_tail_backoff.match_log_enabled()
+            and get_parallel().attn_tp_rank == 0
+        )
         for i, (req, seq_len, pre_len) in enumerate(zip(reqs, seq_lens, prefix_lens)):
             req.extend_batch_idx += 1
+            if match_log and req.extend_batch_idx == 1:
+                _kda_tail_backoff.log_match(req, get_parallel().attn_dp_rank or 0)
 
             # If input_embeds are available, store them
             if req.input_embeds is not None:
@@ -2564,6 +2587,10 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                 mamba_track_mask_cpu.append(track_entry.track_mask)
                 mamba_track_positions_cpu.append(track_entry.track_position)
                 mamba_track_seqlens_cpu.append(track_entry.track_seqlen)
+                if track_entry.tail_seqlen is not None:
+                    kda_tail_rows.append(i)
+                    kda_tail_seqlens.append(track_entry.tail_seqlen)
+                    kda_tail_positions.append(track_entry.tail_position)
 
             if self.return_logprob:
                 # Find input logprob token ids.
@@ -2696,6 +2723,26 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             self.mamba_track_seqlens = torch.tensor(
                 mamba_track_seqlens_cpu, dtype=torch.int64, pin_memory=_pin
             ).to(self.device, non_blocking=True)
+            if kda_tail_rows:
+                # KDA tail-backoff: each tail's destination is its request's
+                # other ping-pong slot, gathered on the device like the track slots.
+                tail_rows_dev = torch.tensor(
+                    kda_tail_rows, dtype=torch.int64, pin_memory=_pin
+                ).to(self.device, non_blocking=True)
+                tail_positions = torch.tensor(
+                    kda_tail_positions, dtype=torch.int64, pin_memory=_pin
+                ).to(self.device, non_blocking=True)
+                tail_dst = _gather_mamba_track_indices(
+                    self.req_to_token_pool.req_index_to_mamba_ping_pong_track_buffer_mapping,
+                    self.req_pool_indices.index_select(0, tail_rows_dev),
+                    tail_positions,
+                )
+                applied = [False]
+                self.kda_tail = (kda_tail_rows, kda_tail_seqlens, tail_dst, applied)
+                for row, tail_s in zip(kda_tail_rows, kda_tail_seqlens):
+                    reqs[row].kv.kda_tail_seqlen = tail_s
+                    reqs[row].kv.kda_tail_applied = applied
+                _kda_tail_backoff.note_planned(len(kda_tail_rows))
 
         # Collect mamba init info for deferred ops on forward stream
         if any(req.kv.holds_mamba for req in reqs):
@@ -2807,11 +2854,59 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                 ),
             )
 
+        # KDA tail-backoff: on a PD prefill worker's publishing extend,
+        # also snapshot the state at S = grid(P - T) into the other ping-pong slot.
+        # That slot is free: the request runs no further forward here, and the PD
+        # publish never names it (mamba_prev_track_seqlen stays None on prefill).
+        # prepare_for_extend binds the pending tail to the request once the batch
+        # holds its destination.
+        req.kv.kda_tail_seqlen = None
+        req.kv.kda_tail_applied = None
+        tail_seqlen = None
+        tail_position = -1
+        if mask and branch is None and _kda_tail_backoff.configured():
+            tail_seqlen, tail_position = self._kda_tail_for_req(
+                req, prefix_len, seq_end, mamba_track_seqlen_aligned,
+                track_position, checkpoint_grid, cache_chunk_size,
+            )
+
         return _MambaRadixCacheV2TrackEntry(
             track_mask=mask,
             track_position=track_position,
             track_seqlen=mamba_track_seqlen,
+            tail_seqlen=tail_seqlen,
+            tail_position=tail_position,
         )
+
+    def _kda_tail_for_req(
+        self, req, prefix_len, seq_end, boundary, track_position, grid, chunk
+    ):
+        T = _kda_tail_backoff.backoff_tokens()
+        if T <= 0:
+            return None, -1
+        if (
+            get_disagg().disaggregation_mode != "prefill"
+            or seq_end < len(req.origin_input_ids)
+            or not get_parallel().dcp_enabled
+            or get_exec().mamba.enable_mamba_extra_buffer_lazy
+            or self.req_to_token_pool.mamba_ping_pong_track_buffer_size != 2
+        ):
+            return None, -1
+        tree_cache = self.tree_cache
+        if tree_cache is None or not getattr(
+            tree_cache, "_mamba_host_only_checkpoint", lambda: False
+        )():
+            return None, -1
+        s = _kda_tail_backoff.tail_seqlen(
+            prefix_len, seq_end, boundary, T, grid, chunk
+        )
+        if s is None:
+            return None, -1
+        other = self.req_to_token_pool.get_mamba_ping_pong_other_idx(track_position)
+        empty = req.kv.mamba_ping_pong_empty
+        if other == track_position or empty is None or empty[other]:
+            return None, -1
+        return s, other
 
     def _collect_deferred_mamba_cow_and_clear(self, reqs):
         """Collect deferred COW/clear info from requests."""
@@ -3285,6 +3380,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         self.forward_mode = ForwardMode.DECODE
         self.mamba_track_seqlens_cpu = None
         self.mamba_prefill_track_mask_cpu = None
+        self.kda_tail = None
         # Decode embeds the last output token via embed_tokens; clear the stale
         # prefill-time tensors so they don't leak into ForwardBatch.
         self.input_embeds = None
@@ -3438,6 +3534,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         self.mamba_track_seqlens = None
         self.mamba_track_seqlens_cpu = None
         self.mamba_prefill_track_mask_cpu = None
+        self.kda_tail = None
         self.mamba_track_mask_cpu = None
         self.mamba_track_mask_next_cpu = None
         self.mamba_decode_batch_idx_cpu = None
@@ -3501,6 +3598,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         self.mamba_track_seqlens = None
         self.mamba_track_seqlens_cpu = None
         self.mamba_prefill_track_mask_cpu = None
+        self.kda_tail = None
         self.mamba_track_mask_cpu = None
         self.mamba_track_mask_next_cpu = None
         self.mamba_decode_batch_idx_cpu = None

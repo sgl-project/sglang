@@ -197,6 +197,54 @@ class _IndexerTpSplit(NamedTuple):
     rows_per_rank: List[int]
 
 
+# Prefill lite top-k on each rank's own indexer rows: activation and audit logs.
+LITE_ACTIVE_TAG = "DSA lite top-k rows"
+LITE_AUDIT_TAG = "DSA lite top-k audit"
+# rows per audit (one [rows, keys] fp32 logits block on the dense path)
+_LITE_AUDIT_ROWS = 256
+_lite_logged: set = set()
+_lite_audit_state = {"calls": 0, "audits": 0, "failed": False}
+
+
+def _note_lite_rows(
+    layer_id: int, row_lo: int, row_hi: int, num_rows: int, max_kv: int, mode: str
+) -> None:
+    """Once per (layer, mode): this rank ran the lite top-k on rows [row_lo, row_hi)."""
+    if (layer_id, mode) in _lite_logged:
+        return
+    _lite_logged.add((layer_id, mode))
+    group = get_parallel().attn_tp_group
+    logger.info(
+        "%s: layer=%d tp_rank=%d/%d mode=%s rows=[%d,%d) T=%d max_kv=%d",
+        LITE_ACTIVE_TAG,
+        layer_id,
+        group.rank_in_group,
+        group.world_size,
+        mode,
+        row_lo,
+        row_hi,
+        num_rows,
+        max_kv,
+    )
+
+
+def topk_set_recall(
+    lite: torch.Tensor, dense: torch.Tensor
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Per-row index-set overlap of two [rows, k] top-k tensors (-1 = empty slot):
+    (|lite & dense|, |dense|, |lite|) as int64 [rows]."""
+    dense = dense.to(torch.int64)
+    lite = lite.to(torch.int64)
+    dense_valid = dense >= 0
+    lite_valid = lite >= 0
+    big = torch.iinfo(torch.int64).max
+    d_sorted = torch.where(dense_valid, dense, big).sort(dim=1).values.contiguous()
+    probe = torch.where(lite_valid, lite, -2).contiguous()
+    pos = torch.searchsorted(d_sorted, probe).clamp_(max=d_sorted.shape[1] - 1)
+    hit = (torch.gather(d_sorted, 1, pos) == probe) & lite_valid
+    return hit.sum(1), dense_valid.sum(1), lite_valid.sum(1)
+
+
 if _is_cuda or _is_hip:
     # Plain-torch graph helpers: usable wherever the split-op surface is.
     from sglang.srt.layers.attention.dsa.head_gate import (
@@ -1867,30 +1915,22 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         token_to_batch_idx = metadata.get_token_to_batch_idx()
         q_offset = ks.shape[0]
         k_offset = kv_fp8.num_keys if self.fp4_index_k else k_fp8.shape[0]
-        # Short contexts keep the dense path: with fewer than ~8 x topk keys the sampled filter keeps most keys
-        # and loses to DeepGEMM logits + top-k (measured on B200 / B300).
-        if (
-            self.use_prefill_lite_topk
-            and max_seq_len >= 8 * self.index_topk
-            and isinstance(metadata, DSAIndexerMetadata)
-            and not metadata.force_unfused_topk
-        ):
-            self._prefill_lite_topk(
-                q_fp8[:q_offset],
-                weights[:q_offset],
-                k_fp8,
-                k_scale,
-                ks,
-                ke,
-                metadata,
-                topk_result[:q_offset],
-            )
-            return topk_result
         # Every DCP rank holds the whole index K: score 1/W of the rows each, then
         # all-gather the top-k.
         split = _is_hip and getattr(metadata, "dcp_size", 1) > 1
+        # Short contexts keep the dense path: with fewer than ~8 x topk keys the sampled filter keeps most keys
+        # and loses to DeepGEMM logits + top-k (measured on B200 / B300). Batch-level inputs only, so every
+        # rank of the group decides alike.
+        use_lite = (
+            self.use_prefill_lite_topk
+            and not split
+            and max_seq_len >= 8 * self.index_topk
+            and isinstance(metadata, DSAIndexerMetadata)
+            and not metadata.force_unfused_topk
+        )
         topk_dst = topk_result
         tp_split = None
+        token_shard = None
         if split:
             row_per, row_slot, row_lo, row_hi = dcp_split_rows(q_offset)
             # Gather in place unless the strides would spill past the real rows.
@@ -1902,13 +1942,59 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                     (row_per * metadata.dcp_size, topk_result.shape[1])
                 )
         else:
-            tp_split = self._indexer_tp_split(
-                forward_batch=forward_batch, q_offset=q_offset
-            )
+            token_shard = self._token_shard_plan(metadata, q_offset)
+            if token_shard is not None:
+                # Token-sharded DCP prefill: score the plan's rows and keep
+                # them local; attention runs every head over exactly these rows.
+                tp_split = _IndexerTpSplit(
+                    token_shard.group,
+                    token_shard.idx_row_lo,
+                    token_shard.idx_row_hi,
+                    token_shard.idx_rows_per_rank,
+                )
+            else:
+                tp_split = self._indexer_tp_split(
+                    forward_batch=forward_batch, q_offset=q_offset
+                )
             if tp_split is None:
                 row_lo, row_hi = 0, q_offset
             else:
                 row_lo, row_hi = tp_split.row_lo, tp_split.row_hi
+        if use_lite:
+            # Lite top-k of this rank's rows only (attn-TP row split or the
+            # token-shard plan), then the same hand-off as the dense split below.
+            if tp_split is None:
+                dst = topk_result[:q_offset]
+            else:
+                dst = torch.empty(
+                    (row_hi - row_lo, self.index_topk), device=device, dtype=torch.int32
+                )
+            self._prefill_lite_topk(
+                q_fp8, weights, k_fp8, k_scale, ks, ke, metadata, dst, row_lo=row_lo
+            )
+            if token_shard is not None:
+                mode = "token_shard"
+            else:
+                mode = "all_rows" if tp_split is None else "tp_split"
+            _note_lite_rows(layer_id, row_lo, row_hi, q_offset, max_seq_len, mode)
+            audit_every = envs.SGLANG_DSA_LITE_TOPK_AUDIT_EVERY.get()
+            if audit_every > 0 and not _lite_audit_state.get("failed"):
+                try:
+                    self._audit_lite_topk(
+                        audit_every, layer_id, q_fp8, weights, kv_fp8, ks, ke,
+                        seq_lens_expanded, token_to_batch_idx, metadata, dst,
+                        row_lo, max_seq_len,
+                    )  # fmt: skip
+                except Exception as e:  # a diagnostic never fails the forward
+                    _lite_audit_state["failed"] = True
+                    logger.warning("%s disabled: %r", LITE_AUDIT_TAG, e)
+            if token_shard is not None:
+                token_shard.stash(topk_result, dst, layer_id)
+            elif tp_split is not None:
+                tp_split.group.all_gatherv(
+                    dst, sizes=tp_split.rows_per_rank, output=topk_result[:q_offset]
+                )
+            return topk_result
         need_chunk, logits_budget_bytes = mqa_logits_should_chunk(
             num_rows=row_hi - row_lo,
             num_cols=k_offset,
@@ -2073,12 +2159,30 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             dsa_indexer_hip.tp_split_gather_topk(
                 tp_split, gather_buf, topk_result[:q_offset]
             )
+        elif token_shard is not None:
+            # No top-k all-gather: attention takes this rank's rows from the
+            # plan (or all-gathers them itself if it has to fall back).
+            token_shard.stash(topk_result, dst, layer_id)
         elif tp_split is not None:
             # Rank order == row order, so the gather rebuilds rows [0, q_offset).
             tp_split.group.all_gatherv(
                 dst, sizes=tp_split.rows_per_rank, output=topk_result[:q_offset]
             )
         return topk_result
+
+    @staticmethod
+    def _token_shard_plan(metadata: BaseIndexerMetadata, q_offset: int):
+        """The backend's token-shard plan for this extend if it covers these
+        rows (CUDA eager prefill only), else None."""
+        plan = getattr(getattr(metadata, "attn_metadata", None), "token_shard_plan", None)
+        if (
+            plan is None
+            or not _is_cuda
+            or plan.num_rows != q_offset
+            or torch.cuda.is_current_stream_capturing()
+        ):
+            return None
+        return plan
 
     def _prefill_lite_topk(
         self,
@@ -2090,20 +2194,24 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         ke: torch.Tensor,
         metadata: DSAIndexerMetadata,
         out: torch.Tensor,
+        row_lo: int = 0,
     ) -> None:
+        """Top-k of query rows [row_lo, row_lo + out.shape[0]) into ``out``; every
+        other operand is indexed by the batch's full row range."""
         # The indexer always scores the ragged (gathered) index K, so rows of one request share KV tiles;
         # only the emitted indices differ: RAGGED adds the KV offsets, PAGED maps through the page table.
         # topk_indices_offset is set exactly for RAGGED.
+        row_hi = row_lo + out.shape[0]
         offsets = metadata.attn_metadata.topk_indices_offset
         fp8_indexer_topk(
-            q_fp8,
-            weights,
+            q_fp8[row_lo:row_hi],
+            weights[row_lo:row_hi],
             k_fp8,
             k_scale,
-            ks,
-            ke,
+            ks[row_lo:row_hi],
+            ke[row_lo:row_hi],
             self.index_topk,
-            out_offsets=None if offsets is None else offsets[: out.shape[0]],
+            out_offsets=None if offsets is None else offsets[row_lo:row_hi],
             out=out,
         )
         if metadata.topk_transform_method == TopkTransformMethod.PAGED:
@@ -2111,9 +2219,90 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             topk_page_table_transform_(
                 out,
                 metadata.get_page_table_64(),
-                metadata.get_token_to_batch_idx()[: out.shape[0]],
+                metadata.get_token_to_batch_idx()[row_lo:row_hi],
                 metadata.attn_metadata.page_size,
             )
+
+    def _audit_lite_topk(
+        self,
+        every: int,
+        layer_id: int,
+        q_fp8: torch.Tensor,
+        weights: torch.Tensor,
+        kv_fp8: Tuple[torch.Tensor, torch.Tensor],
+        ks: torch.Tensor,
+        ke: torch.Tensor,
+        seq_lens_expanded: torch.Tensor,
+        token_to_batch_idx: torch.Tensor,
+        metadata: DSAIndexerMetadata,
+        lite_rows: torch.Tensor,
+        row_lo: int,
+        max_seq_len: int,
+    ) -> None:
+        """Every N-th lite
+        call, recompute up to _LITE_AUDIT_ROWS of this rank's rows on the dense path
+        (DeepGEMM logits + the same top-k transform) and log the index-set recall.
+        Syncs the host; never changes the returned top-k."""
+        _lite_audit_state["calls"] += 1
+        rows = lite_rows.shape[0]
+        if rows == 0 or (_lite_audit_state["calls"] - 1) % every != 0:
+            return
+        n = min(_LITE_AUDIT_ROWS, rows)
+        # rotate the sampled block through the rank's rows
+        start = (_lite_audit_state["audits"] * 7919) % (rows - n + 1)
+        _lite_audit_state["audits"] += 1
+        a, b = row_lo + start, row_lo + start + n
+        with self._with_real_sm_count():
+            logits = self._mqa_logits(
+                q_fp8[a:b], kv_fp8, weights[a:b], ks[a:b], ke[a:b]
+            )
+        self._mask_init_and_local_tokens(logits, seq_lens_expanded[a:b], ks[a:b])
+        offsets = metadata.attn_metadata.topk_indices_offset
+        if offsets is not None:
+            dense = metadata.topk_transform(
+                logits,
+                self.index_topk,
+                ks=ks[a:b],
+                ke_offset=seq_lens_expanded[a:b],
+                topk_indices_offset_override=offsets[a:b],
+            )
+        else:
+            dense = metadata.topk_transform(
+                logits,
+                self.index_topk,
+                ks=ks[a:b],
+                cu_seqlens_q=torch.ones(n, dtype=torch.int32, device=logits.device),
+                ke_offset=seq_lens_expanded[a:b],
+                batch_idx_list=token_to_batch_idx[a:b],
+            )
+        del logits
+        hits, dense_n, lite_n = topk_set_recall(lite_rows[start : start + n], dense)
+        per_row = hits.double() / dense_n.clamp(min=1).double()
+        stats = torch.stack(
+            [
+                hits.sum().double(),
+                dense_n.sum().double(),
+                per_row.min(),
+                ((hits == dense_n) & (lite_n == dense_n)).sum().double(),
+            ]
+        ).tolist()
+        recall = stats[0] / max(stats[1], 1.0)
+        logger.info(
+            "%s: layer=%d tp_rank=%d rows=[%d,%d) sampled=%d dense_keys=%d hits=%d "
+            "recall=%.6f min_row_recall=%.6f exact_rows=%d max_kv=%d",
+            LITE_AUDIT_TAG,
+            layer_id,
+            get_parallel().attn_tp_group.rank_in_group,
+            a,
+            b,
+            n,
+            int(stats[1]),
+            int(stats[0]),
+            recall,
+            stats[2],
+            int(stats[3]),
+            max_seq_len,
+        )
 
     @staticmethod
     def _dcp_gather_index_k(
@@ -2135,6 +2324,29 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         rows = k_fp8.shape[0]
         k_bytes = k_fp8.view(torch.uint8).view(rows, -1)
         s_bytes = k_scale.view(torch.uint8).view(rows, -1)
+        plan = getattr(getattr(metadata, "attn_metadata", None), "token_shard_plan", None)
+        if (
+            plan is not None
+            and plan.stage2
+            and envs.SGLANG_OPT_DSA_TOKEN_SHARD_STAGE2_GATHER.get()
+            and s_bytes.shape[1] == 4
+            and s_bytes.is_contiguous()
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            # Multicast the key rows, peer-store the scale words
+            from sglang.srt.layers.attention.dsa import dsa_token_shard_symm
+
+            res = dsa_token_shard_symm.gather_rows(
+                plan.group,
+                k_bytes,
+                None,
+                seq_lens_cpu.tolist(),
+                side=s_bytes.view(torch.int32).view(-1),
+                kind="indexk_gather",
+                layer_id=layer_id,
+            )
+            if res is not None:
+                return res[0], res[1].view(torch.uint8).view(-1, 4)
         gathered = dcp_gather_request_rows(
             torch.cat([k_bytes, s_bytes], dim=-1), seq_lens_cpu
         )

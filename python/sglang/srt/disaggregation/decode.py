@@ -453,6 +453,10 @@ class DecodeRequest:
     # When a page move first saw this rank's receive fail (`time.monotonic()`);
     # the release timeout of a later hold starts there.
     receive_failed_at: Optional[float] = None
+    # PD DCP fan-in (a DCP-kN prefill feeding this DCP-N decode): (k,
+    # first received token, fill length). The received pages hold slot-major
+    # rows until ``_finish_dcp_fan_in`` permutes them into token order.
+    dcp_fan_in: Optional[Tuple[int, int, int]] = None
 
     # HiCache Status
     prefix_match: Optional[DecodePrefixMatch] = None
@@ -1204,8 +1208,17 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             max_prefix_len=max_prefix_len,
         )
         req.lock = self.tree_cache.lock(result.last_device_node)
+        # A DCP-kN prefill feeding this DCP-N decode sends whole prefill pages
+        # (page * kN tokens), so the reused prefix must end on one.
+        prefill_info = self.kv_manager.prefill_info_table.get(_bootstrap_addr(req))
+        prefix_align = (
+            self.kv_manager.kv_args.page_size * prefill_info.attn_dcp_size
+            if prefill_info is not None
+            and prefill_info.attn_dcp_size > self.kv_manager.dcp_size > 1
+            else 1
+        )
         return self._build_decode_prefix_match(
-            req, result, max_prefix_len=max_prefix_len
+            req, result, max_prefix_len=max_prefix_len, prefix_align=prefix_align
         )
 
     def _resolve_prefill_dp_rank(self, req: Req) -> Optional[int]:
@@ -2127,6 +2140,20 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         raw_kv_indices = self.req_to_token_pool.req_to_token[
             decode_req.req.kv.req_pool_idx
         ][total_prefix_len:fill_len]
+        prefill_info = getattr(
+            decode_req.kv_receiver, "prefill_info", None
+        ) or self.kv_manager.prefill_info_table.get(_bootstrap_addr(decode_req.req))
+        if (
+            prefill_info is not None
+            and prefill_info.required_dst_info_num_by_tp
+            and prefill_info.attn_dcp_size > self.kv_manager.dcp_size > 1
+            and not _is_fake_transfer(decode_req.req)
+        ):
+            decode_req.dcp_fan_in = (
+                prefill_info.attn_dcp_size // self.kv_manager.dcp_size,
+                total_prefix_len,
+                fill_len,
+            )
         if self.scheduler.enable_hisparse:
             # Direct-to-host sends host/C4 rows; keep allocator.page_size
             # logical and use the compressed page size only for these indices.
@@ -3420,6 +3447,95 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
             )
         return False
 
+    def _finish_dcp_fan_in(self, decode_req: DecodeRequest) -> None:
+        """Permute a DCP fan-in request's received pages from slot-major page
+        groups to token order (see ``sglang.kernels.ops.kvcache.pd_dcp_fan_in``)
+        on the schedule stream, which later forwards wait on."""
+        from sglang.kernels.ops.kvcache.pd_dcp_fan_in import (
+            dcp_fan_in_permute_request,
+        )
+        from sglang.srt.disaggregation.common.utils import DCP_FAN_IN_GROUP_PAGES
+
+        k, start, end = decode_req.dcp_fan_in
+        decode_req.dcp_fan_in = None
+        if end <= start:
+            return
+        req_to_token_pool = self.tree_cache.req_to_token_pool
+        allocator = self.tree_cache.token_to_kv_pool_allocator
+        page_size = allocator.page_size
+        kv_indices = allocator.translate_kv_indices_for_transfer(
+            req_to_token_pool.req_to_token[decode_req.req.kv.req_pool_idx][start:end]
+        )
+        pages = kv_indices[::page_size] // page_size
+        entries = self._dcp_fan_in_entries()
+        dcp_fan_in_permute_request(
+            entries,
+            pages,
+            page_rows=self.scheduler.disagg_decode_prealloc_queue.kv_manager.kv_args.page_size,
+            k=k,
+            group_pages=DCP_FAN_IN_GROUP_PAGES,
+        )
+        self._dcp_fan_in_reqs = getattr(self, "_dcp_fan_in_reqs", 0) + 1
+        self._dcp_fan_in_pages = getattr(self, "_dcp_fan_in_pages", 0) + int(
+            pages.numel()
+        )
+        if self._dcp_fan_in_reqs == 1 or self._dcp_fan_in_reqs % 500 == 0:
+            logger.info(
+                "DCP relayout fan-in %d:1 permute: %d requests, %d pages so far "
+                "(%d entries; this request tokens [%d, %d))",
+                k,
+                self._dcp_fan_in_reqs,
+                self._dcp_fan_in_pages,
+                len(entries),
+                start,
+                end,
+            )
+
+    def _dcp_fan_in_entries(self) -> List[Tuple[int, int, int, int]]:
+        """``(byte_ptr, row_bytes, row_stride, page_stride)`` of every paged
+        token row this decode receives: MLA KV (target and DCP-collapsed draft
+        entries) and the DSA index-K keys and scales."""
+        cached = getattr(self, "_dcp_fan_in_entry_cache", None)
+        if cached is not None:
+            return cached
+        kv_args = self.scheduler.disagg_decode_prealloc_queue.kv_manager.kv_args
+        ps = kv_args.page_size
+        entries = []
+        for ptr, item_len in zip(kv_args.kv_data_ptrs, kv_args.kv_item_lens):
+            if not ptr or not item_len:
+                continue
+            if item_len % ps:
+                raise RuntimeError(
+                    f"PD DCP fan-in: KV item_len {item_len} is not page-linear "
+                    f"(page_size={ps})"
+                )
+            width = item_len // ps
+            entries.append((int(ptr), width, width, int(item_len)))
+        state_types = list(getattr(kv_args, "state_types", []) or [])
+        if StateType.DSA in state_types:
+            if kv_args.dsa_index_k_token_bytes is None:
+                raise RuntimeError(
+                    "PD DCP fan-in needs a token-shardable DSA index-K (no kpool)"
+                )
+            value_bytes, scale_bytes = kv_args.dsa_index_k_token_bytes
+            i = state_types.index(StateType.DSA)
+            for ptr, page_bytes in zip(
+                kv_args.state_data_ptrs[i], kv_args.state_item_lens[i]
+            ):
+                if not ptr or not page_bytes:
+                    continue
+                if page_bytes != ps * (value_bytes + scale_bytes):
+                    raise RuntimeError(
+                        f"PD DCP fan-in: DSA index-K page of {page_bytes} bytes "
+                        f"does not split into {ps} x ({value_bytes} + {scale_bytes})"
+                    )
+                entries.append((int(ptr), value_bytes, value_bytes, int(page_bytes)))
+                entries.append(
+                    (int(ptr) + ps * value_bytes, scale_bytes, scale_bytes, int(page_bytes))
+                )
+        self._dcp_fan_in_entry_cache = entries
+        return entries
+
     def _commit_transfer_to_req(self, decode_req: DecodeRequest):
         # Keep the checksum before the metadata slot is freed; it is verified
         # when the request enters a batch.
@@ -3797,6 +3913,8 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                         if not prealloc_queue.allocate_host_staged(decode_req):
                             num_host_staged_landed += 1
                             continue
+                if decode_req.dcp_fan_in is not None:
+                    self._finish_dcp_fan_in(decode_req)
                 self._commit_transfer_to_req(decode_req)
                 # The peer wrote its last byte.
                 end_network_transfer(

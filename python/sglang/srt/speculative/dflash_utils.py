@@ -998,28 +998,37 @@ def apply_dflash_simulated_acceptance(
     generator: Optional[torch.Generator] = None,
     prefix_lens: Optional[torch.Tensor] = None,
     new_seq_lens: Optional[torch.Tensor] = None,
+    forced_commit_len: Optional[int] = None,
+    target_bonus_tokens: Optional[torch.Tensor] = None,
 ) -> Optional[torch.Tensor]:
     """Forces the DFlash acceptance length (SGLANG_SIMULATE_ACC_LEN benchmark knob).
     ``next_token_logits`` gives the target argmax when ``target_predict`` is None.
+    A caller that already drew this round's ``forced_commit_len`` (one draw per
+    round from ``generator``) passes it, with ``target_bonus_tokens`` (the target
+    argmax at the forced row) when it resolved that argmax itself.
     Returns ``new_seq_lens`` if it was rewritten from the forced lengths, else None."""
     bs, block_size = candidates.shape
     real_draft_tokens = simulate_acc_token_mode == "real-draft-token"
 
     # sample_simulated_acc_len clamps to [1, block_size].
-    forced_commit_len = sample_simulated_acc_len(
-        simulate_acc_len, simulate_acc_method, block_size, generator=generator
-    )
+    if forced_commit_len is None:
+        forced_commit_len = sample_simulated_acc_len(
+            simulate_acc_len, simulate_acc_method, block_size, generator=generator
+        )
     forced_accept_len = forced_commit_len - 1
 
-    target_bonus_tokens = None
-    if real_draft_tokens and target_predict is None:
+    if not real_draft_tokens:
+        target_bonus_tokens = None
+    elif target_bonus_tokens is not None:
+        pass
+    elif target_predict is None:
         # The sampling and selector branches do not materialize the target
         # argmax; only the forced row of each request is read.
         vocab_size = next_token_logits.shape[-1]
         target_bonus_tokens = sampling_argmax(
             next_token_logits.view(bs, block_size, vocab_size)[:, forced_accept_len]
         )
-    elif real_draft_tokens:
+    else:
         target_bonus_tokens = target_predict[:, forced_accept_len]
 
     if _is_cuda and candidates.is_cuda:

@@ -45,6 +45,22 @@ _CONFIG_DIR = os.path.join(os.path.dirname(__file__), "configs", "sp_collective"
 _TABLES: dict[str, Optional[dict]] = {}
 
 
+def _seed_embedded_tables() -> None:
+    """Port of #53196: pre-fill _TABLES with the tables shipped as .py data
+    (sp_collective_tables) whose JSON is absent from _CONFIG_DIR."""
+    from sglang.kernels.ops.communication.sp_collective_tables import (
+        EMBEDDED_TABLES,
+    )
+
+    for name, table in EMBEDDED_TABLES.items():
+        path = os.path.join(_CONFIG_DIR, name)
+        if not os.path.exists(path):
+            _TABLES[path] = table
+
+
+_seed_embedded_tables()
+
+
 def _device_name(device: torch.device) -> str:
     return torch.cuda.get_device_name(device).replace(" ", "_").replace("/", "_")
 

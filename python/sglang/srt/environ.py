@@ -915,6 +915,15 @@ class Envs:
     # (supports_deferred_decode_kv_release).
     SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE = EnvBool(True)
     SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE_TIMEOUT = EnvFloat(30.0)
+    # PD DCP-N prefill -> DCP-kN decode: True relays through the fan-out sender
+    # (dcp_fan_out, DCP == attention TP on both sides, attention DP allowed);
+    # False through the dual-peer relayout (dcp_dual_peer_mode). Set it on both
+    # the prefill and the decode workers.
+    SGLANG_DISAGGREGATION_DCP_FAN_OUT = EnvBool(False)
+    # PD DCP-N prefill -> DCP-kN decode fan-out: send each segment to all k KV
+    # peers at once (one fused gather of every peer's rows, one event, one
+    # transfer batch per peer, the peers concurrently) instead of peer by peer.
+    SGLANG_DISAGGREGATION_DCP_FAN_OUT_BATCHED = EnvBool(True)
     # Under overlap, publish decode KV destinations one iteration later instead of
     # reading them back inline; False restores the inline publish.
     SGLANG_ENABLE_DISAGG_DECODE_DEFERRED_PUBLISH = EnvBool(True)
@@ -2498,6 +2507,53 @@ class Envs:
     # DCP8 decode: the indexer's local top-k, candidate exchange, merge and
     # localization in one kernel (DcpFusedTopK, SM100, multicast).
     SGLANG_ENABLE_DSA_DCP_FUSED_TOPK = EnvBool(False)
+    # DCP prefill with sharded index-K: token-sharded Prims-TS sparse MLA
+    # (every head over this rank's indexer rows; query/output all-to-alls, no
+    # top-k all-gather). Extends of at least MIN_ROWS rows qualify.
+    SGLANG_OPT_DSA_TOKEN_SHARD_PREFILL = EnvBool(False)
+    SGLANG_OPT_DSA_TOKEN_SHARD_MIN_ROWS = EnvInt(2048)
+    # Plan (JIT-compile) every 96-head packed Prims-TS capacity the token
+    # split can use on the first token-sharded pass (warmup), instead of
+    # one ~1 min compile on the first use of each capacity mid-serving.
+    SGLANG_OPT_DSA_TOKEN_SHARD_PREPLAN = EnvBool(True)
+    # Token-shard stage 2 (needs the flag above): symmetric-memory
+    # multicast KV / index-K gathers and peer-store query / output / top-k
+    # all-to-alls instead of NCCL (bit-identical byte moves), and separate
+    # indexer (key-weighted) and MLA (96-head-cost) row splits. The sub-gates
+    # default on and only matter with STAGE2=1.
+    SGLANG_OPT_DSA_TOKEN_SHARD_STAGE2 = EnvBool(False)
+    SGLANG_OPT_DSA_TOKEN_SHARD_STAGE2_SPLIT = EnvBool(True)
+    SGLANG_OPT_DSA_TOKEN_SHARD_STAGE2_GATHER = EnvBool(True)
+    SGLANG_OPT_DSA_TOKEN_SHARD_STAGE2_A2A = EnvBool(True)
+    SGLANG_OPT_DSA_TOKEN_SHARD_STAGE2_BLOCKS = EnvInt(64)
+    # Stage-2 arena sizing. Caps (MB) above which an exchange takes
+    # NCCL; with PRESIZE=1 each arena is mapped once at its cap on first use
+    # (during the first serving passes, while the device still has headroom) and
+    # is never grown, i.e. never unmapped / re-rendezvoused while serving.
+    SGLANG_OPT_DSA_TOKEN_SHARD_STAGE2_GATHER_CAP_MB = EnvInt(2048)
+    SGLANG_OPT_DSA_TOKEN_SHARD_STAGE2_A2A_CAP_MB = EnvInt(2048)
+    SGLANG_OPT_DSA_TOKEN_SHARD_STAGE2_PRESIZE = EnvBool(False)
+    # Run the stage-2 query / output exchanges of
+    # a token-shard prefill in two row groups, each group's exchange
+    # (copy-engine pushes) overlapped with the other group's sparse MLA
+    # (dsa_token_shard_symm.two_row_group_attention); passes with fewer MLA
+    # rows on some rank than _MIN_ROWS keep the serial peer-store kernels.
+    SGLANG_OPT_DSA_TOKEN_SHARD_TWO_GROUP = EnvBool(True)
+    SGLANG_OPT_DSA_TOKEN_SHARD_TWO_GROUP_MIN_ROWS = EnvInt(3072)
+    # Hard cap (MB) on the DSA indexer's fp32 MQA-logits scratch per
+    # chunk, applied on top of the free-memory budgets; 0 = no cap.
+    SGLANG_OPT_DSA_MQA_LOGITS_MAX_MB = EnvInt(0)
+    # Device-memory headroom guard: before a batch, when the driver's
+    # free memory is below MIN_MB, return the caching allocator's unused blocks
+    # (torch.cuda.empty_cache), at most once per MIN_INTERVAL_S; 0 = off. Out-of-
+    # allocator users (Triton module loads, symmetric memory, NCCL, Mooncake)
+    # then still find device memory. LOG_INTERVAL_S > 0 logs a memory line.
+    SGLANG_GPU_HEADROOM_MIN_MB = EnvInt(0)
+    SGLANG_GPU_HEADROOM_MIN_INTERVAL_S = EnvFloat(5.0)
+    SGLANG_GPU_MEM_LOG_INTERVAL_S = EnvFloat(0.0)
+    # Every N-th prefill lite top-k call (SGLANG_OPT_USE_PREFILL_LITE_TOPK)
+    # also scores a block of its rows on the dense path and logs the index-set recall; 0 = off.
+    SGLANG_DSA_LITE_TOPK_AUDIT_EVERY = EnvInt(0)
     SGLANG_DISABLE_DSA_INDEXER_FUSION = EnvBool(False)
     # HIP analog of CUDA SGLANG_DISABLE_DSA_INDEXER_FUSION (default on).
     # Set 1 for the legacy split writer. Omits Hadamard; pre-quant logits match.
@@ -2722,6 +2778,38 @@ class Envs:
     # TP4/TP8 GB300 and TP16 GB200/GB300 tuning; set 0/1 to override. See
     # srt/layers/communication/k3_sp_collective.py.
     SGLANG_K3_SP_COLLECTIVE = EnvBool(False)
+    # Kimi-K3 shared experts sharded over the attention-TP group under an
+    # EP a2a MoE backend with SBO (--enable-shared-experts-attn-tp): run their
+    # K3 push all-gather / reduce-scatter and GEMMs on a side stream, off the
+    # MegaMoE critical path (KimiK3MoE._forward_unfused_se_offcrit). Off by
+    # default (the main-stream gather / reduce-scatter).
+    SGLANG_K3_SHARED_TP_OFFCRIT = EnvBool(False)
+    # On a K3 LayerNorm-SP pass, hide the attention block's all-gather
+    # behind the KDA input projections (copy-engine gather + per-shard GEMMs)
+    # and run o_proj (KDA and MLA) as one GEMM with a multicast reduce-scatter
+    # epilogue, using the Blackwell SP collective GEMMs. Off by default. See
+    # srt/layers/communication/k3_sp_collective.py (sp_overlap_enabled).
+    SGLANG_OPT_K3_SP_COLLECTIVE_OVERLAP = EnvBool(False)
+    # Smallest LN-SP pass (padded tokens) that takes it: on GB300 TP8 the
+    # copy-engine gather has a ~0.6 ms floor, so the overlap wins on 16k-token
+    # passes and loses on 10k ones; smaller passes keep the serial path.
+    SGLANG_OPT_K3_SP_OVERLAP_MIN_TOKENS = EnvInt(14336)
+    # Under an EP a2a MoE backend (prefill MegaMoE EP8 on the LN-SP rows) the K3
+    # AR fusion stays off, so the LN-SP collectives (and the overlap above) run
+    # on the SP-MoE collective's multicast plane when attention TP is the TP
+    # group (k3_sp_collective._sp_moe_plane_is_tp_plane). Off by default (the
+    # stock NCCL fallback); set 1 for the T5 LN-SP + MegaMoE EP8 prefill.
+    SGLANG_OPT_K3_LNSP_ON_SPMOE_PLANE = EnvBool(False)
+    # The shared-expert TP2 all-gather /
+    # reduce-scatter of an SBO SP-MoE layer as copy-engine pulls from
+    # symmetric memory, off the main stream (layers/communication/k3_se_pair.py).
+    # Pair buffers hold up to SGLANG_OPT_K3_SE_TP2_SYMM_MEM_ROWS rows per rank
+    # (a 32k LN-SP pass over TP8 is 4096); calls below _MIN_ROWS (passes under
+    # ~24k tokens, launch bound on T5, where the exchange's extra host work
+    # costs more than it saves) keep NCCL.
+    SGLANG_OPT_K3_SE_TP2_SYMM_MEM = EnvBool(True)
+    SGLANG_OPT_K3_SE_TP2_SYMM_MEM_ROWS = EnvInt(4096)
+    SGLANG_OPT_K3_SE_TP2_SYMM_MEM_MIN_ROWS = EnvInt(3072)
     # DCP MLA decode: push each peer's head partials straight into its
     # CustomAllReduceV2 push slot and combine by LSE in one kernel, in place of
     # the pack + all-to-all + combine (W_UV-before-reduce path, 128-wide heads).

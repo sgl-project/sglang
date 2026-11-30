@@ -164,6 +164,37 @@ def _symm_buffer(
     )
 
 
+def push_covers(num_tokens: int, device: torch.device, group=None) -> bool:
+    """Whether both the K3 all-gather to ``num_tokens`` rows and the K3
+    reduce-scatter from ``num_tokens`` rows run the push strategy on ``group``
+    (the attention-TP group the collective is bound to).
+
+    Push output lives in regular (stream-ordered) memory, so a caller may run
+    either collective outside the SP stage boundary -- e.g. on a side stream --
+    without aliasing the persistent direct-AG / pull-RS symmetric buffers the
+    boundary itself uses."""
+    state = _init_state()
+    if state is None or (group is not None and group is not state.group):
+        return False
+    if num_tokens <= 0 or num_tokens % state.group.world_size != 0:
+        return False
+    from sglang.kernels.ops.communication import sp_collective
+
+    for kind in ("all_gather", "reduce_scatter"):
+        dispatch = sp_collective.get_dispatch(
+            kind,
+            state.group.world_size,
+            _HIDDEN_SIZE,
+            num_tokens,
+            device,
+            element_size=2,
+            max_push_size=state.push_slot_bytes,
+        )
+        if dispatch is None or dispatch.strategy != "push":
+            return False
+    return True
+
+
 def requires_symmetric_rs(
     num_tokens: int, device: torch.device, element_size: int
 ) -> bool:
@@ -495,6 +526,32 @@ _SP_AG_BLOCKS = 32
 _SP_BLOCK_SIZE = 1024
 
 
+def _sp_moe_plane_is_tp_plane() -> bool:
+    """Whether the SP-MoE collective's plane can carry the LN-SP collectives.
+
+    Under an EP a2a MoE backend (MegaMoE / DeepEP) k3_ar_fusion stays off (its
+    auto-probe skips EP a2a), so its TP plane never registers sp_collective's
+    communicator; the SP-MoE collective (_init_state) has registered one over the
+    attention-TP group instead. When that group is the TP group (attention TP ==
+    TP, as on a TP8 LN-SP prefill), it is the same peers and the same shared
+    group workspace (request_group_workspace), so the LN-SP pull reduce-scatter
+    and direct all-gather launch over it unchanged; their buffers are
+    k3_ar_fusion.symm_buffer slices over the TP group, which do not need the
+    fusion's state. Opt-in: SGLANG_OPT_K3_LNSP_ON_SPMOE_PLANE=1 (unset keeps
+    the stock NCCL fallback)."""
+    if not envs.SGLANG_OPT_K3_LNSP_ON_SPMOE_PLANE.get() or k3_ar_fusion.enabled():
+        return False
+    state = _init_state()
+    if state is None:
+        return False
+    tp_group = get_parallel().tp_group
+    return (
+        tp_group.world_size in _SUPPORTED_WORLD_SIZES
+        and state.group.world_size == tp_group.world_size
+        and state.group.cpu_group.group_name == tp_group.cpu_group.group_name
+    )
+
+
 @cache
 def _sp_multicast() -> bool:
     ready = (
@@ -502,13 +559,18 @@ def _sp_multicast() -> bool:
         and get_parallel().tp_group.world_size in _SUPPORTED_WORLD_SIZES
         and k3_ar_fusion.register_sp_collective_comm()
     )
+    shared = not ready and _sp_moe_plane_is_tp_plane()
     logger.info(
-        "K3 LayerNorm SP collectives: %s",
+        "K3 LayerNorm SP collectives: %s%s",
         "pull reduce-scatter / direct all-gather on the TP multicast plane"
-        if ready
+        if ready or shared
         else "NCCL",
+        " (the SP-MoE collective's plane over the same TP group; K3 AR "
+        "fusion is off under EP a2a)"
+        if shared
+        else "",
     )
-    return ready
+    return ready or shared
 
 
 def _sp_tuning(num_blocks: int):
@@ -652,3 +714,271 @@ def sp_can_gather_routed() -> bool:
 def sp_gather_routed(segments: list[torch.Tensor]) -> list[torch.Tensor]:
     """Every rank's rows of each routed MoE input, in one grouped all-gather."""
     return get_parallel().tp_group.all_gatherv(segments)
+# --- LN-SP collective / GEMM overlap -------------------------------------
+# SGLANG_OPT_K3_SP_COLLECTIVE_OVERLAP. An attention block on a LayerNorm-SP pass
+# runs sp_all_gather -> full-row projection GEMMs ... o_proj GEMM ->
+# sp_reduce_scatter, each collective exposed on the critical path. Both get the
+# image's Blackwell SP collective GEMMs (sglang.kernels.ops.communication.
+# sp_collective_gemm, as Muse Spark's layernorm_sp participants use them):
+#
+#   gather:  every rank stages its shard in symmetric memory; the copy engines
+#            pull the peers' shards while each landed shard's projection GEMMs
+#            run (the AG GEMM's cuBLAS path, here for several weights at once);
+#   scatter: one CUTLASS GEMM with a multicast reduce-scatter epilogue
+#            (matmul_reduce_scatter) for o_proj.
+#
+# Both keep their host-side launch work small (cached peer views, events and
+# CuTe arguments): the prefill is launch bound in places and the extra host time
+# would otherwise eat into the hidden collective time.
+#
+# Both run on the TP group's NCCL process group through the shared
+# sp_collective_gemm_workspace buffers; the GEMMs stay BF16 (fp32 accumulate)
+# and the reduction stays a BF16 multicast reduce, as in the serial path.
+
+_overlap_logged = False
+
+
+def sp_overlap_enabled() -> bool:
+    """SGLANG_OPT_K3_SP_COLLECTIVE_OVERLAP on a TP group the SP collective GEMMs
+    take (2/4/8 Blackwell ranks with the K3 multicast plane up)."""
+    if not envs.SGLANG_OPT_K3_SP_COLLECTIVE_OVERLAP.get():
+        return False
+    from sglang.srt.utils.device import get_device_sm
+
+    return (
+        get_device_sm() in (100, 103)
+        and get_parallel().tp_group.world_size in (2, 4, 8)
+        and _sp_multicast()
+    )
+
+
+def log_sp_overlap(active: bool, detail: str) -> None:
+    """One activation line per process (the proxy counts it on TP0-7)."""
+    global _overlap_logged
+    if _overlap_logged:
+        return
+    _overlap_logged = True
+    if active:
+        logger.info("K3 SP collective overlap active: %s", detail)
+    else:
+        logger.warning(
+            "K3 SP collective overlap requested but inactive: %s", detail
+        )
+
+
+def _overlap_takes(padded_tokens: int) -> bool:
+    """Whether an LN-SP pass of ``padded_tokens`` rows takes the overlap
+    (SGLANG_OPT_K3_SP_OVERLAP_MIN_TOKENS); identical on every TP rank."""
+    return padded_tokens >= envs.SGLANG_OPT_K3_SP_OVERLAP_MIN_TOKENS.get()
+
+
+def _overlap_weight_ok(w: torch.Tensor, width: int) -> bool:
+    return (
+        w.dtype == torch.bfloat16
+        and w.ndim == 2
+        and w.shape[1] == width
+        and w.is_contiguous()
+    )
+
+
+# Per-workspace host-side state of the overlap gather (peer staging views and
+# readiness events), built once: the K3 prefill is host-launch bound in places,
+# so every call avoids re-wrapping symmetric buffers.
+_AG_STATE: dict = {}
+# The gather runs a weight per landed shard when it is this wide or wider, and
+# narrower ones once over all gathered rows (a GEMV-like N gains nothing from
+# the pipeline but pays a launch per shard).
+_AG_PER_SHARD_MIN_N = 1024
+
+
+def _ag_state(ws, world: int, dtype: torch.dtype):
+    state = _AG_STATE.get(id(ws))
+    if state is None:
+        peers = [
+            ws.handle.get_buffer(peer, tuple(ws.storage.shape), dtype)
+            for peer in range(world)
+        ]
+        events = [torch.cuda.Event() for _ in range(world)]
+        state = _AG_STATE[id(ws)] = (peers, events)
+    return state
+
+
+def all_gather_matmuls(
+    local_rows: torch.Tensor,
+    weights: tuple[torch.Tensor, ...],
+    group,
+    total_rows: int,
+) -> list[torch.Tensor]:
+    """``all_gather(local_rows)[:total_rows] @ w.T`` in token order for each
+    ``[N, K]`` weight over the NCCL process group ``group``: every rank stages
+    its shard in the AG workspace's symmetric memory, the copy engines pull the
+    peer shards on the workspace copy stream, and each landed shard's GEMMs run
+    on the current stream as soon as its event fires (sp_collective_gemm's
+    cuBLAS AG path, for several weights sharing one gather). Weights narrower
+    than _AG_PER_SHARD_MIN_N run once over every gathered row instead."""
+    from sglang.kernels.ops.communication.sp_collective_gemm import _TILE_M
+    from sglang.srt.layers.communication.sp_collective_gemm_workspace import (
+        sp_collective_gemm_workspace,
+    )
+
+    world = torch.distributed.get_world_size(group)
+    rank = torch.distributed.get_rank(group)
+    rows, k = local_rows.shape
+    ws = sp_collective_gemm_workspace("ag", group, rows, k, local_rows, _TILE_M)
+    peers, events = _ag_state(ws, world, local_rows.dtype)
+    gathered = ws.gathered[: rows * world]
+    main = torch.cuda.current_stream()
+    # The first barrier protects the previous invocation's peer reads of this
+    # rank's staging buffer; the second publishes the new shard.
+    ws.handle.barrier(channel=0)
+    ws.storage[:rows].copy_(local_rows)
+    ws.handle.barrier(channel=0)
+    ws.copy_stream.wait_stream(main)
+    with torch.cuda.stream(ws.copy_stream):
+        for step in range(1, world):
+            peer = (rank + step) % world
+            gathered[peer * rows : (peer + 1) * rows].copy_(
+                peers[peer][:rows], non_blocking=True
+            )
+            events[peer].record(ws.copy_stream)
+    wide = [w.shape[0] >= _AG_PER_SHARD_MIN_N for w in weights]
+    outs = [local_rows.new_empty((rows * world, w.shape[0])) for w in weights]
+    for step in range(world):
+        peer = (rank + step) % world
+        if step:
+            main.wait_event(events[peer])
+        shard = local_rows if step == 0 else gathered[peer * rows : (peer + 1) * rows]
+        for w, out, per_shard in zip(weights, outs, wide):
+            if per_shard:
+                torch.mm(shard, w.t(), out=out[peer * rows : (peer + 1) * rows])
+    if not all(wide):
+        # every peer shard has landed (waited above); add the local one
+        gathered[rank * rows : (rank + 1) * rows].copy_(local_rows)
+        for w, out, per_shard in zip(weights, outs, wide):
+            if not per_shard:
+                torch.mm(gathered[:total_rows], w.t(), out=out[:total_rows])
+    main.wait_stream(ws.copy_stream)
+    return [out[:total_rows] for out in outs]
+
+
+# Host-side CuTe arguments of the GEMM-RS that do not change between calls
+# (workspace views, flags, weights), converted once.
+_RS_FIXED_ARGS: dict = {}
+_RS_WEIGHT_ARGS: dict = {}
+
+
+def matmul_reduce_scatter_cached(x: torch.Tensor, weight: torch.Tensor, group):
+    """sp_collective_gemm.matmul_reduce_scatter (same kernel, tiles, workspace
+    and barrier) with its per-call CuTe tensor conversions of the persistent
+    workspace and weight cached: reduce_scatter(x @ weight.T, SUM, dim=0)."""
+    import cuda.bindings.driver as cuda
+    import cutlass
+    import cutlass.cute as cute
+
+    from sglang.kernels.ops.communication import sp_collective_gemm as scg
+    from sglang.kernels.ops.communication.cutlass_gemm_reduce_scatter import (
+        Sm100PersistentDenseGemmReduceScatterLDMCKernel,
+    )
+    from sglang.srt.layers.communication.sp_collective_gemm_workspace import (
+        sp_collective_gemm_workspace,
+    )
+
+    world, rank = scg._check_inputs(x, weight, group)
+    if x.shape[0] % world:
+        raise ValueError("GEMM-RS input rows must be padded to the TP world size")
+    rows = x.shape[0] // world
+    n, k = weight.shape
+    mma_m, mma_n, use_2cta, cluster = scg._rs_tile(n)
+    cta_m = mma_m // (2 if use_2cta else 1)
+    padded_input = scg._pad_shards(x.contiguous(), world, cta_m)
+    m = padded_input.shape[0]
+    ws = sp_collective_gemm_workspace("rs", group, m, n, x, cta_m, (cta_m, mma_n))
+    out = x.new_empty((m // world, n))
+    fixed = _RS_FIXED_ARGS.get((id(ws), m))
+    if fixed is None:
+        fixed = _RS_FIXED_ARGS[(id(ws), m)] = dict(
+            c=scg._tensor(ws.storage[:m]),
+            comm_in_multicast_tensor=scg._tensor(ws.multicast[:m]),
+            barrier_flag_unicast=scg._tensor(ws.flags),
+            barrier_flag_multicast=scg._tensor(ws.flag_multicast),
+            barrier_flag_unicast_per_peer=tuple(scg._tensor(t) for t in ws.peer_flags),
+        )
+    wkey = (weight.data_ptr(), tuple(weight.shape))
+    b = _RS_WEIGHT_ARGS.get(wkey)
+    if b is None:
+        b = _RS_WEIGHT_ARGS[wkey] = (scg._tensor(weight), weight)
+    args = dict(
+        a=scg._tensor(padded_input),
+        b=b[0],
+        comm_out_unicast_tensor=scg._tensor(out),
+        stream=cuda.CUstream(torch.cuda.current_stream().cuda_stream),
+        **fixed,
+    )
+    key = ("rs", x.device, x.dtype, k, n, world, rank)
+    if key not in scg._compiled:
+        dtype = cutlass.BFloat16 if x.dtype == torch.bfloat16 else cutlass.Float16
+        gemm = Sm100PersistentDenseGemmReduceScatterLDMCKernel(
+            cutlass.Float32, dtype, use_2cta, (mma_m, mma_n), cluster, True, rank, world
+        )
+        gemm.can_implement((m, n, k, 1), dtype, dtype, "k", "k", "n")
+        scg._compiled[key] = cute.compile(
+            gemm, **args, max_active_clusters=ws.sms // (cluster[0] * cluster[1])
+        )
+    # The kernel's exit-flag offsets depend on M: fence every peer before reuse.
+    ws.handle.barrier(channel=0)
+    scg._compiled[key](**args)
+    return out[:rows]
+
+
+def sp_all_gather_matmuls(
+    local_rows: torch.Tensor,
+    total_rows: int,
+    weights: tuple[torch.Tensor, ...],
+) -> Optional[list[torch.Tensor]]:
+    """LN-SP: ``all_gather(local_rows)[:total_rows] @ w.T`` for each ``[N, K]``
+    BF16 weight with the gather hidden behind the GEMMs (all_gather_matmuls);
+    None when the inputs do not fit it (the caller runs the serial gather)."""
+    rows, width = local_rows.shape
+    if (
+        local_rows.dtype != torch.bfloat16
+        or local_rows.ndim != 2
+        or not local_rows.is_contiguous()
+        or rows <= 0
+        or width % 8
+        or not _overlap_takes(rows * get_parallel().tp_group.world_size)
+        or torch.cuda.is_current_stream_capturing()
+        or not all(_overlap_weight_ok(w, width) for w in weights)
+    ):
+        return None
+    return all_gather_matmuls(
+        local_rows, weights, get_parallel().tp_group.device_group, total_rows
+    )
+
+
+def sp_matmul_reduce_scatter(
+    x: torch.Tensor, weight: torch.Tensor
+) -> Optional[torch.Tensor]:
+    """LN-SP: this rank's token-row shard of ``reduce_scatter(x @ weight.T)``
+    for the full-row TP-partial input ``x`` of a row-parallel BF16 linear (rows
+    padded to whole shards), as one CUTLASS GEMM with a multicast
+    reduce-scatter epilogue (sp_collective_gemm.matmul_reduce_scatter); None
+    when the inputs do not fit it (the caller runs the serial path)."""
+    rows, k = x.shape if x.ndim == 2 else (0, 0)
+    if (
+        x.dtype != torch.bfloat16
+        or x.ndim != 2
+        or rows <= 0
+        or k % 8
+        or weight.shape[0] % 128
+        or not _overlap_weight_ok(weight, k)
+        or not _overlap_takes(ceil_align(rows, get_parallel().tp_group.world_size))
+        or torch.cuda.is_current_stream_capturing()
+    ):
+        return None
+    world_size = get_parallel().tp_group.world_size
+    padded = ceil_align(rows, world_size)
+    if padded != rows:
+        x = torch.nn.functional.pad(x, (0, 0, 0, padded - rows))
+    return matmul_reduce_scatter_cached(
+        x.contiguous(), weight, get_parallel().tp_group.device_group
+    )
