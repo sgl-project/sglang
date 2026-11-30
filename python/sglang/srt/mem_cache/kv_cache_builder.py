@@ -19,6 +19,7 @@ class KVCacheBuildResult:
     full_tokens_per_layer: Optional[int]
     swa_tokens_per_layer: Optional[int]
     req_to_token_pool: object
+    sampling_params_pool: object
     token_to_kv_pool_allocator: object
     disable_radix_cache: bool
     tree_cache: object
@@ -42,6 +43,7 @@ from sglang.srt.mem_cache.cache_init_params import CacheInitParams
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.mem_cache.events import KvEventLoraNames
 from sglang.srt.mem_cache.hicache_auto_size import auto_size_hicache
+from sglang.srt.mem_cache.kv.alloc.chain import ChainAllocator
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.memory.views import MHAKVView, MLAKVView
 from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
@@ -156,9 +158,13 @@ def prepare_hicache_staging(
     prepare(runner.token_to_kv_pool, runner.mtp_draft_device_pools)
     if draft_plan is not None and draft_plan.mode == HiCacheDraftMode.SIDECAR:
         for pool in draft_plan.device_pools:
-            # SWA sidecars follow only the draft's SWA component.
-            if pool.layer_router.sub_pool(IdSpaceKind.SLIDING_WINDOW) is not None:
-                pool = pool.layer_router.view(IdSpaceKind.SLIDING_WINDOW)
+            # A hybrid draft gets one sidecar per component: SWA, plus FULL
+            # when the draft has full-attention layers.
+            router = pool.layer_router
+            if router.sub_pool(IdSpaceKind.SLIDING_WINDOW) is not None:
+                if router.routes_to(IdSpaceKind.FULL):
+                    prepare(router.view(IdSpaceKind.FULL), sidecar=True)
+                pool = router.view(IdSpaceKind.SLIDING_WINDOW)
             elif isinstance(pool, DeepSeekV4TokenToKVPool):
                 pool = pool.swa_kv_pool
             prepare(pool, sidecar=True)
@@ -186,8 +192,6 @@ def maybe_register_hicache_draft(
     if draft_plan.mode != HiCacheDraftMode.SIDECAR:
         return
 
-    from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
-
     if not isinstance(tree_cache, UnifiedRadixCache):
         raise NotImplementedError("HiCache draft pools require UnifiedRadixCache.")
 
@@ -210,7 +214,7 @@ BACKUP_ONLY_HICACHE_RATIO = 0.2
 
 def decode_retraction_max_tokens(req_to_token_pool, kv_cache) -> int:
     return ceil_align(
-        min(req_to_token_pool.max_context_len - 1, kv_cache.size), kv_cache.page_size
+        min(req_to_token_pool.row_width - 1, kv_cache.size), kv_cache.page_size
     )
 
 
@@ -225,6 +229,15 @@ def uses_ssm_state(model_config) -> bool:
         or glm5_next_config(model_config) is not None
         or hybrid_lightning_config(model_config) is not None
     )
+
+
+def agree_on_stage_request_capacity(*, tp_worker: BaseTpWorker) -> None:
+    """Once the pool is final, and before its request limits are read and the HiCache
+    host pools are sized: pipeline stages serve the same requests, so every stage
+    keeps the smallest share."""
+    allocator = tp_worker.model_runner.token_to_kv_pool_allocator
+    if get_parallel().pp_size > 1 and isinstance(allocator, ChainAllocator):
+        allocator.agree_on_stage_shares(get_parallel().pp_group.cpu_group)
 
 
 def resolve_decode_retraction_backup(*, tp_worker: BaseTpWorker) -> str:
@@ -296,7 +309,7 @@ def resolve_decode_retraction_backup(*, tp_worker: BaseTpWorker) -> str:
         if backend == "host_pool" and not memory.enable_hierarchical_cache:
             ratio = BACKUP_ONLY_HICACHE_RATIO
             if memory.hicache_size == 0:
-                req_pool, allocator = tp_worker.get_memory_pool()
+                req_pool, allocator, _ = tp_worker.get_memory_pool()
                 kv_pool = allocator.get_kvcache()
                 min_tokens = decode_retraction_max_tokens(req_pool, kv_pool)
                 if disagg.disaggregation_decode_host_receive_threshold < 1:
@@ -346,7 +359,7 @@ def validate_decode_radix_cache(
             "requires the unified KV layout "
             "(SGLANG_HACK_FLASHMLA_BACKEND=unified_kv_triton)."
         )
-    if getattr(model_config, "is_hybrid_swa_compress", False):
+    if model_config.is_hybrid_swa_compress:
         raise ValueError(
             "--disaggregation-decode-enable-radix-cache does not support "
             "SWA-compress models (e.g. Gemma4 / MiMo-V2) yet."
@@ -392,7 +405,9 @@ def build_kv_cache(
             tp_worker.get_tokens_per_layer_info()
         )
 
-    req_to_token_pool, token_to_kv_pool_allocator = tp_worker.get_memory_pool()
+    req_to_token_pool, token_to_kv_pool_allocator, sampling_params_pool = (
+        tp_worker.get_memory_pool()
+    )
     # The tail a running request keeps of each window, which the prefix tree,
     # PD peers and admission read from the storage alone.
     kv_storage_of(req_to_token_pool, token_to_kv_pool_allocator).bind_window_retention(
@@ -465,6 +480,7 @@ def build_kv_cache(
         decoder_swa_bounded_replay=get_exec().features.enable_decoder_swa_bounded_replay,
         pp_rank=parallel.pp_rank,
         pp_size=parallel.pp_size,
+        pp_async_batch_depth=parallel.pp_async_batch_depth,
         attn_cp_rank=parallel.attn_cp_rank,
         attn_cp_size=parallel.attn_cp_size,
         chunked_prefill_size=effective_chunked_prefill_size,
@@ -535,6 +551,7 @@ def build_kv_cache(
         full_tokens_per_layer=full_tokens_per_layer,
         swa_tokens_per_layer=swa_tokens_per_layer,
         req_to_token_pool=req_to_token_pool,
+        sampling_params_pool=sampling_params_pool,
         token_to_kv_pool_allocator=token_to_kv_pool_allocator,
         disable_radix_cache=disable_radix_cache,
         tree_cache=tree_cache,

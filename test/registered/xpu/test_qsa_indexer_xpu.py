@@ -15,7 +15,7 @@ import torch
 from sglang.srt.layers.attention.qsa.qsa_indexer import QSAIndexer
 from sglang.test.ci.ci_register import register_xpu_ci
 
-register_xpu_ci(est_time=20, suite="stage-b-test-1-gpu-xpu")
+register_xpu_ci(est_time=20, suite="extra-test-1-gpu-xpu")
 
 
 class _ForwardMode:
@@ -49,7 +49,7 @@ class _DispatchIndexer:
         self.selected = "prefill"
         return torch.tensor([1])
 
-    def select_decode_tokens(self, *args, defer_expansion=False):
+    def select_decode_tokens(self, *args, defer_expansion=False, rows_per_request=1):
         self.selected = "decode"
         return torch.tensor([2])
 
