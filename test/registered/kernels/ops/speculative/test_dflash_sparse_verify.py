@@ -10,7 +10,7 @@ import torch
 
 from sglang.kernels.ops.activation.softcap import gathered_softcap_logits
 from sglang.kernels.ops.speculative.dspark.dspark_accept import accept_sampling
-from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
+from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo, SamplingFacts
 from sglang.srt.sampling.sampling_pipeline import SamplingPipeline
 from sglang.srt.speculative import dflash_utils
 from sglang.srt.speculative.dflash_sparse_verify import DFlashSparseVerify
@@ -83,11 +83,9 @@ def _make_case(*, bs, top_ks, temperature, seed, scale=3.0, noise=0.3, peak=0.0)
         top_ps=torch.ones(bs, device="cuda"),
         top_ks=torch.tensor(top_ks, dtype=torch.int32, device="cuda"),
         min_ps=torch.zeros(bs, device="cuda"),
-        is_all_greedy=False,
-        is_any_greedy=1 in top_ks,
-        need_top_p_sampling=False,
-        need_top_k_sampling=True,
-        need_min_p_sampling=False,
+        facts=SamplingFacts.from_top_ks(
+            min(top_ks), max(top_ks), need_top_p=False, need_min_p=False
+        ),
         vocab_size=VOCAB,
     )
     draft_input = SimpleNamespace(
@@ -113,9 +111,7 @@ def _rank_shards(raw, world):
 def _support_on_every_rank(*, raw, world, sampling_info, draft_input):
     shards = _rank_shards(raw, world)
     sparse_verify = _sparse_verify(world)
-    batch = SimpleNamespace(
-        has_grammar=False, return_logprob=False, sampling_info=sampling_info
-    )
+    batch = SimpleNamespace(return_logprob=False, sampling_info=sampling_info)
     assert sparse_verify.eligible(
         verify=SamplingPipeline(sampler=None, watermark=None).plan_verify(
             batch, watermark_full_mask=False

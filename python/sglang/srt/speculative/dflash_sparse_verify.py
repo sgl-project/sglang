@@ -92,16 +92,17 @@ class DFlashSparseVerify:
         shard_width: int,
     ) -> bool:
         """Whether the top-k support reproduces this sampled batch's dense verify."""
-        # The route's adjusts_logits covers grammar, penalties, logit bias, custom
+        # The facts' edits_logits covers grammar, penalties, logit bias, custom
         # logit processors and the watermark.
-        if verify.batch.return_logprob or verify.route.adjusts_logits:
+        facts = verify.facts
+        if verify.batch.return_logprob or facts.edits_logits:
             return False
         sampling_info = verify.batch.sampling_info
         # max_top_k <= 64 implies every row samples with a top-k (top_k -1 is TOP_K_ALL).
         return (
             max_top_k <= _SPARSE_VERIFY_MAX_TOP_K
-            and not sampling_info.need_top_p_sampling
-            and not sampling_info.need_min_p_sampling
+            and not facts.need_top_p
+            and not facts.need_min_p
             and shard_topk_width(max_top_k) <= shard_width
             and self._tp_size * shard_width == self._vocab_size
             # A sampling mask is captured from the full target distribution.
