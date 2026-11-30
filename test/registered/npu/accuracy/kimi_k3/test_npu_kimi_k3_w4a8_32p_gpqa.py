@@ -168,6 +168,11 @@ class TestNPUKimiK3_W4A8_32P_GPQA(TestNpuAccuracyMultiNodePdMixTestCaseBase):
     seed = 42
     # L2 host and L3 storage traffic must both be non-zero.
     min_hit_rate_pcts = {"host": 0, "storage": 0}
+    # 4 groups x 32 prompts; assert_metrics requires every one to succeed,
+    # because a failed request would make the hit rates meaningless.
+    gsp_num_groups = 4
+    gsp_prompts_per_group = 32
+    expected_successful_requests = gsp_num_groups * gsp_prompts_per_group
 
     @classmethod
     def setUpClass(cls):
@@ -219,12 +224,12 @@ class TestNPUKimiK3_W4A8_32P_GPQA(TestNpuAccuracyMultiNodePdMixTestCaseBase):
             port=self.port,
             model_path=self.model_config.get("model_path"),
             dataset_name="generated-shared-prefix",
-            num_prompts=128,
+            num_prompts=self.expected_successful_requests,
             input_len=64000,
             output_len=1024,
             max_concurrency=32,
-            gsp_num_groups=4,
-            gsp_prompts_per_group=32,
+            gsp_num_groups=self.gsp_num_groups,
+            gsp_prompts_per_group=self.gsp_prompts_per_group,
             seed=42,
             warmup_requests=16,
             cache_report=True,
