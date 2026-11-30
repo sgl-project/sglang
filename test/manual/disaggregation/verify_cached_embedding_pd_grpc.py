@@ -3,18 +3,31 @@
 Generate Python protobuf stubs from proto/ with grpc_tools.protoc and add their
 output folder to PYTHONPATH. Supply JSON cases with name, images (encoder media
 URLs), prefill_ids (unexpanded), decode_ids (expanded), and optional expected
-output_ids. Run warm-A, A+B, B+A, and A+A in that order. Record encoder forward
-item counts and Prefill/Decode observations separately from the wire transcript.
+output_ids. Run warm-A, A+B, B+A, and A+A in that order. To check actual vision
+forward calls, enable encoder metrics, point --encoder-metrics-url to the idle
+encoder's /metrics, and give each case an expected_encoder_forwards count.
+Record Prefill's grid order and Decode's media reads at their respective workers.
 """
 
 import argparse
 import json
+import re
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from urllib.request import Request, urlopen
 
 import grpc
 from sglang.api.v1 import generate_pb2, service_pb2_grpc
+
+
+def encoder_forward_count(url):
+    metric = "sglang:encoder_model_forward_seconds"
+    with urlopen(url, timeout=5) as response:
+        lines = response.read().decode().splitlines()
+    if f"# TYPE {metric} histogram" not in lines:
+        raise ValueError("Encoder metrics endpoint lacks the model-forward histogram")
+    sample = re.compile(rf"{re.escape(metric)}_count(?:\{{[^}}]*\}})?\s+(\S+)")
+    return sum(float(m[1]) for line in lines if (m := sample.fullmatch(line)))
 
 
 def generate(stub, body):
@@ -95,6 +108,9 @@ def serve_case(args, case, prefill, decode, executor):
     p.encoder_handoff = json.dumps(handoff)
     total = len(sources) if sources else 1
     # D starts independently. Encoder registrations may wait until P starts.
+    if args.encoder_metrics_url:
+        expected_forwards = case["expected_encoder_forwards"]
+        before = encoder_forward_count(args.encoder_metrics_url)
     decoded = executor.submit(generate, decode, d)
     encoded = [
         executor.submit(encode, args.encoder, rid, items, i, total)
@@ -104,6 +120,14 @@ def serve_case(args, case, prefill, decode, executor):
     for job in encoded:
         job.result()
     d_frame = decoded.result()
+    measured = {}
+    if args.encoder_metrics_url:
+        actual = encoder_forward_count(args.encoder_metrics_url) - before
+        if actual != expected_forwards:
+            raise AssertionError(
+                f"Expected {expected_forwards} encoder forwards, got {actual}"
+            )
+        measured["encoder_forward_calls"] = actual
     if p_frame.meta_info.prompt_tokens != len(case["decode_ids"]):
         raise AssertionError("Prefill's expanded prompt size differs from Decode's")
     if "output_ids" in case and list(d_frame.output_ids.ids) != case["output_ids"]:
@@ -112,6 +136,7 @@ def serve_case(args, case, prefill, decode, executor):
         json.dumps(
             {
                 "case": case["name"],
+                **measured,
                 "rid": rid,
                 "encoder_dispatches": len(dispatch),
                 "images_sent_to_encoder": sum(len(v) for _, v in dispatch),
@@ -127,6 +152,9 @@ def serve_case(args, case, prefill, decode, executor):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--encoder", required=True)
+    parser.add_argument(
+        "--encoder-metrics-url", help="Isolated encoder's metrics endpoint"
+    )
     parser.add_argument("--cache", help="Trusted, pre-staged cache publisher URL")
     parser.add_argument("--prefill", required=True)
     parser.add_argument("--decode", required=True)
