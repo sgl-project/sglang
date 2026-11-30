@@ -1395,6 +1395,30 @@ class Fp8LinearMethod(LinearMethodBase):
         x: torch.Tensor,
         bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        if getattr(layer, "output_dtype", None) == torch.float32:
+            if not (
+                _is_cuda
+                and get_platform().is_sm90
+                and self.block_quant
+                and not self.use_mxfp8
+                and not self.use_marlin
+            ):
+                raise ValueError("FP32 FP8 linear output requires SM90 block FP8.")
+            from sglang.srt.layers.quantization.fp8_utils import (
+                triton_w8a8_block_fp8_linear,
+            )
+
+            return triton_w8a8_block_fp8_linear(
+                input=x[0] if isinstance(x, tuple) else x,
+                weight=layer.weight,
+                block_size=self.weight_block_size,
+                weight_scale=layer.weight_scale_inv,
+                input_scale=x[1] if isinstance(x, tuple) else None,
+                bias=bias,
+                act_scale_ue8m0=getattr(self.quant_config, "scale_fmt", None)
+                == "ue8m0",
+                output_dtype=torch.float32,
+            )
         if self.use_marlin:
             return torch.ops.sglang.apply_fp8_marlin_linear(
                 input=x,

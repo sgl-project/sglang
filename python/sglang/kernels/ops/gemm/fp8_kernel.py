@@ -81,6 +81,7 @@ def _w8a8_block_fp8_matmul(
     GROUP_SIZE_M: tl.constexpr,
     needs_masking: tl.constexpr,
     USE_INT64_OFFSETS: tl.constexpr = False,
+    MAX_NUM_IMPRECISE_ACC: tl.constexpr = None,
 ):
     """Triton-accelerated function used to perform linear operations (dot
     product) on input tensors `A` and `B` with block-wise quantization, and store the result in output
@@ -124,7 +125,11 @@ def _w8a8_block_fp8_matmul(
         b_s = tl.load(Bs_ptrs)
 
         scale_step_k = tl.where((k + 1) % n_tiles_k_per_group_k == 0, 1, 0)
-        accumulator += tl.dot(a, b) * a_s[:, None] * b_s[None, :]
+        accumulator += (
+            tl.dot(a, b, max_num_imprecise_acc=MAX_NUM_IMPRECISE_ACC)
+            * a_s[:, None]
+            * b_s[None, :]
+        )
         a_ptrs += BLOCK_SIZE_K * stride_ak
         b_ptrs += BLOCK_SIZE_K * stride_bk
         As_ptrs += scale_step_k * stride_As_k
@@ -181,6 +186,7 @@ def _w8a8_block_fp8_matmul_hopper(
     SWAP_AB: tl.constexpr = False,
     SPLIT_K: tl.constexpr = 1,
     USE_INT64_OFFSETS: tl.constexpr = False,
+    MAX_NUM_IMPRECISE_ACC: tl.constexpr = None,
 ):
     pid = tl.program_id(axis=0)
     split = tl.program_id(axis=1)
@@ -236,10 +242,20 @@ def _w8a8_block_fp8_matmul_hopper(
         scale_step_k = tl.where((k + 1) % n_tiles_k_per_group_k == 0, 1, 0)
         if SWAP_AB:
             accumulator += (
-                tl.dot(tl.trans(b), tl.trans(a)) * b_s[:, None] * a_s[None, :]
+                tl.dot(
+                    tl.trans(b),
+                    tl.trans(a),
+                    max_num_imprecise_acc=MAX_NUM_IMPRECISE_ACC,
+                )
+                * b_s[:, None]
+                * a_s[None, :]
             )
         else:
-            accumulator += tl.dot(a, b) * a_s[:, None] * b_s[None, :]
+            accumulator += (
+                tl.dot(a, b, max_num_imprecise_acc=MAX_NUM_IMPRECISE_ACC)
+                * a_s[:, None]
+                * b_s[None, :]
+            )
         a_ptrs += BLOCK_SIZE_K * stride_ak
         b_ptrs += BLOCK_SIZE_K * stride_bk
         As_ptrs += scale_step_k * stride_As_k
@@ -605,6 +621,7 @@ def w8a8_block_fp8_matmul_triton(
     Bs: torch.Tensor,
     block_size: List[int],
     output_dtype: torch.dtype = torch.float16,
+    max_num_imprecise_acc: Optional[int] = None,
 ) -> torch.Tensor:
     """This function performs matrix multiplication with block-wise quantization.
 
@@ -660,6 +677,8 @@ def w8a8_block_fp8_matmul_triton(
             "num_stages": 3,
         }
 
+    if _is_cuda and max_num_imprecise_acc is not None:
+        config = {**config, "MAX_NUM_IMPRECISE_ACC": max_num_imprecise_acc}
     # Split-K accumulates K in SPLIT_K separate fp32 partials, so its results
     # do not match the single-accumulator kernels bit-for-bit.
     hopper_tuned = get_platform().is_sm90 and (

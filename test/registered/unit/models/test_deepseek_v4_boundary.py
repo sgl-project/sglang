@@ -12,7 +12,9 @@ from sglang.srt.layers.layer_boundary.row_transport import TransportRows
 from sglang.srt.models import deepseek_v4_boundary as boundary
 from sglang.srt.models import deepseek_v4_mhc as mhc
 from sglang.srt.models.deepseek_common import moe_transport
+from sglang.srt.models.deepseek_v2 import MoEOutput
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
@@ -256,6 +258,98 @@ class TestMoeSourceRows(unittest.TestCase):
                     self.assertIsInstance(output, boundary.MoeFinalize)
                     self.assertIs(output.completion_group, SumGroup.MOE_OUTPUT)
                 call.release()
+
+
+class TestMoeFp32Post(CustomTestCase):
+    """Early BF16 rounding loses partial sums; late rounding changes mHC math."""
+
+    def setUp(self):
+        super().setUp()
+        self.cfg = mhc.HcConfig(2, 4, 1e-5, 1e-6, 2, True, False)
+        self.hc = SimpleNamespace(cfg=self.cfg)
+        self.residual = torch.zeros(1, 2, 2, dtype=torch.bfloat16)
+        self.coefficients = (
+            torch.ones(1, 2),
+            torch.ones(1, 2),
+            torch.zeros(1, 2, 2),
+        )
+        # Exercise the real eager post on CPU, bypassing compilation and GPU ops.
+        for context in (
+            mhc.envs.SGLANG_OPT_USE_FLASHINFER_MHC.override(False),
+            mhc.envs.SGLANG_OPT_USE_TILELANG_MHC_POST.override(False),
+            patch.object(mhc, "compile_in_capture_mode", side_effect=lambda fn: fn),
+            patch.object(mhc, "_is_hip", False),
+            patch.object(mhc, "_is_npu", False),
+            patch.object(mhc, "_is_xpu", False),
+            patch.object(
+                mhc, "get_platform", return_value=SimpleNamespace(is_blackwell=False)
+            ),
+        ):
+            context.__enter__()
+            self.addCleanup(context.__exit__, None, None, None)
+
+    def test_fp32_partials_survive_sum_and_shared_merge(self):
+        for replicated in (False, True):
+            with self.subTest(replicated_shared=replicated):
+                routed_value = 2 + 1 / 256 if replicated else 1 + 1 / 256
+                routed = torch.full((1, 2), routed_value, dtype=torch.float32)
+                other = torch.full((1, 2), -1.0, dtype=torch.float32)
+                shared_value = 1 / 256 if replicated else 1 / 512
+                shared = torch.full((1, 2), shared_value, dtype=torch.float32)
+                pieces = MoEOutput(
+                    routed, shared, SimpleNamespace(quant_method=None), 1.0, replicated
+                )
+
+                def reduce(value):
+                    self.assertEqual(value.dtype, torch.float32)
+                    return value + other
+
+                with (
+                    patch(
+                        "sglang.srt.layers.moe.post_experts_all_reduce",
+                        side_effect=reduce,
+                    ),
+                    patch(
+                        "sglang.srt.layers.moe.utils.should_add_replicated_moe_output",
+                        return_value=True,
+                    ),
+                ):
+                    result = mhc.run_moe_post(
+                        self.hc,
+                        pieces,
+                        self.residual,
+                        stats_stream=None,
+                        next=None,
+                        world_size=2,
+                        precomputed=self.coefficients,
+                    )
+                # Sum all FP32 pieces, then round once at the mHC boundary.
+                expected = torch.full_like(
+                    self.residual, routed_value - 1 + shared_value
+                )
+                self.assertEqual(result.residual.dtype, torch.bfloat16)
+                torch.testing.assert_close(result.residual, expected, atol=0, rtol=0)
+
+    def test_completed_tensor_is_rounded_before_post_mix(self):
+        out = torch.full((1, 2), 1 + 1 / 256, dtype=torch.float32)
+        pre, _, comb = self.coefficients
+        coefficients = (pre, torch.full((1, 2), 3.0), comb)
+        result = mhc.run_moe_post(
+            self.hc,
+            out,
+            self.residual,
+            stats_stream=None,
+            next=None,
+            world_size=1,
+            precomputed=coefficients,
+        )
+        self.assertEqual(result.residual.dtype, torch.bfloat16)
+        torch.testing.assert_close(
+            result.residual, torch.full_like(self.residual, 3.0), atol=0, rtol=0
+        )
+        ordinary = mhc.post(self.cfg, out, self.residual, coefficients[1], comb)
+        self.assertEqual(ordinary.dtype, torch.bfloat16)
+        torch.testing.assert_close(ordinary, result.residual, atol=0, rtol=0)
 
 
 if __name__ == "__main__":

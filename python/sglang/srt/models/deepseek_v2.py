@@ -146,7 +146,7 @@ from sglang.srt.layers.moe.utils import (
     sum_post_experts_output,
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
-from sglang.srt.layers.quantization.fp8 import Fp8Config
+from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8LinearMethod
 from sglang.srt.layers.quantization.fp8_utils import (
     emit_transposed_bpreshuffle_scale,
     materialize_bpreshuffle_fp8_scale,
@@ -870,6 +870,13 @@ class DeepseekV2MoE(nn.Module):
                     )
                 )
 
+        if (
+            is_deepseek_v4
+            and envs.SGLANG_ENABLE_DSV4_MOE_FP32_OUTPUT.get()
+            and not getattr(self.experts.quant_method, "fp32_output", False)
+        ):
+            raise ValueError("FP32 DSv4 MoE output requires SM90 CUTLASS W4A16.")
+
         self.shared_experts_is_int8 = False
         self.shared_experts_is_fp8 = False
         self.shared_experts_weight_block_size = None
@@ -914,6 +921,13 @@ class DeepseekV2MoE(nn.Module):
                 prefix=add_prefix("shared_experts", prefix),
                 parallel_group="replicated" if _shared_expert_use_tp1 else "tp",
             )
+            if is_deepseek_v4 and envs.SGLANG_ENABLE_DSV4_MOE_FP32_OUTPUT.get():
+                if not isinstance(
+                    self.shared_experts.down_proj.quant_method, Fp8LinearMethod
+                ):
+                    raise ValueError("FP32 DSv4 shared expert requires block FP8.")
+                self.shared_experts.down_proj.output_dtype = torch.float32
+                self.shared_experts.allow_fused_down = False
             # Flags must be set before weight load so
             # process_weights_after_loading sees them and builds the
             # [Up, Gate]-interleaved weight + scale.

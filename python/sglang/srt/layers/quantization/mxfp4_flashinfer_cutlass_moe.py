@@ -14,6 +14,8 @@ import torch
 from torch.nn import Module
 from torch.nn.parameter import Parameter
 
+from sglang.srt.environ import envs
+from sglang.srt.layers.dp_attention import is_dp_attention_enabled
 from sglang.srt.runtime_context import get_exec, get_platform
 from sglang.srt.utils import is_flashinfer_available, log_info_on_rank0
 
@@ -46,6 +48,14 @@ class Mxfp4FlashinferCutlassMoEMethod:
         self._use_sm90_humming = not self._use_mxfp8_act_scaling and precision == "fp8"
         self._fp8 = fp8_method
         self.prefix = prefix
+        self.fp32_output = envs.SGLANG_ENABLE_DSV4_MOE_FP32_OUTPUT.get()
+        if self.fp32_output and (not get_platform().is_sm90 or self._use_sm90_humming):
+            raise ValueError("FP32 MXFP4 MoE output requires SM90 CUTLASS W4A16.")
+        if self.fp32_output and is_dp_attention_enabled():
+            raise ValueError(
+                "SGLANG_ENABLE_DSV4_MOE_FP32_OUTPUT does not support DP attention: "
+                "MoE reduce-scatter buffers use the model dtype."
+            )
         self._swiglu_limit_tensor: torch.Tensor | None = None
         self._use_swiglu_step = False
         self._mxfp4_weight_global_scale_tensor: torch.Tensor | None = None
@@ -261,6 +271,7 @@ class Mxfp4FlashinferCutlassMoEMethod:
             swiglu_beta=None,
             swiglu_limit=self._swiglu_limit_tensor,
             use_swiglu_step=self._use_swiglu_step,
+            output_dtype=torch.float32 if self.fp32_output else None,
             padded_hidden=None,
         )
         return self.runner.run(dispatch_output, quant_info)

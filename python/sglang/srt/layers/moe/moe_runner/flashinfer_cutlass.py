@@ -153,6 +153,9 @@ class FlashInferCutlassMxfp4MoeQuantInfo(MoeQuantInfo):
     # GPT-OSS pads its input hidden dim up to the (pre-padded) loaded weight
     # width and trims the output back. DSv4 leaves this as ``None`` (no pad).
     padded_hidden: Optional[int] = None
+    # SM90 W4A16 shares this dtype across both GEMM outputs and the expert
+    # sum; the activation between GEMMs still writes BF16.
+    output_dtype: Optional[torch.dtype] = None
 
 
 def _flashinfer_cutlass_fused_moe():
@@ -491,7 +494,9 @@ def _fused_experts_flashinfer_mxfp4_cutlass(
 
     x = dispatch_output.hidden_states
     if x.shape[0] == 0:
-        return StandardCombineInput(hidden_states=x)
+        return StandardCombineInput(
+            hidden_states=x.to(quant_info.output_dtype or x.dtype)
+        )
 
     flashinfer_cutlass_fused_moe, ActivationType = _flashinfer_cutlass_fused_moe()
 
@@ -573,7 +578,7 @@ def _fused_experts_flashinfer_mxfp4_cutlass(
         ]
 
     out_hidden = padded_hidden if do_pad else origin_hidden
-    output_dtype = torch.bfloat16
+    output_dtype = quant_info.output_dtype or torch.bfloat16
     # FlashInfer 0.6.17 intentionally reverted the Humming API. Do not pass the
     # new keyword at all on the existing W4A16/MXFP8 paths, so those paths keep
     # working with SGLang's currently pinned release.
