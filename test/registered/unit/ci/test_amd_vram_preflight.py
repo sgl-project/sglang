@@ -16,7 +16,7 @@ BUSY = "GPU[0] : GPU Memory Allocated (VRAM%): 6\n"
 
 
 class TestAMDVramPreflight(CustomTestCase):
-    def run_script(self, script, readings, *, sourced=False):
+    def run_script(self, script, readings, *, sourced=False, gpu_count=1):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             commands = root / "bin"
@@ -41,6 +41,12 @@ class TestAMDVramPreflight(CustomTestCase):
                 for index, (output, status) in enumerate(readings):
                     (root / f"{index}.output").write_text(output)
                     (root / f"{index}.status").write_text(str(status))
+                (root / "devices").write_text(
+                    "".join(
+                        f"GPU[{gpu}] : PCI Bus: 0000:{gpu:02x}:00.0\n"
+                        for gpu in range(gpu_count)
+                    )
+                )
                 command = commands / "rocm-smi"
                 command.write_text(
                     '#!/bin/bash\n[[ "$1" == --showmemuse ]] || exit 0\n'
@@ -48,6 +54,7 @@ class TestAMDVramPreflight(CustomTestCase):
                     '    read -r index < "$FAKE_ROOT/count"\nfi\n'
                     'printf "%s\\n" "$((index + 1))" > "$FAKE_ROOT/count"\n'
                     f"(( index < {len(readings)} )) || index={len(readings) - 1}\n"
+                    'if [[ "$2" == --showbus ]]; then cat "$FAKE_ROOT/devices"; fi\n'
                     'cat "$FAKE_ROOT/$index.output"\n'
                     'exit "$(cat "$FAKE_ROOT/$index.status")"\n'
                 )
@@ -81,16 +88,36 @@ class TestAMDVramPreflight(CustomTestCase):
             ([("", 0)], 2),
             ([("No GPUs found\n", 0)], 2),
             ([("GPU[0] : GPU Memory Allocated (VRAM%): N/A\n", 0)], 2),
-            ([(CLEAR + "GPU[1] : GPU Memory Allocated (VRAM%): N/A\n", 0)], 2),
             ([("GPU[0] : GPU Memory Allocated (VRAM%): 101\n", 0)], 2),
             ([("GPU[0] : GPU Memory Allocated (VRAM%): 100\n", 0)], 1),
-            ([(CLEAR + "GPU[1] : GPU Memory Allocated (VRAM%): 5\n", 0)], 0),
-            ([(CLEAR + BUSY.replace("GPU[0]", "GPU[1]"), 0)], 1),
             ([("GPU[0] : GPU Memory Allocated (VRAM%): 5.5\n", 0)], 1),
         ):
             with self.subTest(readings=readings):
                 completed, _ = self.run_script("check_vram_clear.sh", readings)
                 self.assertEqual(completed.returncode, expected, completed.stdout)
+
+    def test_check_requires_one_reading_per_detected_gpu(self):
+        clear_gpu_1 = CLEAR.replace("GPU[0]", "GPU[1]")
+        for report, expected in (
+            (CLEAR + clear_gpu_1, 0),
+            (CLEAR + BUSY.replace("GPU[0]", "GPU[1]"), 1),
+            (CLEAR + "GPU[1] : GPU Memory Allocated (VRAM%): N/A\n", 2),
+            (CLEAR, 2),
+            (CLEAR + CLEAR, 2),
+            (CLEAR + CLEAR.replace("GPU[0]", "GPU[2]"), 2),
+        ):
+            with self.subTest(report=report):
+                completed, _ = self.run_script(
+                    "check_vram_clear.sh", [(report, 0)], gpu_count=2
+                )
+                self.assertEqual(completed.returncode, expected, completed.stdout)
+
+    def test_partial_telemetry_never_starts_cleanup(self):
+        completed, actions = self.run_script(
+            "ensure_vram_clear.sh", [(CLEAR, 0)], gpu_count=2
+        )
+        self.assertEqual(completed.returncode, 2, completed.stdout)
+        self.assertEqual(actions, "")
 
     def test_unknown_telemetry_never_starts_cleanup(self):
         """An indeterminate preflight cannot authorize container/process cleanup."""
