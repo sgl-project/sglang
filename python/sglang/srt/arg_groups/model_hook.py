@@ -167,7 +167,10 @@ def handle_model_specific_adjustments(server_args: Any):
 
     model_config = model_config_of(server_args)
     hf_config = model_config.hf_config
-    model_arch = hf_config.architectures[0]
+    nemotron_decision = is_nemotron_decision(hf_config)
+    model_arch = (
+        "NemotronForDecision" if nemotron_decision else hf_config.architectures[0]
+    )
 
     if (
         get_platform().is_npu
@@ -211,7 +214,6 @@ def handle_model_specific_adjustments(server_args: Any):
             )
 
     decision_config = model_config.decision_config
-    nemotron_decision = is_nemotron_decision(hf_config)
     if nemotron_decision:
         from sglang.srt.arg_groups.model_overrides.nemotron_decision import (
             apply_nemotron_decision_prefill_defaults,

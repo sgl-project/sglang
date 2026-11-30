@@ -40,7 +40,9 @@ def finalize_prefill_token_budget(server_args: Any) -> None:
     )
     if server_args.max_prefill_tokens is None:
         # Keep model defaults, without reusing this pass's earlier chunk expansion.
-        for source, values in reversed(server_args._resolved_overrides):
+        for source, values in reversed(
+            vars(server_args).get("_resolved_overrides") or ()
+        ):
             if (
                 source != "finalize_prefill_token_budget"
                 and "max_prefill_tokens" in values
@@ -333,7 +335,9 @@ def handle_gpu_memory_settings(server_args: Any):
             nemotron_decision_activation_reserve_mb,
         )
 
-        apply_nemotron_decision_prefill_defaults(server_args, model_config)
+        apply_nemotron_decision_prefill_defaults(
+            server_args, model_config, gpu_mem=gpu_mem
+        )
         is_vlm = (
             model_config.is_multimodal
             and not cfg.language_only

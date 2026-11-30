@@ -581,6 +581,13 @@ class TestNemotronDecisionEncoding(CustomTestCase):
         self.assertTrue(
             is_nemotron_decision(
                 Ministral3Config(
+                    architectures=["UnregisteredDecisionWrapper", "NemotronForDecision"]
+                )
+            )
+        )
+        self.assertFalse(
+            is_nemotron_decision(
+                Ministral3Config(
                     architectures=["Ministral3ForCausalLM", "NemotronForDecision"]
                 )
             )
@@ -609,6 +616,11 @@ class TestNemotronDecisionEncoding(CustomTestCase):
             data["max_questions"] = 0
             (root / "decision.json").write_text(json.dumps(data))
             with self.assertRaisesRegex(ValueError, "max_questions"):
+                load_nemotron_decision_config(path, None)
+            data["max_questions"] = 2
+            data["max_candidates_per_read"] = 1
+            (root / "decision.json").write_text(json.dumps(data))
+            with self.assertRaisesRegex(ValueError, "max_candidates_per_read"):
                 load_nemotron_decision_config(path, None)
 
     def test_http_schema_selection_preserves_errors_and_extra_field_policy(self):

@@ -4022,6 +4022,9 @@ class TestPrefillTokenBudget(CustomTestCase):
                 self.assertEqual(args.max_prefill_tokens, cap)
 
     def test_model_default_survives_chunk_expansion_and_shrink(self):
+        bare = ServerArgs(model_path="dummy", chunked_prefill_size=-1)
+        finalize_prefill_token_budget(bare)
+        self.assertEqual(resolution_result(bare, "max_prefill_tokens"), 16384)
         args = ServerArgs(model_path="dummy", chunked_prefill_size=262144)
         declare_resolution(args, "model_default", max_prefill_tokens=131072)
         finalize_prefill_token_budget(args)
