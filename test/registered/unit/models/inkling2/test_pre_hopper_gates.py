@@ -149,6 +149,18 @@ class TestInkling2PreHopperGates(CustomTestCase):
                 cfg=SimpleNamespace(tp_size=4, ep_size=4), platform=_cuda(90)
             )
 
+    def test_pre_sm80_is_refused_at_startup(self):
+        """Marlin builds an empty kernel below SM80;
+        an SM75 GPU must fail at startup instead of serving uninitialized outputs."""
+        from sglang.srt.arg_groups.model_overrides.inkling import _validate_pre_hopper
+
+        single = SimpleNamespace(tp_size=1, ep_size=1)
+        for device_sm in (70, 75):
+            with self.assertRaisesRegex(ValueError, "SM80"):
+                _validate_pre_hopper(cfg=single, platform=_cuda(device_sm))
+        _validate_pre_hopper(cfg=single, platform=_cuda(80))
+        _validate_pre_hopper(cfg=single, platform=_cuda(86))
+
     def test_bf16_experts_option_is_refused_outside_pre_hopper(self):
         """The option only changes pre-Hopper loading;
         startup rejects it elsewhere instead of silently ignoring it."""

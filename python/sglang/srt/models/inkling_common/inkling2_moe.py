@@ -298,11 +298,15 @@ class Inkling2Experts(nn.Module):
             )
         )
         # SM90 lacks block-scaled MMA, and the SM100 kernels need tcgen05: other SM90,
-        # SM120 and (unless expanded to BF16) pre-Hopper experts run through Marlin.
+        # SM120 and (unless expanded to BF16) SM8x experts run through Marlin.
         self.use_marlin = (
             platform.is_sm90
             or (platform.is_sm120 and not self.native_sm120)
-            or (prefer_triton_fallbacks(platform) and not needs_bf16_experts(platform))
+            or (
+                prefer_triton_fallbacks(platform)
+                and platform.device_sm >= 80
+                and not needs_bf16_experts(platform)
+            )
         )
 
     def _empty_weight(self, shape, dtype):

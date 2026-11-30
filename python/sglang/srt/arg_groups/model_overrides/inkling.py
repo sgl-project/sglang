@@ -24,6 +24,11 @@ def _validate_pre_hopper(cfg: Any, platform: Any) -> None:
             "SGLANG_USE_INKLING2_BF16_EXPERTS only applies to pre-Hopper NVIDIA "
             "GPUs; this device keeps its quantized experts. Unset it."
         )
+    if pre_hopper and platform.device_sm < 80:
+        raise ValueError(
+            "Inkling2 supports pre-Hopper GPUs from SM80 (A100) up; Marlin builds an "
+            f"empty expert kernel below SM80. Got sm{platform.device_sm}."
+        )
     if pre_hopper and (cfg.tp_size > 1 or cfg.ep_size > 1):
         raise ValueError(
             "Inkling2 on pre-Hopper GPUs runs on a single GPU only: its tensor and "
