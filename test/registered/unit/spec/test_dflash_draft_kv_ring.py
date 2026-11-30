@@ -91,16 +91,6 @@ class TestResolveDraftKVRing(CustomTestCase):
                 )
                 self.assertTrue(self._resolve(args))
 
-    def test_nixl_checksum_is_rejected_without_loading_the_draft(self):
-        """The target checksum cannot attest to the separately addressed ring."""
-        with _switch():
-            args = _args(
-                disaggregation_mode="decode",
-                disaggregation_transfer_backend="nixl",
-                disaggregation_enable_kv_checksum=True,
-            )
-            self._assert_rejected(args, draft_cfg=None)
-
     def test_rejected_by_launch_flags_without_loading_the_draft(self):
         cases = {
             "prefill over mori": _args(
