@@ -451,6 +451,15 @@ class TestStep5Detector(CustomTestCase):
             '<tool_call>{"code": "<think>x"}</tool_call>',
         )
 
+    def test_think_in_tool_arguments_of_the_first_chunk_is_kept(self):
+        result = Step5Detector().parse_streaming_increment(
+            'plan<tool_call>{"code": "<think>x"}</tool_call>'
+        )
+        self.assertEqual(result.reasoning_text, "plan")
+        self.assertEqual(
+            result.normal_text, '<tool_call>{"code": "<think>x"}</tool_call>'
+        )
+
 
 class TestLing3Detector(CustomTestCase):
     def setUp(self):
