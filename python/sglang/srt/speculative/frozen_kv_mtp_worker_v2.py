@@ -184,6 +184,7 @@ class FrozenKVMTPDraftWorker(EagleDraftWorkerBase, TpModelWorker):
         memory_pool_config=None,
         req_to_token_pool=None,
         token_to_kv_pool_allocator=None,
+        sampling_params_pool=None,
     ):
         self.req_to_token_pool = req_to_token_pool
         self.token_to_kv_pool_allocator = token_to_kv_pool_allocator
@@ -200,6 +201,7 @@ class FrozenKVMTPDraftWorker(EagleDraftWorkerBase, TpModelWorker):
             memory_pool_config=self.draft_pool_config,
             req_to_token_pool=req_to_token_pool,
             token_to_kv_pool_allocator=token_to_kv_pool_allocator,
+            sampling_params_pool=sampling_params_pool,
         )
 
         if hasattr(self.draft_model_runner.model, "bind_frozen_kv_context"):
@@ -725,7 +727,7 @@ class FrozenKVMTPWorkerV2(EAGLEWorkerV2):
             get_spec().speculative_algorithm
         )
 
-        self.req_to_token_pool, self.token_to_kv_pool_allocator = (
+        self.req_to_token_pool, self.token_to_kv_pool_allocator, _ = (
             target_worker.get_memory_pool()
         )
         self._draft_worker = FrozenKVMTPDraftWorker(
