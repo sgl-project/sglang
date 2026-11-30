@@ -31,7 +31,8 @@ else:
 if TYPE_CHECKING:
     from sglang.srt.layers.engram import EngramHasher
     from sglang.srt.layers.engram_staging import EngramRowStager
-    from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
+    from sglang.srt.managers.req import Req
+    from sglang.srt.managers.schedule_batch import ScheduleBatch
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 
 
