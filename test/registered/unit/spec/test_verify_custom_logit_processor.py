@@ -24,6 +24,8 @@ from sglang.srt.sampling.sampling_batch_info import (
 )
 from sglang.srt.sampling.sampling_pipeline import VerifyStep
 from sglang.srt.speculative import eagle_utils
+from sglang.srt.speculative.dspark_components.dspark_verify import AcceptOuts
+from sglang.srt.speculative.dspark_components.dspark_worker_v2 import DSparkWorkerV2
 from sglang.srt.speculative.eagle_worker_common import accept_draft_tree
 from sglang.srt.speculative.host_verify_tree import (
     HostVerifyTree,
@@ -171,6 +173,34 @@ class TestFirstRowOnlyAccept(CustomTestCase):
         self.assertEqual(commit_lens.dtype, torch.int32)
         self.assertEqual(bonus.tolist(), [21, 31, 43])
         self.assertEqual(new_seq_lens.tolist(), [11, 21, 33])
+
+    def test_block_accept_lens_add_back_both_truncations(self):
+        """Request 0 accepted 2 drafts and its cutoff trimmed 1 more, then the
+        first-row-only cut left it one token; request 1 is not first-row-only."""
+        accept = AcceptOuts(
+            correct_len=torch.tensor([2, 2]),
+            bonus=torch.tensor([23, 33]),
+            cap_trim_lens=torch.tensor([1, 0], dtype=torch.int32),
+            commit_lens=torch.tensor([3, 3], dtype=torch.int32),
+            new_seq_lens=torch.tensor([13, 23]),
+            out_tokens=torch.tensor([[21, 22, 23], [31, 32, 33]]),
+        )
+        accept.commit_lens, accept.bonus, accept.new_seq_lens = self._verify(
+            [0]
+        ).restrict_chain_accept_to_first_row(
+            out_tokens=accept.out_tokens,
+            commit_lens=accept.commit_lens,
+            bonus=accept.bonus,
+            prefix_lens=torch.tensor([10, 20]),
+            new_seq_lens=accept.new_seq_lens,
+        )
+        block_accept_lens = DSparkWorkerV2._block_accept_lens(
+            SimpleNamespace(_verify_epilogue=None),
+            accept=accept,
+            folded_accept=False,
+            bs=2,
+        )
+        self.assertEqual(block_accept_lens.tolist(), [4, 3])
 
 
 class TestCustomLogitProcessorSync(CustomTestCase):

@@ -1505,7 +1505,9 @@ class DSparkWorkerV2(BaseSpecWorker):
         )
         if in_graph is not None:
             return in_graph
-        return accept.commit_lens + accept.cap_trim_lens
+        # Both truncations added back: the cutoff's cap_trim_lens, and the
+        # first-row-only cut, which shortens commit_lens but not correct_len.
+        return accept.correct_len + 1 + accept.cap_trim_lens
 
     def _commit_target_mamba_states_after_verify(
         self,

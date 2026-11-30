@@ -3809,8 +3809,10 @@ class DFlashWorkerV2(BaseSpecWorker):
             # The non-overlap (sync) scheduler path advances batch.seq_lens
             # from the result; overlap carries it via next_draft_input instead.
             new_seq_lens=new_seq_lens,
+            # Both truncations added back: the cutoff's cap_trim_lens, and the
+            # first-row-only cut, which shortens commit_lens but not accept_len.
             block_accept_lens=(
-                None if cap_trim_lens is None else commit_lens + cap_trim_lens
+                None if cap_trim_lens is None else accept_len + 1 + cap_trim_lens
             ),
             cap_lens=None if layout is None else layout.verify_lens.to(torch.int32),
             routed_experts_output=routed_experts_output,
