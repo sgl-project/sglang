@@ -416,10 +416,9 @@ def apply_inkling_prefill_cuda_graph_default(server_args: Any):
     materialize too late to steer cuda-graph resolution. Honors an explicit
     --cuda-graph-backend-prefill / --disable-prefill-cuda-graph.
 
-    Full-graph prefill capture is FA4/CUTE-only, and the breakable fallback's
-    capture peak does not fit beside the BF16 experts of these large models on
-    pre-sm90 devices either, so those disable the prefill graph (prefill runs
-    eagerly) instead of failing an EXTEND replay or an OOM mid-capture."""
+    Full-graph prefill capture is FA4/CUTE-only, so pre-sm90 devices disable the
+    prefill graph (prefill runs eagerly) instead of failing an EXTEND replay; the
+    breakable fallback's capture peak does not fit beside BF16-expanded experts."""
 
     cfg = resolving_view(server_args)
     if (

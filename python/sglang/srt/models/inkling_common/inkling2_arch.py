@@ -1,5 +1,6 @@
 """Architecture gates shared by the inkling2 model family."""
 
+from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_platform
 
 
@@ -27,4 +28,7 @@ def prefer_triton_fallbacks(platform=None) -> bool:
 
 
 def needs_bf16_experts(platform=None) -> bool:
-    return prefer_triton_fallbacks(platform)
+    return (
+        prefer_triton_fallbacks(platform)
+        and envs.SGLANG_USE_INKLING2_BF16_EXPERTS.get()
+    )

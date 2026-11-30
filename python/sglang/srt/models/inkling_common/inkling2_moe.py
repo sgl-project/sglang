@@ -70,7 +70,10 @@ from sglang.srt.layers.moe.utils import get_moe_a2a_backend
 from sglang.srt.layers.quantization.inkling2 import Inkling2QuantConfig
 from sglang.srt.layers.quantization.utils import swizzle_blockscale
 from sglang.srt.layers.utils.common import set_weight_attrs
-from sglang.srt.models.inkling_common.inkling2_arch import needs_bf16_experts
+from sglang.srt.models.inkling_common.inkling2_arch import (
+    needs_bf16_experts,
+    prefer_triton_fallbacks,
+)
 from sglang.srt.models.inkling_common.moe import renorm_topk_logits_scaled
 from sglang.srt.runtime_context import (
     cutedsl_moe_max_num_tokens,
@@ -294,10 +297,12 @@ class Inkling2Experts(nn.Module):
                 or all(w.shape[2] % 128 == 0 for w in (self.w13_weight, self.w2_weight))
             )
         )
-        # SM90 lacks block-scaled MMA, and the SM100 kernels need tcgen05: other
-        # SM90 and SM120 experts run through Marlin.
-        self.use_marlin = platform.is_sm90 or (
-            platform.is_sm120 and not self.native_sm120
+        # SM90 lacks block-scaled MMA, and the SM100 kernels need tcgen05: other SM90,
+        # SM120 and (unless expanded to BF16) pre-Hopper experts run through Marlin.
+        self.use_marlin = (
+            platform.is_sm90
+            or (platform.is_sm120 and not self.native_sm120)
+            or (prefer_triton_fallbacks(platform) and not needs_bf16_experts(platform))
         )
 
     def _empty_weight(self, shape, dtype):
@@ -555,10 +560,9 @@ class Inkling2Experts(nn.Module):
     def dequantize_experts_to_bf16(self) -> None:
         """Expand quantized expert weights to the default dtype after loading.
 
-        Pre-Hopper GPUs (A100/SM80) have neither block-scaled MMA (SM90) nor
-        tcgen05 (SM100), so none of the routed expert kernels can run and the
-        generic BF16 grouped GEMM is the only option. Every other device keeps its
-        quantized layout (see ``needs_bf16_experts``).
+        Only pre-Hopper GPUs that ask for it with SGLANG_USE_INKLING2_BF16_EXPERTS
+        run the generic BF16 grouped GEMM; they run Marlin otherwise, and every other
+        device keeps its quantized layout (see ``needs_bf16_experts``).
         """
         if not needs_bf16_experts():
             return
@@ -590,9 +594,8 @@ class Inkling2Experts(nn.Module):
             self._lacks_routed_kernels = False
 
     def swizzle_nvfp4_scales(self):
-        """Convert freshly loaded NVFP4 block scales to the GEMM layout once (on Hopper
-        and SM120 without the native path, repack NVFP4 and MXFP8 experts for
-        Marlin)."""
+        """Convert freshly loaded NVFP4 block scales to the GEMM layout once;
+        where experts run through Marlin, repack NVFP4 and MXFP8 experts for it."""
         if self.native_sm120:
             self._prepare_sm120_scales()
             return

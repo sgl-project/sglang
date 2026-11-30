@@ -13,6 +13,7 @@ from unittest.mock import patch
 import torch
 from torch import nn
 
+from sglang.srt.environ import envs
 from sglang.srt.models.inkling_common.inkling2_arch import (
     prefer_triton_fallbacks,
     supports_fa4,
@@ -105,22 +106,28 @@ class TestInkling2PreHopperGates(CustomTestCase):
 
     def test_only_pre_hopper_cuda_expands_experts_to_bf16(self):
         """Expansion quadruples expert memory and drops SM100 / ROCm expert kernels;
-        SM80 has no quantized expert kernel and must still expand."""
+        SM80 expands only when SGLANG_USE_INKLING2_BF16_EXPERTS asks."""
         from sglang.srt.models.inkling_common.inkling2_moe import Inkling2Experts
 
-        for platform, expanded in (
-            (_cuda(100), False),
-            (_rocm(9), False),
-            (_cuda(80), True),
+        for platform, bf16_experts, expanded in (
+            (_cuda(100), True, False),
+            (_rocm(9), True, False),
+            (_cuda(80), False, False),
+            (_cuda(80), True, True),
         ):
             experts = _nvfp4_experts()
-            with patch(
-                "sglang.srt.models.inkling_common.inkling2_arch.get_platform",
-                return_value=platform,
+            with (
+                patch(
+                    "sglang.srt.models.inkling_common.inkling2_arch.get_platform",
+                    return_value=platform,
+                ),
+                envs.SGLANG_USE_INKLING2_BF16_EXPERTS.override(bf16_experts),
             ):
                 Inkling2Experts.dequantize_experts_to_bf16(experts)
             self.assertIs(
-                experts.w13_weight.dtype != torch.uint8, expanded, f"{platform}"
+                experts.w13_weight.dtype != torch.uint8,
+                expanded,
+                f"{platform} bf16_experts={bf16_experts}",
             )
 
     def test_pre_hopper_refuses_multi_gpu_at_startup(self):
@@ -137,9 +144,24 @@ class TestInkling2PreHopperGates(CustomTestCase):
         _validate_pre_hopper(
             cfg=SimpleNamespace(tp_size=1, ep_size=1), platform=_cuda(80)
         )
-        _validate_pre_hopper(
-            cfg=SimpleNamespace(tp_size=4, ep_size=4), platform=_cuda(90)
-        )
+        with envs.SGLANG_USE_INKLING2_BF16_EXPERTS.override(False):
+            _validate_pre_hopper(
+                cfg=SimpleNamespace(tp_size=4, ep_size=4), platform=_cuda(90)
+            )
+
+    def test_bf16_experts_option_is_refused_outside_pre_hopper(self):
+        """The option only changes pre-Hopper loading;
+        startup rejects it elsewhere instead of silently ignoring it."""
+        from sglang.srt.arg_groups.model_overrides.inkling import _validate_pre_hopper
+
+        single = SimpleNamespace(tp_size=1, ep_size=1)
+        with envs.SGLANG_USE_INKLING2_BF16_EXPERTS.override(True):
+            _validate_pre_hopper(cfg=single, platform=_cuda(80))
+            for platform in (_cuda(90), _cuda(100), _rocm(9)):
+                with self.assertRaisesRegex(ValueError, "pre-Hopper"):
+                    _validate_pre_hopper(cfg=single, platform=platform)
+        with envs.SGLANG_USE_INKLING2_BF16_EXPERTS.override(False):
+            _validate_pre_hopper(cfg=single, platform=_cuda(90))
 
 
 if __name__ == "__main__":

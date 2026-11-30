@@ -10,6 +10,7 @@ from sglang.srt.arg_groups.model_override_base import (
     resolving_view,
 )
 from sglang.srt.configs.inkling2 import INKLING2_ARCHS
+from sglang.srt.environ import envs
 from sglang.srt.models.inkling_common.inkling2_arch import prefer_triton_fallbacks
 from sglang.srt.runtime_context import get_platform
 
@@ -17,9 +18,13 @@ logger = logging.getLogger(__name__)
 
 
 def _validate_pre_hopper(cfg: Any, platform: Any) -> None:
-    if not prefer_triton_fallbacks(platform):
-        return
-    if cfg.tp_size > 1 or cfg.ep_size > 1:
+    pre_hopper = prefer_triton_fallbacks(platform)
+    if envs.SGLANG_USE_INKLING2_BF16_EXPERTS.get() and not pre_hopper:
+        raise ValueError(
+            "SGLANG_USE_INKLING2_BF16_EXPERTS only applies to pre-Hopper NVIDIA "
+            "GPUs; this device keeps its quantized experts. Unset it."
+        )
+    if pre_hopper and (cfg.tp_size > 1 or cfg.ep_size > 1):
         raise ValueError(
             "Inkling2 on pre-Hopper GPUs runs on a single GPU only: its tensor and "
             "expert parallel collectives use NVLink multicast, which needs SM90 or "
