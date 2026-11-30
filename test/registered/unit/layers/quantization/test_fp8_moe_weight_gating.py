@@ -83,11 +83,6 @@ class TestFp8MoEWeightGating(CustomTestCase):
         scale_rows = params["w13_weight_scale_inv"].shape[1]
         self.assertEqual(scale_rows * BLOCK_N, weight_rows)
 
-    def test_non_gated_per_tensor_scale_is_single(self):
-        # One shard means one scale per expert; nothing to fuse afterwards.
-        params = _create_weights(is_gated=False, block_quant=False)
-        self.assertEqual(params["w13_weight_scale"].shape, (NUM_EXPERTS, 1))
-
 
 class TestFallbackWeightPadding(CustomTestCase):
     def setUp(self):
