@@ -17,8 +17,14 @@ import triton.language as tl
 from sglang.kernels.ops.attention.verify_reduce_norm_gate import (
     verify_reduce_norm_gate,
 )
+from sglang.srt.environ import envs
 from sglang.srt.rocm_muse_spark import fused_op_tuning
 from sglang.srt.rocm_muse_spark.base_fused_op import BaseFusedOp, FusedOpBackend
+
+_USE_TLX_RMSNORM_GATE = envs.SGLANG_USE_TLX_RMSNORM_GATE.get()
+# MI350X, 16 heads of 64: the two are within noise up to 256 rows; tlx.ops.rmsnorm_gate is 1.07x at 512, 1.28x at
+# 2048 and 1.38x at 8192 rows. Both are bitwise equal.
+_TLX_RMSNORM_GATE_MIN_ROWS = 512
 
 
 def _as_grouped_gate_view(
@@ -163,6 +169,13 @@ class FusedRMSNormGate(BaseFusedOp):
             self._effective_weight = o_norm._get_effective_weight()
         else:
             self._effective_weight = None
+        # The norm-gate the vendored TLX kernels implement: weightless norm, head dim 64.
+        self._tlx_norm_gate = (
+            self._use_o_norm
+            and use_o_gate
+            and self._effective_weight is None
+            and head_dim == 64
+        )
 
         super().__init__()
 
@@ -249,6 +262,21 @@ class FusedRMSNormGate(BaseFusedOp):
         H = x.shape[-1] // D
 
         assert x.is_contiguous(), "x must be contiguous"
+        if (
+            _USE_TLX_RMSNORM_GATE
+            and x.shape[0] >= _TLX_RMSNORM_GATE_MIN_ROWS
+            and self._tlx_norm_gate
+            and g is not None
+            and g.ndim == 2
+        ):
+            from sglang.kernels.ops.layernorm.tlx import (
+                rmsnorm_gate,
+                rmsnorm_gate_supported,
+            )
+
+            x_rows = x.view(x.shape[0], -1)
+            if rmsnorm_gate_supported(x_rows, g):
+                return rmsnorm_gate(x_rows, g, self._eps).view(x.shape)
         x_flat = x.reshape(-1, D)
         N = x_flat.shape[0]
 
