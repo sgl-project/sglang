@@ -78,3 +78,18 @@ def test_mmap_reader_maps_read_only_where_host_copies_are_redundant(
             < int(line.split()[0].split("-")[1], 16)
         )
         assert perms.startswith("r--"), perms
+
+
+def test_readonly_load_sees_overwritten_file_at_same_path(tmp_path):
+    path, _ = _write(tmp_path)
+    first = load_safetensors_readonly(str(path))
+    assert "a.weight" in first
+
+    replacement = {
+        "new.weight": torch.arange(12, dtype=torch.float32).reshape(3, 4),
+    }
+    save_file(replacement, str(path))
+    second = load_safetensors_readonly(str(path))
+
+    assert set(second) == {"new.weight"}
+    assert torch.equal(second["new.weight"], replacement["new.weight"])

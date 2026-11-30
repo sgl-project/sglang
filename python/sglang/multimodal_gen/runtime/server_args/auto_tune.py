@@ -5,6 +5,7 @@ ServerArgsAutoTuner tunes the ServerArgs based on the desired performance mode
 from __future__ import annotations
 
 import os
+import sys
 from typing import TYPE_CHECKING
 
 from sglang.multimodal_gen import envs
@@ -649,7 +650,8 @@ class ServerArgsAutoTuner:
                 "copies are disabled (pass --pin-cpu-memory true to override)."
             )
         if (
-            current_platform.device_shares_host_memory()
+            current_platform.is_cuda()
+            and current_platform.device_shares_host_memory()
             and "PYTORCH_CUDA_ALLOC_CONF" not in os.environ
         ):
             # Every byte the caching allocator keeps reserved is a byte the
@@ -663,7 +665,7 @@ class ServerArgsAutoTuner:
                 "expandable_segments:True so the allocator's reserve does not "
                 "crowd out the page cache."
             )
-        if current_platform.device_shares_host_memory():
+        if sys.platform == "linux" and current_platform.device_shares_host_memory():
             applied = apply_shared_pool_cpu_allocator_defaults(os.environ)
             if applied:
                 logger.info(
@@ -671,7 +673,7 @@ class ServerArgsAutoTuner:
                     "allocator returns freed weight copies to the pool.",
                     " ".join(f"{name}={os.environ[name]}" for name in applied),
                 )
-        if current_platform.device_shares_host_memory():
+        if sys.platform == "linux" and current_platform.device_shares_host_memory():
             try:
                 import psutil
 
@@ -718,22 +720,26 @@ class ServerArgsAutoTuner:
                     "vm.swappiness=0).",
                     swap_total / 1024**3,
                 )
-            if args.dit_cpu_offload or args.text_encoder_cpu_offload:
-                # Whole-component offload holds a component twice while it
-                # moves: the device copy plus a host copy the size of the
-                # component. On a shared pool both come out of the same
-                # memory. Measured on a GB10: a 57 GiB DiT moving back to
-                # the host at the end of a denoise stage exhausted the pool.
-                logger.warning(
-                    "Host and device share one memory pool and whole-component "
-                    "CPU offload is enabled (dit_cpu_offload=%s, "
-                    "text_encoder_cpu_offload=%s): moving a component holds it "
-                    "twice while it moves. Prefer layerwise offload, where "
-                    "residency is armed layer by layer from the checkpoint "
-                    "mapping.",
-                    bool(args.dit_cpu_offload),
-                    bool(args.text_encoder_cpu_offload),
-                )
+        if (
+            current_platform.device_shares_host_memory()
+            and not current_platform.is_mps()
+            and (args.dit_cpu_offload or args.text_encoder_cpu_offload)
+        ):
+            # Whole-component offload holds a component twice while it
+            # moves: the device copy plus a host copy the size of the
+            # component. On a shared pool both come out of the same
+            # memory. Measured on a GB10: a 57 GiB DiT moving back to
+            # the host at the end of a denoise stage exhausted the pool.
+            logger.warning(
+                "Host and device share one memory pool and whole-component "
+                "CPU offload is enabled (dit_cpu_offload=%s, "
+                "text_encoder_cpu_offload=%s): moving a component holds it "
+                "twice while it moves. Prefer layerwise offload, where "
+                "residency is armed layer by layer from the checkpoint "
+                "mapping.",
+                bool(args.dit_cpu_offload),
+                bool(args.text_encoder_cpu_offload),
+            )
 
     def _normalize_performance_mode(self) -> str:
         args = self.server_args

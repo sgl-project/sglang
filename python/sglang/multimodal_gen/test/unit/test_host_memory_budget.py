@@ -280,6 +280,9 @@ class TestCgroupPageCache:
 class TestHostPinBudget:
     def test_local_workers_split_one_node_allowance(self, monkeypatch):
         monkeypatch.setattr(
+            host_memory_budget, "host_copies_are_redundant", lambda: False
+        )
+        monkeypatch.setattr(
             host_memory_budget,
             "host_memory_available_bytes",
             lambda: 40 * GIB_BYTES,
@@ -339,6 +342,9 @@ class TestHostPinBudget:
         free-memory reading with no cross-rank coordination, so without the
         divisor 4 ranks on a 32 GiB host could book ~128 GiB of pins.
         """
+        monkeypatch.setattr(
+            host_memory_budget, "host_copies_are_redundant", lambda: False
+        )
         monkeypatch.setenv("SGLANG_DIFFUSION_TEST_FORCE_HOST_AVAILABLE_GIB", "32")
         ranks = 4
         booked = 0
@@ -348,6 +354,20 @@ class TestHostPinBudget:
             while budget.request(component_name="dit", weight_bytes=GIB_BYTES):
                 booked += GIB_BYTES
         assert 0 < booked <= 32 * GIB_BYTES
+
+    def test_shared_pool_budgets_zero_pin_allowance(self, monkeypatch):
+        monkeypatch.setattr(
+            host_memory_budget, "host_copies_are_redundant", lambda: True
+        )
+        monkeypatch.setenv("SGLANG_DIFFUSION_TEST_FORCE_HOST_AVAILABLE_GIB", "32")
+
+        default_budget = HostPinBudget()
+        worker_budget = HostPinBudget.for_local_worker(4)
+
+        assert default_budget.spendable_bytes == 0
+        assert worker_budget.spendable_bytes == 0
+        assert not default_budget.request(component_name="dit", weight_bytes=1024)
+        assert not worker_budget.request(component_name="dit", weight_bytes=1024)
 
     def test_the_reserve_scales_with_the_per_rank_share(self):
         # 5% of the 100 GiB share, not of the undivided 800 GiB host

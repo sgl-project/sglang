@@ -40,20 +40,27 @@ _DTYPES = {
 
 # Mappings stay for the life of the process: the tensors handed out are views
 # into them, and the layerwise manager keeps such views as its host store.
-_MAPPINGS: dict[str, mmap.mmap] = {}
+_MAPPINGS: dict[tuple[str, int, int, int, int], mmap.mmap] = {}
 
 
 def _mapping(path: str) -> mmap.mmap:
     real = os.path.realpath(path)
-    mapped = _MAPPINGS.get(real)
+    st = os.stat(real)
+    key = (real, st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+    mapped = _MAPPINGS.get(key)
     if mapped is None:
         fd = os.open(real, os.O_RDONLY)
         try:
-            size = os.fstat(fd).st_size
-            mapped = mmap.mmap(fd, size, prot=mmap.PROT_READ, flags=mmap.MAP_PRIVATE)
+            fstat = os.fstat(fd)
+            key = (real, fstat.st_dev, fstat.st_ino, fstat.st_size, fstat.st_mtime_ns)
+            mapped = _MAPPINGS.get(key)
+            if mapped is None:
+                mapped = mmap.mmap(
+                    fd, fstat.st_size, prot=mmap.PROT_READ, flags=mmap.MAP_PRIVATE
+                )
+                _MAPPINGS[key] = mapped
         finally:
             os.close(fd)
-        _MAPPINGS[real] = mapped
     return mapped
 
 

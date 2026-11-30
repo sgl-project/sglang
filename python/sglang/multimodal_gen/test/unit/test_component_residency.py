@@ -1471,3 +1471,39 @@ def test_stage_exit_does_not_keep_unused_same_stage_expert(
     assert finished == expected_finished
     assert strategy.prefetch_for_use.call_args.args[1].component_name == "vae"
     assert manager._use_key(uses["transformer_2"]) not in manager._prefetched_use_keys
+
+
+def test_mps_request_tail_and_large_release_empty_cache_safely(monkeypatch):
+    module = torch.nn.Linear(2, 2)
+    use = ComponentUse("decode", "vae", memory_intensive=True)
+    pipeline = SimpleNamespace(
+        modules={"vae": module},
+        _stage_name_mapping={},
+        component_residency_strategies={},
+    )
+    manager = ComponentResidencyManager(pipeline, _server_args())
+
+    empty_calls = []
+    monkeypatch.setattr(current_platform, "is_mps", lambda: True)
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: False)
+    monkeypatch.setattr(current_platform, "is_rocm", lambda: False)
+    monkeypatch.setattr(current_platform, "is_npu", lambda: False)
+    monkeypatch.setattr(current_platform, "is_xpu", lambda: False)
+    monkeypatch.setattr(current_platform, "device_shares_host_memory", lambda: True)
+    monkeypatch.setattr(
+        current_platform, "empty_cache", lambda: empty_calls.append("mps")
+    )
+    monkeypatch.setattr(torch, "get_device_module", lambda: torch.cpu)
+
+    manager.finish_request()
+    assert empty_calls == ["mps"]
+
+    monkeypatch.setattr(
+        current_platform, "is_device_type", lambda device_type: device_type == "cpu"
+    )
+    assert manager._module_on_supported_device(module)
+    monkeypatch.setattr(
+        current_platform, "is_device_type", lambda device_type: device_type == "mps"
+    )
+    manager._empty_cache_after_large_release(use, ResidentStrategy(), module, True)
+    assert empty_calls == ["mps", "mps"]

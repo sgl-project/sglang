@@ -302,6 +302,8 @@ class HostPinBudget:
     @classmethod
     def for_local_worker(cls, local_worker_count: int) -> "HostPinBudget":
         """Give one worker a non-overlapping share of the node allowance."""
+        if host_copies_are_redundant():
+            return cls(available_bytes=0, reserve_bytes=0)
         worker_count = max(1, local_worker_count)
         node_available = host_memory_available_bytes()
         node_spendable = max(0, node_available - host_pin_reserve_bytes(node_available))
