@@ -81,17 +81,26 @@ if _use_aiter_gfx95:
 logger = logging.getLogger(__name__)
 
 
-_mla_absorb_bf16_logged = False
+_mla_absorb_bf16_logged = set()
 
 
-def _log_mla_absorb_bf16_once() -> None:
-    global _mla_absorb_bf16_logged
-    if not _mla_absorb_bf16_logged:
-        _mla_absorb_bf16_logged = True
+def _log_mla_absorb_bf16_once(applied: bool, reason: str = "") -> None:
+    """Report once per outcome whether SGLANG_USE_MLA_ABSORB_BF16 took effect."""
+    if applied in _mla_absorb_bf16_logged:
+        return
+    _mla_absorb_bf16_logged.add(applied)
+    if applied:
         log_info_on_rank0(
             logger,
             "SGLANG_USE_MLA_ABSORB_BF16=1: keeping kv_b_proj MLA-absorb weights in "
             "BF16 (skipping quark mxfp4 re-quant)",
+        )
+    else:
+        logger.warning(
+            "SGLANG_USE_MLA_ABSORB_BF16=1 has no effect: it only applies to quark "
+            "DeepseekV3 checkpoints on gfx95 AITER whose kv_b_proj is stored in "
+            "BF16 (%s)",
+            reason,
         )
 
 
@@ -883,7 +892,7 @@ class DeepseekV2WeightLoaderMixin:
                 0, (-1, self_attn.qk_nope_head_dim + self_attn.v_head_dim)
             ).split([self_attn.qk_nope_head_dim, self_attn.v_head_dim], dim=1)
 
-            if (
+            requant_absorb_to_mxfp4 = (
                 _use_aiter_gfx95
                 and self.quant_config is not None
                 and self.quant_config.get_name() == "quark"
@@ -891,15 +900,23 @@ class DeepseekV2WeightLoaderMixin:
                 and self.config.architectures[0]
                 == "DeepseekV3ForCausalLM"  # Avoid processing other models like GlmMoeDsaForCausalLM
                 and w.dtype not in (torch.float8_e4m3fn, torch.float8_e4m3fnuz)
-            ):
-                if envs.SGLANG_USE_MLA_ABSORB_BF16.get():
-                    # Keep w_kc / w_vc in BF16 for the absorbed bmm instead of
-                    # re-quantizing them to mxfp4.
-                    _log_mla_absorb_bf16_once()
+            )
+            if envs.SGLANG_USE_MLA_ABSORB_BF16.get():
+                # Only a BF16 kv_b_proj can stay BF16: a packed mxfp4 one still
+                # needs quark_post_load_weights to unpack it.
+                if requant_absorb_to_mxfp4 and w.dtype == torch.bfloat16:
+                    requant_absorb_to_mxfp4 = False
+                    _log_mla_absorb_bf16_once(True)
+                elif requant_absorb_to_mxfp4:
+                    _log_mla_absorb_bf16_once(False, f"kv_b_proj is {w.dtype}")
                 else:
-                    w_kc, self_attn.w_scale_k, w_vc, self_attn.w_scale_v = (
-                        quark_post_load_weights(self_attn, w, "mxfp4")
+                    _log_mla_absorb_bf16_once(
+                        False, "the mxfp4 absorb re-quant does not run for this model"
                     )
+            if requant_absorb_to_mxfp4:
+                w_kc, self_attn.w_scale_k, w_vc, self_attn.w_scale_v = (
+                    quark_post_load_weights(self_attn, w, "mxfp4")
+                )
 
             if not use_deep_gemm_bmm:
                 self_attn.w_kc = bind_or_assign(

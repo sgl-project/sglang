@@ -1158,7 +1158,8 @@ class Envs:
     SGLANG_AITER_INTREE_MHC_TILE_M16 = EnvBool(True)
     # gfx95 quark DeepSeek-V3/R1: keep the kv_b_proj MLA-absorb weights (w_kc /
     # w_vc) in BF16 instead of re-quantizing them to mxfp4, for accuracy at
-    # tight gates (MLPerf DeepSeek-R1 99%).
+    # tight gates (MLPerf DeepSeek-R1 99%). Only applies when the checkpoint
+    # stores kv_b_proj in BF16; otherwise it warns and changes nothing.
     SGLANG_USE_MLA_ABSORB_BF16 = EnvBool(False)
     # Qwen4-Exp HC sites with <= 128 rows on gfx950: fold the per-branch norm and the
     # inject GEMV into a FlyDSL mix. Off by default: not bit-exact (~1 bf16 ulp).
