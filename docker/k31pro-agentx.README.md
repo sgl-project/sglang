@@ -5,11 +5,14 @@ Reproduces the measured run seq1319 (c16 1P3D with TP16 decode, P90 465.0 tok/s/
 | Component | Source |
 | --- | --- |
 | Base image | `lmsysorg/sglang:nightly-dev-20261122-e96e9675@sha256:2207e32ab09acb8ee120abd9a6ef0dba17c1570d19117f306b08b9e3faf42cc6` (arm64 manifest `sha256:e5f39e93375cda37592c093fff705dc689b55845578aab4a1664f02b79d97c97`) |
-| SGLang | `nvpohanh/sglang` branch `k31pro-agentx/seq1319-c16`, commit `af745578f1c6baa878ac5f7df0fd587c03d99c3b` |
-| sgl-nvidia-mega | `nvpohanh/sgl-nvidia-mega` branch `k31pro-agentx/seq1319-c16`, commit `b2cec9b944cbdac49c1893818a56190da1a1fb9d` |
+| SGLang | `nvpohanh/sglang` branch `k31pro-agentx/seq1319-c16`, commit `182880683732eedff2b023ccf3f0a44bdcfa9e6f` |
+| sgl-nvidia-mega | `nvpohanh/sgl-nvidia-mega` branch `k31pro-agentx/seq1319-c16`, commit `f1680ac16cdde19948c6aba4d9ebac33d4f8279f` |
 | ai-dynamo | base image's ai-dynamo 1.8.0.dev20261121 + `docker/k31pro-agentx-dynamo-latebind.patch` (ai-dynamo/dynamo `da2eed82` on `17d644fe`: `DYN_SGLANG_LATE_BIND_DECODE`) |
 
-Code identity: sgl-nvidia-mega `b2cec9b944` is 7afadd9 plus the one edit the measured overlay `324abdc97d` made in place inside its vendored `kimi_k31/draft/domino.py` (the Domino draft chain skips widths below the tiled MLA query minimum); no mega commit held that edit before the run, so this commit was reconstructed from the overlay. Re-vendoring `b2cec9b944` into SGLang `af745578f1` with the campaign's vendor tool (`vendor_mk_v13mk.py --vendor-only`) rebuilds the overlay apart from 11 stamp lines (UPSTREAM_COMMIT, the domino.py UPSTREAM_SHA256 row, nine .cuh docstrings); with those reset the git tree is identical (`879e284d69bb674a1705cf658e03233dba44a6ab`). Outside `kimi_k31`, sgl-nvidia-mega differs from the measured image's installed 4a94929 only in tests, docs, NOTICE and one `plugin.py` SPECS row (`DFlash2DominoDraftModel`) that the overlay registered itself.
+Code identity: SGLang `1828806837` is the de-vendored commit `af745578f1` plus a comment/notice-only license-attribution commit, and sgl-nvidia-mega `f1680ac16c` is `b2cec9b944` plus a comment/NOTICE-only one (equal `ast.dump` of every changed `.py`, equal comment-stripped tokens of every changed `.cuh`). Sgl-nvidia-mega `b2cec9b944` is 7afadd9 plus the one edit the measured overlay `324abdc97d` made in place inside its vendored `kimi_k31/draft/domino.py` (the Domino draft chain skips widths below the tiled MLA query minimum); no mega commit held that edit before the run, so it was reconstructed from the overlay. Re-vendoring `b2cec9b944` into `af745578f1` with the campaign's vendor tool (`vendor_mk_v13mk.py --vendor-only`) rebuilds the overlay apart from 11 stamp lines (UPSTREAM_COMMIT, the domino.py UPSTREAM_SHA256 row, nine .cuh docstrings); with those reset the git tree is identical (`879e284d69bb674a1705cf658e03233dba44a6ab`). Outside `kimi_k31`, sgl-nvidia-mega differs from the measured image's installed 4a94929 only in tests, docs, NOTICE and one `plugin.py` SPECS row (`DFlash2DominoDraftModel`) that the overlay registered itself.
+
+Third-party notices: `docker/THIRD_PARTY_NOTICES.md` in this branch and `NOTICE` in sgl-nvidia-mega;
+each adapted file names its origin (vLLM, DeepGEMM, FlashInfer, ai-dynamo) in its header.
 
 ## Build
 
