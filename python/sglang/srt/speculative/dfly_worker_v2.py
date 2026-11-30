@@ -562,6 +562,7 @@ class DFlyWorkerV2(BaseSpecWorker):
         memory_pool_config=None,
         req_to_token_pool=None,
         token_to_kv_pool_allocator=None,
+        sampling_params_pool=None,
     ):
         # The draft keeps its KV in target layers; its own pool is a placeholder.
         self._draft_worker.alloc_memory_pool(
@@ -571,6 +572,7 @@ class DFlyWorkerV2(BaseSpecWorker):
             ),
             req_to_token_pool=req_to_token_pool,
             token_to_kv_pool_allocator=token_to_kv_pool_allocator,
+            sampling_params_pool=sampling_params_pool,
         )
         self.req_to_token_pool = req_to_token_pool
         self.token_to_kv_pool_allocator = token_to_kv_pool_allocator
