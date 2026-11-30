@@ -3712,14 +3712,15 @@ def test_swa_host_only_prefix_matches_with_a_request_window(backend, request_win
 
 
 @pytest.mark.parametrize("backend", ["python", "rust"])
-def test_new_nodes_keep_the_inserting_caller_metadata(backend, monkeypatch):
+@pytest.mark.parametrize("event_mode", ["disabled", "default", "dynamo"])
+def test_new_nodes_keep_the_inserting_caller_metadata(backend, event_mode, monkeypatch):
     """Extending a cached path must not inherit its older caller metadata."""
     monkeypatch.setattr(events, "MM_ROUTING_LABELS", events.MmRoutingLabels())
     core = _tree_core(
         backend,
         page_size=2,
-        enable_kv_cache_events=True,
-        dynamo_kv_event_format=True,
+        enable_kv_cache_events=event_mode != "disabled",
+        dynamo_kv_event_format=event_mode == "dynamo",
     )
     core.take_events()
     for tokens, salt in (
@@ -3734,21 +3735,36 @@ def test_new_nodes_keep_the_inserting_caller_metadata(backend, monkeypatch):
         )
         _pump_insert(core, InsertParams(key=key, value=torch.arange(len(tokens))))
         stored = [e for e in core.take_events() if isinstance(e, BlockStored)]
+        matched = core.match_prefix(MatchPrefixParams(key=key))
+        assert matched.device_prefix_len == len(tokens)
+        other_namespace = RadixKey(array("q", tokens), cache_salt="other-engine")
+        assert (
+            core.match_prefix(MatchPrefixParams(key=other_namespace)).device_prefix_len
+            == 0
+        )
+        if event_mode == "disabled":
+            assert not stored
+            continue
         assert len(stored) == 1
         assert stored[0].token_ids == tokens[-2:]
-        assert stored[0].request_cache_salt == salt
+        assert stored[0].request_cache_salt == (
+            salt if event_mode == "dynamo" else msgspec.UNSET
+        )
 
 
 @pytest.mark.parametrize("backend", ["python", "rust"])
 @pytest.mark.parametrize("user_salt", [msgspec.UNSET, None, "caller-a"])
-def test_host_insert_publishes_the_caller_namespace(backend, user_salt, monkeypatch):
+@pytest.mark.parametrize("event_mode", ["disabled", "default", "dynamo"])
+def test_host_insert_publishes_the_caller_namespace(
+    backend, user_salt, event_mode, monkeypatch
+):
     """Host-only insertion must retain explicit unsalted and tenant metadata."""
     monkeypatch.setattr(events, "MM_ROUTING_LABELS", events.MmRoutingLabels())
     core = _tree_core(
         backend,
         page_size=2,
-        enable_kv_cache_events=True,
-        dynamo_kv_event_format=True,
+        enable_kv_cache_events=event_mode != "disabled",
+        dynamo_kv_event_format=event_mode == "dynamo",
     )
     core.set_hicache_enabled()
     core.take_events()
@@ -3776,9 +3792,18 @@ def test_host_insert_publishes_the_caller_namespace(backend, user_salt, monkeypa
         core.root_node_handle(), key, torch.arange(4), ["a" * 64, "b" * 64]
     )
     stored = [e for e in core.take_events() if isinstance(e, BlockStored)]
+    assert core.match_prefix(MatchPrefixParams(key=key)).host_hit_length == 4
+    other_namespace = RadixKey(key.token_ids, cache_salt="other-engine")
+    assert (
+        core.match_prefix(MatchPrefixParams(key=other_namespace)).host_hit_length == 0
+    )
+    if event_mode == "disabled":
+        assert not stored
+        return
     assert stored
     assert [t for event in stored for t in event.token_ids] == [1, 2, 3, 4]
-    assert all(event.request_cache_salt == user_salt for event in stored)
+    expected_salt = user_salt if event_mode == "dynamo" else msgspec.UNSET
+    assert all(event.request_cache_salt == expected_salt for event in stored)
 
 
 def test_buffer_backup_snapshot_round_trips_and_detects_a_split():

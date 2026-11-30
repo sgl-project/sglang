@@ -3442,7 +3442,7 @@ fn events_core(page_size: usize) -> UnifiedTreeCore<Vec<i64>> {
 
 #[test]
 fn store_events_only_carry_request_namespace_overrides_in_dynamo_format() {
-    assert!(std::mem::size_of::<KvCacheEvent<i64>>() <= 128);
+    assert!(std::mem::size_of::<KvCacheEvent<i64>>() <= 104);
     for dynamo_format in [false, true] {
         for (cache_salt, request_salt) in [
             (None, None),
@@ -3461,7 +3461,6 @@ fn store_events_only_carry_request_namespace_overrides_in_dynamo_format() {
             for event in events {
                 let KvCacheEvent::BlockStored {
                     namespace,
-                    request_cache_salt,
                     has_request_cache_salt,
                     ..
                 } = event
@@ -3471,14 +3470,7 @@ fn store_events_only_carry_request_namespace_overrides_in_dynamo_format() {
                 let expected_override = dynamo_format && cache_salt != request_salt;
                 assert_eq!(namespace.cache_salt(), cache_salt);
                 assert_eq!(has_request_cache_salt, expected_override);
-                assert_eq!(
-                    request_cache_salt.as_deref(),
-                    if expected_override {
-                        request_salt
-                    } else {
-                        None
-                    }
-                );
+                assert_eq!(namespace.as_ref().request_cache_salt(), request_salt);
             }
         }
     }
@@ -3518,12 +3510,11 @@ fn request_cache_salt_survives_splits_and_late_host_stores() {
             match event {
                 KvCacheEvent::BlockStored {
                     namespace,
-                    request_cache_salt,
                     has_request_cache_salt,
                     ..
                 } => {
                     assert_eq!(namespace.cache_salt(), Some("sglang-mm-v1:internal"));
-                    assert_eq!(request_cache_salt, user_salt.map(Arc::from));
+                    assert_eq!(namespace.as_ref().request_cache_salt(), user_salt);
                     assert!(has_request_cache_salt);
                 }
                 _ => panic!("expected store event"),
@@ -3556,7 +3547,6 @@ fn insert_coalesces_parent_linked_block_stores() {
             block_size: 2,
             medium: StorageMedium::Gpu,
             namespace: KeyNamespace::new(None, None),
-            request_cache_salt: None,
             has_request_cache_salt: false,
             session_id: None,
         }]
@@ -3595,7 +3585,6 @@ fn insert_attributes_stored_blocks_to_session_without_changing_hashes() {
             block_size: 2,
             medium: StorageMedium::Gpu,
             namespace: KeyNamespace::new(None, None),
-            request_cache_salt: None,
             has_request_cache_salt: false,
             session_id: Some(Arc::from("session-a")),
         }]
@@ -3673,7 +3662,6 @@ fn extra_key_nodes_publish_token_only_event_hashes() {
             block_size: 2,
             medium: StorageMedium::Gpu,
             namespace: KeyNamespace::new(Some("lora-a"), None),
-            request_cache_salt: None,
             has_request_cache_salt: false,
             session_id: None,
         }]
@@ -3761,28 +3749,32 @@ fn salted_event_hash_walk_is_iterative_and_on_demand() {
 #[test]
 fn event_coalescing_respects_request_cache_salt() {
     for (first, second) in [
+        ((false, Some("tenant-a")), (false, Some("tenant-b"))),
         ((false, None), (true, None)),
         ((true, None), (true, Some("tenant-a"))),
         ((true, Some("tenant-a")), (true, Some("tenant-b"))),
         ((true, Some("tenant-a")), (true, Some("tenant-a"))),
     ] {
         let mut tc = events_core(2);
-        for (index, (has_salt, salt)) in [first, second].into_iter().enumerate() {
-            tc.enqueue_kv_event_(KvCacheEvent::BlockStored {
-                block_hashes: vec![index as i64 + 1],
-                parent_block_hash: (index == 1).then_some(1),
-                token_ids: vec![index as i64 * 2, index as i64 * 2 + 1],
-                block_size: 2,
-                medium: StorageMedium::Gpu,
-                namespace: KeyNamespace::new(None, Some("sglang-mm-v1:internal")),
-                request_cache_salt: salt.map(Arc::from),
-                has_request_cache_salt: has_salt,
-                session_id: None,
-            });
+        let store = |index, (has_salt, salt)| KvCacheEvent::BlockStored {
+            block_hashes: vec![index as i64 + 1],
+            parent_block_hash: (index == 1).then_some(1),
+            token_ids: vec![index as i64 * 2, index as i64 * 2 + 1],
+            block_size: 2,
+            medium: StorageMedium::Gpu,
+            namespace: KeyNamespace::new(None, Some("sglang-mm-v1:internal"))
+                .with_request_cache_salt(salt),
+            has_request_cache_salt: has_salt,
+            session_id: None,
+        };
+        let same_metadata = first.0 == second.0 && (!first.0 || first.1 == second.1);
+        assert_eq!(store(0, first) == store(0, second), same_metadata);
+        for (index, metadata) in [first, second].into_iter().enumerate() {
+            tc.enqueue_kv_event_(store(index, metadata));
         }
         assert_eq!(
             tc.take_events().len(),
-            if first == second { 1 } else { 2 },
+            if same_metadata { 1 } else { 2 },
             "caller salts {first:?} and {second:?}"
         );
     }
@@ -3798,7 +3790,6 @@ fn event_coalescing_respects_store_remove_and_clear_boundaries() {
         block_size: 2,
         medium: StorageMedium::Gpu,
         namespace: KeyNamespace::new(None, None),
-        request_cache_salt: None,
         has_request_cache_salt: false,
         session_id: None,
     });
@@ -3811,7 +3802,6 @@ fn event_coalescing_respects_store_remove_and_clear_boundaries() {
         block_size: 1,
         medium: StorageMedium::Gpu,
         namespace: KeyNamespace::new(None, None),
-        request_cache_salt: None,
         has_request_cache_salt: false,
         session_id: None,
     });
@@ -3824,7 +3814,6 @@ fn event_coalescing_respects_store_remove_and_clear_boundaries() {
         block_size: 1,
         medium: StorageMedium::Cpu,
         namespace: KeyNamespace::new(None, None),
-        request_cache_salt: None,
         has_request_cache_salt: false,
         session_id: None,
     });
@@ -3837,7 +3826,6 @@ fn event_coalescing_respects_store_remove_and_clear_boundaries() {
         block_size: 1,
         medium: StorageMedium::Cpu,
         namespace: KeyNamespace::new(None, None),
-        request_cache_salt: None,
         has_request_cache_salt: false,
         session_id: None,
     });
@@ -3886,7 +3874,6 @@ fn event_coalescing_respects_store_remove_and_clear_boundaries() {
         block_size: 2,
         medium: StorageMedium::Gpu,
         namespace: KeyNamespace::new(None, Some("tenant-a")),
-        request_cache_salt: None,
         has_request_cache_salt: false,
         session_id: None,
     });
@@ -3897,7 +3884,6 @@ fn event_coalescing_respects_store_remove_and_clear_boundaries() {
         block_size: 2,
         medium: StorageMedium::Gpu,
         namespace: KeyNamespace::new(None, Some("tenant-b")),
-        request_cache_salt: None,
         has_request_cache_salt: false,
         session_id: None,
     });
@@ -3912,7 +3898,6 @@ fn event_coalescing_respects_store_remove_and_clear_boundaries() {
         block_size: 2,
         medium: StorageMedium::Gpu,
         namespace: KeyNamespace::new(None, None),
-        request_cache_salt: None,
         has_request_cache_salt: false,
         session_id: None,
     });
@@ -3923,7 +3908,6 @@ fn event_coalescing_respects_store_remove_and_clear_boundaries() {
         block_size: 2,
         medium: StorageMedium::Gpu,
         namespace: KeyNamespace::new(Some("lora-a"), None),
-        request_cache_salt: None,
         has_request_cache_salt: false,
         session_id: None,
     });
@@ -4127,7 +4111,6 @@ fn bigram_insert_events_carry_pair_token_payloads() {
             block_size: 1,
             medium: StorageMedium::Gpu,
             namespace: KeyNamespace::new(None, None),
-            request_cache_salt: None,
             has_request_cache_salt: false,
             session_id: None,
         }]
@@ -4157,7 +4140,6 @@ fn finish_write_through_emits_cpu_stored_events() {
             block_size: 1,
             medium: StorageMedium::Cpu,
             namespace: KeyNamespace::new(None, None),
-            request_cache_salt: None,
             has_request_cache_salt: false,
             session_id: None,
         }]
@@ -4216,7 +4198,6 @@ fn load_back_commit_emits_gpu_stored_events() {
             block_size: 1,
             medium: StorageMedium::Gpu,
             namespace: KeyNamespace::new(None, None),
-            request_cache_salt: None,
             has_request_cache_salt: false,
             session_id: None,
         }]
@@ -4238,7 +4219,6 @@ fn unevict_on_insert_emits_a_gpu_stored_event() {
             block_size: 1,
             medium: StorageMedium::Gpu,
             namespace: KeyNamespace::new(None, None),
-            request_cache_salt: None,
             has_request_cache_salt: false,
             session_id: None,
         }]
@@ -4331,7 +4311,6 @@ fn split_insert_stores_only_the_new_block_chained_to_the_split_parent() {
             block_size: 2,
             medium: StorageMedium::Gpu,
             namespace: KeyNamespace::new(None, None),
-            request_cache_salt: None,
             has_request_cache_salt: false,
             session_id: None,
         }]
@@ -4420,7 +4399,6 @@ fn finish_write_through_after_a_split_publishes_both_fragments() {
             block_size: 2,
             medium: StorageMedium::Cpu,
             namespace: KeyNamespace::new(None, None),
-            request_cache_salt: None,
             has_request_cache_salt: false,
             session_id: None,
         }]
@@ -4753,7 +4731,6 @@ fn insert_host_publishes_a_host_store_event() {
             block_size: 2,
             medium: StorageMedium::Cpu,
             namespace: KeyNamespace::new(None, None),
-            request_cache_salt: None,
             has_request_cache_salt: false,
             session_id: None,
         }]

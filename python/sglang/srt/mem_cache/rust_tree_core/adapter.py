@@ -588,6 +588,9 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
             self.device = torch.device("cpu")
 
         self.enable_kv_cache_events = params.enable_kv_cache_events
+        self._emit_request_cache_salt = (
+            params.enable_kv_cache_events and params.dynamo_kv_event_format
+        )
         has_mamba = TREE_STATE in families
         from sglang.srt.mem_cache.kv_cache_configurator import (
             host_only_mamba_checkpoint,
@@ -975,8 +978,12 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
             # The binding always receives a value tensor; fall back to the
             # token ids materialized on the core's device.
             value = torch.tensor(key_buffer, dtype=torch.int64, device=self.device)
-        # Shared identity marks inheritance; equal-but-distinct salts use the explicit path.
-        has_request_cache_salt = key.request_cache_salt is not key.cache_salt
+        # Shared identity marks inheritance;
+        # equal-but-distinct salts use the explicit path.
+        has_request_cache_salt = (
+            self._emit_request_cache_salt
+            and key.request_cache_salt is not key.cache_salt
+        )
         step = self._binding.begin_insert(
             self._bindings.InsertParamsBinding(
                 key=key_buffer,
@@ -1114,8 +1121,12 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
         host_value: torch.Tensor,
         hash_value: list[str],
     ) -> InsertResult:
-        # Shared identity marks inheritance; equal-but-distinct salts use the explicit path.
-        has_request_cache_salt = key.request_cache_salt is not key.cache_salt
+        # Shared identity marks inheritance;
+        # equal-but-distinct salts use the explicit path.
+        has_request_cache_salt = (
+            self._emit_request_cache_salt
+            and key.request_cache_salt is not key.cache_salt
+        )
         result = self._binding.insert_host(
             node_id,
             key.extra_key,

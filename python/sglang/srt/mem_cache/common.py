@@ -147,7 +147,7 @@ def _req_radix_key(
     return RadixKey(
         token_ids,
         req.extra_key,
-        False,
+        False,  # is_bigram
         key_limit,
         req.cache_salt,
         req._user_cache_salt,

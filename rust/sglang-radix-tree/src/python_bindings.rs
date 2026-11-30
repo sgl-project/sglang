@@ -2187,7 +2187,6 @@ macro_rules! tree_core_methods {
                             block_size,
                             medium,
                             namespace,
-                            request_cache_salt,
                             has_request_cache_salt,
                             session_id,
                         } => {
@@ -2201,7 +2200,11 @@ macro_rules! tree_core_methods {
                                 namespace.cache_salt().map(str::to_string),
                                 session_id.map(|session_id| session_id.to_string()),
                                 namespace.extra_key().map(str::to_string),
-                                request_cache_salt.map(|salt| salt.to_string()),
+                                if has_request_cache_salt {
+                                    namespace.as_ref().request_cache_salt().map(str::to_string)
+                                } else {
+                                    None
+                                },
                                 has_request_cache_salt,
                             )
                                 .into_py_any(py)?;

@@ -1127,6 +1127,7 @@ fn request_cache_salt_is_metadata_not_cache_identity() {
         let labeled = internal.with_request_cache_salt(user_salt);
         assert_eq!(labeled, internal);
         let owned = labeled.to_owned();
+        assert_eq!(owned, owned.clone());
         assert_eq!(owned, internal.to_owned());
         assert_eq!(owned.request_cache_salt(), user_salt.map(Arc::from));
         let mut plain_hash = DefaultHasher::new();
@@ -1140,6 +1141,8 @@ fn request_cache_salt_is_metadata_not_cache_identity() {
         );
     }
     assert_eq!(KeyNamespace::default().request_cache_salt(), None);
+    let metadata_only = KeyNamespace::default().with_request_cache_salt(Some("tenant-a"));
+    assert_eq!(metadata_only, KeyNamespace::default());
     assert_eq!(KeyNamespaceRef::default().request_cache_salt(), None);
     assert_eq!(KeyNamespaceRef::new(None, None).request_cache_salt(), None);
 }

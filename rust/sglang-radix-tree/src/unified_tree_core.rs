@@ -4002,7 +4002,6 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
                     block_size: tail_block_size,
                     medium: tail_medium,
                     namespace: tail_namespace,
-                    request_cache_salt: tail_request_cache_salt,
                     has_request_cache_salt: tail_has_request_cache_salt,
                     session_id: tail_session_id,
                     ..
@@ -4014,7 +4013,6 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
                     block_size,
                     medium,
                     namespace,
-                    request_cache_salt,
                     has_request_cache_salt,
                     session_id,
                 },
@@ -4022,7 +4020,9 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
                 && *tail_block_size == block_size
                 && *tail_namespace == namespace
                 && *tail_has_request_cache_salt == has_request_cache_salt
-                && *tail_request_cache_salt == request_cache_salt
+                && (!has_request_cache_salt
+                    || tail_namespace.as_ref().request_cache_salt()
+                        == namespace.as_ref().request_cache_salt())
                 && *tail_session_id == session_id
                 && !tail_hashes.is_empty()
                 && parent_block_hash == tail_hashes.last().copied() =>
@@ -4106,11 +4106,6 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         let namespace = self.arena.node(node_id).namespace.clone();
         let has_request_cache_salt = self.dynamo_kv_event_format
             && namespace.as_ref().request_cache_salt() != namespace.cache_salt();
-        let request_cache_salt = if has_request_cache_salt {
-            namespace.request_cache_salt()
-        } else {
-            None
-        };
         let session_id: Option<Arc<str>> = session_id.map(Arc::from);
         let namespaced = self.arena.node(node_id).namespace != KeyNamespace::default();
         if namespaced {
@@ -4146,7 +4141,6 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
                     block_size: page.len(),
                     medium,
                     namespace: namespace.clone(),
-                    request_cache_salt: request_cache_salt.clone(),
                     has_request_cache_salt,
                     session_id: session_id.clone(),
                 });
@@ -6739,7 +6733,7 @@ pub(crate) fn namespaced_block_hash(seed: Option<&HashDigest>, block_hash: i64) 
 }
 
 /// A KV placement event; one stored event may carry multiple same-sized pages.
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, Debug)]
 pub enum KvCacheEvent<A> {
     BlockStored {
         block_hashes: Vec<i64>,
@@ -6748,8 +6742,7 @@ pub enum KvCacheEvent<A> {
         block_size: usize,
         medium: StorageMedium,
         namespace: KeyNamespace,
-        /// Present-null means unsalted; absent metadata inherits cache_salt.
-        request_cache_salt: Option<Arc<str>>,
+        /// Emit the namespace's request salt, including explicit null.
         has_request_cache_salt: bool,
         session_id: Option<Arc<str>>,
     },
@@ -6760,6 +6753,65 @@ pub enum KvCacheEvent<A> {
     },
     AllBlocksCleared,
 }
+
+impl<A: PartialEq> PartialEq for KvCacheEvent<A> {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                Self::BlockStored {
+                    block_hashes: left_hashes,
+                    parent_block_hash: left_parent,
+                    token_ids: left_tokens,
+                    block_size: left_size,
+                    medium: left_medium,
+                    namespace: left_namespace,
+                    has_request_cache_salt: left_has_salt,
+                    session_id: left_session,
+                },
+                Self::BlockStored {
+                    block_hashes: right_hashes,
+                    parent_block_hash: right_parent,
+                    token_ids: right_tokens,
+                    block_size: right_size,
+                    medium: right_medium,
+                    namespace: right_namespace,
+                    has_request_cache_salt: right_has_salt,
+                    session_id: right_session,
+                },
+            ) => {
+                left_hashes == right_hashes
+                    && left_parent == right_parent
+                    && left_tokens == right_tokens
+                    && left_size == right_size
+                    && left_medium == right_medium
+                    && left_namespace == right_namespace
+                    && left_has_salt == right_has_salt
+                    && (!left_has_salt
+                        || left_namespace.as_ref().request_cache_salt()
+                            == right_namespace.as_ref().request_cache_salt())
+                    && left_session == right_session
+            }
+            (
+                Self::BlockRemoved {
+                    block_hashes: left_hashes,
+                    medium: left_medium,
+                    extra_key: left_key,
+                },
+                Self::BlockRemoved {
+                    block_hashes: right_hashes,
+                    medium: right_medium,
+                    extra_key: right_key,
+                },
+            ) => {
+                left_hashes == right_hashes && left_medium == right_medium && left_key == right_key
+            }
+            (Self::AllBlocksCleared, Self::AllBlocksCleared) => true,
+            _ => false,
+        }
+    }
+}
+
+impl<A: Eq> Eq for KvCacheEvent<A> {}
 #[cfg(test)]
 #[path = "tests/unified_tree_core.rs"]
 mod tests;
