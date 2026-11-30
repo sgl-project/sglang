@@ -1409,6 +1409,9 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
         )
 
         if _is_npu:
+            # Derive SWA, compressed KV, and C4 indexer row widths from the
+            # Ascend allocation layouts. Apply them after resolving the stage's
+            # compressed KV owners and generic estimates, before sizing pools.
             self._init_npu_row_bytes(cfg.compress_ratios)
 
         # kvc.sliding_window_size is None on a runner without SWA layers.
