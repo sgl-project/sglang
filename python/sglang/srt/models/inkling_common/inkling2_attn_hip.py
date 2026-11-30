@@ -25,8 +25,7 @@ def forward(
     tokens = q.shape[0]
     mode = forward_batch.forward_mode
     verify = mode.is_target_verify()
-    # Deterministic inference takes the extend route for every mode, so a decoded
-    # token's logprob matches the one a prefill over the same tokens computes.
+    # deterministic inference: decode takes the extend route, as prefill does
     if (
         attention.fused_decode_prologue
         and (mode.is_decode() or verify)

@@ -553,9 +553,8 @@ def forward_draft_block(backend, q, k, v, o, lse, layer, kv_indptr, kv_indices, 
 
 
 def unified_window_aux(aux_tensors, sliding_window_size):
-    """The unified kernel faults reading a half-precision score_mod aux tensor on a
-    sliding-window layer (gfx950), so window layers pass it in fp32; the kernel
-    adds it to fp32 logits either way."""
+    """The unified kernel faults reading a half-precision score_mod aux on a window
+    layer (gfx950); it adds the aux to fp32 logits either way, so pass fp32."""
     if (
         sliding_window_size > 0
         and aux_tensors
@@ -579,9 +578,9 @@ def forward_decode_unified(
     aux_tensors,
     return_lse,
 ):
-    """Deterministic decode as a one-token extend on the unified kernel: a window
-    rail is padded to absolute tiles, so the decoded token sums its keys in the
-    same tiles and order as a prefill over the same tokens, bit for bit."""
+    """Deterministic decode as a one-token extend on the unified kernel, its window
+    rail padded to absolute tiles: the token sums its keys in prefill's tiles and
+    order."""
     bs = forward_batch.batch_size
     seq_lens = forward_batch.seq_lens[:bs].to(torch.int32)
     sliding_window_size, window_start_pos = -1, None

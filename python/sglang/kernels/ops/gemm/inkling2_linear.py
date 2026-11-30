@@ -236,7 +236,7 @@ def uses_k_groups(
 ) -> bool:
     # gfx950's 160 KB LDS fits the split-K partials path only up to 128 rows; with
     # partials (the caller sums them) ROCm also takes the 1-, 2- and 4-output weights.
-    # A row limit ties a row's sum to its batch, so deterministic inference skips it.
+    # The row limit ties a row's sum to its batch: off under deterministic inference.
     return (
         x.is_cuda
         and torch.cuda.get_device_capability(x.device)[0] in (9, 10)
