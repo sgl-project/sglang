@@ -295,6 +295,11 @@ class FlashAttentionBackend(AttentionBackend):
             self._swa_kv_pool = resolve_window_kv_pool(model_runner)
             self._swa_space = resolve_window_id_space(model_runner, self._swa_kv_pool)
         self.use_sliding_window_kv_pool = own_window or self._swa_kv_pool is not None
+        # Where full_to_swa_index_mapping lives, bound once: the resolved target
+        # pool for a frozen-KV MTP draft, else the runner's own pool.
+        self._swa_mapping_pool = (
+            self._swa_kv_pool if self._swa_kv_pool is not None else self.token_to_kv_pool
+        )
         if (
             model_runner.is_draft_worker
             and model_runner.spec_algorithm.is_frozen_kv_mtp()
@@ -765,10 +770,7 @@ class FlashAttentionBackend(AttentionBackend):
         return self.runner_ids.ids_in(IdSpaceKind.SLIDING_WINDOW, ids)
 
     def _swa_full_to_swa_index_mapping(self) -> Optional[torch.Tensor]:
-        pool = self._swa_kv_pool
-        if pool is None:
-            pool = self.token_to_kv_pool
-        return getattr(pool, "full_to_swa_index_mapping", None)
+        return getattr(self._swa_mapping_pool, "full_to_swa_index_mapping", None)
 
     def draft_extend_metadata_captured_in_graph(self) -> bool:
         # A translating backend rebuilds out of graph: the captured gather

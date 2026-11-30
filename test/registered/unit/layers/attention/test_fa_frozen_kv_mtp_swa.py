@@ -30,6 +30,7 @@ def _backend(*, runner_space, swa_pool, swa_space, own_pool):
     b._swa_kv_pool = swa_pool
     b._swa_space = swa_space
     b.token_to_kv_pool = own_pool
+    b._swa_mapping_pool = swa_pool if swa_pool is not None else own_pool
     return b
 
 
@@ -84,6 +85,26 @@ class TestFrozenDraftSwaHelpers(CustomTestCase):
             own_pool=SimpleNamespace(),
         )
         self.assertIsNone(b._get_swa_write_locations(SimpleNamespace()))
+
+
+class TestHybridBackendPoolSwap(CustomTestCase):
+    def test_pool_swap_reaches_both_children_and_restores(self):
+        from sglang.srt.layers.attention.hybrid_attn_backend import HybridAttnBackend
+
+        draft_pool, target_pool = object(), object()
+        prefill = SimpleNamespace(token_to_kv_pool=draft_pool)
+        decode = SimpleNamespace(token_to_kv_pool=draft_pool)
+        h = object.__new__(HybridAttnBackend)
+        h.prefill_backend, h.decode_backend = prefill, decode
+        h.token_to_kv_pool = draft_pool
+
+        h.token_to_kv_pool = target_pool
+        self.assertIs(prefill.token_to_kv_pool, target_pool)
+        self.assertIs(decode.token_to_kv_pool, target_pool)
+
+        h.token_to_kv_pool = draft_pool
+        self.assertIs(h.token_to_kv_pool, draft_pool)
+        self.assertIs(decode.token_to_kv_pool, draft_pool)
 
 
 if __name__ == "__main__":
