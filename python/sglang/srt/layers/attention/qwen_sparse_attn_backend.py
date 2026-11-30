@@ -26,10 +26,7 @@ from sglang.srt.layers.attention.qsa.cache_sharding import (
     assert_qsa_cache_sharding_runtime_match,
     get_qsa_cache_sharding_runtime,
 )
-from sglang.srt.layers.attention.qsa.config import (
-    is_qwen_qsa,
-    parse_qsa_profile,
-)
+from sglang.srt.layers.attention.qsa.config import is_qwen_qsa, parse_qsa_profile
 from sglang.srt.layers.attention.qsa.fused_kv import fused_kv_prepare
 from sglang.srt.layers.attention.qsa.kernel import (
     expand_qsa_block_indices,
@@ -70,12 +67,7 @@ from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool, MHATokenToKVPoo
 from sglang.srt.mem_cache.page_interleave_pool import PageInterleaveKVPoolMixin
 from sglang.srt.mem_cache.qsa_kv_pool import QSATokenToKVPool
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.srt.runtime_context import (
-    get_flags,
-    get_parallel,
-    get_spec,
-    get_stream,
-)
+from sglang.srt.runtime_context import get_flags, get_parallel, get_spec, get_stream
 from sglang.srt.utils import (
     is_gfx95_supported,
     is_hip,
@@ -259,14 +251,14 @@ class QwenSparseAttnMetadata(msgspec.Struct, frozen=True):
     # but only a placeholder in graph mode.
     token_slot_table: torch.Tensor
     indexer_metadata: QSAIndexerMetadata
-    row_req_pool_indices: torch.Tensor | None = None
+    row_req_pool_indices: Optional[torch.Tensor] = None
     is_cuda_graph: bool = False
-    fa2_valid_counts: torch.Tensor | None = None
-    fa2_cu_seqlens_k: torch.Tensor | None = None
-    fa2_cu_seqlens_q: torch.Tensor | None = None
+    fa2_valid_counts: Optional[torch.Tensor] = None
+    fa2_cu_seqlens_k: Optional[torch.Tensor] = None
+    fa2_cu_seqlens_q: Optional[torch.Tensor] = None
     # This field references the live request-pool table used by graph fallback
     # instead of the placeholder. Updates must preserve its storage for replay.
-    req_to_token: torch.Tensor | None = None
+    req_to_token: Optional[torch.Tensor] = None
     # token_slot_table translated to rows of the KV-shard scratch, during a
     # KV-sharded extend.
     kv_shard_slot_table: Optional[torch.Tensor] = None
@@ -405,14 +397,14 @@ class QwenSparseAttnBackend(AttentionBackend):
         )
         self.req_to_token = getattr(req_pool, "req_to_token", None)
         self.req_to_token_pool = req_pool
-        self.forward_metadata: QwenSparseAttnMetadata | None = None
-        self._cuda_graph_metadata: dict[
-            tuple[ForwardMode, int], QwenSparseAttnMetadata
+        self.forward_metadata: Optional[QwenSparseAttnMetadata] = None
+        self._cuda_graph_metadata: Dict[
+            Tuple[ForwardMode, int], QwenSparseAttnMetadata
         ] = {}
         self._cuda_graph_max_tokens = 0
-        self._fa2_scratch: dict[
-            tuple[int, int, torch.dtype, torch.device],
-            tuple[torch.Tensor, torch.Tensor],
+        self._fa2_scratch: Dict[
+            Tuple[int, int, torch.dtype, torch.device],
+            Tuple[torch.Tensor, torch.Tensor],
         ] = {}
         # Scratch handed to CUDA graph capture, by address: the graphs keep raw
         # pointers to it after a larger eager batch replaces it in _fa2_scratch.
@@ -633,7 +625,7 @@ class QwenSparseAttnBackend(AttentionBackend):
         forward_mode,
         spec_info,
         num_padding: int = 0,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         base_lengths = cls._as_cpu_int_tensor(seq_lens_cpu, bs)
         if forward_mode.is_target_verify():
             extend_len = int(spec_info.draft_token_num)
@@ -1188,7 +1180,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             )
 
     @property
-    def verify_mask(self) -> VerifyMask | None:
+    def verify_mask(self) -> Optional[VerifyMask]:
         return self._verify_mask
 
     def init_cuda_graph_state(self, max_bs: int, max_num_tokens: int) -> None:
@@ -1567,6 +1559,8 @@ class QwenSparseAttnBackend(AttentionBackend):
         # Boundary rows write their group's slot (last raw slot // ratio);
         # every other row keeps the inert reserved slot 0.
         boundary = (lengths % ratio == 0) & (lengths > 0)
+        if metadata.write_owner_mask is not None:
+            metadata.write_owner_mask.copy_(boundary)
         last_locs = self.req_to_token[req_indices, current_positions].long()
         write_locs = torch.where(
             boundary,
@@ -1920,7 +1914,7 @@ class QwenSparseAttnBackend(AttentionBackend):
         layer,
         forward_batch,
         save_kv_cache: bool = True,
-        topk_indices: torch.Tensor | None = None,
+        topk_indices: Optional[torch.Tensor] = None,
         **kwargs,
     ) -> torch.Tensor:
         if topk_indices is None:
@@ -2480,7 +2474,7 @@ class QwenSparseAttnBackend(AttentionBackend):
         layer,
         forward_batch,
         save_kv_cache: bool = True,
-        topk_indices: torch.Tensor | None = None,
+        topk_indices: Optional[torch.Tensor] = None,
         **kwargs,
     ) -> torch.Tensor:
         if topk_indices is None:

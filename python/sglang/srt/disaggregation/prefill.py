@@ -312,10 +312,8 @@ class PrefillBootstrapQueue:
         self.queue = IndexedReqList(ListKind.PD_BOOTSTRAP, abort=self._abort)
         self.scheduler = scheduler
         self.scheduler_stage_metrics = scheduler_stage_metrics
-        # Each rank owns a subset of logical KV pages, so capacity widens by N.
         self.max_total_num_tokens = (
             self.scheduler.tp_worker.model_runner.effective_logical_max_total_num_tokens
-            * self.scheduler.kv_shard_widening
         )
         self.max_input_len = max_bootstrap_input_len(
             capacity=self.max_total_num_tokens,

@@ -342,8 +342,10 @@ def handle_decode_context_parallelism(server_args: Any):
 
     if cfg.qsa_cache_sharding_size == 1:
         return
-    if (cfg.speculative_algorithm or "").upper() in ("EAGLE", "NEXTN"):
-        raise ValueError("QSA cache sharding does not support EAGLE or NEXTN")
+    if (cfg.speculative_algorithm or "").upper() in ("EAGLE", "NEXTN", "STANDALONE"):
+        raise ValueError(
+            "QSA cache sharding does not support EAGLE, NEXTN or STANDALONE"
+        )
     if cfg.enable_hierarchical_cache:
         raise ValueError("QSA cache sharding does not support hierarchical cache")
     if parse_connector_type(cfg.model_path) == ConnectorType.INSTANCE:
@@ -370,6 +372,7 @@ def handle_decode_context_parallelism(server_args: Any):
         moe_dp_size=cfg.moe_dp_size,
         disaggregation_mode=cfg.disaggregation_mode,
         dcp_size=cfg.dcp_size,
+        full_tp_size=cfg.tp_size,
     )
 
 

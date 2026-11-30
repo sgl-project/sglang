@@ -1,4 +1,5 @@
 import os
+import sys
 
 import pytest
 import torch
@@ -12,7 +13,7 @@ from sglang.srt.mem_cache.qsa_kv_pool import QSARawKVSharding
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import find_available_port
 
-register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
+register_cuda_ci(est_time=30, stage="extra-b-kernel-unit", runner_config="4-gpu-h100")
 
 
 class _Group:
@@ -148,3 +149,7 @@ def test_qsa_multimem_owner_pipeline_eager_and_cuda_graph():
     if torch.cuda.device_count() < 4 or torch.cuda.get_device_capability()[0] != 9:
         pytest.skip("four SM90 CUDA devices are required")
     mp.spawn(_worker, args=(4, find_available_port(29500)), nprocs=4, join=True)
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))

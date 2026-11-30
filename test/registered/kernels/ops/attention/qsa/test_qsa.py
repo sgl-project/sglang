@@ -1538,6 +1538,7 @@ def test_qsa_graph_metadata_kernels_match_legacy_host_path(max_pages):
         qsa_compressed_page_size = full_page // ratio
         qsa_compressed_sharding = None
         qsa_block_topk = 512
+        index_n_heads = 1
 
     def run_case(mode, bs, num_rows, seq_lens_list, extend_len, extend_lens=None):
         pool = _Pool()
@@ -1640,6 +1641,7 @@ def test_qsa_graph_metadata_kernels_match_legacy_host_path(max_pages):
         )
         for field in (
             "graph_write_locs",
+            "write_owner_mask",
             "graph_compressed_lengths",
             "decode_logical_positions",
             "pending_ring_slots",

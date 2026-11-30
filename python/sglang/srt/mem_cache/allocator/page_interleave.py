@@ -155,6 +155,31 @@ class PageInterleavePoolAllocator(PagedTokenToKVPoolAllocator):
         gate (see available_size)."""
         return self.page_size * sum(self.class_free_page_counts())
 
+    def check_decode_capacity(
+        self, *, num_tokens: int, tree_cache, requests=None, spec_algorithm=None
+    ) -> bool:
+        self.evict_to_free_tokens(tree_cache, num_tokens)
+        if self.available_size() < num_tokens:
+            return False
+        if requests is None:
+            return True
+        from sglang.srt.mem_cache.allocation_sizing import decode_alloc_targets
+
+        ps, n = self.page_size, self.shard_size
+        allocated, targets, _ = decode_alloc_targets(requests, page_size=ps)
+        needs = [0] * n
+        for req, start, end in zip(requests, allocated, targets):
+            first, stop = -(-start // ps), -(-end // ps)
+            owner = (req.kv_rotation_base + first) % n
+            for c, count in enumerate(self._class_counts(owner, stop - first, n)):
+                needs[c] += count
+        if any(need > free for need, free in zip(needs, self.class_free_page_counts())):
+            # Evict for the tight owner, then check only the owners needed.
+            self.evict_to_free_tokens(tree_cache, n * ps * max(needs))
+        return all(
+            need <= free for need, free in zip(needs, self.class_free_page_counts())
+        )
+
     def least_full_class(self) -> int:
         """Rotation base for a new chain: the class with the most free pages,
         ties broken by the lowest class id. A pure function of the mirrored

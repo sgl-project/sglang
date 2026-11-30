@@ -72,6 +72,7 @@ def validate_qsa_cache_sharding(
     moe_dp_size: int,
     disaggregation_mode: str,
     dcp_size: int = 1,
+    full_tp_size: int | None = None,
 ) -> None:
     if sharding_size == 1:
         return
@@ -103,7 +104,8 @@ def validate_qsa_cache_sharding(
     for enabled, feature in unsupported:
         if enabled:
             raise ValueError(f"QSA cache sharding does not support {feature}")
-    if ep_size < 1 or moe_dp_size < 1 or tp_size % (ep_size * moe_dp_size):
+    ep_tp_size = tp_size if full_tp_size is None else full_tp_size
+    if ep_size < 1 or moe_dp_size < 1 or ep_tp_size % (ep_size * moe_dp_size):
         raise ValueError("QSA cache sharding requires a valid MoE EP topology")
 
 
