@@ -22,7 +22,7 @@ class TestNemotronDecisionAdmission(CustomTestCase):
         self.manager.model_config = SimpleNamespace(
             joint_head_config=None, pointer_head=None
         )
-        self.manager.context_len = 128
+        self.manager.max_req_len = 128
         self.manager.max_req_input_len = 128
         self.manager.num_reserved_tokens = 0
         self.manager.allow_auto_truncate = True
@@ -50,15 +50,14 @@ class TestNemotronDecisionAdmission(CustomTestCase):
                 self.assertRaisesRegex(ValueError, "single-token"),
             ):
                 self.validate(20, limit)
-        self.manager.context_len = 64
+        self.manager.max_req_input_len = 63
         self.validate(63, 0)
         with self.assertRaisesRegex(ValueError, "complete prompt"):
             self.validate(64, 0)
-        self.manager.context_len = 128
         self.manager.max_req_input_len = 33
-        self.validate(32, 0)
+        self.validate(33, 0)
         with self.assertRaisesRegex(ValueError, "complete prompt"):
-            self.validate(33, 0)
+            self.validate(34, 0)
         self.manager.max_req_input_len = 128
         self.manager.single_read_max_input_tokens = 12
         self.validate(12, 0)
