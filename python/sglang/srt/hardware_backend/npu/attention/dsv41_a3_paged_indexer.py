@@ -136,10 +136,9 @@ def score_a3_candidate_pages(
     valid = (selected >= 0) & (selected < plan.used_key_rows[:, None])
     # LI V2 does not guarantee output slot ordering. Sort before deduplication.
     scores = scores.squeeze(1).masked_fill(~valid, -torch.inf)
-    order = scores.argsort(dim=1, descending=True)
+    scores, order = scores.sort(dim=1, descending=True)
     selected = selected.gather(1, order)
     valid = valid.gather(1, order)
-    scores = scores.gather(1, order)
 
     rows, width = plan.logical_blocks.shape
     capacity = width * _PAGED_BLOCK_SIZE
@@ -191,8 +190,8 @@ def score_a3_hot_extend(
     # extend, and only the ambiguous rows are gathered for a small fallback.
     rows = ambiguous.nonzero().flatten()
     count = rows.numel()
-    if count * 4 > q.shape[0]:
-        # A single native call avoids compacting a large fraction of the batch.
+    if count > q.shape[0] // 4:
+        # Above 25%, avoid gathering inputs for a separate native call.
         indices, _ = sparse_indexer(
             q, k, weights, topk, candidate_blocks, **sparse_kwargs
         )
