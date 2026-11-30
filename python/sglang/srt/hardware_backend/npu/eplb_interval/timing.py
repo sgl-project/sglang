@@ -115,22 +115,15 @@ class IntervalTrial:
     baseline_tax: float
     first_check: int
     recorder_generation: int
-    routing_counts: torch.Tensor
+    routing_counts: torch.Tensor | None
     check_ms: float = 0.0
     written_offset: int | None = None
-    sampled_routes: torch.Tensor | None = None
 
     def accepts_window(self, ring, step):
         return self.recorder_generation == ring.generation and (
             self.written_offset is None
             or ring.samples_written - step == self.written_offset
         )
-
-    def sample_routes(self, row):
-        # Keep the accumulator on the recorder device until the decision.
-        if self.sampled_routes is None:
-            self.sampled_routes = torch.zeros_like(row, dtype=torch.int64)
-        self.sampled_routes.add_(row)
 
     def decide(self, observed, check_tax, route_overlap, *, colocated=False):
         _, details = compare_trial(
@@ -172,7 +165,7 @@ class RejectedTrial:
     previous: int
     candidate: int
     batch_mix: dict | None
-    routing_counts: torch.Tensor
+    routing_counts: torch.Tensor | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -232,11 +225,8 @@ class _ForwardTiming:
         return _RankTiming(shape, milliseconds)
 
 
-class ForwardTimings:
-    def __init__(self, *, colocated=False, decode_attention_dp=False):
-        self.colocated = colocated
-        self.decode_attention_dp = decode_attention_dp
-        self.events = deque(maxlen=256)
+class ForwardSampler:
+    def __init__(self):
         self.stride = 0
         self.block_end = 0
         self.sample_step = 0
@@ -252,6 +242,13 @@ class ForwardTimings:
             self.block_end = start + stride
             self.sample_step = start + Random(start).randrange(stride)
         return step == self.sample_step
+
+
+class ForwardTimings:
+    def __init__(self, *, colocated=False, decode_attention_dp=False):
+        self.colocated = colocated
+        self.decode_attention_dp = decode_attention_dp
+        self.events = deque(maxlen=256)
 
     @staticmethod
     def _capture_batch_shape(batch, *, colocated=False):
@@ -386,6 +383,30 @@ def _has_baseline_samples(baseline, minimum):
     return baseline.samples_in_repeated_shapes() >= max(
         minimum, MIN_COVERAGE * baseline.eligible
     )
+
+
+def routing_overlap(previous, current, group):
+    """Overlap of normalized (source rank, layer, logical expert) route counts."""
+    totals = torch.tensor(
+        [
+            float(counts.sum(dtype=torch.float64)) if counts is not None else 0.0
+            for counts in (previous, current)
+        ],
+        dtype=torch.float64,
+        device="cpu",
+    )
+    dist.all_reduce(totals, group=group)
+    before, after = totals.tolist()
+    if not before or not after:
+        return None
+    if previous is not None and current is not None:
+        shared = torch.minimum(
+            previous.double() / before, current.double() / after
+        ).sum()
+    else:
+        shared = totals.new_zeros(())
+    dist.reduce(shared, dst=0, group=group)
+    return min(1.0, shared.item()) if dist.get_rank(group) == 0 else None
 
 
 def baseline_hold_reason(

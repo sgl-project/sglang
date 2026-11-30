@@ -16,31 +16,6 @@ def _stratum_widths(steps, n):
     return [(i + 1) * steps // n - i * steps // n for i in range(n)]
 
 
-def _stratum_sum(rows, steps):
-    """Sum sampled rows with the widths of the forward strata they represent."""
-    n = rows.shape[0]
-    if steps == n:
-        return rows.sum(dim=0)
-    if steps % n == 0:
-        return rows.sum(dim=0) * (steps // n)
-    widths = rows.new_tensor(_stratum_widths(steps, n))
-    return (rows * widths.view(n, *([1] * (rows.ndim - 1)))).sum(dim=0)
-
-
-def routing_overlap(previous, current, group):
-    """Overlap of normalized (source rank, layer, logical expert) route counts."""
-    totals = torch.stack(
-        (previous.sum(dtype=torch.float64), current.sum(dtype=torch.float64))
-    )
-    dist.all_reduce(totals, group=group)
-    before, after = totals.tolist()
-    if not before or not after:
-        return None
-    shared = torch.minimum(previous.double() / before, current.double() / after).sum()
-    dist.reduce(shared, dst=0, group=group)
-    return min(1.0, shared.item()) if dist.get_rank(group) == 0 else None
-
-
 @dataclass
 class ShadowLayout:
     physical: torch.Tensor  # CPU, [layer, slot]
@@ -144,9 +119,6 @@ class IntervalReplay:
         self.span *= max(1, (min_timed_forwards + horizon - 1) // horizon)
         self.first_scores = None
         self.pending_periods = []
-        self.routing_counts = (
-            torch.zeros_like(initial.destinations) if min_timed_forwards else None
-        )
         self._compared = {}
 
     def next_block(self):
@@ -163,8 +135,6 @@ class IntervalReplay:
         loads = samples.new_zeros(
             (len(set(self.installed_at.values())), *shape), dtype=torch.int64
         )
-        if self.routing_counts is not None:
-            self.routing_counts.add_(_stratum_sum(samples, steps))
         for period, layout in self.layouts.items():
             stamp = self.installed_at[period]
             # Layouts are immutable between installs. One differing source or

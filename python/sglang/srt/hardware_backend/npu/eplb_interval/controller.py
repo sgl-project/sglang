@@ -21,17 +21,18 @@ from sglang.srt.hardware_backend.npu.eplb_interval.planner import (
 from sglang.srt.hardware_backend.npu.eplb_interval.replay import (
     IntervalReplay,
     ShadowLayout,
-    routing_overlap,
 )
 from sglang.srt.hardware_backend.npu.eplb_interval.timing import (
     INSUFFICIENT_GAIN,
     MIN_PHASE_TIMINGS,
     MIN_TIMINGS,
     P95_REGRESSION,
+    ForwardSampler,
     ForwardTimings,
     IntervalTrial,
     RejectedTrial,
     baseline_hold_reason,
+    routing_overlap,
 )
 from sglang.srt.runtime_context import get_disagg, get_exec, get_parallel
 
@@ -89,6 +90,8 @@ class IntervalController:
         self.last_trial = None
         self.rejected_trial = None
         self.missed_plans = 0
+        self.forward_sampler = ForwardSampler()
+        self.short_trial_sampler = ForwardSampler()
         self.timings = ForwardTimings(
             colocated=self.role == "colocated",
             decode_attention_dp=self.role == "decode"
@@ -117,6 +120,7 @@ class IntervalController:
     def reset_observation(self):
         self.planner.discard()
         self.replay = None
+        self.sampled_routes = None
         self.next_sample = self.step + self.window
         self.last_sample = self.step
         self.written_at_sample = None
@@ -187,12 +191,46 @@ class IntervalController:
         return self.timings.begin(self.step, batch)
 
     def _timing_due(self, step):
-        interval = self.interval
-        if self.trial is not None:
-            # A longer trial must not thin out the comparison samples simply
-            # because the placement checks happen less often.
-            interval = min(interval, self.trial.previous)
-        return self.timings.due(step, interval)
+        if self.trial is None:
+            return self.forward_sampler.due(step, self.interval)
+        # Preserve timing coverage when a shorter trial has fewer forwards.
+        if self.interval < self.trial.previous:
+            return self.short_trial_sampler.due(step, self.interval)
+        return self.forward_sampler.due(step, self.trial.previous)
+
+    def _sample_routes(self, recorder):
+        trial = self.trial
+        if trial is not None:
+            if trial.written_offset is None:
+                return
+            generation = trial.recorder_generation
+            offset = trial.written_offset
+            interval = trial.previous
+        elif self.replay is not None:
+            generation = self.recorder_generation
+            offset = self.written_at_sample - self.last_sample
+            interval = self.interval
+        else:
+            return
+
+        # Changing the check interval must not change the routing sample rate.
+        if (
+            not self.forward_sampler.due(self.step - 1, interval)
+            or not recorder.recording
+        ):
+            return
+        ring = recorder.peek_interval_window()
+        if ring.generation != generation or ring.samples_written - self.step != offset:
+            return
+        row = ring.latest()
+        if self.sampled_routes is None:
+            self.sampled_routes = torch.zeros_like(row, dtype=torch.int64)
+        self.sampled_routes.add_(row)
+
+    def _routing_snapshot(self):
+        if self.sampled_routes is not None:
+            return self.sampled_routes[self.routed_layers].cpu()
+        return None
 
     def request(self, policy, interval):
         if policy not in _POLICIES:
@@ -337,6 +375,7 @@ class IntervalController:
     def _try_start_trial(self, target, recorder_generation):
         baseline = self.timings.collect(self.group, self.rank, self.ep_size)
         rejected = self.rejected_trial
+        routing_counts = self._routing_snapshot()
         previous_mix = None
         overlap = None
         if rejected and (rejected.previous, rejected.candidate) == (
@@ -345,7 +384,7 @@ class IntervalController:
         ):
             previous_mix = rejected.batch_mix
             overlap = routing_overlap(
-                rejected.routing_counts, self.replay.routing_counts, self.group
+                rejected.routing_counts, routing_counts, self.group
             )
         decision = None
         if self.rank == 0:
@@ -374,7 +413,7 @@ class IntervalController:
             baseline_tax=mean(self.check_costs) / self.interval,
             first_check=self.checks + 1,
             recorder_generation=recorder_generation,
-            routing_counts=self.replay.routing_counts,
+            routing_counts=routing_counts,
         )
         self.interval = target
         self.timings.events.clear()
@@ -450,13 +489,9 @@ class IntervalController:
             return
 
         observed = self.timings.collect(self.group, self.rank, self.ep_size)
-        counts = trial.sampled_routes
-        counts = (
-            counts[self.routed_layers].cpu()
-            if counts is not None
-            else torch.zeros_like(trial.routing_counts)
+        overlap = routing_overlap(
+            trial.routing_counts, self._routing_snapshot(), self.group
         )
-        overlap = routing_overlap(trial.routing_counts, counts, self.group)
         check_tax = trial.check_ms / (periods * self.interval)
         decision = None
         if self.rank == 0:
@@ -504,15 +539,8 @@ class IntervalController:
         # Fixed, deterministic control points independent of arrival order.
         if self.step % self.control_period == 0:
             self._apply_pending()
-        trial = self.trial
-        if (
-            trial is not None
-            and trial.written_offset is not None
-            and self._timing_due(self.step - 1)
-        ):
-            ring = recorder.peek_interval_window()
-            if recorder.recording and trial.accepts_window(ring, self.step):
-                trial.sample_routes(ring.latest())
+        if self.policy == "auto":
+            self._sample_routes(recorder)
         if self.step - self.last_check < self.interval or self.step < self.window:
             if self.replay is not None and self.step == self.next_sample:
                 self._observe(recorder)
