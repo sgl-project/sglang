@@ -1163,8 +1163,7 @@ def bind_speculative_runtime_hooks(
 
     The caller's stock hooks are returned by identity when the runtime master
     switch is off or the built provider has no factory. Provider presence must agree
-    across ranks before any rank can call it. The provider may change only the
-    local key builder.
+    across ranks before any rank can call it.
     """
     if not envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get():
         return defaults
