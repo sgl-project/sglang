@@ -417,3 +417,63 @@ sglang serve \
   --load-diffusion-decoder \
   --num-gpus 2 --ulysses-degree 2
 ```
+
+### 4.7 IC-LoRA (reference-video conditioning)
+
+IC-LoRAs condition a generation on a reference video or image: an edge map, a
+blurry or grayscale clip, a motion-track guide. Lightricks publishes several,
+e.g. [Deblur](https://huggingface.co/Lightricks/LTX-2.5-22b-IC-LoRA-Deblur),
+[Colorization](https://huggingface.co/Lightricks/LTX-2.5-22b-IC-LoRA-Colorization)
+and, trained on LTX-2.3 but usable here,
+[Motion-Track-Control](https://huggingface.co/Lightricks/LTX-2.3-22b-IC-LoRA-Motion-Track-Control)
+and [Union-Control](https://huggingface.co/Lightricks/LTX-2.3-22b-IC-LoRA-Union-Control).
+Load the adapter as usual and pass the reference with the request:
+
+```python Python
+from sglang.multimodal_gen import DiffGenerator
+
+generator = DiffGenerator.from_pretrained(
+    model_path="Lightricks/LTX-2.5-Diffusers",
+    pipeline_class_name="LTX2Pipeline",
+    lora_path="Lightricks/LTX-2.5-22b-IC-LoRA-Deblur",
+    lora_nickname="deblur",
+)
+generator.generate(
+    sampling_params_kwargs=dict(
+        prompt="DEBLUR a red fox walking through a snowy forest at dawn, crisp detail.",
+        reference_video_path="./inputs/blurry_fox.mp4",
+        save_output=True,
+    )
+)
+```
+
+On a server, start it with `--lora-path` (or switch adapters with `/v1/set_lora`)
+and send the same fields through `extra_body`:
+
+```python Python
+video = client.videos.create(
+    model="Lightricks/LTX-2.5-Diffusers",
+    prompt="A red fox walking through a snowy forest, the camera panning right.",
+    extra_body={
+        "image_path": "./inputs/first_frame.png",         # optional first-frame condition
+        "reference_video_path": "./inputs/track_guide.mp4",
+    },
+)
+```
+
+- `reference_video_path` takes a path or URL, or a list of them. Each entry is
+  a video, or an image used as a one-frame reference. References are trimmed to
+  the requested frame count.
+- `reference_downscale_factor` is the ratio between the target and the
+  reference resolution. By default it is read from the adapter's safetensors
+  metadata (Motion-Track and Union-Control use 2), else 1. Pass an int, or a
+  list with one factor per reference. The reference size is rounded down to the
+  VAE's 32-pixel grid.
+- `isolate_modalities: true` turns off audio-video cross-attention, for
+  IC-LoRAs trained on video only.
+
+References are appended to the sequence as clean tokens (a 121-frame reference
+at the target size doubles the token count), so expect roughly twice the
+per-step time of plain I2V at the same size. IC-LoRA currently runs on the
+one-stage `LTX2Pipeline` with one GPU per request (no sequence parallelism) and
+the VAE decoder.
