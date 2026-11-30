@@ -23,6 +23,11 @@ from sglang.srt.layers.attention.kv_shard_hooks import (
     prepare_kv_shard_forward,
 )
 from sglang.srt.layers.attention.qsa.config import is_qwen_qsa, parse_qsa_profile
+from sglang.srt.layers.attention.qsa.fp8_decode import (
+    QSAFP8DecodeWorkspace,
+    is_qsa_fp8_decode_supported,
+    qsa_sparse_fp8_decode_sm100,
+)
 from sglang.srt.layers.attention.qsa.fused_kv import fused_kv_prepare
 from sglang.srt.layers.attention.qsa.kernel import (
     expand_qsa_block_indices,
@@ -399,6 +404,7 @@ class QwenSparseAttnBackend(AttentionBackend):
         self._trtllm_workspace = None
         self._trtllm_counters = {}
         self._flydsl_decode_workspace = None
+        self._fp8_decode_workspace: Optional[QSAFP8DecodeWorkspace] = None
         self._graph_extend_lens = None
         self._graph_extend_lens_pin = None
         self._verify_mask = None
@@ -1611,10 +1617,19 @@ class QwenSparseAttnBackend(AttentionBackend):
             width = int(forward_batch.spec_info.draft_token_num)
         else:
             return None
+        pool = self.token_to_kv_pool
+        if pool is not None:
+            k_buf = pool.layer_router.read(layer.layer_id).key()
+            v_buf = pool.layer_router.read(layer.layer_id).value()
+            if is_qsa_fp8_decode_supported(
+                q.reshape(-1, layer.tp_q_head_num, layer.head_dim), k_buf, v_buf
+            ):
+                # Blackwell FP8 int16-pair decode reads straight from the KV
+                # pool without packing scratch; let caller store new KV only.
+                return None
         trtllm_decode = _resolve_trtllm_sparse_decode()
         if trtllm_decode is None:
             return None
-        pool = self.token_to_kv_pool
         loc = forward_batch.out_cache_loc
         rows = indices.shape[0]
         if (
@@ -2252,6 +2267,30 @@ class QwenSparseAttnBackend(AttentionBackend):
         q = q.reshape(-1, layer.tp_q_head_num, layer.head_dim)
         return self._forward_paged_attention(q, layer, forward_batch, topk_indices)
 
+    def _get_fp8_decode_workspace(
+        self,
+        num_rows: int,
+        num_q_heads: int,
+        num_kv_heads: int,
+        head_dim: int,
+        selection_width: int,
+        device: torch.device,
+    ) -> Optional[QSAFP8DecodeWorkspace]:
+        max_slot_cols = ((selection_width + 63) // 64) * 64
+        ws = self._fp8_decode_workspace
+        if ws is None:
+            capacity = max(num_rows, self._cuda_graph_max_tokens)
+            ws = QSAFP8DecodeWorkspace(
+                max_rows=capacity,
+                num_q_heads=num_q_heads,
+                num_kv_heads=num_kv_heads,
+                head_dim=head_dim,
+                max_slot_cols=max_slot_cols,
+                device=device,
+            )
+            self._fp8_decode_workspace = ws
+        return ws
+
     def _forward_paged_attention(
         self,
         q: torch.Tensor,
@@ -2263,6 +2302,56 @@ class QwenSparseAttnBackend(AttentionBackend):
         k_buffer = pool.layer_router.read(layer.layer_id).key()
         v_buffer = pool.layer_router.read(layer.layer_id).value()
         metadata = self._resolve_metadata(forward_batch)
+        if is_qsa_fp8_decode_supported(q, k_buffer, v_buffer):
+            is_blk = self._uses_block_indices(topk_indices)
+            token_topk = (
+                self.qsa_profile.budget
+                if self.qsa_profile is not None
+                else topk_indices.shape[1] * self.compress_ratio
+            )
+            selection_width = (
+                token_topk + self.compress_ratio - 1
+                if is_blk
+                else int(topk_indices.shape[1])
+            )
+            workspace = self._get_fp8_decode_workspace(
+                q.shape[0],
+                q.shape[1],
+                k_buffer.shape[1],
+                k_buffer.shape[2],
+                selection_width,
+                q.device,
+            )
+            row_requests = (
+                metadata.row_req_pool_indices
+                if metadata.row_req_pool_indices is not None
+                else forward_batch.req_pool_indices
+            )
+            k_scale = float(getattr(layer, "k_scale_float", None) or 1.0)
+            v_scale = float(getattr(layer, "v_scale_float", None) or 1.0)
+            output = qsa_sparse_fp8_decode_sm100(
+                q,
+                k_buffer,
+                v_buffer,
+                self.req_to_token_pool.req_to_token,
+                row_requests,
+                topk_indices,
+                metadata.sequence_lengths,
+                layer.scaling,
+                is_block_indices=is_blk,
+                compress_ratio=self.compress_ratio,
+                token_topk=token_topk,
+                query_positions=(
+                    metadata.indexer_metadata.decode_logical_positions
+                    if is_blk
+                    else None
+                ),
+                k_scale=k_scale,
+                v_scale=v_scale,
+                workspace=workspace,
+            )
+            return output.reshape(q.shape[0], -1)
+
         topk_indices = self._expand_block_indices(topk_indices, metadata)
         if _is_npu or not q.is_cuda:
             slots = self._logical_to_physical(topk_indices, metadata)
