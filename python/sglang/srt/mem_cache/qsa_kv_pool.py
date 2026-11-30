@@ -11,6 +11,7 @@ import logging
 import os
 from contextlib import nullcontext
 from dataclasses import dataclass
+from typing import List, Optional
 
 import torch
 
@@ -64,13 +65,7 @@ def resolve_qsa_indexer_dtype(name: str) -> torch.dtype:
     )
 
 
-_INTEGER_DTYPES = (
-    torch.uint8,
-    torch.int8,
-    torch.int16,
-    torch.int32,
-    torch.int64,
-)
+_INTEGER_DTYPES = (torch.uint8, torch.int8, torch.int16, torch.int32, torch.int64)
 
 
 def assert_qsa_indices_in_bounds(
@@ -207,10 +202,7 @@ class QSACompressedBlockSharding:
         if self.global_blocks < 0:
             raise ValueError("global_blocks must be non-negative")
         if self.compressed_page_size <= 0:
-            raise ValueError(
-                "compressed_page_size must be positive, got "
-                f"{self.compressed_page_size}"
-            )
+            raise ValueError("compressed_page_size must be positive")
         object.__setattr__(
             self,
             "placement",
@@ -339,7 +331,7 @@ class QSATokenToKVPool(HybridLinearKVPool):
         page_size: int,
         head_num: int,
         head_dim: int,
-        full_attention_layer_ids: list[int],
+        full_attention_layer_ids: List[int],
         device: str,
         mamba_pool: MambaPool,
         qsa_index_kv_heads: int,
@@ -350,8 +342,8 @@ class QSATokenToKVPool(HybridLinearKVPool):
         cache_sharding_runtime: QSACacheShardingRuntime | None = None,
         enable_memory_saver: bool = False,
         enable_kv_cache_copy: bool = False,
-        start_layer: int | None = None,
-        full_kv_pool_class: type | None = None,
+        start_layer: Optional[int] = None,
+        full_kv_pool_class: Optional[type] = None,
         quant_method=None,
         post_capture_active: bool = False,
         qsa_indexer_dtype: torch.dtype = torch.bfloat16,
@@ -439,7 +431,7 @@ class QSATokenToKVPool(HybridLinearKVPool):
         self.qsa_global_compressed_capacity = qsa_global_compressed_capacity(
             state_size,
             compress_ratio=self.qsa_compress_ratio,
-            world_size=1,
+            world_size=cache_sharding_runtime.size,
         )
         self.qsa_compressed_capacity = self.qsa_global_compressed_capacity
         self.qsa_raw_kv_sharding = None
@@ -456,11 +448,6 @@ class QSATokenToKVPool(HybridLinearKVPool):
         ring_slots = self.qsa_num_request_slots * self.qsa_compress_ratio
         self.qsa_compressed_sharding = None
         if cache_sharding_runtime.enabled:
-            self.qsa_global_compressed_capacity = qsa_global_compressed_capacity(
-                state_size,
-                compress_ratio=self.qsa_compress_ratio,
-                world_size=cache_sharding_runtime.size,
-            )
             self.qsa_owner_group = cache_sharding_runtime.group
             self.qsa_raw_kv_sharding = QSARawKVSharding(
                 local_capacity=size + page_size,

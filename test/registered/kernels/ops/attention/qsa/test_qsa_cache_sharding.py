@@ -13,7 +13,7 @@ from sglang.srt.mem_cache.qsa_kv_pool import QSARawKVSharding
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import find_available_port
 
-register_cuda_ci(est_time=30, stage="extra-b-kernel-unit", runner_config="4-gpu-h100")
+register_cuda_ci(est_time=30, stage="extra-b", runner_config="4-gpu-h100")
 
 
 class _Group:

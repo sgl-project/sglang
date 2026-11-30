@@ -463,8 +463,6 @@ class QwenSparseAttnBackend(AttentionBackend):
         )
 
     def _owner_sparse_attn_components(self):
-        """Resolve owner communication after the KV pool has finished setup."""
-
         pool = self.token_to_kv_pool
         group = getattr(pool, "qsa_owner_group", None)
         runtime = getattr(pool, "qsa_raw_kv_sharding", None)
@@ -491,11 +489,6 @@ class QwenSparseAttnBackend(AttentionBackend):
         group, runtime = self._owner_sparse_attn_components()
         if group is None and runtime is None:
             return None
-        if group is None or runtime is None:
-            raise ValueError(
-                "owner_sparse_attn_group and owner_sparse_attn_runtime "
-                "must be supplied together"
-            )
         metadata = self._resolve_metadata(forward_batch)
         topk_indices = self._expand_block_indices(topk_indices, metadata)
         global_token_slots = self._logical_to_physical(topk_indices, metadata)
@@ -2117,7 +2110,9 @@ class QwenSparseAttnBackend(AttentionBackend):
         if save_kv_cache:
             # out_cache_loc was trimmed to the full extend token count by
             # prepare_cp_forward; write all new tokens on every rank.
-            self._store_kv_cache(layer, forward_batch.out_cache_loc, k_full, v_full)
+            self.kv_layers.layer(layer.layer_id).store(
+                layer, forward_batch.out_cache_loc, k_full, v_full
+            )
         num_local_rows = int(meta.total_q_prev_tokens + meta.total_q_next_tokens)
         q = q[:num_local_rows].contiguous()
         indices = topk_indices[:num_local_rows].to(torch.int32).contiguous()

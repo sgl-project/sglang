@@ -38,14 +38,15 @@ def _owner_localize_token_slots_kernel(
         & (global_ids % world_size == owner_rank)
     )
     destinations = tl.cumsum(owned.to(tl.int32), axis=0) - 1
-    output_mask = offsets < compact_width
+    owned_count = tl.sum(owned.to(tl.int32), axis=0)
+    output_mask = (offsets >= owned_count) & (offsets < compact_width)
     tl.store(compact_ptr + row * compact_width + offsets, -1, mask=output_mask)
     tl.store(
         compact_ptr + row * compact_width + destinations,
         global_ids // world_size,
         mask=owned & (destinations < compact_width),
     )
-    tl.store(lengths_ptr + row, tl.sum(owned.to(tl.int32), axis=0))
+    tl.store(lengths_ptr + row, owned_count)
 
 
 def _owner_localize_token_slots_triton(

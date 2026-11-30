@@ -501,8 +501,17 @@ class QSAIndexer(MultiPlatformOp):
                 compressed, buffer, metadata.graph_write_locs, owner_mask
             )
         else:
-            local_locs = metadata.graph_write_locs[owner_mask].long()
-            buffer[local_locs] = compressed[owner_mask].to(buffer.dtype)
+            # Fixed-width updates preserve masked destinations, including real
+            # slot zero. Serial rows avoid collisions with inactive safe slots.
+            local_locs = metadata.graph_write_locs.long()
+            for row in range(compressed.shape[0]):
+                loc = local_locs[row : row + 1]
+                values = torch.where(
+                    owner_mask[row],
+                    compressed[row : row + 1].to(buffer.dtype),
+                    buffer.index_select(0, loc),
+                )
+                buffer.index_copy_(0, loc, values)
 
     def _rope_from_matrix(self, positions: torch.Tensor) -> torch.Tensor:
         """[n, 3] slot coordinates -> the layout apply_rope expects."""
@@ -551,8 +560,6 @@ class QSAIndexer(MultiPlatformOp):
         logical_block_positions: torch.Tensor | None = None,
         static_buffers=None,
     ) -> torch.Tensor:
-        """Merge rank-local candidates using their explicit logical block ids."""
-
         group = getattr(self, "distributed_topk_group", None)
         if group is None:
             return local_indices
@@ -587,48 +594,36 @@ class QSAIndexer(MultiPlatformOp):
             )
         else:
             within_local_row = local_indices < logical_block_positions.shape[1]
-            safe_local_indices = torch.where(
-                valid & within_local_row,
-                local_indices,
-                torch.zeros_like(local_indices),
+            safe_local_indices = local_indices.clamp(
+                0, logical_block_positions.shape[1] - 1
             ).long()
             mapped_logical_positions = logical_block_positions.gather(
                 1, safe_local_indices
             )
             valid &= within_local_row & (mapped_logical_positions >= 0)
         if logits is None or logits.shape[1] == 0:
-            local_scores = torch.full(
-                local_indices.shape,
-                float("-inf"),
-                dtype=torch.float32,
-                device=local_indices.device,
+            local_scores = torch.full_like(
+                local_indices, -torch.inf, dtype=torch.float32
             )
         else:
-            absolute_indices = local_indices.clamp_min(
-                0
-            ).long() + row_starts.long().unsqueeze(1)
+            absolute_indices = (
+                local_indices.clamp_min(0).long() + row_starts[:, None].long()
+            )
             within_logits = absolute_indices < logits.shape[1]
             valid &= within_logits
-            safe_absolute_indices = torch.where(
-                valid, absolute_indices, torch.zeros_like(absolute_indices)
-            )
+            safe_absolute_indices = torch.where(valid, absolute_indices, 0)
             local_scores = logits.gather(1, safe_absolute_indices).masked_fill(
                 ~valid, float("-inf")
             )
-        global_indices = torch.where(
-            valid,
-            mapped_logical_positions,
-            torch.full_like(mapped_logical_positions, -1),
-        ).to(torch.int32)
-        graph_kwargs = (
-            {"static_buffers": static_buffers} if static_buffers is not None else {}
+        global_indices = torch.where(valid, mapped_logical_positions, -1).to(
+            torch.int32
         )
         _, merged_indices = gather_and_merge_qsa_topk_candidates(
             local_scores,
             global_indices,
             group=group,
             topk=self.block_topk,
-            **graph_kwargs,
+            static_buffers=static_buffers,
         )
         return merged_indices
 
@@ -726,6 +721,8 @@ class QSAIndexer(MultiPlatformOp):
                     row_starts[chunk_slice],
                     row_ends[chunk_slice],
                     topk=self.block_topk,
+                    deterministic=getattr(self, "distributed_topk_group", None)
+                    is not None,
                 )
             chunk_logical_block_positions = None
             if logical_block_positions is not None:
@@ -814,6 +811,7 @@ class QSAIndexer(MultiPlatformOp):
             and q.is_cuda
             and self.block_topk == 512
             and not is_batch_invariant_mode_enabled()
+            and getattr(self, "distributed_topk_group", None) is None
         )
         skip_local_scores = (
             use_fast_topk and getattr(self, "distributed_topk_group", None) is None
@@ -842,7 +840,11 @@ class QSAIndexer(MultiPlatformOp):
             )
         else:
             block_indices = qsa_fast_topk(
-                logits, row_starts, compressed_lengths, topk=self.block_topk
+                logits,
+                row_starts,
+                compressed_lengths,
+                topk=self.block_topk,
+                deterministic=getattr(self, "distributed_topk_group", None) is not None,
             )
         block_indices = QSAIndexer._maybe_merge_distributed_topk(
             self,

@@ -2173,7 +2173,7 @@ def post_capture_kv_sizing_planned(server_args: Any) -> bool:
     # Logical-page sharding always runs prefill eagerly. This predicate runs
     # before the sharding hook disables prefill capture, so gate on the feature
     # itself to retain eager activation headroom in the memory heuristic.
-    if cfg.enable_kv_cache_sharding:
+    if cfg.enable_kv_cache_sharding or cfg.qsa_cache_sharding_size > 1:
         return False
 
     mla_enabled = use_mla_backend(server_args)

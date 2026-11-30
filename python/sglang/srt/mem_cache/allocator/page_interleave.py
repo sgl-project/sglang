@@ -158,12 +158,12 @@ class PageInterleavePoolAllocator(PagedTokenToKVPoolAllocator):
     def check_decode_capacity(
         self, *, num_tokens: int, tree_cache, requests=None, spec_algorithm=None
     ) -> bool:
-        self.evict_to_free_tokens(tree_cache, num_tokens)
-        if self.available_size() < num_tokens:
-            return False
         if requests is None:
-            return True
+            return super().check_decode_capacity(
+                num_tokens=num_tokens, tree_cache=tree_cache
+            )
         from sglang.srt.mem_cache.allocation_sizing import decode_alloc_targets
+        from sglang.srt.mem_cache.base_prefix_cache import EvictParams
 
         ps, n = self.page_size, self.shard_size
         allocated, targets, _ = decode_alloc_targets(requests, page_size=ps)
@@ -173,12 +173,22 @@ class PageInterleavePoolAllocator(PagedTokenToKVPoolAllocator):
             owner = (req.kv_rotation_base + first) % n
             for c, count in enumerate(self._class_counts(owner, stop - first, n)):
                 needs[c] += count
-        if any(need > free for need, free in zip(needs, self.class_free_page_counts())):
-            # Evict for the tight owner, then check only the owners needed.
-            self.evict_to_free_tokens(tree_cache, n * ps * max(needs))
-        return all(
-            need <= free for need, free in zip(needs, self.class_free_page_counts())
-        )
+        extra = max(0, num_tokens - sum(needs) * ps)
+        while True:
+            remaining = [
+                free - need for need, free in zip(needs, self.class_free_page_counts())
+            ]
+            shortage = sum(max(0, -count) for count in remaining) * ps
+            reserve_shortage = max(0, extra - n * ps * max(0, min(remaining)))
+            if shortage == 0 and reserve_shortage == 0:
+                return True
+            if tree_cache is None or not tree_cache.supports_prefix_sharing():
+                return False
+            result = tree_cache.evict(
+                EvictParams(num_tokens=max(ps, shortage, reserve_shortage))
+            )
+            if result.num_tokens_evicted == 0:
+                return False
 
     def least_full_class(self) -> int:
         """Rotation base for a new chain: the class with the most free pages,

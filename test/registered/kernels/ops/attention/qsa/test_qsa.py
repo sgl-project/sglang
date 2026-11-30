@@ -668,7 +668,9 @@ def test_distributed_decode_scores_local_candidates(monkeypatch):
         raise StopIteration
 
     monkeypatch.setattr(qsa_indexer_module, "qsa_mqa_decode", fake_decode)
-    indexer = SimpleNamespace(block_topk=512, distributed_topk_group=object())
+    indexer = SimpleNamespace(
+        block_topk=512, index_n_heads=1, distributed_topk_group=object()
+    )
     with pytest.raises(StopIteration):
         QSAIndexer.select_decode_tokens(
             indexer,
