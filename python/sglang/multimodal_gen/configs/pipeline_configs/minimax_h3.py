@@ -21,6 +21,9 @@ from sglang.multimodal_gen.configs.pipeline_configs.base import PipelineConfig
 from sglang.multimodal_gen.configs.pipeline_configs.model_deployment_config import (
     ModelDeploymentConfig,
 )
+from sglang.multimodal_gen.configs.post_training.denoising_env import (
+    register_denoising_env_args,
+)
 from sglang.multimodal_gen.configs.task_type import ModelTaskType
 from sglang.multimodal_gen.runtime.managers.memory_managers.residency.policy import (
     LAYERWISE_OFFLOAD,
@@ -42,6 +45,19 @@ DEFAULT_ONLINE_ADALN_HOST_CACHE_GB: float = 8.0
 DEFAULT_ONLINE_ADALN_MAX_TP_SIZE: int = 8
 
 
+# H3 records its packed-sequence components, not DiT forward kwargs; the
+# h3_reference_* keys come only with a request that pins condition rows.
+@register_denoising_env_args(
+    [
+        "encoder_hidden_states",
+        "h3_packed_layout",
+        "h3_token_tags",
+        "h3_reference_visual",
+        "h3_reference_audio",
+        "h3_reference_visual_timestep",
+        "h3_reference_audio_timestep",
+    ]
+)
 @dataclass
 class MiniMaxH3PipelineConfig(PipelineConfig):
     """MiniMax H3 native audio-video pipeline configuration."""
