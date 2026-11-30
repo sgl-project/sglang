@@ -1162,8 +1162,9 @@ class TestLowRatioAttentionBody(unittest.TestCase):
     and per-query top-k lengths.
     """
 
-    def _run(self, *, ratio, seq_lens, topk_indices=True, window=4):
+    def _run(self, *, ratio, seq_lens, topk_indices=True, window=4, cmp_lengths=None):
         seen = {}
+        num_queries = 1 if cmp_lengths is None else len(cmp_lengths)
 
         class _MQSMLA:
             def __call__(self, q, **kwargs):
@@ -1176,14 +1177,16 @@ class TestLowRatioAttentionBody(unittest.TestCase):
         # under "c{r}a" (the same key the metadata op is probed with).
         attention_type = "win" if ratio == 0 else f"c{ratio}a"
         fm = SimpleNamespace(
-            actual_seq_lengths_q_pa=torch.arange(0, 2, dtype=torch.int32),
+            actual_seq_lengths_q_pa=torch.tensor([0, num_queries], dtype=torch.int32),
             actual_seq_lengths_kv=torch.tensor(seq_lens, dtype=torch.int32),
             swa_page_table=torch.zeros((1, 2), dtype=torch.int32),
             # The metadata pass owns the window geometry: the body reads these
             # graph-resident buffers instead of recomputing them.
-            dsv41_win_sparse_indices=torch.zeros((1, 1, window), dtype=torch.int32),
+            dsv41_win_sparse_indices=torch.zeros(
+                (num_queries, 1, window), dtype=torch.int32
+            ),
             dsv41_win_topk_length=torch.full(
-                (1, 1), min(window, seq_lens[0]), dtype=torch.int32
+                (num_queries, 1), min(window, seq_lens[0]), dtype=torch.int32
             ),
             **{
                 f"c{ratio}_page_table": torch.zeros((1, 2), dtype=torch.int32),
@@ -1196,14 +1199,12 @@ class TestLowRatioAttentionBody(unittest.TestCase):
             setattr(
                 fm,
                 f"c{ratio}_topk_indices",
-                torch.zeros((1, backend._dsv4_index_topk), dtype=torch.int32),
+                torch.zeros((num_queries, backend._dsv4_index_topk), dtype=torch.int32),
             )
         if ratio > 0:
-            setattr(
-                fm,
-                f"dsv41_cmp_topk_length_c{ratio}",
-                torch.full((1, 1), seq_lens[0] // ratio, dtype=torch.int32),
-            )
+            lengths = [seq_lens[0] // ratio] if cmp_lengths is None else cmp_lengths
+            metadata_lengths = torch.tensor(lengths, dtype=torch.int32).reshape(-1, 1)
+            setattr(fm, f"dsv41_cmp_topk_length_c{ratio}", metadata_lengths)
         backend.forward_metadata = fm
         backend.token_to_kv_pool = SimpleNamespace(
             head_dim=512,
@@ -1222,7 +1223,7 @@ class TestLowRatioAttentionBody(unittest.TestCase):
         )
         with patch.object(DS41, "mixed_quant_sparse_flash_mla_dsl", _MQSMLA()):
             out = backend._forward_low_ratio_attention(
-                torch.zeros(1, 64, 512), layer, batch, None, ratio
+                torch.zeros(num_queries, 64, 512), layer, batch, None, ratio
             )
         return seen, fm, layer, out
 
@@ -1253,6 +1254,22 @@ class TestLowRatioAttentionBody(unittest.TestCase):
         self.assertEqual(kw["quant_mode"], 1)
         self.assertEqual(kw["softmax_scale"], layer.scaling)
         self.assertEqual((kw["layout_q"], kw["layout_kv"]), ("TND", "PA_BBND"))
+
+    def test_compressed_attention_uses_per_query_lengths_including_padding(self):
+        for ratio, lengths in ((1, [5, 7, 0]), (2, [2, 3, 0])):
+            with self.subTest(ratio=ratio):
+                seen, fm, _, out = self._run(
+                    ratio=ratio, seq_lens=[7], cmp_lengths=lengths
+                )
+                kwargs = seen["kwargs"]
+                self.assertIs(
+                    kwargs["cmp_topk_length"],
+                    getattr(fm, f"dsv41_cmp_topk_length_c{ratio}"),
+                )
+                self.assertEqual(kwargs["cmp_topk_length"][:, 0].tolist(), lengths)
+                self.assertIs(kwargs["seqused_ori_kv"], fm.actual_seq_lengths_kv)
+                self.assertNotIn("seqused_cmp_kv", kwargs)
+                self.assertEqual(out.shape, (3, 64, 512))
 
     def test_window_only_ratio_drops_the_compressed_side(self):
         seen, fm, _, _ = self._run(ratio=0, seq_lens=[7])
