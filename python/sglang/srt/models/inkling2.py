@@ -8,7 +8,6 @@ from sglang.kernels.ops.activation.softcap import (
     softcap_inplace_logits as fused_softcap,
 )
 from sglang.kernels.ops.layernorm import inkling2_norm_ctrl_sm120 as norm_ctrl_sm120
-from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.configs.inkling2 import Inkling2MMConfig, Inkling2ModelConfig
 from sglang.srt.distributed.device_communicators.triton_symm_mem_ag import (
     MultimemAllGatherer,
@@ -71,6 +70,10 @@ class Inkling2DecoderLayer(nn.Module):
         self.layer_id = layer_id
         self.is_local = layer_id in config.local_layer_ids
         self.fused_norms = get_platform().is_hip
+        # ROCm: the routed decode epilogue sums in another order than prefill
+        self.routed_epilogue = not (
+            self.fused_norms and get_exec().deterministic.enable_deterministic_inference
+        )
         self.attn = Inkling2Attention(
             config, layer_id, self.is_local, prefix=add_prefix("attn", prefix)
         )
@@ -292,9 +295,7 @@ class Inkling2DecoderLayer(nn.Module):
             )
         attention = self.attn(attn_input, positions, forward_batch, pass_idx=pass_idx)
         attention = self.attn_sconv(attention, positions, forward_batch)
-        # ROCm: the routed epilogue sums in another order than prefill
-        rocm_deterministic = self.fused_norms and is_batch_invariant_mode_enabled()
-        routed = not rocm_deterministic and (
+        routed = self.routed_epilogue and (
             forward_batch.forward_mode.is_decode()
             or (
                 forward_batch.forward_mode.is_target_verify()
@@ -332,7 +333,7 @@ class Inkling2DecoderLayer(nn.Module):
         )
         if (
             isinstance(mlp, torch.Tensor)
-            and not rocm_deterministic
+            and self.routed_epilogue
             and (
                 forward_batch.forward_mode.is_decode()
                 or forward_batch.forward_mode.is_target_verify()

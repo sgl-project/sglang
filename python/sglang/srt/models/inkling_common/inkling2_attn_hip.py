@@ -25,12 +25,7 @@ def forward(
     tokens = q.shape[0]
     mode = forward_batch.forward_mode
     verify = mode.is_target_verify()
-    # deterministic inference: decode takes the extend route, as prefill does
-    if (
-        attention.fused_decode_prologue
-        and (mode.is_decode() or verify)
-        and not is_batch_invariant_mode_enabled()
-    ):
+    if attention.fused_decode_prologue and (mode.is_decode() or verify):
         kv_pool = fused_kv_write_buffers(attn, forward_batch, k.dtype)
         q, k, v, rel_bias = attention._decode_prologue(
             q,
