@@ -13,6 +13,7 @@ from sglang.srt.layers.moe.hash_topk import HashTopK
 from sglang.srt.layers.moe.topk import (
     StandardTopKOutput,
 )
+from sglang.srt.layers.moe.waterfill import WaterfillBalancer
 from sglang.srt.models.deepseek_v2 import DeepseekV2MoE
 from sglang.srt.runtime_context import get_model, get_parallel
 from sglang.srt.server_args import ServerArgs, set_global_server_args_for_scheduler
@@ -92,21 +93,27 @@ def test_hash_topk_remaps_per_rank_fused_shared_slots(monkeypatch, use_aiter):
 
 
 @pytest.mark.parametrize("waterfill", [False, True])
-def test_hash_topk_padding_mask_after_waterfill(monkeypatch, waterfill):
-    monkeypatch.setattr(hash_topk_module, "_is_npu", True)
+@pytest.mark.parametrize("backend", ["hip", "npu"])
+def test_hash_topk_padding_mask_after_waterfill(monkeypatch, waterfill, backend):
+    monkeypatch.setattr(hash_topk_module, "_is_hip", backend == "hip")
+    monkeypatch.setattr(hash_topk_module, "_is_npu", backend == "npu")
     monkeypatch.setattr(hash_topk_module, "_is_xpu", False)
     router = HashTopK(topk=2, num_experts=4, vocab_size=2, scoring_func="softmax")
-
-    def append_shared_expert(output, num_tokens):
-        return output._replace(
-            topk_ids=torch.cat((output.topk_ids, torch.full((num_tokens, 1), 4)), 1),
-            topk_weights=torch.cat((output.topk_weights, torch.ones(num_tokens, 1)), 1),
-        )
+    with torch.no_grad():
+        router.tid2eid.copy_(torch.tensor([[0, 1], [2, 3]], dtype=torch.int32))
 
     if waterfill:
-        router.waterfill_balancer = SimpleNamespace(expand_topk=append_shared_expert)
+        with hash_topk_module.envs.SGLANG_DISABLE_STATIC_WATERFILL.override(False):
+            router.waterfill_balancer = WaterfillBalancer(
+                num_routed_experts=4,
+                world_size=1,
+                rank=0,
+                layer_id=0,
+                shared_weight=1.0,
+            )
 
     with (
+        torch.compiler.set_stance("force_eager"),
         patch.object(
             hash_topk_module,
             "_zero_topk_weights_padded_region",
@@ -125,6 +132,9 @@ def test_hash_topk_padding_mask_after_waterfill(monkeypatch, waterfill):
         [2, 3] if waterfill else [2]
     )
     expected = [0.25, 0.25, 1.0] if waterfill else [0.25, 0.25]
+    assert output.topk_ids.tolist() == (
+        [[0, 1, 4], [2, 3, 4]] if waterfill else [[0, 1], [2, 3]]
+    )
     assert output.topk_weights[0].tolist() == expected
     assert not output.topk_weights[1].any()
 
