@@ -69,8 +69,7 @@ class HostVerifyTree:
 
     def row_prefixes(self) -> List[List[int]]:
         """Per verify row, the draft tokens on the path from the root to the
-        row's node, the root excluded: it is the request's last committed token.
-        A chain's row j gets drafts 1..j."""
+        row's node, the root excluded: it is the request's last committed token."""
         retrieve_next_token, retrieve_next_sibling, draft_tokens = self.resolve()
         row_prefixes = []
         for next_token, next_sibling, tokens in zip(

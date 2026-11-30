@@ -646,9 +646,7 @@ class TpModelWorker(BaseTpWorker):
             self.model_runner.maybe_join_ep_ranks()
 
     def _delays_sample(self, forward_batch: ForwardBatch) -> bool:
-        """Under overlap, a non-speculative batch samples only after the last
-        batch's result is processed when a grammar or a custom logit processor
-        reads it, or when SGLANG_ENABLE_DELAY_SAMPLE asks for it."""
+        """Whether sampling waits until the last batch's result is processed."""
         if not self.enable_overlap or self.enable_spec:
             return False
         facts = forward_batch.sampling_info.facts

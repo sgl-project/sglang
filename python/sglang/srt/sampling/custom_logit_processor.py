@@ -26,8 +26,6 @@ ROW_PREFIX_KEY = "__row_prefix__"
 
 
 def output_ids_with_row_prefix(req: "Req", params: Dict[str, Any]) -> array:
-    """The output a row's processor reads: the request's committed output, then
-    the row's draft prefix at speculative verify."""
     row_prefix = params.get(ROW_PREFIX_KEY)
     if not row_prefix:
         return req.output_ids
@@ -560,11 +558,7 @@ def apply_custom_logit_processor(
     row_prefixes: Optional[List[List[int]]] = None,
 ):
     """Apply each request's custom logit processor to its `rows_per_request`
-    consecutive logits rows, in place.
-
-    `row_prefixes`, at speculative verify: per logits row, its `ROW_PREFIX_KEY`
-    value. A processor without `supports_row_prefix` runs on the first row only.
-    """
+    consecutive logits rows, in place."""
     if not sampling_info.facts.custom_logit_processor:
         return
 
@@ -627,8 +621,6 @@ def apply_custom_logit_processor(
 def first_row_only_indices(
     sampling_info: "SamplingBatchInfo",
 ) -> Optional[torch.Tensor]:
-    """The batch indices of the requests whose processor ran on the first row
-    only; None when there are none."""
     indices = [
         entry.indices
         for entry in sampling_info.custom_logit_processor.values()

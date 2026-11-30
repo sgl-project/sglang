@@ -692,9 +692,8 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         )
 
     def custom_logit_processor_needs_sync(self) -> bool:
-        """Whether a speculative verify of the next batch needs this batch's
-        result processed first: its custom logit processors read req.output_ids,
-        which only result processing extends. Decode delays its sample instead."""
+        """Custom logit processors at verify read req.output_ids, which only
+        result processing extends."""
         return (
             self.sampling_info is not None
             and self.sampling_info.facts.custom_logit_processor

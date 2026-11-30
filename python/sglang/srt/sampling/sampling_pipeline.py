@@ -295,17 +295,11 @@ class VerifyStep(msgspec.Struct):
     watermark: Optional[VerifyWatermark]
     watermark_full_mask: bool
     grammar_mask: Optional[GrammarMask] = None
-    # Per verify row, its `ROW_PREFIX_KEY` draft prefix; set for a batch with
-    # custom logit processors.
     row_prefixes: Optional[List[List[int]]] = None
-    # The requests whose processor ran on their first row only
-    # (`supports_row_prefix`).
     first_row_only_indices: Optional[torch.Tensor] = None
 
     @property
     def needs_host_tree(self) -> bool:
-        """Whether the worker copies the draft tree to the host for
-        `build_row_inputs`."""
         return self.facts.grammar or self.facts.custom_logit_processor
 
     def build_row_inputs(
@@ -315,9 +309,7 @@ class VerifyStep(msgspec.Struct):
         logits_output: LogitsProcessorOutput,
         barrier: Optional[Callable[[], None]],
     ) -> None:
-        """Build the grammar mask, row prefixes, and `first_row_only_indices`
-        from `tree`. Call it after the target verify launches, so the host work
-        overlaps the forward."""
+        """Call after the target verify launches, so host work overlaps the forward."""
         if tree is None:
             return
         # Lazy: spec_utils imports the scheduler stack.
@@ -353,8 +345,7 @@ class VerifyStep(msgspec.Struct):
         [bs, width]. A chain verify passes `positions` [bs, width], read by the
         watermark; a tree verify passes its verify input as `tree` instead: the
         penalty walks its `retrieve_next_token` / `retrieve_next_sibling`, and
-        the watermark reads its flat draft tokens, positions, and custom mask. A
-        custom logit processor reads `self.row_prefixes`."""
+        the watermark reads its flat draft tokens, positions, and custom mask."""
         batch = self.batch
         sampling_info = batch.sampling_info
         _adjust_before_watermark(
