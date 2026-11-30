@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 import torch
 
 from sglang.srt.hardware_backend.npu.attention.dcp_metadata import (
+    build_dcp_kv_lens_and_block_tables,
     build_gqa_dcp_extend_layout,
 )
 from sglang.srt.hardware_backend.npu.dcp_extend_gather import (
@@ -62,8 +63,13 @@ def prepare_gqa_dcp_metadata(
             if batch.seq_lens_cpu is not None
             else batch.seq_lens.cpu()
         )
-        local_lens, meta.block_table = backend._get_kv_lens_and_block_tables(
-            lens, batch.req_pool_indices
+        local_lens, meta.block_table = build_dcp_kv_lens_and_block_tables(
+            lens,
+            batch.req_pool_indices,
+            backend.req_to_token,
+            page_size=backend.page_size,
+            dcp_size=backend.dcp_size,
+            dcp_rank=backend.dcp_rank,
         )
         meta.local_lens = local_lens.tolist()
         meta.empty_shards = (local_lens == 0).to(

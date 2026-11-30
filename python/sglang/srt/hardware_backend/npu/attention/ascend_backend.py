@@ -14,6 +14,7 @@ from sglang.srt.hardware_backend.npu.attention.ascend_torch_native_backend impor
     AscendTorchNativeAttnBackend,
 )
 from sglang.srt.hardware_backend.npu.attention.dcp_metadata import (
+    build_dcp_kv_lens_and_block_tables,
     build_mla_dcp_mtp_mask,
 )
 from sglang.srt.hardware_backend.npu.attention.dsa_dcp import (
@@ -54,7 +55,7 @@ from sglang.srt.layers.attention.dsa.utils import (
 )
 from sglang.srt.layers.cp.base import CPAttentionBackendKind, get_cp_strategy
 from sglang.srt.layers.dcp.comm import all_gather_kv_cache_for_dcp
-from sglang.srt.layers.dcp.layout import get_dcp_chain_spec_lens, get_dcp_lens
+from sglang.srt.layers.dcp.layout import get_dcp_chain_spec_lens
 from sglang.srt.layers.radix_attention import AttentionType
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc, window_write_locs
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
@@ -616,31 +617,15 @@ class AscendAttnBackend(AttentionBackend):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Build rank-local paged KV metadata for Ascend DCP."""
         parallel = get_parallel()
-        if is_spec:
-            local_kv_lens = get_dcp_chain_spec_lens(
-                kv_lens_cpu,
-                self.speculative_num_draft_tokens,
-                parallel.attn_dcp_size,
-                parallel.attn_dcp_rank,
-                interleave_size=self.page_size,
-            )
-        else:
-            local_kv_lens = get_dcp_lens(
-                kv_lens_cpu,
-                parallel.attn_dcp_size,
-                parallel.attn_dcp_rank,
-                interleave_size=self.page_size,
-            ).int()
-        page_stride = self.page_size * parallel.attn_dcp_size
-        max_len = int(kv_lens_cpu.max().item()) if kv_lens_cpu.numel() else 0
-        block_tables = (
-            self.req_to_token[req_pool_indices, :max_len:page_stride] // page_stride
-        ).to(torch.int32)
-        if is_spec:
-            block_tables = block_tables.repeat_interleave(
-                self.speculative_num_draft_tokens, dim=0
-            )
-        return local_kv_lens, block_tables
+        return build_dcp_kv_lens_and_block_tables(
+            kv_lens_cpu,
+            req_pool_indices,
+            self.req_to_token,
+            page_size=self.page_size,
+            dcp_size=parallel.attn_dcp_size,
+            dcp_rank=parallel.attn_dcp_rank,
+            num_draft_tokens=self.speculative_num_draft_tokens if is_spec else None,
+        )
 
     def update_verify_buffers_to_fill_after_draft(
         self, spec_info: SpecInput, cuda_graph_bs: Optional[int]

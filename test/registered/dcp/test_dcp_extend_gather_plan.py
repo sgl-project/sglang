@@ -47,6 +47,54 @@ from sglang.test.test_utils import CustomTestCase
 register_cpu_ci(est_time=8, suite="base-a-test-cpu")
 
 
+class TestGQADecodeMetadata(CustomTestCase):
+    def test_empty_local_shards(self):
+        page_size = 128
+        dcp_size, dcp_rank = 2, 1
+        page_stride = page_size * dcp_size
+        # Two allocator pages per request, each spanning both ranks.
+        page_ids = torch.tensor([[4, 7], [3, 8], [2, 6]])
+        req_to_token = page_ids[..., None] * page_stride + torch.arange(page_stride)
+        req_to_token = req_to_token.flatten(1)
+        req_to_token[2, page_size:] = 0
+        backend = SimpleNamespace(
+            page_size=page_size,
+            dcp_size=dcp_size,
+            dcp_rank=dcp_rank,
+            req_to_token=req_to_token,
+        )
+        req_pool_indices = torch.tensor([2, 0])
+        for lengths, local_lens, block_table, empty_shards in (
+            ([1, 128], [0, 0], [[2], [4]], [True, True]),
+            ([128, 385], [0, 129], [[2, 0], [4, 7]], [True, False]),
+        ):
+            with self.subTest(lengths=lengths):
+                seq_lens = torch.tensor(lengths)
+                cache_locs = localize_dcp_indices(
+                    req_to_token[req_pool_indices, seq_lens - 1],
+                    dcp_size,
+                    dcp_rank,
+                    page_size,
+                )
+                batch = SimpleNamespace(
+                    forward_mode=SimpleNamespace(
+                        is_decode=lambda: True, is_extend=lambda: False
+                    ),
+                    out_cache_loc=cache_locs,
+                    seq_lens=seq_lens,
+                    seq_lens_cpu=seq_lens,
+                    req_pool_indices=req_pool_indices,
+                )
+                meta = prepare_gqa_dcp_metadata(backend, batch)
+                self.assertEqual(meta.local_lens, local_lens)
+                torch.testing.assert_close(
+                    meta.block_table, torch.tensor(block_table, dtype=torch.int32)
+                )
+                torch.testing.assert_close(
+                    meta.empty_shards, torch.tensor(empty_shards)
+                )
+
+
 class TestGQAPagedExtendLayout(CustomTestCase):
     def test_uneven_request_lengths_round_trip_through_page_table(self):
         page_size = 128
