@@ -203,6 +203,7 @@ class MultiLayerEagleDraftWorker(EagleDraftWorkerBase):
         memory_pool_config=None,
         req_to_token_pool=None,
         token_to_kv_pool_allocator=None,
+        sampling_params_pool=None,
     ):
         """Allocate draft KV cache pools (called by scheduler)."""
         self.req_to_token_pool = req_to_token_pool
@@ -211,6 +212,7 @@ class MultiLayerEagleDraftWorker(EagleDraftWorkerBase):
             memory_pool_config=memory_pool_config,
             req_to_token_pool=req_to_token_pool,
             token_to_kv_pool_allocator=token_to_kv_pool_allocator,
+            sampling_params_pool=sampling_params_pool,
         )
         check_draft_branch_tail_copy(
             self.draft_runner.token_to_kv_pool, self.topk, get_schedule().page_size

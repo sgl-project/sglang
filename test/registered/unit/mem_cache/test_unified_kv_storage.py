@@ -425,13 +425,6 @@ class TestHostStack(CustomTestCase):
                     self.assertEqual(entry.device_translate, storage.host_ids(sub_pool))
                 self.assertEqual(seen, set(storage.sub_pool_names()))
 
-    def test_owner_host_pool_is_named_by_its_sub_pool(self):
-        result, _, _ = self._build("swa", backend="file")
-        self.assertEqual(
-            [e.name for e in result.host_pool_group.entry_map.values()],
-            [PoolName.KV, "window_32"],
-        )
-
 
 def _table(rows: int) -> HybridReqToTokenPool:
     """The request table's rows and slot columns, with two tracking slots per

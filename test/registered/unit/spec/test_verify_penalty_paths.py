@@ -4,12 +4,20 @@ from unittest.mock import patch
 
 import torch
 
-from sglang.srt.sampling.penalties import PenaltyStatusPool, StepPenalties
-from sglang.srt.sampling.sampling_batch_info import ProcessorEntry, SamplingBatchInfo
+from sglang.srt.sampling.penalties import PenaltyStatusPool
+from sglang.srt.sampling.sampling_batch_info import (
+    ProcessorEntry,
+    SamplingBatchInfo,
+    SamplingFacts,
+)
 from sglang.srt.sampling.sampling_params import SamplingParams
-from sglang.srt.sampling.sampling_pipeline import VerifyRoute, VerifyStep
+from sglang.srt.sampling.sampling_pipeline import VerifyStep
 from sglang.srt.speculative import eagle_utils
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.sampling_test_utils import (
+    build_step_penalties,
+    dense_logit_bias_rows,
+)
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
@@ -33,7 +41,7 @@ def _step(num_reqs):
     pool = PenaltyStatusPool(VOCAB_SIZE, "cpu")
     pool.alloc(reqs)
     pool.reset_history(reqs)
-    return StepPenalties.build(reqs, pool)
+    return build_step_penalties(reqs, pool)
 
 
 def _sampling_info(bs):
@@ -42,11 +50,7 @@ def _sampling_info(bs):
         top_ps=torch.ones(bs),
         top_ks=torch.ones(bs, dtype=torch.int32),
         min_ps=torch.zeros(bs),
-        is_all_greedy=True,
-        is_any_greedy=True,
-        need_top_p_sampling=False,
-        need_top_k_sampling=False,
-        need_min_p_sampling=False,
+        facts=SamplingFacts(all_greedy=True, any_greedy=True),
         vocab_size=VOCAB_SIZE,
         device="cpu",
     )
@@ -60,7 +64,7 @@ def _row_counts(logits, tokens):
 def _verify(batch, grammar_mask=None):
     return VerifyStep(
         batch=batch,
-        route=VerifyRoute(adjusts_logits=True, need_truncated_sampling=False),
+        facts=batch.sampling_info.facts,
         watermark=None,
         watermark_full_mask=True,
         grammar_mask=grammar_mask,
@@ -80,7 +84,9 @@ class TestVerifyPenaltyPaths(CustomTestCase):
         batch = SimpleNamespace(
             device="cpu",
             seq_lens=torch.tensor([4]),
-            sampling_info=SimpleNamespace(step_penalties=step),
+            sampling_info=SimpleNamespace(
+                step_penalties=step, facts=SamplingFacts(penalties=True)
+            ),
             forward_mode=SimpleNamespace(is_idle=lambda: False),
         )
         logits_output = SimpleNamespace(
@@ -115,7 +121,8 @@ class TestVerifyPenaltyPaths(CustomTestCase):
         info = _sampling_info(bs)
         info.step_penalties = _step(bs)
         generator = torch.Generator().manual_seed(0)
-        info.logit_bias = torch.randn(bs, VOCAB_SIZE, generator=generator)
+        logit_bias = torch.randn(bs, VOCAB_SIZE, generator=generator)
+        info.logit_bias = dense_logit_bias_rows(logit_bias)
         logits = (torch.randn(bs * width, VOCAB_SIZE, generator=generator) * 4).to(
             torch.bfloat16
         )
@@ -125,14 +132,16 @@ class TestVerifyPenaltyPaths(CustomTestCase):
             expected, verify_tokens, next_child=next_child, next_sibling=next_sibling
         )
         expected.masked_fill_(banned, float("-inf"))
-        expected.view(bs, width, VOCAB_SIZE).add_(info.logit_bias[:, None, :])
+        expected.view(bs, width, VOCAB_SIZE).add_(logit_bias[:, None, :])
 
         def processor(logits, custom_params):
             seen.append((logits.clone(), custom_params))
             raise _Stop
 
         seen = []
-        info.has_custom_logit_processor = True
+        info.facts = SamplingFacts(
+            all_greedy=True, any_greedy=True, custom_logit_processor=True
+        )
         info.custom_params = [{"req": 0}, {"req": 1}]
         info.custom_logit_processor = {
             0: ProcessorEntry(processor=processor, rows=[1], indices=torch.tensor([1]))
