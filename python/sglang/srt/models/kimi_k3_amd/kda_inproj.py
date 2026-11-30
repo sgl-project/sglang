@@ -26,6 +26,7 @@ from sglang.srt.models.kimi_k3_rocm_quant import (
     _is_processed_quark_channel_fp8,
     _is_quark_channel_fp8,
     _is_quark_channel_fp8_scheme,
+    _k3_channel_fp8_checkpoint_weight,
     _k3_channel_fp8_to_bf16,
 )
 from sglang.srt.utils import is_gfx95_supported
@@ -226,14 +227,13 @@ def k3_merge_kda_inproj_fp8(
     f_a_proj: nn.Module,
     b_proj: nn.Module,
     f_b_proj: nn.Module,
-) -> Optional[tuple[list[int], Optional[torch.Tensor]]]:
+) -> Optional[tuple[list[int], torch.Tensor]]:
     # Returns (merged split sizes, BF16 f_b), or None when no tail was reserved.
     mods = (qkvg_proj, f_a_proj, b_proj, f_b_proj)
     wide = sum(qkvg_sizes)
-    # A processed restore (ShardedStateLoader, RemoteModelLoader) has the merged tail;
-    # only the sizes return, and f_b_proj runs f_b.
+    # A processed restore (ShardedStateLoader, RemoteModelLoader) already holds the tail.
     if _is_processed_quark_channel_fp8(qkvg_proj):
-        return _kda_inproj_fp8_processed_sizes(
+        return _kda_inproj_fp8_processed(
             qkvg_proj=qkvg_proj,
             qkvg_sizes=qkvg_sizes,
             f_a_proj=f_a_proj,
@@ -271,14 +271,14 @@ def k3_merge_kda_inproj_fp8(
     return sizes, f_b
 
 
-def _kda_inproj_fp8_processed_sizes(
+def _kda_inproj_fp8_processed(
     *,
     qkvg_proj: nn.Module,
     qkvg_sizes: list[int],
     f_a_proj: nn.Module,
     b_proj: nn.Module,
     f_b_proj: nn.Module,
-) -> Optional[tuple[list[int], None]]:
+) -> Optional[tuple[list[int], torch.Tensor]]:
     in_dim, rows = qkvg_proj.weight.shape
     wide = sum(qkvg_sizes)
     tail = rows - wide
@@ -288,25 +288,24 @@ def _kda_inproj_fp8_processed_sizes(
     if not (
         all(_is_processed_quark_channel_fp8(m) for m in (f_a_proj, b_proj, f_b_proj))
         and f_a_proj.weight.shape[0] == b_proj.weight.shape[0] == in_dim
+        and f_b_proj.weight.element_size() == 1
         and tail >= n_fa + n_b
     ):
         raise RuntimeError(
             "fused_qkvg_proj has a processed [f_a | b] tail but the KDA in-proj "
             "weights are not the processed Quark per-channel FP8 layout it holds."
         )
-    # A state saved without the tail loads into a narrowed view;
-    # the weight may be preshuffled, the scales never are.
-    scale = qkvg_proj.weight_scale.reshape(-1)
+    # A state saved without the tail loads into a narrowed view,
+    # so the tail must hold f_a_proj/b_proj's own bytes and scales.
+    tail_weight = _k3_channel_fp8_checkpoint_weight(qkvg_proj)[wide:]
+    tail_scale = qkvg_proj.weight_scale.reshape(-1)[wide:]
     # The merge writes pad scales of 1.0 that processing may rescale (2x for e4m3fnuz);
     # any pad scales must be positive and equal.
-    pad_scale = scale[wide + n_fa + n_b :]
-    # A narrow b_proj may be restored dequantized to BF16, with no scale to compare.
-    b_scale = b_proj.weight_scale
+    pad_scale = tail_scale[n_fa + n_b :]
     if not (
-        torch.equal(scale[wide : wide + n_fa], f_a_proj.weight_scale.reshape(-1))
-        and (
-            b_scale is None
-            or torch.equal(scale[wide + n_fa : wide + n_fa + n_b], b_scale.reshape(-1))
+        _tail_holds(tail_weight[:n_fa], tail_scale[:n_fa], f_a_proj)
+        and _tail_holds(
+            tail_weight[n_fa : n_fa + n_b], tail_scale[n_fa : n_fa + n_b], b_proj
         )
         and bool((pad_scale > 0).all())
         and bool((pad_scale == pad_scale[:1]).all())
@@ -317,4 +316,22 @@ def _kda_inproj_fp8_processed_sizes(
             "with the same SGLANG_OPT_HIP_K3_FUSE_KDA_INPROJ setting, or save it again "
             "from the original checkpoint."
         )
-    return [*qkvg_sizes, n_fa, n_b, tail - n_fa - n_b], None
+    # The same BF16 f_b a fresh load caches; e4m3fnuz bytes with 2x scales dequantize equal.
+    f_b = _k3_channel_fp8_to_bf16(
+        module=f_b_proj, weight=_k3_channel_fp8_checkpoint_weight(f_b_proj)
+    ).contiguous()
+    return [*qkvg_sizes, n_fa, n_b, tail - n_fa - n_b], f_b
+
+
+def _tail_holds(
+    tail_weight: torch.Tensor, tail_scale: torch.Tensor, linear: nn.Module
+) -> bool:
+    # tail_weight is [out, in] in the processed FP8 format.
+    # A linear without a scale is QuarkW8A8Fp8's BF16 dequant of an N % 16 != 0 partition.
+    if linear.weight_scale is None:
+        dequant = tail_weight.to(torch.float32) * tail_scale.view(-1, 1)
+        return torch.equal(dequant.to(linear.weight.dtype), linear.weight.t())
+    return torch.equal(tail_scale, linear.weight_scale.reshape(-1)) and torch.equal(
+        tail_weight.view(torch.uint8),
+        _k3_channel_fp8_checkpoint_weight(linear).view(torch.uint8),
+    )

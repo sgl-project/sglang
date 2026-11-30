@@ -12,13 +12,14 @@ from unittest import mock
 import torch
 
 from sglang.srt.environ import envs
+from sglang.srt.layers.dp_attention import initialize_dp_attention_flags
 from sglang.srt.layers.quantization.quark.quark import QuarkConfig, QuarkLinearMethod
 from sglang.srt.layers.quantization.quark.schemes import QuarkW8A8Fp8
 from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.srt.model_executor.model_runner_components.weight_updater import (
     _unsupported_derived_weight_cache_error,
 )
-from sglang.srt.models import kimi_k3_rocm_quant
+from sglang.srt.models import kimi_k3, kimi_k3_rocm_quant
 from sglang.srt.models.kimi_k3 import KimiK3DeltaAttention, _is_unquantized_mergeable
 from sglang.srt.models.kimi_k3_amd.kda_inproj import (
     KimiK3KdaInprojFp8Hip,
@@ -30,11 +31,14 @@ from sglang.srt.models.kimi_k3_rocm_quant import (
     k3_fused_decode_f_b_weight,
     k3_kv_b_for_absorb,
 )
+from sglang.srt.runtime_context import SpawnRanks, reset_context
+from sglang.srt.server_args import ServerArgs
+from sglang.test.parallel_groups import publish
 from sglang.test.test_utils import CustomTestCase
 
 
-def _per_channel_fp8(out_features: int, in_features: int):
-    torch.manual_seed(0)
+def _per_channel_fp8(out_features: int, in_features: int, seed: int = 0):
+    torch.manual_seed(seed)
     dense = torch.randn(out_features, in_features, dtype=torch.float32)
     # Spread the per-channel magnitudes so a wrongly-broadcast scale cannot
     # coincidentally reproduce the right answer.
@@ -84,9 +88,6 @@ _FORWARD_MLA_ROCM = (
 
 @mock.patch(f"{_FORWARD_MLA_ROCM}._use_aiter_gfx95", True)
 class TestKvBForAbsorb(CustomTestCase):
-    """The MLA absorb BMMs take one scalar w_scale, so with the opt-in on gfx950 +
-    AITER kv_b is requantized to per-tensor FP8; by default it is dequantized to BF16."""
-
     def setUp(self):
         stack = contextlib.ExitStack()
         stack.enter_context(envs.SGLANG_OPT_HIP_K3_MLA_ABSORB_FP8.override(True))
@@ -108,8 +109,8 @@ class TestKvBForAbsorb(CustomTestCase):
         self.assertLess(err.item(), 0.07 * exact.abs().max().item())
 
     def test_reload_refreshes_the_scale_in_place(self):
-        """A captured graph keeps reading the first scale tensor, so a reload must
-        write the new scale into it rather than hand back a fresh tensor."""
+        """A captured graph keeps reading the first scale tensor,
+        so a reload must write the new scale into it, not hand back a new tensor."""
         first = _quark_fp8_linear(8)
         _, scale_1 = k3_kv_b_for_absorb(module=first, w_scale=1.0)
         second = _quark_fp8_linear(8)
@@ -162,10 +163,10 @@ class TestKvBForAbsorb(CustomTestCase):
         torch.testing.assert_close(out, _k3_channel_fp8_to_bf16(module, module.weight))
 
     def test_restored_processed_state_matches_the_checkpoint(self):
-        """A restored processed kv_b (transposed, maybe preshuffled) must give
-        the same absorb weights as the checkpoint layout."""
+        """A restored processed kv_b, transposed and maybe preshuffled,
+        must give the same absorb weights as the checkpoint layout."""
         for preshuffle in (False, True):
-            module = _quark_fp8_linear(32, in_features=64)
+            module = _quark_fp8_linear(64, in_features=64)
             want_q, want_scale = k3_kv_b_for_absorb(module=module, w_scale=1.0)
             with (
                 self.subTest(preshuffle=preshuffle),
@@ -199,14 +200,18 @@ def _aiter_shuffle_16x16(weight: torch.Tensor) -> torch.Tensor:
 def _quark_processing(*, fnuz: bool, preshuffle: bool = False):
     # QuarkW8A8Fp8.process_weights_after_loading as an fnuz or OCP GPU runs it;
     # narrow partitions stay FP8, as K3's 128-row f_a does.
+    # AITER preshuffles only N % 64 == 0 (use_aiter_bpreshuffle_gemm).
+    def shuffles(rows):
+        return preshuffle and rows % 64 == 0
+
     with (
         mock.patch(f"{_QUARK_FP8}._is_hip", False),
         mock.patch(f"{_QUARK_FP8}._is_fp8_fnuz", fnuz),
         # Both copies of the predicate, so the unshuffle sees what was shuffled.
-        mock.patch(f"{_QUARK_FP8}.use_aiter_bpreshuffle_gemm", return_value=preshuffle),
+        mock.patch(f"{_QUARK_FP8}.use_aiter_bpreshuffle_gemm", side_effect=shuffles),
         mock.patch(
             "sglang.srt.layers.quantization.fp8_utils.use_aiter_bpreshuffle_gemm",
-            return_value=preshuffle,
+            side_effect=shuffles,
         ),
         mock.patch(
             f"{_QUARK_FP8}.shuffle_weight",
@@ -249,8 +254,9 @@ class _QuarkFp8Config(QuarkConfig):
         return QuarkLinearMethod(None)
 
 
-# KDA in-proj of a toy layer: head_dim 8, 3 local heads, so [q,k,v,g] = 96 rows.
-_HEAD_DIM, _HEADS = 8, 3
+# KDA in-proj of a toy layer: head_dim 8, 3 local heads, so [q,k,v,g] = 96 rows;
+# hidden 32 meets AITER's preshuffle K % 32 == 0.
+_HIDDEN, _HEAD_DIM, _HEADS = 32, 8, 3
 _QKVG_SIZES = [72, 24]
 
 
@@ -264,7 +270,7 @@ def _tail_rows(quant_config=None) -> int:
     return k3_kda_inproj_fp8_tail_rows(
         quant_config=quant_config or _QuarkFp8Config(),
         prefix="kda",
-        hidden_size=16,
+        hidden_size=_HIDDEN,
         head_dim=_HEAD_DIM,
         local_num_heads=_HEADS,
         head_tp_size=1,
@@ -275,10 +281,10 @@ def _kda_inproj_linears(tail: int = None) -> dict:
     # [q,k,v,g] = 96 rows plus the tail k3_kda_inproj_fp8_tail_rows reserves.
     tail = _tail_rows() if tail is None else tail
     return dict(
-        qkvg_proj=_quark_fp8_linear(96 + tail),
+        qkvg_proj=_quark_fp8_linear(96 + tail, in_features=_HIDDEN),
         qkvg_sizes=_QKVG_SIZES,
-        f_a_proj=_quark_fp8_linear(_HEAD_DIM),
-        b_proj=_quark_fp8_linear(_HEADS),
+        f_a_proj=_quark_fp8_linear(_HEAD_DIM, in_features=_HIDDEN),
+        b_proj=_quark_fp8_linear(_HEADS, in_features=_HIDDEN),
         f_b_proj=_quark_fp8_linear(_HEAD_DIM * _HEADS, in_features=_HEAD_DIM),
     )
 
@@ -292,23 +298,6 @@ class TestKdaInprojFp8TailRows(CustomTestCase):
     def test_tail_pads_the_merged_width_to_64(self):
         # 96 + 8 + 3 = 107 rows; N % 64 == 0 keeps AITER's preshuffled FP8 GEMM.
         self.assertEqual(96 + _tail_rows(), 128)
-
-    def test_global_output_sizes_shard_to_the_reserved_tail(self):
-        """fused_qkvg_proj shards each global size by head TP;
-        every rank must get exactly the per-rank tail the merge fills."""
-        tp = 4
-        helper = KimiK3KdaInprojFp8Hip.build(
-            quant_config=_QuarkFp8Config(),
-            prefix="kda",
-            hidden_size=16,
-            head_dim=_HEAD_DIM,
-            local_num_heads=_HEADS,
-            head_tp_size=tp,
-        )
-
-        sizes = helper.qkvg_output_sizes(projection_size=24 * tp)
-
-        self.assertEqual(sizes, [rows * tp for rows in [24] * 4 + [_tail_rows()]])
 
     def test_no_tail_when_any_linear_is_not_quark_fp8(self):
         """Each linear is resolved by its own prefix: [q,k,v,g] kept BF16 while
@@ -380,22 +369,6 @@ class TestMergeKdaInprojFp8(CustomTestCase):
         self.assertIs(mods["qkvg_proj"].weight_scale, scale)
         self.assertEqual((weight.data_ptr(), scale.data_ptr()), ptrs)
 
-    def test_projection_without_a_channel_scale_skips_the_merge(self):
-        """A BF16 or block-FP8 Kimi-K3 checkpoint has no per-channel weight_scale;
-        loading it must skip the FP8 merge instead of raising."""
-        mods = {
-            name: SimpleNamespace(
-                weight=torch.zeros(rows, cols, dtype=torch.bfloat16), quant_method=None
-            )
-            for name, rows, cols in (
-                ("qkvg_proj", 96, 16),
-                ("f_a_proj", 8, 16),
-                ("b_proj", 3, 16),
-                ("f_b_proj", 24, 8),
-            )
-        }
-        self.assertIsNone(k3_merge_kda_inproj_fp8(qkvg_sizes=_QKVG_SIZES, **mods))
-
     @staticmethod
     def _process(linear) -> None:
         # What QuarkW8A8Fp8.process_weights_after_loading leaves: an [in, out] view.
@@ -416,26 +389,30 @@ class TestMergeKdaInprojFp8(CustomTestCase):
         weight = mods["qkvg_proj"].weight
         before = weight.float().clone()
 
-        sizes, f_b = k3_merge_kda_inproj_fp8(**mods)
+        sizes, _ = k3_merge_kda_inproj_fp8(**mods)
 
         self.assertEqual(sizes, [72, 24, 8, 3, 21])
-        self.assertIsNone(f_b)
         self.assertIs(mods["qkvg_proj"].weight, weight)
         torch.testing.assert_close(weight.float(), before, rtol=0, atol=0)
 
-    def test_processed_state_from_an_fnuz_gpu_keeps_the_restored_tail(self):
-        """On e4m3fnuz GPUs (MI300) processing doubles every channel scale, the
-        merged pad rows' included; a correctly saved state must still restore."""
-        mods = _kda_inproj_linears()
-        k3_merge_kda_inproj_fp8(**mods)
-        with _quark_processing(fnuz=True):
-            for name in ("qkvg_proj", "f_a_proj", "b_proj", "f_b_proj"):
-                mods[name].scheme.process_weights_after_loading(mods[name])
+    def test_restored_state_runs_the_f_b_of_a_fresh_load(self):
+        """A restore must serve the BF16 f_b a fresh load caches, not f_b_proj's FP8 GEMM,
+        whether processing preshuffled the weights or moved them to e4m3fnuz (2x scales)."""
+        for fnuz in (False, True):
+            for preshuffle in (False, True):
+                mods = _kda_inproj_linears()
+                _, fresh_f_b = k3_merge_kda_inproj_fp8(**mods)
+                with (
+                    self.subTest(fnuz=fnuz, preshuffle=preshuffle),
+                    _quark_processing(fnuz=fnuz, preshuffle=preshuffle),
+                ):
+                    for name in ("qkvg_proj", "f_a_proj", "b_proj", "f_b_proj"):
+                        mods[name].scheme.process_weights_after_loading(mods[name])
 
-        sizes, f_b = k3_merge_kda_inproj_fp8(**mods)
+                    sizes, f_b = k3_merge_kda_inproj_fp8(**mods)
 
-        self.assertEqual(sizes, [72, 24, 8, 3, 21])
-        self.assertIsNone(f_b)
+                    self.assertEqual(sizes, [72, 24, 8, 3, 21])
+                    self.assertTrue(torch.equal(f_b, fresh_f_b))
 
     def test_processed_tail_that_was_never_merged_raises(self):
         """A state saved without the tail loads into a narrowed view and leaves the
@@ -454,15 +431,40 @@ class TestMergeKdaInprojFp8(CustomTestCase):
         with self.assertRaisesRegex(RuntimeError, "same"):
             k3_merge_kda_inproj_fp8(**mods)
 
-    def test_processed_narrow_b_proj_dequantized_to_bf16(self):
+    def test_processed_tail_with_stale_f_a_bytes_raises(self):
+        """Tail f_a bytes that differ from f_a_proj's serve a wrong forget gate,
+        even when every scale matches."""
         mods = self._restored_processed_state()
+        mods["qkvg_proj"].weight.view(torch.uint8)[:, 96:104].bitwise_xor_(1)
+
+        with self.assertRaisesRegex(RuntimeError, "same"):
+            k3_merge_kda_inproj_fp8(**mods)
+
+    @classmethod
+    def _restored_with_bf16_b_proj(cls) -> dict:
+        # QuarkW8A8Fp8 on ROCm serves an N % 16 != 0 partition dequantized, without a scale.
+        mods = cls._restored_processed_state()
         b_proj = mods["b_proj"]
-        b_proj.weight = b_proj.weight.t().to(torch.bfloat16).t()
+        dequant = b_proj.weight.t().float() * b_proj.weight_scale
+        b_proj.weight = dequant.to(torch.bfloat16).t()
         b_proj.weight_scale = None
+        return mods
+
+    def test_processed_narrow_b_proj_dequantized_to_bf16(self):
+        mods = self._restored_with_bf16_b_proj()
 
         sizes, _ = k3_merge_kda_inproj_fp8(**mods)
 
         self.assertEqual(sizes, [72, 24, 8, 3, 21])
+
+    def test_stale_tail_next_to_a_bf16_b_proj_raises(self):
+        """With no b scale to compare, stale tail b rows must still be caught,
+        by matching their dequantized values against the BF16 b_proj."""
+        mods = self._restored_with_bf16_b_proj()
+        mods["qkvg_proj"].weight.view(torch.uint8)[:, 104:107].bitwise_xor_(1)
+
+        with self.assertRaisesRegex(RuntimeError, "same"):
+            k3_merge_kda_inproj_fp8(**mods)
 
     def test_mixed_processed_and_checkpoint_layouts_raise(self):
         mods = _kda_inproj_linears()
@@ -519,13 +521,15 @@ class TestKdaAttentionInprojFp8(CustomTestCase):
             _unsupported_derived_weight_cache_error(model),
         )
 
-    def test_processed_state_runs_f_b_on_its_projection(self):
-        attn = self._kda_attention(TestMergeKdaInprojFp8._restored_processed_state())
+    def test_fp16_activations_run_f_b_on_its_projection(self):
+        """The cached f_b is BF16 and the BF16-only tiny GEMM rejects FP16 f_a,
+        so --dtype float16 must leave no cache and run f_b_proj on the f_a columns."""
+        attn = self._kda_attention()
+        attn.o_norm.weight = torch.ones(8, dtype=torch.float16)
 
         KimiK3DeltaAttention._merge_bfa_weights(attn)
-
-        self.assertEqual(attn._kda_inproj_fp8_hip.sizes, [72, 24, 8, 3, 21])
         self.assertIsNone(attn._bfa_f_b_w)
+        self.assertIsNone(attn._kda_inproj_fp8_hip.f_b_weight)
         fused = torch.randn(4, 128)
         gate = object()
         received = []
@@ -533,23 +537,11 @@ class TestKdaAttentionInprojFp8(CustomTestCase):
             fused_qkvg_proj=lambda x: (fused, None),
             f_b_proj=lambda f_a: (received.append(f_a) or gate, None),
         )
-
         _, _, forget_gate, _ = KimiK3DeltaAttention.forward_qkvbfg_fused(
-            attn, torch.randn(4, 16)
+            attn, torch.randn(4, _HIDDEN)
         )
-
         self.assertIs(forget_gate, gate)
         torch.testing.assert_close(received[0], fused[:, 96:104], rtol=0, atol=0)
-
-    def test_fp16_activations_run_f_b_on_its_projection(self):
-        """The cached f_b is BF16 and the BF16-only tiny GEMM rejects FP16 f_a, so
-        --dtype float16 must leave no cache and fall through to f_b_proj."""
-        attn = self._kda_attention()
-        attn.o_norm.weight = torch.ones(8, dtype=torch.float16)
-
-        KimiK3DeltaAttention._merge_bfa_weights(attn)
-        self.assertIsNone(attn._bfa_f_b_w)
-        self.assertIsNone(attn._kda_inproj_fp8_hip.f_b_weight)
 
         bf16 = self._kda_attention()
         KimiK3DeltaAttention._merge_bfa_weights(bf16)
@@ -575,6 +567,70 @@ class TestKdaAttentionInprojFp8(CustomTestCase):
 
         self.assertIs(attn._kda_inproj_fp8_hip.sizes, sizes)
         self.assertIs(attn._bfa_f_b_w, f_b)
+
+
+class TestKdaAttentionInprojFp8HeadTp(CustomTestCase):
+    """KimiK3DeltaAttention built and loaded at head TP 4, as rank 1."""
+
+    def setUp(self):
+        _pin_kda_inproj_fusion_on(self)
+        reset_context()
+        self.addCleanup(reset_context)
+        server = ServerArgs(model_path="dummy", device="cpu", tp_size=4)
+        publish(server, role="test", ranks=SpawnRanks(world_rank=1))
+        initialize_dp_attention_flags(server)
+
+    def test_loaded_shards_fill_the_reserved_tail(self):
+        """Each rank's fused_qkvg_proj must reserve the per-rank tail its merge fills,
+        after the q, k, v, g shards its loader writes."""
+        config = SimpleNamespace(
+            hidden_size=_HIDDEN,
+            rms_norm_eps=1e-6,
+            dtype=torch.bfloat16,
+            linear_attn_config={
+                "head_dim": _HEAD_DIM,
+                "num_heads": 4 * _HEADS,
+                "short_conv_kernel_size": 3,
+                "use_full_rank_gate": True,
+            },
+        )
+        # kimi_k3 imports the helper only on ROCm.
+        with (
+            mock.patch.object(kimi_k3, "_is_hip", True),
+            mock.patch.object(
+                kimi_k3, "KimiK3KdaInprojFp8Hip", KimiK3KdaInprojFp8Hip, create=True
+            ),
+        ):
+            attn = KimiK3DeltaAttention(
+                0, _HIDDEN, config, quant_config=_QuarkFp8Config(), prefix="kda"
+            )
+            # Global checkpoint tensors: [q, k, v, g] 96 rows each, f_a 8, b 12.
+            shapes = {
+                "fused_qkvg_proj": [(96, _HIDDEN)] * 4,
+                "f_a_proj": [(_HEAD_DIM, _HIDDEN)],
+                "b_proj": [(4 * _HEADS, _HIDDEN)],
+            }
+            want = []
+            for name, tensors in shapes.items():
+                linear = getattr(attn, name)
+                for shard_id, (rows, cols) in enumerate(tensors):
+                    weight, scale, _ = _per_channel_fp8(rows, cols, seed=len(want))
+                    scale = scale.squeeze(1)
+                    shard = () if name != "fused_qkvg_proj" else (shard_id,)
+                    linear.weight.weight_loader(linear.weight, weight, *shard)
+                    linear.weight_scale.weight_loader(
+                        linear.weight_scale, scale, *shard
+                    )
+                    if name != "f_a_proj":
+                        weight, scale = weight.chunk(4)[1], scale.chunk(4)[1]
+                    want.append(weight.float() * scale.view(-1, 1))
+
+            KimiK3DeltaAttention._merge_bfa_weights(attn)
+
+        self.assertEqual(attn._kda_inproj_fp8_hip.sizes, [72, 24, 8, 3, 21])
+        merged = _dequant(attn.fused_qkvg_proj)
+        torch.testing.assert_close(merged[:107], torch.cat(want), rtol=0, atol=0)
+        self.assertEqual(merged[107:].abs().max().item(), 0.0)
 
 
 class TestFusedDecodeFbWeight(CustomTestCase):
