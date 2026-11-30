@@ -979,6 +979,10 @@ class Envs:
     # Exclusive L3: a page reloaded from L3 leaves L3 once its host insert
     # lands, and is written again at host eviction like any host-only page.
     SGLANG_ENABLE_HICACHE_EXCLUSIVE_L3_MOVE_ON_RELOAD = EnvBool(False)
+    # Prefill PD with write_back: eviction backups skip the D2H wait on the forward
+    # stream (an evictable node's KV is final), and the next forward waits on them
+    # instead of the host; exclusive L3 waits for them before reading host pages.
+    SGLANG_ENABLE_HICACHE_EVICTION_BACKUP_OVERLAP = EnvBool(False)
     # Log, per pipeline stage, how the forward's per-layer waits covered the
     # layers of steps that read a layered HiCache load-back.
     SGLANG_LOG_HICACHE_LAYER_WAITS = EnvBool(False)

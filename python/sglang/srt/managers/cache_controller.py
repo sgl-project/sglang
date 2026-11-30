@@ -17,6 +17,7 @@ limitations under the License.
 import logging
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from queue import Empty, Queue
 from typing import TYPE_CHECKING, Any, Callable, List, NamedTuple, Optional
@@ -413,6 +414,9 @@ class HiCacheController:
     # own thread, prefetch_query_thread.
     settle_miss_at_pp0 = False
     query_ahead = False
+    # True inside writes_with_final_kv: writes skip the D2H wait on the forward stream.
+    # A class default, so controllers built without __init__ (test doubles) read False.
+    _writes_skip_forward_fence = False
     prefetch_query_thread: Optional[threading.Thread] = None
     prefetch_reduce_queue: Optional[Queue] = None
     # Issue order of the next L3 lookup, the same on every rank.
@@ -1194,7 +1198,7 @@ class HiCacheController:
         host_indices, device_indices, pool_transfers = self._move_write_operation(op)
         self.write_queue.clear()
 
-        if self.write_fence_stream is not None:
+        if self.write_fence_stream is not None and not self._writes_skip_forward_fence:
             # The copy may read KV a forward is still writing: under overlap
             # scheduling a finished request is cached while the next forward
             # writes its last token, and an evicted SWA page can belong to an
@@ -1222,6 +1226,19 @@ class HiCacheController:
                 num_bytes=self._transfer_num_bytes(op),
             )
         )
+
+    @contextmanager
+    def writes_with_final_kv(self):
+        """Backups queued inside skip the D2H wait on the forward stream; the caller
+        guarantees no in-flight forward reads or writes their device KV."""
+        self.start_writing()
+        outer = self._writes_skip_forward_fence
+        self._writes_skip_forward_fence = True
+        try:
+            yield
+            self.start_writing()
+        finally:
+            self._writes_skip_forward_fence = outer
 
     def _transfer_num_bytes(self, op: CacheOperation) -> int:
         return len(op.device_indices) * self.mem_pool_host.size_per_token

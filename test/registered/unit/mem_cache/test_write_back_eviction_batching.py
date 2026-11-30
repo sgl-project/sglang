@@ -12,6 +12,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from sglang.srt.disaggregation.kv_events import BlockRemoved, BlockStored, StorageMedium
+from sglang.srt.environ import envs
 from sglang.srt.mem_cache import unified_radix_cache
 from sglang.srt.mem_cache.base_prefix_cache import EvictParams, InsertParams
 from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
@@ -21,6 +22,7 @@ from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.unified_cache.cache_action import BackupKV
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
+from sglang.srt.runtime_context import get_disagg
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.hicache_write_back_fixtures import (
     BATCH_TOKENS,
@@ -286,6 +288,105 @@ class _WriteBackBatchingSuite:
                 self.assertTrue(freed)
                 self.assertEqual({e[1] for e in cc.log if e[0] == "wait"}, streams)
                 cache.sanity_check()
+
+    def test_eviction_backup_overlap_skips_the_forward_fence(self):
+        """SGLANG_ENABLE_HICACHE_EVICTION_BACKUP_OVERLAP on a prefill PD cache
+        without overlap scheduling: eviction copies are submitted without waiting
+        on the forward stream, the host never waits on them, and the forward and
+        current streams wait on each copy before its victims' pages are freed.
+        With overlap scheduling the flag does not engage: copies stay behind the
+        forward stream."""
+        setup_allocator_context()
+        for forward_on_fence_stream in (False, True):
+            engaged = not forward_on_fence_stream
+            with (
+                self.subTest(forward_on_fence_stream=forward_on_fence_stream),
+                envs.SGLANG_ENABLE_HICACHE_EVICTION_BACKUP_OVERLAP.override(True),
+                get_disagg().override(disaggregation_mode="prefill"),
+            ):
+                cache, allocator, host_pool = self._fill_host_with_one_batch()
+                for seq in batch_seqs(1):
+                    insert_seq(cache, allocator, seq)
+                cc = _FencedController(cache.cache_controller, {id(host_pool): "kv"})
+                cc.load_fence_stream = cc.write_fence_stream
+                cc.forward_on_fence_stream = forward_on_fence_stream
+                cache.cache_controller = cc
+                current = SimpleNamespace(
+                    wait_event=lambda event: cc.log.append(("wait", "current", event.n))
+                )
+
+                with (
+                    cc.record_frees("kv", allocator),
+                    mock.patch.object(
+                        unified_radix_cache.device_module,
+                        "current_stream",
+                        return_value=current,
+                    ),
+                ):
+                    result = cache.evict(EvictParams(num_tokens=BATCH_TOKENS))
+
+                self.assertEqual(result.num_tokens_evicted, BATCH_TOKENS)
+                self.assertEqual(len(cc.submitted), 1)
+                self.assertEqual(any(e[0] == "fence" for e in cc.log), not engaged)
+                self.assertFalse(any(e[0] == "sync" for e in cc.log))
+                streams = {"forward"} | (
+                    set() if forward_on_fence_stream else {"current"}
+                )
+                waited, freed = set(), False
+                for event in cc.log:
+                    if event[0] == "wait":
+                        waited.add((event[1], event[2]))
+                    elif event[0] == "free" and event[2] & cc.submitted[0]["kv"]:
+                        freed = True
+                        self.assertTrue({(s, 0) for s in streams} <= waited)
+                self.assertTrue(freed)
+                self.assertFalse(cc._writes_skip_forward_fence)
+                cache.sanity_check()
+
+    def test_eviction_backup_overlap_fences_with_storage_only_under_exclusive_l3(self):
+        """A storage backend reads host pages on the CPU: with storage on,
+        eviction fences on the streams only under exclusive L3 and the engaged
+        flag, and a storage write first waits for every fenced copy."""
+        setup_allocator_context()
+        cache, _, host_pool = self._fill_host_with_one_batch()
+        cc = _FencedController(cache.cache_controller, {id(host_pool): "kv"})
+        cc.load_fence_stream = cc.write_fence_stream
+        cache.cache_controller = cc
+        cache.enable_storage = True
+        exclusive = object()
+        with get_disagg().override(disaggregation_mode="prefill"):
+            for flag, l3, fences in (
+                (False, exclusive, False),
+                (True, None, False),
+                (True, exclusive, True),
+            ):
+                with self.subTest(flag=flag, exclusive_l3=l3 is not None):
+                    cache._eviction_backup_overlap = flag
+                    with mock.patch.object(cache, "_exclusive_l3", l3):
+                        self.assertEqual(
+                            cache._can_fence_write_back_on_streams(), fences
+                        )
+
+            log = []
+            cache._eviction_backup_overlap = True
+            cache._fenced_write_acks.append(
+                SimpleNamespace(
+                    finish_event=SimpleNamespace(synchronize=lambda: log.append("sync"))
+                )
+            )
+
+            def build(*args, **kwargs):
+                log.append("build")
+                raise RuntimeError("stop")
+
+            spec = SimpleNamespace(host_value=None, hash_value=None, comp_xfers={})
+            with (
+                mock.patch.object(cache, "_log_write_ack_metrics"),
+                mock.patch.object(cache, "_build_sidecar_transfers", side_effect=build),
+                self.assertRaises(RuntimeError),
+            ):
+                cache._write_storage_spec(0, spec)
+            self.assertEqual(log, ["sync", "build"])
 
     def test_allocation_reclaim_on_a_token_chain_batches_its_copies(self):
         """Regression: on a token-only chain, an allocation reclaim's write-back

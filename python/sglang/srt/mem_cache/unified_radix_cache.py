@@ -260,6 +260,9 @@ class UnifiedRadixCache(BasePrefixCache):
     # Exclusive L3 move on reload (SGLANG_ENABLE_HICACHE_EXCLUSIVE_L3_MOVE_ON_RELOAD)
     # and its reloads waiting for their L3 copy's removal, oldest first.
     _l3_moves_on_reload: bool = False
+    # SGLANG_ENABLE_HICACHE_EVICTION_BACKUP_OVERLAP, read in _reset_full.
+    _eviction_backup_overlap: bool = False
+    _eviction_backup_overlap_logged: bool = False
     _l3_pending_moves: Optional[deque] = None
     # Whether this rank logs the per-stage HiCache summaries (TP rank 0 of its
     # stage); set by init_hicache.
@@ -560,6 +563,10 @@ class UnifiedRadixCache(BasePrefixCache):
         self.session.slots.clear()
         self.ongoing_write_through: dict[int, _OngoingWriteThrough] = {}
         self._fenced_write_acks: deque[HiCacheAck] = deque()
+        self._eviction_backup_overlap = (
+            envs.SGLANG_ENABLE_HICACHE_EVICTION_BACKUP_OVERLAP.get()
+        )
+        self._eviction_backup_overlap_logged = False
         self.ongoing_load_back: dict[
             int, _OngoingLoadBack | list[_OngoingLoadBack]
         ] = {}
@@ -1279,25 +1286,30 @@ class UnifiedRadixCache(BasePrefixCache):
         start_time = time.perf_counter()
         tracker = {ct: 0 for ct in self.tree_components}
 
-        if (
-            demand is None
-            and self.evicts_by_joint_lru
-            and self.token_to_kv_pool_allocator.compaction_can_run()
+        with (
+            self.cache_controller.writes_with_final_kv()
+            if self._eviction_backup_overlap_engaged()
+            else nullcontext()
         ):
-            self._evict_by_joint_lru(
-                params, tracker, allocation_reclaim_satisfied=satisfied
-            )
-        else:
-            request_by_type = self._evict_request_by_type(params)
-            self._evict_components(
-                request_by_type, tracker, demand=demand, satisfied=satisfied
-            )
+            if (
+                demand is None
+                and self.evicts_by_joint_lru
+                and self.token_to_kv_pool_allocator.compaction_can_run()
+            ):
+                self._evict_by_joint_lru(
+                    params, tracker, allocation_reclaim_satisfied=satisfied
+                )
+            else:
+                request_by_type = self._evict_request_by_type(params)
+                self._evict_components(
+                    request_by_type, tracker, demand=demand, satisfied=satisfied
+                )
 
-        if (
-            self.cache_controller is not None
-            and self.cache_controller.write_policy == "write_back"
-        ):
-            self.writing_check(write_back=True)
+            if (
+                self.cache_controller is not None
+                and self.cache_controller.write_policy == "write_back"
+            ):
+                self._wait_for_eviction_backups()
 
         # Report full-layer tokens only
         self.update_eviction_metrics(tracker[BASE_COMPONENT_TYPE], start_time)
@@ -1747,7 +1759,7 @@ class UnifiedRadixCache(BasePrefixCache):
             return
         written = self._execute_and_commit_kv_backup(backup_kv, write_back=True)
         if written is not None:
-            self.writing_check(write_back=True)
+            self._wait_for_eviction_backups()
             self._demote(node_id, tracker)
         elif self.tree_core.is_backuped(node_id):
             self._demote(node_id, tracker)
@@ -2951,6 +2963,8 @@ class UnifiedRadixCache(BasePrefixCache):
     def _write_storage_spec(self, node_id: NodeId, spec: StorageBackupSpec) -> int:
         """Queue the storage write of ``spec``, host-locking ``node_id`` until
         its ack; returns the operation id."""
+        if self._eviction_backup_overlap:
+            self._complete_fenced_write_acks()
         kv_xfer = PoolTransfer(
             name=PoolName.KV,
             host_indices=spec.host_value,
@@ -4942,6 +4956,61 @@ class UnifiedRadixCache(BasePrefixCache):
         # the request broadcast stays on gloo there, a one-source broadcast does not gain.
         return get_shm_exchange(group, "hicache", multihost=True)
 
+    def _eviction_backup_overlap_engaged(self) -> bool:
+        """SGLANG_ENABLE_HICACHE_EVICTION_BACKUP_OVERLAP applies: prefill PD with
+        write_back, no overlap scheduling and full-attention KV only, so no in-flight
+        forward reads or writes an evictable node's KV."""
+        if not self._eviction_backup_overlap:
+            return False
+        cc = self.cache_controller
+        engaged = (
+            cc is not None
+            and cc.write_policy == "write_back"
+            and get_disagg().disaggregation_mode == "prefill"
+            and not cc.forward_on_fence_stream
+            and all(ct == BASE_COMPONENT_TYPE for ct in self.tree_components)
+        )
+        if not self._eviction_backup_overlap_logged:
+            self._eviction_backup_overlap_logged = True
+            if self._exclusive_l3 is not None:
+                storage = "exclusive L3"
+            elif self.enable_storage:
+                storage = "storage, host wait kept"
+            else:
+                storage = "no storage"
+            state = (
+                "engaged"
+                if engaged
+                else "set but inactive (needs prefill PD, write_back, no overlap "
+                "scheduling, full-attention KV only)"
+            )
+            logger.info(
+                "SGLANG_ENABLE_HICACHE_EVICTION_BACKUP_OVERLAP: %s (pp_rank %d; "
+                "storage fence: %s)",
+                state,
+                self.pp_rank,
+                storage,
+            )
+        return engaged
+
+    def _wait_for_eviction_backups(self) -> None:
+        """Order freed device slots behind the queued eviction backups: on the
+        streams under SGLANG_ENABLE_HICACHE_EVICTION_BACKUP_OVERLAP, else on the host."""
+        if (
+            self._eviction_backup_overlap_engaged()
+            and self._can_fence_write_back_on_streams()
+        ):
+            self._fence_write_back_on_streams()
+        else:
+            self.writing_check(write_back=True)
+
+    def _complete_fenced_write_acks(self) -> None:
+        """Wait for every stream-fenced backup before the CPU reads host pages."""
+        acks = self._fenced_write_acks
+        while acks:
+            acks[0].finish_event.synchronize()
+            self._log_write_ack_metrics(acks.popleft())
+
     def _can_fence_write_back_on_streams(self) -> bool:
         # Freed slots must only be rewritten in current/forward/load stream
         # order, and host pages must not be read by the CPU before their copy lands.
@@ -4950,11 +5019,18 @@ class UnifiedRadixCache(BasePrefixCache):
             cc is not None
             and cc.write_fence_stream is not None
             and cc.load_fence_stream is cc.write_fence_stream
-            and not self.enable_storage
+            and (not self.enable_storage or self._fences_with_exclusive_l3())
             and self.buffer_pipeline is None
             and self.linker is None
             and not get_memory().enable_unified_memory
             and get_disagg().disaggregation_mode != "decode"
+        )
+
+    def _fences_with_exclusive_l3(self) -> bool:
+        # Exclusive L3 reads a host page only in _write_storage_spec, which
+        # completes the fenced backups first; other storage modes read on ack.
+        return (
+            self._exclusive_l3 is not None and self._eviction_backup_overlap_engaged()
         )
 
     def _fence_write_back_on_streams(self) -> None:
