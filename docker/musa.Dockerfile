@@ -152,8 +152,7 @@ RUN case "${PYTHON_INSTALL_METHOD}" in apt|uv|existing) ;; *) \
                 "${DEADSNAKES_MIRROR_URL}" \
                 > /etc/apt/sources.list.d/deadsnakes.list; \
         else \
-            env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
-                add-apt-repository -y ppa:deadsnakes/ppa; \
+            add-apt-repository -y ppa:deadsnakes/ppa; \
         fi; \
         apt-get update; \
         apt-get install -y --no-install-recommends \
