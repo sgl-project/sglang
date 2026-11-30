@@ -17,6 +17,7 @@ from sglang.srt.layers.moe.utils import (
     get_moe_a2a_backend,
     get_moe_runner_backend,
     get_moe_weight_sizes,
+    route_dropped_experts_to_local,
 )
 from sglang.srt.layers.quantization.compressed_tensors.schemes import (
     CompressedTensorsMoEScheme,
@@ -407,6 +408,9 @@ class CompressedTensorsW8A8Fp8MoE(CompressedTensorsMoEScheme):
             from sglang.srt.layers.moe.token_dispatcher import StandardCombineInput
 
             topk_weights, topk_ids, _ = topk_output
+            topk_weights, topk_ids = route_dropped_experts_to_local(
+                topk_weights=topk_weights, topk_ids=topk_ids
+            )
             output = fused_experts(
                 x,
                 layer.w13_weight,

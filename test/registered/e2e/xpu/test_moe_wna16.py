@@ -143,6 +143,8 @@ class TestXpuMoeWna16(CustomTestCase):
         for token_id in range(self.num_tokens):
             for topk_id in range(topk_ids.shape[1]):
                 expert_id = int(topk_ids[token_id, topk_id])
+                if expert_id < 0:
+                    continue
                 expert_input = x[token_id]
                 if config.apply_router_weight_on_input:
                     expert_input = expert_input * topk_weights[token_id, topk_id]
@@ -947,6 +949,8 @@ class TestXpuMoeWna16(CustomTestCase):
                         layer.to(self.device)
                         method.process_weights_after_loading(layer)
                         dispatch = self._create_dispatch_output()
+                        # Exercise -1 sentinel masking across both native XPU entrypoints.
+                        dispatch.topk_output.topk_ids[0, 1] = -1
                         reference = self._reference_moe(
                             dispatch,
                             layer.w13_weight,
@@ -968,6 +972,7 @@ class TestXpuMoeWna16(CustomTestCase):
                             self.assertEqual(
                                 native.call_args.args[1].dtype, torch.float8_e4m3fn
                             )
+                            self.assertTrue((native.call_args.args[4] >= 0).all())
                             self.assertEqual(
                                 native.call_args.kwargs["activation"], "gelu"
                             )
