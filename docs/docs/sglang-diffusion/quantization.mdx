@@ -652,7 +652,7 @@ backends documented above.
 
 ## Validated ModelOpt Checkpoints
 
-This section is the canonical support matrix for the thirteen published
+This section is the canonical support matrix for the fourteen published
 diffusion ModelOpt checkpoints currently wired up in SGLang docs and validation
 coverage.
 
@@ -660,8 +660,9 @@ Published checkpoints keep the serialized quantization config as
 `quant_method=modelopt`; the FP8 vs NVFP4 split below is a documentation label
 derived from `quant_algo`.
 
-Twelve of the thirteen repos live under `lmsys/*`. The FLUX.2 NVFP4 entry keeps
-the official `black-forest-labs/FLUX.2-dev-NVFP4` repo.
+Twelve of the fourteen repos live under `lmsys/*`. The two FLUX.2 NVFP4 entries
+keep the official `black-forest-labs/FLUX.2-dev-NVFP4` and
+`black-forest-labs/FLUX.2-klein-4b-nvfp4` repos.
 
 <table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
   <colgroup>
@@ -749,6 +750,14 @@ the official `black-forest-labs/FLUX.2-dev-NVFP4` repo.
     </tr>
     <tr>
       <td><code>NVFP4</code></td>
+      <td><code>black-forest-labs/FLUX.2-klein-4B</code></td>
+      <td><code>--model-path</code></td>
+      <td><code>black-forest-labs/FLUX.2-klein-4b-nvfp4</code></td>
+      <td>packed-QKV load path with NVFP4 attention projections, BF16-vs-NVFP4 B300 image comparison and benchmark at 512, 1024, and 2048</td>
+      <td>official raw single-file repo; config and non-transformer components come from the base model. Unlike FLUX.2-dev, <code>txt_attn.qkv</code> is NVFP4. The 9B and Klein-base repos resolve the same way but are not validated</td>
+    </tr>
+    <tr>
+      <td><code>NVFP4</code></td>
       <td><code>Wan-AI/Wan2.2-T2V-A14B-Diffusers</code></td>
       <td><code>--transformer-path</code></td>
       <td><code>lmsys/wan22-t2v-a14b-modelopt-nvfp4-sglang-transformer</code></td>
@@ -790,7 +799,7 @@ the official `black-forest-labs/FLUX.2-dev-NVFP4` repo.
   </tbody>
 </table>
 
-These thirteen checkpoints are the intended ModelOpt documentation support
+These fourteen checkpoints are the intended ModelOpt documentation support
 set. The B200 diffusion CI job (`multimodal-gen-test-1-b200`) uses a
 representative NVFP4 subset and includes
 `lmsys/qwen-image-2512-modelopt-nvfp4-sglang` for Qwen Image coverage.
@@ -986,6 +995,11 @@ component-loading instructions and hardware requirements.
   validated ModelOpt exports were faster than BF16 at 2048x2048 with
   `SGLANG_DIFFUSION_FLASHINFER_FP4_GEMM_BACKEND=cutlass`, while 1024x1024
   remained BF16-faster.
+- FLUX.2-klein-4B NVFP4 on B300 (1 GPU, 4 steps) was 1.23x faster than BF16
+  end to end at 1024x1024 and 1.16x at 2048x2048, and slower at 512x512. With
+  `SGLANG_DIFFUSION_FLASHINFER_FP4_GEMM_BACKEND=cutlass` the gains were 1.45x
+  and 1.29x. Peak GPU memory dropped by about 4.4 GB. Images stay coherent but
+  drift from BF16 (about 18 dB PSNR), and rendered text is less accurate.
 - Direct `--model-path` loading is the canonical path for full Qwen Image
   ModelOpt NVFP4 repos and a compatibility path for FLUX.2 NVFP4-style repos
   or local directories.

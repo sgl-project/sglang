@@ -943,6 +943,8 @@ def register():
         hf_model_paths=[
             "black-forest-labs/FLUX.2-klein-4B",
             "black-forest-labs/FLUX.2-klein-9B",
+            "black-forest-labs/FLUX.2-klein-4b-nvfp4",
+            "black-forest-labs/FLUX.2-klein-9b-nvfp4",
         ],
         model_detectors=[
             lambda hf_id: (
@@ -957,6 +959,8 @@ def register():
         hf_model_paths=[
             "black-forest-labs/FLUX.2-klein-base-4B",
             "black-forest-labs/FLUX.2-klein-base-9B",
+            "black-forest-labs/FLUX.2-klein-base-4b-nvfp4",
+            "black-forest-labs/FLUX.2-klein-base-9b-nvfp4",
         ],
         model_detectors=[
             lambda hf_id: (
