@@ -62,11 +62,15 @@ class _PerStepProposalGraphs:
                 if seeded
                 else None
             ),
+            top_ks=None,
         )
+        # The stock softmax + sample chain; the fused kernel is opt-in.
+        eagle_worker = SimpleNamespace(use_fused_draft_sample=False)
         self.runners = []
         for step in range(NUM_STEPS):
             runner = object.__new__(MultiLayerEagleDraftExtendCudaGraphRunner)
             runner.step = step
+            runner.eagle_worker = eagle_worker
             runner.buffers = self.buffers
             runner.prune_draft_extend_logits = prune
             self.runners.append(runner)

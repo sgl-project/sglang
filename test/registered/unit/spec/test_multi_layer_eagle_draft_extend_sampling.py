@@ -74,6 +74,19 @@ def _wide_row_softmax(logits, temperatures, out):
     return out
 
 
+def _softmax_sample(logits, temperatures, *, top_ks, out=None):
+    """softmax_sample's contract: q = softmax(logits / T) (written to `out`
+    when given), X ~ q, except that a greedy row (top_k <= 1) proposes its
+    argmax; returns (q, q(X), X)."""
+    probs = torch.softmax(logits / temperatures, dim=-1)
+    if out is not None:
+        probs = out.copy_(probs)
+    index = torch.multinomial(probs, 1)
+    greedy = (top_ks <= 1).view(-1, 1)
+    index = torch.where(greedy, probs.argmax(dim=-1, keepdim=True), index)
+    return probs, probs.gather(1, index), index
+
+
 class _DraftModel:
     """Each step's draft model: logits peaked at a function of the request's
     last token, so a step's proposal decides the next step's logits."""
@@ -188,7 +201,7 @@ class _OneGraph(
     pass
 
 
-def _make_worker(runner_cls, *, rejection_sampling, deterministic=False):
+def _make_worker(runner_cls, *, rejection_sampling, deterministic=False, fused=False):
     worker = object.__new__(MultiLayerEagleDraftWorker)
     worker.calls = []
     model_config = SimpleNamespace(
@@ -215,6 +228,7 @@ def _make_worker(runner_cls, *, rejection_sampling, deterministic=False):
     worker.speculative_num_steps = NUM_STEPS
     worker.speculative_num_draft_tokens = NUM_STEPS + 1
     worker.use_rejection_sampling = rejection_sampling
+    worker.use_fused_draft_sample = fused
     worker.chain_mtp_hidden_states = False
     worker.draft_extend_num_front_tokens = 0
     worker.plan_stream = None
@@ -235,10 +249,14 @@ def _make_worker(runner_cls, *, rejection_sampling, deterministic=False):
     return worker
 
 
-def _decode_round(worker, *, tokens, accept_lens, temperatures, sampling_seed=None):
+def _decode_round(
+    worker, *, tokens, accept_lens, temperatures, sampling_seed=None, top_ks=None
+):
     """One _draft_extend_for_decode call; returns the next draft input."""
     raw_bs = accept_lens.shape[0]
     num_tokens = raw_bs * WIDTH
+    if top_ks is None:
+        top_ks = torch.full((raw_bs,), VOCAB, dtype=torch.int32)
     forward_batch = SimpleNamespace(
         forward_mode=ForwardMode.DRAFT_EXTEND_V2,
         batch_size=raw_bs,
@@ -258,7 +276,7 @@ def _decode_round(worker, *, tokens, accept_lens, temperatures, sampling_seed=No
             num_tokens_per_req=WIDTH,
         ),
         sampling_info=SimpleNamespace(
-            temperatures=temperatures, sampling_seed=sampling_seed
+            temperatures=temperatures, sampling_seed=sampling_seed, top_ks=top_ks
         ),
     )
     batch_result = SimpleNamespace(
@@ -298,9 +316,18 @@ class TestDraftExtendProposalOwnership(CustomTestCase):
         patcher = patch(f"{WORKER}.sample_draft_proposal", wraps=sample_draft_proposal)
         self.eager_proposal = patcher.start()
         self.addCleanup(patcher.stop)
+        # The fused kernel, as the graphs and the worker's eager draw reach it.
+        self.fused_sample = MagicMock(side_effect=_softmax_sample)
+        for target in (
+            f"{RUNNER}.sampling_softmax_sample",
+            "sglang.srt.speculative.spec_utils.sampling_softmax_sample",
+        ):
+            patcher = patch(target, self.fused_sample)
+            patcher.start()
+            self.addCleanup(patcher.stop)
         torch.manual_seed(0)
 
-    def _round(self, worker, raw_bs=3, sampling_seed=None, generator=None):
+    def _round(self, worker, raw_bs=3, sampling_seed=None, generator=None, top_ks=None):
         tokens = torch.randint(0, VOCAB, (raw_bs * WIDTH,), generator=generator)
         accept_lens = torch.tensor([2, 1, 4, 3][:raw_bs], dtype=torch.int32)
         temperatures = torch.tensor([[0.7], [1.0], [1.3], [0.9]][:raw_bs])
@@ -311,6 +338,7 @@ class TestDraftExtendProposalOwnership(CustomTestCase):
             accept_lens=accept_lens,
             temperatures=temperatures,
             sampling_seed=sampling_seed,
+            top_ks=top_ks,
         )
         return out, temperatures, list(worker.calls)
 
@@ -430,6 +458,40 @@ class TestDraftExtendProposalOwnership(CustomTestCase):
             drawn[_PerStepGraphsWithoutProposal].tolist(),
             drawn[_PerStepGraphs].tolist(),
         )
+
+    def test_fused_proposals_match_the_worker_side_draws(self):
+        """With the fused proposal kernel the per-step graphs draw through it
+        as the worker's eager draw does: the same q, the requests' own top_ks,
+        and a greedy row (top_k 1) proposes its argmax."""
+        top_ks = torch.tensor([1, VOCAB, 1], dtype=torch.int32)
+        greedy_rows = [0, 2]
+        for runner_cls, in_graph in (
+            (_PerStepGraphsWithoutProposal, False),
+            (_PerStepGraphs, True),
+        ):
+            with self.subTest(in_graph=in_graph):
+                worker = _make_worker(runner_cls, rejection_sampling=True, fused=True)
+                cgr = worker.cuda_graph_runner_for_draft_extend
+                self.assertEqual(cgr.samples_in_graph, in_graph)
+                self.assertEqual(cgr.buffers.top_ks is not None, in_graph)
+                self.eager_proposal.reset_mock()
+                self.fused_sample.reset_mock()
+                out, temperatures, calls = self._round(worker, top_ks=top_ks)
+                self.assertEqual(
+                    self.eager_proposal.call_count, 0 if in_graph else NUM_STEPS
+                )
+                self.assertEqual(self.fused_sample.call_count, NUM_STEPS)
+                for call in self.fused_sample.call_args_list:
+                    self.assertEqual(
+                        call.kwargs["top_ks"][:3].tolist(), top_ks.tolist()
+                    )
+                self._check_chain(out, calls)
+                self._check_proposal(worker, out, temperatures, calls)
+                for step, _, logits in calls:
+                    self.assertEqual(
+                        out.topk_index[greedy_rows, step].tolist(),
+                        logits[greedy_rows].argmax(dim=-1).tolist(),
+                    )
 
     def test_rejection_sampling_off_takes_the_top_token(self):
         worker = _make_worker(_PerStepGraphs, rejection_sampling=False)
