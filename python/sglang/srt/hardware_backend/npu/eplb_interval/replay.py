@@ -73,6 +73,11 @@ class IntervalScore:
             else 0
         )
 
+    def evidence(self):
+        fields = asdict(self)
+        del fields["forward_load_squares"]
+        return dict(fields, forward_load_rms=self.forward_load_rms)
+
 
 def _measure_loads(loads, steps):
     """Score [plan, sample, layer, rank] loads on the coordinator."""
@@ -269,13 +274,7 @@ class IntervalReplay:
             spans, allow_trial=allow_trial, excluded=excluded
         )
         evidence = {
-            str(interval): [
-                dict(
-                    asdict(span[interval]),
-                    forward_load_rms=span[interval].forward_load_rms,
-                )
-                for span in spans
-            ]
+            str(interval): [span[interval].evidence() for span in spans]
             for interval in self.layouts
         }
         return target, reason, evidence

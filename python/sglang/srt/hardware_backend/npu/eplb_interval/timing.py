@@ -147,9 +147,7 @@ class IntervalTrial:
                 details["outcome"] = P95_REGRESSION
         if details["outcome"] == RETAINED and self.baseline.by_rank:
             details.update(
-                _compare_rank_tails(
-                    self.baseline.by_rank, observed.by_rank, colocated=colocated
-                )
+                _compare_rank_tails(self.baseline, observed, colocated=colocated)
             )
         details["routing_overlap"] = route_overlap
         if details["outcome"] != INSUFFICIENT_COVERAGE and (
@@ -413,12 +411,12 @@ class ForwardTimings:
                 continue
             if compare_ranks:
                 # Independent attention replicas can receive the same work
-                # in a different order. Keep exact local shapes and rank identity
-                # for the tail guard.
+                # in a different order. Each rank's time still includes MoE
+                # collectives with peers, so retain the shared shape as well.
+                shapes = tuple(sorted(shapes))
                 for window, row in zip(by_rank, samples):
                     if row.shape[0] != ForwardMode.IDLE:
-                        window.samples[row.shape].append(row.milliseconds)
-                shapes = tuple(sorted(shapes))
+                        window.samples[row.shape, shapes].append(row.milliseconds)
             observations[shapes].append(max(row.milliseconds for row in samples))
         return TimingWindow(
             dict(observations),
@@ -436,31 +434,49 @@ def _has_baseline_samples(baseline, minimum):
     )
 
 
-def _rank_shape_reference(windows):
-    """Reference local batch costs shared by independent attention replicas."""
-    pooled = defaultdict(list)
-    for window in windows:
-        for shape, rows in window.samples.items():
-            pooled[shape].extend(rows)
+def _rank_shape_reference(baseline, observed=None):
+    """Use the baseline forward median for each comparable shared shape."""
     return {
         shape: median(rows)
-        for shape, rows in pooled.items()
+        for shape, rows in baseline.samples.items()
         if len(rows) >= MIN_SHAPE_TIMINGS
+        and (
+            observed is None
+            or len(observed.samples.get(shape, ())) >= MIN_SHAPE_TIMINGS
+        )
     }
 
 
-def _normalize_rank_window(window, reference):
+def _rank_shape(local_shape, colocated):
+    # Colocated workers can have too few timings for any exact local shape.
+    return (local_shape[0], local_shape[-1]) if colocated else local_shape
+
+
+def _normalize_rank_window(window, reference, baseline, *, colocated):
     samples = defaultdict(list)
     incomplete = window.incomplete
-    for shape, rows in window.samples.items():
-        expected = reference.get(shape)
+    for (local_shape, shared_shape), rows in window.samples.items():
+        expected = reference.get(shared_shape)
         if expected is None:
             incomplete += len(rows)
         else:
-            # Pool sparse exact shapes by mode and graph path after adjusting
-            # for shape cost. Compare the same fixed reference in both arms.
-            samples[(shape[0], shape[-1])].extend(ms / expected for ms in rows)
+            # A rank can consistently finish earlier than the worker's
+            # slowest rank. Center its well-sampled cohorts on their own
+            # baseline so normally fast cohorts still contribute to its tail.
+            local_before = baseline.samples.get((local_shape, shared_shape), ())
+            if len(local_before) >= MIN_SHAPE_TIMINGS:
+                expected = median(local_before)
+            samples[_rank_shape(local_shape, colocated)].extend(
+                ms / expected for ms in rows
+            )
     return TimingWindow(samples, incomplete=incomplete)
+
+
+def _rank_workload_counts(window, *, colocated):
+    counts = defaultdict(int)
+    for (local_shape, _), rows in window.samples.items():
+        counts[_rank_shape(local_shape, colocated)] += len(rows)
+    return counts
 
 
 def routing_overlap(previous, current, group):
@@ -496,15 +512,12 @@ def baseline_hold_reason(
         for phase, window in sorted(baseline.by_phase().items()):
             if not _has_baseline_samples(window, MIN_PHASE_TIMINGS):
                 return f"waiting for comparable {phase} baseline samples"
-    ranks = baseline.by_rank
-    if colocated and ranks:
-        reference = _rank_shape_reference(ranks)
-        ranks = tuple(_normalize_rank_window(window, reference) for window in ranks)
-    if any(
-        window.eligible and not _has_baseline_samples(window, MIN_PHASE_TIMINGS)
-        for window in ranks
-    ):
-        return "waiting for comparable per-rank baseline samples"
+    if baseline.by_rank:
+        reference = _rank_shape_reference(baseline)
+        for rank in baseline.by_rank:
+            window = _normalize_rank_window(rank, reference, rank, colocated=colocated)
+            if window.eligible and not _has_baseline_samples(window, MIN_PHASE_TIMINGS):
+                return "waiting for comparable per-rank baseline samples"
     if rejected_mix:
         overlap = sum(
             min(weight, rejected_mix.get(shape, 0))
@@ -558,6 +571,7 @@ def compare_trial(
     after_samples = []
     total_before = total_after = 0.0
     worst_common_tail_ratio = None
+    worst_common_shape = None
     for shape, after in trial.samples.items():
         before = baseline.samples.get(shape, ())
         if min(len(before), len(after)) < MIN_SHAPE_TIMINGS:
@@ -575,6 +589,7 @@ def compare_trial(
             ratio = after_tail / before_tail
             if worst_common_tail_ratio is None or ratio > worst_common_tail_ratio:
                 worst_common_tail_ratio = ratio
+                worst_common_shape = shape
         matched += n
         baseline_matched += len(before)
     details = {
@@ -615,6 +630,7 @@ def compare_trial(
         "normal_forward_p95_change": tail_ratio - 1,
         "baseline_forward_p95_ms": before_tail,
         "trial_forward_p95_ms": after_tail,
+        "worst_common_shape": worst_common_shape,
         "worst_common_shape_p95_change": (
             None if worst_common_tail_ratio is None else worst_common_tail_ratio - 1
         ),
@@ -623,31 +639,27 @@ def compare_trial(
 
 def _compare_rank_tails(baseline, observed, *, colocated=False):
     """Check placement-sensitive workload and tail changes on physical ranks."""
-    if colocated:
-        reference = _rank_shape_reference(baseline)
-        baseline = tuple(
-            _normalize_rank_window(window, reference) for window in baseline
-        )
-        observed = tuple(
-            _normalize_rank_window(window, reference) for window in observed
-        )
-    before_total = sum(window.active_complete for window in baseline)
-    after_total = sum(window.active_complete for window in observed)
+    before_total = sum(window.active_complete for window in baseline.by_rank)
+    after_total = sum(window.active_complete for window in observed.by_rank)
     if not before_total or not after_total:
         return {"outcome": INSUFFICIENT_COVERAGE}
+    reference = _rank_shape_reference(baseline, observed)
     overlap = 0.0
     outcomes = set()
     worst_tail = None
-    for before, after in zip(baseline, observed):
-        for shape, rows in before.samples.items():
+    worst_rank = None
+    worst_shape = None
+    for rank, (before, after) in enumerate(zip(baseline.by_rank, observed.by_rank)):
+        after_counts = _rank_workload_counts(after, colocated=colocated)
+        for shape, count in _rank_workload_counts(before, colocated=colocated).items():
             overlap += min(
-                len(rows) / before_total,
-                len(after.samples.get(shape, ())) / after_total,
+                count / before_total,
+                after_counts.get(shape, 0) / after_total,
             )
         if before.eligible or after.eligible:
             _, result = compare_trial(
-                before,
-                after,
+                _normalize_rank_window(before, reference, before, colocated=colocated),
+                _normalize_rank_window(after, reference, before, colocated=colocated),
                 0,
                 0,
                 minimum=MIN_PHASE_TIMINGS,
@@ -658,6 +670,12 @@ def _compare_rank_tails(baseline, observed, *, colocated=False):
                 tail = result.get(field)
                 if tail is not None and (worst_tail is None or tail > worst_tail):
                     worst_tail = tail
+                    worst_rank = rank
+                    worst_shape = (
+                        result["worst_common_shape"]
+                        if field == "worst_common_shape_p95_change"
+                        else None
+                    )
 
     outcome = RETAINED
     if INSUFFICIENT_COVERAGE in outcomes:
@@ -670,6 +688,8 @@ def _compare_rank_tails(baseline, observed, *, colocated=False):
         "outcome": outcome,
         "rank_workload_overlap": overlap,
         "worst_rank_p95_change": worst_tail,
+        "worst_rank": worst_rank,
+        "worst_rank_shape": worst_shape,
     }
 
 
