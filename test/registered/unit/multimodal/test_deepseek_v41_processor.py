@@ -6,11 +6,15 @@ import io
 import unittest
 from types import SimpleNamespace
 
+import torch
 from PIL import Image
 
 from sglang.srt.multimodal.deepseek_v41_image_processing import (
     image_token_types,
+    materialize_image_gpu,
+    patchify_image,
     plan_image_grid,
+    prepare_image_gpu,
 )
 from sglang.srt.multimodal.media_io import ImageData
 from sglang.srt.multimodal.processors.deepseek_v41 import DeepseekV41ImageProcessor
@@ -51,6 +55,36 @@ def _image(name):
 
 def _text(value):
     return {"type": "text", "text": value}
+
+
+class TestDeepseekV41ImageResize(CustomTestCase):
+    def test_narrow_image_retains_one_pixel_of_content(self):
+        # The public Flash-1017 vision configuration permits these aspect ratios.
+        config = SimpleNamespace(
+            vision_patch_size=14,
+            vision_downsample_ratio=3,
+            vision_max_n_token=1024,
+            vision_min_pixels=295936,
+            vision_max_wh_ratio=None,
+        )
+        for size in ((1, 50_000), (100_000, 1)):
+            with self.subTest(size=size):
+                image = Image.new("RGB", size, "white")
+                pixels, plan, lh, lw = prepare_image_gpu(image, config)
+                self.assertEqual(
+                    min(plan["resize_h"], plan["resize_w"]),
+                    1,
+                    "The resize would discard the source image",
+                )
+                pil_patches, _, _, pil_lh, pil_lw = patchify_image(image, config)
+                self.assertEqual((lh, lw), (pil_lh, pil_lw))
+                self.assertEqual(
+                    (pil_patches[:, 0] == 1).sum().item(),
+                    max(plan["resize_h"], plan["resize_w"]),
+                )
+                torch.testing.assert_close(
+                    materialize_image_gpu(pixels, plan), pil_patches, rtol=0, atol=0
+                )
 
 
 class TestDeepseekV41ImageProcessor(CustomTestCase):
