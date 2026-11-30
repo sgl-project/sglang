@@ -1562,14 +1562,19 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 f"allowed length ({self.max_req_input_len} tokens on this "
                 "server). Truncating the input."
             )
-            input_ids[:] = truncate_input_ids(
+            truncated = truncate_input_ids(
                 input_ids,
                 max_len=self.max_req_input_len,
                 preserve_last_token_id=self._embedding_preserve_last_token_id,
             )
             if token_type_ids is not None:
-                # The model adds one type embedding per token.
-                del token_type_ids[len(input_ids) :]
+                # The model adds one type embedding per token. A trailing
+                # separator moved into the last slot keeps its own type id.
+                last_type_id = token_type_ids[-1]
+                del token_type_ids[len(truncated) :]
+                if truncated and truncated[-1] != input_ids[len(truncated) - 1]:
+                    token_type_ids[-1] = last_type_id
+            input_ids[:] = truncated
 
         input_token_num = len(input_ids) if input_ids is not None else 0
         input_token_num += self.num_reserved_tokens

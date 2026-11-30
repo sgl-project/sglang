@@ -139,8 +139,11 @@ class TestSamplingParamsTruncation(CustomTestCase):
         )
         short = ([0] + [5] * 18 + [2], [0] * 10 + [1] * 10)
         long = ([0] + [5] * 298 + [2], [0] * 10 + [1] * 290)
+        # The query alone is over the limit: the cut falls inside it.
+        long_query = ([0] + [5] * 298 + [2], [0] * 200 + [1] * 100)
+        pairs = (short, long, long_query)
         req = EmbeddingReqInput(
-            text=[["what is panda?", "a document"], ["what is panda?", "a long one"]],
+            text=[["a query", "a document"]] * len(pairs),
             is_cross_encoder_request=True,
         )
         req.normalize_batch_and_arguments()
@@ -148,27 +151,28 @@ class TestSamplingParamsTruncation(CustomTestCase):
         for batch_encode in (False, True):
             with self.subTest(batch_encode=batch_encode):
                 # Copies: the truncation edits these lists in place.
-                ids = [list(short[0]), list(long[0])]
-                type_ids = [list(short[1]), list(long[1])]
+                ids = [list(pair[0]) for pair in pairs]
+                type_ids = [list(pair[1]) for pair in pairs]
                 manager._create_tokenized_object = Mock()
                 if batch_encode:
                     manager._tokenize_texts = AsyncMock(return_value=(ids, type_ids))
-                    asyncio.run(manager._batch_tokenize_and_process(2, req))
+                    asyncio.run(manager._batch_tokenize_and_process(len(pairs), req))
                 else:
                     manager._tokenize_texts = AsyncMock(
                         side_effect=list(zip(ids, type_ids))
                     )
-                    for i in range(2):
+                    for i in range(len(pairs)):
                         asyncio.run(manager._tokenize_one_request(req[i]))
 
                 sent = [
                     (call.args[2], call.args[5])
                     for call in manager._create_tokenized_object.call_args_list
                 ]
-                self.assertEqual([len(ids) for ids, _ in sent], [20, 94])
+                self.assertEqual([len(ids) for ids, _ in sent], [20, 94, 94])
                 self.assertEqual(
                     [type_ids for _, type_ids in sent],
-                    [short[1], [0] * 10 + [1] * 84],
+                    # The trailing [SEP] moved into the last slot keeps type 1.
+                    [short[1], [0] * 10 + [1] * 84, [0] * 93 + [1]],
                 )
 
     def test_truncated_prompt_keeps_its_reserved_tokens(self):
