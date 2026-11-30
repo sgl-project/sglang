@@ -880,6 +880,12 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                         if embeds_name in kwargs:
                             kwargs[embeds_name] = None
                             break
+                if self._qwen_bcg_mtp_draft:
+                    mtp_input_fusion = getattr(
+                        self.model_runner.model, "_mtp_input_fusion", None
+                    )
+                    if mtp_input_fusion is not None:
+                        kwargs["mtp_input_fusion"] = mtp_input_fusion
                 output = self.layer_model.forward(
                     input_ids,
                     positions,
@@ -2200,8 +2206,8 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             # text-only batches they are get_input_embeddings()(input_ids).
             # Copy them into the slot before replay so the graph sees the
             # current request's embeddings (mirrors main's BCG closure).
-            # The Qwen MTP draft passes its HC stream as inputs_embeds;
-            # its slot is registered at hidden_size * hc_count width.
+            # The Qwen MTP draft passes token embeddings as inputs_embeds;
+            # the separate HC stream stays in spec_info.hidden_states.
             if (
                 self.model_runner.pp_group.is_first_rank
                 and self.buffer_registry.has_slot("input_embeds")

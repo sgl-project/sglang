@@ -4,13 +4,14 @@ from unittest.mock import Mock, patch
 
 import torch
 
-from sglang.srt.models import qwen4_exp
+from sglang.srt.models import qwen4_exp, qwen4_exp_mtp
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 
-class TestQwenExpContextParallelRows(unittest.TestCase):
+class TestQwenExpContextParallelRows(CustomTestCase):
     def setUp(self):
         self.hidden = torch.arange(8).reshape(4, 2)
         self.positions = torch.arange(4)
@@ -70,6 +71,30 @@ class TestQwenExpContextParallelRows(unittest.TestCase):
         torch.testing.assert_close(embeddings, self.hidden[::2])
         torch.testing.assert_close(target_states, target[::2])
         torch.testing.assert_close(result, (self.hidden + target)[::2])
+
+    def test_mtp_graph_input_embeds_uses_token_width(self):
+        """The replay input is the pre-fusion token stream, not the HC stream."""
+        config = SimpleNamespace(
+            hidden_size=8,
+            hc_count=4,
+            num_hidden_layers=1,
+            layer_types=[],
+            full_attention_interval=1,
+            ple_layer_ids=[],
+            vocab_size=32,
+            rms_norm_eps=1e-6,
+        )
+        with (
+            patch.object(qwen4_exp_mtp, "Qwen4ExpModel"),
+            patch.object(qwen4_exp_mtp, "ParallelLMHead"),
+            patch.object(qwen4_exp_mtp, "LogitsProcessor"),
+            patch.object(qwen4_exp_mtp, "get_parallel") as parallel,
+        ):
+            parallel.return_value.pp_group = SimpleNamespace(is_last_rank=False)
+            parallel.return_value.enable_dp_lm_head = False
+            model = qwen4_exp_mtp.Qwen4ExpForCausalLMMTP(config)
+
+        self.assertEqual(model.input_embeds_hidden_size, config.hidden_size)
 
 
 if __name__ == "__main__":
