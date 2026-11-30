@@ -1728,13 +1728,8 @@ class ServerArgs(DisaggServerArgsMixin):
             if current_platform.is_cpu():
                 # CPU supports Ulysses / KV-Gather SP.
                 self.sp_degree = self.ulysses_degree or self.kv_gather_degree or 1
-            num_gpus_per_group = self.dp_size * self.tp_size * max(1, self.pp_size)
-            if self.enable_cfg_parallel:
-                num_gpus_per_group *= self.cfg_parallel_degree
-            if self.num_gpus % num_gpus_per_group == 0:
-                self.sp_degree = self.num_gpus // num_gpus_per_group
             else:
-                num_gpus_per_group = self.dp_size * self.tp_size
+                num_gpus_per_group = self.dp_size * self.tp_size * max(1, self.pp_size)
                 if self.enable_cfg_parallel:
                     num_gpus_per_group *= self.cfg_parallel_degree
                 if self.num_gpus % num_gpus_per_group == 0:
@@ -1742,7 +1737,6 @@ class ServerArgs(DisaggServerArgsMixin):
                 else:
                     # Will be validated later
                     self.sp_degree = 1
-
         if (
             self.ulysses_degree is None
             and self.ring_degree is None
