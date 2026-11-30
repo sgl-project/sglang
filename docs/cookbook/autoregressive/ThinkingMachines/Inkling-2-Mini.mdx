@@ -1,6 +1,6 @@
 ---
 title: Inkling-2-Mini
-description: "Deploy Inkling-2-Mini with SGLang — verified launch commands, with and without DSpark speculative decoding, for Thinking Machines' looped NVFP4 / MXFP8 Mixture-of-Experts model on GB300, H200, RTX PRO 6000, RTX 5090, DGX Spark, AMD MI350X / MI355X, and TPU7x."
+description: "Deploy Inkling-2-Mini with SGLang — verified launch commands, with and without DSpark speculative decoding, for Thinking Machines' looped NVFP4 / MXFP8 Mixture-of-Experts model on GB300, H200, RTX PRO 6000, RTX 5090, DGX Spark, A100, AMD MI350X / MI355X, and TPU7x."
 tag: NEW
 ---
 
@@ -16,6 +16,7 @@ SGLang supports Inkling-2-Mini from day 0. See the launch blog post: [SGLang and
 | RTX PRO 6000 | Yes | `lmsysorg/sglang:inkling-2-mini` |
 | RTX 5090 | Yes | `lmsysorg/sglang:inkling-2-mini` |
 | DGX Spark | Yes | `lmsysorg/sglang:inkling-2-mini` |
+| A100 | Yes, one GPU, text only | None yet; [install from source](#a100) |
 | MI350X / MI355X | Yes | `lmsysorg/sglang:inkling-2-mini-mi35x` |
 | TPU7x | Yes | `lmsysorg/sglang:inkling-2-mini-tpu` |
 
@@ -58,7 +59,7 @@ For how to launch the image, see [Install → Method 3: Using Docker](../../../d
 
 </Accordion>
 
-Pick your hardware to generate the launch command. Each platform has a **Balanced** recipe (plain decode) and a **DSpark** recipe (speculative decoding on the bundled MTP draft head).
+Pick your hardware to generate the launch command. Each platform has a **Balanced** recipe (plain decode) and, except A100, a **DSpark** recipe (speculative decoding on the bundled MTP draft head).
 
 Every recipe passes the `inkling` reasoning parser and the Inkling tool-call parser, which is named `inkling2` in SGLang and `inkling` in sglang-torchtpu.
 
@@ -90,7 +91,7 @@ import { Playground } from "/src/snippets/_playground.jsx";
 
 **Tool-call header.** TML-d24-varloop-research reads and writes tool calls with an empty message header, where Inkling-2-Mini writes the tool's name. Serve it with `--inkling2-tool-call-author-name-mode drop_name` (or `independent`, which writes assistant message names instead of dropping them), so past tool calls in a conversation render the way the model writes them. A checkpoint can also name its mode in `config.json` as `text_config.tool_call_author_name_mode`, which the flag overrides; with the default `tool_name`, the model often ends a turn without a tool call once earlier calls are in the history.
 
-**Parallelism.** The data-center GPU recipes run TP4 / EP4: one GB300 tray, or half of an 8-GPU H200 or MI350X / MI355X node. RTX PRO 6000, RTX 5090 and DGX Spark run TP1 / EP1 on a single GPU. TPU7x runs TP8 / EP8 on one host. Keep EP equal to TP: the NVFP4 experts cannot be TP-sharded, because their activation scales must cover each expert's full input width.
+**Parallelism.** The data-center GPU recipes run TP4 / EP4: one GB300 tray, or half of an 8-GPU H200 or MI350X / MI355X node. RTX PRO 6000, RTX 5090, DGX Spark and A100 run TP1 / EP1 on a single GPU. TPU7x runs TP8 / EP8 on one host. Keep EP equal to TP: the NVFP4 experts cannot be TP-sharded, because their activation scales must cover each expert's full input width.
 
 **Batch-size-1 decode.** Decode at batch size 1 takes about as long per token as on Inkling-2-Small, because both models make 48 layer visits per token.
 
@@ -98,7 +99,7 @@ import { Playground } from "/src/snippets/_playground.jsx";
 
 **Speculative decoding.** DSpark proposes from the bundled MTP draft head.
 
-**Multimodal.** The recipes pass `--enable-multimodal` so the server accepts image inputs; drop it for text-only serving.
+**Multimodal.** The recipes pass `--enable-multimodal` so the server accepts image inputs; drop it for text-only serving. The A100 recipe is text only.
 
 **PD disaggregation.** The Playground's **PD Disaggregation** card turns the selected recipe into a prefill or decode role and prints the router command; on GB300 it adds the Mooncake MNNVL environment. It was validated as 1P1D on one 4-GPU GB300 tray: prefill at TP2 / EP2 on GPUs 0–1 and decode at TP2 / EP2 on GPUs 2–3, each with `--mem-fraction-static 0.85`. Sequential requests gave the same tokens and log-probabilities as a colocated TP2 server. See [PD disaggregation](../../../docs/advanced_features/pd_disaggregation) for the general setup.
 
@@ -107,6 +108,10 @@ import { Playground } from "/src/snippets/_playground.jsx";
 **Prefill CUDA graphs.** Keep the default prefill CUDA graph backend. `--cuda-graph-backend-prefill breakable` crashes on the first replay.
 
 **RTX PRO 6000, RTX 5090 and DGX Spark.** Each runs on one GPU at TP1 / EP1 with the FA4 attention backend and the default BF16 GEMM backend, which on these GPUs adds small-batch decode GEMVs. The DSpark recipes verify 8 draft tokens per step and turn on four `SGLANG_OPT_*` speculative-decoding optimizations; on RTX PRO 6000 and RTX 5090 they cap `--max-running-requests` at 4. RTX 5090 (32 GB) caps the context at 65536 tokens for Balanced and 32768 for DSpark to fit its KV pool. DGX Spark sets `MAX_JOBS=4` and `--mem-fraction-static 0.45`. Each of these six recipes scored 93.6–94.2% on all 1319 gsm8k questions as printed.
+
+<a id="a100" />
+
+**A100.** A100 support is not in the `inkling-2-mini` images or in #51926; install SGLang from the `main` branch with `pip install 'git+https://github.com/sgl-project/sglang.git#subdirectory=python'`. A100 (SM80) runs one GPU at TP1 / EP1 on the Triton attention backend. A100 has no NVLink multicast, which the TP and EP collectives use, so the server refuses `--tp` or `--ep` above 1 at launch. The NVFP4 and MXFP8 experts stay quantized and run through Marlin, which unpacks the 4- and 8-bit weights inside the GEMM. `SGLANG_USE_INKLING2_BF16_EXPERTS=1` expands them to BF16 at load instead: the weights grow from 17.9 GB to 49.5 GB, the KV pool shrinks from 973K to 346K tokens, and decode is slower at every batch size measured (1 to 8). Prefill CUDA graphs stay off on pre-Hopper GPUs. The recipe scored 95.0% on the first 200 gsm8k questions (sgl-eval 0.1.3, temperature 0). DSpark, image input, and the Playground's PD and HiCache options have not been run on A100.
 
 **AMD.** MI350X and MI355X (both gfx950) run the same recipes, on the Triton attention backend with `ROCM_QUICK_REDUCE_QUANTIZATION=NONE`, because the image's default INT8 quick reduce is lossy. Other ROCm GPUs refuse at launch. For PD, use the NiXL transfer backend: it matched a colocated server token for token, while Mooncake over TCP did not.
 

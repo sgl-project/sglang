@@ -4,15 +4,19 @@
 export const config = {
   modelName: "Inkling-2-Mini",
 
-  supportedHardware: ["h200", "gb300", "rtxpro6000", "rtx5090", "dgx-spark", "mi350x", "mi355x", "tpu7x"],
+  supportedHardware: ["h200", "gb300", "rtxpro6000", "rtx5090", "dgx-spark", "a100", "mi350x", "mi355x", "tpu7x"],
 
   hardware: [
     { id: "rtxpro6000", label: "RTX PRO 6000", vram: "96GB", vendor: "blackwell" },
     { id: "rtx5090", label: "RTX 5090", vram: "32GB", vendor: "blackwell" },
+    { id: "a100", label: "A100", vram: "80GB", vendor: "nvidia" },
     { id: "tpu7x", label: "TPU7x", vram: "192GB", vendor: "tpu" },
   ],
 
   dockerHostNetworkWhen: (s) => s.hw === "tpu7x",
+
+  // No published image carries the A100 expert path yet.
+  runModes: (s) => (s.hw === "a100" ? ["python"] : ["python", "docker"]),
 
   // Variant and Nodes are left out: one checkpoint, one node per recipe.
   matchDims: [
@@ -88,13 +92,19 @@ sgl-eval run gsm8k \\
     // TP only. TP2 was validated for the PD and HiCache roles on GB300.
     attention: {
       knobs: [
-        { id: "tp", label: "TP", values: [null, 2, 4] },
+        { id: "tp", label: "TP", values: [null, 1,
+          { value: 2, disable: { hw: ["a100"] }, disableReason: "Pre-Hopper GPUs serve Inkling2 on one GPU: its TP and EP collectives use NVLink multicast, which needs SM90." },
+          { value: 4, disable: { hw: ["a100"] }, disableReason: "Pre-Hopper GPUs serve Inkling2 on one GPU: its TP and EP collectives use NVLink multicast, which needs SM90." },
+        ] },
       ],
     },
 
     // ----- Card: "MoE Parallelism" -----
     moe: {
-      ep: { label: "EP", values: [null, 2, 4] },
+      ep: { label: "EP", values: [null, 1,
+        { value: 2, disable: { hw: ["a100"] }, disableReason: "Pre-Hopper GPUs serve Inkling2 on one GPU: its TP and EP collectives use NVLink multicast, which needs SM90." },
+        { value: 4, disable: { hw: ["a100"] }, disableReason: "Pre-Hopper GPUs serve Inkling2 on one GPU: its TP and EP collectives use NVLink multicast, which needs SM90." },
+      ] },
     },
 
     // ----- Card: "Parsers" -----
@@ -183,13 +193,13 @@ sgl-eval run gsm8k \\
 
     // ----- Card: "PD Disaggregation" -----
     // Validated as 1P1D at TP2 / EP2 per role on one 4-GPU GB300 tray (Mooncake
-    // over NVLink) and on one MI350X node (NiXL). H200 and TPU7x have not been
-    // run with PD roles.
+    // over NVLink) and on one MI350X node (NiXL). H200, A100 and TPU7x have not
+    // been run with PD roles.
     pdDisagg: {
       modes: [
         { id: "off",     label: "Off" },
-        { id: "prefill", label: "Prefill role", hide: { hw: ["h200", "tpu7x"] } },
-        { id: "decode",  label: "Decode role",  hide: { hw: ["h200", "tpu7x"] } },
+        { id: "prefill", label: "Prefill role", hide: { hw: ["h200", "a100", "tpu7x"] } },
+        { id: "decode",  label: "Decode role",  hide: { hw: ["h200", "a100", "tpu7x"] } },
       ],
       transferBackends: [
         { id: "mooncake", label: "Mooncake",
@@ -204,7 +214,7 @@ sgl-eval run gsm8k \\
           // colocated server; NiXL matched it token for token.
           hide: { hw: ["mi350x", "mi355x"] } },
         { id: "nixl", label: "NiXL",
-          hide: { hw: ["h200", "gb300", "rtxpro6000", "rtx5090", "dgx-spark", "tpu7x"] } },
+          hide: { hw: ["h200", "gb300", "rtxpro6000", "rtx5090", "dgx-spark", "a100", "tpu7x"] } },
       ],
       router: {
         port: 8000,
@@ -219,9 +229,9 @@ sgl-eval run gsm8k \\
 
     // ----- Card: "Hierarchical KV Cache" -----
     // The host tier was validated on GB300 (TP2) and MI350X (TP4); storage
-    // backends were not run. Hidden on TPU7x: host offload has not been run there.
+    // backends were not run. Hidden on A100 and TPU7x: host offload has not been run there.
     hicache: {
-      excludesHw: ["tpu7x"],
+      excludesHw: ["a100", "tpu7x"],
       backends: [
         { id: null,       label: "Auto" },
         { id: "file",     label: "File" },
@@ -559,6 +569,34 @@ sgl-eval run gsm8k \\
         "--host {{HOST_IP}}",
         "--port {{PORT}}",
       ],
+    },
+    // A100 (SM80): text only, TP1 / EP1; experts run through Marlin.
+    {
+      match: { hw: "a100", quant: "nvfp4", strategy: "balanced" },
+      nnodes: 1,
+      verified: true,
+      warn: "Text only: image input has not been run on A100. See [A100](#a100).",
+      env: [],
+      flags: [
+        "--model-path {{MODEL_NAME}}",
+        "--tp 1",
+        "--ep 1",
+        "--attention-backend triton",
+        "--mem-fraction-static 0.85",
+        "--max-running-requests 8",
+        "--reasoning-parser inkling",
+        "--tool-call-parser inkling2",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
+    {
+      match: { hw: "a100", quant: "nvfp4", strategy: "dspark" },
+      nnodes: 1,
+      redirect: true,
+      warn: "DSpark has not been run on A100; use the Balanced recipe. See [A100](#a100).",
+      env: [],
+      flags: [],
     },
     // TPU7x (sglang-torchtpu): minimal command; everything else is left at its default.
     {
