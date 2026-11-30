@@ -98,7 +98,7 @@ This section provides deployment configurations optimized for different hardware
 
 ### 3.1 Basic Configuration
 
-**Interactive Command Generator**: Use the configuration selector below to automatically generate the appropriate deployment command for your hardware platform and capabilities, including Ascend NPU (Atlas 800I A3) scenarios.
+**Interactive Command Generator**: Use the configuration selector below to automatically generate the appropriate deployment command for your hardware platform and capabilities, including Intel Arc Pro B-Series GPUs (codename: BMG (Battlemage)) and Ascend NPU (Atlas 800I A3) scenarios.
 
 
 <Qwen36Deployment />
@@ -140,6 +140,7 @@ environment.
     - **27B BF16**: ~54GB for weights. TP=1 fits on all supported hardware.
     - **27B FP8**: ~27GB for weights. TP=1 fits on all supported hardware.
     - **27B NVFP4**: ~22GB for weights. TP=1 fits on B200/B300.
+    - **Intel Arc Pro B-Series GPUs (BMG)**: Both BF16 variants use TP=4 and `--mem-fraction-static 0.8`.
 
 All Qwen3.6 variants (MoE 35B-A3B and Dense 27B) fit on a single supported GPU. The table below covers B200/B300 NVFP4; the 35B-A3B RTX Spark recipe is provided above:
 
