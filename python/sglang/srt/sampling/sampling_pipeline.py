@@ -73,7 +73,6 @@ if TYPE_CHECKING:
     from sglang.srt.speculative.eagle_info import EagleVerifyInput
     from sglang.srt.speculative.host_verify_tree import HostVerifyTree
 
-# A tree verify's accept, or a chain verify's.
 _Accept = TypeVar("_Accept", VerifyAccept, ChainAccept)
 
 
