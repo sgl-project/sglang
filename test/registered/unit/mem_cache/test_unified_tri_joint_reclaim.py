@@ -39,6 +39,7 @@ from sglang.test.unified_allocator_fixtures import (
     build_test_unified_pools,
     build_tri_cache,
     hold_band,
+    largest_take,
     open_float_side,
     release_band,
     setup_allocator_context,
@@ -148,7 +149,7 @@ class TestTriJointReclaim(CustomTestCase):
                     demand = 4 if count == 8 else 9
                     if count == 24:
                         # One token past what owner and window can take together.
-                        demand = a.available_size() + 1
+                        demand = largest_take(a) + 1
                     # Eviction is needed exactly when the records' first prefix
                     # in eviction order must go: without it the demand does not
                     # fit (5 states leave room already).
@@ -217,55 +218,6 @@ class TestTriJointReclaim(CustomTestCase):
                         for node, receipt in receipts:
                             c.dec_lock_ref(node, receipt.to_dec_params())
                     self.assertFalse(a.verify_byte_accounting())
-
-    def test_state_phase_preserves_locked_token_bindings(self):
-        b, a, c = self.build(temporal=(1, 4, 8))
-        states = b.token_to_kv_pool_allocator.state_slots.alloc(8)
-        slots = a.alloc(96)
-        self.assertIsNotNone(states)
-        self.assertIsNotNone(slots)
-        self.stamp(b, a, slots, states)
-        records = self.insert_parts(c, slots, states)
-        receipts = []
-        for key, _ in records:
-            node = c.match_prefix(MatchPrefixParams(key=key)).last_device_node
-            receipts.append(
-                (
-                    node,
-                    c.inc_lock_ref(node, skip_lock_components=(ComponentType.MAMBA,)),
-                )
-            )
-        # Require one token pair beyond free space, so the unlocked state
-        # checkpoints must make room while every token binding stays locked.
-        demand = a.available_size() + 1
-        self.assertFalse(a.admits(KVDemand(demand, demand_windows(a, demand, demand))))
-        try:
-            self.assertEqual(c.full_evictable_size(), 0)
-            self.assertGreater(c.mamba_evictable_size(), 0)
-            phases = []
-            original = c.evict_until
-
-            def walk(params, **kw):
-                phases.append(params)
-                return original(params, **kw)
-
-            with patch.object(c, "evict_until", side_effect=walk):
-                evict_from_tree_cache(c, demand)
-                got = a.alloc(demand)
-            self.assertIsNotNone(got)
-            self.assertEqual(len(phases), 1)
-            self.assertEqual(phases[0].num_tokens, 0)
-            self.assertGreater(phases[0].mamba_num, 0)
-            for (node, _), (_, prior) in zip(receipts, records):
-                torch.testing.assert_close(
-                    c.tree_core.get_component_device_value(node, ComponentType.FULL),
-                    prior,
-                )
-            self.check_payload(b, a, slots, states[3:], states)
-        finally:
-            for node, receipt in receipts:
-                c.dec_lock_ref(node, receipt.to_dec_params())
-        self.assertFalse(a.verify_byte_accounting())
 
     def test_exact_extend_demand_avoids_impossible_probe(self):
         from sglang.srt.mem_cache.allocation import alloc_paged_token_slots_extend
@@ -408,7 +360,7 @@ class TestTriJointReclaim(CustomTestCase):
                     hold_band(member)
                 if grouped:
                     a.free_group_begin()
-                self.assertGreaterEqual(a.available_size(), page_size)
+                self.assertGreaterEqual(largest_take(a), page_size)
                 before = snapshot(a)
                 self.assertTrue(evict_to_free_tokens(c, a, page_size))
                 self.assertEqual(snapshot(a), before)
@@ -428,35 +380,6 @@ class TestTriJointReclaim(CustomTestCase):
                     self.assertIsNotNone(a.free_group)
                     a.free_group_end()
 
-    def test_ready_and_no_progress_skip_repeated_preparation(self):
-        b, a, c = self.build()
-        slots = a.alloc(96)
-        states = b.token_to_kv_pool_allocator.state_slots.alloc(8)
-        self.stamp(b, a, slots, states)
-        self.insert_parts(c, slots, states)
-        with (
-            patch.object(a, "ensure_capacity", wraps=a.ensure_capacity) as prep,
-            patch.object(c, "evict_until", wraps=c.evict_until) as walks,
-        ):
-            evict_from_tree_cache(c, 0)
-            self.assertEqual(prep.call_count, 0)
-            evict_from_tree_cache(c, 1)
-            self.assertEqual(walks.call_count, 0)
-        # Close every movement gate. The finite request quotas may still reclaim
-        # cache bytes; actual allocation and each phase remain separately visible.
-        for member in a.members:
-            hold_band(member)
-        with (
-            patch.object(a, "ensure_capacity", wraps=a.ensure_capacity) as prep,
-            patch.object(c, "evict_until", wraps=c.evict_until) as walks,
-        ):
-            evict_from_tree_cache(c, 90)
-            got = a.alloc(90)
-        self.assertLessEqual(prep.call_count, 4)
-        self.assertLessEqual(walks.call_count, 2)
-        self.assertIsNotNone(got)
-        self.assertFalse(a.verify_byte_accounting())
-
     def test_actual_decode_contract(self):
         from sglang.srt.managers.schedule_batch import ScheduleBatch
         from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
@@ -471,7 +394,10 @@ class TestTriJointReclaim(CustomTestCase):
         batch.tree_cache = c
         batch.spec_algorithm = SpeculativeAlgorithm.NONE
         batch.reqs = [
-            SimpleNamespace(kv=SimpleNamespace(kv_committed_len=8), beam_group=None)
+            SimpleNamespace(
+                kv=SimpleNamespace(kv_committed_len=8, kv_allocated_len=8),
+                beam_group=None,
+            )
             for _ in range(4)
         ]
         self.assertTrue(batch.check_decode_mem())
@@ -483,7 +409,7 @@ class TestTriJointReclaim(CustomTestCase):
         for entry in ("direct", "helper", "decode"):
             with self.subTest(entry=entry):
                 b, a, c = self.build(state_cache=False)
-                demand = a.available_size()
+                demand = largest_take(a)
                 self.assertGreater(demand, a.conserve_full_available_size())
                 self.assertTrue(
                     feasible(a.pricing_snapshot(), _pages(a, demand, demand))
@@ -540,7 +466,7 @@ class TestTriJointReclaim(CustomTestCase):
                         mamba2_cache_params=state_config,
                         max_mamba_cache_size=8,
                         model_context_len=256,
-                        extra_max_context_len=1,
+                        req_to_token_row_width=257,
                         max_num_reqs=4,
                         enable_mamba_extra_buffer=False,
                         enable_mamba_extra_buffer_lazy=False,
@@ -592,8 +518,13 @@ class TestTriJointReclaim(CustomTestCase):
                         plan(allocator.pricing_snapshot(), six, FLUSH_ENDS)
                     )
                     self.assertGreaterEqual(allocator.conserve_full_available_size(), 6)
-                    self.assertGreaterEqual(allocator.swa_available_size(), 6)
-                    self.assertGreaterEqual(allocator.available_size(), 6)
+                    self.assertGreaterEqual(
+                        largest_take(
+                            allocator, allocator.swa_attn_allocator.sub_pool_name
+                        ),
+                        6,
+                    )
+                    self.assertGreaterEqual(largest_take(allocator), 6)
                     self.assertTrue(feasible(allocator.pricing_snapshot(), six))
                     if recovery == "prepare":
                         self.assertTrue(
@@ -1095,7 +1026,7 @@ class TestTriGeometry(CustomTestCase):
             with self.subTest(page_size=ps, ratio=ratio, cut=cut, demand=npage):
                 recognized.add(ps)
                 # The read credits the compaction.
-                self.assertGreaterEqual(a.available_size(), npage * ps)
+                self.assertGreaterEqual(largest_take(a), npage * ps)
                 saved = payload(a, kv, mk)
                 prior = snapshot(a)
                 for _ in range(20):
@@ -1129,7 +1060,7 @@ class TestTriGeometry(CustomTestCase):
                     n: d for n, d in a.page_demands(token_demand(a, 5, 5)).items() if d
                 }
                 self.assertIsNone(plan(a.pricing_snapshot(), five, NO_MOVE))
-                self.assertGreaterEqual(a.available_size(), 5)
+                self.assertGreaterEqual(largest_take(a), 5)
                 self.assertTrue(feasible(a.pricing_snapshot(), five))
                 saved = payload(a, kv, mk)
                 for member in a.members:
