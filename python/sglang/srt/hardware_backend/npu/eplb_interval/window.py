@@ -36,7 +36,9 @@ class IntervalWindow:
         # Resolve this forward's IDs before another layout is installed.
         row = self._buffer[self.samples_written % len(self._buffer)]
         slots = self._metadata.physical_to_logical_map
-        row.zero_().scatter_add_(1, slots.long(), physical_counts.to(row.dtype))
+        if slots.dtype != torch.int64:
+            slots = slots.long()
+        row.zero_().scatter_add_(1, slots, physical_counts.to(row.dtype))
         self.samples_written += 1
 
     def sum_steps(self):

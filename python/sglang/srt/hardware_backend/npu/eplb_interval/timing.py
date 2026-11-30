@@ -6,7 +6,7 @@ from collections import defaultdict, deque
 from dataclasses import dataclass, field
 from math import isfinite, lcm
 from random import Random
-from statistics import fmean
+from statistics import fmean, median
 from typing import NamedTuple
 
 import torch
@@ -21,6 +21,7 @@ MIN_COVERAGE = 0.75
 MIN_ROUTING_OVERLAP = 0.75
 MIN_PHASE_OVERLAP = 0.75
 MAX_FORWARD_P95_RATIO = 1.02
+MAX_SUBGROUP_P95_RATIO = 1.03
 MAX_AMORTIZED_TIME_RATIO = 0.99
 
 INSUFFICIENT_COVERAGE = "insufficient coverage"
@@ -28,6 +29,7 @@ INSUFFICIENT_GAIN = "insufficient amortized gain"
 P95_REGRESSION = "forward P95 regression"
 RETAINED = "retained"
 _DECODE_MODES = (ForwardMode.DECODE, ForwardMode.TARGET_VERIFY, ForwardMode.IDLE)
+_MAX_CACHED_STAGING_BYTES = 1 << 20
 
 
 def _context_bucket(seq_lens_sum, batch_size):
@@ -144,7 +146,11 @@ class IntervalTrial:
             elif P95_REGRESSION in outcomes:
                 details["outcome"] = P95_REGRESSION
         if details["outcome"] == RETAINED and self.baseline.by_rank:
-            details.update(_compare_rank_tails(self.baseline.by_rank, observed.by_rank))
+            details.update(
+                _compare_rank_tails(
+                    self.baseline.by_rank, observed.by_rank, colocated=colocated
+                )
+            )
         details["routing_overlap"] = route_overlap
         if details["outcome"] != INSUFFICIENT_COVERAGE and (
             route_overlap is None or route_overlap < MIN_ROUTING_OVERLAP
@@ -178,7 +184,8 @@ class _BatchShape:
             return (int(phase_mode), can_run_graph)
         context = self.context_bucket
         if self.pending_seq_lens is not None:
-            context = _context_bucket(int(self.pending_seq_lens.sum()), self.batch_size)
+            lengths = self.pending_seq_lens[: self.batch_size]
+            context = _context_bucket(int(lengths.sum()), self.batch_size)
         key = (
             int(phase_mode),
             self.batch_size,
@@ -205,8 +212,11 @@ class _ForwardTiming:
     start: torch.Event | None = None
     end: torch.Event | None = None
     can_run_graph: bool = False
+    sample: _RankTiming | None = None
 
     def read(self):
+        if self.sample is not None:
+            return self.sample
         phase = (int(self.phase_mode),) if self.phase_mode is not None else None
         if self.batch_shape is None:
             return _RankTiming(phase, None, missing_metadata=True)
@@ -245,9 +255,10 @@ class ForwardTimings:
         self.colocated = colocated
         self.full_attention_dp = full_attention_dp
         self.events = deque(maxlen=256)
+        self._staging = {}
+        self._staging_bytes = 0
 
-    @staticmethod
-    def _capture_batch_shape(batch, *, colocated=False):
+    def _capture_batch_shape(self, batch):
         mode = batch.forward_mode
         if mode == ForwardMode.IDLE:
             return _BatchShape(mode)
@@ -273,7 +284,7 @@ class ForwardTimings:
                 query_tokens += q
                 visible_keys += q * p + q * (q + 1) // 2
             prefill_shape = (query_tokens, _context_bucket(visible_keys, query_tokens))
-            if colocated and mode == ForwardMode.MIXED:
+            if self.colocated and mode == ForwardMode.MIXED:
                 prefill = getattr(batch, "mixed_prefill_reqs", None)
                 if not isinstance(prefill, int) or not 0 <= prefill <= size:
                     return None
@@ -291,16 +302,30 @@ class ForwardTimings:
                 seq_lens_sum = int(lengths.sum())
             else:
                 # Queue the copy before the start event on the same stream.
-                pending = torch.empty_like(lengths, device="cpu", pin_memory=True)
-                pending.copy_(lengths, non_blocking=True)
+                pending = self._stage_seq_lens(lengths)
         context = _context_bucket(seq_lens_sum, size) if pending is None else None
         return _BatchShape(
             mode, size, batch.input_ids.numel(), context, prefill_shape, pending
         )
 
+    def _stage_seq_lens(self, lengths):
+        size = lengths.numel()
+        capacity = 1 << max(size - 1, 0).bit_length()
+        key = (lengths.dtype, capacity)
+        free = self._staging.get(key)
+        if free:
+            pending = free.pop()
+            self._staging_bytes -= pending.nbytes
+        else:
+            pending = torch.empty(
+                capacity, device="cpu", dtype=lengths.dtype, pin_memory=True
+            )
+        pending[:size].copy_(lengths, non_blocking=True)
+        return pending
+
     def begin(self, step, batch):
         # Read host metadata before forward mutates batch sizes for padding.
-        shape = self._capture_batch_shape(batch, colocated=self.colocated)
+        shape = self._capture_batch_shape(batch)
         phase = batch.forward_mode
         if (
             self.colocated
@@ -328,7 +353,23 @@ class ForwardTimings:
         self.events.append(timing)
 
     def collect(self, group, rank, group_size):
-        local = {timing.step: timing.read() for timing in self.events}
+        local = {}
+        for timing in self.events:
+            sample = local[timing.step] = timing.read()
+            if sample.milliseconds is not None and timing.batch_shape is not None:
+                pending = timing.batch_shape.pending_seq_lens
+                # The copied data was read after the end event. Reuse only
+                # consumed buffers, never entries we dropped while in flight.
+                if pending is not None:
+                    timing.sample = sample
+                    timing.batch_shape = None
+                    if (
+                        self._staging_bytes + pending.nbytes
+                        <= _MAX_CACHED_STAGING_BYTES
+                    ):
+                        key = (pending.dtype, pending.numel())
+                        self._staging.setdefault(key, []).append(pending)
+                        self._staging_bytes += pending.nbytes
         ranks = [None] * group_size if rank == 0 else None
         dist.gather_object(local, ranks, dst=0, group=group)
         if rank == 0:
@@ -353,16 +394,24 @@ class ForwardTimings:
             if all(shape and shape[0] == ForwardMode.IDLE for shape in shapes):
                 idle += 1
                 continue
+            compare_ranks = by_rank and (
+                self.colocated
+                or all(shape is None or shape[0] in _DECODE_MODES for shape in shapes)
+            )
             if any(row is None or row.milliseconds is None for row in samples):
                 incomplete += 1
+                if compare_ranks:
+                    # This step cannot contribute to the common forward
+                    # window. Count each potentially active rank in coverage.
+                    for window, shape in zip(by_rank, shapes):
+                        if shape is None or shape[0] != ForwardMode.IDLE:
+                            window.incomplete += 1
                 if any(row is not None and row.missing_metadata for row in samples):
                     missing_metadata += 1
                 if self.colocated:
                     incomplete_by_phase[_forward_phase(shapes)] += 1
                 continue
-            if by_rank and (
-                self.colocated or all(shape[0] in _DECODE_MODES for shape in shapes)
-            ):
+            if compare_ranks:
                 # Independent attention replicas can receive the same work
                 # in a different order. Keep exact local shapes and rank identity
                 # for the tail guard.
@@ -385,6 +434,33 @@ def _has_baseline_samples(baseline, minimum):
     return baseline.samples_in_repeated_shapes() >= max(
         minimum, MIN_COVERAGE * baseline.eligible
     )
+
+
+def _rank_shape_reference(windows):
+    """Reference local batch costs shared by independent attention replicas."""
+    pooled = defaultdict(list)
+    for window in windows:
+        for shape, rows in window.samples.items():
+            pooled[shape].extend(rows)
+    return {
+        shape: median(rows)
+        for shape, rows in pooled.items()
+        if len(rows) >= MIN_SHAPE_TIMINGS
+    }
+
+
+def _normalize_rank_window(window, reference):
+    samples = defaultdict(list)
+    incomplete = window.incomplete
+    for shape, rows in window.samples.items():
+        expected = reference.get(shape)
+        if expected is None:
+            incomplete += len(rows)
+        else:
+            # Pool sparse exact shapes by mode and graph path after adjusting
+            # for shape cost. Compare the same fixed reference in both arms.
+            samples[(shape[0], shape[-1])].extend(ms / expected for ms in rows)
+    return TimingWindow(samples, incomplete=incomplete)
 
 
 def routing_overlap(previous, current, group):
@@ -420,12 +496,15 @@ def baseline_hold_reason(
         for phase, window in sorted(baseline.by_phase().items()):
             if not _has_baseline_samples(window, MIN_PHASE_TIMINGS):
                 return f"waiting for comparable {phase} baseline samples"
-        if any(
-            window.active_complete
-            and not _has_baseline_samples(window, MIN_PHASE_TIMINGS)
-            for window in baseline.by_rank
-        ):
-            return "waiting for comparable per-rank baseline samples"
+    ranks = baseline.by_rank
+    if colocated and ranks:
+        reference = _rank_shape_reference(ranks)
+        ranks = tuple(_normalize_rank_window(window, reference) for window in ranks)
+    if any(
+        window.eligible and not _has_baseline_samples(window, MIN_PHASE_TIMINGS)
+        for window in ranks
+    ):
+        return "waiting for comparable per-rank baseline samples"
     if rejected_mix:
         overlap = sum(
             min(weight, rejected_mix.get(shape, 0))
@@ -461,7 +540,15 @@ def _baseline_quantiles(groups):
     return (at((size + 1) // 2) + at(size // 2 + 1)) / 2, at(size - size // 20)
 
 
-def compare_trial(baseline, trial, baseline_tax, trial_tax, *, minimum=MIN_TIMINGS):
+def compare_trial(
+    baseline,
+    trial,
+    baseline_tax,
+    trial_tax,
+    *,
+    minimum=MIN_TIMINGS,
+    max_p95_ratio=MAX_FORWARD_P95_RATIO,
+):
     """Compare matched forward distributions at the trial's batch-shape mix."""
     total = trial.active_complete
     baseline_total = baseline.active_complete
@@ -511,9 +598,9 @@ def compare_trial(baseline, trial, baseline_tax, trial_tax, *, minimum=MIN_TIMIN
     median_ratio = (after_median + trial_tax) / (before_median + baseline_tax)
     mean_ratio = total_after / total_before
     tail_ratio = after_tail / before_tail
-    if tail_ratio > MAX_FORWARD_P95_RATIO or (
+    if tail_ratio > max_p95_ratio or (
         worst_common_tail_ratio is not None
-        and worst_common_tail_ratio > MAX_FORWARD_P95_RATIO
+        and worst_common_tail_ratio > MAX_SUBGROUP_P95_RATIO
     ):
         outcome = P95_REGRESSION
     elif max(median_ratio, mean_ratio) >= MAX_AMORTIZED_TIME_RATIO:
@@ -534,23 +621,43 @@ def compare_trial(baseline, trial, baseline_tax, trial_tax, *, minimum=MIN_TIMIN
     }
 
 
-def _compare_rank_tails(baseline, observed):
+def _compare_rank_tails(baseline, observed, *, colocated=False):
     """Check placement-sensitive workload and tail changes on physical ranks."""
+    if colocated:
+        reference = _rank_shape_reference(baseline)
+        baseline = tuple(
+            _normalize_rank_window(window, reference) for window in baseline
+        )
+        observed = tuple(
+            _normalize_rank_window(window, reference) for window in observed
+        )
     before_total = sum(window.active_complete for window in baseline)
     after_total = sum(window.active_complete for window in observed)
     if not before_total or not after_total:
         return {"outcome": INSUFFICIENT_COVERAGE}
     overlap = 0.0
     outcomes = set()
+    worst_tail = None
     for before, after in zip(baseline, observed):
         for shape, rows in before.samples.items():
             overlap += min(
                 len(rows) / before_total,
                 len(after.samples.get(shape, ())) / after_total,
             )
-        if before.active_complete or after.active_complete:
-            _, result = compare_trial(before, after, 0, 0, minimum=MIN_PHASE_TIMINGS)
+        if before.eligible or after.eligible:
+            _, result = compare_trial(
+                before,
+                after,
+                0,
+                0,
+                minimum=MIN_PHASE_TIMINGS,
+                max_p95_ratio=MAX_SUBGROUP_P95_RATIO,
+            )
             outcomes.add(result["outcome"])
+            for field in ("normal_forward_p95_change", "worst_common_shape_p95_change"):
+                tail = result.get(field)
+                if tail is not None and (worst_tail is None or tail > worst_tail):
+                    worst_tail = tail
 
     outcome = RETAINED
     if INSUFFICIENT_COVERAGE in outcomes:
@@ -559,7 +666,11 @@ def _compare_rank_tails(baseline, observed):
         outcome = "rank workload mix changed"
     elif P95_REGRESSION in outcomes:
         outcome = P95_REGRESSION
-    return {"outcome": outcome, "rank_workload_overlap": overlap}
+    return {
+        "outcome": outcome,
+        "rank_workload_overlap": overlap,
+        "worst_rank_p95_change": worst_tail,
+    }
 
 
 def _compare_phase_tails(baseline, observed):

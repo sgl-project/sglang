@@ -432,7 +432,15 @@ class IntervalController:
                 rejected.routing_counts, routing_counts, self.group
             )
             hold_reason, overlap = self._broadcast_decision(
-                (baseline_hold_reason(baseline, rejected.batch_mix, overlap), overlap)
+                (
+                    baseline_hold_reason(
+                        baseline,
+                        rejected.batch_mix,
+                        overlap,
+                        colocated=self.role == "colocated",
+                    ),
+                    overlap,
+                )
                 if self.rank == 0
                 else None
             )
@@ -440,6 +448,7 @@ class IntervalController:
             if hold_reason is None:
                 break
             excluded.add(target)
+            self.evidence["rejected_candidates"] = sorted(excluded)
             alternate = (
                 self.replay.result(allow_trial=True, excluded=excluded)[0]
                 if self.rank == 0
@@ -453,7 +462,8 @@ class IntervalController:
         self.trial = IntervalTrial(
             previous=self.interval,
             baseline=baseline,
-            baseline_tax=self.baseline_check_ms / self.replay.step,
+            baseline_tax=self.baseline_check_ms
+            / (self.baseline_checks * self.interval),
             first_check=self.checks + 1,
             recorder_generation=ring.generation,
             routing_counts=routing_counts,
