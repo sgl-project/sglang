@@ -2,7 +2,7 @@ import heapq
 import logging
 import math
 from functools import lru_cache
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, FrozenSet, List, Optional, Union
 
 from fastapi import Request
 from fastapi.responses import ORJSONResponse
@@ -137,7 +137,7 @@ def _get_jinja_env():
 
 
 @lru_cache(maxsize=32)
-def _selects_query_and_document_by_role(chat_template: str) -> bool:
+def _roles_selected_from_messages(chat_template: str) -> FrozenSet[str]:
     env = _get_jinja_env()
     from jinja2 import nodes
     from jinja2.exceptions import TemplateSyntaxError
@@ -146,7 +146,7 @@ def _selects_query_and_document_by_role(chat_template: str) -> bool:
     try:
         ast = env.parse(chat_template)
     except TemplateSyntaxError:
-        return False
+        return frozenset()
     # A template that binds `messages` itself may filter a list other than the request's.
     macro_params = {
         id(arg) for macro in ast.find_all(nodes.Macro) for arg in macro.args
@@ -162,7 +162,7 @@ def _selects_query_and_document_by_role(chat_template: str) -> bool:
     for node in ast.find_all(nodes.FromImport):
         bound_names += [n[1] if isinstance(n, tuple) else n for n in node.names]
     if "messages" in bound_names:
-        return False
+        return frozenset()
     roles = set()
     # A macro parameter may still be named `messages`, so only top-level assignments count.
     for stmt in ast.body:
@@ -178,7 +178,7 @@ def _selects_query_and_document_by_role(chat_template: str) -> bool:
                 continue
             if attr.value == "role" and test.value in ("eq", "equalto", "=="):
                 roles.add(value.value)
-    return {"query", "document"} <= roles
+    return frozenset(roles)
 
 
 def _render_jinja_chat_template(
@@ -199,7 +199,8 @@ def _render_jinja_chat_template(
     )
 
     # Checkpoints pick the two inputs by role; custom templates filter on "user".
-    by_role = _selects_query_and_document_by_role(chat_template)
+    selected_roles = _roles_selected_from_messages(chat_template)
+    by_role = {"query", "document"} <= selected_roles
     query_role, document_role = ("query", "document") if by_role else ("user", "user")
     messages = [
         {"role": query_role, "content": query_text},
@@ -207,7 +208,7 @@ def _render_jinja_chat_template(
     ]
     # The checkpoint template takes the instruction from a system message.
     # The example template reads the `instruct` variable and indexes messages[0]/messages[1].
-    if instruct and by_role:
+    if instruct and by_role and "system" in selected_roles:
         messages.insert(0, {"role": "system", "content": instruct})
 
     render_kwargs = {"messages": messages}

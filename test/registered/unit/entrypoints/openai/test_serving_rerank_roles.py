@@ -178,6 +178,29 @@ class TestServingRerankTemplateRoles(CustomTestCase):
         self.assertIn("<Query>: capital of France", prompts[0])
         self.assertIn("<Document>: Paris", prompts[0])
 
+    def test_instruct_without_system_selector_keeps_two_messages(self):
+        """A role-selecting template that unpacks `messages` into two names keeps working when `instruct` is set."""
+        template = (
+            '{% set q = messages | selectattr("role", "eq", "query") | map(attribute="content") | first %}'
+            '{% set d = messages | selectattr("role", "eq", "document") | map(attribute="content") | first %}'
+            "{% set q0, d0 = messages %}"
+            'Note that the answer can only be "yes" or "no". '
+            "<Query>: {{ q }}<Document>: {{ d }}<Pos>: {{ q0.content }}|{{ d0.content }}"
+        )
+        request = V1RerankReqInput(
+            query="capital of France", documents=["Paris"], instruct="Any instruction"
+        )
+
+        prompts = self._prompts(template, request)
+
+        self.assertEqual(
+            prompts,
+            [
+                'Note that the answer can only be "yes" or "no". '
+                "<Query>: capital of France<Document>: Paris<Pos>: capital of France|Paris"
+            ],
+        )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
