@@ -2,7 +2,6 @@
 
 import logging
 import socket
-from pathlib import Path
 from typing import Optional
 
 import torch
@@ -315,7 +314,7 @@ class ExpertShare:
             ) // (h // 128)
             self.mod = load_jit(
                 "expert_share",
-                cuda_files=[str(Path(__file__).with_name("expert_share.cuh"))],
+                cuda_files=["muse_spark/expert_share.cuh"],
                 cuda_wrappers=[
                     (n, "expert_share::" + n)
                     for n in ("plan", "pack", "acquire", "finish")
@@ -458,7 +457,11 @@ class ExpertShare:
 def prepare_expert_share(runner):
     from sglang.srt.runtime_context import get_exec, get_parallel, get_schedule
 
-    if not dist.is_initialized():
+    # The switch is read first: with it off no rank runs the votes below.
+    if (
+        not envs.SGLANG_ENABLE_MUSE_SPARK_EXPERT_SHARE.get()
+        or not dist.is_initialized()
+    ):
         return None
     parallel = get_parallel()
     if parallel.tp_size != 8 or getattr(runner, "is_draft_worker", False):

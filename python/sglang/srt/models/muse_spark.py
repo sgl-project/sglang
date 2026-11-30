@@ -2063,6 +2063,14 @@ class MuseSparkTextForCausalLM(nn.Module):
             logger.info("Skipped %d non-text or unused checkpoint tensors", skipped)
         self.post_load_weights()
 
+    def prepare_expert_share(self, runner):
+        """Optional ModelRunner hook, called on every rank before graph capture."""
+        from sglang.srt.layers.muse_spark.muse_spark_fp4_marlin_prefill import (
+            prepare_expert_share,
+        )
+
+        return prepare_expert_share(runner)
+
     @torch.no_grad()
     def post_load_weights(self) -> None:
         model = self.model.language_model

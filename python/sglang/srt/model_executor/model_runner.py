@@ -1348,6 +1348,12 @@ class ModelRunner:
         )
         if is_scale_joiner:
             self._validate_elastic_cuda_graph_recapture()
+        # Optional model hook: set up cross-rank expert sharing before the graphs are
+        # captured and switch it on after (Muse Spark, opt-in).
+        prepare_expert_share = getattr(self.model, "prepare_expert_share", None)
+        expert_share = (
+            prepare_expert_share(self) if prepare_expert_share is not None else None
+        )
         capture = capture_cuda_graphs(
             model_runner=self,
             capture_decode_cuda_graph=(
@@ -1356,6 +1362,8 @@ class ModelRunner:
             finalize=not defer_decode_capture,
             defer_distributed_setup=defer_decode_capture,
         )
+        if expert_share is not None:
+            expert_share.activate()
         self.eager_runner = capture.eager_runner
         self.prefill_cuda_graph_runner = capture.prefill.runner
         self.decode_cuda_graph_runner = capture.decode.runner

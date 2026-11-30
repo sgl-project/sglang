@@ -2539,6 +2539,9 @@ class Envs:
     # in place, row-owned layer boundaries, row-owned pre-expert projection and
     # router, and the narrow exchange of the attention output.
     SGLANG_ENABLE_MUSE_SPARK_EXCHANGE = EnvBool(False)
+    # SM90, TP 8 / EP 8, needs the prefill expert kernel above: in a full prefill
+    # chunk a less loaded rank computes up to three of a peer's experts.
+    SGLANG_ENABLE_MUSE_SPARK_EXPERT_SHARE = EnvBool(False)
     # Read only with the exchange on: sum its addends with one multicast
     # load-reduce (FP32 accumulation, one rounding). Set to 0 to keep the
     # existing all-reduce's summation order.
