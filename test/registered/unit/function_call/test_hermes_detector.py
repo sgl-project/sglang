@@ -170,6 +170,47 @@ class TestHermesDetector(CustomTestCase):
                 )
                 self.assertEqual(result.normal_text, bad)
 
+    def test_final_call_without_closer(self):
+        """A finished JSON value with no closer is still a call.
+
+        ``</tool_call>`` is a stop sequence, and generation can end on the
+        JSON. Whitespace after the value is the same case. Other trailing
+        text is not.
+        """
+        open_weather = (
+            '<tool_call>{"name": "get_weather", "arguments": {"city": "Beijing"}}'
+        )
+        closed_search = (
+            '<tool_call>{"name": "search", "arguments": {"query": "restaurants"}}'
+            "</tool_call>"
+        )
+        cases = {
+            "single": (open_weather, ["get_weather"]),
+            "last-open": (closed_search + open_weather, ["search", "get_weather"]),
+        }
+        for name, (text, names) in cases.items():
+            direct = HermesDetector().detect_and_parse(text, self.tools)
+            self.assertEqual([call.name for call in direct.calls], names)
+            self.assertEqual(json.loads(direct.calls[-1].parameters)["city"], "Beijing")
+            self.assertEqual(direct.normal_text, "")
+            for chunking in ("chars", "whole"):
+                with self.subTest(case=name, chunking=chunking):
+                    normal, streamed = self._streamed(text, chunking)
+                    self.assertEqual(normal, "")
+                    self.assertEqual(
+                        streamed,
+                        [(call.name, call.parameters) for call in direct.calls],
+                    )
+
+        padded = HermesDetector().detect_and_parse(open_weather + " \n", self.tools)
+        self.assertEqual([call.name for call in padded.calls], ["get_weather"])
+        self.assertEqual(padded.normal_text, "")
+
+        junk = open_weather + " trailing"
+        rejected = HermesDetector().detect_and_parse(junk, self.tools)
+        self.assertEqual(rejected.calls, [])
+        self.assertEqual(rejected.normal_text, junk)
+
     def _streamed(self, text: str, chunking: str):
         detector = HermesDetector()
         chunks = [text] if chunking == "whole" else list(text)

@@ -35,64 +35,23 @@ class HermesDetector(BaseFormatDetector):
     def has_tool_call(self, text: str) -> bool:
         return self.bot_token in text
 
-    @staticmethod
-    def _raw_decode_at(decoder: json.JSONDecoder, text: str, start: int):
-        """Decode one JSON value at ``start``, skipping leading whitespace.
-
-        ``JSONDecoder.raw_decode`` does not skip whitespace. Hermes calls are
-        often ``<tool_call>\\n{...}\\n</tool_call>``.
-        """
-        idx = WHITESPACE.match(text, start).end()
-        return decoder.raw_decode(text, idx)
-
-    def _malformed_span_end(
-        self, text: str, start: int, *, allow_unclosed: bool
-    ) -> Optional[int]:
-        """End index of a call whose JSON failed, scanning forward once.
-
-        The span stops at the closer or at the next call marker, whichever
-        comes first. ``</tool_call>`` inside a successfully decoded string is
-        not this path: ``raw_decode`` consumes it before the closer is checked.
-        While streaming, an unclosed span stays buffered until a marker arrives.
-        """
+    def _span_end(self, text: str, start: int, closed_only: bool) -> Optional[int]:
         eot_at = text.find(self.eot_token, start)
         next_bot = text.find(self.bot_token, start)
         if eot_at == -1 and next_bot == -1:
-            return len(text) if allow_unclosed else None
+            return None if closed_only else len(text)
         if eot_at != -1 and (next_bot == -1 or eot_at < next_bot):
             return eot_at + len(self.eot_token)
         return next_bot
 
-    def _finished_malformed_end(self, text: str) -> Optional[int]:
-        """End index of a finished malformed call at ``text``, else None.
-
-        Incomplete JSON returns None so the streaming parser can keep waiting.
-        """
-        if not text.startswith(self.bot_token):
-            return None
-        json_start = len(self.bot_token)
-        try:
-            self._raw_decode_at(json.JSONDecoder(), text, json_start)
-        except json.JSONDecodeError:
-            pass
-        else:
-            return None
-        try:
-            # A prefix of real JSON (including a closer inside an open string)
-            # is incomplete, not malformed.
-            _partial_json_loads(text[json_start:], Allow.ALL)
-        except (MalformedJSON, json.JSONDecodeError):
-            return self._malformed_span_end(text, json_start, allow_unclosed=False)
-        return None
+    def _raw_decode(self, decoder: json.JSONDecoder, text: str, start: int):
+        # raw_decode does not skip the newline models put after <tool_call>.
+        idx = WHITESPACE.match(text, start).end()
+        return decoder.raw_decode(text, idx)
 
     def detect_and_parse(self, text: str, tools: List[Tool]) -> StreamingParseResult:
         """
         One-time parsing: Detects and parses tool calls in the provided text.
-
-        Each ``<tool_call>`` is scanned with ``JSONDecoder.raw_decode``, which
-        treats a literal ``</tool_call>`` inside a string as data. The closer
-        is required after that value. A span that fails stays in ``normal_text``
-        and does not drop calls decoded from the other spans.
         """
         bot_at = text.find(self.bot_token)
         if bot_at == -1:
@@ -108,29 +67,32 @@ class HermesDetector(BaseFormatDetector):
                 break
             json_start = start + len(self.bot_token)
             try:
-                parsed, end = self._raw_decode_at(decoder, text, json_start)
+                parsed, end = self._raw_decode(decoder, text, json_start)
             except json.JSONDecodeError as exc:
                 logger.error(f"Error in detect_and_parse: {exc}")
-                bad_end = self._malformed_span_end(
-                    text, json_start, allow_unclosed=True
-                )
+                bad_end = self._span_end(text, json_start, closed_only=False)
                 bad_parts.append(text[start:bad_end])
                 pos = bad_end
                 continue
 
             tail = text[end:]
-            gap = len(tail) - len(tail.lstrip())
-            if not tail.lstrip().startswith(self.eot_token):
+            rest = tail.lstrip()
+            gap = len(tail) - len(rest)
+            # </tool_call> is a stop sequence; EOS leaves only whitespace.
+            if rest.startswith(self.eot_token):
+                call_end = end + gap + len(self.eot_token)
+            elif not rest:
+                call_end = end + gap
+            else:
                 logger.error(
                     "Error in detect_and_parse: tool call JSON is not closed "
                     f"by {self.eot_token}"
                 )
-                bad_end = self._malformed_span_end(text, end, allow_unclosed=True)
+                bad_end = self._span_end(text, end, closed_only=False)
                 bad_parts.append(text[start:bad_end])
                 pos = bad_end
                 continue
 
-            call_end = end + gap + len(self.eot_token)
             try:
                 calls.extend(self.parse_base_json(parsed, tools))
             except Exception as exc:
@@ -138,9 +100,8 @@ class HermesDetector(BaseFormatDetector):
                 bad_parts.append(text[start:call_end])
             pos = call_end
 
-        leading = text[:bot_at].strip()
         return StreamingParseResult(
-            normal_text=leading + "".join(bad_parts), calls=calls
+            normal_text=text[:bot_at].strip() + "".join(bad_parts), calls=calls
         )
 
     def _clean_normal_text(self, text: str) -> str:
@@ -175,6 +136,22 @@ class HermesDetector(BaseFormatDetector):
         self._buffer += new_text
         return self._parse_buffered(tools)
 
+    def _malformed_end(self, text: str) -> Optional[int]:
+        if not text.startswith(self.bot_token):
+            return None
+        json_start = len(self.bot_token)
+        try:
+            self._raw_decode(json.JSONDecoder(), text, json_start)
+        except json.JSONDecodeError:
+            pass
+        else:
+            return None
+        try:
+            _partial_json_loads(text[json_start:], Allow.ALL)
+        except (MalformedJSON, json.JSONDecodeError):
+            return self._span_end(text, json_start, closed_only=True)
+        return None
+
     def _parse_buffered(self, tools: List[Tool]) -> StreamingParseResult:
         current_text = self._buffer
 
@@ -190,13 +167,11 @@ class HermesDetector(BaseFormatDetector):
 
         bot_pos = current_text.find(self.bot_token)
         if bot_pos > 0:
-            # The closer of the previous call sits in front of the next marker
-            # when several calls arrive in one chunk. It is markup, not content.
             normal_text = current_text[:bot_pos].replace(self.eot_token, "")
             self._buffer = current_text[bot_pos:]
             return StreamingParseResult(normal_text=normal_text)
 
-        bad_end = self._finished_malformed_end(current_text)
+        bad_end = self._malformed_end(current_text)
         if bad_end is not None:
             bad = current_text[:bad_end]
             self._buffer = current_text[bad_end:]
