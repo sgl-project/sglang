@@ -260,3 +260,11 @@ register_kernel(
         capabilities=CUDA_ONLY,
     )
 )
+register_kernel(
+    KernelSpec(
+        op="sampling.add_logit_bias",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.sampling.logit_bias:add_logit_bias",
+        capabilities=CUDA_ONLY,
+    )
+)
