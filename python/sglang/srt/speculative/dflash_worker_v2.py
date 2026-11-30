@@ -127,6 +127,7 @@ from sglang.srt.speculative.dspark_components.dspark_planner import (
 from sglang.srt.speculative.dspark_components.dspark_verify import (
     TargetVerifyExecutor,
 )
+from sglang.srt.speculative.host_verify_tree import HostVerifyTree
 from sglang.srt.speculative.lilicorr_utils import (
     build_lilicorr_draft_sampler,
     propose_lilicorr_block,
@@ -151,7 +152,6 @@ from sglang.srt.speculative.spec_utils import (
     SIMULATE_ACC_LEN,
     SIMULATE_ACC_METHOD,
     SIMULATE_ACC_TOKEN_MODE,
-    HostVerifyTree,
     check_simulate_acc_token_mode,
     draft_pp_context,
     draft_tp_context,

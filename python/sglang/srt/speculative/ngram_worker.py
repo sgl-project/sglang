@@ -26,9 +26,9 @@ from sglang.srt.speculative.eagle_worker_common import (
     accept_draft_tree,
     bind_eagle_runtime_hooks,
 )
+from sglang.srt.speculative.host_verify_tree import HostVerifyTree
 from sglang.srt.speculative.ngram_info import NgramVerifyInput
 from sglang.srt.speculative.spec_utils import (
-    HostVerifyTree,
     commit_mamba_states_after_verify,
     move_accept_tokens_to_target_kvcache,
     prepare_mamba_track_for_verify,

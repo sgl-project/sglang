@@ -40,6 +40,10 @@ from sglang.srt.sampling.custom_logit_processor import (
 )
 from sglang.srt.sampling.grammar_mask import apply_grammar_mask
 from sglang.srt.sampling.logit_bias import apply_logit_bias
+from sglang.srt.speculative.host_verify_tree import (
+    HostVerifyTree,
+    verify_row_prefixes,
+)
 from sglang.srt.utils.async_probe import maybe_detect_nan, sanitize_nan_logits
 
 if TYPE_CHECKING:
@@ -59,7 +63,6 @@ if TYPE_CHECKING:
         WatermarkEngine,
     )
     from sglang.srt.speculative.eagle_info import EagleVerifyInput
-    from sglang.srt.speculative.spec_utils import HostVerifyTree
 
 
 class SamplingPipeline(msgspec.Struct, frozen=True):
@@ -323,10 +326,7 @@ class VerifyStep(msgspec.Struct):
         if tree is None:
             return
         # Lazy: spec_utils imports the scheduler stack.
-        from sglang.srt.speculative.spec_utils import (
-            build_grammar_vocab_mask,
-            verify_row_prefixes,
-        )
+        from sglang.srt.speculative.spec_utils import build_grammar_vocab_mask
 
         batch = self.batch
         if self.facts.grammar:

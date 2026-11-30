@@ -25,9 +25,12 @@ from sglang.srt.sampling.sampling_batch_info import (
 from sglang.srt.sampling.sampling_pipeline import VerifyStep
 from sglang.srt.speculative import eagle_utils
 from sglang.srt.speculative.eagle_worker_common import accept_draft_tree
+from sglang.srt.speculative.host_verify_tree import (
+    HostVerifyTree,
+    verify_row_prefixes,
+)
 from sglang.srt.speculative.ngram_info import NgramVerifyInput
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
-from sglang.srt.speculative.spec_utils import HostVerifyTree, verify_row_prefixes
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 

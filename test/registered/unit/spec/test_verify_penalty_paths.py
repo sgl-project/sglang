@@ -17,7 +17,7 @@ from sglang.srt.sampling.sampling_batch_info import (
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.sampling.sampling_pipeline import VerifyStep
 from sglang.srt.speculative import eagle_utils
-from sglang.srt.speculative.spec_utils import verify_row_prefixes
+from sglang.srt.speculative.host_verify_tree import verify_row_prefixes
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.sampling_test_utils import (
     build_step_penalties,
