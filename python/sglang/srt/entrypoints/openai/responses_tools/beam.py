@@ -142,7 +142,7 @@ class BeamToolAdapter:
                 self._add(tool)
 
     @classmethod
-    def from_request(cls, request, *, tool_call_parser):
+    def from_request(cls, request, *, tool_call_parser, input_items=None):
         """Translate tool definitions while retaining their public representation."""
         from sglang.srt.entrypoints.openai.protocol import (
             ResponseTool,

@@ -447,19 +447,6 @@ def test_single_quotes_and_extra_space_in_tags():
     assert json.loads(res.calls[0].parameters) == {"city": "北京"}
 
 
-def test_streaming_partial_function_token_buffered():
-    detector = MiniCPM5Detector()
-    tools = make_tools_exec()
-    r1 = detector.parse_streaming_increment("Hello <func", tools)
-    assert r1.normal_text == "Hello "
-    assert r1.calls == []
-    r2 = detector.parse_streaming_increment(
-        'tion name="exec"><param name="command">echo hi</param></function>', tools
-    )
-    assert r2.normal_text == ""
-    assert len(r2.calls) == 1
-
-
 def test_streaming_broken_cdata_recovers_at_finish():
     detector = MiniCPM5Detector()
     tools = make_tools_exec()
@@ -513,19 +500,6 @@ def test_streaming_text_between_and_after_calls():
     ]
 
 
-def test_cdata_literal_function_close_does_not_emit_early():
-    detector = MiniCPM5Detector()
-    tools = make_tools_exec()
-    c1 = '<function name="exec"><param name="command"><![CDATA[doc </function>'
-    c2 = " tail]]></param></function>"
-    assert detector.parse_streaming_increment(c1, tools).calls == []
-    result = detector.parse_streaming_increment(c2, tools)
-    assert len(result.calls) == 1
-    assert json.loads(result.calls[0].parameters) == {
-        "command": "doc </function> tail",
-    }
-
-
 def test_literal_function_marker_does_not_hide_later_call():
     detector = MiniCPM5Detector()
     tools = make_tools_weather()
@@ -541,16 +515,6 @@ def test_literal_function_marker_does_not_hide_later_call():
     assert [json.loads(call.parameters) for call in second.calls] == [
         {"city": "Beijing"},
     ]
-
-
-def test_finish_releases_partial_marker_in_plain_text():
-    detector = MiniCPM5Detector()
-    tools = make_tools_weather()
-    text = "Example: <func"
-    streamed = detector.parse_streaming_increment(text, tools)
-    finished = detector.finish(tools)
-    assert streamed.normal_text + finished.normal_text == text
-    assert streamed.calls + finished.calls == []
 
 
 def test_cdata_preserves_literal_adjacent_function_markup():

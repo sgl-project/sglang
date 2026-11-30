@@ -486,13 +486,10 @@ class OpenAIServingResponses(OpenAIServingChat):
         tool_adapter = None
         if self._tool_adapter_cls is not None:
             try:
-                adapter_kwargs = {"tool_call_parser": self.tool_call_parser}
-                if self._tool_adapter_cls is MiniCPMToolAdapter:
-                    adapter_kwargs["input_items"] = self._response_input_history(
-                        request
-                    )
                 request, tool_adapter = self._tool_adapter_cls.from_request(
-                    request, **adapter_kwargs
+                    request,
+                    tool_call_parser=self.tool_call_parser,
+                    input_items=self._response_input_history(request),
                 )
             except ResponseToolChoiceError as exc:
                 return self.create_error_response(str(exc), param="tool_choice")

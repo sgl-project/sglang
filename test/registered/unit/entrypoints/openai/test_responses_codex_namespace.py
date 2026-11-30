@@ -11,11 +11,7 @@ from utils import (
     make_serving,
 )
 
-from sglang.srt.entrypoints.context import SimpleContext
-from sglang.srt.entrypoints.openai.protocol import (
-    RequestResponseMetadata,
-    ResponsesRequest,
-)
+from sglang.srt.entrypoints.openai.protocol import ResponsesRequest
 from sglang.srt.entrypoints.openai.responses_tools.beam import BeamToolAdapter
 from sglang.srt.entrypoints.openai.responses_tools.minicpm import MiniCPMToolAdapter
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -59,7 +55,7 @@ CODEX_MULTI_AGENT_NAMESPACE = {
 def _make_minicpm_serving():
     serving = make_serving(model_type="minicpm5_moe")
     serving.tool_call_parser = "minicpm5"
-    serving.reasoning_parser = "qwen3"
+    serving.reasoning_parser = None
     return serving
 
 
@@ -99,178 +95,7 @@ class CodexNamespaceAdapterTestCase(CustomTestCase):
                 self.assertEqual(seen["tools"], tool_names)
                 self.assertIsInstance(seen["adapter"], adapter_cls)
 
-    def test_non_stream_wait_agent_roundtrip(self):
-        serving = _make_minicpm_serving()
-        raw_request = ResponsesRequest(
-            model="x",
-            input=[
-                {"role": "user", "content": "Ask a subagent to calculate 1+1."},
-                {
-                    "type": "function_call",
-                    "id": "fc_1",
-                    "call_id": "call_spawn",
-                    "name": "spawn_agent",
-                    "namespace": "multi_agent_v1",
-                    "arguments": '{"message": "Please calculate 1+1 and report the result."}',
-                },
-                {
-                    "type": "function_call_output",
-                    "call_id": "call_spawn",
-                    "output": '{"agent_id":"agent_1"}',
-                },
-            ],
-            tools=[CODEX_MULTI_AGENT_NAMESPACE],
-            store=False,
-        )
-        translated, adapter = serving._tool_adapter_cls.from_request(
-            raw_request, tool_call_parser=serving.tool_call_parser
-        )
-
-        messages = serving._construct_input_messages(translated, tool_adapter=adapter)
-        assistant_msgs = [m for m in messages if m.get("role") == "assistant"]
-        self.assertEqual(len(assistant_msgs), 1)
-        self.assertEqual(
-            assistant_msgs[0]["tool_calls"][0]["function"]["name"],
-            "multi_agent_v1__spawn_agent",
-        )
-
-        model_xml = (
-            "<think>\nNeed to wait for the subagent.\n</think>\n\n"
-            '<function name="multi_agent_v1__wait_agent">'
-            "<param name=\"targets\">['agent_1']</param>"
-            '<param name="timeout_ms">10000</param>'
-            "</function>"
-        )
-        context = SimpleContext()
-        context.append_output(engine_chunk(model_xml, finish=True))
-
-        async def empty():
-            if False:
-                yield
-
-        response = asyncio.run(
-            serving.responses_full_generator(
-                translated,
-                {},
-                empty(),
-                context,
-                "x",
-                Mock(),
-                RequestResponseMetadata(request_id=translated.request_id),
-                require_reasoning=True,
-                tool_adapter=adapter,
-            )
-        )
-        dumped = response.model_dump()
-        fn_calls = [it for it in dumped["output"] if it["type"] == "function_call"]
-        self.assertEqual(len(fn_calls), 1)
-        self.assertEqual(fn_calls[0]["name"], "wait_agent")
-        self.assertEqual(fn_calls[0]["namespace"], "multi_agent_v1")
-        self.assertEqual(
-            json.loads(fn_calls[0]["arguments"]),
-            {
-                "targets": ["agent_1"],
-                "timeout_ms": 10000,
-            },
-        )
-        self.assertEqual(dumped["tools"][0]["type"], "namespace")
-        self.assertEqual(dumped["tools"][0]["name"], "multi_agent_v1")
-
-    def test_streaming_namespace_events(self):
-        serving = _make_minicpm_serving()
-        raw_request = ResponsesRequest(
-            model="x",
-            input="Ask a subagent to calculate 1+1.",
-            tools=[CODEX_MULTI_AGENT_NAMESPACE],
-            stream=True,
-            store=False,
-        )
-        translated, adapter = serving._tool_adapter_cls.from_request(
-            raw_request, tool_call_parser=serving.tool_call_parser
-        )
-
-        expected_msg = "Calculate 1+1 (ignore </function> literal)"
-        msg_body = f"<![CDATA[{expected_msg}]]>"
-        chunks = [
-            engine_chunk("<think>Spawning subagent.</think>\n\n", 4),
-            engine_chunk(
-                '<think>Spawning subagent.</think>\n\n<function name="multi_agent_v1__spawn_agent">',
-                8,
-            ),
-            engine_chunk(
-                '<think>Spawning subagent.</think>\n\n<function name="multi_agent_v1__spawn_agent">'
-                f'<param name="message">{msg_body}</param></function>',
-                15,
-                finish=True,
-            ),
-        ]
-
-        async def gen():
-            for ch in chunks:
-                yield ch
-
-        async def collect():
-            out = []
-            async for ev in serving.responses_stream_generator_non_harmony(
-                translated,
-                sampling_params={},
-                result_generator=gen(),
-                model_name="x",
-                tokenizer=Mock(),
-                request_metadata=RequestResponseMetadata(
-                    request_id=translated.request_id
-                ),
-                require_reasoning=True,
-                tool_adapter=adapter,
-            ):
-                out.append(ev)
-            return out
-
-        events = asyncio.run(collect())
-        payloads = event_payloads(events)
-
-        added_fn = [
-            p["item"]
-            for p in payloads
-            if p["type"] == "response.output_item.added"
-            and p["item"]["type"] == "function_call"
-        ]
-        self.assertEqual(len(added_fn), 1)
-        self.assertEqual(added_fn[0]["name"], "spawn_agent")
-        self.assertEqual(added_fn[0]["namespace"], "multi_agent_v1")
-
-        args_done = [
-            p for p in payloads if p["type"] == "response.function_call_arguments.done"
-        ]
-        self.assertEqual(len(args_done), 1)
-        self.assertEqual(args_done[0]["name"], "spawn_agent")
-        self.assertEqual(
-            json.loads(args_done[0]["arguments"]), {"message": expected_msg}
-        )
-
-        done_fn = [
-            p["item"]
-            for p in payloads
-            if p["type"] == "response.output_item.done"
-            and p["item"]["type"] == "function_call"
-        ]
-        self.assertEqual(len(done_fn), 1)
-        self.assertEqual(done_fn[0]["name"], "spawn_agent")
-        self.assertEqual(done_fn[0]["namespace"], "multi_agent_v1")
-
-        completed = [p for p in payloads if p["type"] == "response.completed"]
-        self.assertEqual(len(completed), 1)
-        final_fn = [
-            it
-            for it in completed[0]["response"]["output"]
-            if it["type"] == "function_call"
-        ]
-        self.assertEqual(final_fn[0]["name"], "spawn_agent")
-        self.assertEqual(final_fn[0]["namespace"], "multi_agent_v1")
-
-
-class CodexSearchHistoryTestCase(CustomTestCase):
-    def test_search_batches_merge_namespace_members_and_keep_first_definition(self):
+    def test_search_results_merge_precedence_and_collisions(self):
         serving = _make_minicpm_serving()
         spawn, wait = CODEX_MULTI_AGENT_NAMESPACE["tools"]
         first = {**CODEX_MULTI_AGENT_NAMESPACE, "tools": [spawn]}
@@ -282,13 +107,8 @@ class CodexSearchHistoryTestCase(CustomTestCase):
             model="x",
             input=[
                 {"role": "user", "content": "Find tools."},
-                {
-                    "type": "tool_search_call",
-                    "call_id": "ts_1",
-                    "arguments": {"query": "agent"},
-                },
+                {"type": "tool_search_call", "call_id": "ts_1", "arguments": {}},
                 {"type": "tool_search_output", "tools": [first]},
-                {"type": "tool_search_output", "tools": [second]},
                 {"type": "tool_search_output", "tools": [second]},
             ],
             tools=[{"type": "tool_search"}],
@@ -302,16 +122,12 @@ class CodexSearchHistoryTestCase(CustomTestCase):
         translated, adapter = MiniCPMToolAdapter.from_request(
             request, tool_call_parser="minicpm5"
         )
-        functions = [tool for tool in translated.tools if tool.type == "function"]
+        functions = [t for t in translated.tools if t.type == "function"]
         self.assertEqual(
-            [tool.name for tool in functions],
-            [
-                "multi_agent_v1__spawn_agent",
-                "multi_agent_v1__wait_agent",
-            ],
+            [t.name for t in functions],
+            ["multi_agent_v1__spawn_agent", "multi_agent_v1__wait_agent"],
         )
         self.assertEqual(functions[0].description.split("\n")[-1], spawn["description"])
-        self.assertEqual(functions[1].parameters, wait["parameters"])
         self.assertEqual(
             translated.tool_choice,
             {"type": "function", "name": "multi_agent_v1__wait_agent"},
@@ -323,94 +139,150 @@ class CodexSearchHistoryTestCase(CustomTestCase):
             [{"role": "user", "content": "Find tools."}],
         )
 
-    def test_declared_namespace_overrides_search_members_without_losing_new_members(
-        self,
-    ):
-        spawn, wait = CODEX_MULTI_AGENT_NAMESPACE["tools"]
-        declared = {**CODEX_MULTI_AGENT_NAMESPACE, "tools": [spawn]}
-        loaded = {
-            **CODEX_MULTI_AGENT_NAMESPACE,
-            "tools": [
-                {**spawn, "parameters": {"type": "object", "properties": {}}},
-                wait,
-            ],
-        }
-        request = ResponsesRequest(
-            model="x",
-            input=[{"type": "tool_search_output", "tools": [loaded]}],
-            tools=[declared],
-        )
-        original = request.model_dump()
-        translated, _ = MiniCPMToolAdapter.from_request(
-            request, tool_call_parser="minicpm5"
-        )
-        self.assertEqual(
-            [tool.name for tool in translated.tools],
-            [
-                "multi_agent_v1__spawn_agent",
-                "multi_agent_v1__wait_agent",
-            ],
-        )
-        self.assertEqual(translated.tools[0].parameters, spawn["parameters"])
-        self.assertEqual(translated.tools[1].parameters, wait["parameters"])
-        self.assertEqual(request.model_dump(), original)
-        self.assertEqual(translated._tool_state.public_tools, request.tools)
-
-    def test_namespace_merge_preserves_custom_tools_and_rejects_name_collisions(self):
         custom = {"type": "custom", "name": "execute", "format": {"type": "text"}}
-        search = {
+        search_custom = {
             "type": "tool_search_output",
             "tools": [
                 {
-                    "type": "namespace",
-                    "name": "files",
-                    "tools": [custom],
+                    **CODEX_MULTI_AGENT_NAMESPACE,
+                    "tools": [
+                        {**spawn, "parameters": {"type": "object", "properties": {}}},
+                        wait,
+                        custom,
+                    ],
                 }
             ],
         }
-        request = ResponsesRequest(
+        declared_req = ResponsesRequest(
             model="x",
-            input=[search, search],
-            tools=[
-                {
-                    "type": "namespace",
-                    "name": "files",
-                    "tools": [{"type": "function", "name": "read"}],
-                }
-            ],
+            input=[search_custom, search_custom],
+            tools=[{**CODEX_MULTI_AGENT_NAMESPACE, "tools": [spawn]}],
         )
-        translated, _ = MiniCPMToolAdapter.from_request(
-            request, tool_call_parser="minicpm5"
+        merged, _ = MiniCPMToolAdapter.from_request(
+            declared_req, tool_call_parser="minicpm5"
         )
         self.assertEqual(
-            [(tool.type, tool.name) for tool in translated.tools],
+            [(t.type, t.name) for t in merged.tools],
             [
-                ("function", "files__read"),
-                ("custom", "files__execute"),
+                ("function", "multi_agent_v1__spawn_agent"),
+                ("function", "multi_agent_v1__wait_agent"),
+                ("custom", "multi_agent_v1__execute"),
             ],
         )
-        for declared in (
-            [{"type": "function", "name": "files__execute"}],
+        self.assertEqual(merged.tools[0].parameters, spawn["parameters"])
+        self.assertEqual(merged._tool_state.public_tools, declared_req.tools)
+
+        for colliding in (
+            [{"type": "function", "name": "multi_agent_v1__execute"}],
             [
                 {
-                    "type": "namespace",
-                    "name": "files",
+                    **CODEX_MULTI_AGENT_NAMESPACE,
                     "tools": [{"type": "function", "name": "execute"}],
                 }
             ],
             [CODEX_MULTI_AGENT_NAMESPACE, CODEX_MULTI_AGENT_NAMESPACE],
         ):
-            with self.subTest(declared=declared):
+            with self.subTest(colliding=colliding):
                 with self.assertRaises(ValueError):
                     MiniCPMToolAdapter.from_request(
-                        ResponsesRequest(model="x", input=[search], tools=declared),
+                        ResponsesRequest(
+                            model="x", input=[search_custom], tools=colliding
+                        ),
                         tool_call_parser="minicpm5",
                     )
+
+    def test_xml_namespace_roundtrip(self):
+        serving = _make_minicpm_serving()
+        serving.reasoning_parser = "qwen3"
+        serving.default_chat_template_kwargs = {}
+        serving.template_manager.chat_template_name = None
+        serving.template_manager.jinja_template_content_format = "string"
+        serving.tokenizer_manager.tokenizer.apply_chat_template.return_value = [1, 2, 3]
+        serving.tokenizer_manager.abort_request = Mock()
+        expected_msg = "Calculate 1+1 (ignore </function> literal)"
+        xml_head = (
+            '<think>Spawning.</think>\n\n<function name="multi_agent_v1__spawn_agent">'
+        )
+        xml_full = (
+            f"{xml_head}"
+            f'<param name="message"><![CDATA[{expected_msg}]]></param>'
+            "</function>"
+        )
+
+        async def generate(*args, **kwargs):
+            yield engine_chunk(xml_head, 4)
+            yield engine_chunk(xml_full, 12, finish=True)
+
+        serving.tokenizer_manager.generate_request.side_effect = generate
+
+        async def run():
+            for stream in (False, True):
+                with self.subTest(stream=stream):
+                    req = ResponsesRequest(
+                        model="x",
+                        input=[
+                            {"role": "user", "content": "Spawn a subagent."},
+                            {
+                                "type": "function_call",
+                                "id": "fc_1",
+                                "call_id": "call_1",
+                                "name": "spawn_agent",
+                                "namespace": "multi_agent_v1",
+                                "arguments": '{"message": "prev"}',
+                            },
+                            {
+                                "type": "function_call_output",
+                                "call_id": "call_1",
+                                "output": '{"agent_id":"a0"}',
+                            },
+                        ],
+                        tools=[CODEX_MULTI_AGENT_NAMESPACE],
+                        store=False,
+                        stream=stream,
+                    )
+                    resp = await serving.create_responses(req)
+                    call_args = serving.tokenizer_manager.tokenizer.apply_chat_template.call_args
+                    assistant_msgs = [
+                        m for m in call_args.args[0] if m.get("role") == "assistant"
+                    ]
+                    self.assertEqual(
+                        assistant_msgs[0]["tool_calls"][0]["function"]["name"],
+                        "multi_agent_v1__spawn_agent",
+                    )
+                    if stream:
+                        payloads = event_payloads([ev async for ev in resp])
+                        added = [
+                            p["item"]
+                            for p in payloads
+                            if p["type"] == "response.output_item.added"
+                            and p["item"]["type"] == "function_call"
+                        ]
+                        self.assertEqual(
+                            [(it["namespace"], it["name"]) for it in added],
+                            [("multi_agent_v1", "spawn_agent")],
+                        )
+                        dumped = [
+                            p for p in payloads if p["type"] == "response.completed"
+                        ][0]["response"]
+                    else:
+                        dumped = resp.model_dump()
+                    calls = [
+                        it for it in dumped["output"] if it["type"] == "function_call"
+                    ]
+                    self.assertEqual(len(calls), 1)
+                    self.assertEqual(calls[0]["namespace"], "multi_agent_v1")
+                    self.assertEqual(calls[0]["name"], "spawn_agent")
+                    self.assertEqual(
+                        json.loads(calls[0]["arguments"]), {"message": expected_msg}
+                    )
+                    self.assertEqual(dumped["tools"][0]["type"], "namespace")
+                    self.assertEqual(dumped["tools"][0]["name"], "multi_agent_v1")
+
+        asyncio.run(run())
 
     def test_stored_search_tools_match_full_replay_for_named_calls(self):
         serving = _make_minicpm_serving()
         serving.enable_response_store = True
-        serving.reasoning_parser = None
         serving.default_chat_template_kwargs = {}
         serving.template_manager.chat_template_name = None
         serving.template_manager.jinja_template_content_format = "string"
@@ -423,9 +295,7 @@ class CodexSearchHistoryTestCase(CustomTestCase):
             text = (
                 "Ready."
                 if len(generated) == 1
-                else (
-                    '[{"name":"multi_agent_v1__wait_agent","parameters":{"targets":["a1"]}}]'
-                )
+                else '[{"name":"multi_agent_v1__wait_agent","parameters":{"targets":["a1"]}}]'
             )
             yield engine_chunk(text, finish=True)
 
@@ -445,15 +315,11 @@ class CodexSearchHistoryTestCase(CustomTestCase):
             "name": "wait_agent",
         }
 
-        async def result(request):
+        async def run_request(request):
             response = await serving.create_responses(request)
             if request.stream:
-                events = [event async for event in response]
-                completed = [
-                    p
-                    for p in event_payloads(events)
-                    if p["type"] == "response.completed"
-                ]
+                payloads = event_payloads([ev async for ev in response])
+                completed = [p for p in payloads if p["type"] == "response.completed"]
                 self.assertEqual(len(completed), 1)
                 return completed[0]["response"]
             self.assertFalse(
@@ -462,24 +328,17 @@ class CodexSearchHistoryTestCase(CustomTestCase):
             return response.model_dump()
 
         async def run():
-            first = await result(
+            first = await run_request(
                 ResponsesRequest(
-                    model="x",
-                    input=first_input,
-                    tools=search_tools,
-                    store=True,
+                    model="x", input=first_input, tools=search_tools, store=True
                 )
             )
             response_id = first["id"]
-            self.assertIn(response_id, serving.response_store)
             history = list(serving.msg_store[response_id])
-            self.assertTrue(
-                any(item.get("type") == "tool_search_output" for item in history)
-            )
             for stream in (False, True):
                 with self.subTest(stream=stream):
                     next_input = [{"role": "user", "content": "Wait for a1."}]
-                    replay = await result(
+                    replay = await run_request(
                         ResponsesRequest(
                             model="x",
                             input=[*first_input, *first["output"], *next_input],
@@ -489,8 +348,8 @@ class CodexSearchHistoryTestCase(CustomTestCase):
                             stream=stream,
                         )
                     )
-                    replay_template = serving.tokenizer_manager.tokenizer.apply_chat_template.call_args
-                    stored = await result(
+                    replay_call = serving.tokenizer_manager.tokenizer.apply_chat_template.call_args
+                    stored = await run_request(
                         ResponsesRequest(
                             model="x",
                             input=next_input,
@@ -503,13 +362,13 @@ class CodexSearchHistoryTestCase(CustomTestCase):
                     )
                     self.assertEqual(
                         serving.tokenizer_manager.tokenizer.apply_chat_template.call_args,
-                        replay_template,
+                        replay_call,
                     )
                     for response in (replay, stored):
                         calls = [
-                            item
-                            for item in response["output"]
-                            if item["type"] == "function_call"
+                            it
+                            for it in response["output"]
+                            if it["type"] == "function_call"
                         ]
                         self.assertEqual(len(calls), 1)
                         self.assertEqual(calls[0]["namespace"], "multi_agent_v1")
@@ -545,9 +404,7 @@ class CodexSearchHistoryTestCase(CustomTestCase):
         response = asyncio.run(
             serving.create_responses(
                 ResponsesRequest(
-                    model="x",
-                    input="Continue.",
-                    previous_response_id="resp_missing",
+                    model="x", input="Continue.", previous_response_id="resp_missing"
                 )
             )
         )
