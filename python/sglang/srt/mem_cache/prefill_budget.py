@@ -138,6 +138,10 @@ class PrefillBudget:
         """Prepare pools whose admission depends on movable shared space."""
         return True
 
+    def load_back_fits(self, **kwargs) -> bool:
+        """Whether `prepare_load_back` would succeed; reclaims nothing."""
+        return True
+
     def load_back_scope(self, **kwargs):
         return nullcontext()
 
@@ -1285,6 +1289,13 @@ class ChainPrefillBudget(PrefillBudget):
                 self.tree_cache, self.allocator, self._load_back_demand(**kwargs)
             )
             is None
+        )
+
+    def load_back_fits(self, **kwargs) -> bool:
+        return self.allocator.admits(
+            self._load_back_demand(**kwargs),
+            evictable=self._evictable(),
+            released=self._released_units or None,
         )
 
     def load_back_scope(self, **kwargs):

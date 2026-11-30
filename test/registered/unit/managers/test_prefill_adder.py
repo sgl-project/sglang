@@ -1,3 +1,4 @@
+import contextlib
 import unittest
 from array import array
 from types import SimpleNamespace
@@ -1131,6 +1132,123 @@ class TestPrefillAdder(CustomTestCase):
                 new_req.origin_input_ids = list(range(12))
 
                 self.assertEqual(adder.preempt_to_schedule(new_req), not survivor_stays)
+
+    def test_preemption_tries_each_ignore_eos_victim_set_in_order(self):
+        """A shorter decode that stays can make room when it finishes, so
+        releasing one request may admit where releasing two does not."""
+        self.scheduling_order(schedule_low_priority_values_first=False)
+        running = [
+            self.create_mock_req(rid, priority=priority, max_new_tokens=16)
+            for rid, priority in (("low", 0), ("mid", 1))
+        ]
+        for r in running:
+            r.origin_input_ids = list(range(4))
+        self.mock_tree_cache.disable = True
+        adder, _ = self._shared_preemption_adder(running)
+        adder.is_hybrid_swa = False
+        # Only with one decode staying beside the new request does it fit.
+        adder.memory_budget.ignore_eos_decode_fits = lambda req_states, **kwargs: (
+            len(req_states) == 2
+        )
+        new_req = self.create_shared_req("new")
+        new_req.priority = 5
+        new_req.sampling_params.ignore_eos = True
+        new_req.origin_input_ids = list(range(12))
+
+        self.assertTrue(adder.preempt_to_schedule(new_req))
+        self.assertEqual(adder.preempt_list, [running[0]])
+
+    def test_preemption_stops_at_the_prefill_request_limit(self):
+        """A batch at its request limit admits no one more, so no running
+        request is evicted for the next candidate."""
+        self.scheduling_order(schedule_low_priority_values_first=False)
+        low = self.create_mock_req("low", priority=0, max_new_tokens=16)
+        adder, running_batch = self._shared_preemption_adder([low])
+        adder.prefill_max_requests = 1
+        adder.can_run_list = [self.create_shared_req("admitted")]
+        new_req = self.create_shared_req("new")
+        new_req.priority = 5
+
+        self.assertFalse(adder.preempt_before_matching(new_req))
+        self.assertFalse(adder.preempt_to_schedule(new_req))
+        running_batch.release_req.assert_not_called()
+
+    def test_preemption_prices_the_load_back_reservation(self):
+        """A request whose window fits but whose host load-back does not must
+        preempt for it, or every pass repeats the same refusal."""
+        self.scheduling_order(schedule_low_priority_values_first=False)
+        low = self.create_mock_req("low", priority=0, max_new_tokens=1)
+        adder, _ = self._shared_preemption_adder([low])
+        new_req = self.create_shared_req("new", max_new_tokens=1)
+        new_req.priority = 5
+        new_req.full_untruncated_fill_ids = list(range(4))
+        self.assertTrue(self._selects_prefill(adder, new_req))
+        new_req.needs_host_load_back.return_value = True
+        budget = adder.memory_budget
+        # The load fits only beside no decode headroom.
+        budget.load_back_fits = lambda **kwargs: budget.total_offset == 0
+
+        self.assertTrue(
+            adder.preempt_after_matching(
+                new_req,
+                needs_row=False,
+                has_chunked_req=False,
+                truncation_align_size=None,
+            )
+        )
+        self.assertEqual(adder.preempt_list, [low])
+
+    def test_load_back_fits_agrees_with_preparing_it(self):
+        """The preemption check and the load-back it stands for price one
+        demand: whatever it accepts, `prepare_load_back` can reserve."""
+        adder = self.create_shared_adder(total_bytes=8192)
+        budget = adder.memory_budget
+        answers = set()
+        for full_tokens in range(4, 1024, 4):
+            load = dict(
+                full_tokens=full_tokens,
+                extend_input_len=4,
+                max_new_tokens=1,
+                chunk_limit=None,
+            )
+            fits = budget.load_back_fits(**load)
+            self.assertEqual(fits, budget.prepare_load_back(**load), full_tokens)
+            answers.add(fits)
+        self.assertEqual(answers, {True, False})
+
+    def test_unpreemptable_state_slot_refusal_counts_against_staging(self):
+        """With the batch full, a staged checkpoint whose state slot no victim
+        frees must reach its retry limit, one refusal per pass."""
+        self.scheduling_order(schedule_low_priority_values_first=False)
+        for slot_fits in (False, True):
+            with self.subTest(slot_fits=slot_fits):
+                adder, req = self._build_mamba_restore_admission(
+                    holds_state=False, available_slots=0
+                )
+                low = self.create_mock_req("low", priority=0, max_new_tokens=16)
+                adder.running_batch = self.create_running_batch([low])
+                req.priority = 5
+                adder.memory_budget.request_held_state_slots = lambda r: 0
+                adder.memory_budget.crediting_release = lambda **kwargs: (
+                    contextlib.nullcontext()
+                )
+                if slot_fits:
+                    adder.memory_budget.state_slots_fit = lambda slots: True
+                    adder._selects_prefill = lambda *args, **kwargs: False
+
+                self.assertFalse(
+                    adder.preempt_after_matching(
+                        req,
+                        needs_row=True,
+                        has_chunked_req=False,
+                        truncation_align_size=None,
+                    )
+                )
+                defer = self.mock_tree_cache.buffer_pipeline.defer_staged_admission
+                if slot_fits:
+                    defer.assert_not_called()
+                else:
+                    defer.assert_called_once_with(req, "mamba")
 
     def test_preemption_aborts_a_victim_that_cannot_resume(self):
         """A victim whose release finds no KV backup or rebuild is aborted, not
