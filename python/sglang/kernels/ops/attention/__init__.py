@@ -483,6 +483,14 @@ register_kernel(
         capabilities=frozenset({CapabilityRequirement.HIP}),
     )
 )
+register_kernel(
+    KernelSpec(
+        op="attention.tlx_paged_attention_decode",
+        backend=KernelBackend.TLX,
+        target="sglang.kernels.ops.attention.tlx:paged_attention_decode",
+        capabilities=frozenset({CapabilityRequirement.HIP}),
+    )
+)
 for _mod, _fn in [
     ("mla_qk_prep", "concat_and_cast_q_fp8_pad"),
     ("mla_qk_prep", "absorbed_bmm_concat_cast_q_fp8"),

@@ -264,6 +264,10 @@ _KV_INDEX_BLOCKS_MIN_CONTEXT = 32768
 
 # Muse Spark extend: FP8 Q on full layers from this many query tokens.
 _MUSE_EXTEND_FP8_MIN_Q = 256
+_USE_TLX_PAGED_DECODE = envs.SGLANG_USE_TLX_PAGED_DECODE.get() and is_gfx95_supported()
+# MI350X, sliding-window layers: tlx.ops.paged_attention_decode is ~0.95x the incumbent at 1-2 rows, even at 4, 1.2-4.9x
+# from 8 rows. On full-context layers aiter is faster from 16 rows, so they keep it.
+_TLX_PAGED_DECODE_MIN_ROWS = 4
 # Full-layer GQA-folded verify (when the two-KV-head kernel is off): batch
 # floor, splits, BN, warps. 12 x 20K-120K contexts: 166 us vs 238 us for the 3D path.
 _MUSE_VERIFY_FULL_GQA = (8, 64, 64, 4)
@@ -5811,6 +5815,67 @@ class AiterAttnBackend(AttentionBackend):
 
             return o.view(-1, layer.tp_q_head_num * layer.head_dim)
 
+    def _forward_decode_tlx(
+        self,
+        q,
+        k_cache,
+        v_cache,
+        o,
+        layer: RadixAttention,
+        forward_batch: ForwardBatch,
+        page_table: torch.Tensor,
+        window: int,
+        max_context_len: int,
+        k_descale,
+        v_descale,
+    ) -> bool:
+        """One-token decode of a sliding-window layer on tlx.ops.paged_attention_decode into ``o``, with the
+        attention output's norm-gate folded in when the model offers it; False when the kernel does not apply."""
+        rows = q.shape[0]
+        if not (
+            rows >= _TLX_PAGED_DECODE_MIN_ROWS
+            and self.forward_metadata.max_q_len == 1
+            and self.page_size == 16
+            and self.kv_cache_dtype == fp8_dtype
+            and q.dtype == torch.bfloat16
+            and not layer.logit_cap
+        ):
+            return False
+        from sglang.kernels.ops.attention.tlx import (
+            NORM_GATE,
+            paged_attention_decode,
+            paged_attention_decode_supported,
+        )
+
+        q3 = q.view(rows, layer.tp_q_head_num, layer.qk_head_dim)
+        kc = k_cache.view(-1, self.page_size, layer.tp_k_head_num, layer.qk_head_dim)
+        vc = v_cache.view(-1, self.page_size, layer.tp_v_head_num, layer.v_head_dim)
+        if not paged_attention_decode_supported(q3, kc, vc, page_table):
+            return False
+        gate = NORM_GATE.gate
+        if gate is not None and not (
+            layer.v_head_dim == 64
+            and gate.shape == (rows, layer.tp_q_head_num * layer.v_head_dim)
+        ):
+            gate = None
+        paged_attention_decode(
+            q3,
+            kc,
+            vc,
+            o.view(rows, layer.tp_q_head_num, layer.v_head_dim),
+            forward_batch.seq_lens,
+            page_table,
+            layer.scaling,
+            window,
+            max_context_len,
+            k_descale,
+            v_descale,
+            out_gate=gate,
+            out_norm_eps=NORM_GATE.eps,
+        )
+        NORM_GATE.done = gate is not None
+        return True
+
     def forward_decode(
         self,
         q: torch.Tensor,
@@ -5980,6 +6045,26 @@ class AiterAttnBackend(AttentionBackend):
                         block_table=page_table,
                         k_descale=k_descale,
                         v_descale=v_descale,
+                    )
+                ):
+                    return o
+                if (
+                    _USE_TLX_PAGED_DECODE
+                    and window_size != (-1, -1)
+                    and self.use_muse_attention_paths
+                    and sinks is None
+                    and self._forward_decode_tlx(
+                        q,
+                        k_cache,
+                        v_cache,
+                        o,
+                        layer,
+                        forward_batch,
+                        page_table,
+                        window_size[0] + 1,
+                        batch_max_kv_len,
+                        k_descale,
+                        v_descale,
                     )
                 ):
                     return o
