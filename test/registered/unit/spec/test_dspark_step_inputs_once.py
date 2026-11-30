@@ -164,7 +164,7 @@ class TestInGraphBlockAcceptLens(unittest.TestCase):
     def test_matches_eager_sum(self):
         from sglang.srt.sampling.verify_accept import ChainAccept
         from sglang.srt.speculative.dspark_components.dspark_verify import (
-            build_accept_outs,
+            build_chain_accept,
         )
         from sglang.srt.speculative.spec_tp_sync import SpecTpSyncSite
 
@@ -181,7 +181,7 @@ class TestInGraphBlockAcceptLens(unittest.TestCase):
             tp_sync=tp_sync,
             sync_site=list(SpecTpSyncSite)[0],
         )
-        eager = build_accept_outs(**kw)
+        eager = build_chain_accept(**kw)
         out = ChainAccept(
             correct_len=torch.zeros(bs, dtype=torch.int64),
             bonus=torch.zeros(bs, dtype=torch.int64),
@@ -191,7 +191,7 @@ class TestInGraphBlockAcceptLens(unittest.TestCase):
             out_tokens=torch.zeros(bs, gamma + 1, dtype=torch.int64),
         )
         block = torch.full((bs,), -1, dtype=torch.int32)
-        build_accept_outs(**kw, out=out, block_accept_lens_out=block)
+        build_chain_accept(**kw, out=out, block_accept_lens_out=block)
         expected = eager.commit_lens + eager.cap_trim_lens
         self.assertTrue(torch.equal(block, expected.to(torch.int32)))
 

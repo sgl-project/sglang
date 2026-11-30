@@ -569,10 +569,9 @@ def test_accept_commits_the_block_in_one_launch_into_the_accept_ring(
         ]
         assert accept.commit_lens.dtype == torch.int32
         assert accept.commit_lens.tolist() == [1, 4, 2]
-        if branch == "triton_failed":
-            assert accept.new_seq_lens is None
-            continue
         assert accept.new_seq_lens.tolist() == [101, 204, 302]
+        if branch == "triton_failed":
+            continue
         assert accept.out_tokens.data_ptr() == worker._out_tokens_bufs[slot].data_ptr()
         assert (
             accept.commit_lens.data_ptr() == worker._commit_lens_bufs[slot].data_ptr()

@@ -46,7 +46,7 @@ from sglang.srt.speculative.dspark_components.dspark_verify import (
     DsparkVerifyEpilogue,
     StaticVerifyIO,
     accept_draft_tokens,
-    build_accept_outs,
+    build_chain_accept,
 )
 from sglang.srt.speculative.spec_tp_sync import SpecTpSync, SpecTpSyncSite
 
@@ -106,7 +106,7 @@ def sampling_accept_commit_lens(
     if epilogue.simulated_correct_len is not None:
         bonus = epilogue.sim_bonus(io.logits, bs).to(bonus.dtype).view_as(bonus)
         bonus_logits = None
-    commit_lens = build_accept_outs(
+    commit_lens = build_chain_accept(
         correct_len=correct_len,
         bonus=bonus,
         cap_trim_lens=cap_trim_lens,

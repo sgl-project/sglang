@@ -2951,6 +2951,8 @@ class DFlashWorkerV2(BaseSpecWorker):
                 new_seq_lens=new_seq_lens,
             )
             cap_trim_lens = None
+        if new_seq_lens is None:
+            new_seq_lens = prefix_lens + commit_lens.to(prefix_lens.dtype)
 
         return ChainAccept(
             correct_len=accept_len,
@@ -3685,8 +3687,6 @@ class DFlashWorkerV2(BaseSpecWorker):
             cutoff_verify_lens=None if layout is None else layout.verify_lens,
         )
         verify.restrict_chain_accept_to_first_row(accept, prefix_lens=prefix_lens)
-        if accept.new_seq_lens is None:
-            accept.new_seq_lens = prefix_lens + accept.commit_lens.to(prefix_lens.dtype)
         verify.commit(
             VerifyAccept(tokens=accept.out_tokens, accept_lens=accept.commit_lens),
             logits_output=logits_output,

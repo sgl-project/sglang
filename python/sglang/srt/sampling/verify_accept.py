@@ -44,7 +44,6 @@ class ChainAccept(msgspec.Struct):
     bonus: torch.Tensor
     commit_lens: torch.Tensor
     out_tokens: torch.Tensor
+    new_seq_lens: torch.Tensor
     # The accepted drafts a planned verify length cut; None without a cutoff.
     cap_trim_lens: Optional[torch.Tensor] = None
-    # prefix_lens + commit_lens; None when the accept did not compute it.
-    new_seq_lens: Optional[torch.Tensor] = None
