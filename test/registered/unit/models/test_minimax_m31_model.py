@@ -1,26 +1,38 @@
-"""M3.1 config resolution, DSpark draft wiring, the deferred MoE handoff and the DP vision encoder."""
+"""M3.1 config resolution, DSpark draft wiring, the deferred MoE handoff, the DP vision
+encoder and the vision linears' aiter opt-out."""
 
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
+import torch.nn.functional as F
 from torch import nn
 from transformers import PretrainedConfig
 
+import sglang.srt.layers.quantization.unquant as unquant
 from sglang.srt.configs.minimax_vl import (
     MiniMaxM3VLConfig,
 )
+from sglang.srt.layers.dp_attention import initialize_dp_attention_flags
 from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
+from sglang.srt.layers.linear import LinearBase, ReplicatedLinear
 from sglang.srt.models.dspark_minimax import DSparkMiniMaxDraftModel
 from sglang.srt.models.minimax_m3 import (
     MiniMaxM3Model,
 )
 from sglang.srt.models.minimax_m3_vl import MiniMaxM3SparseForConditionalGeneration
-from sglang.srt.models.minimax_vl_common import MiniMaxVLVisionModel
+from sglang.srt.models.minimax_vl_common import CLIPVisionConfig, MiniMaxVLVisionModel
 from sglang.srt.multimodal.mm_utils import run_dp_sharded_mrope_vision_model
-from sglang.srt.runtime_context import get_parallel, override_platform
+from sglang.srt.runtime_context import (
+    SpawnRanks,
+    get_parallel,
+    override_platform,
+    reset_context,
+)
+from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.parallel_groups import publish
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=15, suite="base-a-test-cpu")
@@ -422,6 +434,101 @@ class TestMiniMaxVLDataParallelEncoder(CustomTestCase):
 
         self.assertEqual(gather.input.shape, (1, 4))
         self.assertEqual(gather.input.device, torch.device("meta"))
+
+
+class _ReportsCuda(torch.Tensor):
+    """A CPU tensor that reports is_cuda, so apply() takes the aiter branch."""
+
+    @property
+    def is_cuda(self):
+        return True
+
+
+class TestMiniMaxVLVisionLinearsSkipAiter(CustomTestCase):
+    """The tower's token count changes with every image batch, so its linears skip
+    aiter's tuned GEMMs; other layers keep them."""
+
+    def setUp(self):
+        reset_context()
+        self.addCleanup(reset_context)
+        args = ServerArgs(
+            model_path="dummy",
+            device="cpu",
+            tp_size=1,
+            mm_attention_backend="sdpa",
+            mm_enable_dp_encoder=True,
+        )
+        publish(args, role="test", ranks=SpawnRanks(world_rank=0))
+        initialize_dp_attention_flags(args)
+        config = CLIPVisionConfig(
+            hidden_size=64,
+            intermediate_size=128,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_channels=3,
+            image_size=56,
+            patch_size=14,
+            hidden_act="gelu",
+            layer_norm_eps=1e-5,
+            img_token_compression_config={
+                "temporal_patch_size": 2,
+                "spatial_merge_size": 2,
+            },
+            position_embedding_type="rope",
+            rope_mode="3d",
+            rope_theta=10000.0,
+            vision_segment_max_frames=None,
+        )
+        tower = MiniMaxVLVisionModel(
+            config, text_hidden_size=96, projector_hidden_size=96
+        )
+        self.linears = {
+            name: module
+            for name, module in tower.named_modules()
+            if isinstance(module, LinearBase)
+        }
+
+    def test_every_vision_linear_is_flagged(self):
+        # qkv, proj, fc1 and fc2 per layer, two projector and two patch-merger linears
+        self.assertEqual(len(self.linears), 4 * 2 + 2 + 2)
+        for name, layer in self.linears.items():
+            self.assertIsInstance(layer.quant_method, unquant.UnquantizedLinearMethod)
+            self.assertTrue(getattr(layer, "skip_aiter_gemm", False), name)
+        other = ReplicatedLinear(64, 64, bias=False)
+        self.assertFalse(hasattr(other, "skip_aiter_gemm"))
+
+    def test_flagged_layer_bypasses_tgemm_on_the_aiter_path(self):
+        calls = []
+
+        def tgemm_mm(x, weight, bias=None, otype=None):
+            calls.append(tuple(x.shape))
+            return torch.zeros(x.shape[0], weight.shape[0])
+
+        layer = self.linears["vision_model.encoder.layers.0.fc1"]
+        with torch.no_grad():
+            # create_weights allocates with torch.empty.
+            layer.weight.copy_(torch.randn_like(layer.weight))
+            layer.bias.copy_(torch.randn_like(layer.bias))
+            x = torch.randn(3996, layer.weight.shape[1]).as_subclass(_ReportsCuda)
+            ref = F.linear(x.as_subclass(torch.Tensor), layer.weight, layer.bias)
+            with patch.multiple(
+                unquant,
+                create=True,  # tgemm and prefer_hipblaslt exist only with aiter
+                _use_aiter=True,
+                _skip_aiter_unquant=False,
+                _use_tlx_gemm=False,
+                _rowmajor_ok=False,
+                _is_gfx1250=False,
+                tgemm=SimpleNamespace(mm=tgemm_mm),
+                prefer_hipblaslt=lambda *args: False,
+            ):
+                out = layer.quant_method.apply(layer, x, layer.bias)
+                # Without the flag, the same call reaches tgemm.
+                layer.skip_aiter_gemm = False
+                layer.quant_method.apply(layer, x, layer.bias)
+
+        torch.testing.assert_close(out.as_subclass(torch.Tensor), ref, rtol=0, atol=0)
+        self.assertEqual(calls, [(3996, layer.weight.shape[1])])
 
 
 if __name__ == "__main__":

@@ -1136,6 +1136,11 @@ class UnquantizedLinearMethod(LinearMethodBase):
             # AITER GEMMs only take GPU tensors; CPU inputs use F.linear below.
             and x.is_cuda
         ):
+            # Set by a model on layers whose M changes with every request (e.g. a
+            # vision tower), where tgemm's tuned FlyDSL kernels would JIT-compile
+            # on the request path.
+            if getattr(layer, "skip_aiter_gemm", False):
+                return F.linear(x, layer.weight, bias)
             if x.dim() == 2 and prefer_hipblaslt(x.shape[0], *layer.weight.shape):
                 return F.linear(x, layer.weight, bias)
             if (
