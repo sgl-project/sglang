@@ -71,7 +71,6 @@ logger = init_logger(__name__)
 class Pi05CheckpointManifest:
     model_path: str
     safetensor_files: list[str] = field(default_factory=list)
-    component_keys: dict[str, list[str]] = field(default_factory=dict)
     skipped_lm_head_keys: list[str] = field(default_factory=list)
 
 
@@ -481,12 +480,13 @@ class Pi05PolicyModel(nn.Module):
             force_diffusers_model=False,
             allow_patterns=["*.json", "*.model", "*.safetensors", "*.txt"],
         )
-        cls._apply_checkpoint_config(local_path, config)
         config_path = Path(local_path) / "config.json"
         quantization_config = None
         if config_path.exists():
             with config_path.open(encoding="utf-8") as f:
-                quantization_config = json.load(f).get("quantization_config")
+                checkpoint_config = json.load(f)
+            config.load_checkpoint_config(checkpoint_config)
+            quantization_config = checkpoint_config.get("quantization_config")
         device = torch.device(current_platform.device_type)
         dtype = dtype or cls._dtype_from_config(config.materialize_dtype)
         manifest = cls._inspect_checkpoint(local_path, config)
@@ -517,71 +517,12 @@ class Pi05PolicyModel(nn.Module):
         raise ValueError(f"Unsupported Pi05 dtype: {dtype_name}")
 
     @staticmethod
-    def _apply_checkpoint_config(
-        model_path: str,
-        config: Pi05PipelineConfig,
-    ) -> None:
-        config_path = Path(model_path) / "config.json"
-        if not config_path.exists():
-            return
-        with open(config_path, encoding="utf-8") as f:
-            payload = json.load(f)
-
-        config.paligemma_variant = payload.get(
-            "paligemma_variant", config.paligemma_variant
-        )
-        config.action_expert_variant = payload.get(
-            "action_expert_variant", config.action_expert_variant
-        )
-        config.action_horizon = int(payload.get("chunk_size", config.action_horizon))
-        config.n_action_steps = int(
-            payload.get("n_action_steps", config.n_action_steps)
-        )
-        config.action_dim = int(payload.get("max_action_dim", config.action_dim))
-        config.state_dim = int(payload.get("max_state_dim", config.state_dim))
-        config.default_num_inference_steps = int(
-            payload.get("num_inference_steps", config.default_num_inference_steps)
-        )
-        config.max_token_len = int(
-            payload.get("tokenizer_max_length", config.max_token_len)
-        )
-        config.time_embedding_min_period = float(
-            payload.get("min_period", config.time_embedding_min_period)
-        )
-        config.time_embedding_max_period = float(
-            payload.get("max_period", config.time_embedding_max_period)
-        )
-        if "image_resolution" in payload:
-            resolution = tuple(payload["image_resolution"])
-            config.image_size = (int(resolution[0]), int(resolution[1]))
-        input_features = payload.get("input_features") or {}
-        image_keys = []
-        for key, feature in input_features.items():
-            if feature.get("type") == "VISUAL":
-                image_keys.append(key.rsplit(".", 1)[-1])
-            elif feature.get("type") == "STATE":
-                shape = feature.get("shape") or []
-                if shape:
-                    config.state_dim = int(shape[0])
-        config.empty_cameras = int(payload.get("empty_cameras", 0) or 0)
-        image_keys.extend(f"empty_camera_{i}" for i in range(config.empty_cameras))
-        if image_keys:
-            config.image_keys = tuple(image_keys)
-
-        output_features = payload.get("output_features") or {}
-        action_feature = output_features.get("action") or {}
-        action_shape = action_feature.get("shape") or []
-        if action_shape:
-            config.output_action_dim = int(action_shape[0])
-
-    @staticmethod
     def _inspect_checkpoint(
         model_path: str,
         config: Pi05PipelineConfig,
     ) -> Pi05CheckpointManifest:
         path = Path(model_path)
         safetensor_files = sorted(str(p) for p in path.glob("*.safetensors"))
-        component_keys = {name: [] for name in config.loader_component_map}
         skipped_lm_head_keys: list[str] = []
 
         try:
@@ -590,7 +531,6 @@ class Pi05PolicyModel(nn.Module):
             return Pi05CheckpointManifest(
                 model_path=model_path,
                 safetensor_files=safetensor_files,
-                component_keys=component_keys,
             )
 
         for filename in safetensor_files:
@@ -601,16 +541,10 @@ class Pi05PolicyModel(nn.Module):
                         and key == "paligemma_with_expert.gemma_expert.lm_head.weight"
                     ):
                         skipped_lm_head_keys.append(key)
-                        continue
-                    for component, prefixes in config.loader_component_map.items():
-                        if any(key.startswith(prefix) for prefix in prefixes):
-                            component_keys[component].append(key)
-                            break
 
         return Pi05CheckpointManifest(
             model_path=model_path,
             safetensor_files=safetensor_files,
-            component_keys=component_keys,
             skipped_lm_head_keys=skipped_lm_head_keys,
         )
 
