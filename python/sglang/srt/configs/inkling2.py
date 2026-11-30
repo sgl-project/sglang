@@ -116,8 +116,28 @@ class Inkling2ModelConfig(InklingModelConfig):
         self._set_cache_layout()
 
     def configure_loop(self, *, num_passes: int | None, share_cache: bool) -> None:
-        """Override the pass count or share KV across passes (variable-loop only)."""
-        if self.loop_config is None or not self.loop_config["is_varloop"]:
+        """Override the pass count or share KV across passes (variable-loop only).
+
+        The pass-count override stays gated on ``loop_config.is_varloop``,
+        because changing the number of passes changes the checkpoint's
+        semantics: the model was trained for a fixed number of passes.
+
+        ``share_cache`` is accepted whenever a ``loop_config`` exists. Sharing
+        one KV cache across the loop passes is a pure inference-time
+        memory-layout change: it does not touch the pass count, the routing or
+        the weights. It only decides whether the extra core passes get their
+        own KV cache layers or reuse the first pass's. That is safe for a
+        fixed-loop checkpoint too, and it is what lets a fixed-loop checkpoint
+        such as ``thinkingmachines/Inkling-2-Mini`` (which declares
+        ``loop_config.is_varloop = false``) use ``--inkling2-loop-share-cache``
+        at all.
+        """
+        if self.loop_config is None:
+            raise ValueError(
+                "--inkling2-loop-num-passes and --inkling2-loop-share-cache need a "
+                "checkpoint with loop_config.is_varloop=true"
+            )
+        if num_passes is not None and not self.loop_config["is_varloop"]:
             raise ValueError(
                 "--inkling2-loop-num-passes and --inkling2-loop-share-cache need a "
                 "checkpoint with loop_config.is_varloop=true"

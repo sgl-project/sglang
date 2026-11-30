@@ -228,8 +228,13 @@ def test_every_target_arch_name_reaches_inkling2_paths(arch):
 
 def test_loop_overrides_need_varloop(release_config):
     fixed = _loop_text_config(release_config, is_varloop=False)
+    # The pass-count override stays gated on is_varloop; the share_cache
+    # override is a memory-layout change and is accepted for a fixed-loop
+    # checkpoint.
     with pytest.raises(ValueError, match="is_varloop=true"):
-        fixed.configure_loop(num_passes=None, share_cache=True)
+        fixed.configure_loop(num_passes=5, share_cache=False)
+    fixed.configure_loop(num_passes=None, share_cache=True)
+    assert fixed.loop_share_cache is True
     with pytest.raises(ValueError, match="at least 2 passes"):
         loop = {**fixed.loop_config, "num_passes": 1}
         Inkling2ModelConfig(**release_config["text_config"], loop_config=loop)
