@@ -499,6 +499,7 @@ def test_mixed_verify_result_carries_the_kv_weight_version_record(monkeypatch):
         input_ids=torch.tensor([7]),
         out_cache_loc=torch.tensor([3]),
         hicache_consumer_index=0,
+        sampling_info=SamplingBatchInfo.greedy(1, vocab_size=4, device="cpu"),
     )
     target_out = SimpleNamespace(
         logits_output=SimpleNamespace(
