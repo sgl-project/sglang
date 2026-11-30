@@ -19,6 +19,10 @@ class TestMooncakeEPTP(_TestTP):
 
     __unittest_skip__ = False
     __unittest_skip_why__ = ""
+    # Keep Mooncake on the Elastic EP control path while using the previously
+    # validated DeepEP A2A path.  The PR #5063 Mooncake wheel still attempts
+    # an nvcc-backed A2A JIT compile on the CI image (exit_code=127).
+    extra_args = ["--moe-a2a-backend", "deepep"]
 
 
 if __name__ == "__main__":
