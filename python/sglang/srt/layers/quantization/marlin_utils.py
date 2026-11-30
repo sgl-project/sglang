@@ -270,18 +270,30 @@ def verify_marlin_supports_layer(
         ) from e
 
 
+def _moe_backend_is_auto() -> bool:
+    from sglang.srt.layers.moe.utils import get_moe_runner_backend
+
+    return get_moe_runner_backend().is_auto()
+
+
 def check_moe_marlin_supports_layer(
     layer: FusedMoE,
     group_size: int,
     allow_tile_padding: bool = False,
     has_w13_bias: bool = False,
+    auto_only: bool = False,
 ) -> bool:
+    """``auto_only``: the caller's Marlin MoE method runs under ``auto`` only
+    (AWQMoEScheme and the GPTQ Marlin MoE kernel assert it), so under a backend
+    the user passed, a layer with the router weight on the input keeps the
+    fallback it had before Marlin served such layers."""
     hidden_size = layer.hidden_size
     intermediate_size_per_partition = layer.intermediate_size_per_partition
     # The Marlin runner applies a router weight on the input in GEMM1's
     # epilogue, after the w13 bias, so it cannot serve such a layer with one.
+    on_input = layer.moe_runner_config.apply_router_weight_on_input
     supports_router_weight = not (
-        layer.moe_runner_config.apply_router_weight_on_input and has_w13_bias
+        on_input and (has_w13_bias or (auto_only and not _moe_backend_is_auto()))
     )
     if layer.moe_runner_config.is_gated:
         supports_activation = layer.moe_runner_config.activation in {"silu", "situ"}

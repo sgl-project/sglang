@@ -17,6 +17,7 @@ from sglang.srt.layers.moe.moe_runner.marlin import (
     MarlinMoeQuantInfo,
     fused_experts_none_to_marlin,
 )
+from sglang.srt.layers.moe.utils import MoeRunnerBackend
 from sglang.srt.layers.quantization import marlin_utils_fp4, mxfp4
 from sglang.srt.layers.quantization.compressed_tensors.schemes.compressed_tensors_wNa16_moe import (
     CompressedTensorsWNA16MoE,
@@ -24,6 +25,7 @@ from sglang.srt.layers.quantization.compressed_tensors.schemes.compressed_tensor
 from sglang.srt.layers.quantization.marlin_utils import (
     check_moe_marlin_supports_layer,
 )
+from sglang.srt.runtime_context import get_flags
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -72,8 +74,61 @@ class TestMarlinRouterWeightOnInput(CustomTestCase):
         )
         self.assertTrue(check_moe_marlin_supports_layer(layer, 128))
         self.assertFalse(check_moe_marlin_supports_layer(layer, 128, has_w13_bias=True))
+        # AWQ and AutoRound pick a Marlin method that runs under auto only.
+        moe = get_flags().moe
+        self.addCleanup(setattr, moe, "runner_backend", moe.runner_backend)
+        for backend, admitted in (
+            (MoeRunnerBackend.AUTO, True),
+            (MoeRunnerBackend.TRITON, False),
+        ):
+            moe.runner_backend = backend
+            self.assertEqual(
+                check_moe_marlin_supports_layer(layer, 128, auto_only=True), admitted
+            )
+        self.assertTrue(check_moe_marlin_supports_layer(layer, 128))
         layer.moe_runner_config.apply_router_weight_on_input = False
         self.assertTrue(check_moe_marlin_supports_layer(layer, 128, has_w13_bias=True))
+        self.assertTrue(check_moe_marlin_supports_layer(layer, 128, auto_only=True))
+
+    def test_awq_keeps_wna16_under_a_passed_backend(self):
+        """AWQMoEScheme runs Marlin under auto only, so an AWQ layer that
+        applies the router weight on the input takes Marlin under auto and
+        keeps the WNA16 method under --moe-runner-backend triton; a layer
+        without the flag is unchanged."""
+        from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
+        from sglang.srt.layers.quantization import moe_wna16
+        from sglang.srt.layers.quantization.awq import awq
+
+        moe = get_flags().moe
+        saved = moe.runner_backend
+        self.addCleanup(setattr, moe, "runner_backend", saved)
+        with mock.patch.object(awq, "verify_marlin_supported"):
+            config = awq.AWQMarlinConfig.from_config(
+                {
+                    "quant_method": "awq",
+                    "bits": 4,
+                    "group_size": 128,
+                    "zero_point": True,
+                }
+            )
+        auto, triton = MoeRunnerBackend.AUTO, MoeRunnerBackend.TRITON
+        for on_input, backend, method in (
+            (True, auto, "AWQMoEMethod"),
+            (True, triton, "MoeWNA16Method"),
+            (False, auto, "AWQMoEMethod"),
+        ):
+            with self.subTest(on_input=on_input, backend=backend.value):
+                moe.runner_backend = backend
+                layer = FusedMoE.__new__(FusedMoE)
+                torch.nn.Module.__init__(layer)
+                layer.hidden_size, layer.intermediate_size_per_partition = 256, 128
+                layer.moe_runner_config = _runner_config()
+                layer.moe_runner_config.apply_router_weight_on_input = on_input
+                with mock.patch.object(
+                    moe_wna16, "get_device_capability", return_value=(9, 0)
+                ):
+                    quant_method = config.get_quant_method(layer, "experts")
+                self.assertEqual(type(quant_method).__name__, method)
 
     def test_mxfp4_marlin_refuses_router_weight_on_input(self):
         """Mxfp4MoEMethod's Marlin path always carries a w13 bias, so a layer

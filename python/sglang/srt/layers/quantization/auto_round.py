@@ -386,7 +386,7 @@ class AutoRoundConfig(QuantizationConfig):
 
             if isinstance(layer, FusedMoE):
                 use_marlin = use_marlin and check_moe_marlin_supports_layer(
-                    layer, group_size
+                    layer, group_size, auto_only=True
                 )
         else:
             use_marlin = False
@@ -523,7 +523,7 @@ class AutoRoundConfig(QuantizationConfig):
             )
             if isinstance(layer, FusedMoE):
                 use_marlin = use_marlin and check_moe_marlin_supports_layer(
-                    layer, group_size
+                    layer, group_size, auto_only=True
                 )
         else:
             use_marlin = False
