@@ -346,6 +346,29 @@ class TestServeDirectLaunch(CustomTestCase):
             with self.subTest(name):
                 self.assertEqual(self._serve(argv), ("guide", expected))
 
+    def test_model_path_override_drives_backend_selection(self):
+        llm = "Qwen/Qwen3-8B"
+        diffusion = "black-forest-labs/FLUX.1-dev"
+        for argv, backend, expected in (
+            (
+                ["--model-path", llm, f"--model-path={diffusion}"],
+                "diffusion",
+                ("--model-path", llm, f"--model-path={diffusion}"),
+            ),
+            (
+                [f"--model-path={diffusion}", "--model", llm],
+                "llm",
+                (f"--model-path={diffusion}", "--model", llm),
+            ),
+            (
+                [llm, "--model-path", diffusion],
+                "diffusion",
+                ("--model-path", llm, "--model-path", diffusion),
+            ),
+        ):
+            with self.subTest(argv=argv):
+                self.assertEqual(self._serve(argv), (backend, expected))
+
     def test_dry_run_with_explicit_args_prints_without_launching(self):
         stdout = io.StringIO()
         with contextlib.redirect_stdout(stdout):

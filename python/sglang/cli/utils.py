@@ -134,17 +134,15 @@ def get_is_diffusion_model(model_path: str) -> bool:
 
 
 def try_get_model_path(extra_argv) -> str | None:
-    """Return a model path from command-line arguments when one is present."""
+    """Return the last model path, matching the backend parsers' precedence."""
 
     model_path = None
     for i, arg in enumerate(extra_argv):
         if arg in ("--model-path", "--model"):
             if i + 1 < len(extra_argv):
                 model_path = extra_argv[i + 1]
-                break
         elif arg.startswith("--model-path=") or arg.startswith("--model="):
             model_path = arg.split("=", 1)[1]
-            break
 
     return model_path
 
