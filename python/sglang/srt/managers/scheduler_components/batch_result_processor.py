@@ -209,14 +209,18 @@ class SchedulerBatchResultProcessor:
                     partial(self.request_retirer.release, req, checkpoint=True)
                 )
 
-        # Running requests send the prefill token with their first decode output.
+        # With "first_decode", running requests send the prefill token with their
+        # first decode output instead (--disaggregation-decode-first-token-stream).
         # Note: Logprobs should be handled on the prefill engine.
-        finished_reqs = [req for req in batch.reqs if req.finished()]
+        if get_disagg().disaggregation_decode_first_token_stream == "admission":
+            stream_reqs = batch.reqs
+        else:
+            stream_reqs = [req for req in batch.reqs if req.finished()]
         stream_then_release(
             stream=lambda: self.output_streamer.stream_output(
-                finished_reqs, batch.return_logprob
+                stream_reqs, batch.return_logprob
             ),
-            reqs=finished_reqs,
+            reqs=stream_reqs,
             release_ops=release_ops,
         )
         if use_free_group:
