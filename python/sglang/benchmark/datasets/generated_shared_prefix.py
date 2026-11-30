@@ -220,8 +220,11 @@ def sample_generated_shared_prefix_requests(
 
     if should_cache and cache_path.exists():
         print(f"\nLoading cached generated input data from {cache_path}")
-        with open(cache_path, "rb") as f:
-            return pickle.load(f)
+        try:
+            with open(cache_path, "rb") as f:
+                return pickle.load(f)
+        except (EOFError, pickle.UnpicklingError) as error:
+            print(f"WARNING: regenerating unreadable cache at {cache_path}: {error}")
 
     if not should_cache:
         print(f"\nCache bypassed ({range_ratio=}, {send_routing_key=}, {num_turns=})")

@@ -13,7 +13,7 @@ register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 class TestSharedPrefixCacheWrite(CustomTestCase):
-    def test_failed_serialization_leaves_no_cache_and_allows_retry(self):
+    def test_interrupted_cache_writes_allow_retry(self):
         class Tokenizer:
             def get_vocab(self):
                 return {"one": 0, "two": 1}
@@ -48,6 +48,19 @@ class TestSharedPrefixCacheWrite(CustomTestCase):
                 self.assertEqual(len(list(cache_dir.glob("*.pkl"))), 1)
                 self.assertEqual(cached, generated)
                 self.assertEqual(len(cached), 2)
+
+                (cache_file,) = cache_dir.glob("*.pkl")
+                complete_bytes = cache_file.read_bytes()
+                for size in (0, 8):
+                    with self.subTest(size=size):
+                        cache_file.write_bytes(complete_bytes[:size])
+                        recovered = gsp.sample_generated_shared_prefix_requests(**args)
+                        self.assertEqual(len(recovered), 2)
+                        self.assertEqual(
+                            gsp.sample_generated_shared_prefix_requests(**args),
+                            recovered,
+                        )
+                        self.assertEqual(list(cache_dir.iterdir()), [cache_file])
 
 
 if __name__ == "__main__":
