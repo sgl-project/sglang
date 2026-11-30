@@ -69,7 +69,7 @@ class C_SglangPrefillAdderHook(BaseHook):
 
         def wrapped_add_one_req(self, *args, **kwargs):
             req = get_obj_from_args(
-                "sglang.srt.managers.schedule_batch.Req",
+                "sglang.srt.managers.req.Req",
                 *args,
                 **kwargs,
             )
@@ -406,7 +406,7 @@ class C_SchedulerHook(BaseHook):
             original_prefetch_kvcache(self, *args, **kwargs)
 
             req = get_obj_from_args(
-                "sglang.srt.managers.schedule_batch.Req",
+                "sglang.srt.managers.req.Req",
                 *args,
                 **kwargs,
             )
