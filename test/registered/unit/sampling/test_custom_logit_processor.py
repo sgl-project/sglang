@@ -116,6 +116,7 @@ class TestCustomLogitProcessorRows(CustomTestCase):
                             processor_str if rid in opted_in else None
                         ),
                         grammar=None,
+                        captures_sampling=False,
                         return_sampling_mask=False,
                         sampling_params=SimpleNamespace(
                             custom_params={"row": rid},
