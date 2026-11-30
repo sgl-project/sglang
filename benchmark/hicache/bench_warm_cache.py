@@ -523,14 +523,14 @@ async def benchmark_shared_prefix_pct(
         for output in failed_outputs[:5]:
             print(f"  {output.error[:160]}")
 
+    if len(failed_outputs) == len(outputs):
+        raise RuntimeError("All requests failed for this shared-prefix percentage.")
+
     metrics, _ = calculate_metrics(
         outputs=outputs,
         dur_s=benchmark_duration,
         tokenizer=tokenizer,
     )
-
-    if metrics.completed == 0:
-        raise RuntimeError("All requests failed for this shared-prefix percentage.")
 
     print_benchmark_result(
         metrics=metrics,
