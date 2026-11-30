@@ -351,6 +351,14 @@ register_kernel(
         capabilities=_HIP,
     )
 )
+register_kernel(
+    KernelSpec(
+        op="moe.tlx_moe_mxfp4_sort_quant",
+        backend=KernelBackend.TLX,
+        target="sglang.kernels.ops.moe.tlx:moe_mxfp4_sort_quant",
+        capabilities=_HIP,
+    )
+)
 
 
 # Muse Spark on gfx950 (MI355X): Triton kernels the ROCm Muse Spark model and the aiter /
