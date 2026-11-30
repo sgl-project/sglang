@@ -1575,8 +1575,16 @@ class MMEncoder:
                         src, non_blocking=True
                     )
                 else:
+                    views = hit_views[ctx.str_mm_hashes[idx]]
+                    if sum(view.shape[0] for view in views) != num_tokens or any(
+                        view.shape[1:] != (dim,) or view.dtype != self._embedding_dtype
+                        for view in views
+                    ):
+                        raise InternalError(
+                            "Cached embedding has incompatible shape or dtype"
+                        )
                     copied = 0
-                    for view in hit_views[ctx.str_mm_hashes[idx]]:
+                    for view in views:
                         n = view.shape[0]
                         mm_embedding[offset + copied : offset + copied + n].copy_(view)
                         copied += n
@@ -1609,30 +1617,35 @@ class MMEncoder:
 
         offset = 0
         copy_handles = []
-        for idx, num_tokens in enumerate(token_counts):
-            if idx in miss_slice_pos:
-                mm_embedding[offset : offset + num_tokens].copy_(
-                    new_slices[miss_slice_pos[idx]],
-                    non_blocking=True,
-                )
-            elif idx in fallback_slice_pos:
-                mm_embedding[offset : offset + num_tokens].copy_(
-                    fallback_slices[fallback_slice_pos[idx]],
-                    non_blocking=True,
-                )
-            else:
-                handle = self.mm_global_cache.load_to_device_async(
-                    ctx.str_mm_hashes[idx], mm_embedding, offset
-                )
-                if handle is None:
-                    raise InternalError(
-                        f"Cached embedding {ctx.str_mm_hashes[idx]} disappeared "
-                        f"during assembly for req {ctx.req_id}"
+        try:
+            for idx, num_tokens in enumerate(token_counts):
+                if idx in miss_slice_pos:
+                    mm_embedding[offset : offset + num_tokens].copy_(
+                        new_slices[miss_slice_pos[idx]],
+                        non_blocking=True,
                     )
-                copy_handles.append(handle)
-            offset += num_tokens
-
-        self.mm_global_cache.wait_load_to_device(copy_handles)
+                elif idx in fallback_slice_pos:
+                    mm_embedding[offset : offset + num_tokens].copy_(
+                        fallback_slices[fallback_slice_pos[idx]],
+                        non_blocking=True,
+                    )
+                else:
+                    handle = self.mm_global_cache.load_to_device_async(
+                        ctx.str_mm_hashes[idx],
+                        mm_embedding[offset : offset + num_tokens],
+                        0,
+                        expected_tokens=num_tokens,
+                        expected_modality=ctx.modality,
+                    )
+                    if handle is None:
+                        raise InternalError(
+                            f"Cached embedding {ctx.str_mm_hashes[idx]} disappeared "
+                            f"during assembly for req {ctx.req_id}"
+                        )
+                    copy_handles.append(handle)
+                offset += num_tokens
+        finally:
+            self.mm_global_cache.wait_load_to_device(copy_handles)
         if is_epd_accelerator(mm_embedding.device):
             current_device_stream(mm_embedding.device).synchronize()
         return mm_embedding

@@ -176,6 +176,32 @@ def canonical_digest(ids, spans, image_token_id):
     return hashlib.sha256(struct.pack(f"<{len(canonical)}q", *canonical)).digest()
 
 
+def attach_encoder_image_grids(items, grids, *, merge_size: int) -> None:
+    """Bind the encoder's ordered grids to Prefill's existing embedding items."""
+    if grids is None:
+        if any(item.is_image() for item in items):
+            raise ValueError("Encoder handoff supplied image embeddings without grids")
+        return
+    if len(items) != len(grids) or any(not item.is_image() for item in items):
+        raise ValueError("P/D encoder handoff requires one grid per image")
+
+    # Validate every pair before modifying any request-owned item.
+    rows = []
+    for item, grid in zip(items, grids, strict=True):
+        row = grid_row(grid, merge_size=merge_size)
+        if not item.offsets or len(item.offsets) != 1:
+            raise ValueError("P/D encoder handoff requires one span per image")
+        start, end = item.offsets[0]
+        expected = row[0] * row[1] * row[2] // merge_size**2
+        if end - start + 1 != expected:
+            raise ValueError("Encoder image grid does not match Prefill's image span")
+        rows.append(row)
+
+    for item, row in zip(items, rows, strict=True):
+        item.model_specific_data["image_grid_thw"] = row
+        item.clear_identity()
+
+
 def export_metadata(req, *, merge_size: int, capacity: int) -> bytes:
     mm = req.multimodal_inputs
     if mm is None or not mm.mm_items:

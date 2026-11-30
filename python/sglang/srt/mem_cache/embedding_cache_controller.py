@@ -768,7 +768,13 @@ class EmbeddingCacheController:
         return False
 
     def load_to_device_async(
-        self, mm_hash: str, dst_tensor: torch.Tensor, dst_token_offset: int
+        self,
+        mm_hash: str,
+        dst_tensor: torch.Tensor,
+        dst_token_offset: int,
+        *,
+        expected_tokens: Optional[int] = None,
+        expected_modality=None,
     ) -> Optional[AsyncCopyHandle]:
         """Async host-pool → device copy for a single READY entry.
 
@@ -783,6 +789,12 @@ class EmbeddingCacheController:
             if entry.state != EntryState.READY:
                 logger.warning(f"Hash {mm_hash} is not ready; state={entry.state.name}")
                 return None
+            if expected_tokens is not None and (
+                entry.num_tokens != expected_tokens
+                or entry.modality != expected_modality
+                or entry.dim != dst_tensor.shape[1]
+            ):
+                raise ValueError("Cached embedding has incompatible shape or modality")
             self._pin_read(entry)
 
         pool = self._get_pool(entry.modality)

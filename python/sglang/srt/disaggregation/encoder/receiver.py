@@ -1078,11 +1078,25 @@ class WaitingMMRequestBase(ABC):
 
     def _finish_assemble(self, recv_embedding) -> None:
         """Build validated mm data, bind its pool slot, then publish it."""
+        extra = self.recv_embedding_data.get_mm_extra_meta()
         mm_inputs = self.mm_processor.get_validated_mm_data(
             _select_mm_processor_prompt(self.recv_req, self.mm_processor),
             recv_embedding,
-            **self.recv_embedding_data.get_mm_extra_meta(),
+            **extra,
         )
+        if envs.SGLANG_PD_MEDIA_METADATA_MODE.get() == "transfer":
+            from sglang.srt.disaggregation.media_metadata import (
+                attach_encoder_image_grids,
+            )
+
+            attach_encoder_image_grids(
+                mm_inputs.mm_items,
+                extra["img_grid_thw"],
+                merge_size=self.mm_processor._spatial_merge_size,
+            )
+            self.mm_processor.finalize_cache_identities(mm_inputs)
+            for item in mm_inputs.mm_items:
+                item.set_pad_value()
         attach_mm_routing_labels(
             mm_inputs.mm_items,
             self.recv_req.mm_routing_labels,

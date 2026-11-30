@@ -6,6 +6,7 @@ import torch
 
 from sglang.srt.disaggregation.media_metadata import (
     MediaMetadata,
+    attach_encoder_image_grids,
     expand_image_prompt,
     export_metadata,
     grid_row,
@@ -17,6 +18,43 @@ from sglang.srt.managers.req_types import MultimodalInputs
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+
+
+@pytest.mark.parametrize("order", [(0, 1), (1, 0), (0, 0), (1, 1)])
+def test_encoder_handoff_preserves_order_and_repeated_images(order):
+    grid_by_image = [(1, 4, 6), (1, 2, 4)]
+    grids = [grid_by_image[index] for index in order]
+    expanded, spans = expand_image_prompt([7, 99, 8, 99], grids, 99, 2, 64)
+    items = [
+        SimpleNamespace(
+            offsets=[span],
+            model_specific_data={},
+            is_image=lambda: True,
+            clear_identity=lambda: None,
+            identity=bytes([index]) * 32,
+        )
+        for index, span in zip(order, spans, strict=True)
+    ]
+    attach_encoder_image_grids(items, grids, merge_size=2)
+    req = SimpleNamespace(
+        origin_input_ids=expanded,
+        multimodal_inputs=SimpleNamespace(im_token_id=99, mm_items=items),
+    )
+    metadata = msgspec.msgpack.decode(
+        export_metadata(req, merge_size=2, capacity=4096), type=MediaMetadata
+    )
+    assert [tuple(item.grid) for item in metadata.images] == grids
+    assert [item.identity[0] for item in metadata.images] == list(order)
+
+
+def test_encoder_handoff_rejects_mismatched_grid_before_mutating_items():
+    items = [
+        SimpleNamespace(offsets=[span], model_specific_data={}, is_image=lambda: True)
+        for span in [(0, 5), (7, 8)]
+    ]
+    with pytest.raises(ValueError, match="span"):
+        attach_encoder_image_grids(items, [(1, 4, 6), (1, 4, 6)], merge_size=2)
+    assert [item.model_specific_data for item in items] == [{}, {}]
 
 
 def test_positions_match_explicit_two_image_reference():
