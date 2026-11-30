@@ -20,9 +20,6 @@ from sglang.multimodal_gen.runtime.layers.attention.backends.attention_backend i
     AttentionMetadataBuilder,
     trailing_padding_used_len,
 )
-from sglang.multimodal_gen.runtime.managers.forward_context import (
-    request_allows_lossless,
-)
 from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
 from sglang.multimodal_gen.runtime.platforms.aiter import (
     USE_AITER_GFX95,
@@ -565,7 +562,7 @@ class AITerImpl(AttentionImpl):
         """
         Performs attention using one of:
           - _fmha_fp8_prefill_attention (FP8, SGLANG_DIFFUSION_AITER_FP8_ATTN=1 when eligible)
-          - MHA v4 (BF16 head dim 128 on gfx950, non-causal, lossless requests)
+          - MHA v4 (BF16 head dim 128 on gfx950, non-causal)
           - flash_attn_func (BF16, default or fallback for the cases above)
 
         Args:
@@ -595,12 +592,10 @@ class AITerImpl(AttentionImpl):
     def _uses_mha_v4(
         self, query: torch.Tensor, key: torch.Tensor, value: torch.Tensor
     ) -> bool:
-        # MHA v4 and fmha v3 round apart, so exact requests keep fmha v3.
         return (
             not self.causal
             and self.dropout_p == 0.0
             and _can_use_mha_v4_dense(query, key, value)
-            and request_allows_lossless()
         )
 
     @torch.compiler.disable

@@ -187,14 +187,9 @@ def test_mha_v4_dense_predicate_rejects_shapes_its_kernel_lacks():
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a ROCm GPU")
 @pytest.mark.parametrize("keys", [4096, 77])
-def test_dense_bf16_uses_mha_v4_only_for_lossless_requests(keys):
-    """Lossless requests take MHA v4, within BF16 rounding of fmha v3 against
-    fp64; exact requests keep fmha v3's bits."""
-    from types import SimpleNamespace
-
-    from sglang.multimodal_gen.runtime.managers.forward_context import (
-        set_forward_context,
-    )
+def test_dense_bf16_runs_mha_v4_within_fmha_v3_rounding(keys):
+    """The dense BF16 path takes MHA v4, within BF16 rounding of fmha v3 against
+    fp64."""
     from sglang.multimodal_gen.test.quality_tier_admission import (
         assert_error_no_worse_than_reference,
     )
@@ -209,19 +204,15 @@ def test_dense_bf16_uses_mha_v4_only_for_lossless_requests(keys):
     k = torch.randn(1, keys, 8, HEAD_SIZE, device="cuda", dtype=torch.bfloat16)
     v = torch.randn(1, keys, 8, HEAD_SIZE, device="cuda", dtype=torch.bfloat16)
     fmha_v3 = impl._forward_bf16(q, k, v)
+    output = impl.forward(q, k, v)
 
-    def run(quality):
-        request = SimpleNamespace(sampling_params=SimpleNamespace(quality=quality))
-        with set_forward_context(0, None, forward_batch=request):
-            return impl.forward(q, k, v)
-
-    assert torch.equal(run("exact"), fmha_v3)
-    lossless = run("lossless")
+    # the kernels round apart, so equal bits would mean fmha v3 ran again
+    assert not torch.equal(output, fmha_v3)
     reference = torch.nn.functional.scaled_dot_product_attention(
         *(t.double().transpose(1, 2) for t in (q, k, v)), scale=HEAD_SIZE**-0.5
     ).transpose(1, 2)
     assert_error_no_worse_than_reference(
-        reference_fp64=reference, baseline=fmha_v3, candidate=lossless
+        reference_fp64=reference, baseline=fmha_v3, candidate=output
     )
 
 
