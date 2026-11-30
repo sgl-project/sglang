@@ -26,7 +26,7 @@ from sglang.srt.managers.io_struct import (
     OpenSessionReqOutput,
     TokenizedGenerateReqInput,
 )
-from sglang.srt.managers.schedule_batch import Req
+from sglang.srt.managers.req import Req
 from sglang.srt.utils.log_utils import log_info_on_rank0
 
 if TYPE_CHECKING:

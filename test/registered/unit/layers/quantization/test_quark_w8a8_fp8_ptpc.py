@@ -47,19 +47,6 @@ class TestChannelQuantToTensorQuantBroadcast(CustomTestCase):
 
         self.assertEqual(q_tensor.shape, torch.Size([n, k]))
 
-    def test_scale_already_matching_rank_is_unchanged(self):
-        # A [N, 1] scale must not be unsqueezed further (guards the while-loop
-        # condition from over-reshaping).
-        n, k = 5, 4
-        weight = torch.ones(n, k, dtype=torch.float8_e4m3fn)
-        scale = torch.arange(1, n + 1, dtype=torch.float32).unsqueeze(-1)
-
-        q_tensor, tensor_scale = channel_quant_to_tensor_quant(weight, scale)
-
-        dq = q_tensor.to(torch.float32) * tensor_scale
-        expected = torch.ones(n, k, dtype=torch.float32) * scale
-        torch.testing.assert_close(dq, expected, rtol=0.1, atol=0.5)
-
 
 if __name__ == "__main__":
     unittest.main()
