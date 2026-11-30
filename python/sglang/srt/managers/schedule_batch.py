@@ -67,7 +67,7 @@ from sglang.srt.disaggregation.decode_schedule_batch_mixin import (
 from sglang.srt.environ import envs
 from sglang.srt.managers.decode_rows import DecodeRows
 from sglang.srt.managers.req import Req
-from sglang.srt.managers.req_types import FINISH_ABORT, MM_PAD_SHIFT_VALUE, TokenIdRows
+from sglang.srt.managers.req_types import FINISH_ABORT, TokenIdRows
 from sglang.srt.managers.scheduler_components.new_token_ratio_tracker import (
     NewTokenRatioTracker,
 )
@@ -114,16 +114,6 @@ def get_batch_return_hidden_states_mode(reqs: List[Req]) -> CaptureHiddenMode:
     for req in reqs:
         mode = max(mode, req.return_hidden_states_mode)
     return mode
-
-
-@lru_cache(maxsize=1)
-def sanity_check_mm_pad_shift_value(vocab_size: int) -> None:
-    if vocab_size > MM_PAD_SHIFT_VALUE:
-        raise ValueError(
-            f"Model vocab_size ({vocab_size}) exceeds MM_PAD_SHIFT_VALUE ({MM_PAD_SHIFT_VALUE}). "
-            f"MM pad_values may overlap with valid token IDs. "
-            f"Please increase MM_PAD_SHIFT_VALUE in req_types.py."
-        )
 
 
 def split_cached_prefix_by_tier(
