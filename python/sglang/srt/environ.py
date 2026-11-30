@@ -2458,6 +2458,10 @@ class Envs:
     # Decode and MTP verify attention all-reduce through the push all-reduce
     # (rank-order FP32 sum) instead of the multimem one-shot.
     SGLANG_OPT_INKLING2_ATTN_PUSH_ALL_REDUCE = EnvBool(True)
+    # Inkling2's ROCm short-extend attention (MTP verify and draft) sizes a sliding-
+    # window layer's key splits by the batch instead of always 32. gfx942 only (no
+    # effect on gfx950 or CUDA). Read at import.
+    SGLANG_OPT_INKLING2_ROCM_VERIFY_WINDOW_SPLITS = EnvBool(False)
     # EP MoE combine sums each rank's own top-k rows per token, then all-reduces
     # the FP32 token sums.
     SGLANG_OPT_INKLING2_EP_PARTIAL_COMBINE = EnvBool(True)
