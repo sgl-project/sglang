@@ -574,10 +574,10 @@ class TestLpmWithPriority(CustomTestCase):
         override.install()
         self.addCleanup(override.restore)
 
-    def make_policy(self, *, low_values_first=False):
+    def make_policy(self, *, low_values_first=False, tree_cache=None):
         return SchedulePolicy(
             policy="lpm",
-            tree_cache=RadixCache.create_simulated(),
+            tree_cache=tree_cache or RadixCache.create_simulated(),
             enable_hierarchical_cache=True,
             enable_priority_scheduling=True,
             schedule_low_priority_values_first=low_values_first,
@@ -647,6 +647,27 @@ class TestLpmWithPriority(CustomTestCase):
             self.sort(policy, queue)
             queue.append(self.make_req("late_high", priority=10, arrived=1_000.0))
             self.assertEqual(self.sort(policy, queue)[0], "late_high")
+
+    def test_decode_server_keeps_prealloc_prefix(self):
+        """A PD decode server sorts by priority only; matching would overwrite
+        the prefix_len and last_node set at prealloc or retraction."""
+        prompt = list(range(64))
+        tree_cache = RadixCache.create_simulated()
+        tree_cache.insert(InsertParams(key=RadixKey(token_ids=array("q", prompt))))
+        policy = self.make_policy(tree_cache=tree_cache)
+        low = _make_req("low", "", prompt + [1], priority=0)
+        high = _make_req("high", "", prompt + [2], priority=10)
+        for i, req in enumerate((low, high)):
+            req.prefix_len = 0
+            req.time_stats.wait_queue_entry_time = float(i)
+        retracted_last_node = high.last_node
+
+        with get_context().override_server_args(disaggregation_mode="decode"):
+            order = policy.calc_priority([low, high])
+
+        self.assertEqual([r.rid for r in order], ["high", "low"])
+        self.assertEqual([r.prefix_len for r in order], [0, 0])
+        self.assertIs(high.last_node, retracted_last_node)
 
 
 if __name__ == "__main__":

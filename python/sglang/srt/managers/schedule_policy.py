@@ -436,16 +436,17 @@ class SchedulePolicy:
         where plain lpm falls back to unsorted FCFS.
         """
         SchedulePolicy._sort_by_priority_and_fcfs(waiting_queue, self.priority_sign)
+        # NOTE: a decode server's prefix_len and last_node come from prealloc or
+        # retraction; matching here would overwrite them.
+        if get_disagg().disaggregation_mode == "decode":
+            return waiting_queue
         head = waiting_queue[:WAITING_QUEUE_PREFIX_MATCH_MAX]
         tail = waiting_queue[WAITING_QUEUE_PREFIX_MATCH_MAX:]
         if tail:
             # As for the bounded batch: touch the tail before matching the head, so
             # the head's prefixes are the most recent; fast-match caches still see
             # a prefix length for the tail.
-            if (
-                self.tree_cache.supports_fast_match_prefix()
-                and get_disagg().disaggregation_mode != "decode"
-            ):
+            if self.tree_cache.supports_fast_match_prefix():
                 for r in tail:
                     r.init_next_round_input(self.tree_cache)
             self._touch_waiting_prefixes(
