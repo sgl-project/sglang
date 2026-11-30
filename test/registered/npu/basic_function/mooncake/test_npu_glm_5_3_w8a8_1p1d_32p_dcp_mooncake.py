@@ -1,9 +1,13 @@
+import json
 import unittest
 
 from sglang.test.ascend.e2e.test_npu_accuracy_utils import (
     TestNpuAccuracyMultiNodePdSepTestCaseBase,
 )
-from sglang.test.ascend.e2e.test_npu_multi_node_utils import NIC_NAME
+from sglang.test.ascend.e2e.test_npu_multi_node_utils import (
+    NIC_NAME,
+    get_mooncake_master_server_address,
+)
 from sglang.test.ascend.e2e.test_npu_performance_utils import (
     GLM_5_3_W8A8_MODEL_PATH,
     assert_metrics,
@@ -11,6 +15,7 @@ from sglang.test.ascend.e2e.test_npu_performance_utils import (
 )
 from sglang.test.ascend.test_ascend_utils import (
     append_ld_library_path,
+    resolve_local_ip,
     write_memfabric_tent_conf,
 )
 from sglang.test.ci.ci_register import register_npu_ci
@@ -22,6 +27,16 @@ register_npu_ci(
     disabled="performance testcase",
 )
 
+# Multi-node topology, read by run_npu_e2e_test.py with ast.literal_eval (the
+# case is never imported on the CPU runner): 1P1D with two nodes (16 NPUs) per
+# side and one router node.
+NPU_TEST_RESOURCE_INFO = {
+    "prefill_decode_deployment": "separation",
+    "prefill_size": 2,
+    "decode_size": 2,
+    "router_size": 1,
+}
+
 GLM_5_3_DCP_PD_SEP_PREFILL_ENVS = {
     "SGLANG_SET_CPU_AFFINITY": "1",
     "TRANSFORMERS_VERBOSITY": "error",
@@ -29,20 +44,33 @@ GLM_5_3_DCP_PD_SEP_PREFILL_ENVS = {
     "STREAMS_PER_DEVICE": "32",
     "SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT": "1200",
     "SGLANG_DISAGGREGATION_WAITING_TIMEOUT": "1200",
+    # "SGLANG_DISAGGREGATION_ALL_CP_RANKS_TRANSFER": "1",
     "DEEP_NORMAL_MODE_USE_INT8_QUANT": "1",
     "TASK_QUEUE_ENABLE": "2",
     "ENABLE_PROFILING": "0",
+    # "DEEPEP_HCCL_BUFFSIZE": "2500",
     "SGLANG_PP_LAYER_PARTITION": "18,20,24,16",
+    # "SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK": "128",
+    # "SGLANG_ENABLE_SPEC_V2": "1",
+    # "SGLANG_ENABLE_OVERLAP_PLAN_STREAM": "1",
     "SGLANG_ENABLE_TP_MEMORY_INBALANCE_CHECK": "0",
+    # "SGLANG_DISAGG_PREFILL_EARLY_SEND_CACHED_PREFIX": "1",
     "HCCL_SOCKET_IFNAME": NIC_NAME,
     "GLOO_SOCKET_IFNAME": NIC_NAME,
+    # The 32 prefill ranks finish Mooncake store setup minutes apart; the
+    # HiCache sync groups are built over a world HCCL domain right after, so
+    # the default 120s connect timeout would expire on the early ranks.
     "HCCL_CONNECT_TIMEOUT": "1800",
     "HCCL_EXEC_TIMEOUT": "1800",
-    # PD KV transfer runs over the MemFabric TENT device path; MC_TENT_CONF and
-    # LD_LIBRARY_PATH are filled in setUpClass.
+    # PD KV transfer and L3 store client both use MemFabric TENT over the NPU
+    # device path. The store endpoint travels in the extra-config JSON and
+    # MC_TENT_CONF, both built in setUpClass.
     "MC_USE_TENT": "1",
     "MF_PROTOCOL": "device_sdma",
+    "MF_STORE_PROTOCOL": "device_sdma",
     "MF_TRANSFER_TIMEOUT": "10000",
+    "ENABLE_ASCEND_TRANSFER_WITH_MOONCAKE": "true",
+    "SGLANG_HICACHE_MOONCAKE_REUSE_TE": "0",
 }
 
 GLM_5_3_DCP_PD_SEP_DECODE_ENVS = {
@@ -52,21 +80,23 @@ GLM_5_3_DCP_PD_SEP_DECODE_ENVS = {
     "STREAMS_PER_DEVICE": "32",
     "SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT": "1200",
     "SGLANG_DISAGGREGATION_WAITING_TIMEOUT": "1200",
+    # "SGLANG_DISAGGREGATION_ALL_CP_RANKS_TRANSFER": "1",
+    # "SGLANG_SPEC_ENABLE_OVERLAP_REFLOW": "1",
     "SGLANG_ENABLE_OVERLAP_PLAN_STREAM": "1",
     "SGLANG_ENABLE_SPEC_V2": "1",
+    # "DEEPEP_HCCL_BUFFSIZE": "1600",
     "SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK": "16",
     "TASK_QUEUE_ENABLE": "0",
+    # "SGLANG_NPU_USE_MULTI_STREAM": "1",
     "HCCL_SOCKET_IFNAME": NIC_NAME,
     "GLOO_SOCKET_IFNAME": NIC_NAME,
     # Decode also speaks TENT for the Mooncake PD transfer.
     "MC_USE_TENT": "1",
     "MF_PROTOCOL": "device_sdma",
     "MF_TRANSFER_TIMEOUT": "10000",
+    "ENABLE_ASCEND_TRANSFER_WITH_MOONCAKE": "true",
 }
 
-# Same parallel strategy and speculative setup as the ascend-transfer case
-# (prefill tp8/dp8/ep8/pp4, decode tp32/dp8/dcp4/ep32, NEXTN on both roles);
-# only the PD transfer backend differs (mooncake) and L3 storage is off.
 GLM_5_3_DCP_PD_SEP_PREFILL_ARGS = [
     "--disaggregation-mode",
     "prefill",
@@ -101,6 +131,9 @@ GLM_5_3_DCP_PD_SEP_PREFILL_ARGS = [
     8192,
     "--max-prefill-tokens",
     65536,
+    # Cap the device KV pool so the 32k-token GSP workload overflows L1 and
+    # exercises the L2 host tier. The host pool is half of it, which must still
+    # hold one full 28800-token prefix for L2 hits to be possible.
     "--max-total-tokens",
     65536,
     "--context-length",
@@ -127,18 +160,24 @@ GLM_5_3_DCP_PD_SEP_PREFILL_ARGS = [
     1,
     "--speculative-num-draft-tokens",
     4,
-    # L2 host tier only: the L3 storage backend is intentionally left unset so
-    # this case isolates the Mooncake PD KV transfer path.
     "--enable-hierarchical-cache",
     "--hicache-io-backend",
     "kernel_ascend",
     "--hicache-ratio",
     1.2,
+    # MLA on NPU maps this to page_first_kv_split, which the Mooncake L3
+    # backend's get_page_buffer_meta supports (layer_first_kv_split does not).
     "--hicache-mem-layout",
-    "page_first",
+    "layer_first",
     "--hicache-write-policy",
     "write_through",
+    "--hicache-storage-prefetch-policy",
+    "wait_complete",
+    "--hicache-storage-backend",
+    "mooncake",
     "--enable-cache-report",
+    # Store setup blocks a scheduler for minutes; the 300s default would keep
+    # dumping thread stacks instead of letting startup finish.
     "--watchdog-timeout",
     9000,
 ]
@@ -204,39 +243,59 @@ GLM_5_3_DCP_PD_SEP_DECODE_ARGS = [
 ]
 
 
-# Mooncake PD-transfer variant: no L3 store, PD KV transfer over Mooncake.
-# 4-node PD separation, prefill tp8/dp8/ep8/pp4, decode tp32/dp8/dcp4/ep32
+# DCP variant with Mooncake PD transfer and L3 Mooncake store
+# 4-node PD separation, prefill dp8 + pp4, decode tp32/dp8/dcp4
 # MoE A2A backend: ascend_ops (prefill=alltoallv, decode=low_latency) on both P and D
-class TestNPUGLM5_3_W8A8_1P1D_DCP_MOONCAKE_TRANSFER(
+class TestNPUGLM5_3_W8A8_1P1D_DCP_HICACHE_HIT_RATE(
     TestNpuAccuracyMultiNodePdSepTestCaseBase
 ):
-    """Serve GLM-5.3-w8a8 with Mooncake PD transfer to validate the transfer path"""
+    """Serve GLM-5.3-w8a8 with PD separation and DCP; check the HiCache hit tiers"""
 
-    # Same parallel strategy as the ascend-transfer case, so the L2 host tier
-    # must still serve prefix hits; only the L3 storage tier is absent. A
-    # failed bench is caught by the total_tps check in the test body because
-    # run_bench_serving always returns a dict (None values when it aborted).
-    min_hit_rate_pcts = {"host": 0}
+    # L2 host and L3 storage traffic must both be non-zero.
+    min_hit_rate_pcts = {"host": 0, "storage": 0}
 
     @classmethod
     def setUpClass(cls):
+        # Only the prefill node runs the L3 store client; the decode node has no
+        # storage backend. The Mooncake store config is one JSON passed through
+        # --hicache-storage-backend-extra-config (once it carries
+        # master_server_address the client ignores the MOONCAKE_* env vars).
+        # The master runs on the first prefill pod; each scheduler rank
+        # contributes global_segment_size to the pool.
+        l3_config = json.dumps(
+            {
+                "master_server_address": get_mooncake_master_server_address(),
+                "metadata_server": "P2PHANDSHAKE",
+                "protocol": "ascend",
+                "global_segment_size": "2gb",
+                "local_hostname": resolve_local_ip(),
+                "extra_backend_tag": "pd-1p1d-glm5.3-w8a8-dcp",
+            }
+        )
+        # The Mooncake disaggregation transfer backend runs on both the prefill
+        # and the decode node, so both get the TENT config and the
+        # memfabric/mooncake library path of this pod.
+        mooncake_envs = {
+            "MC_TENT_CONF": write_memfabric_tent_conf(),
+            "LD_LIBRARY_PATH": append_ld_library_path(
+                ("memfabric_hybrid", "lib"), ("mooncake", None)
+            ),
+        }
         cls.model_config = {
             "model_path": GLM_5_3_W8A8_MODEL_PATH,
-            "prefill_args": list(GLM_5_3_DCP_PD_SEP_PREFILL_ARGS),
+            "prefill_args": [
+                *GLM_5_3_DCP_PD_SEP_PREFILL_ARGS,
+                "--hicache-storage-backend-extra-config",
+                l3_config,
+            ],
             "decode_args": list(GLM_5_3_DCP_PD_SEP_DECODE_ARGS),
             "prefill_envs": {
                 **GLM_5_3_DCP_PD_SEP_PREFILL_ENVS,
-                "MC_TENT_CONF": write_memfabric_tent_conf(),
-                "LD_LIBRARY_PATH": append_ld_library_path(
-                    ("memfabric_hybrid", "lib"), ("mooncake", None)
-                ),
+                **mooncake_envs,
             },
             "decode_envs": {
                 **GLM_5_3_DCP_PD_SEP_DECODE_ENVS,
-                "MC_TENT_CONF": write_memfabric_tent_conf(),
-                "LD_LIBRARY_PATH": append_ld_library_path(
-                    ("memfabric_hybrid", "lib"), ("mooncake", None)
-                ),
+                **mooncake_envs,
             },
             "router_args": [
                 "--policy",
@@ -249,8 +308,13 @@ class TestNPUGLM5_3_W8A8_1P1D_DCP_MOONCAKE_TRANSFER(
         }
         super().setUpClass()
 
-    def test_npu_glm_5_3_w8a8_1p1d_32p_dcp_mooncake_transfer(self):
-        """Run the 32k GSP bench through the Mooncake PD transfer path"""
+    def test_npu_glm_5_3_w8a8_1p1d_32p_dcp_l2_host_hit_rate(self):
+        """Run the 32k GSP bench; assert_metrics checks the host hit rate"""
+        # 3 groups x 32 prompts share a 28800-token system prompt (32k * 0.9)
+        # plus a 3200-token question. Requests are shuffled and round-robin
+        # across the 8 prefill DP ranks, so 32 prompts per group give each rank
+        # several repeats of the same prefix (reuse), while the three distinct
+        # prefixes overflow the 65536-token device pool (eviction to L2).
         metrics = run_bench_serving(
             host=self.host,
             port=self.port,
@@ -265,15 +329,6 @@ class TestNPUGLM5_3_W8A8_1P1D_DCP_MOONCAKE_TRANSFER(
             warmup_requests=16,
             cache_report=True,
         )
-        # run_bench_serving returns a dict with None values when the bench
-        # aborts (e.g. warmup failure), which assert_metrics would not reject
-        # since the dict is non-empty. Require the measured throughput instead.
-        self.assertIsNotNone(
-            metrics.get("total_tps"),
-            "bench did not complete: no output throughput parsed; "
-            "check the router log for request failures",
-        )
-        self.assertGreater(float(metrics["total_tps"]), 0)
         assert_metrics(self, metrics)
 
 

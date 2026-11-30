@@ -27,7 +27,17 @@ register_npu_ci(
     disabled="accuracy testcase",
 )
 
-GLM_5_3_PCP_NO_PP_PD_SEP_PREFILL_ENVS = {
+# Multi-node topology, read by run_npu_e2e_test.py with ast.literal_eval (the
+# case is never imported on the CPU runner): 1P1D with two nodes (16 NPUs) per
+# side and one router node.
+NPU_TEST_RESOURCE_INFO = {
+    "prefill_decode_deployment": "separation",
+    "prefill_size": 2,
+    "decode_size": 2,
+    "router_size": 1,
+}
+
+GLM_5_3_PCP_PD_SEP_PREFILL_ENVS = {
     "SGLANG_SET_CPU_AFFINITY": "1",
     "TRANSFORMERS_VERBOSITY": "error",
     "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True",
@@ -39,6 +49,7 @@ GLM_5_3_PCP_NO_PP_PD_SEP_PREFILL_ENVS = {
     "TASK_QUEUE_ENABLE": "2",
     "ENABLE_PROFILING": "0",
     # "DEEPEP_HCCL_BUFFSIZE": "2500",
+    "SGLANG_PP_LAYER_PARTITION": "18,20,24,16",
     # "SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK": "128",
     # "SGLANG_ENABLE_SPEC_V2": "1",
     # "SGLANG_ENABLE_OVERLAP_PLAN_STREAM": "1",
@@ -51,18 +62,18 @@ GLM_5_3_PCP_NO_PP_PD_SEP_PREFILL_ENVS = {
     # the default 120s connect timeout would expire on the early ranks.
     "HCCL_CONNECT_TIMEOUT": "1800",
     "HCCL_EXEC_TIMEOUT": "1800",
-    # Both the Mooncake PD KV transfer and the L3 store run over the MemFabric
-    # TENT device path; the store endpoint travels in the extra-config JSON and
+    # PD KV transfer and L3 store client both use MemFabric TENT over the NPU
+    # device path. The store endpoint travels in the extra-config JSON and
     # MC_TENT_CONF, both built in setUpClass.
-    "ENABLE_ASCEND_TRANSFER_WITH_MOONCAKE": "true",
     "MC_USE_TENT": "1",
     "MF_PROTOCOL": "device_sdma",
     "MF_STORE_PROTOCOL": "device_sdma",
     "MF_TRANSFER_TIMEOUT": "10000",
+    "ENABLE_ASCEND_TRANSFER_WITH_MOONCAKE": "true",
     "SGLANG_HICACHE_MOONCAKE_REUSE_TE": "0",
 }
 
-GLM_5_3_PCP_NO_PP_PD_SEP_DECODE_ENVS = {
+GLM_5_3_PCP_PD_SEP_DECODE_ENVS = {
     "SGLANG_SET_CPU_AFFINITY": "1",
     "TRANSFORMERS_VERBOSITY": "error",
     "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True",
@@ -79,20 +90,20 @@ GLM_5_3_PCP_NO_PP_PD_SEP_DECODE_ENVS = {
     # "SGLANG_NPU_USE_MULTI_STREAM": "1",
     "HCCL_SOCKET_IFNAME": NIC_NAME,
     "GLOO_SOCKET_IFNAME": NIC_NAME,
-    # Decode also speaks TENT for the Mooncake PD KV transfer.
-    "ENABLE_ASCEND_TRANSFER_WITH_MOONCAKE": "true",
+    # Decode also speaks TENT for the Mooncake PD transfer.
     "MC_USE_TENT": "1",
     "MF_PROTOCOL": "device_sdma",
     "MF_TRANSFER_TIMEOUT": "10000",
+    "ENABLE_ASCEND_TRANSFER_WITH_MOONCAKE": "true",
 }
 
-GLM_5_3_PCP_NO_PP_PD_SEP_PREFILL_ARGS = [
+GLM_5_3_PCP_PD_SEP_PREFILL_ARGS = [
     "--disaggregation-mode",
     "prefill",
     "--nnodes",
     2,
     "--tp-size",
-    32,
+    8,
     "--attn-cp-size",
     8,
     "--enable-prefill-cp",
@@ -135,6 +146,8 @@ GLM_5_3_PCP_NO_PP_PD_SEP_PREFILL_ARGS = [
     "--enable-dp-lm-head",
     "--moe-dense-tp",
     1,
+    "--pp-size",
+    4,
     "--speculative-algorithm",
     "NEXTN",
     "--speculative-num-steps",
@@ -147,6 +160,9 @@ GLM_5_3_PCP_NO_PP_PD_SEP_PREFILL_ARGS = [
     "--hicache-io-backend",
     "kernel_ascend",
     # Ratio-based sizing keeps the L2 host pool proportional to the device pool.
+    # A fixed --hicache-size 80 allocated ~88 GB per PP2 rank, which exhausted
+    # the host huge pages and made the Mooncake store's HalMemCreate fall back
+    # to 2MB pages (12+ minutes per rank, or a hard hang).
     "--hicache-ratio",
     1.2,
     # L3 storage tier on top of the L2 host pool. MLA on NPU maps page_first
@@ -165,7 +181,8 @@ GLM_5_3_PCP_NO_PP_PD_SEP_PREFILL_ARGS = [
     # dumping thread stacks instead of letting startup finish.
     "--watchdog-timeout",
     9000,
-    # EPLB is disabled for now; restore this block once it is verified in this setup.
+    # EPLB is disabled for now: the community build rejects EPLB when pp-size > 1,
+    # and the prefill side runs pp-size=4. Restore this block once that conflict is resolved.
     # "--enable-eplb",
     # "--expert-distribution-recorder-mode",
     # "stat",
@@ -177,7 +194,7 @@ GLM_5_3_PCP_NO_PP_PD_SEP_PREFILL_ARGS = [
     # 50,
 ]
 
-GLM_5_3_PCP_NO_PP_PD_SEP_DECODE_ARGS = [
+GLM_5_3_PCP_PD_SEP_DECODE_ARGS = [
     "--disaggregation-mode",
     "decode",
     "--nnodes",
@@ -233,7 +250,8 @@ GLM_5_3_PCP_NO_PP_PD_SEP_DECODE_ARGS = [
     "--speculative-num-draft-tokens",
     4,
     "--enable-cache-report",
-    # EPLB is disabled for now, matching the prefill side.
+    # EPLB is disabled for now, matching the prefill side: the community build
+    # rejects EPLB when pp-size > 1. Restore this block once that conflict is resolved.
     # "--enable-eplb",
     # "--expert-distribution-recorder-mode",
     # "stat",
@@ -246,13 +264,12 @@ GLM_5_3_PCP_NO_PP_PD_SEP_DECODE_ARGS = [
 ]
 
 
-# PCP variant without pipeline parallelism: PD KV transfer over Mooncake plus
-# the L3 Mooncake store (EPLB currently disabled, see the commented blocks above)
-# 4-node PD separation, prefill tp32 + attn-cp8 (interleave),
+# PCP variant with Mooncake PD transfer and L3 Mooncake store (EPLB currently disabled, see the commented blocks above)
+# 4-node PD separation, prefill tp8 + attn-cp8 (interleave) + pp4,
 # decode tp32/dp32/ep32, GLM-5.3-w8a8
 # MoE A2A backend: ascend_ops (prefill=alltoallv, decode=low_latency) on both P and D
-class TestNPUGLM5_3_W8A8_1P1D_PCP_NO_PP(TestNpuAccuracyMultiNodePdSepTestCaseBase):
-    """Serve GLM-5.3-w8a8 with Mooncake PD transfer, PCP (no PP) and L3 Mooncake; check accuracy and hit rates"""
+class TestNPUGLM5_3_W8A8_1P1D_PCP_GPQA(TestNpuAccuracyMultiNodePdSepTestCaseBase):
+    """Serve GLM-5.3-w8a8 with PD separation, PCP and L3 Mooncake; check accuracy and hit rates"""
 
     # Run evalscope only once (no retry on accuracy miss)
     max_retries = 1
@@ -287,9 +304,7 @@ class TestNPUGLM5_3_W8A8_1P1D_PCP_NO_PP(TestNpuAccuracyMultiNodePdSepTestCaseBas
         # --hicache-storage-backend-extra-config (once it carries
         # master_server_address the client ignores the MOONCAKE_* env vars).
         # The master runs on the first prefill pod; each scheduler rank
-        # contributes global_segment_size to the pool. Both nodes additionally
-        # get the TENT config of this pod plus the memfabric/mooncake libs,
-        # because the PD KV transfer runs over Mooncake too.
+        # contributes global_segment_size to the pool.
         l3_config = json.dumps(
             {
                 "master_server_address": get_mooncake_master_server_address(),
@@ -297,10 +312,13 @@ class TestNPUGLM5_3_W8A8_1P1D_PCP_NO_PP(TestNpuAccuracyMultiNodePdSepTestCaseBas
                 "protocol": "ascend",
                 "global_segment_size": "2gb",
                 "local_hostname": resolve_local_ip(),
-                "extra_backend_tag": "pd-1p1d-glm5.3-w8a8-pcp-no-pp",
+                "extra_backend_tag": "pd-1p1d-glm5.3-w8a8-pcp",
             }
         )
-        transfer_envs = {
+        # The Mooncake disaggregation transfer backend runs on both the prefill
+        # and the decode node, so both get the TENT config and the
+        # memfabric/mooncake library path of this pod.
+        mooncake_envs = {
             "MC_TENT_CONF": write_memfabric_tent_conf(),
             "LD_LIBRARY_PATH": append_ld_library_path(
                 ("memfabric_hybrid", "lib"), ("mooncake", None)
@@ -309,26 +327,26 @@ class TestNPUGLM5_3_W8A8_1P1D_PCP_NO_PP(TestNpuAccuracyMultiNodePdSepTestCaseBas
         cls.model_config = {
             "model_path": GLM_5_3_W8A8_MODEL_PATH,
             "prefill_args": [
-                *GLM_5_3_PCP_NO_PP_PD_SEP_PREFILL_ARGS,
+                *GLM_5_3_PCP_PD_SEP_PREFILL_ARGS,
                 # Cap the device KV pool so the 32k-token GSP workload overflows
-                # L1 and exercises the L2 host tier. The 1.2x host pool plus the
-                # device pool cover ~144k tokens, while the hit-rate test's six
-                # prefixes need ~192k, so evictions reach the L3 store. Accuracy
-                # is unaffected: gpqa prompts are short and only the prefill-side
-                # cache is capped.
+                # L1 and exercises the L2 host tier. The 1.2x host pool (about
+                # 78k tokens) plus the device pool cover ~144k tokens, while the
+                # hit-rate test's six prefixes need ~192k, so evictions reach the
+                # L3 store. Accuracy is unaffected: gpqa prompts are short and
+                # only the prefill-side cache is capped.
                 "--max-total-tokens",
                 65536,
                 "--hicache-storage-backend-extra-config",
                 l3_config,
             ],
-            "decode_args": list(GLM_5_3_PCP_NO_PP_PD_SEP_DECODE_ARGS),
+            "decode_args": list(GLM_5_3_PCP_PD_SEP_DECODE_ARGS),
             "prefill_envs": {
-                **GLM_5_3_PCP_NO_PP_PD_SEP_PREFILL_ENVS,
-                **transfer_envs,
+                **GLM_5_3_PCP_PD_SEP_PREFILL_ENVS,
+                **mooncake_envs,
             },
             "decode_envs": {
-                **GLM_5_3_PCP_NO_PP_PD_SEP_DECODE_ENVS,
-                **transfer_envs,
+                **GLM_5_3_PCP_PD_SEP_DECODE_ENVS,
+                **mooncake_envs,
             },
             "router_args": [
                 "--policy",
@@ -341,11 +359,11 @@ class TestNPUGLM5_3_W8A8_1P1D_PCP_NO_PP(TestNpuAccuracyMultiNodePdSepTestCaseBas
         }
         super().setUpClass()
 
-    def test_npu_glm_5_3_w8a8_1p1d_pcp_no_pp_gpqa(self):
-        """Run NPU accuracy test for GLM-5.3-w8a8 PD separation 1p1d with PCP and no PP on gpqa_diamond"""
+    def test_npu_glm_5_3_w8a8_1p1d_pcp_gpqa(self):
+        """Run NPU accuracy test for GLM-5.3-w8a8 PD separation 1p1d with PCP on gpqa_diamond"""
         self.run_accuracy()
 
-    def test_npu_glm_5_3_w8a8_1p1d_32p_pcp_no_pp_l2_l3_hit_rate(self):
+    def test_npu_glm_5_3_w8a8_1p1d_32p_pcp_l2_l3_hit_rate(self):
         """Run the 32k GSP bench; assert_metrics checks the host and storage hit rates"""
         # 6 groups x 32 prompts share a 28800-token system prompt (32k * 0.9)
         # plus a 3200-token question: ~192k unique tokens against the ~144k
