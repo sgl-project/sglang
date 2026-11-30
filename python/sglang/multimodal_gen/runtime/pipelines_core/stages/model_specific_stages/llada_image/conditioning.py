@@ -190,7 +190,7 @@ class LLaDAImageTextEncoderRunner:
             self.server_args = srt_args
             self.model_runner = self.worker.model_runner
             self.page_size = self.model_runner.page_size
-            self.req_to_token_pool, self.token_to_kv_pool_allocator = (
+            self.req_to_token_pool, self.token_to_kv_pool_allocator, _ = (
                 self.worker.get_memory_pool()
             )
             # The radix-disabled cache srt builds for a full-attention model.

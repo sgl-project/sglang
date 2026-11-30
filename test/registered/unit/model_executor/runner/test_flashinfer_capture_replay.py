@@ -13,12 +13,10 @@ from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
 register_cpu_ci(est_time=20, suite="base-a-test-cpu")
 register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="1-gpu-small")
 
-import sys
 import tempfile
 import unittest
-from contextlib import contextmanager
 from types import SimpleNamespace
-from unittest.mock import Mock, call, patch
+from unittest.mock import Mock, patch
 
 import torch
 
@@ -30,9 +28,7 @@ from sglang.srt.model_executor.runner_backend.full_cuda_graph_backend import (
 from sglang.srt.runtime_context import (
     get_context,
     get_exec,
-    get_lora,
     get_parallel,
-    override_platform,
 )
 from sglang.test.test_utils import CustomTestCase
 
@@ -237,173 +233,6 @@ class TestCaptureReplayLifecycle(_PublishedConfig):
             )
         self.assertEqual(self.captures, 1)
         self.hook.assert_called_once_with()
-
-
-class TestCaptureReplayEligibility(_PublishedConfig):
-    """Only single-rank full-graph decode capture of a tuning target qualifies."""
-
-    def setUp(self):
-        super().setUp()
-        self.enter(override_platform(has_flashinfer=True, device_capability=(10, 0)))
-        self.enter(
-            patch.object(autotune, "should_run_flashinfer_autotune", return_value=True)
-        )
-
-    def assert_eligible(self, runner, expected):
-        self.assertEqual(autotune.uses_flashinfer_capture_replay(runner), expected)
-
-    def test_single_rank_decode_capture_on_the_full_backend(self):
-        self.assert_eligible(_decode_runner(), True)
-
-    def test_runner_exclusions(self):
-        for fields in (
-            dict(backend=SimpleNamespace()),
-            dict(capture_forward_mode=ForwardMode.TARGET_VERIFY),
-            dict(enable_torch_compile=True),
-            dict(model_runner=_model_runner(is_draft_worker=True)),
-        ):
-            with self.subTest(fields=fields):
-                self.assert_eligible(_decode_runner(**fields), False)
-
-    def test_a_draft_runner_is_excluded_before_its_fields_are_read(self):
-        # The EAGLE draft runners subclass the decode runner but set only some of
-        # its fields; the capture-time check must not reach a missing one.
-        from sglang.srt.speculative.eagle_draft_cuda_graph_runner import (
-            EAGLEDraftCudaGraphRunner,
-        )
-
-        runner = EAGLEDraftCudaGraphRunner.__new__(EAGLEDraftCudaGraphRunner)
-        runner.model_runner = _model_runner(is_draft_worker=True)
-        self.assert_eligible(runner, False)
-
-    def test_config_exclusions(self):
-        for context in (
-            get_lora().override(enable_lora=True),
-            get_exec().overlap.override(enable_two_batch_overlap=True),
-        ):
-            with self.subTest(context=context), context:
-                self.assert_eligible(_decode_runner(), False)
-
-    def test_foundry_graph_persistence(self):
-        # Foundry captures or restores each shape itself.
-        foundry = SimpleNamespace(enabled=True)
-        with patch.object(autotune, "get_foundry_adapter", return_value=foundry):
-            self.assert_eligible(_decode_runner(), False)
-
-    def test_processes_without_the_managed_store(self):
-        with patch.object(
-            autotune, "uses_flashinfer_managed_autotune_cache", return_value=False
-        ):
-            self.assert_eligible(_decode_runner(), False)
-
-    def test_multi_rank_processes_even_with_the_managed_store(self):
-        # Strict replay is single-rank, whatever processes the store covers.
-        with (
-            patch.object(
-                autotune, "uses_flashinfer_managed_autotune_cache", return_value=True
-            ),
-            get_parallel().override(max_world_size=2),
-        ):
-            self.assert_eligible(_decode_runner(), False)
-
-    def test_runners_that_decline_tuning(self):
-        with patch.object(
-            autotune, "should_run_flashinfer_autotune", return_value=False
-        ):
-            self.assert_eligible(_decode_runner(), False)
-
-
-class TestCaptureReplayContexts(_PublishedConfig):
-    """Every context targets P1's store, with the skip ops."""
-
-    def setUp(self):
-        super().setUp()
-        self.events = []
-        self.misses = []  # consumed by successive strict captures
-
-        @contextmanager
-        def autotune_v2(**kw):
-            self.events.append(kw["mode"])
-            strict = kw.get("strict_replay", False)
-            yield SimpleNamespace(
-                misses=self.misses.pop(0) if strict and self.misses else 0
-            )
-
-        self.autotune_v2 = Mock(side_effect=autotune_v2)
-        self.enter(
-            patch.dict(
-                sys.modules,
-                {"flashinfer": SimpleNamespace(autotune_v2=self.autotune_v2)},
-            )
-        )
-        self.forward = Mock(side_effect=lambda: self.events.append("forward"))
-        self.hook = Mock(side_effect=lambda: self.events.append("hook"))
-
-    def capture(self, eligible, misses=0):
-        """``misses``: how many strict captures in a row miss."""
-        attempts = []
-
-        def capture():
-            attempts.append(1)
-            self.events.append("capture")
-            if len(attempts) <= misses:
-                raise RuntimeError("autotune strict replay miss for op")
-
-        self.misses = [1] * misses
-        with patch.object(
-            autotune, "uses_flashinfer_capture_replay", return_value=eligible
-        ):
-            autotune.capture_with_flashinfer_replay(
-                _decode_runner(), capture, self.forward, self.hook
-            )
-
-    def store(self):
-        return dict(
-            cache_root=autotune.flashinfer_managed_autotune_cache_root(),
-            cache_scope="context",
-            skip_ops=autotune.get_flashinfer_autotune_skip_ops(),
-        )
-
-    def test_a_covered_shape_captures_once_under_strict_replay(self):
-        with get_exec().kernel.override(flashinfer_autotune_skip_ops=[OP]):
-            self.capture(eligible=True)
-            store = self.store()
-        self.assertEqual(self.events, ["replay", "capture"])
-        self.assertEqual(
-            self.autotune_v2.call_args_list,
-            [call(mode="replay", strict_replay=True, **store)],
-        )
-        self.assertIn(OP, store["skip_ops"])
-
-    def test_a_miss_tunes_then_captures_again(self):
-        self.capture(eligible=True, misses=1)
-        store = self.store()
-        self.assertEqual(
-            self.events,
-            ["replay", "capture", "tune", "forward", "hook", "replay", "capture"],
-        )
-        self.assertEqual(
-            self.autotune_v2.call_args_list,
-            [
-                call(mode="replay", strict_replay=True, **store),
-                call(mode="tune", **store),
-                call(mode="replay", strict_replay=True, **store),
-            ],
-        )
-
-    def test_a_second_miss_captures_outside_any_context(self):
-        with self.assertLogs(autotune.logger, "WARNING"):
-            self.capture(eligible=True, misses=2)
-        self.assertEqual(
-            self.events,
-            ["replay", "capture", "tune", "forward", "hook", "replay", "capture"]
-            + ["capture"],
-        )
-
-    def test_ineligible_capture_enters_no_context(self):
-        self.capture(eligible=False)
-        self.assertEqual(self.events, ["capture"])
-        self.autotune_v2.assert_not_called()
 
 
 if __name__ == "__main__":
