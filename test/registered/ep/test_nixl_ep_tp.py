@@ -14,11 +14,15 @@ from sglang.test.test_utils import (
     DEFAULT_URL_FOR_TEST,
     CustomTestCase,
     popen_launch_server,
+    try_cached_model,
 )
 
 register_cuda_ci(est_time=420, stage="extra-b", runner_config="8-gpu-h200")
 
-TEST_MODEL = os.environ.get("NIXL_EP_TEST_MODEL", DEFAULT_MODEL_NAME_FOR_TEST_MLA)
+os.environ.setdefault("DEFAULT_MODEL_CACHE_DIR", "/mnt/qjh000/models")
+TEST_MODEL = os.environ.get(
+    "NIXL_EP_TEST_MODEL", try_cached_model(DEFAULT_MODEL_NAME_FOR_TEST_MLA)
+)
 os.environ.setdefault("SGLANG_NIXL_EP_NUM_MAX_DISPATCH_TOKENS_PER_RANK", "1024")
 
 
