@@ -1070,7 +1070,8 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfig):
                 for key in self.quantized_layers
             ):
                 shared += "s"
-            for proj in ("gate_up_proj", "down_proj"):
+            # Check checkpoint names even if the model has no gate_up_proj mapping.
+            for proj in ("gate_proj", "up_proj", "down_proj"):
                 if algo(f"{shared}.{proj}", linear=True) != routed:
                     return False
         return True

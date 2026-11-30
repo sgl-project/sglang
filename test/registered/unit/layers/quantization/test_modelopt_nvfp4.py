@@ -12,6 +12,7 @@ from sglang.srt.layers.quantization.modelopt_quant import (
     ModelOptMixedPrecisionConfig,
 )
 from sglang.srt.model_loader.weight_utils import default_weight_loader
+from sglang.srt.models.glm4_moe import GlmMoeDsaForCausalLM
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -160,6 +161,7 @@ class TestModelOptNvfp4(CustomTestCase):
             ("shared_experts", (), [], False),  # GLM-5.3 keeps shared experts in BF16.
             ("shared_experts", projections, [], True),
             ("shared_experts", ("gate_proj", "up_proj"), [], False),
+            ("shared_experts", ("gate_proj", "down_proj"), [], False),
             ("shared_experts", ("down_proj",), [], False),
             (
                 "shared_experts",
@@ -200,10 +202,10 @@ class TestModelOptNvfp4(CustomTestCase):
                         "quant_algo": "MIXED_PRECISION",
                         "quantized_layers": layers,
                         "exclude_modules": excluded,
-                        "packed_modules_mapping": {
-                            "gate_up_proj": ["gate_proj", "up_proj"]
-                        },
                     }
+                )
+                config.update_packed_modules_mapping(
+                    GlmMoeDsaForCausalLM.packed_modules_mapping
                 )
                 self.assertEqual(config.can_fuse_shared_expert(), expected)
 
@@ -213,7 +215,8 @@ class TestModelOptNvfp4(CustomTestCase):
             for layer, algo in ((0, "FP8"), (3, "NVFP4"))
             for part in (
                 "experts",
-                "shared_experts.gate_up_proj",
+                "shared_experts.gate_proj",
+                "shared_experts.up_proj",
                 "shared_experts.down_proj",
             )
         }
