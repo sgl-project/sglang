@@ -264,8 +264,15 @@ class FlyDSLFusedGDNKernel(FlyDSLGDNKernel):
         track_state = kwargs.get("track_state")
         track_chunk_idx = kwargs.get("track_chunk_idx")
         max_seqlen = self._batch_max_seqlen(kwargs.get("prefill_metadata"))
-        if inplace_update and self._fused_supported(
-            q, k, v, g, beta, ssm_states, max_seqlen=max_seqlen
+        # The fused kernel returns no h, so tracking without a snapshot buffer
+        # (batch-invariant mode off) needs the staged path.
+        needs_h = track_state is None and kwargs.get("needs_track_state", False)
+        if (
+            inplace_update
+            and not needs_h
+            and self._fused_supported(
+                q, k, v, g, beta, ssm_states, max_seqlen=max_seqlen
+            )
         ):
             # The kernel skips negative (padded) cache indices itself.
             output = self._fused_fn(
@@ -286,7 +293,8 @@ class FlyDSLFusedGDNKernel(FlyDSLGDNKernel):
             self._logged_staged_fallback = True
             rank0_log(
                 "Fused FlyDSL GDN prefill declined a batch; running the staged "
-                f"FlyDSL path (inplace={inplace_update}, max_seqlen={max_seqlen})."
+                f"FlyDSL path (inplace={inplace_update}, needs_h={needs_h}, "
+                f"max_seqlen={max_seqlen})."
             )
         output, final_state, h = super().extend(
             q,

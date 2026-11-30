@@ -520,6 +520,33 @@ class TestFlashInferGDNPrefillBackendPolicy(CustomTestCase):
         # Chunk 2 of sequence 0 is h[2]; chunk 0 of sequence 1 is h[3].
         torch.testing.assert_close(track_state[:, 0, 0, 0], torch.tensor([2.0, 3.0]))
 
+    def test_flydsl_fused_tracking_without_a_snapshot_buffer_returns_h(self):
+        """Outside batch-invariant mode the backend tracks from h and passes no
+        track_state, so the fused kernel must not run and drop h."""
+        kernel = object.__new__(FlyDSLFusedGDNKernel)
+        kernel._fused_supported = MagicMock(return_value=True)
+        kernel._fused_fn = MagicMock()
+        kernel._prepare_supported = MagicMock(return_value=True)
+        kernel._prefill_fn = MagicMock(return_value=(sentinel.output, sentinel.h))
+        q = torch.empty(1, 1, 1, 128, dtype=torch.bfloat16)
+
+        result = kernel.extend(
+            q,
+            q,
+            q,
+            torch.empty(1, 1, 1),
+            torch.empty(1, 1, 1),
+            ssm_states=torch.empty(2, 1, 128, 128, dtype=torch.bfloat16),
+            cache_indices=torch.tensor([1], dtype=torch.int32),
+            query_start_loc=torch.tensor([0, 1], dtype=torch.int32),
+            prefill_metadata=SimpleNamespace(layout=SimpleNamespace(seq_lens_cpu=(1,))),
+            track_state=None,
+            needs_track_state=True,
+        )
+
+        self.assertEqual(result, (sentinel.output, None, sentinel.h))
+        kernel._fused_fn.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()
