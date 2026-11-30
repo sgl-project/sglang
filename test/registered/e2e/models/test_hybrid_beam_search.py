@@ -50,7 +50,15 @@ class TestHybridBeamSearch(CustomTestCase):
         )
         return result
 
-    def _run(self, cases, *, shared, replay, max_running_requests=72, max_mamba_cache_size=72):
+    def _run(
+        self,
+        cases,
+        *,
+        shared,
+        replay,
+        max_running_requests=80,
+        max_mamba_cache_size=80,
+    ):
         log = io.StringIO()
         with (
             envs.SGLANG_ENABLE_BEAM_SHARED_CONTEXT_ATTENTION.override(shared),
@@ -88,36 +96,48 @@ class TestHybridBeamSearch(CustomTestCase):
         self.assertEqual("Enabled rank-one GDN beam replay." in output, replay)
         if replay:
             self.assertIn(
-                "Enabled slot-compressed 3-token recurrent+Conv beam replay.", output
+                "Enabled slot-compressed recurrent+Conv beam replay.", output
             )
         return results
 
     def test_shared_attention_and_replay_match_references(self):
-        # The 72-slot pool fits only one 64-beam group, so each request also
-        # checks that the preceding request returned its state and replay slots.
+        # The 80-slot pool fits only one 64-beam group with packed replay, so
+        # each request also checks that the previous request returned its slots.
         cases = [
             (2, WIDTH, 0),
             (3, WIDTH, 0),
+            (4, WIDTH, 0),
+            (5, WIDTH, 0),
+            (6, WIDTH, 0),
+            (9, WIDTH, 1),
             (10, WIDTH, 1),
             (10, 1, 1),
-            (10, WIDTH, 0),
+            (13, WIDTH, 0),
         ]
         ordinary = self._run([(3, WIDTH, 0)], shared=False, replay=False)
         shared = self._run(cases, shared=True, replay=False)
         replay = self._run(cases, shared=True, replay=True)
         self.assertEqual(replay, shared)
         self.assertEqual(replay[(10, 1, 1)], replay[(10, WIDTH, 1)][:1])
-        # Oversubscribe request rows past mamba state slots: 64-beam 3-token
-        # search packs into 6 state slots, fitting easily inside a 24-slot pool.
+        # Oversubscribe request rows past mamba state slots: N in {2, 3, 4, 5}
+        # at width 64 packs into 1..13 state slots, fitting inside a 24-slot pool.
+        oversub_cases = [
+            (2, WIDTH, 0),
+            (3, WIDTH, 0),
+            (4, WIDTH, 0),
+            (5, WIDTH, 0),
+            (5, 1, 0),
+        ]
         oversub = self._run(
-            [(3, WIDTH, 0), (3, 1, 0), (3, WIDTH, 1)],
+            oversub_cases,
             shared=True,
             replay=True,
             max_running_requests=128,
             max_mamba_cache_size=24,
         )
-        self.assertEqual(oversub[(3, WIDTH, 0)], shared[(3, WIDTH, 0)])
-        self.assertEqual(oversub[(3, 1, 0)], shared[(3, WIDTH, 0)][:1])
+        for length in (2, 3, 4, 5):
+            self.assertEqual(oversub[(length, WIDTH, 0)], shared[(length, WIDTH, 0)])
+        self.assertEqual(oversub[(5, 1, 0)], shared[(5, WIDTH, 0)][:1])
         ref = ordinary[(3, WIDTH, 0)]
         actual = shared[(3, WIDTH, 0)]
         self.assertEqual(ref[0][0], actual[0][0])

@@ -4,6 +4,8 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.ops.attention.fla.beam_replay_layout import GDN_BEAM_REPLAY_WINDOW
+
 from sglang.kernels.ops.attention.linear.fused_gdn_gating import _gdn_gating_values
 from sglang.srt.environ import envs
 from sglang.srt.utils import is_hip
@@ -419,14 +421,24 @@ def _fused_qkvzba_causal_conv1d_update_contiguous_kernel(
     )
     is_conv_replay = tl.full((), False, tl.int1)
     conv_out_idx = tl.full((), -1, tl.int64)
-    conv_in_idx = tl.full((), -1, tl.int64)
+    hist0 = tl.full((), -1, tl.int64)
+    hist1 = tl.full((), -1, tl.int64)
+    hist2 = tl.full((), -1, tl.int64)
+    hist_len = tl.full((), 0, tl.int32)
     if HAS_BEAM_CONV_REPLAY:
-        replay_row = beam_conv_replay_rows + batch_idx * 3
+        replay_row = beam_conv_replay_rows + batch_idx * 5
         replay_anchor = tl.load(replay_row).to(tl.int64)
         conv_out_idx = tl.load(replay_row + 1).to(tl.int64)
-        conv_in_idx = tl.load(replay_row + 2).to(tl.int64)
+        hist0 = tl.load(replay_row + 2).to(tl.int64)
+        hist1 = tl.load(replay_row + 3).to(tl.int64)
+        hist2 = tl.load(replay_row + 4).to(tl.int64)
         is_conv_replay = replay_anchor >= 0
         state_slot = tl.where(is_conv_replay, replay_anchor, state_slot)
+        hist_len = (
+            (hist0 >= 0).to(tl.int32)
+            + (hist1 >= 0).to(tl.int32)
+            + (hist2 >= 0).to(tl.int32)
+        )
     # Treat every out-of-range index as padding so stale replay metadata cannot
     # turn an indexed state update into an OOB access.
     valid_slot = (
@@ -436,6 +448,12 @@ def _fused_qkvzba_causal_conv1d_update_contiguous_kernel(
         conv_state + state_slot * stride_state_batch + dim_idx * stride_state_dim
     )
 
+    write_mask = qkv_mask & valid_slot
+    if HAS_BEAM_CONV_REPLAY:
+        write_mask &= ~(is_conv_replay & (conv_out_idx >= 0))
+    if HAS_READ_ONLY_STATE_ROWS:
+        write_mask &= ~tl.load(read_only_state_rows + batch_idx)
+
     acc = tl.zeros((BLOCK_SIZE,), dtype=tl.float32)
     if HAS_BIAS:
         acc += tl.load(conv_bias + dim_idx, mask=qkv_mask, other=0.0).to(tl.float32)
@@ -444,31 +462,27 @@ def _fused_qkvzba_causal_conv1d_update_contiguous_kernel(
     # state length is width-1 even when the physical cache tensor is wider.
     for pos in tl.static_range(KERNEL_WIDTH - 1):
         if HAS_BEAM_CONV_REPLAY:
-            use_shifted = is_conv_replay & (conv_in_idx >= 0)
-            if pos < KERNEL_WIDTH - 2:
-                load_pos = tl.where(use_shifted, pos + 1, pos)
-                state_value = tl.load(
-                    state_base + load_pos * stride_state_pos,
-                    mask=qkv_mask & valid_slot,
-                    other=0.0,
-                )
-            else:
-                anchor_value = tl.load(
-                    state_base + pos * stride_state_pos,
-                    mask=qkv_mask & valid_slot & ~use_shifted,
-                    other=0.0,
-                )
-                rec_slot = conv_in_idx // CONV_RECORDS_PER_SLOT
-                rec_sub = conv_in_idx % CONV_RECORDS_PER_SLOT
-                rec_value = tl.load(
-                    beam_conv_records
-                    + rec_slot * stride_conv_rec_slot
-                    + rec_sub * QKV_DIM
-                    + dim_idx,
-                    mask=qkv_mask & valid_slot & use_shifted,
-                    other=0.0,
-                )
-                state_value = tl.where(use_shifted, rec_value, anchor_value)
+            q = pos + hist_len
+            from_rec = is_conv_replay & (q >= (KERNEL_WIDTH - 1))
+            rec_off = q - (KERNEL_WIDTH - 1)
+            rec_idx = tl.where(rec_off == 0, hist0, tl.where(rec_off == 1, hist1, hist2))
+            anchor_pos = tl.where(is_conv_replay, q, pos)
+            anchor_value = tl.load(
+                state_base + anchor_pos * stride_state_pos,
+                mask=qkv_mask & valid_slot & ~from_rec,
+                other=0.0,
+            )
+            rec_slot = rec_idx // CONV_RECORDS_PER_SLOT
+            rec_sub = rec_idx % CONV_RECORDS_PER_SLOT
+            rec_value = tl.load(
+                beam_conv_records
+                + rec_slot * stride_conv_rec_slot
+                + rec_sub * QKV_DIM
+                + dim_idx,
+                mask=qkv_mask & valid_slot & from_rec,
+                other=0.0,
+            )
+            state_value = tl.where(from_rec, rec_value, anchor_value)
         else:
             state_value = tl.load(
                 state_base + pos * stride_state_pos,
@@ -483,6 +497,14 @@ def _fused_qkvzba_causal_conv1d_update_contiguous_kernel(
         # Do not force an FP32 multiply here. This expression deliberately
         # retains the operand types/order of causal_conv1d_triton.py.
         acc += state_value * weight_value
+        # Shift state_value left into position pos-1 for normal and fold writes.
+        # Safe from aliasing because pos - 1 < pos + hist_len for all pos >= 1.
+        if pos > 0:
+            tl.store(
+                state_base + (pos - 1) * stride_state_pos,
+                state_value,
+                mask=write_mask,
+            )
 
     last_weight = tl.load(
         conv_weight
@@ -505,10 +527,8 @@ def _fused_qkvzba_causal_conv1d_update_contiguous_kernel(
         mask=qkv_mask,
     )
 
-    # The direct-Triton wrapper sets effective state_len=width-1 for decode.
-    write_mask = qkv_mask & valid_slot
     if HAS_BEAM_CONV_REPLAY:
-        rec_write_mask = write_mask & is_conv_replay & (conv_out_idx >= 0)
+        rec_write_mask = qkv_mask & valid_slot & is_conv_replay & (conv_out_idx >= 0)
         out_slot = conv_out_idx // CONV_RECORDS_PER_SLOT
         out_sub = conv_out_idx % CONV_RECORDS_PER_SLOT
         tl.store(
@@ -518,20 +538,6 @@ def _fused_qkvzba_causal_conv1d_update_contiguous_kernel(
             + dim_idx,
             x,
             mask=rec_write_mask,
-        )
-        write_mask &= ~is_conv_replay
-    if HAS_READ_ONLY_STATE_ROWS:
-        write_mask &= ~tl.load(read_only_state_rows + batch_idx)
-    for pos in tl.static_range(KERNEL_WIDTH - 2):
-        next_value = tl.load(
-            state_base + (pos + 1) * stride_state_pos,
-            mask=write_mask,
-            other=0.0,
-        )
-        tl.store(
-            state_base + pos * stride_state_pos,
-            next_value,
-            mask=write_mask,
         )
     tl.store(
         state_base + (KERNEL_WIDTH - 2) * stride_state_pos,
@@ -641,7 +647,7 @@ def fused_qkvzba_causal_conv1d_update_contiguous(
     stride_conv_rec_slot = 0
     if has_beam_conv_replay:
         assert beam_conv_records is not None and conv_records_per_slot >= 1
-        assert beam_conv_replay_rows.shape == (batch, 3)
+        assert beam_conv_replay_rows.shape == (batch, GDN_BEAM_REPLAY_WINDOW + 2)
         assert beam_conv_replay_rows.dtype == torch.int32
         assert (
             beam_conv_replay_rows.is_contiguous()

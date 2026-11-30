@@ -278,33 +278,71 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
             and self.trie_constraint is None
         )
         replay = self.use_gdn_beam_replay and read_only_terminal_state
-        packed_3tok_spec: tuple[int, int, int, int] | None = None
+        packed_tok_spec: tuple[bool, int, int, int, int, int] | None = None
         member_slots = 0
         required_slots = 0
         if state is not None:
-            if replay and max_new_tokens == 3:
+            fresh_slots = state.fresh_request_slots(self.req_to_token_pool)
+            if replay and max_new_tokens >= 3:
+                from sglang.kernels.ops.attention.fla.beam_replay_layout import (
+                    GDN_BEAM_REPLAY_WINDOW,
+                )
                 from sglang.srt.beam_search.recurrent import (
-                    packed_3tok_beam_replay_arena_size,
-                    supports_packed_3tok_beam_replay,
+                    packed_tok_beam_replay_arena_size,
+                    packed_tok_beam_replay_record_steps,
+                    supports_packed_tok_beam_replay,
                 )
 
-                if supports_packed_3tok_beam_replay(state):
+                if supports_packed_tok_beam_replay(state):
+                    num_rec_steps = packed_tok_beam_replay_record_steps(max_new_tokens)
+                    need_ckpts = max_new_tokens > GDN_BEAM_REPLAY_WINDOW + 2
                     ssm_slots, ssm_per, conv_slots, conv_per = (
-                        packed_3tok_beam_replay_arena_size(beam_width, state)
+                        packed_tok_beam_replay_arena_size(
+                            beam_width, num_rec_steps, state
+                        )
                     )
-                    if ssm_slots + conv_slots < beam_width - 1:
-                        packed_3tok_spec = (ssm_slots, ssm_per, conv_slots, conv_per)
-                        member_slots = ssm_slots + conv_slots
-            if packed_3tok_spec is None:
+                    arena_slots = ssm_slots + conv_slots
+                    if not need_ckpts and arena_slots < beam_width - 1:
+                        packed_tok_spec = (
+                            False,
+                            num_rec_steps,
+                            ssm_slots,
+                            ssm_per,
+                            conv_slots,
+                            conv_per,
+                        )
+                        member_slots = arena_slots
+                    elif need_ckpts:
+                        ckpt_member_slots = beam_width - 1
+                        if (
+                            ckpt_member_slots + arena_slots + fresh_slots
+                            <= state.slots.size
+                        ):
+                            packed_tok_spec = (
+                                True,
+                                num_rec_steps,
+                                ssm_slots,
+                                ssm_per,
+                                conv_slots,
+                                conv_per,
+                            )
+                            member_slots = ckpt_member_slots + arena_slots
+                        else:
+                            logger.debug(
+                                "Packed beam replay needs %d extra arena slots at "
+                                "width %d; using dense checkpoints with terminal "
+                                "writeback elision.",
+                                arena_slots,
+                                beam_width,
+                            )
+            if packed_tok_spec is None:
                 member_slots = (
                     0
                     if max_new_tokens <= 1
                     or (read_only_terminal_state and max_new_tokens == 2)
                     else (beam_width - 1)
                 )
-            required_slots = member_slots + state.fresh_request_slots(
-                self.req_to_token_pool
-            )
+            required_slots = member_slots + fresh_slots
             if required_slots > state.slots.size:
                 return (
                     f"beam_width ({beam_width}) needs {required_slots} recurrent state "
@@ -343,24 +381,6 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
                     "Trie-conditioned beam output does not support stop tokens "
                     "inside the configured SID codebooks."
                 )
-        records_per_slot = 0
-        if replay and max_new_tokens > 3:
-            from sglang.srt.beam_search.recurrent import gdn_beam_replay_arena_size
-
-            assert state is not None
-            extra_slots, capacity = gdn_beam_replay_arena_size(
-                beam_width, max_new_tokens, state
-            )
-            if required_slots + extra_slots <= state.slots.size:
-                member_slots += extra_slots
-                records_per_slot = capacity
-            else:
-                logger.debug(
-                    "GDN beam replay needs %d extra state slots at width %d; "
-                    "using dense checkpoints with terminal writeback elision.",
-                    extra_slots,
-                    beam_width,
-                )
         group = BeamGroup(
             beam_width=beam_width,
             stop_token_ids=stop_token_ids,
@@ -372,8 +392,7 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
             device_history=fixed_length,
             read_only_terminal_state=read_only_terminal_state,
             use_gdn_beam_replay=False,
-            gdn_replay_records_per_slot=records_per_slot,
-            packed_3tok_replay_spec=packed_3tok_spec,
+            packed_tok_replay_spec=packed_tok_spec,
         )
         if self.trie_constraint is not None:
             group.trie_prefix_codes = torch.empty(
@@ -551,19 +570,34 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
             leader_slot = leader.kv.mamba_pool_idx
             assert leader_slot is not None
             mapping = pool.req_index_to_mamba_index_mapping
-            if group.packed_3tok_replay_spec is not None:
-                from sglang.srt.beam_search.recurrent import Packed3TokBeamReplay
+            if group.packed_tok_replay_spec is not None:
+                from sglang.srt.beam_search.recurrent import PackedTokBeamReplay
 
                 assert member_slots is not None
-                ssm_slots, ssm_per, conv_slots, conv_per = group.packed_3tok_replay_spec
-                ssm_arena, conv_arena = member_slots.split((ssm_slots, conv_slots))
-                group.packed_3tok_replay = Packed3TokBeamReplay(
-                    leader_slot,
+                (
+                    need_ckpts,
+                    num_rec_steps,
+                    ssm_slots,
+                    ssm_per,
+                    conv_slots,
+                    conv_per,
+                ) = group.packed_tok_replay_spec
+                if need_ckpts:
+                    ckpt_members, ssm_arena, conv_arena = member_slots.split(
+                        (group.num_member_rows, ssm_slots, conv_slots)
+                    )
+                    checkpoints = torch.cat((leader_slot.view(1), ckpt_members))
+                else:
+                    ssm_arena, conv_arena = member_slots.split((ssm_slots, conv_slots))
+                    checkpoints = leader_slot.view(1)
+                group.packed_tok_replay = PackedTokBeamReplay(
+                    checkpoints,
                     ssm_arena,
                     ssm_per,
                     conv_arena,
                     conv_per,
                     group.beam_width,
+                    num_rec_steps,
                 )
                 mapping[member_rows] = leader_slot.to(torch.int32)
                 return None
@@ -571,30 +605,11 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
                 mapping[member_rows] = leader_slot.to(torch.int32)
                 return None
             assert member_slots is not None
-            if group.gdn_replay_records_per_slot:
-                from sglang.srt.beam_search.recurrent import (
-                    GdnBeamReplayWindow,
-                    gdn_beam_replay_record_steps,
-                )
-
-                member_slots, arena = member_slots.split(
-                    (
-                        group.num_member_rows,
-                        member_slots.numel() - group.num_member_rows,
-                    )
-                )
-                group.gdn_replay_window = GdnBeamReplayWindow(
-                    torch.cat((leader_slot.view(1), member_slots)),
-                    arena,
-                    group.gdn_replay_records_per_slot,
-                    gdn_beam_replay_record_steps(group.max_new_tokens),
-                )
             mapping[member_rows] = member_slots.to(torch.int32)
             return _StateFork(
                 leader_slot.expand_as(member_slots),
                 member_slots,
-                conv_only=group.use_gdn_beam_replay
-                or group.gdn_replay_window is not None,
+                conv_only=group.use_gdn_beam_replay,
             )
         return None
 
@@ -807,15 +822,13 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
                 pool = self.req_to_token_pool
                 assert isinstance(pool, HybridReqToTokenPool)
                 mapping = pool.req_index_to_mamba_index_mapping
-                if group.packed_3tok_replay is not None:
-                    group.packed_3tok_replay.advance(parent_idx)
+                if group.packed_tok_replay is not None:
+                    checkpoint = group.packed_tok_replay.advance(group, parent_idx)
+                    if checkpoint is not None:
+                        state_fork = _StateFork(
+                            checkpoint[0], checkpoint[1], conv_only=False
+                        )
                 else:
-                    window = group.gdn_replay_window
-                    checkpoint = (
-                        window.advance(group, parent_idx)
-                        if window is not None
-                        else None
-                    )
                     if group.terminal_state_is_read_only():
                         # The upcoming decode reads shared parents without updating them.
                         slots = mapping[rows[parent_idx]]
@@ -826,8 +839,7 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
                         state_fork = _StateFork(
                             src,
                             dst,
-                            conv_only=window is not None,
-                            replay_checkpoint=checkpoint,
+                            conv_only=False,
                         )
                     # The leader's original slot remains its allocation for teardown;
                     # only the working row-to-slot bindings follow the new frontier.
