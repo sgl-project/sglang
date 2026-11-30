@@ -1975,11 +1975,9 @@ class OpenAIServingChat(OpenAIServingBase):
             if tag is not None:
                 tool_call_constraint = ("structural_tag", tag)
 
-        # When input_ids are provided, skip template tokenization entirely;
-        # only stop tokens and tool_call_constraint are needed.
+        # input_ids skip template tokenization. A multimodal model still takes the
+        # messages' media: input_ids carry one placeholder per media item.
         if request.input_ids is not None:
-            # input_ids carry one placeholder per media item, even at expansion start 0;
-            # the token-space processor matches the messages' media to them.
             image_data, video_data, audio_data, modalities = (
                 _collect_message_media(request.messages)
                 if is_multimodal or request.mm_token_expansion_start_len
