@@ -37,6 +37,62 @@ export const Qwen35Deployment = () => {
     '0.8b': '0.8B',
   };
 
+  // Atlas A3 single-node PD mixed recipe (3.5K input, 1.5K output).
+  const ascendA3Command = String.raw`MODEL_PATH=/path/to/model-weights
+
+unset https_proxy http_proxy HTTPS_PROXY HTTP_PROXY ASCEND_LAUNCH_BLOCKING
+
+source /usr/local/Ascend/cann/set_env.sh
+source /usr/local/Ascend/nnal/atb/set_env.sh
+
+export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+export SGLANG_SET_CPU_AFFINITY=1
+export STREAMS_PER_DEVICE=32
+export ASCEND_USE_FIA=1
+export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=128
+export DEEPEP_HYBRID_DEPLOYMENT=1
+export DEEPEP_HCCL_BUFFSIZE=2200
+export DEEPEP_NORMAL_LONG_SEQ_ROUND=6
+export DEEP_NORMAL_MODE_USE_INT8_QUANT=1
+export GDN_ATTN_BACKEND_TRITON=1
+export DEEPEP_NORMAL_LONG_SEQ_PER_ROUND_TOKENS=3584
+export HCCL_OP_EXPANSION_MODE=AIV
+export HCCL_SOCKET_IFNAME=lo
+export GLOO_SOCKET_IFNAME=lo
+export SGLANG_ENABLE_OVERLAP_PLAN_STREAM=1
+export SGLANG_ENABLE_TP_MEMORY_INBALANCE_CHECK=0
+
+python3 -m sglang.launch_server \
+    --model-path "$MODEL_PATH" \
+    --host 127.0.0.1 --port 6688 \
+    --attention-backend ascend \
+    --device npu \
+    --tp-size 16 \
+    --chunked-prefill-size -1 \
+    --max-prefill-tokens 17500 \
+    --max-total-tokens 280000 \
+    --disable-radix-cache \
+    --trust-remote-code \
+    --max-running-requests 432 \
+    --mem-fraction-static 0.8 \
+    --cuda-graph-bs-decode 2 4 6 8 12 16 20 24 28 32 36 40 44 48 50 52 54 \
+    --quantization modelslim \
+    --enable-multimodal \
+    --moe-a2a-backend deepep \
+    --deepep-mode auto \
+    --mm-attention-backend ascend_attn \
+    --dtype bfloat16 \
+    --mamba-ssm-dtype bfloat16 \
+    --attn-dp-size 8 \
+    --enable-dp-lm-head \
+    --speculative-algorithm NEXTN \
+    --speculative-num-steps 3 \
+    --speculative-eagle-topk 1 \
+    --speculative-num-draft-tokens 4 \
+    --speculative-draft-model-quantization unquant \
+    --reasoning-parser qwen3 \
+    --tool-call-parser qwen3_coder`;
+
   const options = {
     model: {
       name: 'model',
@@ -68,7 +124,10 @@ export const Qwen35Deployment = () => {
           { id: 'mi325x', label: 'MI325X', default: false,     disabled: isNvfp4 },
           { id: 'mi355x', label: 'MI355X', default: false,     disabled: false },
           { id: 'xeon',   label: 'XEON',   default: false,     disabled: isNvfp4 },
-          { id: 'arc_b',  label: 'BMG',    default: false,     disabled: isNvfp4 }
+          { id: 'arc_b',  label: 'BMG',    default: false,     disabled: isNvfp4 },
+          { id: 'ascend-a3', label: 'Atlas A3', subtitle: '8 cards / 16 dies',
+            default: false, disabled: values.model !== '397b',
+            disabledReason: 'The Ascend recipe supports Qwen3.5-397B-A17B' }
         ];
       }
     },
@@ -76,6 +135,9 @@ export const Qwen35Deployment = () => {
       name: 'quantization',
       title: 'Quantization',
       getDynamicItems: (values) => {
+        if (values.hardware === 'ascend-a3') {
+          return [{ id: 'w4a8', label: 'W4A8 INT8', default: true }];
+        }
         const hasFp8 = FP8_MODELS.has(values.model);
         const hasFp4 = values.model === '397b';
         const isXeon = values.hardware === 'xeon';
@@ -92,6 +154,7 @@ export const Qwen35Deployment = () => {
     reasoning: {
       name: 'reasoning',
       title: 'Reasoning Parser',
+      condition: (values) => values.hardware !== 'ascend-a3',
       items: [
         { id: 'disabled', label: 'Disabled', default: false },
         { id: 'enabled',  label: 'Enabled',  default: true  }
@@ -100,6 +163,7 @@ export const Qwen35Deployment = () => {
     toolcall: {
       name: 'toolcall',
       title: 'Tool Call Parser',
+      condition: (values) => values.hardware !== 'ascend-a3',
       items: [
         { id: 'disabled', label: 'Disabled', default: false },
         { id: 'enabled',  label: 'Enabled',  default: true  }
@@ -108,7 +172,7 @@ export const Qwen35Deployment = () => {
     speculative: {
       name: 'speculative',
       title: 'Speculative Decoding (MTP)',
-      condition: (values) => values.hardware !== 'xeon' && values.hardware !== 'arc_b',
+      condition: (values) => !['xeon', 'arc_b', 'ascend-a3'].includes(values.hardware),
       items: [
         { id: 'disabled', label: 'Disabled', default: false },
         { id: 'enabled',  label: 'Enabled',  default: true  }
@@ -131,7 +195,7 @@ export const Qwen35Deployment = () => {
     mambaCache: {
       name: 'mambaCache',
       title: 'Mamba Radix Cache',
-      condition: (values) => MOE_MODELS.has(values.model) && values.hardware !== 'xeon' && values.hardware !== 'arc_b',
+      condition: (values) => MOE_MODELS.has(values.model) && !['xeon', 'arc_b', 'ascend-a3'].includes(values.hardware),
       getDynamicItems: (currentValues) => {
         const amdGpus = ['mi300x', 'mi325x', 'mi355x'];
         const isAmdGpu = amdGpus.includes(currentValues.hardware);
@@ -321,6 +385,15 @@ export const Qwen35Deployment = () => {
       if (optionName === 'hardware' && value === 'arc_b' && !['35b', '9b', '4b'].includes(next.model)) {
         next.model = '35b';
       }
+      if (next.hardware === 'ascend-a3' && next.model !== '397b') {
+        next.hardware = 'h100';
+      }
+      if (next.hardware === 'ascend-a3') {
+        next.quantization = 'w4a8';
+      } else if (prev.hardware === 'ascend-a3') {
+        next.quantization = resolveItems(options.quantization, next)
+          .find(item => item.default && !item.disabled).id;
+      }
       return next;
     });
   };
@@ -340,10 +413,13 @@ export const Qwen35Deployment = () => {
     `#   <node0-ip>  = IP of the head node (reachable from all others)\n` +
     cmd;
 
-  // Generate command — must produce byte-identical output to sgl-cookbook's
-  // config.generateCommand(values) for every valid combination.
+  // Keep existing GPU and CPU commands aligned with sgl-cookbook.
   const generateCommand = () => {
     const { model, hardware, quantization, speculative, mambaCache, kvOffload } = values;
+
+    if (hardware === 'ascend-a3') {
+      return ascendA3Command;
+    }
 
     let hwConfig = modelConfigs[model]?.[hardware]?.[quantization];
     if (!hwConfig) {
