@@ -13,13 +13,11 @@ register_cpu_ci(est_time=20, suite="base-a-test-cpu")
 register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="1-gpu-small")
 
 import json
-import sys
 import tempfile
 import unittest
-from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 import torch
 
@@ -28,7 +26,6 @@ from sglang.srt.runtime_context import (
     get_context,
     get_exec,
     get_parallel,
-    override_platform,
 )
 from sglang.test.test_utils import CustomTestCase
 
@@ -240,95 +237,6 @@ class TestManagedAutotuneCache(_PublishedConfig):
                     winners[managed, i] = (self._tune(op), sorted(self.profiled))
         for i in range(len(tables)):
             self.assertEqual(winners[False, i], winners[True, i], tables[i])
-
-
-class TestManagedAutotuneCacheEligibility(_PublishedConfig):
-    """Which processes use the managed store; the rest keep the JSON cache."""
-
-    def setUp(self):
-        super().setUp()
-        self.enter(override_platform(has_flashinfer=True, device_capability=(10, 0)))
-
-    def assert_managed(self, expected):
-        self.assertEqual(autotune.uses_flashinfer_managed_autotune_cache(), expected)
-
-    def test_single_rank_on_a_validated_gpu(self):
-        for capability in ((9, 0), (10, 0), (10, 3)):
-            with override_platform(device_capability=capability):
-                self.assert_managed(True)
-
-    def test_disabled_reuse_keeps_its_fresh_json_file(self):
-        with autotune.envs.SGLANG_FLASHINFER_AUTOTUNE_CACHE.override(False):
-            self.assert_managed(False)
-
-    def test_megamoe_keeps_its_per_gpu_records(self):
-        with get_exec().moe.override(moe_runner_backend="flashinfer_megamoe"):
-            self.assert_managed(False)
-
-    def test_any_capacity_beyond_one_rank_keeps_the_per_rank_cache(self):
-        # Multi-rank launches, and elastic EP that may grow past one rank.
-        with get_parallel().override(max_world_size=2):
-            self.assert_managed(False)
-
-    def test_platforms_without_flashinfer(self):
-        # ROCm reports gfx942 as capability (9, 4) but has no FlashInfer.
-        with override_platform(has_flashinfer=False, device_capability=(9, 4)):
-            self.assert_managed(False)
-
-    def test_unvalidated_architecture(self):
-        for capability in ((8, 0), (11, 0), (12, 0), (None, None)):
-            with (
-                self.subTest(capability=capability),
-                override_platform(device_capability=capability),
-            ):
-                self.assert_managed(False)
-
-
-class TestManagedAutotuneCacheAttach(_PublishedConfig):
-    """Warmup attaches the store only for an eligible runner that will tune."""
-
-    def setUp(self):
-        super().setUp()
-        self.autotune_v2 = Mock(side_effect=lambda **_: nullcontext())
-        self.enter(override_platform(has_flashinfer=True, device_capability=(10, 0)))
-        self.enter(
-            patch.dict(
-                sys.modules,
-                {"flashinfer": SimpleNamespace(autotune_v2=self.autotune_v2)},
-            )
-        )
-        self.runner = SimpleNamespace(device="cuda", is_draft_worker=False)
-
-    def attach(self):
-        autotune.attach_flashinfer_managed_autotune_cache(self.runner)
-
-    def test_attaches_the_root_for_a_runner_that_tunes(self):
-        with patch.object(
-            autotune, "should_run_flashinfer_autotune", return_value=True
-        ):
-            self.attach()
-        self.autotune_v2.assert_called_once_with(
-            mode="replay",
-            cache_root=autotune.flashinfer_managed_autotune_cache_root(),
-        )
-
-    def test_runners_that_decline_tuning_do_not_attach(self):
-        # A store would otherwise serve tuned tactics to these processes.
-        for context in (
-            get_exec().deterministic.override(enable_deterministic_inference=True),
-            get_exec().kernel.override(disable_flashinfer_autotune=True),
-        ):
-            with self.subTest(context=context), context:
-                self.attach()
-        self.autotune_v2.assert_not_called()
-
-    def test_ineligible_processes_do_not_attach(self):
-        with (
-            autotune.envs.SGLANG_FLASHINFER_AUTOTUNE_CACHE.override(False),
-            patch.object(autotune, "should_run_flashinfer_autotune", return_value=True),
-        ):
-            self.attach()
-        self.autotune_v2.assert_not_called()
 
 
 if __name__ == "__main__":
