@@ -798,8 +798,10 @@ def scatter_mamba_states_after_mtp_verify(
     skip_ssm: bool = False,
 ) -> None:
     """Scatter per-step verify states (ssm + all conv types) into the
-    persistent caches, plus the interval-crossing track slots. ``skip_ssm``:
-    the recurrent state is already committed."""
+    persistent caches, plus the interval-crossing track slots.
+
+    ``skip_ssm`` leaves the SSM state to the caller: the lossless GDN tuple
+    verify keeps no per-draft SSM snapshot and replays the accepted state."""
     ssm_states = mamba_caches.temporal
     intermediate_state_cache = mamba_caches.intermediate_ssm
 
