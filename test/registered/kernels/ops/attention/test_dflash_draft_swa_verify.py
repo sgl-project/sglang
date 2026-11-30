@@ -18,7 +18,7 @@ from sglang.kernels.ops.attention.extend_attention import extend_attention_fwd
 from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_amd_ci(est_time=60, suite="stage-b-test-1-gpu-small-amd-mi35x")
+register_amd_ci(est_time=60, suite="base-b-test-1-gpu-small-amd-mi35x")
 
 HQ, HKV, D, L, WINDOW, PAGE = 4, 1, 128, 8, 4096, 64
 SLOTS = 200000
