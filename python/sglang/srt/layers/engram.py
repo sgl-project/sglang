@@ -17,6 +17,7 @@ import mmap
 import os
 import re
 import time
+from bisect import bisect_left, bisect_right
 from typing import Optional
 
 import msgspec
@@ -1323,7 +1324,8 @@ class EngramEmbedding(nn.Module):
         self._sort_host_reads = False
         self.staged_by_scheduler = False
         self.peer: Optional[_PeerShards] = None
-        config = resolve_engram_config(len(column_bounds) - 1)
+        self._num_hash_columns = len(column_bounds) - 1
+        config = resolve_engram_config(self._num_hash_columns)
         int8_storage = storage is not None
         if int8_storage:
             if mxfp4:
@@ -1348,7 +1350,14 @@ class EngramEmbedding(nn.Module):
             ):
                 raise ValueError("INT8 Engram requires device-local table shards")
         self.lookup = config.lookup
-        self._cols_per_rank = cols_per_rank(len(column_bounds) - 1, self.tp_size)
+        self._cols_per_rank = cols_per_rank(self._num_hash_columns, self.tp_size)
+        self._owned_hash_columns: slice | None = None
+        if int8_storage and self.rows:
+            # Equal-row shards can start or end in the middle of a hash column.
+            first_column = bisect_right(column_bounds, self.row_start) - 1
+            end_column = bisect_left(column_bounds, row_end)
+            if end_column - first_column < self._num_hash_columns:
+                self._owned_hash_columns = slice(first_column, end_column)
         if config.replication == EngramReplication.GROUP_SHARDS:
             self.peer = _GroupShards(
                 num_embeddings,
@@ -1702,6 +1711,47 @@ class EngramEmbedding(nn.Module):
             return None
         return list(sizes)
 
+    def _gather_owned_hash_columns(
+        self, indices: torch.Tensor, columns: slice
+    ) -> torch.Tensor:
+        """Look up this shard's columns and return the full-width collective input."""
+        # Hash IDs stay inside their column's row range. MAX_LEN padding can
+        # put ID 0 in any column, so its owner must still supply row 0 there.
+        if self.row_start == 0:
+            row_zero_embedding = self._owned_rows(indices.new_zeros((1, 1)))
+            values = torch.where(indices.unsqueeze(-1) == 0, row_zero_embedding, 0)
+        else:
+            values = self.new_rows(indices).zero_()
+        # Boundary columns may belong to two shards. _owned_rows still checks
+        # each ID against this shard's row range inside those columns.
+        local_ids = indices[:, columns].contiguous()
+        values[:, columns].copy_(self._owned_rows(local_ids))
+        return values
+
+    def _dp_owned_rows(
+        self, indices: torch.Tensor, forward_batch: ForwardBatch
+    ) -> torch.Tensor:
+        """Select the lookup for IDs gathered into the global DP buffer."""
+        columns = self._owned_hash_columns
+        padding = forward_batch.dp_padding_mode
+        if (
+            columns is not None
+            and indices.device.type == "npu"
+            and self.weight.dtype == torch.int8
+            and self.host_table is None
+            and self.peer is None
+            and indices.ndim == 2
+            and indices.shape[1] == self._num_hash_columns
+            and forward_batch.forward_mode.is_target_verify()
+            and padding is not None
+            and padding.is_max_len()
+        ):
+            from sglang.srt.hardware_backend.npu.utils import is_npu_arch22
+
+            if is_npu_arch22():
+                return self._gather_owned_hash_columns(indices, columns)
+        return self._owned_rows(indices)
+
     def _dp_global_buffer_lookup(
         self, indices: torch.Tensor, forward_batch: ForwardBatch
     ) -> torch.Tensor:
@@ -1714,7 +1764,7 @@ class EngramEmbedding(nn.Module):
         dp_gather_replicate(ids_global, indices.clone(), forward_batch)
         if rows == 0:
             return self.new_rows(indices)
-        values = self._owned_rows(ids_global).view(rows, -1)
+        values = self._dp_owned_rows(ids_global, forward_batch).view(rows, -1)
         local = torch.empty(
             (indices.shape[0], values.shape[1]),
             dtype=values.dtype,
