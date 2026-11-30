@@ -1319,6 +1319,10 @@ class GroupCoordinator:
                 assert len(sizes) == world_size
                 assert input_.shape[0] == sum(sizes)
                 chunk_size = sizes[self.rank_in_group]
+                # sizes is the same list on every rank, so all ranks switch together;
+                # equal sizes take one ReduceScatter, not one ncclReduce per rank.
+                if all(s == sizes[0] for s in sizes):
+                    sizes = None
             else:
                 assert input_.shape[0] % world_size == 0
                 chunk_size = input_.shape[0] // world_size
