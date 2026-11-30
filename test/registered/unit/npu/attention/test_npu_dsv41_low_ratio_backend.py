@@ -1981,6 +1981,36 @@ class TestKernelMetadataBuilders(unittest.TestCase):
             self.assertEqual(backend._dsv41_index_kernel_metadata(self._batch()), {})
         self.assertEqual(calls, [])
 
+    def test_zero_candidate_blocks_build_no_candidate_tables(self):
+        """#49779: candidate_topk_blocks 0 turns the candidate scheme off, so a
+        configured source layer gets no candidate or QSLI table in graph capture
+        or in the eager builder."""
+        backend = _low_ratio_backend()
+        backend._dsv41_candidate_source_layer = 1
+        backend._dsv41_index_source_layers = (1, 2)
+        backend._dsv41_candidate_block_size = 8
+        backend._dsv41_candidate_topk_blocks = 0
+        metadata = SimpleNamespace(
+            block_tables=torch.zeros((2, 2), dtype=torch.int32), kernel_metadata={}
+        )
+        _seed_graph_index_page_tables(backend, bs=2, cols=2)
+        backend._init_dsv41_graph_metadata(
+            metadata, bs=2, tokens_per_req=1, device="cpu"
+        )
+        metadata.actual_seq_lengths_q_pa = torch.arange(3, dtype=torch.int32)
+        backend.forward_metadata = metadata
+
+        out = backend._dsv41_index_kernel_metadata(self._batch())
+
+        self.assertEqual(set(out), {"c1a_qli_metadata", "c2a_qli_metadata"})
+        self.assertFalse(
+            [
+                key
+                for key in metadata.kernel_metadata
+                if "candidate" in key or "qsli" in key
+            ]
+        )
+
 
 class _Mode:
     """ForwardMode stand-in with just the predicates the backend consults."""
