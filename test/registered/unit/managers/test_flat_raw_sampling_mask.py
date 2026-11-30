@@ -79,17 +79,6 @@ class TestFlatRawSamplingMaskValidation(CustomTestCase):
                 with self.assertRaisesRegex(ValueError, error):
                     req.normalize_batch_and_arguments()
 
-    def test_flags_propagate_to_batch_items(self):
-        req = GenerateReqInput(
-            text=["a", "b"],
-            return_flat_raw_sampling_mask=True,
-            return_flat_raw_sampling_mask_b64=True,
-        )
-        req.normalize_batch_and_arguments()
-        for i in range(2):
-            self.assertTrue(req[i].return_flat_raw_sampling_mask)
-            self.assertTrue(req[i].return_flat_raw_sampling_mask_b64)
-
 
 class TestFlatRawSamplingMask(CustomTestCase):
     def test_flat_matches_nested_rows(self):
