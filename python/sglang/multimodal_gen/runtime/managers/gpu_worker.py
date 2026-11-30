@@ -178,6 +178,7 @@ from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_cfg_group,
     get_classifier_free_guidance_rank,
     get_classifier_free_guidance_world_size,
+    get_pp_group,
     get_ring_parallel_rank,
     get_ring_parallel_world_size,
     get_tp_group,
@@ -291,6 +292,7 @@ from sglang.multimodal_gen.runtime.server_args.auto_tune import (
 )
 from sglang.multimodal_gen.runtime.utils.common import set_cuda_arch, set_musa_arch
 from sglang.multimodal_gen.runtime.utils.device_errors import (
+    is_out_of_memory_error,
     is_unrecoverable_device_error,
 )
 from sglang.multimodal_gen.runtime.utils.logging_utils import (
@@ -515,6 +517,8 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
 
         self.cfg_group = get_cfg_group()
         self.cfg_cpu_group = self.cfg_group.cpu_group
+        self.pp_group = get_pp_group()
+        self.pp_cpu_group = self.pp_group.cpu_group
         self._realtime_sessions = RealtimeSessionCache(max_sessions=1)
         self.memory_occupation: MemoryOccupationController | None = None
         self._async_output_save = (
@@ -689,6 +693,7 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
             dp_size=self.server_args.dp_size,
             distributed_init_method=rendezvous_addr.to_tcp(),
             dist_timeout=self.server_args.dist_timeout,
+            pp_size=self.server_args.pp_size,
         )
 
         from sglang.srt.runtime_context import get_context, publish
@@ -1152,7 +1157,7 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         except Exception as e:
             if (
                 forward_failed
-                and isinstance(e, _oom_exceptions())
+                and is_out_of_memory_error(e)
                 and get_replica_group().world_size > 1
             ):
                 # Other ranks may still be inside this forward's collectives.

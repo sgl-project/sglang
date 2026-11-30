@@ -184,7 +184,15 @@ class ComponentResidencyManager:
         # layerwise stores and weight snapshots spend from this worker's ledger
         if self._host_pin_budget is None:
             ledger = getattr(self.server_args, "host_pin_budget", None)
-            self._host_pin_budget = ledger() if callable(ledger) else HostPinBudget()
+            self._host_pin_budget = (
+                ledger()
+                if callable(ledger)
+                else HostPinBudget(
+                    node_local_ranks=getattr(
+                        self.server_args, "node_local_gpu_worker_count", 1
+                    )
+                )
+            )
         return self._host_pin_budget
 
     def refresh_pipeline(self, pipeline: ComponentResidencyPipeline) -> None:

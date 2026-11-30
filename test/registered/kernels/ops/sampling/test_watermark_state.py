@@ -4,6 +4,8 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from sglang.srt.sampling.sampling_batch_info import SamplingFacts
+from sglang.srt.sampling.verify_accept import VerifyAccept
 from sglang.srt.sampling.watermarking.config import (
     normalize_watermark_request,
     parse_watermark_key,
@@ -11,9 +13,15 @@ from sglang.srt.sampling.watermarking.config import (
 from sglang.srt.sampling.watermarking.gumbel.adapter import GumbelEngine, GumbelRows
 from sglang.srt.sampling.watermarking.gumbel.detector import hash_context
 from sglang.srt.sampling.watermarking.gumbel.state import WatermarkState
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 
 register_cuda_ci(est_time=10, stage="base-b-kernel-unit", runner_config="1-gpu-small")
+register_amd_ci(
+    est_time=20,
+    stage="base-a-jit-kernel-unit",
+    runner_config="amd",
+    disabled="dspark non-block accept regressed on ROCm after 11-04, under investigation",
+)
 
 _FEATURES = SimpleNamespace(
     watermark_key="0123456789abcdef",
@@ -64,7 +72,7 @@ def test_repeated_context_and_greedy_bypass():
         top_ks=torch.tensor([64, 1], device=device, dtype=torch.int32),
         top_ps=torch.ones(2, device=device),
         min_ps=torch.zeros(2, device=device),
-        max_top_k=64,
+        facts=SamplingFacts(max_top_k=64),
         watermark=_server_rows(2, 2),
     )
 
@@ -112,7 +120,7 @@ def test_low_entropy_bypass_does_not_consume_context():
         top_ks=torch.tensor([2], device="cuda", dtype=torch.int32),
         top_ps=torch.ones(1, device="cuda"),
         min_ps=torch.zeros(1, device="cuda"),
-        max_top_k=2,
+        facts=SamplingFacts(max_top_k=2),
     )
 
     low_entropy_logits = torch.full((1, 64), -torch.inf, device="cuda")
@@ -178,7 +186,7 @@ def test_retracted_request_restores_context_history():
         top_ks=torch.tensor([64], device=device, dtype=torch.int32),
         top_ps=torch.ones(1, device=device),
         min_ps=torch.zeros(1, device=device),
-        max_top_k=64,
+        facts=SamplingFacts(max_top_k=64),
     )
     logits = torch.zeros((1, 64), device=device)
     _force(state, logits, req_pool_indices, sampling_info, _server_rows(1, 2))
@@ -256,7 +264,7 @@ def test_speculative_tree_paths_match_tensor_reference():
         top_ks=torch.tensor([20, 31], dtype=torch.int32, device="cuda"),
         top_ps=torch.tensor([0.95, 0.8], device="cuda"),
         min_ps=torch.tensor([0.0, 0.05], device="cuda"),
-        max_top_k=31,
+        facts=SamplingFacts(max_top_k=31),
     )
     keys = torch.tensor(
         [0x0123456789ABCDEF, 0x1111222233334444],
@@ -334,7 +342,11 @@ def test_speculative_tree_paths_match_tensor_reference():
         [[0, 1, 3], [4, 5, 7]], dtype=torch.int32, device="cuda"
     )
     accept_lens = torch.tensor([3, 2], dtype=torch.int32, device="cuda")
-    verify.record(accept_index, accept_lens)
+    verify.commit(
+        VerifyAccept(
+            tokens=draft_tokens, accept_lens=accept_lens, accept_index=accept_index
+        )
+    )
     states[0].record_speculative(
         req_pool_indices,
         reference_hashes,
@@ -365,9 +377,7 @@ def test_dspark_chain_commits_non_speculative_contexts(block_verification):
         top_ks=torch.tensor([vocab_size], dtype=torch.int32, device="cuda"),
         top_ps=torch.ones(1, device="cuda"),
         min_ps=torch.zeros(1, device="cuda"),
-        max_top_k=vocab_size,
-        need_top_k_sampling=False,
-        need_top_p_sampling=False,
+        facts=SamplingFacts(max_top_k=vocab_size),
     )
     states = [
         WatermarkState(
@@ -435,12 +445,13 @@ def test_dspark_chain_commits_non_speculative_contexts(block_verification):
     assert bonus.tolist() == [forced[1]]
 
     accept_lens = torch.tensor([2], dtype=torch.int32, device="cuda")
-    verify.record(None, accept_lens)
-    engine.append_accept_tokens(
-        rows,
-        req_pool_indices,
-        torch.tensor([[forced[0], forced[1], 0, 0]], dtype=torch.int64, device="cuda"),
-        accept_lens,
+    verify.commit(
+        VerifyAccept(
+            tokens=torch.tensor(
+                [[forced[0], forced[1], 0, 0]], dtype=torch.int64, device="cuda"
+            ),
+            accept_lens=accept_lens,
+        )
     )
     assert torch.equal(
         state.contexts_tail(req_pool_indices)[0],
@@ -453,7 +464,7 @@ def test_dspark_chain_commits_non_speculative_contexts(block_verification):
     )
 
 
-def test_chain_record_matches_explicit_accept_index():
+def test_chain_commit_matches_explicit_accept_index():
     draft_token_num = 4
     req_pool_indices = torch.tensor([2, 0], dtype=torch.int32, device="cuda")
     sampling_info = SimpleNamespace(
@@ -461,7 +472,7 @@ def test_chain_record_matches_explicit_accept_index():
         top_ks=torch.tensor([64, 64], dtype=torch.int32, device="cuda"),
         top_ps=torch.ones(2, device="cuda"),
         min_ps=torch.zeros(2, device="cuda"),
-        max_top_k=64,
+        facts=SamplingFacts(max_top_k=64),
     )
     draft_tokens = torch.tensor(
         [[30, 31, 32, 33], [40, 41, 42, 43]], dtype=torch.int64, device="cuda"
@@ -494,11 +505,20 @@ def test_chain_record_matches_explicit_accept_index():
             custom_mask=None,
             keep_logits=False,
         )
-        verify.record(
-            accept_index, torch.tensor([3, 2], dtype=torch.int32, device="cuda")
+        verify.commit(
+            VerifyAccept(
+                tokens=draft_tokens if accept_index is None else draft_tokens.view(-1),
+                accept_lens=torch.tensor([3, 2], dtype=torch.int32, device="cuda"),
+                accept_index=accept_index,
+            )
         )
         states.append(state)
 
+    for chain, indexed in zip(
+        states[0].contexts_tail(req_pool_indices),
+        states[1].contexts_tail(req_pool_indices),
+    ):
+        assert torch.equal(chain, indexed)
     counts = states[1].num_watermarked_contexts.tolist()
     assert counts == [2, 0, 3]
     assert states[0].num_watermarked_contexts.tolist() == counts

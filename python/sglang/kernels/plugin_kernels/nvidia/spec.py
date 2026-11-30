@@ -21,9 +21,10 @@ import torch
 
 if TYPE_CHECKING:
     from sglang.srt.kernel_plugins.nvidia.binding import PreparationView
+    from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 
 # bumped on any breaking change to the contracts in this module
-MEGAKERNEL_API_VERSION = 2
+MEGAKERNEL_API_VERSION = 3
 
 # the sglang.srt.plugins entry point that registers the specs
 ENTRY_POINT = "nvidia_megakernel"
@@ -239,6 +240,17 @@ class VerifyTreeView(msgspec.Struct, frozen=True):
         return self.topk
 
 
+class VerifyPenaltiesView(Protocol):
+    def apply_verify(
+        self,
+        logits: torch.Tensor,
+        draft_tokens: torch.Tensor,
+        next_child: Optional[torch.Tensor] = None,
+        next_sibling: Optional[torch.Tensor] = None,
+    ) -> None:
+        """Apply each verify row's own sampling penalties to ``logits`` in place."""
+
+
 class VerifySamplingView(msgspec.Struct, frozen=True):
     """Borrowed model-independent sampling tensors and resolved host flags."""
 
@@ -247,8 +259,7 @@ class VerifySamplingView(msgspec.Struct, frozen=True):
     top_ks: torch.Tensor
     top_ps: torch.Tensor
     min_ps: torch.Tensor
-    additive_penalties: Optional[torch.Tensor]
-    scaling_penalties: Optional[torch.Tensor]
+    step_penalties: Optional[VerifyPenaltiesView]
     logit_bias: Optional[torch.Tensor]
     sampling_seed: Optional[torch.Tensor]
     is_all_greedy: bool
@@ -262,13 +273,25 @@ class VerifySamplingView(msgspec.Struct, frozen=True):
     max_top_k: Optional[int]
     device: torch.device
 
+    # Compatibility names read by the stock verifier, properties so the view's
+    # fields stay exact: the view carries no custom logit processors, and its
+    # flags are the batch's sampling facts.
     @property
-    def acc_additive_penalties(self) -> Optional[torch.Tensor]:
-        return self.additive_penalties
+    def has_custom_logit_processor(self) -> bool:
+        return False
 
     @property
-    def acc_scaling_penalties(self) -> Optional[torch.Tensor]:
-        return self.scaling_penalties
+    def facts(self) -> SamplingFacts:
+        # lazy: the provider ABI does not import the runtime at module load.
+        from sglang.srt.sampling.sampling_batch_info import SamplingFacts
+
+        return SamplingFacts(
+            all_greedy=self.is_all_greedy,
+            need_top_k=self.need_top_k_sampling,
+            need_top_p=self.need_top_p_sampling,
+            need_min_p=self.need_min_p_sampling,
+            max_top_k=self.max_top_k,
+        )
 
 
 class WatermarkStateView(Protocol):
