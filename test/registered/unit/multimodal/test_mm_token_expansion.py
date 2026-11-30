@@ -9,6 +9,7 @@ expand_token_placeholders(IDs, spec, start_len)
 strategy.locate_media(expanded IDs, media, spec) -> tower output spans per media
   [t I I t V V ts V V t I] -> each modality in list order; the video splits at ts
   [I I I] for two images -> one run divided by their counts
+  [V ts V V] for two videos -> the split video ends at its count, inside the run
   placeholder tokens without media (prefix media not sent) -> ValueError
 
 TokenSpaceProcessor.process(media, IDs)
@@ -232,6 +233,16 @@ class TestLocateMedia(CustomTestCase):
                 [IMAGE] * 3, _IMAGES_THEN_VIDEO[:2], {IMAGE: [[IMAGE, IMAGE], [IMAGE]]}
             ),
             [[(0, 2)], [(2, 3)]],
+        )
+        # A video split by a timestamp stops at its count even where the next one's
+        # tokens continue its last run.
+        self.assertEqual(
+            strategy.locate_media(
+                [VIDEO, TEXT, VIDEO, VIDEO],
+                [(Modality.VIDEO,), (Modality.VIDEO,)],
+                {VIDEO: [[VIDEO, TEXT, VIDEO], [VIDEO]]},
+            ),
+            [[(0, 1), (2, 3)], [(3, 4)]],
         )
 
     def test_rejects_placeholder_tokens_the_request_has_no_media_for(self):
