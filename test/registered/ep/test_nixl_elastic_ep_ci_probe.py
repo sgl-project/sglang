@@ -9,20 +9,23 @@ from sglang.srt.utils import kill_process_tree
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.sgl_eval_utils import run_sgl_eval
 from sglang.test.test_utils import (
-    DEFAULT_MLA_MODEL_NAME_FOR_TEST,
+    DEFAULT_MLA_FP8_MODEL_NAME_FOR_TEST,
     DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
     DEFAULT_URL_FOR_TEST,
     CustomTestCase,
     popen_launch_server,
+    try_cached_model,
 )
 
 register_cuda_ci(est_time=420, stage="extra-b", runner_config="8-gpu-h200")
 
-TEST_MODEL = os.environ.get("NIXL_EP_TEST_MODEL", DEFAULT_MLA_MODEL_NAME_FOR_TEST)
+os.environ.setdefault("DEFAULT_MODEL_CACHE_DIR", "/mnt/qjh000/models")
+TEST_MODEL = os.environ.get(
+    "NIXL_EP_TEST_MODEL", try_cached_model(DEFAULT_MLA_FP8_MODEL_NAME_FOR_TEST)
+)
 os.environ.setdefault("SGLANG_NIXL_EP_NUM_MAX_DISPATCH_TOKENS_PER_RANK", "1024")
 
 
-@unittest.skip("Draft selector: validate one EP test per CI run")
 class TestNixlElasticEP(CustomTestCase):
     @classmethod
     def setUpClass(cls):
