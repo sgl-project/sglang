@@ -2872,7 +2872,7 @@ class LoadLoRAAdapterFromTensorsReqInput(BaseReq, kw_only=True):
         return LoRARef(
             lora_id=self.lora_id,
             lora_name=self.lora_name,
-            lora_path="__tensor__",
+            lora_path=None,
             pinned=self.pinned,
         )
 
@@ -2880,7 +2880,7 @@ class LoadLoRAAdapterFromTensorsReqInput(BaseReq, kw_only=True):
 class LoRAUpdateOutput(BaseReq, kw_only=True):
     success: bool
     error_message: Optional[str] = None
-    loaded_adapters: Optional[Dict[str, Union[str, LoRARef]]] = None
+    loaded_adapters: Optional[Dict[str, Optional[Union[str, LoRARef]]]] = None
 
 
 LoadLoRAAdapterReqOutput = UnloadLoRAAdapterReqOutput = (

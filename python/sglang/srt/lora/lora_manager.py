@@ -353,7 +353,10 @@ class LoRAManager:
                     f"Failed to load LoRA adapter {lora_ref.lora_name} because it is already loaded"
                 )
 
-            if lora_ref.lora_path == existing_lora_ref.lora_path:
+            if (
+                lora_ref.lora_path is not None
+                and lora_ref.lora_path == existing_lora_ref.lora_path
+            ):
                 logger.warning(
                     f"{lora_ref.lora_path} is already loaded with name: {existing_lora_ref.lora_name}, "
                     f"but another copy is being loaded with name: {lora_ref.lora_name}"
@@ -985,8 +988,8 @@ class LoRAManager:
         """
         Load a single LoRA adapter from tensors and config dict.
         """
-        assert lora_ref.lora_name is not None and lora_ref.lora_path is not None, (
-            "LoRARef must have both lora_name and lora_path set for loading."
+        assert lora_ref.lora_name is not None, (
+            "LoRARef must have lora_name set for loading."
         )
         assert lora_ref.lora_id not in self.loras, (
             f"LoRA adapter with ID {lora_ref.lora_id} is already loaded. This should have been verified before request is sent to the backend."

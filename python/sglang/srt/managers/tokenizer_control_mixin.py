@@ -744,7 +744,7 @@ class TokenizerControlMixin:
         self: TokenizerManager,
         obj: LoadLoRAAdapterReqInput | LoadLoRAAdapterFromTensorsReqInput,
         *,
-        lora_path: str,
+        lora_path: Optional[str],
     ) -> LoRAUpdateOutput:
         """Load one adapter on every rank and evict LRU adapters over the limit;
         the caller holds lora_update_lock."""
@@ -862,8 +862,8 @@ class TokenizerControlMixin:
             check_one_payload_per_engine_rank(obj.serialized_named_tensors)
 
             async with self.lora_update_lock:
-                return await self._load_lora_adapter_locked(obj, lora_path="__tensor__")
-        except ValueError as e:
+                return await self._load_lora_adapter_locked(obj, lora_path=None)
+        except (ValueError, TypeError) as e:
             return LoadLoRAAdapterFromTensorsReqOutput(
                 success=False,
                 error_message=str(e),
