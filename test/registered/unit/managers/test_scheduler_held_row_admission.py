@@ -47,6 +47,7 @@ class _Req:
         self.prefix_len = prefix_len
         self.arrival_processed_tokens = 0
         self.cache_request_handle = None
+        self.swa_recompute_hit_length = 0
         self.time_stats = SimpleNamespace(wait_queue_entry_time=0.0)
         self.kv = SimpleNamespace(holds_kv=holds_row)
         self.beam_group = None
