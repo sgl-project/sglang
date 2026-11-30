@@ -47,6 +47,7 @@ from sglang.srt.mem_cache.kv.alloc.chain import ChainAllocator
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.memory.views import MHAKVView, MLAKVView
 from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
+from sglang.srt.mem_cache.mm_cache_capacity import log_embedding_cache_capacity
 from sglang.srt.mem_cache.pool_host.base import (
     _WRITE_BACK_STAGING_PAGE_CHUNK,
     prepare_page_unified_write_back_staging,
@@ -229,6 +230,26 @@ def uses_ssm_state(model_config) -> bool:
         or glm5_next_config(model_config) is not None
         or hybrid_lightning_config(model_config) is not None
     )
+
+
+def _kv_pool_token_count(token_to_kv_pool_allocator) -> Optional[int]:
+    """Number of tokens the KV cache holds, for reporting the cache trade-off."""
+    size = getattr(token_to_kv_pool_allocator, "size_full", None)
+    if isinstance(size, int):
+        return size
+    size = getattr(token_to_kv_pool_allocator, "size", None)
+    return size if isinstance(size, int) else None
+
+
+def _loaded_model(tp_worker):
+    """The loaded model, when this process holds it.
+
+    The report needs the vision tower's output width, which only the loaded model
+    exposes; when it is absent the startup line states the width as unknown and
+    the first refusal supplies the measured value.
+    """
+    runner = getattr(tp_worker, "model_runner", None)
+    return getattr(runner, "model", None) if runner is not None else None
 
 
 def agree_on_stage_request_capacity(*, tp_worker: BaseTpWorker) -> None:
@@ -542,7 +563,40 @@ def build_kv_cache(
         tree_cache.validate_retraction_host_capacity()
 
     embedding_cache_size = envs.SGLANG_VLM_CACHE_SIZE_MB.get()
-    init_mm_embedding_cache(embedding_cache_size * 1024 * 1024)
+    cache_policy = envs.SGLANG_VLM_CACHE_POLICY.get()
+    if cache_policy not in ("static", "elastic"):
+        raise ValueError(
+            f"Unsupported SGLANG_VLM_CACHE_POLICY {cache_policy!r}; "
+            "expected 'static' or 'elastic'."
+        )
+    mib = 1024 * 1024
+    elastic_max_mb = envs.SGLANG_VLM_CACHE_ELASTIC_MAX_MB.get()
+    free_reserve_mb = envs.SGLANG_VLM_CACHE_FREE_RESERVE_MB.get()
+    host_mb = envs.SGLANG_VLM_CACHE_HOST_MB.get()
+    init_mm_embedding_cache(
+        embedding_cache_size * mib,
+        elastic_ceiling=(
+            elastic_max_mb * mib
+            if cache_policy == "elastic" and embedding_cache_size > 0
+            else None
+        ),
+        free_reserve_bytes=free_reserve_mb * mib,
+        host_max_size=host_mb * mib if host_mb > 0 else None,
+    )
+
+    if embedding_cache_size > 0 and model_config.is_multimodal:
+        # The budget is paid for out of the KV cache, and what decides whether an
+        # image is cached is its token count, so the report states both.
+        log_embedding_cache_capacity(
+            budget_bytes=embedding_cache_size * mib,
+            model=_loaded_model(tp_worker),
+            model_name=model_config.model_path,
+            kv_pool_tokens=_kv_pool_token_count(token_to_kv_pool_allocator),
+            policy=cache_policy,
+            elastic_ceiling_bytes=elastic_max_mb * mib,
+            free_reserve_bytes=free_reserve_mb * mib,
+            host_budget_bytes=host_mb * mib,
+        )
 
     return KVCacheBuildResult(
         is_hybrid_swa=is_hybrid_swa,

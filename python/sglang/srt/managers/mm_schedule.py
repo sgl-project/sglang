@@ -8,7 +8,11 @@ from typing import Callable, Dict, List, Optional, Tuple
 import torch
 
 from sglang.srt.managers.req_types import MultimodalDataItem
-from sglang.srt.mem_cache.multimodal_cache import EmbeddingResult, MultiModalStaticCache
+from sglang.srt.mem_cache.multimodal_cache import (
+    EmbeddingResult,
+    MultiModalStaticCache,
+    embedding_token_count,
+)
 from sglang.srt.multimodal.evs import EVSEmbeddingResult
 from sglang.srt.multimodal.transport.cuda_ipc import BORROW_CUDA_IPC_FEATURE_KEY
 from sglang.srt.runtime_context import get_schedule
@@ -25,9 +29,19 @@ embedding_cache: Optional[MultiModalStaticCache] = None
 host_offload_event: Optional[torch.cuda.Event] = None
 
 
-def init_mm_embedding_cache(max_size: int = 0):
+def init_mm_embedding_cache(
+    max_size: int = 0,
+    elastic_ceiling: Optional[int] = None,
+    free_reserve_bytes: int = 512 * 1024 * 1024,
+    host_max_size: Optional[int] = None,
+):
     global embedding_cache
-    embedding_cache = MultiModalStaticCache(max_size)
+    embedding_cache = MultiModalStaticCache(
+        max_size,
+        elastic_ceiling=elastic_ceiling,
+        free_reserve_bytes=free_reserve_bytes,
+        host_max_size=host_max_size,
+    )
 
 
 def get_embedding_chunk(
@@ -211,13 +225,6 @@ def _flatten_embedding_result(
     return embedding
 
 
-def _embedding_token_count(embedding: torch.Tensor) -> int:
-    """Return the number of multimodal tokens represented by an embedding."""
-    # Vision encoders may return [tokens, hidden] or a higher-rank tensor.  The
-    # scheduler always consumes the flattened token dimension.
-    return embedding.reshape(-1, embedding.shape[-1]).shape[0]
-
-
 def _discard_mismatched_cached_embedding(
     cache_key: Optional[int],
     expected_token_count: int,
@@ -330,7 +337,7 @@ def _get_chunked_embedding_full(
         embedding_per_req, EVSEmbeddingResult
     ):
         expected_token_count = sum(end - start + 1 for start, end in items_offset)
-        cached_token_count = _embedding_token_count(embedding_per_req.embedding)
+        cached_token_count = embedding_token_count(embedding_per_req.embedding)
         if cached_token_count != expected_token_count:
             _discard_mismatched_cached_embedding(
                 embedding_items_hash, expected_token_count, cached_token_count
@@ -429,7 +436,7 @@ def _batch_encode_per_image_misses(
             cached = embedding_cache.get_single(item.cache_key)
             if cached is not None:
                 cached_embedding = cached.embedding
-                cached_token_count = _embedding_token_count(cached_embedding)
+                cached_token_count = embedding_token_count(cached_embedding)
                 if cached_token_count == expected_token_count:
                     hash_to_embedding[cache_key] = cached_embedding
                 else:
@@ -475,7 +482,7 @@ def _batch_encode_per_image_misses(
         for cache_key, emb in zip(ordered_cache_keys, split_embeddings):
             if embedding_cache.set(cache_key[0], EmbeddingResult(embedding=emb)):
                 cached = embedding_cache.get_single(cache_key[0])
-                if _embedding_token_count(cached.embedding) == cache_key[1]:
+                if embedding_token_count(cached.embedding) == cache_key[1]:
                     emb = cached.embedding
             # Keep a local ref (no extra GPU memory) so assembly never fails due to LRU eviction.
             hash_to_embedding[cache_key] = emb
@@ -521,7 +528,7 @@ def _get_chunked_embedding_by_item(
         cached = embedding_cache.get_single(item.cache_key)
         if cached is not None:
             cached_embedding = cached.embedding
-            cached_token_count = _embedding_token_count(cached_embedding)
+            cached_token_count = embedding_token_count(cached_embedding)
             if cached_token_count == expected_token_count:
                 cached_embeddings[idx] = cached_embedding
             else:
@@ -559,7 +566,7 @@ def _get_chunked_embedding_by_item(
         for (idx, item, expected_token_count), emb in zip(miss_items, split_embeddings):
             if embedding_cache.set(item.cache_key, EmbeddingResult(embedding=emb)):
                 cached = embedding_cache.get_single(item.cache_key)
-                if _embedding_token_count(cached.embedding) == expected_token_count:
+                if embedding_token_count(cached.embedding) == expected_token_count:
                     emb = cached.embedding
             cached_embeddings[idx] = emb
 

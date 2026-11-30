@@ -2006,6 +2006,17 @@ class Envs:
     # Multimodal processing
     # ===================================================================
     SGLANG_VLM_CACHE_SIZE_MB = EnvInt(100)
+    # Embedding-cache sizing policy. "static" keeps the budget fixed (default).
+    # "elastic" grows it on demand up to SGLANG_VLM_CACHE_ELASTIC_MAX_MB for an
+    # image that does not fit, gated by a free-VRAM guard, and evicts back down
+    # to the configured budget under pressure.
+    SGLANG_VLM_CACHE_POLICY = EnvStr("static")
+    SGLANG_VLM_CACHE_ELASTIC_MAX_MB = EnvInt(2048)
+    SGLANG_VLM_CACHE_FREE_RESERVE_MB = EnvInt(512)
+    # Host-RAM spill tier for the embedding cache; 0 disables it (default). An
+    # embedding the device budget refuses is kept in host RAM instead of being
+    # dropped, and each use copies it back over PCIe.
+    SGLANG_VLM_CACHE_HOST_MB = EnvInt(0)
     SGLANG_IMAGE_MAX_PIXELS = EnvInt(16384 * 28 * 28)
     SGLANG_RESIZE_RESAMPLE = EnvStr("")
     SGLANG_MM_BUFFER_SIZE_MB = EnvInt(0)
