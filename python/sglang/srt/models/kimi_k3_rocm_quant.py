@@ -15,9 +15,7 @@
 
 Quark serializes K3 as per-output-channel FP8, which is not the layout the
 AITER kernels want. The conversions live here; ``kimi_k3.py`` calls every entry
-point behind ``_is_hip`` and keeps the checkpoint's own layout otherwise, except
-k3_kda_inproj_fp8_tail_rows, which it calls on every platform and which returns 0
-off ROCm, so the merge only runs where this module reserves a tail.
+point behind ``_is_hip`` and keeps the checkpoint's own layout otherwise.
 """
 
 from typing import Optional, Union
@@ -26,14 +24,7 @@ import torch
 from torch import nn
 
 from sglang.srt.environ import envs
-from sglang.srt.layers.linear import LinearBase, MergedColumnParallelLinear
-from sglang.srt.layers.quantization.base_config import QuantizationConfig
-from sglang.srt.utils import is_gfx95_supported, is_hip, print_warning_once
-
-_is_hip = is_hip()
-_is_gfx95 = is_gfx95_supported()
-if _is_gfx95:
-    from sglang.srt.models.kimi_k3_amd.kimi_k3_hip import kda_f_b_gemm_hip
+from sglang.srt.utils import print_warning_once
 
 
 def _k3_channel_fp8_to_bf16(module: nn.Module, weight: torch.Tensor) -> torch.Tensor:
@@ -164,113 +155,6 @@ def _is_quark_channel_fp8(module: nn.Module) -> bool:
     )
 
 
-def k3_kda_inproj_fp8_tail_rows(
-    *,
-    wide_rows: int,
-    quant_config: Optional[QuantizationConfig],
-    qkvg_prefix: str,
-    f_a_proj: nn.Module,
-    b_proj: nn.Module,
-    f_b_proj: nn.Module,
-) -> int:
-    """Rows fused_qkvg_proj reserves after [q,k,v,g] for [f_a | b | pad], or 0.
-
-    Reserving them at init lets k3_merge_kda_inproj_fp8 fill them in place. A
-    post-load row-cat would free the wide weight and allocate a slightly larger
-    one per layer, which strands caching-allocator segments that empty_cache
-    cannot return (~1 GB per GPU at Kimi-K3 TP8).
-    """
-    if not (_is_hip and envs.SGLANG_OPT_HIP_K3_FUSE_KDA_INPROJ.get()):
-        return 0
-    if not all(_is_quark_channel_fp8(m) for m in (f_a_proj, b_proj, f_b_proj)):
-        return 0
-    # fused_qkvg_proj does not exist yet, so resolve its quant method on a weightless probe;
-    # the probe keeps its class, which Quark's layer_type_quant_config matches by name.
-    qkvg_probe = MergedColumnParallelLinear.__new__(MergedColumnParallelLinear)
-    LinearBase.__init__(
-        qkvg_probe,
-        input_size=f_a_proj.weight.shape[1],
-        output_size=wide_rows,
-        quant_config=quant_config,
-        prefix=qkvg_prefix,
-    )
-    if not _is_quark_channel_fp8_scheme(qkvg_probe):
-        return 0
-    rows = f_a_proj.weight.shape[0] + b_proj.weight.shape[0]
-    # N % 64 == 0 keeps AITER's preshuffled FP8 GEMM (use_aiter_bpreshuffle_gemm).
-    return rows + (-(wide_rows + rows)) % 64
-
-
-def k3_kda_inproj_fp8_f_b(
-    *, f_a: torch.Tensor, f_b_weight: torch.Tensor
-) -> torch.Tensor:
-    """f_b on f_a, a row slice of the merged Quark FP8 in-proj output;
-    gfx95x reads it in place with AITER's tuned GEMM, other targets use the tiny GEMM."""
-    if _is_gfx95:
-        return kda_f_b_gemm_hip(f_a=f_a, f_b_weight=f_b_weight)
-    from sglang.kernels.ops.gemm import kimi_k3_tiny_gemm
-
-    return kimi_k3_tiny_gemm(x=f_a, w=f_b_weight)
-
-
-def k3_merge_kda_inproj_fp8(
-    *,
-    qkvg_proj: nn.Module,
-    qkvg_sizes: list[int],
-    f_a_proj: nn.Module,
-    b_proj: nn.Module,
-    f_b_proj: nn.Module,
-) -> Optional[tuple[list[int], Optional[torch.Tensor]]]:
-    """Write Quark FP8 [f_a | b | pad] rows and channel scales into qkvg_proj.
-
-    Fills the tail reserved by k3_kda_inproj_fp8_tail_rows in place. Returns
-    (split sizes of the merged output, BF16 f_b for the tiny GEMM), or None
-    when no tail was reserved. Reads the [out, in] checkpoint layout, so it
-    normally runs before ``process_weights_after_loading``.
-
-    Loaders that restore a saved, already-processed state (ShardedStateLoader,
-    RemoteModelLoader) process first; the tail then already holds the merged
-    rows, so only the sizes are returned and f_b is None (f_b_proj runs it).
-    """
-    mods = (qkvg_proj, f_a_proj, b_proj, f_b_proj)
-    wide = sum(qkvg_sizes)
-    if _is_processed_quark_channel_fp8(qkvg_proj):
-        return _kda_inproj_fp8_processed_sizes(
-            qkvg_proj=qkvg_proj,
-            qkvg_sizes=qkvg_sizes,
-            f_a_proj=f_a_proj,
-            b_proj=b_proj,
-            f_b_proj=f_b_proj,
-        )
-    weight = qkvg_proj.weight.data
-    tail = weight.shape[0] - wide
-    if tail == 0:
-        return None
-    scale = qkvg_proj.weight_scale.data
-    n_fa, n_b = f_a_proj.weight.shape[0], b_proj.weight.shape[0]
-    if not (
-        all(_is_quark_channel_fp8(m) for m in mods)
-        and f_a_proj.weight.shape[1] == b_proj.weight.shape[1] == weight.shape[1]
-        and tail >= n_fa + n_b
-    ):
-        raise RuntimeError(
-            "fused_qkvg_proj reserved a [f_a | b] tail but the KDA in-proj "
-            "weights are not the Quark per-channel FP8 layout it was sized for."
-        )
-    fa_end, b_end = wide + n_fa, wide + n_fa + n_b
-    weight[wide:fa_end].copy_(f_a_proj.weight.data)
-    weight[fa_end:b_end].copy_(b_proj.weight.data)
-    weight[b_end:].zero_()
-    scale[wide:fa_end].copy_(f_a_proj.weight_scale.data.reshape(-1))
-    scale[fa_end:b_end].copy_(b_proj.weight_scale.data.reshape(-1))
-    scale[b_end:].fill_(1.0)
-    sizes = [*qkvg_sizes, n_fa, n_b, tail - n_fa - n_b]
-    f_b = _k3_channel_fp8_to_bf16(
-        module=f_b_proj, weight=f_b_proj.weight.data
-    ).contiguous()
-    return sizes, f_b
-
-
 def _is_processed_quark_channel_fp8(module: nn.Module) -> bool:
     # QuarkW8A8Fp8.process_weights_after_loading leaves a transposed [in, out] view.
     weight = module.weight
@@ -280,46 +164,3 @@ def _is_processed_quark_channel_fp8(module: nn.Module) -> bool:
         and weight.shape[1] > 1
         and weight.stride(1) != 1
     )
-
-
-def _kda_inproj_fp8_processed_sizes(
-    *,
-    qkvg_proj: nn.Module,
-    qkvg_sizes: list[int],
-    f_a_proj: nn.Module,
-    b_proj: nn.Module,
-    f_b_proj: nn.Module,
-) -> Optional[tuple[list[int], None]]:
-    # Split sizes of a qkvg_proj whose merged tail was restored already processed.
-    in_dim, rows = qkvg_proj.weight.shape
-    wide = sum(qkvg_sizes)
-    tail = rows - wide
-    if tail == 0:
-        return None
-    n_fa, n_b = f_a_proj.weight.shape[1], b_proj.weight.shape[1]
-    if not (
-        all(_is_processed_quark_channel_fp8(m) for m in (f_a_proj, b_proj, f_b_proj))
-        and f_a_proj.weight.shape[0] == b_proj.weight.shape[0] == in_dim
-        and tail >= n_fa + n_b
-    ):
-        raise RuntimeError(
-            "fused_qkvg_proj has a processed [f_a | b] tail but the KDA in-proj "
-            "weights are not the processed Quark per-channel FP8 layout it holds."
-        )
-    # A state saved without the tail loads into a narrowed view;
-    # the weight may be preshuffled, the scales never are.
-    scale = qkvg_proj.weight_scale.reshape(-1)
-    # The merge writes pad scales of 1.0 that processing may rescale (2x for e4m3fnuz);
-    # ask only for one positive value.
-    pad_scale = scale[wide + n_fa + n_b :]
-    if not (
-        torch.equal(scale[wide : wide + n_fa], f_a_proj.weight_scale.reshape(-1))
-        and bool((pad_scale > 0).all())
-        and bool((pad_scale == pad_scale[:1]).all())
-    ):
-        raise RuntimeError(
-            "The restored fused_qkvg_proj tail does not hold the merged [f_a | b] "
-            "rows. Save and load the state with the same "
-            "SGLANG_OPT_HIP_K3_FUSE_KDA_INPROJ setting."
-        )
-    return [*qkvg_sizes, n_fa, n_b, tail - n_fa - n_b], None

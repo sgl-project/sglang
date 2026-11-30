@@ -132,11 +132,6 @@ from sglang.srt.models.deepseek_common.attention_forward_methods.forward_methods
     AttnForwardMethod,
 )
 from sglang.srt.models.deepseek_v2 import DeepseekV2AttentionMLA, MoEGate
-from sglang.srt.models.kimi_k3_rocm_quant import (
-    k3_kda_inproj_fp8_f_b,
-    k3_kda_inproj_fp8_tail_rows,
-    k3_merge_kda_inproj_fp8,
-)
 from sglang.srt.models.kimi_k3_vl import (
     KimiK3MultiModalProjector,
     KimiK3VisionTower,
@@ -180,6 +175,8 @@ _is_hip = is_hip()
 _is_gfx95 = is_gfx95_supported()
 _is_npu = is_npu()
 _aiter_k3_opt = get_bool_env_var("SGLANG_AITER_K3_OPT")
+if _is_hip:
+    from sglang.srt.models.kimi_k3_amd.kda_inproj import KimiK3KdaInprojFp8Hip
 if _is_gfx95:
     from sglang.srt.models.kimi_k3_amd.kimi_k3_hip import (
         aggregate_stream_hip,
@@ -2060,36 +2057,9 @@ class KimiK3DeltaAttention(nn.Module):
             self._qkvg_gate_float_shard = _qkvg_gate_shard_is_float(
                 quant_config, prefix
             )
-            # Built before fused_qkvg_proj, which on ROCm may reserve room for their rows;
-            # registered after it to keep the module order.
-            b_proj = ColumnParallelLinear(
-                self.hidden_size,
-                self.num_heads,
-                bias=False,
-                quant_config=quant_config,
-                parallel_group=self.head_group,
-                prefix=f"{prefix}.b_proj",
-                # TP8 shards K3's 96 beta rows below the 128-row FP8 block.
-                skip_block_quant_check=self._bfa_uses_block_fp8,
-            )
-            f_a_proj = ReplicatedLinear(
-                self.hidden_size,
-                self.head_dim,
-                bias=False,
-                quant_config=quant_config,
-                prefix=f"{prefix}.f_a_proj",
-            )
-            f_b_proj = ColumnParallelLinear(
-                self.head_dim,
-                projection_size,
-                bias=False,
-                quant_config=quant_config,
-                parallel_group=self.head_group,
-                prefix=f"{prefix}.f_b_proj",
-            )
+            self._kda_inproj_fp8_hip: Optional[KimiK3KdaInprojFp8Hip] = None
             if self._qkvg_gate_float_shard:
                 # K3.1 ModelSlim: g stays BF16 outside the int8 merged proj.
-                self._kda_inproj_tail_rows = 0
                 self.fused_qkv_proj = MergedColumnParallelLinear(
                     self.hidden_size,
                     [projection_size] * 3,
@@ -2107,50 +2077,71 @@ class KimiK3DeltaAttention(nn.Module):
                     prefix=f"{prefix}.g_proj",
                 )
             else:
-                qkvg_prefix = f"{prefix}.fused_qkvg_proj"
                 qkvg_output_sizes = [projection_size] * 4
-                # Quark FP8 on ROCm: rows the post-load merge fills with [f_a | b | pad];
-                # 0 wherever the merge does not run (k3_kda_inproj_fp8_tail_rows decides).
-                self._kda_inproj_tail_rows = k3_kda_inproj_fp8_tail_rows(
-                    wide_rows=4 * projection_size // self.head_tp_size,
-                    quant_config=quant_config,
-                    qkvg_prefix=qkvg_prefix,
-                    f_a_proj=f_a_proj,
-                    b_proj=b_proj,
-                    f_b_proj=f_b_proj,
+                # Quark FP8 on ROCm: fused_qkvg_proj also holds the [f_a | b | pad] rows.
+                self._kda_inproj_fp8_hip = (
+                    KimiK3KdaInprojFp8Hip.build(
+                        quant_config=quant_config,
+                        prefix=prefix,
+                        hidden_size=self.hidden_size,
+                        head_dim=self.head_dim,
+                        local_num_heads=self.local_num_heads,
+                        head_tp_size=self.head_tp_size,
+                    )
+                    if _is_hip
+                    else None
                 )
-                if self._kda_inproj_tail_rows:
+                if self._kda_inproj_fp8_hip is not None:
                     qkvg_output_sizes.append(
-                        self._kda_inproj_tail_rows * self.head_tp_size
+                        self._kda_inproj_fp8_hip.tail_rows * self.head_tp_size
                     )
                 # Fuse only the wide projections [q, k, v, g]: folding b (12/rank)
                 # and f_a (128, replicated) in skews the output dim and degrades
                 # GEMM kernel selection; they stay as separate tiny GEMVs. ROCm
                 # reverses this below the token threshold
                 # (_merge_kda_inproj_weights_hip), or for Quark FP8 at every batch
-                # size (_merge_kda_inproj_fp8).
+                # size (KimiK3KdaInprojFp8Hip).
                 self.fused_qkvg_proj = MergedColumnParallelLinear(
                     self.hidden_size,
                     qkvg_output_sizes,
                     bias=False,
                     quant_config=quant_config,
                     parallel_group=self.head_group,
-                    prefix=qkvg_prefix,
+                    prefix=f"{prefix}.fused_qkvg_proj",
                 )
             self.split_sizes = [
                 3 * projection_size // self.head_tp_size,
                 projection_size // self.head_tp_size,
             ]
-            self.b_proj = b_proj
-            self.f_a_proj = f_a_proj
-            self.f_b_proj = f_b_proj
+            self.b_proj = ColumnParallelLinear(
+                self.hidden_size,
+                self.num_heads,
+                bias=False,
+                quant_config=quant_config,
+                parallel_group=self.head_group,
+                prefix=f"{prefix}.b_proj",
+                # TP8 shards K3's 96 beta rows below the 128-row FP8 block.
+                skip_block_quant_check=self._bfa_uses_block_fp8,
+            )
+            self.f_a_proj = ReplicatedLinear(
+                self.hidden_size,
+                self.head_dim,
+                bias=False,
+                quant_config=quant_config,
+                prefix=f"{prefix}.f_a_proj",
+            )
+            self.f_b_proj = ColumnParallelLinear(
+                self.head_dim,
+                projection_size,
+                bias=False,
+                quant_config=quant_config,
+                parallel_group=self.head_group,
+                prefix=f"{prefix}.f_b_proj",
+            )
             # Merged [f_a | b] weight, built after weight loading by
             # _merge_bfa_weights().
             self._bfa_w: Optional[torch.Tensor] = None
             self._bfa_f_b_w: Optional[torch.Tensor] = None
-            # Quark FP8: fused_qkvg_proj's own weight holds the merged rows;
-            # every batch size runs the merged GEMM (_merge_kda_inproj_fp8).
-            self._qkvgbfa_in_qkvg_proj = False
             self._derived_weight_cache_error: Optional[str] = None
             if _is_hip:
                 # ROCm only: _merge_kda_inproj_weights_hip() may merge the
@@ -2382,7 +2373,18 @@ class KimiK3DeltaAttention(nn.Module):
             return
         if _is_npu:
             return
-        if _is_hip and self._merge_kda_inproj_fp8():
+        if self._kda_inproj_fp8_hip is not None:
+            self._bfa_f_b_w = self._kda_inproj_fp8_hip.merge(
+                qkvg_proj=self.fused_qkvg_proj,
+                qkvg_sizes=self.split_sizes,
+                f_a_proj=self.f_a_proj,
+                b_proj=self.b_proj,
+                f_b_proj=self.f_b_proj,
+                activation_dtype=self.o_norm.weight.dtype,
+            )
+            self._derived_weight_cache_error = (
+                self._kda_inproj_fp8_hip.weight_update_error
+            )
             return
         if _is_hip and self._merge_kda_inproj_weights_hip():
             # Split-path f_b GEMM still uses this when the fused in-proj
@@ -2426,38 +2428,6 @@ class KimiK3DeltaAttention(nn.Module):
             ):
                 m_ranges.append(m_lo=m_lo, m_hi=m_hi, tactic=tactic)
             self._bfa_side_tgv_m_ranges = m_ranges
-
-    def _merge_kda_inproj_fp8(self) -> bool:
-        # Copy the Quark FP8 [f_a | b] rows into fused_qkvg_proj's reserved tail;
-        # False where no tail was reserved, and _bfa_w stays None.
-        if self._qkvgbfa_in_qkvg_proj:
-            # A re-run after weight processing keeps the merge (the layout changed).
-            return True
-        if not self._kda_inproj_tail_rows:
-            return False
-        merged = k3_merge_kda_inproj_fp8(
-            qkvg_proj=self.fused_qkvg_proj,
-            qkvg_sizes=self.split_sizes,
-            f_a_proj=self.f_a_proj,
-            b_proj=self.b_proj,
-            f_b_proj=self.f_b_proj,
-        )
-        if merged is None:
-            return False
-        # Rows were written in place, so process_weights_after_loading prepares the only copy;
-        # f_a_proj/b_proj keep small unused ones.
-        self._qkvgbfa_sizes, self._bfa_f_b_w = merged
-        # The cached f_b is BF16; other activation dtypes (--dtype float16) run f_b_proj.
-        if self.o_norm.weight.dtype != torch.bfloat16:
-            self._bfa_f_b_w = None
-        self._qkvgbfa_in_qkvg_proj = True
-        self._derived_weight_cache_error = (
-            "Online weight updates are not supported with the merged Quark FP8 "
-            "Kimi-K3 KDA input projection: f_a/b live inside fused_qkvg_proj and "
-            "f_b is cached in BF16. Restart with SGLANG_OPT_HIP_K3_FUSE_KDA_INPROJ=0 "
-            "before updating weights."
-        )
-        return True
 
     def _merge_kda_inproj_weights_hip(self) -> bool:
         """ROCm only: append the [f_a | b] tail to the wide [q,k,v,g] buffer so
@@ -2686,24 +2656,13 @@ class KimiK3DeltaAttention(nn.Module):
         self, hidden_states: torch.Tensor, defer_f_b: bool = False
     ):
         if self.use_full_rank_gate:
-            if _is_hip and self._qkvgbfa_in_qkvg_proj:
-                # Quark FP8: one GEMM through fused_qkvg_proj's own weight,
-                # which holds the [f_a | b] tail (_merge_kda_inproj_fp8).
-                fused_states, _ = self.fused_qkvg_proj(hidden_states)
-                qkv, g_proj_states, f_a, beta, _pad = torch.split(
-                    fused_states, self._qkvgbfa_sizes, dim=-1
+            if self._kda_inproj_fp8_hip is not None:
+                return self._kda_inproj_fp8_hip.forward(
+                    hidden_states=hidden_states,
+                    qkvg_proj=self.fused_qkvg_proj,
+                    f_b_proj=self.f_b_proj,
+                    defer_f_b=defer_f_b,
                 )
-                # Fused KDA decode consumes f_a and applies f_b itself.
-                if defer_f_b:
-                    forget_gate = f_a
-                elif self._bfa_f_b_w is None:
-                    # No BF16 f_b cache (restored processed state or non-BF16 activations).
-                    forget_gate = self.f_b_proj(f_a.contiguous())[0]
-                else:
-                    forget_gate = k3_kda_inproj_fp8_f_b(
-                        f_a=f_a, f_b_weight=self._bfa_f_b_w
-                    )
-                return qkv, beta, forget_gate, g_proj_states
 
             if self._bfa_w is not None:
                 w = self._bfa_w

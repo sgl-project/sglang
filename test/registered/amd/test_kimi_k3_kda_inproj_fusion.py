@@ -27,7 +27,10 @@ from sglang.srt.models.kimi_k3 import (
     KimiK3DeltaAttention,
     _merge_weights_as_views,
 )
-from sglang.srt.models.kimi_k3_rocm_quant import k3_kda_inproj_fp8_tail_rows
+from sglang.srt.models.kimi_k3_amd.kda_inproj import (
+    KimiK3KdaInprojFp8Hip,
+    k3_kda_inproj_fp8_tail_rows,
+)
 from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -141,7 +144,7 @@ class TestKimiK3KDAInProjFusion(CustomTestCase):
             _qkvgbfa_sizes=self.all_sizes,
             _qkvgbfa_bs_limit=256,
             _qkvgbfa_layer=None,
-            _qkvgbfa_in_qkvg_proj=False,
+            _kda_inproj_fp8_hip=None,
             _qkvg_gate_float_shard=False,
             _bfa_f_b_w=self.f_b_w,
             _bfa_alt_stream=None,
@@ -225,7 +228,7 @@ class TestKimiK3QuarkFp8KDAInProj(CustomTestCase):
             f_b_proj=_QuarkFp8Linear(PROJ_TP, HEAD_DIM, dev),
             _bfa_w=None,
             _qkvgbfa_sizes=None,
-            _qkvgbfa_in_qkvg_proj=False,
+            _kda_inproj_fp8_hip=None,
             _qkvg_gate_float_shard=False,
         )
         cls.exact = {
@@ -235,28 +238,26 @@ class TestKimiK3QuarkFp8KDAInProj(CustomTestCase):
         merged = copy.deepcopy(split)
         # fused_qkvg_proj with the [f_a | b | pad] rows reserved at init.
         tail = k3_kda_inproj_fp8_tail_rows(
-            wide_rows=WIDE,
             quant_config=_QuarkFp8Config(),
-            qkvg_prefix="fused_qkvg_proj",
-            f_a_proj=merged.f_a_proj,
-            b_proj=merged.b_proj,
-            f_b_proj=merged.f_b_proj,
+            prefix="kda",
+            hidden_size=HIDDEN,
+            head_dim=HEAD_DIM,
+            local_num_heads=HEADS_TP,
+            head_tp_size=8,
         )
         wide = merged.fused_qkvg_proj
         for param in (wide.weight, wide.weight_scale):
             pad = param.data.new_empty((tail, *param.shape[1:]))
             param.data = torch.cat([param.data, pad])
         merged.__dict__.update(
-            _kda_inproj_tail_rows=tail,
+            _kda_inproj_fp8_hip=KimiK3KdaInprojFp8Hip(tail_rows=tail),
             _qkvgbfa_layer=None,
             _qkvgbfa_bs_limit=256,
-            _qkvgbfa_in_qkvg_proj=False,
-            _qkvg_gate_float_shard=False,
             _bfa_f_b_w=None,
             _derived_weight_cache_error=None,
             o_norm=SimpleNamespace(weight=torch.ones(1, dtype=torch.bfloat16)),
         )
-        cls.merged_rows = KimiK3DeltaAttention._merge_kda_inproj_fp8(merged)
+        KimiK3DeltaAttention._merge_bfa_weights(merged)
         # The loader's process_weights_after_loading pass, after post_load_weights.
         for attn in (split, merged):
             for name in ("fused_qkvg_proj", "f_a_proj", "b_proj", "f_b_proj"):
@@ -266,11 +267,10 @@ class TestKimiK3QuarkFp8KDAInProj(CustomTestCase):
 
     def test_merged_rows_replace_the_wide_weight(self):
         """The merged rows must be fused_qkvg_proj's only copy, not a second one."""
-        self.assertTrue(self.merged_rows)
         self.assertIsNone(self.merged._qkvgbfa_layer)
         weight = self.merged.fused_qkvg_proj.weight
         self.assertEqual(weight.shape[0], HIDDEN)
-        self.assertEqual(weight.shape[1], sum(self.merged._qkvgbfa_sizes))
+        self.assertEqual(weight.shape[1], sum(self.merged._kda_inproj_fp8_hip.sizes))
         self.assertEqual(weight.shape[1] % 64, 0)
 
     def test_merged_matches_split_projections(self):
