@@ -3089,12 +3089,19 @@ class AiterAttnBackend(AttentionBackend):
             if forward_batch.forward_mode.is_target_verify()
             else None
         )
-        if self.use_mla and forward_batch.forward_mode.is_target_verify():
-            # MLA graph verify plans with num_draft_tokens, so check the exact token count.
-            self._check_mla_fp8_q_asm_verify_window(
-                num_tokens=forward_batch.input_ids.shape[0],
-                batch_size=forward_batch.batch_size,
-            )
+        if (
+            self.use_mla_fp8_q_asm
+            and self.use_mla
+            and forward_batch.forward_mode.is_target_verify()
+        ):
+            # MLA graph verify plans with num_draft_tokens: check the exact token count,
+            # and the declared window when replay has one (capture has no spec_info).
+            bs = forward_batch.batch_size
+            num_tokens = [forward_batch.input_ids.shape[0]]
+            if forward_batch.spec_info is not None:
+                num_tokens.append(bs * forward_batch.spec_info.draft_token_num)
+            for n in num_tokens:
+                self._check_mla_fp8_q_asm_verify_window(num_tokens=n, batch_size=bs)
         self._apply_cuda_graph_metadata(
             bs=forward_batch.batch_size,
             req_pool_indices=forward_batch.req_pool_indices,
