@@ -396,6 +396,15 @@ class TestPythonChatTemplateSegments(CustomTestCase):
 
 class ServingChatTestCase(CustomTestCase):
     # ------------- common fixtures -------------
+    @classmethod
+    def setUpClass(cls):
+        # The per-test collection in _close_event_loops would otherwise walk
+        # every object the imports created; freezing the survivors of one
+        # collection makes it scan only what tests allocate.
+        gc.collect()
+        gc.freeze()
+        cls.addClassCleanup(gc.unfreeze)
+
     def setUp(self):
         # The serving layer reads its config from the bags, so the fixture has
         # to publish one rather than hang the values off a mock manager.
