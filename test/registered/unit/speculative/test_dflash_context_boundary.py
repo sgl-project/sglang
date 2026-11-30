@@ -2,11 +2,12 @@
 
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import torch
 
 from sglang.srt.layers.attention.dsa_backend import DeepseekSparseAttnBackend
+from sglang.srt.managers.hisparse_coordinator import HiSparseSpecSwapManager
 from sglang.srt.managers.tp_worker import TpModelWorker
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
@@ -18,6 +19,23 @@ register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 
 class ContextBoundaryTests(CustomTestCase):
+    def test_b12_metadata_bucket_does_not_inflate_physical_scratch(self):
+        coordinator = MagicMock(
+            mem_pool_device=SimpleNamespace(layer_num=3),
+            req_to_token_pool=SimpleNamespace(req_to_token=torch.empty((2, 16))),
+            device="cpu",
+            is_dsv4_hisparse=False,
+            top_k=2048,
+            device_buffer_size=4096,
+        )
+        manager = HiSparseSpecSwapManager(coordinator, num_draft_tokens=12)
+        self.assertEqual(manager.scratch_capacity, 20480)
+        self.assertEqual(tuple(manager.req_to_scratch.shape), (3, 2, 20480))
+        self.assertEqual(manager.states[0].scratch_state.shape[1], 5 * 32768)
+        self.assertEqual(tuple(manager.top_k_device_locs.shape), (2, 12, 2048))
+        with self.assertRaises(ValueError):
+            HiSparseSpecSwapManager(coordinator, num_draft_tokens=13)
+
     def test_independent_layout_rejects_native_ring_before_initialization(self):
         from sglang.srt.arg_groups.speculative_hook import _handle_dflash
 
@@ -59,7 +77,7 @@ class ContextBoundaryTests(CustomTestCase):
         return SimpleNamespace(
             forward_mode=SimpleNamespace(is_extend=lambda: extend),
             is_extend_in_batch=False,
-            sampling_info=SimpleNamespace(is_all_greedy=greedy),
+            sampling_info=SimpleNamespace(facts=SimpleNamespace(all_greedy=greedy)),
             reqs=(
                 []
                 if idle
