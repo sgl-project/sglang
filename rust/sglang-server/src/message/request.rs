@@ -145,6 +145,12 @@ pub fn into_requests(
             "session_id and session_params cannot both be set.".into(),
         ));
     }
+    // Logprob text comes from the decoder that skip_detokenize turns off.
+    if skip_detokenize == Some(true) && return_text_in_logprobs == Some(true) {
+        return Err(Error::Validation(
+            "skip_detokenize and return_text_in_logprobs cannot both be true.".into(),
+        ));
+    }
     let in_session = session_params
         .as_ref()
         .is_some_and(|params| params.id.is_some());
@@ -1315,6 +1321,18 @@ mod tests {
                     .all(|request| request.skip_detokenize == expected)
             );
         }
+    }
+
+    #[test]
+    fn skip_detokenize_rejects_logprob_text() {
+        let body = r#"{"text": "hi", "skip_detokenize": true, "return_text_in_logprobs": true}"#;
+        let error = requests(body).unwrap_err();
+        assert!(
+            error.to_string().contains("return_text_in_logprobs"),
+            "{error}"
+        );
+        let body = r#"{"text": "hi", "skip_detokenize": true, "return_text_in_logprobs": false}"#;
+        assert!(requests(body).is_ok());
     }
 
     #[test]
