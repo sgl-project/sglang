@@ -1,43 +1,58 @@
-# Kimi-K3.1-Pro GB300 AgentX reproduction image: unified
+# Kimi-K3.1-Pro GB300 AgentX image: consolidated
 
-**UNMEASURED.** This image merges the lines of the measured runs (v16 stack + c104 prefill stack + admission cap + TP16 decode) and was never benchmarked. To reproduce a measured result use a `k31pro-agentx/seq*` branch.
+One image for three lines of Kimi-K3.1-Pro FP4 GB300 Dynamo+SGLang AgentX points:
+
+| Line | Points | Decode | Megakernel |
+| --- | --- | --- | --- |
+| High throughput | 5P1D c960 (TP28), 3P1D c520 and 2P1D c300 (TP32) | attention DP, DCP2/DCP8 | no |
+| Mid curve | 1P5D c104/c64/c44/c24 (TP8/DCP8), 1P3D c16 (TP16/DCP16) | megakernel | DCP > 1 runtime |
+| Min latency | aggregated TP16 c1 (DCP1) | megakernel | DCP1 runtime |
 
 | Component | Source |
 | --- | --- |
-| Base image | `lmsysorg/sglang:nightly-dev-20261122-e96e9675@sha256:2207e32ab09acb8ee120abd9a6ef0dba17c1570d19117f306b08b9e3faf42cc6` (arm64 manifest `sha256:e5f39e93375cda37592c093fff705dc689b55845578aab4a1664f02b79d97c97`) |
-| SGLang | `nvpohanh/sglang` branch `k31pro-agentx/unified`, commit `f27831273d4475e93f8ec6450136d19c496b9913` |
-| sgl-nvidia-mega | `nvpohanh/sgl-nvidia-mega` branch `k31pro-agentx/unified`, commit `31caae5321087df8b02be8e2b88b08a3dda23a23` |
-| ai-dynamo | base image's ai-dynamo 1.8.0.dev20261121 + `docker/k31pro-agentx-dynamo-latebind.patch` (ai-dynamo/dynamo `da2eed82` on `17d644fe`: `DYN_SGLANG_LATE_BIND_DECODE`) |
+| SGLang | `nvpohanh/sglang` branch `k31pro-agentx/consolidated` (SGLang `main` 972a1ae0e8 + the three lines) |
+| sgl-nvidia-mega | `nvpohanh/sgl-nvidia-mega` branch `k31pro-agentx/consolidated`, commit in `docker/mega-release-ref.txt` |
+| ai-dynamo | `1.8.0.dev20261121` + `docker/k31pro-agentx-dynamo-latebind.patch` (`DYN_SGLANG_LATE_BIND_DECODE`) |
 
-Composition: SGLang `f27831273d` merges `k31pro-agentx/seq1619-c44` (v16), `seq1603-c104` (frontend encode cache, DSA-DCP IMA fix, TP-split shared-expert DWDP) and `seq1319-c16` (admission cap + TP8 -> TP16 DCP relayout; the cap is also seq1150's); every feature keeps its own flag / env, and the SGLang code merged without conflicts. sgl-nvidia-mega `31caae5321` is the v16 stack (`seq1619-c44`, which contains the c104 and cap lines' mega commits) plus the TP16 Domino draft fix (`seq1319-c16`). Checked on CPU only: every changed SGLang module and the mega plugin import; mega's `test/unit/test_contract.py` fails the same 34 cases as the measured seq1619 pair (none introduced by the merge).
+## Official build (SGLang admins)
+
+`docker/Dockerfile` on this branch builds everything from source like a nightly, with three changes:
+
+- sgl-nvidia-mega always comes from `https://github.com/nvpohanh/sgl-nvidia-mega.git` at
+  `K31PRO_AGENTX_MEGA_COMMIT` (= `docker/mega-release-ref.txt`). The release workflows'
+  `SGL_NVIDIA_MEGA_REF` / `SGL_NVIDIA_MEGA_COMMIT` (Mega `main`) are ignored on this branch.
+- ai-dynamo is pinned to `1.8.0.dev20261121` instead of the latest prerelease.
+- ai-dynamo's `dynamo/sglang/register.py` gets the late-bind patch; the build checks its sha256 before
+  and after.
+
+For example, `release-docker-dev.yml` with `pr_number` set to a PR from this branch, or locally:
+
+```bash
+docker buildx build --platform linux/arm64 -f docker/Dockerfile \
+  --build-arg BRANCH_TYPE=local --build-arg CUDA_VERSION=13.0.3 --build-arg BUILD_TYPE=all \
+  -t lmsysorg/sglang:dev-k31pro-agentx .
+```
+
+## Overlay build (what the jhb test runs used)
+
+`docker/k31pro-agentx.Dockerfile` checks the two commits out in place in
+`lmsysorg/sglang:nightly-dev-20261122-e96e9675` and patches ai-dynamo. Python only; nothing is compiled.
+
+```bash
+docker buildx build --platform linux/arm64 -f docker/k31pro-agentx.Dockerfile -t k31pro-agentx:consolidated .
+```
+
+## Switches that select each line's measured paths
+
+- High throughput: `SGLANG_DISAGGREGATION_DCP_FAN_OUT=1` on prefill and decode selects the DCP fan-out
+  relayout (DCP2 prefill to DCP8 decode); without it a DCP-N to DCP-kN pair uses the dual-peer relayout
+  of the mid-curve TP16 point. Its other features keep their own `SGLANG_OPT_*` / `SGLANG_K3_*` switches,
+  all off by default. The DFlash verify row shard is on by default and off whenever a megakernel runtime
+  is bound.
+- Mid curve: `--enable-nvidia-megakernel` at DCP8/DCP16 binds the DCP > 1 DFlash runtime;
+  `DYN_SGLANG_LATE_BIND_DECODE=1` and `SGLANG_PD_LATE_BIND=1` on prefill enable late binding.
+- Min latency: `--enable-nvidia-megakernel` at DCP1 binds the DCP1 DFlash runtime;
+  `SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION=1`.
 
 Third-party notices: `docker/THIRD_PARTY_NOTICES.md` in this branch and `NOTICE` in sgl-nvidia-mega;
 each adapted file names its origin (vLLM, DeepGEMM, FlashInfer, ai-dynamo) in its header.
-
-## Build
-
-Everything is Python; the build only checks out two commits and patches one installed
-file. It needs network access to github.com.
-
-```bash
-# from a checkout of this branch (the build context must contain docker/)
-docker buildx build --platform linux/arm64 \
-  -f docker/k31pro-agentx.Dockerfile \
-  -t k31pro-agentx:unified .
-
-# or straight from GitHub
-docker buildx build --platform linux/arm64 \
-  -f docker/k31pro-agentx.Dockerfile \
-  -t k31pro-agentx:unified \
-  https://github.com/nvpohanh/sglang.git#k31pro-agentx/unified
-```
-
-The image records what it holds in `/sgl-workspace/K31PRO_AGENTX_PROVENANCE.json`.
-The build fails if a checkout does not land on the pinned commit or if `register.py`
-does not hash to the measured image's bytes before and after the patch.
-
-Differences from the measured image (v3 + overlay), none of which changes the code that runs:
-the measured run imported SGLang from an overlay on `PYTHONPATH` over SGLang 4e6b48ae16 and
-sgl-nvidia-mega 4a94929; here both are checked out in place. Package version strings differ
-(SGLang's dist-info still names e96e9675, ai-dynamo keeps 1.8.0.dev20261121 instead of
-1.8.0.dev20261121+latebind). Launch flags and environment for the run are in its InferenceMAX recipe.

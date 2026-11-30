@@ -539,10 +539,24 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     uv pip install nixl nixl-cu13 --no-deps \
     && uv pip install "cuda-python>=13,<14"
 
-# Install the latest available AI Dynamo prerelease from NVIDIA's package index.
+# k31pro-agentx: the AI Dynamo prerelease the Kimi-K3.1-Pro GB300 AgentX recipes
+# ran with (ai-dynamo/dynamo 17d644fe), plus its late-bound decode
+# (DYN_SGLANG_LATE_BIND_DECODE, docker/k31pro-agentx-dynamo-latebind.patch).
+# The sha256 checks stop the build if the installed register.py is not the one
+# the patch was made for.
+ARG AI_DYNAMO_VERSION=1.8.0.dev20261121
+ARG DYNAMO_REGISTER_SHA256_BEFORE=0d003d7793df95b4075cc1c3adc1995c9374be46435f5fd4e04f33dee05fc5b3
+ARG DYNAMO_REGISTER_SHA256_AFTER=9098eb64021e6565e246782abeb4e5555e020ea10457d3ae5aab672a676da251
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv pip install --prerelease=allow --index-strategy unsafe-best-match \
-        --extra-index-url https://pypi.nvidia.com/ ai-dynamo
+        --extra-index-url https://pypi.nvidia.com/ "ai-dynamo==${AI_DYNAMO_VERSION}"
+RUN --mount=type=bind,source=docker/k31pro-agentx-dynamo-latebind.patch,target=/tmp/dynamo-latebind.patch \
+    set -eux; \
+    REG="$(python3 -c 'import importlib.util, pathlib; s = importlib.util.find_spec("dynamo"); print(pathlib.Path(list(s.submodule_search_locations)[0]) / "sglang" / "register.py")')"; \
+    echo "${DYNAMO_REGISTER_SHA256_BEFORE}  ${REG}" | sha256sum -c -; \
+    cd "$(dirname "$(dirname "$(dirname "${REG}")")")"; \
+    git apply --verbose /tmp/dynamo-latebind.patch; \
+    echo "${DYNAMO_REGISTER_SHA256_AFTER}  ${REG}" | sha256sum -c -
 
 # Install the AWS EFA userspace for NIXL's LIBFABRIC backend, Mooncake's EFA
 # transport and NCCL over aws-ofi-nccl.
@@ -600,12 +614,12 @@ FROM scratch AS mega_source_0
 WORKDIR /src
 
 FROM scratch AS mega_source_1
-ARG SGL_NVIDIA_MEGA_REPO="https://github.com/sgl-project/sgl-nvidia-mega.git"
-# Keep the legacy commit argument as a fallback for existing build scripts.
-ARG SGL_NVIDIA_MEGA_COMMIT
-# Explicit REF takes precedence; otherwise use the legacy commit or main.
-ARG SGL_NVIDIA_MEGA_REF=${SGL_NVIDIA_MEGA_COMMIT:-main}
-ADD --keep-git-dir=true ${SGL_NVIDIA_MEGA_REPO}#${SGL_NVIDIA_MEGA_REF} /src/
+# k31pro-agentx: this branch always builds the consolidated K3.1 megakernel line
+# from the fork, at the commit in docker/mega-release-ref.txt. The release
+# workflows' SGL_NVIDIA_MEGA_REF / SGL_NVIDIA_MEGA_COMMIT (Mega main) are ignored.
+ARG SGL_NVIDIA_MEGA_REPO="https://github.com/nvpohanh/sgl-nvidia-mega.git"
+ARG K31PRO_AGENTX_MEGA_COMMIT=7e2cf4f8517ac452f1b080a107c5304fa2688222
+ADD --keep-git-dir=true ${SGL_NVIDIA_MEGA_REPO}#${K31PRO_AGENTX_MEGA_COMMIT} /src/
 
 FROM mega_source_${ENABLE_SGL_NVIDIA_MEGA} AS mega_source
 
