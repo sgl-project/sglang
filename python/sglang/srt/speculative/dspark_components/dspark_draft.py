@@ -232,9 +232,11 @@ def _draft_step(
     logits_out: Optional[torch.Tensor],
     sharded_accept: bool,
 ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
+    activation = markov_head.step_logits_activation
     # The fused kernel has no vocab mask, and softcap rounding can tie its argmax.
     if (
-        logits_out is None
+        activation is None
+        and logits_out is None
         and len(prev_tokens) == 1
         and markov_head.step_vocab_limit is None
         and markov_head.step_softcap is None
@@ -249,9 +251,27 @@ def _draft_step(
                 w2_weight=w2_weight,
             )
             return tokens, state
-    bias, state = markov_head.step_bias(
-        prev_tokens, hidden_states=hidden_states, state=state
+    # A folded step passes its latents as bias; the sampling kernel computes the bias.
+    folded = (
+        markov_head.step_fold(prev_tokens, hidden_states=hidden_states, state=state)
+        if sharded_accept and activation is None
+        else None
     )
+    if folded is None:
+        fold = None
+        bias, state = markov_head.step_bias(
+            prev_tokens, hidden_states=hidden_states, state=state
+        )
+    else:
+        bias, fold, state = folded
+    step_dtype = markov_head.step_logits_dtype(base_logits.dtype)
+    if activation is not None:
+        # The sampler adds the bias itself; activate the sum, rounded to the step
+        # dtype as the sampler would round it, and add nothing.
+        refined = base_logits.to(torch.float32, copy=True)
+        refined[:, : bias.shape[1]] += bias.float()
+        base_logits = activation(refined.to(step_dtype))
+        bias = torch.zeros_like(bias)
     shard = markov_head.vocab_shard
     sharded = (
         {}
@@ -269,12 +289,13 @@ def _draft_step(
         key=noise.key,
         offset=noise.offset,
         step=step,
-        step_dtype=markov_head.step_logits_dtype(base_logits.dtype),
+        step_dtype=step_dtype,
         logits_out=logits_out,
         # Rows sample at their temperatures only when the step logits are kept.
         has_sampled_rows=None if logits_out is not None else False,
         softcap=markov_head.step_softcap,
         vocab_limit=markov_head.step_vocab_limit,
+        **({} if fold is None else {"fold": fold}),
         **sharded,
     )
     return tokens, state
