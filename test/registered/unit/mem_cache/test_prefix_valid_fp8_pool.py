@@ -38,6 +38,7 @@ def _make_pool(row_dim, total_slots, dtype=fp8_dtype):
     pool.dtype = dtype
     pool.store_dtype = torch.uint8 if dtype == fp8_dtype else dtype
     pool.start_layer = 0
+    pool.use_hnd = False
     pool.row_dim = pool.v_row_dim = pool.head_dim = pool.v_head_dim = row_dim
     k, v = make_kv_cache(total_slots, row_dim, dtype)
     pool.k_buffer, pool.v_buffer = (
