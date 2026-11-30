@@ -64,6 +64,26 @@ if _use_aiter:
     from aiter.utility.fp4_utils import e8m0_shuffle
 
 
+def _unshuffle_weight_16x16(weight: torch.Tensor) -> torch.Tensor:
+    """Invert aiter `shuffle_weight(weight, (16, 16))` on uint8 [E, N, K] storage."""
+    experts, rows, cols = weight.shape
+    return (
+        weight.view(experts, rows // 16, cols // 32, 2, 16, 16)
+        .permute(0, 1, 4, 2, 3, 5)
+        .reshape(experts, rows, cols)
+    )
+
+
+def _unshuffle_e8m0_scale(scale: torch.Tensor) -> torch.Tensor:
+    """Invert aiter `e8m0_shuffle` on [E, N, K // 32] storage it did not pad."""
+    experts, rows, groups = scale.shape
+    return (
+        scale.view(experts * rows // 32, groups // 8, 4, 16, 2, 2)
+        .permute(0, 5, 3, 1, 4, 2)
+        .reshape(experts, rows, groups)
+    )
+
+
 def _pad_tp_chunks(
     loaded_weight: torch.Tensor, *, dim: int, tp_size: int, padded: int
 ) -> torch.Tensor:
@@ -211,6 +231,8 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
         from sglang.srt.layers.moe.fused_moe_triton import FusedMoeWeightScaleSupported
 
         original_weight_loader = extra_weight_attrs.get("weight_loader")
+        layer.quark_mxfp4_scales_shuffled = False
+        layer.quark_mxfp4_weights_shuffled = False
 
         # Handle source-checkpoint -> MXFP4 requantization at load time. The
         # source may be NVFP4 (ModelOpt/Quark) or FP8 (block-quantized).
@@ -1065,6 +1087,7 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
             copy_or_rebind_param(
                 layer, "w2_weight_scale", w2_weight_scale.view(s0, s1, -1)
             )
+            layer.quark_mxfp4_scales_shuffled = True
         # Pre-shuffle weight
         if _is_gfx1250:
             # gfx1250 grouped kernel expects GUGU (gate/up row-interleaved) layout.
@@ -1089,6 +1112,7 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
             )
             layer.w13_weight.is_shuffled = True
             layer.w2_weight.is_shuffled = True
+            layer.quark_mxfp4_weights_shuffled = True
 
         if hasattr(layer, "dispatcher"):
             # Weights are stored as torch.uint8 but semantically MXFP4
@@ -1104,6 +1128,20 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
         from sglang.srt.layers.moe.gluon_backend import prepare_gluon_moe_weights
 
         prepare_gluon_moe_weights(layer)
+
+    def restore_weights_before_loading(self, layer: torch.nn.Module) -> None:
+        # A reload may cover only some experts, and post-processing reshuffles
+        # every expert, so return the whole buffer to checkpoint layout first.
+        if layer.quark_mxfp4_scales_shuffled:
+            for name in ("w13_weight_scale", "w2_weight_scale"):
+                param = getattr(layer, name)
+                param.data.copy_(_unshuffle_e8m0_scale(param.data))
+            layer.quark_mxfp4_scales_shuffled = False
+        if layer.quark_mxfp4_weights_shuffled:
+            for name in ("w13_weight", "w2_weight"):
+                param = getattr(layer, name)
+                param.data.copy_(_unshuffle_weight_16x16(param.data))
+            layer.quark_mxfp4_weights_shuffled = False
 
     def create_moe_runner(
         self, layer: torch.nn.Module, moe_runner_config: MoeRunnerConfig
