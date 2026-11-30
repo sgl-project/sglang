@@ -681,6 +681,15 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             and not self.spec_algorithm.supports_grammar_overlap()
         )
 
+    def custom_logit_processor_needs_sync(self) -> bool:
+        """Custom logit processors at verify read req.output_ids, which only
+        result processing extends."""
+        return (
+            self.sampling_info is not None
+            and self.sampling_info.facts.custom_logit_processor
+            and not self.spec_algorithm.is_none()
+        )
+
     def prepare_encoder_info_extend(
         self, input_ids: List[array[int]], seq_lens: List[int]
     ):
