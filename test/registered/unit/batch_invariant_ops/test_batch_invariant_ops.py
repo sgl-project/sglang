@@ -247,9 +247,12 @@ class TestBatchInvariantOps(CustomTestCase):
 
     def test_flashinfer_mxfp8_fallbacks(self):
         """Under the mode, an input outside FlashInfer's batch-invariant kernels
-        (rows over 128 KiB) and the env opt-out run the previous kernels: the
+        raises FlashInfer's error before any launch (SGLang mirrors none of the
+        kernels' shape limits), and the env opt-out runs the previous kernels: the
         output is the pinned path's bit for bit and no batch-invariant kernel is
         launched (CUPTI kernel names)."""
+        from flashinfer.batch_invariant import BatchInvariantUnsupportedError
+
         from sglang.srt.environ import envs
         from sglang.srt.layers.quantization import fp8_utils
         from sglang.srt.layers.quantization.batch_invariant_quant import (
@@ -260,50 +263,32 @@ class TestBatchInvariantOps(CustomTestCase):
             self.skipTest("FlashInfer batch-invariant MXFP8 kernels are unavailable")
         from flashinfer import mxfp8_quantize
 
-        kernels = _cuda_kernel_names
         generator = torch.Generator(device=device_type).manual_seed(0)
         lin = fp8_utils.flashinfer_mxfp8_blockscaled_linear
-        cases = {
-            # rows over 128 KiB: the quantizer and the GEMM keep the previous kernels
-            "long rows": (
-                torch.randn(16, 66048, dtype=torch.bfloat16, generator=generator),
-                4096,
-                False,
-            ),
-            # the env opt-out keeps both previous kernels
-            "opt-out": (
-                torch.randn(16, 4096, dtype=torch.bfloat16, generator=generator),
-                256,
-                True,
-            ),
-        }
-        for name, (x, n, opt_out) in cases.items():
-            with self.subTest(case=name):
-                weight = torch.randn(
-                    n, x.shape[1], dtype=torch.bfloat16, generator=generator
-                )
-                w_q, w_sf = mxfp8_quantize(weight, is_sf_swizzled_layout=True)
-                with set_batch_invariant_mode(True):
-                    with (
-                        envs.SGLANG_ENABLE_DETERMINISTIC_FLASHINFER_BI_KERNELS.override(
-                            False
-                        )
-                    ):
-                        pinned = lin(x, w_q, w_sf, backend="cute-dsl", pin_tactic=True)
-                    if opt_out:
-                        with envs.SGLANG_ENABLE_DETERMINISTIC_FLASHINFER_BI_KERNELS.override(
-                            False
-                        ):
-                            out = lin(x, w_q, w_sf, backend="cute-dsl")
-                            names = kernels(
-                                lambda: lin(x, w_q, w_sf, backend="cute-dsl")
-                            )
-                    else:
-                        out = lin(x, w_q, w_sf, backend="cute-dsl")
-                        names = kernels(lambda: lin(x, w_q, w_sf, backend="cute-dsl"))
-                torch.testing.assert_close(out, pinned, rtol=0, atol=0)
-                bi_kernels = [k for k in names if "batch_invariant" in k]
-                self.assertFalse(bi_kernels, bi_kernels)
+        with self.subTest(case="unsupported rows"):
+            # rows beyond the batch-invariant quantizer's row limit
+            x = torch.randn(16, 66048, dtype=torch.bfloat16, generator=generator)
+            weight = torch.randn(4096, 66048, dtype=torch.bfloat16, generator=generator)
+            w_q, w_sf = mxfp8_quantize(weight, is_sf_swizzled_layout=True)
+            with set_batch_invariant_mode(True):
+                with self.assertRaises(BatchInvariantUnsupportedError):
+                    lin(x, w_q, w_sf, backend="cute-dsl")
+        with self.subTest(case="opt-out"):
+            x = torch.randn(16, 4096, dtype=torch.bfloat16, generator=generator)
+            weight = torch.randn(256, 4096, dtype=torch.bfloat16, generator=generator)
+            w_q, w_sf = mxfp8_quantize(weight, is_sf_swizzled_layout=True)
+            with set_batch_invariant_mode(True):
+                with envs.SGLANG_ENABLE_DETERMINISTIC_FLASHINFER_BI_KERNELS.override(
+                    False
+                ):
+                    pinned = lin(x, w_q, w_sf, backend="cute-dsl", pin_tactic=True)
+                    out = lin(x, w_q, w_sf, backend="cute-dsl")
+                    names = _cuda_kernel_names(
+                        lambda: lin(x, w_q, w_sf, backend="cute-dsl")
+                    )
+            torch.testing.assert_close(out, pinned, rtol=0, atol=0)
+            bi_kernels = [k for k in names if "batch_invariant" in k]
+            self.assertFalse(bi_kernels, bi_kernels)
 
     def test_small_matrices(self):
         """Test batch invariance with small matrix sizes"""

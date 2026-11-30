@@ -2441,31 +2441,18 @@ def _log_mxfp8_device_fallback(device: torch.device) -> None:
     )
 
 
-@lru_cache(maxsize=None)
-def _log_mxfp8_shape_fallback(
-    n: int, k: int, output_dtype: torch.dtype, backend: str
-) -> None:
-    logger.info(
-        "Deterministic MXFP8 linear (N=%d, K=%d, %s, backend=%s) is outside "
-        "FlashInfer's batch-invariant GEMM; running the pinned-tactic path",
-        n,
-        k,
-        output_dtype,
-        backend,
-    )
-
-
 def _mxfp8_linear_batch_invariant(
-    weight: torch.Tensor, output_dtype: torch.dtype, backend: str, device_ok: bool
+    output_dtype: torch.dtype, backend: str, device_ok: bool
 ) -> bool:
     """Whether the dense MXFP8 GEMM runs FlashInfer's batch-invariant kernel: the
-    deterministic mode on this device (``device_ok``, evaluated once per call), one
-    of FlashInfer's 128x4-scale backends and a weight the kernel takes. Other
-    shapes keep the pinned-tactic path. Never reads M."""
+    deterministic mode on this device (``device_ok``, evaluated once per call) and
+    one of FlashInfer's 128x4-scale backends; `trtllm` keeps its own path. The
+    batch-invariant GEMM returns bf16 / fp16 only, so an fp32 output keeps the
+    previous GEMM. Never reads a shape or M."""
     return (
         device_ok
         and backend in ("cutlass", "cute-dsl")
-        and _bi_quant().mm_mxfp8_batch_invariant_shape_ok(weight, output_dtype)
+        and output_dtype in (torch.bfloat16, torch.float16)
     )
 
 
@@ -2492,9 +2479,10 @@ def flashinfer_mxfp8_blockscaled_linear(
 
     Under the deterministic mode the activation quantizer and the GEMM run
     FlashInfer's batch-invariant kernels (`use_flashinfer_bi_quantizers`): a row's
-    bits do not depend on M or on tuning. pin_tactic covers the shapes outside the
-    batch-invariant GEMM: it skips autotuning, since tactics tuned per M bucket
-    change the fp32 reduction order, breaking row-wise batch invariance.
+    bits do not depend on M or on tuning. pin_tactic covers the calls outside it
+    (the `trtllm` backend, fp32 output, the opt-out): it skips autotuning, since
+    tactics tuned per M bucket change the fp32 reduction order, breaking row-wise
+    batch invariance.
     """
     input_2d = input.view(-1, input.shape[-1])
     output_shape = [*input.shape[:-1], weight.shape[0]]
@@ -2520,7 +2508,7 @@ def flashinfer_mxfp8_blockscaled_linear(
     if mode_on and not device_ok:
         _log_mxfp8_device_fallback(input_2d.device)
     if input_scale is None:
-        if device_ok and bi.mxfp8_quantizer_takes_rows(input_2d, 32):
+        if device_ok:
             q_input, x_scale_u8 = flashinfer_mxfp8_quantize(
                 input_2d, is_sf_swizzled_layout=True, alignment=32, batch_invariant=True
             )
@@ -2532,11 +2520,7 @@ def flashinfer_mxfp8_blockscaled_linear(
         q_input = input_2d
         x_scale_u8 = input_scale
 
-    batch_invariant = _mxfp8_linear_batch_invariant(
-        weight, output_dtype, backend, device_ok
-    )
-    if device_ok and not batch_invariant:
-        _log_mxfp8_shape_fallback(weight.shape[0], k, output_dtype, backend)
+    batch_invariant = _mxfp8_linear_batch_invariant(output_dtype, backend, device_ok)
 
     if (
         backend == "cute-dsl"

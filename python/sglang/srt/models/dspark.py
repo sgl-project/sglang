@@ -78,8 +78,7 @@ def _mxfp8_lm_head_matmul(hidden: torch.Tensor, lm_head: nn.Module) -> torch.Ten
     from flashinfer import block_scale_interleave, mm_mxfp8, mxfp8_quantize
 
     from sglang.srt.layers.quantization.batch_invariant_quant import (
-        mm_mxfp8_batch_invariant_shape_ok,
-        use_flashinfer_bi_mxfp8_quantizer,
+        use_flashinfer_bi_quantizers,
     )
 
     weight = lm_head.weight
@@ -97,9 +96,7 @@ def _mxfp8_lm_head_matmul(hidden: torch.Tensor, lm_head: nn.Module) -> torch.Ten
     hidden_bf16 = hidden.to(torch.bfloat16)
     # The deterministic mode runs the quantizer and the GEMM on FlashInfer's
     # batch-invariant kernels; otherwise the calls are unchanged.
-    if use_flashinfer_bi_mxfp8_quantizer(
-        hidden_bf16, 32
-    ) and mm_mxfp8_batch_invariant_shape_ok(cache[0], torch.bfloat16):
+    if use_flashinfer_bi_quantizers(hidden_bf16.device):
         h_q, h_sf = mxfp8_quantize(
             hidden_bf16,
             is_sf_swizzled_layout=True,

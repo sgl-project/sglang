@@ -1213,13 +1213,13 @@ def fused_experts_none_to_flashinfer_trtllm_fp8(
                 a_sf_t = a_sf_t.reshape(hidden_states.shape[0], -1).contiguous()
             else:
                 from sglang.srt.layers.quantization.batch_invariant_quant import (
-                    use_flashinfer_bi_mxfp8_quantizer,
+                    use_flashinfer_bi_quantizers,
                 )
                 from sglang.srt.layers.quantization.fp8_utils import (
                     flashinfer_mxfp8_quantize,
                 )
 
-                if use_flashinfer_bi_mxfp8_quantizer(hidden_states, 32):
+                if use_flashinfer_bi_quantizers(hidden_states.device):
                     a_q, a_sf = flashinfer_mxfp8_quantize(
                         hidden_states, False, batch_invariant=True
                     )

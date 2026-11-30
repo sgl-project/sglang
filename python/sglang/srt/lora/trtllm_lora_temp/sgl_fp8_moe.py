@@ -91,10 +91,10 @@ def fused_experts_fp8_sgl(
             from flashinfer import mxfp8_quantize
 
             from sglang.srt.layers.quantization.batch_invariant_quant import (
-                use_flashinfer_bi_mxfp8_quantizer,
+                use_flashinfer_bi_quantizers,
             )
 
-            if use_flashinfer_bi_mxfp8_quantizer(hidden_states, 32):
+            if use_flashinfer_bi_quantizers(hidden_states.device):
                 a_q, a_sf = mxfp8_quantize(
                     hidden_states, False, backend="auto", batch_invariant=True
                 )

@@ -543,10 +543,10 @@ def _fused_experts_flashinfer_mxfp4_cutlass(
         from flashinfer import mxfp8_quantize
 
         from sglang.srt.layers.quantization.batch_invariant_quant import (
-            use_flashinfer_bi_mxfp8_quantizer,
+            use_flashinfer_bi_quantizers,
         )
 
-        if use_flashinfer_bi_mxfp8_quantizer(x, 32):
+        if use_flashinfer_bi_quantizers(x.device):
             x, input_sf = mxfp8_quantize(
                 x,
                 is_sf_swizzled_layout=True,

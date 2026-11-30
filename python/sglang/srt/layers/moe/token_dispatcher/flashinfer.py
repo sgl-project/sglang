@@ -406,10 +406,10 @@ class FlashinferDispatcher(BaseDispatcher):
                 from flashinfer import mxfp8_quantize
 
                 from sglang.srt.layers.quantization.batch_invariant_quant import (
-                    use_flashinfer_bi_mxfp8_quantizer,
+                    use_flashinfer_bi_quantizers,
                 )
 
-                if use_flashinfer_bi_mxfp8_quantizer(x, 32):
+                if use_flashinfer_bi_quantizers(x.device):
                     x, x_sf = mxfp8_quantize(
                         x, False, backend="auto", batch_invariant=True
                     )

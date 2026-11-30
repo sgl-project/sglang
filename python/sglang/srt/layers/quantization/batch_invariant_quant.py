@@ -1,11 +1,14 @@
-"""FlashInfer's batch-invariant quantizer kernels under the deterministic mode.
+"""FlashInfer's batch-invariant kernels under the deterministic mode.
 
 Under ``--enable-deterministic-inference`` (and the batch-invariant mode it
 turns on) the activation quantizers and the dense MXFP8 GEMM run FlashInfer's
 batch-invariant kernels (``batch_invariant=True``): a row's bits do not depend
-on the batch it is in. Nothing here reads the batch size: a provider that
-changed with M would break batch invariance even though each provider is
-invariant on its own.
+on the batch it is in. The switch depends on the mode, the opt-out
+``SGLANG_ENABLE_DETERMINISTIC_FLASHINFER_BI_KERNELS`` and the device only, never
+on a shape or on M: SGLang mirrors none of FlashInfer's shape limits. An input
+outside the kernels' contract raises FlashInfer's
+``BatchInvariantUnsupportedError`` before any launch, at first use (the server's
+warm-up or graph capture in practice); the opt-out restores the previous kernels.
 """
 
 from __future__ import annotations
@@ -22,14 +25,6 @@ from sglang.srt.utils.device import is_flashinfer_available
 
 # Compute capabilities of FlashInfer's batch-invariant quantizer and GEMM kernels.
 _FLASHINFER_BI_QUANT_ARCHS = ((10, 0), (10, 3), (10, 7))
-# The longest padded input row FlashInfer's batch-invariant MXFP8 quantizer
-# accepts (K <= 65536 for bf16 / fp16, 32768 for fp32); it raises above it, so
-# `mxfp8_quantizer_takes_rows` mirrors its check. The GEMM rule bounds K at the
-# bf16 figure for every activation dtype, so an fp32 activation with K above the
-# quantizer's fp32 limit and a bf16 / fp16 output keeps the previous quantizer
-# and takes the batch-invariant GEMM; each kernel is invariant on its own.
-MXFP8_QUANT_MAX_ROW_BYTES = 128 * 1024
-MXFP8_GEMM_MAX_K = MXFP8_QUANT_MAX_ROW_BYTES // 2
 
 
 @functools.lru_cache(maxsize=None)
@@ -65,35 +60,3 @@ def use_flashinfer_bi_quantizers(device: torch.device) -> bool:
     batch-invariant kernels: the deterministic mode is on and
     `flashinfer_bi_quant_device_ok`. Depends on the device only, never on M."""
     return batch_invariant_or_deterministic() and flashinfer_bi_quant_device_ok(device)
-
-
-def mxfp8_quantizer_takes_rows(x: torch.Tensor, alignment: int) -> bool:
-    """Whether FlashInfer's batch-invariant MXFP8 quantizer takes the rows of
-    ``x`` quantized with ``alignment``: it pads K to a multiple of ``alignment``
-    and bounds the padded row bytes."""
-    padded_k = -(-x.shape[-1] // alignment) * alignment
-    return padded_k * x.element_size() <= MXFP8_QUANT_MAX_ROW_BYTES
-
-
-def use_flashinfer_bi_mxfp8_quantizer(x: torch.Tensor, alignment: int) -> bool:
-    """`use_flashinfer_bi_quantizers` for an MXFP8 activation ``x`` quantized
-    with the call site's ``alignment``; longer rows keep the previous quantizer."""
-    return mxfp8_quantizer_takes_rows(x, alignment) and use_flashinfer_bi_quantizers(
-        x.device
-    )
-
-
-def mm_mxfp8_batch_invariant_shape_ok(
-    weight: torch.Tensor, out_dtype: torch.dtype
-) -> bool:
-    """Whether FlashInfer's batch-invariant MXFP8 GEMM takes this weight: a
-    row-major (N, K) tensor with N % 8 == 0, 128 <= K <= the quantizer's row
-    limit and N >= 128, bf16 / fp16 output. Never reads M."""
-    n, k = weight.shape
-    return (
-        out_dtype in (torch.bfloat16, torch.float16)
-        and n % 8 == 0
-        and n >= 128
-        and 128 <= k <= MXFP8_GEMM_MAX_K
-        and weight.is_contiguous()
-    )

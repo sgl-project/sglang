@@ -374,11 +374,11 @@ class Mxfp4FlashinferTrtllmMoEMethod:
         """MXFP8 quant of the routed input, with the scale in the linear
         [tokens, hidden // 32] layout the routed MoE op requires."""
         from sglang.srt.layers.quantization.batch_invariant_quant import (
-            use_flashinfer_bi_mxfp8_quantizer,
+            use_flashinfer_bi_quantizers,
         )
         from sglang.srt.layers.quantization.fp8_utils import flashinfer_mxfp8_quantize
 
-        if use_flashinfer_bi_mxfp8_quantizer(hidden_states, hidden_size):
+        if use_flashinfer_bi_quantizers(hidden_states.device):
             x_quant, x_scale = flashinfer_mxfp8_quantize(
                 hidden_states, False, alignment=hidden_size, batch_invariant=True
             )
