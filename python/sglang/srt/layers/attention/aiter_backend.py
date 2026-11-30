@@ -207,18 +207,32 @@ _use_fp8_prefill_attn = (
     get_bool_env_var("SGLANG_AITER_FP8_PREFILL_ATTN", "True") and is_gfx95_supported()
 )
 
-# MHA prefill over a cached prefix: gather the latent straight into the compute
-# dtype and build K with one Triton kernel instead of cast + contiguous + torch.cat.
-_use_mla_prefix_fused_k = get_bool_env_var("SGLANG_AITER_MLA_PREFIX_FUSED_K", "False")
-
-# On top of the fused prefix K path: FP8 q/k/v into the gfx1250 ASM FP8 varlen
-# FMHA (hd192x128). Needs aiter with ROCm/aiter#7375; the gfx1250 pin in
-# docker/rocm.Dockerfile (07ff5f318) predates it, and older aiter runs a
-# different FP8 kernel here.
-_use_gfx1250_fp8_prefill_attn = (
-    get_bool_env_var("SGLANG_AITER_GFX1250_FP8_PREFILL_ATTN", "False")
+# MHA prefill over a cached prefix on gfx1250: gather the latent straight into the
+# compute dtype and build K with one Triton kernel instead of cast + contiguous +
+# torch.cat.
+_use_mla_prefix_fused_k = (
+    get_bool_env_var("SGLANG_AITER_MLA_PREFIX_FUSED_K", "False")
     and is_gfx1250_supported()
 )
+
+# On top of the fused prefix K path: FP8 q/k/v into the gfx1250 ASM FP8 varlen
+# FMHA (hd192x128) from ROCm/aiter#7375. Older aiter runs a different FP8 kernel
+# for the same call, so the backend checks for it at init.
+_use_gfx1250_fp8_prefill_attn = (
+    get_bool_env_var("SGLANG_AITER_GFX1250_FP8_PREFILL_ATTN", "False")
+    and _use_mla_prefix_fused_k
+)
+
+
+def _check_gfx1250_fp8_prefill_attn_aiter() -> None:
+    import aiter.ops.mha as aiter_mha
+
+    if not hasattr(aiter_mha, "fmha_fwd_fp8_varlen_asm"):
+        raise RuntimeError(
+            "SGLANG_AITER_GFX1250_FP8_PREFILL_ATTN=1 needs an aiter build with "
+            "ROCm/aiter#7375 (fmha_fwd_fp8_varlen_asm)."
+        )
+
 
 # Max qlen limitation of the asm ps kernels to handle q with bf16 dtype
 _MLA_ASM_PS_MAX_QLEN = 4
@@ -882,6 +896,8 @@ class AiterAttnBackend(AttentionBackend):
         self.use_fp8_prefill_attn = (
             _use_fp8_prefill_attn and self.fp8_prefill_num_head is not None
         )
+        if _use_gfx1250_fp8_prefill_attn and self.use_mla:
+            _check_gfx1250_fp8_prefill_attn_aiter()
         # Padding is only offered at GQA ratio 1, so the kv side takes the same
         # delta and the ratio the PS metadata is built for stays put.
         self.fp8_prefill_num_kv_head = self.num_kv_head + (
@@ -2826,7 +2842,7 @@ class AiterAttnBackend(AttentionBackend):
                 md.qo_indptr,
                 md.kv_indptr,
                 md.max_q_len,
-                md.max_kv_len,
+                md.batch_max_kv_len,
                 softmax_scale=layer.scaling,
                 causal=True,
             )
@@ -2840,7 +2856,7 @@ class AiterAttnBackend(AttentionBackend):
             md.qo_indptr,
             md.kv_indptr,
             md.max_q_len,
-            md.max_kv_len,
+            md.batch_max_kv_len,
             softmax_scale=layer.scaling,
             causal=True,
         )
