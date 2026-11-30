@@ -1631,7 +1631,7 @@ if __name__ == "__main__":
 @pytest.mark.parametrize("assignment", [False, True])
 @pytest.mark.parametrize("explicit_shape", [False, True])
 def test_server_fixture_calibrates_case_shape_with_quality_defaults(
-    assignment, explicit_shape, env_shape, monkeypatch
+    assignment, explicit_shape, env_shape, monkeypatch, request
 ):
     original = next(case for case in TWO_GPU_CASES if case.id == "wan2_2_t2v_a14b_2gpu")
     supplied = {"quality": "exact"}
@@ -1663,7 +1663,7 @@ def test_server_fixture_calibrates_case_shape_with_quality_defaults(
         monkeypatch.delenv("SGLANG_TEST_SERVE_ARGS", raising=False)
     monkeypatch.setattr(server_test_common, "get_dynamic_server_port", lambda: 19000)
     with patch.object(server_test_common, "ServerManager") as manager:
-        fixture = server_test_common.diffusion_server.__wrapped__(case)
+        fixture = server_test_common.diffusion_server.__wrapped__(case, request)
         try:
             next(fixture)
         finally:

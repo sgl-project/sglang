@@ -1356,14 +1356,17 @@ def test_component_is_not_kept_across_another_component_use():
 
 def test_component_offload_restores_cpu_after_failed_device_transfer():
     strategy = ComponentOffloadStrategy()
-    module = Mock()
+    module = torch.nn.Linear(2, 2)
     use = ComponentUse("DenoiseStage", "transformer")
     error = RuntimeError("CUDA out of memory")
 
-    with patch.object(
-        component_residency_strategies,
-        "_module_to_local_device",
-        side_effect=error,
+    with (
+        patch.object(
+            component_residency_strategies,
+            "_module_to_local_device",
+            side_effect=error,
+        ),
+        patch.object(module, "to", wraps=module.to) as move,
     ):
         try:
             strategy.prepare_for_use(module, use, ResidencyState())
@@ -1372,7 +1375,7 @@ def test_component_offload_restores_cpu_after_failed_device_transfer():
         else:
             raise AssertionError("expected the simulated device transfer to fail")
 
-    module.to.assert_called_once_with("cpu", non_blocking=False)
+    move.assert_called_once_with("cpu", non_blocking=False)
 
 
 def test_placement_modules_include_lazy_request_components():
