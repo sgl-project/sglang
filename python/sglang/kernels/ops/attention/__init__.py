@@ -382,7 +382,7 @@ register_kernel(
         op="attention.step5_dsa_append_ring",
         backend=KernelBackend.TRITON,
         target="sglang.kernels.ops.attention.step5_dsa_indexer:step5_dsa_append_ring",
-        capabilities=CUDA_ONLY,
+        capabilities=frozenset({CapabilityRequirement.cuda(min_sm=(8, 9))}),
     )
 )
 register_kernel(
