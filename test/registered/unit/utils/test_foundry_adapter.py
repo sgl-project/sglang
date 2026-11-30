@@ -64,6 +64,7 @@ def _fake_api(
     ):
         setattr(api, name, record(name))
     api.capture_one = record("capture_one", ("graph", "out"))
+    api.capture_one_breakable = record("capture_one_breakable", ("graph", "out"))
     api.replay_saved_memory_pool_config = record(
         "replay_saved_memory_pool_config", "cfg"
     )
@@ -159,6 +160,7 @@ def _drive(adapter, body=lambda: None):
         captured = adapter.capture_one(
             shape_key="key", forward_fn=None, pool="pool", stream="stream"
         )
+        adapter.capture_one_breakable(shape_key="key", capture=None)
     adapter.log_init_summary()
     return replayed, captured
 
