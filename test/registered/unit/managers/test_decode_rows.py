@@ -39,22 +39,25 @@ class _SamplingInfo:
 
 
 def _batch(reqs, slots=None, forward_mode=ForwardMode.DECODE):
-    if slots is None:
-        slots = [r.kv.req_pool_idx for r in reqs]
-    indices = torch.tensor(slots, dtype=torch.int64)
-    return SimpleNamespace(
+    batch = SimpleNamespace(
         reqs=list(reqs),
-        req_pool_indices=indices,
-        req_pool_indices_cpu=indices.clone(),
         forward_mode=forward_mode,
         num_prefill_rows=lambda: 0,
         sampling_info=_SamplingInfo(),
+        decode_rows=None,
     )
+    _set_slots(batch, slots or [r.kv.req_pool_idx for r in reqs])
+    return batch
+
+
+def _set_slots(batch, slots):
+    batch.req_pool_indices = torch.tensor(slots, dtype=torch.int64)
+    batch.req_pool_indices_cpu = batch.req_pool_indices.clone()
 
 
 class TestDecodeRows(CustomTestCase):
-    """The scheduler's decode steps share one gather while their requests and
-    slots stay the same, per PP microbatch."""
+    """A running batch's decode steps share one gather while its requests and
+    their slots stay the same."""
 
     def setUp(self):
         super().setUp()
@@ -73,7 +76,6 @@ class TestDecodeRows(CustomTestCase):
         self.pool = SamplingParamsPool(num_rows=8, vocab_size=8, device="cpu")
         self.reqs = [_req(1, 0.5), _req(2, 0.25), _req(3, 0.75)]
         self.pool.write(self.reqs)
-        self.scheduler = SimpleNamespace(sampling_params_pool=self.pool, decode_rows={})
         self.index_selects = 0
         index_select = torch.Tensor.index_select
 
@@ -85,83 +87,82 @@ class TestDecodeRows(CustomTestCase):
         p.start()
         self.addCleanup(p.stop)
 
-    def launch(self, batch, mb_id=0):
-        Scheduler._set_sampling_step_state(self.scheduler, batch, mb_id)
+    def launch(self, batch):
+        scheduler = SimpleNamespace(sampling_params_pool=self.pool)
+        Scheduler._set_sampling_step_state(scheduler, batch)
         return batch.sampling_info.rows
 
-    def assert_temperatures(self, rows, expected):
-        self.assertEqual(rows.temperatures.view(-1).tolist(), expected)
-
     def test_an_unchanged_step_launches_no_index_select(self):
-        first = self.launch(_batch(self.reqs))
+        batch = _batch(self.reqs)
+        first = self.launch(batch)
+        decode_rows = batch.decode_rows
         self.index_selects = 0
 
-        rows = self.launch(_batch(self.reqs))
+        rows = self.launch(batch)
 
         self.assertEqual(self.index_selects, 0)
         self.assertIs(rows.temperatures, first.temperatures)
+        self.assertIs(batch.decode_rows, decode_rows)
 
-    def test_a_new_request_in_a_reused_slot_gathers_again(self):
-        self.launch(_batch(self.reqs))
+    def test_each_key_change_gathers_again(self):
         successor = _req(2, 0.125)
-        self.pool.write([successor])
+        cases = {
+            "a new request in a reused slot": (
+                [self.reqs[0], successor, self.reqs[2]],
+                [1, 2, 3],
+                [successor],
+                [0.5, 0.125, 0.75],
+            ),
+            "a reordered step": (self.reqs[::-1], [3, 2, 1], [], [0.75, 0.25, 0.5]),
+            "a request in another slot": (
+                self.reqs,
+                [1, 6, 3],
+                [_req(6, 0.875)],
+                [0.5, 0.875, 0.75],
+            ),
+        }
+        for name, (reqs, slots, writes, temperatures) in cases.items():
+            with self.subTest(name):
+                self.pool.write(self.reqs)
+                batch = _batch(self.reqs)
+                self.launch(batch)
+                decode_rows = batch.decode_rows
+                self.pool.write(writes)
+                batch.reqs = list(reqs)
+                _set_slots(batch, slots)
 
-        rows = self.launch(_batch([self.reqs[0], successor, self.reqs[2]]))
+                rows = self.launch(batch)
 
-        self.assert_temperatures(rows, [0.5, 0.125, 0.75])
-
-    def test_a_reordered_step_gathers_again(self):
-        self.launch(_batch(self.reqs))
-
-        rows = self.launch(_batch(self.reqs[::-1]))
-
-        self.assert_temperatures(rows, [0.75, 0.25, 0.5])
-
-    def test_a_request_in_another_slot_gathers_again(self):
-        self.launch(_batch(self.reqs))
-        moved = self.reqs[1]
-        moved.kv.req_pool_idx = 6
-        self.pool.write([moved])
-        self.index_selects = 0
-
-        self.launch(_batch(self.reqs))
-
-        self.assertEqual(self.index_selects, 1)
-        self.assertEqual(self.scheduler.decode_rows[0].slots, [1, 6, 3])
+                self.assertEqual(rows.temperatures.view(-1).tolist(), temperatures)
+                self.assertIsNot(batch.decode_rows, decode_rows)
+                self.assertEqual(batch.decode_rows.slots, slots)
 
     def test_beam_tail_rows_are_outside_the_key(self):
         """Tail rows past the requests' rows take no params: a step with and
         without them shares the rows."""
-        first = self.launch(_batch(self.reqs))
+        batch = _batch(self.reqs)
+        first = self.launch(batch)
+        _set_slots(batch, [1, 2, 3, 4, 5])
 
-        rows = self.launch(_batch(self.reqs, slots=[1, 2, 3, 4, 5]))
+        rows = self.launch(batch)
 
         self.assertIs(rows.temperatures, first.temperatures)
-        self.assertEqual(self.scheduler.decode_rows[0].slots, [1, 2, 3])
+        self.assertEqual(batch.decode_rows.slots, [1, 2, 3])
 
-    def test_each_pp_microbatch_keeps_its_own_rows(self):
-        first = self.launch(_batch(self.reqs[:1]), mb_id=0)
-        second = self.launch(_batch(self.reqs[1:]), mb_id=1)
-        self.index_selects = 0
+    def test_non_decode_launches_leave_the_decode_rows(self):
+        """A decode batch converted to extend for one step gathers its own rows
+        and keeps the decode rows for its next decode step."""
+        batch = _batch(self.reqs)
+        first = self.launch(batch)
+        decode_rows = batch.decode_rows
+        batch.forward_mode = ForwardMode.EXTEND
 
-        rows = self.launch(_batch(self.reqs[:1]), mb_id=0)
-        other = self.launch(_batch(self.reqs[1:]), mb_id=1)
+        extend = self.launch(batch)
+        batch.forward_mode = ForwardMode.DECODE
+        rows = self.launch(batch)
 
-        self.assertEqual(self.index_selects, 0)
-        self.assertIs(rows.temperatures, first.temperatures)
-        self.assertIs(other.temperatures, second.temperatures)
-
-    def test_non_decode_launches_keep_the_decode_rows(self):
-        """A DP attention idle step or an extend step in between does not
-        evict the decode step's rows."""
-        first = self.launch(_batch(self.reqs))
-        self.launch(_batch([], forward_mode=ForwardMode.IDLE))
-        self.launch(_batch(self.reqs[:1], forward_mode=ForwardMode.EXTEND))
-        self.index_selects = 0
-
-        rows = self.launch(_batch(self.reqs))
-
-        self.assertEqual(self.index_selects, 0)
+        self.assertIsNot(extend.temperatures, first.temperatures)
+        self.assertIs(batch.decode_rows, decode_rows)
         self.assertIs(rows.temperatures, first.temperatures)
 
     def test_each_launch_gets_its_own_step_penalties(self):
@@ -169,10 +170,11 @@ class TestDecodeRows(CustomTestCase):
         self.pool.penalty_status_pool = SimpleNamespace(kinds=[1])
         self.reqs[1].penalty_index = 0
         self.pool.write([self.reqs[1]])
+        batch = _batch(self.reqs)
 
-        first = self.launch(_batch(self.reqs)).step_penalties
+        first = self.launch(batch).step_penalties
         first._logit_penalties = (None, None)
-        second = self.launch(_batch(self.reqs)).step_penalties
+        second = self.launch(batch).step_penalties
 
         self.assertIsNot(second, first)
         self.assertIsNone(second._logit_penalties)

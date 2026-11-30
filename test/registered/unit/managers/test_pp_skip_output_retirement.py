@@ -83,7 +83,7 @@ def _launch(stage, forward_result):
     forward_stream = _Stream("forward")
     stage.forward_stream_ctx = stage.device_module.stream(forward_stream)
     stage._pp_wait_forward_dependencies = lambda: None
-    stage.run_batch = lambda batch, pp_proxy_tensors, mb_id: forward_result
+    stage.run_batch = lambda batch, pp_proxy_tensors: forward_result
     stage.pp_group = SimpleNamespace(is_last_rank=False)
     batch = SimpleNamespace(reqs=[], spec_algorithm=SpeculativeAlgorithm.NONE)
     mb_metadata = [None]

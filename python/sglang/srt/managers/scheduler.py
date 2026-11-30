@@ -1446,10 +1446,6 @@ class Scheduler(
         self.cur_batch_for_debug: Optional[ScheduleBatch] = None
         # The last forward batch
         self.last_batch: Optional[ScheduleBatch] = None
-        # The last decode step's sampling rows of each PP microbatch (0 without
-        # PP), which the next decode step of the same requests in the same slots
-        # reuses.
-        self.decode_rows: Dict[int, DecodeRows] = {}
         # The last prefill admission pass refused a request with NO_TOKEN; the
         # PD prefill parked-yield rule reads and clears it.
         self.prefill_admission_no_token = False
@@ -5522,21 +5518,18 @@ class Scheduler(
         self._on_step_forward_recorded(forward_done)
         return forward_done
 
-    def _set_sampling_step_state(self, batch: ScheduleBatch, mb_id: int = 0) -> None:
-        if not batch.forward_mode.is_decode():
+    def _set_sampling_step_state(self, batch: ScheduleBatch) -> None:
+        if batch.forward_mode.is_decode():
+            if batch.decode_rows is None or not batch.decode_rows.matches(batch):
+                batch.decode_rows = DecodeRows.build(batch, self.sampling_params_pool)
+            rows = batch.decode_rows.sampling_rows.for_another_launch()
+        else:
             # A beam tail's member rows follow the requests' rows; they take no params.
             num_reqs = len(batch.reqs)
             rows = self.sampling_params_pool.gather(
                 batch.req_pool_indices[:num_reqs],
                 batch.req_pool_indices_cpu[:num_reqs],
             )
-        else:
-            decode_rows = self.decode_rows.get(mb_id)
-            if decode_rows is None or not decode_rows.matches(batch):
-                decode_rows = self.decode_rows[mb_id] = DecodeRows.build(
-                    batch, self.sampling_params_pool
-                )
-            rows = decode_rows.sampling_rows.for_another_launch()
         batch.sampling_info.set_step_state(
             batch.reqs, rows, num_prefill_rows=batch.num_prefill_rows()
         )
@@ -5546,9 +5539,8 @@ class Scheduler(
         self,
         batch: ScheduleBatch,
         pp_proxy_tensors: Optional[PPProxyTensors] = None,
-        mb_id: int = 0,
     ) -> Union[GenerationBatchResult, EmbeddingBatchResult]:
-        """Run a batch; mb_id is its PP microbatch."""
+        """Run a batch."""
         launch = self._on_step_launch(batch)
 
         if self.forward_sleep_time is not None:
@@ -5574,7 +5566,7 @@ class Scheduler(
 
         # Run forward
         if self.is_generation:
-            self._set_sampling_step_state(batch, mb_id)
+            self._set_sampling_step_state(batch)
             if self.enable_overlap:
                 # Self-gates on batch.spec_info.future_indices; non-spec_v2
                 # no-ops (ForwardBatch.init_new lazily computes the sum).
@@ -6335,9 +6327,6 @@ class Scheduler(
 
         # reset token ratio
         self.new_token_ratio_tracker.reset()
-
-        # Nothing decodes: drop the requests the kept decode rows reference.
-        self.decode_rows.clear()
 
         # Fully-idle publish, post-flush so the gauge reflects compacted KV.
         # Forced (immediate) so the busy->idle transition is never delayed.

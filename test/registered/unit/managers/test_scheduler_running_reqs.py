@@ -330,7 +330,6 @@ class TestRunningReqsHooks(CustomTestCase):
         s.sampling_params_pool = SamplingParamsPool(
             num_rows=8, vocab_size=1, device="cpu"
         )
-        s.decode_rows = {}
         s.future_map = Mock()
         s.future_map.resolve_seq_lens_cpu.side_effect = _ForwardLaunched
         # Each launch's rows, and whether each has an earlier step unprocessed.

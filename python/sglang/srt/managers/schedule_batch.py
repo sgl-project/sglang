@@ -92,6 +92,7 @@ from sglang.srt.disaggregation.decode_schedule_batch_mixin import (
 from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST, DisaggregationMode
 from sglang.srt.dllm.mixin.req import ReqDllmMixin
 from sglang.srt.environ import envs
+from sglang.srt.managers.decode_rows import DecodeRows
 from sglang.srt.managers.embed_types import PositionalEmbeds
 from sglang.srt.managers.kv_hints import KvHintsEnvelope
 from sglang.srt.managers.req_types import (
@@ -2051,6 +2052,11 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     # over these.
     launched_reqs: Optional[Tuple[Req, ...]] = None
 
+    # The last decode step's rows of this running batch, which the next decode
+    # step of the same requests in the same slots reuses. Only ever replaced,
+    # never mutated: an in-flight overlap launch keeps reading the old one.
+    decode_rows: Optional[DecodeRows] = None
+
     # For DP attention
     inner_idle_batch: Optional[ScheduleBatch] = None
     # Decode requests carried alongside a chunked-prefill batch
@@ -3412,6 +3418,8 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             # Filter out all requests. Stale tensors are left as-is: is_empty()
             # keys off reqs, so callers drop the batch before a forward reads them.
             self.reqs = []
+            # Release the requests the decode rows hold.
+            self.decode_rows = None
             self.return_hidden_states = False
             self.return_hidden_states_mode = CaptureHiddenMode.NULL
             return

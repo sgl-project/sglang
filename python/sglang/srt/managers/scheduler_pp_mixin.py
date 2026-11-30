@@ -1966,7 +1966,7 @@ class SchedulerPPMixin:
                     for tensor in pp_proxy_tensors.tensors.values():
                         if isinstance(tensor, torch.Tensor) and not tensor.is_cpu:
                             tensor.record_stream(self.forward_stream)
-                result = self.run_batch(cur_batch, pp_proxy_tensors, mb_id)
+                result = self.run_batch(cur_batch, pp_proxy_tensors)
                 set_time_batch(
                     cur_batch.reqs,
                     "set_run_batch_cpu_end_time",
