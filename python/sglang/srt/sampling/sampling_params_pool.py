@@ -105,7 +105,7 @@ class SamplingParamsTable:
         LOGIT_BIAS_COUNT,
     ) = range(9)
     # The first of the watermark algorithm's fields, which end the table.
-    WATERMARK = 9
+    WATERMARK = LOGIT_BIAS_COUNT + 1
 
     def __init__(self, num_rows: int, device):
         self.num_watermark_fields = num_watermark_fields()
