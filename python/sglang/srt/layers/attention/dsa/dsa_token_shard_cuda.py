@@ -44,7 +44,9 @@ _MLA_KEY_WEIGHT = 12
 # packed plans from this capacity up, so a handful of plans cover every batch.
 MIN_PACKED_CAPACITY = 1024
 # One rank never takes more rows than this (larger capacities would plan
-# workspaces 8x the head-sharded ones); such a batch falls back.
+# workspaces 8x the head-sharded ones). A balanced split that would exceed it
+# is re-split under the cap (capped_token_shard_bounds); only a batch of more
+# than tp x MAX_ROWS_PER_RANK rows falls back.
 MAX_ROWS_PER_RANK = 8192
 
 ACTIVE_TAG = "DSA token-shard prefill active"
@@ -53,6 +55,22 @@ INACTIVE_TAG = "DSA token-shard prefill inactive"
 
 def token_shard_requested() -> bool:
     return envs.SGLANG_OPT_DSA_TOKEN_SHARD_PREFILL.get()
+
+
+def _row_cum_weights(
+    seq_lens: Sequence[int], extend_lens: Sequence[int], topk: int
+) -> torch.Tensor:
+    """Inclusive prefix sums of the per-row split weights over the extend rows:
+    the indexer's per-row key count plus the 96-head sparse MLA's per-row cost."""
+    seq = torch.as_tensor(list(seq_lens), dtype=torch.int64)
+    ext = torch.as_tensor(list(extend_lens), dtype=torch.int64)
+    total = int(ext.sum())
+    row_req_start = torch.repeat_interleave(torch.cumsum(ext, 0) - ext, ext)
+    row_pos = torch.arange(total, dtype=torch.int64) - row_req_start
+    # keys row i attends: its cached prefix + its causal position + itself
+    row_kv = torch.repeat_interleave(seq - ext, ext) + row_pos + 1
+    weight = row_kv + _MLA_KEY_WEIGHT * (_MLA_ROW_KEYS + row_kv.clamp(max=topk))
+    return torch.cumsum(weight, 0)
 
 
 def token_shard_bounds(
@@ -64,16 +82,9 @@ def token_shard_bounds(
     """Contiguous row bounds 0 = b_0 < ... < b_tp = T over the extend rows,
     balanced by the indexer's per-row key count plus the 96-head sparse MLA's
     per-row cost. Host-only math; identical on every rank. Requires T >= tp."""
-    seq = torch.as_tensor(list(seq_lens), dtype=torch.int64)
-    ext = torch.as_tensor(list(extend_lens), dtype=torch.int64)
-    total = int(ext.sum())
+    cum = _row_cum_weights(seq_lens, extend_lens, topk)
+    total = int(cum.numel())
     assert total >= tp, (total, tp)
-    row_req_start = torch.repeat_interleave(torch.cumsum(ext, 0) - ext, ext)
-    row_pos = torch.arange(total, dtype=torch.int64) - row_req_start
-    # keys row i attends: its cached prefix + its causal position + itself
-    row_kv = torch.repeat_interleave(seq - ext, ext) + row_pos + 1
-    weight = row_kv + _MLA_KEY_WEIGHT * (_MLA_ROW_KEYS + row_kv.clamp(max=topk))
-    cum = torch.cumsum(weight, 0)
     targets = cum[-1] * torch.arange(1, tp, dtype=torch.int64) // tp
     cuts = torch.searchsorted(cum, targets, right=True).tolist()
     bounds = [0]
@@ -172,6 +183,49 @@ def split_plan_bounds(
     if use_split:
         return b_idx, b_mla, info
     return shared, shared, info
+
+
+def capped_token_shard_bounds(
+    seq_lens: Sequence[int],
+    extend_lens: Sequence[int],
+    tp: int,
+    topk: int,
+    max_rows: int,
+) -> Optional[List[int]]:
+    """Row bounds like token_shard_bounds, but no rank takes more than
+    ``max_rows`` rows; None when the rows cannot fit (T > tp * max_rows).
+
+    The cost-balanced split gives a rank far more rows than the mean when cheap
+    rows (a fresh prompt's early causal rows) share a batch with expensive ones
+    (turns on a long cached prefix); with a 32k chunk such a batch easily puts
+    > MAX_ROWS_PER_RANK rows on one rank. Rather than dropping the batch to the
+    head-sharded route, split greedily: rank r takes an equal share of the
+    weight the earlier ranks left, within [1, max_rows] rows and leaving the
+    later ranks a feasible remainder. A balanced split that already respects
+    the cap is returned unchanged. Host-only math; identical on every rank."""
+    bounds = token_shard_bounds(seq_lens, extend_lens, tp, topk)
+    total = bounds[-1]
+    if max(hi - lo for lo, hi in zip(bounds[:-1], bounds[1:])) <= max_rows:
+        return bounds
+    if total > tp * max_rows:
+        return None
+    cum = _row_cum_weights(seq_lens, extend_lens, topk)
+    weight_total = int(cum[-1])
+    out = [0]
+    for r in range(1, tp):
+        lo = out[-1]
+        done = int(cum[lo - 1]) if lo > 0 else 0
+        target = done + (weight_total - done) // (tp - r + 1)
+        cut = int(
+            torch.searchsorted(
+                cum, torch.tensor([target], dtype=torch.int64), right=True
+            )[0]
+        )
+        cut = max(cut, lo + 1, total - (tp - r) * max_rows)
+        cut = min(cut, lo + max_rows, total - (tp - r))
+        out.append(cut)
+    out.append(total)
+    return out
 
 
 @dataclass
@@ -276,7 +330,11 @@ class TokenShardPlan:
         self.pending_layer = None
 
 
-_stats = {"batches": 0, "layers": 0, "fallback_layers": 0}
+_stats = {"batches": 0, "layers": 0, "fallback_layers": 0, "capped_batches": 0}
+CAPPED_TAG = "DSA token-shard bounds capped"
+# log the first capped splits, then every _CAPPED_LOG_EVERY-th one with the count
+_CAPPED_LOG_FIRST = 16
+_CAPPED_LOG_EVERY = 64
 _logged_layers: set = set()
 _logged_reasons: set = set()
 _SUMMARY_EVERY = 2000
@@ -356,10 +414,26 @@ def note_batch(plan: TokenShardPlan) -> None:
     if _stats["batches"] % _SUMMARY_EVERY == 0:
         logger.info(
             "DSA token-shard prefill stats: batches=%d layers=%d "
-            "fallback_layers=%d",
+            "fallback_layers=%d capped_batches=%d",
             _stats["batches"],
             _stats["layers"],
             _stats["fallback_layers"],
+            _stats["capped_batches"],
+        )
+
+
+def note_capped(num_rows: int, balanced_max: int, rows: Sequence[int]) -> None:
+    _stats["capped_batches"] += 1
+    n = _stats["capped_batches"]
+    if n <= _CAPPED_LOG_FIRST or n % _CAPPED_LOG_EVERY == 0:
+        logger.info(
+            "%s: n=%d T=%d balanced_max_rows=%d -> rows_per_rank=%s (cap %d)",
+            CAPPED_TAG,
+            n,
+            num_rows,
+            balanced_max,
+            list(rows),
+            MAX_ROWS_PER_RANK,
         )
 
 
@@ -405,8 +479,21 @@ def build_token_shard_plan(
         bounds = token_shard_bounds(seq_lens_cpu, extend_lens_cpu, tp, topk)
     rows = [hi - lo for lo, hi in zip(bounds[:-1], bounds[1:])]
     if max(rows) > MAX_ROWS_PER_RANK:
-        note_inactive(f"a rank would take {max(rows)} > {MAX_ROWS_PER_RANK} rows")
-        return None
+        # Only the MLA (Prims-TS) rows are capacity-capped. Under stage 2 the
+        # indexer keeps its own split (no row cap) and, when it now differs,
+        # move_topk_to_mla_rows hands its top-k rows to the capped MLA owners.
+        capped = capped_token_shard_bounds(
+            seq_lens_cpu, extend_lens_cpu, tp, topk, MAX_ROWS_PER_RANK
+        )
+        if capped is None:
+            note_inactive(
+                f"{num_rows} rows exceed {tp} ranks x {MAX_ROWS_PER_RANK} rows"
+            )
+            return None
+        bounds = capped
+        note_capped(
+            num_rows, max(rows), [hi - lo for lo, hi in zip(bounds[:-1], bounds[1:])]
+        )
     plan = TokenShardPlan(
         group=group,
         tp=tp,

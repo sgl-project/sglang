@@ -255,15 +255,17 @@ def _mc_gather_rows_kernel(
 class _Arena:
     """One symmetric uint8 buffer over a group, rendezvoused once."""
 
-    def __init__(self, group, nbytes: int, device: torch.device):
+    def __init__(self, group, nbytes: int, device: torch.device, buf=None):
         import torch.distributed._symmetric_memory as symm_mem
 
         world = group.world_size
         symm_mem.set_signal_pad_size(
             max(symm_mem.get_signal_pad_size(), _MAX_BLOCKS * world * 4)
         )
-        with torch.inference_mode(False):
-            self.buf = symm_mem.empty((nbytes,), dtype=torch.uint8, device=device)
+        if buf is None:
+            with torch.inference_mode(False):
+                buf = symm_mem.empty((nbytes,), dtype=torch.uint8, device=device)
+        self.buf = buf
         self.handle = symm_mem.rendezvous(self.buf, group.device_group.group_name)
         assert self.handle.rank == group.rank_in_group, (
             self.handle.rank,
@@ -290,6 +292,36 @@ _ARENAS: Dict[Tuple[str, str], _Arena] = {}
 _ARENA_CAP = {"a2a": 2 << 30, "gather": 2 << 30}
 
 
+def _map_symmetric(group, nbytes: int, device: torch.device):
+    """This rank's ``nbytes`` symmetric buffer, or None on every rank if
+    any rank could not map it. Symmetric memory is mapped with cuMemCreate
+    outside PyTorch's caching allocator, so an arena growth inside a long
+    (32k-token, long-context) prefill pass can find the device full of cached
+    but free blocks: return them to the driver first. The ranks agree on the
+    outcome (CPU-group MIN) before the collective rendezvous, so one rank's
+    OOM never strands the others in it."""
+    import torch.distributed._symmetric_memory as symm_mem
+
+    torch.cuda.empty_cache()
+    buf = None
+    try:
+        with torch.inference_mode(False):
+            buf = symm_mem.empty((nbytes,), dtype=torch.uint8, device=device)
+    except (RuntimeError, torch.OutOfMemoryError) as error:
+        if "out of memory" not in str(error).lower():
+            raise
+        buf = None
+    ok = torch.tensor([1 if buf is not None else 0], dtype=torch.int32)
+    torch.distributed.all_reduce(
+        ok, op=torch.distributed.ReduceOp.MIN, group=group.cpu_group
+    )
+    if int(ok.item()) == 1:
+        return buf
+    del buf
+    torch.cuda.empty_cache()
+    return None
+
+
 def _arena(group, name: str, need: int) -> Optional[_Arena]:
     """The group's ``name`` arena with at least ``need`` bytes, grown
     collectively when needed; None (on every rank alike) when ``need`` exceeds
@@ -312,7 +344,18 @@ def _arena(group, name: str, need: int) -> Optional[_Arena]:
         torch.distributed.barrier(group=group.cpu_group)
         del _ARENAS[key]
         del arena
-    arena = _Arena(group, nbytes, device)
+    buf = _map_symmetric(group, nbytes, device)
+    if buf is None:
+        # Some rank could not map the new size: every rank caps this arena
+        # below the request (smaller requests re-create it) and the caller
+        # takes its NCCL path.
+        _ARENA_CAP[name] = max(_ARENA_GRANULE, need - 1)
+        note_inactive(
+            f"arena {name!r} growth to {nbytes >> 20} MB hit CUDA OOM on a rank; "
+            f"capped at {_ARENA_CAP[name] >> 20} MB, larger exchanges on NCCL"
+        )
+        return None
+    arena = _Arena(group, nbytes, device, buf=buf)
     _ARENAS[key] = arena
     logger.info(
         "DSA token-shard stage2 arena %r: %.1f MB (tp_rank=%d/%d, multicast=%s)",

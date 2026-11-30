@@ -342,6 +342,37 @@ def _restore_live_rows(output: torch.Tensor, plan: Optional[_RowPlan]) -> torch.
     return output
 
 
+def _ts_attn_tp_tail_padding(q_rows: int, plan: "TokenShardPlan") -> int:
+    """The q rows past a token-shard plan's real rows when they are only
+    the attention-TP alignment padding of the batch (fewer than attention TP
+    rows, q rows a multiple of it), else 0."""
+    pad = q_rows - plan.num_rows
+    if 0 < pad < plan.tp and q_rows % plan.tp == 0:
+        return pad
+    return 0
+
+
+_TS_TAIL_PADDING_LOGGED = False
+
+
+def _note_ts_tail_padding(plan: "TokenShardPlan", pad_rows: int) -> None:
+    """One line per process: a token-sharded pass ran its planned rows and
+    zero-filled the attention-TP padding rows."""
+    global _TS_TAIL_PADDING_LOGGED
+    if _TS_TAIL_PADDING_LOGGED:
+        return
+    _TS_TAIL_PADDING_LOGGED = True
+    logger.info(
+        "DSA token-shard prefill: q carries %d attention-TP padding rows "
+        "past the %d planned rows (tp_rank=%d/%d); sharded the planned rows and "
+        "zero-filled the padding",
+        pad_rows,
+        plan.num_rows,
+        plan.rank,
+        plan.tp,
+    )
+
+
 def _adjacent_absorbed_q(
     q_nope: torch.Tensor, q_rope: torch.Tensor
 ) -> Optional[torch.Tensor]:
@@ -5099,6 +5130,17 @@ class DeepseekSparseAttnBackend(
             else 1.0
         )
         reason = None
+        # An SP-MoE / EP a2a forward pads the batch to a multiple of
+        # attention TP, so q (and the per-token metadata) carry a few tail
+        # padding rows the plan, built on the real extend rows, does not. Those
+        # rows attend to no keys: shard the planned rows and zero-fill the
+        # padding back (as _restore_live_rows does for q padding), the same on
+        # every rank since it is decided from shapes only.
+        pad_rows = _ts_attn_tp_tail_padding(q_all.shape[0], ts_plan)
+        if pad_rows:
+            q_all = q_all[: ts_plan.num_rows]
+            if seq_lens is not None and seq_lens.shape[0] == ts_plan.num_rows + pad_rows:
+                seq_lens = seq_lens[: ts_plan.num_rows]
         if not use_prims_ts or self._prims_ts is None:
             reason = "not the prims_ts route"
         elif q_all.shape[0] != ts_plan.num_rows:
@@ -5161,7 +5203,11 @@ class DeepseekSparseAttnBackend(
             q_tok.shape[1],
             _plan_capacity(q_tok.shape[0], _TOKEN_SHARD_MIN_PACKED_CAPACITY),
         )
-        return tokens_to_heads(ts_plan, out_tok, layer.layer_id)
+        out = tokens_to_heads(ts_plan, out_tok, layer.layer_id)
+        if pad_rows:
+            _note_ts_tail_padding(ts_plan, pad_rows)
+            out = torch.cat([out, out.new_zeros((pad_rows, *out.shape[1:]))], dim=0)
+        return out
 
     def _forward_prims_ts(
         self,
