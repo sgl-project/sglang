@@ -85,6 +85,7 @@ async def async_request_openai_completions(
         output.prompt_len = request_func_input.prompt_len
 
         generated_text = ""
+        output_len = request_func_input.output_len
         ttft = 0.0
         st = time.perf_counter()
         most_recent_timestamp = st
@@ -104,6 +105,11 @@ async def async_request_openai_completions(
                             pass
                         else:
                             data = json.loads(chunk)
+                            completion_tokens = (data.get("meta_info") or {}).get(
+                                "completion_tokens"
+                            )
+                            if completion_tokens is not None:
+                                output_len = completion_tokens
 
                             # NOTE: Some completion API might have a last
                             # usage summary response without a token so we
@@ -127,7 +133,7 @@ async def async_request_openai_completions(
                     output.generated_text = generated_text
                     output.success = True
                     output.latency = latency
-                    output.output_len = request_func_input.output_len
+                    output.output_len = output_len
                 else:
                     output.error = response.reason or ""
                     output.success = False
