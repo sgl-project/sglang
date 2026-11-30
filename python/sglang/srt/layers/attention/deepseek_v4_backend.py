@@ -4648,6 +4648,21 @@ class DeepseekV4AttnBackend(
 
         raise NotImplementedError("ragged attention")
 
+    @staticmethod
+    def _hisparse_translate_prefill_ids(
+        token_to_kv_pool: DeepSeekV4TokenToKVPool,
+        compress_ratio: int,
+        flat_token_ids: torch.Tensor,
+    ) -> torch.Tensor:
+        if compress_ratio != 4:
+            return flat_token_ids
+        c4_kv_pool = token_to_kv_pool.c4_kv_pool
+        if c4_kv_pool is not None and hasattr(
+            c4_kv_pool, "translate_loc_to_hisparse_device"
+        ):
+            return c4_kv_pool.translate_loc_to_hisparse_device(flat_token_ids)
+        return flat_token_ids
+
     def _forward_prefill_sparse(
         self,
         q: torch.Tensor,
@@ -4688,6 +4703,9 @@ class DeepseekV4AttnBackend(
             extra_k_cache = token_to_kv_pool.get_extra_key_buffer(layer_id)
             flat_token_ids, combined_indices, combined_lens = cache.layer_inputs(
                 compress_ratio, core_attn_metadata, extra_page_size
+            )
+            flat_token_ids = self._hisparse_translate_prefill_ids(
+                token_to_kv_pool, compress_ratio, flat_token_ids
             )
             if use_cutedsl_h16 and compress_ratio == 128:
                 combined_indices, combined_lens = cache.get_c128_combined(
@@ -4917,6 +4935,9 @@ class DeepseekV4AttnBackend(
             extra_k_cache = token_to_kv_pool.get_extra_key_buffer(layer_id)
             flat_token_ids, combined_indices, combined_lens = cache.layer_inputs(
                 compress_ratio, core_attn_metadata, extra_page_size
+            )
+            flat_token_ids = self._hisparse_translate_prefill_ids(
+                token_to_kv_pool, compress_ratio, flat_token_ids
             )
 
             n_compressed = flat_token_ids.shape[0]
