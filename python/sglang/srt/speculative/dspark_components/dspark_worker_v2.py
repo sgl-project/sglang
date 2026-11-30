@@ -1256,9 +1256,8 @@ class DSparkWorkerV2(BaseSpecWorker):
             grammar_tree, logits_output=logits_output, barrier=grammar_barrier
         )
         target_logits = logits_output.next_token_logits
-        # Skipped with no stage, where the adjust would only return the batch's own
-        # info: a simulated greedy accept, taken only when no stage runs, keeps its
-        # stand-in.
+        # Without a stage the adjust only returns the batch's info, which would
+        # replace a simulated greedy accept's stand-in (taken only without a stage).
         if verify.facts.edits_logits:
             # run_compact scatters its rows back to (bs * chain_len), so the rows
             # line up with the verify ids on both verify paths.

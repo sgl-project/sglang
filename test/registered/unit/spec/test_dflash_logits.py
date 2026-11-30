@@ -411,9 +411,10 @@ def test_disabled_selector_sampling_forces_greedy_draft():
     temperatures, greedy_mask = run_sampler()
     assert greedy_mask == [False]
     torch.testing.assert_close(torch.tensor(temperatures), torch.tensor([0.7]))
-    # An all-greedy info: every row drafts greedily at temperature 1.
+    # A greedy stand-in, whose rows are not the table's: every row drafts greedily
+    # at temperature 1.
     sampler.prepare_step(
-        bs=1, sampling_info=SimpleNamespace(facts=SamplingFacts(all_greedy=True))
+        bs=1, sampling_info=SamplingBatchInfo.greedy(1, vocab_size=8, device="cpu")
     )
     assert run_sampler() == ([1.0], [True])
 
