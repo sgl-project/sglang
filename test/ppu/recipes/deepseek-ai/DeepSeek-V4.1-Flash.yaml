@@ -33,6 +33,8 @@ variants:
       - --disable-custom-all-reduce
       - --disable-shared-experts-fusion
       - --trust-remote-code
+      - --engram-config
+      - '{"lookup":"all_reduce"}'
     extra_env:
       DG_USE_MOE_DYNAMIC_TILE: "1"
       HGGC_EMBEDDED_COPY_THRESHOLD: "0x10000"
