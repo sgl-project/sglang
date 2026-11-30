@@ -34,7 +34,7 @@ class TestDPAttnSchedulerMetadata(CustomTestCase):
         with envs.SGLANG_SCHEDULER_SKIP_ALL_GATHER.override(True):
             self.assertTrue(dp_attn.should_skip_scheduler_all_gather(num_dp_ranks=2))
 
-    def test_pp_dspark_owner_count_uses_optional_trailing_slot(self):
+    def test_pp_dspark_owner_count_uses_optional_slot_before_departure(self):
         sync_info = dp_attn.MLPSyncBatchInfo(
             num_dp_ranks=1,
             tp_size=1,
@@ -52,14 +52,14 @@ class TestDPAttnSchedulerMetadata(CustomTestCase):
 
         local = sync_info._get_local_tensor(device="cpu")
         fallback = sync_info._get_fallback_tensor(device="cpu")
-        self.assertEqual(local.shape[0], 13)
+        self.assertEqual(local.shape[0], 14)
         self.assertEqual(local[8].item(), 0)
         self.assertEqual(fallback[8].item(), 1)
 
         sync_info.include_pp_dspark_owner_counts = True
         local = sync_info._get_local_tensor(device="cpu")
         fallback = sync_info._get_fallback_tensor(device="cpu")
-        self.assertEqual(local.shape[0], 14)
+        self.assertEqual(local.shape[0], 15)
         self.assertEqual(local[8].item(), 0)
         self.assertEqual(local[13].item(), 3)
         self.assertEqual(fallback[8].item(), 1)

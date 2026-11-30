@@ -57,7 +57,7 @@ from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_context, publish, reset_context
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
-from sglang.test.scheduler_test_utils import idle_penalty_status_pool
+from sglang.test.scheduler_test_utils import idle_sampling_params_pool
 
 register_cpu_ci(est_time=12, suite="base-a-test-cpu")
 register_cpu_ci(est_time=8, suite="extra-test-cpu-intel")
@@ -159,7 +159,7 @@ class TestSchedulerPauseGeneration(CustomTestCase):
         scheduler.beam_coordinator = MagicMock()
         scheduler.output_streamer = MagicMock()
         scheduler.send_abort_output = MagicMock()
-        scheduler.penalty_status_pool = idle_penalty_status_pool()
+        scheduler.sampling_params_pool = idle_sampling_params_pool()
         scheduler.init_request_retirer()
         return scheduler
 
@@ -500,7 +500,7 @@ class TestSchedulerPauseGeneration(CustomTestCase):
         scheduler.hisparse_coordinator.ack_staging_queue = IndexedReqList(
             ListKind.HISPARSE_STAGING
         )
-        scheduler.penalty_status_pool = idle_penalty_status_pool()
+        scheduler.sampling_params_pool = idle_sampling_params_pool()
         scheduler.init_request_retirer()
         last_req = self._make_req("last")
         last_req.kv.req_pool_idx = 0
@@ -549,7 +549,7 @@ class TestSchedulerPauseGeneration(CustomTestCase):
             req.hisparse_staging = True
             move([HiSparseAct(None, MagicMock(), req)], coordinator.ack_staging_queue)
         scheduler.hisparse_coordinator = coordinator
-        scheduler.penalty_status_pool = idle_penalty_status_pool()
+        scheduler.sampling_params_pool = idle_sampling_params_pool()
         scheduler.init_request_retirer()
         scheduler.running_batch = ScheduleBatch(reqs=[], batch_is_full=True)
         prefill = self._make_batch(
@@ -937,7 +937,7 @@ class TestSchedulerPauseGeneration(CustomTestCase):
         scheduler.grammar_manager = MagicMock()
         scheduler.send_abort_output = MagicMock()
         scheduler.beam_coordinator = MagicMock()
-        scheduler.penalty_status_pool = idle_penalty_status_pool()
+        scheduler.sampling_params_pool = idle_sampling_params_pool()
         scheduler.init_request_retirer()
         scheduler.enable_continuous_input_polling = False
         scheduler.pause_state = PauseState()
@@ -966,7 +966,7 @@ class TestSchedulerPauseGeneration(CustomTestCase):
         scheduler = self._new_scheduler()
         scheduler.send_abort_output = MagicMock()
         scheduler.beam_coordinator = MagicMock()
-        scheduler.penalty_status_pool = idle_penalty_status_pool()
+        scheduler.sampling_params_pool = idle_sampling_params_pool()
         scheduler.init_request_retirer()
         prealloc_queue = DecodePreallocQueue.__new__(DecodePreallocQueue)
         prealloc_queue.scheduler = scheduler
@@ -1007,7 +1007,7 @@ class TestSchedulerPauseGeneration(CustomTestCase):
         scheduler.mbs = [mb_a, mb_b]
         scheduler.last_mbs = [mb_a, None]
         scheduler.mb_metadata = [None, None]
-        scheduler.pp_group = SimpleNamespace(is_last_rank=True)
+        scheduler.pp_group = SimpleNamespace(is_first_rank=False, is_last_rank=True)
         # A pause, then a later input, arrive while b is in flight.
         pause = PauseGenerationReqInput(mode="retract")
         later = MagicMock()
