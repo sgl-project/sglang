@@ -52,14 +52,11 @@ class LogitBiasRows(NamedTuple):
 
 
 class LogitBiasStore:
-    """Each request slot's logit_bias entries on the device. A request's entries
-    are one contiguous run of a flat buffer; its slot's offset and count live in
-    `SamplingParamsTable`, so a launch reads them with the other fields.
-
-    Runs are appended at admission. A rewritten slot drops its old run, and a
-    request whose slot is not yet reused keeps its run, so when the new runs do not
-    fit, `write` compacts the live runs into a new buffer at least twice their size
-    and returns the slots it moved, whose offsets the table must take."""
+    """Each request slot's logit_bias entries on the device: one contiguous run per
+    slot in a flat buffer, located by the slot's offset and count in
+    `SamplingParamsTable`, so a launch reads them with the other fields. A run
+    lives until its slot is rewritten; `write` compacts the live runs when the new
+    ones do not fit."""
 
     def __init__(self, num_rows: int, device):
         # Row 0 token ids, row 1 fp32 value bits.
