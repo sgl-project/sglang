@@ -227,7 +227,12 @@ class Qwen2MoeMLP(nn.Module):
         self._enable_npu_swiglu_mx_quant = None
 
     def _can_run_npu_swiglu_mx_quant(self, gate_up: torch.Tensor) -> bool:
-        if not _is_npu or gate_up.ndim != 2 or gate_up.dtype != torch.bfloat16:
+        if (
+            not _is_npu
+            or gate_up.ndim != 2
+            or gate_up.dtype != torch.bfloat16
+            or gate_up.shape[-1] % 128 != 0
+        ):
             return False
         # LoRA wrappers expect floating-point activations rather than (qx, xs) tuples.
         if hasattr(self.down_proj, "base_layer"):
