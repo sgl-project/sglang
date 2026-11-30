@@ -551,7 +551,7 @@ class TestCliGuide(CustomTestCase):
 
     def test_no_command_for_this_machine_falls_back(self):
         for name, device, gpus, message in (
-            ("unknown GPU", "NVIDIA A100-SXM4-80GB", 4, "4x NVIDIA A100"),
+            ("unknown GPU", "Tesla V100-SXM2-32GB", 4, "4x Tesla V100"),
             ("no GPU", None, 0, "this machine (no GPU)"),
         ):
             with self.subTest(name):
@@ -655,6 +655,15 @@ class TestCliGuide(CustomTestCase):
             execvpe.assert_not_called()
             self.assertEqual(exit.code, 130)
             self.assertIn("Cancelled", stderr)
+
+    def test_hardware_ids_tell_a100_from_rtx_a1000(self):
+        for device, hardware in (
+            ("NVIDIA A100-SXM4-80GB", ("a100",)),
+            ("NVIDIA A100 80GB PCIe", ("a100",)),
+            ("NVIDIA RTX A1000 6GB Laptop GPU", ()),
+        ):
+            with self.subTest(device):
+                self.assertEqual(interactive._hardware_ids(device), hardware)
 
 
 class TestFlagEdits(unittest.TestCase):
