@@ -361,6 +361,7 @@ class TestMergeKdaInprojFp8(CustomTestCase):
         k3_merge_kda_inproj_fp8(**mods)
 
         self.assertIs(mods["qkvg_proj"].weight, weight)
+        self.assertIs(mods["qkvg_proj"].weight_scale, scale)
         self.assertEqual((weight.data_ptr(), scale.data_ptr()), ptrs)
 
     def test_projection_without_a_channel_scale_skips_the_merge(self):
