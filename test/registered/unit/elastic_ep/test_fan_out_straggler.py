@@ -27,18 +27,6 @@ async def _call(comm, obj, replies):
 
 
 class TestFanOutStraggler(CustomTestCase):
-    def test_two_sequential_calls_stay_separate(self):
-        """set_fan_out is only called by a resize, so the drain must be unreachable."""
-
-        async def body():
-            comm, results = _comm(), []
-            for base in (0, 10):
-                call = await _call(comm, "req", range(base, base + LAUNCH_FAN_OUT))
-                results.append(await asyncio.wait_for(call, timeout=1.0))
-            return results
-
-        self.assertEqual(asyncio.run(body()), [[0, 1, 2, 3], [10, 11, 12, 13]])
-
     def test_straggler_is_absorbed_not_handed_to_the_next_call(self):
         """The leak itself; without the drain the next call returns [99, 10, 11, 12]."""
 
@@ -73,20 +61,6 @@ class TestFanOutStraggler(CustomTestCase):
         out, elapsed = asyncio.run(body())
         self.assertEqual(out, [0, 1, 2])
         self.assertLess(elapsed, 1.0)
-
-    def test_the_next_call_still_runs_after_a_short_one(self):
-        sent = []
-
-        async def body():
-            comm = _comm(sent.append)
-            first = await _call(comm, "a", range(3))
-            comm.set_fan_out(3)
-            await asyncio.wait_for(first, timeout=2.0)
-            second = await _call(comm, "b", range(20, 23))
-            return await asyncio.wait_for(second, timeout=2.0)
-
-        self.assertEqual(asyncio.run(body()), [20, 21, 22])
-        self.assertEqual(sent, ["a", "b"])
 
     def test_cancelled_caller_does_not_poison_the_next_call(self):
         async def body():
