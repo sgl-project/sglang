@@ -10,7 +10,7 @@ from sglang.kernels.ops.quantization.fp8_kernel import fp8_dtype
 from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_amd_ci(est_time=60, suite="base-b-test-1-gpu-small-amd-mi35x")
+register_amd_ci(est_time=60, stage="base-b", runner_config="1-gpu-small-amd-mi35x")
 
 
 def _on_gfx950():
@@ -149,6 +149,7 @@ class TestFp8QAsmMlaNumerics(CustomTestCase):
                     torch.testing.assert_close(out, ref, atol=ATOL, rtol=0)
 
     def test_out_of_range_query_saturates_instead_of_nan(self):
+        """A query beyond the fp8 range must saturate; a plain cast turns it into NaN output."""
         out, _ = self._run(qlen=1, auto_kv_splits=False, q_amp=1e4)
         self.assertTrue(torch.isfinite(out).all())
 
