@@ -21,9 +21,11 @@ register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 def _sampling_info(*, top_p=True, top_k=True, max_top_k=20):
     return SimpleNamespace(
-        need_top_p_sampling=top_p,
-        need_top_k_sampling=top_k,
-        max_top_k=max_top_k,
+        facts=SimpleNamespace(
+            need_top_p=top_p,
+            need_top_k=top_k,
+            max_top_k=max_top_k,
+        ),
         top_ks=torch.tensor([20, 5]),
         top_ps=torch.tensor([0.95, 0.9]),
     )
