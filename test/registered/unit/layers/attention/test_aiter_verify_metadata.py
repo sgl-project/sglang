@@ -186,6 +186,7 @@ class TestFp8QAsmVerifyMetadataModes(CustomTestCase):
         path,
         num_tokens=_BATCH_SIZE * _DRAFT_TOKENS,
         draft_token_num=_DRAFT_TOKENS,
+        num_draft_tokens=_DRAFT_TOKENS,
     ):
         sized, planned = [], []
 
@@ -209,6 +210,7 @@ class TestFp8QAsmVerifyMetadataModes(CustomTestCase):
             )
 
         backend = self._opt_in_backend(use_mla_auto_kv_splits)
+        backend.num_draft_tokens = num_draft_tokens
         # A complete verify batch; only the token count and the declared window vary.
         forward_batch = SimpleNamespace(
             forward_mode=ForwardMode.TARGET_VERIFY,
@@ -268,65 +270,73 @@ class TestFp8QAsmVerifyMetadataModes(CustomTestCase):
                     self.assertEqual(sized, [(*modes, split_cap)])
                     self.assertEqual(planned, [(*modes, split_cap)])
         # Control: under PERSIST=0 the opt-in's split cap must not reach draft extend.
-        with self.subTest(control="draft extend"):
-            results = []
-            for opt_in in (True, False):
-                draft_planned = []
-                backend = self._opt_in_backend(use_mla_auto_kv_splits=False)
-                backend.use_mla_fp8_q_asm = opt_in
-                # Init leaves the cap unset under PERSIST=0 unless the opt-in takes the route.
-                backend.max_split_per_batch = 32 if opt_in else None
-                backend.fix_max_split_per_batch = backend.max_split_per_batch
-                backend.topk = 1
-                backend.kv_last_page_len = torch.ones(_BATCH_SIZE, dtype=torch.int32)
-                backend._kv_indices_scratch = None
-                with (
-                    patch.object(
-                        aiter_backend,
-                        "create_flashinfer_kv_indices_triton",
-                        _NoopKernel(),
-                    ),
-                    patch.object(
-                        aiter_backend,
-                        "get_mla_metadata_v1",
-                        lambda *_a, **k: draft_planned.append(k),
-                        create=True,
-                    ),
-                    patch.object(
-                        aiter_backend,
-                        "reset_verify_attn_plan_cache",
-                        lambda: None,
-                        create=True,
-                    ),
-                    patch.object(aiter_backend, "_use_mla_ps_kernel", False),
-                ):
-                    backend.init_forward_metadata(
-                        SimpleNamespace(
-                            forward_mode=ForwardMode.DRAFT_EXTEND_V2,
-                            batch_size=_BATCH_SIZE,
-                            spec_info=None,
-                            seq_lens=_DCP_SEQ_LENS.clone(),
-                            seq_lens_sum=int(_DCP_SEQ_LENS.sum()),
-                            seq_lens_cpu=_DCP_SEQ_LENS,
-                            req_pool_indices=torch.arange(
-                                _BATCH_SIZE, dtype=torch.int32
-                            ),
-                            extend_seq_lens=None,
-                            extend_seq_lens_cpu=None,
-                            out_cache_loc=None,
-                        )
-                    )
-                metadata = backend.forward_metadata
-                self.assertEqual(draft_planned, [])
-                results.append(
-                    (
-                        metadata.work_metadata,
-                        metadata.num_kv_splits,
-                        metadata.max_q_len,
-                        metadata.qo_indptr.tolist(),
-                    )
+        for graph in (False, True):
+            with self.subTest(control="draft extend", graph=graph):
+                self.assertEqual(
+                    first=self._draft_extend_metadata(opt_in=True, graph=graph),
+                    second=self._draft_extend_metadata(opt_in=False, graph=graph),
                 )
-            self.assertEqual(results[0], results[1])
+
+    def _draft_extend_metadata(self, *, opt_in, graph):
+        # Draft-extend metadata under PERSIST=0, with or without the opt-in's split cap.
+        draft_planned = []
+        backend = self._opt_in_backend(use_mla_auto_kv_splits=False)
+        backend.use_mla_fp8_q_asm = opt_in
+        # Init leaves the cap unset under PERSIST=0 unless the opt-in takes the route.
+        backend.max_split_per_batch = 32 if opt_in else None
+        backend.fix_max_split_per_batch = backend.max_split_per_batch
+        backend.topk = 1
+        backend.kv_last_page_len = torch.ones(_BATCH_SIZE, dtype=torch.int32)
+        backend._kv_indices_scratch = None
+        forward_batch = SimpleNamespace(
+            forward_mode=ForwardMode.DRAFT_EXTEND_V2,
+            batch_size=_BATCH_SIZE,
+            spec_info=None,
+            seq_lens=_DCP_SEQ_LENS.clone(),
+            seq_lens_sum=int(_DCP_SEQ_LENS.sum()),
+            seq_lens_cpu=_DCP_SEQ_LENS,
+            req_pool_indices=torch.arange(_BATCH_SIZE, dtype=torch.int32),
+            extend_seq_lens=None,
+            extend_seq_lens_cpu=None,
+            out_cache_loc=None,
+        )
+        with (
+            patch.object(
+                aiter_backend, "create_flashinfer_kv_indices_triton", _NoopKernel()
+            ),
+            patch.object(
+                aiter_backend,
+                "get_mla_metadata_info_v1",
+                lambda *_a, **_k: ((1, torch.int32),) * 6,
+                create=True,
+            ),
+            patch.object(
+                aiter_backend,
+                "get_mla_metadata_v1",
+                lambda *_a, **k: draft_planned.append(k),
+                create=True,
+            ),
+            patch.object(
+                aiter_backend, "reset_verify_attn_plan_cache", lambda: None, create=True
+            ),
+            patch.object(torch, "empty", _host_empty),
+            patch.object(aiter_backend, "_use_mla_ps_kernel", False),
+        ):
+            if graph:
+                backend.init_cuda_graph_state(
+                    max_bs=_BATCH_SIZE, max_num_tokens=_BATCH_SIZE * _DRAFT_TOKENS
+                )
+                backend.init_forward_metadata_out_graph(forward_batch)
+            else:
+                backend.init_forward_metadata(forward_batch)
+        metadata = backend.forward_metadata
+        return (
+            draft_planned,
+            metadata.work_metadata,
+            metadata.num_kv_splits,
+            metadata.max_q_len,
+            metadata.qo_indptr.tolist(),
+        )
 
     def test_verify_rejects_a_window_other_than_the_selected_one(self):
         """The route was selected for one verify window (2-4 tokens are wrong on current aiter);
@@ -365,6 +375,12 @@ class TestFp8QAsmVerifyMetadataModes(CustomTestCase):
                     num_tokens=num_tokens,
                     draft_token_num=draft_token_num,
                 )
+        # A decode-only selection (no verify window) must reject any target-verify batch.
+        with (
+            self.subTest(path="graph capture", num_draft_tokens=None),
+            self.assertRaisesRegex(ValueError, "selected for decode only"),
+        ):
+            self._planned_modes(False, path="graph capture", num_draft_tokens=None)
 
 
 def _layer(num_head=12, qk_head_dim=576, v_head_dim=512):
@@ -474,24 +490,6 @@ class TestFp8QAsmSelection(CustomTestCase):
         self.assertIsNotNone(self._skip_reason(is_draft_worker=True))
 
 
-class TestZeroPaddedH12Fp8Shape(CustomTestCase):
-    def test_only_twelve_zero_padded_heads_over_fp8(self):
-        self.assertTrue(
-            aiter_mla_gluon.is_zero_padded_h12_fp8_mla(
-                head_pad_mode="zero", num_head=12, kv_cache_dtype=fp8_dtype
-            )
-        )
-        for kwargs in (
-            dict(head_pad_mode="zero", num_head=8, kv_cache_dtype=fp8_dtype),
-            dict(head_pad_mode="zero", num_head=16, kv_cache_dtype=fp8_dtype),
-            dict(head_pad_mode="repeat", num_head=12, kv_cache_dtype=fp8_dtype),
-            dict(head_pad_mode="none", num_head=12, kv_cache_dtype=fp8_dtype),
-            dict(head_pad_mode="zero", num_head=12, kv_cache_dtype=torch.bfloat16),
-        ):
-            with self.subTest(**kwargs):
-                self.assertFalse(aiter_mla_gluon.is_zero_padded_h12_fp8_mla(**kwargs))
-
-
 class TestIsGfx950(CustomTestCase):
     """The fp8-Q ASM route is gfx950 only: an exact arch match, not a gfx95 prefix."""
 
@@ -522,7 +520,15 @@ class TestFp8QAsmPersistScope(CustomTestCase):
     """SGLANG_AITER_MLA_DECODE_BACKEND=asm_fp8q must not turn persistence on for the process.
     Under SGLANG_AITER_MLA_PERSIST=0, other backends and the module defaults stay off."""
 
-    def _build(self, *, num_draft_tokens, is_draft_worker=False, gfx950=True):
+    def _build(
+        self,
+        *,
+        num_draft_tokens,
+        is_draft_worker=False,
+        gfx950=True,
+        num_heads=12,
+        kv_cache_dtype=fp8_dtype,
+    ):
         from types import SimpleNamespace
 
         from sglang.srt.configs.model_config import AttentionArch
@@ -532,7 +538,7 @@ class TestFp8QAsmPersistScope(CustomTestCase):
         model_config = SimpleNamespace(
             dtype=torch.bfloat16,
             is_multimodal=False,
-            num_attention_heads=12,
+            num_attention_heads=num_heads,
             head_dim=576,
             get_num_kv_heads=lambda tp_size: 1,
             attention_arch=AttentionArch.MLA,
@@ -548,7 +554,7 @@ class TestFp8QAsmPersistScope(CustomTestCase):
         model_runner = SimpleNamespace(
             model_config=model_config,
             device="cpu",
-            kv_cache_dtype=fp8_dtype,
+            kv_cache_dtype=kv_cache_dtype,
             req_to_token_pool=SimpleNamespace(
                 req_to_token=torch.zeros(4, 4096, dtype=torch.int32),
                 size=4,
@@ -607,6 +613,32 @@ class TestFp8QAsmPersistScope(CustomTestCase):
             self.assertIsNone(other.max_split_per_batch)
             self.assertFalse(draft.use_mla_fp8_q_asm)
             self.assertFalse(draft._use_mla_decode_persist_metadata())
+
+    def test_route_needs_twelve_zero_padded_heads_over_fp8_kv(self):
+        """Only 12 query heads zero-padded to 16 over an fp8 KV cache take the route; other shapes keep asm."""
+        from sglang.srt.layers.attention import aiter_backend
+
+        with (
+            envs.SGLANG_AITER_MLA_DECODE_BACKEND.override("asm_fp8q"),
+            envs.SGLANG_AITER_MLA_VERIFY_BACKEND.override("asm"),
+            envs.SGLANG_AITER_MLA_AUTO_KV_SPLITS.override(False),
+            mock.patch.object(aiter_backend, "_use_mla_ps_kernel", False),
+            mock.patch.object(aiter_backend, "fast_mode", False),
+            mock.patch.object(aiter_backend, "intra_batch_mode", False),
+        ):
+            for num_heads, kv_cache_dtype, selected in (
+                (12, fp8_dtype, True),
+                (8, fp8_dtype, False),
+                (16, fp8_dtype, False),
+                (12, torch.bfloat16, False),
+            ):
+                with self.subTest(num_heads=num_heads, kv_cache_dtype=kv_cache_dtype):
+                    backend = self._build(
+                        num_draft_tokens=8,
+                        num_heads=num_heads,
+                        kv_cache_dtype=kv_cache_dtype,
+                    )
+                    self.assertEqual(backend.use_mla_fp8_q_asm, selected)
 
     def test_route_needs_asm_fp8q_on_gfx950(self):
         from sglang.srt.layers.attention import aiter_backend

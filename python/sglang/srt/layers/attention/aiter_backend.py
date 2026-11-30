@@ -1444,6 +1444,10 @@ class AiterAttnBackend(AttentionBackend):
         # The opt-in was selected for one window; 2-4 tokens are wrong (ROCm/aiter#7007).
         if not self.use_mla_fp8_q_asm:
             return
+        if self.num_draft_tokens is None:
+            raise ValueError(
+                "fp8-Q asm MLA was selected for decode only, got a target-verify batch"
+            )
         selected = f"fp8-Q asm MLA was selected for a {self.num_draft_tokens}-token verify window"
         if declared_window is not None and declared_window != self.num_draft_tokens:
             raise ValueError(
