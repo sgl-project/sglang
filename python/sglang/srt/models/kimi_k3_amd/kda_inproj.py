@@ -45,10 +45,15 @@ class KimiK3KdaInprojFp8Hip:
         "before updating weights."
     )
 
-    def __init__(self, *, tail_rows: int, head_tp_size: int) -> None:
+    def __init__(
+        self, *, tail_rows: int, head_tp_size: int, head_dim: int, local_num_heads: int
+    ) -> None:
         # Per-rank rows fused_qkvg_proj holds after [q,k,v,g] for [f_a | b | pad].
         self.tail_rows = tail_rows
         self.head_tp_size = head_tp_size
+        # Per-rank widths: f_a is head_dim, b one per head, f_b head_dim per head.
+        self.head_dim = head_dim
+        self.local_num_heads = local_num_heads
         # Split of the merged output; None until merge() runs.
         self.sizes: Optional[list[int]] = None
         # BF16 f_b for the tiny GEMM; None runs f_b_proj instead.
@@ -74,8 +79,13 @@ class KimiK3KdaInprojFp8Hip:
             local_num_heads=local_num_heads,
             head_tp_size=head_tp_size,
         )
-        return (
-            cls(tail_rows=tail_rows, head_tp_size=head_tp_size) if tail_rows else None
+        if not tail_rows:
+            return None
+        return cls(
+            tail_rows=tail_rows,
+            head_tp_size=head_tp_size,
+            head_dim=head_dim,
+            local_num_heads=local_num_heads,
         )
 
     def qkvg_output_sizes(self, *, projection_size: int) -> list[int]:
@@ -99,6 +109,8 @@ class KimiK3KdaInprojFp8Hip:
             qkvg_proj=qkvg_proj,
             qkvg_sizes=qkvg_sizes,
             tail_rows=self.tail_rows,
+            head_dim=self.head_dim,
+            local_num_heads=self.local_num_heads,
             f_a_proj=f_a_proj,
             b_proj=b_proj,
             f_b_proj=f_b_proj,
@@ -225,6 +237,8 @@ def k3_merge_kda_inproj_fp8(
     qkvg_proj: nn.Module,
     qkvg_sizes: list[int],
     tail_rows: int,
+    head_dim: int,
+    local_num_heads: int,
     f_a_proj: nn.Module,
     b_proj: nn.Module,
     f_b_proj: nn.Module,
@@ -238,6 +252,8 @@ def k3_merge_kda_inproj_fp8(
             qkvg_proj=qkvg_proj,
             qkvg_sizes=qkvg_sizes,
             tail_rows=tail_rows,
+            n_fa=head_dim,
+            n_b=local_num_heads,
             f_a_proj=f_a_proj,
             b_proj=b_proj,
             f_b_proj=f_b_proj,
@@ -248,11 +264,13 @@ def k3_merge_kda_inproj_fp8(
     tail = weight.shape[0] - wide
     if tail == 0:
         return None
-    n_fa, n_b = f_a_proj.weight.shape[0], b_proj.weight.shape[0]
+    in_dim, n_fa, n_b = weight.shape[1], head_dim, local_num_heads
     if not (
-        all(_is_quark_channel_fp8(m) for m in mods)
-        and f_a_proj.weight.shape[1] == b_proj.weight.shape[1] == weight.shape[1]
-        and tail >= n_fa + n_b
+        tail == tail_rows
+        and all(_is_quark_channel_fp8(m) for m in mods)
+        and f_a_proj.weight.shape == (n_fa, in_dim)
+        and b_proj.weight.shape == (n_b, in_dim)
+        and f_b_proj.weight.shape == (n_fa * n_b, n_fa)
     ):
         raise RuntimeError(
             "fused_qkvg_proj reserved a [f_a | b] tail but the KDA in-proj "
@@ -278,6 +296,8 @@ def _kda_inproj_fp8_processed(
     qkvg_proj: nn.Module,
     qkvg_sizes: list[int],
     tail_rows: int,
+    n_fa: int,
+    n_b: int,
     f_a_proj: nn.Module,
     b_proj: nn.Module,
     f_b_proj: nn.Module,
@@ -287,13 +307,14 @@ def _kda_inproj_fp8_processed(
     tail = rows - wide
     if tail == 0:
         return None
-    n_fa, n_b = f_a_proj.weight.shape[1], b_proj.weight.shape[1]
     if not (
         tail == tail_rows
-        and _is_processed_fp8(qkvg_proj)
-        and all(_is_processed_layout(m) for m in (f_a_proj, b_proj, f_b_proj))
-        and f_a_proj.weight.shape[0] == b_proj.weight.shape[0] == in_dim
-        and tail >= n_fa + n_b
+        and all(
+            _is_processed_layout(m) for m in (qkvg_proj, f_a_proj, b_proj, f_b_proj)
+        )
+        and f_a_proj.weight.shape == (in_dim, n_fa)
+        and b_proj.weight.shape == (in_dim, n_b)
+        and f_b_proj.weight.shape == (n_fa, n_fa * n_b)
     ):
         raise RuntimeError(
             "fused_qkvg_proj has a processed [f_a | b] tail but the KDA in-proj "
@@ -333,26 +354,19 @@ def _kda_inproj_fp8_processed(
     return [*qkvg_sizes, n_fa, n_b, tail - n_fa - n_b], f_b
 
 
-def _is_processed_fp8(linear: nn.Module) -> bool:
-    # QuarkW8A8Fp8's processed [in, out] FP8 weight with one scale per output channel.
-    weight, scale = linear.weight, linear.weight_scale
-    return (
-        _is_processed_quark_channel_fp8(linear)
-        and weight.dtype in (torch.float8_e4m3fn, torch.float8_e4m3fnuz)
-        and isinstance(scale, torch.Tensor)
-        and scale.numel() == weight.shape[1]
-    )
-
-
 def _is_processed_layout(linear: nn.Module) -> bool:
-    # FP8 as above, or the scale-less out_dtype weight ROCm Quark serves for N % 16 != 0.
-    weight = linear.weight
-    if linear.weight_scale is not None:
-        return _is_processed_fp8(linear)
+    # What QuarkW8A8Fp8 leaves on ROCm: an [in, out] weight, dequantized to out_dtype
+    # without a scale when N % 16 != 0, else FP8 with one scale per output channel.
+    if not _is_processed_quark_channel_fp8(linear):
+        return False
+    weight, scale = linear.weight, linear.weight_scale
+    out_features = weight.shape[1]
+    if out_features % 16 != 0:
+        return scale is None and weight.dtype == linear.scheme.out_dtype
     return (
-        _is_processed_quark_channel_fp8(linear)
-        and weight.shape[1] % 16 != 0
-        and weight.dtype == linear.scheme.out_dtype
+        weight.dtype in (torch.float8_e4m3fn, torch.float8_e4m3fnuz)
+        and isinstance(scale, torch.Tensor)
+        and scale.shape in ((out_features,), (out_features, 1))
     )
 
 
@@ -364,7 +378,12 @@ def _tail_holds(
     if linear.weight_scale is None:
         dequant = tail_weight.to(torch.float32) * tail_scale.view(-1, 1)
         return torch.equal(dequant.to(linear.weight.dtype), linear.weight.t())
-    return torch.equal(tail_scale, linear.weight_scale.reshape(-1)) and torch.equal(
-        tail_weight.view(torch.uint8),
-        _k3_channel_fp8_checkpoint_weight(linear).view(torch.uint8),
+    # The same bytes encode different values in e4m3fn and e4m3fnuz.
+    return (
+        tail_weight.dtype == linear.weight.dtype
+        and torch.equal(tail_scale, linear.weight_scale.reshape(-1))
+        and torch.equal(
+            tail_weight.view(torch.uint8),
+            _k3_channel_fp8_checkpoint_weight(linear).view(torch.uint8),
+        )
     )

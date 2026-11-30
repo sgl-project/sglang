@@ -256,7 +256,12 @@ class TestKimiK3QuarkFp8KDAInProj(CustomTestCase):
             pad = param.data.new_empty((tail, *param.shape[1:]))
             param.data = torch.cat([param.data, pad])
         merged.__dict__.update(
-            _kda_inproj_fp8_hip=KimiK3KdaInprojFp8Hip(tail_rows=tail, head_tp_size=8),
+            _kda_inproj_fp8_hip=KimiK3KdaInprojFp8Hip(
+                tail_rows=tail,
+                head_tp_size=8,
+                head_dim=HEAD_DIM,
+                local_num_heads=HEADS_TP,
+            ),
             _qkvgbfa_layer=None,
             _qkvgbfa_bs_limit=256,
             _bfa_f_b_w=None,

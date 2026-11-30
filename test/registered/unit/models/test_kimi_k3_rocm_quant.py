@@ -257,6 +257,11 @@ class _QuarkFp8Config(QuarkConfig):
 # hidden 32 meets AITER's preshuffle K % 32 == 0.
 _HIDDEN, _HEAD_DIM, _HEADS = 32, 8, 3
 _QKVG_SIZES = [72, 24]
+# Restores at head_dim 32 (f_b K % 32 == 0 for the preshuffle). ROCm Quark keeps 16-head f_a, b
+# and f_b in FP8; at 2 heads, as K3's 12 per rank, b becomes BF16.
+_FP8_TAIL = dict(head_dim=32, heads=16)
+_BF16_B = dict(head_dim=32, heads=2)
+_LINEARS = ("qkvg_proj", "f_a_proj", "b_proj", "f_b_proj")
 
 
 def _pin_kda_inproj_fusion_on(test: CustomTestCase) -> None:
@@ -265,29 +270,46 @@ def _pin_kda_inproj_fusion_on(test: CustomTestCase) -> None:
     test.addCleanup(stack.close)
 
 
-def _tail_rows(quant_config=None) -> int:
+def _tail_rows(quant_config=None, *, head_dim=_HEAD_DIM, heads=_HEADS) -> int:
     return k3_kda_inproj_fp8_tail_rows(
         quant_config=quant_config or _QuarkFp8Config(),
         prefix="kda",
         hidden_size=_HIDDEN,
-        head_dim=_HEAD_DIM,
-        local_num_heads=_HEADS,
+        head_dim=head_dim,
+        local_num_heads=heads,
         head_tp_size=1,
     )
 
 
-def _kda_inproj_linears(tail: int = None) -> dict:
-    # [q,k,v,g] = 96 rows plus the tail k3_kda_inproj_fp8_tail_rows reserves.
-    tail_rows = _tail_rows()
+def _kda_inproj_linears(*, head_dim=_HEAD_DIM, heads=_HEADS, tail=None) -> dict:
+    # k3_merge_kda_inproj_fp8 arguments: [q,k,v,g] plus `tail` rows (default: the reserved tail).
+    proj = head_dim * heads
+    tail_rows = _tail_rows(head_dim=head_dim, heads=heads)
     tail = tail_rows if tail is None else tail
     return dict(
-        qkvg_proj=_quark_fp8_linear(96 + tail, in_features=_HIDDEN),
-        qkvg_sizes=_QKVG_SIZES,
+        qkvg_proj=_quark_fp8_linear(4 * proj + tail, in_features=_HIDDEN),
+        qkvg_sizes=[3 * proj, proj],
         tail_rows=tail_rows,
-        f_a_proj=_quark_fp8_linear(_HEAD_DIM, in_features=_HIDDEN),
-        b_proj=_quark_fp8_linear(_HEADS, in_features=_HIDDEN),
-        f_b_proj=_quark_fp8_linear(_HEAD_DIM * _HEADS, in_features=_HEAD_DIM),
+        head_dim=head_dim,
+        local_num_heads=heads,
+        f_a_proj=_quark_fp8_linear(head_dim, in_features=_HIDDEN),
+        b_proj=_quark_fp8_linear(heads, in_features=_HIDDEN),
+        f_b_proj=_quark_fp8_linear(proj, in_features=head_dim),
     )
+
+
+def _quark_restore(mods: dict, *, names=_LINEARS) -> dict:
+    # What a ShardedStateLoader restore hands post_load_weights: ROCm Quark's processed modules.
+    with _quark_processing(fnuz=False, hip=True):
+        for name in names:
+            mods[name].scheme.process_weights_after_loading(mods[name])
+    return mods
+
+
+def _bf16_dequant(linear) -> None:
+    # A processed FP8 linear as a scale-less BF16 [in, out] view.
+    dense = linear.weight.t().float() * linear.weight_scale.view(-1, 1)
+    linear.weight, linear.weight_scale = dense.to(torch.bfloat16).t(), None
 
 
 class TestKdaInprojFp8TailRows(CustomTestCase):
@@ -383,36 +405,43 @@ class TestMergeKdaInprojFp8(CustomTestCase):
         self.assertIs(mods["qkvg_proj"].weight_scale, scale)
         self.assertEqual((weight.data_ptr(), scale.data_ptr()), ptrs)
 
-    @staticmethod
-    def _process(linear) -> None:
-        # What QuarkW8A8Fp8.process_weights_after_loading leaves: an [in, out] view.
-        linear.weight = linear.weight.t()
-        linear.weight_scale = linear.weight_scale.view(-1, 1)
+    def test_fresh_load_rejects_other_projection_widths(self):
+        """The tail is sized for head_dim f_a rows and one b row per head,
+        and the forget gate needs f_b as [head_dim * heads, head_dim]."""
+        for name, value in (
+            ("tail_rows", _tail_rows() + 64),
+            ("b_proj", _quark_fp8_linear(_HEADS - 1, in_features=_HIDDEN)),
+            ("f_b_proj", _quark_fp8_linear(64, in_features=32)),
+        ):
+            mods = {**_kda_inproj_linears(), name: value}
+            with (
+                self.subTest(name),
+                self.assertRaisesRegex(RuntimeError, "layout it was sized for"),
+            ):
+                k3_merge_kda_inproj_fp8(**mods)
 
-    @classmethod
-    def _restored_processed_state(cls) -> dict:
-        # A ShardedStateLoader restore: processed modules holding a merged tail.
-        mods = _kda_inproj_linears()
+    @staticmethod
+    def _restored(config=_FP8_TAIL) -> dict:
+        # A merged fresh load, restored as ROCm Quark's processed modules.
+        mods = _kda_inproj_linears(**config)
         k3_merge_kda_inproj_fp8(**mods)
-        for name in ("qkvg_proj", "f_a_proj", "b_proj", "f_b_proj"):
-            cls._process(mods[name])
-        return mods
+        return _quark_restore(mods)
 
     def test_processed_state_keeps_the_restored_tail(self):
-        mods = self._restored_processed_state()
+        mods = self._restored()
         weight = mods["qkvg_proj"].weight
-        before = weight.float().clone()
+        before = weight.view(torch.uint8).clone()
 
         sizes, _ = k3_merge_kda_inproj_fp8(**mods)
 
-        self.assertEqual(sizes, [72, 24, 8, 3, 21])
+        self.assertEqual(sizes, [1536, 512, 32, 16, 16])
         self.assertIs(mods["qkvg_proj"].weight, weight)
-        torch.testing.assert_close(weight.float(), before, rtol=0, atol=0)
+        self.assertTrue(torch.equal(weight.view(torch.uint8), before))
 
     def test_processed_tail_with_stale_b_scales_raises(self):
         """A restored tail whose b scales differ from b_proj's serves a wrong beta."""
-        mods = self._restored_processed_state()
-        mods["qkvg_proj"].weight_scale[104:107] *= 2
+        mods = self._restored()
+        mods["qkvg_proj"].weight_scale.view(-1)[2080:2096] *= 2
 
         with self.assertRaisesRegex(RuntimeError, "same"):
             k3_merge_kda_inproj_fp8(**mods)
@@ -420,89 +449,104 @@ class TestMergeKdaInprojFp8(CustomTestCase):
     def test_processed_tail_with_stale_f_a_bytes_raises(self):
         """Tail f_a bytes that differ from f_a_proj's serve a wrong forget gate,
         even when every scale matches."""
-        mods = self._restored_processed_state()
-        mods["qkvg_proj"].weight.view(torch.uint8)[:, 96:104].bitwise_xor_(1)
+        mods = self._restored()
+        mods["qkvg_proj"].weight.view(torch.uint8)[:, 2048:2080].bitwise_xor_(1)
 
         with self.assertRaisesRegex(RuntimeError, "same"):
             k3_merge_kda_inproj_fp8(**mods)
 
-    @classmethod
-    def _restored_with_bf16_b_proj(cls) -> dict:
-        # QuarkW8A8Fp8 on ROCm serves an N % 16 != 0 partition dequantized, without a scale.
-        mods = cls._restored_processed_state()
-        b_proj = mods["b_proj"]
-        dequant = b_proj.weight.t().float() * b_proj.weight_scale
-        b_proj.weight = dequant.to(torch.bfloat16).t()
-        b_proj.weight_scale = None
-        return mods
+    def test_processed_tail_in_another_fp8_format_raises(self):
+        """e4m3fn and e4m3fnuz read the same bytes as different values."""
+        mods = self._restored()
+        f_a = mods["f_a_proj"]
+        f_a.weight = f_a.weight.view(torch.float8_e4m3fnuz)
+
+        with self.assertRaisesRegex(RuntimeError, "same"):
+            k3_merge_kda_inproj_fp8(**mods)
 
     def test_processed_narrow_b_proj_dequantized_to_bf16(self):
-        mods = self._restored_with_bf16_b_proj()
+        mods = self._restored(_BF16_B)
+        self.assertIsNone(mods["b_proj"].weight_scale)
 
         sizes, _ = k3_merge_kda_inproj_fp8(**mods)
 
-        self.assertEqual(sizes, [72, 24, 8, 3, 21])
+        self.assertEqual(sizes, [192, 64, 32, 2, 30])
 
     def test_processed_one_head_b_proj_restores(self):
         """A one-head b_proj restores as a [hidden, 1] BF16 view and must still be recognized."""
-        mods = _kda_inproj_linears()
-        mods["b_proj"] = _quark_fp8_linear(1, in_features=_HIDDEN)
-        k3_merge_kda_inproj_fp8(**mods)
-        for name in ("qkvg_proj", "f_a_proj", "b_proj", "f_b_proj"):
-            self._process(mods[name])
-        b_proj = mods["b_proj"]
-        dequant = b_proj.weight.t().float() * b_proj.weight_scale
-        b_proj.weight = dequant.to(torch.bfloat16).t()
-        b_proj.weight_scale = None
+        mods = self._restored(dict(head_dim=32, heads=1))
+        self.assertEqual(mods["b_proj"].weight.shape, (_HIDDEN, 1))
 
         sizes, _ = k3_merge_kda_inproj_fp8(**mods)
 
-        self.assertEqual(sizes, [72, 24, 8, 1, 23])
+        self.assertEqual(sizes, [96, 32, 32, 1, 31])
 
     def test_stale_tail_next_to_a_bf16_b_proj_raises(self):
         """With no b scale to compare, stale tail b rows must still be caught,
         by matching their dequantized values against the BF16 b_proj."""
-        mods = self._restored_with_bf16_b_proj()
-        mods["qkvg_proj"].weight.view(torch.uint8)[:, 104:107].bitwise_xor_(1)
+        mods = self._restored(_BF16_B)
+        mods["qkvg_proj"].weight.view(torch.uint8)[:, 288:290].bitwise_xor_(1)
 
         with self.assertRaisesRegex(RuntimeError, "same"):
             k3_merge_kda_inproj_fp8(**mods)
 
     def test_mixed_processed_and_checkpoint_layouts_raise(self):
-        mods = _kda_inproj_linears()
-        self._process(mods["qkvg_proj"])
+        mods = _quark_restore(_kda_inproj_linears(), names=("qkvg_proj",))
         with self.assertRaisesRegex(RuntimeError, _PROCESSED_LAYOUT_ERROR):
             k3_merge_kda_inproj_fp8(**mods)
 
     def test_processed_restore_rejects_layouts_it_was_not_sized_for(self):
-        """The forward splits the restored rows by the reserved width and caches f_b in BF16,
-        so another width, a wide weight without channel scales, or an f_b layout
-        QuarkW8A8Fp8 does not produce must fail with the layout error."""
+        """Only the widths and layouts ROCm Quark leaves for this layer may be restored."""
 
         def other_width(mods):
             mods["tail_rows"] += 64
 
+        def other_f_b_width(mods):
+            mods["f_b_proj"] = _quark_restore(
+                {"f_b_proj": _quark_fp8_linear(64, in_features=32)}, names=("f_b_proj",)
+            )["f_b_proj"]
+
         def scale_less_wide(mods):
-            qkvg = mods["qkvg_proj"]
-            dense = qkvg.weight.t().float() * qkvg.weight_scale
-            qkvg.weight, qkvg.weight_scale = dense.to(torch.bfloat16).t(), None
+            _bf16_dequant(mods["qkvg_proj"])
 
         def fp8_f_b_without_scales(mods):
             mods["f_b_proj"].weight_scale = None
 
         def bf16_f_b_quark_keeps_in_fp8(mods):
-            # N % 16 == 0: QuarkW8A8Fp8 keeps this width in FP8 with its scales.
-            f_b = _quark_fp8_linear(32, in_features=_HEAD_DIM)
-            f_b.weight, f_b.weight_scale = _dequant(f_b).to(torch.bfloat16).t(), None
-            mods["f_b_proj"] = f_b
+            _bf16_dequant(mods["f_b_proj"])
 
-        for corrupt in (
-            other_width,
-            scale_less_wide,
-            fp8_f_b_without_scales,
-            bf16_f_b_quark_keeps_in_fp8,
+        def bf16_f_b_with_scales(mods):
+            f_b = mods["f_b_proj"]
+            scale = f_b.weight_scale
+            _bf16_dequant(f_b)
+            f_b.weight_scale = scale
+
+        def channel_scales_in_another_shape(mods):
+            f_b = mods["f_b_proj"]
+            f_b.weight_scale = f_b.weight_scale.reshape(-1, 2)
+
+        def fp8_b_quark_dequantizes(mods):
+            # The same checkpoint b as FP8 with its scales; ROCm Quark serves 2 rows in BF16.
+            b_proj = _quark_fp8_linear(2, in_features=_HIDDEN)
+            b_proj.weight = b_proj.weight.t()
+            mods["b_proj"] = b_proj
+
+        def fp8_b_without_scales(mods):
+            fp8_b_quark_dequantizes(mods)
+            mods["b_proj"].weight_scale = None
+
+        for corrupt, config in (
+            (other_width, _FP8_TAIL),
+            (other_f_b_width, _FP8_TAIL),
+            (scale_less_wide, _FP8_TAIL),
+            (fp8_f_b_without_scales, _FP8_TAIL),
+            (bf16_f_b_quark_keeps_in_fp8, _FP8_TAIL),
+            (bf16_f_b_with_scales, _FP8_TAIL),
+            (channel_scales_in_another_shape, _FP8_TAIL),
+            (fp8_b_quark_dequantizes, _BF16_B),
+            (fp8_b_without_scales, _BF16_B),
         ):
-            mods = self._restored_processed_state()
+            mods = self._restored(config)
             corrupt(mods)
             with (
                 self.subTest(corrupt.__name__),
@@ -529,7 +573,10 @@ class TestKdaAttentionInprojFp8(CustomTestCase):
             b_proj=mods["b_proj"],
             f_b_proj=mods["f_b_proj"],
             _kda_inproj_fp8_hip=KimiK3KdaInprojFp8Hip(
-                tail_rows=_tail_rows(), head_tp_size=1
+                tail_rows=mods["tail_rows"],
+                head_tp_size=1,
+                head_dim=mods["head_dim"],
+                local_num_heads=mods["local_num_heads"],
             ),
             _bfa_f_b_w=None,
             _derived_weight_cache_error=None,
@@ -585,8 +632,7 @@ class TestKdaAttentionInprojFp8(CustomTestCase):
         for processed in (False, True):
             mods = _kda_inproj_linears(tail=0)
             if processed:
-                for name in ("qkvg_proj", "f_a_proj", "b_proj", "f_b_proj"):
-                    TestMergeKdaInprojFp8._process(mods[name])
+                _quark_restore(mods)
             attn = self._kda_attention(mods)
 
             with (
@@ -601,9 +647,7 @@ class TestKdaAttentionInprojFp8(CustomTestCase):
         mods = _kda_inproj_linears()
         fresh = self._kda_attention(mods)
         KimiK3DeltaAttention._merge_bfa_weights(fresh)
-        with _quark_processing(fnuz=False, hip=True):
-            for name in ("qkvg_proj", "f_a_proj", "b_proj", "f_b_proj"):
-                mods[name].scheme.process_weights_after_loading(mods[name])
+        _quark_restore(mods)
         self.assertIsNone(mods["f_b_proj"].weight_scale)
         restored = self._kda_attention(mods)
 
@@ -617,33 +661,33 @@ class TestKdaAttentionInprojFp8(CustomTestCase):
         whether processing preshuffled the weights or moved them to e4m3fnuz (2x scales)."""
         for fnuz in (False, True):
             for preshuffle in (False, True):
-                mods = _kda_inproj_linears()
-                # N % 64 == 0 and K % 32 == 0, so f_b is preshuffled too, as K3's [1536, 128] is.
-                mods["f_b_proj"] = _quark_fp8_linear(64, in_features=32)
+                # f_b is [64, 32]: N % 64 == 0 and K % 32 == 0 preshuffle it, as K3's [1536, 128].
+                mods = _kda_inproj_linears(**_BF16_B)
                 fresh = self._kda_attention(mods)
                 KimiK3DeltaAttention._merge_bfa_weights(fresh)
                 with (
                     self.subTest(fnuz=fnuz, preshuffle=preshuffle),
-                    _quark_processing(fnuz=fnuz, preshuffle=preshuffle),
+                    _quark_processing(fnuz=fnuz, preshuffle=preshuffle, hip=True),
                 ):
-                    for name in ("qkvg_proj", "f_a_proj", "b_proj", "f_b_proj"):
+                    for name in _LINEARS:
                         mods[name].scheme.process_weights_after_loading(mods[name])
                     restored = self._kda_attention(mods)
 
                     KimiK3DeltaAttention._merge_bfa_weights(restored)
 
                     self.assertEqual(
-                        restored._kda_inproj_fp8_hip.sizes, [72, 24, 8, 3, 21]
+                        restored._kda_inproj_fp8_hip.sizes, [192, 64, 32, 2, 30]
                     )
                     self.assertTrue(torch.equal(restored._bfa_f_b_w, fresh._bfa_f_b_w))
 
     def test_rerun_keeps_the_merge(self):
         """A second post_load_weights must keep the FP8 merge,
         not run the BF16 merge over weights that left the checkpoint layout."""
-        attn = self._kda_attention()
+        mods = _kda_inproj_linears()
+        attn = self._kda_attention(mods)
         KimiK3DeltaAttention._merge_bfa_weights(attn)
         sizes, f_b = attn._kda_inproj_fp8_hip.sizes, attn._bfa_f_b_w
-        TestMergeKdaInprojFp8._process(attn.fused_qkvg_proj)
+        _quark_restore(mods, names=("qkvg_proj",))
 
         KimiK3DeltaAttention._merge_bfa_weights(attn)
 

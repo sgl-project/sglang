@@ -2077,7 +2077,6 @@ class KimiK3DeltaAttention(nn.Module):
                     prefix=f"{prefix}.g_proj",
                 )
             else:
-                # Quark FP8 on ROCm: fused_qkvg_proj also holds the [f_a | b | pad] rows.
                 self._kda_inproj_fp8_hip = (
                     KimiK3KdaInprojFp8Hip.build(
                         quant_config=quant_config,
@@ -2672,10 +2671,8 @@ class KimiK3DeltaAttention(nn.Module):
                     and self._qkvgbfa_sizes is not None
                     and 0 < hidden_states.shape[0] <= self._qkvgbfa_bs_limit
                 ):
-                    # ROCm only. One GEMM for [q,k,v,g | f_a | b]; f_b stays separate.
-                    # The [f_a|b] tail rides the wide projection's bandwidth
-                    # (~30% of the in-proj at decode on gfx950,
-                    # SGLANG_OPT_HIP_K3_FUSE_KDA_INPROJ).
+                    # ROCm only: one GEMM for [q,k,v,g | f_a | b]; f_b stays separate.
+                    # A separate [f_a|b] GEMV is ~30% of the decode in-proj on gfx950.
                     fused_states = self.fused_qkvg_proj.quant_method.apply(
                         self._qkvgbfa_layer, hidden_states, None
                     )
