@@ -200,6 +200,27 @@ class TestFp8QAsmVerifyMetadataModes(CustomTestCase):
                 self.assertEqual(launch_modes, modes)
                 self.assertEqual(recorded, {"buffer": modes, "plan": modes})
 
+    def test_graph_verify_rejects_a_window_other_than_the_selected_one(self):
+        backend = _dcp_verify_backend(asm_cprr=False)
+        backend.dcp_world_size = 1
+        backend.use_mla_fp8_q_asm = True
+        with (
+            patch.object(
+                aiter_backend, "create_flashinfer_kv_indices_triton", _NoopKernel()
+            ),
+            self.assertRaisesRegex(ValueError, "8-token verify window, got 4"),
+        ):
+            backend._apply_cuda_graph_metadata(
+                bs=_BATCH_SIZE,
+                req_pool_indices=torch.arange(_BATCH_SIZE, dtype=torch.int32),
+                seq_lens=_DCP_SEQ_LENS.clone(),
+                seq_lens_sum=int(_DCP_SEQ_LENS.sum()),
+                forward_mode=ForwardMode.TARGET_VERIFY,
+                spec_info=None,
+                seq_lens_cpu=None,
+                verify_tokens_per_req=4,
+            )
+
     def test_eager_verify_rejects_a_window_other_than_the_selected_one(self):
         backend = _dcp_verify_backend(asm_cprr=False)
         backend.use_mla_fp8_q_asm = True
@@ -218,7 +239,7 @@ class TestFp8QAsmVerifyMetadataModes(CustomTestCase):
                 lambda: None,
                 create=True,
             ),
-            self.assertRaisesRegex(AssertionError, "8-token verify window, got 4"),
+            self.assertRaisesRegex(ValueError, "8-token verify window, got 4"),
         ):
             backend.init_forward_metadata(forward_batch)
 

@@ -1439,6 +1439,14 @@ class AiterAttnBackend(AttentionBackend):
             verify_qlen=self.num_draft_tokens or 1,
         )
 
+    def _check_mla_fp8_q_asm_verify_window(self, verify_qlen: int) -> None:
+        # The opt-in was selected for one window; 2-4 tokens are wrong (ROCm/aiter#7007).
+        if self.use_mla_fp8_q_asm and verify_qlen != self.num_draft_tokens:
+            raise ValueError(
+                f"fp8-Q asm MLA was selected for a {self.num_draft_tokens}-token "
+                f"verify window, got {verify_qlen}"
+            )
+
     def _mla_ps_kernel_enabled(self) -> bool:
         # Draft extend reads _use_mla_ps_kernel and keeps the process default.
         return _use_mla_ps_kernel or self.use_mla_fp8_q_asm
@@ -3411,13 +3419,7 @@ class AiterAttnBackend(AttentionBackend):
         elif forward_batch.forward_mode.is_target_verify():
             if self.use_mla:
                 draft_num = spec_info.draft_token_num
-                # The opt-in was selected for one window; 2-4 tokens are wrong (ROCm/aiter#7007).
-                assert (
-                    not self.use_mla_fp8_q_asm or draft_num == self.num_draft_tokens
-                ), (
-                    f"fp8-Q asm MLA was selected for a {self.num_draft_tokens}-token "
-                    f"verify window, got {draft_num}"
-                )
+                self._check_mla_fp8_q_asm_verify_window(draft_num)
                 device = forward_batch.seq_lens.device
                 use_asm_cprr_verify = self._asm_cprr_supports_verify_shape(draft_num)
                 if self.dcp_world_size > 1 and not use_asm_cprr_verify:
@@ -4318,6 +4320,7 @@ class AiterAttnBackend(AttentionBackend):
                 device=self.device,
             )
             if self.use_mla:
+                self._check_mla_fp8_q_asm_verify_window(verify_tokens_per_req)
                 use_asm_cprr_verify = self._asm_cprr_supports_verify_shape(
                     self.num_draft_tokens
                 )
