@@ -47,6 +47,10 @@ from sglang.srt.disaggregation.common.utils import (
     dcp_fan_in_num_dsts,
     dcp_fan_in_roles,
     dcp_fan_in_sources,
+    dcp_fan_out,
+    dcp_fan_out_num_dsts,
+    dcp_fan_out_roles,
+    dcp_fan_out_sources,
 )
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.pp_consensus_store import PPConsensusStore
@@ -151,7 +155,8 @@ class PrefillServerInfo:
     # Each prefill shard-group rank owns a subset of logical KV pages.
     enable_kv_cache_sharding: bool = False
     stores_to_linker: bool = False
-    # Prefill attention DCP size; a DCP-kN prefill can feed a DCP-N decode.
+    # Prefill attention DCP size; a DCP-kN prefill can feed a DCP-N decode
+    # (fan-in), and a DCP-N prefill a DCP-kN decode (fan-out).
     attn_dcp_size: int = 1
 
     # PD true-retraction rebootstrap: the prefill's HTTP API port. The decode
@@ -167,7 +172,8 @@ class PrefillServerInfo:
     target_pp_ranks: Optional[List[int]] = None
     required_dst_info_num: Optional[int] = None
     required_prefill_response_num: Optional[int] = None
-    # DCP fan-in only: decode ranks pulling from each target prefill TP rank.
+    # DCP fan-in / fan-out only: decode ranks pulling from each target
+    # prefill TP rank.
     required_dst_info_num_by_tp: Optional[Dict[int, int]] = None
 
     def __post_init__(self):
@@ -323,6 +329,9 @@ class CommonKVManager(BaseKVManager):
     defer_decode_allocation: bool = False
     deferred_bootstrap: Optional[DeferredBootstrap] = None
     _staging_ctx = None
+    # Whether the backend's send path implements the DCP-N -> DCP-kN fan-out
+    # (``dcp_fan_out``); others keep rejecting that topology.
+    supports_dcp_fan_out: bool = False
 
     # Wire layout of the prefill->decode terminal status message. The legacy
     # layout (mooncake, and ascend which inherits it) is three untagged frames
@@ -653,9 +662,61 @@ class CommonKVManager(BaseKVManager):
         ):
             return True
 
+        if self.dcp_fan_out_factor(dst_dcp_size) and (
+            self.is_mla_backend or self.is_hybrid_mla_backend
+        ):
+            return True
+
         raise RuntimeError(
             f"Unsupported PD DCP topology: {self.dcp_size} -> {dst_dcp_size}"
         )
+
+    def dcp_fan_out_factor(self, dst_dcp_size: int) -> int:
+        """k when this DCP-N prefill (DCP over its whole attention TP) feeds a
+        DCP-kN decode, else 0. The decode runs DCP == attention TP too, which
+        ``dcp_fan_out_roles_for`` checks per peer."""
+        if not self.supports_dcp_fan_out:
+            return 0
+        return dcp_fan_out(
+            self.dcp_size, self.attn_tp_size, dst_dcp_size, dst_dcp_size
+        )
+
+    def dcp_fan_out_roles_for(
+        self,
+        dst_dcp_size: int,
+        dst_dcp_rank: int,
+        dst_tp_rank: int,
+        dst_attn_tp_size: int,
+    ) -> Tuple[bool, bool]:
+        """``(kv_peer, state_peer)`` of this prefill rank for one decode rank
+        of a DCP fan-out: KV rows (and the DCP-owned draft ring rows) come
+        from prefill DCP rank ``dcp_rank % N``; the head-sharded state and the
+        aux from prefill TP rank ``tp_rank // k``."""
+        k = self.dcp_fan_out_factor(dst_dcp_size)
+        if not k or dst_attn_tp_size != dst_dcp_size:
+            raise RuntimeError(
+                "PD DCP fan-out needs decode DCP == attention TP and a multiple "
+                f"of prefill DCP == attention TP: prefill dcp={self.dcp_size} "
+                f"tp={self.attn_tp_size}, decode dcp={dst_dcp_size} "
+                f"tp={dst_attn_tp_size}"
+            )
+        if self.state_tp_size != self.attn_tp_size:
+            raise RuntimeError(
+                "PD DCP fan-out needs the linear-attention state laid out over "
+                f"attention TP: state tp={self.state_tp_size}, attention "
+                f"tp={self.attn_tp_size}"
+            )
+        local_tp_rank = self.kv_args.engine_rank % self.attn_tp_size
+        kv_peer, _ = dcp_fan_out_roles(
+            self.dcp_rank, self.dcp_size, dst_dcp_rank, dst_dcp_size
+        )
+        _, state_peer = dcp_fan_out_roles(
+            local_tp_rank,
+            self.attn_tp_size,
+            dst_tp_rank % dst_attn_tp_size,
+            dst_attn_tp_size,
+        )
+        return kv_peer, state_peer
 
     def dcp_fan_in_factor(self, dst_dcp_size: int) -> int:
         """k when this DCP-kN prefill (DCP over its whole attention TP) feeds
@@ -731,7 +792,11 @@ class CommonKVManager(BaseKVManager):
         )
 
     def _init_dcp_pack_buffers_once(
-        self, dcp_size: int, *, include_draft: bool = False
+        self,
+        dcp_size: int,
+        *,
+        include_draft: bool = False,
+        fan_out_dst_dcp_size: int = 0,
     ) -> None:
         if self._dcp_pack_buffers is not None:
             return
@@ -741,12 +806,18 @@ class CommonKVManager(BaseKVManager):
 
         max_tokens = max_prefill_buffer_tokens() or get_schedule().max_prefill_tokens
         max_tokens = ceil_align(max_tokens, self.kv_args.page_size)
+        if fan_out_dst_dcp_size:
+            # A DCP fan-out send packs one decode rank's rows of a segment of
+            # at most max_tokens global tokens: ceil(max_tokens / kN) rows.
+            pack_dcp_size, pack_tokens = 1, -(-max_tokens // fan_out_dst_dcp_size) + 1
+        else:
+            pack_dcp_size, pack_tokens = dcp_size, max_tokens
         self._dcp_pack_buffers = init_dcp_pack_buffers(
             self._register_staging_memory,
             self.kv_args,
             len(self.transfer_queues),
-            dcp_size,
-            max_tokens,
+            pack_dcp_size,
+            pack_tokens,
             device_type=get_device().device,
             include_draft=include_draft,
         )
@@ -1745,6 +1816,49 @@ class CommonKVManager(BaseKVManager):
                 self.dcp_rank,
                 kv_ranks,
                 state_ranks,
+            )
+        elif (
+            info.attn_cp_size == 1
+            and self.supports_dcp_fan_out
+            and (self.is_mla_backend or self.is_hybrid_mla_backend)
+            and dcp_fan_out(
+                info.attn_dcp_size, info.attn_tp_size, self.dcp_size, self.attn_tp_size
+            )
+        ):
+            # DCP-N prefill -> DCP-kN decode: this rank's tokens all live on
+            # prefill DCP rank d % N; its head-sharded state on prefill TP rank
+            # d // k. Both are real senders, and each prefill rank counts the
+            # decode ranks (of this attention group) that pull from it.
+            k = self.dcp_size // info.attn_dcp_size
+            local_rank = self.kv_args.engine_rank % self.attn_tp_size
+            kv_rank, _ = dcp_fan_out_sources(
+                self.dcp_rank, info.attn_dcp_size, self.dcp_size
+            )
+            _, state_rank = dcp_fan_out_sources(
+                local_rank, info.attn_tp_size, self.attn_tp_size
+            )
+            target_tp_rank = None
+            target_tp_ranks = sorted({kv_rank, state_rank})
+            required_dst_info_num = None
+            info.required_dst_info_num_by_tp = {
+                src_rank: dcp_fan_out_num_dsts(
+                    src_rank, info.attn_dcp_size, self.dcp_size
+                )
+                for src_rank in target_tp_ranks
+            }
+            required_prefill_response_num = len(target_tp_ranks)
+            logger.info(
+                "DCP relayout %d->%d fan-out 1:%d plan: decode dcp rank %d (tp %d) "
+                "pulls KV + draft ring from prefill rank %d and state + aux from "
+                "prefill rank %d (peers per prefill rank %s)",
+                info.attn_dcp_size,
+                self.dcp_size,
+                k,
+                self.dcp_rank,
+                local_rank,
+                kv_rank,
+                state_rank,
+                info.required_dst_info_num_by_tp,
             )
         elif self.attn_tp_size > info.attn_tp_size:
             if not self.is_mla_backend and not self.is_hybrid_mla_backend:
