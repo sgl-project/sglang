@@ -904,9 +904,22 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
                 self._full_per_token += index_elements * torch._utils._element_size(
                     DSATokenToKVPool.index_k_with_scale_buffer_dtype
                 )
-            self._swa_per_token = (
-                model_config.swa_kv_lora_rank + model_config.swa_qk_rope_head_dim
-            ) * kv_size
+            if (
+                is_deepseek_dsa(model_config.hf_config)
+                and model_config.swa_kv_lora_rank == model_config.kv_lora_rank
+                and model_config.swa_qk_rope_head_dim == model_config.qk_rope_head_dim
+            ):
+                self._swa_per_token = (
+                    calculate_mla_kv_cache_dim(
+                        model_config=model_config,
+                        kv_cache_dtype=kv_cache_dtype,
+                    )
+                    * kv_size
+                )
+            else:
+                self._swa_per_token = (
+                    model_config.swa_kv_lora_rank + model_config.swa_qk_rope_head_dim
+                ) * kv_size
         else:
             # Full layer per-token memory (bytes)
             self._full_per_token = (

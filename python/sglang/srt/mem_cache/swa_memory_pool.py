@@ -301,7 +301,15 @@ class SWAKVPool(BaseSWAKVPool):
         # -1 in kv_indices maps to -1 via the sentinel appended to the mapping.
         return self.full_to_swa_index_mapping[kv_indices]
 
-    def _window_loc(self, window_locs):
+    @property
+    def index_page_size(self) -> int:
+        return self.full_kv_pool.index_page_size
+
+    def _window_loc(self, window_locs, fallback_loc=None):
+        if window_locs is not None and self.WINDOW_SUB_POOL in window_locs:
+            return window_locs[self.WINDOW_SUB_POOL]
+        if fallback_loc is not None and self.full_to_swa_index_mapping is not None:
+            return self.translate_loc_from_full_to_swa(fallback_loc)
         assert window_locs is not None and self.WINDOW_SUB_POOL in window_locs, (
             f"a sliding-window layer's write loc carries no ids for "
             f"{self.WINDOW_SUB_POOL!r} (it carries {sorted(window_locs or ())})"
@@ -357,7 +365,7 @@ class SWAKVPool(BaseSWAKVPool):
         layer_id_pool, is_swa_layer = self.layers_mapping[layer.layer_id]
         pool = self.swa_kv_pool if is_swa_layer else self.full_kv_pool
         if is_swa_layer:
-            loc = self._window_loc(window_locs)
+            loc = self._window_loc(window_locs, loc)
         if not isinstance(pool, MLATokenToKVPool):
             raise TypeError(f"Layer {layer.layer_id} is not backed by an MLA KV pool")
         pool.set_mla_kv_buffer(

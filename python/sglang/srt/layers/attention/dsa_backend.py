@@ -2766,6 +2766,24 @@ class DeepseekSparseAttnBackend(
 
         self.forward_metadata = metadata
 
+    def _is_swa_layer(self, layer_id: int) -> bool:
+        mapping = getattr(self.token_to_kv_pool, "layers_mapping", None)
+        return mapping is not None and mapping[layer_id][1]
+
+    def _write_loc_for_layer(
+        self, forward_batch: ForwardBatch, layer: RadixAttention
+    ) -> KVWriteLoc:
+        if self._is_swa_layer(layer.layer_id):
+            swa_loc = self.token_to_kv_pool.translate_loc_from_full_to_swa(
+                forward_batch.out_cache_loc
+            )
+            return KVWriteLoc.for_layer(
+                forward_batch,
+                layer,
+                window_locs={self.token_to_kv_pool.WINDOW_SUB_POOL: swa_loc},
+            )
+        return KVWriteLoc.for_layer(forward_batch, layer)
+
     def forward_extend(
         self,
         q: torch.Tensor,
@@ -2835,7 +2853,7 @@ class DeepseekSparseAttnBackend(
             if save_kv_cache:
                 self.kv_layers.layer(layer.layer_id).store_mla(
                     layer,
-                    KVWriteLoc.for_layer(forward_batch, layer),
+                    self._write_loc_for_layer(forward_batch, layer),
                     k,
                     k_rope,
                 )
@@ -3070,11 +3088,27 @@ class DeepseekSparseAttnBackend(
                         self.forward_metadata.page_table_1_flattened
                     )
                     assert page_table_1_flattened is not None
+                    if self._is_swa_layer(layer.layer_id):
+                        page_table_1_flattened = (
+                            self.token_to_kv_pool.translate_loc_from_full_to_swa(
+                                page_table_1_flattened
+                            )
+                            .clamp(min=0)
+                            .to(torch.int32)
+                        )
                     kv_cache = dequantize_k_cache_paged_dsa(
                         kv_cache, page_table_1_flattened
                     )
                 else:
                     kv_cache = _cat([k, k_rope], dim=-1)
+
+            if (
+                topk_transform_method != TopkTransformMethod.RAGGED
+                and self._is_swa_layer(layer.layer_id)
+            ):
+                page_table_1 = self.token_to_kv_pool.translate_loc_from_full_to_swa(
+                    page_table_1
+                ).to(torch.int32)
 
             if q_rope is not None:
                 q_all = concat_mla_absorb_q_general(q_nope, q_rope)
@@ -3245,7 +3279,7 @@ class DeepseekSparseAttnBackend(
             if save_kv_cache:
                 self.kv_layers.layer(layer.layer_id).store_mla(
                     layer,
-                    KVWriteLoc.for_layer(forward_batch, layer),
+                    self._write_loc_for_layer(forward_batch, layer),
                     k,
                     k_rope,
                 )
@@ -3290,6 +3324,11 @@ class DeepseekSparseAttnBackend(
                 topk_indices=topk_indices,
                 page_size=1,
             )
+
+        if self._is_swa_layer(layer.layer_id):
+            page_table_1 = self.token_to_kv_pool.translate_loc_from_full_to_swa(
+                page_table_1
+            ).to(torch.int32)
 
         if dsa_impl == "flashmla_sparse":
             if q_rope is not None:
