@@ -662,6 +662,21 @@ class TestSamplingMask(SamplingMaskTestMixin, CustomTestCase):
         for token, actual in zip(mask, meta["output_token_sampling_logprobs"][0]):
             self.assertAlmostEqual(actual, math.log(probs[token] / mass), delta=1e-3)
 
+    def test_top_p_only_zero_output_has_empty_sampling_rows(self):
+        for mode in ("selected", "support"):
+            with self.subTest(mode=mode):
+                response = self._post_generate(
+                    {"top_k": -1, "top_p": 0.99, "max_new_tokens": 0},
+                    sampling_logprobs_mode=mode,
+                )
+                self.assertEqual(response.status_code, 200, response.text)
+                output = response.json()
+                self.assertEqual(output["output_ids"], [])
+                meta = output["meta_info"]
+                self.assertEqual(meta["output_token_sampling_mask_length"], 0)
+                self.assertEqual(meta["output_token_sampling_mask"], [])
+                self.assertEqual(meta["output_token_sampling_logprobs"], [])
+
     def test_top_p_only_rejects_realized_support_over_capacity(self):
         response = self._post_generate(
             {"top_k": -1, "top_p": 0.99, "temperature": 100, "max_new_tokens": 1}
