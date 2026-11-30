@@ -6271,6 +6271,10 @@ class Scheduler(
         self.deferred_responses.stream_released()
         # Flush any health-check signal deferred while the engine was busy.
         self.maybe_send_health_check_signal()
+        pending_completion = self.deferred_responses.has_pending() or (
+            self.external_corpus_manager is not None
+            and self.external_corpus_manager.has_pending_load()
+        )
 
         # Publish before the fully-idle gate: a no-batch-but-not-idle stall
         # (queues parked under KV pressure / disagg transfer) has no
@@ -6293,7 +6297,7 @@ class Scheduler(
                 self.enable_hicache_storage
                 or self.disaggregation_mode != DisaggregationMode.NULL
                 or self.enable_lmcache
-                or self.deferred_responses.has_pending()
+                or pending_completion
                 or (
                     self.enable_unified_cache_external_linker
                     and self.tree_cache.linker is not None
@@ -6330,9 +6334,8 @@ class Scheduler(
             self.load_inquirer.get_loads, force=True, snapshot=snapshot
         )
 
-        if self.deferred_responses.has_pending():
-            # Held responses are released by polling, not by a socket event:
-            # keep polling, and yield the GIL to the completion's worker.
+        if pending_completion:
+            # Worker completions are polled and do not wake the ingress socket.
             time.sleep(0)
         else:
             # sleep until next event

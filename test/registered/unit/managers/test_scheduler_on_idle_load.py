@@ -100,6 +100,7 @@ class TestAsyncShmIdleAccounting(CustomTestCase):
 
     def _idle_scheduler(self, materializer):
         scheduler = Scheduler.__new__(Scheduler)
+        scheduler.external_corpus_manager = None
         scheduler.deferred_responses = DeferredResponses(
             disaggregation_mode=DisaggregationMode.NULL,
             output_streamer=None,

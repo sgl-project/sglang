@@ -526,6 +526,7 @@ class TestSchedulerIdleStepCounters(CustomTestCase):
 
     def make_idle_scheduler(self):
         scheduler = Scheduler.__new__(Scheduler)
+        scheduler.external_corpus_manager = None
         scheduler.metrics_reporter = self.make_reporter()
         scheduler.disaggregation_mode = DisaggregationMode.PREFILL
         scheduler.scheduler_stage_metrics = None

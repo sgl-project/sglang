@@ -208,6 +208,7 @@ def test_held_responses_do_not_change_idle_state():
 @pytest.mark.parametrize("state", ["batch", "busy", "idle", "paused"])
 def test_scheduler_polls_until_a_held_response_completes(state):
     scheduler = MagicMock()
+    scheduler.external_corpus_manager = None
     scheduler.output_streamer = _scheduler().output_streamer
     scheduler.deferred_responses = DeferredResponses(
         disaggregation_mode=DisaggregationMode.NULL,
@@ -248,6 +249,23 @@ def test_scheduler_polls_until_a_held_response_completes(state):
         assert not req.defer_output and not scheduler.deferred_responses.has_pending()
         if state == "idle":
             scheduler.maybe_sleep_on_idle.assert_called_once_with()
+
+
+def test_idle_scheduler_yields_until_the_external_corpus_load_is_polled():
+    scheduler = MagicMock()
+    scheduler.is_fully_idle.return_value = True
+    scheduler.deferred_responses.has_pending.return_value = False
+    manager = scheduler.external_corpus_manager
+    manager.has_pending_load.side_effect = [True, False]
+
+    with patch("sglang.srt.managers.scheduler.time.sleep") as sleep:
+        Scheduler.on_idle.__wrapped__(scheduler)
+        sleep.assert_called_once_with(0)
+        scheduler.maybe_sleep_on_idle.assert_not_called()
+
+        Scheduler.on_idle.__wrapped__(scheduler)
+        sleep.assert_called_once_with(0)
+        scheduler.maybe_sleep_on_idle.assert_called_once_with()
 
 
 if __name__ == "__main__":
