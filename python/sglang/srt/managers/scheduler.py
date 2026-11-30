@@ -405,7 +405,6 @@ from sglang.srt.rust_server.server import (
     drain_notify_name,
 )
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
-from sglang.srt.sampling.sampling_pipeline import VerifyRoute
 from sglang.srt.server_args import PortArgs, ServerArgs
 from sglang.srt.session.session_controller import SessionController
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
@@ -5518,6 +5517,18 @@ class Scheduler(
         self._on_step_forward_recorded(forward_done)
         return forward_done
 
+    def _set_sampling_step_state(self, batch: ScheduleBatch) -> None:
+        # A beam tail's member rows follow the requests' rows; they take no params.
+        num_reqs = len(batch.reqs)
+        batch.sampling_info.set_step_state(
+            batch.reqs,
+            self.sampling_params_pool.gather(
+                batch.req_pool_indices[:num_reqs],
+                batch.req_pool_indices_cpu[:num_reqs],
+            ),
+            num_prefill_rows=batch.num_prefill_rows(),
+        )
+
     @scheduler_stage_method(SCHEDULER_STAGE_RUN_BATCH)
     def run_batch(
         self,
@@ -5550,15 +5561,7 @@ class Scheduler(
 
         # Run forward
         if self.is_generation:
-            # A beam tail's member rows follow the requests' rows; they take no params.
-            num_reqs = len(batch.reqs)
-            batch.sampling_info.set_rows(
-                self.sampling_params_pool.gather(
-                    batch.req_pool_indices[:num_reqs],
-                    batch.req_pool_indices_cpu[:num_reqs],
-                )
-            )
-            batch.sampling_info.set_step_state(batch.reqs)
+            self._set_sampling_step_state(batch)
             if self.enable_overlap:
                 # Self-gates on batch.spec_info.future_indices; non-spec_v2
                 # no-ops (ForwardBatch.init_new lazily computes the sum).
@@ -5683,15 +5686,6 @@ class Scheduler(
                             eagle_prepare_for_verify,
                         )
 
-                        # PP speculative decoding refuses the watermark, so
-                        # only the route is needed, not a bound verify step.
-                        sampling_info = batch.sampling_info
-                        verify_route = VerifyRoute.derive(
-                            sampling_info,
-                            has_grammar=batch.has_grammar,
-                            has_watermark=sampling_info is not None
-                            and sampling_info.watermark is not None,
-                        )
                         # Isolation is load-bearing: eagle_prepare_for_verify
                         # mutates SB fields (forward_mode -> TARGET_VERIFY,
                         # input_ids, out_cache_loc); without the restore the
@@ -5704,7 +5698,6 @@ class Scheduler(
                                     self.req_to_token_pool,
                                     batch,
                                     self.tp_worker,
-                                    route=verify_route,
                                 )
                             )
                             batch_result = self.tp_worker.forward_batch_generation(

@@ -47,7 +47,10 @@ from sglang.multimodal_gen.runtime.loader.nomas_weights import (
 from sglang.multimodal_gen.runtime.loader.transformer_load_utils import (
     resolve_transformer_quant_load_spec,
 )
-from sglang.multimodal_gen.runtime.models.dits.nomas import NomasTransformer3DModel
+from sglang.multimodal_gen.runtime.models.dits.nomas import (
+    NomasTransformer3DModel,
+    _add_camera_residual,
+)
 from sglang.multimodal_gen.runtime.models.schedulers.scheduling_flow_match_euler_discrete import (
     FlowMatchEulerDiscreteScheduler,
 )
@@ -740,6 +743,7 @@ def test_segment_context_reuse_matches_rebuilding_every_prediction(monkeypatch, 
 
     def rebuild(*args, **kwargs):
         kwargs.pop("_context", None)
+        kwargs.pop("_camera_residuals", None)
         return predict(*args, **kwargs)
 
     monkeypatch.setattr(model, "predict", rebuild)
@@ -1129,6 +1133,42 @@ def test_camera_chunk_of_one_reads_each_frames_value_without_attention(monkeypat
     )
 
 
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_camera_residual_preserves_block_strides_and_dtype(dtype):
+    img = torch.randn(1, 24, 15, dtype=torch.bfloat16).transpose(1, 2)
+    values = torch.randn(1, 3, 24, dtype=dtype)
+    expected = img + values.repeat_interleave(5, dim=1)
+    actual = _add_camera_residual(img, values)
+    assert actual.stride() == img.stride()
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@torch.inference_mode()
+def test_camera_residuals_are_rebuilt_for_each_segment():
+    from msgspec.structs import replace
+
+    model = tiny_model()
+    first = condition()
+    second = replace(
+        first, camera_embedding=-first.camera_embedding, camera_has_mask=None
+    )
+
+    def run():
+        session = NomasLatentSession(model, cache_capacity=32, seed=7, steps=3)
+        cached = session.generate_segment((2, 2, 2), first)
+        final = session.generate_segment((2, 2, 2), second, cache_segment=False)
+        return cached, final
+
+    with patch.object(model, "prepare_camera_residuals", return_value=None):
+        expected = run()
+    projection = model.action_modules[0].proj_keyboard
+    with patch.object(projection, "forward", wraps=projection.forward) as calls:
+        actual = run()
+    assert calls.call_count == 2
+    for result, reference in zip(actual, expected, strict=True):
+        torch.testing.assert_close(result, reference, rtol=0, atol=0)
+
+
 def test_action_windows_and_camera_gate_follow_upstream():
     """Malformed action timing must degrade to full attention, not reject the
     request, and a camera-on segment must not carry a gate mask."""
@@ -1258,14 +1298,15 @@ def test_offline_request_with_several_outputs_runs_one_sample_per_output():
     assert not torch.equal(outputs[0].latents, outputs[1].latents)
 
 
-def _fp8_linear(in_features, out_features, device=None):
+def _fp8_linear(in_features, out_features, device=None, quant_config=None):
     with torch.device(device or "cpu"):
         return Fp8Linear(
             in_features,
             out_features,
             bias=False,
             params_dtype=torch.bfloat16,
-            quant_config=Fp8Config(
+            quant_config=quant_config
+            or Fp8Config(
                 is_checkpoint_fp8_serialized=True,
                 weight_block_size=[128, 128],
                 activation_block_size=(128, 128),
@@ -1299,6 +1340,47 @@ def test_pixelumm_fp8_linear_quantized_reference(tokens):
     # FP8 GEMM scales each K block before FP32 accumulation; BF16 rounding
     # can differ from multiplying fully dequantized operands once.
     torch.testing.assert_close(output, reference, rtol=0.008, atol=0.008)
+
+
+@pytest.mark.skipif(
+    not is_nvidia_cuda or torch.cuda.get_device_capability() < (8, 9),
+    reason="requires NVIDIA SM89+ FP8 tensor cores",
+)
+@torch.inference_mode()
+def test_pixelumm_fp8_gate_up_share_only_the_current_input():
+    torch.manual_seed(17)
+    gate = _fp8_linear(256, 256, "cuda").eval()
+    up = _fp8_linear(256, 128, "cuda", gate.quant_method.quant_config).eval()
+    for layer in (gate, up):
+        weight = torch.randn_like(layer.weight, dtype=torch.bfloat16)
+        layer.weight.data, scales = _quantize_block_fp8_activation(weight)
+        layer.weight_scale_inv.data = scales[::128].contiguous()
+
+    x = torch.randn(2, 256, 65, device="cuda", dtype=torch.bfloat16).transpose(1, 2)
+    quantizer = _quantize_block_fp8_activation
+    with patch(
+        f"{quantizer.__module__}.{quantizer.__name__}", wraps=quantizer
+    ) as quant:
+
+        def check(value, expected_calls):
+            reference = gate(value), up(value)
+            quant.reset_mock()
+            result = gate.project_pair(value, up)
+            assert quant.call_count == expected_calls
+            for actual, expected in zip(result, reference, strict=True):
+                torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+        check(x, 1)
+        check(x + 1, 1)
+        check(x, 1)
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            check(x.float(), 1)
+            check(x[:, :0].float(), 0)
+        with up.register_forward_pre_hook(lambda _, args: (args[0] + 1,)):
+            check(x, 2)
+        up.train()
+        with pytest.raises(RuntimeError, match="requires eval"):
+            gate.project_pair(x, up)
 
 
 @pytest.mark.skipif(not is_nvidia_cuda, reason="requires CUDA transfers")

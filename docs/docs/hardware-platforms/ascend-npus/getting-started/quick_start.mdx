@@ -14,9 +14,9 @@ see [SGLang installation with NPUs support](/docs/hardware-platforms/ascend-npus
 
 ### Supported Devices
 
-- A3 Series Products
+- **A3 Series Products** — run `npu-smi info -l`; each NPU reports `Chip Count: 2`.
+- **950PR/DT Series Products** — run `npu-smi info -m`; the `Chip Name` column reports `Ascend950PR` or `Ascend950DT`.
 
-To identify your device, run `npu-smi info -l`: A3 Series reports `Chip Count: 2` per NPU.
 For hardware details, see the [Ascend NPU Reference](/docs/hardware-platforms/ascend-npus/reference/glossary#hardware).
 
 <Tip>
@@ -45,8 +45,9 @@ at least **30GB** of free space. If you need to download model weights, check th
 
 <Tip>
 We publish both **stable releases** and **daily builds**. Choose a stable release tag if you prefer a validated version,
-or a daily build tag if you need the latest development changes. CANN 9.2.0 has no daily builds published yet, so
-daily-build tags are currently available only for CANN 9.1.0 (e.g., `main-cann9.1.0-a3`).
+or a daily build tag if you need the latest development changes. Daily builds can be found at
+[quay.io/ascend/sglang](https://quay.io/ascend/sglang), e.g.,
+`quay.io/ascend/sglang:main-cann9.2.0-a3` (A3 Series) and `quay.io/ascend/sglang:main-cann9.2.0-950` (950PR/DT Series).
 </Tip>
 
 If you have already downloaded model weights to a local path (e.g., `/path/to/model`), mount the path into the container by
@@ -59,10 +60,29 @@ on the host; it selects all NPUs of the node with `ASCEND_VISIBLE_DEVICES`.
   <Tab title="A3 Series">
 
 ```shell Command
-export IMAGE=swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-B051
+export IMAGE=swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-B060
 
 docker run -it --rm --privileged --network=host --ipc=host --shm-size=16g \
     --env ASCEND_VISIBLE_DEVICES=0-15 \
+    --volume /usr/local/sbin:/usr/local/sbin \
+    --volume /usr/local/Ascend/driver:/usr/local/Ascend/driver \
+    --volume /usr/local/Ascend/firmware:/usr/local/Ascend/firmware \
+    --volume /etc/ascend_install.info:/etc/ascend_install.info \
+    --volume ~/.cache/:/root/.cache/ \
+    --entrypoint=bash \
+    $IMAGE
+```
+
+  </Tab>
+  <Tab title="950PR/DT Series">
+
+```shell Command
+export IMAGE=swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-950-B060
+
+# ASCEND_USE_FIA=1 is required on the 950PR/DT Series
+docker run -it --rm --privileged --network=host --ipc=host --shm-size=16g \
+    --env ASCEND_USE_FIA=1 \
+    --env ASCEND_VISIBLE_DEVICES=0-7 \
     --volume /usr/local/sbin:/usr/local/sbin \
     --volume /usr/local/Ascend/driver:/usr/local/Ascend/driver \
     --volume /usr/local/Ascend/firmware:/usr/local/Ascend/firmware \

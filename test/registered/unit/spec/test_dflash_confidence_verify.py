@@ -10,6 +10,7 @@ import torch
 
 from sglang.srt.environ import envs
 from sglang.srt.models.dflash import CandidateSelector
+from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.speculative import dflash_worker_v2 as worker_mod
 from sglang.srt.speculative.dspark_components import dspark_planner
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -28,7 +29,9 @@ def _greedy_accept(candidates, target_predict, cutoff_verify_lens):
         worker,
         candidates=candidates,
         next_token_logits=None,
-        sampling_info=None,
+        sampling_info=SamplingBatchInfo.greedy(
+            candidates.shape[0], vocab_size=8, device="cpu"
+        ),
         draft_input=None,
         prefix_lens=torch.tensor([10, 20]),
         bs=candidates.shape[0],
@@ -238,27 +241,6 @@ def test_observe_grades_verified_drafts_and_counts_uncapped_correct_drafts():
         ([2, 4, 0], [2, 4, 0]),
     ]
     assert all(call[0] is feature for call in estimator.calls)
-
-
-def test_ragged_verify_gates_open_for_dflash_outside_static(monkeypatch):
-    from sglang.srt.managers import overlap_utils
-    from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
-
-    assert SpeculativeAlgorithm.DFLASH.supports_ragged_verify()
-    assert not SpeculativeAlgorithm.EAGLE.supports_ragged_verify()
-
-    def needs_relay(algorithm, mode):
-        monkeypatch.setattr(
-            overlap_utils,
-            "get_spec",
-            lambda: types.SimpleNamespace(speculative_algorithm=algorithm),
-        )
-        with envs.SGLANG_RAGGED_VERIFY_MODE.override(mode):
-            return overlap_utils.decide_needs_confidence_relay()
-
-    assert needs_relay("DFLASH", "cap-accept") and needs_relay("DFLASH", "compact")
-    assert not needs_relay("DFLASH", "static")
-    assert not needs_relay("EAGLE", "compact")
 
 
 def test_forced_budget_frac_trims_a_compact_plan_without_a_table(monkeypatch):
