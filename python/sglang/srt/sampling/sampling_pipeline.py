@@ -295,18 +295,17 @@ class VerifyStep(msgspec.Struct):
     watermark: Optional[VerifyWatermark]
     watermark_full_mask: bool
     grammar_mask: Optional[GrammarMask] = None
-    # Per verify row, the draft tokens between the request's committed output
-    # and that row; set for a batch with custom logit processors.
+    # Per verify row, its `ROW_PREFIX_KEY` draft prefix; set for a batch with
+    # custom logit processors.
     row_prefixes: Optional[List[List[int]]] = None
-    # The batch indices of the requests whose custom logit processor ran on
-    # their first row only (it does not support row prefixes): each commits one
-    # token.
+    # The requests whose processor ran on their first row only
+    # (`supports_row_prefix`).
     first_row_only_indices: Optional[torch.Tensor] = None
 
     @property
     def needs_host_tree(self) -> bool:
         """Whether the worker copies the draft tree to the host for
-        `build_row_inputs`: for the grammar mask or the row prefixes."""
+        `build_row_inputs`."""
         return self.facts.grammar or self.facts.custom_logit_processor
 
     def build_row_inputs(
@@ -316,11 +315,9 @@ class VerifyStep(msgspec.Struct):
         logits_output: LogitsProcessorOutput,
         barrier: Optional[Callable[[], None]],
     ) -> None:
-        """Build the stages' per-row inputs from `tree`, the verify tree's host
-        copy, which the worker builds when `needs_host_tree`: the grammar mask,
-        the custom logit processors' row prefixes, and `first_row_only_indices`.
-        Call it after the target verify launches, so the host work overlaps the
-        forward."""
+        """Build the grammar mask, row prefixes, and `first_row_only_indices`
+        from `tree`. Call it after the target verify launches, so the host work
+        overlaps the forward."""
         if tree is None:
             return
         # Lazy: spec_utils imports the scheduler stack.
@@ -407,11 +404,9 @@ class VerifyStep(msgspec.Struct):
         self, accept_lens: torch.Tensor, accept_index: torch.Tensor
     ) -> None:
         """Cut the tree accept of each request in `first_row_only_indices` to its
-        first token, in place: the accepted first draft, or else the bonus from
-        the first row. That is the first row's distribution, so the sampling
-        stays exact. The verify ran the full width and the cut follows the
-        accept, unlike the ragged verify's cutoff (`cap_trim_lens`), which
-        verifies fewer rows."""
+        first token, in place: the first row's own distribution, so sampling stays
+        exact. The verify ran the full width and the cut follows the accept,
+        unlike the cutoff (`cap_trim_lens`), which verifies fewer rows."""
         if self.first_row_only_indices is None:
             return
         accept_lens.index_fill_(0, self.first_row_only_indices, 1)
@@ -427,10 +422,8 @@ class VerifyStep(msgspec.Struct):
         new_seq_lens: Optional[torch.Tensor],
     ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
         """Cut the chain accept of each request in `first_row_only_indices` to
-        its first token, `out_tokens[:, 0]`, as
-        `restrict_tree_accept_to_first_row` does. Returns the `commit_lens`,
-        `bonus`, and `new_seq_lens` to commit. The accept core's `correct_len`
-        stays whole: the acceptance estimators and `block_accept_lens` read it."""
+        its first token (see `restrict_tree_accept_to_first_row`). The accept
+        core's `correct_len` stays whole: the acceptance estimators read it."""
         if self.first_row_only_indices is None:
             return commit_lens, bonus, new_seq_lens
         first_row_only = torch.zeros_like(commit_lens, dtype=torch.bool)

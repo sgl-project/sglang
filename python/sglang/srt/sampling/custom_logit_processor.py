@@ -562,10 +562,8 @@ def apply_custom_logit_processor(
     """Apply each request's custom logit processor to its `rows_per_request`
     consecutive logits rows, in place.
 
-    `row_prefixes`, at speculative verify: per logits row, the draft tokens
-    between the request's committed output and that row. A processor that
-    supports them runs on every row with them in its params; any other runs on
-    each request's first row only, which has no draft token before it.
+    `row_prefixes`, at speculative verify: per logits row, its `ROW_PREFIX_KEY`
+    value. A processor without `supports_row_prefix` runs on the first row only.
     """
     if not sampling_info.facts.custom_logit_processor:
         return
@@ -629,9 +627,8 @@ def apply_custom_logit_processor(
 def first_row_only_indices(
     sampling_info: "SamplingBatchInfo",
 ) -> Optional[torch.Tensor]:
-    """The batch indices of the requests whose custom logit processor does not
-    support row prefixes, so verify ran it on their first row only; None when
-    there are none."""
+    """The batch indices of the requests whose processor ran on the first row
+    only; None when there are none."""
     indices = [
         entry.indices
         for entry in sampling_info.custom_logit_processor.values()
