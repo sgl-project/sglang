@@ -110,7 +110,7 @@ class NGRAMWorker(BaseSpecWorker):
         # rids of the last decode batch; used to erase corpus match state for
         # requests that left the batch (see forward_batch_generation).
         self._prev_decode_rids: set = set()
-        self.verify_tree_host: Optional[tuple] = None
+        self.staged_tree_parts: Optional[tuple] = None
 
         self.ngram_corpus = NgramCorpus(
             min_bfs_breadth=get_spec().speculative_ngram_min_bfs_breadth,
@@ -335,7 +335,7 @@ class NGRAMWorker(BaseSpecWorker):
 
         # Staged for the grammar bitmask and the row prefixes, derived after the
         # verify launch below.
-        self.verify_tree_host = (mask, req_drafts)
+        self.staged_tree_parts = (mask, req_drafts)
 
         # generate positions and some indices using tree_mask
         reconstruct_indices_from_tree_mask_func(
@@ -462,7 +462,7 @@ class NGRAMWorker(BaseSpecWorker):
             if verify.needs_host_tree:
                 # From the host tree rather than the device output: no readback to
                 # wait on, and deriving here keeps it under the verify forward.
-                mask, req_drafts = self.verify_tree_host
+                mask, req_drafts = self.staged_tree_parts
                 retrieve_next_token_cpu, retrieve_next_sibling_cpu = _derive_tree_links(
                     mask, bs, self.draft_token_num
                 )

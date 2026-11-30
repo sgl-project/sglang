@@ -36,7 +36,7 @@ import torch
 from sglang.srt.layers.logprob_processor import compute_spec_logprobs
 from sglang.srt.sampling.custom_logit_processor import (
     apply_custom_logit_processor,
-    first_row_only_requests,
+    first_row_only_indices,
 )
 from sglang.srt.sampling.grammar_mask import apply_grammar_mask
 from sglang.srt.sampling.logit_bias import apply_logit_bias
@@ -301,9 +301,10 @@ class VerifyStep(msgspec.Struct):
     # Per verify row, the draft tokens between the request's committed output
     # and that row; set for a batch with custom logit processors.
     row_prefixes: Optional[List[List[int]]] = None
-    # The requests whose custom logit processor ran on their first row only
-    # (it does not support row prefixes): each commits one token.
-    first_row_only_reqs: Optional[torch.Tensor] = None
+    # The batch indices of the requests whose custom logit processor ran on
+    # their first row only (it does not support row prefixes): each commits one
+    # token.
+    first_row_only_indices: Optional[torch.Tensor] = None
 
     @property
     def needs_host_tree(self) -> bool:
@@ -320,7 +321,7 @@ class VerifyStep(msgspec.Struct):
     ) -> None:
         """Build the stages' per-row inputs from `tree`, the verify tree's host
         copy, which the worker builds when `needs_host_tree`: the grammar mask,
-        the custom logit processors' row prefixes, and `first_row_only_reqs`.
+        the custom logit processors' row prefixes, and `first_row_only_indices`.
         Call it after the target verify launches, so the host work overlaps the
         forward."""
         if tree is None:
@@ -339,7 +340,7 @@ class VerifyStep(msgspec.Struct):
             )
         if self.facts.custom_logit_processor:
             self.row_prefixes = verify_row_prefixes(*tree.resolve())
-            self.first_row_only_reqs = first_row_only_requests(batch.sampling_info)
+            self.first_row_only_indices = first_row_only_indices(batch.sampling_info)
 
     def adjust(
         self,
@@ -408,13 +409,14 @@ class VerifyStep(msgspec.Struct):
     def cap_tree_accept(
         self, accept_lens: torch.Tensor, accept_index: torch.Tensor
     ) -> None:
-        """Cut each `first_row_only_reqs` request's tree accept to its first token, in
-        place: the accepted first draft, or else the bonus from the first row.
-        That is the first row's distribution, so the sampling stays exact."""
-        if self.first_row_only_reqs is None:
+        """Cut the tree accept of each request in `first_row_only_indices` to its
+        first token, in place: the accepted first draft, or else the bonus from
+        the first row. That is the first row's distribution, so the sampling
+        stays exact."""
+        if self.first_row_only_indices is None:
             return
-        accept_lens.index_fill_(0, self.first_row_only_reqs, 1)
-        accept_index[:, 1:].index_fill_(0, self.first_row_only_reqs, -1)
+        accept_lens.index_fill_(0, self.first_row_only_indices, 1)
+        accept_index[:, 1:].index_fill_(0, self.first_row_only_indices, -1)
 
     def cap_chain_accept(
         self,
@@ -425,14 +427,15 @@ class VerifyStep(msgspec.Struct):
         prefix_lens: torch.Tensor,
         new_seq_lens: Optional[torch.Tensor],
     ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
-        """Cut each `first_row_only_reqs` request's chain accept to its first
-        token, `out_tokens[:, 0]`, as `cap_tree_accept` does. Returns the
-        `commit_lens`, `bonus`, and `new_seq_lens` to commit. The accept core's
-        correct lengths stay uncapped: the acceptance estimators read them."""
-        if self.first_row_only_reqs is None:
+        """Cut the chain accept of each request in `first_row_only_indices` to
+        its first token, `out_tokens[:, 0]`, as `cap_tree_accept` does. Returns
+        the `commit_lens`, `bonus`, and `new_seq_lens` to commit. The accept
+        core's correct lengths stay uncapped: the acceptance estimators read
+        them."""
+        if self.first_row_only_indices is None:
             return commit_lens, bonus, new_seq_lens
         capped = torch.zeros_like(commit_lens, dtype=torch.bool)
-        capped.index_fill_(0, self.first_row_only_reqs, True)
+        capped.index_fill_(0, self.first_row_only_indices, True)
         commit_lens = torch.where(capped, 1, commit_lens)
         return (
             commit_lens,

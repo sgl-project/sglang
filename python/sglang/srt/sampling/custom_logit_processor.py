@@ -626,7 +626,7 @@ def apply_custom_logit_processor(
         )
 
 
-def first_row_only_requests(
+def first_row_only_indices(
     sampling_info: "SamplingBatchInfo",
 ) -> Optional[torch.Tensor]:
     """The batch indices of the requests whose custom logit processor does not

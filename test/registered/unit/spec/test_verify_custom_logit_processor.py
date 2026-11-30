@@ -151,7 +151,7 @@ class TestOneTokenCap(CustomTestCase):
             watermark=None,
             watermark_full_mask=True,
         )
-        verify.first_row_only_reqs = torch.tensor(first_row_only)
+        verify.first_row_only_indices = torch.tensor(first_row_only)
         return verify
 
     def test_chain_accept_keeps_the_first_token(self):
