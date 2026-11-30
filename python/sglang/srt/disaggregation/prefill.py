@@ -1867,6 +1867,9 @@ class SchedulerDisaggregationPrefillMixin:
                     len(req.origin_input_ids),
                 )
             elif computed:
+                # Under PP this chunk's own microbatch forward may still be
+                # writing it: the loop processes that result later.
+                self.fence_next_send_on_launched_forwards(req)
                 self.send_kv_chunk(req)
 
             if self.chunked_req is not None:
@@ -1913,17 +1916,22 @@ class SchedulerDisaggregationPrefillMixin:
             # not a complete physical DCP page. The regular final send covers
             # the full range; only skip this optional early-send optimization.
             return
-        # Early-send issues the KV read before this step's forward is enqueued,
-        # but an earlier prefill forward may still be writing these prefix pages
-        # on forward_stream: the prior step under overlap scheduling, or another
-        # in-flight microbatch under PP. Record a completion event now so the
-        # transfer worker can wait on those writes before the RDMA read, instead
-        # of racing them.
-        if self.enable_overlap or get_parallel().pp_size > 1:
-            ev = self.device_module.Event()
-            ev.record(self.forward_stream)
-            req.disagg_kv_sender._early_send_wait_event = ev
+        # An earlier prefill forward may still be writing these prefix pages:
+        # the prior step under overlap scheduling, or another in-flight
+        # microbatch under PP.
+        self.fence_next_send_on_launched_forwards(req)
         self.send_kv_chunk(req, last_chunk=False, end_idx=cached_end)
+
+    def fence_next_send_on_launched_forwards(self: Scheduler, req: Req) -> None:
+        """Make the transfer worker wait, before it reads the source KV of
+        `req`'s next send, until every forward launched so far on this rank
+        has finished writing. Only overlap scheduling and PP launch a forward
+        before the previous one's result is processed."""
+        if not (self.enable_overlap or get_parallel().pp_size > 1):
+            return
+        ev = self.device_module.Event()
+        ev.record(self.forward_stream)
+        req.disagg_kv_sender._next_send_wait_event = ev
 
     def send_kv_chunk(
         self,

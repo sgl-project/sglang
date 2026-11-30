@@ -1701,7 +1701,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         # see kv_buffer_tensors (set by ModelRunner after engine init).
         # Never cache on self -- multiple workers would race the ring.
         staging_strategy = None
-        # The early-send wait is this thread's first device call; with no device
+        # The wait_event wait is this thread's first device call; with no device
         # bound it opens a context on device 0 on every rank not on GPU 0.
         device_bound = False
 
