@@ -144,6 +144,21 @@ def handle_speculative_decoding(server_args: ServerArgs) -> None:
     # _speculative_moe_runner_default), invoked here at its legacy slot.
 
     run_post_process_pass(server_args, _speculative_moe_runner_default)
+    if cfg._speculative_moe_runner_backend_explicitly_set is None:
+        # The record says whether the user passed the draft backend; unset, the
+        # draft counts as explicit only when the target's backend was passed and
+        # the draft resolved to that same backend.
+        if server_args.speculative_moe_runner_backend is not None:
+            explicit = server_args.speculative_moe_runner_backend != "auto"
+        else:
+            explicit = bool(cfg._moe_runner_backend_explicitly_set) and (
+                cfg.speculative_moe_runner_backend == cfg.moe_runner_backend
+            )
+        declare_resolution(
+            server_args,
+            "handle_speculative_decoding",
+            _speculative_moe_runner_backend_explicitly_set=explicit,
+        )
 
     if cfg.speculative_algorithm is not None:
         declare_resolution(
@@ -340,7 +355,7 @@ def _handle_dflash(server_args: ServerArgs) -> None:
 
     # DFLASH does not use EAGLE-style `num_steps`/`topk`, but those fields still
     # affect generic scheduler/KV-cache accounting (buffer sizing, KV freeing,
-    # RoPE reservation). Force them to 1 to avoid surprising memory behavior.
+    # RoPE reservation). Keep them at 1 to avoid surprising memory behavior.
     #
     # For DFlash, the natural unit is `block_size` (verify window length).
     if cfg.speculative_num_steps is None:
@@ -350,14 +365,9 @@ def _handle_dflash(server_args: ServerArgs) -> None:
             speculative_num_steps=1,
         )
     elif int(cfg.speculative_num_steps) != 1:
-        logger.warning(
-            "DFLASH only supports speculative_num_steps == 1; overriding speculative_num_steps=%s to 1.",
-            cfg.speculative_num_steps,
-        )
-        declare_resolution(
-            server_args,
-            "_handle_dflash",
-            speculative_num_steps=1,
+        raise ValueError(
+            "DFLASH only supports --speculative-num-steps 1, "
+            f"got {cfg.speculative_num_steps}."
         )
 
     if cfg.speculative_eagle_topk is None:
@@ -784,14 +794,9 @@ def _handle_dspark(server_args: ServerArgs) -> None:
             speculative_num_steps=1,
         )
     elif int(cfg.speculative_num_steps) != 1:
-        logger.warning(
-            "DSpark only supports speculative_num_steps == 1; overriding speculative_num_steps=%s to 1.",
-            cfg.speculative_num_steps,
-        )
-        declare_resolution(
-            server_args,
-            "_handle_dspark",
-            speculative_num_steps=1,
+        raise ValueError(
+            "DSpark only supports --speculative-num-steps 1, "
+            f"got {cfg.speculative_num_steps}."
         )
 
     if cfg.speculative_eagle_topk is None:
@@ -1328,6 +1333,8 @@ def _handle_eagle_family(server_args: ServerArgs) -> None:
         "Glm4MoeForCausalLM",
         "Glm4MoeLiteForCausalLM",
         "GlmMoeDsaForCausalLM",
+        "GigaChat35ForCausalLM",
+        "GigaChat4ForCausalLM",
         "BailingMoeForCausalLM",
         "BailingMoeV2ForCausalLM",
         "BailingMoeV2_5ForCausalLM",
@@ -1376,6 +1383,14 @@ def _handle_eagle_family(server_args: ServerArgs) -> None:
             speculative_num_steps=steps,
             speculative_eagle_topk=topk,
             speculative_num_draft_tokens=draft_tokens,
+        )
+
+    if cfg.speculative_eagle_topk > 1 and getattr(
+        model_config_of(server_args).hf_config, "dsa_draft_attends_to_own_chain", False
+    ):
+        raise ValueError(
+            "DSA draft attention to its own chain requires "
+            "--speculative-eagle-topk 1; tree drafting is not supported."
         )
 
     if "trtllm_mha" in attention_backends_of(resolved_view(server_args)):
@@ -1643,23 +1658,6 @@ def _auto_choose_speculative_params(server_args: ServerArgs, model_arch: str) ->
         return (3, 1, 4)
     if model_arch in ["LlamaForCausalLM"]:
         return (5, 4, 8)
-    elif model_arch in [
-        "DeepseekV32ForCausalLM",
-        "DeepseekV3ForCausalLM",
-        "DeepseekV2ForCausalLM",
-        "GptOssForCausalLM",
-        "Glm4MoeForCausalLM",
-        "Glm4MoeLiteForCausalLM",
-        "GlmMoeDsaForCausalLM",
-        "BailingMoeForCausalLM",
-        "BailingMoeV2ForCausalLM",
-        "BailingMoeV2_5ForCausalLM",
-        "MistralLarge3ForCausalLM",
-        "PixtralForConditionalGeneration",
-        "MiMoV2ForCausalLM",
-        "MiMoV2FlashForCausalLM",
-    ]:
-        return (3, 1, 4)
     elif model_arch in ["Grok1ForCausalLM", "Grok1VForCausalLM"]:
         return (5, 4, 8)
     elif model_arch == ERNIE5_5_MOE_ARCH:
