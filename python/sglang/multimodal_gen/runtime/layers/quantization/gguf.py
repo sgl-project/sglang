@@ -34,6 +34,20 @@ from sglang.srt.layers.quantization.gguf import (
 from sglang.srt.layers.quantization.gguf_dequant_torch import TORCH_DEQUANT_TYPES
 
 
+def _platform_label(platform: Any) -> str:
+    """Return a readable platform name (distinguishing ROCm from CUDA)."""
+    device_type = getattr(platform, "device_type", None)
+    device_name = getattr(platform, "device_name", None)
+    if (
+        device_type == "cuda"
+        and isinstance(device_name, str)
+        and device_name
+        and device_name != "cuda"
+    ):
+        return device_name
+    return str(device_type or device_name or platform)
+
+
 def get_supported_gguf_dequant_types(
     platform: Any = None,
 ) -> set[gguf.GGMLQuantizationType] | frozenset[gguf.GGMLQuantizationType]:
@@ -94,6 +108,7 @@ class GGUFConfig(QuantizationConfig):
     def validate_supported_types(self, platform: Any = None) -> None:
         """Fail fast when any packed tensor uses a GGML type unsupported here."""
         platform = current_platform if platform is None else platform
+        platform_label = _platform_label(platform)
         supported = get_supported_gguf_dequant_types(platform)
         supported_names = ", ".join(
             sorted(weight_type.name for weight_type in supported)
@@ -106,12 +121,12 @@ class GGUFConfig(QuantizationConfig):
             except ValueError as exc:
                 raise ValueError(
                     f"GGUF tensor {name} uses unsupported GGML type code "
-                    f"{metadata.ggml_type} on {platform.device_type}"
+                    f"{metadata.ggml_type} on {platform_label}"
                 ) from exc
             if weight_type not in supported:
                 raise ValueError(
                     f"GGUF tensor {name} uses unsupported type {weight_type.name} "
-                    f"on {platform.device_type} (supported packed types: "
+                    f"on {platform_label} (supported packed types: "
                     f"{supported_names or 'none'})"
                 )
 
@@ -136,11 +151,11 @@ class GGUFConfig(QuantizationConfig):
             if unquantized_method is None:
                 return None
             return unquantized_method()
-        supported = get_supported_gguf_dequant_types()
+        supported = TORCH_DEQUANT_TYPES if current_platform.is_mps() else DEQUANT_TYPES
         if weight_type not in supported:
             raise ValueError(
                 f"GGUF tensor {prefix}.weight uses unsupported type "
-                f"{weight_type.name} on {current_platform.device_type}"
+                f"{weight_type.name} on {_platform_label(current_platform)}"
             )
         self.selected.add(prefix)
         if isinstance(layer, VocabParallelEmbedding):

@@ -2,6 +2,8 @@
 """CPU unit tests for pure-PyTorch GGML dequantization."""
 
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import gguf
 import torch
@@ -230,6 +232,66 @@ class TestGGMLDequantizeTorch(unittest.TestCase):
                 32,
                 torch.float32,
             )
+
+    def test_rocm_host_unit_construction_and_platform_validation(self):
+        meta = GGUFTensorMeta(
+            ggml_type=int(WeightType.Q4_K),
+            logical_shape=(4, 256),
+            stored_shape=(4, 144),
+            stored_dtype=torch.uint8,
+            param_name="w.qweight",
+        )
+        config = GGUFConfig("/dev/null", {"w.weight": meta})
+        rocm_platform = SimpleNamespace(
+            is_cuda=lambda: False,
+            is_mps=lambda: False,
+            device_type="cuda",
+            device_name="rocm",
+        )
+        with patch(
+            "sglang.multimodal_gen.runtime.layers.quantization.gguf.current_platform",
+            rocm_platform,
+        ):
+            layer = ReplicatedLinear(
+                256,
+                4,
+                bias=False,
+                params_dtype=torch.bfloat16,
+                quant_config=config,
+                prefix="w",
+            )
+            self.assertIsInstance(layer.quant_method, GGUFLinearMethod)
+            with self.assertRaisesRegex(ValueError, r"Q4_K.*rocm"):
+                config.validate_supported_types()
+
+        block_size, type_size = gguf.GGML_QUANT_SIZES[WeightType.IQ4_NL]
+        iq_meta = GGUFTensorMeta(
+            ggml_type=int(WeightType.IQ4_NL),
+            logical_shape=(4, 256),
+            stored_shape=(4, 256 // block_size * type_size),
+            stored_dtype=torch.uint8,
+            param_name="w.qweight",
+        )
+        iq_config = GGUFConfig("/dev/null", {"w.weight": iq_meta})
+        mps_platform = SimpleNamespace(
+            is_cuda=lambda: False,
+            is_mps=lambda: True,
+            device_type="mps",
+            device_name="mps",
+        )
+        with patch(
+            "sglang.multimodal_gen.runtime.layers.quantization.gguf.current_platform",
+            mps_platform,
+        ):
+            with self.assertRaisesRegex(ValueError, r"IQ4_NL.*mps"):
+                ReplicatedLinear(
+                    256,
+                    4,
+                    bias=False,
+                    params_dtype=torch.bfloat16,
+                    quant_config=iq_config,
+                    prefix="w",
+                )
 
 
 if __name__ == "__main__":
