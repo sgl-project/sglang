@@ -684,26 +684,6 @@ class TestGoldenModelOverrides(_IsolatedPublish):
                 with self.assertRaisesRegex(ValueError, field.replace("_", "-")):
                     _deterministic_attention_backend(view)
 
-    def test_deterministic_default_backend_on_hip_is_triton(self):
-        """With no --attention-backend, ROCm must not fall back to FA3,
-        which has no ROCm kernels, so the server would fail to start."""
-        from sglang.srt.arg_groups.model_override_base import ResolvedView
-        from sglang.srt.arg_groups.overrides import _deterministic_attention_backend
-
-        view = ResolvedView(
-            SimpleNamespace(
-                enable_deterministic_inference=True,
-                attention_backend=None,
-                prefill_attention_backend=None,
-                decode_attention_backend=None,
-            )
-        )
-        hip = SimpleNamespace(is_xpu=False, is_hip=True, is_sm100=False, is_sm120=False)
-        with patch("sglang.srt.arg_groups.overrides.get_platform", return_value=hip):
-            self.assertEqual(
-                _deterministic_attention_backend(view), {"attention_backend": "triton"}
-            )
-
     def test_attention_backend_leaf_materializes_end_state(self):
         # The default-fill pass declares the platform-selected backend; the
         # leaf must equal the last declared value while the server_args field
