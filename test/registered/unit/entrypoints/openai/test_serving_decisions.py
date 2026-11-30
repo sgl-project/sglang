@@ -237,6 +237,9 @@ class TestDecisions(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(restore_context, snapshot_context())
 
     async def test_text_scoring_uses_adapter_weights(self):
+        from sglang.srt.entrypoints.openai.protocol import ScoringRequest
+        from sglang.srt.entrypoints.openai.serving_score import OpenAIServingScore
+
         manager = ScoringManager(self.tokenizer)
         labels = self.tokenizer.convert_tokens_to_ids(["A", "B"])
         manager.logprobs[labels] = torch.tensor(
@@ -246,6 +249,7 @@ class TestDecisions(unittest.IsolatedAsyncioTestCase):
         manager.adapter_logprobs["task"] = manager.logprobs.clone()
         manager.adapter_logprobs["task"][labels] = manager.logprobs[labels].flip(0)
         prompts = ["Which city?", "Which team should handle this billing ticket?"]
+        score_serving = OpenAIServingScore(manager)
         for adapter, expected in ((None, [0.25, 0.75]), ("task", [0.75, 0.25])):
             with self.subTest(adapter=adapter):
                 result = await manager.score_prompts(
@@ -256,6 +260,26 @@ class TestDecisions(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertEqual(len(result.scores), len(prompts))
                 for row in result.scores:
+                    self.assertEqual(len(row), len(expected))
+                    for actual, probability in zip(row, expected):
+                        self.assertAlmostEqual(actual, probability)
+                model_name = (
+                    manager.served_model_name
+                    if adapter is None
+                    else f"{manager.served_model_name}:{adapter}"
+                )
+                score_req = ScoringRequest(
+                    model=model_name,
+                    query="",
+                    items=prompts,
+                    label_token_ids=labels,
+                    apply_softmax=True,
+                )
+                response = await score_serving._handle_non_streaming_request(
+                    score_req, score_req, None
+                )
+                self.assertEqual(response.status_code, 200)
+                for row in json.loads(response.body)["scores"]:
                     self.assertEqual(len(row), len(expected))
                     for actual, probability in zip(row, expected):
                         self.assertAlmostEqual(actual, probability)
