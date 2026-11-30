@@ -1482,7 +1482,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         is_multimodal = mm_inputs is not None or (
             isinstance(obj, GenerateReqInput) and bool(obj.need_wait_for_mm_inputs)
         )
-        self._validate_one_request(obj, input_ids, is_multimodal=is_multimodal)
+        self._validate_one_request(
+            obj, input_ids, is_multimodal=is_multimodal, token_type_ids=token_type_ids
+        )
         return self._create_tokenized_object(
             obj, input_text, input_ids, input_embeds, mm_inputs, token_type_ids
         )
@@ -1524,6 +1526,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         input_ids: List[int],
         *,
         is_multimodal: bool = False,
+        token_type_ids: Optional[List[int]] = None,
     ) -> None:
         """Validates the input and requested token counts against the request length limits."""
         if get_exec().features.enable_encoder_swa_bounded_replay:
@@ -1564,6 +1567,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 max_len=self.max_req_input_len,
                 preserve_last_token_id=self._embedding_preserve_last_token_id,
             )
+            if token_type_ids is not None:
+                # The model adds one type embedding per token.
+                del token_type_ids[len(input_ids) :]
 
         input_token_num = len(input_ids) if input_ids is not None else 0
         input_token_num += self.num_reserved_tokens
@@ -2052,9 +2058,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         # Process all requests
         tokenized_objs = []
         for i, req in enumerate(requests):
-            self._validate_one_request(obj[i], input_ids_list[i])
             token_type_ids = (
                 token_type_ids_list[i] if token_type_ids_list is not None else None
+            )
+            self._validate_one_request(
+                obj[i], input_ids_list[i], token_type_ids=token_type_ids
             )
             tokenized_objs.append(
                 self._create_tokenized_object(

@@ -114,6 +114,63 @@ class TestSamplingParamsTruncation(CustomTestCase):
                     )
                     self.assertEqual(shared, {"max_new_tokens": 20})
 
+    def test_truncated_cross_encoder_pair_keeps_one_type_id_per_token(self):
+        """Auto-truncating a rerank pair must cut token_type_ids with input_ids;
+        the model adds one type embedding per token."""
+        override = get_context().override_server_args(disaggregation_mode="null")
+        override.install()
+        self.addCleanup(override.restore)
+        manager = TokenizerManager.__new__(TokenizerManager)
+        manager.max_req_len = 100
+        manager.max_req_input_len = 94
+        manager.num_reserved_tokens = 0
+        manager._embedding_preserve_last_token_id = 2
+        manager.allow_auto_truncate = True
+        manager.validate_total_tokens = True
+        manager.is_generation = False
+        manager.tokenizer = object()
+        manager.mm_processor = None
+        manager.model_config = SimpleNamespace(
+            joint_head_config=None,
+            pointer_head=None,
+            hf_config=SimpleNamespace(
+                architectures=["XLMRobertaForSequenceClassification"]
+            ),
+        )
+        short = ([0] + [5] * 18 + [2], [0] * 10 + [1] * 10)
+        long = ([0] + [5] * 298 + [2], [0] * 10 + [1] * 290)
+        req = EmbeddingReqInput(
+            text=[["what is panda?", "a document"], ["what is panda?", "a long one"]],
+            is_cross_encoder_request=True,
+        )
+        req.normalize_batch_and_arguments()
+
+        for batch_encode in (False, True):
+            with self.subTest(batch_encode=batch_encode):
+                # Copies: the truncation edits these lists in place.
+                ids = [list(short[0]), list(long[0])]
+                type_ids = [list(short[1]), list(long[1])]
+                manager._create_tokenized_object = Mock()
+                if batch_encode:
+                    manager._tokenize_texts = AsyncMock(return_value=(ids, type_ids))
+                    asyncio.run(manager._batch_tokenize_and_process(2, req))
+                else:
+                    manager._tokenize_texts = AsyncMock(
+                        side_effect=list(zip(ids, type_ids))
+                    )
+                    for i in range(2):
+                        asyncio.run(manager._tokenize_one_request(req[i]))
+
+                sent = [
+                    (call.args[2], call.args[5])
+                    for call in manager._create_tokenized_object.call_args_list
+                ]
+                self.assertEqual([len(ids) for ids, _ in sent], [20, 94])
+                self.assertEqual(
+                    [type_ids for _, type_ids in sent],
+                    [short[1], [0] * 10 + [1] * 84],
+                )
+
     def test_truncated_prompt_keeps_its_reserved_tokens(self):
         """Reserved tokens count in the total after truncation; a multimodal prompt is rejected instead."""
         override = get_context().override_server_args()
