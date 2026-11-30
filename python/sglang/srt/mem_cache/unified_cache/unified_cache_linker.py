@@ -817,6 +817,10 @@ class UnifiedCacheLinkerWrapper:
                     component_evicted_seqlens=evicted,
                 )
             )
+            if inserted.last_device_node is not None:
+                self.cache.tree_core.mark_external_cache_stored_path(
+                    inserted.last_device_node, state.anchor_node_id
+                )
             if mamba is not None and inserted.mamba_exist:
                 storage.free_state_slots(sub_pool, mamba.device_indices)
             self.cache.prefetch_loaded_tokens_by_reqid[request] = len(full)

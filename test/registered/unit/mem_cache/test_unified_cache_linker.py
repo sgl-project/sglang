@@ -542,6 +542,38 @@ class TestLinkerDevicePrefetch(CustomTestCase):
                 assert sum(metrics.linker_prefetch_requests.values.values()) == 1
                 self._assert_balanced(cache, allocator)
 
+    def test_prefetch_marks_restored_prefix_stored_and_skips_reoffload(self):
+        cache, backend, req, allocator = self._fixture()
+        offloaded = []
+        backend.offload = lambda transfers, session_id=None: (
+            offloaded.append(transfers) or True
+        )
+
+        self._enqueue(cache, req)
+        backend.prefetch_futures[-1].set_result(True)
+        cache.linker.check_prefetch_events()
+
+        match = cache.match_prefix(
+            MatchPrefixParams(key=RadixKey(array("q", list(range(1, 7)))))
+        )
+        assert match.device_prefix_len == 6
+        assert cache.tree_core.is_external_cache_stored(match.best_match_node)
+        assert offloaded == []
+
+        extended = list(range(1, 9))
+        value = torch.arange(8, dtype=torch.int64)
+        cache.insert(
+            InsertParams(
+                key=RadixKey(array("q", extended)),
+                value=value,
+                prev_prefix_len=6,
+                inserted_len=6,
+            )
+        )
+        assert len(offloaded) == 1
+        (kv_offload,) = offloaded[0]
+        assert len(kv_offload.keys) == 1
+
     def test_timeout_config_overrides_legacy_including_empty_object(self):
         cache, backend, _, _ = self._fixture()
         for config, legacy, expected in (
