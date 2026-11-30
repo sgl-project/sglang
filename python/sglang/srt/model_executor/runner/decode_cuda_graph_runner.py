@@ -47,6 +47,7 @@ from sglang.srt.kernel_plugins.nvidia.binding import (
     megakernel_verify_variants,
 )
 from sglang.srt.layers.attention.base_attn_backend import (
+    AttentionBackend,
     SharedReadEnds,
 )
 from sglang.srt.layers.attention.dsa.utils import is_dsa_enable_prefill_cp
@@ -162,6 +163,25 @@ DRAFT_GLUE_LOG_EVERY = 1000
 if TYPE_CHECKING:
     from sglang.srt.model_executor.model_runner import ModelRunner
     from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+
+def _create_metadata_glue_graph(
+    *, device: str, spec_algorithm: SpeculativeAlgorithm, attn_backend: AttentionBackend
+) -> Optional[MetadataGlueGraph]:
+    if not envs.SGLANG_ENABLE_METADATA_GLUE_GRAPH.get():
+        return None
+
+    # Replay runs only device ops. Host-built plans would keep the sequence
+    # lengths from capture even as the decode batch changes.
+    if spec_algorithm.is_dflash_family() or spec_algorithm.is_clover():
+        reason = "DFlash-family and Clover verify plans require host updates"
+    elif attn_backend.needs_cpu_seq_lens:
+        reason = f"{type(attn_backend).__name__} needs host sequence lengths"
+    else:
+        return MetadataGlueGraph(device)
+
+    logger.warning("Disabling SGLANG_ENABLE_METADATA_GLUE_GRAPH: %s.", reason)
+    return None
 
 
 def ragged_verify_compact_graphs_enabled(spec_algorithm: SpeculativeAlgorithm) -> bool:
@@ -644,26 +664,10 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 )
             )
 
-        # Captures the per-replay attention-metadata prep into a small CUDA
-        # graph; see metadata_glue_graph.py for the correctness contract.
-        # Force-off for DFlash-family and Clover spec: verify installs host-fed
-        # fast plans (sync-free begin_forward that recomputes plan inputs on the
-        # host every replay), and capturing one freezes the capture-time
-        # plan — drafts go stale and accept length collapses to ~1.
-        enable_metadata_glue = envs.SGLANG_ENABLE_METADATA_GLUE_GRAPH.get()
-        if enable_metadata_glue and (
-            model_runner.spec_algorithm.is_dflash_family()
-            or model_runner.spec_algorithm.is_clover()
-        ):
-            logger.warning(
-                "SGLANG_ENABLE_METADATA_GLUE_GRAPH is incompatible with "
-                "DFlash-family and Clover speculative decoding (host-fed fast "
-                "verify plans must re-run on the host every replay); disabling "
-                "the metadata glue graph."
-            )
-            enable_metadata_glue = False
-        self._metadata_glue = (
-            MetadataGlueGraph(self.device) if enable_metadata_glue else None
+        self._metadata_glue = _create_metadata_glue_graph(
+            device=self.device,
+            spec_algorithm=model_runner.spec_algorithm,
+            attn_backend=self.attn_backend,
         )
         # SGLANG_OPT_SPEC_VERIFY_REUSE_STAGED_INPUTS: a pre-planned replay skips copying input_ids and
         # positions again when the full load_batch copied them (_restage_is_redundant)

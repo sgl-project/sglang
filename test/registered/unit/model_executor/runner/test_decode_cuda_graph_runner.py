@@ -36,6 +36,7 @@ from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (
     DecodeCudaGraphRunner,
 )
 from sglang.srt.model_executor.runner_backend import capture_profile as profile_mod
+from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -72,6 +73,31 @@ def _make_runner(cls, *, is_draft_worker):
     runner = cls.__new__(cls)
     runner.model_runner = SimpleNamespace(is_draft_worker=is_draft_worker)
     return runner
+
+
+class TestMetadataGlueGraph(CustomTestCase):
+    def test_only_device_plans_can_be_replayed(self):
+        """Host plans must pick up each decode step's current sequence lengths."""
+
+        def create(algorithm, *, needs_cpu_seq_lens):
+            return mod._create_metadata_glue_graph(
+                device="cpu",
+                spec_algorithm=algorithm,
+                attn_backend=SimpleNamespace(needs_cpu_seq_lens=needs_cpu_seq_lens),
+            )
+
+        algo = SpeculativeAlgorithm
+        with mod.envs.SGLANG_ENABLE_METADATA_GLUE_GRAPH.override(True):
+            self.assertIsNone(create(algo.NONE, needs_cpu_seq_lens=True))
+            self.assertIsInstance(
+                create(algo.NONE, needs_cpu_seq_lens=False), mod.MetadataGlueGraph
+            )
+            for spec in (algo.DFLASH, algo.DSPARK, algo.CLOVER):
+                with self.subTest(spec=spec):
+                    self.assertIsNone(create(spec, needs_cpu_seq_lens=False))
+
+        with mod.envs.SGLANG_ENABLE_METADATA_GLUE_GRAPH.override(False):
+            self.assertIsNone(create(algo.NONE, needs_cpu_seq_lens=False))
 
 
 class TestOnTraceReadyNaming(CustomTestCase):
