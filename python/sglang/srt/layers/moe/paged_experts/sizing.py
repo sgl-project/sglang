@@ -151,6 +151,7 @@ class ExpertSlotSizing:
         self.pre_model_load_memory = pre_model_load_memory
         self.floor = kv_floor(kv_configurator.model_config.context_len)
         self.budget_before_kv = budget_before_kv
+        self.staging_bytes = 0
         self.mamba_slots = self._size_mamba_cache()
         if get_schedule().max_total_tokens is None:
             get_context().override(
@@ -223,7 +224,9 @@ class ExpertSlotSizing:
         from sglang.srt.layers.moe.paged_experts.method import (
             _cap_decode_capture_batch_sizes,
             _router_top_k,
+            _slot_table_bytes,
         )
+        from sglang.srt.layers.moe.paged_experts.store import HostExpertStore
 
         floor = self.floor
         page = get_schedule().page_size
@@ -251,13 +254,7 @@ class ExpertSlotSizing:
         # runner call beyond what the runner itself takes; one MoE layer runs at a time.
         tokens = _step_tokens(self.floor.minimum)
         reserve = max(
-            m.contract.prefill_bytes(
-                m.hidden_size,
-                m.intermediate_size,
-                tokens,
-                _router_top_k(layer),
-                m.params_dtype,
-            )
+            m.prefill_bytes(tokens, _router_top_k(layer))
             for layer, m in zip(self.layers, methods)
         )
         spare -= reserve
@@ -272,7 +269,24 @@ class ExpertSlotSizing:
                 reserve / _GIB,
             )
         # On the disk tier a layer grows to its host rows at most.
-        ks = self._grow(base, [m.max_resident for m in methods], row, spare)
+        limits = [m.max_resident for m in methods]
+        ks = self._grow(base, limits, row, spare)
+        if torch.device(getattr(self.kv_configurator, "device", "cpu")).type == "cuda":
+            # Auto materializes contiguous slot tables. Eligible layers share
+            # one scratch bank, sized for the largest of their final tables.
+            def scratch_bytes(ks):
+                return max(
+                    (
+                        _slot_table_bytes(m, k)
+                        for m, k in zip(methods, ks)
+                        if type(m.store) is HostExpertStore and k < m.num_experts
+                    ),
+                    default=0,
+                )
+
+            ks, self.staging_bytes = self._fit_staging(
+                base, limits, row, ks, spare, scratch_bytes
+            )
         slab = self._allocate(ks, methods)
         offset = 0
         for layer, m, k in zip(self.layers, methods, ks):
@@ -282,6 +296,18 @@ class ExpertSlotSizing:
         )
         self._log(ks, num_experts, row, kv_tokens, short)
         return ks
+
+    @staticmethod
+    def _fit_staging(base, limits, row, serial, spare, scratch_bytes):
+        """Keep the largest whole round that can also fit one shared bank."""
+        max_rounds = max(k - start for k, start in zip(serial, base))
+        for rounds in range(max_rounds, -1, -1):
+            ks = [min(start + rounds, limit) for start, limit in zip(base, limits)]
+            scratch = scratch_bytes(ks)
+            growth = sum((k - start) * size for k, start, size in zip(ks, base, row))
+            if growth + scratch <= spare:
+                return ks, scratch
+        return serial, 0
 
     @staticmethod
     def _grow(base, num_experts, row, spare) -> List[int]:

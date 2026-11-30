@@ -51,7 +51,7 @@ class ForwardContext:
     tbo_parent_token_range: Optional[tuple[int, int]] = None
     # This DP rank's first parent row when the child's MoE sees gathered rows.
     tbo_parent_dp_offset: Optional[int] = None
-    # Unmixed eager prefill and eager breaks during prefill graph replay.
+    # Eager prefill and breaks during prefill graph replay, including mixed chunks.
     paged_expert_staging: Optional[PrefillStaging] = None
 
 

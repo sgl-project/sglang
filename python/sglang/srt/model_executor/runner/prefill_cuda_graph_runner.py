@@ -2534,13 +2534,10 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                 static_forward_batch,
                 num_tokens=static_num_tokens,
                 raw_num_tokens=raw_num_tokens,
-                # The static batch also represents MIXED as EXTEND. Use the
-                # live mode to enable staging only for unmixed replay breaks.
                 paged_expert_staging=(
                     self._paged_expert_staging
-                    if self._paged_expert_staging is not None
-                    and forward_batch.forward_mode == ForwardMode.EXTEND
-                    and not forward_batch.eager_mixed_as_extend
+                    if forward_batch.forward_mode
+                    in (ForwardMode.EXTEND, ForwardMode.MIXED)
                     else None
                 ),
             ):

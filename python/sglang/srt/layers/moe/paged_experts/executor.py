@@ -10,7 +10,7 @@ decode up to ``K // top_k`` requests. Both finish through the same contract.
 from __future__ import annotations
 
 from contextlib import nullcontext
-from typing import Optional
+from typing import Callable, Optional
 
 import torch
 
@@ -44,6 +44,7 @@ class EagerExecutor:
         num_experts: int,
         routed_scaling_factor: float,
         device_residency: Optional[DeviceResidency] = None,
+        prefill_bytes: Optional[Callable[[int, int], int]] = None,
     ):
         self.base_method = base_method
         self.store = store
@@ -51,6 +52,7 @@ class EagerExecutor:
         self.contract = contract
         self.num_experts = num_experts
         self.routed_scaling_factor = routed_scaling_factor
+        self.prefill_bytes = prefill_bytes
         # Shared with a DeviceExecutor, whose steps (and graph replays) move it on the GPU.
         self.device_residency = device_residency
 
@@ -112,8 +114,15 @@ class EagerExecutor:
         ):
             staging = get_forward_context().paged_expert_staging
             if staging is not None and not torch.cuda.is_current_stream_capturing():
+                workspace = (
+                    self.prefill_bytes(
+                        dispatch_output.hidden_states.size(0), topk_ids.size(-1)
+                    )
+                    if self.prefill_bytes is not None
+                    else 0
+                )
                 scratch_layer = staging.prepare(
-                    layer, self.store.host, self.policy.num_slots
+                    layer, self.store.host, self.policy.num_slots, workspace
                 )
 
         if scratch_layer is not None:
@@ -151,6 +160,16 @@ class EagerExecutor:
                 else nullcontext()
             )
             with access:
+                # consume has already queued this wave's wait on ready.
+                # Now stage may record ready again for the opposite bank.
+                if scratch_layer is not None and w + 1 < len(waves):
+                    next_bank = 1 - bank
+                    staging.stage(
+                        self.store,
+                        bank_layers[next_bank],
+                        waves[w + 1].loads,
+                        next_bank,
+                    )
                 out = self.contract.run_wave(
                     base_method=self.base_method,
                     layer=bank_layers[bank],
@@ -158,11 +177,6 @@ class EagerExecutor:
                     slots=slots,
                     merged=None if self.contract.combines else merged,
                     num_entries=sum(routed[e] for e in wave.experts),
-                )
-            if scratch_layer is not None and w + 1 < len(waves):
-                next_bank = 1 - bank
-                staging.stage(
-                    self.store, bank_layers[next_bank], waves[w + 1].loads, next_bank
                 )
             if not self.contract.combines or merged is None:
                 merged = out

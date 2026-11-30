@@ -14,10 +14,16 @@ from sglang.srt.model_executor.cuda_graph_buffer_registry import (
     build_prefill_registry,
 )
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
+from sglang.srt.model_executor.forward_context import (
+    ForwardContext,
+    forward_context,
+    get_forward_context,
+)
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.model_runner_components.misc_utils import (
     resolve_pp_proxy_dspark_hidden_size,
 )
+from sglang.srt.model_executor.runner.eager_runner import EagerRunner
 from sglang.srt.model_executor.runner.prefill_cuda_graph_runner import (
     PrefillCudaGraphRunner,
     _build_layer_model_forward_kwargs,
@@ -586,12 +592,48 @@ class TestPrefillCudaGraphRunnerHelpers(CustomTestCase):
                 k3_count * 8,
             )
 
+    def test_eager_mixed_batch_publishes_paged_expert_staging(self):
+        runner = EagerRunner.__new__(EagerRunner)
+        staging = object()
+        runner.paged_expert_staging = staging
+        runner.model_context = nullcontext
+        runner.load_batch = lambda batch, _: batch
+        runner.model_runner = SimpleNamespace(
+            _extend_forward_kwargs=lambda *_: {},
+            device_timer=None,
+            model=SimpleNamespace(
+                forward=lambda *_: get_forward_context().paged_expert_staging
+            ),
+        )
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.MIXED,
+            needs_forward_metadata_init=lambda: False,
+            input_ids=None,
+            positions=None,
+            moe_num_token_non_padded=lambda: None,
+        )
+        with (
+            forward_context(ForwardContext(attn_backend=None)),
+            patch(
+                "sglang.srt.model_executor.runner.eager_runner.is_cp_active",
+                return_value=False,
+            ),
+            patch(
+                "sglang.srt.model_executor.runner.eager_runner.get_cp_strategy",
+                return_value=None,
+            ),
+        ):
+            output = runner.execute(batch)
+        self.assertIs(output, staging)
+        self.assertTrue(batch.eager_mixed_as_extend)
+
     def test_body_replay_uses_plural_embeds_and_skips_embedding_on_later_pp_stage(self):
         for first_rank in (True, False):
             for positional in (True, False):
                 with self.subTest(first_rank=first_rank, positional=positional):
                     runner = PrefillCudaGraphRunner.__new__(PrefillCudaGraphRunner)
-                    runner._paged_expert_staging = None
+                    staging = object()
+                    runner._paged_expert_staging = staging
                     runner._is_full_backend = False
                     runner.is_dsv41_model = False
                     runner._qwen_bcg_hc_sidechannel = False
@@ -612,9 +654,7 @@ class TestPrefillCudaGraphRunnerHelpers(CustomTestCase):
                     runner.backend = SimpleNamespace(
                         replay=lambda *args, **kwargs: sentinel
                     )
-                    runner._prefill_forward_context = lambda *args, **kwargs: (
-                        nullcontext()
-                    )
+                    runner._prefill_forward_context = Mock(return_value=nullcontext())
 
                     def outer_forward(ids, positions, batch):
                         if positional:
@@ -631,8 +671,19 @@ class TestPrefillCudaGraphRunnerHelpers(CustomTestCase):
                         input_ids=torch.arange(4),
                         positions=torch.arange(4),
                         mm_input_embeds=None,
+                        forward_mode=ForwardMode.MIXED,
                     )
-                    result = runner._execute_body_capture(batch, batch, 4, 4, None)
+                    static_batch = SimpleNamespace(**vars(batch))
+                    static_batch.forward_mode = ForwardMode.EXTEND
+                    result = runner._execute_body_capture(
+                        batch, static_batch, 4, 4, None
+                    )
+                    self.assertIs(
+                        runner._prefill_forward_context.call_args.kwargs[
+                            "paged_expert_staging"
+                        ],
+                        staging,
+                    )
                     self.assertIs(result, sentinel)
                     self.assertIs(layer.forward, original)
                     if first_rank:
@@ -704,7 +755,9 @@ class TestPrefillCudaGraphRunnerHelpers(CustomTestCase):
             self._check_bcg_eager_tail(live_embeds=live_embeds)
 
     def _check_bcg_eager_tail(self, live_embeds):
-        live_batch = SimpleNamespace(mm_input_embeds=live_embeds)
+        live_batch = SimpleNamespace(
+            mm_input_embeds=live_embeds, forward_mode=ForwardMode.EXTEND
+        )
         static_batch = SimpleNamespace(
             input_ids=None,
             positions=None,
@@ -765,7 +818,12 @@ class TestPrefillCudaGraphRunnerHelpers(CustomTestCase):
             ),
         )
         runner._prefill_forward_context = lambda *_args, **_kwargs: nullcontext()
-        batch = SimpleNamespace(input_ids=None, positions=None, mm_input_embeds=None)
+        batch = SimpleNamespace(
+            input_ids=None,
+            positions=None,
+            mm_input_embeds=None,
+            forward_mode=ForwardMode.DRAFT_EXTEND_V2,
+        )
 
         output = runner._execute_body_capture(
             batch, batch, static_num_tokens=8, raw_num_tokens=1, shape_key=object()

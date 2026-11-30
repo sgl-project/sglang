@@ -197,14 +197,16 @@ class HostExpertStore:
 class PrefillStaging:
     """One scratch bank shared across the worker's eager prefill MoE waves."""
 
-    def __init__(self, device):
+    def __init__(self, device, max_bytes: Optional[int] = None):
         self.device = torch.device(device)
+        self.max_bytes = max_bytes
         self.stream = None
         self.buffer = None
+        self.workspace_bytes = 0
         self.ready = create_device_event(self.device)
         self.consumed: list[torch.cuda.Event | None] = [None, None]
 
-    def prepare(self, layer, host, num_slots):
+    def prepare(self, layer, host, num_slots, workspace_bytes=0):
         layout = {}
         offset = 0
         for name, tensor in host.items():
@@ -219,17 +221,33 @@ class PrefillStaging:
             offset = (offset + 255) // 256 * 256
             layout[name] = (offset, nbytes, shape, stride, original)
             offset += nbytes
+        if self.max_bytes is not None and offset > self.max_bytes:
+            return None
         if self.stream is None:
             self.stream = create_device_stream(self.device)
-        if self.buffer is None or self.buffer.numel() < offset:
+        grow = self.buffer is None or self.buffer.numel() < offset
+        if grow or workspace_bytes > self.workspace_bytes:
+            if grow:
+                self.buffer = None
             try:
-                # Allocate on the stream that first writes the storage.
-                with device_stream_context(self.stream):
-                    self.buffer = torch.empty(
-                        offset, device=self.device, dtype=torch.uint8
-                    )
+                # Keep the runner's working memory live while admitting the
+                # bank. This runs before any wave can overwrite A.
+                workspace = (
+                    torch.empty(workspace_bytes, device=self.device, dtype=torch.uint8)
+                    if workspace_bytes
+                    else None
+                )
+                if grow:
+                    with device_stream_context(self.stream):
+                        self.buffer = torch.empty(
+                            offset, device=self.device, dtype=torch.uint8
+                        )
+                del workspace
             except torch.cuda.OutOfMemoryError:
+                self.buffer = None
+                self.workspace_bytes = 0
                 return None
+            self.workspace_bytes = workspace_bytes
         # Preserve the layer interface expected by each runner while leaving the real
         # parameters (including the addresses bound by decode) untouched.
         view = copy.copy(layer)

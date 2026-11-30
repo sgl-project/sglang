@@ -292,6 +292,68 @@ def _paged_layer(
 
 class TestPagedForward(CustomTestCase):
     @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA streams")
+    def test_staging_allocation_failure_runs_the_serial_waves(self):
+        device = torch.device("cuda", torch.cuda.current_device())
+        work_bytes = 4096
+        bank_bytes = 2 * K * H * H * torch.float32.itemsize
+        for existing_bank in (False, True):
+            with self.subTest(existing_bank=existing_bank):
+                store = HostExpertStore(
+                    dict(
+                        w13_weight=((H, H), torch.float32),
+                        w2_weight=((H, H), torch.float32),
+                    ),
+                    E,
+                )
+                layer = torch.nn.Module()
+                full = SimpleNamespace()
+                for name, host in store.host.items():
+                    host.normal_()
+                    setattr(full, name, host.to(device))
+                    layer.register_buffer(name, getattr(full, name)[:K].clone())
+                step = _step(E // TOP_K)
+                step = step._replace(
+                    hidden_states=step.hidden_states.to(device),
+                    topk_output=step.topk_output._replace(
+                        topk_ids=torch.arange(E, device=device).reshape(-1, TOP_K),
+                        topk_weights=step.topk_output.topk_weights.to(device),
+                    ),
+                )
+                residency = DeviceResidency(E, K, device)
+                executor = EagerExecutor(
+                    base_method=_LinearMoE(),
+                    store=store,
+                    policy=LRUPolicy(K),
+                    contract=_SkippingContract(),
+                    num_experts=E,
+                    routed_scaling_factor=1.0,
+                    device_residency=residency,
+                    prefill_bytes=lambda *_: work_bytes,
+                )
+                staging = PrefillStaging(device)
+                if existing_bank:
+                    self.assertIsNotNone(staging.prepare(layer, store.host, K))
+                failed_bytes = work_bytes if existing_bank else bank_bytes
+                allocate = torch.empty
+
+                def empty(size, *args, **kwargs):
+                    if size == failed_bytes and kwargs.get("dtype") == torch.uint8:
+                        raise torch.OutOfMemoryError("staging does not fit")
+                    return allocate(size, *args, **kwargs)
+
+                ctx = ForwardContext(attn_backend=None, paged_expert_staging=staging)
+                with (
+                    forward_context(ctx),
+                    patch.object(store_module.torch, "empty", side_effect=empty),
+                    patch.object(staging, "stage") as stage,
+                ):
+                    output = executor.run(layer, step).hidden_states
+                stage.assert_not_called()
+                self.assertIsNone(staging.buffer)
+                torch.testing.assert_close(output, _reference(full, step))
+                self.assertEqual(residency.slot_expert.tolist(), list(range(E - K, E)))
+
+    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA streams")
     def test_prefill_banks_publish_only_permanent_weights(self):
         self._check_prefill_banks_publish_only_permanent_weights(graph_replay=False)
 
@@ -304,9 +366,11 @@ class TestPagedForward(CustomTestCase):
         staging = PrefillStaging(device)
         ctx = ForwardContext(attn_backend=None, paged_expert_staging=staging)
         capture_stream = torch.cuda.Stream(device=device) if graph_replay else None
+        order = []
 
         class AsyncMoE(_LinearMoE):
             def apply(self, layer, dispatch_output):
+                order.append("run")
                 topk = dispatch_output.topk_output
                 ids = topk.topk_ids.long().clamp_min(0)
                 output = (
@@ -346,6 +410,7 @@ class TestPagedForward(CustomTestCase):
         original_consume = staging.consume
 
         def delay_stage(*args):
+            order.append("stage")
             with torch.cuda.stream(staging.stream):
                 torch.cuda._sleep(1_000_000)
             original_stage(*args)
@@ -353,6 +418,7 @@ class TestPagedForward(CustomTestCase):
         @contextlib.contextmanager
         def delay_consume(bank, staged):
             with original_consume(bank, staged):
+                order.append("consume")
                 torch.cuda._sleep(2_000_000)
                 yield
 
@@ -398,12 +464,15 @@ class TestPagedForward(CustomTestCase):
                         )
                         step = dispatch([*range(unique), -1, -1])
                         before = stage.call_count
+                        order.clear()
                         if graph_replay:
                             method = object.__new__(PagedExpertsMoEMethod)
                             method.executor = executor
                             method.device_executor = None
                             graph = breakable_cuda_graph.BreakableCUDAGraph()
-                            capture_stream.wait_stream(torch.cuda.current_stream(device))
+                            capture_stream.wait_stream(
+                                torch.cuda.current_stream(device)
+                            )
                             with (
                                 freeze_gc(False),
                                 enable_breakable_cuda_graph(),
@@ -424,6 +493,12 @@ class TestPagedForward(CustomTestCase):
                         else:
                             with forward_context(ctx):
                                 output = executor.run(actual, step).hidden_states
+                        num_waves = (unique + K - 1) // K
+                        self.assertEqual(
+                            order,
+                            ["consume", "stage", "run"] * (num_waves - 1)
+                            + ["consume", "run"],
+                        )
                         self.assertTrue(
                             torch.equal(
                                 output, base.apply(reference, step).hidden_states.sum(1)
@@ -431,7 +506,7 @@ class TestPagedForward(CustomTestCase):
                         )
                         self.assertEqual(
                             [call.args[3] for call in stage.call_args_list[before:]],
-                            [wave % 2 for wave in range(1, (unique + K - 1) // K)],
+                            [wave % 2 for wave in range(1, num_waves)],
                         )
                         self.assertEqual(residency.slot_expert.tolist(), permanent)
                         self.assertEqual(list(executor.policy.resident), lru)
@@ -2010,12 +2085,13 @@ class TestSizing(CustomTestCase):
         context_length=None,
         refuse=False,
         reserve_slots=0,
+        cuda_budget=False,
         **schedule,
     ):
         """Two layers built with K = top_k, sized through ``ExpertSlotSizing`` against a static
         budget of ``budget_slots`` slots per layer (each layer's slot bytes), of which a
         prefill step's working memory takes ``reserve_slots`` slots of one layer. Returns K
-        per layer, the layers, the decode caps applied and the overrides made."""
+        per layer, the layers, the decode caps, the overrides, and the shared staging bytes."""
         built = [
             _paged_layer(seed=seed, num_resident=top_k, top_k=top_k, auto_size=True)
             for seed, top_k in enumerate(top_ks)
@@ -2023,9 +2099,11 @@ class TestSizing(CustomTestCase):
         layers = [layer for _, layer, _ in built]
         row = sizing._bytes_per_slot(built[0][0])
         kvc = self._kvc()
+        kvc.device = "cuda" if cuda_budget else "cpu"
         caps = []
         with (
             self._patched(context_length, **schedule) as overrides,
+            patch.object(store_module, "HostExpertStore", _CpuStore),
             patch(
                 self._SIZING + "static_budget_bytes",
                 return_value=budget_slots * row * len(layers),
@@ -2049,7 +2127,7 @@ class TestSizing(CustomTestCase):
                 else (contextlib.nullcontext())
             ):
                 ks = slots.size(kv_tokens)
-        return ks, built, caps, overrides
+        return ks, built, caps, overrides, slots.staging_bytes
 
     @staticmethod
     def _kvc():
@@ -2078,15 +2156,15 @@ class TestSizing(CustomTestCase):
                 self.assertEqual(bool(overrides), sized)
 
     def test_the_kv_target_is_applied_as_max_total_tokens_unless_set(self):
-        _, _, _, overrides = self._sized(budget_slots=4, max_running_requests=2)
+        _, _, _, overrides, _ = self._sized(budget_slots=4, max_running_requests=2)
         self.assertEqual(overrides, [{"max_total_tokens": 4096 * 2}])
-        _, _, _, overrides = self._sized(budget_slots=4, max_total_tokens=10240)
+        _, _, _, overrides, _ = self._sized(budget_slots=4, max_total_tokens=10240)
         self.assertEqual(overrides, [])
 
     def test_slots_take_the_measured_remainder_and_serve_the_unpaged_forward(self):
         """K = 4 per layer from a budget of 4 slots each; every token routes to experts 2 and
         3, which only the grown slots hold. The negative control corrupts grown slot 3."""
-        ks, built, caps, _ = self._sized(budget_slots=4)
+        ks, built, caps, _, _ = self._sized(budget_slots=4)
         self.assertEqual(ks, [K, K])
         self.assertEqual(
             caps, [K // TOP_K]
@@ -2117,14 +2195,25 @@ class TestSizing(CustomTestCase):
         two layers): K = 3 instead of 4. Control: no reserve, K = 4."""
         for reserve, k in ((0, K), (2, K - 1)):
             with self.subTest(reserve_slots=reserve):
-                ks, _, _, _ = self._sized(budget_slots=4, reserve_slots=reserve)
+                ks, _, _, _, _ = self._sized(budget_slots=4, reserve_slots=reserve)
                 self.assertEqual(ks, [k, k])
+
+    def test_auto_budget_leaves_space_for_one_shared_staging_bank(self):
+        # Twelve slots' worth of memory fit two permanent K=4 tables and one B.
+        ks, built, _, _, staging_bytes = self._sized(budget_slots=6, cuda_budget=True)
+        self.assertEqual(ks, [4, 4])
+        self.assertEqual(staging_bytes, 4 * sizing._bytes_per_slot(built[0][0]))
+
+        # With room for the baseline tables only, keep them and disable staging.
+        ks, _, _, _, staging_bytes = self._sized(budget_slots=TOP_K, cuda_budget=True)
+        self.assertEqual(ks, [TOP_K, TOP_K])
+        self.assertEqual(staging_bytes, 0)
 
     def test_a_step_reserve_the_smallest_slots_leave_no_room_for_warns(self):
         """Slots stay at K = top_k and the log names the flags; control: a reserve that fits
         logs no warning."""
         with self.assertLogs(sizing.logger, "WARNING") as logs:
-            ks, _, _, _ = self._sized(budget_slots=TOP_K, reserve_slots=3)
+            ks, _, _, _, _ = self._sized(budget_slots=TOP_K, reserve_slots=3)
         self.assertEqual(ks, [TOP_K, TOP_K])
         self.assertIn("--chunked-prefill-size", logs.output[0])
         with self.assertNoLogs(sizing.logger, "WARNING"):
@@ -2156,7 +2245,7 @@ class TestSizing(CustomTestCase):
     def test_the_decode_cap_holds_for_every_layer(self):
         """Layers with top_k 2 and 4 grow to K = 7 and 9: the cap is the smallest K // top_k
         of any layer (9 // 4 = 2), not the smallest K over the smallest top_k (7 // 2 = 3)."""
-        ks, _, caps, _ = self._sized(budget_slots=8, top_ks=(2, 4))
+        ks, _, caps, _, _ = self._sized(budget_slots=8, top_ks=(2, 4))
         self.assertEqual(ks, [7, 9])
         self.assertEqual(caps, [2])
 
@@ -2180,7 +2269,7 @@ class TestSizing(CustomTestCase):
         """The model's own context is soft: a KV cache shorter than it is a warning naming
         --context-length, and the slots are still sized. Control: one that fits, no warning."""
         with self.assertLogs(sizing.logger, level="WARNING") as logs:
-            ks, _, _, _ = self._sized(budget_slots=4, kv_tokens=1000)
+            ks, _, _, _, _ = self._sized(budget_slots=4, kv_tokens=1000)
         self.assertEqual(ks, [K, K])
         self.assertTrue(any("--context-length" in line for line in logs.output))
         with self.assertNoLogs(sizing.logger, level="WARNING"):
