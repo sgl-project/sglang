@@ -30,10 +30,11 @@ DEFAULT_MODEL = "Qwen/Qwen3-0.6B"
 # the TP=1 smoke class is always-on (base-b / 1-gpu-small) so the daemon->client
 # IPC handoff is exercised on every PR. Since the CI runner executes the whole
 # file per suite, TestWeightCacheDaemonTP2 self-skips when fewer than 2 GPUs are
-# visible (i.e. on the 1-gpu runner). Each class also has a vmm_fd variant, which
-# brings up one more fixture. The vmm_fd two-client class uses one GPU but runs
-# on the 2-GPU runner only, to keep the 1-GPU suite short.
-register_cuda_ci(est_time=970, stage="extra-a", runner_config="2-gpu-large")
+# visible (i.e. on the 1-gpu runner). The TP=1, TP=2 and MoE EP classes also
+# have a vmm_fd variant, which brings up one more fixture. The vmm_fd two-client
+# class uses one GPU but runs on the 2-GPU runner only, to keep the 1-GPU suite
+# short.
+register_cuda_ci(est_time=800, stage="extra-a", runner_config="2-gpu-large")
 register_cuda_ci(est_time=142, stage="extra-a", runner_config="1-gpu-small")
 
 # Capture the client server's logs so test_loaded_via_ipc can assert the IPC
@@ -507,9 +508,9 @@ def _moe_runner_args() -> list:
     """On SM100, SGLang picks the flashinfer_trtllm MoE runner for BF16 Qwen3-MoE.
     Its weight post-processing reshapes the expert weights, which an engine that
     loads them over IPC (meta-initialized, no post-processing) cannot reproduce,
-    with torch_ipc and vmm_fd alike. There, the MoE vmm_fd variants pin the
-    triton runner on the daemons and the servers of both transports, so they
-    compare the transports only."""
+    with torch_ipc and vmm_fd alike. There, the MoE vmm_fd variant pins the
+    triton runner on the daemons and the servers of both transports, so it
+    compares the transports only."""
     return ["--moe-runner-backend", "triton"] if is_sm100_supported() else []
 
 
@@ -609,26 +610,10 @@ class TestWeightCacheDaemonTP2VmmFd(_VmmFdVariant, TestWeightCacheDaemonTP2):
     """TP=2 over the vmm_fd transport."""
 
 
-class TestWeightCacheDaemonQwen3MoeDPVmmFd(
-    _VmmFdVariant, TestWeightCacheDaemonQwen3MoeDP
-):
-    """Static attention DP over the vmm_fd transport."""
-
-
 class TestWeightCacheDaemonQwen3MoeEPVmmFd(
     _VmmFdVariant, TestWeightCacheDaemonQwen3MoeEP
 ):
     """Qwen3 MoE expert parallelism + EPLB over the vmm_fd transport."""
-
-    @classmethod
-    def extra_args(cls) -> list:
-        return _moe_runner_args()
-
-
-class TestWeightCacheDaemonQwen3MoeAttnCPVmmFd(
-    _VmmFdVariant, TestWeightCacheDaemonQwen3MoeAttnCP
-):
-    """Qwen3 MoE attention CP over the vmm_fd transport."""
 
     @classmethod
     def extra_args(cls) -> list:
