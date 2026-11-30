@@ -22,7 +22,7 @@ register_cpu_ci(est_time=8, suite="base-a-test-cpu")
 
 
 class TestEagleDraftExtendCudaGraphRunner(unittest.TestCase):
-    def _runner(self, *, npu_backend=False, steps=2, width=6):
+    def _runner(self, *, npu_backend=False, steps=2, width=6, pp_size=1):
         attn_backend = SimpleNamespace(
             init_cuda_graph_state=mock.Mock(),
             get_cuda_graph_seq_len_fill_value=lambda: width,
@@ -50,6 +50,7 @@ class TestEagleDraftExtendCudaGraphRunner(unittest.TestCase):
             draft_extend_attn_backend=attn_backend,
             speculative_algorithm=SimpleNamespace(is_standalone=lambda: False),
             seed_dsa_topk_from_draft_extend=False,
+            topk=1,
         )
         device_module = SimpleNamespace(
             current_device=lambda: 0, set_device=mock.Mock(), Event=mock.Mock()
@@ -88,12 +89,15 @@ class TestEagleDraftExtendCudaGraphRunner(unittest.TestCase):
         with contextlib.ExitStack() as stack:
             replacements = {
                 "get_exec": runtime,
-                "get_parallel": SimpleNamespace(pp_size=1),
+                "get_parallel": SimpleNamespace(pp_size=pp_size),
                 "deployment_attn_dp_size": 1,
                 "get_flags": SimpleNamespace(
                     capture=SimpleNamespace(enable_torch_compile=False)
                 ),
-                "get_spec": SimpleNamespace(speculative_num_steps=steps),
+                "get_spec": SimpleNamespace(
+                    speculative_num_steps=steps,
+                    speculative_use_rejection_sampling=False,
+                ),
                 "get_batch_sizes_to_capture": ([1, 4], []),
                 "resolve_num_tokens_per_req": width,
                 "get_draft_input_from_target_hidden_dim": 3,
@@ -160,6 +164,16 @@ class TestEagleDraftExtendCudaGraphRunner(unittest.TestCase):
                     self.assertEqual(
                         runner.buffers.select_index.tolist(), [5, 11, 17, 23]
                     )
+
+    def test_top1_in_graph_is_off_under_pp(self):
+        # The last PP stage sends a round's draft rows after later microbatches
+        # replay the graph, which would have overwritten graph-owned rows.
+        for pp_size, active in ((1, True), (2, False)):
+            with self.subTest(pp_size=pp_size):
+                with mock.patch.object(mod, "_is_cuda", True):
+                    runner = self._runner(pp_size=pp_size)
+                self.assertIs(runner.top1_in_graph, active)
+                self.assertEqual(runner.top1_index is not None, active)
 
 
 if __name__ == "__main__":
