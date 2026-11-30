@@ -292,7 +292,7 @@ class Inkling2DecoderLayer(nn.Module):
             )
         attention = self.attn(attn_input, positions, forward_batch, pass_idx=pass_idx)
         attention = self.attn_sconv(attention, positions, forward_batch)
-        # ROCm deterministic mode combines every MoE output in rank order
+        # ROCm: the routed epilogue sums in another order than prefill
         rocm_deterministic = self.fused_norms and is_batch_invariant_mode_enabled()
         routed = not rocm_deterministic and (
             forward_batch.forward_mode.is_decode()

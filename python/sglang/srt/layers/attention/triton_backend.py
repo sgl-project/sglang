@@ -2488,11 +2488,6 @@ class TritonAttnBackend(AttentionBackend):
             prefix_kv_indptr = self.forward_metadata.kv_indptr
             prefix_kv_indices = self.forward_metadata.kv_indices
             window_start_pos = None
-        if _is_hip and layer.window_anchor_at_start:
-            prefix_kv_indptr, prefix_kv_indices = _hip.anchored_window_kv(
-                self, layer, forward_batch
-            )
-            sliding_window_size, window_start_pos = -1, None
 
         extend_kv_indices = forward_batch.out_cache_loc
         window_locs = self._window_write_locs() or {}
