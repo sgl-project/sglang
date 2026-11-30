@@ -6,7 +6,7 @@ from copy import copy, deepcopy
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 
@@ -83,6 +83,47 @@ class TestModelSlimMapping(CustomTestCase):
             self.assertIn(weight, other.quant_description)
             self.assertNotIn(target, other.quant_description)
             self.assertIn(target, ModelSlimConfig.from_config(desc).quant_description)
+
+    def test_910c_clipped_swiglu_dispatch(self):
+        from sglang.srt.layers.moe.moe_runner import MoeRunnerConfig, ascend
+        from sglang.srt.layers.moe.utils import MoeA2ABackend
+
+        def slim(model_type, arch):
+            hf = SimpleNamespace(model_type=model_type, architectures=[arch])
+            return ModelSlimConfig.from_config({"hf_config": hf})
+
+        target = slim("deepseek_v41", "DeepseekV4ForCausalLM")
+        for quant, a3, expected in (
+            (target, True, 10.0),
+            (slim("deepseek_v41", "DeepseekV4ForCausalLMDSpark"), True, 10.0),
+            (target, False, None),
+            (slim("deepseek_v4", "DeepseekV4ForCausalLM"), True, None),
+            (slim("glm5_next", "Glm5NextForConditionalGeneration"), True, None),
+            (SimpleNamespace(), True, None),  # Non-ModelSlim with the same W2 kernel.
+        ):
+            for cls in (ascend.NPUW4A8Int8MoEMethod, ascend.NPUW8A8Int8MoEMethod):
+                layer = SimpleNamespace(
+                    quant_config=quant, w13_kernel=None, w2_kernel=Mock(spec=cls)
+                )
+                config = MoeRunnerConfig(layer=layer, swiglu_limit=10.0)
+                for backend, constructor in (
+                    (MoeA2ABackend.NONE, "NPUSwigluQuant"),
+                    (MoeA2ABackend.DEEPEP, "NPUSwigluDeepEPKernel"),
+                    (MoeA2ABackend.ASCEND_OPS, "NPUSwigluDeepEPKernel"),
+                ):
+                    with (
+                        self.subTest(quant=quant, a3=a3, kernel=cls, backend=backend),
+                        patch.object(ascend, "is_ascend_910c", return_value=a3),
+                        patch.object(
+                            ascend, "get_moe_a2a_backend", return_value=backend
+                        ),
+                        patch.object(ascend, constructor) as activation,
+                    ):
+                        ascend.AscendRunnerCore(config)
+                        activation.assert_called_once()
+                        self.assertEqual(
+                            activation.call_args.kwargs["swiglu_limit"], expected
+                        )
 
     def make_linear(self, config, prefix, output_size=6):
         """Build a small CPU layer with input width 4."""

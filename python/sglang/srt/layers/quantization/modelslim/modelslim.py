@@ -203,6 +203,12 @@ class ModelSlimConfig(QuantizationConfig):
         self.requested_kv_cache_dtype = "auto"
         quant_config = dict(quant_config or {})
         hf_config = quant_config.pop("hf_config", None)
+        model_type = (
+            hf_config.get("model_type")
+            if isinstance(hf_config, dict)
+            else getattr(hf_config, "model_type", None)
+        )
+        self.use_clipped_swiglu_quant = model_type == "deepseek_v41"
         if hf_config is None:
             # Legacy callers can supply just the quantization description.
             is_dsv4 = any(

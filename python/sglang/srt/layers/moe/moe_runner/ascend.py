@@ -36,7 +36,7 @@ from sglang.srt.hardware_backend.npu.quantization.moe_methods import (
     NPUW4A8MXFP4MoEMethod,
     NPUW8A8Int8MoEMethod,
 )
-from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+from sglang.srt.hardware_backend.npu.utils import is_ascend_910c
 from sglang.srt.runtime_context import get_parallel
 
 
@@ -143,15 +143,17 @@ class AscendRunnerCore(MoeRunnerCore):
         super().__init__(config)
 
         kernel = config.layer.w2_kernel
-        # A3 W4A8/W8A8 checkpoints retain DSV4's clip-before-SiLU semantics.
-        # Leave the A5 MX and existing unclipped activation paths unchanged.
-        swiglu_limit = (
+        quant_config = getattr(config.layer, "quant_config", None)
+        # Only the DSV4.1 ModelSlim checkpoint opts into the A3 INT8 fallback.
+        # Other checkpoints can share these W2 kernels and have a positive limit.
+        eager_swiglu_limit = (
             config.swiglu_limit
-            if not is_npu_arch35()
-            and isinstance(kernel, (NPUW4A8Int8MoEMethod, NPUW8A8Int8MoEMethod))
+            if isinstance(kernel, (NPUW4A8Int8MoEMethod, NPUW8A8Int8MoEMethod))
             and config.activation == "silu"
             and config.swiglu_limit is not None
             and config.swiglu_limit > 0
+            and getattr(quant_config, "use_clipped_swiglu_quant", False)
+            and is_ascend_910c()
             else None
         )
 
@@ -208,13 +210,13 @@ class AscendRunnerCore(MoeRunnerCore):
                     need_quant=is_quant_kernel,
                     alpha=config.gemm1_alpha,
                     limit=config.gemm1_clamp_limit,
-                    swiglu_limit=swiglu_limit,
+                    swiglu_limit=eager_swiglu_limit,
                 )
         else:
             # Non-DeepEP, no-A2A routing path
             # 1. Choose the base activation according to the quant method
             if isinstance(kernel, (NPUW4A8Int8MoEMethod, NPUW8A8Int8MoEMethod)):
-                inner = NPUSwigluQuant(swiglu_limit=swiglu_limit)
+                inner = NPUSwigluQuant(swiglu_limit=eager_swiglu_limit)
             elif config.activation == "situ":
                 # Grouped SiTU (Kimi-K3). need_quant=False: the MXFP4 / BF16
                 # gmm2 requantizes the activations itself, so no quant is
