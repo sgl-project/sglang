@@ -10,10 +10,12 @@ from typing import TYPE_CHECKING, Dict, List, NamedTuple, Optional
 import numpy as np
 import torch
 
-from sglang.srt.utils.device import async_h2d_tensor
+from sglang.srt.utils.device import async_h2d_tensor, is_cuda
 
 if TYPE_CHECKING:
     from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
+
+_is_cuda = is_cuda()
 
 
 class LogitBiasEntries(NamedTuple):
@@ -26,7 +28,7 @@ class LogitBiasEntries(NamedTuple):
     @classmethod
     def parse(cls, logit_bias: Dict[str, float]) -> LogitBiasEntries:
         # Dedup on int(key) first ("1" and "01" collide): duplicate indices make
-        # the index_put in LogitBiasRows.apply nondeterministic on CUDA.
+        # LogitBiasRows.apply's writes race on CUDA.
         row_bias = {int(key): value for key, value in logit_bias.items()}
         return cls(
             token_ids=array("i", row_bias.keys()).tobytes(),
@@ -45,6 +47,13 @@ class LogitBiasRows(NamedTuple):
     def apply(self, logits: torch.Tensor, rows_per_request: int) -> None:
         """Add each request's entries to its `rows_per_request` consecutive logits
         rows, in place."""
+        if _is_cuda and logits.is_cuda:
+            from sglang.kernels.ops.sampling.logit_bias import add_logit_bias
+
+            add_logit_bias(
+                logits, self.rows, self.token_ids, self.values, rows_per_request
+            )
+            return
         logits = logits.unflatten(0, (-1, rows_per_request))
         index = (self.rows, slice(None), self.token_ids)
         # In the bias's own dtype, so the sum rounds once to the logits dtype.
