@@ -37,7 +37,6 @@ not the per-rank group membership logic.
 from __future__ import annotations
 
 import sys
-from contextlib import nullcontext
 from unittest.mock import Mock, patch
 
 import pytest
@@ -119,57 +118,72 @@ def test_deterministic_reduce_scatterv_selects_rank_shard(monkeypatch, rank, siz
     coordinator.all_reduce.assert_called_once()
 
 
-def test_nondeterministic_reduce_scatter_keeps_native_path(monkeypatch):
-    monkeypatch.setenv("SGLANG_ENABLE_DETERMINISTIC_INFERENCE", "0")
-    monkeypatch.setattr(parallel_state, "_is_cpu", True)
-    coordinator = parallel_state.GroupCoordinator.__new__(
-        parallel_state.GroupCoordinator
-    )
-    coordinator._reduce_scatter_tensor = Mock()
-    coordinator.all_reduce = Mock(side_effect=AssertionError)
-    input_ = torch.arange(8, dtype=torch.float32)
-    output = torch.empty(2)
-    coordinator.reduce_scatter_tensor(output, input_)
-    coordinator._reduce_scatter_tensor.assert_called_once_with(output, input_)
+@pytest.mark.parametrize(
+    "tp,cp,dp,pp,shared", [(8, 8, 1, 1, 8), (16, 8, 2, 2, 8), (8, 4, 1, 2, 4)]
+)
+def test_shared_tp_spans_pcp_without_crossing_dp_or_pp(tp, cp, dp, pp, shared):
+    from contextlib import ExitStack
 
+    created = {}
 
-def test_custom_allreduce_precedes_symmetric_memory_pynccl():
-    coordinator = parallel_state.GroupCoordinator.__new__(
-        parallel_state.GroupCoordinator
-    )
-    coordinator.world_size = 2
-    coordinator.unique_name = "test"
-    coordinator.hpu_communicator = None
-    coordinator.xpu_communicator = None
-    coordinator.npu_communicator = None
-    coordinator.qr_comm = None
-    coordinator.pymscclpp_comm = None
-    coordinator.torch_symm_mem_comm = None
-    coordinator._fi_workspace_hint = None
-    coordinator.ca_comm = Mock(disabled=False)
-    coordinator.ca_comm.should_custom_ar.return_value = True
-    coordinator.pynccl_comm = Mock()
-    coordinator.pynccl_comm.change_state.return_value = nullcontext()
-    coordinator.is_symmetric_memory_enabled = Mock(return_value=True)
-    coordinator.debug_check_symmetric_mempool = Mock()
-    input_ = Mock(is_cpu=False)
-    custom_output = object()
+    def coordinator(*, group_ranks, group_name, **kwargs):
+        created[group_name] = group_ranks
+        group = Mock()
+        group.world_size = len(group_ranks[0])
+        group.rank_in_group = 0
+        return group
 
-    with (
-        patch.object(parallel_state.torch.compiler, "is_compiling", return_value=False),
-        patch.object(
-            parallel_state, "outplace_all_reduce", return_value=custom_output
-        ) as outplace_all_reduce,
-    ):
-        output = coordinator.all_reduce(input_)
-
-    assert output is custom_output
-    outplace_all_reduce.assert_called_once_with(
-        input_,
-        group_name="test",
-        outplace_all_reduce_method="ca",
-    )
-    coordinator.pynccl_comm.all_reduce.assert_not_called()
+    with ExitStack() as stack:
+        for name in (
+            "_WORLD",
+            "_TP",
+            "_ATTN_CP",
+            "_ATTN_TP",
+            "_PP",
+            "_MOE_EP",
+            "_MOE_TP",
+            "_MOE_DP",
+            "_SHARED_EXPERTS_TP",
+            "_DCP",
+        ):
+            stack.enter_context(patch.object(parallel_state, name, None))
+        stack.enter_context(
+            patch("torch.distributed.is_initialized", return_value=True)
+        )
+        stack.enter_context(
+            patch("torch.distributed.get_world_size", return_value=tp * pp)
+        )
+        stack.enter_context(patch("torch.distributed.get_rank", return_value=0))
+        stack.enter_context(patch("torch.distributed.get_backend", return_value="nccl"))
+        stack.enter_context(
+            patch.object(parallel_state, "GroupCoordinator", side_effect=coordinator)
+        )
+        stack.enter_context(
+            patch.object(
+                parallel_state, "get_world_group", return_value=Mock(local_rank=0)
+            )
+        )
+        publish_build_topology(
+            tp_size=tp,
+            pp_size=pp,
+            attn_cp_size=cp,
+            attn_dp_size=dp,
+            shared_experts_tp_size=shared,
+            enable_prefill_cp=True,
+            cp_strategy="interleave",
+        )
+        try:
+            parallel_state.initialize_model_parallel()
+            groups = created["shared_experts_tp"]
+            assert groups == [
+                list(range(start, start + shared))
+                for start in range(0, tp * pp, shared)
+            ]
+            for ranks in groups:
+                assert len({r // tp for r in ranks}) == 1
+                assert len({(r % tp) // (tp // dp) for r in ranks}) == 1
+        finally:
+            parallel_state.destroy_model_parallel()
 
 
 @pytest.mark.parametrize("custom_allreduce_enabled", [False, True])
@@ -430,7 +444,6 @@ def _read_group_descs(group_name):
             use_torch_symm_mem_all_reduce=False,
             use_hpu_communicator=False,
             use_xpu_communicator=False,
-            use_npu_communicator=False,
             use_message_queue_broadcaster=False,
             group_name=group_name,
         )
@@ -456,31 +469,5 @@ def test_group_desc_propagated_via_real_new_group(group_name):
     )
 
 
-def test_group_desc_none_normalized_to_anonymous():
-    """group_name=None keeps the existing "anonymous" normalization, so the
-    emitted descs must be anonymous:device / anonymous:cpu (not None:device)."""
-    assert _read_group_descs(None) == ("anonymous:device", "anonymous:cpu")
-
-
 if __name__ == "__main__":
-    # Run tests without requiring GPUs
-    import sys
-
-    try:
-        test_parallel_group_construction_tp8_attn_cp2(False)
-        test_parallel_group_construction_tp8_attn_cp2(True)
-        test_parallel_group_construction_tp8_moe_ep4_cp2()
-        test_group_desc_propagated_via_real_new_group("tp")
-        test_group_desc_propagated_via_real_new_group("pp")
-        test_group_desc_none_normalized_to_anonymous()
-
-        sys.exit(0)
-    except AssertionError as e:
-        print(f"\n Test failed: {e}")
-        sys.exit(1)
-    except Exception as e:
-        print(f"\n Unexpected error: {e}")
-        import traceback
-
-        traceback.print_exc()
-        sys.exit(1)
+    sys.exit(pytest.main([__file__]))

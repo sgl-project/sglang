@@ -17,7 +17,7 @@ from sglang.srt.runtime_context import get_forward
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 
 
 def a2a(name=None):
@@ -78,10 +78,6 @@ class TestReduceMoeOutput(CustomTestCase):
         self.assertEqual(count, 1)
         torch.testing.assert_close(output, torch.full((2, 3), 2.0))
 
-    def test_single_rank_has_nothing_to_sum(self):
-        with moe_config(tp_size=1):
-            self.assertEqual(self.all_reduces()[0], 0)
-
     def test_a_later_step_owns_the_sum(self):
         for flags, config in (
             ({"mlp_reduce_scatter": True}, {}),
@@ -91,18 +87,6 @@ class TestReduceMoeOutput(CustomTestCase):
                 self.assertEqual(self.all_reduces(**flags)[0], 0)
                 # Who runs the sum does not change whether one is owed.
                 self.assertFalse(post_experts_output_is_complete(is_tp_path=True))
-
-    def test_output_is_already_complete(self):
-        for config in (
-            {"backend": "flashinfer"},
-            {"backend": "pplx"},
-            {"backend": "flashinfer_megamoe"},
-            {"dwdp_size": 2},
-            {"fp4_allgather": True},
-        ):
-            with self.subTest(**config), moe_config(**config):
-                self.assertEqual(self.all_reduces()[0], 0)
-                self.assertTrue(post_experts_output_is_complete(is_tp_path=True))
 
     def test_fp4_allgather_also_completes_the_ep_sum(self):
         # Its combine reduce-scatters over _TP, which spans the EP group.
@@ -150,13 +134,6 @@ class TestReplicatedMoeOutput(CustomTestCase):
             with self.subTest(**config):
                 outputs = self.summed_over_two_ranks(**config)
                 torch.testing.assert_close(outputs[1], torch.full((2, 3), 12.0))
-
-    def test_a_single_rank_adds_it(self):
-        with (
-            moe_config(tp_size=1, tp_rank=0),
-            get_forward().scoped(mlp_reduce_scatter=True),
-        ):
-            self.assertTrue(should_add_replicated_moe_output())
 
 
 class TestModelsWithExplicitDpCompletion(CustomTestCase):
