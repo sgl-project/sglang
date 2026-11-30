@@ -16,13 +16,15 @@ import torch.nn.functional as F
 
 from sglang.kernels.fused_op import BaseFusedOp
 from sglang.srt.layers.amx_utils import PackWeightMethod
-from sglang.srt.utils import cpu_has_amx_support, is_cpu, use_intel_amx_backend
+from sglang.srt.platforms import current_platform
+from sglang.srt.utils import cpu_has_amx_support, use_intel_amx_backend
 
-_is_cpu = is_cpu()
+_is_cpu = current_platform.is_cpu()
 _is_cpu_amx_available = cpu_has_amx_support()
 if _is_cpu and _is_cpu_amx_available:
     conv3d_embed = torch.ops.sgl_kernel.conv3d_embed_cpu
 
+_AMX_CONV1D_BLOCK_N = 32
 _VALID_PADDING_STRINGS = {"same", "valid"}
 _VALID_PADDING_MODES = {"zeros", "reflect", "replicate", "circular"}
 
@@ -135,8 +137,19 @@ class Conv1dLayer(BaseFusedOp):
         else:
             self.register_parameter("bias", None)
 
-        if _is_cpu and _is_cpu_amx_available:
-            self.quant_method = PackWeightMethod(weight_names=["weight"])
+        if (
+            _is_cpu
+            and _is_cpu_amx_available
+            and groups == 1
+            and self.dilation == (1,)
+            and padding_mode == "zeros"
+            and isinstance(self.padding[0], int)
+            and out_channels % _AMX_CONV1D_BLOCK_N == 0
+            and (in_channels * self.kernel_size[0]) % 2 == 0
+        ):
+            self.quant_method = PackWeightMethod(
+                weight_names=["weight"], is_conv1d=True
+            )
         self._reset_parameters()
 
     def _reset_parameters(self):
@@ -161,10 +174,16 @@ class Conv1dLayer(BaseFusedOp):
         return self.forward_native(x)
 
     def forward_cpu(self, x: torch.Tensor) -> torch.Tensor:
-        if use_intel_amx_backend(self):
+        if (
+            use_intel_amx_backend(self)
+            and self.groups == 1
+            and self.dilation == (1,)
+            and self.padding_mode == "zeros"
+            and isinstance(self.padding[0], int)
+        ):
             # conv1d_cpu returns [N, L_out, OC]
             out = torch.ops.sgl_kernel.conv1d_cpu(
-                x,
+                x.contiguous(),
                 self.weight,
                 self.bias,
                 self.stride[0],

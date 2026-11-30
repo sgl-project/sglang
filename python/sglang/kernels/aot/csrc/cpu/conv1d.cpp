@@ -1,106 +1,36 @@
 #include "common.h"
 #include "gemm.h"
 #include "vec.h"
+#include "vec_pack.h"
 
 namespace {
 
-// convert to vnni format
-// from [N, K] to [K/2, N, 2] for bfloat16 and float16
+// Convert Ctmp [M, N] float to C [M, N_out_stride] scalar_t, optionally adding bias.
 template <typename scalar_t>
-inline void pack_vnni_conv1d(
-    scalar_t* __restrict__ packed, const scalar_t* __restrict__ weight, int64_t N, int64_t K, int64_t lda) {
-  const int64_t VNNI_BLK = 2;
-  for (int64_t n = 0; n < N; ++n) {
-    for (int64_t k = 0; k < K / VNNI_BLK; ++k) {
-      for (int64_t d = 0; d < VNNI_BLK; ++d) {
-        packed[k * N * VNNI_BLK + n * VNNI_BLK + d] = weight[n * lda + k * VNNI_BLK + d];
-      }
-    }
-  }
-}
-
-#if defined(CPU_CAPABILITY_AVX512)
-template <>
-inline void pack_vnni_conv1d(
-    at::BFloat16* __restrict__ packed, const at::BFloat16* __restrict__ weight, int64_t N, int64_t K, int64_t lda) {
-  const float* src = reinterpret_cast<const float*>(weight);
-  float* dst = reinterpret_cast<float*>(packed);
-  int64_t K2 = K >> 1;
-  int64_t lda2 = lda >> 1;
-  int64_t ldb2 = N;
-
-  __m512i vinputs[16];
-
-  for (int64_t n = 0; n < N; n += 16) {
-    for (int64_t k2 = 0; k2 < K2; k2 += 16) {
-      int64_t k2_size = std::min((int64_t)16, K2 - k2);
-      int64_t n_size = std::min((int64_t)16, N - n);
-      for (int64_t d = 0; d < n_size; ++d) {
-        if (k2_size == 16) {
-          vinputs[d] = _mm512_loadu_si512(src + (n + d) * lda2 + k2);
-        } else {
-          __mmask16 mask = (1 << k2_size) - 1;
-          vinputs[d] = _mm512_maskz_loadu_epi32(mask, src + (n + d) * lda2 + k2);
-        }
-      }
-      for (int64_t d = n_size; d < 16; ++d) {
-        vinputs[d] = _mm512_setzero_si512();
-      }
-      transpose_16x16_32bit(vinputs);
-      for (int64_t d = 0; d < k2_size; ++d) {
-        if (n_size == 16) {
-          _mm512_storeu_si512(dst + (k2 + d) * ldb2 + n, vinputs[d]);
-        } else {
-          __mmask16 mask = (1 << n_size) - 1;
-          _mm512_mask_storeu_epi32(dst + (k2 + d) * ldb2 + n, mask, vinputs[d]);
-        }
-      }
-    }
-  }
-}
-#endif
-
-// apply bias and convert: Ctmp [M, N] float -> C [M, N_out_stride] scalar_t
-template <typename scalar_t>
-inline void copy_add_bias_conv1d(
+inline void copy_conv1d_epilogue(
     scalar_t* __restrict__ C,
     const float* __restrict__ Ctmp,
     const scalar_t* __restrict__ bias,
     int64_t M,
     int64_t N,
     int64_t ldc) {
-  using bVec = at::vec::Vectorized<scalar_t>;
   using fVec = at::vec::Vectorized<float>;
-  constexpr int kVecSize = bVec::size();
+  constexpr int kVecSize = at::vec::Vectorized<scalar_t>::size();
 
   for (int64_t d = 0; d < N; d += kVecSize) {
-    fVec bias0, bias1;
-    bVec bias_vec = bVec::loadu(bias + d);
-    std::tie(bias0, bias1) = at::vec::convert_to_float(bias_vec);
+    fVec bias0 = fVec(0.0f);
+    fVec bias1 = fVec(0.0f);
+    if (bias != nullptr) {
+      std::tie(bias0, bias1) = load_float_vec2(bias + d);
+    }
 
     for (int64_t m = 0; m < M; ++m) {
-      fVec data0 = fVec::loadu(Ctmp + m * N + d) + bias0;
-      fVec data1 = fVec::loadu(Ctmp + m * N + d + fVec::size()) + bias1;
-      bVec out_vec = convert_from_float_ext<scalar_t>(data0, data1);
-      out_vec.store(C + m * ldc + d);
-    }
-  }
-}
-
-// copy without bias
-template <typename scalar_t>
-inline void
-copy_no_bias_conv1d(scalar_t* __restrict__ C, const float* __restrict__ Ctmp, int64_t M, int64_t N, int64_t ldc) {
-  using bVec = at::vec::Vectorized<scalar_t>;
-  using fVec = at::vec::Vectorized<float>;
-  constexpr int kVecSize = bVec::size();
-
-  for (int64_t m = 0; m < M; ++m) {
-    for (int64_t d = 0; d < N; d += kVecSize) {
-      fVec data0 = fVec::loadu(Ctmp + m * N + d);
-      fVec data1 = fVec::loadu(Ctmp + m * N + d + fVec::size());
-      bVec out_vec = convert_from_float_ext<scalar_t>(data0, data1);
-      out_vec.store(C + m * ldc + d);
+      auto [data0, data1] = load_float_vec2(Ctmp + m * N + d);
+      if (bias != nullptr) {
+        data0 = data0 + bias0;
+        data1 = data1 + bias1;
+      }
+      store_float_vec2(C + m * ldc + d, data0, data1);
     }
   }
 }
@@ -162,7 +92,7 @@ void im2col_conv1d(
 //   B = weight        : [OC, IC*kernel_size] packed in VNNI
 //   C = output        : [N*L_out, OC]
 //
-template <typename scalar_t, bool has_bias>
+template <typename scalar_t>
 void conv1d_kernel_impl(
     scalar_t* __restrict__ out,
     const scalar_t* __restrict__ col,
@@ -194,11 +124,8 @@ void conv1d_kernel_impl(
 
       at::native::cpublas::brgemm(mb_size, nb_size, K, K, BLOCK_N, BLOCK_N, false, A, B, Ctmp);
 
-      if constexpr (has_bias) {
-        copy_add_bias_conv1d(out + mb_start * OC + nb_start, Ctmp, bias + nb_start, mb_size, nb_size, OC);
-      } else {
-        copy_no_bias_conv1d(out + mb_start * OC + nb_start, Ctmp, mb_size, nb_size, OC);
-      }
+      copy_conv1d_epilogue(
+          out + mb_start * OC + nb_start, Ctmp, bias != nullptr ? bias + nb_start : nullptr, mb_size, nb_size, OC);
     });
 
     at::native::cpublas::brgemm_release();
@@ -239,9 +166,7 @@ at::Tensor conv1d_weight_pack(const at::Tensor& weight) {
 
       for (int64_t nb = begin; nb < end; ++nb) {
         int64_t n = nb * BLOCK_N;
-        int64_t n_size = std::min(BLOCK_N, OC - n);
-
-        pack_vnni_conv1d<scalar_t>(packed_data + nb * BLOCK_N * K, w_data + n * K, n_size, K, K);
+        pack_vnni<scalar_t>(packed_data + nb * BLOCK_N * K, w_data + n * K, BLOCK_N, K, K, BLOCK_N);
       }
     });
   });
@@ -293,9 +218,7 @@ at::Tensor conv1d_cpu(
   const int64_t M = N * L_out;
 
   const auto st = input.scalar_type();
-  const bool has_bias = bias.has_value();
-
-  if (has_bias) {
+  if (bias.has_value()) {
     CHECK_INPUT(bias.value());
     TORCH_CHECK(bias.value().size(0) == OC, "conv1d_cpu: bias size mismatch");
     TORCH_CHECK(bias.value().scalar_type() == st, "conv1d_cpu: bias dtype mismatch");
@@ -315,19 +238,9 @@ at::Tensor conv1d_cpu(
         col.data_ptr<scalar_t>(), input.data_ptr<scalar_t>(), N, IC, L, L_out, kernel_size, stride, padding);
 
     // GEMM
-    if (has_bias) {
-      conv1d_kernel_impl<scalar_t, true>(
-          out_flat.data_ptr<scalar_t>(),
-          col.data_ptr<scalar_t>(),
-          packed_w.data_ptr<scalar_t>(),
-          bias.value().data_ptr<scalar_t>(),
-          M,
-          OC,
-          K);
-    } else {
-      conv1d_kernel_impl<scalar_t, false>(
-          out_flat.data_ptr<scalar_t>(), col.data_ptr<scalar_t>(), packed_w.data_ptr<scalar_t>(), nullptr, M, OC, K);
-    }
+    const scalar_t* bias_data = bias.has_value() ? bias.value().data_ptr<scalar_t>() : nullptr;
+    conv1d_kernel_impl<scalar_t>(
+        out_flat.data_ptr<scalar_t>(), col.data_ptr<scalar_t>(), packed_w.data_ptr<scalar_t>(), bias_data, M, OC, K);
   });
 
   // reshape from [N*L_out, OC] to [N, L_out, OC]
