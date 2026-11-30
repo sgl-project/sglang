@@ -66,6 +66,8 @@ class ModelContext:
         # Every expert fits in host memory only without the input embedding: it stays on the
         # GPU (host_embedding.py).
         self.embedding_stays = False
+        # Host memory the budget reserved for the input embedding (host_embedding.py).
+        self.embedding_reserved = 0
         self.token_routed = 0  # leading layers that keep every expert in host memory
         self.space_checked = False
         self.device_state = None
@@ -119,6 +121,7 @@ def host_memory_budget_bytes(need_bytes: int) -> Optional[int]:
         current_model().embedding_stays = True
         table = 0
     budget -= table
+    current_model().embedding_reserved = table
     if gb is not None:
         return max(0, budget)
     if need_bytes <= budget + slack:
@@ -177,6 +180,17 @@ def host_rows(
         # Every expert fits, judged from the first layer's size: a later layer of another
         # format (e.g. bf16 experts a quantization leaves out) must not pin past it.
         model.pinned_bytes += num_experts * per_expert
+        if (
+            model.fits_bytes is not None
+            and model.fits_bytes
+            < model.pinned_bytes
+            <= model.fits_bytes + model.embedding_reserved
+        ):
+            # The experts still fit with the input embedding's reserve given back: the table
+            # stays on the GPU (host_embedding.py) rather than the start failing.
+            model.fits_bytes += model.embedding_reserved
+            model.embedding_reserved = 0
+            model.embedding_stays = True
         if model.fits_bytes is not None and model.pinned_bytes > model.fits_bytes:
             raise RuntimeError(
                 f"Paged experts: the experts need more pinned host memory than the first MoE "

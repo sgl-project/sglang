@@ -1549,6 +1549,7 @@ def _embedding_stub(cls, weight, method=None, tp_size=1):
     module.register_parameter("weight", torch.nn.Parameter(weight, requires_grad=False))
     module.quant_method = method or UnquantizedEmbeddingMethod()
     module.tp_size = tp_size
+    module.org_vocab_size, module.embedding_dim = weight.shape
     return module
 
 
@@ -1584,6 +1585,32 @@ def _lookup(module, ids):
 
 @unittest.skipUnless(torch.cuda.is_available(), "needs a GPU")
 class TestHostEmbedding(CustomTestCase):
+    def setUp(self):
+        """The config of ``_embedding_model``'s token table (vocab 1000, hidden 256, untied), one
+        GPU, a fresh model context (no expert host budget) and ample host memory left; a test
+        patches only what it is about."""
+        from sglang.srt.layers.moe.paged_experts import disk_tier, host_embedding
+
+        config = SimpleNamespace(
+            vocab_size=1000,
+            hidden_size=256,
+            dtype=torch.float32,
+            hf_text_config=SimpleNamespace(tie_word_embeddings=False),
+        )
+        for patcher in (
+            patch(
+                "sglang.srt.runtime_context.process_model_config", return_value=config
+            ),
+            patch(
+                "sglang.srt.runtime_context.get_parallel",
+                return_value=SimpleNamespace(tp_size=1),
+            ),
+            patch.object(disk_tier, "_MODEL", disk_tier.ModelContext()),
+            patch.object(host_embedding, "_host_room_bytes", return_value=1 << 40),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
     def test_planned_bytes_reserve_only_a_table_that_will_move(self):
         """The reserve is vocab x hidden x dtype; a table tied to the LM head reserves nothing
         (it stays on the GPU), nor does one sharded across GPUs."""
@@ -1687,7 +1714,7 @@ class TestHostEmbedding(CustomTestCase):
 
         config = SimpleNamespace(
             vocab_size=1000,
-            hidden_size=64,
+            hidden_size=256,
             dtype=torch.bfloat16,
             hf_text_config=SimpleNamespace(tie_word_embeddings=False),
         )
@@ -1709,27 +1736,74 @@ class TestHostEmbedding(CustomTestCase):
                 ),
             ):
                 self.assertEqual(
-                    host_embedding.planned_bytes(), 0 if stays else 1000 * 64 * 2
+                    host_embedding.planned_bytes(), 0 if stays else 1000 * 256 * 2
                 )
                 moved = host_embedding.move_input_embeddings_to_host(m)
                 self.assertEqual(moved, [] if stays else ["embed"])
                 self.assertEqual(m.embed.weight.data_ptr() == ptr, stays)
 
-    def test_a_tied_model_moves_its_other_input_tables(self):
-        """No rule for the whole model: with the main table tied to the LM head, that table
-        stays and a second input table still moves. Control: untied, both move."""
+    def test_only_the_token_input_embedding_moves(self):
+        """Only the table with the config's vocabulary and hidden size moves: a second input
+        table (another shape, possibly read densely) stays, also when the token table is tied
+        to the LM head and stays itself. Control: the token table of the same model moves."""
         from sglang.srt.layers.moe.paged_experts.host_embedding import (
             move_input_embeddings_to_host,
         )
 
         m = _embedding_model(tied=True, extra_table=True)
-        rows = m.per_layer.weight.data.clone()
-        self.assertEqual(move_input_embeddings_to_host(m), ["per_layer"])
-        self.assertIs(m.lm_head.weight, m.embed.weight)
-        ids = torch.tensor([0, 499, 7], device="cuda")
-        self.assertTrue(torch.equal(_lookup(m.per_layer, ids), rows[ids]))
+        ptrs = (m.embed.weight.data_ptr(), m.per_layer.weight.data_ptr())
+        self.assertEqual(move_input_embeddings_to_host(m), [])
+        self.assertEqual(
+            (m.embed.weight.data_ptr(), m.per_layer.weight.data_ptr()), ptrs
+        )
         m = _embedding_model(extra_table=True)
-        self.assertEqual(move_input_embeddings_to_host(m), ["embed", "per_layer"])
+        ptr = m.per_layer.weight.data_ptr()
+        self.assertEqual(move_input_embeddings_to_host(m), ["embed"])
+        self.assertEqual(m.per_layer.weight.data_ptr(), ptr)
+        # A table that comes before the token table (e.g. a vision position table) stays too.
+        from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
+
+        m = torch.nn.Module()
+        m.pos = _embedding_stub(
+            VocabParallelEmbedding, torch.randn(500, 64, device="cuda")
+        )
+        m.embed = _embedding_model().embed
+        ptr = m.pos.weight.data_ptr()
+        self.assertEqual(move_input_embeddings_to_host(m), ["embed"])
+        self.assertEqual(m.pos.weight.data_ptr(), ptr)
+
+    def test_without_a_budget_the_table_moves_only_into_the_room_left(self):
+        """Without an expert host budget (no disk-tier flags) the experts are pinned first, so
+        the table moves only if what the host has left holds it, instead of pinning past the
+        container's limit. Control: with exactly that much left, it moves."""
+        from sglang.srt.layers.moe.paged_experts import host_embedding
+
+        nbytes = 1000 * 256 * 4
+        for room, moved in ((nbytes - 1, []), (nbytes, ["embed"])):
+            m = _embedding_model()
+            ptr = m.embed.weight.data_ptr()
+            with (
+                self.subTest(room=room),
+                patch.object(host_embedding, "_host_room_bytes", return_value=room),
+            ):
+                self.assertEqual(host_embedding.move_input_embeddings_to_host(m), moved)
+            self.assertEqual(m.embed.weight.data_ptr() == ptr, not moved)
+
+    def test_with_a_budget_only_a_reserved_table_moves(self):
+        """With an expert host budget the table moves only if the budget reserved it (a config
+        read as tied reserves nothing), so the pinned total stays within
+        --paged-experts-host-memory-gb. Control: with the reserve, it moves."""
+        from sglang.srt.layers.moe.paged_experts import disk_tier, host_embedding
+
+        for reserved, moved in ((0, []), (1000 * 256 * 4, ["embed"])):
+            model_ctx = disk_tier.ModelContext()
+            model_ctx.budget_measured, model_ctx.embedding_reserved = True, reserved
+            m = _embedding_model()
+            with (
+                self.subTest(reserved=reserved),
+                patch.object(disk_tier, "_MODEL", model_ctx),
+            ):
+                self.assertEqual(host_embedding.move_input_embeddings_to_host(m), moved)
 
     def test_rows_match_the_gpu_table_eagerly_and_captured(self):
         """The moved table gives the same rows as the GPU table, for a prefill-sized lookup and
@@ -1873,3 +1947,41 @@ class TestHostEmbeddingBudget(CustomTestCase):
             ):
                 self.assertEqual(disk_tier.host_memory_budget_bytes(need), expected)
                 self.assertEqual(disk_tier.current_model().embedding_stays, stays)
+                self.assertEqual(
+                    disk_tier.current_model().embedding_reserved,
+                    0 if stays else planned,
+                )
+
+    def test_a_larger_later_layer_takes_back_the_embedding_reserve(self):
+        """When the experts' pinned total ends past what was judged to fit, but within it plus
+        the input embedding's reserve, the reserve goes back to the experts (the table stays
+        on the GPU) instead of the start failing. Control: a reserve too small to cover it
+        still fails with the flag to set."""
+        small, large = (
+            {"w": ((H, H), torch.float32)},
+            {"w": ((4 * H, H), torch.float32)},
+        )
+        layer_bytes = E * H * H * 4
+        for reserve, fails in ((3 * layer_bytes, False), (2 * layer_bytes, True)):
+            model = disk_tier.ModelContext()
+            model.budget_measured, model.fits_bytes = True, 2 * layer_bytes
+            model.embedding_reserved = reserve
+            with (
+                self.subTest(reserve=reserve),
+                patch.object(disk_tier, "_MODEL", model),
+                patch(
+                    "sglang.srt.runtime_context.process_model_config",
+                    return_value=SimpleNamespace(num_hidden_layers=2),
+                ),
+            ):
+                self.assertEqual(disk_tier.host_rows(small, E, K, True, 0), E)
+                if fails:
+                    with self.assertRaisesRegex(
+                        RuntimeError, "--paged-experts-host-memory-gb"
+                    ):
+                        disk_tier.host_rows(large, E, K, True, 1)
+                    self.assertFalse(model.embedding_stays)
+                else:
+                    self.assertEqual(disk_tier.host_rows(large, E, K, True, 1), E)
+                    self.assertTrue(model.embedding_stays)
+                    self.assertEqual(model.embedding_reserved, 0)
