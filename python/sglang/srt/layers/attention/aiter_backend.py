@@ -989,6 +989,9 @@ class AiterAttnBackend(AttentionBackend):
             and get_spec().speculative_algorithm is None
             else None
         )
+        if self.deterministic_mla_kv_splits is not None:
+            # Chosen once here, so normal-mode decode runs main's lookup unchanged.
+            self._kernel_num_kv_splits = self._fixed_kernel_num_kv_splits
         if get_exec().deterministic.enable_deterministic_inference:
             self._reject_deterministic_fp8_kv_prefill(
                 getattr(model_runner, "prefill_attention_backend_str", None),
@@ -1268,16 +1271,20 @@ class AiterAttnBackend(AttentionBackend):
                         f"{self.num_head}. Use --decode-attention-backend triton "
                         "or a TP size that gives 16 or fewer heads per GPU."
                     )
-                # The resolved dtype: --kv-cache-dtype auto takes an FP8-KV checkpoint's
-                # or follows --dtype; fp8 MLA decode may dispatch to Gluon or the
-                # persistent kernel, and only the bf16 cache was verified.
-                if may_run_mla_decode and self.kv_cache_dtype != torch.bfloat16:
+                # The resolved dtypes: --kv-cache-dtype auto takes an FP8-KV
+                # checkpoint's or follows --dtype; fp8 MLA decode may dispatch to Gluon
+                # or the persistent kernel, and only bf16 activations with a bf16
+                # cache were verified.
+                if may_run_mla_decode and (
+                    self.kv_cache_dtype != torch.bfloat16
+                    or self.input_dtype != torch.bfloat16
+                ):
                     raise ValueError(
-                        "Deterministic inference runs aiter MLA decode only with a "
-                        f"bf16 KV cache, but the KV cache resolved to {self.kv_cache_dtype} "
-                        "(an FP8-KV checkpoint or --dtype float16 with --kv-cache-dtype "
-                        "auto, or an explicit setting). Use --kv-cache-dtype bf16 "
-                        "with --dtype bfloat16, or --decode-attention-backend triton."
+                        "Deterministic inference runs aiter MLA decode only with bf16 "
+                        "activations and a bf16 KV cache, but they resolved to "
+                        f"{self.input_dtype} and {self.kv_cache_dtype}. Use --dtype "
+                        "bfloat16 with --kv-cache-dtype bf16 (or auto on a checkpoint "
+                        "without an FP8 KV cache), or --decode-attention-backend triton."
                     )
                 _use_mla_ps_kernel = False
                 fast_mode = False
@@ -2458,11 +2465,13 @@ class AiterAttnBackend(AttentionBackend):
         kernel takes None instead. mla.py re-decides persistent mode only on
         None. It would read -1 as a real count.
         """
-        if self.deterministic_mla_kv_splits is not None:
-            return self.deterministic_mla_kv_splits
         if self.use_mla_auto_kv_splits:
             return None
         return self.forward_metadata.num_kv_splits
+
+    def _fixed_kernel_num_kv_splits(self) -> Optional[int]:
+        """Deterministic mode's `_kernel_num_kv_splits`: the fixed split count."""
+        return self.deterministic_mla_kv_splits
 
     def _forward_mla_decode(
         self,
