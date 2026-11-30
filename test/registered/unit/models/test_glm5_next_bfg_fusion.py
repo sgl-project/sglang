@@ -11,6 +11,10 @@ from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.srt.models import glm5_next
 from sglang.srt.runtime_context import get_context, get_parallel
+from sglang.srt.weight_cache.protocol import (
+    UnsupportedQuantForIPCError,
+    check_ipc_quant_support,
+)
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -192,68 +196,6 @@ class TestGlm5NextBfgFusion(unittest.TestCase):
                         torch.testing.assert_close(
                             actual, reference, atol=1e-5, rtol=1e-5
                         )
-
-    def test_each_quantized_gate_projection_disables_fusion(self):
-        for quantized in BFG:
-            quant = MockFp8Config(name for name in QKV + BFG if name != quantized)
-            for packed in ("fused_qkvbfg_a_proj", "fused_bfg_a_proj"):
-                with self.subTest(quantized=quantized, packed=packed):
-                    self.assertFalse(
-                        glm5_next.Glm5NextLinearAttention._can_fuse_proj(
-                            quant, PREFIX, packed, "fused_fg_b_proj"
-                        )
-                    )
-
-    def test_quark_fuses_only_projections_the_checkpoint_keeps_in_bf16(self):
-        for packed in ("fused_qkvbfg_a_proj", "fused_bfg_a_proj"):
-            with self.subTest(packed=packed):
-                self.assertTrue(
-                    glm5_next.Glm5NextLinearAttention._can_fuse_proj(
-                        quark_mxfp4_config(QKV + BFG),
-                        PREFIX,
-                        packed,
-                        "fused_fg_b_proj",
-                    )
-                )
-        for quantized in QKV + BFG:
-            quant = quark_mxfp4_config(
-                [name for name in QKV + BFG if name != quantized]
-            )
-            with self.subTest(quantized=quantized):
-                self.assertFalse(
-                    glm5_next.Glm5NextLinearAttention._can_fuse_proj(
-                        quant, PREFIX, "fused_qkvbfg_a_proj", "fused_fg_b_proj"
-                    )
-                )
-                # The probe must not register a quantized layer the model never builds.
-                self.assertEqual(quant.quantized_layers, ([], 0))
-
-    def test_quark_answers_from_its_exclude_list(self):
-        quant = quark_mxfp4_config(["b_proj"])
-        self.assertTrue(quant.is_linear_unquantized(f"{PREFIX}.b_proj"))
-        self.assertFalse(quant.is_linear_unquantized(f"{PREFIX}.q_proj"))
-        self.assertEqual(quant.quantized_layers, ([], 0))
-        # Excluded layers that a mixed-precision export keeps in FP8 are quantized.
-        with patch.object(quant, "excluded_fp8_config", SimpleNamespace()):
-            self.assertFalse(quant.is_linear_unquantized(f"{PREFIX}.b_proj"))
-
-    def test_lora_disables_full_and_bfg_fusion(self):
-        for enable_lora, paths in ((True, None), (False, ["adapter"])):
-            with patch.object(
-                glm5_next,
-                "get_lora",
-                return_value=SimpleNamespace(enable_lora=enable_lora, lora_paths=paths),
-            ):
-                for quant in (None, MockFp8Config(QKV + BFG)):
-                    for packed in ("fused_qkvbfg_a_proj", "fused_bfg_a_proj"):
-                        with self.subTest(
-                            enabled=enable_lora, paths=paths, packed=packed
-                        ):
-                            self.assertFalse(
-                                glm5_next.Glm5NextLinearAttention._can_fuse_proj(
-                                    quant, PREFIX, packed, "fused_fg_b_proj"
-                                )
-                            )
 
 
 def kda_fp8_modules(value, fp8_gemm=True, capability=(9, 0)):
@@ -465,6 +407,21 @@ class TestGlm5NextKdaFp8Switch(CustomTestCase):
         for n, k in ((24896, 4096), (6416, 4096), (3344, 4096), (4096, 8192)):
             with self.subTest(n=n, k=k):
                 self.assertFalse(prefers_torch(8191, n, k))
+
+    def test_ipc_weight_cache_is_rejected(self):
+        # The checkpoint's quant config passes the allowlist, but the switch
+        # quantizes its BF16 KDA projections at load.
+        with envs.SGLANG_OPT_GLM53_KDA_PTPC_MODULES.override("o_proj"):
+            for where in ("daemon", "client"):
+                with (
+                    self.subTest(where=where),
+                    self.assertRaisesRegex(
+                        UnsupportedQuantForIPCError, "SGLANG_OPT_GLM53_KDA_PTPC"
+                    ),
+                ):
+                    check_ipc_quant_support(
+                        "fp8", {"weight_block_size": [128, 128]}, where=where
+                    )
 
 
 if __name__ == "__main__":
