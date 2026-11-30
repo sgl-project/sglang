@@ -616,8 +616,17 @@ async def rollout_generate(request: RolloutRequest):
         pipeline_request = prepare_request(
             server_args=server_args, sampling_params=sampling_params
         )
-    except ValueError as exc:
+        # Off the event loop: a model may probe its reference media here.
+        await asyncio.to_thread(
+            sampling_params.prepare_rollout_request_for_queue, pipeline_request
+        )
+    except (TypeError, ValueError) as exc:
         raise HTTPException(status_code=400, detail=f"Invalid request: {exc}") from exc
+    except Exception as exc:
+        logger.error("Rollout request preparation failed: %s", exc, exc_info=True)
+        raise HTTPException(
+            status_code=500, detail=f"Request preparation failed: {exc}"
+        ) from exc
     try:
         with stamps.span("forward"):
             output_batch: OutputBatch = await async_scheduler_client.forward(
@@ -628,6 +637,16 @@ async def rollout_generate(request: RolloutRequest):
         raise HTTPException(
             status_code=500, detail=f"Generation failed: {exc}"
         ) from exc
+    finally:
+        try:
+            await asyncio.to_thread(
+                sampling_params.cleanup_video_request, pipeline_request
+            )
+        except Exception:
+            logger.warning(
+                "Failed to clean up model-owned rollout request resources",
+                exc_info=True,
+            )
     if output_batch.error:
         raise _engine_error(output_batch.error)
 

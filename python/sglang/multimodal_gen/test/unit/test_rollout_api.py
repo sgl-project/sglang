@@ -8,6 +8,7 @@ Request timing model (TestRequestStamps / TestStagesHeader):
 """
 
 import json
+import threading
 import time
 import types
 import unittest
@@ -1140,6 +1141,83 @@ class TestRolloutWithoutGeneratedOutput(unittest.TestCase):
                     ].rollout_log_probs[index],
                 )
             )
+
+
+class TestRolloutPreQueueHook(unittest.IsolatedAsyncioTestCase):
+    """A model's reference stages read media facts that only its pre-queue hook writes."""
+
+    async def _generate(self, forward):
+        from sglang.multimodal_gen.runtime.entrypoints.post_training.io_struct import (
+            RolloutRequest,
+        )
+
+        calls = []
+
+        class _SamplingParams:
+            num_outputs_per_prompt = 1
+
+            def prepare_rollout_request_for_queue(self, req):
+                on_loop_thread = threading.current_thread() is threading.main_thread()
+                calls.append(
+                    ("prepare on the event loop" if on_loop_thread else "prepare", req)
+                )
+
+            def cleanup_video_request(self, req):
+                calls.append(("cleanup", req))
+
+        async def _forward(req):
+            calls.append(("forward", req))
+            return forward()
+
+        with (
+            patch.object(rollout_api, "get_global_server_args", return_value=None),
+            patch.object(
+                rollout_api, "build_sampling_params", return_value=_SamplingParams()
+            ),
+            patch.object(rollout_api, "prepare_request", return_value="queued"),
+            patch.object(rollout_api.async_scheduler_client, "forward", _forward),
+            patch.object(rollout_api, "_build_response", return_value=[]),
+        ):
+            try:
+                await rollout_api.rollout_generate(RolloutRequest(prompt="x"))
+            except rollout_api.HTTPException:
+                calls.append(("failed", "queued"))
+        return [name for name, req in calls if req == "queued"]
+
+    async def test_the_request_is_prepared_before_the_queue_and_cleaned_up_after(self):
+        self.assertEqual(
+            await self._generate(OutputBatch), ["prepare", "forward", "cleanup"]
+        )
+
+    async def test_a_request_the_hook_cannot_prepare_is_answered_with_its_reason(self):
+        """An unreadable reference file is not a ValueError; it must not surface as a bare 500."""
+        from sglang.multimodal_gen.runtime.entrypoints.post_training.io_struct import (
+            RolloutRequest,
+        )
+
+        class _SamplingParams:
+            def prepare_rollout_request_for_queue(self, req):
+                raise FileNotFoundError("refs/missing.png")
+
+        with (
+            patch.object(rollout_api, "get_global_server_args", return_value=None),
+            patch.object(
+                rollout_api, "build_sampling_params", return_value=_SamplingParams()
+            ),
+            patch.object(rollout_api, "prepare_request", return_value="queued"),
+        ):
+            with self.assertRaises(rollout_api.HTTPException) as raised:
+                await rollout_api.rollout_generate(RolloutRequest(prompt="x"))
+        self.assertEqual(raised.exception.status_code, 500)
+        self.assertIn("refs/missing.png", raised.exception.detail)
+
+    async def test_a_failed_generation_still_cleans_up(self):
+        def _fail():
+            raise RuntimeError("the worker failed")
+
+        self.assertEqual(
+            await self._generate(_fail), ["prepare", "forward", "cleanup", "failed"]
+        )
 
 
 if __name__ == "__main__":

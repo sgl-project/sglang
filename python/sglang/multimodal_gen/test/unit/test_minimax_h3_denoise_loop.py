@@ -617,6 +617,20 @@ def test_env_carries_reference_rows_only_for_a_request_that_pins_them():
     assert env["h3_reference_audio_timestep"] == 1.0
 
 
+def test_a_rollout_request_resolves_its_references_without_the_serving_delivery_gate():
+    """A rollout returns tensors, so the gate that demands a saved file must not stand before the resolver."""
+    from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3 import (
+        prequeue,
+    )
+
+    batch = _rollout_request()
+    with patch.object(prequeue, "minimax_h3_prepare_for_queue") as resolve:
+        batch.sampling_params.prepare_rollout_request_for_queue(batch)
+        resolve.assert_called_once_with(batch)
+        with pytest.raises(ValueError, match="save_output=True"):
+            batch.sampling_params.prepare_video_request_for_queue(batch)
+
+
 def test_rollout_accepts_t2va_and_ref2va_only():
     """fl2va pins keyframe rows whose replay miles_diffusion has not validated."""
     for task in ("t2va", "ref2va"):

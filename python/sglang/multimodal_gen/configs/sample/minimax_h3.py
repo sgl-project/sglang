@@ -94,6 +94,10 @@ class MiniMaxH3SamplingParams(SamplingParams):
         hooks.validate_sampling_params(self)
         hooks.prepare_for_queue_sync(req)
 
+    def prepare_rollout_request_for_queue(self, req: Any) -> None:
+        # The file-delivery gate of validate_sampling_params is the serving contract; a rollout returns tensors.
+        self._video_hooks().prepare_for_queue_sync(req)
+
     def expand_video_request_outputs_for_queue(self, req: Any) -> list[Any]:
         """Use the same independent-seed grouped path in serve and generate."""
 
