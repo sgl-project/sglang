@@ -85,6 +85,15 @@ from sglang.test.ci.ci_register import register_cpu_ci
 register_cpu_ci(est_time=79, suite="base-a-test-cpu")
 
 # Every spec resolve_chat_encoding_spec can return; pinned by the guard below.
+_ALL_CHAT_ENCODING_SPECS = (
+    "dsv41",
+    "dsv4",
+    "dsv32",
+    "inkling",
+    "inkling2",
+    "kimi_k3",
+    "ernie5_5",
+)
 
 _RESPONSE_TEMPLATE = {
     "start_anchor": "<assistant>",
@@ -421,7 +430,7 @@ class TestFieldContinuationRendering(CustomTestCase):
         serving = OpenAIServingChat.__new__(OpenAIServingChat)
         serving.tokenizer_manager = SimpleNamespace(
             tokenizer=tokenizer,
-            model_config=SimpleNamespace(is_multimodal=False),
+            model_config=SimpleNamespace(is_multimodal=False, vocab_size=32000),
         )
         serving.template_manager = SimpleNamespace(
             chat_template_name=None,
@@ -434,6 +443,7 @@ class TestFieldContinuationRendering(CustomTestCase):
         serving._encoding_adapter = None
         serving.reasoning_parser = "qwen3"
         serving.is_minimax_m3 = False
+        serving.is_gigachat4 = False
         serving._tokenizer_auto_adds_specials = False
         serving._prompt_text_round_trip_is_lossy = False
         serving._chat_template_cache = OrderedDict()
