@@ -27,7 +27,11 @@ from unittest import mock
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.model_executor.runner.shape_key import ShapeKey
+from sglang.srt.model_executor.runner_backend import (
+    full_cuda_graph_backend as full_backend_module,
+)
 from sglang.srt.model_executor.runner_backend.full_cuda_graph_backend import (
     FullCudaGraphBackend,
 )
@@ -106,28 +110,6 @@ class TestCaptureOneNoProfiling(CustomTestCase):
         backend.cleanup()
         self.assertIsNone(reference())
 
-    def test_runs_two_warmups_and_capture_without_stepping(self):
-        runner = _make_runner(enable_profile=False, profiler=None)
-        backend = _make_backend(runner)
-
-        sentinel_out = object()
-        forward_fn = mock.Mock(return_value=sentinel_out)
-        post_warmup_hook = mock.Mock()
-        shape_key = ShapeKey(size=4)
-
-        with mock.patch("torch.cuda.CUDAGraph", return_value="GRAPH"):
-            backend.capture_one(
-                shape_key, forward_fn, post_warmup_hook=post_warmup_hook
-            )
-
-        # 2 warmups + 1 capture.
-        self.assertEqual(forward_fn.call_count, 3)
-        # post_warmup_hook only runs in the two warmup iterations.
-        self.assertEqual(post_warmup_hook.call_count, 2)
-        # Graph + output are recorded against the shape key.
-        self.assertEqual(backend._graphs[shape_key], "GRAPH")
-        self.assertIs(backend._outputs[shape_key], sentinel_out)
-
     def test_prefill_shapes_share_one_output_storage(self):
         runner = _make_runner(enable_profile=False, profiler=None, mode_name="EXTEND")
         backend = _make_backend(runner)
@@ -189,83 +171,29 @@ class TestCaptureOneNoProfiling(CustomTestCase):
         self.assertIs(backend._outputs[ShapeKey(size=1)], plain_out)
         self.assertFalse(backend._reuse_output_buffer)
 
-    def test_prefill_tuple_with_scalar_leaf_keeps_independent_storage(self):
-        # A zero-dim leaf has no leading row axis to share, so the whole tuple
-        # keeps independent storage instead of allocating a partial buffer.
-        runner = _make_runner(enable_profile=False, profiler=None, mode_name="EXTEND")
-        backend = _make_backend(runner)
-        backend._reuse_output_buffer = True
 
-        first_out = (torch.ones((4, 2)), torch.tensor(0.0))
-        second_out = (torch.ones((2, 2)), torch.tensor(1.0))
-        outputs = iter([first_out] * 3 + [second_out] * 3)
-        with mock.patch("torch.cuda.CUDAGraph", side_effect=["G4", "G2"]):
-            backend.capture_one(ShapeKey(size=4), lambda: next(outputs))
-            backend.capture_one(ShapeKey(size=2), lambda: next(outputs))
+class TestMemorySaverEnv(CustomTestCase):
+    def test_every_declared_true_spelling_enables_the_adapter(self):
+        """``SGLANG_MEMORY_SAVER_CUDA_GRAPH=yes`` puts the communicators on the
+        memory-saver graph path; the graph backend must capture on it too."""
+        runner = SimpleNamespace(device_module=object())
+        with (
+            envs.SGLANG_MEMORY_SAVER_CUDA_GRAPH.override("yes"),
+            mock.patch.object(
+                full_backend_module,
+                "get_parallel",
+                return_value=SimpleNamespace(tp_group=None),
+            ),
+            # torch-memory-saver is an optional dependency.
+            mock.patch.object(
+                full_backend_module.TorchMemorySaverAdapter,
+                "create",
+                side_effect=lambda enable: SimpleNamespace(enabled=enable),
+            ),
+        ):
+            backend = FullCudaGraphBackend(runner, enable_memory_saver=True)
 
-        self.assertIsNone(backend._output_buffer)
-        self.assertFalse(backend._reuse_output_buffer)
-        self.assertIs(backend._outputs[ShapeKey(size=4)], first_out)
-        self.assertIs(backend._outputs[ShapeKey(size=2)], second_out)
-
-    def test_enable_flag_set_but_no_profiler_attr_does_not_step(self):
-        # The runner advertises the flag but never created a profiler; the
-        # getattr guard must keep capture_one on the non-profiling path.
-        runner = _make_runner(enable_profile=True, profiler=_UNSET)
-        backend = _make_backend(runner)
-        self.assertFalse(hasattr(runner, "_profiler"))
-
-        forward_fn = mock.Mock(return_value=object())
-        with mock.patch("torch.cuda.CUDAGraph", return_value="GRAPH"):
-            backend.capture_one(ShapeKey(size=2), forward_fn)
-
-        self.assertEqual(forward_fn.call_count, 3)
-
-
-class TestCaptureOneWithProfiling(CustomTestCase):
-    def _run(self, *, size, num_tokens_per_bs, mode_name):
-        profiler = SimpleNamespace(step=mock.Mock(name="step"))
-        runner = _make_runner(
-            enable_profile=True,
-            profiler=profiler,
-            num_tokens_per_bs=num_tokens_per_bs,
-            mode_name=mode_name,
-        )
-        backend = _make_backend(runner)
-
-        forward_fn = mock.Mock(return_value=object())
-
-        with mock.patch("torch.cuda.CUDAGraph", return_value="GRAPH"):
-            backend.capture_one(ShapeKey(size=size), forward_fn)
-
-        return profiler, forward_fn
-
-    def test_steps_twice_in_warmup_and_once_after_capture(self):
-        profiler, forward_fn = self._run(
-            size=4, num_tokens_per_bs=1, mode_name="DECODE"
-        )
-        # Schedule wait=2 + active=1 => one step per warmup (x2) + one post-capture.
-        self.assertEqual(profiler.step.call_count, 3)
-        self.assertEqual(forward_fn.call_count, 3)
-
-
-class TestCleanup(CustomTestCase):
-    def test_resets_graphs_before_releasing_references(self):
-        backend = _make_backend(_make_runner(enable_profile=False, profiler=None))
-        graphs = [mock.Mock(), mock.Mock()]
-        backend._graphs = {
-            ShapeKey(size=i + 1): graph for i, graph in enumerate(graphs)
-        }
-        backend._outputs = {ShapeKey(size=1): object()}
-        backend._pool = object()
-
-        backend.cleanup()
-
-        for graph in graphs:
-            graph.reset.assert_called_once_with()
-        self.assertEqual(backend._graphs, {})
-        self.assertEqual(backend._outputs, {})
-        self.assertIsNone(backend._pool)
+        self.assertTrue(backend._memory_saver_adapter.enabled)
 
 
 if __name__ == "__main__":

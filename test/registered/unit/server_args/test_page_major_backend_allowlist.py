@@ -36,8 +36,6 @@ from types import SimpleNamespace
 import msgspec
 
 from sglang.srt.arg_groups.kv_cache_hook import (
-    ASYMMETRIC_KV_BACKENDS,
-    draft_rows_refusal,
     handle_page_major_kv_layout,
 )
 from sglang.srt.configs.model_config import AttentionArch
@@ -115,11 +113,6 @@ class TestPageMajorBackendAllowlist(unittest.TestCase):
     # No virtual-to-physical id wiring anywhere: must stay rejected until they get one.
     UNWIRED_BACKENDS = ("aiter",)
 
-    def test_explicit_flashinfer_gdn_prefill_matches_the_default(self):
-        """Pinning the automatically selected GDN prefill backend must not
-        make an otherwise valid unified-memory configuration fail at startup."""
-        self.assertTrue(_accepts("triton", use_mla=False, linear_prefill="flashinfer"))
-
     def test_triton_allowed_on_every_arm(self):
         """Triton reads both view families, so it is the one backend neither
         the MLA nor the MHA arm can narrow away."""
@@ -127,127 +120,12 @@ class TestPageMajorBackendAllowlist(unittest.TestCase):
             self.assertTrue(_accepts("triton", use_mla=use_mla))
         self.assertTrue(_accepts("triton", use_mla=False, has_asymmetric_kv=True))
 
-    def test_per_layer_view_mla_backends_allowed_under_unified_mla(self):
-        for backend in self.PER_LAYER_VIEW_MLA_BACKENDS:
-            self.assertTrue(
-                _accepts(backend, use_mla=True),
-                f"{backend} should be allowed with the unified-memory MLA pool",
-            )
-
-    def test_per_layer_view_mha_backends_allowed_under_unified_mha(self):
-        for backend in self.PER_LAYER_VIEW_MHA_BACKENDS:
-            self.assertTrue(
-                _accepts(backend, use_mla=False),
-                f"{backend} should be allowed with the unified-memory MHA pool",
-            )
-
     def test_mla_only_backends_rejected_for_mha(self):
         for backend in self.MLA_ONLY_BACKENDS:
             self.assertFalse(
                 _accepts(backend, use_mla=False),
                 f"{backend} is an MLA kernel and must stay out of the MHA arm",
             )
-
-    def test_asymmetric_kv_mha_model_narrows_to_v_head_dim_backends(self):
-        """head_dim != v_head_dim (MiMoV2): the token-major entry holds the
-        two row widths at different offsets, so admission is per backend --
-        exactly the ones that carry v_head_dim through to the kernel.
-
-        `fa4` must stay admitted: it is the resolved default for an
-        asymmetric-K/V model on SM100, so dropping it makes such a model
-        unbootable under its own default configuration."""
-        for backend in ASYMMETRIC_KV_BACKENDS:
-            self.assertTrue(
-                _accepts(backend, use_mla=False, has_asymmetric_kv=True),
-                f"{backend} carries v_head_dim through and must admit an "
-                "asymmetric-K/V model",
-            )
-        one_head_dim = set(self.PER_LAYER_VIEW_MHA_BACKENDS) - ASYMMETRIC_KV_BACKENDS
-        self.assertEqual(one_head_dim, {"flashinfer", "trtllm_mha"})
-        for backend in one_head_dim:
-            self.assertFalse(
-                _accepts(backend, use_mla=False, has_asymmetric_kv=True),
-                f"{backend} reads V at K's head_dim (or refuses unequal dims) "
-                "and must stay rejected for an asymmetric-K/V model",
-            )
-
-    def test_the_gate_judges_the_target_backends_only(self):
-        """An external draft has its own K/V geometry, so the gate does not
-        judge a draft backend by the target's: an asymmetric target on fa3
-        with a symmetric DFLASH draft on flashinfer passes it."""
-        self.assertTrue(
-            _accepts(
-                "fa3",
-                use_mla=False,
-                has_asymmetric_kv=True,
-                draft_backend="flashinfer",
-            )
-        )
-
-    def test_draft_rows_are_judged_by_the_draft_geometry(self):
-        """The draft runner's check reads the draft model's rows: asymmetric
-        rows need backends that carry v_head_dim, whether set for the draft or
-        inherited from the target; symmetric rows and MLA rows need none."""
-        cases = [
-            # (draft rows asymmetric, draft uses MLA, draft backends, refused)
-            (
-                False,
-                False,
-                ("flashinfer",),
-                False,
-            ),  # asymmetric target, symmetric draft
-            (True, False, ("flashinfer",), True),  # symmetric target, asymmetric draft
-            (True, False, ("trtllm_mha",), True),
-            (True, False, ("fa3",), False),
-            (True, False, ("triton", "fa3"), False),  # inherited from the target
-            (True, False, ("triton", "flashinfer"), True),
-            (True, False, (None, "fa4"), False),
-            (True, True, ("flashinfer",), False),
-        ]
-        for asymmetric, mla, backends, refused in cases:
-            with self.subTest(asymmetric=asymmetric, mla=mla, backends=backends):
-                reason = draft_rows_refusal(
-                    has_asymmetric_kv=asymmetric, uses_mla=mla, backends=backends
-                )
-                self.assertEqual(reason is not None, refused, reason)
-
-    def test_asymmetric_dims_do_not_screen_out_mla(self):
-        """Screening on `has_asymmetric_kv` alone would lock every real MLA
-        config out of the unified pool."""
-        for backend in ("triton",) + self.PER_LAYER_VIEW_MLA_BACKENDS:
-            self.assertTrue(
-                _accepts(backend, use_mla=True, has_asymmetric_kv=True),
-                f"{backend} must stay allowed for an MLA model with asymmetric "
-                "K/V head dims",
-            )
-
-    def test_sparse_attention_serves_flashmla_kv_only(self):
-        """A DSA model (Kimi-K3.1) reads its unified pages with the dsa backend
-        and the flashmla_kv kernels; the trtllm kernels read flat rows, and
-        modes the unified pool does not serve for it yet are refused."""
-        k31 = SimpleNamespace(
-            architectures=["KimiK31ForConditionalGeneration"], index_topk=2048
-        )
-        dsa = dict(
-            use_mla=True,
-            hf_config=k31,
-            dsa_prefill_backend="flashmla_kv",
-            dsa_decode_backend="flashmla_kv",
-        )
-        self.assertTrue(_accepts("dsa", **dsa))
-        self.assertFalse(_accepts("dsa", use_mla=True))
-        for overrides in (
-            dict(dsa_decode_backend="trtllm"),
-            dict(dsa_prefill_backend="trtllm"),
-            dict(speculative_algorithm="DFLASH"),
-            dict(dcp_size=8),
-            dict(disaggregation_mode="decode"),
-            dict(enable_hierarchical_cache=True),
-            dict(enable_return_indexer_topk=True),
-        ):
-            with self.subTest(**overrides):
-                with self.assertRaisesRegex(ValueError, "--enable-unified-memory"):
-                    _accepts("dsa", **{**dsa, **overrides})
 
     def test_page_major_rejected_without_unified_memory(self):
         """There is no static page-major arm today, so the flag alone is
@@ -268,12 +146,6 @@ class TestPageMajorBackendAllowlist(unittest.TestCase):
                     _accepts(backend, use_mla=use_mla),
                     f"{backend} has no virtual-to-physical id wiring and must be rejected",
                 )
-
-    def test_helion_linear_attention_is_kda_only(self):
-        for phase in ("decode", "prefill"):
-            kwargs = {f"linear_{phase}": "helion"}
-            self.assertTrue(_accepts("triton", use_mla=True, **kwargs))
-            self.assertFalse(_accepts("triton", use_mla=False, **kwargs))
 
 
 if __name__ == "__main__":

@@ -1,4 +1,5 @@
 import unittest
+from types import SimpleNamespace
 
 import torch
 
@@ -8,6 +9,9 @@ from sglang.kernels.ops.attention.extend_attention import (
 )
 from sglang.kernels.ops.attention.metadata import prepare_tree_suffix_indices
 from sglang.kernels.ops.attention.score_mod import relative_bias_score_mod
+from sglang.srt.layers.attention.triton_backend import TritonAttnBackend
+from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.speculative.spec_info import SpecInputType
 from sglang.srt.utils import get_device
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
@@ -15,7 +19,7 @@ from sglang.test.test_utils import CustomTestCase
 register_cuda_ci(est_time=45, stage="base-b-kernel-unit", runner_config="1-gpu-small")
 # backend-specific: HIP uses different dot tiles and reduction layouts for the
 # same tree-attention contract, including the gfx950 unified-kernel launch.
-register_amd_ci(est_time=45, suite="stage-b-test-1-gpu-small-amd")
+register_amd_ci(est_time=45, suite="base-b-test-1-gpu-small-amd")
 
 
 class TestUnifiedTreeAttention(CustomTestCase):
@@ -24,6 +28,38 @@ class TestUnifiedTreeAttention(CustomTestCase):
 
     def _tensor(self, values, dtype=torch.int32):
         return torch.tensor(values, dtype=dtype, device=self.device)
+
+    def test_in_graph_tree_preparation_resets_anchor(self):
+        backend = object.__new__(TritonAttnBackend)
+        backend.enable_deterministic = True
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.TARGET_VERIFY,
+            spec_info=SimpleNamespace(spec_input_type=SpecInputType.NGRAM_VERIFY),
+            seq_lens=self._tensor([1]),
+            positions=self._tensor([1, 2]),
+            batch_size=1,
+        )
+        for sliding_only in (False, True):
+            with self.subTest(sliding_only=sliding_only):
+                backend._anchor_window_fill = object()
+                metadata = backend.forward_metadata = SimpleNamespace(
+                    custom_mask=self._tensor([1, 1, 0, 1, 1, 1], torch.bool),
+                    custom_mask_sliding_layers_only=sliding_only,
+                    qo_indptr=self._tensor([0, 2]),
+                    mask_indptr=self._tensor([0, 6]),
+                    max_extend_len=2,
+                    windows={},
+                    tree_indices=None,
+                    tree_lengths=None,
+                )
+                backend.init_forward_metadata_in_graph(batch)
+                self.assertIsNone(backend._anchor_window_fill)
+                if sliding_only:
+                    self.assertIsNone(metadata.tree_indices)
+                    self.assertIsNone(metadata.tree_lengths)
+                else:
+                    self.assertEqual(metadata.tree_lengths.tolist(), [1, 2])
+                    self.assertEqual(metadata.tree_indices[1].tolist(), [0, 1])
 
     def _tree_inputs(self, prefix_len, path, logical_k, logical_v, query):
         nodes = 12

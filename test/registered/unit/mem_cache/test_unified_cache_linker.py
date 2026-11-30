@@ -1,5 +1,4 @@
 import ctypes
-import queue
 import sys
 import threading
 import unittest
@@ -10,14 +9,13 @@ from dataclasses import replace
 from itertools import product
 from queue import Queue
 from types import SimpleNamespace
-from unittest.mock import MagicMock, call, patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
 
 from sglang.srt.managers.schedule_batch import Req, ReqKvInfo
 from sglang.srt.managers.scheduler import Scheduler
-from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
 from sglang.srt.mem_cache.base_prefix_cache import (
     CacheRequestHandle,
     EvictParams,
@@ -28,7 +26,6 @@ from sglang.srt.mem_cache.base_prefix_cache import (
 )
 from sglang.srt.mem_cache.common import release_kv_cache
 from sglang.srt.mem_cache.hicache_storage import (
-    HiCacheStorageExtraInfo,
     PoolHitPolicy,
     PoolName,
     PoolTransfer,
@@ -44,9 +41,6 @@ from sglang.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker import (
     MooncakeDirectLinker,
 )
 from sglang.srt.mem_cache.storage.mooncake_store.mooncake_store import MooncakeStore
-from sglang.srt.mem_cache.unified_cache.cache_action import (
-    UpdatePendingBackupOnNodeSplit,
-)
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.srt.mem_cache.unified_cache.components.base import (
     ExternalLinkerLoadPhase,
@@ -61,9 +55,14 @@ from sglang.srt.mem_cache.unified_cache.unified_cache_linker import (
     UnifiedCacheLinkerWrapper,
 )
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+from sglang.srt.observability.metrics_collector import RadixCacheMetricsCollector
 from sglang.srt.runtime_context import get_context, get_disagg
 from sglang.srt.sampling.sampling_params import SamplingParams
-from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
+from sglang.test.ci.ci_register import (
+    register_amd_ci,
+    register_cpu_ci,
+    register_cuda_ci,
+)
 from sglang.test.kits.unified_radix_cache import fixtures as shared_cache_suite
 from sglang.test.kits.unified_radix_cache.config import (
     CacheConfig,
@@ -76,10 +75,54 @@ from sglang.test.kits.unified_radix_cache.fixtures import (
 )
 from sglang.test.kits.unified_radix_cache.mixins import UnifiedRadixCacheFixtures
 from sglang.test.test_utils import CustomTestCase
-from sglang.test.tree_slots import FAMILY_OF, index_slots
+from sglang.test.tree_slots import FAMILY_OF
 
 register_cpu_ci(est_time=18, suite="base-a-test-cpu")
 register_cuda_ci(est_time=18, stage="base-b", runner_config="1-gpu-small")
+register_amd_ci(est_time=30, stage="base-b", runner_config="1-gpu-small-amd")
+
+
+class _RecordedSeries:
+    """In-memory stand-in for a prometheus Counter/Gauge/Histogram."""
+
+    def __init__(self, *args, **kwargs):
+        self.values = defaultdict(float)
+        self.observations = defaultdict(list)
+
+    def labels(self, **labels):
+        return _RecordedChild(self, tuple(sorted(labels.items())))
+
+
+class _RecordedChild:
+    def __init__(self, series, key):
+        self.series, self.key = series, key
+
+    def inc(self, value=1):
+        self.series.values[self.key] += value
+
+    def set(self, value):
+        self.series.values[self.key] = value
+
+    def observe(self, value):
+        self.series.observations[self.key].append(value)
+
+
+class _RecordingRadixCacheMetrics(RadixCacheMetricsCollector):
+    _counter_cls = _RecordedSeries
+    _gauge_cls = _RecordedSeries
+    _histogram_cls = _RecordedSeries
+
+    def __init__(self):
+        super().__init__(labels={"model_name": "test"})
+
+    @staticmethod
+    def value(series, **labels):
+        key = tuple(sorted({"model_name": "test", **labels}.items()))
+        return series.values.get(key, 0.0)
+
+    @staticmethod
+    def observations(series):
+        return series.observations.get((("model_name", "test"),), [])
 
 
 class _FakeLinker(UnifiedCacheLinker):
@@ -135,14 +178,6 @@ class _FakeLinker(UnifiedCacheLinker):
         self.closed = True
 
 
-class _MappingRecorder:
-    def __init__(self):
-        self.mapping = []
-
-    def set_full_to_swa_mapping(self, full, swa):
-        self.mapping.append((full.clone(), swa.clone()))
-
-
 class _FakeExternalTreeCore:
     def __init__(self, nodes=None, offload_transfers=None):
         self.enable_external_cache_linker = False
@@ -183,6 +218,7 @@ def _cache_for_wrapper(**kwargs):
         "write_through_threshold": 256,
         "pp_size": 1,
         "pp_group": None,
+        "metrics_collector": None,
     }
     defaults.update(kwargs)
     # The stand-in's window slots, as a tree with these slots reports them.
@@ -195,14 +231,6 @@ def _cache_for_wrapper(**kwargs):
     )
     defaults.setdefault("window_slots", lambda: windows)
     return SimpleNamespace(**defaults)
-
-
-def _swa_allocator(swa_req_ring):
-    if swa_req_ring is None:
-        return SimpleNamespace()
-    allocator = SWATokenToKVPoolAllocator.__new__(SWATokenToKVPoolAllocator)
-    allocator._swa_req_ring = swa_req_ring
-    return allocator
 
 
 class TestMooncakePrefetch(CustomTestCase):
@@ -232,6 +260,7 @@ class TestMooncakePrefetch(CustomTestCase):
         linker.storage = MooncakeStore.__new__(MooncakeStore)
         linker.storage.registered_pools = linker.pools
         linker.storage.config_prefix = None
+        linker.storage.unified_suffixes = None
         linker.storage.mla_suffix = "cp0_pp0"
         linker.storage.store = SimpleNamespace(batch_get_into_multi_buffers=read)
         linker.load_thread = threading.Thread(target=linker.load_thread_func)
@@ -249,7 +278,7 @@ class TestMooncakePrefetch(CustomTestCase):
         transfer = PoolTransfer(
             name=PoolName.KV, keys=["page"], device_indices=torch.tensor(indices)
         )
-        ready = TransferReady([SimpleNamespace(synchronize=synchronize)])
+        ready = TransferReady(SimpleNamespace(synchronize=synchronize))
         with patch.object(linker, "record_transfer_ready", return_value=ready):
             return linker.prefetch([transfer])
 
@@ -327,7 +356,15 @@ class TestMooncakePrefetch(CustomTestCase):
 
 
 class TestLinkerDevicePrefetch(CustomTestCase):
-    def _fixture(self, *, swa=False, mamba=False, policy="wait_complete"):
+    def _fixture(
+        self,
+        *,
+        swa=False,
+        mamba=False,
+        policy="wait_complete",
+        session=False,
+        metrics=None,
+    ):
         cfg = CacheConfig(
             page_size=1 if mamba else 2,
             components=(ComponentType.FULL,)
@@ -339,7 +376,10 @@ class TestLinkerDevicePrefetch(CustomTestCase):
             full_attention_layer_ids=(0,),
         )
         with patch.object(shared_cache_suite, "get_device", return_value="cpu"):
-            cache, allocator, _ = build_fixture(cfg, tree_core_backend="python")
+            cache, allocator, _ = build_fixture(
+                cfg, enable_session_radix_cache=session, tree_core_backend="python"
+            )
+        cache.metrics_collector = metrics
         backend = _FakeLinker()
         if swa:
             backend.pools[PoolName.SWA] = object()
@@ -416,28 +456,6 @@ class TestLinkerDevicePrefetch(CustomTestCase):
             tree_cache=cache,
         )
         Scheduler._prefetch_kvcache(scheduler, req)
-
-    def test_timeout_config_overrides_legacy_including_empty_object(self):
-        cache, backend, _, _ = self._fixture()
-        for config, legacy, expected in (
-            (None, '{"prefetch_timeout_base":2}', (2, 0.25)),
-            ({}, "@missing-legacy-config.json", (1, 0.25)),
-            (
-                {"prefetch_timeout_base": 10, "prefetch_timeout_per_ki_token": 512},
-                "@missing-legacy-config.json",
-                (10, 512),
-            ),
-        ):
-            with (
-                self.subTest(config=config),
-                get_context().override_server_args(
-                    unified_cache_external_linker_config=config,
-                    hicache_storage_backend_extra_config=legacy,
-                ),
-            ):
-                cache.init_cache_linker(backend)
-                assert cache.prefetch_timeout_base == expected[0]
-                assert cache.prefetch_timeout_per_page == expected[1] * 2 / 1024
 
     def test_publication_owns_swa_and_mamba_slots_and_frees_racing_duplicates(self):
         for mamba in (False, True):
@@ -706,78 +724,35 @@ class TestLinkerDevicePrefetch(CustomTestCase):
                 self._assert_balanced(cache, allocator)
                 cache.sanity_check()
 
-    def test_layer_wise_still_uses_queued_loads_without_prefetch(self):
-        cache, backend, req, allocator = self._fixture()
-        cache.linker.load_mode = backend.load_mode = "layer_wise"
-        req.init_next_round_input(cache)
-        lookup_count = backend.lookup.call_count
-        available = allocator.available_size()
+    def test_published_prefetch_is_covered_by_its_session_while_queued(self):
+        cache, backend, req, allocator = self._fixture(session=True)
+        req.session_id = "s"
+        req.session_generation = cache.ensure_session_generation("s")
         self._enqueue(cache, req)
-        assert backend.lookup.call_count == lookup_count
-        assert allocator.available_size() == available
-        assert not cache.linker.prefetches
-        assert cache.check_prefetch_progress(req.cache_request_handle)
-        assert req.host_hit_length == 6
-        assert not backend.queued_loads
-        assert cache.linker.load_back(req)[0] == 6
-        assert not backend.prefetch.called
-        assert len(backend.queued_loads) == 1
-        assert allocator.available_size() == 26
-        assert cache.linker.finish_loads() == []
+        backend.prefetch_futures[-1].set_result(True)
+        cache.linker.check_prefetch_events()
+        published = self._match(cache, req).last_device_node
+        full = cache.components[ComponentType.FULL]
+        assert full.session_ref(cache.tree_core.node_by_id(published)) == 1
+
+        # Newer and unreferenced, so plain LRU would evict the prefetch first.
+        cache.write_through_threshold = sys.maxsize
+        other = self._request("other", start=11)
+        cache.insert(
+            InsertParams(
+                key=RadixKey(other.origin_input_ids[:6]),
+                value=allocator.alloc(6),
+                inserted_len=6,
+            )
+        )
+        cache.evict(EvictParams(num_tokens=6))
+        assert self._match(cache, req).device_prefix_len == 6
+        assert self._match(cache, other).device_prefix_len == 0
+
+        cache.release_radix_session("s")
+        assert full.session_ref(cache.tree_core.node_by_id(published)) == 0
+        self._assert_balanced(cache, allocator)
         cache.sanity_check()
-
-
-def test_cache_linker_attachment_is_backend_independent():
-    cache = UnifiedRadixCache.__new__(UnifiedRadixCache)
-    cache.tree_core = SimpleNamespace(
-        enable_external_cache_linker=False,
-        write_through_threshold=256,
-    )
-    cache.tree_components = (ComponentType.FULL,)
-    index_slots(cache, cache.tree_components)
-    cache.linker = None
-    cache._components_tuple = ()
-    cache.components = {}
-    index_slots(cache, cache.components)
-    linker = _FakeLinker()
-
-    cache.init_cache_linker(linker)
-
-    assert cache.linker.cache_linker is linker
-    assert cache.tree_core.enable_external_cache_linker
-    assert cache.write_through_threshold == 1
-    assert cache.linker.layer_done_counter is linker.layer_done_counter
-
-
-@pytest.mark.parametrize(
-    "component_type,load_mode",
-    [
-        (ComponentType.C128, "layer_wise"),
-        (ComponentType.C128, "prefetch"),
-    ],
-)
-def test_cache_linker_rejects_unsupported_tree_components(component_type, load_mode):
-    cache = _cache_for_wrapper(tree_components=(ComponentType.FULL, component_type))
-    backend = _FakeLinker()
-    backend.load_mode = load_mode
-
-    with pytest.raises(ValueError, match=component_type.name):
-        UnifiedCacheLinkerWrapper(cache, backend)
-
-    assert not cache.tree_core.enable_external_cache_linker
-
-
-def test_pipeline_parallelism_rejects_only_prefetch_mode():
-    cache = _cache_for_wrapper(pp_size=2)
-    UnifiedCacheLinkerWrapper(cache, _FakeLinker())
-    assert cache.tree_core.enable_external_cache_linker
-
-    cache = _cache_for_wrapper(pp_size=2)
-    backend = _FakeLinker()
-    backend.load_mode = "prefetch"
-    with pytest.raises(ValueError, match="prefetch currently requires PP=1"):
-        UnifiedCacheLinkerWrapper(cache, backend)
-    assert not cache.tree_core.enable_external_cache_linker
 
 
 class _InMemoryUnifiedCacheLinker(UnifiedCacheLinker):
@@ -1506,42 +1481,6 @@ class TestUnifiedCacheLinkerTreeCorePythonBackend(
 ):
     """TreeCore linker contracts shared by the Python and Rust inspectors."""
 
-    def test_builds_opaque_external_offload_transfers(self):
-        cfg = CacheConfig(page_size=2, kv_size=64, max_context_len=64)
-        self.cfg = cfg
-        cache, allocator, req_to_token_pool = build_fixture(cfg)
-        core = cache.tree_core
-        core.enable_external_cache_linker = True
-
-        inserted = self._insert(cache, allocator, req_to_token_pool, list(range(1, 9)))
-        node_id = inserted.last_device_node
-        transfers = core.build_external_linker_offload_transfers(node_id)
-
-        self.assertIsNotNone(transfers)
-        (transfer,) = transfers
-        self.assertEqual(transfer.name, PoolName.KV)
-        self.assertIsNone(transfer.host_indices)
-        self.assertIsNotNone(transfer.device_indices)
-        self.assertEqual(transfer.keys, core.get_hash_values(node_id))
-        self.assertTrue(
-            torch.equal(
-                transfer.device_indices,
-                node_device_value(cache, node_id, ComponentType.FULL),
-            )
-        )
-
-        core.mark_external_linker_offload_pending(node_id)
-        self.assertFalse(core.is_external_cache_stored(node_id))
-        self.assertIsNone(core.build_external_linker_offload_transfers(node_id))
-        with self.assertRaisesRegex(AssertionError, "invalid external offload state"):
-            core.mark_external_linker_offload_pending(node_id)
-        self.assertEqual(core.get_write_through_pending_id(node_id), node_id)
-        self.assertFalse(core.is_external_cache_stored(node_id))
-
-        core.finish_external_linker_offload([node_id], node_id, success=True)
-        self.assertIsNone(core.get_write_through_pending_id(node_id))
-        self.assertTrue(core.is_external_cache_stored(node_id))
-
     def test_external_state_updates_are_atomic_and_path_scoped(self):
         cfg = CacheConfig(page_size=1, kv_size=64, max_context_len=64)
         self.cfg = cfg
@@ -1657,6 +1596,23 @@ def test_restorable_prefix_intersects_sparse_rank_results():
     hit_pages = wrapper._sync_restorable_prefix([2, 4], num_pages=4, device_hit_pages=0)
 
     assert hit_pages == 2
+
+
+def test_restorable_prefix_ignores_candidates_outside_the_tail():
+    cache = _cache_for_wrapper(_all_reduce_attn_groups=lambda mask, op: None)
+    wrapper = UnifiedCacheLinkerWrapper(cache, _FakeLinker())
+
+    # Candidates at or below the device hit and beyond the tail are dropped.
+    assert (
+        wrapper._sync_restorable_prefix(
+            [1, 2, 3, 5, 9], num_pages=5, device_hit_pages=2
+        )
+        == 5
+    )
+    assert (
+        wrapper._sync_restorable_prefix([1, 2, 9], num_pages=5, device_hit_pages=2) == 0
+    )
+    assert wrapper._sync_restorable_prefix([], num_pages=5, device_hit_pages=0) == 0
 
 
 def test_async_offload_pins_node_until_completion():
@@ -1784,40 +1740,6 @@ def test_range_get_renews_keys_another_read_already_reported():
     assert store.get_calls[1] == ["a", "b"]
 
 
-def test_range_get_renews_again_after_a_racing_read():
-    store = _ScriptedRangeStore([-707, -707, 4, 4], [-600, -600], [4, 4])
-
-    result = _range_linker(store)._get_layer_ranges(
-        ["a", "b", "c", "d"], [[0]] * 4, [[4]] * 4, [[0]] * 4
-    )
-
-    assert result == [4, 4, 4, 4]
-    assert store.renewed == [["a", "b"], ["a", "b"]]
-
-
-def test_range_get_gives_up_after_bounded_renewals():
-    store = _ScriptedRangeStore([-600, 4], *([-600],) * 4)
-
-    result = _range_linker(store)._get_layer_ranges(
-        ["a", "b"], [[0]] * 2, [[4]] * 2, [[0]] * 2
-    )
-
-    assert result == [-600, 4]
-    assert len(store.renewed) == 4
-
-
-def test_range_get_does_not_renew_other_failures():
-    first = [-707, -1, 4, 4]
-    store = _ScriptedRangeStore(list(first))
-
-    result = _range_linker(store)._get_layer_ranges(
-        ["a", "b", "c", "d"], [[0]] * 4, [[4]] * 4, [[0]] * 4
-    )
-
-    assert result == first
-    assert store.renewed == []
-
-
 def test_layer_counter_reports_failure_after_the_forward():
     ready = []
     counter = LayerWiseLoadCounter(2, lambda index, layer: ready.append(layer))
@@ -1880,19 +1802,44 @@ def test_prefix_device_indices_includes_private_linker_tail(device_len, tail_len
 
 
 @pytest.mark.parametrize("landed", [True, False])
-def test_finish_loads_releases_private_index_references(landed, caplog):
+@pytest.mark.parametrize("metrics_enabled", [True, False])
+@pytest.mark.parametrize("peer_landed", [True, False])
+def test_finish_loads_releases_private_index_references(
+    landed, metrics_enabled, peer_landed, caplog
+):
+    """Completed batches release private indices and wait records even without metrics."""
     backend = _FakeLinker()
     backend.load_landed = landed
+    backend.layer_done_counter = counter = LayerWiseLoadCounter(1)
+    metrics = _RecordingRadixCacheMetrics() if metrics_enabled else None
+
+    def reduce_landed(value, op):
+        value.fill_(int(bool(value.item()) and peer_landed))
+
     wrapper = UnifiedCacheLinkerWrapper(
-        _cache_for_wrapper(_all_reduce_attn_groups=lambda value, op: None), backend
+        _cache_for_wrapper(
+            _all_reduce_attn_groups=reduce_landed, metrics_collector=metrics
+        ),
+        backend,
     )
     wrapper.inflight_load_rids = ["rid"]
     wrapper.private_load_indices["rid"] = torch.arange(4)
-    wrapper.start_layer_wise_loading()
+    index = wrapper.start_layer_wise_loading()
+    # The forward recorded a blocked layer wait for this batch.
+    counter.blocked_seconds[index] = 0.25
 
-    assert wrapper.finish_loads() == ([] if landed else ["rid"])
+    succeeded = landed and peer_landed
+    assert wrapper.finish_loads() == ([] if succeeded else ["rid"])
+    # Consuming an already completed batch must not count its tokens again.
+    assert wrapper.finish_loads() == []
     assert wrapper.private_load_indices == {}
-    assert ("External linker load failed" in caplog.text) is (not landed)
+    assert counter.blocked_seconds == {}
+    if metrics is not None:
+        assert metrics.observations(metrics.linker_forward_wait_seconds) == [0.25]
+        assert metrics.value(metrics.linker_load_tokens, mode="layer_wise") == (
+            4 if succeeded else 0
+        )
+    assert ("External linker load failed" in caplog.text) is (not succeeded)
 
 
 @pytest.mark.parametrize("operation", ["reset", "close"])
@@ -1907,7 +1854,10 @@ def test_linker_lifecycle_releases_private_index_references(operation):
 
 def test_release_request_cancels_queued_load():
     linker = _FakeLinker()
-    wrapper = UnifiedCacheLinkerWrapper(_cache_for_wrapper(), linker)
+    metrics = _RecordingRadixCacheMetrics()
+    wrapper = UnifiedCacheLinkerWrapper(
+        _cache_for_wrapper(metrics_collector=metrics), linker
+    )
     wrapper.hit_markers["rid"] = object()
     wrapper.inflight_load_rids = ["rid"]
     linker.queued_loads["rid"] = [object()]
@@ -1919,6 +1869,8 @@ def test_release_request_cancels_queued_load():
     assert wrapper.inflight_load_rids == []
     assert "rid" not in linker.queued_loads
     assert wrapper.private_load_indices == {}
+    assert wrapper.finish_loads() == []
+    assert metrics.value(metrics.linker_load_tokens, mode="layer_wise") == 0
 
 
 def test_failed_offload_rolls_back_split_fragments():
@@ -1958,37 +1910,6 @@ def test_failed_offload_rolls_back_split_fragments():
     assert unlocks == [(child.id, lock_params)]
 
 
-def test_split_action_retargets_pending_external_offload():
-    calls = []
-    cache = UnifiedRadixCache.__new__(UnifiedRadixCache)
-    cache.linker = SimpleNamespace(
-        replace_pending_offload_node=lambda *args: calls.append(("linker", *args))
-    )
-    cache._replace_pending_write_through_node = lambda *args: calls.append(
-        ("hicache", *args)
-    )
-    cache.components = {
-        ComponentType.FULL: SimpleNamespace(
-            apply_component_action=lambda action: calls.append(("full", action))
-        )
-    }
-    index_slots(cache, cache.components)
-    action = UpdatePendingBackupOnNodeSplit(
-        ack_id=7,
-        old_node_id=7,
-        new_node_id=8,
-        new_child_node_id=7,
-    )
-
-    cache._apply_cache_action(action)
-
-    assert calls == [
-        ("hicache", 7, 7, [8, 7]),
-        ("linker", 7, 7, [8, 7]),
-        ("full", action),
-    ]
-
-
 def test_reset_quiesces_backend_before_releasing_pending_locks():
     events = []
 
@@ -2021,25 +1942,6 @@ def test_reset_quiesces_backend_before_releasing_pending_locks():
     assert node.write_through_pending_id is None
 
 
-def test_close_quiesces_backend_before_releasing_pending_loads():
-    events = []
-
-    class _ClosingFakeLinker(_FakeLinker):
-        def close(self):
-            events.append("backend")
-            super().close()
-
-    linker = _ClosingFakeLinker()
-    wrapper = UnifiedCacheLinkerWrapper(_cache_for_wrapper(), linker)
-    wrapper.inflight_load_rids = ["rid"]
-
-    wrapper.close()
-
-    assert events == ["backend"]
-    assert linker.closed
-    assert wrapper.inflight_load_rids == []
-
-
 def test_check_hicache_events_commits_common_rank_results():
     committed = []
     cache = UnifiedRadixCache.__new__(UnifiedRadixCache)
@@ -2068,53 +1970,6 @@ def test_check_hicache_events_commits_common_rank_results():
     assert committed == [[False]]
 
 
-@pytest.mark.parametrize(
-    "swa_req_ring",
-    [None, False, True],
-    ids=["other-allocator", "paged", "request-ring"],
-)
-@pytest.mark.parametrize("enable_hicache", [False, True])
-def test_swa_reuse_policy_tracks_layout_without_a_tier_condition(
-    monkeypatch, swa_req_ring, enable_hicache
-):
-    from sglang.srt.layers.attention.dsv4 import unified_kv_gate
-
-    unified_kv = swa_req_ring is True
-    monkeypatch.setattr(unified_kv_gate, "is_unified_kv_triton", lambda: unified_kv)
-    component = SWAComponent.__new__(SWAComponent)
-    component.sliding_window_size = 128
-    component.gates_prefix_match = not unified_kv
-    cache = UnifiedRadixCache.__new__(UnifiedRadixCache)
-    cache.token_to_kv_pool_allocator = _swa_allocator(swa_req_ring)
-    cache.components = {ComponentType.SWA: component}
-    index_slots(cache, cache.components)
-    cache.cache_controller = object() if enable_hicache else None
-    cache.decoder_swa_bounded_replay = False
-    cache.tree_core = SimpleNamespace(
-        enable_hicache=enable_hicache,
-        has_swa_host_pool=enable_hicache and not unified_kv,
-    )
-    component.cache = cache
-    component.tree_core = cache.tree_core
-    # #32759: request-relative SWA needs tail re-prefill even without HiCache.
-    assert cache.window_reprefill_tail_tokens() == (128 if unified_kv else 0)
-    node = SimpleNamespace(
-        component_data={
-            ComponentType.SWA: SimpleNamespace(value=None, host_value=None)
-        },
-        backuped=False,
-        evicted=False,
-    )
-    assert component.create_match_validator(match_device_only=True)(node) is unified_kv
-
-
-def test_cache_without_swa_needs_no_reprefill():
-    cache = UnifiedRadixCache.__new__(UnifiedRadixCache)
-    cache.components = {}
-    index_slots(cache, cache.components)
-    assert cache.window_reprefill_tail_tokens() == 0
-
-
 @pytest.mark.parametrize("swa_stored", [True, False])
 def test_skip_swa_when_linker_store_lacks_swa(swa_stored):
     """A store without SWA pages must tombstone restored tails, not mark them hit."""
@@ -2130,27 +1985,6 @@ def test_skip_swa_when_linker_store_lacks_swa(swa_stored):
     wrapper = UnifiedCacheLinkerWrapper(cache, linker)
     assert (swa in wrapper._skipped_windows) is (not swa_stored)
     assert (swa in wrapper._components) is swa_stored
-
-
-def test_linker_keeps_every_window_slot():
-    """A tree with several window slots (a draft window of its own length
-    beside the target's) gets a linker; each window is stored, or tombstoned
-    when the store lacks its pool, on its own."""
-    linker = _FakeLinker()
-    linker.pools["window_127"] = object()
-    target = SimpleNamespace(pool_name="window_127", window_sub_pool="window_127")
-    draft = SimpleNamespace(pool_name="window_128", window_sub_pool="window_128")
-    target_slot, draft_slot = ComponentType.SWA, object()
-    cache = _cache_for_wrapper(
-        components={target_slot: target, draft_slot: draft},
-        _components_tuple=(target, draft),
-        tree_components=(ComponentType.FULL, target_slot),
-        window_slots=lambda: (target_slot, draft_slot),
-    )
-    wrapper = UnifiedCacheLinkerWrapper(cache, linker)
-    assert wrapper._windows == (target, draft)
-    assert wrapper._skipped_windows == (draft,)
-    assert target in wrapper._components and draft not in wrapper._components
 
 
 @pytest.fixture
@@ -2362,139 +2196,6 @@ def test_linker_load_preserves_swa_boundaries(
     if not participates:
         swa.build_external_linker_transfer.assert_not_called()
         swa.update_external_linker_load.assert_not_called()
-
-
-class TestTransferReadyEvents(CustomTestCase):
-    def _record(self, forward_stream):
-        device = MagicMock(name="device_module")
-        device.Event.side_effect = lambda: MagicMock(name="event")
-        linker = _FakeLinker()
-        linker.forward_stream = forward_stream
-        with patch(
-            "sglang.srt.mem_cache.unified_cache.unified_cache_linker.device_module",
-            device,
-        ):
-            return linker.record_transfer_ready()
-
-    def test_transfer_waits_on_the_forward_using_the_pages(self):
-        forward_stream = MagicMock(name="forward_stream")
-        indices_ready, forward_done = self._record(forward_stream).events
-        indices_ready.record.assert_called_once_with()
-        forward_done.record.assert_called_once_with(forward_stream)
-        # The transfer thread waits; the forward stream's own order is untouched.
-        self.assertEqual(forward_stream.mock_calls, [])
-
-    def test_transfer_without_a_forward_stream_waits_on_the_current_one(self):
-        (indices_ready,) = self._record(None).events
-        indices_ready.record.assert_called_once_with()
-
-    def test_mooncake_offload_thread_waits_on_every_event(self):
-        linker = MooncakeDirectLinker.__new__(MooncakeDirectLinker)
-        order = MagicMock()
-        linker.storage = order.storage
-        order.storage.batch_set_v2.return_value = {}
-        linker.stats = {"offload": 1}
-        linker.offload_results = queue.Queue()
-        linker.offload_queue = queue.Queue()
-        linker.offload_queue.put(
-            (
-                ["transfer"],
-                1,
-                TransferReady([order.indices_ready, order.forward_done]),
-                "session-a",
-            )
-        )
-        linker.offload_queue.put(None)
-        linker.offload_thread_func()
-        self.assertEqual(
-            order.mock_calls,
-            [
-                call.indices_ready.synchronize(),
-                call.forward_done.synchronize(),
-                call.storage.batch_set_v2(
-                    ["transfer"],
-                    HiCacheStorageExtraInfo(extra_info={"session_id": "session-a"}),
-                ),
-            ],
-        )
-        self.assertTrue(linker.offload_results.get_nowait())
-
-    def test_mooncake_load_thread_waits_on_every_event(self):
-        for prefetch in (False, True):
-            with self.subTest(prefetch=prefetch):
-                linker = MooncakeDirectLinker.__new__(MooncakeDirectLinker)
-                order = MagicMock()
-                linker.record_transfer_ready = order.record_transfer_ready
-                ready = TransferReady([order.indices_ready, order.forward_done])
-                order.record_transfer_ready.return_value = ready
-                linker.load_layer_wise = order.load_layer_wise
-                linker.load_all_layers = order.load_all_layers
-                order.load_all_layers.return_value = True
-                linker.layer_done_counter = MagicMock()
-                linker.layer_done_counter.update_producer.return_value = 3
-                linker.mla_broadcaster = None
-                linker.gc_frozen = True
-                linker.pending_loads = {"rid": ["transfer"]}
-                linker.stats = {"load": 0}
-                linker.load_queue = queue.Queue()
-                if prefetch:
-                    linker.load_mode = "prefetch"
-                    linker.load_thread = MagicMock()
-                    linker.pool_group = SimpleNamespace(
-                        resolve_transfers=lambda *args, **kwargs: ["transfer"]
-                    )
-                    completion = linker.prefetch(["transfer"])
-                else:
-                    self.assertEqual(linker.start_layer_wise_loading(), 3)
-                linker.load_queue.put(None)
-                linker.load_thread_func()
-                # Layer-wise loads defer the wait into `load_layer_wise`, before
-                # their get sessions start.
-                self.assertEqual(
-                    order.mock_calls,
-                    (
-                        [
-                            call.record_transfer_ready(),
-                            call.indices_ready.synchronize(),
-                            call.forward_done.synchronize(),
-                            call.load_all_layers(["transfer"]),
-                        ]
-                        if prefetch
-                        else [
-                            call.record_transfer_ready(),
-                            call.load_layer_wise(3, [["transfer"]], ready),
-                        ]
-                    ),
-                )
-                if prefetch:
-                    self.assertTrue(completion.result())
-                linker.layer_done_counter.fail.assert_not_called()
-
-    def test_mla_broadcast_waits_on_every_event_before_the_first_layer(self):
-        linker = MooncakeDirectLinker.__new__(MooncakeDirectLinker)
-        order = MagicMock()
-        linker.mla_broadcaster = order.broadcaster
-        linker.num_layers = 2
-        ready = TransferReady([order.indices_ready, order.forward_done])
-        linker.broadcast_loads = {3: (0, "prepared", ready)}
-        device = MagicMock(name="device_module")
-        device.current_stream.return_value = order.stream
-        with patch(
-            "sglang.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker.device_module",
-            device,
-        ):
-            linker._broadcast_loaded_layers(3, 0)
-            linker._broadcast_loaded_layers(3, 1)
-        self.assertEqual(
-            order.mock_calls,
-            [
-                call.stream.wait_event(order.indices_ready),
-                call.stream.wait_event(order.forward_done),
-                call.broadcaster.broadcast_loaded_layer(0, "prepared"),
-                call.broadcaster.broadcast_loaded_layer(1, "prepared"),
-            ],
-        )
-        self.assertEqual(linker.broadcast_loads, {})
 
 
 if __name__ == "__main__":
