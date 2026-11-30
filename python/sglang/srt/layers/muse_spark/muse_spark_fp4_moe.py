@@ -548,6 +548,9 @@ class MuseSpark1xFp4Experts(nn.Module):
         if self._post_expert_norm is not post_expert_norm:
             self.set_post_expert_norm(post_expert_norm)
         if self._post_expert_norm_weight is not None:
+            # Muse Spark exchange (opt-in): a large prefill result is written
+            # straight into the exchange buffer, where it is reduced in place.
+            allocator = getattr(self, "_large_ar_output", None)
             return fused_post_expert_norm_weighted_sum(
                 expert_outputs,
                 topk_scores,
@@ -555,6 +558,11 @@ class MuseSpark1xFp4Experts(nn.Module):
                 eps=self._post_expert_norm_eps,
                 weight_first=self._post_expert_norm_weight_first,
                 slot_expert_ids=local_topk_ids,
+                out=allocator(
+                    hidden_states.shape[0], self.hidden_size, hidden_states.dtype
+                )
+                if allocator is not None
+                else None,
             )
         return finalize_identity_with_post_expert_norm(
             expert_outputs=expert_outputs,

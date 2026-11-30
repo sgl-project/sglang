@@ -250,6 +250,14 @@ def decode_experts_enabled(experts, hidden_size: int, top_k: int) -> bool:
     return True
 
 
+def _exchange_output(experts, hidden_states):
+    """The Muse Spark exchange's buffer for a large prefill result, else None."""
+    allocator = getattr(experts, "_large_ar_output", None)
+    if allocator is None:
+        return None
+    return allocator(hidden_states.shape[0], experts.hidden_size, hidden_states.dtype)
+
+
 def _finalize_expert_outputs(
     experts,
     hidden_states,
@@ -272,6 +280,7 @@ def _finalize_expert_outputs(
             eps=experts._post_expert_norm_eps,
             weight_first=experts._post_expert_norm_weight_first,
             slot_expert_ids=local_topk_ids,
+            out=_exchange_output(experts, hidden_states),
         )
     return finalize_identity_with_post_expert_norm(
         expert_outputs=expert_outputs,

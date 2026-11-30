@@ -2535,6 +2535,14 @@ class Envs:
     # SM90: one-launch speculative-verify attention for 8 draft tokens per
     # request on FP8 KV pages; self-tested against the existing path at start.
     SGLANG_ENABLE_MUSE_SPARK_VERIFY_ATTENTION = EnvBool(False)
+    # SM90, TP 8 / EP 8, large prefill: a multicast-mapped output buffer reduced
+    # in place, row-owned layer boundaries, row-owned pre-expert projection and
+    # router, and the narrow exchange of the attention output.
+    SGLANG_ENABLE_MUSE_SPARK_EXCHANGE = EnvBool(False)
+    # Read only with the exchange on: sum its addends with one multicast
+    # load-reduce (FP32 accumulation, one rounding). Set to 0 to keep the
+    # existing all-reduce's summation order.
+    SGLANG_ENABLE_MUSE_SPARK_LARGE_FP32_SUMS = EnvBool(True)
     # Muse Spark on MI355X (gfx950): AgentX fast paths, all on by default. Each
     # variable is the off-switch of one optimization; the paths are shape-gated, so
     # they only engage on the Muse Spark shapes they were measured on.
