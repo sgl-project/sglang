@@ -49,6 +49,9 @@ def _hicache_tp_rank(rank: int, extra_pools: int) -> UnifiedRadixCache:
     )
     cache.pp_rank, cache.pp_size, cache.pp_group = 0, 1, None
     cache.host_memory_mode = "cache"
+    # The tick reads the stop policy and the live prefetch set (deadline vote).
+    cache.prefetch_stop_policy = "wait_complete"
+    cache.ongoing_prefetch = {}
     cache.attn_cp_group = cache.attn_tp_group = None
     cache.tp_group, cache.tp_world_size = torch.distributed.group.WORLD, 2
     cache.cache_controller = SimpleNamespace(
@@ -85,7 +88,7 @@ def _sync_hicache_ready_counts(rank: int, init_file: str) -> None:
     )
     try:
         with (
-            envs.SGLANG_Q35MF_EDGE_SHM_SYNC.override(True),
+            envs.SGLANG_OPT_SCHEDULER_SHM_SYNC.override(True),
             _sleep_on_idle(False),
             _shm_names(),
         ):
@@ -113,7 +116,7 @@ def _exchange_rounds(rank: int, init_file: str) -> None:
     )
     group = torch.distributed.group.WORLD
     try:
-        with envs.SGLANG_Q35MF_EDGE_SHM_SYNC.override(True):
+        with envs.SGLANG_OPT_SCHEDULER_SHM_SYNC.override(True):
             # --sleep-on-idle keeps the gloo path: the other ranks would spin
             with _sleep_on_idle(True):
                 assert shm_tag_exchange.get_shm_exchange(group, "idle") is None
