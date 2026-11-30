@@ -327,16 +327,11 @@ class VerifyStep(msgspec.Struct):
         barrier: Optional[Callable[[], None]],
         accept_core: Callable[[torch.Tensor, SamplingBatchInfo], VerifyAccept],
     ) -> VerifyAccept:
-        """A tree verify after its target forward, in one call: probe the
-        model's logits, build the stages' row inputs (`build_row_inputs`, which
-        reads `host_tree` and `barrier`), apply the stages when the facts say
-        some stage edits the logits, never on an idle batch (on the full
-        logits, so a vocabulary shard is gathered first), accept, restrict each
-        first-row-only request to one token, and commit.
-        `accept_core(logits, sampling_info)` is the worker's accept over the
-        logits and sampling info after the stages; when no stage runs, the
-        model's logits (possibly a vocabulary shard) and the batch's sampling
-        info."""
+        """A tree verify after its target forward, in one call.
+        `accept_core(logits, sampling_info)` is the worker's accept: over the
+        stages' output when some stage edits the logits (on the full logits, a
+        vocabulary shard gathered first), else over the model's logits
+        (possibly a shard) and the batch's sampling info."""
         self.build_row_inputs(host_tree, logits_output=logits_output, barrier=barrier)
         maybe_detect_inf(logits_output.next_token_logits, "verify: target model logits")
         batch = self.batch

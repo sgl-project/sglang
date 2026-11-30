@@ -783,6 +783,7 @@ def run_eagle_verify(
     ) -> VerifyAccept:
         # SGLang's post-verify graphs when they are on, for a batch they can replay;
         # they skip the c128 cleanup below, so not for a KV pool that needs it.
+        # They replay only rounds no stage edits, so they read logits_output as is.
         if post_verify_graphs is not None and not clears_c128:
             post = post_verify_graphs.run(
                 batch=batch,
@@ -792,14 +793,6 @@ def run_eagle_verify(
                 max_top_k=uno_target_max_top_k,
             )
             if post is not None:
-                if (c := target_worker.model_runner.canary_manager) is not None:
-                    c.on_verify_accept(
-                        logits_output=logits_output,
-                        verify_forward_batch=verify_forward_batch,
-                        predict=post.tokens,
-                        accept_lens=post.accept_lens,
-                        num_draft_tokens=num_draft_tokens,
-                    )
                 return post
         return accept_draft_tree(
             verify,
@@ -822,6 +815,14 @@ def run_eagle_verify(
         accept_core=accept_tree,
     )
     if isinstance(accept, PostVerifyGraphAccept):
+        if (c := target_worker.model_runner.canary_manager) is not None:
+            c.on_verify_accept(
+                logits_output=logits_output,
+                verify_forward_batch=verify_forward_batch,
+                predict=accept.tokens,
+                accept_lens=accept.accept_lens,
+                num_draft_tokens=num_draft_tokens,
+            )
         return GenerationBatchResult(
             logits_output=logits_output,
             next_token_ids=accept.tokens,

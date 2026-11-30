@@ -84,8 +84,8 @@ class EaglePostVerifyGraphs:
         max_top_k: Optional[int] = None,
     ) -> Optional[PostVerifyGraphAccept]:
         """The accept and commit outputs from the post-verify graphs, or None
-        when SGLang's sampling and commit run eagerly. max_top_k: the compact
-        top-k branch's support (compact_verify_max_top_k), None for the dense
+        when the eager accept runs instead. max_top_k: the compact top-k
+        branch's support (compact_verify_max_top_k), None for the dense
         branch."""
         self.join()
         key = self._key(
