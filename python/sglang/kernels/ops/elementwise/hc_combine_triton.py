@@ -67,7 +67,7 @@ def hc_combine_triton(
     if r.shape[0] == 0:
         return out if out is not None else combined.reshape(residual.shape)
 
-    gates = F.linear(n.float(), inject_weight.float())
+    gates = F.linear(n, inject_weight)
     _combine_kernel[(r.shape[0] * triton.cdiv(hidden_size, 512),)](
         y,
         r,
@@ -77,6 +77,6 @@ def hc_combine_triton(
         HS=hidden_size,
         HIDDEN=hc_count * hidden_size,
         BLOCK=512,
-        num_warps=4,
+        num_warps=2,
     )
     return combined.reshape(residual.shape)

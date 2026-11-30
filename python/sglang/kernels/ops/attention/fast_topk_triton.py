@@ -134,7 +134,8 @@ def fast_topk_triton(
             _WORKSPACE_BYTES // (packed_width * score.element_size()),
         ),
     )
-    tiles = triton.cdiv(packed_width, 16384)
+    block = min(8192, triton.next_power_of_2(packed_width))
+    tiles = triton.cdiv(packed_width, block)
     for begin in range(0, rows, chunk):
         end = min(rows, begin + chunk)
         x = score[begin:end]
@@ -160,8 +161,8 @@ def fast_topk_triton(
             TILES=tiles,
             TASKS=tasks,
             CORES=grid,
-            BLOCK=16384,
-            num_warps=32,
+            BLOCK=block,
+            num_warps=16,
         )
         _, indices = torch.topk(packed, topk, dim=1, sorted=False)
         grid = min(cores, end - begin)
@@ -172,6 +173,6 @@ def fast_topk_triton(
             topk=topk,
             ROWS=end - begin,
             CORES=grid,
-            num_warps=4,
+            num_warps=8,
         )
     return output

@@ -11,13 +11,14 @@ def _sigmoid_mul_kernel(
     values,
     gate,
     out,
+    scale,
     numel,
     BLOCK: tl.constexpr,
 ):
     offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     mask = offsets < numel
-    value = tl.load(values + offsets, mask=mask, other=0.0).to(tl.float32)
-    gate_value = tl.load(gate + offsets, mask=mask, other=0.0).to(tl.float32)
+    value = tl.load(values + offsets, mask=mask, other=0.0).to(tl.float32) * scale
+    gate_value = tl.load(gate + offsets, mask=mask, other=0.0).to(tl.float32) * scale
     tl.store(out + offsets, value * tl.sigmoid(gate_value), mask=mask)
 
 
@@ -67,28 +68,25 @@ def hc_mix_triton(
     if rows == 0:
         return out
 
-    scaled = F.linear(
-        hyper_input_normed.float(),
-        w_down.float(),
-    ) * (1.0 / hc_count)
-    gated = torch.empty_like(scaled)
-    _sigmoid_mul_kernel[(triton.cdiv(scaled.numel(), 256),)](
+    scaled = F.linear(hyper_input_normed, w_down)
+    _sigmoid_mul_kernel[(triton.cdiv(scaled.numel(), 1024),)](
         scaled,
         scaled,
-        gated,
+        scaled,
+        1.0 / hc_count,
         numel=scaled.numel(),
-        BLOCK=256,
-        num_warps=4,
+        BLOCK=1024,
+        num_warps=8,
     )
-    gates = F.linear(gated, w_up.float())
-    _mix_kernel[(rows * triton.cdiv(hidden_size, 1024),)](
+    gates = F.linear(scaled, w_up)
+    _mix_kernel[(rows * triton.cdiv(hidden_size, 512),)](
         hyper_input_normed,
         gates,
         out,
         HC=hc_count,
         HS=hidden_size,
         HIDDEN=hidden,
-        BLOCK=1024,
-        num_warps=4,
+        BLOCK=512,
+        num_warps=2,
     )
     return out

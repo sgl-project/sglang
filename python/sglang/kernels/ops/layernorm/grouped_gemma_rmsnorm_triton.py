@@ -12,29 +12,30 @@ def _grouped_gemma_rmsnorm_kernel(
     x,
     weight,
     out,
+    rows,
     stride_x,
-    hidden_size: tl.constexpr,
     group_size: tl.constexpr,
     eps: tl.constexpr,
+    BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
 ):
-    row = tl.program_id(0).to(tl.int64)
+    row_offsets = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
     group = tl.program_id(1)
     cols = tl.arange(0, BLOCK_N)
-    mask = cols < group_size
+    mask_c = cols < group_size
     offsets = group * group_size + cols
     values = tl.load(
-        x + row * stride_x + offsets,
-        mask=mask,
+        x + row_offsets[:, None] * stride_x + offsets[None, :],
+        mask=(row_offsets[:, None] < rows) & mask_c[None, :],
         other=0.0,
     ).to(tl.float32)
-    scale = tl.load(weight + offsets, mask=mask, other=0.0).to(tl.float32)
-    variance = tl.sum(values * values, axis=0) * (1.0 / group_size)
+    scale = tl.load(weight + offsets, mask=mask_c, other=0.0).to(tl.float32)
+    variance = tl.sum(values * values, axis=1) * (1.0 / group_size)
     rstd = tl.rsqrt(variance + eps)
     tl.store(
-        out + row * stride_x + offsets,
-        values * rstd * (scale + 1.0),
-        mask=mask,
+        out + row_offsets[:, None] * stride_x + offsets[None, :],
+        values * rstd[:, None] * (scale + 1.0)[None, :],
+        mask=(row_offsets[:, None] < rows) & mask_c[None, :],
     )
 
 
@@ -63,17 +64,19 @@ def grouped_gemma_rmsnorm_triton(
     if x.numel() == 0:
         return out if out is not None else y.reshape(input.shape)
 
+    block_m = 2
     block_n = triton.next_power_of_2(group_size)
-    grid = (x.shape[0], hidden_size // group_size)
+    grid = (triton.cdiv(x.shape[0], block_m), hidden_size // group_size)
     _grouped_gemma_rmsnorm_kernel[grid](
         x,
         weight,
         y,
+        x.shape[0],
         x.stride(0),
-        hidden_size=hidden_size,
         group_size=group_size,
         eps=eps,
+        BLOCK_M=block_m,
         BLOCK_N=block_n,
-        num_warps=8,
+        num_warps=16,
     )
     return y.reshape(input.shape)
