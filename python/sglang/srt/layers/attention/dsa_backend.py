@@ -984,6 +984,11 @@ class DeepseekSparseAttnBackend(
                 qk_rope_head_dim=self.qk_rope_head_dim,
             )
             self._prims_ts = PrimsTSSparseMLA(torch.device(self.device))
+            # SGLANG_OPT_DSA_PREFILL_JIT_GUARD=1: plan every prefill prims_ts
+            # schedule on every rank now, before any forward (off by default).
+            from sglang.srt.layers.attention.dsa import prims_ts_jit_guard
+
+            prims_ts_jit_guard.maybe_run(self, model_runner)
         # Token-shard Prims-TS capacities planned (first token-shard pass).
         self._ts_preplanned = False
         self._trtllm_q_pad_graph: Optional[torch.Tensor] = None
