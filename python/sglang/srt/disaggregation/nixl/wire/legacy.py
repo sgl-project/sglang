@@ -36,6 +36,7 @@ from sglang.srt.disaggregation.common.messages import (
 from sglang.srt.disaggregation.common.utils import pack_int_lists, unpack_int_lists
 from sglang.srt.disaggregation.nixl.peer_info import (
     KVArgsRegisterInfo,
+    NixlPeerLayout,
     TransferInfo,
     normalize_kv_mem_kinds,
 )
@@ -78,40 +79,46 @@ def _unpack_kv_mem_kinds(buf: bytes, expected_len: int) -> List[str]:
 
 def encode_register(info: KVArgsRegisterInfo) -> List[bytes]:
     """The decode rank's own registration, as REGISTER frames."""
-    staging = info.staging_base_ptr != 0 or info.staging_total_size != 0
+    layout, export = info.layout, info.export
+    kv_ptrs, aux_ptrs, state_ptrs, staging_base_ptr = info.split_bases()
+    staging = staging_base_ptr != 0 or layout.staging_total_size != 0
     frames = [
         GUARD,
         _REGISTER_ROOM,
         info.endpoint.encode("ascii"),
         _ascii(info.dst_port),
-        info.agent_name.encode("ascii"),
-        info.agent_metadata,
-        _pack_u64s(info.dst_kv_ptrs),
-        _pack_u64s(info.dst_aux_ptrs),
+        export.agent_name.encode("ascii"),
+        export.metadata,
+        _pack_u64s(kv_ptrs),
+        _pack_u64s(aux_ptrs),
         # Always sent, empty unless the decode exchanges aux item lengths.
-        b"" if info.dst_aux_item_lens is None else _pack_u64s(info.dst_aux_item_lens),
-        pack_int_lists(info.dst_state_data_ptrs, "Q"),
+        (
+            b""
+            if layout.dst_aux_item_lens is None
+            else _pack_u64s(layout.dst_aux_item_lens)
+        ),
+        pack_int_lists(state_ptrs, "Q"),
         _ascii(info.gpu_id),
-        _ascii(info.decode_tp_size),
-        _ascii(info.decode_tp_rank),
-        _ascii(info.dst_kv_item_len),
-        pack_int_lists(info.dst_state_item_lens, "I"),
-        pack_int_lists(info.dst_state_dim_per_tensor, "I"),
-        struct.pack("Q", info.staging_base_ptr) if staging else b"",
-        _ascii(info.staging_total_size) if staging else b"",
-        _ascii(info.dst_num_slots),
-        _pack_kv_mem_kinds(info.dst_kv_mem_kinds),
-        _pack_u64s(info.dst_kv_item_lens),
-        pack_int_lists(info.dst_state_layer_ids, "I"),
-        struct.pack(f"{len(info.dst_kv_layer_ids)}I", *info.dst_kv_layer_ids),
-        _ascii(info.dst_dcp_size),
-        _ascii(info.dst_dcp_rank),
-        pack_int_lists(info.dst_state_data_lens, "Q"),
-        b"1" if info.dst_draft_rows_dcp_collapsed else b"0",
+        _ascii(layout.dst_attn_tp_size),
+        _ascii(layout.dst_tp_rank),
+        _ascii(layout.dst_kv_item_len),
+        pack_int_lists(layout.dst_state_item_lens, "I"),
+        pack_int_lists(layout.dst_state_dim_per_tensor, "I"),
+        struct.pack("Q", staging_base_ptr) if staging else b"",
+        _ascii(layout.staging_total_size) if staging else b"",
+        _ascii(layout.dst_num_slots),
+        _pack_kv_mem_kinds(layout.dst_kv_mem_kinds),
+        _pack_u64s(layout.dst_kv_item_lens),
+        pack_int_lists(layout.dst_state_layer_ids, "I"),
+        struct.pack(f"{len(layout.dst_kv_layer_ids)}I", *layout.dst_kv_layer_ids),
+        _ascii(layout.dst_dcp_size),
+        _ascii(layout.dst_dcp_rank),
+        pack_int_lists(layout.dst_state_data_lens, "Q"),
+        b"1" if layout.dst_draft_rows_dcp_collapsed else b"0",
     ]
     # Sent only by a unified-memory decode; its absence marks the other kind.
-    if info.dst_unified_layout is not None:
-        frames.append(json.dumps(info.dst_unified_layout).encode("ascii"))
+    if layout.dst_unified_layout is not None:
+        frames.append(json.dumps(layout.dst_unified_layout).encode("ascii"))
     return frames
 
 
@@ -128,47 +135,49 @@ def parse_register(msg: List[bytes]) -> KVArgsRegisterInfo:
             "dst_kv_item_lens length mismatch: "
             f"got {len(dst_kv_item_lens)}, expected {len(dst_kv_ptrs)}"
         )
-    return KVArgsRegisterInfo(
-        room=msg[0].decode("ascii"),
-        endpoint=msg[1].decode("ascii"),
-        dst_port=int(msg[2].decode("ascii")),
-        agent_name=msg[3].decode("ascii"),
-        agent_metadata=msg[4],
-        dst_kv_ptrs=dst_kv_ptrs,
-        dst_kv_mem_kinds=(
-            _unpack_kv_mem_kinds(msg[18], len(dst_kv_ptrs))
-            if len(msg) > 18
-            else ["VRAM"] * len(dst_kv_ptrs)
-        ),
-        dst_aux_ptrs=_unpack_u64s(msg[6]),
-        dst_aux_item_lens=_unpack_u64s(msg[7]) if msg[7] else None,
-        dst_state_data_ptrs=unpack_int_lists(msg[8], "Q") if _has(msg, 8) else [],
-        gpu_id=int(msg[9].decode("ascii")),
-        decode_tp_size=int(msg[10].decode("ascii")),
-        decode_tp_rank=int(msg[11].decode("ascii")),
+    layout = NixlPeerLayout(
+        dst_tp_rank=int(msg[11].decode("ascii")),
+        dst_attn_tp_size=int(msg[10].decode("ascii")),
         dst_kv_item_len=dst_kv_item_len,
-        dst_kv_item_lens=dst_kv_item_lens,
+        dst_state_item_lens=unpack_int_lists(msg[13], "I") if _has(msg, 13) else [],
+        dst_state_dim_per_tensor=(
+            unpack_int_lists(msg[14], "I") if _has(msg, 14) else []
+        ),
         dst_kv_layer_ids=(
             list(struct.unpack(f"{len(msg[21]) // 4}I", msg[21]))
             if _has(msg, 21)
             else []
         ),
+        dst_state_layer_ids=unpack_int_lists(msg[20], "I") if _has(msg, 20) else [],
         dst_dcp_size=int(msg[22].decode("ascii")) if _has(msg, 22) else 1,
         dst_dcp_rank=int(msg[23].decode("ascii")) if _has(msg, 23) else 0,
         dst_draft_rows_dcp_collapsed=len(msg) > 25 and msg[25] == b"1",
-        dst_unified_layout=json.loads(msg[26]) if _has(msg, 26) else None,
-        dst_num_slots=int(msg[17].decode("ascii")) if _has(msg, 17) else None,
-        dst_state_item_lens=unpack_int_lists(msg[13], "I") if _has(msg, 13) else [],
-        dst_state_dim_per_tensor=(
-            unpack_int_lists(msg[14], "I") if _has(msg, 14) else []
-        ),
-        dst_state_layer_ids=unpack_int_lists(msg[20], "I") if _has(msg, 20) else [],
-        staging_base_ptr=(
-            struct.unpack("Q", msg[15])[0] if len(msg) > 15 and len(msg[15]) == 8 else 0
-        ),
+        dst_kv_item_lens=dst_kv_item_lens,
+        dst_aux_item_lens=_unpack_u64s(msg[7]) if msg[7] else None,
         staging_total_size=int(msg[16].decode("ascii")) if _has(msg, 16) else 0,
+        dst_kv_mem_kinds=(
+            _unpack_kv_mem_kinds(msg[18], len(dst_kv_ptrs))
+            if len(msg) > 18
+            else ["VRAM"] * len(dst_kv_ptrs)
+        ),
+        dst_num_slots=int(msg[17].decode("ascii")) if _has(msg, 17) else None,
         # Absent on decodes that predate prepared state transfers.
         dst_state_data_lens=unpack_int_lists(msg[24], "Q") if _has(msg, 24) else [],
+        dst_unified_layout=json.loads(msg[26]) if _has(msg, 26) else None,
+    )
+    return KVArgsRegisterInfo.from_bases(
+        endpoint=msg[1].decode("ascii"),
+        dst_port=int(msg[2].decode("ascii")),
+        gpu_id=int(msg[9].decode("ascii")),
+        agent_name=msg[3].decode("ascii"),
+        agent_metadata=msg[4],
+        kv=dst_kv_ptrs,
+        aux=_unpack_u64s(msg[6]),
+        state=unpack_int_lists(msg[8], "Q") if _has(msg, 8) else [],
+        staging=(
+            struct.unpack("Q", msg[15])[0] if len(msg) > 15 and len(msg[15]) == 8 else 0
+        ),
+        layout=layout,
     )
 
 

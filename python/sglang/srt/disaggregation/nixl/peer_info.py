@@ -1,15 +1,27 @@
-"""What a NIXL prefill rank learns about a decode peer: its buffers, from
-REGISTER, and per request where to write, from TRANSFER. The wire codecs
+"""What a NIXL prefill rank learns about a decode peer: its buffers and layout,
+from REGISTER, and per request where to write, from TRANSFER. The wire codecs
 produce and consume these; handlers never see frames."""
 
 from __future__ import annotations
 
 import dataclasses
-from typing import TYPE_CHECKING, List, Optional
+from typing import TYPE_CHECKING, List, Optional, Sequence, Tuple
 
 import msgspec
 import numpy as np
 import numpy.typing as npt
+
+from sglang.srt.disaggregation.common.peer import Peer, PeerLayout
+from sglang.srt.disaggregation.nixl.buffers import (
+    PEER_STAGING_KEY,
+    BufferKeys,
+    NixlBufferKey,
+    buffer_devices,
+)
+from sglang.srt.disaggregation.nixl.transport import (
+    NixlBufferExport,
+    NixlRemoteBuffers,
+)
 
 if TYPE_CHECKING:
     from sglang.srt.disaggregation.common.staging_handler import StagingTransferInfo
@@ -33,6 +45,9 @@ def normalize_kv_mem_kinds(kinds: Optional[List[str]], expected_len: int) -> Lis
 
 
 class KVXferPreparedSegment(msgspec.Struct, frozen=True):
+    """A run of KV entries of one (source, destination) memory kind and the
+    dlists prepared for it."""
+
     start: int
     end: int
     src_layout: str
@@ -58,42 +73,119 @@ class TransferInfo:
     staging: Optional[StagingTransferInfo] = None
 
 
-@dataclasses.dataclass
-class KVArgsRegisterInfo:
-    """A decode rank's buffers and layout, from its REGISTER. Prefill itself
-    fills requires_dcp_relayout, the dcp_* fields, dst_homogeneous_mem_kind,
-    kv_xfer_segments and unified_layout_error while preparing transfers."""
+class NixlPeerLayout(PeerLayout, frozen=True):
+    """PeerLayout plus the geometry only the NIXL send paths plan from."""
 
-    room: str
+    # "VRAM" or "DRAM" per KV buffer; the export's KV devices derive from it.
+    # A NIXL dlist holds one kind, so mixed kinds are planned as segments.
+    dst_kv_mem_kinds: List[str] = []
+    # KV slots per entry; None when the decode predates the field.
+    dst_num_slots: Optional[int] = None
+    # Bytes of each state tensor, parallel to the decode's state_types; empty
+    # when the decode predates prepared state transfers.
+    dst_state_data_lens: List[List[int]] = []
+    # The decode's unified-memory layout marker; None without unified memory.
+    dst_unified_layout: Optional[dict] = None
+
+
+class KVArgsRegisterInfo(msgspec.Struct, frozen=True):
+    """A decode rank's REGISTER: the transport's export, the protocol's keys for
+    it, and the layout. Only the wire codecs read inside the export."""
+
     endpoint: str
     dst_port: int
-    agent_name: str
-    agent_metadata: bytes
-    dst_kv_ptrs: list[int]
-    dst_kv_mem_kinds: list[str]
-    dst_aux_ptrs: list[int]
-    dst_state_data_ptrs: List[List[int]]
+    # The decode's GPU index. With the KV memory kinds it is how the wire
+    # carries each buffer's device, so only the wire codecs read it.
     gpu_id: int
-    decode_tp_size: int
-    decode_tp_rank: int
-    dst_kv_item_len: int
-    dst_kv_item_lens: list[int]
-    dst_kv_layer_ids: list[int] = dataclasses.field(default_factory=list)
-    dst_dcp_size: int = 1
-    dst_dcp_rank: int = 0
-    requires_dcp_relayout: bool = False
-    dcp_token_item_lens: Optional[List[int]] = None
+    keys: BufferKeys
+    # Covers `keys` in flat() order, then the staging ring if it exports one.
+    export: NixlBufferExport
+    layout: NixlPeerLayout
+
+    @classmethod
+    def from_bases(
+        cls,
+        *,
+        endpoint: str,
+        dst_port: int,
+        gpu_id: int,
+        agent_name: str,
+        agent_metadata: bytes,
+        kv: Sequence[int],
+        aux: Sequence[int],
+        state: Sequence[Sequence[int]],
+        staging: int,
+        layout: NixlPeerLayout,
+    ) -> KVArgsRegisterInfo:
+        """Built by a wire codec from the base addresses it parsed: `staging` is
+        the ring's, 0 without one, and the layout has one memory kind per `kv`."""
+        ptrs = (list(kv), list(aux), [list(tensors) for tensors in state])
+        keys = BufferKeys.for_buffers(*ptrs)
+        bases = dict(keys.pair(*ptrs))
+        devices = buffer_devices(
+            keys=keys, kv_mem_kinds=layout.dst_kv_mem_kinds, gpu_id=gpu_id
+        )
+        if staging:
+            bases[PEER_STAGING_KEY] = staging
+            devices[PEER_STAGING_KEY] = gpu_id
+        return cls(
+            endpoint=endpoint,
+            dst_port=dst_port,
+            gpu_id=gpu_id,
+            keys=keys,
+            export=NixlBufferExport(
+                agent_name=agent_name,
+                metadata=agent_metadata,
+                bases=list(bases.values()),
+                devices=[devices[key] for key in bases],
+            ),
+            layout=layout,
+        )
+
+    def split_bases(self) -> Tuple[List[int], List[int], List[List[int]], int]:
+        """The export's base addresses as a wire codec lists them: KV, aux,
+        each state type's, and the staging ring's, 0 without one."""
+        num_keys = len(self.keys.flat())
+        kv, aux, state = self.keys.unflatten(self.export.bases[:num_keys])
+        staging = self.export.bases[num_keys:]
+        return kv, aux, state, staging[0] if staging else 0
+
+    @property
+    def name(self) -> str:
+        """The name the decode's legacy room messages carry: its agent name."""
+        return self.export.agent_name
+
+    @property
+    def import_keys(self) -> List[NixlBufferKey]:
+        """The names to import `export` under."""
+        return self.keys.flat() + ([PEER_STAGING_KEY] if self.has_staging else [])
+
+    @property
+    def has_staging(self) -> bool:
+        return len(self.export.bases) > len(self.keys.flat())
+
+    @property
+    def state_registered(self) -> Tuple[Tuple[bool, ...], ...]:
+        """False for a state tensor the decode left unregistered, which it
+        lists with a zero address; parallel to keys.state."""
+        state = self.split_bases()[2]
+        return tuple(tuple(ptr != 0 for ptr in tensors) for tensors in state)
+
+
+class NixlPeer(Peer, frozen=True, eq=False):
+    """A NIXL decode registration; `name` is its agent name."""
+
+    # None for a registration rejected before import: NIXL loads no agent for it.
+    remote: Optional[NixlRemoteBuffers]
+    layout: NixlPeerLayout
+    keys: BufferKeys
+    # The registration exported a staging ring under PEER_STAGING_KEY.
+    has_staging: bool
+    # False for a state tensor the decode left unregistered; parallel to
+    # keys.state.
+    state_registered: Tuple[Tuple[bool, ...], ...]
+    # Planned with the KV dlists, as dcp_token_item_lens is; None when that
+    # path does not apply, and on a rejected peer.
     dcp_dst_region_indices: Optional[List[int]] = None
-    dst_draft_rows_dcp_collapsed: bool = False
-    dst_num_slots: Optional[int] = None
-    dst_state_item_lens: List[List[int]] = dataclasses.field(default_factory=list)
-    dst_state_dim_per_tensor: List[List[int]] = dataclasses.field(default_factory=list)
-    dst_state_layer_ids: List[List[int]] = dataclasses.field(default_factory=list)
     dst_homogeneous_mem_kind: Optional[str] = None
     kv_xfer_segments: Optional[List[KVXferPreparedSegment]] = None
-    staging_base_ptr: int = 0
-    staging_total_size: int = 0
-    dst_state_data_lens: List[List[int]] = dataclasses.field(default_factory=list)
-    dst_aux_item_lens: Optional[List[int]] = None
-    dst_unified_layout: Optional[dict] = None
-    unified_layout_error: Optional[str] = None

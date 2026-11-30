@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import enum
-from typing import Iterable, List, Sequence, Tuple
+from typing import Dict, Iterable, List, Sequence, Tuple
 
 import msgspec
 import numpy as np
@@ -102,6 +102,19 @@ class BufferKeys(msgspec.Struct, frozen=True):
         for keys, values in zip(self.state, state_data_ptrs):
             pairs += zip(keys, values)
         return pairs
+
+
+def buffer_devices(
+    *, keys: BufferKeys, kv_mem_kinds: Sequence[str], gpu_id: int
+) -> Dict[BufferKey, int]:
+    """Registration device of each buffer: -1 for host memory, else the GPU."""
+    return dict(
+        keys.pair(
+            [-1 if kind == "DRAM" else gpu_id for kind in kv_mem_kinds],
+            [-1] * len(keys.aux),
+            [[gpu_id] * len(state) for state in keys.state],
+        )
+    )
 
 
 def copy_ranges(blocks: Iterable[Tuple[int, int, int]]) -> npt.NDArray[np.uint64]:

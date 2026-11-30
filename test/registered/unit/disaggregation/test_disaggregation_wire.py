@@ -99,7 +99,7 @@ from sglang.srt.speculative.eagle_disaggregation import (
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.mooncake_utils import attach_mooncake_transport, engine_writes
-from sglang.test.nixl_utils import attach_nixl_transport
+from sglang.test.nixl_utils import attach_nixl_transport, nixl_peer_layout
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=20, suite="base-a-test-cpu")
@@ -1954,19 +1954,20 @@ class TestHeteroTpSwaStateTransfer(CustomTestCase):
             state=prefill.kv_args.state_data_ptrs,
             peers=("decode",),
             peer_state=[dst_ptrs],
+            peer_layout=nixl_peer_layout(
+                dst_attn_tp_size=decode_tp,
+                dst_tp_rank=dst_rank,
+                dst_state_item_lens=[[item_len] * len(dst_ptrs)],
+            ),
         )
         prefill.enable_kv_packing = False
         prefill._prepared_state_plans = {}
         prefill._state_layout_rejections = {}
         handles = list(
             prefill.maybe_send_extra(
-                "decode",
+                prefill._peers["decode"],
                 [np.array(self.SRC_PAGES, dtype=np.int32)],
-                [dst_ptrs],
                 [self.DST_PAGES],
-                decode_tp,
-                decode_tp_rank=dst_rank,
-                dst_state_item_lens=[[item_len] * len(dst_ptrs)],
             )
         )
         self.assertEqual(len(handles), 1)
@@ -2950,6 +2951,15 @@ class TestNixlWireHv1Tv1(CustomTestCase):
         )
         return manager
 
+    @staticmethod
+    def _by_value(info):
+        """A parsed registration's contents: its export compares by identity."""
+        export = info.export
+        return (
+            (info.endpoint, info.dst_port, info.gpu_id, info.keys, info.layout),
+            (export.agent_name, export.metadata, export.bases, export.devices),
+        )
+
     def test_registration_is_the_same_in_both_versions(self):
         for staging, unified in product((False, True), repeat=2):
             with self.subTest(staging=staging, unified=unified):
@@ -2963,19 +2973,23 @@ class TestNixlWireHv1Tv1(CustomTestCase):
                         manager.peer_wire_version("10.0.0.2", 7000), version
                     )
                     infos.append(info)
-                self.assertEqual(infos[0], infos[1])
+                self.assertEqual(self._by_value(infos[0]), self._by_value(infos[1]))
                 # An hv1 TRANSFER from this rank resolves to its agent name.
                 self.assertEqual(
                     manager._peer_agents, {("10.0.0.2", 7000): "decode-agent"}
                 )
                 info = infos[1]
-                self.assertEqual(info.agent_metadata, b"\x00agent-metadata")
-                self.assertEqual(info.dst_kv_mem_kinds, ["VRAM", "DRAM"])
-                self.assertEqual(info.dst_num_slots, 64)
-                self.assertEqual(info.dst_state_data_lens, [[256, 512]])
-                self.assertEqual(info.staging_base_ptr, 0x9000 if staging else 0)
+                self.assertEqual(info.export.metadata, b"\x00agent-metadata")
+                # KV on GPU 3 and on the host, aux on the host, state on GPU 3.
                 self.assertEqual(
-                    info.dst_unified_layout,
+                    info.export.devices, (3, -1, -1, 3, 3) + ((3,) if staging else ())
+                )
+                self.assertEqual(info.layout.dst_kv_mem_kinds, ["VRAM", "DRAM"])
+                self.assertEqual(info.layout.dst_num_slots, 64)
+                self.assertEqual(info.layout.dst_state_data_lens, [[256, 512]])
+                self.assertEqual(info.split_bases()[3], 0x9000 if staging else 0)
+                self.assertEqual(
+                    info.layout.dst_unified_layout,
                     manager._unified_wire_layout() if unified else None,
                 )
 

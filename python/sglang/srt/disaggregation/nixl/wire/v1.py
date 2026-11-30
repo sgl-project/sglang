@@ -20,6 +20,7 @@ from sglang.srt.disaggregation.common.messages import (
 )
 from sglang.srt.disaggregation.nixl.peer_info import (
     KVArgsRegisterInfo,
+    NixlPeerLayout,
     TransferInfo,
     normalize_kv_mem_kinds,
 )
@@ -116,44 +117,46 @@ def _decode_unified_layout(layout: Optional[NixlUnifiedLayout]) -> Optional[dict
 
 def encode_register(info: KVArgsRegisterInfo) -> Tuple[WireRegister, List[bytes]]:
     """The decode rank's own registration: the body and its export blob."""
-    has_staging = info.staging_total_size > 0
-    bases = [*info.dst_kv_ptrs, *info.dst_aux_ptrs]
-    for ptrs in info.dst_state_data_ptrs:
+    layout = info.layout
+    kv_ptrs, aux_ptrs, state_ptrs, staging_base_ptr = info.split_bases()
+    has_staging = layout.staging_total_size > 0
+    bases = [*kv_ptrs, *aux_ptrs]
+    for ptrs in state_ptrs:
         bases.extend(ptrs)
     if has_staging:
-        bases.append(info.staging_base_ptr)
+        bases.append(staging_base_ptr)
     export = NixlExport(
-        agent_name=info.agent_name,
-        agent_metadata=info.agent_metadata,
+        agent_name=info.export.agent_name,
+        agent_metadata=info.export.metadata,
         gpu_id=info.gpu_id,
         bases=bases,
-        kv_mem_kinds=list(info.dst_kv_mem_kinds),
-        num_slots=info.dst_num_slots,
-        state_data_lens=[list(lens) for lens in info.dst_state_data_lens],
-        unified_layout=_encode_unified_layout(info.dst_unified_layout),
+        kv_mem_kinds=list(layout.dst_kv_mem_kinds),
+        num_slots=layout.dst_num_slots,
+        state_data_lens=[list(lens) for lens in layout.dst_state_data_lens],
+        unified_layout=_encode_unified_layout(layout.dst_unified_layout),
     )
     register = WireRegister(
         host=info.endpoint,
         port=info.dst_port,
         export=0,
-        tp_rank=info.decode_tp_rank,
-        attn_tp_size=info.decode_tp_size,
-        kv_item_len=info.dst_kv_item_len,
-        num_kv_buffers=len(info.dst_kv_ptrs),
-        num_aux_buffers=len(info.dst_aux_ptrs),
-        num_state_buffers=[len(ptrs) for ptrs in info.dst_state_data_ptrs],
-        kv_item_lens=list(info.dst_kv_item_lens),
+        tp_rank=layout.dst_tp_rank,
+        attn_tp_size=layout.dst_attn_tp_size,
+        kv_item_len=layout.dst_kv_item_len,
+        num_kv_buffers=len(kv_ptrs),
+        num_aux_buffers=len(aux_ptrs),
+        num_state_buffers=[len(ptrs) for ptrs in state_ptrs],
+        kv_item_lens=list(layout.dst_kv_item_lens),
         aux_item_lens=(
-            None if info.dst_aux_item_lens is None else list(info.dst_aux_item_lens)
+            None if layout.dst_aux_item_lens is None else list(layout.dst_aux_item_lens)
         ),
-        state_item_lens=[list(lens) for lens in info.dst_state_item_lens],
-        state_dim_per_tensor=[list(dims) for dims in info.dst_state_dim_per_tensor],
-        kv_layer_ids=list(info.dst_kv_layer_ids),
-        state_layer_ids=[list(ids) for ids in info.dst_state_layer_ids],
-        dcp_size=info.dst_dcp_size,
-        dcp_rank=info.dst_dcp_rank,
-        draft_rows_dcp_collapsed=info.dst_draft_rows_dcp_collapsed,
-        staging_total_size=info.staging_total_size,
+        state_item_lens=[list(lens) for lens in layout.dst_state_item_lens],
+        state_dim_per_tensor=[list(dims) for dims in layout.dst_state_dim_per_tensor],
+        kv_layer_ids=list(layout.dst_kv_layer_ids),
+        state_layer_ids=[list(ids) for ids in layout.dst_state_layer_ids],
+        dcp_size=layout.dst_dcp_size,
+        dcp_rank=layout.dst_dcp_rank,
+        draft_rows_dcp_collapsed=layout.dst_draft_rows_dcp_collapsed,
+        staging_total_size=layout.staging_total_size,
     )
     return register, [encode_export(export)]
 
@@ -194,36 +197,38 @@ def parse_register(inbound: Inbound) -> KVArgsRegisterInfo:
         )
     except ValueError as e:
         raise WireError(f"REGISTER export: {e}") from e
-    return KVArgsRegisterInfo(
-        room="None",
-        endpoint=register.host,
-        dst_port=register.port,
-        agent_name=export.agent_name,
-        agent_metadata=export.agent_metadata,
-        dst_kv_ptrs=bases.kv,
-        dst_kv_mem_kinds=kv_mem_kinds,
-        dst_aux_ptrs=bases.aux,
-        dst_state_data_ptrs=bases.state,
-        gpu_id=export.gpu_id,
-        decode_tp_size=register.attn_tp_size,
-        decode_tp_rank=register.tp_rank,
+    layout = NixlPeerLayout(
+        dst_tp_rank=register.tp_rank,
+        dst_attn_tp_size=register.attn_tp_size,
         dst_kv_item_len=register.kv_item_len,
-        dst_kv_item_lens=list(register.kv_item_lens),
+        dst_state_item_lens=[list(lens) for lens in register.state_item_lens],
+        dst_state_dim_per_tensor=[list(dims) for dims in register.state_dim_per_tensor],
         dst_kv_layer_ids=list(register.kv_layer_ids),
+        dst_state_layer_ids=[list(ids) for ids in register.state_layer_ids],
         dst_dcp_size=register.dcp_size,
         dst_dcp_rank=register.dcp_rank,
         dst_draft_rows_dcp_collapsed=register.draft_rows_dcp_collapsed,
-        dst_num_slots=export.num_slots,
-        dst_state_item_lens=[list(lens) for lens in register.state_item_lens],
-        dst_state_dim_per_tensor=[list(dims) for dims in register.state_dim_per_tensor],
-        dst_state_layer_ids=[list(ids) for ids in register.state_layer_ids],
-        staging_base_ptr=bases.staging,
-        staging_total_size=register.staging_total_size,
-        dst_state_data_lens=[list(lens) for lens in export.state_data_lens],
+        dst_kv_item_lens=list(register.kv_item_lens),
         dst_aux_item_lens=(
             None if register.aux_item_lens is None else list(register.aux_item_lens)
         ),
+        staging_total_size=register.staging_total_size,
+        dst_kv_mem_kinds=kv_mem_kinds,
+        dst_num_slots=export.num_slots,
+        dst_state_data_lens=[list(lens) for lens in export.state_data_lens],
         dst_unified_layout=_decode_unified_layout(export.unified_layout),
+    )
+    return KVArgsRegisterInfo.from_bases(
+        endpoint=register.host,
+        dst_port=register.port,
+        gpu_id=export.gpu_id,
+        agent_name=export.agent_name,
+        agent_metadata=export.agent_metadata,
+        kv=bases.kv,
+        aux=bases.aux,
+        state=bases.state,
+        staging=bases.staging,
+        layout=layout,
     )
 
 

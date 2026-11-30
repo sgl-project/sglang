@@ -336,10 +336,12 @@ class TestReceiverControlMessages(CustomTestCase):
                 else:
                     parse_register = mooncake_legacy.parse_register
                 info = parse_register(frames)
-                self.assertEqual(info.dst_aux_item_lens, [64] if exchange else None)
-                self.assertEqual(info.dst_kv_item_lens, [16])
-                self.assertEqual(info.dst_state_item_lens, [[32]])
-                self.assertTrue(info.dst_draft_rows_dcp_collapsed)
+                # The NIXL registration holds the decode's geometry in its layout.
+                layout = info.layout if backend == "nixl" else info
+                self.assertEqual(layout.dst_aux_item_lens, [64] if exchange else None)
+                self.assertEqual(layout.dst_kv_item_lens, [16])
+                self.assertEqual(layout.dst_state_item_lens, [[32]])
+                self.assertTrue(layout.dst_draft_rows_dcp_collapsed)
                 if backend == "mooncake":
                     self.assertEqual(info.num_draft_entries, 0)
                     # A peer that predates the draft-count field parses None.
@@ -349,7 +351,7 @@ class TestReceiverControlMessages(CustomTestCase):
                     with_draft = parse_register(frames[:-2] + [b"1"])
                     self.assertEqual(with_draft.num_draft_entries, 1)
                 if backend == "nixl":
-                    self.assertEqual(info.dst_state_data_lens, [[512]])
+                    self.assertEqual(layout.dst_state_data_lens, [[512]])
 
     def test_metadata_wire_is_preserved_for_all_peers(self):
         for backend in self.backends:
