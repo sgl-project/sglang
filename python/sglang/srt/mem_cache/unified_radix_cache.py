@@ -211,6 +211,21 @@ class _StoragePrefetchWait(msgspec.Struct):
     expired: bool = False
 
 
+class _StorageReadSpan(NamedTuple):
+    anchor: NodeId
+    start: int
+    length: int
+    last_page_hash: str
+    extra_key: Optional[str]
+    cache_salt: Optional[str]
+    is_bigram: bool
+
+
+class _SharedStorageRead(NamedTuple):
+    owner: CacheRequestHandle
+    waiters: dict[CacheRequestHandle, None]
+
+
 class _OngoingPrefetch(NamedTuple):
     """Tracks an in-flight storage→host prefetch operation."""
 
@@ -220,6 +235,7 @@ class _OngoingPrefetch(NamedTuple):
     operation: PrefetchOperation
     anchor_lock_params: DecLockRefParams
     comp_xfers: dict[ComponentType, list[PoolTransfer]]
+    read_span: Optional[_StorageReadSpan] = None
 
 
 class UnifiedRadixCache(BasePrefixCache):
@@ -527,6 +543,8 @@ class UnifiedRadixCache(BasePrefixCache):
         # last restorable SWA window (see _record_storage_swa_gap).
         self._storage_swa_gap_end_by_reqid: dict[CacheRequestHandle, int] = {}
         self.ongoing_prefetch: dict[CacheRequestHandle, _OngoingPrefetch] = {}
+        self._shared_storage_reads: dict[_StorageReadSpan, _SharedStorageRead] = {}
+        self._retry_storage_reads: dict[CacheRequestHandle, None] = {}
         self._storage_prefetch_wait: dict[CacheRequestHandle, _StoragePrefetchWait] = {}
         # Rank-agreed L3-hit tokens not yet resolved as usable or unfulfilled.
         # Cache-mode entries survive L3->L2 until H2D succeeds or admission
@@ -3220,14 +3238,11 @@ class UnifiedRadixCache(BasePrefixCache):
         completed_tokens = operation.completed_tokens
         hash_value = operation.hash_value
 
-        (
-            last_host_node_id,
-            prefetch_key,
-            host_indices,
-            _,
-            anchor_lock_params,
-            comp_xfers,
-        ) = self.ongoing_prefetch[request]
+        info = self.ongoing_prefetch[request]
+        last_host_node_id = info.anchor_node_id
+        prefetch_key = info.prefetch_key
+        host_indices = info.host_indices
+        comp_xfers = info.comp_xfers
 
         # All PP/TP ranks will get the same `min_completed_tokens`, because `completed_tokens`
         # and `pool_hits` in their operations are same.  No need to sync cross-rank here.
@@ -3304,7 +3319,13 @@ class UnifiedRadixCache(BasePrefixCache):
                 request, insert_result.prefix_len, reason="already_cached"
             )
 
-        self.dec_host_lock_ref(last_host_node_id, anchor_lock_params)
+        self.dec_host_lock_ref(last_host_node_id, info.anchor_lock_params)
+        self._finish_shared_storage_read(
+            request,
+            info,
+            published=not insert_result.host_insert_dropped
+            and completed_tokens == allocated_tokens,
+        )
         del self.ongoing_prefetch[request]
         self.cache_controller.prefetch_tokens_occupied -= len(prefetch_key)
 
@@ -3618,6 +3639,7 @@ class UnifiedRadixCache(BasePrefixCache):
     ) -> None:
         """Drop an in-flight prefetch, releasing ``host_indices`` and ``extra_pools``."""
         info = self.ongoing_prefetch.pop(request)
+        self._finish_shared_storage_read(request, info, published=False)
         if info.anchor_lock_params is not None:
             self.dec_host_lock_ref(info.anchor_node_id, info.anchor_lock_params)
         if self.buffer_pipeline is not None:
@@ -3838,6 +3860,34 @@ class UnifiedRadixCache(BasePrefixCache):
         # storage hit there, not device_covered.
         return info, hit_tokens - trim_tokens, original_hit_tokens
 
+    def _finish_shared_storage_read(
+        self, request: CacheRequestHandle, info: _OngoingPrefetch, *, published: bool
+    ) -> None:
+        """Release a participant after its L3 read or request terminates."""
+        span = info.read_span
+        if span is None:
+            return
+        if request in self._retry_storage_reads:
+            del self._retry_storage_reads[request]
+            return
+        read = self._shared_storage_reads[span]
+        if read.owner != request:
+            del read.waiters[request]
+            return
+
+        del self._shared_storage_reads[span]
+        for waiter in read.waiters:
+            waiting = self.ongoing_prefetch[waiter]
+            if published:
+                # The regular admission match can now use the shared L2 prefix.
+                self.ongoing_prefetch[waiter] = waiting._replace(read_span=None)
+                self._finish_storage_prefetch(waiter, 0, reason="already_cached")
+                self.revoke_pending_prefetch(waiter)
+            else:
+                # The owner stopped short or was cancelled. These requests
+                # still own their confirmed hits, anchor pins and deadlines.
+                self._retry_storage_reads[waiter] = None
+
     def revoke_pending_prefetch(self, request: CacheRequestHandle) -> None:
         self._finish_storage_prefetch(request, fulfilled_tokens=0, reason="dropped")
         info = self.ongoing_prefetch.get(request)
@@ -3955,6 +4005,32 @@ class UnifiedRadixCache(BasePrefixCache):
                 return self.buffer_pipeline.allocate_and_queue_prefetch(
                     operation, info, hit_tokens, aux_hit_tokens
                 )
+            read_span = None
+            if (
+                self.pp_size == 1
+                and self.prefetch_stop_policy != "best_effort"
+                and self.tree_components == (BASE_COMPONENT_TYPE,)
+                and not operation.pool_transfers
+                and not operation.storage_read_metadata
+                and not operation.assume_stored
+            ):
+                # The last confirmed page hash commits to the entire prefix.
+                # Only full-KV reads can reuse the published L2 span without
+                # separately proving a hybrid checkpoint or a sidecar.
+                key = info.prefetch_key
+                read_span = _StorageReadSpan(
+                    info.anchor_node_id,
+                    operation.storage_start,
+                    hit_tokens,
+                    operation.hash_value[-1],
+                    key.extra_key,
+                    key.cache_salt,
+                    key.is_bigram,
+                )
+                if (read := self._shared_storage_reads.get(read_span)) is not None:
+                    read.waiters[request] = None
+                    self.ongoing_prefetch[request] = info._replace(read_span=read_span)
+                    return True
             aux_hit_tokens = hit_tokens
 
             # Hybrid pools (SWA / Mamba) are trailing-window aligned, so a
@@ -4001,11 +4077,25 @@ class UnifiedRadixCache(BasePrefixCache):
             operation.storage_hit_count = alloc_len
             operation.hash_value = operation.hash_value[: alloc_len // self.page_size]
             operation.host_indices = host_indices
-            self.ongoing_prefetch[request] = info._replace(host_indices=host_indices)
+            if read_span is not None and alloc_len == hit_tokens:
+                self._shared_storage_reads[read_span] = _SharedStorageRead(request, {})
+            else:
+                read_span = None
+            self.ongoing_prefetch[request] = info._replace(
+                host_indices=host_indices, read_span=read_span
+            )
             cc.prefetch_buffer.put(operation)
             return True
 
         def _drain_and_alloc_storage_hit():
+            # Only the normal rank-synchronized drain launches work. Shutdown
+            # calls the local drain after workers have already been stopped.
+            if log_metrics and self._retry_storage_reads:
+                retry, self._retry_storage_reads = self._retry_storage_reads, {}
+                for request in retry:
+                    info = self.ongoing_prefetch[request]
+                    self.ongoing_prefetch[request] = info._replace(read_span=None)
+                    _try_alloc_storage_hit(info.operation)
             # Parked hits first, in line order (buffer only).
             if buffer_mode:
                 parked = self.buffer_pipeline.pending_hit_allocs
