@@ -1976,8 +1976,6 @@ class DeepseekSparseAttnBackend(
             or self.dsa_topk_backend.is_flashinfer()
         ):
             reason = "needs the fused DSA top-k (attention reads indexer rows)"
-        elif envs.SGLANG_OPT_USE_PREFILL_LITE_TOPK.get():
-            reason = "the prefill lite top-k bypasses the indexer row split"
         elif self.kv_cache_dtype != torch.float8_e4m3fn:
             reason = "needs an FP8 KV cache"
         if reason is not None:

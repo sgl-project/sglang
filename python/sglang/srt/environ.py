@@ -2379,6 +2379,9 @@ class Envs:
     # split can use on the first token-sharded pass (warmup), instead of
     # one ~1 min compile on the first use of each capacity mid-serving.
     SGLANG_OPT_DSA_TOKEN_SHARD_PREPLAN = EnvBool(True)
+    # Every N-th prefill lite top-k call (SGLANG_OPT_USE_PREFILL_LITE_TOPK)
+    # also scores a block of its rows on the dense path and logs the index-set recall; 0 = off.
+    SGLANG_DSA_LITE_TOPK_AUDIT_EVERY = EnvInt(0)
     SGLANG_DISABLE_DSA_INDEXER_FUSION = EnvBool(False)
     # HIP analog of CUDA SGLANG_DISABLE_DSA_INDEXER_FUSION (default on).
     # Set 1 for the legacy split writer. Omits Hadamard; pre-quant logits match.
