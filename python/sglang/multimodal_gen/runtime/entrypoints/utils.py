@@ -30,7 +30,7 @@ try:
 except ImportError:  # pragma: no cover
     scipy_wavfile = None
 
-from sglang.multimodal_gen import envs as diffusion_envs
+from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
 from sglang.multimodal_gen.configs.task_type import DataType
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
@@ -39,6 +39,12 @@ from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from sglang.multimodal_gen.runtime.utils.logging_utils import (
     init_logger,
     log_saved_output,
+)
+from sglang.multimodal_gen.runtime.utils.png_encoder import (
+    PARALLEL_PNG_MIN_BYTES,
+    encode_png_parallel,
+    parallel_png_strip_count,
+    png_encoder_executor,
 )
 from sglang.multimodal_gen.runtime.utils.process import local_media_subprocess_env
 from sglang.multimodal_gen.runtime.utils.profiler import maybe_record_function
@@ -605,7 +611,7 @@ def _try_save_cuda_video_direct(
 ) -> bool:
     """Save CUDA frames, or CPU tensor frames with NVENC enabled."""
     video, audio = _split_sample_audio(sample)
-    use_nvenc = diffusion_envs.SGLANG_USE_NVENC
+    use_nvenc = envs.SGLANG_USE_NVENC
     if not (
         isinstance(video, torch.Tensor)
         and video.dim() in (3, 4)
@@ -699,7 +705,7 @@ def _try_save_cuda_videos_direct(
 ) -> list[bool] | None:
     """Save independent CUDA videos concurrently when memory permits."""
     if (
-        diffusion_envs.SGLANG_USE_NVENC
+        envs.SGLANG_USE_NVENC
         or len(samples) < 2
         or len(samples) != len(save_file_paths)
     ):
@@ -1239,6 +1245,18 @@ def _encode_image_frame(
             frame = frame[..., 0]
         if compress_level == 0 and frame.dtype == np.uint8:
             return _encode_png_stored(frame)
+        if (
+            frame.dtype == np.uint8
+            and (frame.ndim == 2 or (frame.ndim == 3 and frame.shape[-1] in (3, 4)))
+            and frame.nbytes >= PARALLEL_PNG_MIN_BYTES
+            and not envs.SGLANG_DIFFUSION_DISABLE_PARALLEL_PNG
+        ):
+            return encode_png_parallel(
+                frame,
+                compress_level=compress_level,
+                num_strips=parallel_png_strip_count(frame),
+                executor=png_encoder_executor(),
+            )
         buffer = io.BytesIO()
         Image.fromarray(frame).save(buffer, format="PNG", compress_level=compress_level)
         return buffer.getvalue()
