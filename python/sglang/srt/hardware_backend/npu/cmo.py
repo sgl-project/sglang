@@ -1,9 +1,5 @@
 import torch
-
-from sglang.srt.utils.device import is_npu
-
-if is_npu():
-    from sgl_kernel_npu.operators import data_move as npu_data_move_ops
+from sgl_kernel_npu.operators import data_move as npu_data_move_ops
 
 cmo_stream = None
 share_stream = None

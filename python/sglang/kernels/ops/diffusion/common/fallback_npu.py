@@ -1,9 +1,5 @@
 import torch
-
-from sglang.srt.utils.device import is_npu
-
-if is_npu():
-    from sgl_kernel_npu.operators import rope as npu_rope_ops
+from sgl_kernel_npu.operators import rope as npu_rope_ops
 
 NPU_ROTARY_MUL_MAX_NUM_HEADS = 1000
 NPU_ROTARY_MUL_MAX_HEAD_SIZE = 896

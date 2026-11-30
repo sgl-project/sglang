@@ -1,18 +1,13 @@
 from __future__ import annotations
 
+import logging
 from typing import TYPE_CHECKING, Optional
 
 import torch
+from sgl_kernel_npu.operators import matmul as npu_matmul_ops
 
 if TYPE_CHECKING:
     from sglang.srt.layers.quantization.base_config import QuantizationConfig
-
-import logging
-
-from sglang.srt.utils.device import is_npu
-
-if is_npu():
-    from sgl_kernel_npu.operators import matmul as npu_matmul_ops
 
 logger = logging.getLogger(__name__)
 

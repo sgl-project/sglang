@@ -43,12 +43,13 @@ from sglang.srt.runtime_context import get_parallel, get_platform
 from sglang.srt.utils import is_hip
 from sglang.srt.utils.device import is_fi_a2a_supported, is_npu
 
-if is_npu():
-    from sgl_kernel_npu.operators.attention import attention_update
-
 logger = logging.getLogger(__name__)
 
 _is_hip = is_hip()
+_is_npu = is_npu()
+
+if _is_npu:
+    from sgl_kernel_npu.operators.attention import attention_update
 
 
 def _ag_lse(cp_attn_lse: torch.Tensor, cp_group: GroupCoordinator) -> torch.Tensor:

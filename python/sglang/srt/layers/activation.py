@@ -24,9 +24,7 @@ from transformers import PretrainedConfig
 
 from sglang.kernels.arch import current_arch
 from sglang.kernels.fused_op import BaseFusedOp
-from sglang.srt.distributed import (
-    divide,
-)
+from sglang.srt.distributed import divide
 from sglang.srt.environ import envs
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.utils.common import set_weight_attrs
@@ -48,11 +46,9 @@ from sglang.srt.utils import (
 )
 from sglang.srt.utils.common import dynamic_import
 
-if is_npu():
-    from sgl_kernel_npu.operators import activation as npu_activation_ops
-
 _is_cuda = is_cuda()
 _is_musa = is_musa()
+_is_npu = is_npu()
 _is_cpu_amx_available = cpu_has_amx_support()
 _is_cpu = is_cpu()
 _is_hip = is_hip()
@@ -87,9 +83,7 @@ if _is_cuda:
     from sglang.kernels.ops.activation.activation import (
         gelu_tanh_and_mul as _jit_gelu_tanh_and_mul,
     )
-    from sglang.kernels.ops.activation.activation import (
-        relu2,
-    )
+    from sglang.kernels.ops.activation.activation import relu2
     from sglang.kernels.ops.activation.activation import (
         silu_and_mul as _jit_silu_and_mul,
     )
@@ -126,6 +120,9 @@ elif _is_musa:
 if _use_aiter:
     from aiter import silu_and_mul as _aiter_silu_and_mul
 
+
+if _is_npu:
+    from sgl_kernel_npu.operators import activation as npu_activation_ops
 
 if is_mlu():
     import torch_mlu_ops

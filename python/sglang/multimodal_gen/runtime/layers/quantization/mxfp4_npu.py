@@ -32,7 +32,9 @@ from sglang.multimodal_gen.runtime.models.parameter import ModelWeightParameter
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
-if current_platform.is_npu():
+_is_npu = current_platform.is_npu()
+
+if _is_npu:
     from sgl_kernel_npu.operators import data_move as npu_data_move_ops
     from sgl_kernel_npu.operators import matmul as npu_matmul_ops
     from sgl_kernel_npu.operators import quant as npu_quant_ops

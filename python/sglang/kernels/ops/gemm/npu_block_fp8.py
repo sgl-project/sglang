@@ -9,12 +9,8 @@ groups may be empty.
 from typing import Optional
 
 import torch
-
-from sglang.srt.utils.device import is_npu
-
-if is_npu():
-    from sgl_kernel_npu.operators import matmul as npu_matmul_ops
-    from sgl_kernel_npu.operators import quant as npu_quant_ops
+from sgl_kernel_npu.operators import matmul as npu_matmul_ops
+from sgl_kernel_npu.operators import quant as npu_quant_ops
 
 
 def _quantize_input(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
