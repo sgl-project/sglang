@@ -144,5 +144,6 @@ class TestKimiK3PipelineLayers(CustomTestCase):
                 self.assertIsNotNone(model.language_model)
                 self._assert_runner_bank(model, "KimiK3ForConditionalGeneration", 3, 6)
 
+
 if __name__ == "__main__":
     unittest.main()
