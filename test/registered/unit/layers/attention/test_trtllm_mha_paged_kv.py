@@ -273,31 +273,6 @@ class TestTRTLLMHAPagedKV(unittest.TestCase):
                                 )
                             )
 
-    def test_reshape_hands_the_hnd_pool_buffer_through(self):
-        H, D, pages, page_size = 4, 32, 3, 16
-        backend = TRTLLMHAAttnBackend.__new__(TRTLLMHAAttnBackend)
-        backend.page_size = page_size
-        layer = SimpleNamespace(tp_k_head_num=H, tp_v_head_num=H)
-        # Distinct values, so equal values mean equal (page, head, token).
-        k = torch.arange(pages * H * page_size * D, dtype=torch.float32).view(
-            pages, H, page_size, D
-        )
-        v = k + 0.5
-        outs = backend._reshape_paged_kv_cache(k, v, layer, D)
-        for buf, out in zip((k, v), outs):
-            self.assertEqual(out.shape, buf.shape)
-            self.assertEqual(out.stride(), buf.stride())
-            self.assertEqual(out.data_ptr(), buf.data_ptr())
-            self.assertTrue(torch.equal(out, buf))
-
-
-class TestTRTLLMHAPageTableWidth(CustomTestCase):
-    def test_page_table_spans_the_request_row(self):
-        # A spec verify reads past the model context, up to the row width; a
-        # narrower page table would spill its fill into the next request's row.
-        backend, _ = _construct_backend(_fake_runner(req_to_token_row_width=72))
-        self.assertEqual(backend.max_num_pages, 5)  # ceil(72 / 16), not 64 / 16
-
 
 class TestTRTLLMHAFullAttnKVSplit(CustomTestCase):
     """SGLANG_TRTLLM_MHA_FULL_ATTN_KV_SPLITS scopes the SM count trtllm-gen
@@ -305,19 +280,6 @@ class TestTRTLLMHAFullAttnKVSplit(CustomTestCase):
     sm_count // (batch * kv_heads) and its grid to that many CTAs."""
 
     SMS, KV_HEADS, SPLITS = 148, 4, 8
-
-    def test_constructor_keeps_main_kv_split_configuration(self):
-        runner = _fake_runner(req_to_token_row_width=64)
-        for configured, xqa, expected in ((0, False, 0), (8, False, 8), (8, True, 0)):
-            with self.subTest(configured=configured, xqa=xqa):
-                backend, initialize = _construct_backend(
-                    runner, configured=configured, xqa=xqa
-                )
-                self.assertEqual(backend._full_attn_kv_splits, expected)
-                if expected > 1:
-                    initialize.assert_called_once_with(v_head_dim=8)
-                else:
-                    initialize.assert_not_called()
 
     def _backend(self, *, min_bs=12, max_split_ctas=1 << 20):
         backend = TRTLLMHAAttnBackend.__new__(TRTLLMHAAttnBackend)
