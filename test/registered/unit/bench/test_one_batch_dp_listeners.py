@@ -6,6 +6,8 @@ import threading
 import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -213,8 +215,10 @@ class TestDpListenerSplit(CustomTestCase):
         self.recorders.append(recorder)
         return recorder
 
-    def _run(self, base, **bench_kwargs):
+    def _run(self, base, *, tokenizer=None, **bench_kwargs):
         """run_benchmark_internal against `base`; prompt g's tokens are g + 1."""
+        if tokenizer is None:
+            tokenizer = SimpleNamespace()
         prompts = [
             SimpleNamespace(prompt=[g + 1] * INPUT_LEN) for g in range(BATCH_SIZE)
         ]
@@ -233,9 +237,7 @@ class TestDpListenerSplit(CustomTestCase):
                 "acquire_endpoint",
                 lambda *args: BenchEndpoint(base_url=base.url),
             ),
-            patch.object(
-                one_batch_server, "get_tokenizer", lambda path: SimpleNamespace()
-            ),
+            patch.object(one_batch_server, "get_tokenizer", lambda path: tokenizer),
             patch.object(one_batch_server, "get_dataset", lambda *a, **k: prompts),
             patch.object(one_batch_server, "BatchStreamRecorder", self._make_recorder),
         ):
@@ -260,6 +262,39 @@ class TestDpListenerSplit(CustomTestCase):
         self.assertEqual(warmed, [[1, 2]] * 3)
         self.assertTrue(all(ids is warmed[0] for ids in warmed))
         self.assertEqual(prompt, [1, 2, 3, 4])
+
+    def test_fixed_prompt_clips_once_across_listeners(self):
+        slices = []
+
+        class PromptIDs(list):
+            def __getitem__(self, index):
+                if isinstance(index, slice):
+                    slices.append(index.stop)
+                return super().__getitem__(index)
+
+        rank0 = self._listener(serves_metrics=True)
+        rank1 = self._listener()
+        rank0.server_info = _server_info(
+            [{"dp_rank": 0, "url": rank0.url}, {"dp_rank": 1, "url": rank1.url}]
+        )
+        full_prompt = [1, 2, 3, 4]
+        tokenizer = SimpleNamespace(encode=lambda _: PromptIDs(full_prompt))
+        with TemporaryDirectory() as tmp:
+            prompt_file = Path(tmp) / "prompt.txt"
+            prompt_file.write_text("fixed prompt", encoding="utf-8")
+            self._run(
+                rank0,
+                tokenizer=tokenizer,
+                fixed_prompt_file=str(prompt_file),
+                cache_hit_rate=0.5,
+            )
+
+        for listener, size in ((rank0, 3), (rank1, 2)):
+            (warmed,) = listener.generate_bodies(stream=False)
+            (sent,) = listener.generate_bodies(stream=True)
+            self.assertEqual(warmed["input_ids"], [full_prompt[:2]] * size)
+            self.assertEqual(sent["input_ids"], [full_prompt] * size)
+        self.assertEqual(slices, [2])
 
     def test_batch_spreads_over_listeners(self):
         delay = 0.5

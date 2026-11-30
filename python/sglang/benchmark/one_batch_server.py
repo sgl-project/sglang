@@ -544,8 +544,8 @@ def _warmup_prefixes(input_ids: List[List[int]], prefix_len: int) -> List[List[i
 
 def _warmup_cache(
     url: str,
-    input_ids: List[List[int]],
-    input_len: int,
+    prefix_ids: List[List[int]],
+    cached_token_len: int,
     cache_hit_rate: float,
     dataset_name: str = "random",
     image_data: Optional[List] = None,
@@ -557,8 +557,8 @@ def _warmup_cache(
 
     Args:
         url: Server URL
-        input_ids: List of input token id lists
-        input_len: Length of input tokens
+        prefix_ids: Token ID prefixes to send to this listener
+        cached_token_len: Target prefix length before clipping to each prompt
         cache_hit_rate: Fraction of input tokens to cache (0.0-1.0)
         dataset_name: Name of the dataset (used to determine if image data should be included)
         image_data: Optional image data for VLM models
@@ -566,20 +566,15 @@ def _warmup_cache(
         model_name: Model name (required for vllm backend)
         trust_env: False to skip the environment's proxy (see `_http_session`)
     """
-    cached_token_len = int(input_len * cache_hit_rate)
-    if cached_token_len <= 0:
-        return
-
     print(
         f"Warming up cache with {cache_hit_rate * 100:.1f}% hit rate "
         f"({cached_token_len} tokens per request)"
     )
-    cache_warmup_input_ids = _warmup_prefixes(input_ids, cached_token_len)
 
     if backend == "vllm":
         cache_warmup_payload = {
             "model": model_name,
-            "prompt": cache_warmup_input_ids,
+            "prompt": prefix_ids,
             "max_tokens": 1,
             "temperature": 0.0,
             "stream": False,
@@ -587,7 +582,7 @@ def _warmup_cache(
         gen_url = url + "/v1/completions"
     else:
         cache_warmup_payload = {
-            "input_ids": cache_warmup_input_ids,
+            "input_ids": prefix_ids,
             "sampling_params": {
                 "temperature": 0.0,
                 "max_new_tokens": 1,  # Minimal output, just to populate cache
@@ -1023,21 +1018,30 @@ def run_one_case(
         if baseline is not None:
             prompt_tokens_sent = baseline[1]
 
-    # Warm up cache if cache_hit_rate > 0.0, each prefix on the listener (DP
-    # rank) that serves its prompt below.
-    if cache_hit_rate > 0.0:
-        if prompt_tokens_sent is not None:
-            cached_token_len = int(input_len * cache_hit_rate)
-            prompt_tokens_sent += sum(
-                min(len(ids), cached_token_len) for ids in input_ids
-            )
+    # Warm each prefix on the listener that serves its prompt below.
+    cached_token_len = int(input_len * cache_hit_rate) if cache_hit_rate > 0.0 else 0
+    if cached_token_len > 0:
+        # Clip the shared fixed prompt once for all DP ranks. Build other
+        # prefixes per listener so they can be released after its warmup.
+        fixed_prefix = (
+            _warmup_prefixes(input_ids[:1], cached_token_len)
+            if fixed_prompt_file
+            else []
+        )
         for gen_base, indices in zip(
             gen_bases, _round_robin_parts(len(input_ids), len(gen_bases))
         ):
+            prefix_ids = (
+                fixed_prefix * len(indices)
+                if fixed_prefix
+                else _warmup_prefixes([input_ids[i] for i in indices], cached_token_len)
+            )
+            if prompt_tokens_sent is not None:
+                prompt_tokens_sent += sum(map(len, prefix_ids))
             _warmup_cache(
                 url=gen_base,
-                input_ids=[input_ids[i] for i in indices],
-                input_len=input_len,
+                prefix_ids=prefix_ids,
+                cached_token_len=cached_token_len,
                 cache_hit_rate=cache_hit_rate,
                 dataset_name=dataset_name,
                 image_data=(
@@ -1047,6 +1051,8 @@ def run_one_case(
                 model_name=model_name,
                 trust_env=not listener_urls,
             )
+            del prefix_ids
+        del fixed_prefix
 
     # Turn on profiler
     profile_link = None
