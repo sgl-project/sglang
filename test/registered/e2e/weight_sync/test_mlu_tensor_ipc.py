@@ -1,4 +1,4 @@
-"""An MLU tensor shares storage across processes with different device indices."""
+"""A fresh producer shares MLU storage with a receiver exposing only that card."""
 
 import os
 import subprocess
@@ -7,12 +7,22 @@ import unittest
 
 import torch
 
-from sglang.srt.utils.patch_torch import monkey_patch_torch_reductions
 from sglang.srt.utils.serialization import MultiprocessingSerializer
 from sglang.test.ci.ci_register import register_mlu_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_mlu_ci(est_time=30, suite="extra-test-2-mlu")
+
+
+def _run_in_subprocess(function, visible_devices, payload=None, timeout=90):
+    script = "import runpy, sys; runpy.run_path(sys.argv[1])[sys.argv[2]]()"
+    subprocess.run(
+        [sys.executable, "-c", script, __file__, function],
+        input=payload,
+        env=dict(os.environ, CN_VISIBLE_DEVICES=visible_devices),
+        check=True,
+        timeout=timeout,
+    )
 
 
 def _consume():
@@ -23,28 +33,21 @@ def _consume():
     torch.mlu.synchronize(0)
 
 
+def _produce():
+    tensor = torch.tensor([1.0, 2.0], device="mlu:1")
+    torch.mlu.synchronize(1)
+
+    # Keep the exporting tensor alive until the consumer exits.
+    _run_in_subprocess("_consume", "1", MultiprocessingSerializer.serialize(tensor))
+
+    # The consumer's in-place update must be visible in the original tensor.
+    torch.testing.assert_close(tensor.cpu(), torch.tensor([2.0, 3.0]))
+
+
 class TestMLUTensorIPC(CustomTestCase):
     def test_tensor_ipc(self):
-        monkey_patch_torch_reductions()
-        tensor = torch.tensor([1.0, 2.0], device="mlu:1")
-        torch.mlu.synchronize(1)
-
-        # Keep the exporting tensor alive until the consumer exits.
-        subprocess.run(
-            [
-                sys.executable,
-                "-c",
-                "import runpy, sys; runpy.run_path(sys.argv[1])['_consume']()",
-                __file__,
-            ],
-            input=MultiprocessingSerializer.serialize(tensor),
-            env=dict(os.environ, CN_VISIBLE_DEVICES="1,0"),
-            check=True,
-            timeout=90,
-        )
-
-        # The consumer's in-place update must be visible in the original tensor.
-        torch.testing.assert_close(tensor.cpu(), torch.tensor([2.0, 3.0]))
+        # Start fresh so another test's reducer registration cannot mask a bug.
+        _run_in_subprocess("_produce", "0,1", timeout=120)
 
 
 if __name__ == "__main__":

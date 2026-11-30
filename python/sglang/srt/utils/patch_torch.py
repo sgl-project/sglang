@@ -40,6 +40,12 @@ if _is_npu:
 SGLANG_TP_RANK = None
 
 
+def register_tensor_ipc_reducers():
+    if _is_mlu:
+        # The producer must encode UUIDs before sending to a different device view.
+        monkey_patch_torch_reductions()
+
+
 def monkey_patch_torch_reductions():
     """Monkey patching before Torch https://github.com/pytorch/pytorch/pull/149248 is fixed"""
 

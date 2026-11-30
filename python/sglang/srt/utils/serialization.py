@@ -48,6 +48,10 @@ class MultiprocessingSerializer:
         Returns:
             bytes or str: The serialized object.
         """
+        from sglang.srt.utils.patch_torch import register_tensor_ipc_reducers
+
+        register_tensor_ipc_reducers()
+
         buf = io.BytesIO()
         ForkingPickler(buf).dump(obj)
         buf.seek(0)
