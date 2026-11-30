@@ -186,6 +186,16 @@ def argmax(logits: torch.Tensor) -> torch.Tensor:
 __all__ = ["argmax", "cake_softmax", "softmax"]
 
 
+register_kernel(
+    KernelSpec(
+        op="sampling.clover_penalty",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.sampling.clover_penalty:clover_penalty",
+        capabilities=frozenset({CapabilityRequirement.CUDA}),
+    )
+)
+
+
 # Migrated from srt/layers/utils/hash.py (RFC #29630, Phase 2.5).
 register_kernel(
     KernelSpec(

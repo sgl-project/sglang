@@ -799,3 +799,15 @@ for _op, _module in (
         )
     )
 del _op, _module
+
+
+register_kernel(
+    KernelSpec(
+        op="attention.clover_local_memory_triton",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.attention.clover_gdn_triton:clover_local_memory_triton",
+        capabilities=frozenset(
+            {CapabilityRequirement.cuda(min_sm=(9, 0), max_sm=(10, 9))}
+        ),
+    )
+)

@@ -39,6 +39,7 @@ def _handle_pd_request(mode, req):
     scheduler._record_kv_event_lora_name = MagicMock()
     scheduler.spec_algorithm = SimpleNamespace(
         is_dflash_family=lambda: False,
+        is_clover=lambda: False,
         is_uno=lambda: False,
     )
     scheduler._add_request_to_queue = MagicMock()
@@ -136,6 +137,7 @@ class TestSchedulerSamplingMaskValidation(CustomTestCase):
                 scheduler.spec_algorithm = SimpleNamespace(
                     is_dflash_family=lambda: False,
                     is_uno=lambda: False,
+                    is_clover=lambda: False,
                     is_none=lambda: True,
                 )
                 scheduler.send_abort_output = MagicMock()
