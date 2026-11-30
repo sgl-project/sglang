@@ -204,7 +204,9 @@ class Inkling2Experts(nn.Module):
             if quantized and hip_path:
                 from sglang.srt.models.inkling_common import inkling2_moe_hip
 
-                weight_reorder, scale_reorder = inkling2_moe_hip.mfma_reorders(shape)
+                weight_reorder, scale_reorder = inkling2_moe_hip.mfma_reorders(
+                    shape, nvfp4
+                )
                 loader = partial(loader, reorder=weight_reorder)
             if nvfp4 and self.tp_size != 1:
                 raise ValueError(
@@ -367,6 +369,13 @@ class Inkling2Experts(nn.Module):
             for expert in param.data:
                 expert.copy_(reorder(expert[None])[0])
             param.mfma_order = True
+            # load_weights reloads go through this hook again; load_format="direct"
+            # would copy checkpoint bytes into the reordered/re-encoded buffer.
+            self._direct_weight_update_error = (
+                "Inkling2 experts are stored reordered (MFMA order or ROCm NVFP4 "
+                "re-encoding) at load; update them with load_weights "
+                "(load_format=None), not load_format='direct'"
+            )
 
     def in_mfma_order(self, name):
         """Whether name's quantized weights and scales were loaded in MFMA order."""
