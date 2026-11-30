@@ -73,6 +73,7 @@ from sglang.srt.layers.dp_attention import (
     set_dp_buffer_len,
     set_is_extend_in_batch,
 )
+from sglang.srt.layers.layer_boundary.layout import input_scattered_configured
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.layers.pooler import EmbeddingPoolerOutput
 from sglang.srt.mem_cache.kv.decl import STATE_PART
@@ -778,6 +779,8 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         # Captured shapes whose graphs hold breaks that capture behind
         # TP-group barriers (note_rank_barrier_in_prefill_graph).
         self._rank_barrier_shapes: frozenset[int] = frozenset()
+        # Replays need the unscattered scope only when eager extends scatter.
+        self._input_scattered_configured = input_scattered_configured()
         self.device_module.synchronize()
         get_parallel().tp_group.barrier()
         self.capture()
@@ -2631,7 +2634,11 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             ),
             # The body was captured outside maybe_input_scattered; keep the
             # replay's eager embedding unscattered to match it.
-            get_forward().scoped(prefill_graph_replay=True),
+            (
+                get_forward().scoped(prefill_graph_replay=True)
+                if self._input_scattered_configured
+                else nullcontext()
+            ),
         ):
             static_forward_batch, shared_read_ends = self.load_batch(
                 forward_batch, **kwargs

@@ -84,6 +84,7 @@ class FakePrefillGraphRunner(PrefillCudaGraphRunner):
         self.backend = SimpleNamespace(replay_session=nullcontext)
         self.enable_cp_bcg_capture = False
         self._rank_barrier_shapes = frozenset()
+        self._input_scattered_configured = True
         self.raw_num_tokens = 0
         self.model_runner = None
         self.device_module = None
