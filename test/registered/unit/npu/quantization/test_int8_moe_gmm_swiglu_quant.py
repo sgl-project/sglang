@@ -11,12 +11,24 @@ from sglang.test.ci.ci_register import register_npu_ci
 register_npu_ci(est_time=1, suite="extra-a-test-npu")
 
 import sglang.srt.layers.quantization  # noqa: F401
+from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu import utils
 from sglang.srt.hardware_backend.npu.quantization import moe_methods
 from sglang.srt.layers.moe.moe_runner import ascend
 
 
 class TestInt8MoEFusion(unittest.TestCase):
+    def test_fused_gmm_is_opt_in(self):
+        loader = utils.get_grouped_matmul_swiglu_quant
+        loader.cache_clear()
+        self.addCleanup(loader.cache_clear)
+        flag = envs.SGLANG_NPU_ENABLE_FUSED_GMM_SWIGLU_QUANT
+        self.assertFalse(flag.default)
+        with flag.override(False), patch.object(utils, "is_npu_arch35") as is_arch35:
+            self.assertIsNone(loader(require_w4a8=False))
+            self.assertIsNone(loader(require_w4a8=True))
+            is_arch35.assert_not_called()
+
     def test_loader_checks_wheel_support_for_each_weight_format(self):
         def w8a8_op(x, weight, weight_scale, x_scale, group_list, swiglu_limit):
             pass
@@ -38,6 +50,7 @@ class TestInt8MoEFusion(unittest.TestCase):
                 },
             ),
             patch.object(utils, "is_npu_arch35") as is_arch35,
+            envs.SGLANG_NPU_ENABLE_FUSED_GMM_SWIGLU_QUANT.override(True),
         ):
             for arch35, native, ops, op, expected_w8, expected_w4 in (
                 (True, True, [op_name], w4a8_op, None, None),

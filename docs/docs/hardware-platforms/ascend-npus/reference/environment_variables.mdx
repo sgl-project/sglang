@@ -48,6 +48,11 @@ This document provides a list of commonly used environment variables and aims to
       <td><code>false</code></td>
     </tr>
     <tr>
+      <td><code>SGLANG_NPU_ENABLE_FUSED_GMM_SWIGLU_QUANT</code></td>
+      <td>Set to <code>1</code> before server startup to enable fused MoE GMM1, SwiGLU and INT8 quantization for eligible W4A8 and W8A8 models on Ascend A2/A3. The default uses separate operations.</td>
+      <td><code>false</code></td>
+    </tr>
+    <tr>
       <td><code>SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK</code></td>
       <td>The maximum number of dispatched tokens on each rank.</td>
       <td><code>128</code></td>

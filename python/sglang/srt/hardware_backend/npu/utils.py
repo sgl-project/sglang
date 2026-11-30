@@ -74,8 +74,8 @@ def is_npu_arch35() -> bool:
 
 @functools.lru_cache(maxsize=2)
 def get_grouped_matmul_swiglu_quant(*, require_w4a8: bool) -> Optional[Callable]:
-    """Find the bundled GMM operator for the requested weight format."""
-    if is_npu_arch35():
+    """Find the opted-in fused GMM operator for the requested weight format."""
+    if not envs.SGLANG_NPU_ENABLE_FUSED_GMM_SWIGLU_QUANT.get() or is_npu_arch35():
         return None
     try:
         import sgl_kernel_npu
