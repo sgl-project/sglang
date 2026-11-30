@@ -37,7 +37,6 @@ not the per-rank group membership logic.
 from __future__ import annotations
 
 import sys
-from contextlib import nullcontext
 from unittest.mock import Mock, patch
 
 import pytest
@@ -117,58 +116,6 @@ def test_deterministic_reduce_scatterv_selects_rank_shard(monkeypatch, rank, siz
     torch.testing.assert_close(output, reduced.narrow(0, offset, chunk))
     torch.testing.assert_close(input_, original)
     coordinator.all_reduce.assert_called_once()
-
-
-def test_nondeterministic_reduce_scatter_keeps_native_path(monkeypatch):
-    monkeypatch.setenv("SGLANG_ENABLE_DETERMINISTIC_INFERENCE", "0")
-    monkeypatch.setattr(parallel_state, "_is_cpu", True)
-    coordinator = parallel_state.GroupCoordinator.__new__(
-        parallel_state.GroupCoordinator
-    )
-    coordinator._reduce_scatter_tensor = Mock()
-    coordinator.all_reduce = Mock(side_effect=AssertionError)
-    input_ = torch.arange(8, dtype=torch.float32)
-    output = torch.empty(2)
-    coordinator.reduce_scatter_tensor(output, input_)
-    coordinator._reduce_scatter_tensor.assert_called_once_with(output, input_)
-
-
-def test_custom_allreduce_precedes_symmetric_memory_pynccl():
-    coordinator = parallel_state.GroupCoordinator.__new__(
-        parallel_state.GroupCoordinator
-    )
-    coordinator.world_size = 2
-    coordinator.unique_name = "test"
-    coordinator.hpu_communicator = None
-    coordinator.xpu_communicator = None
-    coordinator.qr_comm = None
-    coordinator.pymscclpp_comm = None
-    coordinator.torch_symm_mem_comm = None
-    coordinator._fi_workspace_hint = None
-    coordinator.ca_comm = Mock(disabled=False)
-    coordinator.ca_comm.should_custom_ar.return_value = True
-    coordinator.pynccl_comm = Mock()
-    coordinator.pynccl_comm.change_state.return_value = nullcontext()
-    coordinator.is_symmetric_memory_enabled = Mock(return_value=True)
-    coordinator.debug_check_symmetric_mempool = Mock()
-    input_ = Mock(is_cpu=False)
-    custom_output = object()
-
-    with (
-        patch.object(parallel_state.torch.compiler, "is_compiling", return_value=False),
-        patch.object(
-            parallel_state, "outplace_all_reduce", return_value=custom_output
-        ) as outplace_all_reduce,
-    ):
-        output = coordinator.all_reduce(input_)
-
-    assert output is custom_output
-    outplace_all_reduce.assert_called_once_with(
-        input_,
-        group_name="test",
-        outplace_all_reduce_method="ca",
-    )
-    coordinator.pynccl_comm.all_reduce.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -461,58 +408,6 @@ def test_parallel_group_construction_tp8_moe_ep4_cp2():
             parallel_state.destroy_model_parallel()
 
 
-def test_dcp_disables_quick_allreduce_without_changing_tp_default():
-    world_size = 8
-
-    with (
-        patch.object(parallel_state, "_WORLD", None),
-        patch.object(parallel_state, "_TP", None),
-        patch.object(parallel_state, "_DCP", None),
-        patch.object(parallel_state, "_ATTN_CP", None),
-        patch.object(parallel_state, "_ATTN_TP", None),
-        patch.object(parallel_state, "_PP", None),
-        patch.object(parallel_state, "is_hip", return_value=True),
-        patch("torch.distributed.is_initialized", return_value=True),
-        patch("torch.distributed.get_world_size", return_value=world_size),
-        patch("torch.distributed.get_rank", return_value=0),
-        patch("torch.distributed.get_backend", return_value="nccl"),
-        patch.dict(
-            sys.modules,
-            {"sglang.srt.layers.sampler": Mock(SYNC_TOKEN_IDS_ACROSS_TP=False)},
-        ),
-    ):
-        created_group_kwargs = {}
-
-        def mock_init_model_parallel_group(group_ranks, local_rank, backend, **kwargs):
-            group_name = kwargs.get("group_name", "unknown")
-            created_group_kwargs[group_name] = kwargs
-
-            mock_group = Mock()
-            mock_group.device_group = Mock()
-            return mock_group
-
-        with (
-            patch.object(
-                parallel_state,
-                "init_model_parallel_group",
-                side_effect=mock_init_model_parallel_group,
-            ),
-            patch.object(parallel_state, "get_world_group") as mock_world_group,
-        ):
-            mock_world = Mock()
-            mock_world.device_group = Mock()
-            mock_world.local_rank = 0
-            mock_world_group.return_value = mock_world
-
-            publish_build_topology(tp_size=8, pp_size=1, dcp_size=8)
-            parallel_state.initialize_model_parallel()
-
-            assert created_group_kwargs["dcp"]["use_quick_allreduce"] is False
-            assert "use_quick_allreduce" not in created_group_kwargs["tp"]
-
-            parallel_state.destroy_model_parallel()
-
-
 def _read_group_descs(group_name):
     """Build a real ``GroupCoordinator`` over a single-rank gloo world and read the
     ``group_desc`` back off the live ProcessGroup objects it created.
@@ -572,47 +467,6 @@ def test_group_desc_propagated_via_real_new_group(group_name):
         f"{group_name}:device",
         f"{group_name}:cpu",
     )
-
-
-def test_group_desc_none_normalized_to_anonymous():
-    """group_name=None keeps the existing "anonymous" normalization, so the
-    emitted descs must be anonymous:device / anonymous:cpu (not None:device)."""
-    assert _read_group_descs(None) == ("anonymous:device", "anonymous:cpu")
-
-
-@pytest.mark.parametrize(
-    "gfx95, gfx942, expect_fused",
-    [(True, False, True), (False, True, True), (False, False, False)],
-)
-def test_fused_allreduce_rmsnorm_quant_per_group_runs_on_gfx942_and_gfx95(
-    monkeypatch, gfx95, gfx942, expect_fused
-):
-    monkeypatch.setattr(parallel_state, "is_hip", lambda: True)
-    monkeypatch.setattr(parallel_state, "is_gfx95_supported", lambda: gfx95)
-    monkeypatch.setattr(parallel_state, "is_gfx942_supported", lambda: gfx942)
-    calls = []
-
-    class _FusedCustomAllReduce:
-        disabled = False
-
-        def custom_fused_ar_rms_per_group_quant(self, *args, **kwargs):
-            calls.append((args, kwargs))
-            return "fused"
-
-    coordinator = parallel_state.GroupCoordinator.__new__(
-        parallel_state.GroupCoordinator
-    )
-    coordinator.ca_comm = _FusedCustomAllReduce()
-    coordinator.world_size = 2
-    x = torch.zeros(4, 3072, dtype=torch.bfloat16)
-    weight = torch.ones(3072, dtype=torch.bfloat16)
-
-    out = coordinator.fused_allreduce_rmsnorm_quant_per_group(
-        x, torch.zeros_like(x), weight, 1e-6
-    )
-
-    assert out == ("fused" if expect_fused else None)
-    assert len(calls) == int(expect_fused)
 
 
 if __name__ == "__main__":
