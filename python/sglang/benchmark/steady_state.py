@@ -206,8 +206,9 @@ def calculate_steady_state_metrics(
     )
 
     successful = [output for output in outputs if output.success and output.latency > 0]
+    # A request ending at the left edge had no overlap with the window.
     completed = sum(
-        window.start <= output.start_time + output.latency <= window.end
+        window.start < output.start_time + output.latency <= window.end
         for output in successful
     )
     overlap_duration = sum(

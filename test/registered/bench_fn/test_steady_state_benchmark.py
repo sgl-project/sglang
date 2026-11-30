@@ -45,6 +45,21 @@ def _request(start_time, latency, ttft, itl, output_len):
 
 
 class TestSteadyStateMetrics(unittest.TestCase):
+    def test_completion_at_start_belongs_to_ramp_up(self):
+        outputs = [
+            _request(0.0, 2.0, 1.0, [], 1),
+            _request(2.0, 6.0, 1.0, [], 1),
+            _request(2.0, 2.0, 1.0, [], 1),
+            _request(4.0, 4.0, 1.0, [], 1),
+        ]
+
+        metrics = calculate_steady_state_metrics(
+            outputs=outputs, tokenizer=_StringTokenizer(), concurrency_ratio=1.0
+        )
+
+        self.assertEqual((metrics.window_start, metrics.window_end), (2.0, 8.0))
+        self.assertEqual(metrics.completed, 3)
+
     def test_trims_ramp_up_and_drain(self):
         outputs = [
             _request(0.0, 10.0, 1.0, [2.0, 2.0, 2.0, 2.0], 5),
