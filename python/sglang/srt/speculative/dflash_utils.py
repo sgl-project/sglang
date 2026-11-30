@@ -355,6 +355,19 @@ def get_dflash_attention_sliding_window_size(config: Any) -> Optional[int]:
     return int(sliding_window) - 1
 
 
+def dflash_draft_window_pages(draft_hf_config: Any, *, page_size: int) -> int:
+    """Trailing pages of draft KV a sliding-window-only DFLASH/DSPARK draft
+    reads; 0 when any draft layer attends to the whole prompt, so a PD sender
+    must ship every draft page."""
+    layer_types = get_dflash_layer_types(draft_hf_config)
+    if not layer_types or any(t != "sliding_attention" for t in layer_types):
+        return 0
+    window = get_dflash_attention_sliding_window_size(draft_hf_config)
+    # Two spare pages cover the partial last page and draft queries placed
+    # at or before the last prompt token.
+    return -(-window // page_size) + 2
+
+
 def _cfg_get(config: Any, key: str, default: Any = None) -> Any:
     if isinstance(config, dict):
         return config.get(key, default)
@@ -1158,8 +1171,8 @@ def build_speculative_verify_target_probs(
     from sglang.srt.utils import is_cuda
 
     device = next_token_logits.device
-    need_top_k = sampling_info.need_top_k_sampling
-    need_top_p = sampling_info.need_top_p_sampling
+    need_top_k = sampling_info.facts.need_top_k
+    need_top_p = sampling_info.facts.need_top_p
     expanded_temperature = torch.repeat_interleave(
         sampling_info.temperatures, draft_token_num, dim=0
     )
@@ -1228,7 +1241,7 @@ def build_speculative_verify_target_probs(
                 target_probs,
                 torch.repeat_interleave(sampling_info.top_ks, draft_token_num, dim=0),
             )
-    if sampling_info.need_min_p_sampling:
+    if sampling_info.facts.need_min_p:
         target_probs = min_p_renorm_prob(
             target_probs,
             torch.repeat_interleave(sampling_info.min_ps, draft_token_num, dim=0),

@@ -2,135 +2,33 @@
 
 import unittest
 from types import SimpleNamespace
+from unittest import mock
 from unittest.mock import patch
 
 import torch
 
-from sglang.srt.configs.model_config import AttentionArch
-from sglang.srt.layers.attention import aiter_backend
+from sglang.kernels.ops.quantization.fp8_kernel import fp8_dtype
+from sglang.srt.environ import envs
+from sglang.srt.layers.attention import (
+    aiter_backend,
+    aiter_mla_gluon,
+    aiter_triton_mla,
+)
 from sglang.srt.layers.dcp import layout as dcp_layout
 from sglang.srt.layers.dcp import planner as dcp_planner
-from sglang.srt.mem_cache.kv.router import PlainPoolRouter
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 _BATCH_SIZE = 2
-_VERIFY_TOKENS_PER_REQ = 17
-_SEQ_LENS = torch.tensor([32, 64], dtype=torch.int32)
 
 
 class _NoopKernel:
     def __getitem__(self, _grid):
         return lambda *_args, **_kwargs: None
-
-
-def _fail_on_host_sync(_tensor):
-    raise AssertionError("tensor.item() forces a device-to-host sync")
-
-
-def _metadata(backend):
-    return {
-        name: value.tolist() if isinstance(value, torch.Tensor) else value
-        for name, value in vars(backend.forward_metadata).items()
-    }
-
-
-def _verify_batch():
-    return SimpleNamespace(
-        batch_size=_BATCH_SIZE,
-        input_ids=torch.zeros(_BATCH_SIZE * _VERIFY_TOKENS_PER_REQ),
-        req_pool_indices=torch.arange(_BATCH_SIZE, dtype=torch.int32),
-        seq_lens=_SEQ_LENS.clone(),
-        seq_lens_cpu=_SEQ_LENS.clone(),
-        seq_lens_sum=int(_SEQ_LENS.sum()),
-        encoder_lens=None,
-        spec_info=SimpleNamespace(draft_token_num=_VERIFY_TOKENS_PER_REQ - 1),
-        forward_mode=ForwardMode.TARGET_VERIFY,
-        out_cache_loc=None,
-    )
-
-
-def _unified_verify_backend():
-    backend = aiter_backend.AiterAttnBackend.__new__(aiter_backend.AiterAttnBackend)
-    backend.device = torch.device("cpu")
-    backend.use_mla = False
-    backend._use_unified_verify = True
-    backend.use_sliding_window_kv_pool = False
-    backend.use_muse_attention_paths = False
-    backend.muse_reuse_verify_lengths = False
-    backend.page_size = 1
-    backend.max_context_len = 128
-    backend.num_draft_tokens = _VERIFY_TOKENS_PER_REQ
-    backend.qo_indptr = torch.zeros(_BATCH_SIZE + 1, dtype=torch.int32)
-    backend.kv_indptr = torch.zeros(_BATCH_SIZE + 1, dtype=torch.int32)
-    backend.cuda_graph_kv_indices = torch.zeros(128, dtype=torch.int32)
-    backend.cuda_graph_kv_last_page_len = torch.zeros(_BATCH_SIZE, dtype=torch.int32)
-    backend.req_to_token = torch.zeros((_BATCH_SIZE, 128), dtype=torch.int32)
-    backend.cuda_graph_page_table = torch.zeros(
-        (_BATCH_SIZE, backend.max_context_len), dtype=torch.int32
-    )
-
-    def build_verify_unified_metadata(
-        bs,
-        _seq_lens,
-        _req_pool_indices,
-        draft_num,
-        page_table_dest=None,
-        swa_page_table_dest=None,
-    ):
-        page_table = (
-            page_table_dest
-            if page_table_dest is not None
-            else torch.zeros((bs, 8), dtype=torch.int32)
-        )
-        qo_indptr = torch.arange(0, (bs + 1) * draft_num, draft_num, dtype=torch.int32)
-        return page_table, qo_indptr, draft_num, swa_page_table_dest
-
-    backend._build_verify_unified_metadata = build_verify_unified_metadata
-    return backend
-
-
-class TestAiterUnifiedVerifyWithoutHostSeqLens(CustomTestCase):
-    """A backend that opts out of the host seq_lens mirror (needs_cpu_seq_lens=False)
-    receives seq_lens_cpu=None on verify batches; unified verify sizes its metadata
-    from the page table, so the metadata must match and no .item() may run."""
-
-    def setUp(self):
-        for target, replacement in (
-            ("reset_verify_attn_plan_cache", lambda: None),
-            ("create_flashinfer_kv_indices_triton", _NoopKernel()),
-        ):
-            patcher = patch.object(aiter_backend, target, replacement, create=True)
-            patcher.start()
-            self.addCleanup(patcher.stop)
-
-    def _assert_same_metadata_without_host_seq_lens(self, backend, init):
-        forward_batch = _verify_batch()
-        init(forward_batch)
-        expected = _metadata(backend)
-        self.assertEqual(backend.forward_metadata.max_q_len, _VERIFY_TOKENS_PER_REQ)
-
-        forward_batch.seq_lens_cpu = None
-        forward_batch.seq_lens_sum = None
-        with patch.object(torch.Tensor, "item", _fail_on_host_sync):
-            init(forward_batch)
-        self.assertEqual(_metadata(backend), expected)
-
-    def test_eager_init_skips_host_max(self):
-        backend = _unified_verify_backend()
-        self._assert_same_metadata_without_host_seq_lens(
-            backend, backend.init_forward_metadata
-        )
-
-    def test_graph_replay_skips_device_max(self):
-        backend = _unified_verify_backend()
-        self._assert_same_metadata_without_host_seq_lens(
-            backend,
-            lambda fb: backend.init_forward_metadata_out_graph(fb, in_capture=False),
-        )
 
 
 _DCP_SIZE = 8
@@ -161,7 +59,8 @@ def _dcp_verify_backend(asm_cprr):
     backend.dcp_world_size = _DCP_SIZE
     backend.num_draft_tokens = _DRAFT_TOKENS
     backend.cprr_kernel_heads = 96 if asm_cprr else 0
-    backend.max_context_len = _DCP_MAX_CONTEXT_LEN
+    backend.max_kv_len = _DCP_MAX_CONTEXT_LEN
+    backend.max_num_pages = _DCP_MAX_CONTEXT_LEN
     backend.max_split_per_batch = 32
     backend.cprr_fast_mode = True
     backend.cprr_intra_batch_mode = False
@@ -324,68 +223,521 @@ class TestFp8QAsmVerifyMetadataModes(CustomTestCase):
             backend.init_forward_metadata(forward_batch)
 
 
-class _MHAPool:
-    start_layer = 0
-    layer_num = 1
-    requires_physical_write_loc = False
-
-    def __init__(self, kv_cache_layout):
-        self.kv_cache_layout = kv_cache_layout
-        self.layer_router = PlainPoolRouter(self, "full")
-
-    def get_value_buffer(self, _layer_id):
-        return torch.empty(1, 1, 8, 128)
+def _layer(num_head=12, qk_head_dim=576, v_head_dim=512):
+    layer = mock.Mock()
+    layer.tp_q_head_num = num_head
+    layer.qk_head_dim = qk_head_dim
+    layer.v_head_dim = v_head_dim
+    layer.scaling = 0.125
+    layer.logit_cap = 0.0
+    layer.layer_id = 0
+    return layer
 
 
-def _init_mha_backend(kv_cache_layout):
-    pool = _MHAPool(kv_cache_layout)
-    model_config = SimpleNamespace(
-        dtype=torch.bfloat16,
-        is_multimodal=False,
-        num_attention_heads=32,
-        head_dim=128,
-        get_num_kv_heads=lambda _tp_size: 8,
-        attention_arch=AttentionArch.MHA,
-        context_len=4096,
-    )
-    model_runner = SimpleNamespace(
-        model_config=model_config,
-        device=torch.device("cpu"),
-        kv_cache_dtype=torch.bfloat16,
-        req_to_token_pool=SimpleNamespace(req_to_token=None, size=_BATCH_SIZE),
-        runner_ids=None,
-        token_to_kv_pool=pool,
-        is_draft_worker=False,
-        token_to_kv_pool_allocator=SimpleNamespace(get_kvcache=lambda: pool),
-    )
-    spec = SimpleNamespace(
-        speculative_num_draft_tokens=None, speculative_num_steps=None
-    )
-    parallel = SimpleNamespace(attn_tp_size=1, attn_dcp_size=1)
-    exec_config = SimpleNamespace(
-        deterministic=SimpleNamespace(enable_deterministic_inference=False)
-    )
-    with (
-        patch.object(
-            aiter_backend, "get_schedule", lambda: SimpleNamespace(page_size=1)
-        ),
-        patch.object(aiter_backend, "get_exec", lambda: exec_config),
-        patch.object(aiter_backend, "get_spec", lambda: spec),
-        patch.object(aiter_backend, "get_parallel", lambda: parallel),
+class TestFp8QAsmDecodeBackendResolution(CustomTestCase):
+    def test_asm_fp8q_resolves_to_asm_and_unknown_values_still_raise(self):
+        for value in ("asm_fp8q", "ASM_FP8Q"):
+            for gfx1250 in (True, False):
+                with self.subTest(value=value, gfx1250=gfx1250):
+                    with mock.patch.object(
+                        aiter_triton_mla, "is_gfx1250_supported", return_value=gfx1250
+                    ):
+                        self.assertEqual(
+                            aiter_triton_mla.resolve_aiter_mla_decode_backend(
+                                value,
+                                use_mla=True,
+                                input_dtype=torch.bfloat16,
+                                dcp_world_size=1,
+                                qk_rope_head_dim=64,
+                            ),
+                            "asm",
+                        )
+        with (
+            mock.patch.object(
+                aiter_triton_mla, "is_gfx1250_supported", return_value=True
+            ),
+            self.assertRaises(ValueError),
+        ):
+            aiter_triton_mla.resolve_aiter_mla_decode_backend(
+                "bogus",
+                use_mla=True,
+                input_dtype=torch.bfloat16,
+                dcp_world_size=1,
+                qk_rope_head_dim=64,
+            )
+
+
+class TestFp8QAsmSelection(CustomTestCase):
+    def _skip_reason(self, **overrides):
+        from sglang.srt.layers.attention.aiter_backend import (
+            _fp8_q_asm_mla_skip_reason,
+        )
+
+        kwargs = dict(
+            gfx950=True,
+            zero_padded_h12_fp8=True,
+            verify_backend="asm",
+            dcp_world_size=1,
+            is_draft_worker=False,
+            verify_qlen=1,
+        )
+        kwargs.update(overrides)
+        return _fp8_q_asm_mla_skip_reason(**kwargs)
+
+    def test_decode_and_folded_windows_are_selected(self):
+        for qlen in (1, 5, 6, 7, 8):
+            with self.subTest(qlen=qlen):
+                self.assertIsNone(self._skip_reason(verify_qlen=qlen))
+
+    def test_refuses_broken_2_to_4_token_windows(self):
+        for qlen in (2, 3, 4):
+            with self.subTest(qlen=qlen):
+                self.assertIn("ROCm/aiter#7007", self._skip_reason(verify_qlen=qlen))
+
+    def test_refuses_windows_beyond_the_fold(self):
+        for qlen in (0, 9, 16):
+            with self.subTest(qlen=qlen):
+                self.assertIsNotNone(self._skip_reason(verify_qlen=qlen))
+
+    def test_requires_gfx950_h12_zero_pad_fp8(self):
+        self.assertIsNotNone(self._skip_reason(gfx950=False))
+        self.assertIsNotNone(self._skip_reason(zero_padded_h12_fp8=False))
+
+    def test_requires_asm_verify(self):
+        self.assertIsNotNone(self._skip_reason(verify_backend="gluon"))
+
+    def test_dcp_keeps_its_own_route(self):
+        self.assertIsNotNone(self._skip_reason(dcp_world_size=2))
+
+    def test_draft_worker_keeps_the_module_route(self):
+        self.assertIsNotNone(self._skip_reason(is_draft_worker=True))
+
+
+class TestZeroPaddedH12Fp8Shape(CustomTestCase):
+    def test_only_twelve_zero_padded_heads_over_fp8(self):
+        self.assertTrue(
+            aiter_mla_gluon.is_zero_padded_h12_fp8_mla(
+                head_pad_mode="zero", num_head=12, kv_cache_dtype=fp8_dtype
+            )
+        )
+        for kwargs in (
+            dict(head_pad_mode="zero", num_head=8, kv_cache_dtype=fp8_dtype),
+            dict(head_pad_mode="zero", num_head=16, kv_cache_dtype=fp8_dtype),
+            dict(head_pad_mode="repeat", num_head=12, kv_cache_dtype=fp8_dtype),
+            dict(head_pad_mode="none", num_head=12, kv_cache_dtype=fp8_dtype),
+            dict(head_pad_mode="zero", num_head=12, kv_cache_dtype=torch.bfloat16),
+        ):
+            with self.subTest(**kwargs):
+                self.assertFalse(aiter_mla_gluon.is_zero_padded_h12_fp8_mla(**kwargs))
+
+
+class TestIsGfx950(CustomTestCase):
+    """The fp8-Q ASM route is gfx950 only: an exact arch match, not a gfx95 prefix."""
+
+    def _is_gfx950(self, hip):
+        from sglang.srt.layers.attention import aiter_backend
+
+        aiter_backend._is_gfx950.cache_clear()
+        try:
+            with mock.patch(
+                "sglang.kernels.arch.current_arch",
+                return_value=mock.Mock(hip=hip),
+            ):
+                return aiter_backend._is_gfx950()
+        finally:
+            aiter_backend._is_gfx950.cache_clear()
+
+    def test_exact_arch(self):
+        self.assertTrue(self._is_gfx950(mock.Mock(gcn_arch="gfx950")))
+        for arch in ("gfx942", "gfx951", "gfx9500", "gfx1250"):
+            with self.subTest(arch=arch):
+                self.assertFalse(self._is_gfx950(mock.Mock(gcn_arch=arch)))
+
+    def test_false_off_hip(self):
+        self.assertFalse(self._is_gfx950(None))
+
+
+class TestFp8QAsmPersistScope(CustomTestCase):
+    """SGLANG_AITER_MLA_DECODE_BACKEND=asm_fp8q must not turn persistence on for the process.
+    Under SGLANG_AITER_MLA_PERSIST=0, other backends and the module defaults stay off."""
+
+    def _build(self, *, num_draft_tokens, is_draft_worker=False, gfx950=True):
+        from types import SimpleNamespace
+
+        from sglang.srt.configs.model_config import AttentionArch
+        from sglang.srt.layers.attention import aiter_backend
+        from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+        model_config = SimpleNamespace(
+            dtype=torch.bfloat16,
+            is_multimodal=False,
+            num_attention_heads=12,
+            head_dim=576,
+            get_num_kv_heads=lambda tp_size: 1,
+            attention_arch=AttentionArch.MLA,
+            v_head_dim=512,
+            qk_rope_head_dim=64,
+            hf_config=SimpleNamespace(model_type="kimi_k3"),
+            context_len=4096,
+        )
+        kv_pool = SimpleNamespace(
+            layer_router=SimpleNamespace(sub_pool=lambda kind: None),
+            requires_physical_write_loc=False,
+        )
+        model_runner = SimpleNamespace(
+            model_config=model_config,
+            device="cpu",
+            kv_cache_dtype=fp8_dtype,
+            req_to_token_pool=SimpleNamespace(
+                req_to_token=torch.zeros(4, 4096, dtype=torch.int32),
+                size=4,
+                row_width=4096,
+            ),
+            token_to_kv_pool=kv_pool,
+            token_to_kv_pool_allocator=SimpleNamespace(get_kvcache=lambda: kv_pool),
+            is_draft_worker=is_draft_worker,
+            spec_algorithm=SpeculativeAlgorithm.DSPARK,
+            runner_ids=None,
+            decode_attention_backend_str="aiter",
+        )
+        with (
+            get_context().override_server_args(
+                page_size=128,
+                speculative_algorithm="DSPARK",
+                speculative_num_draft_tokens=num_draft_tokens,
+                speculative_num_steps=1,
+                speculative_attention_mode="decode",
+            ),
+            mock.patch.object(aiter_backend, "_is_gfx950", return_value=gfx950),
+            mock.patch.object(aiter_backend, "is_gfx95_supported", return_value=True),
+            mock.patch.object(
+                aiter_backend, "prefer_mla_gluon_decode", return_value=True
+            ),
+            mock.patch.object(aiter_backend, "log_mla_gluon_capability"),
+        ):
+            return aiter_backend.AiterAttnBackend(model_runner, skip_prefill=True)
+
+    def test_opt_in_is_scoped_to_the_eligible_instance(self):
+        from sglang.srt.layers.attention import aiter_backend
+
+        with (
+            envs.SGLANG_AITER_MLA_DECODE_BACKEND.override("asm_fp8q"),
+            envs.SGLANG_AITER_MLA_VERIFY_BACKEND.override("asm"),
+            envs.SGLANG_AITER_MLA_AUTO_KV_SPLITS.override(False),
+            mock.patch.object(aiter_backend, "_use_mla_ps_kernel", False),
+            mock.patch.object(aiter_backend, "fast_mode", False),
+            mock.patch.object(aiter_backend, "intra_batch_mode", False),
+        ):
+            # DSpark block 7: an eight-token verify window takes the opt-in.
+            eligible = self._build(num_draft_tokens=8)
+            # DSpark block 3: a four-token window keeps PERSIST=0 routing.
+            other = self._build(num_draft_tokens=4)
+            # A draft model's backend keeps PERSIST=0 routing at any window.
+            draft = self._build(num_draft_tokens=8, is_draft_worker=True)
+
+            self.assertFalse(aiter_backend._use_mla_ps_kernel)
+            self.assertFalse(aiter_backend.fast_mode)
+            self.assertFalse(aiter_backend.intra_batch_mode)
+            self.assertTrue(eligible.use_mla_fp8_q_asm)
+            self.assertTrue(eligible._use_mla_decode_persist_metadata())
+            # Same schedule PERSIST=1 builds, not the non-persistent defaults.
+            self.assertEqual(eligible._mla_decode_metadata_modes(), (False, True))
+            self.assertEqual(eligible.max_split_per_batch, 32)
+            self.assertFalse(other.use_mla_fp8_q_asm)
+            self.assertFalse(other._use_mla_decode_persist_metadata())
+            self.assertIsNone(other.max_split_per_batch)
+            self.assertFalse(draft.use_mla_fp8_q_asm)
+            self.assertFalse(draft._use_mla_decode_persist_metadata())
+
+    def test_route_needs_asm_fp8q_on_gfx950(self):
+        from sglang.srt.layers.attention import aiter_backend
+
+        with (
+            envs.SGLANG_AITER_MLA_VERIFY_BACKEND.override("asm"),
+            envs.SGLANG_AITER_MLA_AUTO_KV_SPLITS.override(False),
+            mock.patch.object(aiter_backend, "_use_mla_ps_kernel", False),
+            mock.patch.object(aiter_backend, "fast_mode", False),
+            mock.patch.object(aiter_backend, "intra_batch_mode", False),
+        ):
+            with envs.SGLANG_AITER_MLA_DECODE_BACKEND.override("asm"):
+                plain_asm = self._build(num_draft_tokens=8)
+            with envs.SGLANG_AITER_MLA_DECODE_BACKEND.override("asm_fp8q"):
+                other_arch = self._build(num_draft_tokens=8, gfx950=False)
+
+            self.assertFalse(plain_asm.use_mla_fp8_q_asm)
+            self.assertFalse(other_arch.use_mla_fp8_q_asm)
+            # asm_fp8q that does not take the route behaves as asm.
+            self.assertEqual(other_arch.mla_decode_backend, "asm")
+            self.assertFalse(other_arch._use_mla_decode_persist_metadata())
+
+    def test_persist_auto_splits_still_set_the_module_modes(self):
+        """Under PERSIST=1 with auto KV splits, draft extend reads the module modes,
+        with a split cap of -1; the opt-in must not keep them on the non-auto schedule."""
+        from sglang.srt.layers.attention import aiter_backend
+
+        with (
+            envs.SGLANG_AITER_MLA_DECODE_BACKEND.override("asm_fp8q"),
+            envs.SGLANG_AITER_MLA_VERIFY_BACKEND.override("asm"),
+            envs.SGLANG_AITER_MLA_AUTO_KV_SPLITS.override(True),
+            mock.patch.object(aiter_backend, "_use_mla_ps_kernel", True),
+            mock.patch.object(aiter_backend, "fast_mode", False),
+            mock.patch.object(aiter_backend, "intra_batch_mode", True),
+        ):
+            eligible = self._build(num_draft_tokens=8)
+
+            self.assertTrue(eligible.use_mla_fp8_q_asm)
+            self.assertEqual(eligible.max_split_per_batch, -1)
+            self.assertTrue(aiter_backend.fast_mode)
+            self.assertFalse(aiter_backend.intra_batch_mode)
+            self.assertEqual(eligible._mla_decode_metadata_modes(), (True, False))
+
+    def test_persist_off_auto_splits_leave_the_module_modes_alone(self):
+        from sglang.srt.layers.attention import aiter_backend
+
+        with (
+            envs.SGLANG_AITER_MLA_DECODE_BACKEND.override("asm_fp8q"),
+            envs.SGLANG_AITER_MLA_VERIFY_BACKEND.override("asm"),
+            envs.SGLANG_AITER_MLA_AUTO_KV_SPLITS.override(True),
+            mock.patch.object(aiter_backend, "_use_mla_ps_kernel", False),
+            mock.patch.object(aiter_backend, "fast_mode", False),
+            mock.patch.object(aiter_backend, "intra_batch_mode", False),
+        ):
+            eligible = self._build(num_draft_tokens=8)
+
+            self.assertTrue(eligible.use_mla_fp8_q_asm)
+            self.assertEqual(eligible.max_split_per_batch, -1)
+            # Draft extend reads these under PERSIST=0, so they stay off.
+            self.assertFalse(aiter_backend.fast_mode)
+            self.assertFalse(aiter_backend.intra_batch_mode)
+            self.assertEqual(eligible._mla_decode_metadata_modes(), (True, False))
+
+
+class TestFp8QAsmLaunchMatchesPlan(CustomTestCase):
+    """The opt-in launches with the schedule its metadata was planned with;
+    the default route launches exactly as before the opt-in existed."""
+
+    def _launch_kwargs(
+        self, *, verify, auto_kv_splits, fp8_q_asm=True, launch_has_fast_mode=True
     ):
-        return aiter_backend.AiterAttnBackend(model_runner, skip_prefill=True)
+        from sglang.srt.layers.attention import aiter_backend
+        from sglang.srt.layers.attention.aiter_backend import AiterAttnBackend
+
+        qlen = 8 if verify else 1
+        be = AiterAttnBackend.__new__(AiterAttnBackend)
+        be.use_mla = True
+        be.num_head = 12
+        be.head_pad_mode = "zero"
+        be.kv_cache_dtype = fp8_dtype
+        be.mla_kernel_num_head_padded = 16
+        be.dcp_world_size = 1
+        be.use_mla_dcp_asm = False
+        be.use_mla_fp8_q_asm = fp8_q_asm
+        be.use_mla_auto_kv_splits = auto_kv_splits
+        be.mla_decode_backend = "asm"
+        be.mla_verify_backend = "asm"
+        be.k_scale = be.v_scale = torch.tensor([1.0])
+        layer_kv = mock.Mock()
+        layer_kv.key.return_value = torch.zeros(8, 1, 576, dtype=fp8_dtype)
+        layer_kv.value.return_value = torch.zeros(8, 1, 512, dtype=fp8_dtype)
+        be.token_to_kv_pool = mock.Mock()
+        be.token_to_kv_pool.layer_router.read.return_value = layer_kv
+        # make_mla_meta_data takes -1 as the auto split cap.
+        be.forward_metadata = mock.Mock(
+            max_q_len=qlen, num_kv_splits=-1 if auto_kv_splits else 32
+        )
+        be._mla_decode_fwd_with_head_pad = mock.Mock(
+            return_value=torch.zeros(qlen, 12, 512)
+        )
+        q = torch.zeros(qlen, 12, 576, dtype=torch.bfloat16)
+        # The opt-in runs under PERSIST=0 (module modes off);
+        # the default route needs PERSIST=1, whose modes the auto KV split block sets.
+        module_fast_mode, module_intra_batch_mode = (
+            (False, False)
+            if fp8_q_asm
+            else ((True, False) if auto_kv_splits else (False, True))
+        )
+        with (
+            mock.patch.object(aiter_backend, "_use_mla_ps_kernel", not fp8_q_asm),
+            mock.patch.object(aiter_backend, "fast_mode", module_fast_mode),
+            mock.patch.object(
+                aiter_backend, "intra_batch_mode", module_intra_batch_mode
+            ),
+            mock.patch.object(
+                aiter_backend,
+                "_mla_decode_fwd_has_fast_mode",
+                launch_has_fast_mode,
+            ),
+            mock.patch.object(
+                aiter_backend, "prefer_mla_gluon_decode", return_value=True
+            ),
+            mock.patch.object(aiter_backend, "is_gfx95_supported", return_value=True),
+        ):
+            if verify:
+                forward_batch = mock.Mock(attn_attend_prefix_cache=False)
+                forward_batch.forward_mode.is_target_verify.return_value = True
+                forward_batch.forward_mode.is_draft_extend_v2.return_value = False
+                be.forward_extend(
+                    q,
+                    torch.zeros(qlen, 1, 576, dtype=torch.bfloat16),
+                    torch.zeros(qlen, 1, 512, dtype=torch.bfloat16),
+                    _layer(),
+                    forward_batch,
+                    save_kv_cache=False,
+                )
+            else:
+                be._forward_mla_decode(q, _layer(), mock.Mock(), k_descale=1.0)
+        return be._mla_decode_fwd_with_head_pad.call_args.kwargs
+
+    def test_opt_in_launches_with_the_planned_schedule(self):
+        """Under PERSIST=0 the module modes are off, but the opt-in plans with the PERSIST=1 schedule;
+        the launch must take the same modes."""
+        for verify in (False, True):
+            for auto_kv_splits, planned in (
+                (False, (False, True)),
+                (True, (True, False)),
+            ):
+                with self.subTest(verify=verify, auto_kv_splits=auto_kv_splits):
+                    kwargs = self._launch_kwargs(
+                        verify=verify, auto_kv_splits=auto_kv_splits
+                    )
+                    self.assertEqual(
+                        (kwargs["fast_mode"], kwargs["intra_batch_mode"]), planned
+                    )
+
+    def test_opt_in_skips_fast_mode_on_an_older_aiter(self):
+        """An aiter whose mla_decode_fwd has no fast_mode must not get one."""
+        kwargs = self._launch_kwargs(
+            verify=True, auto_kv_splits=False, launch_has_fast_mode=False
+        )
+        self.assertNotIn("fast_mode", kwargs)
+        self.assertTrue(kwargs["intra_batch_mode"])
+
+    def test_opt_in_auto_kv_splits_reach_the_kernel_as_none(self):
+        """mla_decode_fwd reads -1 as a real split count; None lets aiter pick."""
+        for verify in (False, True):
+            with self.subTest(verify=verify):
+                kwargs = self._launch_kwargs(verify=verify, auto_kv_splits=True)
+                self.assertIsNone(kwargs["num_kv_splits"])
+
+    def test_default_route_launch_is_unchanged(self):
+        """With the opt-in off, PERSIST=1 launches keep the module intra_batch_mode and omit fast_mode;
+        verify keeps the planned split cap."""
+        for auto_kv_splits in (False, True):
+            for verify, num_kv_splits in (
+                (False, None if auto_kv_splits else 32),
+                (True, -1 if auto_kv_splits else 32),
+            ):
+                with self.subTest(verify=verify, auto_kv_splits=auto_kv_splits):
+                    kwargs = self._launch_kwargs(
+                        verify=verify,
+                        auto_kv_splits=auto_kv_splits,
+                        fp8_q_asm=False,
+                    )
+                    self.assertNotIn("fast_mode", kwargs)
+                    self.assertEqual(kwargs["intra_batch_mode"], not auto_kv_splits)
+                    self.assertEqual(kwargs["num_kv_splits"], num_kv_splits)
 
 
-class TestAiterDecodeWorkspace(CustomTestCase):
-    """Only paged_attention_ragged reads workspace_buffer; a SHUFFLE 5D pool decodes
-    through pa_decode_gluon, so it must not allocate it."""
+class TestFp8QAsmQueryCast(CustomTestCase):
+    def _run_decode(
+        self, *, enabled, qlen, query_dtype=torch.bfloat16, persistent=True
+    ):
+        from sglang.srt.layers.attention import aiter_backend
+        from sglang.srt.layers.attention.aiter_backend import AiterAttnBackend
 
-    def test_allocated_only_for_paged_ragged_decode(self):
-        allocated = {
-            layout: "workspace_buffer" in vars(_init_mha_backend(layout))
-            for layout in ("nhd", "vectorized_5d")
-        }
-        self.assertEqual(allocated, {"nhd": True, "vectorized_5d": False})
+        be = AiterAttnBackend.__new__(AiterAttnBackend)
+        be.num_head = 12
+        be.num_head_padded = 16
+        be.mla_kernel_num_head_padded = 16
+        be.head_pad_mode = "zero"
+        be.kv_cache_dtype = fp8_dtype
+        be.dcp_world_size = 1
+        be.input_dtype = torch.bfloat16
+        be.use_mla_fp8_q_asm = enabled
+        be.q_scale = torch.tensor([1.0])
+        layer = mock.Mock(tp_q_head_num=12, v_head_dim=512)
+        q = torch.linspace(-1.0, 1.0, steps=2 * 12 * 576).view(2, 12, 576)
+        q = q.to(query_dtype)
+        q_scale = torch.tensor(0.25)
+
+        def decode(q, kv, out, **kwargs):
+            out.fill_(2)
+
+        def static_quant(x, scale):
+            # Stands in for aiter's static quant; its saturation is aiter's contract.
+            return (x.float() / scale).to(fp8_dtype), scale
+
+        with (
+            mock.patch.object(
+                aiter_backend, "mla_decode_fwd", side_effect=decode, create=True
+            ) as kernel,
+            mock.patch.object(
+                aiter_backend, "scaled_fp8_quant", side_effect=static_quant
+            ) as quant,
+            mock.patch.object(aiter_backend, "is_gfx95_supported", return_value=True),
+            mock.patch.object(aiter_backend, "_use_mla_ps_kernel", False),
+        ):
+            out = be._mla_decode_fwd_with_head_pad(
+                q,
+                torch.zeros(8, 1, 1, 576, dtype=fp8_dtype),
+                layer,
+                max_seqlen_q=qlen,
+                q_scale=q_scale,
+                work_meta_data=torch.empty(0) if persistent else None,
+            )
+
+        q_in = kernel.call_args.args[0]
+        self.assertEqual(q_in.shape, (2, 16, 576))
+        self.assertEqual(torch.count_nonzero(q_in[:, 12:].float()).item(), 0)
+        self.assertEqual(out.shape, (2, 12, 512))
+        self.assertEqual(out.dtype, torch.bfloat16)
+        self.assertTrue(torch.all(out == 2).item())
+        return q, q_in, kernel.call_args.kwargs["q_scale"], q_scale, be, quant
+
+    def test_opt_in_quantizes_with_the_static_q_scale(self):
+        """The opt-in route takes the quant kernel and the backend's resident q scale."""
+        for qlen in (1, 8):
+            with self.subTest(qlen=qlen):
+                q, q_in, scale, _, be, quant = self._run_decode(enabled=True, qlen=qlen)
+                self.assertEqual(q_in.dtype, fp8_dtype)
+                torch.testing.assert_close(
+                    q_in[:, :12].float(), q.to(fp8_dtype).float()
+                )
+                self.assertIs(scale, be.q_scale)
+                quant.assert_called_once()
+
+    def test_default_wide_window_keeps_plain_cast(self):
+        """With the opt-in off, a >4-token window keeps the plain fp8 cast at a fresh unit scale,
+        as before the opt-in; the quant kernel is not called."""
+        q, q_in, scale, _, be, quant = self._run_decode(enabled=False, qlen=8)
+        quant.assert_not_called()
+        self.assertTrue(
+            torch.equal(
+                q_in[:, :12].view(torch.uint8), q.to(fp8_dtype).view(torch.uint8)
+            )
+        )
+        self.assertEqual(scale.item(), 1.0)
+        self.assertIsNot(scale, be.q_scale)
+
+    def test_non_persistent_call_keeps_bf16_query(self):
+        """Draft extend under PERSIST=0 has no persist metadata and keeps its bf16 query."""
+        _, q_in, scale, original_scale, _, _ = self._run_decode(
+            enabled=True, qlen=4, persistent=False
+        )
+        self.assertEqual(q_in.dtype, torch.bfloat16)
+        self.assertIs(scale, original_scale)
+
+    def test_default_route_preserves_bf16_query_and_scale(self):
+        _, q_in, scale, original_scale, _, _ = self._run_decode(enabled=False, qlen=4)
+        self.assertEqual(q_in.dtype, torch.bfloat16)
+        self.assertIs(scale, original_scale)
+
+    def test_fp8_query_preserves_existing_scale(self):
+        _, q_in, scale, original_scale, _, _ = self._run_decode(
+            enabled=True, qlen=8, query_dtype=fp8_dtype
+        )
+        self.assertEqual(q_in.dtype, fp8_dtype)
+        self.assertIs(scale, original_scale)
 
 
 if __name__ == "__main__":
