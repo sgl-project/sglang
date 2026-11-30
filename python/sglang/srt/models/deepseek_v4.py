@@ -498,6 +498,24 @@ if _is_hip:
         _wo_a_fp8_mxscale_prequant = apply_wo_a_fp8_mxscale_prequant
 
 
+def _use_hc_stats_stream(config) -> bool:
+    """Whether the model gets the shared hyper-connection stats stream.
+
+    With ``hc_pre_from_prev_sublayer`` a sublayer's (pre, post, comb) depends only on
+    the residual before it, so the mix stats, reduce and Sinkhorn can run beside the
+    sublayer instead of after its all-reduce. The stream changes where they run, not
+    what they compute. SM80 included: there the stats cost about 23 us twice per
+    layer, which otherwise sit on the critical path.
+    """
+    platform = get_platform()
+    return (
+        _is_cuda
+        and (platform.is_blackwell or platform.is_sm90 or platform.is_sm80)
+        and envs.SGLANG_OPT_USE_MULTI_STREAM_OVERLAP.get()
+        and bool(getattr(config, "hc_pre_from_prev_sublayer", False))
+    )
+
+
 @functools.lru_cache(maxsize=1)
 def _fused_wo_a_arch_supported() -> bool:
     return _is_cuda and torch.cuda.get_device_capability()[0] == 10
@@ -3997,12 +4015,7 @@ class DeepseekV4Model(nn.Module):
         # One shared stream for all layers; every sublayer joins it before
         # reusing its residual.
         self.hc_stats_stream = (
-            device_module.Stream()
-            if _is_cuda
-            and (get_platform().is_blackwell or get_platform().is_sm90)
-            and envs.SGLANG_OPT_USE_MULTI_STREAM_OVERLAP.get()
-            and config.hc_pre_from_prev_sublayer
-            else None
+            device_module.Stream() if _use_hc_stats_stream(config) else None
         )
         self.engram_layout = EngramLayout.from_config(config)
         self.layers, self.start_layer, self.end_layer = make_pp_layers(
