@@ -18,7 +18,7 @@ from __future__ import annotations
 import math
 import os
 import threading
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence, Sized
 from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from itertools import chain, islice
@@ -315,19 +315,31 @@ def _fit_frames_uint8_cthw(
                 f"got {out.dtype} {tuple(out.shape)}"
             )
         dest = out
-    arrays = map(rgb_hwc_uint8, islice(frames, min(max_frames, int(dest.shape[1]))))
+    limit = min(max_frames, int(dest.shape[1]))
+    if isinstance(frames, Sized):
+        limit = min(limit, len(frames))
+    arrays = map(rgb_hwc_uint8, islice(frames, limit))
     first = next(arrays, None)
     count = 0
     if first is not None:
+        if limit > 1:
+            second = next(arrays, None)
+            if second is None:
+                limit = 1
+                head: tuple[np.ndarray, ...] = (first,)
+            else:
+                head = (first, second)
+        else:
+            head = (first,)
         orig_h, orig_w = int(first.shape[0]), int(first.shape[1])
-        arrays = _same_size_frames(chain([first], arrays), orig_h, orig_w)
+        arrays = _same_size_frames(chain(head, arrays), orig_h, orig_w)
         # At scale 1 the antialiased resize and the crop are the identity.
         if (orig_h, orig_w) == (height, width):
-            count = _copy_frames(arrays, dest)
+            count = _copy_frames(arrays, dest[:, :limit])
         else:
             count = _resize_frames(
                 arrays,
-                dest,
+                dest[:, :limit],
                 orig_h=orig_h,
                 orig_w=orig_w,
                 chunk_frames=chunk_frames,

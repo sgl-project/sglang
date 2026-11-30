@@ -1347,6 +1347,44 @@ class TestPixelHelpersAndPrompt(unittest.TestCase):
                     "rig/front.mp4", height=48, width=64, max_frames=4
                 )
 
+        padded_out = torch.zeros((3, 17, 640, 640), dtype=torch.uint8)
+        image = Image.fromarray(np.zeros((768, 768, 3), dtype=np.uint8))
+        source_bytes = []
+        orig_resize = multiview_stage.TF.resize
+
+        def record_image_source(tensor, *args, **kwargs):
+            source_bytes.append(tensor.untyped_storage().nbytes())
+            return orig_resize(tensor, *args, **kwargs)
+
+        with (
+            mock.patch.object(multiview_stage, "load_image", return_value=image),
+            mock.patch.object(
+                multiview_stage.TF, "resize", side_effect=record_image_source
+            ),
+        ):
+            loaded = multiview_stage.load_media_uint8_cthw(
+                "rig/front.png", height=640, width=640, max_frames=17, out=padded_out
+            )
+        self.assertEqual(tuple(loaded.shape), (3, 1, 640, 640))
+        self.assertEqual(source_bytes, [3 * 768 * 768 * 4])
+
+        source_bytes.clear()
+        with (
+            mock.patch.object(
+                multiview_stage,
+                "iter_video_frames",
+                return_value=iter([np.zeros((768, 768, 3), dtype=np.uint8)]),
+            ),
+            mock.patch.object(
+                multiview_stage.TF, "resize", side_effect=record_image_source
+            ),
+        ):
+            single_vid = multiview_stage.load_media_uint8_cthw(
+                "rig/single.mp4", height=640, width=640, max_frames=17, out=padded_out
+            )
+        self.assertEqual(tuple(single_vid.shape), (3, 1, 640, 640))
+        self.assertEqual(source_bytes, [3 * 768 * 768 * 4])
+
     def test_pad_view_frames_truncates_or_repeats_last_frame(self):
         frames = torch.stack(
             [torch.full((3, 2, 3), value, dtype=torch.uint8) for value in (10, 20)],
