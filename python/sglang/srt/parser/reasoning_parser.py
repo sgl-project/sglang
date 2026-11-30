@@ -544,6 +544,12 @@ class Step5Detector(BaseReasoningFormatDetector):
             force_nonempty_content=force_nonempty_content,
         )
 
+    def _parse_streaming_increment_impl(self, new_text: str) -> StreamingParseResult:
+        # The template opens the think block; text after it ends cannot reopen it.
+        if not self._in_reasoning:
+            return StreamingParseResult(normal_text=new_text)
+        return super()._parse_streaming_increment_impl(new_text)
+
 
 class Qwen3Detector(BaseReasoningFormatDetector):
     """

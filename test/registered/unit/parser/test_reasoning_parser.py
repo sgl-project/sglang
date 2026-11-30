@@ -17,6 +17,7 @@ from sglang.srt.parser.reasoning_parser import (
     Nemotron3Detector,
     Qwen3Detector,
     ReasoningParser,
+    Step5Detector,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -437,6 +438,18 @@ class TestGlm45Detector(CustomTestCase):
         result = detector.detect_and_parse(text)
         self.assertEqual(result.reasoning_text, "More reasoning")
         self.assertEqual(result.normal_text, "<tool_call>tool call")
+
+
+class TestStep5Detector(CustomTestCase):
+    def test_think_in_streamed_tool_arguments_stays_normal_text(self):
+        detector = Step5Detector()
+        chunks = ["plan", "<tool_call>", '{"code": "', "<think>", 'x"}', "</tool_call>"]
+        results = [detector.parse_streaming_increment(chunk) for chunk in chunks]
+        self.assertEqual("".join(r.reasoning_text for r in results), "plan")
+        self.assertEqual(
+            "".join(r.normal_text for r in results),
+            '<tool_call>{"code": "<think>x"}</tool_call>',
+        )
 
 
 class TestLing3Detector(CustomTestCase):
