@@ -3552,6 +3552,39 @@ class TestGlm4MoeDetector(CustomTestCase):
 
                 self.assertEqual(json.loads(tool_calls[0]["parameters"]), expected)
 
+    def test_streaming_invalid_number_matches_non_streaming(self):
+        """A non-numeric number value must still produce valid JSON for any chunking."""
+        self.tools = [
+            Tool(
+                type="function",
+                function=Function(
+                    name="inspect",
+                    parameters={
+                        "type": "object",
+                        "properties": {"value": {"type": "number"}},
+                    },
+                ),
+            )
+        ]
+        text = (
+            "<tool_call>inspect\n"
+            "<arg_key>value</arg_key>\n<arg_value>abc</arg_value>\n"
+            "</tool_call>"
+        )
+        expected = json.loads(
+            self.detector.detect_and_parse(text, self.tools).calls[0].parameters
+        )
+        self.assertEqual(expected, {"value": "abc"})
+
+        for chunk_size in (1, 3, len(text)):
+            with self.subTest(chunk_size=chunk_size):
+                self.detector = Glm4MoeDetector()
+                chunks = [
+                    text[i : i + chunk_size] for i in range(0, len(text), chunk_size)
+                ]
+                tool_calls = self._collect_streaming_tool_calls(chunks)
+                self.assertEqual(json.loads(tool_calls[0]["parameters"]), expected)
+
     def test_streaming_plain_string_is_not_deferred(self):
         first = self.detector.parse_streaming_increment(
             "<tool_call>api_fetch\n<arg_key>body</arg_key><arg_value>hello",

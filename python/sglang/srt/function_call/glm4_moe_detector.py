@@ -490,15 +490,11 @@ class Glm4MoeDetector(BaseFormatDetector):
             # Ensure proper JSON string formatting with quotes
             return json.dumps(value, ensure_ascii=False)
         elif value_type == "number":
-            try:
-                num = _convert_to_number(value.strip())
-                return str(num)
-            except (ValueError, AttributeError):
-                # Fallback to string if not a valid number
-                logger.warning(
-                    f"Failed to parse '{value}' as number, treating as string"
-                )
-                return json.dumps(str(value), ensure_ascii=False)
+            parsed, is_good_json = parse_arguments(value, "number")
+            if is_good_json:
+                return json.dumps(parsed, ensure_ascii=False)
+            logger.warning(f"Failed to parse '{value}' as number, treating as string")
+            return json.dumps(str(value), ensure_ascii=False)
         else:
             # For object/array types, return as-is (should already be valid JSON)
             return value
@@ -648,9 +644,7 @@ class Glm4MoeDetector(BaseFormatDetector):
                         self._current_value += content
                         self._xml_tag_buffer = self._xml_tag_buffer[content_end:]
                     elif value_type == "number":
-                        if not self._value_started:
-                            self._value_started = True
-                        json_output += content
+                        # Number coercion can change quoting, so wait for the full value.
                         self._current_value += content
                         self._xml_tag_buffer = self._xml_tag_buffer[content_end:]
                     else:
