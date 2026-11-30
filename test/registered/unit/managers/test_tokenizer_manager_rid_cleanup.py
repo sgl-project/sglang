@@ -2741,6 +2741,52 @@ class TestChatDisconnectAbort(CustomTestCase):
             asyncio.run(drive())
         request.is_disconnected.assert_awaited_once()
 
+    def test_stream_reuses_and_cancels_silent_wait_timer(self):
+        tm = _make_tokenizer_manager(self)
+        state = self._make_streaming_state(tm, "timer_cleanup")
+        request = Mock()
+        request.is_disconnected = AsyncMock(return_value=False)
+
+        async def drive():
+            loop = asyncio.get_running_loop()
+            schedule = loop.call_later
+            timers = []
+
+            def record_timer(*args, **kwargs):
+                handle = schedule(*args, **kwargs)
+                timers.append(handle)
+                return handle
+
+            stream = tm._stream_one_response(state.obj, state, request)
+            with patch.object(loop, "call_later", side_effect=record_timer):
+                for i in range(8):
+                    await self._next_chunk(stream, state, i)
+                await stream.aclose()
+            self.assertEqual(len(timers), 1)
+            self.assertTrue(timers[0].cancelled())
+
+        asyncio.run(drive())
+
+    def test_silent_request_rearms_disconnect_check(self):
+        tm = _make_tokenizer_manager(self)
+        tm.server_args.tokenizer_worker_num = 1
+        tm._dispatch_to_scheduler = Mock()
+        state = self._make_streaming_state(tm, "silent_disconnect")
+        request = Mock()
+        request.is_disconnected = AsyncMock(side_effect=[False, True])
+
+        async def drive():
+            stream = tm._stream_one_response(state.obj, state, request)
+            with self.assertRaisesRegex(ValueError, "type 1"):
+                await asyncio.wait_for(anext(stream), timeout=2)
+            self.assertEqual(request.is_disconnected.await_count, 2)
+            self.assertTrue(state.abort_sent)
+
+        with patch(
+            "sglang.srt.managers.tokenizer_manager._REQUEST_STATE_WAIT_TIMEOUT", 0.001
+        ):
+            asyncio.run(drive())
+
     def test_stream_polls_again_once_wait_timeout_elapses(self):
         """A stream that keeps producing outputs still aborts when a later
         poll finds its client gone."""
