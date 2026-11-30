@@ -1,6 +1,8 @@
 # Copyright 2026 SGLang Team
 # Copyright contributors to the vLLM project
 # Licensed under the Apache License, Version 2.0.
+# Bounded sequence grouping adapted from:
+# https://github.com/vllm-project/vllm/blob/bffb4bb3495e8c9e967cc78cc8f6a1990d5ea50f/vllm/model_executor/models/nemotron_packed_layout.py#L174
 """Nemotron Decision: a bidirectional Ministral3 with a vocabulary readout."""
 
 import msgspec
