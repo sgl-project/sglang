@@ -53,14 +53,24 @@ class K31SparseVerifyGraphVariants:
         if lengths is None or lengths.numel() == 0:
             return "sparse"
         # seq_lens_cpu already includes this verify block.
-        longest = int(lengths.max())
+        return self._label(int(lengths.max()))
+
+    def select_for_max_seq_len(self, max_seq_len):
+        """The variant for a batch whose longest request before this step's verify
+        block is ``max_seq_len`` (the early-staged verify metadata picks its glue graph
+        by it); None when unknown."""
+        if _attn_dcp()[0] > 1:
+            return "sparse"
+        if max_seq_len is None:
+            return None
+        return self._label(max_seq_len + self.query_width)
+
+    def _label(self, longest):
         if longest <= 2048:
-            label = "dense"
-        elif self.split_min and longest >= self.split_min:
-            label = "split"
-        else:
-            label = "sparse"
-        return label
+            return "dense"
+        if self.split_min and longest >= self.split_min:
+            return "split"
+        return "sparse"
 
 
 class K31SparseVerifyHostBinding(K31VerifyHostBinding):

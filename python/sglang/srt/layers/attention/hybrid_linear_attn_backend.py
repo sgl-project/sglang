@@ -108,6 +108,7 @@ class MambaAttnBackendBase(AttentionBackend):
         # identity or one gather through the id space's table, both of which
         # `fused_replay_state_indices` reproduces in its own launch.
         self._state_ids = model_runner.runner_ids.state_ids(pool.state_sub_pool)
+        self._reads_translated = model_runner.runner_ids.reads_are_translated
         # Request rows as a request-scoped ReplaySSM ring indexes them: the
         # identity on static pools, the request sub-pool's units under unified.
         self._ring_ids = model_runner.runner_ids.request_ids()
@@ -453,6 +454,30 @@ class MambaAttnBackendBase(AttentionBackend):
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         self.forward_metadata = self._forward_metadata(forward_batch)
+
+    def refresh_verify_track_indices(self, track_indices, bs: int) -> None:
+        # As _replay_metadata refreshes the static track buffer (translated, in place).
+        if self.mamba_track_indices_buf is None or track_indices is None:
+            return
+        self.mamba_track_indices_buf[:bs].copy_(
+            self._translate_mamba_indices(track_indices[:bs])
+        )
+
+    def glue_target_verify_metadata(self) -> str:
+        # The target verify replay prep (_replay_metadata) at topk 1 is device ops into
+        # the per-bs static buffers: the fused state indices, the track copy, the
+        # query_start_loc copy and the request-ring ids; the host values it reads
+        # (num_padding) are constant per replay key. The cases below are not.
+        for bad, why in (
+            (self.topk > 1, "tree verify"),
+            (not self._fused_state_indices_ok, "the unfused state-index path"),
+            (self.replayssm_write_pos_list is not None, "the decode ReplaySSM ring"),
+            (_validate_mamba_replay_state_indices, "replay state-index validation"),
+            (self._reads_translated, "a translated (unified) pool"),
+        ):
+            if bad:
+                return why
+        return ""
 
     def update_verify_buffers_to_fill_after_draft(
         self, spec_info: SpecInput, cuda_graph_bs: Optional[int]
@@ -1389,6 +1414,22 @@ class HybridLinearAttnBackend(AttentionBackend):
         return SharedReadEnds.max_of(
             b.shared_read_ends(fm) for b in self.attn_backend_list
         )
+
+    def enable_early_verify_metadata(self) -> None:
+        for backend in self.attn_backend_list:
+            backend.enable_early_verify_metadata()
+
+    def refresh_verify_track_indices(self, track_indices, bs: int) -> None:
+        for backend in self.attn_backend_list:
+            backend.refresh_verify_track_indices(track_indices, bs)
+
+    def glue_target_verify_metadata(self) -> str:
+        # The wrapper's prep is its children's, in order.
+        for backend in self.attn_backend_list:
+            why = backend.glue_target_verify_metadata()
+            if why:
+                return why
+        return ""
 
     def get_decode_graph_variants(
         self, capture_forward_mode: ForwardMode, captured_req_width: int

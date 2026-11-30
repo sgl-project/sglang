@@ -56,6 +56,8 @@ STAGED_SLOTS = frozenset(VerifyInputSources.__struct_fields__)
 class _StagedVerifyInputs(msgspec.Struct, frozen=True):
     key: Any
     sources: VerifyInputSources
+    # The state-track ids staged into the runner's checkpoint-id buffer, if any.
+    track: Optional[torch.Tensor] = None
 
 
 class EarlyVerifyMetadata:
@@ -67,6 +69,11 @@ class EarlyVerifyMetadata:
         self.staged_ct = 0
         self.taken_ct = 0
         self.rejected_ct = 0
+        self.refused_logged = (
+            False  # a stage refused for its key or inputs (logged once)
+        )
+        self.took_track = False  # the last taken stage also staged the state-track ids
+        self._track_logged = False
         # Per attention variant: [replays that took the staged metadata, replays].
         self.variant_cts: Dict[Any, list] = {}
 
@@ -78,17 +85,30 @@ class EarlyVerifyMetadata:
         registry: CudaGraphBufferRegistry,
         sources: VerifyInputSources,
         after: torch.cuda.Event,
+        track: Optional[tuple] = None,
     ) -> None:
+        """``track``: (the checkpoint-id buffer, a callable building this step's state-
+        track ids): run on the side stream after ``after`` (its device work there),
+        copied into the buffer before the glue replay, which reads it."""
         self.discard()
+        main = torch.cuda.current_stream()
         self._stream.wait_event(after)
         slot_sources = msgspec.structs.asdict(sources)
+        ids = None
         with torch.cuda.stream(self._stream):
             registry.copy_slots(slot_sources)
+            if track is not None:
+                ids = track[1]()
+                if ids is not None:
+                    track[0][: ids.shape[0]].copy_(ids, non_blocking=True)
             glue.replay(key)
             self._done.record()
         for src in slot_sources.values():
             src.record_stream(self._stream)
-        self._staged = _StagedVerifyInputs(key=key, sources=sources)
+        if ids is not None:
+            # Built on the side stream, read later on the main stream (after take).
+            ids.record_stream(main)
+        self._staged = _StagedVerifyInputs(key=key, sources=sources, track=ids)
         self.staged_ct += 1
         if self.staged_ct == 1 or self.staged_ct % self._log_every == 0:
             logger.debug(
@@ -116,8 +136,21 @@ class EarlyVerifyMetadata:
                 (forward_batch.seq_lens, src.seq_lens),
             )
         )
+        self.took_track = (
+            matches
+            and staged.track is not None
+            and forward_batch.mamba_track_indices is not None
+            and same_tensor_view(forward_batch.mamba_track_indices, staged.track)
+        )
         if matches:
             self.taken_ct += 1
+            if self.taken_ct == 1:
+                logger.info("Staged target verify metadata taken by the verify replay.")
+            if self.took_track and not self._track_logged:
+                self._track_logged = True
+                logger.info(
+                    "Staged target verify metadata taken with its state-track ids."
+                )
         else:
             self.rejected_ct += 1
             if self.rejected_ct == 1:
