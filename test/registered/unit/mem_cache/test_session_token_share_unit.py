@@ -8,7 +8,8 @@
   carrying an inconsistent array.
 
 And for non-streaming sessions, that a close (explicit or by the timeout
-reaper) does not free media an unfinished request reads.
+reaper) does not free media a request still reads: one unfinished, or one a
+launched step still carries.
 """
 
 from sglang.test.ci.ci_register import register_cpu_ci

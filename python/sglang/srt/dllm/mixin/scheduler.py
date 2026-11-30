@@ -92,7 +92,7 @@ class SchedulerDllmMixin:
         result: GenerationBatchResult,
     ):
         # Commits every row without a membership check, so no step may be in
-        # flight when a request leaves.
+        # flight when a request leaves; server args turn overlap off for dLLM.
         assert not self.enable_overlap, "dLLM requires overlap scheduling off"
         if result.copy_done is not None:
             result.copy_done.synchronize()

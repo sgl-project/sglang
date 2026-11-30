@@ -359,10 +359,9 @@ class SessionController:
             # A request still reads what the close frees: a streaming turn
             # decodes on the session's KV memory, or a turn that is unfinished
             # or still carried by a step holds the session's media. Mark the
-            # session for deferred cleanup: the
-            # request keeps its session reference so release_kv_cache takes
-            # the streaming path, and maybe_reap closes the session once no
-            # request reads it.
+            # session for deferred cleanup: the request keeps its session
+            # reference so release_kv_cache takes the streaming path, and
+            # maybe_reap closes the session once no request reads it.
             session.close_on_finish = True
             logger.info(
                 "Deferring session close for %s (a request still reads it)",
