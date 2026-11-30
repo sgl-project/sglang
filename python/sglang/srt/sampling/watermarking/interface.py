@@ -6,7 +6,6 @@ everything a particular algorithm does lives behind them.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Optional, Protocol, Sequence
 
 from torch import Tensor
@@ -14,7 +13,7 @@ from torch import Tensor
 if TYPE_CHECKING:
     from sglang.srt.arg_groups.fields.exec_ import ExecFeatures
     from sglang.srt.arg_groups.model_override_base import ResolvingConfig
-    from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
+    from sglang.srt.managers.req import Req
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
     from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
     from sglang.srt.sampling.sampling_params import SamplingParams
@@ -22,8 +21,10 @@ if TYPE_CHECKING:
 
 
 class WatermarkRows(Protocol):
-    """One step's per-row watermark policy, built by the scheduler at each
-    launch from the step's rows of ``SamplingParamsPool``.
+    """One step's per-row watermark policy, built by the scheduler from the
+    step's rows of ``SamplingParamsPool``. A running batch's decode launches
+    share one (``DecodeRows``), so it holds no per-launch state and its tensors
+    are never edited in place.
 
     Exists only if at least one row is a candidate (enabled and top_k > 1); the
     batch carries None otherwise. Only the algorithm's own engine reads its
@@ -31,29 +32,42 @@ class WatermarkRows(Protocol):
     """
 
 
-@dataclass(frozen=True)
-class SampleWatermarkOutput:
-    # What the stock sampler must sample with.
-    sampling_info: SamplingBatchInfo
-    # The pre-watermark logits, iff the caller asked to keep them for logprobs.
-    logprob_logits: Optional[Tensor]
-    # Set when the algorithm already sampled. The stock sampler is then skipped
-    # whole: no logprobs, no sampling masks, no grammar or TP token all-reduce;
-    # these become the algorithm's job. commit() still runs on these tokens,
-    # so an algorithm must not also commit them inside apply().
-    token_ids: Optional[Tensor] = None
-
-
 class SampleWatermark(Protocol):
-    """One ordinary sampling step's watermark, bound to its forward batch."""
+    """One ordinary sampling step's watermark, bound to its forward batch.
 
-    def apply(self, logits: Tensor, *, keep_logits: bool) -> SampleWatermarkOutput: ...
+    ``apply`` edits logits only and leaves the draw to the pipeline;
+    ``sample_if_fused`` is a fast path that runs the stage and the draw in one
+    kernel. An algorithm subclasses this and overrides what it has.
+    """
+
+    # Batch rows whose request top-p and min-p the stage already applied, which
+    # the stock sampler draws with top_p=1 and min_p=0; None when there are none.
+    request_filtered_rows: Optional[Tensor] = None
+
+    def sample_if_fused(self, logits: Tensor, *, keep_logits: bool) -> Optional[Tensor]:
+        """The step's token ids, from the stage and the draw in one kernel; None
+        when the algorithm has no such kernel for this step, and the pipeline
+        runs ``apply`` and the stock sampler instead. With token ids the stock
+        sampler is skipped whole: no logprobs, no sampling masks, no grammar or
+        TP token all-reduce; ``commit`` still runs on them, so this must not
+        commit them."""
+        return None
+
+    def apply(self, logits: Tensor, *, keep_logits: bool) -> Optional[Tensor]:
+        """Watermark ``logits`` in place; returns the pre-watermark logits iff
+        ``keep_logits``, for the logprobs."""
+        ...
 
     def commit(self, token_ids: Tensor) -> None: ...
 
 
 class VerifyWatermark(Protocol):
-    """One speculative verify's watermark, bound to its batch rows."""
+    """One speculative verify's watermark, bound to its batch rows. An algorithm
+    subclasses this."""
+
+    # As in ``SampleWatermark``; the accept draws these rows with top_p=1 and
+    # min_p=0.
+    request_filtered_rows: Optional[Tensor] = None
 
     def apply(
         self,
@@ -66,15 +80,15 @@ class VerifyWatermark(Protocol):
         draft_token_num: int,
         custom_mask: Optional[Tensor],
         keep_logits: bool,
-    ) -> tuple[Tensor, SamplingBatchInfo]:
-        """The logits to verify against and the sampling info to verify with.
+    ) -> Tensor:
+        """The logits to verify against: ``logits`` watermarked in place, or a
+        watermarked copy when ``keep_logits``.
 
-        Callers accept with the returned sampling info, not the one passed in.
         The NV mega runtime path (SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION)
         builds the provider's ``VerifySamplingView`` from the sampling info
         before any apply (``make_post_verify_io``), and a provider forces
         through the bound object's ABI v2 methods instead of apply, so an
-        algorithm that changes the sampling info must refuse that path in its
+        algorithm with request-filtered rows must refuse that path in its
         ``check_server_args``.
 
         ``custom_mask`` None means a chain draft: ``draft_tokens`` and
@@ -87,12 +101,18 @@ class VerifyWatermark(Protocol):
         ...
 
 
+class WatermarkPrefill(Protocol):
+    """One step's prefill rows, built by the scheduler at each launch from the
+    step's requests: the seed of each row whose prefill completes, which starts
+    its request's state, and the rows of unfinished chunks, whose sampled tokens
+    are dropped, so they commit nothing.
+
+    Only the algorithm's own engine reads its fields.
+    """
+
+
 class WatermarkEngine(Protocol):
     """Per-server device state, owned by the target ModelRunner (``model_runner.watermark``)."""
-
-    def seed_payload(self, batch: ScheduleBatch) -> Optional[Any]:
-        """Host-side state the next sample seeds from (``ForwardBatch.watermark_seed``)."""
-        ...
 
     def bind_sample(self, forward_batch: ForwardBatch) -> Optional[SampleWatermark]:
         """The batch's sampling watermark, or None when it has no watermark rows."""
@@ -141,6 +161,19 @@ class WatermarkAdapter(Protocol):
     def build_rows(self, values: Tensor, candidates_host: list[bool]) -> WatermarkRows:
         """The batch's rows from its gathered [NUM_POOL_FIELDS, bs] values;
         called only when some row is a candidate."""
+        ...
+
+    def build_prefill(
+        self,
+        rows: WatermarkRows,
+        reqs: Sequence[Req],
+        num_prefill_rows: int,
+        *,
+        features: ExecFeatures,
+    ) -> Optional[WatermarkPrefill]:
+        """The step's prefill rows, from its requests, of which the first
+        ``num_prefill_rows`` prefill; None when no row seeds and every row
+        commits. Called only when some row is a candidate and some row prefills."""
         ...
 
     def request_enabled(
