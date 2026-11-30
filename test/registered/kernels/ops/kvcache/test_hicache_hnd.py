@@ -141,3 +141,7 @@ def test_hnd_refuses_head_split_host_layouts(layout):
     hnd = _device_pool("hnd", 64, torch.bfloat16)
     with pytest.raises(ValueError, match="HND"):
         _host(hnd, layout)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
