@@ -28,7 +28,10 @@ from sglang.kernels.ops.memory.small_field_copy import SmallFieldCopyPlan
 from sglang.srt.configs.hybrid_arch import mambaish_config
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardStateSlots
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.sampling.sampling_batch_info import SamplingFacts
+from sglang.srt.sampling.sampling_pipeline import VerifyStep
+from sglang.srt.speculative.eagle_utils import eagle_sample
 from sglang.srt.speculative.eagle_worker_common import STOCK_SPECULATIVE_RUNTIME_HOOKS
 
 if TYPE_CHECKING:
@@ -266,12 +269,7 @@ class EaglePostVerifyGraphs:
 
 
 def _sample(slot: SimpleNamespace, local_keys: LocalKeysFn) -> tuple:
-    """eagle_sample over the slot's staged inputs, with the runtime hooks' local
-    keys as on the eager path."""
-    from sglang.srt.model_executor.forward_mode import ForwardMode
-    from sglang.srt.sampling.sampling_pipeline import VerifyStep
-    from sglang.srt.speculative.eagle_utils import eagle_sample
-
+    """eagle_sample over the slot's staged inputs with the hooks' local keys."""
     staged = slot.staged
     unused = slot.unused_sampling_tensor
     # Only the staged tensors change between replays. Keys exclude min-p,
@@ -310,8 +308,8 @@ def _sample(slot: SimpleNamespace, local_keys: LocalKeysFn) -> tuple:
         req_pool_indices=staged["req_pool_indices"],
         return_logprob=slot.return_logprob,
     )
-    # Post-verify graph eligibility excludes every round a stage edits the logits
-    # of, so the key's facts are the round's.
+    # Post-verify graph eligibility excludes every stage, seeded, and min-p round,
+    # so the slot's facts hold all that eagle_sample reads.
     verify = VerifyStep(
         batch=batch, facts=slot.facts, watermark=None, watermark_full_mask=True
     )
