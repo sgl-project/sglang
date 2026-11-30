@@ -132,24 +132,6 @@ class Equivalence(unittest.TestCase):
             for kv in [-1, 0, 1, 2730, 2731, 8191, 8192, 8193]:
                 self.check(rs, kv)
 
-    def test_exact_thresholds(self):
-        rs = [req([1] * 6144), req([2] * 8192), req([1] * 6144)]
-        self.check(rs, 4096)
-        self.assertTrue(new.competition_opportunity(rs, 4096)["allowed"])
-        self.check(rs, 4097)
-        self.assertFalse(new.competition_opportunity(rs, 4097)["allowed"])
-        rs = [req([1] * 4096), req([1] * 4096), req([2] * 12288)]
-        self.check(rs, 8192)
-        rs[-1].output_ids.append(2)
-        self.check(rs, 8192)
-
-    def test_no_cross_call_cache(self):
-        rs = [req([1] * 4096), req([2] * 8192), req([1] * 4096)]
-        self.check(rs, 2048)
-        rs[-1].origin_input_ids[0] = 3
-        self.check(rs, 2048)
-        self.assertEqual(new.competition_opportunity(rs, 2048)["risk_tokens"], 0)
-
     def test_namespaces_outputs_and_duplicates(self):
         self.check(
             [

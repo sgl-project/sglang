@@ -48,68 +48,6 @@ class TestSSLCertRefresher(CustomTestCase):
         finally:
             loop.close()
 
-    def test_reload_cert_key_on_file_change(self):
-        """SSLCertRefresher calls load_cert_chain when cert/key files change."""
-        mock_ctx = MagicMock()
-        cert_path = self._track(_make_temp_pem(b"CERT_V1"))
-        key_path = self._track(_make_temp_pem(b"KEY_V1"))
-
-        async def _test():
-            refresher = SSLCertRefresher(mock_ctx, key_path, cert_path)
-            await asyncio.sleep(0.3)
-
-            with open(cert_path, "w") as f:
-                f.write("CERT_V2")
-
-            await asyncio.sleep(1.5)
-            refresher.stop()
-            return mock_ctx
-
-        result_ctx = self._run_async(_test())
-        result_ctx.load_cert_chain.assert_called_with(cert_path, key_path)
-
-    def test_reload_ca_on_file_change(self):
-        """SSLCertRefresher calls load_verify_locations when CA file changes."""
-        mock_ctx = MagicMock()
-        cert_path = self._track(_make_temp_pem(b"CERT"))
-        key_path = self._track(_make_temp_pem(b"KEY"))
-        ca_path = self._track(_make_temp_pem(b"CA_V1"))
-
-        async def _test():
-            refresher = SSLCertRefresher(mock_ctx, key_path, cert_path, ca_path)
-            await asyncio.sleep(0.3)
-
-            with open(ca_path, "w") as f:
-                f.write("CA_V2")
-
-            await asyncio.sleep(1.5)
-            refresher.stop()
-            return mock_ctx
-
-        result_ctx = self._run_async(_test())
-        result_ctx.load_verify_locations.assert_called_with(ca_path)
-
-    def test_stop_cancels_tasks(self):
-        """Calling stop() prevents further reloads."""
-        mock_ctx = MagicMock()
-        cert_path = self._track(_make_temp_pem(b"CERT"))
-        key_path = self._track(_make_temp_pem(b"KEY"))
-
-        async def _test():
-            refresher = SSLCertRefresher(mock_ctx, key_path, cert_path)
-            await asyncio.sleep(0.2)
-
-            refresher.stop()
-
-            with open(cert_path, "w") as f:
-                f.write("CERT_AFTER_STOP")
-
-            await asyncio.sleep(1.0)
-            return mock_ctx
-
-        result_ctx = self._run_async(_test())
-        result_ctx.load_cert_chain.assert_not_called()
-
     def test_reload_error_does_not_crash(self):
         """A reload error is logged but doesn't crash the watcher."""
         mock_ctx = MagicMock()

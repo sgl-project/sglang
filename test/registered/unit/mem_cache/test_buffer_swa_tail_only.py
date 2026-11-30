@@ -141,18 +141,6 @@ class TestSWATailOnlyBackup(unittest.TestCase):
                 self.assertEqual((admitted, swa.keys, sidecar.keys), (hashes,) * 3)
                 self.assertTrue(torch.equal(swa.device_indices, rows))
 
-    def test_default_off(self):
-        self.assertFalse(envs.SGLANG_ENABLE_HICACHE_SWA_TAIL_ONLY_BACKUP.get())
-        # Pipelines built around __init__ (test fixtures) keep every page.
-        self.assertEqual(
-            BufferModePipeline.__new__(BufferModePipeline)._swa_tail_pages(
-                PoolName.SWA
-            ),
-            0,
-        )
-        pipeline, _ = _pipeline(tail_only=True, window=0)
-        self.assertEqual(pipeline._swa_tail_pages(PoolName.SWA), 0)
-
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

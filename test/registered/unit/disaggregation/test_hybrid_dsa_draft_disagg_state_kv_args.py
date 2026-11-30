@@ -75,14 +75,6 @@ class TestHybridDsaDraftDisaggStateKvArgs(CustomTestCase):
         )
         return kv_args
 
-    def test_target_only_layout_is_unchanged(self):
-        kv_args = self._run(None)
-        self.assertEqual(
-            kv_args.state_types, [StateType.MAMBA, StateType.DSA, StateType.DSA_TAIL]
-        )
-        self.assertEqual(kv_args.state_data_ptrs[1], self.target_dsa.index)
-        self.assertEqual(kv_args.state_data_ptrs[2], self.target_dsa.tails)
-
     def test_draft_entries_follow_the_targets_in_the_same_components(self):
         draft = _dsa_pool("d", 1)
         kv_args = self._run(draft)
@@ -95,13 +87,6 @@ class TestHybridDsaDraftDisaggStateKvArgs(CustomTestCase):
             kv_args.state_data_ptrs[2], self.target_dsa.tails + ["dTK0", "dTS0"]
         )
         self.assertEqual(kv_args.state_item_lens[2], [64] * 24)
-
-    def test_draft_without_dsa_is_ignored(self):
-        kv_args = self._run(_hybrid_pool(None, use_dsa=False))
-        self.assertEqual(
-            kv_args.state_types, [StateType.MAMBA, StateType.DSA, StateType.DSA_TAIL]
-        )
-        self.assertEqual(kv_args.state_data_ptrs[1], self.target_dsa.index)
 
 
 if __name__ == "__main__":

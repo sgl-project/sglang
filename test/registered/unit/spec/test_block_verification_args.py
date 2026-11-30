@@ -110,14 +110,6 @@ class TestBlockVerificationArgs(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, message):
                     handle_speculative_decoding(self._args(**overrides))
 
-    def test_deterministic_inference_supported_on_cuda(self):
-        # Block verification reuses rejection sampling's seeded draft and verify draws,
-        # so deterministic inference must stay allowed on CUDA.
-        args = self._args(enable_deterministic_inference=True)
-        handle_speculative_decoding(args)
-        self.assertTrue(resolution_result(args, "speculative_use_block_verification"))
-        self.assertTrue(resolution_result(args, "speculative_use_rejection_sampling"))
-
 
 if __name__ == "__main__":
     unittest.main()

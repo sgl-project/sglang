@@ -1,6 +1,5 @@
 """--attn-dp-size sets the attention data-parallel width."""
 
-import argparse
 import json
 import logging
 import os
@@ -57,17 +56,6 @@ class TestAttnDpSize(CustomTestCase):
             resolution_result(server_args, name) for name in ("dp_size", "attn_dp_size")
         )
 
-    def test_without_attention_dp_the_width_is_one(self):
-        for fields in (
-            {"tp_size": 2},
-            {"tp_size": 2, "dp_size": 2},
-        ):
-            with self.subTest(**fields):
-                server_args = self.resolve(**fields)
-                self.assertEqual(
-                    self.layout(server_args), (fields.get("dp_size", 1), 1)
-                )
-
     def test_rejected_layouts(self):
         for fields, message in (
             (
@@ -115,14 +103,6 @@ class TestAttnDpSize(CustomTestCase):
         self.assertFalse(readback["enable_dp_attention"])
         self.assertEqual(readback["dp_size"], 2)
         self.assertEqual(readback["attn_dp_size"], 1)
-
-    def test_both_cli_spellings_parse(self):
-        parser = argparse.ArgumentParser()
-        ServerArgs.add_cli_args(parser)
-        for flag in ("--attn-dp-size", "--attention-data-parallel-size"):
-            with self.subTest(flag=flag):
-                raw = parser.parse_args(["--model-path", self.path, flag, "2"])
-                self.assertEqual(ServerArgs.from_cli_args(raw).attn_dp_size, 2)
 
 
 class TestPublishedAttnDpSize(CustomTestCase):

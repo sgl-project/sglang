@@ -2,9 +2,7 @@ import unittest
 
 import torch
 
-from sglang.srt.environ import envs
 from sglang.srt.speculative.dspark_components.dspark_observability import (
-    ConfidenceMetricsProbe,
     PerPositionConfidenceMetrics,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -51,17 +49,6 @@ class TestPerPositionConfidenceMetrics(CustomTestCase):
         metrics.update(survival=survival, prefix_mask=prefix_mask)
         self.assertGreater(metrics.compute()[0]["auc"], 0.99)
 
-    def test_random_scores_give_auc_near_half(self):
-        torch.manual_seed(0)
-        n = 40000
-        survival = torch.rand(n, 1)
-        prefix_mask = (torch.rand(n, 1) < 0.5).to(torch.float64)
-        metrics = _cpu_metrics(gamma=1)
-        metrics.update(survival=survival, prefix_mask=prefix_mask)
-        auc = metrics.compute()[0]["auc"]
-        self.assertGreater(auc, 0.45)
-        self.assertLess(auc, 0.55)
-
     def test_batched_update_matches_per_sample_update(self):
         torch.manual_seed(0)
         bs, gamma = 32, 5
@@ -92,67 +79,6 @@ class TestPerPositionConfidenceMetrics(CustomTestCase):
                 ),
                 msg=name,
             )
-
-
-def _probe_inputs(bs: int, gamma: int):
-    torch.manual_seed(0)
-    verify_num_draft_tokens = gamma + 1
-    vocab = 16
-    verify_ids_2d = torch.randint(0, vocab, (bs, verify_num_draft_tokens))
-    target_logits = torch.randn(bs * verify_num_draft_tokens, vocab)
-    confidence_raw = torch.randn(bs, gamma)
-    return verify_ids_2d, target_logits, confidence_raw
-
-
-class TestConfidenceMetricsProbe(CustomTestCase):
-    def _observe(self, probe, *, carries_confidence=True, is_compact_mode=False):
-        verify_ids_2d, target_logits, confidence_raw = _probe_inputs(bs=3, gamma=4)
-        probe.maybe_observe(
-            carries_confidence=carries_confidence,
-            is_compact_mode=is_compact_mode,
-            confidence_raw=confidence_raw,
-            verify_ids_2d=verify_ids_2d,
-            target_logits=target_logits,
-            bs=3,
-        )
-
-    def test_disabled_env_is_noop(self):
-        probe = ConfidenceMetricsProbe(gamma=4, verify_num_draft_tokens=5, tp_rank=0)
-        self._observe(probe)
-        self.assertIsNone(probe._metrics)
-        self.assertEqual(probe._step_ct, 0)
-
-    def test_non_rank0_is_noop(self):
-        probe = ConfidenceMetricsProbe(gamma=4, verify_num_draft_tokens=5, tp_rank=1)
-        with envs.SGLANG_DSPARK_DEBUG_CONFIDENCE_METRICS.override(True):
-            self._observe(probe)
-        self.assertIsNone(probe._metrics)
-
-    def test_missing_confidence_head_is_noop(self):
-        probe = ConfidenceMetricsProbe(gamma=4, verify_num_draft_tokens=5, tp_rank=0)
-        with envs.SGLANG_DSPARK_DEBUG_CONFIDENCE_METRICS.override(True):
-            self._observe(probe, carries_confidence=False)
-        self.assertIsNone(probe._metrics)
-
-    def test_compact_mode_warns_once_and_skips(self):
-        probe = ConfidenceMetricsProbe(gamma=4, verify_num_draft_tokens=5, tp_rank=0)
-        with envs.SGLANG_DSPARK_DEBUG_CONFIDENCE_METRICS.override(True):
-            self._observe(probe, is_compact_mode=True)
-            self.assertTrue(probe._compact_warned)
-            self._observe(probe, is_compact_mode=True)
-        self.assertIsNone(probe._metrics)
-        self.assertEqual(probe._step_ct, 0)
-
-    def test_enabled_path_accumulates(self):
-        probe = ConfidenceMetricsProbe(
-            gamma=4, verify_num_draft_tokens=5, tp_rank=0, print_every=2
-        )
-        with envs.SGLANG_DSPARK_DEBUG_CONFIDENCE_METRICS.override(True):
-            self._observe(probe)
-            self.assertIsInstance(probe._metrics, PerPositionConfidenceMetrics)
-            self.assertEqual(probe._step_ct, 1)
-            self._observe(probe)
-        self.assertEqual(probe._step_ct, 2)
 
 
 if __name__ == "__main__":

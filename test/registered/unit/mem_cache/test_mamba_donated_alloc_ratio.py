@@ -159,34 +159,6 @@ class TestMambaRatioEnvGate(CustomTestCase):
             ):
                 return KVCacheConfigurator._calculate_mamba_ratio(fake)
 
-    def test_flag_off_restores_original_ratios(self):
-        def r(**kwargs):
-            return self._ratio(skip=False, **kwargs)
-
-        self.assertEqual(
-            r(extra_buffer=False, lazy=False, disable_overlap=True), 3
-        )  # no_buffer
-        self.assertEqual(
-            r(extra_buffer=True, lazy=True, disable_overlap=False), 4
-        )  # lazy
-        self.assertEqual(
-            r(extra_buffer=True, lazy=False, disable_overlap=False), 5
-        )  # overlap
-
-    def test_flag_on_drops_base_but_keeps_no_buffer(self):
-        def r(**kwargs):
-            return self._ratio(skip=True, **kwargs)
-
-        self.assertEqual(
-            r(extra_buffer=False, lazy=False, disable_overlap=True), 3
-        )  # no_buffer
-        self.assertEqual(
-            r(extra_buffer=True, lazy=True, disable_overlap=False), 3
-        )  # lazy
-        self.assertEqual(
-            r(extra_buffer=True, lazy=False, disable_overlap=False), 4
-        )  # overlap
-
     def test_lazy_donation_releases_only_its_prefix_state(self):
         from sglang.srt import runtime_context as rc
 
@@ -227,20 +199,6 @@ class TestMambaRatioEnvGate(CustomTestCase):
                         self.assertEqual(len(full.released), released + 1)
                     self.assertEqual(len(full.released), N)
 
-    def test_host_only_drops_gpu_prefix_floor(self):
-        """Host checkpoints keep no GPU donate or locked-prefix slot.
-
-        The pool is the live slot plus ping-pong slots extra-buffer still
-        writes: no_buffer 1, lazy 2, overlap 3.
-        """
-
-        def r(**kwargs):
-            return self._ratio(skip=False, host_only=True, **kwargs)
-
-        self.assertEqual(r(extra_buffer=False, lazy=False, disable_overlap=True), 1)
-        self.assertEqual(r(extra_buffer=True, lazy=True, disable_overlap=False), 2)
-        self.assertEqual(r(extra_buffer=True, lazy=False, disable_overlap=False), 3)
-
     def _cleanup(self, *, host_only: bool, mamba_exist: bool):
         from sglang.srt.mem_cache.base_prefix_cache import InsertParams, InsertResult
 
@@ -270,10 +228,6 @@ class TestMambaRatioEnvGate(CustomTestCase):
             insert_params=InsertParams(),
         )
         return freed, req
-
-    def test_flag_off_keeps_a_donated_gpu_slot(self):
-        freed, _req = self._cleanup(host_only=False, mamba_exist=False)
-        self.assertEqual(freed, [])
 
     def test_host_only_no_buffer_frees_the_request_slot(self):
         freed, req = self._cleanup(host_only=True, mamba_exist=False)

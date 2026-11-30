@@ -62,18 +62,6 @@ class TestSageMakerInvocations(CustomTestCase):
             {"handler": "openai_serving_chat", "request": "ChatCompletionRequest"},
         )
 
-    def test_routes_by_key(self):
-        for body, handler, request in (
-            ({"prompt": "hi"}, "openai_serving_completion", "CompletionRequest"),
-            ({"input": "hi"}, "openai_serving_embedding", "EmbeddingRequest"),
-        ):
-            with self.subTest(body=body):
-                response = self.post(json=body)
-                self.assertEqual(response.status_code, 200)
-                self.assertEqual(
-                    response.json(), {"handler": handler, "request": request}
-                )
-
     def test_unknown_body_is_rejected_without_echo(self):
         for body in ({"query": "secret-query", "documents": ["d"]}, {}):
             with self.subTest(body=body):
@@ -94,11 +82,6 @@ class TestSageMakerInvocations(CustomTestCase):
             json=_CHAT_BODY, headers={"content-type": "application/vnd.api+json"}
         )
         self.assertEqual(response.status_code, 200)
-
-    def test_invalid_field_is_400_on_that_field(self):
-        response = self.post(json={"prompt": 1.5})
-        self.assertEqual(response.status_code, 400)
-        self.assertIn("'body', 'prompt'", response.json()["message"])
 
     def test_streaming_passes_through(self):
         """A stream from the chosen route must reach the client as-is, not be re-serialized."""

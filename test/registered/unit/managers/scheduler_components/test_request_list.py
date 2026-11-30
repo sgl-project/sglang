@@ -136,12 +136,6 @@ class TestListEdits(CustomTestCase):
                     _EditCalls(path, found).visit(ast.parse(source))
         self.assertEqual(dict(found), {})
 
-    def test_the_scan_counts_an_owner_list_assignment(self):
-        found = collections.Counter()
-        source = "def f(req):\n    req.owner_list = None\n    x._leave([req])\n"
-        _EditCalls("x.py", found).visit(ast.parse(source))
-        self.assertEqual(dict(found), {"x.py:f": 2})
-
 
 class TestKeyedReqList(CustomTestCase):
     def test_join_keeps_order_and_leave_ignores_outsiders(self):

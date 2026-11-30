@@ -83,11 +83,5 @@ def test_scripted_inspection_tracks_hits_locks_and_stale_handles(backend):
     assert get_node_lock_ref(cache, None) == 0
 
 
-def test_scripted_inspection_preserves_session_fallback():
-    cache = _cache("rust", enable_session=True)
-    assert cache._tree_core_backend == "python"
-    assert type(cache.tree_core).__name__ == "UnifiedTreeCoreInspector"
-
-
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__]))

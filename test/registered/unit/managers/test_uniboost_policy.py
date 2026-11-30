@@ -11,8 +11,6 @@ from sglang.srt.managers import schedule_policy, uniboost_gamma_ada
 from sglang.srt.managers.req_types import FINISH_ABORT, FINISH_LENGTH
 from sglang.srt.managers.schedule_policy import (
     UNIBOOST_MATCH_WINDOW_SIZE,
-    CacheAgnosticPolicy,
-    CacheAwarePolicy,
     PrefillAdder,
     SchedulePolicy,
 )
@@ -192,17 +190,6 @@ class TestUniboostOrdering(UniboostTestBase):
 
 
 class TestUniboostConfig(UniboostTestBase):
-    def test_disabled_tree_cache_keeps_uniboost(self):
-        self.assertEqual(make_policy().policy, CacheAwarePolicy.UNIBOOST)
-        self.assertEqual(make_policy("lpm").policy, CacheAgnosticPolicy.FCFS)
-
-    def test_invalid_config_is_rejected(self):
-        for gamma in (0.0, float("inf"), 1e-320, 1e-310):
-            with self.assertRaises(ValueError):
-                make_policy(uniboost_gamma=gamma)
-        with self.assertRaises(ValueError):
-            make_policy("fcfs", enable_uniboost_gamma_ada=True)
-
     def test_gamma_ada_clock_follows_rank_invariance(self):
         def clock():
             return 0

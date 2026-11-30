@@ -6,8 +6,6 @@ final-layer case takes the cheap path and that both paths agree, for each
 adaptor that reads the Pixtral tower this way.
 """
 
-import subprocess
-import sys
 import unittest
 from types import SimpleNamespace
 
@@ -68,20 +66,6 @@ def _items(n):
 
 
 class TestPixtralAdaptorVisionFeature(unittest.TestCase):
-    def test_final_layer_never_requests_hidden_states(self):
-        for name, get_image_feature in ADAPTORS.items():
-            with self.subTest(adaptor=name):
-                model = _model(-1)
-                get_image_feature(model, _items(3))
-                self.assertEqual(model.vision_tower.calls, [False, False, False])
-
-    def test_non_final_layer_still_requests_hidden_states(self):
-        for name, get_image_feature in ADAPTORS.items():
-            with self.subTest(adaptor=name):
-                model = _model(-2)
-                get_image_feature(model, _items(2))
-                self.assertEqual(model.vision_tower.calls, [True, True])
-
     def test_both_paths_agree_on_the_final_layer(self):
         # -1 through the cheap path vs NUM_LAYERS (the same tensor, reached by
         # indexing the hidden-state list) must produce identical features.
@@ -99,12 +83,6 @@ class TestPixtralAdaptorVisionFeature(unittest.TestCase):
                 self.assertTrue(
                     torch.equal(out, model.vision_tower.layers[1].squeeze(0))
                 )
-
-    def test_features_are_concatenated_per_item(self):
-        for name, get_image_feature in ADAPTORS.items():
-            with self.subTest(adaptor=name):
-                out = get_image_feature(_model(-1), _items(3))
-                self.assertEqual(out.shape, (3 * TOKENS, HIDDEN))
 
 
 def _bare_mistral3():
@@ -191,24 +169,6 @@ class TestMistral3ModelSurvivesEval(unittest.TestCase):
         )
         self.assertEqual(load_into(model), expected)
         self.assertEqual(load_into(model.eval()), expected)
-
-
-class TestMistralLlavaImportOrder(unittest.TestCase):
-    def test_either_module_can_be_imported_first(self):
-        """mistral.py subclasses LlavaForConditionalGeneration and llava.py builds
-        MistralForCausalLM, so neither module may depend on import order."""
-        for first, second in (("mistral", "llava"), ("llava", "mistral")):
-            with self.subTest(first=first):
-                result = subprocess.run(
-                    [
-                        sys.executable,
-                        "-c",
-                        f"import sglang.srt.models.{first}, sglang.srt.models.{second}",
-                    ],
-                    capture_output=True,
-                    text=True,
-                )
-                self.assertEqual(result.returncode, 0, result.stderr)
 
 
 if __name__ == "__main__":

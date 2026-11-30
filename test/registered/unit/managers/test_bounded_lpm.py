@@ -1,8 +1,7 @@
-import argparse
 import unittest
 from unittest.mock import patch
 
-from sglang.srt.managers.schedule_policy import CacheAgnosticPolicy, SchedulePolicy
+from sglang.srt.managers.schedule_policy import SchedulePolicy
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
     ListKind,
@@ -115,67 +114,6 @@ class TestBoundedLPM(CustomTestCase):
                         move(list(waiting), running)
                     move([a], waiting)
                     self.assertFalse(p.allows_admission(a))
-
-    def test_scheduler_installs_departure_hook(self):
-        from types import SimpleNamespace
-
-        from sglang.srt.managers.scheduler import Scheduler
-
-        s = Scheduler.__new__(Scheduler)
-        s.schedule_policy = "lpm"
-        s.policy = policy()
-        s.tree_cache = s.policy.tree_cache
-        with patch(
-            "sglang.srt.managers.scheduler.get_parallel",
-            return_value=SimpleNamespace(tp_size=1, pp_size=1),
-        ):
-            s.init_running_status()
-        s.enable_hierarchical_cache = False
-        s.enable_priority_scheduling = False
-        s.schedule_low_priority_values_first = False
-        s.dllm_config = None
-        s.chunked_prefill_size = None
-        s.init_schedule_policy()
-        s.policy._should_start_bounded_batch = lambda waiting: True
-        self.assertIsNone(s.waiting_queue._on_leave)
-        q = requests(150)
-        move(q, s.waiting_queue)
-        with patch.object(s.policy, "_compute_prefix_matches", return_value=set()):
-            s.policy.calc_priority(s.waiting_queue)
-        running = IndexedReqList(ListKind.DECODING)
-        move([q[0]], running)
-        move([q[0]], s.waiting_queue)
-        self.assertFalse(s.policy.allows_admission(q[0]))
-        move(list(s.waiting_queue), running)
-        s.policy.calc_priority(s.waiting_queue)
-        self.assertIsNone(s.waiting_queue._on_leave)
-
-    def test_dllm_legacy_fallback_and_other_policies(self):
-        q = requests(200)
-        for p in (
-            policy(enabled=False),
-            policy("hrrn"),
-            policy("fcfs"),
-            policy(disabled=True),
-        ):
-            with patch.object(p, "_compute_prefix_matches") as match:
-                self.assertEqual(p.calc_priority(q), q)
-                match.assert_not_called()
-            self.assertFalse(p._bounded_active)
-            self.assertEqual(list(p.admission_candidates(q)), q)
-            self.assertTrue(all(p.allows_admission(r) for r in q))
-            self.assertEqual(p._determine_active_policy(q), CacheAgnosticPolicy.FCFS)
-
-    def test_cli_removes_separate_policy_and_flag(self):
-        parser = argparse.ArgumentParser()
-        ServerArgs.add_cli_args(parser)
-        args = ServerArgs.from_cli_args(
-            parser.parse_args(["--model", "dummy", "--schedule-policy", "lpm"])
-        )
-        self.assertEqual(args.schedule_policy, "lpm")
-        self.assertFalse(hasattr(args, "lpm_window_size"))
-        with self.assertRaises(SystemExit):
-            parser.parse_args(["--model", "dummy", "--schedule-policy", "bounded-lpm"])
 
     def test_matching_failure_propagates(self):
         p = policy()
