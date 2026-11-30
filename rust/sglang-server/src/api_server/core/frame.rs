@@ -557,7 +557,7 @@ fn hidden_state_rows(values: &[f32], lengths: &[u32]) -> Vec<api::HiddenStateRow
 fn finish_reason(reason: &FinishReason) -> api::FinishReason {
     use api::finish_reason::Kind;
     let kind = match reason {
-        FinishReason::Known(FinishKind::Stop { matched }) => Kind::Stop(api::FinishStop {
+        FinishReason::Known(FinishKind::Stop { matched, .. }) => Kind::Stop(api::FinishStop {
             matched: matched.as_ref().map(matched_value),
         }),
         FinishReason::Known(FinishKind::Length {
@@ -588,7 +588,7 @@ fn matched_value(matched: &Matched) -> api::Matched {
     let value = match matched {
         Matched::Token(token) => Value::Token(*token),
         Matched::Str(text) => Value::Str(text.clone()),
-        Matched::Tokens(ids) => Value::Tokens(api::MatchedTokens { ids: ids.clone() }),
+        Matched::Tokens(ids) => Value::Tokens(api::MatchedTokens { ids: ids.to_vec() }),
     };
     api::Matched { value: Some(value) }
 }

@@ -1150,7 +1150,7 @@ fn deepseek_choices(
 /// `stop` and `length` ends the parse without a backend finish.
 fn deepseek_finish(reason: Option<&FinishReason>) -> DeepSeekFinish<'_> {
     match reason {
-        Some(FinishReason::Known(FinishKind::Stop { matched })) => {
+        Some(FinishReason::Known(FinishKind::Stop { matched, .. })) => {
             DeepSeekFinish::Stop(match matched {
                 Some(Matched::Token(id)) => Some(DeepSeekStopMatch::Token(*id)),
                 Some(Matched::Str(stop)) => Some(DeepSeekStopMatch::Text(stop)),

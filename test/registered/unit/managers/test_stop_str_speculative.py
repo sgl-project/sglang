@@ -18,6 +18,10 @@ register_cpu_ci(est_time=9, suite="base-a-test-cpu")
 # accidental cross-matches (10-39 are lowercase letters).
 STOP_ID = 1
 EOS_ID = 2
+THINK_START_ID = 79
+THINK_END_ID = 80
+# A think-end marker split across several tokens, as in Kimi K3.
+K3_THINK_END_IDS = [81, 82, 83]
 ID_TO_TEXT = {
     STOP_ID: "STOP",
     EOS_ID: "",
@@ -28,6 +32,11 @@ ID_TO_TEXT = {
     63: ".",
     70: "X",
     71: "Y",
+    THINK_START_ID: "<think>",
+    THINK_END_ID: "</think>",
+    81: "<|close|>",
+    82: "think",
+    83: "<|sep|>",
 }
 
 # "STOP" (index 3) sits 6 tokens back: outside the old (stop_str_max_len + 1)
@@ -50,7 +59,13 @@ class _MockTokenizerForNormalize:
         return list(range(len(s)))  # One "token" per character
 
 
-def _make_req(output_ids, stop=None, stop_regex=None, eos_token_ids=frozenset()):
+def _make_req(
+    output_ids,
+    stop=None,
+    stop_regex=None,
+    eos_token_ids=frozenset(),
+    require_reasoning=False,
+):
     sp = SamplingParams(max_new_tokens=1000, stop=stop, stop_regex=stop_regex)
     sp.normalize(tokenizer=_MockTokenizerForNormalize())  # char-based stop_str_max_len
     req = Req(
@@ -60,6 +75,7 @@ def _make_req(output_ids, stop=None, stop_regex=None, eos_token_ids=frozenset())
         sampling_params=sp,
         eos_token_ids=eos_token_ids,
         vocab_size=10_000,
+        require_reasoning=require_reasoning,
     )
     req.tokenizer = _FakeTokenizer()
     req.output_ids = array("q", output_ids)
@@ -139,6 +155,136 @@ class TestStopStrSpeculative(unittest.TestCase):
         self.assertTrue(req.finished())
         self.assertEqual(req.finished_reason.matched, r"[.!?]\s*$")
         self.assertEqual(req.finished_len, 2)
+
+
+def _step(req, token_ids, think_end_ids=(THINK_END_ID,), self_opened=False):
+    """One decode step as the batch result processor runs it: append the accepted
+    tokens, advance the reasoning state, then check finish."""
+    req.output_ids.extend(token_ids)
+    if self_opened:
+        req.update_self_opened_reasoning_tokens(
+            list(token_ids), [THINK_START_ID], list(think_end_ids)
+        )
+    elif req.require_reasoning:
+        req.update_reasoning_tokens(list(token_ids), list(think_end_ids))
+    req.update_finish_state(len(token_ids))
+
+
+class TestStopStrSkipsReasoning(unittest.TestCase):
+    """With a reasoning parser the output starts inside the reasoning section.
+    Models often quote the stop string while thinking; matching it there ends the
+    request before any answer is produced (content == "")."""
+
+    def _req(self, stop=("STOP",), **kw):
+        return _make_req([], stop=list(stop), require_reasoning=True, **kw)
+
+    def test_stop_inside_reasoning_is_ignored(self):
+        req = self._req()
+        for tok in [10, STOP_ID, 11]:
+            _step(req, [tok])
+        self.assertFalse(req.finished())
+
+    def test_stop_quoted_in_reasoning_does_not_match_after_think_end(self):
+        # The tail window still holds the quoted "STOP" when </think> lands; the
+        # match must be limited to text after the marker.
+        req = self._req()
+        for tok in [10, STOP_ID, THINK_END_ID, 20, 21]:
+            _step(req, [tok])
+        self.assertFalse(req.finished())
+
+    def test_stop_in_answer_matches(self):
+        req = self._req()
+        for tok in [10, STOP_ID, THINK_END_ID, 20, STOP_ID]:
+            _step(req, [tok])
+        self.assertTrue(req.finished())
+        self.assertEqual(req.finished_reason.matched, "STOP")
+        self.assertEqual(req.finished_len, 5)
+        # "uSTOP" after the marker: the hit starts 4 characters before the end.
+        self.assertEqual(req.finished_reason.offset_from_end, 4)
+        self.assertEqual(req.finished_reason.to_json()["matched_offset_from_end"], 4)
+
+    def test_chunk_spanning_think_end_ignores_reasoning_part(self):
+        # Speculative decoding: one step carries the end of the reasoning, the
+        # marker and the start of the answer.
+        req = self._req()
+        _step(req, [10, 11])
+        _step(req, [STOP_ID, THINK_END_ID, 20, 21])
+        self.assertFalse(req.finished())
+
+    def test_chunk_spanning_think_end_matches_stop_in_answer_part(self):
+        req = self._req()
+        _step(req, [10, STOP_ID])
+        _step(req, [THINK_END_ID, 20, STOP_ID, 21])
+        self.assertTrue(req.finished())
+        self.assertEqual(req.finished_len, 5)
+        self.assertEqual(req.finished_reason.offset_from_end, 4)
+
+    def test_multi_token_think_end_marker(self):
+        # The marker completes in the middle of a step; only the tokens after it
+        # are answer.
+        req = self._req()
+        _step(req, [10, STOP_ID, 81], think_end_ids=K3_THINK_END_IDS)
+        self.assertFalse(req.finished())
+        _step(req, [82, 83, 20, STOP_ID], think_end_ids=K3_THINK_END_IDS)
+        self.assertTrue(req.finished())
+        self.assertEqual(req.finished_len, 7)
+        self.assertEqual(req.finished_reason.offset_from_end, 4)
+
+    def test_stop_regex_inside_reasoning_is_ignored(self):
+        req = _make_req([], stop_regex=[r"XY"], require_reasoning=True)
+        for tok in [70, 71, THINK_END_ID, 20]:
+            _step(req, [tok])
+        self.assertFalse(req.finished())
+        _step(req, [70, 71])
+        self.assertTrue(req.finished())
+        self.assertEqual(req.finished_len, 6)
+
+    def test_stop_prefix_holdback_inactive_in_reasoning(self):
+        # Streaming holds text back while the tail could start a stop string;
+        # inside reasoning no stop can fire, so nothing should be held.
+        req = _make_req([], stop=["XY"], require_reasoning=True)
+        _step(req, [10, 70])
+        self.assertFalse(req.check_match_stop_str_prefix())
+        _step(req, [THINK_END_ID, 70])
+        self.assertTrue(req.check_match_stop_str_prefix())
+
+    def test_self_opened_reasoning_is_skipped(self):
+        # A model that opens the reasoning itself: the gate starts with the tag.
+        req = _make_req([], stop=["STOP"])
+        _step(req, [THINK_START_ID], self_opened=True)
+        _step(req, [10, STOP_ID], self_opened=True)
+        self.assertFalse(req.finished())
+        _step(req, [THINK_END_ID, 20, STOP_ID], self_opened=True)
+        self.assertTrue(req.finished())
+        self.assertEqual(req.finished_len, 6)
+        self.assertEqual(req.finished_reason.offset_from_end, 4)
+
+    def test_output_without_start_tag_keeps_stop(self):
+        # A self-opening model that answers directly has no reasoning to skip.
+        req = _make_req([], stop=["STOP"])
+        _step(req, [10, STOP_ID], self_opened=True)
+        self.assertTrue(req.finished())
+        self.assertEqual(req.finished_len, 2)
+        self.assertIsNone(req.finished_reason.offset_from_end)
+
+    def test_untracked_reasoning_keeps_stop(self):
+        # require_reasoning without a think-end marker to track (it could not be
+        # encoded): the reasoning never ends, so stop strings must stay active.
+        req = self._req()
+        req.output_ids.extend([10, STOP_ID])
+        req.update_finish_state(2)
+        self.assertTrue(req.finished())
+        self.assertEqual(req.finished_len, 2)
+
+    def test_no_offset_without_reasoning(self):
+        # Requests without a reasoning section keep the plain finish reason.
+        req = _make_req([10, 11, STOP_ID], stop=["STOP"])
+        req.update_finish_state(new_accepted_len=1)
+        self.assertTrue(req.finished())
+        self.assertIsNone(req.finished_reason.offset_from_end)
+        self.assertEqual(
+            req.finished_reason.to_json(), {"type": "stop", "matched": "STOP"}
+        )
 
 
 if __name__ == "__main__":
