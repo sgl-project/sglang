@@ -28,10 +28,10 @@ def _relative_error(actual, expected):
     return abs(actual - expected) / abs(expected)
 
 
-def _run_mode(mode, tmp_path):
+def _run_mode(mode, tmp_path, config_path):
     case_dir = tmp_path / mode
     case_dir.mkdir()
-    runner = SGLangServingRunner(SIM_CONFIGS["aisimulate_sol"], case_dir, mode=mode)
+    runner = SGLangServingRunner(config_path, case_dir, mode=mode)
     try:
         metrics = runner.benchmark(
             case_dir / "benchmark.json", request_rate=REQUEST_RATE, seed=SEED
@@ -50,8 +50,21 @@ def _run_mode(mode, tmp_path):
 
 
 def test_request_rate_offline_matches_blocking(tmp_path):
-    offline_metrics, offline_requests = _run_mode("offline", tmp_path)
-    blocking_metrics, blocking_requests = _run_mode("blocking", tmp_path)
+    # Both modes include wall-clock CPU overhead; use synthetic forward times
+    # large enough that millisecond host jitter does not dominate the comparison.
+    replay_table = tmp_path / "replay_table.json"
+    replay_table.write_text(json.dumps({"[[8, 0]]": 0.05}), encoding="utf-8")
+    config = json.loads(SIM_CONFIGS["replay"].read_text(encoding="utf-8"))
+    config["predictor"]["database_path"] = str(replay_table)
+    config_path = tmp_path / "sim_config.json"
+    config_path.write_text(json.dumps(config), encoding="utf-8")
+
+    offline_metrics, offline_requests = _run_mode(
+        mode="offline", tmp_path=tmp_path, config_path=config_path
+    )
+    blocking_metrics, blocking_requests = _run_mode(
+        mode="blocking", tmp_path=tmp_path, config_path=config_path
+    )
 
     for metrics in (offline_metrics, blocking_metrics):
         assert_decode_metrics(metrics)
