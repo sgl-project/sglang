@@ -2389,6 +2389,24 @@ class Envs:
     SGLANG_OPT_DSA_TOKEN_SHARD_STAGE2_GATHER = EnvBool(True)
     SGLANG_OPT_DSA_TOKEN_SHARD_STAGE2_A2A = EnvBool(True)
     SGLANG_OPT_DSA_TOKEN_SHARD_STAGE2_BLOCKS = EnvInt(64)
+    # Stage-2 arena sizing. Caps (MB) above which an exchange takes
+    # NCCL; with PRESIZE=1 each arena is mapped once at its cap on first use
+    # (during the first serving passes, while the device still has headroom) and
+    # is never grown, i.e. never unmapped / re-rendezvoused while serving.
+    SGLANG_OPT_DSA_TOKEN_SHARD_STAGE2_GATHER_CAP_MB = EnvInt(2048)
+    SGLANG_OPT_DSA_TOKEN_SHARD_STAGE2_A2A_CAP_MB = EnvInt(2048)
+    SGLANG_OPT_DSA_TOKEN_SHARD_STAGE2_PRESIZE = EnvBool(False)
+    # Hard cap (MB) on the DSA indexer's fp32 MQA-logits scratch per
+    # chunk, applied on top of the free-memory budgets; 0 = no cap.
+    SGLANG_OPT_DSA_MQA_LOGITS_MAX_MB = EnvInt(0)
+    # Device-memory headroom guard: before a batch, when the driver's
+    # free memory is below MIN_MB, return the caching allocator's unused blocks
+    # (torch.cuda.empty_cache), at most once per MIN_INTERVAL_S; 0 = off. Out-of-
+    # allocator users (Triton module loads, symmetric memory, NCCL, Mooncake)
+    # then still find device memory. LOG_INTERVAL_S > 0 logs a memory line.
+    SGLANG_GPU_HEADROOM_MIN_MB = EnvInt(0)
+    SGLANG_GPU_HEADROOM_MIN_INTERVAL_S = EnvFloat(5.0)
+    SGLANG_GPU_MEM_LOG_INTERVAL_S = EnvFloat(0.0)
     # Every N-th prefill lite top-k call (SGLANG_OPT_USE_PREFILL_LITE_TOPK)
     # also scores a block of its rows on the dense path and logs the index-set recall; 0 = off.
     SGLANG_DSA_LITE_TOPK_AUDIT_EVERY = EnvInt(0)

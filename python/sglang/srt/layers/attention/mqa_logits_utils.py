@@ -53,7 +53,17 @@ def mqa_logits_static_budget_bytes(*, device_index: int) -> int:
         budget = min(
             int(static_free_mem * mqa_logits_free_mem_fraction()), total_mem_budget
         )
-    return max(1, budget)
+    return max(1, _logits_cap(budget))
+
+
+def _logits_cap(budget: int) -> int:
+    """SGLANG_OPT_DSA_MQA_LOGITS_MAX_MB: a hard per-chunk cap, so a
+    long-context (100k-600k column) indexer pass never asks the caching
+    allocator for one multi-GB contiguous block."""
+    cap_mb = envs.SGLANG_OPT_DSA_MQA_LOGITS_MAX_MB.get()
+    if cap_mb and cap_mb > 0:
+        return min(budget, int(cap_mb) << 20)
+    return budget
 
 
 def mqa_logits_budget_bytes(*, device_index: int, allow_sync: bool) -> int:
@@ -65,7 +75,7 @@ def mqa_logits_budget_bytes(*, device_index: int, allow_sync: bool) -> int:
         budget = min(int(free_mem * mqa_logits_free_mem_fraction()), budget)
     if is_hip():
         budget = min(budget, MQA_LOGITS_MAX_BYTES_ROCM)
-    return max(1, budget)
+    return max(1, _logits_cap(budget))
 
 
 def mqa_logits_should_chunk(

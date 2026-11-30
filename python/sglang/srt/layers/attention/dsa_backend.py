@@ -1542,7 +1542,7 @@ class DeepseekSparseAttnBackend(
                 self, kv_cache, forward_batch, metadata
             )
         rows = kv_cache.view(torch.uint8).view(-1, self.kv_cache_dim)
-        ts_plan = metadata.token_shard_plan
+        ts_plan = getattr(metadata, "token_shard_plan", None)
         if (
             ts_plan is not None
             and ts_plan.stage2
@@ -2003,7 +2003,12 @@ class DeepseekSparseAttnBackend(
                 forward_batch.forward_mode, seqlens_expanded
             ),
             # DSAMetadata is frozen: the plan is set here, once per batch.
-            token_shard_plan=self._token_shard_plan(forward_batch),
+            # Unset SGLANG_OPT_DSA_TOKEN_SHARD_PREFILL: no plan, no call.
+            token_shard_plan=(
+                self._token_shard_plan(forward_batch)
+                if token_shard_requested()
+                else None
+            ),
         )
         metadata = self._init_kpool_metadata(
             metadata,
@@ -4926,7 +4931,7 @@ class DeepseekSparseAttnBackend(
         else:
             q_all = q.view(-1, layer.tp_q_head_num, layer.head_dim)
 
-        ts_plan = metadata.token_shard_plan if is_prefill else None
+        ts_plan = getattr(metadata, "token_shard_plan", None) if is_prefill else None
         if ts_plan is not None:
             local_topk = ts_plan.take(topk_indices)
             if local_topk is None:

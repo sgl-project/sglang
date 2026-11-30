@@ -289,7 +289,22 @@ class _Arena:
 
 
 _ARENAS: Dict[Tuple[str, str], _Arena] = {}
-_ARENA_CAP = {"a2a": 2 << 30, "gather": 2 << 30}
+# Caps come from SGLANG_OPT_DSA_TOKEN_SHARD_STAGE2_{GATHER,A2A}_CAP_MB (default
+# 2 GiB each, as before); an exchange above its cap takes NCCL.
+_ARENA_CAP: Dict[str, int] = {}
+
+
+def _cap(name: str) -> int:
+    cap = _ARENA_CAP.get(name)
+    if cap is None:
+        mb = (
+            envs.SGLANG_OPT_DSA_TOKEN_SHARD_STAGE2_GATHER_CAP_MB.get()
+            if name == "gather"
+            else envs.SGLANG_OPT_DSA_TOKEN_SHARD_STAGE2_A2A_CAP_MB.get()
+        )
+        cap = max(_ARENA_GRANULE, (int(mb) << 20) // _ARENA_GRANULE * _ARENA_GRANULE)
+        _ARENA_CAP[name] = cap
+    return cap
 
 
 def _map_symmetric(group, nbytes: int, device: torch.device):
@@ -322,11 +337,14 @@ def _map_symmetric(group, nbytes: int, device: torch.device):
     return None
 
 
+_PRESIZE_FAILED: set = set()
+
+
 def _arena(group, name: str, need: int) -> Optional[_Arena]:
     """The group's ``name`` arena with at least ``need`` bytes, grown
     collectively when needed; None (on every rank alike) when ``need`` exceeds
     the cap. Must be called outside graph capture."""
-    if need > _ARENA_CAP[name]:
+    if need > _cap(name):
         return None
     key = (name, group.device_group.group_name)
     arena = _ARENAS.get(key)
@@ -334,17 +352,35 @@ def _arena(group, name: str, need: int) -> Optional[_Arena]:
         return arena
     nbytes = int(need * _ARENA_SLACK)
     nbytes = min(
-        _ARENA_CAP[name], (nbytes + _ARENA_GRANULE - 1) // _ARENA_GRANULE * _ARENA_GRANULE
+        _cap(name), (nbytes + _ARENA_GRANULE - 1) // _ARENA_GRANULE * _ARENA_GRANULE
     )
+    presized = (
+        arena is None
+        and key not in _PRESIZE_FAILED
+        and envs.SGLANG_OPT_DSA_TOKEN_SHARD_STAGE2_PRESIZE.get()
+    )
+    if presized:
+        # Map the arena once at its cap: no later growth, so no
+        # symmetric buffer is ever unmapped / re-rendezvoused while serving, and
+        # no cuMemCreate runs once the caching allocator has filled the device.
+        nbytes = _cap(name)
     device = torch.device("cuda", torch.cuda.current_device())
     if arena is not None:
-        # Every rank's kernels that touch the old arena are done before any
-        # rank unmaps it.
-        torch.cuda.current_stream().synchronize()
+        # Every rank's kernels that touch the old arena -- on any stream (the
+        # indexer / LN-SP side streams included) -- are done before any rank
+        # unmaps it.
+        torch.cuda.synchronize()
         torch.distributed.barrier(group=group.cpu_group)
         del _ARENAS[key]
         del arena
     buf = _map_symmetric(group, nbytes, device)
+    if buf is None and presized:
+        # The pre-size did not fit on some rank: fall back to
+        # need-sized growth for this arena (all ranks agree via the MIN above).
+        _PRESIZE_FAILED.add(key)
+        note_inactive(f"arena {name!r} pre-size to {nbytes >> 20} MB hit CUDA OOM on a rank; growing on demand")
+        nbytes = min(_cap(name), (int(need * _ARENA_SLACK) + _ARENA_GRANULE - 1) // _ARENA_GRANULE * _ARENA_GRANULE)
+        buf = _map_symmetric(group, nbytes, device)
     if buf is None:
         # Some rank could not map the new size: every rank caps this arena
         # below the request (smaller requests re-create it) and the caller
