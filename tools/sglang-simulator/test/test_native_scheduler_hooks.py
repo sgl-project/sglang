@@ -255,9 +255,7 @@ def test_dspark_uses_complete_staged_timing_without_ordinary_forward_query(
     groups = (DSparkGroup(0, "TARGET_VERIFY", (request,), '{"path":"CPU fixture"}'),)
     if local_idle:
         groups += (DSparkGroup(1, "IDLE", (), '{"path":"coordinated idle"}'),)
-    before = DSparkStep(
-        0, DSparkTopology(2, 2 if local_idle else 1), groups, '{"source":"CPU fixture"}'
-    )
+    before = DSparkStep(0, DSparkTopology(2, 2 if local_idle else 1), groups)
     result = DSparkStepResult(
         before,
         DSparkStepTiming(

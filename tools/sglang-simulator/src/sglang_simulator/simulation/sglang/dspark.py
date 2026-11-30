@@ -69,28 +69,17 @@ def _cached_canonical_budget(value, label):
     return _read_canonical_budget(value, label)
 
 
-@lru_cache(maxsize=4)
-def _cached_canonical_profile(value):
-    return _read_canonical_budget(value, "runtime_profile_json")
-
-
 @lru_cache(maxsize=256)
 def _cached_canonical_sampling(value):
     return _read_canonical_budget(value, "sampling_params_json")
 
 
 def _canonical_budget(value, label):
-    # Run identities, request recipes and changing executions have independent
-    # lifetimes. A busy batch must not evict and reparse its immutable profile.
-    # Entry/character limits bound retained text to 10 Mi characters overall;
-    # larger or non-builtin inputs keep the original validation/error path.
+    # Request recipes and changing executions have independent lifetimes. A busy
+    # batch must not evict and reparse its immutable recipes. Entry/character
+    # limits bound retained text to 6 Mi characters overall; larger or
+    # non-builtin inputs keep the original validation/error path.
     if type(value) is str and type(label) is str:
-        if label == "runtime_profile_json":
-            return (
-                _cached_canonical_profile(value)
-                if len(value) <= 1024 * 1024
-                else _read_canonical_budget(value, label)
-            )
         if label == "sampling_params_json":
             return (
                 _cached_canonical_sampling(value)
@@ -205,9 +194,6 @@ class DSparkStep(msgspec.Struct, frozen=True):
     topology: DSparkTopology
     # All attention-DP groups, in rank order, including idle participants.
     groups: tuple[DSparkGroup, ...]
-    # Transitional (see SimOpusDSparkTimePredictor): the runtime document of the
-    # run a case names, None for a case that names none.
-    runtime_profile_json: str | None = None
 
     def __post_init__(self):
         _integer(self.forward_id, 0, "forward_id")
@@ -220,8 +206,6 @@ class DSparkStep(msgspec.Struct, frozen=True):
         ids = [request.rid for group in self.groups for request in group.requests]
         if len(set(ids)) != len(ids) or not ids:
             _fail("DSPark step requires unique live requests across all groups")
-        if self.runtime_profile_json is not None:
-            _canonical_budget(self.runtime_profile_json, "runtime_profile_json")
 
     @property
     def requests(self):

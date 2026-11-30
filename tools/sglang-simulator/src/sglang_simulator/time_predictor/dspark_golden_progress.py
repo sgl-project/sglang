@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import re
 
 from sglang_simulator.simulation.sglang.dspark import DSparkProgress
 from sglang_simulator.time_predictor.base import PredictorError
@@ -46,31 +45,15 @@ class SourceGoldenDSparkProgress:
             type(model_seed) is int and model_seed >= 0,
             "golden progress requires an explicit nonnegative integer model_seed",
         )
-        material = getattr(source_policy, "golden_material_sha256", None)
         _require(
             getattr(source_policy, "golden_law", None) == LAW
-            and (
-                material is None
-                or type(material) is str
-                and re.fullmatch("[0-9a-f]{64}", material) is not None
-            )
             and type(source_policy.tp_size) is int
             and source_policy.tp_size in (2, 4),
-            "native source policy has no matching verified golden351 material",
+            "native source policy has no golden351 law for TP2/TP4",
         )
         self.topology = (source_policy.tp_size, 1, 1)
-        self.runtime_profile_json = getattr(source_policy, "runtime_profile_json", None)
-        self.material_sha256 = material
         self.seed = model_seed
-        # The draws of a law depend on the law, the algorithm and the seed.
         identity = {"law": LAW, "algorithm": ALGORITHM, "model_seed": model_seed}
-        if material is not None:
-            # Transitional (see SimOpusDSparkTimePredictor): a case that names a run
-            # keeps the draws it had.
-            identity["runtime_profile_sha256"] = hashlib.sha256(
-                self.runtime_profile_json.encode()
-            ).hexdigest()
-            identity["golden_material_sha256"] = material
         self.model_ref = (
             "sha256:" + hashlib.sha256(_canonical(identity).encode()).hexdigest()
         )
@@ -78,14 +61,13 @@ class SourceGoldenDSparkProgress:
 
     def _validate_step(self, step):
         _require(
-            step.runtime_profile_json == self.runtime_profile_json
-            and (
+            (
                 step.topology.tp_size,
                 step.topology.attention_dp_size,
                 step.topology.pp_size,
             )
             == self.topology,
-            "golden progress runtime or topology differs from verified material",
+            "golden progress topology differs from its source policy",
         )
         _require(
             len(step.groups) == 1

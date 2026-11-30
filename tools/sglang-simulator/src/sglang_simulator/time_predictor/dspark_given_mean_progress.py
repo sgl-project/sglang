@@ -91,11 +91,6 @@ class GivenMeanDSparkProgress(SourceGoldenDSparkProgress):
         )
         version = given["schema_version"]
         common = {"schema_version", "case_id"}
-        # Transitional (see SimOpusDSparkTimePredictor): the input of a case that
-        # names a run names the runtime document of that run.
-        named_run = self.material_sha256 is not None
-        if named_run:
-            common.add("runtime_profile_sha256")
         fields = (
             {
                 "advance_tokens",
@@ -127,12 +122,6 @@ class GivenMeanDSparkProgress(SourceGoldenDSparkProgress):
             and re.fullmatch(r"S[0-9]{2}-C[0-9]{2}", given["case_id"]) is not None,
             "given mean requires an explicit versioned case identity",
         )
-        if named_run:
-            runtime_sha = hashlib.sha256(self.runtime_profile_json.encode()).hexdigest()
-            _require(
-                given["runtime_profile_sha256"] == runtime_sha,
-                "given mean runtime differs from verified cost context",
-            )
         if version == 1:
             self.mean = _formal_counter_mean(given)
             input_mode = "conditional_given_formal_counters"

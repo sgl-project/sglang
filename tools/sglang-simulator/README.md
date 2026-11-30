@@ -480,19 +480,18 @@ are controlled separately by the selected client configuration.
 To also avoid constructing verbose CPU evidence, set
 `SGLANG_SIMULATOR_METRICS_CPU_DETAIL=off` together with metrics retention. Its
 default is `on`. The native public-SDK adapter then uses the same family-prepared
-numeric cost API and preserves phase costs and causal progress. It passes the
-initialization-verified runtime profile by digest inside each step, restores the
-exact original profile at the SDK boundary, and parses only the current immutable
-step once. Detailed query records, source classifications and full cost digests
-are unavailable in this mode; it is intended for final-metric runs rather than
-per-stage audits. Token-event and retirement recording remain separately opt-in.
+numeric cost API and preserves phase costs and causal progress. It parses only
+the current immutable step once. Detailed query records, source classifications
+and full cost digests are unavailable in this mode; it is intended for
+final-metric runs rather than per-stage audits. Token-event and retirement
+recording remain separately opt-in.
 
-Canonical metadata validation uses independent bounded caches for immutable run
-profiles, request sampling recipes and changing execution documents. Batch growth
-cannot evict a run profile through unrelated request or execution entries. Only
-immutable validation summaries are retained; changed or malformed inputs still
-take the original validation path. Oversized documents remain validatable without
-entering the caches. This does not cache costs, progress or scheduling outcomes.
+Canonical metadata validation uses independent bounded caches for request
+sampling recipes and changing execution documents. Changing executions cannot
+evict a request recipe. Only immutable validation summaries are retained; changed
+or malformed inputs still take the original validation path. Oversized documents
+remain validatable without entering the caches. This does not cache costs,
+progress or scheduling outcomes.
 
 CPU prefix matching preserves the native `RadixKey` namespaces, limits, bigram
 boundaries and page rounding. For long shared signed-64-bit token prefixes it

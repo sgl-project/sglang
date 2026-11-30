@@ -40,9 +40,7 @@ def step(tp=2, dp=1, fid=0, requests=None):
     )
     if dp == 2:
         groups += (DSparkGroup(1, "IDLE", (), '{"path":"coordinated_idle"}'),)
-    return DSparkStep(
-        fid, DSparkTopology(tp, dp), groups, '{"source":"CPU protocol fixture"}'
-    )
+    return DSparkStep(fid, DSparkTopology(tp, dp), groups)
 
 
 class Cost:

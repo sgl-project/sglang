@@ -106,15 +106,13 @@ def artifact(tmp_path, monkeypatch):
         data = raw(document)
         p.write_bytes(data)
         return EmpiricalDSparkProgress(
-            p,
-            expected_sha256=hashlib.sha256(data).hexdigest(),
-            runtime_profile_json=profile,
+            p, expected_sha256=hashlib.sha256(data).hexdigest()
         )
 
     load.batch_sizes = batch_sizes
     load.participants = participants
     load.native_original = None
-    return recipe, profile, train, validation, document, load
+    return recipe, train, validation, document, load
 
 
 @pytest.fixture
@@ -137,12 +135,10 @@ def native_artifact(artifact, monkeypatch):
     return artifact
 
 
-def before(recipe, profile):
+def before(recipe):
     s = step()
     r = replace(s.requests[0], sampling_params_json=raw(recipe).decode())
-    return replace(
-        s, groups=(replace(s.groups[0], requests=(r,)),), runtime_profile_json=profile
-    )
+    return replace(s, groups=(replace(s.groups[0], requests=(r,)),))
 
 
 def test_native_original_over_64mib_preserves_custody_and_progress(
@@ -150,7 +146,7 @@ def test_native_original_over_64mib_preserves_custody_and_progress(
 ):
     from simopus.sdk import MAX_NATIVE_WINDOW_BYTES
 
-    recipe, profile, _, _, _, load = native_artifact
+    recipe, _, _, _, load = native_artifact
     window = {
         "schema_version": 1,
         "records": [],
@@ -168,9 +164,7 @@ def test_native_original_over_64mib_preserves_custody_and_progress(
 
     model = load()
     assert load.native_values == [window, window]
-    assert model.conditional_commit_counts(before(recipe, profile)) == (
-        ("a", ((2, 1), (4, 1))),
-    )
+    assert model.conditional_commit_counts(before(recipe)) == (("a", ((2, 1), (4, 1))),)
     assert path.stat().st_size == size
     assert path.read_bytes() == original
 
@@ -183,7 +177,6 @@ def test_native_original_over_64mib_preserves_custody_and_progress(
         EmpiricalDSparkProgress(
             model_path,
             expected_sha256=hashlib.sha256(model_path.read_bytes()).hexdigest(),
-            runtime_profile_json=profile,
         )
 
 
@@ -215,7 +208,7 @@ def test_native_original_above_sdk_bound_rejects_before_reading(
 
 @pytest.mark.parametrize("kind", ["model", "observations"])
 def test_progress_json_bounds_remain_64mib(artifact, tmp_path, kind):
-    _, profile, _, _, document, load = artifact
+    _, _, _, document, load = artifact
     load()
     model_path = tmp_path / "progress.json"
     digest = hashlib.sha256(model_path.read_bytes()).hexdigest()
@@ -223,27 +216,25 @@ def test_progress_json_bounds_remain_64mib(artifact, tmp_path, kind):
     with path.open("r+b") as stream:
         stream.truncate(64 * 1024**2 + 1)
     with pytest.raises(PredictorError, match="regular file|bounded regular originals"):
-        EmpiricalDSparkProgress(
-            model_path, expected_sha256=digest, runtime_profile_json=profile
-        )
+        EmpiricalDSparkProgress(model_path, expected_sha256=digest)
 
 
 def test_training_distribution_excludes_validation_counts_and_reports_full_error(
     artifact,
 ):
-    recipe, profile, _, _, _, load = artifact
+    recipe, _, _, _, load = artifact
     model = load()
     assert next(iter(model.distributions.values())) == {2: 1, 4: 1}
     assert model.validation[0]["mean_error"] == 2
     assert model.validation[0]["total_variation"] == 1
-    prediction = model.predict_progress(before(recipe, profile))
+    prediction = model.predict_progress(before(recipe))
     assert prediction.committed_tokens[0][1] in {2, 4}
-    assert model.predict_progress(before(recipe, profile)) == prediction
+    assert model.predict_progress(before(recipe)) == prediction
 
 
 @pytest.mark.parametrize("leak", ["trajectory", "native_key", "rid"])
 def test_same_trajectory_or_original_cannot_be_both_train_and_heldout(artifact, leak):
-    _, _, train, heldout, _, load = artifact
+    _, train, heldout, _, load = artifact
     field = "trajectory_id" if leak == "trajectory" else leak
     heldout[0][field] = train[0][field]
     with pytest.raises(PredictorError, match="overlap|leakage"):
@@ -251,23 +242,19 @@ def test_same_trajectory_or_original_cannot_be_both_train_and_heldout(artifact, 
 
 
 def test_no_unvalidated_condition_or_changed_recipe_fallback(artifact):
-    recipe, profile, _, _, _, load = artifact
+    recipe, _, _, _, load = artifact
     model = load()
     changed = {**recipe, "temperature": 0.6}
     with pytest.raises(PredictorError, match="independent training/heldout"):
-        model.predict_progress(before(changed, profile))
-    with pytest.raises(PredictorError, match="runtime profile"):
-        model.predict_progress(
-            replace(before(recipe, profile), runtime_profile_json='{"source":"other"}')
-        )
+        model.predict_progress(before(changed))
 
 
 def test_live_tail_preserves_native_commit_label_for_scheduler_finish_clipping(
     artifact,
 ):
-    recipe, profile, _, _, _, load = artifact
+    recipe, _, _, _, load = artifact
     model = load()
-    s = before(recipe, profile)
+    s = before(recipe)
     request = replace(s.requests[0], output_tokens_before=19)
     s = replace(s, groups=(replace(s.groups[0], requests=(request,)),))
     assert request.remaining_output_tokens == 1
@@ -277,14 +264,14 @@ def test_live_tail_preserves_native_commit_label_for_scheduler_finish_clipping(
 def test_phase_preparation_can_read_training_frequencies_without_sampling(
     artifact, monkeypatch
 ):
-    recipe, profile, _, _, _, load = artifact
+    recipe, _, _, _, load = artifact
     model = load()
 
     def no_sample(_step):
         pytest.fail("conditional phase preparation sampled progress")
 
     monkeypatch.setattr(model, "predict_progress", no_sample)
-    s = before(recipe, profile)
+    s = before(recipe)
     counts = model.conditional_commit_counts(s)
     assert counts == (("a", ((2, 1), (4, 1))),)
     with pytest.raises(TypeError):
@@ -298,11 +285,11 @@ def test_phase_preparation_can_read_training_frequencies_without_sampling(
     )
     changed = {**recipe, "temperature": 0.6}
     with pytest.raises(PredictorError, match="independent training/heldout"):
-        model.conditional_commit_counts(before(changed, profile))
+        model.conditional_commit_counts(before(changed))
 
 
 def test_heldout_only_cells_never_appear_as_training_distributions(artifact):
-    _, _, _, heldout, _, load = artifact
+    _, _, heldout, _, load = artifact
     heldout[0]["prefix_len"] = 5000
     model = load()
     assert len(model.distributions) == 1
@@ -314,7 +301,7 @@ def test_heldout_only_cells_never_appear_as_training_distributions(artifact):
 def test_batch_support_requires_training_and_heldout_without_refitting_marginals(
     artifact,
 ):
-    recipe, profile, train, _, _, load = artifact
+    recipe, train, _, _, load = artifact
     load.batch_sizes.update({row["native_key"]: 2 for row in train})
     model = load()
     assert model.validated_keys
@@ -324,18 +311,18 @@ def test_batch_support_requires_training_and_heldout_without_refitting_marginals
     assert model.validation[0]["supported_batch_sizes"] == []
     assert next(iter(model.distributions.values())) == {2: 1, 4: 1}
     with pytest.raises(PredictorError, match="local batch"):
-        model.conditional_commit_counts(before(recipe, profile))
+        model.conditional_commit_counts(before(recipe))
 
 
 def test_batch_support_uses_actual_local_group_not_total_participants(artifact):
     from sglang_simulator.simulation.sglang.dspark import DSparkTopology
 
-    recipe, profile, _, _, _, load = artifact
+    recipe, _, _, _, load = artifact
     load.participants[:] = [
         {"tp_size": 2, "attn_dp_size": 2, "pp_size": 1, "attn_tp_size": 1}
     ]
     model = load()
-    s = before(recipe, profile)
+    s = before(recipe)
     other = replace(s.requests[0], rid="b")
     s = replace(
         s,
@@ -365,13 +352,13 @@ def test_supported_batches_share_training_marginal_and_unobserved_batch_rejects(
 ):
     import copy
 
-    recipe, profile, train, heldout, _, load = artifact
+    recipe, train, heldout, _, load = artifact
     second_heldout = copy.deepcopy(heldout[0])
     second_heldout.update(native_key="heldout:2", rid="heldout:2", commit_len=6)
     heldout.append(second_heldout)
     load.batch_sizes.update({train[1]["native_key"]: 2, "heldout:2": 2})
     model = load()
-    s = before(recipe, profile)
+    s = before(recipe)
     one = model.conditional_commit_counts(s)
     two = replace(
         s,
@@ -402,7 +389,7 @@ def test_supported_batches_share_training_marginal_and_unobserved_batch_rejects(
 
 
 def test_batch_seen_in_another_cell_is_not_support_for_query(artifact):
-    recipe, profile, train, heldout, _, load = artifact
+    recipe, train, heldout, _, load = artifact
     train[1]["prefix_len"] = 5000
     heldout.append(
         {
@@ -414,7 +401,7 @@ def test_batch_seen_in_another_cell_is_not_support_for_query(artifact):
     )
     load.batch_sizes.update({train[1]["native_key"]: 2, "heldout:2": 2})
     model = load()
-    s = before(recipe, profile)
+    s = before(recipe)
     two = replace(
         s,
         groups=(
@@ -428,7 +415,7 @@ def test_batch_seen_in_another_cell_is_not_support_for_query(artifact):
 
 
 def test_missing_recipe_fields_and_current_outcome_inputs_are_rejected(artifact):
-    _, _, train, _, _, load = artifact
+    _, train, _, _, load = artifact
     train[0]["current_accepted_length"] = 4
     with pytest.raises(PredictorError, match="fields"):
         load()

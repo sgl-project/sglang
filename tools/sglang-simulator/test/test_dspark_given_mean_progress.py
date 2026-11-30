@@ -1,14 +1,11 @@
 """Conditional input validation and sampling; CPU fixtures are not native evidence."""
 
-import hashlib
-
 import pytest
-from msgspec.structs import replace
 from sglang_simulator.time_predictor.base import PredictorError
 from sglang_simulator.time_predictor.dspark_given_mean_progress import (
     GivenMeanDSparkProgress,
 )
-from test_dspark_golden_progress import RUNTIME, paired_step
+from test_dspark_golden_progress import paired_step
 from test_dspark_golden_progress import policy as policy
 from test_dspark_golden_progress import step
 
@@ -17,7 +14,6 @@ def given(numerator=184, denominator=100):
     return dict(
         schema_version=1,
         case_id="S17-C07",
-        runtime_profile_sha256=hashlib.sha256(RUNTIME.encode()).hexdigest(),
         advance_tokens=numerator,
         decode_request_steps=denominator,
         token_definition="committed_including_target_before_tail_clip",
@@ -55,7 +51,6 @@ def test_unsupported_ratios_fail(policy, n, d):
         ("prior_concurrency_excluded", False),
         ("token_definition", "visible_output_after_clip"),
         ("formal_window_ns", [200, 100]),
-        ("runtime_profile_sha256", "c" * 64),
         ("native_counter_artifact_sha256", "rounded_reported_mean"),
     ],
 )
@@ -69,34 +64,22 @@ def test_mismatched_counter_context_fails(policy, key, value):
 def test_default_source_guards_remain_and_mean_does_not_clip_tail(policy):
     model = GivenMeanDSparkProgress(policy, model_seed=42, given=given(4, 1))
     assert model.predict_progress(step(budget=2)).committed_tokens == (("r", 4),)
-    with pytest.raises(PredictorError, match="runtime or topology"):
-        model.predict_progress(
-            replace(step(), runtime_profile_json='{"different":true}')
-        )
     with pytest.raises(PredictorError, match="static Q6"):
         model.predict_progress(step(mode="EXTEND"))
 
 
 @pytest.mark.parametrize("version", ["counters", "published"])
-def test_an_input_names_the_runtime_document_exactly_when_its_case_names_a_run(
-    policy, version
-):
-    named = given() if version == "counters" else published()
-    unnamed = {k: v for k, v in named.items() if k != "runtime_profile_sha256"}
+def test_an_input_with_an_unknown_field_is_refused(policy, version):
+    document = given() if version == "counters" else published()
+    document["unknown"] = None
     with pytest.raises(PredictorError, match="complete counter or published-mean"):
-        GivenMeanDSparkProgress(policy, model_seed=42, given=unnamed)
-    policy.golden_material_sha256 = policy.runtime_profile_json = None
-    with pytest.raises(PredictorError, match="complete counter or published-mean"):
-        GivenMeanDSparkProgress(policy, model_seed=42, given=named)
-    model = GivenMeanDSparkProgress(policy, model_seed=42, given=unnamed)
-    assert model.identity["given"] == unnamed
+        GivenMeanDSparkProgress(policy, model_seed=42, given=document)
 
 
 def published(mean="2.20"):
     return dict(
         schema_version=2,
         case_id="S12-C07",
-        runtime_profile_sha256=hashlib.sha256(RUNTIME.encode()).hexdigest(),
         mean_acceptance=mean,
         source_artifact_sha256="c" * 64,
         source_point_id="published-native-point",

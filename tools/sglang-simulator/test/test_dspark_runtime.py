@@ -65,7 +65,6 @@ def runtime(monkeypatch):
     return adapter.DSparkNativeRuntime(
         session=DSparkSession(Cost(), Progress()),
         topology=DSparkTopology(2, 1),
-        runtime_profile_json='{"source":"CPU fixture"}',
         execution_resolver=lambda **kwargs: {"path": "CPU fixture"},
         output_token_id=1,
         result_factory=Results(),
@@ -86,7 +85,6 @@ def test_initial_buffer_rejects_invalid_capacity_without_state(runtime, capacity
         adapter.DSparkNativeRuntime(
             session=runtime.session,
             topology=runtime.topology,
-            runtime_profile_json=runtime.runtime_profile_json,
             output_token_id=1,
             initial_draft_buffer_capacity=capacity,
         )
@@ -97,7 +95,6 @@ def test_explicit_initial_buffer_seeds_only_resource_not_request_history(runtime
     warm = adapter.DSparkNativeRuntime(
         session=runtime.session,
         topology=runtime.topology,
-        runtime_profile_json=runtime.runtime_profile_json,
         output_token_id=1,
         execution_resolver=runtime.execution_resolver,
         result_factory=runtime.results,
@@ -330,13 +327,11 @@ def test_resolver_receives_original_batch_and_before_state_before_cost(runtime):
     def resolve(
         *,
         group,
-        runtime_profile_json,
         native_batch,
         buffer_capacity,
         buffer_device_matches,
     ):
         assert native_batch is original
-        assert runtime_profile_json == runtime.runtime_profile_json
         assert group.requests[0].target_prefix_len == 0
         assert group.requests[0].draft_history_tokens == 0
         assert buffer_capacity == 0 and buffer_device_matches is False

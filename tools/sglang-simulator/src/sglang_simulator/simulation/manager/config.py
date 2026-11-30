@@ -296,7 +296,6 @@ class ConfigManager:
                     "provider_revision",
                     "systems_root",
                     "database_mode",
-                    "native_segment_profile_id",
                     "native_capture_profile",
                     "progress_kind",
                     "progress_artifact",

@@ -168,14 +168,13 @@ class ReferenceStepTransaction(msgspec.Struct, frozen=True):
         """Accept agreed execution JSON before global prediction.
 
         The peer exchange and source validator remain external owners. Only
-        execution JSON may differ; all before-work request, topology, runtime
-        and forward facts stay frozen. CPU vectors and prior ownership survive.
+        execution JSON may differ; all before-work request, topology and
+        forward facts stay frozen. CPU vectors and prior ownership survive.
         """
         _require(
             type(step) is DSparkStep
             and step.forward_id == self.step.forward_id
             and step.topology == self.step.topology
-            and step.runtime_profile_json == self.step.runtime_profile_json
             and all(
                 replace(group, execution_json=before.execution_json) == before
                 for group, before in zip(step.groups, self.step.groups, strict=True)
@@ -252,7 +251,7 @@ def prepare_reference_step(
 
     The source driver supplies reference membership, relay/backend policy and
     synchronization decisions. Resolver output changes execution JSON only;
-    runtime bytes and the caller's ordered worker-before request facts survive.
+    the caller's ordered worker-before request facts survive.
     No current cost/progress is requested here. This is not a source projector.
     """
     previous = _previous_plan(ledger, process_previous_before, skipped_previous_ids)
@@ -320,7 +319,6 @@ def prepare_reference_step(
     )
     execution = execution_resolver(
         group=prepared.prepared.local_group,
-        runtime_profile_json=unresolved_step.runtime_profile_json,
         native_batch=native_batch,
         buffer_capacity=buffer_capacity,
         buffer_device_matches=buffer_device_matches,

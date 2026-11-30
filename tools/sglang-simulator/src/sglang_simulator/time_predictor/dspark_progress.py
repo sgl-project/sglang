@@ -62,7 +62,7 @@ class EmpiricalDSparkProgress:
     hypothesis whose heldout errors remain visible.
     """
 
-    def __init__(self, path, *, expected_sha256, runtime_profile_json):
+    def __init__(self, path, *, expected_sha256):
         from simopus.sdk import MAX_NATIVE_WINDOW_BYTES, NATIVE_SOURCE_0522
 
         path = Path(path)
@@ -99,15 +99,8 @@ class EmpiricalDSparkProgress:
             or data["definition"] != DEFINITION
         ):
             _error("progress artifact fields or definition differ")
-        # Transitional (see SimOpusDSparkTimePredictor): only a case that names a
-        # run has a runtime document to compare.
-        if (
-            runtime_profile_json is not None
-            and data["runtime_profile_sha256"]
-            != hashlib.sha256(runtime_profile_json.encode()).hexdigest()
-            or data["source_pin"] != NATIVE_SOURCE_0522.name
-        ):
-            _error("progress model must match the exact runtime/source cohort")
+        if data["source_pin"] != NATIVE_SOURCE_0522.name:
+            _error("progress model must match the exact source cohort")
         if type(data["seed"]) is not int or data["seed"] < 0:
             _error("progress seed must be explicit and nonnegative")
         for name in ("prefix_edges", "history_edges"):
@@ -371,16 +364,8 @@ class EmpiricalDSparkProgress:
         or a joint batch law. A source-owned cost preparer may integrate a
         measured outcome-dependent cost only with its separately justified
         composition; independence across requests is not implied. The same
-        runtime/topology/recipe/heldout-support gates apply as to prediction.
+        topology/recipe/heldout-support gates apply as to prediction.
         """
-        if (
-            step.runtime_profile_json is not None
-            and hashlib.sha256(step.runtime_profile_json.encode()).hexdigest()
-            != self.profile_digest
-        ):
-            raise PredictorError(
-                "data_unavailable", "progress model has no matching runtime profile"
-            )
         conditioned = []
         if (
             step.topology.tp_size,

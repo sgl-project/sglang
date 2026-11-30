@@ -29,9 +29,7 @@ def records():
     group = DSparkGroup(
         0, "TARGET_VERIFY", (request,), '{"scope":"software representation fixture"}'
     )
-    step = DSparkStep(
-        0, DSparkTopology(2, 1), (group,), '{"scope":"software representation fixture"}'
-    )
+    step = DSparkStep(0, DSparkTopology(2, 1), (group,))
     timing = DSparkStepTiming(
         0,
         tuple(

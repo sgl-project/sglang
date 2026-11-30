@@ -12,7 +12,6 @@ from sglang_simulator.time_predictor.base import PredictorError
 def clear_metadata():
     caches = (
         dspark._cached_canonical_budget,
-        dspark._cached_canonical_profile,
         dspark._cached_canonical_sampling,
     )
     for cache in caches:
@@ -27,9 +26,7 @@ def encoded(value):
 
 
 @pytest.mark.parametrize("batch_size", [1, 16, 32, 64])
-def test_changing_batches_do_not_evict_immutable_run_or_request_facts(
-    monkeypatch, batch_size
-):
+def test_changing_batches_do_not_evict_immutable_request_facts(monkeypatch, batch_size):
     original = dspark._read_canonical_budget
     calls = Counter()
 
@@ -38,7 +35,6 @@ def test_changing_batches_do_not_evict_immutable_run_or_request_facts(
         return original(value, label)
 
     monkeypatch.setattr(dspark, "_read_canonical_budget", read)
-    profile = encoded({"source": "fixture", "padding": "x" * 512_000})
     recipes = [encoded({"max_new_tokens": 100 + i}) for i in range(batch_size)]
     for step in range(80):
         for _ in range(2):
@@ -52,15 +48,11 @@ def test_changing_batches_do_not_evict_immutable_run_or_request_facts(
                 )
                 is None
             )
-            assert dspark._canonical_budget(profile, "runtime_profile_json") is None
-    assert calls["runtime_profile_json"] == 1
     assert calls["sampling_params_json"] == batch_size
     assert calls["execution_json"] == 80
 
 
-@pytest.mark.parametrize(
-    "label", ["sampling_params_json", "runtime_profile_json", "execution_json"]
-)
+@pytest.mark.parametrize("label", ["sampling_params_json", "execution_json"])
 def test_cache_never_accepts_changed_noncanonical_or_malformed_text(label):
     assert dspark._canonical_budget('{"max_new_tokens":12}', label) == 12
     assert dspark._canonical_budget('{"max_new_tokens":13}', label) == 13

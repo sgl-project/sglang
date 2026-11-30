@@ -29,8 +29,8 @@ configuration files and are separate from the database storage contract.
 One worker event requests four EXTEND or five DECODE regional stage results via
 `UMDStaticModel.estimate_prepared_forward_result`. Every stage must resolve and
 retain its declared partial worker scope before progress is drawn or published.
-The adapter checks SDK source, runtime digest, exact ordered inputs and complete
-phase coverage, then converts milliseconds to seconds once. Missing or invalid
+The adapter checks SDK source, exact ordered inputs and complete phase
+coverage, then converts milliseconds to seconds once. Missing or invalid
 costs leave the clock, forward ID, history and modeled draft buffer unchanged.
 Failure after externally visible publication is terminal; restart the run.
 
@@ -63,7 +63,6 @@ The `predictor` object selects these inputs:
 | `model_revision`, `provider_revision` | Full lowercase checkpoint and installed SDK commits; `provider_revision` is `null` when the SDK has no source revision |
 | `systems_root`, `database_mode` | PerfDB file or directory; `SILICON`, or explicit `HYBRID` with its matching analytic asset |
 | `native_capture_profile` | Original capture profile `{path, sha256}`; selects this route |
-| `native_segment_profile_id` | Only with a SimOpus whose cases name a run: the PerfDB run ID or the retained published profile name |
 | `native_source_binding` | Optional SDK-verified `{root, profile, cohort, stack}` originals |
 | `native_analytic_model` | Optional original `{path, sha256}`; required only for `HYBRID` |
 | `native_source_work_policy` | Optional existing versioned SDK policy; does not qualify costs |
@@ -116,7 +115,7 @@ draw, native reference event or timing conversion. It does not provide the
 structured result's post-hoc evidence-schema validation. Full native cost
 ledgers, query-source classification and cost digests are explicitly unavailable;
 their SHA256 and byte counts are `null`. Phase references use
-`simopus-metrics:<profile>:<forward>:<phase>`, an identity label rather than a cost
+`simopus-metrics:<forward>:<phase>`, an identity label rather than a cost
 digest. This mode cannot supply a full native-ledger audit or reconstruct the
 omitted records. Functional equivalence controls alone do not grant timing or
 accuracy acceptance, or establish a wall-clock speedup.
@@ -135,7 +134,7 @@ the model's public, read-only `native_segment_assets` identity property. The
 SDK owns the binding; adapters do not inspect its private fields. A missing
 API or an incompatible pair fails initialization with
 `provider_initialization_failed`; numeric mode does not silently fall back or
-relax source/runtime/topology guards.
+relax source/topology guards.
 
 With the SimOpus SDK installed, require the integration checks:
 

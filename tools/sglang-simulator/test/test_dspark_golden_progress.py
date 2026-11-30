@@ -1,6 +1,5 @@
 """CPU source-law contracts; policy doubles are not qualified native evidence."""
 
-import hashlib
 import json
 import sys
 from types import ModuleType
@@ -23,8 +22,6 @@ from sglang_simulator.time_predictor.dspark_golden_progress import (
 )
 from test_dspark_step import Cost
 
-RUNTIME = '{"scope":"CPU policy seam, no native costs"}'
-
 
 @pytest.fixture
 def policy(monkeypatch):
@@ -32,9 +29,7 @@ def policy(monkeypatch):
     # receipt loader. This type is deliberately a CPU fixture, never an artifact.
     class Policy:
         golden_law = LAW
-        golden_material_sha256 = "a" * 64
         tp_size = 2
-        runtime_profile_json = RUNTIME
 
     module = ModuleType("simopus.sdk")
     module.NativeSegmentSourcePolicy = Policy
@@ -42,7 +37,7 @@ def policy(monkeypatch):
     return Policy()
 
 
-def step(*, fid=0, rid="r", mode="TARGET_VERIFY", budget=20, **changes):
+def step(*, fid=0, rid="r", mode="TARGET_VERIFY", budget=20):
     recipe = {"ignore_eos": True, "is_normalized": True, "max_new_tokens": budget}
     req = DSparkRequest(
         rid,
@@ -54,13 +49,11 @@ def step(*, fid=0, rid="r", mode="TARGET_VERIFY", budget=20, **changes):
         budget,
         json.dumps(recipe, sort_keys=True, separators=(",", ":")),
     )
-    result = DSparkStep(
+    return DSparkStep(
         fid,
         DSparkTopology(2, 1),
         (DSparkGroup(0, mode, (req,), '{"scope":"CPU phase seam"}'),),
-        RUNTIME,
     )
-    return replace(result, **changes)
 
 
 def paired_step(*, fid=0, mode="TARGET_VERIFY"):
@@ -117,39 +110,21 @@ def test_explicit_seed_is_required(policy, seed):
     [
         ("golden_law", None),
         ("golden_law", "natural"),
-        ("golden_material_sha256", "A" * 64),
-        ("golden_material_sha256", 7),
         ("tp_size", 8),
     ],
 )
 def test_old_or_mismatched_policy_fails_closed(policy, field, value):
     setattr(policy, field, value)
-    with pytest.raises(PredictorError, match="matching verified golden351"):
+    with pytest.raises(PredictorError, match="golden351 law"):
         SourceGoldenDSparkProgress(policy, model_seed=42)
 
 
-def test_a_case_that_names_no_run_draws_by_law_algorithm_and_seed(policy):
-    policy.golden_material_sha256 = policy.runtime_profile_json = None
+def test_draws_are_identified_by_law_algorithm_and_seed(policy):
     model = SourceGoldenDSparkProgress(policy, model_seed=42)
     assert model.identity == {
         "law": LAW,
         "algorithm": dspark_golden_progress.ALGORITHM,
         "model_seed": 42,
-    }
-    steps = (step(fid=i, runtime_profile_json=None) for i in range(3000))
-    values = [model.predict_progress(s).committed_tokens[0][1] for s in steps]
-    assert set(values) == {3, 4}
-    assert sum(values) / len(values) == pytest.approx(3.51, abs=0.04)
-
-
-def test_a_case_that_names_a_run_keeps_its_identity(policy):
-    model = SourceGoldenDSparkProgress(policy, model_seed=42)
-    assert model.identity == {
-        "law": LAW,
-        "algorithm": dspark_golden_progress.ALGORITHM,
-        "model_seed": 42,
-        "runtime_profile_sha256": hashlib.sha256(RUNTIME.encode()).hexdigest(),
-        "golden_material_sha256": "a" * 64,
     }
 
 
@@ -205,12 +180,10 @@ def test_b2_uses_one_shared_draw_with_ordered_requests_and_independent_budgets(
     assert expected < before.requests[1].remaining_output_tokens
 
 
-@pytest.mark.parametrize("kind", ["runtime", "tp4", "batch65", "width5", "prefill"])
+@pytest.mark.parametrize("kind", ["tp4", "batch65", "width5", "prefill"])
 def test_unsupported_before_work_has_no_fallback(policy, kind):
     before = step()
-    if kind == "runtime":
-        before = replace(before, runtime_profile_json='{"different":true}')
-    elif kind == "tp4":
+    if kind == "tp4":
         before = replace(before, topology=DSparkTopology(4, 1))
     elif kind == "batch65":
         requests = tuple(replace(before.requests[0], rid=f"r{i}") for i in range(65))
@@ -398,7 +371,7 @@ def test_tp4_verified_law_uses_one_b1_event_without_tp_scaling(policy):
     policy.tp_size = 4
     model = SourceGoldenDSparkProgress(policy, model_seed=42)
     assert model.topology == (4, 1, 1)
-    # Topology comes from the verified material. TP does not scale the draw.
+    # Topology comes from the source policy. TP does not scale the draw.
     assert model.identity == original.identity
     for fid in (0, 1, 17, 77):
         before = replace(step(fid=fid), topology=DSparkTopology(4, 1))

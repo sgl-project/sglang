@@ -78,7 +78,7 @@ from sglang_simulator.simulation.sglang.dspark import *
 from sglang_simulator.simulation.sglang.dspark_runtime import NativeDSparkResults, prepare_cpu_decode
 r = DSparkRequest('a', 512, 6, 384, 512, 1, 20, '{"max_new_tokens":20}')
 g = DSparkGroup(0, 'TARGET_VERIFY', (r,), '{"path":"CPU fixture"}')
-s = DSparkStep(0, DSparkTopology(2,1), (g,), '{"source":"CPU fixture"}')
+s = DSparkStep(0, DSparkTopology(2,1), (g,))
 t = DSparkStepTiming(0, tuple(DSparkPhaseCost(p, .01, 'CPU fixture') for p in s.required_phases))
 p = DSparkProgress(0, (('a', 2),), 'CPU fixture')
 prediction = DSparkStepResult(s,t,p)
@@ -210,7 +210,7 @@ def resolve(**kwargs):
     return {'path': 'CPU protocol fixture; no qualified cost lookup'}
 
 runtime = DSparkNativeRuntime(session=DSparkSession(Cost(), Progress()),
-    topology=DSparkTopology(2, 1), runtime_profile_json='{"source":"CPU protocol fixture"}',
+    topology=DSparkTopology(2, 1),
     execution_resolver=resolve, output_token_id=1, reference_events=True)
 build = runtime.results.build
 def record_build(**kwargs):

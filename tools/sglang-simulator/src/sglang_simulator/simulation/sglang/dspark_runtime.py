@@ -357,7 +357,6 @@ class DSparkNativeRuntime:
         *,
         session: DSparkSession,
         topology: DSparkTopology,
-        runtime_profile_json: str | None,
         output_token_id: int,
         execution_resolver=None,
         result_factory=None,
@@ -375,7 +374,6 @@ class DSparkNativeRuntime:
             )
         self.session = session
         self.topology = topology
-        self.runtime_profile_json = runtime_profile_json
         self.execution_resolver = (
             execution_resolver
             if execution_resolver is not None
@@ -420,9 +418,7 @@ class DSparkNativeRuntime:
         group = self._capture_local_group(
             batch, attention_dp_rank=0, resolve=resolve, reference=reference
         )
-        return DSparkStep(
-            self._forward_id, self.topology, (group,), self.runtime_profile_json
-        )
+        return DSparkStep(self._forward_id, self.topology, (group,))
 
     def _capture_local_group(
         self, batch, *, attention_dp_rank, resolve=False, reference=False
@@ -571,7 +567,6 @@ class DSparkNativeRuntime:
         buffer_device_matches = buffer_capacity > 0
         execution = self.execution_resolver(
             group=group,
-            runtime_profile_json=self.runtime_profile_json,
             native_batch=batch,
             buffer_capacity=buffer_capacity,
             buffer_device_matches=buffer_device_matches,

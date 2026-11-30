@@ -283,7 +283,6 @@ def test_bridge_final_step_changes_only_execution_and_preserves_exact_result_bin
     assert final is not before
     assert final.forward_id == before.forward_id
     assert final.topology is before.topology
-    assert final.runtime_profile_json == before.runtime_profile_json
     assert final.groups[0].requests is before.groups[0].requests
     assert final.groups[0].forward_mode == before.groups[0].forward_mode
     assert final.groups[0].attention_dp_rank == before.groups[0].attention_dp_rank
@@ -291,7 +290,6 @@ def test_bridge_final_step_changes_only_execution_and_preserves_exact_result_bin
     assert execution["draft_buffer_capacity"] == 0
     assert execution["draft_buffer_device_matches"] is False
     assert observed[0]["native_batch"] is native
-    assert observed[0]["runtime_profile_json"] == before.runtime_profile_json
     assert observed[0]["buffer_capacity"] == 0
     assert observed[0]["buffer_device_matches"] is False
     with pytest.raises(PredictorError):

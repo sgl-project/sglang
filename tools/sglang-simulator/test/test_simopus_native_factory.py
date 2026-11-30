@@ -7,7 +7,6 @@ from types import SimpleNamespace as NS
 import pytest
 from sglang_simulator.time_predictor.base import PredictorError
 from sglang_simulator.time_predictor.simopus_dspark import SimOpusDSparkTimePredictor
-from test_native_public_sdk import names_run
 from test_native_public_sdk import public_adapter as public_adapter
 
 
@@ -29,7 +28,6 @@ def inputs(tmp_path):
         provider_revision="b" * 40,
         system="mi355x",
         systems_root=str(tmp_path),
-        native_segment_profile_id="c" * 64,
         native_capture_profile={},
         progress_kind="empirical",
         progress_artifact={},
@@ -91,9 +89,6 @@ def test_factory_loads_real_native_assets_and_public_umd(
         native_capture_profile=dict(
             path=str(capture), sha256=hashlib.sha256(raw).hexdigest()
         ),
-        native_segment_profile_id=(
-            options["native_segment_profile_id"] if names_run() else None
-        ),
         native_source_binding=options["source_binding"],
         progress_artifact=dict(
             path=str(progress), sha256=hashlib.sha256(b"{}").hexdigest()
@@ -133,8 +128,6 @@ def test_factory_loads_real_native_assets_and_public_umd(
     costs = result.dspark_runtime.session.cost_model
     assert costs.assets is asset_loads[0]
     assert costs.model.native_segment_assets is costs.assets
-    if names_run():
-        assert costs.assets.execution_profile_id == options["native_segment_profile_id"]
     assert result.dspark_runtime._draft_buffer_capacity == 0
     assert result.get_metrics()["simopus"]["committed_steps"] == 0
     assert result.dspark_runtime.reference_driver is not None
