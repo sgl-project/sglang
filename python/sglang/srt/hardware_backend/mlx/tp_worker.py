@@ -260,8 +260,7 @@ class MlxTpModelWorker(TpModelWorker):
                 logits=combined,
                 vocab_mask=grammar_mask.vocab_mask.to("cpu"),
             )
-        if sinfo.logit_bias is not None:
-            apply_logit_bias(combined, sinfo)
+        apply_logit_bias(combined, sinfo)
         rows = mx.array(combined.numpy())
         return {req.rid: rows[i] for i, req in enumerate(batch.reqs)}
 
