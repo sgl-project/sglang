@@ -28,9 +28,11 @@ def _default_mla_block_quota() -> int:
     if override is None:
         return default
     try:
-        return int(override)
+        quota = int(override)
     except ValueError:
         return default
+    # The launcher divides by the quota, so a nonpositive one would crash the worker.
+    return quota if quota > 0 else default
 
 
 def transfer_kv_per_layer(

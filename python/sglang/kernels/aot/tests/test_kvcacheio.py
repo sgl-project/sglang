@@ -816,5 +816,19 @@ def test_transfer_kv_all_layer_mla_lf_pf_block_quota(block_quota):
     assert not dst[untouched].any()
 
 
+@pytest.mark.parametrize("override", ["0", "-4", "abc"])
+def test_default_mla_block_quota_ignores_invalid_override(override, monkeypatch):
+    """A zero, negative or non-integer SGLANG_HICACHE_BLOCK_QUOTA must fall back to
+    the platform default; the launcher divides by the quota."""
+    from sgl_kernel.kvcacheio import _default_mla_block_quota
+
+    monkeypatch.delenv("SGLANG_HICACHE_BLOCK_QUOTA", raising=False)
+    default = _default_mla_block_quota()
+    monkeypatch.setenv("SGLANG_HICACHE_BLOCK_QUOTA", override)
+    assert _default_mla_block_quota() == default
+    monkeypatch.setenv("SGLANG_HICACHE_BLOCK_QUOTA", "8")
+    assert _default_mla_block_quota() == 8
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))
