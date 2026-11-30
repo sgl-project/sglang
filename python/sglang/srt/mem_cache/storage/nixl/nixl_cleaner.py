@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import concurrent.futures
+import fcntl
 import logging
 import os
 import re
@@ -20,7 +21,8 @@ _DEFAULT_INTERVAL_SEC = 30.0
 _DEFAULT_RECHECK_GROUPS = 50
 _DEFAULT_HIGH_WATERMARK = 80.0
 _DEFAULT_LOW_WATERMARK = 70.0
-_RANK_SUFFIX_RE = re.compile(r"_(\d+)_(\d+)$")
+# `_{tp_rank}_{tp_size}`, then `_{pp_size}_{pp_rank}` when PP is on (HiCacheNixl).
+_RANK_SUFFIX_RE = re.compile(r"(?:_\d+_\d+){1,2}$")
 _KV_SUFFIXES = ("_k", "_v")
 # The well-known pools, and the window sub-pools, which go by their window's
 # length (`kv/decl.py::window_sub_pool_name`: ``window`` or ``window_<n>``).
@@ -65,6 +67,21 @@ def _parse_group_key(name: str) -> str:
     if match is not None:
         stem = stem[: match.start()]
     return stem
+
+
+def _try_lock_dirs(paths: list[str]) -> Optional[list[int]]:
+    """Hold an exclusive flock on every storage dir; None if another process holds one."""
+    fds: list[int] = []
+    try:
+        for path in paths:
+            os.makedirs(path, exist_ok=True)
+            fds.append(os.open(path, os.O_RDONLY))
+            fcntl.flock(fds[-1], fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        for fd in fds:
+            os.close(fd)
+        return None
+    return fds
 
 
 def _safe_unlink(path: str) -> tuple[bool, int]:
@@ -120,13 +137,24 @@ class HiCacheL3Cleaner:
 
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
+        self._lock_fds: list[int] = []
 
     def start(self) -> None:
-        """Start the cleaner thread on TP rank 0."""
+        """Start the cleaner thread on TP rank 0, once per set of storage dirs."""
         if self.tp_rank != 0 or not self.storage_dirs:
             return
         if self._thread is not None and self._thread.is_alive():
             return
+        # PP stages and DP replicas each have a TP rank 0; the dir lock lets one
+        # of them clean a shared disk, while hosts with local disks each get one.
+        lock_fds = _try_lock_dirs(self.storage_dirs)
+        if lock_fds is None:
+            logger.info(
+                "HiCacheL3Cleaner not started: another process cleans %s",
+                self.storage_dirs,
+            )
+            return
+        self._lock_fds = lock_fds
         self._thread = threading.Thread(
             target=self._loop, name="hicache-l3-cleaner", daemon=True
         )
@@ -147,6 +175,9 @@ class HiCacheL3Cleaner:
         if self._thread is not None:
             self._thread.join(timeout=5.0)
             self._thread = None
+        for fd in self._lock_fds:
+            os.close(fd)
+        self._lock_fds = []
 
     def _disk_usage_pct(self, path: str) -> float:
         try:

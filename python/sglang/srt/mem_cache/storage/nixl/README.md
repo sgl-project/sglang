@@ -56,6 +56,8 @@ The current implementation performs per-transfer registration for file / object 
 ### L3 Cleaner (`nixl_cleaner.py`)
 For FILE-backed plugins, TP rank 0 starts a best-effort background cleaner that scans the bucketed storage directories and deletes the oldest logical cache-key groups when disk usage exceeds the configured high watermark. Deleted files are handled by the cache layer as ordinary storage misses and can be recomputed.
 
+When several processes have a TP rank 0 (pipeline-parallel stages or DP replicas), the cleaner takes an exclusive `flock` on the storage directories, so only one of them cleans a given set of directories. On hosts with local disks, each host still gets its own cleaner. Whether the lock is shared across hosts on a network filesystem depends on that filesystem's `flock` support.
+
 Set the top-level `l3_cleaner_enabled` config key to `false` when an external cleaner is responsible for L3 cache eviction.
 
 ## Using NIXL as the HiCache Storage Backend
@@ -379,10 +381,11 @@ python/sglang/srt/mem_cache/storage/nixl/
 - **OBJ backends** use object keys directly
 - **MHA naming** includes TP rank and TP size, so each rank stores its own KV data
 - **MLA naming** omits TP rank, so all ranks refer to one shared logical KV object / file
+- **Pipeline-parallel naming** (`pp_size > 1`) appends `_{pp_size}_{pp_rank}` after the TP part (or after the model name for MLA), the same shard suffix as `HiCacheFile`, so pipeline stages never write to the same file
 - In zero-copy mode:
   - **MHA** expands each logical page into `_k` and `_v` entries
   - **MLA** expands each logical page into a single `_k` entry because MLA stores one interleaved KV representation
-- The L3 cleaner groups physical files by the logical base key after removing TP-rank and zero-copy `_k` / `_v` suffixes. This keeps MHA, MLA, and DSA file cleanup aligned with the names emitted by `HiCacheNixl`.
+- The L3 cleaner groups physical files by the logical base key after removing TP-rank, PP-stage, and zero-copy `_k` / `_v` suffixes. This keeps MHA, MLA, and DSA file cleanup aligned with the names emitted by `HiCacheNixl`.
 
 ### Zero-Copy Behavior
 

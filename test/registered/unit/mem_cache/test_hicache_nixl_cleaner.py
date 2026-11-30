@@ -65,6 +65,20 @@ class TestHiCacheL3Cleaner(CustomTestCase):
         self.assertEqual(_parse_group_key("page-a_model_7_8_v"), "page-a_model")
         self.assertEqual(_parse_group_key("page-a_model_k"), "page-a_model")
 
+    def test_parse_group_key_groups_pp_stage_names(self):
+        """Every TP rank and PP stage file of one page shares one cleanup group."""
+        names = [
+            "page-a_model_0_8_2_0",
+            "page-a_model_7_8_2_1",
+            "page-a_model_7_8_2_1_k",
+            "page-a_model_7_8_2_1_mamba_temporal",
+            "page-a_model_2_1",
+            "page-a_model_2_1_k",
+        ]
+        for name in names:
+            with self.subTest(name=name):
+                self.assertEqual(_parse_group_key(name), "page-a_model")
+
     def test_parse_group_key_strips_hybrid_component_suffix(self):
         """All hybrid component shapes share the logical page's cleanup group."""
         names = [
@@ -185,6 +199,23 @@ class TestHiCacheL3Cleaner(CustomTestCase):
         cleaner = HiCacheL3Cleaner(self.base_dirs, tp_rank=1, interval_sec=0.01)
         cleaner.start()
         self.assertIsNone(cleaner._thread)
+
+    def test_one_cleaner_per_storage_dirs_across_tp_rank_zeros(self):
+        """PP stages each have a TP rank 0; only one may clean shared dirs at a time."""
+        kwargs = dict(tp_rank=0, high_watermark=100.0, low_watermark=99.0)
+        first = HiCacheL3Cleaner(self.base_dirs, interval_sec=60.0, **kwargs)
+        second = HiCacheL3Cleaner(self.base_dirs, interval_sec=60.0, **kwargs)
+        self.addCleanup(first.stop)
+        self.addCleanup(second.stop)
+
+        first.start()
+        second.start()
+        self.assertIsNotNone(first._thread)
+        self.assertIsNone(second._thread)
+
+        first.stop()
+        second.start()
+        self.assertIsNotNone(second._thread)
 
 
 class TestNixlPluginSelection(CustomTestCase):
