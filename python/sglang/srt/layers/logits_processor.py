@@ -240,6 +240,10 @@ class LogitsProcessorOutput:
     # When set, next_token_logits is this rank's [#seq, V / tp] vocabulary shard,
     # laid out as this VocabShard describes.
     next_token_logits_vocab_shard: Optional[Any] = None
+    # When set, next_token_logits is this attention-TP rank's [B * block, V] FP32
+    # rows of a row-sharded target verify, laid out as this VerifyRowShard describes
+    # (speculative/verify_row_shard.py).
+    next_token_logits_row_shard: Optional[Any] = None
 
     # Post-norm last-layer hidden states of every token, kept under full capture
     # when `hidden_states` holds the aux hidden states
@@ -571,6 +575,9 @@ class LogitsProcessor(nn.Module):
         # full-vocabulary gather even when the runtime master switch is on.
         self.sharded_verify = False
         self._sharded_verify_temperature_keys = False
+        # Verify rows per request when a speculative worker opted in to row-sharded
+        # target-verify logits (enable_verify_row_shard); 0 keeps the full gather.
+        self.verify_row_shard_block = 0
         self.final_logit_softcapping = getattr(
             self.config, "final_logit_softcapping", None
         )
@@ -626,6 +633,48 @@ class LogitsProcessor(nn.Module):
         """
         self.sharded_verify = self._sharded_verify_eligible
         self._sharded_verify_temperature_keys = temperature_keys
+
+    def enable_verify_row_shard(self, *, block_size: int, shard_width: int) -> bool:
+        """Opt in a verify consumer that samples row-sharded logits.
+
+        Target-verify logits then leave the LM head as this attention-TP rank's
+        full-vocabulary rows of its share of the requests (a row all-to-all instead
+        of the vocab all-gather). Must run before the target graphs capture.
+        """
+        eligible = (
+            block_size > 0
+            and self.use_attn_tp_group
+            and self.do_tensor_parallel_all_gather
+            and not self.do_tensor_parallel_all_gather_dp_attn
+            and not self.return_full_logits
+            and self.attn_tp_size > 1
+            and shard_width * self.attn_tp_size == self.vocab_size
+            and not (_is_npu or _is_cpu)
+        )
+        self.verify_row_shard_block = int(block_size) if eligible else 0
+        return eligible
+
+    def _plan_verify_row_shard(
+        self,
+        pruned_states: torch.Tensor,
+        sample_indices: Optional[torch.Tensor],
+        logits_metadata: LogitsMetadata,
+    ):
+        block = self.verify_row_shard_block
+        if not (
+            block
+            and logits_metadata.forward_mode.is_target_verify()
+            and sample_indices is None
+            and pruned_states.shape[0] > 0
+            and pruned_states.shape[0] % block == 0
+        ):
+            return None
+        from sglang.srt.speculative.verify_row_shard import plan_row_shard
+
+        group = get_parallel().attn_tp_group
+        return plan_row_shard(
+            pruned_states.shape[0], block, group.world_size, group.rank_in_group
+        )
 
     def verify_uses_vocab_shards(self, forward_batch: ForwardBatch) -> bool:
         """Whether this target verify keeps its logits as vocabulary shards.
@@ -803,8 +852,14 @@ class LogitsProcessor(nn.Module):
                 )
             # Compute logits for both input and sampled tokens.
             beam_normalizer = None
+            row_shard = None
             if self.beam_trie_output_head is None:
-                logits = self._get_logits(pruned_states, lm_head, logits_metadata)
+                row_shard = self._plan_verify_row_shard(
+                    pruned_states, sample_indices, logits_metadata
+                )
+                logits = self._get_logits(
+                    pruned_states, lm_head, logits_metadata, row_shard=row_shard
+                )
             else:
                 from sglang.srt.beam_search.trie_output_head import beam_trie_logits
 
@@ -818,6 +873,7 @@ class LogitsProcessor(nn.Module):
             # Decode mode or extend mode without return_logprob.
             return LogitsProcessorOutput(
                 next_token_logits=sampled_logits,
+                next_token_logits_row_shard=row_shard,
                 hidden_states=hidden_states_to_store,
                 last_hidden_states=last_hidden_states_to_store,
                 mm_input_embeds=logits_metadata.mm_input_embeds,
@@ -1200,6 +1256,7 @@ class LogitsProcessor(nn.Module):
         logits_metadata: LogitsMetadata,
         embedding_bias: Optional[torch.Tensor] = None,
         use_logits_buffer: bool = True,
+        row_shard: Optional[Any] = None,
     ) -> torch.Tensor:
         """Get logits from hidden_states.
 
@@ -1250,6 +1307,27 @@ class LogitsProcessor(nn.Module):
 
         if self.logit_scale is not None:
             logits.mul_(self.logit_scale)
+
+        if row_shard is not None:
+            # Row-sharded target verify: a row all-to-all over the attention-TP
+            # group replaces the vocab all-gather; softcap + FP32 cast fused.
+            from sglang.srt.speculative.verify_row_shard import row_all_to_all_logits
+
+            if logits.dim() != 2 or logits.shape[1] * row_shard.world != self.vocab_size:
+                raise RuntimeError(
+                    "verify row shard: LM-head shard width "
+                    f"{tuple(logits.shape)} does not tile vocab {self.vocab_size}"
+                )
+            return row_all_to_all_logits(
+                logits,
+                row_shard,
+                softcap=self.final_logit_softcapping or None,
+                out=(
+                    logits_metadata.next_token_logits_buffer
+                    if use_logits_buffer
+                    else None
+                ),
+            )
 
         if self._can_gather_softcap_fused(
             logits, local_hidden_states, lm_head, logits_metadata

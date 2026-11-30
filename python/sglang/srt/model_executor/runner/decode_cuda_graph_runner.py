@@ -2206,10 +2206,13 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 )
             else:
                 full_logits = None
+                # Row-sharded verify logits hold this rank's rows of the padded
+                # graph batch, not the first raw_num_token rows; keep them whole.
                 next_token_logits = (
                     output.next_token_logits[: self.raw_num_token]
                     if output.next_token_logits is not None
-                    else None
+                    and output.next_token_logits_row_shard is None
+                    else output.next_token_logits
                 )
 
             # Preserve extension fields produced by the eager output processor.
