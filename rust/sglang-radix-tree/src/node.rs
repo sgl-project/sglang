@@ -186,10 +186,7 @@ impl KeyNamespace {
 
 impl PartialEq for KeyNamespace {
     fn eq(&self, other: &Self) -> bool {
-        match (&self.0, &other.0) {
-            (Some(left), Some(right)) if Arc::ptr_eq(left, right) => true,
-            _ => self.as_ref() == other.as_ref(),
-        }
+        self.ptr_eq(other) || self.as_ref() == other.as_ref()
     }
 }
 

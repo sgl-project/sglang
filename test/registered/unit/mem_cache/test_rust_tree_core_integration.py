@@ -3716,7 +3716,9 @@ def test_swa_host_only_prefix_matches_with_a_request_window(backend, request_win
 def test_device_insert_preserves_cache_identity_and_event_metadata(
     backend, event_mode, monkeypatch
 ):
-    """Check isolation and mode-specific events; copy avoidance is benchmarked."""
+    """New Dynamo-mode nodes publish the inserter's salt, not the parent's.
+    All modes check cache isolation; copy avoidance is benchmarked separately.
+    """
     monkeypatch.setattr(events, "MM_ROUTING_LABELS", events.MmRoutingLabels())
     core = _tree_core(
         backend,
@@ -3760,7 +3762,9 @@ def test_device_insert_preserves_cache_identity_and_event_metadata(
 def test_host_insert_preserves_cache_identity_and_event_metadata(
     backend, user_salt, event_mode, monkeypatch
 ):
-    """Check isolation and mode-specific events; copy avoidance is benchmarked."""
+    """Dynamo-mode host inserts preserve omitted/null/string caller salts.
+    All modes check cache isolation; copy avoidance is benchmarked separately.
+    """
     monkeypatch.setattr(events, "MM_ROUTING_LABELS", events.MmRoutingLabels())
     core = _tree_core(
         backend,
