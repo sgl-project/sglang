@@ -43,7 +43,6 @@ _REQUIRED_SERVER_ARGS = {
     "enable_hierarchical_cache": False,
     "use_ray": False,
     "encoder_only": False,
-    "smg_grpc_mode": False,
 }
 
 _RELOADABLE_LOAD_FORMATS = ("auto", "pt", "safetensors")
@@ -200,7 +199,7 @@ def _run_canary(scheduler):
         allocator = scheduler.token_to_kv_pool_allocator
         allocator.free_group_begin()
         try:
-            release_kv_cache(req, scheduler.tree_cache, is_insert=False)
+            release_kv_cache(req, scheduler.tree_cache, checkpoint=False)
         finally:
             allocator.free_group_end()
     return SnapshotCanary(prompt=CANARY_PROMPT, token_id=token_id, logprob=logprob)
@@ -239,9 +238,13 @@ def _release_memory(scheduler):
     from sglang.srt.managers.io_struct import ReleaseMemoryOccupationReqInput
 
     scheduler.device_module.synchronize()
-    scheduler.weight_updater.release_memory_occupation(
+    result = scheduler.weight_updater.release_memory_occupation(
         ReleaseMemoryOccupationReqInput(tags=list(_MEMORY_TAGS))
     )
+    if not result.success:
+        raise SnapshotRuntimeFailure(
+            f"Snapshot memory release failed: {result.message}"
+        )
 
 
 def _reload_and_verify(scheduler, server_args_view, expected):

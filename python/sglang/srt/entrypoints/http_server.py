@@ -3309,7 +3309,12 @@ def launch_server(
     1. The HTTP server, Engine, and TokenizerManager all run in the main process.
     2. Inter-process communication is done through IPC (each process uses a different port) via the ZMQ library.
     """
-    reserved_socket = _reserve_http_socket(server_args)
+    # A snapshot engine binds after the barrier: a restored address override
+    # must reach the listener, and the captured image must not hold a bound
+    # socket on the create-time address.
+    reserved_socket = (
+        None if envs.SGLANG_SNAPSHOT_ENGINE.get() else _reserve_http_socket(server_args)
+    )
     try:
         # Launch subprocesses
         (

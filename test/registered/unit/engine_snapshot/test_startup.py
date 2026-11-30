@@ -48,7 +48,6 @@ class TestSnapshotStartup(SnapshotArtifacts, CustomTestCase):
             enable_hierarchical_cache=False,
             use_ray=False,
             encoder_only=False,
-            smg_grpc_mode=False,
             grpc_port=None,
             model_path=str(self.artifact_path),
             load_format="auto",
