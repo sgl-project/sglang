@@ -63,6 +63,7 @@ from sglang.srt.activation_monitors.output import (
     accumulate_monitor_output,
     format_monitor_output,
 )
+from sglang.srt.activation_monitors.request_id import reject_reserved_caller_rids
 from sglang.srt.beam_search.output import (
     build_beam_search_out,
     try_build_beam_search_out_dict,
@@ -1109,6 +1110,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         request: Optional[fastapi.Request] = None,
     ):
         self.auto_create_handle_loop()
+        reject_reserved_caller_rids(obj)
 
         # Normalize the request
         obj.normalize_batch_and_arguments()
