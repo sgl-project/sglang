@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import atexit
 import os
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -10,10 +11,12 @@ import torch.distributed as dist
 import sglang.srt.distributed.parallel_state as ps
 from sglang.kernels.jit.utils import cache_once
 from sglang.kernels.ops.attention import attn_res
-from sglang.kernels.ops.communication import all_reduce_residual as all_reduce
 from sglang.kernels.ops.communication import (
     attn_res_collective,
     gemm_ag,
+    inkling2_comm,
+    kimi_k3_comm,
+    nvlink_comm,
     sp_collective,
 )
 from sglang.srt.distributed.comm_cleanup import register_comm_cleanup
@@ -27,6 +30,19 @@ from sglang.test.kernels.utils import multigpu_pytest_main
 
 register_cuda_ci(est_time=21, stage="base-c", runner_config="4-gpu-b200")
 register_cuda_ci(est_time=480, stage="nightly", runner_config="8-gpu-b200")
+
+
+def _rows(t):
+    """nvlink_comm's [tokens, hidden] view: K3 rows where they divide, else 16-byte rows."""
+    if t is None:
+        return None
+    return t.view(-1, 3584) if t.numel() % 3584 == 0 else t.view(-1, 8)
+
+
+def _push_res(comm, x, residual):
+    """In place: ``x = allreduce(x) [+ residual]``, 1-shot push (K3's small-message path)."""
+    nvlink_comm.all_reduce_push(comm.obj, _rows(x), _rows(x), _rows(residual))
+
 
 _HIDDEN_SIZE = 7168
 # The GEMV table's two ends, the first batch past it (slice GEMM + gather_add3 only),
@@ -80,7 +96,7 @@ def _init_comm():
     )
     if comm.disabled or not comm.has_multicast:
         raise RuntimeError("Kimi K3 collectives require multicast symmetric memory")
-    all_reduce.register_comm(lambda: comm.obj, world_size=comm.world_size)
+    kimi_k3_comm.register_comm(lambda: comm.obj, world_size=comm.world_size)
     sp_collective.register_comm(lambda: comm.obj, world_size=comm.world_size)
     attn_res_collective.register_comm(lambda: comm.obj, world_size=comm.world_size)
     register_comm_cleanup(comm)
@@ -109,6 +125,38 @@ def _symmetric_tensor(shape):
 
 
 @torch.inference_mode()
+def test_inkling2_fp32_oneshot_matches_multimem():
+    _, nccl_group = _init_world()
+    if dist.get_world_size() not in (4, 8):
+        pytest.skip("The Inkling2 one-shot all-reduce supports only 4 or 8 ranks")
+    group = SimpleNamespace(world_size=dist.get_world_size(), device_group=nccl_group)
+    rank = dist.get_rank()
+    for rows in (1, 2, inkling2_comm.FP32_ONESHOT_MAX_TOKENS):
+        generator = torch.Generator().manual_seed(100 * rank + rows)
+        x = torch.randn((rows, _HIDDEN_SIZE), generator=generator).to(_device())
+        ref = inkling2_comm.multicast_all_reduce_input(group, x.shape, torch.float32)
+        ref.copy_(x)
+        buffer = inkling2_comm.oneshot_all_reduce_input(
+            group, rows, _HIDDEN_SIZE, torch.float32, tag="test_f32"
+        )
+        assert buffer is not None
+        buffer.copy_(x)
+        torch.cuda.synchronize()
+        dist.barrier()
+        expected = inkling2_comm.multicast_all_reduce(ref, group).clone()
+        out = inkling2_comm.oneshot_all_reduce(buffer, group, tag="test_f32")
+        torch.cuda.synchronize()
+        torch.testing.assert_close(out, expected, rtol=0, atol=0)
+    rows = inkling2_comm.FP32_ONESHOT_MAX_TOKENS + 1
+    assert (
+        inkling2_comm.oneshot_all_reduce_input(
+            group, rows, _HIDDEN_SIZE, torch.float32, tag="test_f32"
+        )
+        is None
+    )
+
+
+@torch.inference_mode()
 def test_all_reduce_push():
     _require_sm100()
     comm = _init_comm()
@@ -131,11 +179,7 @@ def test_all_reduce_push():
     dist.all_reduce(expected, group=nccl_group)
     expected += residual
 
-    all_reduce.all_reduce_push_res(
-        comm.world_size,
-        x,
-        residual,
-    )
+    _push_res(comm, x, residual)
     torch.cuda.synchronize()
     torch.testing.assert_close(x, expected, rtol=0, atol=0)
 
@@ -337,7 +381,7 @@ def test_attention_residual_direct_all_gather():
 
 def _precompile(num_gpus):
     for world_size in num_gpus:
-        all_reduce._jit_module(world_size)
+        nvlink_comm._jit_push_module(torch.bfloat16, world_size)
         sp_collective._jit_module(world_size)
         if world_size in gemm_ag.WORLD_SIZES:
             gemm_ag._jit_module(world_size)
@@ -348,6 +392,6 @@ if __name__ == "__main__":
     multigpu_pytest_main(
         __name__,
         __file__,
-        num_gpus=(4, 8),
+        num_gpus=(2, 4, 8),
         pre_launch_fn=_precompile,
     )
