@@ -702,7 +702,7 @@ class Scheduler(
                 cache_controller.write_fence_stream = (
                     self.tp_worker.model_runner.forward_stream
                 )
-                # Not forward_launch_stream: under PP a current-stream writer (a
+                # Not runs_ahead_of_forward: under PP a current-stream writer (a
                 # Mamba no_buffer state copy into a freed slot) can still race the
                 # write-back; overlap rules that writer out.
                 cache_controller.forward_on_fence_stream = self.enable_overlap
@@ -1257,16 +1257,10 @@ class Scheduler(
                     else None
                 ),
             )
+        self.init_streams(model_runner)
         device_module = torch.get_device_module(model_runner.device)
-        self.forward_stream = model_runner.forward_stream
-        self.schedule_stream = (
-            None
-            if use_mlx()
-            else device_module.Stream(priority=envs.SGLANG_PLB_STREAM_PRIORITY.get())
-        )
-        # Match run_batch / _pp_launch_batch so warmup allocations stay reusable.
-        warmup_stream = self.forward_stream if use_mlx() else self.forward_launch_stream
-        with device_module.stream(warmup_stream):
+        # Warm up where forwards run so the allocations stay reusable.
+        with device_module.stream(self.forward_stream):
             prewarm_graph_pool_borrow()
             if self.draft_worker is None:
                 model_runner.prewarm_sampling()
@@ -1831,17 +1825,27 @@ class Scheduler(
             )
 
     @property
-    def forward_launch_stream(self) -> "CudaStream":
-        """The stream forwards are launched on: the schedule stream, unless
-        overlap (run_batch) or PP (_pp_launch_batch) launches them on
-        forward_stream. run_event_loop may alias schedule_stream to
-        forward_stream, so ask `is self.forward_stream` for "an earlier forward
-        may still be running" and `is not self.schedule_stream` for "a wait
-        would not be a self-wait". Torch streams only: on MLX without PP this is
-        None (no schedule_stream)."""
-        if self.enable_overlap or get_parallel().pp_size > 1:
-            return self.forward_stream
-        return self.schedule_stream
+    def runs_ahead_of_forward(self) -> bool:
+        """Whether an earlier torch-stream forward may still be running while
+        the scheduler builds the next batch: overlap schedules the next step
+        during a forward, PP the next microbatch. Without either, the scheduler
+        processes each forward's result before it launches the next. MLX's own
+        overlap loop (mx.async_eval) is not covered."""
+        return self.enable_overlap or get_parallel().pp_size > 1
+
+    def init_streams(self, model_runner) -> None:
+        # forward_stream is the stream forwards run on. A scheduler that runs
+        # ahead of them keeps its own stream so its GPU work does not queue
+        # behind them (run_event_loop may still alias it to forward_stream, see
+        # _gpu_work_on_forward_stream); otherwise both are the model runner's
+        # stream, which the cache and transfer components were built with.
+        self.forward_stream = model_runner.forward_stream
+        if self.runs_ahead_of_forward:
+            self.schedule_stream = torch.get_device_module(model_runner.device).Stream(
+                priority=envs.SGLANG_PLB_STREAM_PRIORITY.get()
+            )
+        else:
+            self.schedule_stream = self.forward_stream
 
     def _gpu_work_on_forward_stream(self) -> bool:
         # Muse Spark's monokernel launches need every one of their workgroups resident
@@ -2204,9 +2208,7 @@ class Scheduler(
 
         if self.device == "cpu":
             self.schedule_stream.synchronize = lambda: None  # No-op for CPU
-        elif (
-            is_cuda() or _is_hip
-        ) and self.forward_launch_stream is self.forward_stream:
+        elif (is_cuda() or _is_hip) and self.schedule_stream is not self.forward_stream:
             # CUDA/HIP streams come from a fixed round-robin pool. Redraw if this
             # stream aliases forward_stream, which would eliminate scheduler
             # overlap. Only CUDA/HIP streams expose a ``cuda_stream`` handle;
@@ -2241,8 +2243,8 @@ class Scheduler(
     def wait_for_launched_forward(self) -> None:
         """Order later schedule_stream work after every launched forward, not only
         after its shared reads; an in_place pause can leave one reading the weights."""
-        if self.forward_launch_stream is not self.schedule_stream:
-            self.schedule_stream.wait_stream(self.forward_launch_stream)
+        if self.forward_stream is not self.schedule_stream:
+            self.schedule_stream.wait_stream(self.forward_stream)
 
     def increment_scheduler_iterations(self) -> None:
         if get_observability().enable_metrics:

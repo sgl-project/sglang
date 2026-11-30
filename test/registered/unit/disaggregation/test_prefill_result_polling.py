@@ -1026,7 +1026,7 @@ class _EarlySendScheduler(SchedulerDisaggregationPrefillMixin):
     """Just enough Scheduler state for run_batch to reach the forward launch."""
 
     _on_step_launch = Scheduler._on_step_launch
-    forward_launch_stream = Scheduler.forward_launch_stream
+    runs_ahead_of_forward = Scheduler.runs_ahead_of_forward
 
     def __init__(self):
         self.scheduler_stage_metrics = None
@@ -1061,16 +1061,17 @@ class _Request(SimpleNamespace):
 class TestCachedPrefixEarlySend(CustomTestCase):
     def setUp(self):
         super().setUp()
-        # run_batch reads the PP size through forward_launch_stream.
+        # run_batch reads the PP size through runs_ahead_of_forward.
         self.enterContext(published_topology())
 
-    def test_early_send_waits_on_forward_stream_when_forwards_launch_there(self):
-        """When forwards launch on forward_stream (also when schedule_stream
-        aliases it) an earlier one may still write the prefix pages, so the
-        transfer waits on it; forwards on the schedule stream have finished."""
+    def test_early_send_waits_on_forward_stream_when_scheduler_runs_ahead(self):
+        """When the scheduler runs ahead of forwards (overlap or PP, also when
+        schedule_stream aliases forward_stream) an earlier forward may still
+        write the prefix pages, so the transfer waits on it. Without either the
+        streams are one, yet the earlier forwards have finished."""
         shapes = {
             # name: (enable_overlap, pp_size, aliased, records)
-            "no_overlap": (False, 1, False, False),
+            "no_overlap": (False, 1, True, False),
             "overlap": (True, 1, False, True),
             "pp": (False, 2, False, True),
             "overlap_aliased": (True, 1, True, True),
@@ -1127,7 +1128,6 @@ class TestCachedPrefixEarlySend(CustomTestCase):
                 start_send_idx=0,
                 pending_bootstrap=False,
                 early_send_prefix_end=None,
-                disagg_kv_sender=SimpleNamespace(),
             )
             batch = SimpleNamespace(
                 reqs=[req],

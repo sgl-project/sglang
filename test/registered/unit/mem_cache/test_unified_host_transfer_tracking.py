@@ -211,7 +211,6 @@ class TestRestoreRecordedWhereMovesReadIt(CustomTestCase):
             forward_stream=streams.forward,
             schedule_stream=streams.schedule,
             enable_overlap=True,
-            forward_launch_stream=streams.forward,
         )
         device = SimpleNamespace(
             current_stream=lambda: streams.current, stream=streams.on

@@ -4206,7 +4206,7 @@ class SchedulerDisaggregationDecodeMixin:
     def _flush_staging_scatters(self: Scheduler) -> None:
         handler = self.disagg_decode_transfer_queue.staging_handler
         if handler is not None and handler._defer_scatter:
-            handler.flush_pending_scatters(self.forward_launch_stream)
+            handler.flush_pending_scatters(self.forward_stream)
 
     def _run_batch_prebuilt(
         self: Scheduler, batch: ScheduleBatch
@@ -4509,7 +4509,7 @@ class SchedulerDisaggregationDecodeMixin:
             start_restore_kv_cache(
                 req,
                 self.tree_cache,
-                copy_stream=self.forward_launch_stream if on_forward else None,
+                copy_stream=self.forward_stream if on_forward else None,
             )
 
     def _host_restores_ready(self: Scheduler) -> set[int]:
