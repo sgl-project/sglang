@@ -468,9 +468,9 @@ engines instead of being duplicated in each one.
   of one transfer per page and layer, which Mooncake's NVLink transport serves at
   about 3 us each. Size it to the largest load you expect in one pass; larger
   loads take several passes.
-* Requires a Mooncake build with `mount_buffer_segment`, and CUDA (the segment is
-  allocated with `cuMemCreate` and a fabric handle where the GPU supports it,
-  else `cudaMalloc`).
+* Requires a Mooncake build whose `mount_segment` accepts a buffer pointer, and
+  CUDA (the segment is allocated with `cuMemCreate` and a fabric handle where the
+  GPU supports it, else `cudaMalloc`).
 
 Transport:
 

@@ -66,12 +66,10 @@ class MooncakeHbmSegment:
         # Fabric memory is what MNNVL peers can import; it is RDMA capable too.
         self.fabric = _fabric_supported(device)
         self.ptr = self._allocate()
-        result = store.mount_buffer_segment(self.ptr, size, protocol, f"cuda:{device}")
+        result = store.mount_segment(self.ptr, size, protocol, f"cuda:{device}")
         if result["ret"] != 0:
             self._free()
-            raise RuntimeError(
-                f"Mooncake mount_buffer_segment failed: ret={result['ret']}"
-            )
+            raise RuntimeError(f"Mooncake mount_segment failed: ret={result['ret']}")
         self.segment_ids = list(result["segment_ids"])
         logger.info(
             "Lent %.2f GB of cuda:%d to the Mooncake pool (protocol=%s, fabric=%s).",
