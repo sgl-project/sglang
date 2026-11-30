@@ -3827,10 +3827,10 @@ pub struct AbortRequest {
     /// wait of this many milliseconds, including 0 for a single poll. Cap is
     /// 30000. abort_all and ambiguous duplicate public RIDs are rejected.
     /// Requires a nonempty cancellation_id and SGLANG_ENABLE_CANCEL_RETIREMENT_RECEIPTS=1.
-    /// Supports unified single-rank text and the Decode worker's Mooncake device
-    /// KV receive/drain stage in single-rank text P/D. A Decode receipt covers
-    /// confirmed transport drain and local release; Prefill retirement is separate.
-    /// Other distributed and multimodal scopes are unsupported. A wait timeout returns
+    /// Supports unified single-rank text and Mooncake device KV on Decode:
+    /// single-rank or single-node TP=DCP=2 or 4 with DP/PP/CP=1. Decode confirms
+    /// only after the original writers drain and every participating rank completes
+    /// local release. Prefill retirement is separate. A wait timeout returns
     /// success=true with retirement_confirmed=false; retry the same
     /// cancellation_id within the bounded five-minute retention window.
     #[prost(uint32, optional, tag = "3")]
@@ -3854,7 +3854,7 @@ pub struct AbortResponse {
     /// True only after the captured internal generation has retired from
     /// scheduler ownership (or was proven never admitted). Unknown targets,
     /// stream terminals, channel closure, and load counters cannot confirm it.
-    /// This is not device-wide idleness, native/MM completion, or PD drain.
+    /// For supported P/D Decode, this includes the remote drain and local KV release.
     /// Defaults to false. Old servers ignore wait_for_retirement_ms, so clients
     /// MUST require an explicit true and MUST NOT infer completion from success.
     #[prost(bool, tag = "2")]
