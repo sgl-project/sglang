@@ -2525,6 +2525,16 @@ class Envs:
     # bit for bit with the existing GEMM on the device at start and dropped if
     # it differs.
     SGLANG_ENABLE_MUSE_SPARK_DECODE_PROJECTION_KERNEL = EnvBool(False)
+    # SM90, EP 8 (32 local of 256 experts), Marlin backend, no expert TP: routed
+    # NVFP4 experts at decode sizes (256 rows or fewer) on route tiles.
+    SGLANG_ENABLE_MUSE_SPARK_MARLIN_DECODE_KERNEL = EnvBool(False)
+    # SM90, Marlin backend, no expert TP: routed NVFP4 experts above 256 rows on
+    # a WGMMA grouped GEMM. Large passes can differ from the Marlin kernel in
+    # FP32 rounding before the BF16 store.
+    SGLANG_ENABLE_MUSE_SPARK_MARLIN_PREFILL_KERNEL = EnvBool(False)
+    # SM90: one-launch speculative-verify attention for 8 draft tokens per
+    # request on FP8 KV pages; self-tested against the existing path at start.
+    SGLANG_ENABLE_MUSE_SPARK_VERIFY_ATTENTION = EnvBool(False)
     # Muse Spark on MI355X (gfx950): AgentX fast paths, all on by default. Each
     # variable is the off-switch of one optimization; the paths are shape-gated, so
     # they only engage on the Muse Spark shapes they were measured on.

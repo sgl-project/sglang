@@ -182,6 +182,21 @@ class MuseSpark1xFp4Experts(nn.Module):
         if self.use_marlin:
             self.w13_blockscale_swizzled = None
             self.w2_blockscale_swizzled = None
+        # Opt-in SM90 kernels; both decline (False) unless their switch is set
+        # and the layer has the layout they were written for.
+        self._marlin_weight_overlap = True
+        self._route_tile_decode = False
+        self._wgmma_prefill = False
+        if self.use_marlin and capability is not None:
+            from sglang.srt.layers.muse_spark.muse_spark_fp4_marlin_decode import (
+                decode_experts_enabled,
+            )
+            from sglang.srt.layers.muse_spark.muse_spark_fp4_marlin_prefill import (
+                prefill_experts_enabled,
+            )
+
+            self._route_tile_decode = decode_experts_enabled(self, hidden_size, top_k)
+            self._wgmma_prefill = prefill_experts_enabled(self, hidden_size)
 
     @torch.no_grad()
     def set_post_expert_norm(self, post_expert_norm: Optional[nn.Module]) -> None:
@@ -635,6 +650,42 @@ class MuseSpark1xFp4Experts(nn.Module):
         ar_workspace: FinalizePushWorkspace | None = None,
     ) -> torch.Tensor:
         if self.use_marlin:
+            if hidden_states.shape[0] > 256:
+                if self._wgmma_prefill:
+                    from sglang.srt.layers.muse_spark.muse_spark_fp4_marlin_prefill import (
+                        prefill_experts_forward,
+                        prefill_experts_supported,
+                    )
+
+                    if prefill_experts_supported(
+                        self,
+                        hidden_states,
+                        topk_ids,
+                        post_expert_norm,
+                        prepared_input,
+                        ar_workspace,
+                    ):
+                        return prefill_experts_forward(
+                            self,
+                            hidden_states,
+                            topk_scores,
+                            topk_ids,
+                            post_expert_norm,
+                            pre_expert_norm=pre_expert_norm,
+                        )
+            elif self._route_tile_decode:
+                from sglang.srt.layers.muse_spark.muse_spark_fp4_marlin_decode import (
+                    decode_experts_forward,
+                )
+
+                return decode_experts_forward(
+                    self,
+                    hidden_states,
+                    topk_scores,
+                    topk_ids,
+                    post_expert_norm,
+                    pre_expert_norm=pre_expert_norm,
+                )
             return self._forward_marlin(
                 hidden_states,
                 topk_scores,
