@@ -6,10 +6,12 @@ Widths are decode / verify CUDA-graph batch sizes plus prefill chunks.
 Every op is timed with ``marker.do_bench`` (HIP graph, cold L2: inputs rotated past L2 and L2 flushed per replay)
 next to the time its bytes take at peak HBM bandwidth (``--hbm-tbps``, MI350X 8 TB/s), and checked against the
 incumbent: bitwise where the contracts promise it, otherwise the mismatch fraction and max error are printed.
-``rmsnorm_gate`` and ``qk_norm_rope`` are plain Triton and run on stock ROCm Triton; ``paged_decode`` uses TLX
-primitives and needs Triton with the uTLX plugin (SGLang's ``BUILD_UTLX=1`` ROCm image).
+``rmsnorm_gate`` and ``qk_norm_rope`` are plain Triton and run on stock ROCm Triton; ``paged_decode`` and ``updated``
+(the vendored ``mm``, ``router_gemm`` and ``moe``) use TLX primitives and need Triton with the uTLX plugin (SGLang's
+``BUILD_UTLX=1`` ROCm image).
 
-    python test/manual/kernels/bench_tlx_gfx950_muse_ops.py [--ops rmsnorm_gate,qk_norm_rope,paged_decode]
+    python test/manual/kernels/bench_tlx_gfx950_muse_ops.py [--ops rmsnorm_gate,qk_norm_rope,paged_decode,updated]
+        [--save out.pt | --compare out.pt]
 """
 
 import argparse
@@ -275,10 +277,111 @@ def bench_paged_decode(args):
             _row(name, rows, impls, moved / args.hbm, check)
 
 
+def _updated_cases():
+    """(name, fn, FP32 reference) for the vendored mm / router_gemm / moe; fn is None when the op rejects the case."""
+    from sglang.kernels.jit.utils.tlx_runtime import add_missing_hip_options
+    from sglang.kernels.ops.gemm import tlx as gemm_tlx
+    from sglang.kernels.ops.gemm.router_gemm_fp32 import router_gemm_tlx
+    from sglang.kernels.ops.moe.tlx import moe_supported
+    from sglang.kernels.ops.moe.tlx_moe import moe
+
+    add_missing_hip_options()
+    g = torch.Generator(device=DEVICE).manual_seed(0)
+
+    def r(*shape, dtype=torch.bfloat16):
+        return torch.randn(*shape, device=DEVICE, generator=g).to(dtype)
+
+    # Muse Spark's TLX GEMMs are [2304, 8192] (QKV + gate) and [8192, 1024] (output); the rest are other models'.
+    for n, k in ((2304, 8192), (8192, 1024), (1280, 8192), (4608, 8192), (8192, 2048)):
+        w = r(n, k) * 0.02
+        for m in (1, 2, 4, 16, 64, 256):
+            x = r(m, k)
+            fn = (
+                (lambda x=x, w=w: gemm_tlx.linear(x, w))
+                if gemm_tlx.mm_supported(x, w)
+                else None
+            )
+            yield (
+                f"mm[{n}x{k}]",
+                m,
+                fn,
+                x.float() @ w.float().T,
+                _nbytes(x, w) + m * n * 2,
+            )
+    wr = r(256, 8192, dtype=torch.float32) * 0.02
+    for m in (1, 4, 16, 64):
+        x = r(m, 8192)
+        moved = _nbytes(x, wr) + m * 256 * 4
+        yield (
+            "router_gemm[256x8192]",
+            m,
+            lambda x=x: router_gemm_tlx(x, wr),
+            x.float() @ wr.T,
+            moved,
+        )
+    experts, hidden, inter, topk, first = 32, 4096, 1024, 8, 64
+    w13, w2 = r(experts, 2 * inter, hidden) * 0.02, r(experts, hidden, inter) * 0.02
+    for t in (1, 4, 16, 64, 256):
+        x = r(t, hidden)
+        ids = torch.stack(
+            [torch.randperm(256, device=DEVICE, generator=g)[:topk] for _ in range(t)]
+        ).int()
+        weights = torch.rand(t, topk, device=DEVICE, generator=g)
+        ref = torch.zeros(t, hidden, device=DEVICE)
+        for i in range(t):
+            for j in range(topk):
+                e = int(ids[i, j]) - first
+                if 0 <= e < experts:
+                    gu = w13[e].float() @ x[i].float()
+                    h = (
+                        (torch.nn.functional.silu(gu[:inter]) * gu[inter:])
+                        .bfloat16()
+                        .float()
+                    )
+                    ref[i] += weights[i, j] * (w2[e].float() @ h)
+        fn = (
+            (
+                lambda x=x, ids=ids, w=weights: moe(
+                    x, w, ids, w13, w2, first, None, 0.0, 1.0, None
+                )
+            )
+            if moe_supported(x, ids, w13, w2)
+            else None
+        )
+        active = ((ids >= first) & (ids < first + experts)).sum().item()
+        local = len({e for e in ids.flatten().tolist() if first <= e < first + experts})
+        moved = local * _nbytes(w13[0], w2[0]) + _nbytes(x) * (1 + active)
+        yield "moe[bf16 32x4096x1024 top8]", t, fn, ref, moved
+
+
+def bench_updated(args):
+    """The vendored mm / router_gemm / moe: time, error against FP32 and, with --compare, bitwise equality with the
+    outputs another SGLang tree saved (--save) on the same GPU, e.g. main's copies:
+    PYTHONPATH=<main>/python python bench_tlx_gfx950_muse_ops.py --ops updated --save main.pt"""
+    saved = torch.load(args.compare) if args.compare else {}
+    outputs = {}
+    for name, rows, fn, ref, moved in _updated_cases():
+        if fn is None:
+            print(
+                json.dumps({"op": name, "rows": rows, "skipped": "rejected by the op"})
+            )
+            continue
+        out = fn()
+        outputs[(name, rows)] = out.detach().clone()
+        rel = (out.float() - ref).abs().max().item() / max(ref.abs().max().item(), 1e-6)
+        check = {"rel_err_vs_fp32": f"{rel:.2e}"}
+        if (name, rows) in saved:
+            check["bitwise_vs_saved"] = bool(torch.equal(out, saved[(name, rows)]))
+        _row(name, rows, {"tlx": _time_us(fn, ())}, moved / args.hbm, check)
+    if args.save:
+        torch.save(outputs, args.save)
+
+
 OPS = {
     "rmsnorm_gate": bench_rmsnorm_gate,
     "qk_norm_rope": bench_qk_norm_rope,
     "paged_decode": bench_paged_decode,
+    "updated": bench_updated,
 }
 
 
@@ -286,6 +389,10 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--ops", default=",".join(OPS))
     parser.add_argument("--hbm-tbps", type=float, default=8.0)
+    parser.add_argument("--save", help="updated: save the outputs to this file")
+    parser.add_argument(
+        "--compare", help="updated: compare with outputs saved by --save"
+    )
     args = parser.parse_args()
     args.hbm = args.hbm_tbps * 1e12 / 1e6  # bytes per microsecond
 
