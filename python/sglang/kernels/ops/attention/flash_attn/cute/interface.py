@@ -30,7 +30,7 @@ if os.environ.get("CUTE_DSL_PTXAS_PATH", None) is not None:
 from sglang.kernels.ops.attention import fa4_sm120
 from sglang.kernels.ops.attention.fa4_sm120.dispatch import (
     get_forward_host,
-    try_cached_paged_decode,
+    try_cached_paged,
     try_cached_varlen,
 )
 from sglang.kernels.ops.attention.flash_attn.cute import fa_logging, utils
@@ -464,7 +464,7 @@ def _flash_attn_fwd(
             )
         )
     ):
-        fast_result = try_cached_paged_decode(
+        fast_result = try_cached_paged(
             arch=arch,
             q=q,
             k=k,
@@ -813,6 +813,17 @@ def _flash_attn_fwd(
             head_dim_v=head_dim_v,
             tile_mn=tile_mn,
             has_bias=rel_bias is not None,
+            is_plain_packed_self_attention=(
+                cu_seqlens_q is not None
+                and cu_seqlens_q is cu_seqlens_k
+                and seqused_q is None
+                and seqused_k is None
+                and not use_block_sparsity
+                and score_mod is None
+                and mask_mod is None
+                and softcap is None
+                and learnable_sink is None
+            ),
             total_q_rows=total_q * num_head,
             num_sms=None if fake_mode else num_SMs,
             num_batch=batch_size,
@@ -1967,7 +1978,7 @@ def _flash_attn_fwd(
                 None,
             )
             compiled_combine = _flash_attn_fwd_combine.compile_cache[combine_key]
-        arch_forward_host.register_paged_decode(
+        arch_forward_host.register_paged(
             arch=arch,
             compiled_fn=compiled_fwd,
             compile_key=compile_key,
