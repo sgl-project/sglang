@@ -22,7 +22,7 @@ from sglang.srt.configs.nemotron_decision import (
     load_nemotron_decision_config,
     nemotron_decision_attention_layout,
 )
-from sglang.srt.entrypoints.systemone.nemotron_decide import NemotronDecideEncoder
+from sglang.srt.entrypoints.systemone.nemotron_decision import NemotronDecisionEncoder
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -64,7 +64,7 @@ class TestNemotronDecisionEncoding(CustomTestCase):
             is_causal=False,
             mask_token_id=self.tokenizer.convert_tokens_to_ids("<SPECIAL_100>"),
         )
-        self.encoder = NemotronDecideEncoder(
+        self.encoder = NemotronDecisionEncoder(
             config=self.config,
             metadata=self.metadata,
             tokenizer=self.tokenizer,
@@ -73,7 +73,7 @@ class TestNemotronDecisionEncoding(CustomTestCase):
 
     def _separator_encoder(self, separator="<SPECIAL_101>"):
         self.config.state_end_token_id = self.tokenizer.convert_tokens_to_ids(separator)
-        return NemotronDecideEncoder(
+        return NemotronDecisionEncoder(
             config=self.config,
             metadata=self.metadata,
             tokenizer=self.tokenizer,
@@ -210,7 +210,7 @@ class TestNemotronDecisionEncoding(CustomTestCase):
         self.config.state_end_token_id = self.tokenizer.convert_tokens_to_ids(
             "<SPECIAL_101>"
         )
-        encoder = NemotronDecideEncoder(
+        encoder = NemotronDecisionEncoder(
             config=self.config,
             metadata=self.metadata,
             tokenizer=self.tokenizer,
@@ -234,7 +234,7 @@ class TestNemotronDecisionEncoding(CustomTestCase):
                 self.assertRaisesRegex(ValueError, "state_end_token_id"),
             ):
                 self.config.state_end_token_id = value
-                NemotronDecideEncoder(
+                NemotronDecisionEncoder(
                     config=self.config,
                     metadata=self.metadata,
                     tokenizer=self.tokenizer,
@@ -249,7 +249,7 @@ class TestNemotronDecisionEncoding(CustomTestCase):
                 self.subTest(template=template),
                 self.assertRaisesRegex(ValueError, message),
             ):
-                NemotronDecideEncoder(
+                NemotronDecisionEncoder(
                     config=self.config,
                     metadata={**self.metadata, "chat_template": template},
                     tokenizer=self.tokenizer,

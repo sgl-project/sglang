@@ -15,7 +15,7 @@ from sglang.srt.entrypoints.openai.protocol import (
 from sglang.srt.entrypoints.systemone.protocol import NemotronDecisionRequest
 
 
-class NemotronDecideEncoder:
+class NemotronDecisionEncoder:
     # Version 1 uses the generic /v1/decisions prompt, not the checkpoint template.
     prompt_format_version = 2
 
@@ -269,7 +269,7 @@ class NemotronDecideEncoder:
 def create_decision_encoder(model_config, tokenizer, max_prompt_tokens):
     if tokenizer is None or not is_nemotron_decision(model_config.hf_config):
         return None
-    return NemotronDecideEncoder(
+    return NemotronDecisionEncoder(
         config=model_config.hf_config,
         metadata=model_config.nemotron_decision_config,
         tokenizer=tokenizer,
