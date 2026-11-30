@@ -103,10 +103,10 @@ class TestFp8QAsmMlaNumerics(CustomTestCase):
             work_info_set,
             work_indptr,
             *reduce_bufs,
-            qlen,
-            modes[0],
-            be.max_split_per_batch,
-            modes[1],
+            max_q_len=qlen,
+            fast_mode=modes[0],
+            max_split_per_batch=be.max_split_per_batch,
+            intra_batch_mode=modes[1],
         )
         layer = SimpleNamespace(tp_q_head_num=NUM_HEADS, v_head_dim=KV_LORA)
         # Independent of the backend's quantizer: divide by the scale, saturate, round to fp8.
@@ -133,6 +133,7 @@ class TestFp8QAsmMlaNumerics(CustomTestCase):
             reduce_partial_map=bufs[5],
             q_scale=torch.ones((), dtype=torch.float32, device=device),
             kv_scale=torch.ones((), dtype=torch.float32, device=device),
+            use_fp8_q_asm=True,
             **schedule,
         )
         # The reference reads the KV as it was before the launch, and the launch must not change it.

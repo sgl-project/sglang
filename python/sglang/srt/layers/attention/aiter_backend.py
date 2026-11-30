@@ -215,7 +215,6 @@ _use_fp8_prefill_attn = (
 
 # Max qlen limitation of the asm ps kernels to handle q with bf16 dtype
 _MLA_ASM_PS_MAX_QLEN = 4
-# SGLANG_AITER_MLA_DECODE_BACKEND value for the persistent fp8-query ASM MLA route.
 _MLA_FP8_Q_ASM_DECODE_BACKEND = "asm_fp8q"
 # 2-4 token windows return wrong output at 16 padded heads; allow them once the AITER pin fixes ROCm/aiter#7007.
 # 5-8 fold onto aiter's qlen-4 kernel, faster than Gluon on MI355X only past ~128K context.
@@ -2419,6 +2418,8 @@ class AiterAttnBackend(AttentionBackend):
         q: torch.Tensor,
         k_buffer_flat: torch.Tensor,
         layer,
+        *,
+        use_fp8_q_asm: bool = False,
         **kwargs,
     ):
         """Wrap mla_decode_fwd with head-dimension padding for num_head < 16.
@@ -2440,18 +2441,15 @@ class AiterAttnBackend(AttentionBackend):
             # their KV, and that KV can be NaN. Gluon, the kernel this path
             # replaces, does not read row 0.
             k_buffer_flat[0].zero_()
-        # Draft extend has no persist metadata under PERSIST=0, so it skips the opt-in quantizer.
-        fp8_q_asm_call = (
-            self.use_mla_fp8_q_asm and kwargs.get("work_meta_data") is not None
-        )
         if (
             self.kv_cache_dtype == fp8_dtype
             and self.mla_kernel_num_head_padded == 16
             and is_gfx95_supported()
-            and (fp8_q_asm_call or max_q_len > _MLA_ASM_PS_MAX_QLEN)
+            and (use_fp8_q_asm or max_q_len > _MLA_ASM_PS_MAX_QLEN)
             and q.dtype != fp8_dtype
         ):
-            if fp8_q_asm_call:
+            # Only decode and target verify pass use_fp8_q_asm; draft extend keeps its query.
+            if use_fp8_q_asm:
                 # Every opt-in decode step reads an fp8 query; saturate instead of NaN.
                 q, kwargs["q_scale"] = self._quantize_q_fp8(q)
             else:
@@ -2648,6 +2646,7 @@ class AiterAttnBackend(AttentionBackend):
             reduce_partial_map=reduce_partial_map,
             q_scale=k_descale,
             kv_scale=k_descale,
+            use_fp8_q_asm=self.use_mla_fp8_q_asm,
             **launch_schedule,
         )
 
@@ -5254,6 +5253,7 @@ class AiterAttnBackend(AttentionBackend):
                     reduce_partial_map=reduce_partial_map,
                     q_scale=k_descale,
                     kv_scale=k_descale,
+                    use_fp8_q_asm=self.use_mla_fp8_q_asm,
                     **launch_schedule,
                 )
                 return o
