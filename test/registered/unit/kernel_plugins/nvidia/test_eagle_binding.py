@@ -981,10 +981,13 @@ class TestSpeculativeRuntimeHooks(CustomTestCase):
             simulated_accept_length_rng=None,
             sparse_bonus_argmax=False,
         )
-        with patch(
-            "sglang.srt.speculative.eagle_utils.eagle_sample",
-            return_value=expected,
-        ) as sample:
+        with (
+            patch(
+                "sglang.srt.speculative.eagle_utils.eagle_sample",
+                return_value=expected,
+            ) as sample,
+            envs.SGLANG_SANITIZE_NAN_LOGITS.override(True),
+        ):
             output = speculative_runtime.default_post_verify(io, local_keys)
         self.assertEqual(
             sample.call_args.kwargs,
@@ -999,6 +1002,7 @@ class TestSpeculativeRuntimeHooks(CustomTestCase):
         self.assertTrue(torch.equal(output.token_ids, expected[0]))
         verify = sample.call_args.args[1]
         self.assertTrue(verify.facts.edits_logits)
+        self.assertTrue(verify.facts.sanitize)
         self.assertTrue(verify.facts.truncates)
         self.assertIsNone(verify.watermark)
         self.assertIsNone(verify.grammar_mask)

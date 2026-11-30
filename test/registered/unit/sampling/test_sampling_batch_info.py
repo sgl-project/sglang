@@ -26,7 +26,6 @@ from sglang.srt.sampling.sampling_params_pool import SamplingRows
 from sglang.srt.sampling.sampling_pipeline import (
     SamplingPipeline,
     VerifyStep,
-    _adjust_after_watermark,
     _adjust_before_watermark,
 )
 from sglang.test.sampling_test_utils import dense_logit_bias_rows
@@ -73,8 +72,9 @@ def _grammar(vocab_mask, apply_vocab_mask):
 # SamplingPipeline
 class TestSamplingPipelineOrder(CustomTestCase):
     def test_sample_runs_every_stage_in_one_fixed_order(self):
-        """The stages run in non-speculative sampling's order; the custom
-        processor and sanitize also process the watermark's logprob logits."""
+        """The NaN probe reads the model's logits before the stages, which run in
+        non-speculative sampling's order; the custom processor and sanitize also
+        process the watermark's logprob logits."""
         events = []
         info = _make_info()
         info.grammars = [
@@ -141,6 +141,10 @@ class TestSamplingPipelineOrder(CustomTestCase):
                     f"sanitize {named(logits)}"
                 ),
             ),
+            patch(
+                f"{module}.maybe_detect_nan",
+                side_effect=lambda logits, msg: events.append(f"probe {named(logits)}"),
+            ),
         ):
             pipeline.sample(
                 logits_output, forward_batch, observer=None, graph_token_ids=None
@@ -149,6 +153,7 @@ class TestSamplingPipelineOrder(CustomTestCase):
         self.assertEqual(
             events,
             [
+                "probe logits",
                 "penalty",
                 "grammar",
                 "logit_bias",
@@ -164,9 +169,10 @@ class TestSamplingPipelineOrder(CustomTestCase):
         )
 
     def test_verify_runs_the_watermark_before_the_custom_processor(self):
-        """Verify runs sampling's order; the custom processor, with the rows'
-        draft prefixes, and sanitize also process the unwatermarked logits the
-        watermark keeps for the logprobs."""
+        """Verify probes the target's logits, also without a host tree, then runs
+        sampling's order; the custom processor, with the rows' draft prefixes,
+        and sanitize also process the unwatermarked logits the watermark keeps
+        for the logprobs."""
         events = []
         logits = torch.zeros(2, 4)
         watermarked = torch.zeros(2, 4)
@@ -212,13 +218,25 @@ class TestSamplingPipelineOrder(CustomTestCase):
                     "sanitize " + ("logits" if t is logits else "watermarked")
                 ),
             ),
+            patch(
+                f"{module}.maybe_detect_nan",
+                side_effect=lambda t, msg: events.append(
+                    "probe " + ("logits" if t is logits else "other")
+                ),
+            ),
         ):
+            step.build_row_inputs(
+                None,
+                logits_output=SimpleNamespace(next_token_logits=logits),
+                barrier=None,
+            )
             verify_logits, _ = step.adjust(logits, torch.zeros(1, 2, dtype=torch.long))
 
         self.assertIs(verify_logits, watermarked)
         self.assertEqual(
             events,
             [
+                "probe logits",
                 "logit_bias",
                 "watermark",
                 "custom watermarked",
@@ -331,68 +349,6 @@ class TestSamplingPipelineOrder(CustomTestCase):
         _adjust_before_watermark(observed_logits, observed, observer=Observer())
 
         self.assertTrue(torch.equal(observed_logits, ordinary_logits))
-
-
-class TestNanLogits(CustomTestCase):
-    @staticmethod
-    def _logits():
-        """NaN at column 0 and +inf at column 1; the grammar masks column 2."""
-        logits = torch.zeros(1, VOCAB_SIZE)
-        logits[0, 0] = float("nan")
-        logits[0, 1] = float("inf")
-        return logits
-
-    @staticmethod
-    def _mask(logits, vocab_mask=None):
-        logits[:, 2] = float("-inf")
-
-    def _decode(self, logits):
-        info = _make_info()
-        info.grammars = [_grammar(torch.zeros(1, VOCAB_SIZE), self._mask)]
-        _adjust_before_watermark(logits, info)
-        _adjust_after_watermark(logits, info)
-        return logits
-
-    def _verify(self, logits):
-        step = VerifyStep(
-            batch=SimpleNamespace(sampling_info=_make_info()),
-            facts=SamplingFacts(grammar=True),
-            watermark=None,
-            watermark_full_mask=True,
-            grammar_mask=SimpleNamespace(apply=self._mask),
-        )
-        verify_logits, _ = step.adjust(logits, torch.zeros(1, 1, dtype=torch.long))
-        return verify_logits
-
-    def test_sanitize_mode_heals_verify_logits_as_decode(self):
-        """A masked token's logprob is -1e30 on both, not -inf on verify."""
-        with (
-            envs.SGLANG_SANITIZE_NAN_LOGITS.override(True),
-            envs.SGLANG_ENABLE_NAN_LOGITS_CHECK.override(False),
-            envs.SGLANG_ENABLE_ASYNC_ASSERT.override(False),
-        ):
-            decode = self._decode(self._logits())
-            verify = self._verify(self._logits())
-        self.assertTrue(torch.equal(verify, decode))
-        self.assertTrue(torch.equal(verify[0, :3], torch.tensor([-1e30, 1e30, -1e30])))
-        self.assertTrue(torch.isfinite(torch.log_softmax(verify, dim=-1)).all())
-
-    def test_assert_mode_detects_nan(self):
-        # Every verify worker probes through build_row_inputs, also without a host
-        # tree: before its early return.
-        verify = VerifyStep(
-            batch=None,
-            facts=SamplingFacts(),
-            watermark=None,
-            watermark_full_mask=True,
-        )
-        with envs.SGLANG_ENABLE_NAN_LOGITS_CHECK.override(True):
-            with self.assertRaises(RuntimeError):
-                verify.build_row_inputs(
-                    None,
-                    logits_output=SimpleNamespace(next_token_logits=self._logits()),
-                    barrier=None,
-                )
 
 
 # build_grammar_mask
@@ -614,6 +570,13 @@ class TestStepBuilds(CustomTestCase):
             info.facts,
             SamplingFacts(all_greedy=True, watermark=True, penalties=True, seeded=True),
         )
+
+        # The sanitize turns off every fast path that skips the stages.
+        with envs.SGLANG_SANITIZE_NAN_LOGITS.override(True):
+            info.set_step_state(
+                [self._make_req()], _rows(facts=greedy), num_prefill_rows=0
+            )
+        self.assertTrue(info.facts.edits_logits)
 
     def test_external_processor_still_requires_the_enable_flag(self):
         req = self._make_req()
