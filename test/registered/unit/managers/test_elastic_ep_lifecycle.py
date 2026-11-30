@@ -1,5 +1,6 @@
 import asyncio
 import unittest
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -15,6 +16,7 @@ from sglang.srt.elastic_ep.elastic_ep import (
     register_scale_operation,
 )
 from sglang.srt.managers.communicator import FanOutCommunicator
+from sglang.srt.managers.data_parallel_controller import DataParallelController
 from sglang.srt.managers.io_struct import (
     ElasticScaleUpdateReq,
     ScaleElasticEPReqInput,
@@ -64,6 +66,15 @@ def _manager(*, replica_size: int = 1) -> TokenizerManager:
     manager.elastic_joining_rank_count = 0
     manager.elastic_ready_rank_count = 0
     manager.elastic_joining_allocation_ids = []
+    manager.elastic_retired_ranks = []
+    manager.elastic_pending_stages = []
+    manager.elastic_staged_from = None
+    manager.elastic_stage_target = None
+    manager.elastic_stage_operation_id = None
+    manager._elastic_stage_tasks = set()
+    manager._elastic_shrink_retiring = set()
+    manager._elastic_shrink_pause_event = asyncio.Event()
+    manager._elastic_shrink_pause_event.set()
     manager._elastic_scale_lock = asyncio.Lock()
     manager.auto_create_handle_loop = MagicMock()
     manager.scale_elastic_ep_communicator = AsyncMock(
@@ -84,6 +95,468 @@ def _manager(*, replica_size: int = 1) -> TokenizerManager:
 
 
 class TestElasticEPLifecycle(unittest.IsolatedAsyncioTestCase):
+    def test_progress_does_not_change_routing_or_release_draining_slots(self):
+        controller = SimpleNamespace(
+            _draining_slots={2, 3},
+            add_elastic_workers=MagicMock(),
+            remove_elastic_workers=MagicMock(),
+        )
+        DataParallelController._dispatch_elastic_scale_update(
+            controller,
+            ElasticScaleUpdateReq(
+                success=True,
+                terminal=False,
+                scale_phase="cohort_ready",
+                effective_ep_size=4,
+                slot_offset=4,
+                slot_count=4,
+            ),
+        )
+        self.assertEqual(controller._draining_slots, {2, 3})
+        controller.add_elastic_workers.assert_not_called()
+        controller.remove_elastic_workers.assert_not_called()
+        DataParallelController._dispatch_elastic_scale_update(
+            controller,
+            ElasticScaleUpdateReq(
+                success=True,
+                direction="shrink",
+                scale_phase="serving_shrunk",
+                effective_ep_size=2,
+                slot_offset=2,
+                slot_count=2,
+            ),
+        )
+        self.assertEqual(controller._draining_slots, set())
+        controller.remove_elastic_workers.assert_called_once_with(2, 2)
+
+    async def test_staged_retry_preserves_current_identity_and_parent_target(self):
+        manager = _manager()
+        manager.elastic_worker_count = 2
+        request = ScaleElasticEPReqInput(
+            new_ep_size=6,
+            operation_id="regrow",
+            expected_joining_allocation_ids=["append-pod"],
+        )
+        manager.scale_elastic_ep_communicator.side_effect = [
+            asyncio.TimeoutError(),
+            [
+                ScaleElasticEPReqOutput(
+                    success=True,
+                    message="accepted",
+                    new_ep_size=4,
+                    pending_ep_size=4,
+                    scale_phase="waiting_for_cohort",
+                )
+            ],
+            asyncio.TimeoutError(),
+            [
+                ScaleElasticEPReqOutput(
+                    success=True,
+                    message="completed",
+                    terminal=True,
+                    new_ep_size=6,
+                    effective_ep_size=6,
+                    scale_phase="serving_expanded",
+                )
+            ],
+        ]
+        with self.assertRaises(asyncio.TimeoutError):
+            await manager.scale_elastic_ep(request)
+        first = manager.scale_elastic_ep_communicator.call_args.args[0]
+        result = await manager.scale_elastic_ep(request)
+        retry = manager.scale_elastic_ep_communicator.call_args.args[0]
+        self.assertEqual(retry.operation_id, first.operation_id)
+        self.assertIsNone(retry.expected_joining_allocation_ids)
+        self.assertFalse(result.terminal)
+        self.assertEqual(result.new_ep_size, 6)
+        with patch(
+            "sglang.srt.managers.tokenizer_manager.get_exec",
+            return_value=SimpleNamespace(
+                moe=SimpleNamespace(elastic_ep_scale_timeout=30),
+            ),
+        ):
+            manager.forward_elastic_scale_update(
+                ElasticScaleUpdateReq(
+                    success=True,
+                    effective_ep_size=4,
+                    operation_id=first.operation_id,
+                    scale_phase="serving_expanded",
+                )
+            )
+            await asyncio.gather(*list(manager._elastic_stage_tasks))
+        second = manager.scale_elastic_ep_communicator.call_args.args[0]
+        self.assertEqual(manager.elastic_scale_phase, "submission_unknown")
+        result = await manager.scale_elastic_ep(request)
+        retry = manager.scale_elastic_ep_communicator.call_args.args[0]
+        self.assertEqual(retry.operation_id, second.operation_id)
+        self.assertEqual(retry.expected_joining_allocation_ids, ["append-pod"])
+        self.assertTrue(result.terminal)
+        self.assertEqual(result.operation_id, "regrow")
+        self.assertEqual(result.effective_ep_size, 6)
+
+    async def test_staged_completion_wins_over_late_ack_or_timeout(self):
+        for timeout in (False, True):
+            with self.subTest(timeout=timeout):
+                manager = _manager()
+                manager.elastic_operation_id = "resize"
+                manager.elastic_operation_target = 2
+                manager.elastic_pending_ep_size = 2
+
+                async def submit(request):
+                    manager.forward_elastic_scale_update(
+                        ElasticScaleUpdateReq(
+                            success=True,
+                            operation_id=request.operation_id,
+                            effective_ep_size=2,
+                            direction="shrink",
+                            slot_offset=2,
+                            slot_count=2,
+                            scale_phase="serving_shrunk",
+                        )
+                    )
+                    if timeout:
+                        raise asyncio.TimeoutError()
+                    return [
+                        ScaleElasticEPReqOutput(
+                            success=True,
+                            message="completed",
+                            terminal=True,
+                            effective_ep_size=2,
+                            new_ep_size=2,
+                        )
+                    ]
+
+                manager.scale_elastic_ep_communicator.side_effect = submit
+                with patch(
+                    "sglang.srt.managers.tokenizer_manager.get_exec",
+                    return_value=SimpleNamespace(
+                        moe=SimpleNamespace(elastic_ep_scale_timeout=30),
+                    ),
+                ):
+                    await manager._drive_next_elastic_stage(2)
+                self.assertTrue(manager.elastic_operation_succeeded)
+                self.assertEqual(manager.elastic_scale_phase, "serving_shrunk")
+                self.assertEqual(
+                    manager.get_elastic_ep_state()["safe_to_terminate_ranks"], [2, 3]
+                )
+                manager._dispatch_to_scheduler.assert_called_once()
+
+    async def test_late_first_stage_ack_cannot_commit_the_second_stage(self):
+        manager = _manager()
+        manager.elastic_worker_count = 2
+
+        async def accept(request):
+            first_stage = request.new_ep_size == 4
+            if first_stage:
+                manager.forward_elastic_scale_update(
+                    ElasticScaleUpdateReq(
+                        success=True,
+                        operation_id=request.operation_id,
+                        effective_ep_size=4,
+                        scale_phase="serving_expanded",
+                    )
+                )
+                await asyncio.sleep(0)
+            return [
+                ScaleElasticEPReqOutput(
+                    success=True,
+                    message="accepted",
+                    operation_id=request.operation_id,
+                    new_ep_size=request.new_ep_size,
+                    pending_ep_size=None if first_stage else request.new_ep_size,
+                    terminal=first_stage,
+                    effective_ep_size=4,
+                    scale_phase="serving_expanded"
+                    if first_stage
+                    else "waiting_for_cohort",
+                )
+            ]
+
+        manager.scale_elastic_ep_communicator.side_effect = accept
+        with patch(
+            "sglang.srt.managers.tokenizer_manager.get_exec",
+            return_value=SimpleNamespace(
+                moe=SimpleNamespace(elastic_ep_scale_timeout=30),
+            ),
+        ):
+            result = await manager.scale_elastic_ep(
+                ScaleElasticEPReqInput(
+                    new_ep_size=6,
+                    operation_id="regrow",
+                )
+            )
+            await asyncio.gather(*list(manager._elastic_stage_tasks))
+        self.assertFalse(result.terminal)
+        self.assertIsNone(manager.elastic_operation_succeeded)
+        self.assertEqual(manager.elastic_effective_ep_size, 4)
+        self.assertEqual(manager.elastic_pending_ep_size, 6)
+        self.assertEqual(manager.elastic_stage_target, 6)
+        self.assertEqual(manager.scale_elastic_ep_communicator.await_count, 2)
+
+    async def test_regrow_stages_keep_one_public_operation_and_distinct_wire_ids(self):
+        manager = _manager()
+        manager.elastic_worker_count = 2
+        manager.elastic_allocation_width = 2
+
+        async def accept(request):
+            return [
+                ScaleElasticEPReqOutput(
+                    success=True,
+                    message="accepted",
+                    operation_id=request.operation_id,
+                    new_ep_size=request.new_ep_size,
+                    pending_ep_size=request.new_ep_size,
+                    scale_phase="waiting_for_cohort",
+                )
+            ]
+
+        manager.scale_elastic_ep_communicator.side_effect = accept
+        request = ScaleElasticEPReqInput(
+            new_ep_size=6,
+            operation_id="regrow",
+            expected_joining_allocation_ids=["append-pod"],
+            expected_topology_token=manager.elastic_topology_token,
+        )
+        accepted = await manager.scale_elastic_ep(request)
+        first = manager.scale_elastic_ep_communicator.call_args.args[0]
+        self.assertEqual(first.new_ep_size, 4)
+        self.assertEqual(first.runtime_instance_id, "runtime-1")
+        self.assertIsNone(first.expected_joining_allocation_ids)
+        self.assertEqual(accepted.new_ep_size, 6)
+        self.assertEqual(accepted.operation_id, "regrow")
+        self.assertEqual(accepted.pending_ep_size, 6)
+        self.assertFalse(accepted.terminal)
+
+        first_completion = ElasticScaleUpdateReq(
+            success=True,
+            operation_id=first.operation_id,
+            effective_ep_size=4,
+            scale_phase="serving_expanded",
+            slot_offset=2,
+            slot_count=2,
+        )
+        with patch(
+            "sglang.srt.managers.tokenizer_manager.get_exec",
+            return_value=SimpleNamespace(
+                moe=SimpleNamespace(elastic_ep_scale_timeout=30),
+            ),
+        ):
+            manager.forward_elastic_scale_update(first_completion)
+            await asyncio.gather(*list(manager._elastic_stage_tasks))
+        second = manager.scale_elastic_ep_communicator.call_args.args[0]
+        self.assertEqual(second.new_ep_size, 6)
+        self.assertNotEqual(first.operation_id, second.operation_id)
+        self.assertNotEqual(first.submission_id, second.submission_id)
+        self.assertEqual(second.expected_joining_allocation_ids, ["append-pod"])
+        self.assertEqual(manager.elastic_pending_ep_size, 6)
+        self.assertIsNone(manager.elastic_operation_succeeded)
+        self.assertFalse((await manager.scale_elastic_ep(request)).terminal)
+        # The first stage's late completion cannot finish the overall operation.
+        manager.forward_elastic_scale_update(first_completion)
+        self.assertIsNone(manager.elastic_operation_succeeded)
+        manager.forward_elastic_scale_update(
+            ElasticScaleUpdateReq(
+                success=True,
+                operation_id=second.operation_id,
+                effective_ep_size=6,
+                scale_phase="serving_expanded",
+                slot_offset=4,
+                slot_count=2,
+            )
+        )
+        final = await manager.scale_elastic_ep(request)
+        self.assertTrue(final.terminal)
+        self.assertTrue(final.success)
+        self.assertEqual(final.operation_id, "regrow")
+        self.assertEqual(final.effective_ep_size, 6)
+        self.assertEqual(manager.get_elastic_ep_state()["safe_to_terminate_ranks"], [])
+        self.assertEqual(manager.scale_elastic_ep_communicator.await_count, 2)
+
+    async def test_grow_then_shrink_preserves_identity_warmup_and_retirement(self):
+        manager = _manager()
+        state = ElasticEPState(
+            active_ranks=None,
+            last_active_ranks=None,
+            active_ranks_cpu=None,
+            effective_ep_size=4,
+        )
+        scheduler = SimpleNamespace(
+            server_args=SimpleNamespace(
+                elastic_ep_backend="mooncake",
+                elastic_ep_initial_size=4,
+                tp_size=4,
+            ),
+            tp_worker=SimpleNamespace(model_runner=SimpleNamespace(eplb_manager=None)),
+        )
+        parallel = SimpleNamespace(
+            max_world_size=16,
+            elastic_ep_allocation_width=4,
+            attn_tp_size=1,
+            attn_cp_size=1,
+        )
+
+        async def submit(request):
+            return [Scheduler.handle_scale_elastic_ep(scheduler, request)]
+
+        manager.scale_elastic_ep_communicator.side_effect = submit
+        with (
+            patch.object(ElasticEPStateManager, "_instance", state),
+            patch("sglang.srt.managers.scheduler.get_parallel", return_value=parallel),
+            patch("sglang.srt.elastic_ep.topology.get_parallel", return_value=parallel),
+            patch(
+                "sglang.srt.elastic_ep.elastic_ep.get_global_tcp_store",
+                return_value=_Store(),
+            ),
+            patch("sglang.srt.elastic_ep.elastic_ep.assert_shrink_supported"),
+            patch(
+                "sglang.srt.eplb.expert_location.get_global_expert_location_metadata",
+                return_value=None,
+            ),
+        ):
+            grow = ScaleElasticEPReqInput(
+                new_ep_size=8,
+                operation_id="grow",
+                expected_instance_id="runtime-1",
+                expected_topology_token=manager.elastic_topology_token,
+            )
+            accepted = await manager.scale_elastic_ep(grow)
+            self.assertTrue(accepted.success)
+            self.assertFalse(accepted.terminal)
+            self.assertEqual(
+                manager.get_elastic_ep_state()["safe_to_terminate_ranks"], []
+            )
+            ElasticEPStateManager.commit_scale()
+            self.assertEqual(state.scale_phase, "warming_up")
+            self.assertIsNone(state.operation_succeeded)
+            replay = Scheduler.handle_scale_elastic_ep(
+                scheduler, manager.scale_elastic_ep_communicator.call_args.args[0]
+            )
+            self.assertFalse(replay.terminal)
+            ElasticEPStateManager.settle_warmup(served=True)
+            manager.forward_elastic_scale_update(
+                ElasticScaleUpdateReq(
+                    success=True,
+                    effective_ep_size=8,
+                    operation_id="grow",
+                    scale_phase="serving_expanded",
+                    slot_offset=4,
+                    slot_count=4,
+                )
+            )
+            self.assertTrue((await manager.scale_elastic_ep(grow)).terminal)
+            grow_token = manager.elastic_topology_token
+
+            shrink = ScaleElasticEPReqInput(
+                new_ep_size=4,
+                operation_id="shrink",
+                expected_instance_id="runtime-1",
+                expected_topology_token=grow_token,
+            )
+            accepted = await manager.scale_elastic_ep(shrink)
+            self.assertTrue(accepted.success, accepted.message)
+            self.assertFalse(accepted.terminal)
+            self.assertEqual(manager._elastic_shrink_retiring, {4, 5, 6, 7})
+            self.assertEqual(manager.elastic_joining_rank_count, 0)
+            self.assertEqual(
+                manager.get_elastic_ep_state()["safe_to_terminate_ranks"], []
+            )
+            pending_token = manager.elastic_topology_token
+            ElasticEPStateManager.commit_scale()
+            self.assertEqual(state.scale_phase, "serving_shrunk")
+            self.assertTrue(state.operation_succeeded)
+            completion = ElasticScaleUpdateReq(
+                success=True,
+                effective_ep_size=4,
+                operation_id="shrink",
+                scale_phase="serving_shrunk",
+                slot_offset=4,
+                slot_count=4,
+                direction="shrink",
+            )
+            manager.forward_elastic_scale_update(completion)
+            status = manager.get_elastic_ep_state()
+            self.assertEqual(status["effective_ep_size"], 4)
+            self.assertEqual(status["max_committed_ep_size"], 8)
+            self.assertEqual(status["safe_to_terminate_ranks"], [4, 5, 6, 7])
+            self.assertNotEqual(status["topology_token"], pending_token)
+            self.assertTrue(manager._elastic_shrink_pause_event.is_set())
+            self.assertTrue((await manager.scale_elastic_ep(shrink)).terminal)
+            manager.forward_elastic_scale_update(completion)
+            self.assertEqual(manager.get_elastic_ep_state(), status)
+            self.assertEqual(manager.scale_elastic_ep_communicator.await_count, 2)
+            # A delayed grow update must not replace the completed shrink receipt.
+            manager.forward_elastic_scale_update(
+                ElasticScaleUpdateReq(
+                    success=True,
+                    effective_ep_size=8,
+                    operation_id="grow",
+                    scale_phase="serving_expanded",
+                )
+            )
+            self.assertEqual(manager.get_elastic_ep_state(), status)
+
+    async def test_ambiguous_shrink_reconciles_terminal_receipt(self):
+        manager = _manager()
+        request = ScaleElasticEPReqInput(new_ep_size=2, operation_id="shrink")
+        manager.scale_elastic_ep_communicator.side_effect = [
+            asyncio.TimeoutError(),
+            [
+                ScaleElasticEPReqOutput(
+                    success=True,
+                    message="completed",
+                    operation_id="shrink",
+                    terminal=True,
+                    effective_ep_size=2,
+                    new_ep_size=2,
+                    scale_phase="serving_shrunk",
+                )
+            ],
+        ]
+        with self.assertRaises(asyncio.TimeoutError):
+            await manager.scale_elastic_ep(request)
+        self.assertEqual(manager.get_elastic_ep_state()["safe_to_terminate_ranks"], [])
+        self.assertFalse(manager._elastic_shrink_pause_event.is_set())
+        result = await manager.scale_elastic_ep(request)
+        self.assertTrue(result.terminal)
+        self.assertEqual(result.scale_phase, "serving_shrunk")
+        self.assertEqual(
+            manager.get_elastic_ep_state()["safe_to_terminate_ranks"], [2, 3]
+        )
+        self.assertTrue(manager._elastic_shrink_pause_event.is_set())
+        update = manager._dispatch_to_scheduler.call_args.args[0]
+        self.assertEqual(
+            (update.direction, update.slot_offset, update.slot_count), ("shrink", 2, 2)
+        )
+
+    async def test_failed_shrink_with_departed_ranks_narrows_control_without_receipt(
+        self,
+    ):
+        manager = _manager()
+        await manager.scale_elastic_ep(
+            ScaleElasticEPReqInput(
+                new_ep_size=2,
+                operation_id="shrink",
+            )
+        )
+        manager.forward_elastic_scale_update(
+            ElasticScaleUpdateReq(
+                success=False,
+                effective_ep_size=3,
+                operation_id="shrink",
+                scale_phase="failed",
+                direction="shrink",
+                error="barrier failed",
+            )
+        )
+        self.assertEqual(manager.elastic_worker_count, 3)
+        self.assertFalse(manager.elastic_operation_succeeded)
+        self.assertEqual(manager.get_elastic_ep_state()["safe_to_terminate_ranks"], [])
+        update = manager._dispatch_to_scheduler.call_args.args[0]
+        self.assertEqual(
+            (update.direction, update.slot_offset, update.slot_count), ("shrink", 3, 1)
+        )
+        self.assertTrue(manager._elastic_shrink_pause_event.is_set())
+
     async def test_commit_fences_pending_token_without_invalidating_replay(self):
         manager = _manager()
         request = ScaleElasticEPReqInput(
@@ -783,6 +1256,14 @@ class TestElasticEPSchedulerIdempotency(unittest.TestCase):
         )
         self.attention_parallel = parallel_patch.start().return_value
         self.addCleanup(parallel_patch.stop)
+        server_args_patch = patch.object(
+            Scheduler,
+            "server_args",
+            MagicMock(elastic_ep_initial_size=4, tp_size=4),
+            create=True,
+        )
+        server_args_patch.start()
+        self.addCleanup(server_args_patch.stop)
 
     def test_explicit_mode_accepts_a_different_joining_allocation_width(self):
         # Keep the TP4 primary geometry to catch a primary-width fallback.
@@ -837,7 +1318,7 @@ class TestElasticEPSchedulerIdempotency(unittest.TestCase):
                 self.assertEqual(result.new_ep_size, new_ep_size)
                 self.assertEqual(result.pending_ep_size, new_ep_size)
                 request_scale.assert_called_once_with(
-                    new_ep_size, "runtime-1", "grow-1", None
+                    new_ep_size, "runtime-1", "grow-1", None, recover_ranks=[]
                 )
 
     def test_same_operation_is_reconciled_while_pending(self):
@@ -962,6 +1443,7 @@ class TestElasticEPSchedulerIdempotency(unittest.TestCase):
             "runtime-1",
             "grow-1",
             ["pod-uid-2"],
+            recover_ranks=[],
         )
 
     def test_multi_allocation_world_rejects_two_allocation_growth(self):
@@ -1050,6 +1532,7 @@ class TestElasticEPSchedulerIdempotency(unittest.TestCase):
             ),
         ):
             ElasticEPStateManager.commit_scale()
+            ElasticEPStateManager.settle_warmup(served=True)
             ElasticEPStateManager.fail_recovery("rank recovery requires a restart")
             result = scheduler.handle_scale_elastic_ep(request)
 

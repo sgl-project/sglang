@@ -7306,6 +7306,7 @@ class Scheduler(
         requested_rank_count = new_ep_size - old_ep_size
         if (
             allocation_rank_width is not None
+            and new_ep_size > old_ep_size
             and requested_rank_count != allocation_rank_width
         ):
             return make_output(

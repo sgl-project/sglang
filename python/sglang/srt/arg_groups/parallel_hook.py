@@ -35,7 +35,8 @@ from sglang.srt.runtime_context import (
     derive_attn_tp_size,
     get_platform,
 )
-from sglang.srt.utils.common import get_device_count, parse_connector_type
+from sglang.srt.utils.common import parse_connector_type
+from sglang.srt.utils.device import get_device_count
 
 logger = logging.getLogger(__name__)
 
@@ -671,7 +672,6 @@ def handle_elastic_ep_auto_bootstrap(server_args: Any):
         common = {
             "elastic_ep_allocation_width": allocation_width,
             "dp_size": 1,
-            "enable_dp_attention": False,
         }
         if allocation_index < initial_allocation_count:
             if initial_allocation_count > 1:

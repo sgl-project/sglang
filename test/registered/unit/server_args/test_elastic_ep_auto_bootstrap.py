@@ -19,6 +19,7 @@ from sglang.srt.model_executor.cuda_graph_config import (
     CudaGraphConfig,
     PhaseConfig,
 )
+from sglang.srt.runtime_context import attn_dp_enabled_of
 from sglang.srt.server_args import ServerArgs
 
 register_cpu_ci(est_time=1, suite="base-a-test-cpu")
@@ -251,7 +252,7 @@ class TestElasticEPAutoBootstrap(CustomTestCase):
         cfg = resolved_view(server_args)
         self.assertEqual(cfg.dp_size, 1)
         self.assertEqual(cfg.attn_dp_size, 8)
-        self.assertFalse(cfg.enable_dp_attention)
+        self.assertTrue(attn_dp_enabled_of(cfg))
 
     def test_automatic_mode_rejects_explicit_attention_dp_geometry(self, _device_count):
         with self.assertRaisesRegex(ValueError, "--attn-dp-size=4"):

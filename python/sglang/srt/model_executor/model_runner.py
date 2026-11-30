@@ -2816,7 +2816,9 @@ class ModelRunner:
                         joining_rank_count=pending_size - effective_size,
                         ready_rank_count=cohort.ready_rank_count,
                         joining_allocation_ids=(
-                            [cohort.allocation_id] if cohort.allocation_id is not None else []
+                            [cohort.allocation_id]
+                            if cohort.allocation_id is not None
+                            else []
                         ),
                     )
             if not ElasticEPStateManager.begin_scale():
