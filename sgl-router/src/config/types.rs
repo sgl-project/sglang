@@ -37,6 +37,10 @@ pub struct ProxyConfig {
     /// PD: send a request for at most one token to prefill alone, skipping
     /// decode, when the prefill engine reports it can answer one.
     pub one_token_on_prefill_only: bool,
+    /// Replay a POST once when a worker closes its HTTP/1.1 connection before
+    /// answering. On by default (keeps idle keep-alive closes transparent);
+    /// set true to trade that resilience for never running a request twice.
+    pub disable_non_idempotent_retry: bool,
 }
 
 impl ProxyConfig {
@@ -71,6 +75,7 @@ impl Default for ProxyConfig {
             decode_dispatch_limit: None,
             stream_after_prefill: false,
             one_token_on_prefill_only: false,
+            disable_non_idempotent_retry: false,
         }
     }
 }
