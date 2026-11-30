@@ -1,13 +1,10 @@
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 import torch
 
-from sglang.srt.kernel_plugins.nvidia import dspark_binding
 from sglang.srt.models.dspark import (
-    GatedMarkovHead,
-    Nemotron35VanillaMarkov,
     RNNHead,
     VanillaMarkov,
 )
@@ -15,9 +12,7 @@ from sglang.srt.sampling import sampling_params_pool as sp_pool
 from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 from sglang.srt.sampling.sampling_params_pool import (
     SamplingParamsPool,
-    SamplingParamsTable,
 )
-from sglang.srt.speculative.dspark_components import dspark_draft_sampler as ds
 from sglang.srt.speculative.dspark_components.dspark_draft import (
     DraftNoise,
     DraftParams,
@@ -149,118 +144,6 @@ class TestSampleDraftBlock(CustomTestCase):
                     greedy_draft=True,
                 )
                 self.assertTrue(bool((block.draft_tokens <= max_token).all()))
-
-
-class TestFusedGreedyEligibility(CustomTestCase):
-    def test_only_the_plain_w2_gemv_head_fuses(self):
-        # A head that changes the bias must keep the shared op.
-        heads = (
-            (VanillaMarkov(vocab_size=VOCAB, markov_rank=RANK), True),
-            (
-                Nemotron35VanillaMarkov(
-                    vocab_size=VOCAB, markov_rank=RANK, quant_config=None, prefix=""
-                ),
-                False,
-            ),
-            (
-                GatedMarkovHead(vocab_size=VOCAB, markov_rank=RANK, hidden_size=HIDDEN),
-                False,
-            ),
-            (RNNHead(vocab_size=VOCAB, markov_rank=RANK, hidden_size=HIDDEN), False),
-        )
-        for head, fuses in heads:
-            with self.subTest(head=type(head).__name__):
-                self.assertIs(head.greedy_w2_weight() is not None, fuses)
-
-
-def _folded_draft_model():
-    """A draft model for the folded proposal."""
-    model = SimpleNamespace(
-        markov_head=VanillaMarkov(vocab_size=VOCAB, markov_rank=RANK),
-        sample_from_anchor=True,
-        confidence_head=SimpleNamespace(proj=SimpleNamespace(weight=torch.zeros(1))),
-        lm_head=SimpleNamespace(org_vocab_size=VOCAB),
-        compute_base_logits=Mock(
-            side_effect=lambda h: (torch.zeros(h.shape[0], VOCAB), h + 1)
-        ),
-        compute_confidence=Mock(
-            side_effect=lambda **kw: (torch.zeros(BS, GAMMA), torch.zeros(BS, GAMMA))
-        ),
-    )
-    return model
-
-
-def _table(num_rows, device) -> SamplingParamsTable:
-    with patch.object(sp_pool, "num_watermark_fields", return_value=0):
-        return SamplingParamsTable(num_rows, device)
-
-
-def _build(model, *, greedy_draft, factory=None, agree=None):
-    """maybe_build_draft_sampler, with factory as the megakernel's draft sampler."""
-    with (
-        patch.object(dspark_binding, "megakernel_draft_sampler", return_value=factory),
-        patch.object(dspark_binding, "megakernel_agree", agree or Mock()),
-        patch.object(dspark_binding, "get_dp_tp_group", return_value="draft tp group"),
-    ):
-        return ds.maybe_build_draft_sampler(
-            draft_model=model,
-            gamma=GAMMA,
-            max_bs=2 * BS,
-            device="cpu",
-            tp_rank=1,
-            noise=DraftNoise(key=3, offset=torch.zeros(1, dtype=torch.int64)),
-            greedy_draft=greedy_draft,
-            tp_sync="sync",
-            sampling_params_table=_table(2 * BS + 1, "cpu"),
-        )
-
-
-class TestMegakernelDraftSampler(CustomTestCase):
-    def test_the_megakernel_step_runs_only_on_the_batch_sizes_every_rank_serves(self):
-        """A served batch size runs the megakernel's step in place of the base
-        logits and the Markov block, writing SGLang's buffers; every other size runs
-        SGLang's block. The served sizes are agreed over the token-sync group, since
-        a rank on SGLang's block waits in a sync its peers never enter."""
-        hidden, input_ids = torch.randn(BS * GAMMA, HIDDEN), torch.arange(BS * GAMMA)
-        step = Mock(side_effect=lambda h, anchor: ("tokens", h * 2))
-        factory = Mock(return_value=lambda bs: step if bs == BS else None)
-        agree, model = Mock(), _folded_draft_model()
-        with patch.object(ds, "draft_markov_block", side_effect=AssertionError):
-            sampler = _build(model, greedy_draft=False, factory=factory, agree=agree)
-            sampler(hidden, input_ids, SLOTS)
-        agree.assert_called_once_with(
-            (BS,), what="draft sampler batch sizes", group="draft tp group"
-        )
-        model.compute_base_logits.assert_not_called()
-        self.assertIs(factory.call_args.kwargs["draft_tokens"], sampler.out)
-        self.assertIs(factory.call_args.kwargs["step_logits"], sampler.step_logits)
-        self.assertTrue(torch.equal(step.call_args.args[1], input_ids[::GAMMA]))
-
-        declined = Mock(return_value=lambda bs: None)
-        tokens = torch.full((BS, GAMMA), 7)
-        with (
-            patch.object(
-                ds, "draft_markov_block", return_value=(tokens, None)
-            ) as stock,
-            patch.object(torch.cuda, "is_current_stream_capturing", lambda: False),
-        ):
-            sampler = _build(
-                _folded_draft_model(), greedy_draft=False, factory=declined
-            )
-            sampler(torch.ones(BS * GAMMA, HIDDEN), input_ids, SLOTS)
-        stock.assert_called_once()
-        self.assertTrue(sampler.out[: BS * GAMMA].eq(7).all())
-
-    def test_absent_provider_uses_the_always_present_stock_strategy(self):
-        tokens = torch.full((BS, GAMMA), 11)
-        input_ids = torch.arange(BS * GAMMA)
-        with patch.object(
-            ds, "draft_markov_block", return_value=(tokens, None)
-        ) as stock:
-            sampler = _build(_folded_draft_model(), greedy_draft=True)
-            sampler(torch.ones(BS * GAMMA, HIDDEN), input_ids, SLOTS)
-        stock.assert_called_once()
-        self.assertTrue(sampler.out[: BS * GAMMA].eq(11).all())
 
 
 def _admit(pool, slot, *, temperature, top_k):

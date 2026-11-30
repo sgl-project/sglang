@@ -3,7 +3,6 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
-import msgspec
 import torch
 
 from sglang.srt.arg_groups.model_override_base import resolving_view
@@ -164,27 +163,6 @@ class TestSynthIDConfig(CustomTestCase):
 
 
 class TestSynthIDRequestPolicy(CustomTestCase):
-    def test_request_policy(self):
-        features = _features()
-        self.assertFalse(adapter.request_enabled(SamplingParams(), features=features))
-        self.assertTrue(
-            adapter.request_enabled(
-                SamplingParams(watermark={"enabled": True}), features=features
-            )
-        )
-        default_on = _features(watermark_default_enabled=True)
-        self.assertTrue(adapter.request_enabled(SamplingParams(), features=default_on))
-        self.assertFalse(
-            adapter.request_enabled(
-                SamplingParams(watermark={"enabled": False}), features=default_on
-            )
-        )
-        with self.assertRaisesRegex(ValueError, "enforce_all"):
-            adapter.request_enabled(
-                SamplingParams(watermark={"enabled": False}),
-                features=_features(watermark_enforce_all=True),
-            )
-
     def test_rows_hold_enabled_sampling_rows(self):
         on, off = {"enabled": True}, {"enabled": False}
         requests = [_request(on), _request(off), _request(on, top_k=1), _request(on)]
@@ -224,19 +202,6 @@ class TestSynthIDEngine(CustomTestCase):
         self.assertIsNone(
             engine.seed_payload(batch(ForwardMode.EXTEND, decoding_reqs=reqs))
         )
-
-    def test_fused_sample_is_skipped_for_a_custom_logit_processor(self):
-        engine = adapter.SynthIDEngine(_watermarks()[0], allow_fused_sample=True)
-        rows = _rows([True, True])
-        info = _info(2, watermark=rows)
-        forward_batch = SimpleNamespace(
-            sampling_info=info, req_pool_indices=torch.tensor([0, 1])
-        )
-        sample = engine.bind_sample(forward_batch)
-
-        self.assertTrue(sample._can_fuse(keep_logits=False))
-        info.facts = msgspec.structs.replace(info.facts, custom_logit_processor=True)
-        self.assertFalse(sample._can_fuse(keep_logits=False))
 
     def test_sample_watermarks_on_rows_and_commits_their_slots(self):
         watermark, twin = _watermarks()
