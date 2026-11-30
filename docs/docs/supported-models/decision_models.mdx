@@ -233,7 +233,7 @@ Request fields:
 | `chat_template_kwargs` | object, default empty | Extra chat template arguments, applied after `--default-chat-template-kwargs`. The thinking toggle that the chat template or its reasoning parser names stays off in either case. |
 | `prompt_format_version` | integer, optional | Pins the prompt wording. A server that serves another version returns 400. |
 | `return_prompt_token_ids` | boolean, default false | Adds `prompt_token_ids` and `label_token_ids` to each text-only answer. Unsupported with images. |
-| `model` | string, optional | Echoed in the response, as `default` when omitted. It does not select a LoRA adapter, and the `base:adapter` form returns 400. |
+| `model` | string, optional | Echoed in the response, as `default` when omitted. Use `base:adapter` to select a LoRA adapter on Nemotron Decision checkpoints. Other models return 400. |
 
 Question fields:
 
@@ -258,7 +258,7 @@ The request fails with HTTP 400 for:
 - a label that is not one distinct token at the answer position for the served tokenizer
 - a prompt that does not fit the model's context length
 - a chat template that always thinks before answering or starts every answer with a reasoning block, `chat_template_kwargs` that set the thinking toggle to anything but `false`, a rendered prompt that leaves a reasoning block open, or a model whose reasoning parser expects answers to start inside a reasoning block when the rendered prompt does not close one
-- a `prompt_format_version` other than the served one, or a `model` that names a LoRA adapter
+- a `prompt_format_version` other than the served one, or a `model` that names a LoRA adapter on a model other than Nemotron Decision
 - a server launched with `--enable-mis` or `--dllm-algorithm`, or one that uses a built-in conversation template, whether named with `--chat-template`, loaded from a JSON template file, or inferred from the model path
 - a model whose chat route uses a built-in encoder instead of a chat template, a tokenizer that does not encode the rendered chat text back to the same ids, or a model that is not a generation model
 - a chat template that raises an error for the question message, or a server launched with `--skip-tokenizer-init`
@@ -341,7 +341,7 @@ for name, answer in result.answers.items():
 
 What to expect from this route:
 
-- Any `model` name is accepted, including the SDK default `jev-latest`, unless it names a LoRA adapter after a colon, as in `base:adapter`. The response `model` is always the served model.
+- Any `model` name is accepted, including the SDK default `jev-latest`. On Nemotron Decision checkpoints, `base:adapter` selects a loaded LoRA adapter, and other models reject the `base:adapter` form with 400. The response `model` is always the served model.
 - A `noul` answer is the probability of yes. A `choice` answer has the most probable option and a `score` answer the probability-weighted mean level, each with `probabilities` and `confidence`, and a score answer echoes its levels in `legend`.
 - `confidence` follows the formulas TypeSafe publishes for its adapter. It is a statistic of the returned probabilities, which are renormalized over the answer labels and ignore probability outside them. It is not calibrated, it can read 0 for a score split between distant levels, and thresholds tuned on another provider may not transfer.
 - For a model scored with answer-label tokens, each answer also carries `x_label_mass`, the full-vocabulary probability of its labels, which `/v1/decisions` returns as `label_mass`. The Python SDK drops fields it does not define, so read it from `result.raw_http_response.json()`. Decision checkpoints and joint schema checkpoints omit it, because their readout or head scores only the answers.
