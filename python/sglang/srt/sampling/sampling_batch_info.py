@@ -14,13 +14,13 @@ from sglang.srt.sampling.custom_logit_processor import (
     UOCR_PAGE_GUARD_PROCESSOR,
     CustomLogitProcessor,
 )
+from sglang.srt.sampling.logit_bias import LogitBiasRows
 from sglang.srt.sampling.penalties import StepPenalties
 from sglang.srt.sampling.watermarking.interface import WatermarkRows
 from sglang.srt.utils.device import async_h2d
 
 if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import Req
-    from sglang.srt.sampling.logit_bias import LogitBiasRows
     from sglang.srt.sampling.sampling_params_pool import SamplingRows
 
 
