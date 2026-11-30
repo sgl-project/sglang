@@ -23,13 +23,21 @@ from sglang.srt.speculative.dspark_components.dspark_draft import (
 from sglang.srt.speculative.dspark_components.dspark_draft_sampler import (
     DsparkDraftSampler,
 )
-from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
+from sglang.srt.utils import get_device
+from sglang.test.ci.ci_register import (
+    register_amd_ci,
+    register_cuda_ci,
+    register_xpu_ci,
+)
 from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=14, stage="base-b", runner_config="1-gpu-small")
 register_amd_ci(est_time=25, stage="base-b", runner_config="1-gpu-small-amd")
+register_xpu_ci(est_time=15, suite="extra-test-1-gpu-xpu")
 
-DEVICE = torch.device("cuda")
+DEVICE = torch.device(get_device())
+_DEVICE_MODULE = torch.get_device_module(DEVICE)
+_DeviceGraph = torch.xpu.XPUGraph if DEVICE.type == "xpu" else torch.cuda.CUDAGraph
 VOCAB, RANK, BS, GAMMA = 10000, 16, 8, 5
 
 
@@ -67,16 +75,16 @@ class TestDraftMarkovBlockGraph(CustomTestCase):
         block()
         eager_tokens, eager_logits = tokens_out.clone(), logits_out.clone()
 
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
+        graph = _DeviceGraph()
+        with _DEVICE_MODULE.graph(graph):
             block()
         noise.offset.zero_()
         graph.replay()
-        torch.cuda.synchronize()
+        _DEVICE_MODULE.synchronize()
         self.assertTrue(torch.equal(tokens_out, eager_tokens))
         self.assertTrue(torch.equal(logits_out, eager_logits))
         graph.replay()
-        torch.cuda.synchronize()
+        _DEVICE_MODULE.synchronize()
         self.assertEqual(noise.offset.item(), 2)
         self.assertFalse(torch.equal(tokens_out[1::2], eager_tokens[1::2]))
         self.assertTrue(torch.equal(tokens_out[::2], eager_tokens[::2]))
@@ -113,12 +121,12 @@ class TestDraftMarkovBlockGraph(CustomTestCase):
             block()
         self.assertEqual(fused.call_count, GAMMA)
         eager_tokens = tokens_out.clone()
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
+        graph = _DeviceGraph()
+        with _DEVICE_MODULE.graph(graph):
             block()
         tokens_out.zero_()
         graph.replay()
-        torch.cuda.synchronize()
+        _DEVICE_MODULE.synchronize()
         self.assertTrue(torch.equal(tokens_out, eager_tokens))
 
         prev = anchor
@@ -175,12 +183,12 @@ class TestDraftMarkovBlockGraph(CustomTestCase):
         )
         table.values[table.TOP_K, slots] = sampling_info.top_ks.int()
         sampler(hidden, input_ids, slots)  # warm up outside the capture
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
+        graph = _DeviceGraph()
+        with _DEVICE_MODULE.graph(graph):
             sampler(hidden, input_ids, slots)
         noise.offset.zero_()
         graph.replay()
-        torch.cuda.synchronize()
+        _DEVICE_MODULE.synchronize()
 
         eager_noise = DraftNoise(
             key=5, offset=torch.zeros(1, dtype=torch.int64, device=DEVICE)
