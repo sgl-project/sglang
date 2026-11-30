@@ -3692,7 +3692,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             target_predict=target_predict,
             cutoff_verify_lens=None if layout is None else layout.verify_lens,
         )
-        commit_lens, bonus, new_seq_lens = verify.cap_chain_accept(
+        commit_lens, bonus, new_seq_lens = verify.restrict_chain_accept_to_first_row(
             out_tokens=out_tokens,
             commit_lens=commit_lens,
             bonus=bonus,

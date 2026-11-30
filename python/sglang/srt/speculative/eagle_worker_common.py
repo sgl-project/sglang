@@ -229,7 +229,7 @@ def accept_draft_tree(
         simulated_acc_len_rng=simulated_acc_len_rng,
         sparse_bonus_argmax=sparse_bonus_argmax,
     )
-    verify.cap_tree_accept(accept_lens, accept_index)
+    verify.restrict_tree_accept_to_first_row(accept_lens, accept_index)
     return VerifyAccept(
         tokens=predict, accept_lens=accept_lens, accept_index=accept_index
     )

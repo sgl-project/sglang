@@ -1308,11 +1308,10 @@ class DSparkWorkerV2(BaseSpecWorker):
                 simulate_bonus_sampling_info=simulate_bonus_sampling_info,
             )
             # The graph accepts never run with a custom logit processor: it
-            # adjusts the logits. correct_len stays the accept core's for the
-            # acceptance estimators, so on a capped row it differs from bonus
-            # and commit_lens.
+            # adjusts the logits. correct_len stays the accept core's, so on a
+            # first-row-only row it differs from bonus and commit_lens.
             accept.commit_lens, accept.bonus, accept.new_seq_lens = (
-                verify.cap_chain_accept(
+                verify.restrict_chain_accept_to_first_row(
                     out_tokens=accept.out_tokens,
                     commit_lens=accept.commit_lens,
                     bonus=accept.bonus,

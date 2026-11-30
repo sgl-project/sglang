@@ -406,19 +406,21 @@ class VerifyStep(msgspec.Struct):
             )
         return verify_logits, sampling_info
 
-    def cap_tree_accept(
+    def restrict_tree_accept_to_first_row(
         self, accept_lens: torch.Tensor, accept_index: torch.Tensor
     ) -> None:
         """Cut the tree accept of each request in `first_row_only_indices` to its
         first token, in place: the accepted first draft, or else the bonus from
         the first row. That is the first row's distribution, so the sampling
-        stays exact."""
+        stays exact. The verify ran the full width and the cut follows the
+        accept, unlike the ragged verify's cutoff (`cap_trim_lens`), which
+        verifies fewer rows."""
         if self.first_row_only_indices is None:
             return
         accept_lens.index_fill_(0, self.first_row_only_indices, 1)
         accept_index[:, 1:].index_fill_(0, self.first_row_only_indices, -1)
 
-    def cap_chain_accept(
+    def restrict_chain_accept_to_first_row(
         self,
         *,
         out_tokens: torch.Tensor,
@@ -428,18 +430,18 @@ class VerifyStep(msgspec.Struct):
         new_seq_lens: Optional[torch.Tensor],
     ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
         """Cut the chain accept of each request in `first_row_only_indices` to
-        its first token, `out_tokens[:, 0]`, as `cap_tree_accept` does. Returns
-        the `commit_lens`, `bonus`, and `new_seq_lens` to commit. The accept
-        core's correct lengths stay uncapped: the acceptance estimators read
-        them."""
+        its first token, `out_tokens[:, 0]`, as
+        `restrict_tree_accept_to_first_row` does. Returns the `commit_lens`,
+        `bonus`, and `new_seq_lens` to commit. The accept core's `correct_len`
+        stays whole: the acceptance estimators read it."""
         if self.first_row_only_indices is None:
             return commit_lens, bonus, new_seq_lens
-        capped = torch.zeros_like(commit_lens, dtype=torch.bool)
-        capped.index_fill_(0, self.first_row_only_indices, True)
-        commit_lens = torch.where(capped, 1, commit_lens)
+        first_row_only = torch.zeros_like(commit_lens, dtype=torch.bool)
+        first_row_only.index_fill_(0, self.first_row_only_indices, True)
+        commit_lens = torch.where(first_row_only, 1, commit_lens)
         return (
             commit_lens,
-            torch.where(capped, out_tokens[:, 0].to(bonus.dtype), bonus),
+            torch.where(first_row_only, out_tokens[:, 0].to(bonus.dtype), bonus),
             prefix_lens + commit_lens.to(prefix_lens.dtype),
         )
 
