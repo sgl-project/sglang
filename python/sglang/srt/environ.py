@@ -2602,6 +2602,9 @@ class Envs:
     SGLANG_DSA_INDEXER_BF16_LOGITS = EnvBool(False)
     SGLANG_ENABLE_PCG_DSV2_DUAL_STREAM = EnvBool(False)
     SGLANG_DSA_TOPK_BROADCAST = EnvBool(False)
+    # DSA decode / draft-extend metadata: at most ~8192 page-table programs, each walking its row's
+    # live blocks; false launches one program per column block of the whole table width.
+    SGLANG_OPT_DSA_METADATA_BOUNDED_GRID = EnvBool(True)
     # DCP8 decode: the indexer's local top-k, candidate exchange, merge and
     # localization in one kernel (DcpFusedTopK, SM100, multicast).
     SGLANG_ENABLE_DSA_DCP_FUSED_TOPK = EnvBool(False)
