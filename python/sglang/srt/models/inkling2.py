@@ -8,7 +8,6 @@ from sglang.kernels.ops.activation.softcap import (
     softcap_inplace_logits as fused_softcap,
 )
 from sglang.kernels.ops.layernorm import inkling2_norm_ctrl_sm120 as norm_ctrl_sm120
-from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.configs.inkling2 import Inkling2MMConfig, Inkling2ModelConfig
 from sglang.srt.distributed.device_communicators.triton_symm_mem_ag import (
     MultimemAllGatherer,
@@ -292,14 +291,9 @@ class Inkling2DecoderLayer(nn.Module):
             )
         attention = self.attn(attn_input, positions, forward_batch, pass_idx=pass_idx)
         attention = self.attn_sconv(attention, positions, forward_batch)
-        # ROCm deterministic mode combines every MoE output in rank order
-        rocm_deterministic = self.fused_norms and is_batch_invariant_mode_enabled()
-        routed = not rocm_deterministic and (
-            forward_batch.forward_mode.is_decode()
-            or (
-                forward_batch.forward_mode.is_target_verify()
-                and attention.shape[0] <= VERIFY_ROUTED_EPILOGUE_MAX_TOKENS
-            )
+        routed = forward_batch.forward_mode.is_decode() or (
+            forward_batch.forward_mode.is_target_verify()
+            and attention.shape[0] <= VERIFY_ROUTED_EPILOGUE_MAX_TOKENS
         )
         tokens = attention.shape[0]
         # MTP verify and loop message mixing keep every row.
@@ -330,13 +324,9 @@ class Inkling2DecoderLayer(nn.Module):
             combine=not routed,
             total_tokens=tokens if rows is not None else None,
         )
-        if (
-            isinstance(mlp, torch.Tensor)
-            and not rocm_deterministic
-            and (
-                forward_batch.forward_mode.is_decode()
-                or forward_batch.forward_mode.is_target_verify()
-            )
+        if isinstance(mlp, torch.Tensor) and (
+            forward_batch.forward_mode.is_decode()
+            or forward_batch.forward_mode.is_target_verify()
         ):
             mlp = RoutedOutput(mlp, None, 0)
         if isinstance(mlp, RoutedOutput):

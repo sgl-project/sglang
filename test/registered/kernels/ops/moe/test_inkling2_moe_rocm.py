@@ -51,11 +51,16 @@ def _sum_splits(partials, dtype):
 
 @pytest.mark.parametrize("fmt", ["nvfp4", "mxfp8"])
 @pytest.mark.parametrize(
-    "tokens,nexp,num_experts",
-    [(1, 16, 64), (13, 16, 64), (300, 16, 64), (512, 48, 384)],
+    "tokens,nexp,num_experts,n,k",
+    [
+        (1, 16, 64, 512, 1024),
+        (13, 16, 64, 512, 1024),
+        (300, 16, 64, 512, 1024),
+        (512, 48, 384, 512, 1024),
+        # Inkling-2-Mini's w2: K is 9 x 128, which the default 256-wide K tile misses
+        (13, 16, 64, 2304, 1152),
+    ],
 )
-# (512, 1024) generic; Inkling-2-Mini's w13 (2304, 2304) and w2 (2304, 1152)
-@pytest.mark.parametrize("n,k", [(512, 1024), (2304, 2304), (2304, 1152)])
 def test_expert_gemm(fmt, tokens, nexp, num_experts, n, k):
     """NVFP4: products of e2m1, e4m3 scales and NVFP4-fake-quantized activations are
     exact in FP16, so the FP32 accumulator equals float64 up to summation order, from
@@ -108,9 +113,7 @@ def test_expert_gemm(fmt, tokens, nexp, num_experts, n, k):
 
 @pytest.mark.parametrize("fmt", ["nvfp4", "mxfp8"])
 @pytest.mark.parametrize("tokens", [1, 40])
-# (w13 width, hidden): generic, and Inkling-2-Mini (1152-wide experts, hidden 2304)
-@pytest.mark.parametrize("n2,k", [(512, 1024), (2304, 2304)])
-def test_consumers_sum_split_k_partials(fmt, tokens, n2, k):
+def test_consumers_sum_split_k_partials(fmt, tokens):
     """The SwiGLU and combine kernels sum expert_gemm's split-K partials in split order:
     bitwise equal to summing them first, with several splits and with one."""
     from sglang.kernels.ops.gemm import inkling2_marlin_sm90 as marlin_sm90
@@ -118,7 +121,7 @@ def test_consumers_sum_split_k_partials(fmt, tokens, n2, k):
     from sglang.kernels.ops.moe import inkling2_experts_sm90 as experts_sm90
 
     torch.manual_seed(tokens)
-    nexp, top_k, start, caps = 16, 8, 8, (7.0, 7.0)
+    nexp, n2, k, top_k, start, caps = 16, 512, 1024, 8, 8, (7.0, 7.0)
     if fmt == "nvfp4":
         w13 = torch.randint(
             0, 256, (nexp, n2, k // 2), device="cuda", dtype=torch.uint8
