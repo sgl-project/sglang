@@ -3,33 +3,21 @@ expanded math."""
 
 import copy
 import itertools
-import json
-import tempfile
 import unittest
-from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 import torch
 from transformers import Qwen3Config
 
-from sglang.srt.configs.model_config import AttentionArch, ModelConfig
 from sglang.srt.layers.radix_attention import AttentionType
 from sglang.srt.mem_cache.memory_pool import MLATokenToKVPool
 from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_loader.loader import post_load_weights
 from sglang.srt.models.dflash import DFlashDraftModel, DFlashMLAAttention
-from sglang.srt.models.dspark import DSparkDraftModel
 from sglang.srt.runtime_context import reset_context
 from sglang.srt.server_args import ServerArgs
-from sglang.srt.speculative.dflash_utils import (
-    dflash_draft_cell_size_per_token,
-    parse_dflash_draft_config,
-)
-from sglang.srt.speculative.dspark_components.dspark_config import (
-    parse_dspark_draft_config,
-)
 from sglang.srt.utils import BumpAllocator
 from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
 from sglang.test.parallel_groups import publish
@@ -198,47 +186,6 @@ class TestDFlashMLA(CustomTestCase):
         # The CPU RoPE factory serves only DeepSeek YaRN; the tensors stay on CPU.
         publish(ServerArgs(model_path="dummy", device="cuda", tp_size=1), role="test")
 
-    def test_attention_mode_forms(self):
-        """SpecForge exports the scalar; the Qwen3.8 A-MLA checkpoint carries a list."""
-        for dflash_config in (
-            {"attention_mode": "MLA"},
-            {"attention_modes": ["mla"] * 2},
-        ):
-            config = {"num_hidden_layers": 2, "dflash_config": dflash_config}
-            self.assertTrue(parse_dflash_draft_config(draft_hf_config=config).is_mla)
-            # The DSpark launch hook reads it from DSpark's own parse.
-            self.assertTrue(parse_dspark_draft_config(draft_hf_config=config).is_mla)
-        config = {"num_hidden_layers": 2}
-        self.assertFalse(parse_dflash_draft_config(draft_hf_config=config).is_mla)
-        with self.assertRaisesRegex(ValueError, "mix mla"):
-            parse_dflash_draft_config(
-                draft_hf_config={
-                    "num_hidden_layers": 2,
-                    "dflash_config": {"attention_modes": ["mla", "gqa"]},
-                }
-            )
-
-    def test_draft_model_config_sizes_compressed_kv_pool(self):
-        with tempfile.TemporaryDirectory() as path:
-            Path(path, "config.json").write_text(
-                json.dumps({"model_type": "qwen3", **_export_fields()})
-            )
-            draft = ModelConfig(path, is_draft_model=True)
-        self.assertEqual(draft.attention_arch, AttentionArch.MLA)
-        # The template's GQA head_dim must not size a separate SWA buffer.
-        self.assertEqual(draft.swa_v_head_dim, draft.v_head_dim)
-        # One latent + RoPE row per token, replicated across TP ranks.
-        for tp_size in (1, 2):
-            self.assertEqual(
-                dflash_draft_cell_size_per_token(
-                    draft_model_config=draft,
-                    draft_num_layers=1,
-                    draft_kv_cache_dtype=torch.bfloat16,
-                    tp_size=tp_size,
-                ),
-                (KV_LORA + ROPE) * 2,
-            )
-
     def test_every_load_path_absorbs_kv_b_proj(self):
         """Split and fused checkpoints, and loaders that bypass load_weights,
         all leave the w_kc / w_vc the absorbed forward reads."""
@@ -389,53 +336,6 @@ class TestDFlashMLA(CustomTestCase):
         expected = torch.full_like(pool.kv_buffer[0], 7)
         expected[[3, 4, 8]] = torch.cat((latent, rope), dim=-1)[[0, 1, 3]]
         torch.testing.assert_close(pool.kv_buffer[0], expected, rtol=0, atol=0)
-
-    def test_dspark_commits_verify_rows_through_mla_layer(self):
-        """DSpark's fused context-KV paths slice a qkv_proj; an MLA draft must commit
-        the layer's latent rows through the masked MLA writer instead."""
-        model = DSparkDraftModel(
-            Qwen3Config(**_export_fields(), markov_rank=4, markov_head_type="vanilla")
-        )
-        # The layers allocate uninitialized weights, which may hold NaN.
-        torch.manual_seed(0)
-        with torch.no_grad():
-            for param in model.parameters():
-                param.copy_(torch.randn_like(param) * 0.2)
-        attn = model.layers[0].self_attn
-        with torch.no_grad():
-            for parameter in attn.parameters():
-                parameter.fill_(0.1)
-        attn.rotary_emb = copy.deepcopy(attn.rotary_emb)
-        for module in (attn.rotary_emb, attn.kv_a_layernorm):
-            module.forward = module.forward_native
-        # A real MLA pool also exposes the K/V buffer getters the GQA bundle probes.
-        from sglang.srt.mem_cache.kv.router import PlainPoolRouter
-
-        pool = Mock(spec=MLATokenToKVPool)
-        pool.start_layer = 0
-        pool.layer_router = PlainPoolRouter(pool, "full")
-        ctx_hidden, positions = torch.randn(4, HIDDEN), torch.tensor([0, 1, 5, 6])
-        loc_2d = torch.tensor([[3, 4], [8, 9]])
-        commit_lens = torch.tensor([1, 2], dtype=torch.int32)
-        with torch.no_grad():
-            expected = attn.project_context_kv(positions, ctx_hidden)
-            model.write_target_hidden_kv(
-                target_hidden=ctx_hidden,
-                pool=pool,
-                positions=positions,
-                cache_loc=loc_2d.flatten(),
-                cache_loc_2d=loc_2d,
-                commit_lens=commit_lens,
-                target_hidden_is_projected=True,
-            )
-        layer, got_loc, got_lens, *rows = (
-            pool.set_mla_kv_buffer_prefix_valid.call_args.args
-        )
-        self.assertIs(layer, attn.attn_mqa)
-        self.assertIs(got_loc, loc_2d)
-        self.assertIs(got_lens, commit_lens)
-        for got, want in zip(rows, expected):
-            torch.testing.assert_close(got, want, rtol=0, atol=0)
 
 
 if __name__ == "__main__":

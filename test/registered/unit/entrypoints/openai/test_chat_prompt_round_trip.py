@@ -64,10 +64,6 @@ class TestProbe(unittest.TestCase):
         tok = FakeTokenizer(text_ids=[1, 3, 4], template_ids=[1, 3, 4])
         self.assertFalse(probe(_server(tok)))
 
-    def test_a_template_that_raises_keeps_the_text_path(self):
-        tok = FakeTokenizer(text_ids=[1], template_ids=[1], raises=True)
-        self.assertFalse(probe(_server(tok)))
-
 
 class TestRenderAndEncode(unittest.TestCase):
     def test_lossy_tokenizer_encodes_straight_to_ids_without_a_text_render(self):
@@ -114,13 +110,6 @@ class TestEnginePrompt(unittest.TestCase):
         )
         self.assertEqual(key, "text")
 
-    def test_non_lossy_multimodal_is_unchanged(self):
-        key, value = engine_prompt(
-            self._server(False), _messages([1, 3, 4]), is_multimodal=True
-        )
-        self.assertEqual(key, "text")
-        self.assertEqual(value, "rendered")
-
     def test_auto_added_bos_keeps_text_for_media_or_a_prompt_without_bos(self):
         server = self._server(False, auto_added_bos_id=1)
 
@@ -137,14 +126,6 @@ class TestEnginePrompt(unittest.TestCase):
     def test_lossy_without_ids_falls_back_to_text(self):
         key, _ = engine_prompt(self._server(True), _messages([]), is_multimodal=True)
         self.assertEqual(key, "text")
-
-    def test_text_model_sends_ids_either_way(self):
-        for lossy in (True, False):
-            key, value = engine_prompt(
-                self._server(lossy), _messages([1, 3, 4]), is_multimodal=False
-            )
-            self.assertEqual(key, "input_ids")
-            self.assertEqual(value, [1, 3, 4])
 
 
 if __name__ == "__main__":

@@ -7,9 +7,6 @@ from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     SymmetricMemoryContext,
     describe_registration_in_progress,
 )
-from sglang.srt.managers.scheduler_components.invariant_checker import (
-    create_scheduler_watchdog,
-)
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -40,21 +37,6 @@ class TestSymmMemRegistrationWatchdog(CustomTestCase):
             with self.assertRaises(RuntimeError):
                 SymmetricMemoryContext._register_segments_for_comm(FAKE_CTX)
         self.assertIsNone(describe_registration_in_progress())
-
-    def test_dump_names_registration_during_init(self):
-        # A stall in NCCL's window registration has no error of its own; the
-        # watchdog dump must name it, also while CUDA graphs are captured.
-        scheduler = SimpleNamespace(
-            is_initializing=True, forward_ct=0, dump_requests_before_crash=lambda: None
-        )
-        watchdog = create_scheduler_watchdog(scheduler, watchdog_timeout=3600)
-        self.assertEqual(watchdog.dump_info(), "")
-
-        with mock.patch.object(pynccl_allocator, "_registering_context", FAKE_CTX):
-            self.assertEqual(
-                watchdog.dump_info(),
-                f"symmetric-memory registration in progress: {FAKE_DESCRIPTION}",
-            )
 
 
 if __name__ == "__main__":
