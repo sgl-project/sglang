@@ -27,6 +27,11 @@ session affinity and place new sessions using projected token load. Send a stabl
 `session_id` with each conversation turn. The policy keeps separate histories for
 different cache salts and honors explicit DP rank overrides.
 
+For unbound requests, the controller first prefers the smallest captured decode
+batch that can accommodate the next request and its live KV reservation. It
+uses batch sizes reported by the workers and honors exact-size replay when
+padding is disabled. Within a bucket, projected token load breaks ties.
+
 For each shard, the controller compares live token load with retained session
 estimates. Each estimate includes peak observed input, one observed turn of
 growth, and the current output allowance. When all active shards report capacity,

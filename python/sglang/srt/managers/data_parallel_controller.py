@@ -269,6 +269,7 @@ class DataParallelController:
             DecodeSessionPlacement(
                 get_parallel().num_dp_ranks,
                 reserved_decode_tokens=get_disagg().num_reserved_decode_tokens,
+                graph_padding=not get_exec().graph.disable_cuda_graph_padding,
             )
             if self.load_balance_method == LoadBalanceMethod.DECODE_SESSION_TOKENS
             else None
@@ -928,6 +929,16 @@ class DataParallelController:
     def _record_scheduler_init_infos(self, infos: list[dict]) -> None:
         with self._scheduler_init_info_lock:
             self._scheduler_init_infos.extend(infos)
+            if any("decode_graph_batch_sizes" in info for info in infos):
+                # DP attention can only replay a shape captured by every participating
+                # scheduler. Worker reports include request-pool and alignment limits.
+                common = set.intersection(
+                    *(
+                        set(info.get("decode_graph_batch_sizes", ()))
+                        for info in self._scheduler_init_infos
+                    )
+                )
+                self.decode_sessions.graph_batch_sizes = tuple(sorted(common))
             self.max_total_num_tokens = infos[0]["max_total_num_tokens"]
             self.max_req_len = infos[0]["max_req_len"]
             self.max_req_input_len = infos[0]["max_req_input_len"]
