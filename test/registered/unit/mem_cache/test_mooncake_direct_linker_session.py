@@ -17,6 +17,7 @@ register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 class TestLayerWiseLoadSessions(CustomTestCase):
     def setUp(self):
         self.linker = MooncakeDirectLinker.__new__(MooncakeDirectLinker)
+        self.linker.staging = None
         self.store = Mock()
         self.linker.storage = SimpleNamespace(
             store=self.store,

@@ -59,6 +59,16 @@ until every rank stops writing, then discard them without publishing. Pending
 slots count toward GPU capacity. Reset and shutdown drain reads before freeing slots.
 The deprecated HiCache extra config is used only when linker JSON is omitted.
 
+### Staged loads
+
+Each load reads every page object's layers as separate ranges, one transfer per
+page, layer and pool. Mooncake's NVLink transport serves each range at a fixed
+cost of a few microseconds, which caps loads from peer HBM far below link
+bandwidth. Set `linker_load_staging_mb` in the linker JSON to read whole objects
+into a per-rank device buffer of that size and scatter their layers with one
+kernel launch; both load modes use it. Size it to the largest load you expect in
+one pass; larger loads take several passes.
+
 ### Decode context parallelism (DCP)
 
 Mooncake L3 supports DCP for one materialized MLA KV pool and optional KDA

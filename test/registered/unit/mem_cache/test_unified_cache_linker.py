@@ -259,6 +259,7 @@ class TestMooncakePrefetch(CustomTestCase):
     def _linker(self, read):
         linker = MooncakeDirectLinker.__new__(MooncakeDirectLinker)
         linker.load_mode = "prefetch"
+        linker.staging = None
         linker.num_layers = 2
         linker.layer_done_counter = LayerWiseLoadCounter(2)
         linker.gc_frozen = True
