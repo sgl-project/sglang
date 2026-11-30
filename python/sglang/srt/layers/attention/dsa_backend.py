@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+import time
+from dataclasses import dataclass, field
 from typing import (
     TYPE_CHECKING,
     Dict,
@@ -93,8 +94,25 @@ from sglang.srt.layers.attention.dsa.kpool_plan import (
     KPoolExtendPlan,
     KPoolWritePlan,
 )
+from sglang.srt.layers.attention.dsa.dsa_token_shard_cuda import (
+    MIN_PACKED_CAPACITY as _TOKEN_SHARD_MIN_PACKED_CAPACITY,
+)
+from sglang.srt.layers.attention.dsa.dsa_token_shard_cuda import (
+    TokenShardPlan,
+    build_token_shard_plan,
+    heads_to_tokens,
+    note_inactive,
+    note_layer,
+    note_layer_fallback,
+    note_preplan,
+    preplan_capacities,
+    preplan_requested,
+    token_shard_requested,
+    tokens_to_heads,
+)
 from sglang.srt.layers.attention.dsa.prims_ts import (
     PrimsTSSparseMLA,
+    _plan_capacity,
     check_prims_ts_sparse_mla_support,
 )
 from sglang.srt.layers.attention.dsa.utils import (
@@ -448,6 +466,9 @@ class DSAMetadata:
     token_to_batch_idx: Optional[torch.Tensor] = None
     # Prefill CP (interleave): the rows are this rank's token shard.
     prefill_cp_sharded: bool = False
+    # Token-sharded DCP prefill plan for this extend (indexer + attention);
+    # a mutable hand-off object, so it stays out of eq / hash.
+    token_shard_plan: Optional[TokenShardPlan] = field(default=None, compare=False)
 
     pooled_index_kpool: int = 1
     pooled_cache_seqlens_int32: Optional[torch.Tensor] = None
@@ -931,6 +952,8 @@ class DeepseekSparseAttnBackend(
                 qk_rope_head_dim=self.qk_rope_head_dim,
             )
             self._prims_ts = PrimsTSSparseMLA(torch.device(self.device))
+        # Token-shard Prims-TS capacities planned (first token-shard pass).
+        self._ts_preplanned = False
         self._trtllm_q_pad_graph: Optional[torch.Tensor] = None
         self.flashmla_kv_num_q_heads_prefill = _flashmla_kv_padded_heads(
             self.local_num_q_heads
@@ -1920,6 +1943,8 @@ class DeepseekSparseAttnBackend(
             dcp_topk_length=self._dcp_topk_length_buffer(
                 forward_batch.forward_mode, seqlens_expanded
             ),
+            # DSAMetadata is frozen: the plan is set here, once per batch.
+            token_shard_plan=self._token_shard_plan(forward_batch),
         )
         metadata = self._init_kpool_metadata(
             metadata,
@@ -1929,6 +1954,52 @@ class DeepseekSparseAttnBackend(
         )
         self.forward_metadata = metadata
         self.init_kernel_metadata(forward_batch)
+
+    def _token_shard_plan(
+        self, forward_batch: ForwardBatch
+    ) -> Optional[TokenShardPlan]:
+        """Token-sharded Prims-TS prefill plan for this batch, or None. Only CPU
+        metadata and backend config decide it, so every rank agrees."""
+        if not token_shard_requested():
+            return None
+        if forward_batch.forward_mode != ForwardMode.EXTEND:
+            return None
+        reason = None
+        if not _is_cuda or _is_hip:
+            reason = "needs CUDA"
+        elif self.dsa_prefill_impl != "prims_ts" or self._prims_ts is None:
+            reason = f"prefill backend is {self.dsa_prefill_impl}, not prims_ts"
+        elif not self.dsa_shards_index_k:
+            reason = "needs DCP with sharded index-K"
+        elif not self.use_fused_topk or not (
+            self.dsa_topk_backend.is_sgl_kernel()
+            or self.dsa_topk_backend.is_flashinfer()
+        ):
+            reason = "needs the fused DSA top-k (attention reads indexer rows)"
+        elif envs.SGLANG_OPT_USE_PREFILL_LITE_TOPK.get():
+            reason = "the prefill lite top-k bypasses the indexer row split"
+        elif self.kv_cache_dtype != torch.float8_e4m3fn:
+            reason = "needs an FP8 KV cache"
+        if reason is not None:
+            note_inactive(reason)
+            return None
+        if (
+            self.use_mha
+            or getattr(forward_batch, "attn_cp_metadata", None) is not None
+            or dsa_use_prefill_cp(forward_batch)
+            or torch.cuda.is_current_stream_capturing()
+            or get_in_autotune_dummy_run()
+            or forward_batch.seq_lens_cpu is None
+            or forward_batch.extend_seq_lens_cpu is None
+        ):
+            return None
+        extend_lens = [int(x) for x in forward_batch.extend_seq_lens_cpu]
+        return build_token_shard_plan(
+            seq_lens_cpu=[int(x) for x in forward_batch.seq_lens_cpu.tolist()],
+            extend_lens_cpu=extend_lens,
+            num_rows=sum(extend_lens),
+            topk=self.dsa_index_topk,
+        )
 
     def _cal_indexer_k_start_end(
         self,
@@ -4797,6 +4868,28 @@ class DeepseekSparseAttnBackend(
         else:
             q_all = q.view(-1, layer.tp_q_head_num, layer.head_dim)
 
+        ts_plan = metadata.token_shard_plan if is_prefill else None
+        if ts_plan is not None:
+            local_topk = ts_plan.take(topk_indices)
+            if local_topk is None:
+                ts_plan.check_not_lost(layer.layer_id)
+            else:
+                out = self._forward_prims_ts_token_shard(
+                    ts_plan=ts_plan,
+                    q_all=q_all,
+                    kv_cache=kv_cache,
+                    local_topk=local_topk,
+                    seq_lens=seq_lens,
+                    layer=layer,
+                    use_prims_ts=use_prims_ts,
+                    forward_batch=forward_batch,
+                )
+                if out is not None:
+                    return out
+                # Rank-consistent refusal: rebuild the full top-k the indexer
+                # did not all-gather, then take the head-sharded route.
+                ts_plan.restore_full_topk(topk_indices, local_topk)
+
         shared_topk_indices = topk_indices
 
         # Eager DP attention can pad q beyond metadata that was deliberately
@@ -4957,6 +5050,83 @@ class DeepseekSparseAttnBackend(
         if kernel_heads != layer.tp_q_head_num:
             out = out[..., : layer.tp_q_head_num, :].contiguous()
         return _restore_live_rows(out, row_plan)
+
+    def _forward_prims_ts_token_shard(
+        self,
+        *,
+        ts_plan: TokenShardPlan,
+        q_all: torch.Tensor,
+        kv_cache: torch.Tensor,
+        local_topk: torch.Tensor,
+        seq_lens: Optional[torch.Tensor],
+        layer: RadixAttention,
+        use_prims_ts: bool,
+        forward_batch: ForwardBatch,
+    ) -> Optional[torch.Tensor]:
+        """Token-sharded Prims-TS prefill: every head over this rank's indexer
+        rows, then back to the head layout. None refuses (decided from shapes
+        and config only, so every rank refuses together)."""
+        k_scale = (
+            layer.k_scale_float
+            if getattr(layer, "k_scale_float", None) is not None
+            else 1.0
+        )
+        reason = None
+        if not use_prims_ts or self._prims_ts is None:
+            reason = "not the prims_ts route"
+        elif q_all.shape[0] != ts_plan.num_rows:
+            reason = f"q rows {q_all.shape[0]} != planned rows {ts_plan.num_rows}"
+        elif seq_lens is None or seq_lens.shape[0] != ts_plan.num_rows:
+            reason = "metadata rows differ from the planned rows"
+        elif q_all.shape[1] != layer.tp_q_head_num:
+            reason = f"query has {q_all.shape[1]} heads, layer {layer.tp_q_head_num}"
+        elif k_scale != 1.0:
+            reason = "checkpoint KV scale"
+        elif local_topk.shape[0] != ts_plan.local_rows:
+            reason = "local top-k rows differ from the plan"
+        if reason is not None:
+            note_layer_fallback(layer.layer_id, reason)
+            return None
+        lo, hi = ts_plan.row_lo, ts_plan.row_hi
+        # Fused top-k rows already address the gathered ragged KV.
+        page_table, _ = self._pad_trtllm_sparse_page_table(local_topk)
+        lengths = torch.clamp(seq_lens[lo:hi], max=page_table.shape[1])
+        q_tok = heads_to_tokens(ts_plan, q_all)
+        if not getattr(self, "_ts_preplanned", False):
+            # First token-sharded pass (warmup): compile every packed capacity
+            # now rather than stalling ~1 min on each one's first use later.
+            self._ts_preplanned = True
+            if preplan_requested():
+                t0 = time.perf_counter()
+                new = self._prims_ts.preplan_packed(
+                    capacities=preplan_capacities(),
+                    heads=q_tok.shape[1],
+                    width=page_table.shape[1],
+                    min_packed_capacity=_TOKEN_SHARD_MIN_PACKED_CAPACITY,
+                )
+                note_preplan(
+                    ts_plan.rank,
+                    new,
+                    q_tok.shape[1],
+                    page_table.shape[1],
+                    time.perf_counter() - t0,
+                )
+        out_tok, _ = self._prims_ts.forward(
+            q=q_tok,
+            kv_cache=kv_cache,
+            indices=page_table,
+            lengths=lengths,
+            sm_scale=layer.scaling,
+            kv_scale=k_scale,
+            min_packed_capacity=_TOKEN_SHARD_MIN_PACKED_CAPACITY,
+        )
+        note_layer(
+            layer.layer_id,
+            ts_plan,
+            q_tok.shape[1],
+            _plan_capacity(q_tok.shape[0], _TOKEN_SHARD_MIN_PACKED_CAPACITY),
+        )
+        return tokens_to_heads(ts_plan, out_tok)
 
     def _forward_prims_ts(
         self,

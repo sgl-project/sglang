@@ -2370,6 +2370,15 @@ class Envs:
     # DCP8 decode: the indexer's local top-k, candidate exchange, merge and
     # localization in one kernel (DcpFusedTopK, SM100, multicast).
     SGLANG_ENABLE_DSA_DCP_FUSED_TOPK = EnvBool(False)
+    # DCP prefill with sharded index-K: token-sharded Prims-TS sparse MLA
+    # (every head over this rank's indexer rows; query/output all-to-alls, no
+    # top-k all-gather). Extends of at least MIN_ROWS rows qualify.
+    SGLANG_OPT_DSA_TOKEN_SHARD_PREFILL = EnvBool(False)
+    SGLANG_OPT_DSA_TOKEN_SHARD_MIN_ROWS = EnvInt(2048)
+    # Plan (JIT-compile) every 96-head packed Prims-TS capacity the token
+    # split can use on the first token-sharded pass (warmup), instead of
+    # one ~1 min compile on the first use of each capacity mid-serving.
+    SGLANG_OPT_DSA_TOKEN_SHARD_PREPLAN = EnvBool(True)
     SGLANG_DISABLE_DSA_INDEXER_FUSION = EnvBool(False)
     # HIP analog of CUDA SGLANG_DISABLE_DSA_INDEXER_FUSION (default on).
     # Set 1 for the legacy split writer. Omits Hadamard; pre-quant logits match.

@@ -1916,6 +1916,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         split = _is_hip and getattr(metadata, "dcp_size", 1) > 1
         topk_dst = topk_result
         tp_split = None
+        token_shard = None
         if split:
             row_per, row_slot, row_lo, row_hi = dcp_split_rows(q_offset)
             # Gather in place unless the strides would spill past the real rows.
@@ -1927,9 +1928,20 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                     (row_per * metadata.dcp_size, topk_result.shape[1])
                 )
         else:
-            tp_split = self._indexer_tp_split(
-                forward_batch=forward_batch, q_offset=q_offset
-            )
+            token_shard = self._token_shard_plan(metadata, q_offset)
+            if token_shard is not None:
+                # Token-sharded DCP prefill: score the plan's rows and keep
+                # them local; attention runs every head over exactly these rows.
+                tp_split = _IndexerTpSplit(
+                    token_shard.group,
+                    token_shard.row_lo,
+                    token_shard.row_hi,
+                    token_shard.rows_per_rank,
+                )
+            else:
+                tp_split = self._indexer_tp_split(
+                    forward_batch=forward_batch, q_offset=q_offset
+                )
             if tp_split is None:
                 row_lo, row_hi = 0, q_offset
             else:
@@ -2098,12 +2110,30 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             dsa_indexer_hip.tp_split_gather_topk(
                 tp_split, gather_buf, topk_result[:q_offset]
             )
+        elif token_shard is not None:
+            # No top-k all-gather: attention takes this rank's rows from the
+            # plan (or all-gathers them itself if it has to fall back).
+            token_shard.stash(topk_result, dst, layer_id)
         elif tp_split is not None:
             # Rank order == row order, so the gather rebuilds rows [0, q_offset).
             tp_split.group.all_gatherv(
                 dst, sizes=tp_split.rows_per_rank, output=topk_result[:q_offset]
             )
         return topk_result
+
+    @staticmethod
+    def _token_shard_plan(metadata: BaseIndexerMetadata, q_offset: int):
+        """The backend's token-shard plan for this extend if it covers these
+        rows (CUDA eager prefill only), else None."""
+        plan = getattr(getattr(metadata, "attn_metadata", None), "token_shard_plan", None)
+        if (
+            plan is None
+            or not _is_cuda
+            or plan.num_rows != q_offset
+            or torch.cuda.is_current_stream_capturing()
+        ):
+            return None
+        return plan
 
     def _prefill_lite_topk(
         self,
