@@ -163,10 +163,12 @@ class TestSamplingPipelineOrder(CustomTestCase):
 
     def test_verify_runs_the_watermark_before_the_custom_processor(self):
         """Verify runs sampling's order; the custom processor also processes the
-        unwatermarked logits the watermark keeps for the logprobs."""
+        unwatermarked logits the watermark keeps for the logprobs, both with the
+        rows' draft prefixes."""
         events = []
         logits = torch.zeros(2, 4)
         watermarked = torch.zeros(2, 4)
+        row_prefixes = [[], [0]]
 
         def apply_watermark(logits, *, sampling_info, **kwargs):
             events.append("watermark")
@@ -185,6 +187,7 @@ class TestSamplingPipelineOrder(CustomTestCase):
                 apply=apply_watermark, request_filtered_rows=None
             ),
             watermark_full_mask=True,
+            row_prefixes=row_prefixes,
         )
 
         module = "sglang.srt.sampling.sampling_pipeline"
@@ -196,7 +199,9 @@ class TestSamplingPipelineOrder(CustomTestCase):
             patch(
                 f"{module}.apply_custom_logit_processor",
                 side_effect=lambda t, info, **kwargs: events.append(
-                    "custom " + ("logits" if t is logits else "watermarked")
+                    "custom "
+                    + ("logits" if t is logits else "watermarked")
+                    + ("" if kwargs["row_prefixes"] is row_prefixes else " no prefix")
                 ),
             ),
         ):

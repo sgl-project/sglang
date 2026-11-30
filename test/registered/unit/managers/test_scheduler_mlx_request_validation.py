@@ -12,6 +12,7 @@ maybe_stub_sgl_kernel()
 
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.managers.scheduler import Scheduler
+from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
 register_cpu_ci(est_time=8, suite="base-a-test-cpu")
 
@@ -32,10 +33,7 @@ class TestSchedulerMlxRequestValidation(CustomTestCase):
         scheduler.dllm_config = None
         scheduler.validate_dllm_request = MagicMock(return_value=None)
         scheduler._maybe_namespace_elastic_radix_cache = MagicMock()
-        scheduler.spec_algorithm = SimpleNamespace(
-            is_dflash_family=lambda: False,
-            is_uno=lambda: False,
-        )
+        scheduler.spec_algorithm = SpeculativeAlgorithm.NONE
         scheduler.request_retirer = MagicMock()
 
         recv_req = MagicMock(
