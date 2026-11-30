@@ -79,7 +79,7 @@ class NGRAMWorker(BaseSpecWorker):
 
     def alloc_memory_pool(self, **kwargs):
         # The target memory pool does not exist yet when __init__ runs.
-        self.req_to_token_pool, self.token_to_kv_pool_allocator = (
+        self.req_to_token_pool, self.token_to_kv_pool_allocator, _ = (
             self._target_worker.get_memory_pool()
         )
         self.max_batch_size = self.model_runner.max_running_requests
