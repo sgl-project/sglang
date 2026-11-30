@@ -302,6 +302,12 @@ class VerifyStep(msgspec.Struct):
     # (it does not support row prefixes): each commits one token.
     first_row_only_reqs: Optional[torch.Tensor] = None
 
+    @property
+    def needs_host_tree(self) -> bool:
+        """Whether the worker copies the draft tree to the host for
+        `build_row_inputs`: for the grammar mask or the row prefixes."""
+        return self.facts.grammar or self.facts.custom_logit_processor
+
     def build_row_inputs(
         self,
         tree: Optional[HostVerifyTree],
@@ -310,7 +316,7 @@ class VerifyStep(msgspec.Struct):
         barrier: Optional[Callable[[], None]],
     ) -> None:
         """Build the stages' per-row inputs from `tree`, the verify tree's host
-        copy, which the worker builds when `needs_verify_tree`: the grammar mask,
+        copy, which the worker builds when `needs_host_tree`: the grammar mask,
         the custom logit processors' row prefixes, and `first_row_only_reqs`.
         Call it after the target verify launches, so the host work overlaps the
         forward."""

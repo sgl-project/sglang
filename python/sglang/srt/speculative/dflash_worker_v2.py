@@ -155,7 +155,6 @@ from sglang.srt.speculative.spec_utils import (
     check_simulate_acc_token_mode,
     draft_pp_context,
     draft_tp_context,
-    needs_verify_tree,
     simulated_acc_len_generator,
 )
 from sglang.srt.utils import (
@@ -3562,10 +3561,13 @@ class DFlashWorkerV2(BaseSpecWorker):
             draft_tokens[:, 0].copy_(block_ids[:, 0])
             draft_tokens[:, 1:].copy_(draft_next)
 
+        verify = self.target_worker.model_runner.sampling_pipeline.plan_verify(
+            batch, watermark_full_mask=False
+        )
         # Must stay ahead of the target verify launch below.
         host_tree = (
             HostVerifyTree.from_linear_chain(draft_tokens)
-            if needs_verify_tree(batch)
+            if verify.needs_host_tree
             else None
         )
 
@@ -3587,9 +3589,6 @@ class DFlashWorkerV2(BaseSpecWorker):
         if batch.hisparse_coordinator is not None:
             batch.hisparse_coordinator.prepare_spec_verify(batch)
         sampling_info = batch.sampling_info
-        verify = self.target_worker.model_runner.sampling_pipeline.plan_verify(
-            batch, watermark_full_mask=False
-        )
 
         seq_lens_pre_verify = (
             batch.seq_lens.clone() if self._need_mamba_verify_commit else None

@@ -31,7 +31,6 @@ from sglang.srt.speculative.spec_utils import (
     HostVerifyTree,
     commit_mamba_states_after_verify,
     move_accept_tokens_to_target_kvcache,
-    needs_verify_tree,
     prepare_mamba_track_for_verify,
     record_stream_for_v2_verify,
 )
@@ -336,7 +335,7 @@ class NGRAMWorker(BaseSpecWorker):
 
         # Staged for the grammar bitmask and the row prefixes, derived after the
         # verify launch below.
-        self.verify_tree_host = (mask, req_drafts) if needs_verify_tree(batch) else None
+        self.verify_tree_host = (mask, req_drafts)
 
         # generate positions and some indices using tree_mask
         reconstruct_indices_from_tree_mask_func(
@@ -460,7 +459,7 @@ class NGRAMWorker(BaseSpecWorker):
 
             verify_input: NgramVerifyInput = batch.spec_info
             host_tree = None
-            if self.verify_tree_host is not None:
+            if verify.needs_host_tree:
                 # From the host tree rather than the device output: no readback to
                 # wait on, and deriving here keeps it under the verify forward.
                 mask, req_drafts = self.verify_tree_host

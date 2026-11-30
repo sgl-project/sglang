@@ -100,7 +100,6 @@ from sglang.srt.speculative.spec_utils import (
     HostVerifyTree,
     draft_pp_context,
     draft_tp_context,
-    needs_verify_tree,
 )
 from sglang.srt.utils import (
     is_cuda,
@@ -1194,7 +1193,7 @@ class DSparkWorkerV2(BaseSpecWorker):
         # Must stay ahead of the target verify launch below.
         host_tree = (
             HostVerifyTree.from_linear_chain(verify_ids_2d)
-            if needs_verify_tree(batch)
+            if verify.needs_host_tree
             else None
         )
 

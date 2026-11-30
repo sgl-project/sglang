@@ -41,7 +41,6 @@ from sglang.srt.speculative.spec_utils import (
     HostVerifyTree,
     commit_mamba_states_after_verify,
     move_accept_tokens_to_target_kvcache,
-    needs_verify_tree,
     record_stream_each,
     record_stream_for_v2_verify,
 )
@@ -839,7 +838,7 @@ def run_eagle_verify(
             verify_input.retrieve_next_sibling,
             verify_input.draft_token.view(verify_input.retrieve_next_token.shape),
         )
-        if needs_verify_tree(batch)
+        if verify.needs_host_tree
         else None
     )
 
