@@ -778,6 +778,10 @@ def register_fake_ops(tp_size: int):
         output_shape[-1] = N
         return mat1.new_empty(output_shape)
 
+    @register_cpu_compile_fake("small_oc_linear_cpu")
+    def _(x, w):
+        return x.new_empty((x.shape[0], w.shape[0]))
+
     @register_cpu_compile_fake("per_token_quant_int8_cpu")
     def _(input):
         M = input.shape[0]

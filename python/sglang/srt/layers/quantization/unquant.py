@@ -86,6 +86,9 @@ _is_gfx115 = _is_hip and is_gfx115_supported()
 # initialize_bf16_gemm_config sets this on gfx95 in deterministic mode and
 # unquantized layers then skip AITER.
 _skip_aiter_unquant = False
+# Limits of sgl_kernel small_oc_linear_cpu.
+_CPU_SMALL_OC_MAX_M = 4
+_CPU_SMALL_OC_MAX_N = 64
 
 
 def _gfx1250_try_gfx95() -> bool:
@@ -1058,12 +1061,24 @@ class UnquantizedLinearMethod(LinearMethodBase):
         set_weight_attrs(weight, {"input_dim": 1, "output_dim": 0})
         layer.register_parameter("weight", weight)
         set_weight_attrs(weight, extra_weight_attrs)
+        layer.cpu_small_oc_linear = False
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         if _is_cpu and _is_cpu_amx_available:
             _amx_process_weight_after_loading(layer, ["weight"])
         else:
             layer.weight.data = maybe_pad_weight_for_gfx115(layer.weight.data)
+        # OC too small/misaligned for the packed AMX GEMM keeps a plain bf16 weight.
+        layer.cpu_small_oc_linear = (
+            _is_cpu
+            and _is_cpu_amx_available
+            and not use_intel_amx_backend(layer)
+            and layer.weight.dtype == torch.bfloat16
+            and layer.weight.dim() == 2
+            and layer.weight.is_contiguous()
+            and layer.weight.size(0) <= _CPU_SMALL_OC_MAX_N
+            and layer.weight.size(1) % 32 == 0
+        )
         # gfx950 only: the tiled launches are tuned there.
         if (
             _is_gfx95
@@ -1114,6 +1129,13 @@ class UnquantizedLinearMethod(LinearMethodBase):
         tiled = getattr(layer, "small_m_tiled_weight", None)
         if tiled is not None and bias is None and tiled_gemm_applies(x, tiled):
             return tiled_gemm(x, tiled, *layer.weight.shape)
+        if (
+            layer.cpu_small_oc_linear
+            and bias is None
+            and x.dim() == 2
+            and x.shape[0] <= _CPU_SMALL_OC_MAX_M
+        ):
+            return torch.ops.sgl_kernel.small_oc_linear_cpu(x, layer.weight)
         if use_intel_amx_backend(layer):
             x_shapes = x.shape
             if len(x_shapes) == 3:
