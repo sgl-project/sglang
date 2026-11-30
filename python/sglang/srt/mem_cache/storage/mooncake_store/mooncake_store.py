@@ -29,7 +29,13 @@ from sglang.srt.mem_cache.hicache_storage import (
 from sglang.srt.mem_cache.hybrid_cache.linker_pool_assembler import DevicePoolEntry
 from sglang.srt.mem_cache.pool_host import HostKVCache, HostTensorAllocator
 from sglang.srt.mem_cache.pool_host.mla import MLATokenToKVPoolHost
+from sglang.srt.mem_cache.storage.mooncake_store.mooncake_hbm_segment import (
+    MooncakeHbmSegment,
+    parse_hbm_segment_size,
+    resolve_hbm_segment_bytes,
+)
 from sglang.srt.observability.metrics_collector import StorageMetrics
+from sglang.srt.runtime_context import get_schedule
 
 DEFAULT_LOCAL_BUFFER_SIZE = 16 * 1024 * 1024  # 16 MB
 SETUP_TIMEOUT = 600  # 10min
@@ -171,6 +177,9 @@ class MooncakeStoreConfig:
     local_buffer_size: int = DEFAULT_LOCAL_BUFFER_SIZE
     enable_egm_store_pool: bool = False
     egm_numa_nodes: Optional[str] = None
+    # Per-rank device memory lent to the pool: bytes, or "auto" for the free
+    # memory beyond total * (1 - mem_fraction_static) once the engine is up.
+    hbm_segment_size: int | str = 0
 
     def __post_init__(self):
         self.local_buffer_size = int(self.local_buffer_size)
@@ -391,8 +400,8 @@ def load_mooncake_store_config(extra_config: Optional[dict]) -> MooncakeStoreCon
         config = MooncakeStoreConfig.load_from_env()
         logger.info("Mooncake Configuration loaded from env successfully.")
 
-    # The EGM keys configure this rank's own segment, so an explicit value in
-    # extra_config applies even when the endpoint comes from a file or env.
+    # The EGM and HBM keys configure this rank's own segments, so an explicit
+    # value in extra_config applies even when the endpoint comes from a file or env.
     if extra_config:
         if "enable_egm_store_pool" in extra_config:
             config.enable_egm_store_pool = envs.MOONCAKE_ENABLE_EGM_STORE_POOL.parse(
@@ -402,6 +411,9 @@ def load_mooncake_store_config(extra_config: Optional[dict]) -> MooncakeStoreCon
             config.egm_numa_nodes = _normalize_egm_numa_nodes(
                 extra_config["egm_numa_nodes"]
             )
+        config.hbm_segment_size = parse_hbm_segment_size(
+            extra_config.get("hbm_segment_size")
+        )
 
     return config
 
@@ -410,6 +422,7 @@ class MooncakeBaseStore:
     def __init__(self):
         self.store = None
         self.config = None
+        self.hbm_segment = None
 
     def _import_mooncake_store(self):
         try:
@@ -814,8 +827,12 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             logger.info("Mooncake store setup successfully.")
 
             self.local_rank = storage_config.tp_rank
-            self.warmup()
-            logger.info("Mooncake store warmup successfully.")
+            self.hbm_segment = self._mount_hbm_segment()
+            # Warmup stages bytes through the local buffer; a zero-copy-only
+            # client (e.g. NVLink without fabric, which rejects host memory) has none.
+            if self.config.local_buffer_size > 0:
+                self.warmup()
+                logger.info("Mooncake store warmup successfully.")
 
             self.is_mla_backend = storage_config.is_mla_model
             self.pp_rank = storage_config.pp_rank
@@ -2022,10 +2039,33 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                 return i // key_multiplier
         return len(query_keys) // key_multiplier
 
+    def _mount_hbm_segment(self) -> Optional[MooncakeHbmSegment]:
+        if not self.config.hbm_segment_size:
+            return None
+        if self.config.standalone_storage:
+            raise ValueError(
+                "hbm_segment_size mounts this process's device memory; it "
+                "cannot be combined with standalone_storage."
+            )
+        device = torch.cuda.current_device()
+        size = resolve_hbm_segment_bytes(
+            self.config.hbm_segment_size,
+            device=device,
+            mem_fraction_static=get_schedule().mem_fraction_static,
+        )
+        if size == 0:
+            logger.warning("hbm_segment_size resolved to 0 bytes; lending no HBM.")
+            return None
+        return MooncakeHbmSegment(
+            store=self.store, size=size, protocol=self.config.protocol, device=device
+        )
+
     def close(self):
         # MooncakeDistributedStore will automatically call the destructor, so
         # it is unnecessary to close it manually.
-        pass
+        if self.hbm_segment is not None:
+            self.hbm_segment.close()
+            self.hbm_segment = None
 
     def clear(self) -> None:
         self.store.remove_all()

@@ -8,6 +8,7 @@ import unittest
 
 from sglang.srt.mem_cache.storage.mooncake_store.mooncake_store import (
     MooncakeStoreConfig,
+    load_mooncake_store_config,
 )
 from sglang.srt.utils.common import temp_set_env
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -62,6 +63,19 @@ class TestMooncakeStoreConfigLocalBufferSize(CustomTestCase):
         self.assertEqual(cfg.local_buffer_size, 4 * 1024**3)
         with self.assertRaisesRegex(ValueError, "non-negative"):
             load({**self._BASE_CONFIG, "local_buffer_size": -1})
+
+
+class TestMooncakeStoreConfigHbmSegment(CustomTestCase):
+    def test_extra_config_size_applies_when_endpoint_comes_from_env(self):
+        with temp_set_env(MOONCAKE_MASTER="127.0.0.1:50051"):
+            self.assertEqual(load_mooncake_store_config(None).hbm_segment_size, 0)
+            for value, expected in (
+                ("auto", "auto"),
+                ("1.5gb", 3 << 29),
+                (8 << 20, 8 << 20),
+            ):
+                cfg = load_mooncake_store_config({"hbm_segment_size": value})
+                self.assertEqual(cfg.hbm_segment_size, expected)
 
 
 if __name__ == "__main__":
