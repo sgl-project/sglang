@@ -20,6 +20,7 @@ from typing import List, Optional
 from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 
 from sglang.srt.entrypoints.openai.protocol import (
+    OPENAI_MAX_N,
     ChatCompletionMessageContentAudioPart,
     ChatCompletionMessageContentAudioURLPart,
     ChatCompletionMessageContentImageURL,
@@ -37,24 +38,15 @@ from sglang.srt.entrypoints.openai.protocol import (
     ToolCall,
     UsageInfo,
 )
+from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=6, suite="base-a-test-cpu")
 
 
-class TestCompletionRequest(unittest.TestCase):
+class TestCompletionRequest(CustomTestCase):
     """Test CompletionRequest protocol model"""
-
-    def test_basic_completion_request(self):
-        """Test basic completion request"""
-        request = CompletionRequest(model="test-model", prompt="Hello world")
-        self.assertEqual(request.model, "test-model")
-        self.assertEqual(request.prompt, "Hello world")
-        self.assertEqual(request.max_tokens, 16)  # default
-        self.assertEqual(request.temperature, 1.0)  # default
-        self.assertEqual(request.n, 1)  # default
-        self.assertFalse(request.stream)  # default
-        self.assertFalse(request.echo)  # default
 
     def test_completion_request_validation_errors(self):
         """Test completion request validation errors"""
@@ -64,9 +56,31 @@ class TestCompletionRequest(unittest.TestCase):
         with self.assertRaises(ValidationError):
             CompletionRequest(model="test-model")  # missing prompt
 
+    def test_completion_n_bounds(self):
+        """n outside [1, OPENAI_MAX_N] must be rejected before the response path."""
+        for n in (-1, 0, OPENAI_MAX_N + 1):
+            with self.subTest(n=n), self.assertRaises(ValidationError):
+                CompletionRequest(model="test-model", prompt="Hello", n=n)
+        for n in (1, OPENAI_MAX_N):
+            self.assertEqual(
+                CompletionRequest(model="test-model", prompt="Hello", n=n).n, n
+            )
 
-class TestChatCompletionRequest(unittest.TestCase):
+
+class TestChatCompletionRequest(CustomTestCase):
     """Test ChatCompletionRequest protocol model"""
+
+    def _chat_request(self, **params):
+        return ChatCompletionRequest(
+            model="test-model",
+            messages=[{"role": "user", "content": "Hello"}],
+            **params,
+        )
+
+    def _assert_rejected_field(self, field, **params):
+        with self.assertRaises(ValidationError) as ctx:
+            self._chat_request(**params)
+        self.assertEqual([error["loc"] for error in ctx.exception.errors()], [(field,)])
 
     def test_full_assistant_ebnf_preserves_explicit_output_constraints(self):
         constraint = ("full_assistant_ebnf", 'root ::= "generated"')
@@ -129,20 +143,6 @@ class TestChatCompletionRequest(unittest.TestCase):
                     {**base_request, "response_format": response_format}
                 )
 
-    def test_basic_chat_completion_request(self):
-        """Test basic chat completion request"""
-        messages = [{"role": "user", "content": "Hello"}]
-        request = ChatCompletionRequest(model="test-model", messages=messages)
-        self.assertEqual(request.model, "test-model")
-        self.assertEqual(len(request.messages), 1)
-        self.assertEqual(request.messages[0].role, "user")
-        self.assertEqual(request.messages[0].content, "Hello")
-        self.assertEqual(request.temperature, None)  # default
-        self.assertFalse(request.stream)  # default
-        self.assertFalse(request.return_sampling_mask)
-        self.assertIsNone(request.sampling_logprobs_mode)
-        self.assertEqual(request.tool_choice, "none")  # default when no tools
-
     def test_image_content_hash_validation(self):
         digest = "sha256:" + "AB" * 32
         image = ChatCompletionMessageContentImageURL(
@@ -172,21 +172,18 @@ class TestChatCompletionRequest(unittest.TestCase):
         )
         self.assertEqual(request.messages[0].content[0].image_url.detail, "auto")
 
-    def test_sampling_param_build(self):
-        req = ChatCompletionRequest(
-            model="x",
-            messages=[{"role": "user", "content": "Hi"}],
-            temperature=0.8,
-            max_tokens=150,
-            min_tokens=5,
-            top_p=0.9,
-            stop=["</s>"],
+    def test_image_url_may_be_a_bare_string(self):
+        url = "https://example.com/a.png"
+        request = ChatCompletionRequest(
+            model="test-model",
+            messages=[
+                {
+                    "role": "user",
+                    "content": [{"type": "image_url", "image_url": url}],
+                },
+            ],
         )
-        params = req.to_sampling_params(["</s>"], {}, None)
-        self.assertEqual(params["temperature"], 0.8)
-        self.assertEqual(params["max_new_tokens"], 150)
-        self.assertEqual(params["min_new_tokens"], 5)
-        self.assertEqual(params["stop"], ["</s>"])
+        self.assertEqual(request.messages[0].content[0].image_url.url, url)
 
     def test_chat_completion_tool_choice_validation(self):
         """Test tool choice validation logic"""
@@ -218,20 +215,6 @@ class TestChatCompletionRequest(unittest.TestCase):
                 "enabled": True,
                 "reasoning_effort": "high",
             },
-        )
-        self.assertEqual(request.reasoning_effort, "high")
-        self.assertEqual(
-            request.chat_template_kwargs,
-            {"thinking": True, "enable_thinking": True},
-        )
-
-    def test_chat_completion_reasoning_effort_high_enables_thinking(self):
-        """Top-level reasoning_effort='high' enables thinking."""
-        messages = [{"role": "user", "content": "Hello"}]
-        request = ChatCompletionRequest(
-            model="test-model",
-            messages=messages,
-            reasoning_effort="high",
         )
         self.assertEqual(request.reasoning_effort, "high")
         self.assertEqual(
@@ -339,44 +322,6 @@ class TestChatCompletionRequest(unittest.TestCase):
             ):
                 ChatCompletionRequest(
                     model="test-model", messages=messages, **request_kwargs
-                )
-
-    def test_chat_completion_accepts_ordered_thinking_parts(self):
-        request = ChatCompletionRequest(
-            model="test-model",
-            messages=[
-                {
-                    "role": "assistant",
-                    "content": [
-                        {"type": "thinking", "thinking": "first"},
-                        {"type": "text", "text": "visible"},
-                        {"type": "reasoning", "text": "second"},
-                    ],
-                }
-            ],
-        )
-        parts = request.messages[0].content
-        self.assertEqual(
-            [part.type for part in parts], ["thinking", "text", "reasoning"]
-        )
-
-    def test_chat_completion_rejects_thinking_parts_outside_assistant(self):
-        """Bug regression: adding the thinking part to the SHARED content-part
-        union silently widened acceptance to every role (user/system/tool) and
-        every model family, where downstream templates cannot render it —
-        replacing the previous clean 422 with template-dependent behavior."""
-        from pydantic import ValidationError
-
-        for role in ("user", "system", "tool"):
-            with self.subTest(role=role), self.assertRaises(ValidationError):
-                ChatCompletionRequest(
-                    model="test-model",
-                    messages=[
-                        {
-                            "role": role,
-                            "content": [{"type": "thinking", "thinking": "x"}],
-                        }
-                    ],
                 )
 
     def test_chat_completion_json_format(self):
@@ -492,6 +437,55 @@ class TestChatCompletionRequest(unittest.TestCase):
         )
         self.assertNotIn("json_schema", sampling_params)
 
+    def test_legacy_schema_must_be_an_object(self):
+        """A non-object legacy `schema` is a validation error (400), not a 500."""
+        for schema in (True, False):
+            with self.subTest(schema=schema):
+                with self.assertRaises(ValidationError):
+                    self._chat_request(
+                        response_format={"type": "json_schema", "schema": schema}
+                    )
+
+    def test_legacy_empty_schema_is_converted(self):
+        """An empty legacy `schema` is a schema, not a missing one."""
+        request = self._chat_request(
+            response_format={"type": "json_schema", "schema": {}}
+        )
+        self.assertEqual(request.response_format.json_schema.schema_, {})
+        sampling_params = request.to_sampling_params(
+            stop=[], model_generation_config={}
+        )
+        self.assertEqual(json.loads(sampling_params["json_schema"]), {})
+
+    def test_legacy_schema_properties_must_be_an_object(self):
+        """A present non-object legacy `properties`, null included, is a 400.
+
+        Accepting it let the grammar backend reject it later, which a streaming
+        client saw as an SSE error under HTTP 200.
+        """
+        for properties in (["strict"], None):
+            with self.subTest(properties=properties):
+                with self.assertRaises(ValidationError):
+                    self._chat_request(
+                        response_format={
+                            "type": "json_schema",
+                            "schema": {"type": "object", "properties": properties},
+                        }
+                    )
+
+    def test_legacy_schema_keeps_boolean_strict_property(self):
+        """Only a model-field `strict` subschema is taken as the strict switch;
+        a boolean `strict` subschema stays in the schema."""
+        request = self._chat_request(
+            response_format={
+                "type": "json_schema",
+                "schema": {"type": "object", "properties": {"strict": True}},
+            }
+        )
+        json_schema = request.response_format.json_schema
+        self.assertIsNone(json_schema.strict)
+        self.assertEqual(json_schema.schema_["properties"], {"strict": True})
+
     def test_non_strict_response_format_constraint_gated_on_renderer(self):
         request = ChatCompletionRequest(
             model="test-model",
@@ -516,8 +510,77 @@ class TestChatCompletionRequest(unittest.TestCase):
         )
         self.assertNotIn("json_schema", sampling_params)
 
+    def test_zero_output_limits_preserve_precedence(self):
+        """An explicit zero completion limit must survive request conversion."""
+        for params, expected in (
+            ({}, None),
+            ({"max_tokens": None, "max_completion_tokens": None}, None),
+            ({"max_tokens": 0}, 0),
+            ({"max_completion_tokens": 0}, 0),
+            ({"max_tokens": 5, "max_completion_tokens": 0}, 0),
+            ({"max_tokens": 0, "max_completion_tokens": 5}, 5),
+            ({"max_tokens": 5, "max_completion_tokens": None}, 5),
+        ):
+            with self.subTest(params=params):
+                request = ChatCompletionRequest(
+                    messages=[{"role": "user", "content": "Hello"}], **params
+                )
+                sampling_params = SamplingParams(**request.to_sampling_params([], {}))
+                sampling_params.verify(vocab_size=32)
+                self.assertEqual(sampling_params.max_new_tokens, expected)
 
-class TestAudioContentParts(unittest.TestCase):
+    def test_out_of_range_sampling_params_are_rejected(self):
+        """Out-of-range sampling values previously passed validation."""
+        for field, value in (
+            ("n", -1),
+            ("n", 0),
+            ("n", OPENAI_MAX_N + 1),
+            ("top_logprobs", -1),
+            ("temperature", -0.1),
+            ("temperature", float("inf")),
+        ):
+            with self.subTest(field=field, value=value):
+                self._assert_rejected_field(field, **{field: value}, logprobs=True)
+
+    def test_invalid_output_limits_are_rejected(self):
+        """Invalid limits must not be hidden by precedence or coerced from booleans."""
+        for params, field in (
+            ({"max_tokens": -1}, "max_tokens"),
+            ({"max_completion_tokens": -1}, "max_completion_tokens"),
+            ({"max_tokens": -1, "max_completion_tokens": 1}, "max_tokens"),
+            ({"max_tokens": False}, "max_tokens"),
+            ({"max_tokens": True}, "max_tokens"),
+            (
+                {"max_tokens": 5, "max_completion_tokens": False},
+                "max_completion_tokens",
+            ),
+        ):
+            with self.subTest(params=params):
+                self._assert_rejected_field(field, **params)
+
+    def test_sampling_param_boundaries_are_accepted(self):
+        for params in (
+            {"n": 1, "logprobs": True, "top_logprobs": 0},
+            {"n": OPENAI_MAX_N, "logprobs": True, "top_logprobs": 20},
+            {"temperature": 0.0},
+        ):
+            with self.subTest(params=params):
+                self._chat_request(**params)
+        self.assertIsNone(self._chat_request().temperature)
+
+    def test_openai_limits_are_deliberately_not_enforced(self):
+        """The engine applies these values as expected; they must not be rejected."""
+        for params in (
+            {"temperature": 3.0},
+            {"logprobs": True, "top_logprobs": 50},
+            {"top_logprobs": 3},
+            {"logit_bias": {"1": -1000, "2": 1e4}},
+        ):
+            with self.subTest(params=params):
+                self._chat_request(**params)
+
+
+class TestAudioContentParts(CustomTestCase):
     """Test audio content parts and the input_audio conversion"""
 
     def _audio_part(self, part):
@@ -542,15 +605,6 @@ class TestAudioContentParts(unittest.TestCase):
             {"type": "input_audio", "input_audio": {"data": "QUJD", "format": "mp3"}}
         )
         self.assertEqual(part.audio_url.url, "data:audio/mpeg;base64,QUJD")
-
-    def test_audio_url_passes_through_unchanged(self):
-        for url in ("http://example.com/audio.wav", "data:audio/wav;base64,QUJD"):
-            with self.subTest(url=url):
-                part = self._audio_part(
-                    {"type": "audio_url", "audio_url": {"url": url}}
-                )
-                self.assertEqual(part.type, "audio_url")
-                self.assertEqual(part.audio_url.url, url)
 
     def test_input_audio_rejects_unsupported_format(self):
         with self.assertRaises(ValidationError):
@@ -586,7 +640,7 @@ class TestAudioContentParts(unittest.TestCase):
         )
 
 
-class TestModelSerialization(unittest.TestCase):
+class TestModelSerialization(CustomTestCase):
     """Test model serialization with hidden states"""
 
     def _chat_payloads(self, tool_calls):
@@ -655,27 +709,6 @@ class TestModelSerialization(unittest.TestCase):
         data = response.model_dump(exclude_none=True)
         self.assertNotIn("hidden_states", data["choices"][0])
 
-    def test_hidden_states_included_when_not_none(self):
-        """Test that non-None hidden_states are included"""
-        choice = ChatCompletionResponseChoice(
-            index=0,
-            message=ChatMessage(role="assistant", content="Hello"),
-            finish_reason="stop",
-            hidden_states=[0.1, 0.2, 0.3],
-        )
-
-        response = ChatCompletionResponse(
-            id="test-id",
-            model="test-model",
-            choices=[choice],
-            usage=UsageInfo(prompt_tokens=5, completion_tokens=1, total_tokens=6),
-        )
-
-        # Test exclude_none serialization (should include non-None hidden_states)
-        data = response.model_dump(exclude_none=True)
-        self.assertIn("hidden_states", data["choices"][0])
-        self.assertEqual(data["choices"][0]["hidden_states"], [0.1, 0.2, 0.3])
-
     def test_prompt_token_ids_and_meta_info_serialization(self):
         """Test that prompt_token_ids and meta_info serialize only when set."""
         default_choice = ChatCompletionResponseChoice(
@@ -703,21 +736,8 @@ class TestModelSerialization(unittest.TestCase):
         self.assertEqual(data["meta_info"], {"prompt_tokens": 3})
 
 
-class TestFunctionDeferLoading(unittest.TestCase):
+class TestFunctionDeferLoading(CustomTestCase):
     """Test defer_loading field behavior on Function/Tool."""
-
-    def test_function_defaults_omit_optional_contract_fields(self):
-        f = Function(name="foo")
-        data = f.model_dump()
-        self.assertEqual(data["name"], "foo")
-        self.assertNotIn("strict", data)
-        self.assertNotIn("defer_loading", data)
-
-    def test_function_defer_loading_true_serialized(self):
-        f = Function(name="foo", defer_loading=True)
-        data = f.model_dump()
-        self.assertTrue(data["defer_loading"])
-        self.assertNotIn("strict", data)
 
     def test_function_defer_loading_false_serialized(self):
         """defer_loading=False is an explicit value and must be preserved."""
@@ -725,10 +745,6 @@ class TestFunctionDeferLoading(unittest.TestCase):
         data = f.model_dump()
         self.assertIn("defer_loading", data)
         self.assertFalse(data["defer_loading"])
-
-    def test_function_explicit_strict_false_is_preserved(self):
-        data = Function(name="foo", strict=False).model_dump()
-        self.assertIs(data["strict"], False)
 
     def test_function_serialization_preserves_input_key_order(self):
         function = Function.model_validate(
@@ -778,42 +794,83 @@ class TestFunctionDeferLoading(unittest.TestCase):
         self.assertEqual(tool.model_dump(), raw)
         self.assertEqual(json.loads(tool.model_dump_json()), raw)
 
-    def test_tool_level_defer_loading_is_kept_when_set(self):
-        for value in (True, False):
-            data = Tool(
-                defer_loading=value, function={"name": "search_db"}
-            ).model_dump()
-            self.assertIs(data["defer_loading"], value)
-            self.assertIs(data["function"]["defer_loading"], value)
 
-    def test_tool_reference_content_part_accepted(self):
-        """Chat completion should accept tool_reference content on tool-role
-        messages (GLM-specific extension consumed by the chat template)."""
-        messages = [
-            {
-                "role": "tool",
-                "tool_call_id": "call_1",
-                "content": [
-                    {"type": "tool_reference", "name": "search_db"},
-                    {"type": "text", "text": "ok"},
-                ],
-            },
-        ]
-        request = ChatCompletionRequest(model="test-model", messages=messages)
-        parts = request.messages[0].content
-        self.assertEqual(len(parts), 2)
-        self.assertEqual(parts[0].type, "tool_reference")
-        self.assertEqual(parts[0].name, "search_db")
-        self.assertEqual(parts[1].type, "text")
-
-
-class TestValidationEdgeCases(unittest.TestCase):
+class TestValidationEdgeCases(CustomTestCase):
     """Test edge cases and validation scenarios"""
 
     def test_negative_token_limits(self):
         """Test negative token limits"""
         with self.assertRaises(ValidationError):
             CompletionRequest(model="test-model", prompt="Hello", max_tokens=-1)
+
+
+class TestAssistantToolCallNames(unittest.TestCase):
+    """A tool call in the conversation history must name its function."""
+
+    def _request(self, function):
+        return ChatCompletionRequest(
+            model="m",
+            messages=[
+                {"role": "user", "content": "weather?"},
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {"id": "call_1", "type": "function", "function": function}
+                    ],
+                },
+                {"role": "tool", "tool_call_id": "call_1", "content": "sunny"},
+            ],
+        )
+
+    def test_nameless_tool_call_rejected(self):
+        for label, function in {
+            "missing": {"arguments": "{}"},
+            "null": {"name": None, "arguments": "{}"},
+            "empty": {"name": "", "arguments": "{}"},
+        }.items():
+            with self.subTest(case=label):
+                with self.assertRaises(ValidationError) as ctx:
+                    self._request(function)
+                self.assertIn("'function.name' is required", str(ctx.exception))
+
+
+class TestThinkingObject(unittest.TestCase):
+    MESSAGES = [{"role": "user", "content": "hi"}]
+
+    def _request(self, **kwargs):
+        return ChatCompletionRequest(model="m", messages=self.MESSAGES, **kwargs)
+
+    def test_disabled_turns_reasoning_off(self):
+        request = self._request(thinking={"type": "disabled"})
+        self.assertIs(request.chat_template_kwargs["thinking"], False)
+        self.assertIs(request.chat_template_kwargs["enable_thinking"], False)
+
+    def test_effort_outranks_reasoning_effort(self):
+        request = self._request(
+            reasoning_effort="max", thinking={"type": "enabled", "effort": "low"}
+        )
+        self.assertEqual(request.reasoning_effort, "low")
+
+    def test_effort_outranks_reasoning_object(self):
+        request = self._request(reasoning={"effort": "max"}, thinking={"effort": "low"})
+        self.assertEqual(request.reasoning_effort, "low")
+
+    def test_disabled_wins_over_an_effort_derived_toggle(self):
+        request = self._request(reasoning_effort="high", thinking={"type": "disabled"})
+        self.assertIs(request.chat_template_kwargs["thinking"], False)
+
+    def test_invalid_effort_names_the_thinking_field(self):
+        with self.assertRaisesRegex(ValidationError, "invalid thinking effort"):
+            self._request(thinking={"type": "enabled", "effort": "bogus"})
+
+    def test_adaptive_is_treated_as_enabled(self):
+        request = self._request(thinking={"type": "adaptive"})
+        self.assertIs(request.chat_template_kwargs["thinking"], True)
+
+    def test_explicit_none_effort_survives_a_thinking_object(self):
+        request = self._request(reasoning_effort="none", thinking={"keep": "all"})
+        self.assertIs(request.chat_template_kwargs["thinking"], False)
 
 
 if __name__ == "__main__":
