@@ -15,6 +15,7 @@ from sglang.srt.utils.device import async_h2d_tensor, is_cuda, is_hip
 if TYPE_CHECKING:
     from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 
+# The torch ops serve other backends and CPU tensors, and are the kernels' reference.
 _use_triton = is_cuda() or is_hip()
 if _use_triton:
     from sglang.kernels.ops.sampling.logit_bias import (
@@ -33,7 +34,7 @@ class LogitBiasEntries(NamedTuple):
     @classmethod
     def parse(cls, logit_bias: Dict[str, float]) -> LogitBiasEntries:
         # Dedup on int(key) ("1" and "01" are one token): LogitBiasRows.apply writes
-        # each entry's logit once, so duplicates would keep an arbitrary one.
+        # each entry's logit without accumulating, so duplicates would race.
         row_bias = {int(key): value for key, value in logit_bias.items()}
         return cls(
             token_ids=array("i", row_bias.keys()).tobytes(),
