@@ -150,6 +150,37 @@ def test_ring_compression_matches_reference():
             )
 
 
+def test_region_compression_shares_one_shift_across_channels():
+    mapping = _request_mapping(1, 64)
+    num_pages = int(mapping.max()) // STEP5_PAGE_SIZE + 2
+    compressed = torch.zeros(
+        num_pages, STEP5_PAGE_SIZE // REGION, 1, INDEX_DIM, dtype=torch.uint8
+    ).cuda()
+    state = dict(
+        index_key_ring=torch.empty(2, REGION, 1, INDEX_DIM).bfloat16().cuda(),
+        compression_logits_ring=torch.empty(2, REGION, 1, INDEX_DIM).bfloat16().cuda(),
+        ring_positions=torch.full((2, REGION), -1, device="cuda"),
+        compressed_index_keys=compressed,
+    )
+    keys = torch.ones(REGION, 1, INDEX_DIM, device="cuda").bfloat16()
+    logits = torch.zeros(REGION, 1, INDEX_DIM, device="cuda").bfloat16()
+    logits[:, :, 0] = 64
+    slots = torch.ones(1, dtype=torch.int64, device="cuda")
+    plan = _plan(
+        slots=slots,
+        bases=torch.zeros_like(slots),
+        lengths=torch.full_like(slots, REGION),
+        mapping=mapping,
+    )
+    _append(plan, state, keys, logits)
+
+    address = int(mapping[1, 0]) // REGION
+    got = compressed.view(-1, INDEX_DIM).view(torch.float8_e4m3fn)[address]
+    expected = ref.compress_region(keys[:, 0], logits[:, 0])
+    assert torch.equal(got.view(torch.uint8), expected.view(torch.uint8))
+    assert got[0].float() == 1 and not got[1:].float().any()
+
+
 def _selection_inputs(positions):
     torch.manual_seed(2)
     rows = len(positions)
