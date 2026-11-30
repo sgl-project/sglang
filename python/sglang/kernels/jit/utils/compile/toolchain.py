@@ -17,6 +17,7 @@ import glob
 import logging
 import os
 import pathlib
+import re
 import shutil
 from typing import List, Tuple
 
@@ -73,15 +74,22 @@ def cudart_link_flags(home: str) -> List[str]:
     """Flags that link libcudart from a CUDA root.
 
     The pip wheels ship only the versioned ``libcudart.so.<N>``, so ``-lcudart``
-    cannot resolve; name the versioned file explicitly in that case.
+    cannot resolve; name the soname explicitly in that case. The soname (not a
+    patch-versioned file) keeps the flags stable across CUDA patch upgrades.
     """
     lib_dir = cuda_lib_dir(home)
     flags = [f"-L{lib_dir}"]
     if os.path.exists(os.path.join(lib_dir, "libcudart.so")):
         return flags + ["-lcudart"]
-    versioned = sorted(glob.glob(os.path.join(glob.escape(lib_dir), "libcudart.so.*")))
-    if versioned:
-        return flags + [f"-l:{os.path.basename(versioned[-1])}"]
+    names = [
+        os.path.basename(path)
+        for path in glob.glob(os.path.join(glob.escape(lib_dir), "libcudart.so.*"))
+    ]
+    sonames = [n for n in names if re.fullmatch(r"libcudart\.so\.\d+", n)]
+    if sonames:
+        return flags + [f"-l:{max(sonames, key=lambda n: int(n.rsplit('.', 1)[1]))}"]
+    if names:
+        return flags + [f"-l:{min(names, key=len)}"]
     return flags + ["-lcudart"]
 
 

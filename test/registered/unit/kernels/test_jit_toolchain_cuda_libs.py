@@ -59,5 +59,11 @@ def test_missing_cudart_keeps_old_flags(tmp_path):
     ]
 
 
+def test_versioned_cudart_prefers_the_soname(tmp_path):
+    _touch(tmp_path / "lib" / "libcudart.so.13")
+    _touch(tmp_path / "lib" / "libcudart.so.13.0.96")
+    assert toolchain.cudart_link_flags(str(tmp_path))[-1] == "-l:libcudart.so.13"
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
