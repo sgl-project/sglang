@@ -599,5 +599,9 @@ POSITIONAL_FIELD_ORDER = (
     "allow_private_media_hosts",
     "_moe_runner_backend_explicitly_set",
     "_speculative_moe_runner_backend_explicitly_set",
+    "speculative_use_fly",
+    "speculative_fly_window_size",
+    "speculative_fly_entropy_threshold",
+    "speculative_fly_entropy_top_k",
 )
 # fmt: on
