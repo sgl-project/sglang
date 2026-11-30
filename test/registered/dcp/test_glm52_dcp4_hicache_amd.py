@@ -76,6 +76,8 @@ class TestGLM52MXFP4DCP4MTPHiCacheEvicted(TestGLM52MXFP4DCP4MTPHiCache):
         "--hicache-write-policy",
         "write_through",
     ]
+    # Leave room for the few-shot prompt in the 16384-slot DCP4 pool.
+    gsm8k_max_new_tokens = 9000
 
     def _generate(self, input_ids):
         response = requests.post(
