@@ -50,5 +50,19 @@ def test_available_memory_in_gib(
     assert clear.call_count == int(empty_cache)
 
 
+def test_current_memory_usage_uses_driver_allocated(monkeypatch):
+    monkeypatch.setattr(torch.mps, "driver_allocated_memory", lambda: 10 * GIB)
+    monkeypatch.setattr(
+        torch.mps,
+        "current_allocated_memory",
+        Mock(side_effect=AssertionError("must use driver_allocated_memory")),
+        raising=False,
+    )
+
+    usage = MpsPlatform.get_current_memory_usage()
+    assert isinstance(usage, float)
+    assert usage == float(10 * GIB)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__]))
