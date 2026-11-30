@@ -1,4 +1,5 @@
 import asyncio
+import concurrent.futures
 import pickle
 import threading
 import unittest
@@ -6,12 +7,15 @@ from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
+import grpc
 import numpy as np
 import torch
 
 import sglang.srt.disaggregation.encoder.server as encoder_server
+from sglang.encoder.v1 import encoder_pb2
 from sglang.srt.disaggregation.encoder import http_server
 from sglang.srt.disaggregation.encoder import runtime as encoder_runtime
+from sglang.srt.disaggregation.encoder.grpc_server import SGLangEncoderServer
 from sglang.srt.disaggregation.encoder.preprocessor import (
     EncoderPreprocessor,
     EncoderPreprocessResult,
@@ -119,6 +123,31 @@ class TestEncoderDPErrorHandling(CustomTestCase):
         asyncio.run(run())
 
 
+class TestVideoDecoderCleanup(CustomTestCase):
+    def test_a_failed_qwen_decode_still_closes_the_reader(self):
+        preprocessor = EncoderPreprocessor.__new__(EncoderPreprocessor)
+        preprocessor.model_type = "qwen3_vl"
+        preprocessor.vision_config = {}
+        reader = SimpleNamespace(close=Mock())
+        loaded = concurrent.futures.Future()
+        loaded.set_result(reader)
+        preprocessor._submit_data_loading_tasks = lambda items, modalities: (
+            [loaded],
+            None,
+        )
+
+        async def failing_preprocess(video, video_config):
+            raise RuntimeError("decode failed")
+
+        with patch(
+            "sglang.srt.disaggregation.encoder.preprocessor.preprocess_video",
+            failing_preprocess,
+        ):
+            with self.assertRaises(RuntimeError):
+                asyncio.run(preprocessor._flatten_and_load_videos([reader]))
+        reader.close.assert_called_once_with()
+
+
 class TestEncodeRequestInputEdges(CustomTestCase):
     def test_scalar_hashes_are_rejected_before_dispatch(self):
         request = {
@@ -145,6 +174,23 @@ class TestEncodeRequestInputEdges(CustomTestCase):
             with self.assertRaises(RuntimeError) as raised:
                 preprocessor._load_single_item(payload, Modality.AUDIO)
         self.assertLess(len(str(raised.exception)), 1000)
+
+
+class TestGrpcSend(CustomTestCase):
+    def test_send_without_a_staged_embedding_reports_an_error(self):
+        servicer = SGLangEncoderServer.__new__(SGLangEncoderServer)
+        servicer.encoder = SimpleNamespace(
+            send=AsyncMock(return_value=False), release_request=AsyncMock()
+        )
+        context = Mock()
+        request = encoder_pb2.SendRequest(
+            req_id="r", prefill_host="h", embedding_port=1
+        )
+
+        asyncio.run(servicer.Send(request, context))
+
+        context.set_code.assert_called_once_with(grpc.StatusCode.INTERNAL)
+        servicer.encoder.release_request.assert_not_called()
 
 
 class TestEncoderCacheIdentity(CustomTestCase):
