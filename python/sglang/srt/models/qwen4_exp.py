@@ -2964,6 +2964,8 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
         for module in self.modules():
             if isinstance(module, Qwen3_5GatedDeltaNet):
                 module.finalize_fused_in_proj()
+            elif isinstance(module, GatedResidual):
+                module.prepare_fused_weights()
 
         return loaded_params
 

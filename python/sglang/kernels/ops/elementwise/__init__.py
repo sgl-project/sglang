@@ -29,6 +29,26 @@ for _fn in ("hc_combine_gate", "hc_combine_apply", "hc_combine_apply_norm"):
     )
 del _fn
 
+for _fn in ("hc_combine_logits", "hc_combine_logits_norm"):
+    register_kernel(
+        KernelSpec(
+            op=f"elementwise.{_fn}",
+            backend=KernelBackend.JIT,
+            target=f"sglang.kernels.ops.elementwise.hc_combine:{_fn}",
+            capabilities=CUDA_ONLY,
+        )
+    )
+del _fn
+
+register_kernel(
+    KernelSpec(
+        op="elementwise.hc_mix_up_gate",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.elementwise.hc_mix:hc_mix_up_gate",
+        capabilities=CUDA_ONLY,
+    )
+)
+
 
 # Public entry points inventoried by logical operator group (RFC #29630).
 register_kernel(
