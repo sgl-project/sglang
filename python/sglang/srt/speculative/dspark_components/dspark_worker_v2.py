@@ -153,6 +153,15 @@ def _configure_target_hidden_projection(
     )
 
 
+def sim_draw_ahead_enabled(simulated_correct_len: Optional[torch.Tensor]) -> bool:
+    """SGLANG_OPT_DSV41_DSPARK_SIM_DRAW_AHEAD, only under simulated acceptance: with
+    real acceptance there is no draw, so the step order stays as it was."""
+    return (
+        envs.SGLANG_OPT_DSV41_DSPARK_SIM_DRAW_AHEAD.get()
+        and simulated_correct_len is not None
+    )
+
+
 class DSparkWorkerV2(BaseSpecWorker):
     """Non-last PP stages run only the target; draft state belongs to the last stage."""
 
@@ -407,7 +416,7 @@ class DSparkWorkerV2(BaseSpecWorker):
         )
         # The simulated acceptance draw (and sim bonus seed) before the draft launch,
         # where the host waits on the previous verify anyway; off with real acceptance.
-        self._sim_draw_ahead = self._simulated_correct_len is not None
+        self._sim_draw_ahead = sim_draw_ahead_enabled(self._simulated_correct_len)
         self.num_sim_draws_ahead = 0
         self._greedy_draft = envs.SGLANG_DSPARK_USE_GREEDY_DRAFT.get()
         markov_head = self.draft_model.markov_head
@@ -450,11 +459,12 @@ class DSparkWorkerV2(BaseSpecWorker):
             else None
         )
         target_is_dsv41 = target_model_type(self.target_worker) == "deepseek_v41"
-        # The static verify's inputs are final after the head; the target runner
-        # stages their metadata beside the draft.
+        # SGLANG_OPT_DSV41_TARGET_METADATA_EARLY: the static verify's inputs are final
+        # after the head; the target runner stages their metadata beside the draft.
         self._verify_inputs_ready: Optional[torch.cuda.Event] = (
             torch.cuda.Event()
-            if self._verify_planner.mode_value == "static"
+            if envs.SGLANG_OPT_DSV41_TARGET_METADATA_EARLY.get()
+            and self._verify_planner.mode_value == "static"
             and not get_parallel().attn_dp_enabled
             and torch.device(self.device).type == "cuda"
             else None
@@ -499,9 +509,14 @@ class DSparkWorkerV2(BaseSpecWorker):
                 tp_sync=self._tp_sync,
                 simulated_correct_len=self._simulated_correct_len,
                 simulate_fold=envs.SGLANG_DSPARK_SIMULATE_FOLD.get(),
-                fused_accept_tail=True,
+                fused_accept_tail=envs.SGLANG_DSPARK_FUSED_ACCEPT_TAIL.get(),
+                accept_tail_min_bs=envs.SGLANG_DSPARK_ACCEPT_TAIL_MIN_BS.get(),
+                accept_tail_max_bs=envs.SGLANG_DSPARK_ACCEPT_TAIL_MAX_BS.get(),
                 deferred_draft_kv=self._deferred_draft_kv,
-                post_fold=static_epilogue_supported,
+                post_fold=(
+                    static_epilogue_supported
+                    and envs.SGLANG_OPT_DSV41_DSPARK_POST_FOLD.get()
+                ),
                 commit_ctx=CommitInjectCtx(
                     draft_model=self.draft_model,
                     block_pos_offsets=self._block_pos_offsets,
@@ -510,8 +525,14 @@ class DSparkWorkerV2(BaseSpecWorker):
                         self.model_runner.req_to_token_pool.req_to_token
                     ),
                     kv_injector=self._kv_injector,
-                    resolve_engram_hasher=lambda: (
-                        self.model_runner.ngram_embedding_manager.engram_hasher
+                    resolve_engram_hasher=(
+                        (
+                            lambda: (
+                                self.model_runner.ngram_embedding_manager.engram_hasher
+                            )
+                        )
+                        if envs.SGLANG_OPT_DSV41_POST_FORWARD_CUDA_GRAPH.get()
+                        else None
                     ),
                 ),
             )
@@ -1422,7 +1443,7 @@ class DSparkWorkerV2(BaseSpecWorker):
 
     def _future_relay_in_graph(self, *, run_compact: bool, folded_accept: bool):
         """The FutureMap relay this step's static graph already scattered into
-        (the static epilogue's post fold), or None for the host scatter."""
+        (SGLANG_OPT_DSV41_DSPARK_POST_FOLD), or None for the host scatter."""
         epilogue = self._verify_executor.verify_epilogue
         if epilogue is None or run_compact or not folded_accept:
             return None
