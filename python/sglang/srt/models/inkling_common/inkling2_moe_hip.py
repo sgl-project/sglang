@@ -18,6 +18,7 @@ from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.models.inkling_common.inkling2_moe import (
     BF16_COMBINE_MIN_TOKENS,
     RoutedOutput,
+    logical_to_physical,
 )
 from sglang.srt.runtime_context import get_parallel
 
@@ -43,7 +44,14 @@ def prepare_experts(experts):
 def moe_forward(moe, x, combine):
     """Inkling2MoE.forward on this path: gate_and_route's route and quantized x go
     straight to forward_experts."""
-    weights, ids, route, quantized = gate_and_route(moe.gate, moe.experts, x)
+    if moe.experts.dispatch_info is None:
+        weights, ids, route, quantized = gate_and_route(moe.gate, moe.experts, x)
+    else:
+        # placed experts: the fused route kernel would sort the logical ids
+        weights, ids = moe.gate(x)
+        ids = logical_to_physical(ids, moe.experts.dispatch_info)
+        route = quantized = None
+    moe.record_experts(ids)
     if not combine and get_parallel().moe_tp_size == 1:
         return forward_experts(moe.experts, x, weights, ids, False, route, quantized)
     out = forward_experts(moe.experts, x, weights, ids, True, route, quantized)
@@ -66,7 +74,9 @@ def forward_experts(experts, x, weights, ids, combine, route=None, quantized=Non
     rows = flat.numel()
     gammas = weights.flatten()
     nvfp4 = experts.w13_weight.dtype == torch.uint8
-    # both GEMMs take the same block height: default_config keys on rows
+    # both GEMMs take the same block height: default_config keys on rows. Tiles key
+    # on the logical expert count, so a placement keeps every row's K split (bitwise
+    # rows); ids index the physical experts.
     block_m = experts_hip.default_config(
         rows, experts.num_global_experts, nvfp4, experts.in_mfma_order("w13")
     ).bm
@@ -79,7 +89,7 @@ def forward_experts(experts, x, weights, ids, combine, route=None, quantized=Non
             gammas,
             start,
             num_local,
-            experts.num_global_experts,
+            experts.num_physical_experts,
             block_m,
             x.contiguous(),
             "nvfp4" if nvfp4 else "mxfp8",
@@ -89,7 +99,12 @@ def forward_experts(experts, x, weights, ids, combine, route=None, quantized=Non
         route = experts_hip.Route(dst2src, counts, offsets, block_m, schedule)
     if route is None:
         route = experts_hip.route(
-            flat, start, num_local, experts.num_global_experts, gammas, block_m=block_m
+            flat,
+            start,
+            num_local,
+            experts.num_physical_experts,
+            gammas,
+            block_m=block_m,
         )
     if quantized is not None:
         xq, x_amax = quantized
