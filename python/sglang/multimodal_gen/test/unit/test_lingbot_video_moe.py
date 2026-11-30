@@ -738,10 +738,19 @@ def test_expert_parallel_shards_tile_the_dense_checkpoint():
 def test_lingbot_uses_model_level_sequence_sharding():
     config = LingBotVideoMoEPipelineConfig()
     assert resolve_sequence_shard(config, None)
-    warmup_req = SimpleNamespace(enable_sequence_shard=None)
-    LingBotVideoMoESamplingParams().prepare_synthetic_warmup_request_for_queue(
-        warmup_req, SimpleNamespace(pipeline_config=config)
+    warmup_req = SimpleNamespace(
+        enable_sequence_shard=None, num_frames=81, image_path=["/tmp/warmup.png"]
     )
+    LingBotVideoMoESamplingParams().prepare_synthetic_warmup_request_for_queue(
+        warmup_req,
+        SimpleNamespace(
+            pipeline_config=config,
+            pipeline_class_name=None,
+            warmup_resolutions=None,
+            sp_degree=2,
+        ),
+    )
+    assert warmup_req.image_path is None
 
     latents = torch.zeros(1, 16, 21, 4, 4)
     with patch(
@@ -794,11 +803,19 @@ def test_expert_parallel_requires_experts_divisible_by_ep_size():
 def test_lingbot_sp_rejects_dynamic_batching():
     config = LingBotVideoMoEPipelineConfig()
     config.validate_server_args(
-        SimpleNamespace(ep_size=1, sp_degree=1, batching_max_size=2)
+        SimpleNamespace(
+            ep_size=2, sp_degree=2, ulysses_degree=2, ring_degree=1, batching_max_size=2
+        )
     )
     with pytest.raises(ValueError, match="dynamic batching"):
         config.validate_server_args(
-            SimpleNamespace(ep_size=1, sp_degree=2, batching_max_size=2)
+            SimpleNamespace(
+                ep_size=1,
+                sp_degree=2,
+                ulysses_degree=1,
+                ring_degree=2,
+                batching_max_size=2,
+            )
         )
 
 
@@ -978,6 +995,7 @@ def _adjusted(num_frames, explicit_fields, pipeline_class_name=None, **kwargs):
             pipeline_config=LingBotVideoMoEPipelineConfig(),
             pipeline_class_name=pipeline_class_name,
             num_gpus=4,
+            sp_degree=1,
             output_path=None,
             comfyui_mode=False,
         )
@@ -1046,17 +1064,27 @@ def test_refiner_warmup_runs_at_the_base_geometry_real_requests_get(
     pipeline_class_name, warmup_resolutions, num_frames, expected
 ):
     params = LingBotVideoMoESamplingParams()
-    req = SimpleNamespace(height=480, width=480, num_frames=num_frames)
+    req = SimpleNamespace(
+        height=480,
+        width=480,
+        num_frames=num_frames,
+        enable_sequence_shard=None,
+        image_path=["/tmp/warmup.png"],
+    )
 
     params.prepare_synthetic_warmup_request_for_queue(
         req,
         SimpleNamespace(
+            pipeline_config=LingBotVideoMoEPipelineConfig(),
             pipeline_class_name=pipeline_class_name,
             warmup_resolutions=warmup_resolutions,
+            sp_degree=1,
         ),
     )
 
     assert (req.height, req.width) == expected
+    assert req.enable_sequence_shard is True
+    assert req.image_path == ["/tmp/warmup.png"]
 
 
 def test_base_video_request_keeps_its_geometry_and_video_negative_prompt():

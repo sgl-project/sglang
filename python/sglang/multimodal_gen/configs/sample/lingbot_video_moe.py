@@ -60,16 +60,17 @@ class LingBotVideoMoESamplingParams(SamplingParams):
     ) -> None:
         # Warmup skips _adjust, so it would otherwise run the square default.
         if (
-            getattr(server_args, "pipeline_class_name", None) == REFINER_PIPELINE_NAME
-            and getattr(server_args, "warmup_resolutions", None) is None
-            and getattr(req, "num_frames", None) != 1
+            server_args.pipeline_class_name == REFINER_PIPELINE_NAME
+            and server_args.warmup_resolutions is None
+            and req.num_frames != 1
         ):
             req.height, req.width = REFINER_BASE_HEIGHT, REFINER_BASE_WIDTH
-        pipeline_config = getattr(server_args, "pipeline_config", None)
-        if pipeline_config is not None:
-            req.enable_sequence_shard = resolve_sequence_shard(
-                pipeline_config, getattr(req, "enable_sequence_shard", None)
-            )
+        if (server_args.sp_degree or 1) > 1:
+            # Image conditioning rejects sequence parallelism, so warm the T2V path.
+            req.image_path = None
+        req.enable_sequence_shard = resolve_sequence_shard(
+            server_args.pipeline_config, req.enable_sequence_shard
+        )
 
     def _adjust_refiner_geometry(self, pipeline_config) -> None:
         if not (self._explicitly_set("height") or self._explicitly_set("width")):
@@ -101,8 +102,7 @@ class LingBotVideoMoESamplingParams(SamplingParams):
             self.adjust_frames = False
             if not self._explicitly_set("negative_prompt"):
                 self.negative_prompt = DEFAULT_NEGATIVE_PROMPT_IMAGE
-        sp_degree = getattr(server_args, "sp_degree", None) or 1
-        if sp_degree > 1 and self.enable_sequence_shard is False:
+        if (server_args.sp_degree or 1) > 1 and self.enable_sequence_shard is False:
             raise ValueError(
                 "LingBot-Video MoE requires sequence sharding when sp_degree is "
                 "greater than 1, so leave enable_sequence_shard unset or true"

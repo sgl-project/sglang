@@ -237,7 +237,16 @@ class TestDitParameterCount(CustomTestCase):
             def header(*, repo_id, filename, revision):
                 self.assertEqual((repo_id, revision), ("org/model", "abc"))
                 both_reading.wait()
-                return SimpleNamespace(parameter_count={"F32": 10, "BF16": 2})
+                return SimpleNamespace(
+                    parameter_count={"F32": 10, "BF16": 2},
+                    tensors={
+                        "blocks.0.w1": SimpleNamespace(dtype="F32", parameter_count=10),
+                        "blocks.0.w2": SimpleNamespace(dtype="BF16", parameter_count=2),
+                        "bn.num_batches_tracked": SimpleNamespace(
+                            dtype="I64", parameter_count=1
+                        ),
+                    },
+                )
 
             for snapshot in (
                 Mock(side_effect=LocalEntryNotFoundError("not cached")),
@@ -259,12 +268,22 @@ class TestDitParameterCount(CustomTestCase):
                         ),
                         24,
                     )
+                    self.assertEqual(
+                        dit_parameter_count(
+                            "org/model",
+                            subfolder=None,
+                            revision="abc",
+                            name_suffixes=(".w2", ".num_batches_tracked"),
+                        ),
+                        4,
+                    )
                     self.assertCountEqual(
                         [call.kwargs["filename"] for call in parse.call_args_list],
                         [
                             "transformer/shard-1.safetensors",
                             "transformer/shard-2.safetensors",
-                        ],
+                        ]
+                        * 2,
                     )
 
     def test_one_bad_hub_shard_does_not_report_a_partial_size(self):

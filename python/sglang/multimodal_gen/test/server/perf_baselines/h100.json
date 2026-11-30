@@ -3558,7 +3558,7 @@
                 "LingBotVideoTextEncodingStage": 217.51,
                 "LatentPreparationStage": 0.15,
                 "TimestepPreparationStage": 5.52,
-                "DenoisingStage": 1677.64,
+                "LingBotVideoDenoisingStage": 1677.64,
                 "DecodingStage": 371.66,
                 "per_frame_generation": null
             },

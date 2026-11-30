@@ -102,9 +102,9 @@ class LingBotVideoMoEPipelineConfig(PipelineConfig):
         )
 
     def validate_server_args(self, server_args) -> None:
-        if server_args.sp_degree > 1 and server_args.batching_max_size > 1:
+        if server_args.ring_degree > 1 and server_args.batching_max_size > 1:
             raise ValueError(
-                "LingBot-Video MoE sequence parallelism does not support "
+                "LingBot-Video MoE ring sequence parallelism does not support "
                 "dynamic batching"
             )
 

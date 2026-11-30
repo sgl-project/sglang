@@ -439,6 +439,8 @@ def _metadata_parameter_counts(
         return Counter(metadata.parameter_count)
     counts: Counter[str] = Counter()
     for name, info in metadata.tensors.items():
+        if name.endswith(_NON_WEIGHT_BUFFER_SUFFIXES):
+            continue
         if name.endswith(name_suffixes):
             counts[info.dtype] += info.parameter_count
     return counts

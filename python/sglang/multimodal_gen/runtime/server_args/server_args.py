@@ -4362,13 +4362,20 @@ class ServerArgs(DisaggServerArgsMixin):
             return
         if not (current_platform.is_cuda() or current_platform.is_rocm()):
             raise ValueError("expert parallelism requires CUDA or ROCm")
-        if self.disagg_mode or self.disagg_role != RoleType.MONOLITHIC:
+        if (
+            self.disagg_mode
+            or self.disagg_role != RoleType.MONOLITHIC
+            or self.stage_deployment is not None
+            or self.stage_role is not None
+        ):
             raise ValueError("expert parallelism requires monolithic diffusion serving")
         deployment_config = self.pipeline_config.get_model_deployment_config()
         if not deployment_config.supports_expert_parallel:
             raise ValueError(
                 f"{type(self.pipeline_config).__name__} does not support expert parallelism"
             )
+        if self.pp_size > 1:
+            raise ValueError("expert parallelism does not support pipeline parallelism")
         if self.sp_degree != self.ep_size:
             raise ValueError(
                 "expert parallelism requires sp_degree == ep_size, got "

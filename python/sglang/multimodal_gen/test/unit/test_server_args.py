@@ -4504,6 +4504,16 @@ class TestExpertParallelMesh(CustomTestCase):
                 "monolithic diffusion serving",
             ),
             (
+                "stage deployment",
+                dict(num_gpus=2, ep_size=2, stage_deployment="pools.json"),
+                "monolithic diffusion serving",
+            ),
+            (
+                "pipeline parallelism",
+                dict(num_gpus=4, pp_size=2, ep_size=2),
+                "pipeline parallelism",
+            ),
+            (
                 "torch.compile",
                 dict(num_gpus=2, ep_size=2, enable_torch_compile=True),
                 "does not support torch.compile",

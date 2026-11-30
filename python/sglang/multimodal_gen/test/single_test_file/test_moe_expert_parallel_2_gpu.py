@@ -234,6 +234,8 @@ def _append_full_dit_parity_failures(failures: list[str]) -> None:
         set_forward_context,
     )
     from sglang.multimodal_gen.runtime.models.dits.lingbot_video_moe import (
+        LingBotVideoBlock,
+        LingBotVideoRMSNorm,
         is_expert_parallel_param,
     )
     from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
@@ -259,6 +261,13 @@ def _append_full_dit_parity_failures(failures: list[str]) -> None:
     with torch.no_grad():
         for param in sequence_parallel.parameters():
             param.copy_(torch.randn(param.shape, generator=gen) * 0.02)
+        # Unit norms and residual gates let routed FFN differences reach the output.
+        for module in sequence_parallel.modules():
+            if isinstance(module, (LingBotVideoRMSNorm, torch.nn.LayerNorm)):
+                if module.weight is not None:
+                    module.weight.fill_(1.0)
+            if isinstance(module, LingBotVideoBlock):
+                module.scale_shift_table.view(1, 6, -1)[:, [2, 5]] = 1.0
     expert_parallel = _build_tiny_dit(ep_size=2)
     start = expert_parallel.ep_info.local_expert_start
     stop = start + expert_parallel.ep_info.num_local_experts

@@ -38,8 +38,10 @@ sglang generate \
 | Routed experts | The expert count must be divisible by `ep_size` |
 | FSDP inference | Not supported with EP |
 | `torch.compile` | Not supported with EP |
+| Pipeline parallelism | Not supported with EP |
 | Offload | DiT layerwise offload is supported with EP |
-| Dynamic batching | Not supported with SP or EP |
+| Image conditioning (I2V) | Not supported with SP or EP |
+| Dynamic batching | Supported with Ulysses and K/V-gather SP or EP, unsupported with Ring SP |
 
 ## Parallel layout
 
@@ -51,13 +53,14 @@ num_gpus = dp_size × cfg_parallel_degree × tp_size × sp_degree
 ep_size = sp_degree
 ```
 
-LingBot-Video MoE shards video patch tokens across the SP group and keeps the
-text suffix replicated. Each SP rank sends its local routed token rows to every
-EP rank. A destination rank computes only the routes assigned to its local
-experts, then returns one partial result per source row. The video outputs are
-gathered once after the final DiT block. Model-level sequence sharding is
-enabled automatically and cannot be disabled when `sp_degree` is greater than
-one.
+LingBot-Video MoE shards the joint video and text sequence across the SP group,
+padding the tail on the last rank when the total length is not divisible by
+`sp_degree`. Each SP rank sends its local routed token rows to every EP rank. A
+destination rank computes only the routes assigned to its local experts, then
+returns one partial result per source row. The joint sequence is gathered and
+trimmed after the final DiT block before projecting the video tokens.
+Model-level sequence sharding is enabled automatically and cannot be disabled
+when `sp_degree` is greater than one.
 
 Hidden-state traffic grows with `ep_size`. In each MoE block, every rank sends
 each of its local rows to the other `ep_size - 1` ranks as BF16 hidden states,

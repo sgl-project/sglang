@@ -14,15 +14,15 @@ def test_ep_masking_skips_invalid_nan_slots_and_accumulates_in_fp32():
     expert_outputs = torch.tensor(
         [
             [[2.0, 4.0], [torch.nan, torch.nan]],
-            [[torch.nan, torch.nan], [6.0, 8.0]],
-            [[torch.nan, torch.nan], [torch.nan, torch.nan]],
+            [[99.0, 99.0], [6.0, 8.0]],
+            [[torch.nan, torch.nan], [99.0, 99.0]],
             [[1.0, 1.0], [2**-8, 2**-8]],
         ],
         dtype=torch.bfloat16,
         device="cuda",
     )
     topk_weights = torch.tensor(
-        [[0.25, 0.0], [0.0, 0.5], [0.0, 0.0], [1.0, 1.0]],
+        [[0.25, 0.75], [0.5, 0.5], [0.5, 0.5], [1.0, 1.0]],
         dtype=torch.bfloat16,
         device="cuda",
     )

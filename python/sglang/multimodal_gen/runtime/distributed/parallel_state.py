@@ -118,14 +118,8 @@ def _clear_srt_world_group() -> None:
 
 
 def _init_srt_moe_ep_group():
-    """SRT's MOE EP group for FusedMoE layers.
-
-    SRT FusedMoE layers in multimodal_gen keep all experts on every rank, and
-    TP shards the weights inside each expert (``_MOE_TP = _TP``). The EP
-    group must therefore be single-rank (``moe_ep_size=1``); aliasing
-    ``_MOE_EP`` to ``_TP`` would partition experts across ranks and break
-    FusedMoE dispatch.
-    """
+    # SRT FusedMoE layers keep all experts on every rank with _MOE_TP = _TP,
+    # so _MOE_EP must stay single-rank to avoid partitioning them across TP.
     import sglang.srt.distributed.parallel_state as srt_parallel_state
 
     world_size = torch.distributed.get_world_size()
