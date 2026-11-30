@@ -107,6 +107,8 @@ All-reduce tuning summary (eager, median)
 
 `--ingraph-calls` is how many all-reduces are captured back to back in one graph. The reported time is per call.
 
+Every rank times each call (eager) or replay (graph). The ranks then take the largest time on each call, since a collective ends when its slowest rank ends, and the winner comes from the median (`--median 1`, the default) or the mean (`--median 0`) of those largest times. The winner, `time_us` and the measurements are therefore the same on every rank, and the table does not depend on rank 0's own times.
+
 ```bash
 torchrun --nproc_per_node=8 -m sglang.auto_tune.run_allreduce \
     --tp 8 \
