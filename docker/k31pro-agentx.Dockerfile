@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-# Kimi-K3.1-Pro GB300 AgentX reproduction image: seq1619-c44 (measured run seq1619).
+# Kimi-K3.1-Pro GB300 AgentX reproduction image: unified (UNMEASURED merge).
 # How to build: docker/k31pro-agentx.README.md. Python only; nothing is compiled.
 #
 # Base image digest pin: lmsysorg/sglang:nightly-dev-20261122-e96e9675, OCI index
@@ -10,14 +10,14 @@
 ARG BASE_IMAGE=lmsysorg/sglang:nightly-dev-20261122-e96e9675@sha256:2207e32ab09acb8ee120abd9a6ef0dba17c1570d19117f306b08b9e3faf42cc6
 FROM ${BASE_IMAGE}
 
-ARG K31PRO_RUN=seq1619-c44
+ARG K31PRO_RUN=unified
 ARG SGLANG_REPO=https://github.com/nvpohanh/sglang.git
-ARG SGLANG_BRANCH=k31pro-agentx/seq1619-c44
+ARG SGLANG_BRANCH=k31pro-agentx/unified
 # The code commit: this branch's code commit (the parent of the commit that last set these pins).
-ARG SGLANG_COMMIT=10228b4fd6802c80d1dc0faf88ab9e9fca83d84c
+ARG SGLANG_COMMIT=f27831273d4475e93f8ec6450136d19c496b9913
 ARG MEGA_REPO=https://github.com/nvpohanh/sgl-nvidia-mega.git
-ARG MEGA_BRANCH=k31pro-agentx/seq1619-c44
-ARG MEGA_COMMIT=19f3cb819cc043bfe5626704aba0a9c2ea9e8d1b
+ARG MEGA_BRANCH=k31pro-agentx/unified
+ARG MEGA_COMMIT=31caae5321087df8b02be8e2b88b08a3dda23a23
 # ai-dynamo's dynamo/sglang/register.py as installed in the base image (= ai-dynamo/dynamo 17d644fe)
 # and after the late-bind patch (= da2eed82, the measured image v3's register.py).
 ARG DYNAMO_REGISTER_SHA256_BEFORE=0d003d7793df95b4075cc1c3adc1995c9374be46435f5fd4e04f33dee05fc5b3
@@ -57,12 +57,12 @@ RUN set -eux; \
     SGLANG_REPO="${SGLANG_REPO}" SGLANG_BRANCH="${SGLANG_BRANCH}" SGLANG_COMMIT="${SGLANG_COMMIT}" \
     MEGA_REPO="${MEGA_REPO}" MEGA_BRANCH="${MEGA_BRANCH}" MEGA_COMMIT="${MEGA_COMMIT}" \
     DYN_BEFORE="${DYNAMO_REGISTER_SHA256_BEFORE}" DYN_AFTER="${DYNAMO_REGISTER_SHA256_AFTER}" \
-    python3 -c 'import datetime, hashlib, json, os, subprocess; e = os.environ; reg = open("/opt/k31pro-agentx/dynamo-register-path").read().strip(); head = lambda d: subprocess.run(["git", "-C", d, "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip(); sha = lambda p: hashlib.sha256(open(p, "rb").read()).hexdigest(); json.dump({"run": e["K31PRO_RUN"], "status": "measured run seq1619", "measured_overlay_commit": "3f93f23db90a3c05a6fa0d387768768e2f851b28", "base_image": e["BASE_IMAGE"], "sglang": {"repo": e["SGLANG_REPO"], "branch": e["SGLANG_BRANCH"], "commit": e["SGLANG_COMMIT"], "head_in_image": head("/sgl-workspace/sglang")}, "sgl_nvidia_mega": {"repo": e["MEGA_REPO"], "branch": e["MEGA_BRANCH"], "commit": e["MEGA_COMMIT"], "head_in_image": head("/sgl-workspace/sgl-nvidia-mega")}, "ai_dynamo_latebind": {"upstream_commit": "da2eed82ace2033b19775d092de6ba3831011b72", "parent": "17d644feb3edf590506b345dc8ed81ce9bb29306", "patch_sha256": sha("/opt/k31pro-agentx/dynamo-latebind.patch"), "register_py": reg, "register_py_sha256_before": e["DYN_BEFORE"], "register_py_sha256_after": sha(reg)}, "built_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}, open("/sgl-workspace/K31PRO_AGENTX_PROVENANCE.json", "w"), indent=1)'; \
+    python3 -c 'import datetime, hashlib, json, os, subprocess; e = os.environ; reg = open("/opt/k31pro-agentx/dynamo-register-path").read().strip(); head = lambda d: subprocess.run(["git", "-C", d, "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip(); sha = lambda p: hashlib.sha256(open(p, "rb").read()).hexdigest(); json.dump({"run": e["K31PRO_RUN"], "status": "UNMEASURED merge", "measured_overlay_commit": "none (unmeasured merge)", "base_image": e["BASE_IMAGE"], "sglang": {"repo": e["SGLANG_REPO"], "branch": e["SGLANG_BRANCH"], "commit": e["SGLANG_COMMIT"], "head_in_image": head("/sgl-workspace/sglang")}, "sgl_nvidia_mega": {"repo": e["MEGA_REPO"], "branch": e["MEGA_BRANCH"], "commit": e["MEGA_COMMIT"], "head_in_image": head("/sgl-workspace/sgl-nvidia-mega")}, "ai_dynamo_latebind": {"upstream_commit": "da2eed82ace2033b19775d092de6ba3831011b72", "parent": "17d644feb3edf590506b345dc8ed81ce9bb29306", "patch_sha256": sha("/opt/k31pro-agentx/dynamo-latebind.patch"), "register_py": reg, "register_py_sha256_before": e["DYN_BEFORE"], "register_py_sha256_after": sha(reg)}, "built_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}, open("/sgl-workspace/K31PRO_AGENTX_PROVENANCE.json", "w"), indent=1)'; \
     cat /sgl-workspace/K31PRO_AGENTX_PROVENANCE.json
 
-ENV K31PRO_AGENTX_RUN=seq1619-c44
-LABEL ai.k31pro-agentx.run="seq1619-c44" \
-      ai.k31pro-agentx.sglang.commit="10228b4fd6802c80d1dc0faf88ab9e9fca83d84c" \
-      ai.k31pro-agentx.mega.commit="19f3cb819cc043bfe5626704aba0a9c2ea9e8d1b" \
+ENV K31PRO_AGENTX_RUN=unified
+LABEL ai.k31pro-agentx.run="unified" \
+      ai.k31pro-agentx.sglang.commit="f27831273d4475e93f8ec6450136d19c496b9913" \
+      ai.k31pro-agentx.mega.commit="31caae5321087df8b02be8e2b88b08a3dda23a23" \
       ai.k31pro-agentx.dynamo.latebind="da2eed82ace2033b19775d092de6ba3831011b72"
 WORKDIR /sgl-workspace/sglang
