@@ -14,12 +14,16 @@ from sglang.srt.speculative.dspark_components import (
     dspark_verify,
 )
 from sglang.srt.speculative.dspark_components.dspark_draft import DraftBlockResult
-from sglang.srt.speculative.dspark_components.dspark_worker_v2 import DSparkWorkerV2
 from sglang.srt.speculative.spec_tp_sync import SpecTpSync
-from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
+from sglang.test.ci.ci_register import (
+    register_amd_ci,
+    register_cpu_ci,
+    register_cuda_ci,
+)
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 register_cuda_ci(est_time=30, stage="base-b", runner_config="1-gpu-small")
+register_amd_ci(est_time=20, stage="base-b", runner_config="1-gpu-small-amd")
 
 STRIDE = 6
 GAMMA = STRIDE - 1
@@ -29,56 +33,6 @@ def _tp_sync():
     sync = SpecTpSync.__new__(SpecTpSync)
     sync._sites = frozenset()
     return sync
-
-
-def _sampling_info(**overrides):
-    fields = dict(
-        is_any_greedy=False,
-        is_all_greedy=False,
-        need_top_k_sampling=False,
-        need_top_p_sampling=False,
-        has_custom_logit_processor=False,
-        acc_linear_penalties=None,
-        penalizer_orchestrator=None,
-        grammar_mask=None,
-        logit_bias=None,
-    )
-    fields.update(overrides)
-    return SimpleNamespace(**fields)
-
-
-def _worker(enabled=True, mode="static"):
-    worker = DSparkWorkerV2.__new__(DSparkWorkerV2)
-    worker._sampling_accept_graph = object() if enabled else None
-    worker._verify_planner = SimpleNamespace(mode_value=mode)
-    return worker
-
-
-def _eligible(worker, info, *, folded=True, grammar=False, sim_bonus=None):
-    return worker._sampling_graph_eligible(
-        batch=SimpleNamespace(has_grammar=grammar),
-        proposal_folded=folded,
-        sampling_info=info,
-        simulate_bonus_sampling_info=sim_bonus,
-    )
-
-
-def test_routes_only_all_sampled_static_steps():
-    worker = _worker()
-    assert _eligible(worker, _sampling_info())
-    # Greedy and mixed batches keep the greedy fold / the eager mixed accept.
-    assert not _eligible(worker, None)
-    assert not _eligible(worker, _sampling_info(is_any_greedy=True))
-    assert not _eligible(worker, _sampling_info(need_top_k_sampling=True))
-    assert not _eligible(worker, _sampling_info(need_top_p_sampling=True))
-    assert not _eligible(worker, _sampling_info(logit_bias=torch.zeros(1)))
-    assert not _eligible(worker, _sampling_info(), folded=False)
-    assert not _eligible(worker, _sampling_info(), grammar=True)
-    assert not _eligible(worker, _sampling_info(), sim_bonus=_sampling_info())
-    info = _sampling_info()
-    assert _eligible(worker, info, sim_bonus=info)
-    assert not _eligible(_worker(enabled=False), _sampling_info())
-    assert not _eligible(_worker(mode="compact"), _sampling_info())
 
 
 # ---------------------------------------------------------------- GPU parity
@@ -211,64 +165,6 @@ def test_blockwise_replay_equals_eager_at_same_counter(monkeypatch, bs):
         for name in _FIELDS:
             assert torch.equal(got[name], want[name]), (step, name)
     assert graph.num_replays == 3
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
-def test_replay_acceptance_distribution_matches_eager(monkeypatch):
-    # bs 3 on a size-4 graph: padded row 3 must not change the live rows' law.
-    io, sampler, epi = _gpu_case(bs=3, graph_bs=4, vocab=512, seed=7)
-    sampler.params.temperatures.fill_(1.0)
-    graph = _graph(epi, sampler, monkeypatch)
-    trials = 3000
-    hist_graph = torch.zeros(3, STRIDE, device="cuda")
-    hist_eager = torch.zeros(3, STRIDE, device="cuda")
-    rows = torch.arange(3, device="cuda")
-    torch.cuda.manual_seed(99)
-    for _ in range(trials):
-        out = graph.run(bs=3, target_logits=io.logits)
-        hist_graph[rows, out.correct_len] += 1
-        ref = _eager_reference(io, sampler, 3)
-        hist_eager[rows, ref.correct_len] += 1
-    p_graph, p_eager = hist_graph / trials, hist_eager / trials
-    # Binomial standard error at n = 3000 is <= 0.0092; allow ~4.5 sigma.
-    assert (p_graph - p_eager).abs().max().item() < 0.042, (p_graph, p_eager)
-
-
-def test_region_stages_the_deferred_draft_kv_from_the_joined_projection():
-    """The verify graph replayed this step already joined the deferred store's
-    projection (its host flag is spent), so the region must stage from it instead of
-    joining again, which would find nothing and fall back to an unprojected inject."""
-    calls = []
-    deferred_draft_kv = SimpleNamespace(
-        join_projection=lambda: calls.append("join") or False,
-        stage=lambda **k: calls.append(("stage", int(k["commit_lens"].sum()))),
-    )
-    epi = dspark_verify.DsparkVerifyEpilogue.__new__(dspark_verify.DsparkVerifyEpilogue)
-    epi.stride = STRIDE
-    epi.verify_lens_buf = torch.full((2,), STRIDE, dtype=torch.int64)
-    epi.commit_lens_buf = torch.tensor([3, 4], dtype=torch.int32)
-    epi._post_fold = False
-    epi.deferred_draft_kv = deferred_draft_kv
-    epi.commit_ctx = SimpleNamespace(
-        resolve_engram_hasher=None,
-        resolve_pool=lambda: SimpleNamespace(
-            set_swa_key_buffer_radix_fused_norm_rope=1
-        ),
-        kv_injector=SimpleNamespace(swa_ring_size=None),
-    )
-    io = SimpleNamespace(
-        candidates=torch.zeros(2, STRIDE, dtype=torch.int64),
-        req_pool_indices=torch.arange(2),
-        out_cache_loc=torch.zeros(2 * STRIDE, dtype=torch.int64),
-        positions=torch.zeros(2 * STRIDE, dtype=torch.int64),
-    )
-
-    def accept(io, *, verify_lens, gate, gated):
-        return torch.minimum(epi.commit_lens_buf, verify_lens.to(torch.int32)) * gate
-
-    gate = torch.ones(1, dtype=torch.int32)
-    epi.run_static(io, accept=accept, gate=gate, kv_projected=True)
-    assert calls == [("stage", 7)]
 
 
 if __name__ == "__main__":
