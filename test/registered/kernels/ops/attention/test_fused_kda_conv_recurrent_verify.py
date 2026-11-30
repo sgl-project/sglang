@@ -343,6 +343,10 @@ _GFX950_RING_CASES = [
     (3, 8, 16, 16, 128, 128, 4, False, -5.0, False, 33),
     (9, 8, 16, 16, 128, 128, 4, False, -5.0, True, 34),
     (5, 6, 4, 8, 128, 128, 4, False, -5.0, True, 35),
+    # Kimi-K3.1's TP8 shard (12 heads, 8 draft tokens) reaches the kernel when the
+    # HIP kernel declines the call, e.g. with a bf16 state pool.
+    (4, 8, 12, 12, 128, 128, 4, False, -5.0, True, 36),
+    (32, 8, 12, 12, 128, 128, 4, False, -5.0, True, 37),
 ]
 
 
@@ -462,12 +466,32 @@ def test_gfx950_flydsl_gate_matches_kernel_support():
 
 
 @pytest.mark.skipif(not _is_gfx950(), reason="gfx950 FlyDSL kernel")
-@pytest.mark.parametrize("lower_bound, expected", [(-5.0, True), (None, False)])
-def test_gfx950_large_batch_ring_verify_needs_flydsl(lower_bound, expected):
-    # Past 16 requests the Triton fused kernel is slower than the unfused pair, so the
-    # fused path is taken only when the FlyDSL kernel supports the call.
-    B, T, H, HV, K, V = 64, 6, 16, 16, 128, 128
+@pytest.mark.parametrize(
+    "B, T, H, lower_bound, state_dtype, opt_in, expected",
+    [
+        # GLM-5.3-Flash TP4: the FlyDSL kernel takes any batch and a bf16 state.
+        (64, 6, 16, -5.0, torch.float32, False, True),
+        (64, 6, 16, -5.0, torch.bfloat16, False, True),
+        # Kimi-K3.1 TP8 with a bf16 state, which the HIP kernel declines.
+        (32, 8, 12, -5.0, torch.bfloat16, False, True),
+        # Calls the FlyDSL kernel rejects keep main's dispatch, which never takes the
+        # fused ring path on ROCm, with or without SGLANG_OPT_FUSED_KDA_VERIFY.
+        (64, 6, 16, None, torch.float32, False, False),
+        (4, 6, 16, None, torch.float32, False, False),
+        (4, 6, 16, None, torch.float32, True, False),
+        (4, 6, 16, None, torch.bfloat16, True, False),
+    ],
+)
+def test_gfx950_ring_fused_dispatch(
+    monkeypatch, B, T, H, lower_bound, state_dtype, opt_in, expected
+):
+    if opt_in:
+        monkeypatch.setenv("SGLANG_OPT_FUSED_KDA_VERIFY", "1")
+    else:
+        monkeypatch.delenv("SGLANG_OPT_FUSED_KDA_VERIFY", raising=False)
+    HV, K, V = H, 128, 128
     inp = _make_inputs(B, T, H, HV, K, V, 4, False, False, 41, torch.float32)
+    inp["ssm"] = inp["ssm"].to(state_dtype)
     rings = _make_ring_buffers(H, HV, K, V, slots=B + 2)
     backend = KDAAttnBackend.__new__(KDAAttnBackend)
     backend._fused_chain_verify_fn = fused_kda_conv_gating_verify

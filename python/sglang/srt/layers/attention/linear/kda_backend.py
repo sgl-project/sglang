@@ -1398,11 +1398,36 @@ class KDAAttnBackend(MambaAttnBackendBase):
         if ragged_layout is None:
             batch_size = seq_len // draft_token_num
             conv_state_indices = cache_indices[:batch_size]
+            # Fused chain-verify fast path: one kernel replaces the transpose-copy +
+            # conv1d + transpose-copy + recurrence sequence. Chain (topk==1) only --
+            # retrieve_* are None there; the tree path and any unsupported shape keep
+            # the reference kernels.
+            fused_ok = self._can_run_fused_chain_verify(
+                layer=layer,
+                mixed_qkv=mixed_qkv,
+                a=a,
+                b=b,
+                draft_token_num=draft_token_num,
+                conv_states=conv_states,
+                ssm_states=ssm_states,
+                intermediate_state_cache=intermediate_state_cache,
+                intermediate_conv_window_cache=intermediate_conv_window_cache,
+                cache_indices=conv_state_indices,
+                intermediate_state_indices=intermediate_state_indices[:batch_size],
+                retrieve_next_token=retrieve_next_token,
+                retrieve_next_sibling=retrieve_next_sibling,
+                retrieve_parent_token=retrieve_parent_token,
+                replayssm_rawv=replayssm_rawv,
+                replayssm_rawk=replayssm_rawk,
+                replayssm_g=replayssm_g,
+                replayssm_beta=replayssm_beta,
+            )
             # GLM-5.3-Flash TP4's ring verify (16 heads, 6 tokens) takes the FlyDSL
             # kernel in the fused path below; MI355X, us per call vs the HIP kernel:
             # B6 7.2 vs 8.6, B16 9.6 vs 13.6, B64 28.2 vs 38.9, tied up to B4.
             flydsl_first = (
-                layer.num_v_heads == 16
+                fused_ok
+                and layer.num_v_heads == 16
                 and draft_token_num == 6
                 and self._flydsl_ring_verify_ok(
                     layer=layer,
@@ -1437,30 +1462,7 @@ class KDAAttnBackend(MambaAttnBackendBase):
                 )
                 if core_attn_out is not None:
                     return core_attn_out
-            # Fused chain-verify fast path: one kernel replaces the transpose-copy +
-            # conv1d + transpose-copy + recurrence sequence. Chain (topk==1) only --
-            # retrieve_* are None there; the tree path and any unsupported shape keep
-            # the reference kernels.
-            if self._can_run_fused_chain_verify(
-                layer=layer,
-                mixed_qkv=mixed_qkv,
-                a=a,
-                b=b,
-                draft_token_num=draft_token_num,
-                conv_states=conv_states,
-                ssm_states=ssm_states,
-                intermediate_state_cache=intermediate_state_cache,
-                intermediate_conv_window_cache=intermediate_conv_window_cache,
-                cache_indices=conv_state_indices,
-                intermediate_state_indices=intermediate_state_indices[:batch_size],
-                retrieve_next_token=retrieve_next_token,
-                retrieve_next_sibling=retrieve_next_sibling,
-                retrieve_parent_token=retrieve_parent_token,
-                replayssm_rawv=replayssm_rawv,
-                replayssm_rawk=replayssm_rawk,
-                replayssm_g=replayssm_g,
-                replayssm_beta=replayssm_beta,
-            ):
+            if fused_ok:
                 return self._fused_chain_verify_fn(
                     mixed_qkv=mixed_qkv,
                     conv_weight=layer.conv_weights,
@@ -1624,10 +1626,6 @@ class KDAAttnBackend(MambaAttnBackendBase):
         ):
             return False
         replayssm_on = replayssm_rawv is not None
-        if is_hip() and not replayssm_on and not envs.SGLANG_OPT_FUSED_KDA_VERIFY.get():
-            # On by default on gfx950 only for the ReplaySSM ring; the snapshot path
-            # stays opt-in.
-            return False
         if draft_token_num < 3 or mixed_qkv.shape[0] % draft_token_num != 0:
             return False
         if (
@@ -1646,9 +1644,8 @@ class KDAAttnBackend(MambaAttnBackendBase):
 
         seq_len, dim = mixed_qkv.shape
         batch_size = seq_len // draft_token_num
-        # gfx950 ring path, T=6 GLM-5.3-Flash TP4, us vs the pair: the Triton kernel
-        # wins up to B8; the FlyDSL kernel (kda_verify_gfx950_flydsl) B6 7.4 vs 18.3,
-        # B16 12.3 vs 27.2, B64 31.9 vs 64.9.
+        # gfx950 ring path, T=6 GLM-5.3-Flash TP4, us vs the pair: the FlyDSL kernel
+        # (kda_verify_gfx950_flydsl) B6 7.4 vs 18.3, B16 12.3 vs 27.2, B64 31.9 vs 64.9.
         gfx950_ring = self._flydsl_ring_verify_ok(
             layer=layer,
             mixed_qkv=mixed_qkv,
@@ -1661,11 +1658,13 @@ class KDAAttnBackend(MambaAttnBackendBase):
             intermediate_conv_window_cache=intermediate_conv_window_cache,
             replayssm_on=replayssm_on,
         )
+        if is_hip() and not gfx950_ring and not envs.SGLANG_OPT_FUSED_KDA_VERIFY.get():
+            # On ROCm the fused path is on by default only for calls the FlyDSL kernel
+            # takes; everything else keeps main's dispatch.
+            return False
         if (
             replayssm_on
-            and not (
-                is_hip() and is_gfx95_supported() and (batch_size <= 8 or gfx950_ring)
-            )
+            and not gfx950_ring
             and (
                 batch_size != 1
                 or not (get_platform().is_sm90 or get_platform().is_sm100)
