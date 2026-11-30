@@ -162,7 +162,6 @@ def _round(bs, generator, vocab=VOCAB):
             top_ks=None,
             top_ps=None,
         ),
-        has_grammar=False,
         hisparse_coordinator=None,
         mamba_track_indices=None,
         tree_cache=SimpleNamespace(page_size=64),
@@ -214,13 +213,9 @@ def _run_eagle_verify(hooks, graphs, *, kvcache=None, idle=False):
         req_pool_indices=torch.zeros(1),
         input_ids=None,
         out_cache_loc=None,
-        has_grammar=False,
         device="cpu",
         forward_mode=ForwardMode.IDLE if idle else ForwardMode.TARGET_VERIFY,
         sampling_info=SimpleNamespace(
-            step_penalties=None,
-            logit_bias=None,
-            watermark=None,
             facts=SamplingFacts(),
         ),
         return_logprob=False,
@@ -937,11 +932,6 @@ class TestAsyncHostCopyReadsItsOwnRound(CustomTestCase):
         def verify_round():
             outputs = graphs.run(
                 batch=batch,
-                route=VerifyRoute.derive(
-                    batch.sampling_info,
-                    has_grammar=batch.has_grammar,
-                    has_watermark=batch.sampling_info.watermark is not None,
-                ),
                 verify_input=verify_input,
                 logits_output=logits_output,
                 can_run_cuda_graph=True,

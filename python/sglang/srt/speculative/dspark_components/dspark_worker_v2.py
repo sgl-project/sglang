@@ -1190,7 +1190,9 @@ class DSparkWorkerV2(BaseSpecWorker):
 
         # Must stay ahead of the target verify launch below.
         grammar_tree = (
-            GrammarTree.from_linear_chain(verify_ids_2d) if batch.has_grammar else None
+            GrammarTree.from_linear_chain(verify_ids_2d)
+            if verify.facts.grammar
+            else None
         )
 
         fold_eligible = (
@@ -1252,8 +1254,8 @@ class DSparkWorkerV2(BaseSpecWorker):
             grammar_tree, logits_output=logits_output, barrier=grammar_barrier
         )
         target_logits = logits_output.next_token_logits
-        # Without sampling info (a simulated greedy accept drops it), nothing
-        # adjusts the logits: the drop requires facts where nothing edits them.
+        # A simulated greedy accept drops the sampling info only when no stage
+        # edits the logits, so skipping the stages then loses nothing.
         if sampling_info is not None:
             # run_compact scatters its rows back to (bs * chain_len), so the rows
             # line up with the verify ids on both verify paths.
