@@ -272,8 +272,12 @@ class TestMtpVerifyHookSignature(CustomTestCase):
         srt = pathlib.Path(next(iter(sglang.srt.__path__)))
         found = []
         for path in srt.rglob("*.py"):
+            source = path.read_text()
+            # A definition of the hook names it; parse only the files that do.
+            if self.HOOK not in source:
+                continue
             try:
-                tree = ast.parse(path.read_text())
+                tree = ast.parse(source)
             except SyntaxError:
                 continue
             for node in ast.walk(tree):

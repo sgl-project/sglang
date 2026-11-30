@@ -2574,11 +2574,11 @@ class TestEveryParallelReadNamesAParallelField(CustomTestCase):
         for path, text in _package_texts():
             if "get_parallel" not in text:
                 continue
-            tree = _ast.parse(text)
+            nodes = list(_ast.walk(_ast.parse(text)))
             relative = path.relative_to(_PACKAGE).as_posix()
             bound = {
                 target.id
-                for node in _ast.walk(tree)
+                for node in nodes
                 if isinstance(node, _ast.Assign)
                 and isinstance(node.value, _ast.Call)
                 and isinstance(node.value.func, _ast.Name)
@@ -2586,7 +2586,7 @@ class TestEveryParallelReadNamesAParallelField(CustomTestCase):
                 for target in node.targets
                 if isinstance(target, _ast.Name)
             }
-            for node in _ast.walk(tree):
+            for node in nodes:
                 if not isinstance(node, _ast.Attribute):
                     continue
                 value = node.value
