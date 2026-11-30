@@ -697,7 +697,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         which only result processing extends. Decode delays its sample instead."""
         return (
             self.sampling_info is not None
-            and self.sampling_info.has_custom_logit_processor
+            and self.sampling_info.facts.custom_logit_processor
             and not self.spec_algorithm.is_none()
         )
 

@@ -113,13 +113,8 @@ class TestApplyCustomLogitProcessor(CustomTestCase):
                     top_ps=torch.ones(3),
                     top_ks=torch.zeros(3, dtype=torch.int32),
                     min_ps=torch.zeros(3),
-                    is_all_greedy=False,
-                    is_any_greedy=False,
-                    need_top_p_sampling=False,
-                    need_top_k_sampling=False,
-                    need_min_p_sampling=False,
                     vocab_size=4,
-                    has_custom_logit_processor=True,
+                    facts=SamplingFacts(custom_logit_processor=True),
                     custom_params=params,
                     custom_logit_processor={
                         0: ProcessorEntry(

@@ -875,8 +875,8 @@ def generate_token_bitmask(
 def needs_verify_tree(batch: ScheduleBatch) -> bool:
     """Whether a verify of ``batch`` needs its draft tree on the host: for the
     grammar bitmask or the custom logit processors' row prefixes."""
-    info = batch.sampling_info
-    return batch.has_grammar or (info is not None and info.has_custom_logit_processor)
+    facts = batch.sampling_info.facts
+    return facts.grammar or facts.custom_logit_processor
 
 
 class HostVerifyTree:

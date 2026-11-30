@@ -323,7 +323,7 @@ class VerifyStep(msgspec.Struct):
         )
 
         batch = self.batch
-        if batch.has_grammar:
+        if self.facts.grammar:
             self.grammar_mask = build_grammar_vocab_mask(
                 reqs=batch.reqs,
                 tree=tree,
@@ -331,10 +331,9 @@ class VerifyStep(msgspec.Struct):
                 device=logits_output.next_token_logits.device,
                 barrier=barrier,
             )
-        info = batch.sampling_info
-        if info is not None and info.has_custom_logit_processor:
+        if self.facts.custom_logit_processor:
             self.row_prefixes = verify_row_prefixes(*tree.resolve())
-            self.first_row_only_reqs = first_row_only_requests(info)
+            self.first_row_only_reqs = first_row_only_requests(batch.sampling_info)
 
     def adjust(
         self,

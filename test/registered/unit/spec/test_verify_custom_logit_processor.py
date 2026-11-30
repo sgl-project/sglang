@@ -17,8 +17,12 @@ from sglang.srt.sampling.custom_logit_processor import (
     ROW_PREFIX_KEY,
     CustomLogitProcessor,
 )
-from sglang.srt.sampling.sampling_batch_info import ProcessorEntry, SamplingBatchInfo
-from sglang.srt.sampling.sampling_pipeline import VerifyRoute, VerifyStep
+from sglang.srt.sampling.sampling_batch_info import (
+    ProcessorEntry,
+    SamplingBatchInfo,
+    SamplingFacts,
+)
+from sglang.srt.sampling.sampling_pipeline import VerifyStep
 from sglang.srt.speculative import eagle_utils
 from sglang.srt.speculative.eagle_worker_common import accept_draft_tree
 from sglang.srt.speculative.ngram_info import NgramVerifyInput
@@ -88,13 +92,10 @@ def _sampling_info(processor, *, greedy, device):
         top_ps=torch.ones(2, device=device),
         top_ks=torch.full((2,), VOCAB, dtype=torch.int32, device=device),
         min_ps=torch.zeros(2, device=device),
-        is_all_greedy=greedy,
-        is_any_greedy=greedy,
-        need_top_p_sampling=False,
-        need_top_k_sampling=False,
-        need_min_p_sampling=False,
         vocab_size=VOCAB,
-        has_custom_logit_processor=True,
+        facts=SamplingFacts(
+            all_greedy=greedy, any_greedy=greedy, custom_logit_processor=True
+        ),
         custom_params=[{"__req__": req}, None],
         custom_logit_processor={
             0: ProcessorEntry(
@@ -115,14 +116,13 @@ def _batch(processor, *, greedy, device):
         sampling_info=_sampling_info(processor, greedy=greedy, device=device),
         req_pool_indices=torch.tensor([3, 5], device=device),
         return_logprob=False,
-        has_grammar=False,
     )
 
 
 def _bound_verify(batch, layout):
     verify = VerifyStep(
         batch=batch,
-        route=VerifyRoute(adjusts_logits=True, need_truncated_sampling=False),
+        facts=batch.sampling_info.facts,
         watermark=None,
         watermark_full_mask=True,
     )
@@ -144,7 +144,7 @@ class TestOneTokenCap(CustomTestCase):
     def _verify(self, first_row_only):
         verify = VerifyStep(
             batch=None,
-            route=VerifyRoute(adjusts_logits=True, need_truncated_sampling=False),
+            facts=SamplingFacts(custom_logit_processor=True),
             watermark=None,
             watermark_full_mask=True,
         )
@@ -174,7 +174,9 @@ class TestCustomLogitProcessorSync(CustomTestCase):
 
     def _batch(self, *, has_custom, algorithm, has_grammar=False):
         return SimpleNamespace(
-            sampling_info=SimpleNamespace(has_custom_logit_processor=has_custom),
+            sampling_info=SimpleNamespace(
+                facts=SamplingFacts(custom_logit_processor=has_custom)
+            ),
             spec_algorithm=algorithm,
             has_grammar=has_grammar,
         )

@@ -786,7 +786,7 @@ class TpModelWorker(BaseTpWorker):
                     or (
                         (
                             envs.SGLANG_ENABLE_DELAY_SAMPLE.get()
-                            or forward_batch.sampling_info.has_custom_logit_processor
+                            or forward_batch.sampling_info.facts.custom_logit_processor
                         )
                         and not forward_batch.is_prefill_only
                     )
