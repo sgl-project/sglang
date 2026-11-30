@@ -26,6 +26,13 @@ def _gpt_oss_overrides(server_args: Any, hf_config: Any) -> dict:
             overrides["attention_backend"] = "trtllm_mha"
         elif get_platform().is_sm90:
             overrides["attention_backend"] = "fa3"
+        # FA4 on SM120 fails to start with an FP8 KV cache (#45871).
+        elif get_platform().is_sm120 and cfg.kv_cache_dtype in (
+            "auto",
+            "bf16",
+            "bfloat16",
+        ):
+            overrides["attention_backend"] = "fa4"
         elif is_cpu() and get_platform().has_amx:
             overrides["attention_backend"] = "intel_amx"
         elif get_platform().is_xpu:

@@ -758,6 +758,37 @@ class TestGoldenModelOverrides(_IsolatedPublish):
             (self._publish(sa), self._leaf("attention_backend"))[1], "triton"
         )
 
+    def test_gpt_oss_sm120_default_fa4_needs_bf16_kv(self):
+        """FA4 on SM120 fails to start with an FP8 KV cache, so those stay on triton."""
+        cases = (
+            ("auto", "fa4"),
+            ("bf16", "fa4"),
+            ("bfloat16", "fa4"),
+            ("fp8_e4m3", "triton"),
+            ("fp8_e5m2", "triton"),
+        )
+        for kv_cache_dtype, expected in cases:
+            args = SimpleNamespace(
+                dtype="auto",
+                kv_cache_dtype=kv_cache_dtype,
+                moe_runner_backend="triton",
+                attention_backend=None,
+                prefill_attention_backend=None,
+                decode_attention_backend=None,
+            )
+            with (
+                self.subTest(kv_cache_dtype=kv_cache_dtype),
+                override_platform(is_sm100=False, is_sm90=False, is_sm120=True),
+            ):
+                declared = {
+                    field: value
+                    for _, declaration in collect_model_override_declarations(
+                        "GptOssForCausalLM", args, hf_config=None
+                    )
+                    for field, value in declaration.items()
+                }
+                self.assertEqual(declared["attention_backend"], expected)
+
     def test_mamba_radix_cache_resolution_reads_registry_specs(self):
         """A spec registered by config predicate (archs=[]) drives the leaves
         exactly like an arch-registered one, and the spec's
