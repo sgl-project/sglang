@@ -661,9 +661,9 @@ class ComponentResidencyManager:
             )
             self._completed_warmup_phase_peaks = dict(self._warmup_phase_peaks)
         self._track_warmup_memory = False
-        if current_platform.device_shares_host_memory() and (
-            torch.get_device_module().is_available()
-            or (current_platform.is_mps() and torch.backends.mps.is_available())
+        if (
+            current_platform.device_shares_host_memory()
+            and torch.get_device_module().is_available()
         ):
             # One pool: every byte the caching allocator keeps reserved between
             # requests is page cache the next request's streamed encoder cannot use.
@@ -928,9 +928,6 @@ class ComponentResidencyManager:
 
     @staticmethod
     def _empty_device_cache() -> None:
-        if current_platform.is_mps():
-            current_platform.empty_cache()
-            return
         device_module = torch.get_device_module()
         if not device_module.is_available():
             return

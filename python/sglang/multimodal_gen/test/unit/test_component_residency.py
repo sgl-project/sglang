@@ -1484,16 +1484,17 @@ def test_mps_request_tail_and_large_release_empty_cache_safely(monkeypatch):
     manager = ComponentResidencyManager(pipeline, _server_args())
 
     empty_calls = []
+    mps_like_module = SimpleNamespace(
+        is_available=lambda: True,
+        empty_cache=lambda: empty_calls.append("mps"),
+    )
     monkeypatch.setattr(current_platform, "is_mps", lambda: True)
     monkeypatch.setattr(current_platform, "is_cuda", lambda: False)
     monkeypatch.setattr(current_platform, "is_rocm", lambda: False)
     monkeypatch.setattr(current_platform, "is_npu", lambda: False)
     monkeypatch.setattr(current_platform, "is_xpu", lambda: False)
     monkeypatch.setattr(current_platform, "device_shares_host_memory", lambda: True)
-    monkeypatch.setattr(
-        current_platform, "empty_cache", lambda: empty_calls.append("mps")
-    )
-    monkeypatch.setattr(torch, "get_device_module", lambda: torch.cpu)
+    monkeypatch.setattr(torch, "get_device_module", lambda: mps_like_module)
 
     manager.finish_request()
     assert empty_calls == ["mps"]
@@ -1505,5 +1506,11 @@ def test_mps_request_tail_and_large_release_empty_cache_safely(monkeypatch):
     monkeypatch.setattr(
         current_platform, "is_device_type", lambda device_type: device_type == "mps"
     )
+    manager._empty_cache_after_large_release(use, ResidentStrategy(), module, True)
+    assert empty_calls == ["mps", "mps"]
+
+    # CPU-only CI runners return torch.cpu (is_available=True, no empty_cache).
+    monkeypatch.setattr(torch, "get_device_module", lambda: torch.cpu)
+    manager.finish_request()
     manager._empty_cache_after_large_release(use, ResidentStrategy(), module, True)
     assert empty_calls == ["mps", "mps"]
