@@ -109,6 +109,117 @@ class TestHermesDetector(CustomTestCase):
         self.assertEqual(len(result.calls), 0)
         self.assertEqual(result.normal_text, text)
 
+    def test_argument_containing_end_token_keeps_sibling_calls(self):
+        """A literal end token inside a string argument is part of that call.
+
+        The closer inside the JSON string must not end the span, and a later
+        valid call in the same message must still be returned.
+        """
+        text = (
+            '<tool_call>{"name": "search", "arguments": {"query": "explain the </tool_call> token"}}</tool_call>'
+            '<tool_call>{"name": "get_weather", "arguments": {"city": "Beijing"}}</tool_call>'
+        )
+        result = self.detector.detect_and_parse(text, self.tools)
+        self.assertEqual(
+            [call.name for call in result.calls], ["search", "get_weather"]
+        )
+        self.assertEqual(
+            json.loads(result.calls[0].parameters)["query"],
+            "explain the </tool_call> token",
+        )
+        self.assertEqual(
+            json.loads(result.calls[1].parameters)["city"],
+            "Beijing",
+        )
+        self.assertEqual(result.normal_text, "")
+
+    def test_newline_wrapped_call_with_end_token_in_argument(self):
+        """A newline after the marker is still one JSON value.
+
+        Models emit ``<tool_call>`` and ``</tool_call>`` on their own lines.
+        Whitespace there must not hide a string that contains the closer.
+        """
+        text = (
+            '<tool_call>\n{"name": "search", "arguments": {"query": "see </tool_call> here"}}\n</tool_call>\n'
+            '<tool_call>\n{"name": "get_weather", "arguments": {"city": "Paris"}}\n</tool_call>'
+        )
+        result = self.detector.detect_and_parse(text, self.tools)
+        self.assertEqual(
+            [call.name for call in result.calls], ["search", "get_weather"]
+        )
+        self.assertEqual(
+            json.loads(result.calls[0].parameters)["query"],
+            "see </tool_call> here",
+        )
+        self.assertEqual(result.normal_text, "")
+
+    def test_malformed_call_does_not_drop_valid_sibling(self):
+        """One span that is not JSON stays in content; a valid sibling is kept."""
+        bad = "<tool_call>not valid json</tool_call>"
+        good = '<tool_call>{"name": "get_weather", "arguments": {"city": "Beijing"}}</tool_call>'
+        for label, text in (
+            ("bad-then-good", bad + good),
+            ("good-then-bad", good + bad),
+        ):
+            with self.subTest(order=label):
+                result = HermesDetector().detect_and_parse(text, self.tools)
+                self.assertEqual(len(result.calls), 1)
+                self.assertEqual(result.calls[0].name, "get_weather")
+                self.assertEqual(
+                    json.loads(result.calls[0].parameters)["city"], "Beijing"
+                )
+                self.assertEqual(result.normal_text, bad)
+
+    def _streamed(self, text: str, chunking: str):
+        detector = HermesDetector()
+        chunks = [text] if chunking == "whole" else list(text)
+        normal = ""
+        calls = []
+        for chunk in chunks:
+            for result in detector.parse_streaming_segments(chunk, self.tools):
+                normal += result.normal_text
+                calls.extend(result.calls)
+        finished = detector.finish(self.tools)
+        normal += finished.normal_text
+        calls.extend(finished.calls)
+
+        assembled = {}
+        order = []
+        for call in calls:
+            slot = assembled.get(call.tool_index)
+            if slot is None:
+                slot = {"name": None, "parameters": ""}
+                assembled[call.tool_index] = slot
+                order.append(call.tool_index)
+            if call.name:
+                slot["name"] = call.name
+            if call.parameters:
+                slot["parameters"] += call.parameters
+        return normal, [
+            (assembled[i]["name"], assembled[i]["parameters"]) for i in order
+        ]
+
+    def test_streaming_matches_non_streaming(self):
+        """Character-sized and whole-buffer streams match one-shot parsing."""
+        bad = "<tool_call>not valid json</tool_call>"
+        weather = '<tool_call>{"name": "get_weather", "arguments": {"city": "Beijing"}}</tool_call>'
+        search = '<tool_call>{"name": "search", "arguments": {"query": "explain the </tool_call> token"}}</tool_call>'
+        cases = {
+            "end-token-in-argument": search + weather,
+            "two-valid-calls": weather
+            + search.replace("explain the </tool_call> token", "restaurants"),
+            "bad-then-good": bad + weather,
+            "good-then-bad": weather + bad,
+        }
+        for name, text in cases.items():
+            direct = HermesDetector().detect_and_parse(text, self.tools)
+            expected = [(call.name, call.parameters) for call in direct.calls]
+            for chunking in ("chars", "whole"):
+                with self.subTest(case=name, chunking=chunking):
+                    normal, streamed = self._streamed(text, chunking)
+                    self.assertEqual(normal, direct.normal_text)
+                    self.assertEqual(streamed, expected)
+
     # ==================== structure_info Tests ====================
 
     def test_structure_info(self):
