@@ -41,6 +41,8 @@ _DFLASH_ATTENTION_MODES = frozenset({"gqa", "mha", "mla"})
 logger = logging.getLogger(__name__)
 
 _DFLASH_CHAIN_VERIFY_BUFFERS: dict[tuple[Optional[int], int], dict[str, Any]] = {}
+# Buffers a growth replaced: a CUDA graph captured on them keeps writing there.
+_DFLASH_CHAIN_VERIFY_RETIRED: list[dict[str, Any]] = []
 _DFLASH_VERIFY_SKIP_CUSTOM_MASK_BACKENDS = frozenset(
     {
         "FlashInferAttnBackend",
@@ -234,6 +236,8 @@ def _get_or_create_chain_verify_buffers(
     cached = _DFLASH_CHAIN_VERIFY_BUFFERS.get(key)
     cap_bs = 0 if cached is None else int(cached["cap_bs"])
     if cap_bs < bs:
+        if cached is not None:
+            _DFLASH_CHAIN_VERIFY_RETIRED.append(cached)
         new_cap = max(int(bs), cap_bs * 2 if cap_bs > 0 else int(bs))
         retrieve_index = torch.arange(
             new_cap * draft_token_num, dtype=torch.int64, device=device
@@ -353,6 +357,19 @@ def get_dflash_attention_sliding_window_size(config: Any) -> Optional[int]:
 
     # HF sliding windows include the current token; SGLang stores window_left.
     return int(sliding_window) - 1
+
+
+def dflash_draft_window_pages(draft_hf_config: Any, *, page_size: int) -> int:
+    """Trailing pages of draft KV a sliding-window-only DFLASH/DSPARK draft
+    reads; 0 when any draft layer attends to the whole prompt, so a PD sender
+    must ship every draft page."""
+    layer_types = get_dflash_layer_types(draft_hf_config)
+    if not layer_types or any(t != "sliding_attention" for t in layer_types):
+        return 0
+    window = get_dflash_attention_sliding_window_size(draft_hf_config)
+    # Two spare pages cover the partial last page and draft queries placed
+    # at or before the last prompt token.
+    return -(-window // page_size) + 2
 
 
 def _cfg_get(config: Any, key: str, default: Any = None) -> Any:
@@ -1158,8 +1175,8 @@ def build_speculative_verify_target_probs(
     from sglang.srt.utils import is_cuda
 
     device = next_token_logits.device
-    need_top_k = sampling_info.need_top_k_sampling
-    need_top_p = sampling_info.need_top_p_sampling
+    need_top_k = sampling_info.facts.need_top_k
+    need_top_p = sampling_info.facts.need_top_p
     expanded_temperature = torch.repeat_interleave(
         sampling_info.temperatures, draft_token_num, dim=0
     )
@@ -1228,7 +1245,7 @@ def build_speculative_verify_target_probs(
                 target_probs,
                 torch.repeat_interleave(sampling_info.top_ks, draft_token_num, dim=0),
             )
-    if sampling_info.need_min_p_sampling:
+    if sampling_info.facts.need_min_p:
         target_probs = min_p_renorm_prob(
             target_probs,
             torch.repeat_interleave(sampling_info.min_ps, draft_token_num, dim=0),
