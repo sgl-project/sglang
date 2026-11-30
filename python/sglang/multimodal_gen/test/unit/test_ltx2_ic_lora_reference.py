@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import torch
+from PIL import Image
 from safetensors.torch import save_file
 
 from sglang.multimodal_gen.configs.pipeline_configs.ltx_2_5 import (
@@ -177,6 +178,24 @@ class TestLTX2ReferencePreprocessing(CustomTestCase):
             frames, width=64, height=32, device=torch.device("cpu"), dtype=torch.float32
         )
         self.assertEqual(tuple(video.shape), (1, 3, 1, 32, 64))
+
+    def test_downscale_matches_pil_bilinear(self):
+        # diffusers resizes references with PIL (antialiased when shrinking)
+        rng = np.random.default_rng(0)
+        frame = (rng.random((64, 128, 3)) * 255).astype(np.uint8)
+        frame = np.asarray(Image.fromarray(frame).resize((128, 64), Image.BOX))
+        video = LTX2ReferenceEncodingStage._frames_to_video_tensor(
+            frame[None],
+            width=64,
+            height=32,
+            device=torch.device("cpu"),
+            dtype=torch.float32,
+        )
+        got = (video[0, :, 0].permute(1, 2, 0) + 1.0) * 127.5
+        want = np.asarray(
+            Image.fromarray(frame).resize((64, 32), Image.BILINEAR), np.float32
+        )
+        self.assertLess(float(np.abs(got.numpy() - want).mean()), 1.0)
 
     def test_reference_size_rounds_down_to_vae_grid(self):
         size = LTX2ReferenceEncodingStage._reference_size

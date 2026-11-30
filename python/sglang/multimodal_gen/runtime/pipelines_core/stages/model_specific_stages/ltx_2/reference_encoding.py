@@ -10,6 +10,7 @@ target grid, and drops them from the DiT output.
 
 import os
 import weakref
+from urllib.parse import urlparse
 
 import numpy as np
 import torch
@@ -110,7 +111,7 @@ class LTX2ReferenceEncodingStage(LTX2ImageEncodingStage):
 
     @staticmethod
     def _load_reference_frames(path: str, max_frames: int, temporal_compression: int):
-        if os.path.splitext(path)[1].lower() in _IMAGE_EXTENSIONS:
+        if os.path.splitext(urlparse(path).path)[1].lower() in _IMAGE_EXTENSIONS:
             frames = [load_image(path)]
         else:
             frames = load_video(path, max_frames=max_frames)
@@ -127,14 +128,21 @@ class LTX2ReferenceEncodingStage(LTX2ImageEncodingStage):
         device: torch.device,
         dtype: torch.dtype,
     ) -> torch.Tensor:
-        """uint8 [F, H, W, 3] -> [1, 3, F, height, width] in [-1, 1]; scale-to-cover + center-crop."""
+        """uint8 [F, H, W, 3] -> [1, 3, F, height, width] in [-1, 1]; scale-to-cover + center-crop.
+
+        Bilinear with antialiasing, like the PIL resize in diffusers' video processor.
+        """
         video = torch.from_numpy(frames).to(device).permute(0, 3, 1, 2).float()
         src_h, src_w = video.shape[2], video.shape[3]
         if (src_h, src_w) != (height, width):
             scale = max(height / src_h, width / src_w)
             new_h, new_w = round(src_h * scale), round(src_w * scale)
             video = torch.nn.functional.interpolate(
-                video, size=(new_h, new_w), mode="bilinear", align_corners=False
+                video,
+                size=(new_h, new_w),
+                mode="bilinear",
+                align_corners=False,
+                antialias=True,
             )
             top, left = (new_h - height) // 2, (new_w - width) // 2
             video = video[:, :, top : top + height, left : left + width]
