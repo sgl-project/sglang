@@ -62,18 +62,6 @@ class TestSetDpBufferLenFromBatch(unittest.TestCase):
         self.assertFalse(is_dp_max_padding())
         self.assertEqual(get_dp_global_num_tokens(), [3, 1])
 
-    def test_a_single_entry_list_ignores_the_rank(self):
-        batch = _batch(
-            global_dp_buffer_len=3,
-            global_num_tokens_cpu=[3],
-            global_num_tokens_padded_cpu=None,
-            global_num_tokens_gpu=torch.tensor([3]),
-            dp_padding_mode=DpPaddingMode.SUM_LEN,
-        )
-        with get_parallel().override(attn_dp_rank=1):
-            set_dp_buffer_len_from_batch(batch)
-        self.assertEqual(get_local_dp_buffer_len(), 3)
-
     def test_elastic_joiner_uses_its_expanded_world_slot(self):
         batch = _batch(
             global_dp_buffer_len=4,

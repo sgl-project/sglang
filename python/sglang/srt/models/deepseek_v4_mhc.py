@@ -42,6 +42,7 @@ from sglang.kernels.ops.quantization.fp8_kernel import (
 )
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.environ import envs
+from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.quantization.mxfp8_input import (
     Mxfp8SwizzledInput,
@@ -366,8 +367,7 @@ def mix_stats_from_state(
 ) -> HcTriplet:
     """``mix_stats``, unless the combine already stashed the triplet.
 
-    The A5 NPU combine (``mhc_pre_dpskv4`` with ``cann_recipes_infer_cann920``,
-    see ``_npu_combine_premix``) predicts
+    The NPU combine (``mhc_pre_dpskv4``, see ``_npu_combine_premix``) predicts
     this sublayer's ``(pre, post, comb)`` as a by-product and parks it on
     ``state.stats``.  This consumes the fused operator's coefficients exactly
     like the target model does (``precomputed=state.stats`` through
@@ -550,18 +550,7 @@ def _npu_combine_premix(
     x: torch.Tensor,
     apply_pre: Optional[torch.Tensor],
 ) -> torch.Tensor:
-    """A5 single-pass mHC pre-mix + coefficient prediction.
-
-    ``combine`` collapses the streams and ``mix_stats`` predicts the triplet in
-    two steps elsewhere; the AscendC kernel does both in one launch -- it folds
-    the residual with the *previous* sublayer's pre-mix and returns this
-    sublayer's own ``(pre, post, comb)``. Those coefficients are stashed on
-    ``state.stats``, which ``_compute_triplet`` prefers over re-predicting, so the
-    post that follows consumes them.
-
-    Recipes: models/deepseek_v4_1/models/modules/op_impls/mhc.py L57-L71
-    (``hc_pre_ascendc``) and modeling_deepseek.py L1621-L1624 / L1638-L1640.
-    """
+    """Fold the previous pre-mix and cache the current triplet in one NPU call."""
     cfg = hc.cfg
     if x.shape[0] == 0:
         # Idle / DP-padding rank: nothing to mix, and the coefficient writers
@@ -590,7 +579,6 @@ def _npu_combine_premix(
         cfg.rms_eps,
         pre_mix=apply_pre,
         return_pre=True,
-        impl="cann_recipes_infer_cann920",
     )
     state.stats = (pre, post_mix, comb)
     return hc.norm(y)
@@ -656,6 +644,11 @@ def _combine(
 # ---------------------------------------------------------------------------
 
 
+def combine_premix(x: torch.Tensor, pre: torch.Tensor) -> torch.Tensor:
+    """Collapse ``[T, mult, H]`` with a pre-mix, accumulating in FP32."""
+    return (pre.unsqueeze(-1) * x.float()).sum(dim=1).to(x.dtype)
+
+
 def post(
     cfg: HcConfig,
     x: torch.Tensor,
@@ -669,6 +662,10 @@ def post(
 
     if _is_npu:
         if cfg.pre_from_prev:
+            if not is_npu_arch35():
+                from sglang.srt.hardware_backend.npu.dsv4.dsv4_mhc import post_torch
+
+                return post_torch(x, residual, post_mix, comb)
             # V4.1 (A5) CANN mhc_post(x, hRes, hOut, hPost): the residual is
             # the base stream, comb its res-mixing matrix, x the sublayer
             # output and post its post-mix.

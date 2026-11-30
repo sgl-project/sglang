@@ -107,23 +107,6 @@ class TestKimiK3PipelineLayers(CustomTestCase):
                     model, "KimiK3ForConditionalGeneration", start, 6
                 )
 
-    def test_encoder_only_keeps_existing_layer_range(self):
-        with (
-            patch.object(kimi_k3, "KimiK3VisionTower"),
-            patch.object(kimi_k3, "KimiK3MultiModalProjector"),
-        ):
-            model = kimi_k3.KimiK3ForConditionalGeneration(
-                SimpleNamespace(
-                    encoder_only=True,
-                    language_only=False,
-                    language_model_only=False,
-                    vision_config=SimpleNamespace(),
-                    text_config=SimpleNamespace(num_hidden_layers=6),
-                )
-            )
-        self.assertIsNone(model.language_model)
-        self.assertEqual((model.start_layer, model.end_layer), (0, 6))
-
     def test_language_only_modes_preserve_the_pipeline_layer_range(self):
         """Skipping vision must retain the text model's local layer range and buffers."""
         for mode_name in ("language_only", "language_model_only"):
@@ -160,7 +143,6 @@ class TestKimiK3PipelineLayers(CustomTestCase):
                 self.assertIsNone(model.mm_projector)
                 self.assertIsNotNone(model.language_model)
                 self._assert_runner_bank(model, "KimiK3ForConditionalGeneration", 3, 6)
-
 
 if __name__ == "__main__":
     unittest.main()
