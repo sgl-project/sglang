@@ -95,6 +95,20 @@ class LTX2ReferenceEncodingStage(LTX2ImageEncodingStage):
         return factors
 
     @staticmethod
+    def _reference_size(
+        width: int, height: int, factor: int, vae_scale_factor: int
+    ) -> tuple[int, int]:
+        """(width, height) / factor, rounded down to the VAE grid (as diffusers' video processor does)."""
+        ref_width = width // factor // vae_scale_factor * vae_scale_factor
+        ref_height = height // factor // vae_scale_factor * vae_scale_factor
+        if ref_width == 0 or ref_height == 0:
+            raise ValueError(
+                f"Reference size {width}x{height} / {factor} is below the VAE grid "
+                f"({vae_scale_factor} px)."
+            )
+        return ref_width, ref_height
+
+    @staticmethod
     def _load_reference_frames(path: str, max_frames: int, temporal_compression: int):
         if os.path.splitext(path)[1].lower() in _IMAGE_EXTENSIONS:
             frames = [load_image(path)]
@@ -156,18 +170,10 @@ class LTX2ReferenceEncodingStage(LTX2ImageEncodingStage):
         pipeline_config = server_args.pipeline_config
         factors = self._resolve_downscale_factors(batch, len(paths))
         vae_sf = int(pipeline_config.vae_scale_factor)
-        ref_sizes = []
-        for factor in factors:
-            ref_height, ref_width = (
-                int(batch.height) // factor,
-                int(batch.width) // factor,
-            )
-            if ref_height % vae_sf or ref_width % vae_sf:
-                raise ValueError(
-                    f"Reference size {ref_width}x{ref_height} (target / {factor}) must be "
-                    f"a multiple of {vae_sf}."
-                )
-            ref_sizes.append((ref_width, ref_height))
+        ref_sizes = [
+            self._reference_size(int(batch.width), int(batch.height), f, vae_sf)
+            for f in factors
+        ]
 
         device = get_local_torch_device()
         dtype = batch.latents.dtype

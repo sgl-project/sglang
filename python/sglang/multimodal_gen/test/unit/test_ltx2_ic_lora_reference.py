@@ -178,6 +178,15 @@ class TestLTX2ReferencePreprocessing(CustomTestCase):
         )
         self.assertEqual(tuple(video.shape), (1, 3, 1, 32, 64))
 
+    def test_reference_size_rounds_down_to_vae_grid(self):
+        size = LTX2ReferenceEncodingStage._reference_size
+        self.assertEqual(size(960, 544, 1, 32), (960, 544))
+        self.assertEqual(size(1024, 576, 2, 32), (512, 288))
+        # 960x544 / 2 = 480x272: diffusers encodes a centre crop of 480x256
+        self.assertEqual(size(960, 544, 2, 32), (480, 256))
+        with self.assertRaises(ValueError):
+            size(64, 32, 2, 32)
+
     @staticmethod
     def _stage(*metadata):
         stage = object.__new__(LTX2ReferenceEncodingStage)
