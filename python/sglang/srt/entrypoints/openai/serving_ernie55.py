@@ -82,8 +82,10 @@ class Ernie55ChatEncodingAdapter:
         self._hooks = chat_hooks
         self._accepted_render_kwargs = _accepted_render_kwargs(tokenizer)
         self._warned_template_kwargs: set[str] = set()
-        self._think_start_id, self._think_end_id = tokenizer.convert_tokens_to_ids(
-            ["<ernie:think>", "</ernie:think>"]
+        self._turn_start_id, self._think_start_id, self._think_end_id = (
+            tokenizer.convert_tokens_to_ids(
+                ["<|ernie:im_start|>", "<ernie:think>", "</ernie:think>"]
+            )
         )
         # Checkpoints whose renderer takes response_format state it in the prompt,
         # in the checkpoint's own wording; older ones render without it.
@@ -136,11 +138,13 @@ class Ernie55ChatEncodingAdapter:
         return out
 
     def _prompt_ids_close_reasoning(self, prompt_ids: list[int]) -> bool:
-        """Whether the last think marker in ``prompt_ids`` closes its block."""
+        """Whether the final turn of ``prompt_ids`` closes its think block. Ids
+        without ERNIE's turn marker were built by another template, which leaves
+        the block as the prefix wrote it."""
         for token in reversed(prompt_ids):
             if token == self._think_end_id:
-                return True
-            if token == self._think_start_id:
+                return self._turn_start_id in prompt_ids
+            if token in (self._think_start_id, self._turn_start_id):
                 return False
         return False
 

@@ -50,7 +50,6 @@ from sglang.srt.models.ernie55 import (
     Ernie5_5HcHead,
     Ernie5_5LogitsProcessor,
     Ernie5_5WeightLoader,
-    allocate_ernie_mega_moe_buffers,
     check_supported_deployment,
     logits_rows,
     scatter_rows,
@@ -212,7 +211,6 @@ class Ernie5_5_MoeForCausalLMNextN(nn.Module):
         # Splits kv_b_proj of the one MLA layer, model.decoder.
         DeepseekV2WeightLoaderMixin.post_load_weights(self, is_nextn=True)
         self.model.decoder.self_attn.postmix.fold()
-        allocate_ernie_mega_moe_buffers(self)
 
 
 class _Ernie5_5NextNWeightLoader(Ernie5_5WeightLoader):

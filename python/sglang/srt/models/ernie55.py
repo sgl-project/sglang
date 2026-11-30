@@ -40,7 +40,10 @@ from sglang.kernels.ops.gemm.bf16_fp32 import linear_bf16_fp32
 from sglang.kernels.ops.layernorm.mhc import mhc_post, mhc_pre
 from sglang.kernels.ops.layernorm.mhc_head import fused_hc_head
 from sglang.kernels.ops.moe.multi_router import multi_router_topk
-from sglang.srt.configs.ernie55 import Ernie5_5_MoeConfig
+from sglang.srt.configs.ernie55 import (
+    Ernie5_5_MoeConfig,
+    check_mega_moe_situ_betas,
+)
 from sglang.srt.distributed import tensor_model_parallel_all_reduce
 from sglang.srt.environ import envs
 from sglang.srt.layers.activation import SituAndMul
@@ -562,6 +565,9 @@ class Ernie5_5Moe(nn.Module):
         self._mega_top_k = config.num_experts_per_tok
         self._mega_intermediate_size = config.moe_intermediate_size
         self._use_mega_moe = get_moe_a2a_backend().is_megamoe()
+        if self._use_mega_moe:
+            # Each checkpoint (target, or a separate MTP draft) carries its own pair.
+            check_mega_moe_situ_betas(config)
 
     def _route(self, hidden_states, gating_output, topk, renormalize):
         # gating_output is the raw [T, 2E] gate|gate_1 GEMM output.
@@ -574,7 +580,7 @@ class Ernie5_5Moe(nn.Module):
             num_routers=2,
         )
 
-    def _mega_moe_buffer(self):
+    def mega_moe_buffer(self):
         from sglang.srt.layers.moe.mega_moe import (
             _get_mega_moe_symm_buffer,
             _mega_moe_mma_type,
@@ -619,7 +625,7 @@ class Ernie5_5Moe(nn.Module):
             # The kernel bakes SiTU beta=4.0/linear_beta=25.0, checked at startup.
             activation="situ",
             # The buffer allocated at load, so the forward never keys a second one.
-            buf=self._mega_moe_buffer(),
+            buf=self.mega_moe_buffer(),
         )
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -686,14 +692,6 @@ class Ernie5_5Moe(nn.Module):
 
         handles = self.experts.dispatcher.register_deepep_dispatch_hook(hook)
         return result
-
-
-def allocate_ernie_mega_moe_buffers(model: nn.Module) -> None:
-    """Allocate the MegaMoE symmetric buffers at load, before the KV cache is
-    sized, so the KV budget charges them like the weights."""
-    for module in model.modules():
-        if isinstance(module, Ernie5_5Moe) and module._use_mega_moe:
-            module._mega_moe_buffer()
 
 
 class Ernie5_5DecoderLayer(nn.Module):
@@ -1105,7 +1103,6 @@ class Ernie5_5_MoeForCausalLM(nn.Module):
         DeepseekV2WeightLoaderMixin.post_load_weights(self)
         for layer in self.model.layers[self.start_layer : self.end_layer]:
             layer.self_attn.postmix.fold()
-        allocate_ernie_mega_moe_buffers(self)
 
 
 # wo_a's fp8 block edge, as fp8_einsum's recipe=(1, 128, 128) reads it.
