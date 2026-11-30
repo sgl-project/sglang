@@ -1162,6 +1162,41 @@ class TestFusedDraftDecision(CustomTestCase):
             )
             self.assertIn("NEXTN head with one layer per runner", declined)
 
+    def test_a_row_backend_declines_an_mxfp8_kv_cache(self):
+        """Packed host rows carry no MXFP8 scales: an MXFP8 target keeps a fused
+        head only where whole entries back up, while the same FP8 rows without
+        MXFP8 scales pack."""
+        from sglang.srt.mem_cache.kv.layout.base import _store_dtype_for
+
+        fp8 = torch.float8_e4m3fn
+        region = DenseDraftRegion(
+            lane_num=1,
+            head_num=4,
+            head_dim=128,
+            store_dtype=_store_dtype_for(fp8),
+            kv_dtype=fp8,
+        )
+        placement = FusedDraftPlacement.from_counts(
+            counts={"full": [1]}, regions={"full": region}
+        )
+
+        def declined(kv_cache_dtype_flag, storage):
+            return self._decide(
+                host="mamba",
+                nextn=True,
+                hicache=True,
+                hicache_storage=storage,
+                host_kv_dtype=fp8,
+                host_head_dim=128,
+                kv_cache_dtype_flag=kv_cache_dtype_flag,
+                decide=lambda cfg: cfg._hicache_fused_eagle_declined(placement),
+            )
+
+        self.assertIn("MXFP8", declined("mxfp8", "mooncake"))
+        self.assertIsNone(declined("fp8_e4m3", "mooncake"))
+        for storage in (None, "file", "mori"):
+            self.assertIsNone(declined("mxfp8", storage), storage)
+
     def test_only_a_row_backend_needs_the_targets_row_shape(self):
         """A host of whole entries copies any row shape as it is, so these fuse
         with no backend and are declined only where the rows would have to pack."""

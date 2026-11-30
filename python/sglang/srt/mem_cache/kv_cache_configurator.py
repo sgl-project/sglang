@@ -1538,7 +1538,8 @@ class KVCacheConfigurator:
         where the storage backend keeps whole entries: on a hybrid-SWA host for
         any draft, and on a full + state host for a NEXTN head. A backend that
         copies rows layer by layer keeps them only as layers packed after the
-        target's, in the target's row shape, on a full + state host. Other hosts
+        target's, in the target's row shape, on a full + state host, and not for
+        an MXFP8 KV cache, whose scales packed rows do not carry. Other hosts
         are declined."""
         from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
             HybridCacheController,
@@ -1593,6 +1594,15 @@ class KVCacheConfigurator:
         )
         region = placement.region("full")
         host = plan.sub_pool("full").spec
+        if getattr(host, "is_mxfp8", False):
+            # The scales live in the entries beside the rows; only a host pool
+            # of whole entries keeps them.
+            return (
+                f"storage backend {backend!r} copies rows layer by layer, so a "
+                "fused draft's rows would pack after the target's, and packed "
+                "host rows do not carry an MXFP8 KV cache's scales. Use a storage "
+                "backend that keeps whole pages (none, 'file' or 'mori')"
+            )
         if region.token_replicas != 1:
             return declined
         if isinstance(region, MLADraftRegion):

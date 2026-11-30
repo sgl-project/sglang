@@ -245,7 +245,13 @@ class KVStorage:
                 f"sub-pool {name!r} pages span {band.page_size // band.pool_page_size} "
                 "pool pages, which per-layer host rows cannot address"
             )
-        return self.view(name).per_layer_host_layout()
+        view = self.view(name)
+        if getattr(view, "is_mxfp8", False):
+            raise ValueError(
+                f"sub-pool {name!r} keeps MXFP8 scales in its entries, which "
+                "per-layer host rows do not carry"
+            )
+        return view.per_layer_host_layout()
 
     @property
     def allocator(self):
