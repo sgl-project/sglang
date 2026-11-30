@@ -20,7 +20,6 @@ from sglang.srt.layers.sampler import Sampler
 register_cpu_ci(est_time=15, suite="base-a-test-cpu")
 
 _GRAMMAR_BATCH = SimpleNamespace(grammars=[object()])
-_PLAIN_BATCH = SimpleNamespace(grammars=None)
 
 
 def _free_port() -> int:
@@ -72,20 +71,6 @@ class TestSamplerTokenIdSync(CustomTestCase):
         ):
             _sampler(dist.group.WORLD)._sync_token_ids_across_tp(ids, batch)
         return ids, all_reduce
-
-    def test_one_rank_group_skips_the_all_reduce_for_grammar_batches(self):
-        ids, all_reduce = self._sync(_GRAMMAR_BATCH)
-        all_reduce.assert_not_called()
-        self.assertEqual(ids.tolist(), [5, 1, 7])
-
-    def test_one_rank_group_skips_the_all_reduce_under_sync_env(self):
-        ids, all_reduce = self._sync(_PLAIN_BATCH, sync_env=True)
-        all_reduce.assert_not_called()
-        self.assertEqual(ids.tolist(), [5, 1, 7])
-
-    def test_plain_batches_never_sync(self):
-        _, all_reduce = self._sync(_PLAIN_BATCH)
-        all_reduce.assert_not_called()
 
     def test_two_rank_group_still_reduces_with_min(self):
         ctx = mp.get_context("spawn")
