@@ -5,9 +5,16 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
-from tokenizers import Tokenizer, decoders, models, pre_tokenizers
+from tokenizers import (
+    AddedToken,
+    Tokenizer,
+    decoders,
+    models,
+    normalizers,
+    pre_tokenizers,
+)
 from transformers import Ministral3Config, PreTrainedTokenizerFast
 
 from sglang.srt.configs.nemotron_decision import (
@@ -63,6 +70,141 @@ class TestNemotronDecisionEncoding(CustomTestCase):
             tokenizer=self.tokenizer,
             max_prompt_tokens=4096,
         )
+
+    def _separator_encoder(self, separator="<SPECIAL_101>"):
+        self.config.state_end_token_id = self.tokenizer.convert_tokens_to_ids(separator)
+        return NemotronDecideEncoder(
+            config=self.config,
+            metadata=self.metadata,
+            tokenizer=self.tokenizer,
+            max_prompt_tokens=4096,
+        )
+
+    def _assert_cached_content_matches_full_encoding(self, encoder, contents):
+        expected = [encoder._encode_content(content) for content in contents]
+        cache = {}
+        actual = [
+            encoder._encode_content(content, prefix_cache=cache) for content in contents
+        ]
+        self.assertEqual(actual, expected)
+
+    def test_state_tokens_are_reused_only_within_each_interleaved_request(self):
+        questions = {
+            "city": SimpleNamespace(
+                type="choice",
+                instructions="Which city?",
+                criteria={"Paris": "Paris", "Berlin": "Berlin"},
+            ),
+            "present": SimpleNamespace(
+                type="noul", instructions="Is Paris present?", criteria=None
+            ),
+        }
+        states = [
+            {"city": "Paris " * 100, "literal": "<SPECIAL_101>"},
+            {"city": "Berlin " * 100, "literal": "<SPECIAL_100>"},
+            {"city": "Paris " * 100, "literal": "<SPECIAL_101>"},
+        ]
+        encoder = self._separator_encoder()
+        expected = [
+            [encoder.encode(state, question, {}) for question in questions.values()]
+            for state in states
+        ]
+        with patch.object(
+            self.tokenizer, "encode", wraps=self.tokenizer.encode
+        ) as tokenize:
+            requests = [
+                encoder.encode_questions(state, questions, {}) for state in states
+            ]
+            actual = [[next(request)] for request in requests]
+            for index, request in enumerate(requests):
+                actual[index].append(next(request))
+            self.assertEqual(actual, expected)
+            self.assertEqual(
+                sum('"state"' in call.args[0] for call in tokenize.call_args_list),
+                len(states),
+            )
+
+    def test_reuse_preserves_template_prefixes_and_added_token_whitespace(self):
+        self.tokenizer.add_special_tokens(
+            {
+                "additional_special_tokens": [
+                    AddedToken("<SPECIAL_101>", rstrip=True, normalized=False)
+                ]
+            }
+        )
+        questions = {
+            name: SimpleNamespace(type="noul", instructions=text, criteria=None)
+            for name, text in enumerate(("Ready?", "Is the city present?", "Ready?"))
+        }
+        for template in (
+            "{{ decision_content | replace('<SPECIAL_101>', '<SPECIAL_101>   ') }}<SPECIAL_100>",
+            "{{ decision_content | length }}:{{ decision_content }}<SPECIAL_100>",
+        ):
+            with self.subTest(template=template):
+                self.metadata["chat_template"] = template
+                encoder = self._separator_encoder()
+                state = {"city": "Montréal", "escaped": r"\u003c", "quote": '"'}
+                expected = [
+                    encoder.encode(state, question, {})
+                    for question in questions.values()
+                ]
+                self.assertEqual(
+                    list(encoder.encode_questions(state, questions, {})), expected
+                )
+
+    def test_separator_text_inside_another_added_token_keeps_full_prompt_encoding(self):
+        self.tokenizer.add_special_tokens(
+            {"additional_special_tokens": ["prefix<SPECIAL_101>suffix"]}
+        )
+        self.metadata["chat_template"] = (
+            "{% if 'Expand?' in decision_content %}"
+            "{{ decision_content | replace('<SPECIAL_101>', 'prefix<SPECIAL_101>suffix') }}"
+            "{% else %}{{ decision_content | replace('<SPECIAL_101>', 'prefix<SPECIAL_101>') }}"
+            "{% endif %}<SPECIAL_100>"
+        )
+        encoder = self._separator_encoder()
+        contents = [
+            dict(state={"city": "Paris"}, question=question, options=[])
+            for question in ("First?", "Expand?", "Expand? Again?", "First?")
+        ]
+        self._assert_cached_content_matches_full_encoding(encoder, contents)
+
+    def test_word_boundary_separator_keeps_full_prompt_encoding(self):
+        self.tokenizer.add_special_tokens(
+            {
+                "additional_special_tokens": [
+                    AddedToken("<SPECIAL_101>", normalized=False, single_word=True)
+                ]
+            }
+        )
+        self.metadata["chat_template"] = (
+            "{% if 'Expand?' in decision_content %}"
+            "{{ decision_content | replace('<SPECIAL_101>', ' <SPECIAL_101>word') }}"
+            "{% else %}{{ decision_content | replace('<SPECIAL_101>', ' <SPECIAL_101>') }}{% endif %}<SPECIAL_100>"
+        )
+        encoder = self._separator_encoder()
+        self._assert_cached_content_matches_full_encoding(
+            encoder,
+            [
+                dict(state="Paris", question=question, options=[])
+                for question in ("First?", "Expand?")
+            ],
+        )
+
+    def test_normalized_separator_aliases_keep_full_prompt_encoding(self):
+        self.tokenizer.backend_tokenizer.normalizer = normalizers.NFC()
+        self.tokenizer.add_tokens([AddedToken("SEPÅ", normalized=True)])
+        self.metadata["chat_template"] = (
+            "{% if 'Expand?' in decision_content %}"
+            "{{ decision_content | replace('SEPÅ', 'SEPÅ\u0301') }}"
+            "{% else %}{{ decision_content }}{% endif %}<SPECIAL_100>"
+        )
+        encoder = self._separator_encoder("SEPÅ")
+        contents = [
+            dict(state="Paris", question=question, options=[])
+            for question in ("First?", "Expand?")
+        ]
+        self._assert_cached_content_matches_full_encoding(encoder, contents)
 
     def test_separator_and_literal_controls_match_checkpoint_prompt_tokens(self):
         self.config.state_end_token_id = self.tokenizer.convert_tokens_to_ids(
@@ -240,6 +382,20 @@ class TestNemotronDecisionEncoding(CustomTestCase):
         question.criteria.update(c="C", d="D")
         self.assertIn("2–3", self.encoder.validate_request(request))
 
+        encoder = self._separator_encoder()
+        first = encoder.encode({}, view, {})
+        encoder.max_prompt_tokens = len(first[0])
+        questions = {
+            "short": view,
+            "long": SimpleNamespace(
+                type="noul", instructions="Ready? " * 100, criteria=None
+            ),
+        }
+        encoded = encoder.encode_questions({}, questions, {})
+        self.assertEqual(next(encoded), first)
+        with self.assertRaisesRegex(ValueError, "question 'long'.*cannot be chunked"):
+            next(encoded)
+
     def test_serving_applies_each_question_temperature_without_changing_label_mass(
         self,
     ):
@@ -249,6 +405,7 @@ class TestNemotronDecisionEncoding(CustomTestCase):
 
         self.metadata["temperature"] = {"choice": 2.0, "score": 3.0, "noul": 0.5}
         self.metadata["max_questions"] = 3
+        self.encoder = self._separator_encoder()
         request = NemotronDecisionRequest(
             model="decision-test",
             state={"city": "Paris"},
@@ -286,9 +443,15 @@ class TestNemotronDecisionEncoding(CustomTestCase):
             score_prompts=AsyncMock(return_value=result),
         )
         adapted, processed = handler._convert_to_internal_request(request)
-        response = asyncio.run(
-            handler._handle_non_streaming_request(adapted, processed, None)
-        )
+        with patch.object(
+            self.tokenizer, "encode", wraps=self.tokenizer.encode
+        ) as tokenize:
+            response = asyncio.run(
+                handler._handle_non_streaming_request(adapted, processed, None)
+            )
+            self.assertEqual(
+                sum('"state"' in call.args[0] for call in tokenize.call_args_list), 1
+            )
         self.assertEqual(response.status_code, 200)
         answers = json.loads(response.body)["answers"]
         self.assertAlmostEqual(answers["city"]["probabilities"]["Paris"], 3 / 4)
@@ -301,6 +464,14 @@ class TestNemotronDecisionEncoding(CustomTestCase):
             with self.subTest(question=question_id):
                 self.assertAlmostEqual(answers[question_id]["x_label_mass"], mass)
 
+        request.questions["rating"].criteria[0] = 1 << 80
+        adapted, processed = handler._convert_to_internal_request(request)
+        with self.assertRaisesRegex(
+            ValueError, "question 'rating': a level cannot be returned in the legend"
+        ):
+            asyncio.run(handler._handle_non_streaming_request(adapted, processed, None))
+        self.assertEqual(handler.tokenizer_manager.score_prompts.await_count, 1)
+
     def test_decisions_prompt_version_calibration_and_checkpoint_limits(self):
         from sglang.srt.entrypoints.openai.serving_decisions import (
             OpenAIServingDecisions,
@@ -310,6 +481,7 @@ class TestNemotronDecisionEncoding(CustomTestCase):
 
         self.metadata["max_questions"] = 3
         self.metadata["temperature"] = {"choice": 2.0, "score": 0.5, "noul": 1.0}
+        self.encoder = self._separator_encoder()
         request = NemotronDecisionsRequest(
             model="decision-test",
             input={"city": "Paris"},
@@ -361,9 +533,15 @@ class TestNemotronDecisionEncoding(CustomTestCase):
         )
         self.assertIsNone(handler._validate_request(request))
         encoded, processed = handler._convert_to_internal_request(request)
-        response = asyncio.run(
-            handler._handle_non_streaming_request(encoded, processed, None)
-        )
+        with patch.object(
+            self.tokenizer, "encode", wraps=self.tokenizer.encode
+        ) as tokenize:
+            response = asyncio.run(
+                handler._handle_non_streaming_request(encoded, processed, None)
+            )
+            self.assertEqual(
+                sum('"state"' in call.args[0] for call in tokenize.call_args_list), 1
+            )
         body = json.loads(response.body)
         self.assertEqual(body["prompt_format_version"], 2)
         answers = body["answers"]
@@ -373,7 +551,9 @@ class TestNemotronDecisionEncoding(CustomTestCase):
         for key, mass in (("city", 0.17), ("rating", 0.36), ("present", 0.2)):
             self.assertAlmostEqual(answers[key]["label_mass"], mass)
         prompt = json.loads(
-            self.tokenizer.decode(answers["present"]["prompt_token_ids"][:-1])
+            self.tokenizer.decode(answers["present"]["prompt_token_ids"][:-1]).replace(
+                self.encoder.state_end_token, ""
+            )
         )
         self.assertEqual(
             [x["meaning"] for x in prompt["options"]],

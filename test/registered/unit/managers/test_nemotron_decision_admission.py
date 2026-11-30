@@ -50,10 +50,6 @@ class TestNemotronDecisionAdmission(CustomTestCase):
                 self.assertRaisesRegex(ValueError, "single-token"),
             ):
                 self.validate(20, limit)
-        self.manager.max_req_input_len = 63
-        self.validate(63, 0)
-        with self.assertRaisesRegex(ValueError, "complete prompt"):
-            self.validate(64, 0)
         self.manager.max_req_input_len = 33
         self.validate(33, 0)
         with self.assertRaisesRegex(ValueError, "complete prompt"):

@@ -42,6 +42,7 @@ class NemotronDecideEncoder:
         self.control_tokens = re.compile("|".join(map(re.escape, controls)) or "(?!)")
         self.state_end_token_id = vars(config).get("state_end_token_id")
         self.state_end_token = ""
+        self.can_reuse_state_prefix = False
         if self.state_end_token_id is not None:
             token_id = self.state_end_token_id
             added = {
@@ -56,6 +57,17 @@ class NemotronDecideEncoder:
                     "state_end_token_id must name an added tokenizer token other than the mask token"
                 )
             self.state_end_token = added[token_id]
+            separator_token = tokenizer.added_tokens_decoder[token_id]
+            # Reuse needs a separator that matches independently of its neighbors.
+            self.can_reuse_state_prefix = (
+                not separator_token.normalized
+                and not separator_token.single_word
+                and not any(
+                    self.state_end_token in token
+                    for other_id, token in added.items()
+                    if other_id != token_id
+                )
+            )
             self._check_prompt(
                 self._encode_content(dict(state=None, question="", options=[]))
             )
@@ -75,7 +87,7 @@ class NemotronDecideEncoder:
                 return f"question {name!r} needs 2–{limit} options or levels"
         return None
 
-    def encode(self, state, question, chat_template_kwargs):
+    def encode(self, state, question, chat_template_kwargs, *, prefix_cache=None):
         if chat_template_kwargs:
             raise ValueError(
                 "Nemotron Decision's trained prompt takes no chat_template_kwargs"
@@ -108,7 +120,8 @@ class NemotronDecideEncoder:
             for code, (name, description) in zip(labels, entries)
         ]
         ids = self._encode_content(
-            dict(state=state, question=question.instructions, options=options)
+            dict(state=state, question=question.instructions, options=options),
+            prefix_cache=prefix_cache,
         )
         self._check_prompt(ids)
         if len(ids) > self.max_prompt_tokens:
@@ -118,6 +131,17 @@ class NemotronDecideEncoder:
         label_ids = self.label_ids[kind][: len(labels)]
         # The API's boolean view is yes/no; the trained head is false/true.
         return ids, label_ids[::-1] if kind == "noul" else label_ids, []
+
+    def encode_questions(self, state, questions, chat_template_kwargs):
+        # Keep state tokens within this request, including when iterators interleave.
+        prefix_cache = {}
+        for name, question in questions.items():
+            try:
+                yield self.encode(
+                    state, question, chat_template_kwargs, prefix_cache=prefix_cache
+                )
+            except ValueError as error:
+                raise ValueError(f"question {name!r}: {error}") from error
 
     def encode_decisions(self, request, chat_template_kwargs):
         questions = {}
@@ -149,11 +173,9 @@ class NemotronDecideEncoder:
         error = self.validate_request(adapted)
         if error is not None:
             raise ValueError(error)
-        for name, question in adapted.questions.items():
-            try:
-                yield self.encode(adapted.state, question, adapted.chat_template_kwargs)
-            except ValueError as error:
-                raise ValueError(f"question {name!r}: {error}") from error
+        yield from self.encode_questions(
+            adapted.state, adapted.questions, adapted.chat_template_kwargs
+        )
 
     def calibrate(self, kind, probabilities, logprobs, temperature=1.0):
         model_temperature = self.metadata.get("temperature", {}).get(kind, 1.0)
@@ -197,7 +219,7 @@ class NemotronDecideEncoder:
                 return '"' + text + '"'
             text = "".join((*pieces, text[last:]))
 
-    def _encode_content(self, content):
+    def _encode_content(self, content, *, prefix_cache=None):
         state = self._json_content(dict(state=content["state"]))[:-1]
         question = self._json_content(
             {key: value for key, value in content.items() if key != "state"}
@@ -209,7 +231,22 @@ class NemotronDecideEncoder:
             tokenize=False,
             add_generation_prompt=False,
         )
-        return self.tokenizer.encode(rendered, add_special_tokens=False)
+        if prefix_cache is None or not self.can_reuse_state_prefix:
+            return self.tokenizer.encode(rendered, add_special_tokens=False)
+        # Another added token can contain the separator text.
+        if rendered.count(self.state_end_token) != 1:
+            return self.tokenizer.encode(rendered, add_special_tokens=False)
+        prefix, separator, suffix = rendered.partition(self.state_end_token)
+        cached = prefix_cache.get(prefix) if separator else None
+        if cached is not None:
+            # Include the added token so its whitespace rules stay the same.
+            tail = self.tokenizer.encode(separator + suffix, add_special_tokens=False)
+            return cached + tail[1:]
+        ids = self.tokenizer.encode(rendered, add_special_tokens=False)
+        if separator and ids.count(self.state_end_token_id) == 1:
+            boundary = ids.index(self.state_end_token_id) + 1
+            prefix_cache[prefix] = ids[:boundary]
+        return ids
 
     def _check_prompt(self, ids):
         if (

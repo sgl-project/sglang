@@ -493,7 +493,7 @@ async def _encode_all(
         prompts.append(prompt_ids)
         label_token_ids.append(label_ids)
         image_data.append(images)
-        # Each question renders and tokenizes the whole input on the event loop.
+        # Yield between questions to keep other requests moving.
         await asyncio.sleep(0)
     return prompts, label_token_ids, image_data
 
