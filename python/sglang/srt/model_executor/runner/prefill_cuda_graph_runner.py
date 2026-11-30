@@ -360,7 +360,10 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
 
         # DSA sets use_mha=False inside piecewise/breakable graphs, so the MHA
         # companion never runs there and any prefix goes through sparse MLA.
-        # A hybrid backend (KDA + DSA) wraps DSA as its full-attention backend.
+        # DSA decides this itself, so it holds just as well when a hybrid
+        # backend (KDA + DSA: Kimi-K3.1, GLM-5.3-Flash) wraps DSA as its
+        # full-attention backend. The unwrap is therefore model-independent
+        # and does not depend on _kimi_k31_rocm_bcg.
         backend = self.model_runner.attn_backend
         backend = getattr(backend, "full_attn_backend", backend)
         return isinstance(backend, DeepseekSparseAttnBackend)
