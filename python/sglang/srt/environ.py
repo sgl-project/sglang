@@ -2615,6 +2615,8 @@ class Envs:
     SGLANG_ROCM_MUSE_DENSE_TUNED = EnvBool(True)
     SGLANG_ROCM_MUSE_SHARED_ROUTER_POOLER = EnvBool(True)
     SGLANG_ROCM_MUSE_JOINT_ROUTER_POOLER = EnvBool(True)
+    # Opt in to the gfx942 FNUZ joint kernel with its 64-KiB LDS launch table.
+    SGLANG_ROCM_GFX942_JOINT_FP8 = EnvBool(False)
     SGLANG_USE_CUSTOM_ROUTER_SUM = EnvBool(False)
 
     # ===================================================================

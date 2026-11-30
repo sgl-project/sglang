@@ -23,6 +23,7 @@ register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 from sglang.kernels.ops.gemm import fp8_prefill_gemm as prefill
 from sglang.kernels.ops.gemm import fp8w_small_m_gemm as small
 from sglang.kernels.ops.quantization import fp8_kernel
+from sglang.srt.environ import envs
 from sglang.srt.rocm_muse_spark import fused_norm_residual
 
 FNUZ = torch.float8_e4m3fnuz
@@ -96,18 +97,36 @@ class TestMuseSparkFp8Dtype(CustomTestCase):
         rp = _import_router_pooler_topk()
         other = torch.float8_e4m3fn if fp8_kernel.fp8_dtype is FNUZ else FNUZ
         packed = torch.empty(4608, 8192, dtype=torch.bfloat16)
-        pooler = (torch.empty(4096, 8192, dtype=small.F8), torch.empty(4096))
-        with patch.object(rp, "_fp8_joint_runs_here", return_value=True):
-            self.assertTrue(
-                rp.joint_router_pooler_fp8_applies(
-                    torch.empty(48, 8192, dtype=torch.float8_e4m3fn), packed, pooler
+        for dtype in (torch.float8_e4m3fn, FNUZ):
+            with (
+                self.subTest(dtype=dtype),
+                patch.object(rp, "_fp8_joint_runs_here", return_value=True),
+                patch.object(rp, "F8", dtype),
+            ):
+                pooler = (torch.empty(4096, 8192, dtype=dtype), torch.empty(4096))
+                xq = torch.empty(48, 8192, dtype=dtype)
+                self.assertTrue(rp.joint_router_pooler_fp8_applies(xq, packed, pooler))
+                self.assertTrue(
+                    rp.joint_router_pooler_fp8_applies(xq, packed, pooler[0])
                 )
-            )
-            self.assertFalse(
-                rp.joint_router_pooler_fp8_applies(
-                    torch.empty(48, 8192, dtype=FNUZ), packed, pooler
+                other_dtype = (
+                    FNUZ if dtype is torch.float8_e4m3fn else torch.float8_e4m3fn
                 )
-            )
+                self.assertFalse(
+                    rp.joint_router_pooler_fp8_applies(
+                        torch.empty(48, 8192, dtype=other_dtype), packed, pooler
+                    )
+                )
+                bad_pooler = (
+                    torch.empty(4096, 8192, dtype=other_dtype),
+                    torch.empty(4096),
+                )
+                self.assertFalse(
+                    rp.joint_router_pooler_fp8_applies(xq, packed, bad_pooler)
+                )
+                self.assertFalse(
+                    rp.joint_router_pooler_fp8_applies(xq, packed, bad_pooler[0])
+                )
         weight = (torch.empty(4096, 8192, dtype=small.F8), torch.empty(4096))
         self.assertTrue(
             prefill.fp8_prefill_gemm_applies(
@@ -120,16 +139,24 @@ class TestMuseSparkFp8Dtype(CustomTestCase):
             )
         )
 
-    def test_joint_arch_gate_preserves_gfx94_fallback(self):
+    def test_joint_arch_gate_supports_validated_gpus(self):
         rp = _import_router_pooler_topk()
-        for arch in ("gfx941", "gfx942", "gfx943", "gfx950", None):
-            with self.subTest(arch=arch):
+        for arch, enabled in (
+            (a, e)
+            for a in ("gfx941", "gfx942", "gfx943", "gfx950", None)
+            for e in (False, True)
+        ):
+            with (
+                self.subTest(arch=arch, enabled=enabled),
+                envs.SGLANG_ROCM_GFX942_JOINT_FP8.override(enabled),
+            ):
                 hip = types.SimpleNamespace(gcn_arch=arch) if arch else None
                 with patch.object(
                     rp, "current_arch", return_value=types.SimpleNamespace(hip=hip)
                 ):
                     self.assertEqual(
-                        rp._fp8_joint_runs_here.__wrapped__(), arch == "gfx950"
+                        rp._fp8_joint_runs_here.__wrapped__(),
+                        arch == "gfx950" or (arch == "gfx942" and enabled),
                     )
 
     def test_fnuz_admission_when_pinned(self):
