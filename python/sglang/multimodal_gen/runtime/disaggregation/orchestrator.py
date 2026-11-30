@@ -65,6 +65,46 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+# Result metadata frames are small JSON objects (tensor descriptors plus
+# scalar fields); legitimate nesting is only a few levels deep. Anything
+# deeper is treated as a malformed frame before json.loads runs, so a
+# hostile or corrupt frame cannot raise RecursionError and kill the routing
+# loop (see _extract_request_id).
+_MAX_RESULT_METADATA_JSON_DEPTH = 100
+
+
+def _json_nesting_depth_exceeds(data: bytes, max_depth: int) -> bool:
+    """Return True if the JSON value in `data` nests deeper than `max_depth`.
+
+    Scans bracket depth outside string literals, so brackets inside strings
+    do not count toward the depth. Malformed input (unbalanced brackets,
+    unterminated string) also returns True so the caller takes the
+    malformed-frame path.
+    """
+    depth = 0
+    in_string = False
+    escaped = False
+    for byte in data:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif byte == 0x5C:  # backslash
+                escaped = True
+            elif byte == 0x22:  # double quote
+                in_string = False
+            continue
+        if byte == 0x22:
+            in_string = True
+        elif byte in (0x5B, 0x7B):  # [ {
+            depth += 1
+            if depth > max_depth:
+                return True
+        elif byte in (0x5D, 0x7D):  # ] }
+            depth -= 1
+            if depth < 0:
+                return True
+    return in_string
+
 
 def _deserialize_request_metrics(data: dict | None) -> RequestMetrics | None:
     if data is None:
@@ -984,8 +1024,22 @@ class DiffusionServer:
 
     def _extract_request_id(self, frames: list) -> str | None:
         try:
-            metadata = json.loads(frames[0])
-        except (ValueError, IndexError, TypeError):
+            metadata_frame = frames[0]
+            metadata_bytes = (
+                bytes(metadata_frame.buffer)
+                if hasattr(metadata_frame, "buffer")
+                else bytes(metadata_frame)
+            )
+        except (IndexError, TypeError):
+            return None
+        # A deeply nested frame would raise RecursionError inside json.loads
+        # and escape the per-request handler, stopping the routing loop.
+        # Reject it up front like any other malformed frame instead.
+        if _json_nesting_depth_exceeds(metadata_bytes, _MAX_RESULT_METADATA_JSON_DEPTH):
+            return None
+        try:
+            metadata = json.loads(metadata_bytes)
+        except (ValueError, IndexError, TypeError, RecursionError):
             return None
         if not isinstance(metadata, dict):
             return None
