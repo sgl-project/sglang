@@ -618,9 +618,12 @@ class Qwen4ExpPLEGroupedNorm(nn.Module):
             and x.is_contiguous()
             and self.weight.is_contiguous()
         ):
-            from sgl_kernel_npu.operators.norm import grouped_gemma_rmsnorm
-
-            return grouped_gemma_rmsnorm(x, self.weight, self.group_size, self.eps)
+            try:
+                from sgl_kernel_npu.operators.norm import grouped_gemma_rmsnorm
+            except ImportError:
+                grouped_gemma_rmsnorm = None
+            if grouped_gemma_rmsnorm is not None:
+                return grouped_gemma_rmsnorm(x, self.weight, self.group_size, self.eps)
         if (
             not _is_npu
             and x.is_cuda
