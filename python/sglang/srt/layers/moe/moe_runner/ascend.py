@@ -36,7 +36,7 @@ from sglang.srt.hardware_backend.npu.quantization.moe_methods import (
     NPUW4A8MXFP4MoEMethod,
     NPUW8A8Int8MoEMethod,
 )
-from sglang.srt.hardware_backend.npu.utils import is_ascend_910c
+from sglang.srt.hardware_backend.npu.utils import is_npu_arch22
 from sglang.srt.runtime_context import get_parallel
 
 
@@ -144,7 +144,7 @@ class AscendRunnerCore(MoeRunnerCore):
 
         kernel = config.layer.w2_kernel
         quant_config = getattr(config.layer, "quant_config", None)
-        # Only the DSV4.1 ModelSlim checkpoint opts into the A3 INT8 fallback.
+        # Only the DSV4.1 ModelSlim checkpoint opts into the arch22 INT8 fallback.
         # Other checkpoints can share these W2 kernels and have a positive limit.
         eager_swiglu_limit = (
             config.swiglu_limit
@@ -153,7 +153,7 @@ class AscendRunnerCore(MoeRunnerCore):
             and config.swiglu_limit is not None
             and config.swiglu_limit > 0
             and getattr(quant_config, "use_clipped_swiglu_quant", False)
-            and is_ascend_910c()
+            and is_npu_arch22()
             else None
         )
 

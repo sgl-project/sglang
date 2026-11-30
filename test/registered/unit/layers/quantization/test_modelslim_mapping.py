@@ -84,7 +84,7 @@ class TestModelSlimMapping(CustomTestCase):
             self.assertNotIn(target, other.quant_description)
             self.assertIn(target, ModelSlimConfig.from_config(desc).quant_description)
 
-    def test_910c_clipped_swiglu_dispatch(self):
+    def test_arch22_clipped_swiglu_dispatch(self):
         from sglang.srt.layers.moe.moe_runner import MoeRunnerConfig, ascend
         from sglang.srt.layers.moe.utils import MoeA2ABackend
 
@@ -93,7 +93,7 @@ class TestModelSlimMapping(CustomTestCase):
             return ModelSlimConfig.from_config({"hf_config": hf})
 
         target = slim("deepseek_v41", "DeepseekV4ForCausalLM")
-        for quant, a3, expected in (
+        for quant, arch22, expected in (
             (target, True, 10.0),
             (slim("deepseek_v41", "DeepseekV4ForCausalLMDSpark"), True, 10.0),
             (target, False, None),
@@ -112,8 +112,10 @@ class TestModelSlimMapping(CustomTestCase):
                     (MoeA2ABackend.ASCEND_OPS, "NPUSwigluDeepEPKernel"),
                 ):
                     with (
-                        self.subTest(quant=quant, a3=a3, kernel=cls, backend=backend),
-                        patch.object(ascend, "is_ascend_910c", return_value=a3),
+                        self.subTest(
+                            quant=quant, arch22=arch22, kernel=cls, backend=backend
+                        ),
+                        patch.object(ascend, "is_npu_arch22", return_value=arch22),
                         patch.object(
                             ascend, "get_moe_a2a_backend", return_value=backend
                         ),

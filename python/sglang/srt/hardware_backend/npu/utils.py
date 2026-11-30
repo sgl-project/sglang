@@ -47,16 +47,6 @@ def is_npu_arch35() -> bool:
     return _is_npu_arch(3510)
 
 
-@functools.lru_cache(maxsize=1)
-def is_ascend_910c() -> bool:
-    """Atlas A3 (Ascend910_93xx); arch22 alone would also match Atlas A2."""
-    if not _is_npu:
-        return False
-    from torch_npu.npu._backends import get_soc_version
-
-    return 250 <= get_soc_version() <= 256
-
-
 # SoC version reported by Ascend 950 (Atlas A5) devices; later aclnn-only
 # SoCs report higher values and share the same capability gates.
 ASCEND_950_SOC_VERSION = 260
