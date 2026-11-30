@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import bisect
 import functools
-import logging
 from typing import TYPE_CHECKING, NamedTuple, Optional
 
 import msgspec
@@ -39,8 +38,7 @@ from sglang.srt.utils.invariants import Bucket, Invariant, NotNaN, expect
 
 if TYPE_CHECKING:
     from sglang.srt.models.dspark import BaseDSparkMarkovHead, VocabShard
-
-logger = logging.getLogger(__name__)
+    from sglang.srt.sampling.sampling_params_pool import SamplingParamsTable
 
 
 # Draft step logits: NaN is a bug, but -inf is legitimate (masking).
@@ -109,17 +107,6 @@ def make_next_draft_input(
     return make_draft_input_v2(bonus_tokens=bonus_tokens, new_seq_lens=new_seq_lens)
 
 
-def resolve_greedy_mask(
-    *,
-    bs: int,
-    sampling_info,
-    device: torch.device,
-) -> torch.Tensor:
-    if sampling_info is None:
-        return torch.ones(bs, dtype=torch.bool, device=device)
-    return (sampling_info.top_ks <= 1).view(-1)
-
-
 class DraftParams(NamedTuple):
     temperatures: torch.Tensor
     greedy_mask: torch.Tensor
@@ -136,37 +123,76 @@ def resolve_draft_params(
     *,
     sampling_info,
     bs: int,
-    device: Optional[torch.device] = None,
-    out: Optional[DraftParams] = None,
+    device: torch.device,
 ) -> DraftParams:
-    """Written into the ``[:bs]`` rows of ``out`` when given (the graph's
-    static buffers), else into fresh tensors on ``device``."""
-    if out is not None:
-        device = out.temperatures.device
-    else:
-        out = DraftParams(
-            temperatures=torch.empty(bs, dtype=torch.float32, device=device),
-            greedy_mask=torch.empty(bs, dtype=torch.bool, device=device),
-            step_temperatures=torch.empty(bs, dtype=torch.float32, device=device),
-        )
-    temperatures, greedy_mask, step_temperatures = (buf[:bs] for buf in out)
-    if sampling_info is None:
-        temperatures.fill_(1.0)
-        greedy_mask.fill_(True)
-        step_temperatures.zero_()
-    else:
-        torch.clamp(
-            sampling_info.temperatures.view(-1)[:bs].to(torch.float32),
-            min=1e-5,
-            out=temperatures,
-        )
-        torch.le(sampling_info.top_ks.view(-1)[:bs], 1, out=greedy_mask)
-        torch.where(greedy_mask, _zero(device), temperatures, out=step_temperatures)
+    temperatures = torch.empty(bs, dtype=torch.float32, device=device)
+    greedy_mask = torch.empty(bs, dtype=torch.bool, device=device)
+    step_temperatures = torch.empty(bs, dtype=torch.float32, device=device)
+    torch.clamp(
+        sampling_info.temperatures.view(-1)[:bs].to(torch.float32),
+        min=1e-5,
+        out=temperatures,
+    )
+    torch.le(sampling_info.top_ks.view(-1)[:bs], 1, out=greedy_mask)
+    torch.where(greedy_mask, _zero(device), temperatures, out=step_temperatures)
     return DraftParams(temperatures, greedy_mask, step_temperatures)
 
 
-# Arbitrary; how often the proposer logs its restage-skip count, in graph steps.
-STAGED_PARAMS_LOG_EVERY = 500
+def resolve_greedy_rows_by_slot(
+    table: SamplingParamsTable,
+    slots: torch.Tensor,
+    *,
+    force_greedy: torch.Tensor,
+    temperatures: torch.Tensor,
+    greedy_mask: torch.Tensor,
+) -> None:
+    """The batch's clamped temperatures and greedy rows, read from its slots of the
+    sampling table so a graph captures it; ``force_greedy`` ([1] bool) makes every
+    row greedy at temperature 1. It is set for an all-greedy info: a greedy
+    stand-in's rows are not in the table, and nothing reads a greedy row's
+    temperature."""
+    torch.clamp(table.temperatures(slots), min=1e-5, out=temperatures)
+    temperatures.masked_fill_(force_greedy, 1.0)
+    torch.le(table.top_ks(slots), 1, out=greedy_mask)
+    greedy_mask.logical_or_(force_greedy)
+
+
+def resolve_draft_params_by_slot(
+    table: SamplingParamsTable,
+    slots: torch.Tensor,
+    *,
+    force_greedy: torch.Tensor,
+    out: DraftParams,
+) -> None:
+    """`resolve_draft_params` read from the batch's slots of the sampling table."""
+    temperatures, greedy_mask, step_temperatures = (
+        buf[: slots.shape[0]] for buf in out
+    )
+    resolve_greedy_rows_by_slot(
+        table,
+        slots,
+        force_greedy=force_greedy,
+        temperatures=temperatures,
+        greedy_mask=greedy_mask,
+    )
+    torch.where(
+        greedy_mask, _zero(temperatures.device), temperatures, out=step_temperatures
+    )
+
+
+class ForceGreedy:
+    """A draft graph's switch to draft every row greedily at temperature 1, set for
+    an all-greedy sampling info; written only when it flips."""
+
+    def __init__(self, device):
+        self.flag = torch.zeros((1,), dtype=torch.bool, device=device)
+        self._value = False
+
+    def set(self, value: bool) -> None:
+        if value != self._value:
+            self.flag.fill_(value)
+            self._value = value
+
 
 # XORed into the server seed so the draft noise differs from other samplers'.
 _DRAFT_NOISE_DOMAIN = 0x2D2A9C317E44B1F3
@@ -206,9 +232,11 @@ def _draft_step(
     logits_out: Optional[torch.Tensor],
     sharded_accept: bool,
 ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
+    activation = markov_head.step_logits_activation
     # The fused kernel has no vocab mask, and softcap rounding can tie its argmax.
     if (
-        logits_out is None
+        activation is None
+        and logits_out is None
         and len(prev_tokens) == 1
         and markov_head.step_vocab_limit is None
         and markov_head.step_softcap is None
@@ -223,9 +251,27 @@ def _draft_step(
                 w2_weight=w2_weight,
             )
             return tokens, state
-    bias, state = markov_head.step_bias(
-        prev_tokens, hidden_states=hidden_states, state=state
+    # A folded step passes its latents as bias; the sampling kernel computes the bias.
+    folded = (
+        markov_head.step_fold(prev_tokens, hidden_states=hidden_states, state=state)
+        if sharded_accept and activation is None
+        else None
     )
+    if folded is None:
+        fold = None
+        bias, state = markov_head.step_bias(
+            prev_tokens, hidden_states=hidden_states, state=state
+        )
+    else:
+        bias, fold, state = folded
+    step_dtype = markov_head.step_logits_dtype(base_logits.dtype)
+    if activation is not None:
+        # The sampler adds the bias itself; activate the sum, rounded to the step
+        # dtype as the sampler would round it, and add nothing.
+        refined = base_logits.to(torch.float32, copy=True)
+        refined[:, : bias.shape[1]] += bias.float()
+        base_logits = activation(refined.to(step_dtype))
+        bias = torch.zeros_like(bias)
     shard = markov_head.vocab_shard
     sharded = (
         {}
@@ -243,12 +289,13 @@ def _draft_step(
         key=noise.key,
         offset=noise.offset,
         step=step,
-        step_dtype=markov_head.step_logits_dtype(base_logits.dtype),
+        step_dtype=step_dtype,
         logits_out=logits_out,
         # Rows sample at their temperatures only when the step logits are kept.
         has_sampled_rows=None if logits_out is not None else False,
         softcap=markov_head.step_softcap,
         vocab_limit=markov_head.step_vocab_limit,
+        **({} if fold is None else {"fold": fold}),
         **sharded,
     )
     return tokens, state
@@ -343,9 +390,6 @@ def sample_draft_block(
 
 
 class DraftBlockProposer:
-    _staged_params_key = None
-    num_staged_params_skips = 0
-    num_staged_params_calls = 0
     deferred_draft_kv = None
 
     def __init__(
@@ -397,11 +441,6 @@ class DraftBlockProposer:
         # Persistent (bs, gamma) mask-token buffer: only column 0 (the bonus
         # token) changes per step, so avoid a fresh torch.full every decode.
         self._draft_block_ids_buf: Optional[torch.Tensor] = None
-        # (sampler, bs, temperatures, top_ks) last staged: SamplingBatchInfo rebinds
-        # these tensors when the batch changes, never edits them in place
-        self._staged_params_key: Optional[tuple] = None
-        self.num_staged_params_skips = 0
-        self.num_staged_params_calls = 0
         self._num_token_non_padded = (
             torch.empty((1,), dtype=torch.int32, device=self.draft_model_runner.device)
             if enable_num_token_non_padded()
@@ -420,34 +459,6 @@ class DraftBlockProposer:
 
     def attach_draft_sampler(self, draft_sampler) -> None:
         self._draft_sampler = draft_sampler
-
-    def _stage_sampling_params(self, draft_sampler, *, bs: int, sampling_info) -> None:
-        """The draft graph's sampling params, restaged only when the sampler, bs or
-        the batch's temperature / top-k tensors changed since the last stage."""
-        key = (
-            draft_sampler,
-            bs,
-            None if sampling_info is None else sampling_info.temperatures,
-            None if sampling_info is None else sampling_info.top_ks,
-        )
-        staged = self._staged_params_key
-        self.num_staged_params_calls += 1
-        skip = (
-            staged is not None
-            and staged[1] == bs
-            and all(staged[i] is key[i] for i in (0, 2, 3))
-        )
-        self.num_staged_params_skips += skip
-        if self.num_staged_params_calls % STAGED_PARAMS_LOG_EVERY == 0:
-            logger.debug(
-                "DSpark draft: sampling params restage skipped on %d of %d steps",
-                self.num_staged_params_skips,
-                self.num_staged_params_calls,
-            )
-        if skip:
-            return
-        draft_sampler.stage_sampling_params(bs=bs, sampling_info=sampling_info)
-        self._staged_params_key = key
 
     def _base_logits_context(self):
         return draft_tp_context(self._base_logits_layout)
@@ -610,8 +621,8 @@ class DraftBlockProposer:
         verify_window: VerifyWindow,
         bs: int,
         embed_module,
+        sampling_info,
         draft_sampler=None,
-        sampling_info=None,
         anchor_prepared: bool = False,
     ) -> DraftForwardResult:
         gamma = self.gamma
@@ -674,10 +685,8 @@ class DraftBlockProposer:
         runs_graph = graph_runner is not None and graph_runner.can_run_graph(
             draft_forward_batch
         )
-        if draft_sampler is not None and runs_graph:
-            self._stage_sampling_params(
-                draft_sampler, bs=bs, sampling_info=sampling_info
-            )
+        if draft_sampler is not None:
+            draft_sampler.prepare_step(bs=bs, sampling_info=sampling_info)
         deferred_draft_kv = self.deferred_draft_kv
         if deferred_draft_kv is not None:
             deferred_draft_kv.before_draft_forward(
