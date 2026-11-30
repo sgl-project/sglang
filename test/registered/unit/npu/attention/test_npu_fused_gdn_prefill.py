@@ -1,6 +1,8 @@
+import importlib
+import sys
 import unittest
-from types import SimpleNamespace
-from unittest.mock import patch
+from types import ModuleType, SimpleNamespace
+from unittest.mock import MagicMock, patch
 
 import torch
 import torch.nn.functional as F
@@ -57,9 +59,62 @@ def _make_dummy_layer(nk: int = 16, nv: int = 48, d: int = 128, device: str = "c
     )
 
 
+class _StubModule(ModuleType):
+    def __init__(self, name: str):
+        super().__init__(name)
+        self.__path__ = []
+
+    def __getattr__(self, item: str):
+        if item.startswith("__") and item.endswith("__"):
+            raise AttributeError(item)
+        return MagicMock()
+
+
+class _StubFinder:
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname == "sgl_kernel_npu" or fullname.startswith("sgl_kernel_npu."):
+            return importlib.machinery.ModuleSpec(fullname, self, is_package=True)
+        return None
+
+    def create_module(self, spec):
+        return _StubModule(spec.name)
+
+    def exec_module(self, module):
+        pass
+
+
+def _import_ascend_gdn_backend():
+    """Import ascend_gdn_backend, stubbing NPU-only packages on CPU-only CI."""
+    try:
+        from sglang.srt.hardware_backend.npu.attention import ascend_gdn_backend
+
+        return ascend_gdn_backend
+    except ImportError:
+        import importlib.machinery
+
+        finder = _StubFinder()
+        saved = {
+            k: sys.modules.pop(k)
+            for k in list(sys.modules)
+            if (k == "sgl_kernel_npu" or k.startswith("sgl_kernel_npu."))
+            and sys.modules[k] is None
+        }
+        sys.meta_path.insert(0, finder)
+        try:
+            return importlib.import_module(
+                "sglang.srt.hardware_backend.npu.attention.ascend_gdn_backend"
+            )
+        finally:
+            sys.meta_path.remove(finder)
+            for k in list(sys.modules):
+                if k == "sgl_kernel_npu" or k.startswith("sgl_kernel_npu."):
+                    sys.modules.pop(k, None)
+            sys.modules.update(saved)
+
+
 class TestNPUFusedGDNPrefillIntegration(CustomTestCase):
     def test_can_use_fused_gdn_prefill_guards(self):
-        from sglang.srt.hardware_backend.npu.attention import ascend_gdn_backend as agb
+        agb = _import_ascend_gdn_backend()
 
         layer = _make_dummy_layer(nk=16, nv=48, d=128)
         mixed_qkv = torch.empty(
@@ -127,9 +182,7 @@ class TestNPUFusedGDNPrefillIntegration(CustomTestCase):
                 )
 
     def test_decode_ones_cache_persistent_across_batch_sizes(self):
-        from sglang.srt.hardware_backend.npu.attention.ascend_gdn_backend import (
-            AscendGDNAttnBackend,
-        )
+        AscendGDNAttnBackend = _import_ascend_gdn_backend().AscendGDNAttnBackend
 
         backend = AscendGDNAttnBackend.__new__(AscendGDNAttnBackend)
         cached = {}

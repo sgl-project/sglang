@@ -1051,7 +1051,10 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             nv_tp = self.num_v_heads // self.attn_tp_size
             use_npu_strided_z = (
                 fused_rmsnorm_gated_strided_z is not None
+                and projected_states_qkvz.ndim == 2
+                and projected_states_qkvz.dtype == torch.bfloat16
                 and projected_states_qkvz.is_contiguous()
+                and self.norm.weight.is_contiguous()
                 and self.norm.group_size is None
                 and getattr(self.norm, "norm_before_gate", True)
                 and getattr(self.norm, "activation", "silu") in ("silu", "swish")
