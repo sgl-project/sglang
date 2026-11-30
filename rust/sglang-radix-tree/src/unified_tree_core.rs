@@ -4256,9 +4256,12 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             key,
             host_value,
             hash_value,
+            None,
         )
     }
 
+    /// Stamp only a newly restored suffix with the request's eviction key.
+    /// Omission preserves the historical parent-priority inheritance.
     pub fn insert_host_in_namespace(
         &mut self,
         node_id: NodeId,
@@ -4266,6 +4269,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         key: K,
         host_value: Tensor,
         hash_value: Vec<String>,
+        priority: Option<i64>,
     ) -> Result<InsertResult, TreeCoreRuntimeError> {
         let total_len = key.atom_len();
         let mut node_id = self.arena.resolve(node_id)?;
@@ -4398,7 +4402,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             return Ok(result);
         }
 
-        let priority = self.arena.node(node_id).priority;
+        let priority = priority.unwrap_or(self.arena.node(node_id).priority);
         let new_node_id = self.new_node_in_namespace_(
             key.suffix(matched_length),
             node_id,

@@ -653,8 +653,14 @@ class UnifiedTreeCoreInterface(ABC):
         key: RadixKey,
         host_value: torch.Tensor,
         hash_value: list[str],
+        *,
+        priority: Optional[int] = None,
     ) -> InsertResult:
-        """Insert a host-side (backuped) tree path descending from the given node."""
+        """Insert a host-side path, stamping new suffixes with an eviction key.
+
+        If priority is omitted, new suffixes inherit the parent's key.
+        Existing nodes retain their priorities.
+        """
         ...
 
     @abstractmethod

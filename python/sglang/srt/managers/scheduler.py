@@ -3974,6 +3974,7 @@ class Scheduler(
                     storage_hit_end=storage_hit_end,
                     kv_hints=req.kv_hints,
                     request_cache_salt=req._user_cache_salt,
+                    priority=req.priority,
                 )
 
     def _process_storage_prefetch_retries(self):

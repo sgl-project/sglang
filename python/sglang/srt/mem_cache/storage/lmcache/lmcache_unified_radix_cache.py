@@ -188,8 +188,9 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
         *,
         kv_hints: Optional[KvHintsEnvelope] = None,
         request_cache_salt: str | None | msgspec.UnsetType = msgspec.UNSET,
+        priority: Optional[int] = None,
     ) -> None:
-        del last_hash, prefix_keys, storage_hit_end, kv_hints
+        del last_hash, prefix_keys, storage_hit_end, kv_hints, priority
         req_id = request.rid
         if req_id in self._external_flows:
             return

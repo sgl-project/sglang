@@ -220,6 +220,8 @@ class _OngoingPrefetch(NamedTuple):
     operation: PrefetchOperation
     anchor_lock_params: DecLockRefParams
     comp_xfers: dict[ComponentType, list[PoolTransfer]]
+    # Already converted eviction key; independent of the anchor's priority.
+    priority: Optional[int] = None
 
 
 class UnifiedRadixCache(BasePrefixCache):
@@ -2794,6 +2796,7 @@ class UnifiedRadixCache(BasePrefixCache):
         *,
         kv_hints: Optional[KvHintsEnvelope] = None,
         request_cache_salt: str | None | msgspec.UnsetType = msgspec.UNSET,
+        priority: Optional[int] = None,
     ) -> Optional[bool]:
         if not self.enable_storage or self.cache_controller is None:
             return
@@ -2950,6 +2953,7 @@ class UnifiedRadixCache(BasePrefixCache):
             operation,
             anchor_lock_params,
             comp_xfers,
+            priority=self._priority_sort_key(priority),
         )
         if buffer_mode:
             # The query reads no tree state; pinning across it would hold the
@@ -3227,6 +3231,7 @@ class UnifiedRadixCache(BasePrefixCache):
             _,
             anchor_lock_params,
             comp_xfers,
+            priority,
         ) = self.ongoing_prefetch[request]
 
         # All PP/TP ranks will get the same `min_completed_tokens`, because `completed_tokens`
@@ -3264,6 +3269,7 @@ class UnifiedRadixCache(BasePrefixCache):
             fetched_key,
             host_indices[:completed_tokens],
             hash_value[: completed_tokens // self.page_size],
+            priority=priority,
         )
 
         # Apply the host-insert walk's actions before the transfer commit.

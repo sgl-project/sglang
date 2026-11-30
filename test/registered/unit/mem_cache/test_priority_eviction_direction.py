@@ -24,7 +24,9 @@ from types import SimpleNamespace
 import torch
 
 from sglang.srt.mem_cache.base_prefix_cache import (
+    CacheRequestHandle,
     EvictParams,
+    InsertParams,
     MatchPrefixParams,
 )
 from sglang.srt.mem_cache.cache_init_params import CacheInitParams
@@ -203,6 +205,160 @@ class TestPriorityEvictionDirection(CustomTestCase):
                 self.assertFalse(self._present(cache, [1, 2, 3, 5]))
                 self.assertTrue(self._present(cache, [1, 2, 3, 4]))
                 self.assertTrue(self._present(cache, [1, 2, 3]))
+
+
+class TestHiCacheRestoredPriority(CustomTestCase):
+    @staticmethod
+    def _make_cache(low_first):
+        from sglang.test.kits.unified_radix_cache import fixtures
+        from sglang.test.kits.unified_radix_cache.config import CacheConfig
+
+        with unittest.mock.patch.object(fixtures, "get_device", return_value="cpu"):
+            cache, allocator, _ = fixtures.build_fixture(
+                CacheConfig(
+                    page_size=1,
+                    kv_size=32,
+                    num_layers=1,
+                    full_attention_layer_ids=(0,),
+                    eviction_policy="priority",
+                ),
+                tree_core_backend="python",
+            )
+        cache.priority_sign = -1 if low_first else 1
+        return cache, allocator
+
+    @staticmethod
+    def _key(tokens):
+        return RadixKey(array("q", tokens))
+
+    def test_cache_mode_prefetch_checkpoint_and_eviction(self):
+        from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+
+        # Include negative keys in both directions, adjacent int64 keys, and
+        # priority zero (which must not be mistaken for an omitted key).
+        cases = [
+            (False, -10, -100),
+            (True, 10, 100),
+            (True, sys.maxsize - 1, sys.maxsize),
+            (False, -sys.maxsize, -sys.maxsize - 1),
+            (False, 1, 0),
+            (True, -1, 0),
+        ]
+        for low_first, high, low in cases:
+            with self.subTest(low_first=low_first, high=high, low=low):
+                cache, allocator = self._make_cache(low_first)
+                local, restored = self._key([1, 2]), self._key([3, 4])
+                cache.insert(
+                    InsertParams(
+                        key=local,
+                        value=allocator.alloc(2),
+                        priority=cache._priority_sort_key(high),
+                    )
+                )
+                # Supply fake asynchronous I/O, retaining the real prefetch
+                # submission, host insertion and device checkpoint paths.
+                cache.enable_storage = True
+                cache.host_memory_mode = "cache"
+                cache.prefetch_threshold = 1
+                cache.cache_controller = unittest.mock.Mock()
+                cache.cache_controller.prefetch_rate_limited.return_value = False
+                cache.cache_controller.get_prefetch_submission.return_value = None
+                cache.cache_controller.prefetch_tokens_occupied = 0
+                request = CacheRequestHandle("restore", 0)
+                operation = SimpleNamespace(
+                    handle=request,
+                    completed_tokens=2,
+                    hash_value=["a", "b"],
+                    storage_start=0,
+                    deadline_expired=False,
+                    assume_stored=False,
+                    pool_storage_result=None,
+                )
+                cache.cache_controller.submit_prefetch.return_value = SimpleNamespace(
+                    operation=operation,
+                    decision=None,
+                )
+                root = cache.tree_core.root_node_handle()
+                cache.prefetch_from_storage(
+                    request,
+                    root,
+                    restored.raw_token_ids(),
+                    priority=low,
+                )
+                info = cache.ongoing_prefetch[request]
+                cache.ongoing_prefetch[request] = info._replace(
+                    host_indices=torch.tensor([10, 11]),
+                )
+                with unittest.mock.patch.object(
+                    cache, "_check_hybrid_prefetch_result", return_value=True
+                ):
+                    UnifiedRadixCache._handle_prefetch_result(cache, operation)
+                node = cache.tree_core.node_by_id(
+                    cache.tree_core.get_child_node_ids(root)[-1]
+                )
+                self.assertEqual(node.priority, cache._priority_sort_key(low))
+                # A real checkpoint merges with max(), so an inherited 0 or
+                # root sentinel cannot be repaired here after a bad restore.
+                cache.insert(
+                    InsertParams(
+                        key=restored,
+                        value=allocator.alloc(2),
+                        priority=cache._priority_sort_key(low),
+                    )
+                )
+                cache.evict(EvictParams(num_tokens=2))
+                self.assertFalse(TestPriorityEvictionDirection._present(cache, [3, 4]))
+                self.assertTrue(TestPriorityEvictionDirection._present(cache, [1, 2]))
+
+    def test_host_suffix_does_not_inherit_shared_prefix_priority(self):
+        for low_first in (False, True):
+            with self.subTest(low_first=low_first):
+                cache, allocator = self._make_cache(low_first)
+                high, low = (10, 100) if low_first else (100, 10)
+                high_key, low_key = map(cache._priority_sort_key, (high, low))
+                core = cache.tree_core
+                root = core.root_node_handle()
+                # Seed a host path, then split it with a less urgent restore.
+                first = core.insert_host(
+                    root,
+                    self._key([1, 2]),
+                    torch.tensor([10, 11]),
+                    ["a", "b"],
+                    priority=high_key,
+                )
+                second = core.insert_host(
+                    root,
+                    self._key([1, 3]),
+                    torch.tensor([12, 13]),
+                    ["a", "c"],
+                    priority=low_key,
+                )
+                self.assertEqual(
+                    core.node_by_id(second.inserted_host_node).priority, low_key
+                )
+                self.assertEqual(
+                    core.node_by_id(first.inserted_host_node).priority, high_key
+                )
+                shared = core.node_by_id(core.get_child_node_ids(root)[0])
+                self.assertEqual(shared.priority, high_key)
+                # Re-matching a path must not lower its historical priority.
+                core.insert_host(
+                    root,
+                    self._key([1, 2]),
+                    torch.tensor([14, 15]),
+                    ["a", "b"],
+                    priority=low_key,
+                )
+                self.assertEqual(
+                    core.node_by_id(first.inserted_host_node).priority, high_key
+                )
+                # Legacy callers still inherit the anchor's priority.
+                inherited = core.insert_host(
+                    shared.id, self._key([4]), torch.tensor([16]), ["d"]
+                )
+                self.assertEqual(
+                    core.node_by_id(inherited.inserted_host_node).priority, high_key
+                )
 
 
 if __name__ == "__main__":

@@ -1120,6 +1120,8 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
         key: RadixKey,
         host_value: torch.Tensor,
         hash_value: list[str],
+        *,
+        priority: Optional[int] = None,
     ) -> InsertResult:
         # Shared identity marks inheritance;
         # equal-but-distinct salts use the explicit path.
@@ -1138,6 +1140,7 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
                 key.request_cache_salt if has_request_cache_salt else None
             ),
             has_request_cache_salt=has_request_cache_salt,
+            priority=priority,
         )
         return InsertResult(
             prefix_len=result.prefix_len,

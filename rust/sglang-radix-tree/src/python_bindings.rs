@@ -1700,6 +1700,7 @@ macro_rules! tree_core_methods {
                 cache_salt: Option<String>,
                 request_cache_salt: Option<String>,
                 has_request_cache_salt: bool,
+                priority: Option<i64>,
             ) -> PyResult<InsertResultBinding> {
                 let key = K::key_from(Cow::Owned(py_array_to_vec_i64(py, key)?)).into_owned();
                 let host_value = host_value.0;
@@ -1722,6 +1723,7 @@ macro_rules! tree_core_methods {
                             key,
                             host_value,
                             hash_value,
+                            priority,
                         )
                     })
                     .map_err(tree_core_runtime_error)?;
@@ -3199,7 +3201,7 @@ macro_rules! tree_core_binding {
             }
 
             /// Insert a host-side (backuped) tree path descending from the given node.
-            #[pyo3(signature = (node_id, extra_key, key, host_value, hash_value, cache_salt = None, request_cache_salt = None, has_request_cache_salt = false))]
+            #[pyo3(signature = (node_id, extra_key, key, host_value, hash_value, cache_salt = None, request_cache_salt = None, has_request_cache_salt = false, priority = None))]
             fn insert_host(
                 &self,
                 py: Python<'_>,
@@ -3211,11 +3213,12 @@ macro_rules! tree_core_binding {
                 cache_salt: Option<String>,
                 request_cache_salt: Option<String>,
                 has_request_cache_salt: bool,
+                priority: Option<i64>,
             ) -> PyResult<InsertResultBinding> {
                 catch_native_panic(|| {
                     self.inner.insert_host(
                         py, node_id, extra_key, key, host_value, hash_value,
-                        cache_salt, request_cache_salt, has_request_cache_salt,
+                        cache_salt, request_cache_salt, has_request_cache_salt, priority,
                     )
                 })
             }

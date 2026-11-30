@@ -2758,6 +2758,8 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         key: RadixKey,
         host_value: torch.Tensor,
         hash_value: list[str],
+        *,
+        priority: Optional[int] = None,
     ) -> InsertResult:
         """Insert a host-side (backuped) tree path descending from the given node."""
         node = self.node_by_id(node_id)
@@ -2839,7 +2841,9 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             result.host_insert_dropped = True
             return result
 
-        new_node = self._new_node(priority=node.priority)
+        new_node = self._new_node(
+            priority=node.priority if priority is None else priority
+        )
         new_node.parent = node
         new_node.key = key
         if self.tlru_bookkeeping:

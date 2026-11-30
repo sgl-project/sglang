@@ -4676,6 +4676,44 @@ fn prefix_hash_walk_stops_below_an_unhashed_ancestor() {
 }
 
 #[test]
+fn insert_host_request_priority_stamps_only_the_new_suffix() {
+    for priority in [i64::MIN, -100, 0, i64::MAX] {
+        let mut tc = core();
+        let root = tc.arena.node(tc.arena.root()).id;
+        let first = tc
+            .insert_host_in_namespace(
+                root,
+                KeyNamespaceRef::new(None, None),
+                vec![1, 2],
+                Tensor::from_slice(&[100i64, 101]),
+                vec!["h0".to_string(), "h1".to_string()],
+                Some(i64::MAX),
+            )
+            .unwrap();
+        let second = tc
+            .insert_host_in_namespace(
+                root,
+                KeyNamespaceRef::new(None, None),
+                vec![1, 3],
+                Tensor::from_slice(&[102i64, 103]),
+                vec!["h0".to_string(), "h2".to_string()],
+                Some(priority),
+            )
+            .unwrap();
+        let first_id = tc.arena.resolve(first.inserted_host_node.unwrap()).unwrap();
+        let second_id = tc
+            .arena
+            .resolve(second.inserted_host_node.unwrap())
+            .unwrap();
+        assert_eq!(tc.arena.node(first_id).priority, i64::MAX);
+        assert_eq!(tc.arena.node(second_id).priority, priority);
+        let shared = tc.arena.node(second_id).parent.unwrap();
+        assert_eq!(tc.arena.node(shared).priority, i64::MAX);
+        tc.sanity_check(&[], &[]);
+    }
+}
+
+#[test]
 fn insert_host_attaches_a_host_only_leaf_under_the_root() {
     let mut tc = core();
     let root = tc.arena.root();
@@ -5402,6 +5440,7 @@ fn fallible_node_boundaries_reject_stale_handles() {
             vec![1],
             Tensor::from_slice(&[10i64]),
             vec!["hash".to_string()],
+            None,
         ),
         Err(TreeCoreRuntimeError::NodeAccess(NodeAccessError { node_id }))
             if node_id == stale_root
