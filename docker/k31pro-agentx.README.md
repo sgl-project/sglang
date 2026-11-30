@@ -33,7 +33,7 @@ docker buildx build --platform linux/arm64 -f docker/Dockerfile \
   -t lmsysorg/sglang:dev-k31pro-agentx .
 ```
 
-## Overlay build (what the jhb test runs used)
+## Overlay build (what the GB300 test runs used)
 
 `docker/k31pro-agentx.Dockerfile` checks the two commits out in place in
 `lmsysorg/sglang:nightly-dev-20261130-f28309ee`, pins ai-dynamo to `1.8.0.dev20261121` and patches it.
