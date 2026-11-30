@@ -172,6 +172,8 @@ class TestVarlenAbsorbedMLARouting(CustomTestCase):
         backend._varlen_absorbed_workspace_buffer = sentinel.workspace
         backend._kv_shard_pool = None
         backend.max_kv_len = 4096
+        backend.num_q_heads = 4
+        backend.backend = "cute-dsl"
         block_table = torch.zeros(1, 4, dtype=torch.int32)
 
         forward_batch = SimpleNamespace(

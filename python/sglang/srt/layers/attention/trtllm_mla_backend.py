@@ -241,6 +241,18 @@ def varlen_absorbed_extend_may_run(
     )
 
 
+# FlashInfer's non-persistent CuTeDSL MLA (mla_decode.py) rejects grid.y > 65535; drop once it no longer does.
+_VARLEN_MLA_GRID_Y_MAX = 65535
+_VARLEN_MLA_Q_TILE_ROWS = 128
+
+
+def varlen_absorbed_launch_fits(
+    batch_size: int, max_q_len: int, num_heads: int
+) -> bool:
+    q_tiles = triton.cdiv(max_q_len * num_heads, _VARLEN_MLA_Q_TILE_ROWS)
+    return batch_size * q_tiles <= _VARLEN_MLA_GRID_Y_MAX
+
+
 @dataclass
 class TRTLLMMLAPrefillMetadata:
     """Metadata for TRTLLM MLA prefill operations."""
@@ -927,6 +939,14 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
                 is_in_breakable_cuda_graph()
                 and self._varlen_absorbed_workspace_buffer is not None
                 and forward_batch.spec_info is None
+                and (
+                    self.backend == "trtllm-gen"
+                    or varlen_absorbed_launch_fits(
+                        batch_size=forward_batch.batch_size,
+                        max_q_len=max(forward_batch.extend_seq_lens_cpu),
+                        num_heads=self.num_q_heads,
+                    )
+                )
             )
             # Otherwise keep the paged fallback: forward_extend would run the MHA
             # ragged path on latent-shaped tensors.
@@ -1257,7 +1277,6 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
             seq_lens if seq_lens.dtype == torch.int32 else seq_lens.to(torch.int32)
         )
         if cum_seq_lens_q is not None:
-            # Variable-Q auto-dispatches by head count, also when decode runs cute-dsl.
             extra_kwargs = {}
         elif self.backend != "trtllm-gen":
             extra_kwargs = {"backend": self.backend}

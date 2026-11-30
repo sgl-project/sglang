@@ -1489,27 +1489,30 @@ def _mla_backend_page_constraints(view: Any) -> dict:
 @register_post_process
 def _mla_kv_cache_dtype_checks(view: Any) -> dict:
     """Validate resolved KV-cache dtype for the TRTLLM MLA backend."""
-    if (
+    serves_decode = (
         view.attention_backend == "trtllm_mla"
         or view.decode_attention_backend == "trtllm_mla"
-        or view.prefill_attention_backend == "trtllm_mla"
-    ):
+    )
+    if serves_decode or view.prefill_attention_backend == "trtllm_mla":
         if not get_platform().is_blackwell:
             raise ValueError(
                 "TRTLLM MLA backend is only supported on Blackwell GPUs (SM100/SM12x). Please use a different backend."
             )
-        if view.kv_cache_dtype not in [
-            "auto",
-            "bf16",
-            "bfloat16",
-            "fp8_e4m3",
-            "nvfp4",
-            "fp4_mx_block16",
-        ]:
+        if serves_decode:
+            supported = ["fp8_e4m3", "bf16", "auto"]
+        else:
+            supported = [
+                "auto",
+                "bf16",
+                "bfloat16",
+                "fp8_e4m3",
+                "nvfp4",
+                "fp4_mx_block16",
+            ]
+        if view.kv_cache_dtype not in supported:
             raise ValueError(
                 "TensorRT-LLM MLA backend only supports kv-cache-dtype of "
-                "auto, bf16/bfloat16, fp8_e4m3, nvfp4, or fp4_mx_block16; "
-                f"got {view.kv_cache_dtype}."
+                f"{', '.join(supported)}; got {view.kv_cache_dtype}."
             )
     return {}
 
