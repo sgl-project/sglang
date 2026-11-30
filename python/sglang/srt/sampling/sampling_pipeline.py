@@ -334,8 +334,8 @@ class VerifyStep(msgspec.Struct):
         target verify launches, so the host work on `host_tree` overlaps the
         forward. A tree verify passes its verify input as `tree`, and its
         `accept_core` returns a `VerifyAccept`; a chain verify passes its
-        [bs, width] `draft_tokens` and `positions`, and its `accept_core`
-        returns a `ChainAccept`.
+        [bs, width] `draft_tokens` (and `positions` where a watermark may run,
+        which reads them), and its `accept_core` returns a `ChainAccept`.
         `accept_core(logits, sampling_info)` is the worker's accept: over the
         stages' output when some stage edits the logits (on the full logits, a
         vocabulary shard gathered first), else over the model's logits

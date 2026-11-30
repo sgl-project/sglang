@@ -58,8 +58,9 @@ class ChainAccept(msgspec.Struct):
     new_seq_lens: torch.Tensor
     # The accepted drafts a planned verify length cut; None without a cutoff.
     cap_trim_lens: Optional[torch.Tensor] = None
-    # The accept ran in a CUDA graph (DSpark's verify-graph fold or its
-    # sampling-accept region): its tensors are views of the graph's buffers.
+    # DSpark's verify epilogue wrote the accept and ran its commits (the verify
+    # graph's fold, or the sampling-accept region, eager at warmup and at
+    # uncaptured sizes); its tensors are views of the epilogue's buffers.
     in_graph: bool = False
 
     def restrict_to_first_row(self, indices: torch.Tensor) -> None:
@@ -68,6 +69,9 @@ class ChainAccept(msgspec.Struct):
         ``correct_len`` stays whole: the acceptance estimators read it. Replaces
         ``commit_lens``, ``bonus``, and ``new_seq_lens`` with new tensors: the
         accept's may be views of static graph or ring buffers."""
+        # The epilogue committed the uncut accept; both of its paths require
+        # that no stage edits the logits, so no custom logit processor runs.
+        assert not self.in_graph, "an epilogue accept cannot be cut"
         first_row_only = torch.zeros_like(self.commit_lens, dtype=torch.bool)
         first_row_only.index_fill_(0, indices, True)
         commit_lens = torch.where(first_row_only, 1, self.commit_lens)

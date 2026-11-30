@@ -1259,17 +1259,20 @@ class DSparkWorkerV2(BaseSpecWorker):
         )
 
         def accept_core(target_logits, info):
-            # Without a stage run passes the batch's info, which would replace a
-            # simulated greedy accept's stand-in (taken only without a stage).
-            if not verify.facts.edits_logits:
-                info = sampling_info
+            nonlocal sampling_info
+            # After the stages, the accept and the reads after it take the info
+            # the watermark may have replaced. Without a stage run passes the
+            # batch's, which would replace a simulated greedy accept's stand-in
+            # (taken only without a stage).
+            if verify.facts.edits_logits:
+                sampling_info = info
             if (
                 not folded_accept
                 and can_run_cuda_graph
                 and not run_compact
                 and self._sampling_graph_eligible(
                     proposal_folded=proposal.folded,
-                    sampling_info=info,
+                    sampling_info=sampling_info,
                     simulate_bonus_sampling_info=simulate_bonus_sampling_info,
                 )
             ):
@@ -1288,7 +1291,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                 verify_ids_2d=verify_ids_2d,
                 target_logits=target_logits,
                 draft_block=draft_block,
-                sampling_info=info,
+                sampling_info=sampling_info,
                 draft_input=draft_input,
                 layout=layout,
                 prefix_lens=prefix_lens,
