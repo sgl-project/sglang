@@ -9,7 +9,7 @@ import torch
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.trtllm_mla_backend import TRTLLMMLABackend
 from sglang.srt.model_executor.cuda_graph_config import Backend
-from sglang.srt.model_executor.forward_batch_info import ForwardMode
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.kits.attention_unittest.attention_methods.mla_attention import (
     MLAAttentionCase,
     build_mla_attention_fixture,
@@ -373,7 +373,7 @@ class VarlenAbsorbedExtendMixin:
         shared = low_before.backend._varlen_absorbed_workspace_buffer
         self.assertTrue(
             all(
-                fixture.backend.backend == "trtllm-gen"
+                type(fixture.backend) is TRTLLMMLABackend
                 for fixture in (low_before, wide, low_after)
             )
         )

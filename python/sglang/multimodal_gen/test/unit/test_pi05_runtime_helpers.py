@@ -12,6 +12,7 @@ from sglang.multimodal_gen.configs.pipeline_configs.pi05 import Pi05PipelineConf
 from sglang.multimodal_gen.runtime.models.vlas.pi05_core import (
     Pi05CoreModel,
     Pi05SiglipVisionModel,
+    PiGemmaModel,
     create_sinusoidal_pos_embedding,
     make_att_2d_masks,
 )
@@ -23,6 +24,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.p
     _preprocess_image,
     _resize_with_pad_image_tensor,
 )
+from sglang.multimodal_gen.runtime.vla import cuda_graph
 from sglang.multimodal_gen.runtime.vla.cuda_graph import (
     VLADenoiseGraphRunner,
     VLADenoiseGraphSignature,
@@ -79,7 +81,6 @@ def test_denoise_graph_skips_prefix_copy_for_same_digest(monkeypatch):
         static_x_t=torch.empty(1, 2, 4),
         static_timestep=torch.empty(1),
         static_output=torch.empty(1, 2, 4),
-        current_context_id=123,
         current_context_digest="same",
     )
 
@@ -105,7 +106,6 @@ def test_denoise_graph_copies_mutable_prefix_graph_output():
         static_x_t=torch.empty(1, 2, 4),
         static_timestep=torch.empty(1),
         static_output=torch.empty(1, 2, 4),
-        current_context_id=123,
     )
     current_context = _prefix_context(2.0, None)
     current_context.layout["mutable_graph_output"] = True
@@ -118,6 +118,26 @@ def test_denoise_graph_copies_mutable_prefix_graph_output():
         captured.static_prefix_context.prefix_pad_masks,
         current_context.prefix_pad_masks,
     )
+
+
+def test_denoise_graph_copies_a_new_prefix_at_a_recycled_address(monkeypatch):
+    """A request's K/V object can be allocated at the address of the previous
+    request's freed one; the replay must still use the new observation."""
+    # Every object reports one address, as when the allocator reuses a freed block.
+    monkeypatch.setattr(cuda_graph, "id", lambda obj: 4096, raising=False)
+    runner = VLADenoiseGraphRunner(enabled=True)
+    captured = _CapturedDenoiseGraph(
+        graph=object(),
+        static_prefix_context=_prefix_context(0.0, None),
+        static_x_t=torch.empty(1, 2, 4),
+        static_timestep=torch.empty(1),
+        static_output=torch.empty(1, 2, 4),
+    )
+
+    runner._sync_context_if_needed(captured, _prefix_context(1.0, None))
+    runner._sync_context_if_needed(captured, _prefix_context(2.0, None))
+
+    assert captured.static_prefix_context.past_key_values[0][0].eq(2.0).all()
 
 
 def _denoise_signature(prefix_len: int) -> VLADenoiseGraphSignature:
@@ -774,3 +794,62 @@ def test_normalized_float_image_is_not_normalized_twice():
         preprocessed[:, (0, 3)],
         torch.full((3, 2, 4), -1.0),
     )
+
+
+class _RecordingLayer(nn.Module):
+    def __init__(self, index: int, calls: list):
+        super().__init__()
+        self.index = index
+        self.calls = calls
+        self.self_attn = SimpleNamespace(projection_dtype=torch.float32)
+
+    def forward(self, hidden_states, past_key_values=None, **kwargs):
+        self.calls.append(("forward", self.index))
+        past_key_values.update(hidden_states, hidden_states, self.index)
+        return hidden_states + 1
+
+    def cache_kv(
+        self, hidden_states, past_key_values, position_embeddings, adarms_cond
+    ):
+        self.calls.append(("cache_kv", self.index))
+        past_key_values.update(hidden_states, hidden_states, self.index)
+
+
+def _recording_prefix_model(calls: list) -> PiGemmaModel:
+    model = PiGemmaModel.__new__(PiGemmaModel)
+    nn.Module.__init__(model)
+    model.config = SimpleNamespace(
+        num_hidden_layers=3,
+        output_attentions=False,
+        output_hidden_states=False,
+        use_cache=True,
+    )
+    model.layers = nn.ModuleList(_RecordingLayer(i, calls) for i in range(3))
+
+    def norm(hidden_states, cond):
+        calls.append(("norm",))
+        return hidden_states, None
+
+    model.norm = norm
+    model.rotary_emb = lambda hidden_states, position_ids: (None, None)
+    model.layerwise_cpu_offload_enabled = False
+    return model
+
+
+def test_prefix_kv_cache_only_stops_after_the_last_layer_kv():
+    """Only K/V is consumed, so the last layer skips its output and the final norm."""
+    calls = []
+    model = _recording_prefix_model(calls)
+    output = model(
+        inputs_embeds=torch.zeros(1, 2, 4),
+        position_ids=torch.arange(2)[None],
+        use_cache=True,
+        kv_cache_only=True,
+    )
+    assert calls == [("forward", 0), ("forward", 1), ("cache_kv", 2)]
+    assert output.last_hidden_state is None
+    assert len(output.past_key_values) == 3
+
+    calls.clear()
+    model(inputs_embeds=torch.zeros(1, 2, 4), use_cache=True)
+    assert calls == [("forward", 0), ("forward", 1), ("forward", 2), ("norm",)]

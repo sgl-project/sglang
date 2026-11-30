@@ -185,7 +185,8 @@ class StreamingSessionKitMixin:
                         "input_ids": ids_2,
                         "sampling_params": {
                             "temperature": 0,
-                            "max_new_tokens": 100000,
+                            "max_new_tokens": 4096,
+                            "ignore_eos": True,
                         },
                         "session_params": {"id": session_id, "rid": None},
                     },
@@ -205,6 +206,7 @@ class StreamingSessionKitMixin:
             t.join(timeout=30)
 
             self.assertIsNotNone(result[0], "Turn 2 should have returned")
+            self.assertEqual(result[0].status_code, 200, result[0].text)
             data_2 = result[0].json()
             self.assertEqual(
                 data_2["meta_info"]["finish_reason"]["type"],
@@ -272,7 +274,8 @@ class StreamingSessionKitMixin:
                         "input_ids": ids_1,
                         "sampling_params": {
                             "temperature": 0,
-                            "max_new_tokens": 100000,
+                            "max_new_tokens": 4096,
+                            "ignore_eos": True,
                         },
                         "session_params": {"id": session_id, "rid": None},
                     },
@@ -292,6 +295,7 @@ class StreamingSessionKitMixin:
             t.join(timeout=30)
 
             self.assertIsNotNone(result[0], "Turn 1 should have returned")
+            self.assertEqual(result[0].status_code, 200, result[0].text)
             data_1 = result[0].json()
             self.assertEqual(
                 data_1["meta_info"]["finish_reason"]["type"],
@@ -299,7 +303,7 @@ class StreamingSessionKitMixin:
                 "Turn 1 should be aborted, not finished normally",
             )
 
-            # Turn 2: recovery. No inherited context (req_nodes empty).
+            # Turn 2: recovery. No inherited context (turns empty).
             ids_2 = self.tokenizer.encode("Tell me a short joke.")
             for attempt in range(20):
                 resp_2 = requests.post(

@@ -10,6 +10,7 @@ from typing import (
     Any,
     Callable,
     ClassVar,
+    Dict,
     List,
     Optional,
 )
@@ -21,7 +22,7 @@ from sglang.srt.beam_search.output import (
     beam_completion_tokens,
     pack_beam_search_output,
 )
-from sglang.srt.disaggregation.utils import DisaggregationMode
+from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.environ import envs
 from sglang.srt.managers.incremental_detokenize import build_detokenize_header
 from sglang.srt.managers.io_struct import (
@@ -32,18 +33,28 @@ from sglang.srt.managers.io_struct import (
     RequestOutputStats,
     wrap_as_pickle,
 )
-from sglang.srt.managers.schedule_batch import (
-    BaseFinishReason,
-    Req,
-)
+from sglang.srt.managers.req_types import BaseFinishReason
+from sglang.srt.managers.schedule_batch import Req
+from sglang.srt.managers.scheduler_components.exit_ledger import record_send
 from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
-from sglang.srt.runtime_context import get_observability, get_parallel, get_serving
+from sglang.srt.runtime_context import (
+    get_observability,
+    get_parallel,
+    get_serving,
+    get_spec,
+)
 from sglang.srt.sampling.sampling_mask import SamplingMaskChunk
 from sglang.srt.server_args import ServerArgs
+from sglang.srt.speculative.spec_decoding_metrics import (
+    populate_spec_info,
+)
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.utils.weight_versions import compute_weight_version_spans
 
 if TYPE_CHECKING:
+    from sglang.srt.models.unlimited_ocr_v2_support.scheduler_runtime import (
+        UocrSchedulerRuntime,
+    )
     from sglang.srt.observability.req_time_stats import SchedulerReqTimeStats
     from sglang.srt.rust_server.server import RustServer
 
@@ -92,6 +103,7 @@ class SchedulerOutputStreamer:
     rust_server: Optional[RustServer] = None
     # Set when the scheduler first defers a response; see deferred_output.
     defer_outputs: bool = False
+    uocr_runtime: Optional[UocrSchedulerRuntime] = None
     _test_stream_output_count: int = 0
     output_sink: OutputSink = field(init=False)
     enable_metrics: bool = field(init=False)
@@ -126,12 +138,13 @@ class SchedulerOutputStreamer:
         """Whether Rust egress frames carry each request's cached tokens by
         tier, from which the frontend reports what
         ``get_cached_tokens_details`` would. Only a cache with a host or
-        storage tier, or a PD decode server (which takes the split from
-        prefill), serves hits from anywhere but the device; otherwise the
-        frontend reports every cached token on device."""
+        storage tier, an external cache linker, or a PD decode server (which
+        takes the split from prefill), serves hits from anywhere but the
+        device; otherwise the frontend reports every cached token on device."""
         return self.rust_server is not None and (
             self.server_args.enable_hierarchical_cache
             or self.server_args.enable_lmcache
+            or self.server_args.enable_unified_cache_external_linker
             or self.disaggregation_mode == DisaggregationMode.DECODE
         )
 
@@ -189,6 +202,33 @@ class SchedulerOutputStreamer:
     def release_detokenize_state(self, req: Req) -> None:
         if req.detokenize_header_sent:
             self.send_to_detokenizer.send_output(DetokenizeReleaseReq(rid=req.rid))
+
+    def get_request_stats(self, req: Req, completion_tokens: int) -> Dict[str, Any]:
+        """A finished request's ``meta_info`` keys that Python's
+        TokenizerManager derives from scheduler state, built with the helpers
+        it uses, for the Rust frontend to report as they are: the retraction
+        count, the scheduler's timings when metrics are on, and the
+        speculative-decoding stats. TokenizerManager also reports the first
+        two on intermediate frames; the frontend reports them only on the
+        terminal one."""
+        stats: Dict[str, Any] = {"num_retractions": req.retraction_count}
+        if get_observability().enable_metrics:
+            output_time_stats = req.time_stats.to_output_time_stats()
+            if output_time_stats is not None:
+                stats.update(output_time_stats.to_meta_info())
+        if not self.spec_algorithm.is_none():
+            populate_spec_info(
+                stats,
+                num_draft_tokens=get_spec().speculative_num_draft_tokens,
+                completion_tokens=completion_tokens,
+                verify_ct=req.spec_verify_ct,
+                num_correct_drafts=req.spec_num_correct_drafts,
+                num_cap_tokens=req.spec_num_cap_tokens,
+                num_block_accept_tokens=req.spec_num_block_accept_tokens,
+                correct_drafts_histogram=req.spec_correct_drafts_histogram,
+                cap_lens_histogram=req.spec_cap_lens_histogram,
+            )
+        return stats
 
     def stream_output(
         self,
@@ -255,16 +295,20 @@ class SchedulerOutputStreamer:
             ),
             output_sink=self.output_sink,
             current_weight_version=get_serving().weight_version,
+            uocr_runtime=self.uocr_runtime,
             cached_tokens_split=(
                 [] if self._rust_frames_split_cached_tokens() else None
+            ),
+            get_request_stats=(
+                self.get_request_stats if self.rust_server is not None else None
             ),
         )
         for req in reqs:
             if req is skip_req:
                 continue
+            # Kept for the PD decode queue paths, which stream requests that are
+            # not in any step's batch yet.
             if req.finished() and req.finished_output:
-                # With the overlap schedule, a request will try to output twice and hit this line twice
-                # because of the one additional delayed token. This "continue" prevented the dummy output.
                 continue
 
             acc.accept(req=req)
@@ -303,6 +347,7 @@ class SchedulerOutputStreamer:
                         if acc.cached_tokens_split and self.enable_hicache_storage()
                         else None
                     ),
+                    acc.rust_request_stats,
                 )
             else:
                 self.send_to_detokenizer.send_output(payload)
@@ -341,14 +386,23 @@ class SchedulerOutputStreamer:
 
         embeddings = []
         request_stats = []
+        tensor_embeddings = []
+        has_tensor_embeddings = False
         phs_list = []
         has_phs = False
         for req in reqs:
             if req.finished():
+                record_send(req, "stream")
                 rids.append(req.rid)
                 http_worker_ipcs.append(req.http_worker_ipc)
                 finished_reasons.append(req.finished_reason.to_json())
-                embeddings.append(req.embedding)
+                if isinstance(req.embedding, torch.Tensor):
+                    embeddings.append([])
+                    tensor_embeddings.append(req.embedding)
+                    has_tensor_embeddings = True
+                else:
+                    embeddings.append(req.embedding)
+                    tensor_embeddings.append(None)
                 request_stats.append(self.build_request_stats(req))
 
                 phs = req.pooled_hidden_state
@@ -388,6 +442,9 @@ class SchedulerOutputStreamer:
                 request_stats=request_stats,
                 placeholder_tokens_idx=None,
                 placeholder_tokens_val=None,
+                tensor_embeddings=(
+                    tensor_embeddings if has_tensor_embeddings else None
+                ),
                 pooled_hidden_states=stacked_phs,
             )
         )
@@ -435,7 +492,11 @@ class _GenerationStreamAccumulator:
     spec_num_cap_tokens: list = field(default_factory=list)
     spec_correct_drafts_histogram: list = field(default_factory=list)
     spec_cap_lens_histogram: list = field(default_factory=list)
+    # Spliced document-overlap tokens per request (Unlimited-OCR v2 only).
+    uocr_forced_tokens: list = field(default_factory=list)
+    uocr_runtime: Optional[UocrSchedulerRuntime] = None
     weight_versions: list = field(default_factory=list)
+    prefill_weight_versions: list = field(default_factory=list)
     output_hidden_states: Optional[list] = None
     routed_experts: Optional[list] = None
     indexer_topk: Optional[list] = None
@@ -453,6 +514,8 @@ class _GenerationStreamAccumulator:
     input_top_logprobs_idx_flat: Optional[list] = None
     input_top_logprobs_flat_null_prefix: Optional[list] = None
     has_input_top_logprobs_flat: bool = False
+    input_top_logprobs_weights: Optional[list] = None
+    has_input_top_logprobs_weights: bool = False
     output_top_logprobs_val: Optional[list] = None
     output_top_logprobs_idx: Optional[list] = None
     input_token_ids_logprobs_val: Optional[list] = None
@@ -469,6 +532,12 @@ class _GenerationStreamAccumulator:
     # request's cached tokens per tier, as (device, host, storage). None
     # otherwise.
     cached_tokens_split: Optional[list] = None
+    # Rust server mode: builds a finished request's `request_stats` from it and
+    # its completion tokens (`SchedulerOutputStreamer.get_request_stats`).
+    # None otherwise.
+    get_request_stats: Optional[Callable[[Req, int], Dict[str, Any]]] = None
+    # By row, the finished requests' `request_stats`.
+    rust_request_stats: dict = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if self.output_sink is OutputSink.RUST:
@@ -494,6 +563,7 @@ class _GenerationStreamAccumulator:
             self.input_top_logprobs_val_flat = []
             self.input_top_logprobs_idx_flat = []
             self.input_top_logprobs_flat_null_prefix = []
+            self.input_top_logprobs_weights = []
             self.output_top_logprobs_val = []
             self.output_top_logprobs_idx = []
             self.input_token_ids_logprobs_val = []
@@ -513,6 +583,7 @@ class _GenerationStreamAccumulator:
         if req.finished():
             assert not req.finished_output
             req.finished_output = True
+            record_send(req, "stream")
             if req.finished_len is None:
                 req.finished_len = len(req.output_ids)
             should_output = True
@@ -569,7 +640,9 @@ class _GenerationStreamAccumulator:
 
         if self.output_sink is OutputSink.DETOKENIZER:
             if req.take_detokenize_header_due():
-                self.detokenize_headers.append(build_detokenize_header(req))
+                self.detokenize_headers.append(
+                    build_detokenize_header(req, output_prefix_len=send_token_offset)
+                )
                 self.has_detokenize_header = True
             else:
                 self.detokenize_headers.append(None)
@@ -580,6 +653,11 @@ class _GenerationStreamAccumulator:
             self.has_http_worker_ipc = self.has_http_worker_ipc or ipc is not None
         elif self.output_sink is OutputSink.TOKENIZER:
             self.http_worker_ipcs.append(req.http_worker_ipc)
+
+        forced_tokens = 0
+        if self.uocr_runtime is not None:
+            forced_tokens = self.uocr_runtime.forced_tokens(req)
+            self.uocr_forced_tokens.append(forced_tokens)
 
         if self.output_sink is OutputSink.RUST:
             # Per-step header columns of `push_generation`.
@@ -603,7 +681,8 @@ class _GenerationStreamAccumulator:
             self.completion_tokens.append(
                 beam_completion_tokens(beam_output)
                 if beam_output is not None
-                else len(output_ids_)
+                # copied document-overlap text was not generated by this request
+                else len(output_ids_) - forced_tokens
             )
 
             if req.take_request_stats_due():
@@ -624,8 +703,19 @@ class _GenerationStreamAccumulator:
                 latency = _scheduler_decode_latency(req.time_stats)
                 if latency is not None:
                     self.decode_latencies[len(self.rids) - 1] = latency
+            self.prefill_weight_versions.append(req.prefill_weight_versions)
+            if self.get_request_stats is not None:
+                self.rust_request_stats[len(self.rids) - 1] = self.get_request_stats(
+                    req,
+                    (
+                        beam_completion_tokens(beam_output)
+                        if beam_output is not None
+                        else len(output_ids_)
+                    ),
+                )
         else:
             self.weight_versions.append(None)
+            self.prefill_weight_versions.append(None)
 
         if not self.spec_algorithm.is_none():
             self.spec_verify_ct.append(req.spec_verify_ct)
@@ -663,6 +753,11 @@ class _GenerationStreamAccumulator:
                 )
                 if req.logprob.input_top_logprobs_val_flat is not None:
                     self.has_input_top_logprobs_flat = True
+                self.input_top_logprobs_weights.append(
+                    req.logprob.input_top_logprobs_weights
+                )
+                if req.logprob.input_top_logprobs_weights is not None:
+                    self.has_input_top_logprobs_weights = True
                 self.input_token_ids_logprobs_val.append(
                     req.logprob.input_token_ids_logprobs_val
                 )
@@ -678,6 +773,7 @@ class _GenerationStreamAccumulator:
                 self.input_top_logprobs_val_flat.append(None)
                 self.input_top_logprobs_idx_flat.append(None)
                 self.input_top_logprobs_flat_null_prefix.append(None)
+                self.input_top_logprobs_weights.append(None)
                 self.input_token_ids_logprobs_val.append([])
                 self.input_token_ids_logprobs_idx.append([])
 
@@ -793,6 +889,11 @@ class _GenerationStreamAccumulator:
     ) -> Optional[BatchTokenIDOutput]:
         if not (self.rids or is_idle_batch):
             return None
+        customized_info = self.customized_info
+        if self.uocr_runtime is not None:
+            customized_info = self.uocr_runtime.with_forced_tokens(
+                customized_info, self.uocr_forced_tokens
+            )
         dp_ranks = [dp_rank] * len(self.rids) if self.rids else None
         return BatchTokenIDOutput(
             rids=self.rids,
@@ -846,6 +947,11 @@ class _GenerationStreamAccumulator:
                 if self.has_input_top_logprobs_flat
                 else None
             ),
+            input_top_logprobs_weights=(
+                self.input_top_logprobs_weights
+                if self.has_input_top_logprobs_weights
+                else None
+            ),
             output_top_logprobs_val=self.output_top_logprobs_val,
             output_top_logprobs_idx=self.output_top_logprobs_idx,
             input_token_ids_logprobs_val=self.input_token_ids_logprobs_val,
@@ -860,11 +966,11 @@ class _GenerationStreamAccumulator:
             # The Rust egress encodes the per-token lists itself.
             customized_info=(
                 (
-                    self.customized_info
+                    customized_info
                     if self.output_sink is OutputSink.RUST
-                    else wrap_as_pickle(self.customized_info)
+                    else wrap_as_pickle(customized_info)
                 )
-                if self.customized_info
+                if customized_info
                 else None
             ),
             placeholder_tokens_idx=None,
@@ -878,6 +984,11 @@ class _GenerationStreamAccumulator:
             ),
             weight_versions=(
                 self.weight_versions if any(self.weight_versions) else None
+            ),
+            prefill_weight_versions=(
+                self.prefill_weight_versions
+                if any(self.prefill_weight_versions)
+                else None
             ),
             dp_ranks=dp_ranks,
         )

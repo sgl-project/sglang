@@ -17,7 +17,7 @@ from sglang.srt.layers.attention.trtllm_mla_backend import (
     varlen_absorbed_mla_supported,
 )
 from sglang.srt.model_executor.cuda_graph_config import Backend
-from sglang.srt.model_executor.forward_batch_info import ForwardMode
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -171,7 +171,7 @@ class TestVarlenAbsorbedMLARouting(CustomTestCase):
         backend.disable_chunked_prefix_cache = False
         backend._varlen_absorbed_workspace_buffer = sentinel.workspace
         backend._kv_shard_pool = None
-        backend.max_context_len = 4096
+        backend.max_kv_len = 4096
         block_table = torch.zeros(1, 4, dtype=torch.int32)
 
         forward_batch = SimpleNamespace(

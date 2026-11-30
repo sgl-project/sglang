@@ -10,10 +10,14 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import httpx
 import torch
+from huggingface_hub.errors import GatedRepoError
 
+import sglang.srt.model_loader.weight_utils as weight_utils
 from sglang.srt.model_loader.weight_utils import (
     _load_pt_file,
+    download_safetensors_index_file_from_hf,
     filter_duplicate_safetensors_files,
     initialize_dummy_weights,
     maybe_add_mtp_safetensors,
@@ -161,6 +165,33 @@ class TestFilterDuplicateSafetensorsFiles(CustomTestCase):
         )
         self.assertEqual(result, [single])
 
+    def test_unindexed_mistral_pair_filters_only_the_consolidated_file(self):
+        model = os.path.join(self.folder, "model.safetensors")
+        consolidated = os.path.join(self.folder, "consolidated.safetensors")
+        cases = (
+            ([consolidated, model], [model]),
+            ([model, consolidated], [model]),
+            (
+                [
+                    os.path.join(self.folder, "first.safetensors"),
+                    os.path.join(self.folder, "second.safetensors"),
+                ],
+                [
+                    os.path.join(self.folder, "first.safetensors"),
+                    os.path.join(self.folder, "second.safetensors"),
+                ],
+            ),
+        )
+
+        for weight_files, expected in cases:
+            with self.subTest(weight_files=weight_files):
+                result = filter_duplicate_safetensors_files(
+                    hf_weights_files=weight_files,
+                    hf_folder=self.folder,
+                    index_file=INDEX_NAME,
+                )
+                self.assertCountEqual(result, expected)
+
 
 class TestMaybeAddMtpSafetensors(CustomTestCase):
     def test_remote_mtp_guards(self):
@@ -204,6 +235,33 @@ class TestMaybeAddMtpSafetensors(CustomTestCase):
                     [model, mtp],
                 )
                 listing.assert_not_called()
+
+
+class TestDownloadSafetensorsIndexFile(CustomTestCase):
+    def test_gated_repo_without_token_is_skipped(self):
+        response = httpx.Response(
+            401, request=httpx.Request("GET", "https://huggingface.co/x")
+        )
+        err = GatedRepoError("401 Client Error", response=response)
+        with (
+            tempfile.TemporaryDirectory() as cache_dir,
+            patch.object(weight_utils, "hf_hub_download", side_effect=err),
+        ):
+            download_safetensors_index_file_from_hf(
+                "meta-llama/Llama-3.2-1B", INDEX_NAME, cache_dir
+            )
+
+    def test_other_hub_errors_still_raise(self):
+        with (
+            tempfile.TemporaryDirectory() as cache_dir,
+            patch.object(
+                weight_utils, "hf_hub_download", side_effect=RuntimeError("boom")
+            ),
+        ):
+            with self.assertRaises(RuntimeError):
+                download_safetensors_index_file_from_hf(
+                    "meta-llama/Llama-3.2-1B", INDEX_NAME, cache_dir
+                )
 
 
 class _OpenOnUnpickle:
@@ -266,6 +324,20 @@ class TestInitializeDummyWeights(CustomTestCase):
         self.assertTrue(torch.equal(model.w13_weight_scale_2, torch.ones(4, 2)))
         self.assertTrue(torch.equal(model.w2_weight_scale_2, torch.ones(4)))
         self.assertTrue(torch.all((model.weight >= 0.25) & (model.weight <= 0.75)))
+
+    def test_ue8m0_dummy_block_scales_are_neutral(self):
+        model = torch.nn.Linear(8, 4, bias=False)
+        model.register_buffer(
+            "w13_weight_scale_inv", torch.zeros(4, 2, dtype=torch.uint8)
+        )
+
+        initialize_dummy_weights(model, low=0.25, high=0.75)
+
+        self.assertTrue(
+            torch.equal(
+                model.w13_weight_scale_inv, torch.full((4, 2), 127, dtype=torch.uint8)
+            )
+        )
 
 
 if __name__ == "__main__":
