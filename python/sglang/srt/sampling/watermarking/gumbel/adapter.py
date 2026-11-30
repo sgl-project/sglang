@@ -13,7 +13,7 @@ from ..config import (
     WatermarkRequestConfig,
     parse_watermark_key,
 )
-from ..interface import SampleWatermarkOutput
+from ..interface import SampleWatermark, VerifyWatermark
 from .detector import hash_context
 from .state import WatermarkState
 
@@ -261,7 +261,7 @@ class GumbelEngine:
         return histories if has_retracted_request else None
 
 
-class GumbelSample:
+class GumbelSample(SampleWatermark):
     def __init__(
         self, state: WatermarkState, rows: GumbelRows, forward_batch: ForwardBatch
     ) -> None:
@@ -271,7 +271,7 @@ class GumbelSample:
 
     def apply(
         self, logits: torch.Tensor, *, keep_logits: bool
-    ) -> SampleWatermarkOutput:
+    ) -> Optional[torch.Tensor]:
         forward_batch = self.forward_batch
         logprob_logits = logits.clone() if keep_logits else None
         req_pool_indices = forward_batch.req_pool_indices[: logits.shape[0]]
@@ -285,16 +285,14 @@ class GumbelSample:
             self.rows.context_windows,
             self.rows.enabled,
         )
-        return SampleWatermarkOutput(
-            sampling_info=forward_batch.sampling_info, logprob_logits=logprob_logits
-        )
+        return logprob_logits
 
     def commit(self, token_ids: torch.Tensor) -> None:
         req_pool_indices = self.forward_batch.req_pool_indices[: token_ids.shape[0]]
         self.state.append(req_pool_indices, token_ids)
 
 
-class GumbelVerify:
+class GumbelVerify(VerifyWatermark):
     """One verify's forcing; also the provider ABI v2 ``WatermarkStateView``."""
 
     def __init__(
@@ -318,7 +316,7 @@ class GumbelVerify:
         draft_token_num: int,
         custom_mask: Optional[torch.Tensor],
         keep_logits: bool,
-    ) -> tuple[torch.Tensor, SamplingBatchInfo]:
+    ) -> torch.Tensor:
         if keep_logits:
             logits = logits.clone()
         if custom_mask is None:
@@ -359,7 +357,7 @@ class GumbelVerify:
                 draft_token_num=draft_token_num,
             )
         self._forced = (req_pool_indices, context_hashes, selected)
-        return logits, sampling_info
+        return logits
 
     def commit(self, accept: VerifyAccept) -> None:
         req_pool_indices, context_hashes, selected = self._forced
