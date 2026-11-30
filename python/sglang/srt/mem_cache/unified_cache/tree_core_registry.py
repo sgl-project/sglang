@@ -114,7 +114,7 @@ def _rust_fallback_reason(params: CacheInitParams) -> Optional[str]:
         return "this installation contains neither the Rust TreeCore extension nor its sources"
     # Even a cached source build needs these version queries for its fingerprint.
     try:
-        query_rust_toolchain(workspace, timeout=_TOOLCHAIN_PROBE_TIMEOUT_S)
+        query_rust_toolchain(workspace=workspace, timeout=_TOOLCHAIN_PROBE_TIMEOUT_S)
     except (OSError, RuntimeError) as exc:
         return f"the Rust TreeCore toolchain is unavailable: {exc}"
     return None

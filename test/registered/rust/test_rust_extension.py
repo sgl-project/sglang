@@ -246,7 +246,9 @@ crate-type = ["cdylib"]
                 self.assertRaisesRegex(RuntimeError, "timed out"),
             ):
                 rust_extension.query_rust_toolchain(
-                    self._workspace(root), root / "cache", timeout=0.5
+                    workspace=self._workspace(root),
+                    cache_dir=root / "cache",
+                    timeout=0.5,
                 )
             self.assertLess(time.monotonic() - started, 10)
 

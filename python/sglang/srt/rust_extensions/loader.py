@@ -340,7 +340,7 @@ def query_rust_toolchain(
     """
     deadline = time.monotonic() + timeout
     lock_path = _cache_root(cache_dir) / "locks" / "rust-toolchain.lock"
-    with _filesystem_lock(lock_path, deadline=deadline):
+    with _filesystem_lock(path=lock_path, deadline=deadline):
         return {
             "cargo": _command_version(
                 "cargo", "--version", "--verbose", cwd=workspace, deadline=deadline
