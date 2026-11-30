@@ -2943,19 +2943,20 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
             prepare_moe_nvfp4_layer_for_marlin(layer)
             return
 
+        w13_weight_scale_2 = layer.w13_weight_scale_2
         if layer.moe_runner_config.is_gated and (
             self.enable_flashinfer_cutlass_moe or self.enable_flashinfer_cutedsl_moe
         ):
             # These runners take one GEMM1 scale (g1_alphas) for w1 and w3.
             # Fold before the CuTe DSL interleave, while the halves are contiguous.
-            scale_2 = layer.w13_weight_scale_2
-            shared = _share_w13_scale(
+            # The checkpoint's two columns stay as loaded; the alphas carry the
+            # folded scale.
+            w13_weight_scale_2 = _share_w13_scale(
                 layer,
-                scale_2[:, 0],
-                scale_2[:, 1],
+                w13_weight_scale_2[:, 0],
+                w13_weight_scale_2[:, 1],
                 up_first=self._w3_rows_first(w13_interleaved),
             )
-            scale_2.data.copy_(shared[:, None].expand_as(scale_2))
 
         # Calculate input scales based on strategy
         if self.enable_flashinfer_cutlass_moe or self.enable_flashinfer_trtllm_moe:
@@ -3015,7 +3016,7 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
         # and up (w3) GEMM1 scales (equal for shared-scale checkpoints and
         # after the CUTLASS / CuTe DSL fold above).
         g1_alphas, g1_alphas_up = _compute_gemm1_alphas(
-            layer.w13_weight_scale_2,
+            w13_weight_scale_2,
             w13_input_scale,
             layer.moe_runner_config.is_gated,
         )

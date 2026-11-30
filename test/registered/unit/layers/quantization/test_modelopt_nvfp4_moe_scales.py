@@ -47,6 +47,9 @@ from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
 # isort: on
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
+from sglang.srt.layers.moe.moe_runner.flashinfer_cutedsl import (
+    resolve_cutedsl_standard_scales,
+)
 from sglang.srt.layers.moe.utils import MoeA2ABackend, MoeRunnerBackend
 from sglang.srt.runtime_context import get_flags
 from sglang.test.test_utils import CustomTestCase
@@ -394,9 +397,11 @@ class TestShareW13Scale(CustomTestCase):
     W1_SCALE = (0.03, 0.01, 0.02, 0.0)
     W3_SCALE = (0.01, 0.03, 0.02, 0.0)
 
-    def _load(self, layer, interleaved: bool):
-        """Distinct per-expert block and global scales through the real loader;
-        returns each expert's per-block dequant scales (w1, w3) as loaded."""
+    def _load(self, layer, interleaved: bool, load_globals: bool = True):
+        """Distinct per-expert block and global scales through the real loader
+        (only the block scales when ``load_globals`` is False, as a refit that
+        leaves the unchanged globals out); returns each expert's per-block
+        dequant scales (w1, w3) as loaded."""
         torch.manual_seed(0)
         experts = len(self.W1_SCALE)
         expected = []
@@ -417,13 +422,14 @@ class TestShareW13Scale(CustomTestCase):
                     layer._weight_loader_impl(
                         layer.w13_weight_scale, blocks, "w13_weight_scale", shard, e
                     )
-                layer._weight_loader_impl(
-                    layer.w13_weight_scale_2,
-                    torch.tensor(scale),
-                    "w13_weight_scale_2",
-                    shard,
-                    e,
-                )
+                if load_globals:
+                    layer._weight_loader_impl(
+                        layer.w13_weight_scale_2,
+                        torch.tensor(scale),
+                        "w13_weight_scale_2",
+                        shard,
+                        e,
+                    )
             expected.append(
                 (
                     w1_blocks[:64].float() * self.W1_SCALE[e],
@@ -431,6 +437,31 @@ class TestShareW13Scale(CustomTestCase):
                 )
             )
         return expected
+
+    def _check_halves(self, layer, expected, up_first: bool, folds: bool):
+        # Every expert's input scale is 0.5.
+        gate_scale = layer.g1_alphas / 0.5
+        up_scale = layer.g1_alphas_up / 0.5
+        if folds:
+            torch.testing.assert_close(gate_scale, up_scale, rtol=0, atol=0)
+        for e, (w1, w3) in enumerate(expected):
+            halves = layer.w13_weight_scale[e].float().chunk(2)
+            w3_blocks, w1_blocks = halves if up_first else halves[::-1]
+            with self.subTest(expert=e):
+                # One more E4M3 rounding (3 mantissa bits) at most.
+                torch.testing.assert_close(
+                    w1_blocks * gate_scale[e], w1, rtol=2**-4, atol=0
+                )
+                torch.testing.assert_close(
+                    w3_blocks * up_scale[e], w3, rtol=2**-4, atol=0
+                )
+        # The checkpoint's w1 and w3 columns stay as loaded.
+        torch.testing.assert_close(
+            layer.w13_weight_scale_2,
+            torch.tensor([self.W1_SCALE, self.W3_SCALE]).T,
+            rtol=0,
+            atol=0,
+        )
 
     def test_each_half_dequantizes_as_loaded(self):
         class _Stop(Exception):
@@ -465,22 +496,45 @@ class TestShareW13Scale(CustomTestCase):
                 )
                 with self.assertRaises(_Stop):
                     layer.quant_method.process_weights_after_loading(layer)
-                # Every expert's input scale is 0.5.
-                gate_scale = layer.g1_alphas / 0.5
-                up_scale = layer.g1_alphas_up / 0.5
-                if folds:
-                    torch.testing.assert_close(gate_scale, up_scale, rtol=0, atol=0)
-                for e, (w1, w3) in enumerate(expected):
-                    halves = layer.w13_weight_scale[e].float().chunk(2)
-                    w3_blocks, w1_blocks = halves if up_first else halves[::-1]
-                    with self.subTest(expert=e):
-                        # One more E4M3 rounding (3 mantissa bits) at most.
-                        torch.testing.assert_close(
-                            w1_blocks * gate_scale[e], w1, rtol=2**-4, atol=0
-                        )
-                        torch.testing.assert_close(
-                            w3_blocks * up_scale[e], w3, rtol=2**-4, atol=0
-                        )
+                self._check_halves(layer, expected, up_first, folds)
+
+    def test_refit_without_global_scales_keeps_each_half(self):
+        """A tensor refit re-runs weight prep after loading fresh block scales;
+        the global scales it leaves out are still the checkpoint's own, so each
+        half dequantizes as loaded again, and the CuTe DSL wrapper's GEMM1 alpha
+        matches g1_alphas (the fold's larger scale)."""
+
+        class _Stop(Exception):
+            pass
+
+        runners = MoeRunnerBackend
+        for runner, up_first in (
+            (runners.FLASHINFER_CUTLASS, True),
+            (runners.FLASHINFER_CUTEDSL, True),
+        ):
+            with (
+                self.subTest(runner=runner.value),
+                get_flags().moe.override(
+                    runner_backend=runner, a2a_backend=MoeA2ABackend.NONE
+                ),
+            ):
+                layer = _nvfp4_loader_layer(num_experts=len(self.W1_SCALE))
+                layer.inference_moe_w13_interleaved = False
+                layer.dispatcher = SimpleNamespace(
+                    set_quant_config=mock.Mock(side_effect=_Stop)
+                )
+                self._load(layer, interleaved=False)
+                with self.assertRaises(_Stop):
+                    layer.quant_method.process_weights_after_loading(layer)
+                expected = self._load(layer, interleaved=False, load_globals=False)
+                with self.assertRaises(_Stop):
+                    layer.quant_method.process_weights_after_loading(layer)
+                self._check_halves(layer, expected, up_first, folds=True)
+                if runner.is_flashinfer_cutedsl():
+                    w1_alpha = resolve_cutedsl_standard_scales(layer)[0]
+                    torch.testing.assert_close(
+                        w1_alpha, layer.g1_alphas, rtol=0, atol=0
+                    )
 
     def test_trtllm_weight_prep_needs_no_method_runner_config(self):
         """Muse Spark's FP4 experts (rocm_muse_spark/fp4_moe.py) run this weight
