@@ -600,6 +600,7 @@ class TestDecodeLockRefScenarios(CustomTestCase):
             model_config=None,
             enable_overlap=False,
             spec_algorithm=None,
+            sampling_params_pool=SimpleNamespace(admit=lambda reqs: None),
         )
         with patch("sglang.srt.disaggregation.decode.ScheduleBatch.init_new"):
             SchedulerDisaggregationDecodeMixin._get_new_prebuilt_batch(

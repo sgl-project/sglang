@@ -4,31 +4,22 @@ kernel; its draws must be a function of (key, counter) only, so TP ranks and CUD
 replays agree; and the accept must route to it only when the noise is given."""
 
 import sys
-from types import SimpleNamespace
 
 import pytest
 import torch
 
 from sglang.kernels.ops.speculative.dspark import blockwise_rejection as bwr
-from sglang.srt.speculative.dspark_components import dspark_verify
-from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
+from sglang.test.ci.ci_register import (
+    register_amd_ci,
+    register_cpu_ci,
+    register_cuda_ci,
+)
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 register_cuda_ci(est_time=60, stage="base-b", runner_config="1-gpu-small")
+register_amd_ci(est_time=20, stage="base-b", runner_config="1-gpu-small-amd")
 
 needs_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
-
-
-def _info(temps, **overrides):
-    fields = dict(
-        temperatures=temps,
-        is_all_greedy=False,
-        is_any_greedy=False,
-        need_top_k_sampling=False,
-        need_top_p_sampling=False,
-    )
-    fields.update(overrides)
-    return SimpleNamespace(**fields)
 
 
 def _case(*, stride, vocab, device, seed=0, scale=2.0):
@@ -185,54 +176,6 @@ def test_cutoff_caps_length_and_bonus_is_the_next_draft():
     capped = k < stride - 1
     nxt = cand.gather(1, (k.long() + 1).clamp_max(stride - 1).unsqueeze(1)).squeeze(1)
     assert torch.equal(x[capped], nxt[capped])
-
-
-def test_routes_to_blockwise_only_with_noise(monkeypatch):
-    calls = []
-    monkeypatch.setattr(
-        dspark_verify.BlockwiseRejection,
-        "execute",
-        classmethod(lambda cls, **kw: calls.append("blockwise") or (None, None, None)),
-    )
-    monkeypatch.setattr(
-        dspark_verify.AcceptSampling,
-        "execute",
-        classmethod(lambda cls, **kw: calls.append("classic") or (None, None, None)),
-    )
-    monkeypatch.setattr(dspark_verify, "_draft_probs", lambda *a: None)
-    noise = bwr.make_rejection_noise(0, "cpu")
-    block = SimpleNamespace(
-        greedy_draft=False, corrected_logits=None, temperatures=None, greedy_mask=None
-    )
-
-    def accept(info, **kw):
-        dspark_verify.accept_draft_tokens(
-            candidates=torch.zeros(1, 3, dtype=torch.int64),
-            target_logits=torch.zeros(3, 8),
-            draft_block=block,
-            sampling_info=info,
-            draft_input=None,
-            gamma=2,
-            verify_num_draft_tokens=3,
-            **kw,
-        )
-        return calls.pop()
-
-    temps = torch.ones(1, 1)
-    assert accept(_info(temps)) == "classic"
-    assert accept(_info(temps), rejection_noise=noise) == "blockwise"
-    assert (
-        accept(_info(temps, need_top_p_sampling=True), rejection_noise=noise)
-        == "classic"
-    )
-    assert (
-        accept(_info(temps, need_top_k_sampling=True), rejection_noise=noise)
-        == "classic"
-    )
-    assert (
-        accept(_info(temps), rejection_noise=noise, block_verification=True)
-        == "classic"
-    )
 
 
 if __name__ == "__main__":

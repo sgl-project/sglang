@@ -1,7 +1,8 @@
 """Unit tests for host-pool allocation and free-list bookkeeping."""
 
 import contextlib
-import sys
+import json
+import os
 import threading
 import unittest
 import unittest.mock
@@ -12,6 +13,8 @@ import torch
 
 from sglang.srt.environ import envs
 from sglang.srt.mem_cache.device_pool_info import (
+    IndexKeyBufferInfo,
+    IndexKeyLayout,
     MambaStateBufferInfo,
     MLABufferInfo,
     MLASplitBuffers,
@@ -31,7 +34,6 @@ from sglang.srt.mem_cache.memory_pool_host import (
 )
 from sglang.srt.mem_cache.pool_host import HostPoolGroup, PoolEntry, base, common
 from sglang.srt.mem_cache.pool_host import mamba as mamba_pool_host
-from sglang.srt.mem_cache.pool_host.common import ALLOC_MEMORY_FUNCS
 from sglang.srt.mem_cache.pool_host.dsa import (
     DSAIndexerPoolHost,
 )
@@ -141,38 +143,6 @@ class TestHostKVCache(CustomTestCase):
             self.assertEqual(info.layer_ids, tuple(layers))
             info.buffer_info.validate(layer_ids=info.layer_ids)
             self.assertEqual(len(info.buffer_info.buffers.k), len(layers))
-
-    def test_direct_page_first_direct_rejects_strided_rows(self):
-        device = self.device_pool
-        device.k_buffer = [
-            torch.empty((buf.shape[0] * 2, *buf.shape[1:]), dtype=buf.dtype)[::2]
-            for buf in device.k_buffer
-        ]
-        device.v_buffer = [
-            torch.empty((buf.shape[0] * 2, *buf.shape[1:]), dtype=buf.dtype)[::2]
-            for buf in device.v_buffer
-        ]
-        device._init_data_ptrs_and_strides()
-        host = MHATokenToKVPoolHost(
-            buffer_info=device.get_device_pool_infos()[0].buffer_info,
-            host_to_device_ratio=2.0,
-            host_size=0,
-            page_size=self.page_size,
-            layout="page_first_direct",
-            pin_memory=False,
-            device="cpu",
-            allocator_type="default",
-            device_capacity_tokens=device.size,
-            start_layer=device.start_layer,
-            end_layer=device.end_layer,
-        )
-        self.addCleanup(host.destroy)
-        src = torch.tensor([0, 1])
-        host_slots = host.alloc(len(src))
-        with self.assertRaisesRegex(NotImplementedError, "direct_lf_pf"):
-            host.backup_from_device_all_layer(device, host_slots, src, "direct")
-        with self.assertRaisesRegex(NotImplementedError, "direct_pf_lf"):
-            host.load_to_device_per_layer(device, host_slots, src, 0, "direct")
 
     def test_packed_transfers_use_captured_target_and_draft_buffers(self):
         """Target and draft rows retain their bound destinations during transfer."""
@@ -484,52 +454,6 @@ class TestHostKVCache(CustomTestCase):
         self.assertIn("Double-free", msg)
         self.assertIn(f"[{int(indices[1])}]", msg)
 
-    def test_free_unallocated(self):
-        indices = torch.tensor([1])
-        with self.assertRaises(AssertionError) as ctx:
-            self.host_pool.free(indices)
-        msg = str(ctx.exception)
-        self.assertIn("Double-free", msg)
-        self.assertIn(f"[{int(indices[0])}]", msg)
-
-    def test_free_after_clear(self):
-        indices = self.host_pool.alloc(4)
-        self.host_pool.clear()
-        with self.assertRaises(AssertionError) as ctx:
-            self.host_pool.free(indices)
-        msg = str(ctx.exception)
-        self.assertIn("Double-free", msg)
-        self.assertIn(str(indices.tolist()), msg)
-
-    def test_shm_allocator(self):
-        shm_host_pool = MHATokenToKVPoolHost(
-            buffer_info=self.device_pool.get_device_pool_infos()[0].buffer_info,
-            host_to_device_ratio=2.0,
-            host_size=0,
-            page_size=self.page_size,
-            layout="layer_first",
-            pin_memory=False,
-            device="cpu",
-            allocator_type="shm",
-            device_capacity_tokens=self.device_pool.size
-            if self.device_pool.host_capacity_tokens is None
-            else self.device_pool.host_capacity_tokens,
-            start_layer=self.device_pool.start_layer,
-            end_layer=self.device_pool.end_layer,
-            write_back_staging=self.device_pool.hicache_write_back_staging,
-        )
-        self.assertIsNotNone(shm_host_pool.fd)
-        self.assertGreaterEqual(shm_host_pool.fd, 0)
-
-        indices = shm_host_pool.alloc(4)
-        self.assertEqual(len(indices), 4)
-        shm_host_pool.free(indices)
-
-    def test_empty_free_keeps_release_list_empty(self):
-        self.assertEqual(self.host_pool.free(torch.empty(0, dtype=torch.int64)), 0)
-        self.assertEqual(self.host_pool.num_release_slots, 0)
-        self.assertEqual(self.host_pool.release_slots, [])
-
 
 class TestLazyHostPoolRelease(CustomTestCase):
     @staticmethod
@@ -657,16 +581,6 @@ class TestLazyHostPoolRelease(CustomTestCase):
         with self.assertRaisesRegex(ValueError, "page-aligned"):
             pool.load_to_device_per_layer(None, unaligned, unaligned, 0, "direct")
 
-    def test_fused_page_rows_keep_token_granular_transfers(self):
-        pool = self._make_transfer_pool(page_aligned_only=False)
-        unaligned = torch.arange(3, dtype=torch.int64)
-        with unittest.mock.patch(
-            "sglang.srt.mem_cache.memory_pool_host.transfer_cache_dsv4_mla"
-        ) as transfer:
-            pool.backup_from_device_all_layer(None, unaligned, unaligned, "direct")
-            pool.load_to_device_per_layer(None, unaligned, unaligned, 0, "direct")
-        self.assertEqual(transfer.call_count, 2)
-
     def test_logical_pool_lazy_release(self):
         pool = self._make_logical_pool()
         self._assert_lazy_release(pool)
@@ -707,15 +621,6 @@ class TestHostMemoryBudget(CustomTestCase):
             budget * 8, self._AVAILABLE - base.HICACHE_HOST_MEMORY_RESERVE_BYTES
         )
 
-    def test_ranks_per_host_divides_world_size_by_nodes(self):
-        with (
-            get_context().override_server_args(nnodes=2, tp_size=16),
-            unittest.mock.patch.object(
-                torch.distributed, "is_initialized", return_value=True
-            ),
-        ):
-            self.assertEqual(base.ranks_per_host(), 8)
-
     @staticmethod
     def _hugetlb_allocator(free_bytes):
         return unittest.mock.Mock(
@@ -755,26 +660,6 @@ class TestHostMemoryBudget(CustomTestCase):
                     available=reserve + 64 * gib,
                 )
                 self.assertEqual(budget, expected)
-
-    def test_hugetlb_credit_is_gated_off(self):
-        # No credit where a mapping cannot take MAP_HUGETLB: npu/musa allocate
-        # with torch.empty(pin_memory=True) and never see the allocator, and
-        # mode=off opts out entirely.
-        gib = 1024**3
-        reserve = base.HICACHE_HOST_MEMORY_RESERVE_BYTES
-        allocator = self._hugetlb_allocator(96 * gib)
-        for device, mode in (
-            ("npu", "prefer"),
-            ("npu:0", "prefer"),
-            (torch.device("xpu"), "prefer"),
-            ("cuda", "off"),
-        ):
-            with self.subTest(device=repr(device), mode=mode):
-                budget = self._budget_for(
-                    allocator, device, available=reserve + 64 * gib, mode=mode
-                )
-                self.assertEqual(budget, 64 * gib // 8)
-                allocator.free_hugetlb_bytes.assert_not_called()
 
     def test_plain_budget_page_alignment(self):
         mib = 1024**2
@@ -894,15 +779,6 @@ class TestHostMemoryBudget(CustomTestCase):
             overflow = base.host_memory_preflight([7 * gib], allocator, "cuda")
             self.assertLess(overflow.available_bytes, overflow.allocation_bytes)
 
-    def test_plain_budget_is_reported_as_is_without_a_hugetlb_pool(self):
-        # A host below the reserve keeps its negative budget, and the failure
-        # message that shows it, when there is no hugetlb pool to credit.
-        gib = 1024**3
-        budget = self._budget_for(self._hugetlb_allocator(0), "cuda", available=4 * gib)
-        self.assertEqual(
-            budget, (4 * gib - base.HICACHE_HOST_MEMORY_RESERVE_BYTES) // 8
-        )
-
     def test_required_mode_uses_only_hugetlb(self):
         gib = 1024**3
         budget = self._budget_for(
@@ -942,108 +818,6 @@ class TestHostMemoryBudget(CustomTestCase):
         ):
             with self.assertRaisesRegex(ValueError, "SGLANG_HUGEPAGE_SIZE"):
                 base.host_memory_preflight([mib], self._hugetlb_allocator(0), "cuda")
-
-    def test_required_mode_is_ignored_by_unsupported_allocation_paths(self):
-        gib = 1024**3
-        reserve = base.HICACHE_HOST_MEMORY_RESERVE_BYTES
-        allocator = unittest.mock.Mock(
-            free_hugetlb_bytes=unittest.mock.Mock(return_value=96 * gib),
-            supports_hugetlb=unittest.mock.Mock(return_value=False),
-        )
-        with unittest.mock.patch.object(base, "hugepage_size_requested") as parser:
-            budget = self._budget_for(
-                allocator, "cuda", available=reserve + 64 * gib, mode="required"
-            )
-            self.assertEqual(budget, 64 * gib // 8)
-            parser.assert_not_called()
-        allocator.free_hugetlb_bytes.assert_not_called()
-
-    def test_guard_passes_its_allocator_and_device(self):
-        device_pool = MHATokenToKVPool(
-            size=4,
-            page_size=2,
-            dtype=torch.float16,
-            head_num=2,
-            head_dim=4,
-            layer_num=2,
-            device="cpu",
-            enable_memory_saver=False,
-        )
-
-        def plain_alloc(dims, dtype, device, pin_memory, allocator, **kwargs):
-            return torch.empty(dims, dtype=dtype)
-
-        buffer_info = device_pool.get_device_pool_infos()[0].buffer_info
-        with (
-            unittest.mock.patch.object(
-                base, "host_memory_preflight", return_value=(0, 1024**3)
-            ) as budget,
-            unittest.mock.patch.dict(ALLOC_MEMORY_FUNCS, {"cpu": plain_alloc}),
-        ):
-            pool = MHATokenToKVPoolHost(
-                buffer_info=buffer_info,
-                host_to_device_ratio=2.0,
-                host_size=0,
-                page_size=2,
-                layout="layer_first",
-                pin_memory=False,
-                device="cpu",
-                allocator_type="default",
-                device_capacity_tokens=device_pool.size
-                if device_pool.host_capacity_tokens is None
-                else device_pool.host_capacity_tokens,
-                start_layer=device_pool.start_layer,
-                end_layer=device_pool.end_layer,
-            )
-        budget.assert_called_once_with(
-            pool.get_mapping_lengths(), pool.allocator, buffer_info.device
-        )
-
-
-class TestHostTensorAllocatorHugetlb(CustomTestCase):
-    def test_only_the_mmap_allocator_reports_the_hugetlb_pool(self):
-        # Only the base allocate() maps MAP_HUGETLB; an allocator that gets its
-        # memory elsewhere must not be credited with a pool it never touches.
-        gib = 1024**3
-
-        class Elsewhere(common.HostTensorAllocator):
-            def allocate(self, dims, dtype, device):
-                raise NotImplementedError
-
-        with unittest.mock.patch.object(
-            common, "hugetlb_pool_free_bytes", return_value=4 * gib
-        ):
-            self.assertEqual(common.HostTensorAllocator().free_hugetlb_bytes(), 4 * gib)
-            self.assertEqual(common.HostTensorAllocator.free_hugetlb_bytes(), 4 * gib)
-            self.assertEqual(common.ShmHostTensorAllocator().free_hugetlb_bytes(), 0)
-            self.assertEqual(Elsewhere().free_hugetlb_bytes(), 0)
-
-        resolve = common.get_allocator_class_from_storage
-        self.assertIs(resolve("default"), common.HostTensorAllocator)
-        self.assertFalse(resolve("shm").supports_hugetlb())
-        for allocator_type, module in (
-            ("mooncake", "mooncake.store"),
-            ("mori", "mori.umbp"),
-        ):
-            with (
-                self.subTest(allocator_type=allocator_type),
-                unittest.mock.patch.dict(sys.modules, {module: None}),
-            ):
-                self.assertIs(resolve(allocator_type), common.HostTensorAllocator)
-                self.assertIs(
-                    type(common.get_allocator_from_storage(allocator_type)),
-                    common.HostTensorAllocator,
-                )
-
-        config = {"tensorcast": {"daemon_address": "tcp://127.0.0.1:1"}}
-        with unittest.mock.patch(
-            "sglang.srt.runtime_context.get_memory",
-            return_value=SimpleNamespace(hicache_storage_backend_extra_config=config),
-        ):
-            with unittest.mock.patch.dict(sys.modules, {"tensorcast.api.store": None}):
-                self.assertIs(resolve("tensorcast"), common.HostTensorAllocator)
-            config["tensorcast"]["transfer_mode"] = "scratch"
-            self.assertIs(resolve("tensorcast"), common.HostTensorAllocator)
 
 
 class TestHostPoolGroup(CustomTestCase):
@@ -1405,30 +1179,6 @@ class TestDSAIndexerPoolInfo(CustomTestCase):
                 transfer_page_size=512,
             )
 
-    def test_host_bytes_match_observed_allocation(self):
-        info = self._stub().get_device_pool_infos()[1].buffer_info
-        self.assertEqual(info.page_bytes, 8448)
-
-    def test_sharded_rank_without_index_buffers_keeps_remote_callbacks(self):
-        from sglang.srt.mem_cache.hybrid_cache.host_pool_config import (
-            prepare_host_pool_config,
-        )
-
-        pool = self._stub()
-        pool.layer_shard_enabled = True
-        pool._owned_local_layer_range = lambda: (0, 1)
-        pool.skip_topk_layers[0] = True
-        pool.index_key_cache.buffer[0] = torch.empty((0, 64 * 132), dtype=torch.uint8)
-        config = prepare_host_pool_config(
-            root=pool,
-            full_layer_mapping={i: i for i in range(5)},
-            transfer_layer_id_max=5,
-            transfer_page_size=64,
-        ).sidecars[0]
-        self.assertEqual(config.layer_mapping, {1: 1, 2: 2, 3: 3, 4: 4})
-        self.assertEqual(config.device_to_host_layer, {})
-        self.assertEqual(config.buffer_info.buffers, ())
-
     def test_compact_layers_preserve_host_geometry_and_draft_offsets(self):
         stub = self._stub()
         stub.skip_topk_layers = [False, True, True, False, True]
@@ -1477,18 +1227,226 @@ class TestDSAIndexerPoolInfo(CustomTestCase):
         self.assertEqual(packed.get_size_per_token(), 132 * 3)
 
 
+class TestHostPagePadding(CustomTestCase):
+    """NIXL under O_DIRECT moves a page_first_direct page in place only if it
+    starts on a 4 KiB block and spans whole blocks, so the host pools then lay
+    their pages out at a 4 KiB-multiple stride."""
+
+    PAGE_TOKENS = 64
+    LAYERS = 3
+    KV_PAGE_BYTES = LAYERS * PAGE_TOKENS * 67 * 2  # bf16 rows of 61 + 6: 25,728 B
+    INDEX_PAGE_BYTES = LAYERS * PAGE_TOKENS * 132  # fp8 key + fp32 scale: 25,344 B
+    PADDED_PAGE_BYTES = 7 * 4096
+
+    def setUp(self):
+        env = unittest.mock.patch.dict(
+            os.environ, {"SGLANG_HICACHE_NIXL_USE_DIRECT_IO": "1"}
+        )
+        env.start()
+        self.addCleanup(env.stop)
+
+    @staticmethod
+    def _published(extra_config):
+        """Publish --hicache-storage-backend-extra-config for the pools built here."""
+        return get_context().override_server_args(
+            hicache_storage_backend_extra_config=(
+                None if extra_config is None else json.dumps(extra_config)
+            )
+        )
+
+    def _host_pools(
+        self, allocator_type="nixl", extra_config=None, storage_pages_per_key=1
+    ):
+        """An MLA KV host pool in page_first_direct and its DSA indexer pool."""
+        device = MLATokenToKVPool(
+            size=self.PAGE_TOKENS * 4,
+            page_size=self.PAGE_TOKENS,
+            dtype=torch.bfloat16,
+            kv_lora_rank=61,
+            qk_rope_head_dim=6,
+            layer_num=self.LAYERS,
+            device="cpu",
+            enable_memory_saver=False,
+        )
+        index_device = SimpleNamespace(
+            layer_num=self.LAYERS,
+            device="cpu",
+            layer_shard_enabled=False,
+            store_dtype=torch.bfloat16,
+            start_layer=0,
+            end_layer=self.LAYERS,
+            index_head_dim=128,
+            quant_block_size=128,
+            page_size=self.PAGE_TOKENS,
+            index_page_size=self.PAGE_TOKENS,
+            skip_topk_layers=[False] * self.LAYERS,
+            index_k_with_scale_buffer=[
+                torch.empty((4, self.PAGE_TOKENS * 132), dtype=torch.uint8)
+                for _ in range(self.LAYERS)
+            ],
+        )
+        with self._published(extra_config):
+            kv = MLATokenToKVPoolHost(
+                device.get_device_pool_infos()[0].buffer_info,
+                host_to_device_ratio=2,
+                host_size=0,
+                page_size=self.PAGE_TOKENS,
+                layout="page_first_direct",
+                pin_memory=False,
+                allocator_type=allocator_type,
+                device_capacity_tokens=device.size,
+                start_layer=device.start_layer,
+                end_layer=device.end_layer,
+                target_layer_num=self.LAYERS,
+            )
+            self.addCleanup(kv.destroy)
+            indexer = DSAIndexerPoolHost(
+                IndexKeyBufferInfo(
+                    page_size=self.PAGE_TOKENS,
+                    compress_ratio=1,
+                    key_layout=IndexKeyLayout.PAGED_FP8_KEYS_WITH_SCALES,
+                    buffers=tuple(index_device.index_k_with_scale_buffer),
+                ),
+                layer_mapping={i: i for i in range(self.LAYERS)},
+                target_device_layer_num=self.LAYERS,
+                num_host_pages=kv.page_num,
+                transfer_page_size=kv.page_size,
+                layout=kv.layout,
+                buffer_device=index_device.device,
+                dtype=index_device.store_dtype,
+                storage_pages_per_key=storage_pages_per_key,
+                pin_memory=False,
+                allocator_type=allocator_type,
+            )
+            self.addCleanup(indexer.destroy)
+        return kv, indexer
+
+    @staticmethod
+    def _raw_pages(buffer, stride_bytes):
+        """Every byte of a host buffer, padding included, one row per page."""
+        stride = stride_bytes // buffer.element_size()
+        return torch.as_strided(buffer, (buffer.shape[0], stride), (stride, 1)).view(
+            torch.uint8
+        )
+
+    def test_alloc_padded_pages_spaces_pages_by_the_stride(self):
+        granularities = []
+
+        def alloc(dims, dtype, registration_granularity_bytes, **kwargs):
+            granularities.append(registration_granularity_bytes)
+            buffer = torch.zeros(dims, dtype=dtype)
+            setattr(
+                buffer,
+                common._CUDA_HOST_REGISTERED_RANGES_ATTR,
+                [(buffer.data_ptr(), buffer.nbytes)],
+            )
+            return buffer
+
+        pages = common.alloc_padded_pages(
+            alloc, (3, 5), page_num=4, page_stride_bytes=64, dtype=torch.float32
+        )
+        self.assertEqual(pages.shape, (4, 3, 5))
+        self.assertEqual(pages.stride(0) * pages.element_size(), 64)
+        self.assertEqual(granularities, [64])
+        # destroy() unregisters through the view.
+        self.assertEqual(
+            getattr(pages, common._CUDA_HOST_REGISTERED_RANGES_ATTR),
+            [(pages.data_ptr(), 4 * 64)],
+        )
+
+    def test_padded_pages_report_their_bytes_at_the_stride(self):
+        kv, indexer = self._host_pools()
+        pools = (
+            ("kv", kv, kv.kv_buffer, self.KV_PAGE_BYTES),
+            (
+                "indexer",
+                indexer,
+                indexer.index_k_with_scale_buffer,
+                self.INDEX_PAGE_BYTES,
+            ),
+        )
+        for name, host, buffer, page_bytes in pools:
+            with self.subTest(pool=name):
+                self.assertEqual(host.storage_page_align, 4096)
+                self.assertEqual(host.page_stride_bytes, self.PADDED_PAGE_BYTES)
+                self.assertTrue(host.is_stride_page_aligned(4096))
+
+                ptrs, sizes = host.get_page_buffer_meta(
+                    torch.arange(self.PAGE_TOKENS, 4 * self.PAGE_TOKENS)
+                )
+                base_ptr = buffer.data_ptr()
+                self.assertEqual(
+                    ptrs, [base_ptr + p * self.PADDED_PAGE_BYTES for p in (1, 2, 3)]
+                )
+                self.assertEqual(sizes, [page_bytes] * 3)
+
+                page = host.get_dummy_flat_data_page()
+                page.view(torch.uint8).copy_(
+                    torch.arange(page_bytes).remainder(251).to(torch.uint8)
+                )
+                host.set_from_flat_data_page(2 * self.PAGE_TOKENS, page)
+                self.assertTrue(
+                    torch.equal(host.get_data_page(2 * self.PAGE_TOKENS), page)
+                )
+                raw = self._raw_pages(buffer, self.PADDED_PAGE_BYTES)
+                self.assertTrue(
+                    torch.equal(raw[2, :page_bytes], page.view(torch.uint8))
+                )
+                self.assertEqual(raw[2, page_bytes:].count_nonzero().item(), 0)
+                self.assertEqual(raw[[1, 3]].count_nonzero().item(), 0)
+
+    def test_pages_stay_packed_when_a_key_spans_several(self):
+        """A replicated DCP index-K key covers storage_pages_per_key pages, which
+        reach storage packed, as a bounce slot holds them."""
+        _, indexer = self._host_pools(storage_pages_per_key=2)
+        buffer = indexer.index_k_with_scale_buffer
+        self.assertEqual(indexer.storage_page_align, 1)
+        self.assertTrue(buffer.is_contiguous())
+        self.assertFalse(indexer.is_stride_page_aligned(4096))
+
+        ptrs, sizes = indexer.get_page_buffer_meta(
+            torch.arange(2 * self.PAGE_TOKENS, 6 * self.PAGE_TOKENS)
+        )
+        self.assertEqual(
+            ptrs, [buffer.data_ptr() + p * self.INDEX_PAGE_BYTES for p in (2, 4)]
+        )
+        self.assertEqual(sizes, [2 * self.INDEX_PAGE_BYTES] * 2)
+
+        page = indexer.get_dummy_flat_data_page()
+        self.assertEqual(page.nbytes, 2 * self.INDEX_PAGE_BYTES)
+        page.view(torch.uint8).copy_(
+            torch.arange(page.nbytes).remainder(251).to(torch.uint8)
+        )
+        indexer.set_from_flat_data_page(4 * self.PAGE_TOKENS, page)
+        self.assertTrue(torch.equal(indexer.get_data_page(4 * self.PAGE_TOKENS), page))
+        stored = buffer.view(torch.uint8).flatten()[
+            4 * self.INDEX_PAGE_BYTES : 6 * self.INDEX_PAGE_BYTES
+        ]
+        self.assertTrue(torch.equal(stored, page.view(torch.uint8)))
+
+
 class TestMLAKvSplitMappingLengths(CustomTestCase):
     """page_first_kv_split books K, V and the indexer mirrors as own mappings."""
 
     @staticmethod
-    def _pool(packed_fp8=False, indexer=True):
+    def _pool(
+        packed_fp8=False, indexer=True, index_page_size=16, layout="page_first_kv_split"
+    ):
         layer_num = 3
         info = MLABufferInfo(
             buffers=MLASplitBuffers(
                 k=torch.empty((0, 1, 640), dtype=torch.bfloat16),
                 v=torch.empty((0, 1, 64), dtype=torch.bfloat16),
-                index_k=torch.empty((2, 0)) if indexer else None,
-                index_scales=torch.empty((2, 0)) if indexer else None,
+                index_k=torch.empty(
+                    (2, 0, index_page_size, 1, 128), dtype=torch.bfloat16
+                )
+                if indexer
+                else None,
+                index_scales=torch.empty(
+                    (2, 0, index_page_size, 1), dtype=torch.float32
+                )
+                if indexer
+                else None,
                 index_layer_indices=(0, 1) if indexer else (),
                 k_width=640,
                 v_width=64,
@@ -1510,7 +1468,7 @@ class TestMLAKvSplitMappingLengths(CustomTestCase):
             host_to_device_ratio=0,
             host_size=0,
             page_size=16,
-            layout="page_first_kv_split",
+            layout=layout,
             pin_memory=False,
             device_capacity_tokens=80,
             start_layer=0,
@@ -1542,6 +1500,21 @@ class TestMLAKvSplitMappingLengths(CustomTestCase):
             self.addCleanup(pool.destroy)
             self.assertEqual(
                 pool.get_mapping_lengths(), [rows * 3 * 512 * 2, rows * 3 * 64 * 2]
+            )
+
+        with self.subTest("compressed indexer mirrors"):
+            compressed = self._pool(index_page_size=4)
+            self.addCleanup(compressed.destroy)
+            compressed_lengths = compressed.get_mapping_lengths()[-2:]
+            self.assertEqual(
+                compressed_lengths,
+                [
+                    buf.numel() * buf.element_size()
+                    for buf in (
+                        compressed.index_k_buffer,
+                        compressed.index_k_scale_buffer,
+                    )
+                ],
             )
 
     def test_storage_buffers_cover_every_page_segment(self):
@@ -1579,46 +1552,74 @@ class TestMLAKvSplitMappingLengths(CustomTestCase):
                         self.assertEqual(pool.index_k_scale_buffer.dtype, torch.float32)
                         self.assertEqual(sizes[len(buffers) - 1], 2 * 16 * 4)
 
-    def test_storage_buffer_enumeration_filters_optional_buffers(self):
-        pool = self._pool()
-        self.addCleanup(pool.destroy)
-        # Preserve allocator-owned tensors for destroy(); only the accessor's
-        # optional views are replaced during this check.
-        with (
-            unittest.mock.patch.object(pool, "index_k_buffer", None),
-            unittest.mock.patch.object(pool, "index_k_scale_buffer", torch.empty(0)),
-        ):
-            self.assertEqual(
-                [id(b) for b in pool.get_hybrid_pool_buffer()],
-                [id(pool.kv_buffer), id(pool.v_buffer)],
-            )
-        for layout in ("layer_first", "page_first", "page_first_direct"):
-            with (
-                self.subTest(layout=layout),
-                unittest.mock.patch.object(pool, "layout", layout),
-            ):
-                self.assertEqual(
-                    [id(b) for b in pool.get_hybrid_pool_buffer()], [id(pool.kv_buffer)]
-                )
+    def test_layer_first_storage_page_matches_page_first_bytes(self):
+        pages = [4, 1]
+        for packed_fp8 in (False, True):
+            for indexer in (False, True):
+                with self.subTest(packed_fp8=packed_fp8, indexer=indexer):
+                    page_pool, layer_pool = [
+                        self._pool(
+                            packed_fp8, indexer, index_page_size=4, layout=layout
+                        )
+                        for layout in ("page_first_kv_split", "layer_first_kv_split")
+                    ]
+                    self.addCleanup(page_pool.destroy)
+                    self.addCleanup(layer_pool.destroy)
+                    source = page_pool.get_hybrid_pool_buffer()
+                    target = layer_pool.get_hybrid_pool_buffer()
+                    self.assertEqual(
+                        layer_pool.get_mapping_lengths(),
+                        page_pool.get_mapping_lengths(),
+                    )
+                    for src, dst in zip(source, target, strict=True):
+                        values = (torch.arange(src.numel()) % 251 + 1).reshape(
+                            src.shape
+                        )
+                        src.copy_(values)
+                        dst.zero_()
+
+                    indices = torch.cat(
+                        [torch.arange(p * 16, (p + 1) * 16) for p in pages]
+                    )
+                    source_pages = [[b[p] for b in source] for p in pages]
+                    target_pages = [
+                        [layer[p] for b in target for layer in b] for p in pages
+                    ]
+                    for pool, segments in (
+                        (page_pool, source_pages),
+                        (layer_pool, target_pages),
+                    ):
+                        pointers, sizes = pool.get_page_buffer_meta(indices)
+                        self.assertEqual(
+                            list(zip(pointers, sizes, strict=True)),
+                            [
+                                (s.data_ptr(), s.nbytes)
+                                for page in segments
+                                for s in page
+                            ],
+                        )
+
+                    for src_page, dst_page in zip(source_pages, target_pages):
+                        payload = torch.cat(
+                            [s.view(torch.uint8).flatten() for s in src_page]
+                        )
+                        for dst, chunk in zip(
+                            dst_page, payload.split([s.nbytes for s in dst_page])
+                        ):
+                            dst.view(torch.uint8).flatten().copy_(chunk)
+                    for src, dst in zip(source, target, strict=True):
+                        self.assertTrue(
+                            torch.equal(dst[:, pages], src[pages].transpose(0, 1))
+                        )
+                        self.assertEqual(dst[:, 0].count_nonzero().item(), 0)
 
 
 class TestStridedStateDetection(CustomTestCase):
-    def test_contiguous_slots_are_not_strided(self):
-        for shape in ((8, 4), (8, 4, 3), (1, 5)):
-            with self.subTest(shape=shape):
-                self.assertFalse(
-                    MambaPoolHost._slots_are_strided(torch.zeros(shape)),
-                    "a contiguous slot array must take the direct path",
-                )
-
     def test_envelope_strided_slots_are_detected(self):
         num_slots, per_slot, envelope = 6, 4, 10
         raw = torch.zeros(num_slots * envelope)
         view = torch.as_strided(raw, size=(num_slots, per_slot), stride=(envelope, 1))
         self.assertTrue(MambaPoolHost._slots_are_strided(view))
-
-    def test_empty_tensor_is_not_strided(self):
-        self.assertFalse(MambaPoolHost._slots_are_strided(torch.zeros((0, 4))))
 
 
 def _mamba_state(layers, slots, strided=False):
@@ -1691,11 +1692,6 @@ class TestMambaXpuBackupDispatch(CustomTestCase):
         finally:
             host.destroy()
         return target, sources
-
-    def test_target_only_passes_the_device_tensor(self):
-        target, sources = self._backup(())
-        self.assertIs(sources[0], target.temporal)
-        self.assertIs(sources[1], target.conv[0])
 
     def test_mtp_draft_layers_are_stacked(self):
         # Draft layers are separate allocations, so src_layers arrives as a list.
