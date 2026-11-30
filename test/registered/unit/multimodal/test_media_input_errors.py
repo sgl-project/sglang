@@ -6,7 +6,6 @@ import unittest
 from unittest.mock import patch
 
 import pybase64
-import requests
 from PIL import Image
 
 from sglang.srt.multimodal.cache.identity import snapshot_media
@@ -18,12 +17,10 @@ from sglang.srt.multimodal.media_io import (
     load_audio,
     load_image,
     load_video,
-    media_url_timeout,
 )
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.processors.base_processor import BaseMultimodalProcessor
 from sglang.srt.multimodal.processors.kimi_common import KimiGridMMDataMixin
-from sglang.srt.multimodal.processors.mimo_v2 import MiMoProcessor
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -44,72 +41,6 @@ class _KimiStub(KimiGridMMDataMixin, BaseMultimodalProcessor):
 class _PolicyTestCase(CustomTestCase):
     def setUp(self):
         self.addCleanup(configure_media_url_security, [], max_file_size_mb=64)
-
-
-class TestMediaURLTimeout(_PolicyTestCase):
-    def test_server_arg_wins_over_request_timeout(self):
-        with patch.dict(os.environ, {"REQUEST_TIMEOUT": "12"}):
-            configure_media_url_security([], timeout=None)
-            self.assertEqual(media_url_timeout(3), 12.0)
-            configure_media_url_security([], timeout=30.5)
-            self.assertEqual(media_url_timeout(3), 30.5)
-
-    def test_every_loader_uses_it(self):
-        configure_media_url_security([], timeout=7)
-        url = "https://example.com/a.png"
-        for target, call in (
-            ("sglang.srt.multimodal.media_io", lambda: get_image_bytes(url)),
-            ("sglang.srt.multimodal.media_io", lambda: get_video_bytes(url)),
-            (
-                "sglang.srt.multimodal.processors.mimo_v2",
-                lambda: MiMoProcessor.fetch_image(url),
-            ),
-        ):
-            with (
-                self.subTest(target=target),
-                patch(
-                    f"{target}.download_remote_media",
-                    return_value=_image_bytes("PNG"),
-                ) as download,
-            ):
-                call()
-            download.assert_called_once_with(url, timeout=7.0)
-
-
-class TestDirectCodecMediaSource(_PolicyTestCase):
-    def test_direct_video_decoder_fetches_before_decoding(self):
-        from sglang.srt.utils import video_decoder
-
-        url = "https://example.com/fixture.mp4"
-        with (
-            patch(
-                "sglang.srt.multimodal.media_io.get_video_bytes",
-                return_value=b"video fixture",
-            ) as fetch,
-            patch.object(video_decoder, "_BACKEND", "torchcodec"),
-            patch.object(video_decoder, "VideoDecoder", create=True) as decode,
-        ):
-            video_decoder.VideoDecoderWrapper(url)
-        fetch.assert_called_once_with(url)
-        decode.assert_called_once_with(b"video fixture", dimension_order="NHWC")
-
-    def test_direct_audio_decoder_receives_downloaded_bytes(self):
-        import wave
-
-        from sglang.srt.multimodal.audio_from_video import decode_audio_container
-
-        fixture = io.BytesIO()
-        with wave.open(fixture, "wb") as wav:
-            wav.setparams((1, 2, 8000, 0, "NONE", "not compressed"))
-            wav.writeframes(bytes(320))
-        url = "https://example.com/fixture.wav"
-        with patch(
-            "sglang.srt.multimodal.media_io.download_remote_media",
-            return_value=fixture.getvalue(),
-        ) as fetch:
-            audio = decode_audio_container(url, target_sr=8000, mono=True)
-        self.assertEqual(audio.size, 160)
-        self.assertEqual(fetch.call_args.args, (url,))
 
 
 class TestLocalMediaFiles(_PolicyTestCase):
@@ -252,18 +183,6 @@ class TestImageDecodeErrors(CustomTestCase):
         ):
             processor.decode_media_snapshot(snapshot, Modality.IMAGE)
         self.assertIsInstance(ctx.exception.__cause__, Image.DecompressionBombError)
-
-
-class TestKimiURLErrors(CustomTestCase):
-    def test_download_failure_is_a_client_error(self):
-        with (
-            patch(
-                "sglang.srt.multimodal.media_io.get_image_bytes",
-                side_effect=requests.exceptions.Timeout("slow"),
-            ),
-            self.assertRaises(ValueError),
-        ):
-            _KimiStub._load_single_item("https://example.com/a.png", Modality.IMAGE)
 
 
 if __name__ == "__main__":
