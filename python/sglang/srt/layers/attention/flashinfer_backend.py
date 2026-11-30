@@ -36,6 +36,14 @@ from sglang.srt.layers.attention.base_attn_backend import (
     resolve_window_id_space,
     resolve_window_kv_pool,
 )
+from sglang.srt.layers.attention.flashinfer_sm120_fp8_prefill import (
+    Sm120Fp8PrefillPlan,
+    layer_fits_sm120_fp8_prefill,
+    plan_sm120_fp8_prefill,
+    prims_beats_fa2,
+    run_sm120_fp8_prefill,
+    sm120_fp8_prefill_unsupported_reason,
+)
 from sglang.srt.layers.cp.base import (
     CPAttentionBackendKind,
     get_cp_strategy,
@@ -72,7 +80,11 @@ from sglang.srt.speculative.spec_utils import (
     fill_draft_window_rail,
     resolve_draft_decode_window,
 )
-from sglang.srt.utils import is_flashinfer_available, next_power_of_2
+from sglang.srt.utils import (
+    get_device_core_count,
+    is_flashinfer_available,
+    next_power_of_2,
+)
 
 if TYPE_CHECKING:
     from sglang.srt.layers.radix_attention import RadixAttention
@@ -176,6 +188,7 @@ class PrefillMetadata:
     multi_item_params: Optional[MultiItemScoringParams] = None
     swa_out_cache_loc: Optional[torch.Tensor] = None
     cp_wrapper: Optional[BatchPrefillWithPagedKVCacheWrapper] = None
+    sm120_fp8_prefill: Optional[Sm120Fp8PrefillPlan] = None
 
 
 # Reuse this workspace buffer across all flashinfer wrappers
@@ -615,6 +628,15 @@ class FlashInferAttnBackend(AttentionBackend):
                 )
             )
 
+        self.sm120_fp8_prefill_wrapper = self._create_sm120_fp8_prefill_wrapper(
+            model_runner
+        )
+        self.num_sms = (
+            get_device_core_count(torch.cuda.current_device())
+            if self.sm120_fp8_prefill_wrapper is not None
+            else 0
+        )
+
         # Create indices updater
         if not skip_prefill:
             self.indices_updater_prefill = FlashInferIndicesUpdaterPrefill(
@@ -634,6 +656,43 @@ class FlashInferAttnBackend(AttentionBackend):
         self.full_cg_prefill_wrappers: Optional[
             List[BatchPrefillWithPagedKVCacheWrapper]
         ] = None
+
+    def _create_sm120_fp8_prefill_wrapper(
+        self, model_runner: ModelRunner
+    ) -> Optional[BatchPrefillWithRaggedKVCacheWrapper]:
+        if not (
+            envs.SGLANG_FLASHINFER_SM120_FP8_PREFILL.get()
+            and self.__class__ is FlashInferAttnBackend
+            and not self.skip_prefill
+            and model_runner.prefill_attention_backend_str == "flashinfer"
+        ):
+            return None
+        model_config = model_runner.model_config
+        attn_tp_size = get_parallel().attn_tp_size
+        reason = sm120_fp8_prefill_unsupported_reason(
+            device_capability=torch.cuda.get_device_capability(),
+            kv_cache_dtype=self.flashinfer_kv_cache_dtype,
+            head_dim=model_config.head_dim,
+            v_head_dim=model_config.v_head_dim,
+            num_qo_heads=model_config.get_max_num_attention_heads() // attn_tp_size,
+            num_kv_heads=model_config.get_num_kv_heads(
+                attn_tp_size, get_parallel().attn_dcp_size
+            ),
+            has_extra_wrappers=self.dispatch_reason is not None,
+            uses_window_kv_pool=self.use_sliding_window_kv_pool,
+            uses_dequant_workspace=self.prefill_uses_dequant_workspace,
+            is_dllm=self.is_dllm_model,
+            deterministic=self.enable_deterministic,
+        )
+        if reason is not None:
+            logger.warning(
+                "SGLANG_FLASHINFER_SM120_FP8_PREFILL is ignored: %s.", reason
+            )
+            return None
+        logger.info("FlashInfer extend attention runs FP8 cute-dsl-prims on SM120.")
+        return BatchPrefillWithRaggedKVCacheWrapper(
+            self.workspace_buffer, "NHD", backend="cute-dsl-prims"
+        )
 
     def prefill_cp_unsupported_reason(self) -> Optional[str]:
         """Why zigzag prefill CP cannot run on this backend, or None if it can.
@@ -1201,6 +1260,11 @@ class FlashInferAttnBackend(AttentionBackend):
                     and not self.use_paged
                 )
                 extend_no_prefix = not any(forward_batch.extend_prefix_lens_cpu)
+            routes_sm120_fp8 = self._routes_to_sm120_fp8_prefill(forward_batch)
+            if routes_sm120_fp8:
+                # The FP8 pass reads whole sequences from the cache; the paged
+                # plan over the same lengths serves layers that fall back.
+                use_ragged = False
 
             # Process multi-item scoring in attention backend instead of ForwardBatch
             multi_item_params = MultiItemScoringParams()
@@ -1235,7 +1299,45 @@ class FlashInferAttnBackend(AttentionBackend):
                 extend_no_prefix,
                 multi_item_params,
                 swa_out_cache_loc=swa_out_cache_loc,
+                sm120_fp8_prefill=(
+                    self._plan_sm120_fp8_prefill(forward_batch)
+                    if routes_sm120_fp8
+                    else None
+                ),
             )
+
+    def _routes_to_sm120_fp8_prefill(self, forward_batch: ForwardBatch) -> bool:
+        return (
+            self.sm120_fp8_prefill_wrapper is not None
+            and forward_batch.forward_mode.is_extend_or_draft_extend_or_mixed()
+            and not self.enable_mis
+            and forward_batch.seq_lens_cpu is not None
+            and prims_beats_fa2(
+                extend_seq_lens_cpu=forward_batch.extend_seq_lens_cpu,
+                seq_lens_cpu=forward_batch.seq_lens_cpu,
+                num_qo_heads=self.indices_updater_prefill.num_qo_heads,
+                num_sms=self.num_sms,
+            )
+        )
+
+    def _plan_sm120_fp8_prefill(
+        self, forward_batch: ForwardBatch
+    ) -> Sm120Fp8PrefillPlan:
+        bs = forward_batch.batch_size
+        updater = self.indices_updater_prefill
+        return plan_sm120_fp8_prefill(
+            self.sm120_fp8_prefill_wrapper,
+            qo_indptr=self.qo_indptr[0][: bs + 1],
+            kv_indptr=self.kv_indptr[0][: bs + 1],
+            # Built by the paged plan of this batch over full sequence lengths.
+            kv_indices=self.prefill_wrappers_paged[0]._paged_kv_indices_buf,
+            extend_seq_lens_cpu=forward_batch.extend_seq_lens_cpu,
+            seq_lens_cpu=forward_batch.seq_lens_cpu,
+            num_qo_heads=updater.num_qo_heads,
+            num_kv_heads=updater.num_kv_heads,
+            head_dim=updater.head_dim,
+            o_dtype=updater.q_data_type,
+        )
 
     def init_cuda_graph_state(
         self,
@@ -1619,17 +1721,34 @@ class FlashInferAttnBackend(AttentionBackend):
                 not layer.is_cross_attention
                 and layer.attn_type != AttentionType.ENCODER_ONLY
             )
-            o = prefill_wrapper_paged.forward(
-                q.view(-1, layer.tp_q_head_num, layer.head_dim),
-                kv_cache,
-                causal=causal,
-                sm_scale=layer.scaling,
-                window_left=paged_window_left,
-                logits_soft_cap=logits_soft_cap,
-                # Must use _float to avoid device-to-host copy that breaks cuda graph capture.
-                k_scale=layer.k_scale_float,
-                v_scale=layer.v_scale_float,
-            )
+            sm120_fp8_prefill = self.forward_metadata.sm120_fp8_prefill
+            if (
+                sm120_fp8_prefill is not None
+                and causal
+                and layer_fits_sm120_fp8_prefill(layer, sm120_fp8_prefill)
+            ):
+                k_cache, v_cache = kv_cache
+                o = run_sm120_fp8_prefill(
+                    sm120_fp8_prefill,
+                    q=q,
+                    k_cache=k_cache,
+                    v_cache=v_cache,
+                    sm_scale=layer.scaling,
+                    k_scale=layer.k_scale_float,
+                    v_scale=layer.v_scale_float,
+                )
+            else:
+                o = prefill_wrapper_paged.forward(
+                    q.view(-1, layer.tp_q_head_num, layer.head_dim),
+                    kv_cache,
+                    causal=causal,
+                    sm_scale=layer.scaling,
+                    window_left=paged_window_left,
+                    logits_soft_cap=logits_soft_cap,
+                    # Must use _float to avoid device-to-host copy that breaks cuda graph capture.
+                    k_scale=layer.k_scale_float,
+                    v_scale=layer.v_scale_float,
+                )
         else:
             # If `k`/`v` are not explicitly provided, fall back to the KV cache stored in
             # `self.token_to_kv_pool` for this layer. This enables attention over
