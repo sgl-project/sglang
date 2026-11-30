@@ -6,12 +6,12 @@ Widths are decode / verify CUDA-graph batch sizes plus prefill chunks.
 Every op is timed with ``marker.do_bench`` (HIP graph, cold L2: inputs rotated past L2 and L2 flushed per replay)
 next to the time its bytes take at peak HBM bandwidth (``--hbm-tbps``, MI350X 8 TB/s), and checked against the
 incumbent: bitwise where the contracts promise it, otherwise the mismatch fraction and max error are printed.
-``rmsnorm_gate`` and ``qk_norm_rope`` are plain Triton and run on stock ROCm Triton; ``paged_decode`` and ``updated``
-(the vendored ``mm``, ``router_gemm`` and ``moe``) use TLX primitives and need Triton with the uTLX plugin (SGLang's
-``BUILD_UTLX=1`` ROCm image).
+``rmsnorm_gate``, ``qk_norm_rope`` and ``sort_quant`` are plain Triton and run on stock ROCm Triton. ``paged_decode``
+and ``updated`` (the vendored ``mm``, ``router_gemm`` and ``moe``) use TLX primitives and need Triton with the uTLX
+plugin (SGLang's ``BUILD_UTLX=1`` ROCm image).
 
-    python test/manual/kernels/bench_tlx_gfx950_muse_ops.py [--ops rmsnorm_gate,qk_norm_rope,paged_decode,updated]
-        [--save out.pt | --compare out.pt]
+    python test/manual/kernels/bench_tlx_gfx950_muse_ops.py
+        [--ops rmsnorm_gate,qk_norm_rope,paged_decode,updated,sort_quant] [--save out.pt | --compare out.pt]
 """
 
 import argparse
@@ -277,6 +277,67 @@ def bench_paged_decode(args):
             _row(name, rows, impls, moved / args.hbm, check)
 
 
+def _detile(scales, cols):
+    """MFMA-tiled ``[M / 32, N / 8, 4, 16]`` uint32 scale words -> row-major ``[M, N]`` bytes."""
+    b = scales.contiguous().view(torch.uint8).flatten()
+    m = torch.arange(b.numel() // cols, device=b.device)[:, None]
+    n = torch.arange(cols, device=b.device)[None, :]
+    word = ((m // 32) * (cols // 8) + n // 8) * 64 + (n % 4) * 16 + m % 16
+    return b[word * 4 + m // 16 % 2 + 2 * (n // 4 % 2)]
+
+
+def bench_sort_quant(args):
+    """The decode A4W4 MoE prologue as mxfp4_moe.run_a4w4 runs it (expert-mask fill, moe_sorting, mxfp4_quant_rows,
+    moe_mxfp4_sort) against one moe_mxfp4_sort_quant launch: 32 of 256 experts local, top-8, hidden 4096."""
+    from aiter.fused_moe import moe_sorting
+    from aiter.utility.fp4_utils import moe_mxfp4_sort
+
+    from sglang.kernels.ops.moe.tlx import moe_mxfp4_sort_quant
+    from sglang.srt.rocm_muse_spark.mxfp4_moe import quantize_rows
+
+    experts, local, start, topk, hidden, block_m = 256, 32, 96, 8, 4096, 32
+    for rows in (1, 2, 4, 8, 16, 32, 64):
+        x = torch.randn(rows, hidden, device=DEVICE, dtype=torch.bfloat16)
+        ids = torch.stack(
+            [torch.randperm(experts, device=DEVICE)[:topk] for _ in range(rows)]
+        ).int()
+        weights = torch.rand(rows, topk, device=DEVICE)
+
+        def aiter_fn(x):
+            mask = torch.zeros(experts, dtype=torch.int32, device=DEVICE)
+            mask[start : start + local] = 1
+            sorted_ids, _, expert_ids, num_valid, _ = moe_sorting(
+                ids, weights, experts, hidden, torch.bfloat16, block_m, expert_mask=mask
+            )
+            a1, a1s = quantize_rows(x)
+            a1s = moe_mxfp4_sort(
+                a1s[:rows].view(rows, 1, -1), sorted_ids=sorted_ids, num_valid_ids=num_valid,
+                token_num=rows, block_size=block_m,
+            )  # fmt: skip
+            return a1, sorted_ids, expert_ids, num_valid, a1s
+
+        def tlx_fn(x):
+            return moe_mxfp4_sort_quant(x, ids, start, local, experts, block_m)
+
+        impls = {"aiter": _time_us(aiter_fn, (x,)), "tlx": _time_us(tlx_fn, (x,))}
+        a1, sid, eid, nv, a1s = aiter_fn(x)
+        q, sid2, eid2, nv2, s2 = tlx_fn(x)
+        n = int(nv[0])
+        real = (sid[:n] & 0xFFFFFF) < rows
+        check = {
+            "activations_bitwise": _bitwise(a1, q),
+            "sort_equal": bool(
+                torch.equal(nv, nv2) and torch.equal(sid[:n], sid2[:n])
+                and torch.equal(eid[: n // block_m], eid2[: n // block_m])
+            ),
+            "real_slot_scales_equal": bool(
+                torch.equal(_detile(a1s, hidden // 32)[:n][real], _detile(s2, hidden // 32)[:n][real])
+            ),
+        }  # fmt: skip
+        moved = _nbytes(x, q) + n * hidden // 32
+        _row("moe_mxfp4_sort_quant", rows, impls, moved / args.hbm, check)
+
+
 def _updated_cases():
     """(name, fn, FP32 reference) for the vendored mm / router_gemm / moe; fn is None when the op rejects the case."""
     from sglang.kernels.jit.utils.tlx_runtime import add_missing_hip_options
@@ -382,6 +443,7 @@ OPS = {
     "qk_norm_rope": bench_qk_norm_rope,
     "paged_decode": bench_paged_decode,
     "updated": bench_updated,
+    "sort_quant": bench_sort_quant,
 }
 
 

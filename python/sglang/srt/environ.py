@@ -1148,6 +1148,9 @@ class Envs:
     # gfx950 ROCm Muse Spark: sliding-window decode attention from 4 rows runs the vendored TLX
     # tlx.ops.paged_attention_decode with the output norm-gate folded in. Needs TLX (uTLX or fbtriton).
     SGLANG_USE_TLX_PAGED_DECODE = EnvBool(False)
+    # gfx950 ROCm Muse Spark A4W4 MoE: up to 64 rows, the stage-1 prologue runs as one launch of the vendored
+    # tlx.ops.moe_mxfp4_sort_quant (plain Triton), bit-exact with the AITER sequence on every byte the GEMMs read.
+    SGLANG_USE_TLX_MOE_SORT_QUANT = EnvBool(False)
     # Set by someone bisecting a numerical or performance regression to an
     # online-FP8 linear on gfx1250, to take the Triton tile out of the picture
     # without rebuilding. The tile is on by default because hipBLASLt ships no

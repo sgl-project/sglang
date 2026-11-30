@@ -20,6 +20,10 @@ import torch
 
 from sglang.kernels.ops.moe.mxfp4_compact_a4_moe import MAX_ROWS as COMPACT_A4_MAX_ROWS
 from sglang.kernels.ops.moe.mxfp4_compact_a4_moe import compact_a4_experts
+from sglang.kernels.ops.moe.tlx import (
+    moe_mxfp4_sort_quant,
+    moe_mxfp4_sort_quant_supported,
+)
 from sglang.kernels.ops.quantization.mxfp4_quant_rows import mxfp4_quant_rows
 from sglang.srt.environ import envs
 from sglang.srt.rocm_muse_spark import muse_moe_flydsl
@@ -43,6 +47,7 @@ _HAS_FLYDSL = (
 COMPACT_A4_ENABLED = envs.SGLANG_ROCM_MUSE_COMPACT_A4_VERIFY.get() and _HAS_FLYDSL
 A4W4_ENABLED = envs.SGLANG_ROCM_MUSE_A4W4_MOE.get() and _HAS_FLYDSL
 A4W4_MIN_ROWS = 256
+_USE_TLX_SORT_QUANT = envs.SGLANG_USE_TLX_MOE_SORT_QUANT.get()
 
 
 def _is_gfx1250() -> bool:
@@ -198,19 +203,29 @@ def run_a4w4(
     topk = ids.shape[1]
     e_local = experts.num_local_experts
     block_m = 32 if m <= 1024 else 64
-    mask = torch.zeros(256, dtype=torch.int32, device=ids.device)
-    mask[local_start : local_start + e_local] = 1
-    sorted_ids, _, sorted_eids, num_valid, _ = moe_sorting(
-        ids, scores, 256, h, torch.bfloat16, block_m, expert_mask=mask
-    )
-    a1, a1s = quantize_rows(x) if quantized is None else quantized
-    a1s = moe_mxfp4_sort(
-        a1s[:m].view(m, 1, -1),
-        sorted_ids=sorted_ids,
-        num_valid_ids=num_valid,
-        token_num=m,
-        block_size=block_m,
-    )
+    if (
+        _USE_TLX_SORT_QUANT
+        and quantized is None
+        and moe_mxfp4_sort_quant_supported(x, ids, block_m)
+    ):
+        # Decode-sized batches: the expert-masked sort, MXFP4 row quant and scale sort in one launch.
+        a1, sorted_ids, sorted_eids, num_valid, a1s = moe_mxfp4_sort_quant(
+            x, ids, local_start, e_local, 256, block_m
+        )
+    else:
+        mask = torch.zeros(256, dtype=torch.int32, device=ids.device)
+        mask[local_start : local_start + e_local] = 1
+        sorted_ids, _, sorted_eids, num_valid, _ = moe_sorting(
+            ids, scores, 256, h, torch.bfloat16, block_m, expert_mask=mask
+        )
+        a1, a1s = quantize_rows(x) if quantized is None else quantized
+        a1s = moe_mxfp4_sort(
+            a1s[:m].view(m, 1, -1),
+            sorted_ids=sorted_ids,
+            num_valid_ids=num_valid,
+            token_num=m,
+            block_size=block_m,
+        )
     a2, a2s = flydsl_moe_stage1(
         a1,
         w1s,
