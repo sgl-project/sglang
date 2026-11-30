@@ -872,6 +872,62 @@ class TestThinkingObject(unittest.TestCase):
         request = self._request(reasoning_effort="none", thinking={"keep": "all"})
         self.assertIs(request.chat_template_kwargs["thinking"], False)
 
+    # --- top-level enable_thinking (qwen3 / glm templates read it by name) ---
+    def test_top_level_enable_thinking_false_turns_reasoning_off(self):
+        # Not a declared field; without the mapping it was silently dropped.
+        request = self._request(enable_thinking=False)
+        self.assertIs(request.chat_template_kwargs["thinking"], False)
+        self.assertIs(request.chat_template_kwargs["enable_thinking"], False)
+
+    def test_top_level_enable_thinking_true_turns_reasoning_on(self):
+        request = self._request(enable_thinking=True)
+        self.assertIs(request.chat_template_kwargs["thinking"], True)
+        self.assertIs(request.chat_template_kwargs["enable_thinking"], True)
+
+    def test_top_level_enable_thinking_is_outranked_by_effort(self):
+        # A more specific input wins, same as for the other toggles.
+        request = self._request(enable_thinking=False, reasoning_effort="high")
+        self.assertIs(request.chat_template_kwargs["thinking"], True)
+
+    def test_top_level_enable_thinking_is_outranked_by_thinking_object(self):
+        request = self._request(enable_thinking=True, thinking={"type": "disabled"})
+        self.assertIs(request.chat_template_kwargs["thinking"], False)
+
+    def test_explicit_chat_template_kwargs_win_over_top_level(self):
+        request = self._request(
+            enable_thinking=False, chat_template_kwargs={"enable_thinking": True}
+        )
+        self.assertIs(request.chat_template_kwargs["enable_thinking"], True)
+
+    def test_absent_top_level_enable_thinking_sets_nothing(self):
+        self.assertIsNone(self._request().chat_template_kwargs)
+
+    # --- string spellings of the toggles (raw HTTP callers send these) ---
+    def test_top_level_enable_thinking_accepts_string_spellings(self):
+        # bool("false") is True, so a bare bool() would invert the request.
+        for value in ("false", "False", "0", "no", "off", ""):
+            with self.subTest(value=value):
+                request = self._request(enable_thinking=value)
+                self.assertIs(request.chat_template_kwargs["thinking"], False)
+        for value in ("true", "True", "1", "yes", "on"):
+            with self.subTest(value=value):
+                request = self._request(enable_thinking=value)
+                self.assertIs(request.chat_template_kwargs["thinking"], True)
+
+    def test_reasoning_enabled_accepts_string_spellings(self):
+        # The string form must behave exactly like the boolean form. (An explicit
+        # `enabled: false` still leaves the toggle unset, as before.)
+        for string_value, bool_value in (("false", False), ("true", True)):
+            with self.subTest(value=string_value):
+                self.assertEqual(
+                    self._request(
+                        reasoning={"enabled": string_value}
+                    ).chat_template_kwargs,
+                    self._request(
+                        reasoning={"enabled": bool_value}
+                    ).chat_template_kwargs,
+                )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

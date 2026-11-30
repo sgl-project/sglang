@@ -905,6 +905,18 @@ def _message_tools_indices(messages: Any) -> List[int]:
     ]
 
 
+def _coerce_toggle(value: Any) -> bool:
+    """Normalize a request-body on/off toggle.
+
+    Typed clients send JSON booleans, but raw HTTP callers routinely send them as
+    strings, and ``bool("false")`` is ``True`` — which would invert the request.
+    Accept the same spellings the other reasoning toggles accept.
+    """
+    if isinstance(value, str):
+        return value.strip().lower() in {"1", "true", "yes", "y", "on"}
+    return bool(value)
+
+
 class DocSplitOptions(BaseModel):
     """Options for splitting oversized document requests into page batches."""
 
@@ -1145,6 +1157,15 @@ class ChatCompletionRequest(PDRoutingFields):
         r = values.get("reasoning")
         thinking = None
 
+        # Honor the top-level enable_thinking field used by qwen3/glm-5.2
+        # chat templates. Without this, a bare "enable_thinking": false in the
+        # request body is silently dropped (it is not a declared field), so
+        # callers cannot disable thinking via the documented OpenAI-style knob.
+        # Map it onto chat_template_kwargs so the template sees it.
+        top_enable_thinking = values.get("enable_thinking")
+        if top_enable_thinking is not None:
+            thinking = _coerce_toggle(top_enable_thinking)
+
         if r is not None and isinstance(r, dict):
             effort = r.get("effort")
             if effort is None:
@@ -1157,9 +1178,7 @@ class ChatCompletionRequest(PDRoutingFields):
                 if r.get("enabled") is not None
                 else r.get("enable", False)
             )
-            if isinstance(enabled, str):
-                enabled = enabled.strip().lower() in {"1", "true", "yes", "y", "on"}
-            if enabled:
+            if _coerce_toggle(enabled):
                 thinking = True
 
         # thinking.effort outranks reasoning.effort and reasoning_effort;
