@@ -38,7 +38,11 @@ from sglang.srt.layers.aux_hidden_states import (
     AuxHiddenStateList,
     AuxHiddenStatePacker,
 )
-from sglang.srt.layers.communication import k3_ar_fusion, k3_sp_collective
+from sglang.srt.layers.communication import (
+    k3_ar_fusion,
+    k3_se_pair,
+    k3_sp_collective,
+)
 from sglang.srt.layers.communication.kda_dwdp import KdaDwdp
 from sglang.srt.layers.cp.interleave import (
     cp_interleave_to_sequence_order,
@@ -1535,10 +1539,40 @@ class KimiK3MoE(KimiK3MoEHipMixin, nn.Module):
         shared_event = None
         shared_compute_event = None
         shared_alt_output = None
+        # The shared output already holds the pair sum (k3_se_pair).
+        shared_reduced = False
 
         def issue_shared():
-            nonlocal shared_input, shared_output, shared_event
+            nonlocal shared_input, shared_output, shared_event, shared_reduced
             if self.shared_experts is None or hidden_states.shape[0] == 0:
+                return
+            se_pair = (
+                k3_se_pair.takes(self, hidden_states)
+                if self._sbo_shared_overlap
+                and self._shared_experts_tp_comm
+                and not fine_grained_overlap
+                else None
+            )
+            if se_pair is not None:
+                current_stream = torch.cuda.current_stream()
+                parity = self.layer_idx & 1
+                se_pair.stage(hidden_states, parity)
+                self.alt_stream.wait_stream(current_stream)
+                hidden_states.record_stream(self.alt_stream)
+                with torch.cuda.stream(self.alt_stream):
+                    gathered = se_pair.gather(hidden_states, parity)
+                    shared_output = se_pair.mlp_reduce_scatter(
+                        self.shared_experts, gathered, parity
+                    )
+                    shared_event = self.alt_stream.record_event()
+                shared_reduced = True
+                _se_log_once(
+                    "pair-symm",
+                    "shared experts TP2 pair AG/RS on symmetric memory + copy "
+                    "engine, %d rows/rank; first layer %d",
+                    hidden_states.shape[0],
+                    self.layer_idx,
+                )
                 return
             if fine_grained_overlap:
                 # Fork before the routed front so HCCL's completion wait is
@@ -1621,7 +1655,11 @@ class KimiK3MoE(KimiK3MoEHipMixin, nn.Module):
                 shared_output.record_stream(current_stream)
             else:
                 shared_alt_output = shared_output
-            if self._shared_experts_tp_comm and not fine_grained_overlap:
+            if (
+                self._shared_experts_tp_comm
+                and not fine_grained_overlap
+                and not shared_reduced
+            ):
                 shared_output = self._reduce_scatter_shared_experts(
                     shared_output, hidden_states
                 )

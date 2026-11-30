@@ -5173,6 +5173,69 @@ class DeepseekSparseAttnBackend(
         # Fused top-k rows already address the gathered ragged KV.
         page_table, _ = self._pad_trtllm_sparse_page_table(local_topk)
         lengths = torch.clamp(seq_lens[lo:hi], max=page_table.shape[1])
+        from sglang.srt.layers.attention.dsa import dsa_token_shard_symm
+
+        two_group = None
+        if (
+            ts_plan.stage2
+            and envs.SGLANG_OPT_DSA_TOKEN_SHARD_STAGE2_A2A.get()
+            and dsa_token_shard_symm.two_group_requested()
+        ):
+            # Query / output exchanges of one row half overlapped
+            # with the other half's attention (copy-engine pushes).
+            if not getattr(self, "_ts_preplanned", False):
+                # the serial path's first-pass preplan (every head, packed
+                # capacities): the row groups run the same plans
+                self._ts_preplanned = True
+                if preplan_requested():
+                    t0 = time.perf_counter()
+                    heads_all = q_all.shape[1] * ts_plan.tp
+                    new = self._prims_ts.preplan_packed(
+                        capacities=preplan_capacities(),
+                        heads=heads_all,
+                        width=page_table.shape[1],
+                        min_packed_capacity=_TOKEN_SHARD_MIN_PACKED_CAPACITY,
+                    )
+                    note_preplan(
+                        ts_plan.rank,
+                        new,
+                        heads_all,
+                        page_table.shape[1],
+                        time.perf_counter() - t0,
+                    )
+
+            def _attend_rows(q_tok_rows, r_lo, r_hi):
+                out_rows, _ = self._prims_ts.forward(
+                    q=q_tok_rows,
+                    kv_cache=kv_cache,
+                    indices=page_table[r_lo:r_hi],
+                    lengths=lengths[r_lo:r_hi],
+                    sm_scale=layer.scaling,
+                    kv_scale=k_scale,
+                    min_packed_capacity=_TOKEN_SHARD_MIN_PACKED_CAPACITY,
+                )
+                return out_rows
+
+            two_group = dsa_token_shard_symm.two_row_group_attention(
+                ts_plan.group,
+                ts_plan.bounds,
+                q_all.contiguous(),
+                _attend_rows,
+                512,
+                layer.layer_id,
+            )
+        if two_group is not None:
+            note_layer(
+                layer.layer_id,
+                ts_plan,
+                q_all.shape[1] * ts_plan.tp,
+                _plan_capacity(ts_plan.local_rows, _TOKEN_SHARD_MIN_PACKED_CAPACITY),
+            )
+            out = two_group
+            if pad_rows:
+                _note_ts_tail_padding(ts_plan, pad_rows)
+                out = torch.cat([out, out.new_zeros((pad_rows, *out.shape[1:]))], dim=0)
+            return out
         q_tok = heads_to_tokens(ts_plan, q_all, layer.layer_id)
         if not getattr(self, "_ts_preplanned", False):
             # First token-sharded pass (warmup): compile every packed capacity

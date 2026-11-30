@@ -2396,6 +2396,13 @@ class Envs:
     SGLANG_OPT_DSA_TOKEN_SHARD_STAGE2_GATHER_CAP_MB = EnvInt(2048)
     SGLANG_OPT_DSA_TOKEN_SHARD_STAGE2_A2A_CAP_MB = EnvInt(2048)
     SGLANG_OPT_DSA_TOKEN_SHARD_STAGE2_PRESIZE = EnvBool(False)
+    # Run the stage-2 query / output exchanges of
+    # a token-shard prefill in two row groups, each group's exchange
+    # (copy-engine pushes) overlapped with the other group's sparse MLA
+    # (dsa_token_shard_symm.two_row_group_attention); passes with fewer MLA
+    # rows on some rank than _MIN_ROWS keep the serial peer-store kernels.
+    SGLANG_OPT_DSA_TOKEN_SHARD_TWO_GROUP = EnvBool(True)
+    SGLANG_OPT_DSA_TOKEN_SHARD_TWO_GROUP_MIN_ROWS = EnvInt(3072)
     # Hard cap (MB) on the DSA indexer's fp32 MQA-logits scratch per
     # chunk, applied on top of the free-memory budgets; 0 = no cap.
     SGLANG_OPT_DSA_MQA_LOGITS_MAX_MB = EnvInt(0)
@@ -2656,6 +2663,16 @@ class Envs:
     # group (k3_sp_collective._sp_moe_plane_is_tp_plane). Off by default (the
     # stock NCCL fallback); set 1 for the T5 LN-SP + MegaMoE EP8 prefill.
     SGLANG_OPT_K3_LNSP_ON_SPMOE_PLANE = EnvBool(False)
+    # The shared-expert TP2 all-gather /
+    # reduce-scatter of an SBO SP-MoE layer as copy-engine pulls from
+    # symmetric memory, off the main stream (layers/communication/k3_se_pair.py).
+    # Pair buffers hold up to SGLANG_OPT_K3_SE_TP2_SYMM_MEM_ROWS rows per rank
+    # (a 32k LN-SP pass over TP8 is 4096); calls below _MIN_ROWS (passes under
+    # ~24k tokens, launch bound on T5, where the exchange's extra host work
+    # costs more than it saves) keep NCCL.
+    SGLANG_OPT_K3_SE_TP2_SYMM_MEM = EnvBool(True)
+    SGLANG_OPT_K3_SE_TP2_SYMM_MEM_ROWS = EnvInt(4096)
+    SGLANG_OPT_K3_SE_TP2_SYMM_MEM_MIN_ROWS = EnvInt(3072)
     # DCP MLA decode: push each peer's head partials straight into its
     # CustomAllReduceV2 push slot and combine by LSE in one kernel, in place of
     # the pack + all-to-all + combine (W_UV-before-reduce path, 128-wide heads).

@@ -744,3 +744,208 @@ def gather_rows(
     side_out = arena.view(main_bytes, (rows,), torch.int32)[:total] if side is not None else None
     _note(kind, layer_id, rank, world, f"rows={total} local={n} width={width}")
     return main, side_out
+
+
+# ------------------------------------------------------------------------------
+# Two row groups, copy-engine exchanges overlapped with
+# the other group's attention (SGLANG_OPT_DSA_TOKEN_SHARD_TWO_GROUP)
+# ------------------------------------------------------------------------------
+#
+# The stage-2 query and output all-to-alls run as SM peer-store kernels with the
+# sparse MLA in between, serialized: on a T5 32k@102k pass q 665 us + attention
+# 816 us + output 627 us per MLA layer, ~50 ms of exposed exchange per pass.
+# Here every owner's MLA rows split into two halves (A, B), each keeping every
+# head (the attention runs the same 96-head plans on half the rows). The copy
+# engines push A's query rows to their owners; A's attention runs while the
+# copy engines push B's query; B's attention runs while they push A's output
+# back; B's output goes back with the SM peer-store kernel (nothing left to
+# overlap, and it out-runs the copy engines). Only A's query push and B's
+# output push stay exposed. Copy engines take no SMs, so they overlap the
+# persistent attention kernel. Every move is a byte copy: the result is
+# bit-identical to the serial path (8-GPU check, maxdiff 0).
+#
+# Layout in the a2a arena (no overlap with the moved top-k rows the attention
+# reads): [qA | qB] where the query region was, the top-k rows after it as
+# before, then the output region. Each copy-engine exchange closes with a torch
+# symmetric-memory barrier on its copy stream (channels from _TG_CHANNEL up,
+# above every Triton grid block's signal slots). No opening barriers: every
+# region's previous readers on every rank finished before a barrier that each
+# writer passes before writing it again. Query regions are read by both
+# attentions, which precede, on every rank's main stream, the closing barrier
+# of that layer's last output kernel; every writer passes that barrier before
+# its next query push. The output region is read on the rank's main stream
+# before that rank reaches the next layer's query-close barrier, which every
+# writer passes before its next output push. The serial-path kernels keep
+# their opening barriers, so a pass that falls back reuses the arena safely.
+
+_TG_CHANNEL = 100
+_TG_STATE: Dict[str, dict] = {}
+_TG_LOGGED: set = set()
+
+
+def _tg_state(arena) -> dict:
+    key = id(arena)
+    st = _TG_STATE.get(key)
+    if st is None:
+        import cuda.bindings.runtime as cudart
+
+        st = dict(
+            cudart=cudart,
+            kind=cudart.cudaMemcpyKind.cudaMemcpyDeviceToDevice,
+            ok=cudart.cudaError_t.cudaSuccess,
+            ptrs=[int(p) for p in arena.handle.buffer_ptrs],
+            c1=torch.cuda.Stream(),
+            c2=torch.cuda.Stream(),
+        )
+        _TG_STATE[key] = st
+    return st
+
+
+def _push2d(st, dst, dpitch, src, spitch, width, height, stream) -> None:
+    if height <= 0:
+        return
+    err = st["cudart"].cudaMemcpy2DAsync(
+        dst, dpitch, src, spitch, width, height, st["kind"], stream.cuda_stream
+    )
+    if err[0] != st["ok"]:
+        raise RuntimeError(f"cudaMemcpy2DAsync failed: {err}")
+
+
+def two_group_requested() -> bool:
+    return envs.SGLANG_OPT_DSA_TOKEN_SHARD_TWO_GROUP.get()
+
+
+def two_row_group_attention(
+    group,
+    bounds: Sequence[int],
+    q: torch.Tensor,
+    attend,
+    out_dv: int,
+    layer_id: Optional[int] = None,
+) -> Optional[torch.Tensor]:
+    """[T, h, D] query (this rank's heads, every row) -> [T, h, out_dv] BF16
+    attention output (this rank's heads, every row), as heads_to_tokens ->
+    attend -> tokens_to_heads computes it, in two row groups whose exchanges
+    overlap the other group's attention. ``attend(q_tok, lo, hi)`` maps this
+    rank's rows [lo, hi) ([hi-lo, tp*h, D]) to [hi-lo, tp*h, out_dv]. None:
+    nothing ran; use the serial path (same decision on every rank)."""
+    world, rank = group.world_size, group.rank_in_group
+    num_rows, h, d = q.shape
+    if num_rows != bounds[-1] or not _aligned(q) or _blocks() > _TG_CHANNEL:
+        return None
+    esz = q.element_size()
+    qrow = h * d * esz
+    orow = h * out_dv * 2
+    if qrow % 16 or orow % 16:
+        return None
+    rows_per_rank = [b - a for a, b in zip(bounds[:-1], bounds[1:])]
+    # Half-row attention loses below ~1.5k rows per half (a 16k pass over
+    # TP8 measured slower than the serial path); identical on every rank.
+    if min(rows_per_rank) < max(2, envs.SGLANG_OPT_DSA_TOKEN_SHARD_TWO_GROUP_MIN_ROWS.get()):
+        return None
+    half = [r // 2 for r in rows_per_rank]
+    rows = rows_per_rank[rank]
+    lo = bounds[rank]
+    max_rows = max(rows_per_rank)
+    qa_bytes = max(half) * world * qrow
+    q_region = max_rows * world * qrow  # == the serial query region
+    topk_off = _align(q_region)
+    out_off = _align(topk_off + _A2A_TOPK_RESERVE.get(group.device_group.group_name, 0))
+    need = out_off + _align(num_rows * orow)
+    arena = _ARENAS.get(("a2a", group.device_group.group_name))
+    if arena is None or arena.nbytes < need or qa_bytes + max(r - m for r, m in zip(rows_per_rank, half)) * world * qrow > topk_off:
+        if "cap" not in _TG_LOGGED:
+            _TG_LOGGED.add("cap")
+            note_inactive(
+                f"two-row-group exchange needs {need >> 20} MB of the a2a arena "
+                f"(have {(arena.nbytes >> 20) if arena is not None else 0} MB); serial path"
+            )
+        return None
+    st = _tg_state(arena)
+    ptrs = st["ptrs"]
+    main = torch.cuda.current_stream()
+    c1, c2 = st["c1"], st["c2"]
+    qp = q.data_ptr()
+    ev_q = main.record_event()
+    c1.wait_event(ev_q)
+    q.record_stream(c1)
+    ev_qg = []
+    for g in range(2):
+        with torch.cuda.stream(c1):
+            for step in range(world):
+                p = (rank + step) % world
+                r0 = bounds[p] + (0 if g == 0 else half[p])
+                n = half[p] if g == 0 else rows_per_rank[p] - half[p]
+                _push2d(
+                    st,
+                    ptrs[p] + g * qa_bytes + rank * qrow,
+                    world * qrow,
+                    qp + r0 * qrow,
+                    qrow,
+                    qrow,
+                    n,
+                    c1,
+                )
+            arena.handle.barrier(channel=_TG_CHANNEL + g)
+            ev_qg.append(c1.record_event())
+    ev_out = []
+    for g in range(2):
+        r_lo = 0 if g == 0 else half[rank]
+        r_hi = half[rank] if g == 0 else rows
+        main.wait_event(ev_qg[g])
+        q_tok = arena.view(g * qa_bytes, (r_hi - r_lo, world * h, d), q.dtype)
+        out_tok = attend(q_tok, r_lo, r_hi)
+        if out_tok.shape != (r_hi - r_lo, world * h, out_dv) or out_tok.dtype != torch.bfloat16:
+            raise RuntimeError(
+                f"two-row-group attention returned {tuple(out_tok.shape)} {out_tok.dtype}, "
+                f"expected {(r_hi - r_lo, world * h, out_dv)} bfloat16"
+            )
+        out_tok = out_tok.contiguous()
+        if g == 1:
+            # The last output push has nothing left to overlap: the SM
+            # peer-store kernel (whole-SM bandwidth) beats the copy engines
+            # here; it closes with its own all-rank barrier.
+            _heads_back_kernel[(_blocks(),)](
+                _words(out_tok),
+                arena.peer_ptrs,
+                arena.handle.signal_pad_ptrs_dev,
+                r_hi - r_lo,
+                lo + r_lo,
+                out_off // 4,
+                CHUNK_WORDS=orow // 4,
+                RANK=rank,
+                WORLD=world,
+                BLOCK=_BLOCK,
+                num_warps=32,
+            )
+            break
+        ev_a = main.record_event()
+        c2.wait_event(ev_a)
+        out_tok.record_stream(c2)
+        op = out_tok.data_ptr()
+        with torch.cuda.stream(c2):
+            for step in range(world):
+                s_ = (rank + step) % world
+                _push2d(
+                    st,
+                    ptrs[s_] + out_off + (lo + r_lo) * orow,
+                    orow,
+                    op + s_ * orow,
+                    world * orow,
+                    orow,
+                    r_hi - r_lo,
+                    c2,
+                )
+            arena.handle.barrier(channel=_TG_CHANNEL + 2 + g)
+            ev_out.append(c2.record_event())
+    main.wait_event(ev_out[0])
+    if layer_id is not None and "active-rows" not in _TG_LOGGED:
+        _TG_LOGGED.add("active-rows")
+        logger.info(
+            "DSA token-shard two-row-group exchange active: layer=%s tp_rank=%d/%d "
+            "rows=%d+%d T=%d heads=%d q_row=%d out_row=%d arena_need=%.1f MB",
+            layer_id, rank, world, half[rank], rows - half[rank], num_rows, world * h, qrow, orow,
+            need / (1 << 20),
+        )
+    _stats["symm"] += 1
+    return arena.view(out_off, (num_rows, h, out_dv), torch.bfloat16)
