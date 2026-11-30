@@ -68,9 +68,8 @@ void fused_experts_fp8_kernel_impl(
       // B shape [K, n_size] in vnni format
       int32_t expert_id = expert_ids[mb];
       const at::Float8_e4m3fn* __restrict__ B = packed_w1 + expert_id * stride_e + nb * BLOCK_N * stride_n;
-      const float* __restrict__ Bs =
-          w1s + expert_id * scale_size_N * scale_size_K +
-          (per_channel ? nb * BLOCK_N : nb / blocks_n_per_group) * scale_size_K;
+      const float* __restrict__ Bs = w1s + expert_id * scale_size_N * scale_size_K +
+                                     (per_channel ? nb * BLOCK_N : nb / blocks_n_per_group) * scale_size_K;
       const float* __restrict__ B_bias = with_bias ? w1_bias + expert_id * 2 * N + nb * BLOCK_N : nullptr;
 
       // do unpacking for the first row or a new expert
@@ -164,9 +163,8 @@ void fused_experts_fp8_kernel_impl(
       // B shape [IC, n_size] in vnni format
       int32_t expert_id = expert_ids[mb];
       const at::Float8_e4m3fn* __restrict__ B = packed_w2 + expert_id * stride_e2 + nb * BLOCK_N * stride_oc;
-      const float* __restrict__ Bs =
-          w2s + expert_id * scale_size_N * scale_size_K +
-          (per_channel ? nb * BLOCK_N : nb / blocks_n_per_group) * scale_size_K;
+      const float* __restrict__ Bs = w2s + expert_id * scale_size_N * scale_size_K +
+                                     (per_channel ? nb * BLOCK_N : nb / blocks_n_per_group) * scale_size_K;
       const float* __restrict__ B_bias = with_bias ? w2_bias + expert_id * OC + nb * BLOCK_N : nullptr;
 
       // do unpacking for the first row or a new expert
