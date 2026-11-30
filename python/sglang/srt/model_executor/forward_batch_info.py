@@ -609,8 +609,6 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     # A one-request batch's committed KV length, which can lag one verify: a host-side
     # lower bound attention graph variants select on; None for several requests
     attention_kv_len_lower_bound: Optional[int] = None
-    # Host-side state the watermark engine seeds its next sample from.
-    watermark_seed: Optional[Any] = None
 
     # === Per-forward overrides passed explicitly to init_new ===
     capture_hidden_mode: CaptureHiddenMode = None
@@ -1021,9 +1019,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         if batch.forward_mode.is_extend_without_speculative():
             decoding_req_ids = {id(req) for req in (batch.decoding_reqs or ())}
             extend_is_final_cpu = [
-                id(req) in decoding_req_ids
-                or req.extend_end == len(req.full_untruncated_fill_ids)
-                for req in batch.reqs
+                id(req) in decoding_req_ids or req.extend_is_final for req in batch.reqs
             ]
             contains_last_prefill_chunk = any(
                 final
@@ -1031,12 +1027,6 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                 if id(req) not in decoding_req_ids
             )
 
-        from sglang.srt.model_executor.model_runner import ModelRunner
-
-        # Only a real ModelRunner owns watermark state; lightweight stand-ins skip it.
-        watermark = (
-            model_runner.watermark if isinstance(model_runner, ModelRunner) else None
-        )
         ret = cls(
             # Required core inputs
             forward_mode=batch.forward_mode,
@@ -1115,9 +1105,6 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             rids=[req.rid for req in batch.reqs],
             attention_kv_len_lower_bound=(
                 batch.reqs[0].kv.kv_committed_len if len(batch.reqs) == 1 else None
-            ),
-            watermark_seed=(
-                watermark.seed_payload(batch) if watermark is not None else None
             ),
             # Compound (carry their own device tensors)
             sampling_info=batch.sampling_info,
