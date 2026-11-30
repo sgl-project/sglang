@@ -21,7 +21,7 @@ def select_eager_phase(worker, batch):
     unsupported_sampling = (
         decode
         and batch.sampling_info is not None
-        and not batch.sampling_info.is_all_greedy
+        and not batch.sampling_info.facts.all_greedy
     )
     tail = decode and any(
         int(r.kv.kv_committed_len) + worker.block_size > limit for r in batch.reqs
@@ -58,14 +58,13 @@ def needs_target_only_tail(worker, batch):
 
 
 def forward_target_only_tail(worker, batch, *, on_publish=None, grammar_barrier=None):
+    from sglang.kernels.ops.speculative.dflash import dflash_chain_accept_indices
     from sglang.srt.managers.utils import GenerationBatchResult
     from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
     from sglang.srt.sampling.verify_accept import VerifyAccept
     from sglang.srt.speculative.dflash_info import DFlashVerifyInput
-    from sglang.srt.speculative.dflash_worker_v2 import _chain_accept_indices
     from sglang.srt.speculative.spec_tp_sync import SpecTpSyncSite
     from sglang.srt.speculative.spec_utils import GrammarTree
-    from sglang.srt.speculative.target_verify import TargetVerify, adjust_verify_logits
 
     idle = batch.forward_mode.is_idle()
     device = worker.device
@@ -106,6 +105,13 @@ def forward_target_only_tail(worker, batch, *, on_publish=None, grammar_barrier=
     batch.out_cache_loc = locations
     if count and batch.hisparse_coordinator is not None:
         batch.hisparse_coordinator.prepare_spec_verify(batch)
+    verify_step = (
+        worker.target_worker.model_runner.sampling_pipeline.plan_verify(
+            batch, watermark_full_mask=False
+        )
+        if count
+        else None
+    )
     verify = DFlashVerifyInput(
         draft_token=tokens.reshape(-1),
         positions=positions,
@@ -135,7 +141,7 @@ def forward_target_only_tail(worker, batch, *, on_publish=None, grammar_barrier=
         if (
             processor is not None
             and processor.is_deferred_shard(logits.next_token_logits)
-            and not worker._can_skip_verify_logits(batch, batch.sampling_info)
+            and not worker._can_skip_verify_logits(verify_step)
         ):
             logits.next_token_logits = processor.finish_deferred_gather(
                 logits.next_token_logits
@@ -146,37 +152,25 @@ def forward_target_only_tail(worker, batch, *, on_publish=None, grammar_barrier=
         if deferred:
             bonus = processor.deferred_argmax(logits.next_token_logits)
             logits.next_token_logits = None
-        target_verify = TargetVerify.prepare(
-            batch,
+        verify_step.build_grammar_mask(
+            GrammarTree.from_linear_chain(tokens) if batch.has_grammar else None,
             logits_output=logits,
-            grammar_tree=GrammarTree.from_linear_chain(tokens)
-            if batch.has_grammar
-            else None,
-            grammar_barrier=grammar_barrier,
-            watermark_engine=None,
-            watermark_full_mask=False,
+            barrier=grammar_barrier,
         )
         if not deferred:
-            if batch.sampling_info is not None:
-                adjust_verify_logits(
-                    logits.next_token_logits,
-                    sampling_info=batch.sampling_info,
-                    grammar_mask=target_verify.grammar_mask,
-                    draft_tokens=tokens,
-                    has_custom_logit_processor=batch.sampling_info.has_custom_logit_processor,
-                )
-            elif target_verify.grammar_mask is not None:
-                target_verify.grammar_mask.apply(logits.next_token_logits)
+            verify_step.adjust(logits.next_token_logits, tokens)
             bonus = logits.next_token_logits.argmax(dim=-1)
         worker._tp_sync.sync(SpecTpSyncSite.DFLASH_ACCEPT_GREEDY, bonus)
-        target_verify.commit(
-            batch,
+        verify_step.commit(
+            VerifyAccept(tokens=bonus.reshape(count, 1), accept_lens=commits),
             logits_output=logits,
-            accept=VerifyAccept(tokens=bonus.reshape(count, 1), accept_lens=commits),
         )
         if batch.hisparse_coordinator is not None:
             batch.hisparse_coordinator.commit_spec_accept_tokens(
-                batch, _chain_accept_indices(commits, 1)
+                batch=batch,
+                accept_indices=dflash_chain_accept_indices(
+                    num_accept_tokens=commits, block_size=1
+                ),
             )
         hidden = logits.hidden_states
         if hidden is None:

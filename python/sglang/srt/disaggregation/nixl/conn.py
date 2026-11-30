@@ -1718,7 +1718,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                         room,
                     )
                     self.note_send_finished(room, kv_chunk.send_record)
-                    self._staging_outstanding.pop(room, None)
+                    self._pop_staging_outstanding(room)
                     if self.enable_deferred_decode_kv_release:
                         # clear() keeps the target while a chunk is counted.
                         self._maybe_ack_drained_abort(room)
@@ -1729,7 +1729,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 # the predicate the abort ack relies on. The flag survives
                 # re-enqueue on defer.
                 if not kv_chunk.staging_counted:
-                    self._staging_outstanding[room] += 1
+                    self._add_staging_outstanding(room, 1)
                     kv_chunk.staging_counted = True
 
                 # Same wait as mooncake's worker: before reading source KV, skipped
@@ -1757,7 +1757,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                     kv_chunk.indices_event = None
                 if self.check_status(room) == KVPoll.Failed:
                     self.note_send_finished(room, kv_chunk.send_record)
-                    self._staging_outstanding.pop(room, None)
+                    self._pop_staging_outstanding(room)
                     if self.enable_deferred_decode_kv_release:
                         # Skipped => nothing written for this aborted room; ack.
                         self._maybe_ack_drained_abort(room)
@@ -1774,7 +1774,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                         room,
                     )
                     self.note_send_finished(room, kv_chunk.send_record)
-                    self._staging_outstanding.pop(room, None)
+                    self._pop_staging_outstanding(room)
                     if self.enable_deferred_decode_kv_release:
                         self._maybe_ack_drained_abort(room)
                     continue
@@ -2064,7 +2064,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 # flag, so a raise after this point must not uncount twice.
                 self.note_send_finished(room, kv_chunk.send_record)
                 kv_chunk.staging_counted = False
-                self._staging_outstanding[room] -= 1
+                self._add_staging_outstanding(room, -1)
                 if self.enable_deferred_decode_kv_release:
                     # Handles all DONE => this room's writes landed; ack if it
                     # was aborted and nothing else is outstanding.
@@ -2083,7 +2083,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                         and self.check_status(room) == KVPoll.Failed
                     )
                 ):
-                    self._staging_outstanding.pop(room, None)
+                    self._pop_staging_outstanding(room)
                     self.transfer_infos.pop(room, None)
                     self.req_to_decode_prefix_len.pop(room, None)
                     if self.enable_staging and self._staging_ctx is not None:
@@ -2123,7 +2123,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                     # the room's abort ack could never fire.
                     if kv_chunk.staging_counted:
                         kv_chunk.staging_counted = False
-                        self._staging_outstanding[room] -= 1
+                        self._add_staging_outstanding(room, -1)
                     if self.enable_deferred_decode_kv_release:
                         self._maybe_ack_drained_abort(room)
                 else:
@@ -2386,6 +2386,16 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                     _, mapped_dst_lens, _ = self.get_mla_kv_ptrs_with_pp(
                         item_lens, dst_item_lens, state_type
                     )
+                    if state_type == StateType.DSA:
+                        for i in range(layers_current_pp_stage):
+                            if is_elided_entry(item_lens[i], mapped_dst_lens, i):
+                                continue
+                            if item_lens[i] != mapped_dst_lens[i]:
+                                raise RuntimeError(
+                                    f"{state_type} item length mismatch for positional "
+                                    f"entry {i}: prefill={item_lens[i]} "
+                                    f"decode={mapped_dst_lens[i]}"
+                                )
                 layers_params = [
                     (
                         src_layers[layer_id],
@@ -3380,6 +3390,16 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             src_indices = (
                 prefill_state_indices[i] if i < len(prefill_state_indices) else None
             )
+            dst_indices = dst_state_indices[i] if i < len(dst_state_indices) else []
+            if (
+                st == StateType.DSA
+                and self.kv_shard_size > 1
+                and src_indices is not None
+            ):
+                # Indexer pages can span earlier KV chunks of the uncached suffix.
+                src_indices, dst_indices = self._prepare_sharded_dsa_indices(
+                    src_indices, dst_indices
+                )
             if src_indices is None or (
                 len(src_indices) == 0 and st != StateType.DSA_TAIL
             ):
@@ -3401,7 +3421,6 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             )
             src_lids = src_state_layer_ids[i] if i < len(src_state_layer_ids) else []
             dst_ptrs = dst_state_data_ptrs[i] if i < len(dst_state_data_ptrs) else []
-            dst_indices = dst_state_indices[i] if i < len(dst_state_indices) else []
             dst_lens = dst_state_item_lens[i] if i < len(dst_state_item_lens) else []
             dst_dims = (
                 dst_state_dim_per_tensor[i] if i < len(dst_state_dim_per_tensor) else []
@@ -3465,6 +3484,11 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                         f"State index length mismatch at component {i}: "
                         f"prefill={len(src_indices)}, dst={len(dst_indices)}"
                     )
+                if len(dst_lens) != len(dst_ptrs):
+                    raise RuntimeError(
+                        f"DSA decode published {len(dst_lens)} item lengths for "
+                        f"{len(dst_ptrs)} state buffers"
+                    )
                 h = self._send_kvcache_generic(
                     peer_name=peer_name,
                     item_lens=src_lens,
@@ -3472,6 +3496,9 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                     dst_data_indices=np.array(dst_indices, dtype=np.int32),
                     state_type=st,
                     force_flat=True,
+                    src_layer_ids=src_lids,
+                    dst_layer_ids=dst_lids,
+                    dst_item_lens=dst_lens,
                     src_keys=src_keys,
                     dst_keys=dst_keys,
                 )
