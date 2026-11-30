@@ -12,6 +12,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import patch
 
 from sglang.benchmark.datasets.common import DatasetRow
+from sglang.benchmark.datasets.openai_dataset import sample_openai_requests
 from sglang.benchmark.serving import benchmark, set_global_args
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -34,7 +35,9 @@ class _ServerHandler(BaseHTTPRequestHandler):
             self.end_headers()
             return
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        self.server.arrivals.append((body["messages"][0]["content"], arrival))
+        prompt = body["messages"][0]["content"]
+        self.server.arrivals.append((prompt, arrival))
+        self.server.completion_limits[prompt] = body.get("max_completion_tokens")
         message = {"role": "assistant", "content": "hi"}
         choice = {"index": 0, "message": message, "finish_reason": "length"}
         usage = {"completion_tokens": 1, "prompt_tokens": 1}
@@ -61,6 +64,7 @@ class _BenchmarkRunTestCase(CustomTestCase):
     def setUp(self):
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), _ServerHandler)
         self.server.arrivals = []
+        self.server.completion_limits = {}
         self.server.flushes = []
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         self.addCleanup(self.server.server_close)
@@ -112,6 +116,39 @@ class _BenchmarkRunTestCase(CustomTestCase):
                 use_trace_timestamps=use_trace_timestamps,
             )
         )
+
+
+class TestBenchServingOpenAIBudget(_BenchmarkRunTestCase):
+    def test_replay_keeps_completion_limits_from_jsonl(self):
+        trace_path = os.path.join(self.output_dir.name, "requests.jsonl")
+        fixtures = [
+            ("modern", {"max_completion_tokens": 7}),
+            ("legacy", {"max_tokens": 9}),
+            ("both", {"max_completion_tokens": 11, "max_tokens": 13}),
+            ("null", {"max_completion_tokens": None, "max_tokens": 15}),
+            ("default", {}),
+        ]
+        with open(trace_path, "w", encoding="utf-8") as trace:
+            for prompt, options in fixtures:
+                record = {"messages": [{"role": "user", "content": prompt}], **options}
+                trace.write(json.dumps(record) + "\n")
+
+        class ChatTokenizer(_Tokenizer):
+            def apply_chat_template(self, messages, **kwargs):
+                return self.encode(messages[0]["content"])
+
+        rows = sample_openai_requests(trace_path, len(fixtures), ChatTokenizer())
+        result = self._run(rows, backend="vllm-chat")
+
+        self.assertEqual(result["completed"], len(fixtures))
+        self.assertEqual(
+            self.server.completion_limits,
+            {"modern": 7, "legacy": 9, "both": 11, "null": 15, "default": 256},
+        )
+        overridden = sample_openai_requests(
+            trace_path, len(fixtures), ChatTokenizer(), fixed_output_len=19
+        )
+        self.assertEqual([row.output_len for row in overridden], [19] * len(fixtures))
 
 
 class TestBenchServingTraceTimestamps(_BenchmarkRunTestCase):

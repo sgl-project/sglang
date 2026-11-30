@@ -45,7 +45,7 @@ def sample_openai_requests(
 
     Each line should be a JSON object with:
     - "messages": list of {"role": str, "content": str}
-    - "max_tokens": int (used as output_len if fixed_output_len not set)
+    - "max_completion_tokens" or legacy "max_tokens": generation limit
     - "tools": optional list of tool definitions
     - "temperature": optional temperature value
     - "top_p": optional top_p value
@@ -65,8 +65,7 @@ def sample_openai_requests(
 
     # Fields that should NOT be passed through extra_request_body
     # These are either handled separately or are metadata
-    # max_tokens is excluded because it's handled via output_len -> max_completion_tokens
-    # max_completion_tokens is also excluded to avoid conflicts
+    # Normalize both generation-limit aliases into output_len.
     EXCLUDED_FIELDS = {"messages", "max_tokens", "max_completion_tokens", "model"}
 
     filtered_dataset: List[DatasetRow] = []
@@ -75,8 +74,11 @@ def sample_openai_requests(
         if not messages:
             continue
 
-        # Use max_tokens from the request, or fall back to fixed_output_len
-        output_len = fixed_output_len or data.get("max_tokens", 256)
+        output_len = fixed_output_len or data.get("max_completion_tokens")
+        if output_len is None:
+            output_len = data.get("max_tokens")
+        if output_len is None:
+            output_len = 256
 
         # Extract extra request body parameters (tools, temperature, top_p, etc.)
         extra_body = {k: v for k, v in data.items() if k not in EXCLUDED_FIELDS}
