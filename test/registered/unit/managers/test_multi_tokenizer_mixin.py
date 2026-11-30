@@ -4,6 +4,7 @@ import pickle
 import threading
 import unittest
 from array import array
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 
