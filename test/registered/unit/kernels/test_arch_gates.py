@@ -11,6 +11,7 @@ import sglang.kernels.arch as arch_module
 from sglang.kernels.arch._cuda import CudaArch
 from sglang.kernels.arch._hip import HipArch
 from sglang.kernels.arch.base import DeviceArch
+from sglang.kernels.ops.attention import inkling2_decode_attention_sm90
 from sglang.kernels.ops.gemm import bf16_fp32, hopper_bf16_gemv
 from sglang.kernels.ops.moe import inkling2_moe_lowm_sm120
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -81,6 +82,31 @@ def test_hpc_bf16xfp32_gemm_needs_nvidia_sm9x(fake_arch, monkeypatch, arch, expe
         assert bf16_fp32._hpc_gemm_bf16xfp32_available() is expected
     finally:
         bf16_fp32._hpc_gemm_bf16xfp32_available.cache_clear()
+
+
+def _swa_launch_config(batch: int, qlen: int, sms: int):
+    # Inkling-2-Mini's SWA layers: 24 query heads over 8 KV heads, 128-token pages,
+    # and a 1023-key window ahead of the qlen queries.
+    heads_k, group = 8, 3
+    return inkling2_decode_attention_sm90._sm12x_swa_launch_config(
+        batch=batch,
+        heads_k=heads_k,
+        qlen=qlen,
+        rows=max(16, 1 << (qlen * group - 1).bit_length()),
+        head_dim=128,
+        page_size=128,
+        span=1023 + qlen,
+        sms=sms,
+        max_splits=max(1, min(2 * sms // (batch * heads_k), 64)),
+    )
+
+
+@pytest.mark.parametrize("arch", ["sm90", "sm100", "sm130", "gfx950", "cpu"])
+def test_inkling2_swa_single_wave_tiles_are_family_12_only(fake_arch, arch):
+    """The single-wave SWA tiles were sized for SM12x SM counts: SM90, which
+    shares the kernel, keeps its own schedule."""
+    fake_arch(arch)
+    assert _swa_launch_config(batch=1, qlen=1, sms=132) is None
 
 
 @pytest.mark.parametrize(
