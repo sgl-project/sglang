@@ -461,11 +461,7 @@ def _build_ernie55(ctx: ChatEncodingAdapterContext) -> Optional[ChatEncodingAdap
     )
 
     return Ernie55ChatEncodingAdapter(
-        tokenizer=ctx.tokenizer,
-        reasoning_parser=ctx.reasoning_parser,
-        tool_call_parser=ctx.tool_call_parser,
-        chat_hooks=ctx.chat_hooks,
-        default_chat_template_kwargs=ctx.default_chat_template_kwargs,
+        tokenizer=ctx.tokenizer, chat_hooks=ctx.chat_hooks
     )
 
 

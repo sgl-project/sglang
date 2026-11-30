@@ -9,8 +9,6 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Optional
 
-from sglang.srt.configs.ernie55 import renders_chat_natively
-
 
 def is_deepseek_v41_arch(*, arch: str, model_type: str) -> bool:
     """Check model_type before matching the DeepseekV4 architecture substring;
@@ -57,13 +55,11 @@ def resolve_chat_encoding_spec(
     if "InklingForConditionalGeneration" in arch:
         return "inkling"
 
-    # ERNIE 5.5 renders its chat template in Python (ErnieChatTokenizer), not
-    # Jinja, so prompts go through the tokenizer rather than apply_chat_template
-    # on a Jinja string. A tokenizer without that renderer (loaded without
-    # --trust-remote-code, or a base checkpoint's) keeps the default path.
-    if (
-        "Ernie5_5" in arch or hf_config.model_type == "ernie5_5_moe"
-    ) and renders_chat_natively(tokenizer):
+    # ERNIE 5.5's ErnieChatTokenizer renders chat in Python (render_chat), not
+    # from a Jinja string; any other tokenizer for it keeps the default path.
+    if ("Ernie5_5" in arch or hf_config.model_type == "ernie5_5_moe") and hasattr(
+        type(tokenizer), "render_chat"
+    ):
         return "ernie5_5"
 
     has_chat_template = tokenizer is not None and tokenizer.chat_template is not None
@@ -98,7 +94,7 @@ def spec_renders_prompt_ids(spec: Optional[str]) -> bool:
     Token-first encoders leave the text prompt empty; the MM processor
     expands their single placeholder ids rather than re-tokenizing text.
     """
-    return spec in ("inkling", "inkling2", "kimi_k3", "dsv41", "ernie5_5")
+    return spec in ("inkling", "inkling2", "kimi_k3", "dsv41")
 
 
 def encode_simple_chat(
@@ -144,12 +140,14 @@ def encode_simple_chat(
         return tokenizer.encode(real_input)
 
     if spec == "ernie5_5":
+        # Thinking follows the template default unless requested, as when served.
+        thinking = {"enable_thinking": True} if thinking_mode == "thinking" else {}
         return tokenizer.apply_chat_template(
             messages,
             add_generation_prompt=True,
             tokenize=True,
             return_dict=False,
-            enable_thinking=thinking_mode == "thinking",
+            **thinking,
         )
 
     if getattr(tokenizer, "chat_template", None) is None:

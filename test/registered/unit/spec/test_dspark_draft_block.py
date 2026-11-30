@@ -155,8 +155,7 @@ def _activated_along(head, base, hidden, anchor, tokens, activation):
 
 
 class TestStepLogitsActivation(CustomTestCase):
-    """ERNIE's draft applies multimax after the Markov refine; applied to the
-    base logits instead, it drafted from logits the draft was not trained on.
+    """ERNIE's draft applies multimax after the Markov refine, to base + bias.
     A non-monotone activation makes the order visible in the drafted tokens."""
 
     def _head(self):

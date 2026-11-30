@@ -59,6 +59,7 @@ from sglang.srt.models.ernie55 import (
     Ernie5_5HcHead,
     Ernie5_5WeightLoader,
     VhaPostMix,
+    allocate_ernie_mega_moe_buffers,
     check_supported_deployment,
 )
 from sglang.srt.runtime_context import get_platform
@@ -378,6 +379,7 @@ class Ernie5_5_MoeForCausalLMDSpark(nn.Module):
     def post_load_weights(self) -> None:
         for stage in self.stages:
             stage.self_attn.postmix.fold()
+        allocate_ernie_mega_moe_buffers(self)
 
 
 class _Ernie5_5DSparkWeightLoader(Ernie5_5WeightLoader):

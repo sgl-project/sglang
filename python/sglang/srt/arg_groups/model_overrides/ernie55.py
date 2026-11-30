@@ -19,6 +19,7 @@ from typing import Any, Dict
 
 from sglang.srt.arg_groups.model_override_base import (
     _register_for,
+    model_config_of,
     register_dspark_dp_a2a_backends,
     resolving_view,
 )
@@ -26,7 +27,7 @@ from sglang.srt.arg_groups.model_overrides.deepseek_v4 import (
     DSV4_DEFAULT_SWA_FULL_TOKENS_RATIO,
     DSV4_PAGE_SIZE,
 )
-from sglang.srt.configs.ernie55 import ERNIE5_5_MOE_ARCH, check_megamoe_situ_betas
+from sglang.srt.configs.ernie55 import ERNIE5_5_MOE_ARCH, check_mega_moe_situ_betas
 from sglang.srt.environ import envs
 from sglang.srt.utils import is_sm100_supported
 
@@ -36,7 +37,6 @@ logger = logging.getLogger(__name__)
 # and the memory budget follows the same choice, so no other KV dtype is servable.
 _SUPPORTED_KV_CACHE_DTYPES = ("auto", "fp8_e4m3", "bfloat16")
 
-# DSpark with DP attention is validated on DeepEP and MegaMoE here.
 register_dspark_dp_a2a_backends(ERNIE5_5_MOE_ARCH, ("none", "deepep", "megamoe"))
 
 
@@ -145,10 +145,23 @@ def _ernie55_overrides(server_args: Any, hf_config: Any) -> dict:
     cfg = resolving_view(server_args)
     _validate_features(cfg)
     _validate_speculative(cfg)
+    if (
+        cfg.speculative_moe_a2a_backend == "megamoe"
+        and cfg.moe_a2a_backend != "megamoe"
+    ):
+        # The SM100, SiTU, FP4 and token-budget checks read the target's backend.
+        raise ValueError(
+            "ERNIE 5.5 Flash runs the draft on megamoe only when the target uses "
+            "--moe-a2a-backend megamoe"
+        )
     if cfg.moe_a2a_backend == "megamoe" and hf_config is not None:
-        # Fail before weights load; the MoE layer checks again where it builds
-        # the kernel.
-        check_megamoe_situ_betas(hf_config)
+        # Fail before weights load rather than at the first forward.
+        check_mega_moe_situ_betas(hf_config)
+        if not model_config_of(server_args).is_fp4_experts:
+            raise ValueError(
+                "ERNIE 5.5 Flash runs --moe-a2a-backend megamoe with MXFP4 routed "
+                "experts only; this checkpoint's experts are not FP4"
+            )
     overrides: Dict[str, Any] = {
         "attention_backend": "ernie55",
         "page_size": DSV4_PAGE_SIZE,

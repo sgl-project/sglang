@@ -8,6 +8,7 @@ from sglang.srt.parser.reasoning_parser import (
     CohereCommand4Detector,
     DeepSeekR1Detector,
     DeepSeekV4Detector,
+    Ernie5_5ReasoningDetector,
     Gemma4Detector,
     Glm45Detector,
     GraniteThinkingDetector,
@@ -1753,6 +1754,13 @@ class TestErnie5_5ReasoningParser(CustomTestCase):
         )
         self.assertIn("I need a tool", reasoning)
         self.assertIn("<ernie:tool_call>", content)
+
+    def test_fresh_turn_still_starts_in_reasoning(self):
+        detector = Ernie5_5ReasoningDetector(force_reasoning=True)
+        result = detector.detect_and_parse("let me think</ernie:think>8")
+        self.assertEqual(
+            (result.reasoning_text, result.normal_text), ("let me think", "8")
+        )
 
 
 class TestReasoningParserNames(CustomTestCase):

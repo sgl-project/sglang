@@ -163,8 +163,8 @@ def validate_flydsl_decode_capacity(server_args: ServerArgs) -> None:
 
 
 def _gathered_buffer_required_of(cfg) -> bool:
-    """Config-time mirror of dp_attention.require_gathered_buffer under the
-    megamoe backend: the runner shards the attn-TP sequence iff this holds."""
+    """dp_attention.require_gathered_buffer under the megamoe backend, read from
+    the resolving config."""
     attn_dp = attn_dp_enabled_of(cfg)
     num_dp_ranks = num_dp_ranks_of(cfg)
     mlp_gather = attn_dp and (
@@ -204,15 +204,20 @@ def _eagle_draft_extend_graph_rows(cfg) -> int:
         or envs.SGLANG_DISABLE_DRAFT_EXTEND_CUDA_GRAPH.get()
     ):
         return 0
-    largest_bs = max(decode.bs)
+    # get_cuda_graph_batch_size_alignment's filter; megamoe rules out two-batch
+    # overlap, the factor it also counts.
+    mul_base = attn_tp_size_of(cfg) if _gathered_buffer_required_of(cfg) else 1
+    if mul_base % cfg.attn_cp_size != 0:
+        mul_base *= cfg.attn_cp_size
+    largest_bs = max((bs for bs in decode.bs if bs % mul_base == 0), default=0)
     if cfg.max_running_requests is not None:
-        largest_bs = min(
-            largest_bs,
-            ceil_align(
-                cfg.max_running_requests // cfg.attn_dp_size,
-                cfg.tp_size // cfg.attn_dp_size,
-            ),
+        max_requests = ceil_align(
+            cfg.max_running_requests // cfg.attn_dp_size,
+            cfg.tp_size // cfg.attn_dp_size,
         )
+        if max(decode.bs) > max_requests:
+            # The runner captures the request cap in place of the larger buckets.
+            largest_bs = max_requests
     return largest_bs * (cfg.speculative_num_draft_tokens or 1)
 
 
@@ -220,7 +225,11 @@ def _ernie_moe_decode_rows_per_rank(cfg, decode_tokens: int) -> int:
     rows = _ernie_moe_rows_per_rank(
         cfg, decode_tokens, sharded=_gathered_buffer_required_of(cfg)
     )
-    if cfg.speculative_algorithm in ("EAGLE", "NEXTN"):
+    draft_a2a_backend = cfg.speculative_moe_a2a_backend or cfg.moe_a2a_backend
+    if (
+        cfg.speculative_algorithm in ("EAGLE", "NEXTN")
+        and draft_a2a_backend == "megamoe"
+    ):
         # The draft-extend graph leaves its batch unsharded; eager draft extend shards.
         draft_extend_rows = _ernie_moe_rows_per_rank(
             cfg, _eagle_draft_extend_graph_rows(cfg), sharded=False

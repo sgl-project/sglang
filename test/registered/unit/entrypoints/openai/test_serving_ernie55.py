@@ -30,10 +30,16 @@ def render_chat(
     return [len(messages)]
 
 
+_THINK_IDS = {"<ernie:think>": 101, "</ernie:think>": 102}
+
+
 class _ErnieLikeTokenizer:
     def __init__(self):
         self.template_kwargs: list[dict] = []
         self.rendered: list[list[dict]] = []
+
+    def convert_tokens_to_ids(self, tokens):
+        return [_THINK_IDS[token] for token in tokens]
 
     def render_chat(self, conversation, tools=None, **kwargs):
         return render_chat(conversation, tools, **kwargs)
@@ -67,13 +73,7 @@ class _ErnieLikeTokenizer:
 
 class TestErnie55ChatEncodingAdapter(CustomTestCase):
     def _encode(
-        self,
-        *,
-        thinking=False,
-        chat_template_kwargs=None,
-        messages=None,
-        default_chat_template_kwargs=None,
-        **req,
+        self, *, thinking=False, chat_template_kwargs=None, messages=None, **req
     ):
         messages = messages or [{"role": "user", "content": "hi"}]
         tokenizer = _ErnieLikeTokenizer()
@@ -81,13 +81,7 @@ class TestErnie55ChatEncodingAdapter(CustomTestCase):
         hooks.split_assistant_prefix = lambda msgs, request: (
             OpenAIServingChat._handle_last_assistant_message(None, msgs, request)
         )
-        adapter = Ernie55ChatEncodingAdapter(
-            tokenizer=tokenizer,
-            reasoning_parser="ernie55",
-            tool_call_parser="ernie55",
-            chat_hooks=hooks,
-            default_chat_template_kwargs=default_chat_template_kwargs,
-        )
+        adapter = Ernie55ChatEncodingAdapter(tokenizer=tokenizer, chat_hooks=hooks)
         request = ChatCompletionRequest(
             model="ernie",
             messages=messages,
@@ -106,9 +100,9 @@ class TestErnie55ChatEncodingAdapter(CustomTestCase):
         return tokenizer
 
     def test_template_kwargs_the_renderer_rejects_are_dropped(self):
-        """A frontend's DeepSeek-style `thinking` key reached ERNIE's strict Python
-        renderer, which raises on unknown keywords where a Jinja template ignores
-        them; the client's enable_thinking must still get through."""
+        """ERNIE's strict Python renderer raises on unknown keywords, such as a
+        frontend's DeepSeek-style `thinking`; the client's enable_thinking still
+        gets through."""
         forwarded = self._encode(
             thinking=False,
             chat_template_kwargs={"thinking": False, "enable_thinking": False},
@@ -116,18 +110,16 @@ class TestErnie55ChatEncodingAdapter(CustomTestCase):
         self.assertEqual(forwarded, {"enable_thinking": False})
 
     def test_thinking_toggle_is_left_to_the_template_default(self):
-        """The handler's `thinking` decision defaults off while the ernie55
-        reasoning parser's enable_thinking defaults on; passing the former to the
-        template rendered a thinking-off prompt under a force-reasoning parser,
-        so plain answers landed in reasoning_content with empty content."""
+        """The prompt's thinking follows the template's enable_thinking default,
+        which the ernie55 reasoning parser also reads, not the handler's
+        `thinking` decision."""
         forwarded = self._encode(thinking=False).template_kwargs[-1]
         self.assertNotIn("enable_thinking", forwarded)
 
     def test_continue_final_message_continues_the_assistant_turn(self):
-        """continue_final_message was ignored: the trailing assistant prefix was
-        rendered as a finished turn and a new one opened after it. The renderer
-        must continue that turn instead; without the flag a trailing assistant
-        turn becomes a user turn, as on the Jinja path."""
+        """With continue_final_message the renderer continues the trailing
+        assistant turn; without it that turn becomes a user turn, as on the Jinja
+        path."""
         conversation = [
             {"role": "user", "content": "3+5=?"},
             {"role": "assistant", "content": "The answer is"},
@@ -145,9 +137,9 @@ class TestErnie55ChatEncodingAdapter(CustomTestCase):
         self.assertTrue(rendered["add_generation_prompt"])
 
     def test_continued_turn_parses_as_answer_only_when_the_adapter_rendered_it(self):
-        """The ernie55 parser reset every continuation to the answer channel, also
-        for prompts another renderer built with the think block left open (a
-        --chat-template conversation template), streaming reasoning into content."""
+        """The adapter's renderer closes the continued turn's think block, so the
+        continuation is answer text; a prompt another renderer built keeps the
+        think block as the prefix left it."""
         from sglang.srt.parser.reasoning_parser import ReasoningParser
 
         conversation = [
@@ -169,6 +161,36 @@ class TestErnie55ChatEncodingAdapter(CustomTestCase):
                 result = parser.detector.detect_and_parse(" the sum")
                 self.assertEqual((result.reasoning_text, result.normal_text), expected)
 
+    def test_supplied_prompt_ids_decide_whether_reasoning_is_closed(self):
+        from sglang.srt.parser.reasoning_parser import ReasoningParser
+
+        start, end = _THINK_IDS["<ernie:think>"], _THINK_IDS["</ernie:think>"]
+        adapter = Ernie55ChatEncodingAdapter(
+            tokenizer=_ErnieLikeTokenizer(), chat_hooks=Mock()
+        )
+        conversation = [
+            {"role": "user", "content": "3+5=?"},
+            {"role": "assistant", "content": "The answer is"},
+        ]
+        for input_ids, expected in (
+            ([1, start, 7, end, 8], ("", " 8")),
+            ([1, start, 7, end, 8, start, 9], (" 8", "")),
+            ([1, 8], (" 8", "")),
+        ):
+            with self.subTest(input_ids=input_ids):
+                request = ChatCompletionRequest(
+                    model="ernie",
+                    messages=conversation,
+                    input_ids=input_ids,
+                    continue_final_message=True,
+                )
+                self.assertIsNone(adapter.validate_request(request))
+                parser = ReasoningParser(
+                    model_type="ernie55", force_reasoning=True, request=request
+                )
+                result = parser.detector.detect_and_parse(" 8")
+                self.assertEqual((result.reasoning_text, result.normal_text), expected)
+
     _SCHEMA_FORMAT = {
         "type": "json_schema",
         "json_schema": {
@@ -179,9 +201,8 @@ class TestErnie55ChatEncodingAdapter(CustomTestCase):
     }
 
     def test_response_format_reaches_a_renderer_that_takes_it(self):
-        """A renderer that states response_format in the prompt must receive the
-        schema, and the adapter must say so, or strict=false keeps the grammar and
-        the model never sees the schema it is constrained to."""
+        """A renderer that states response_format in the prompt receives the
+        schema, and the adapter says so, so the handler drops the grammar."""
         tokenizer = self._encode(response_format=self._SCHEMA_FORMAT)
         self.assertTrue(tokenizer.adapter.renders_response_format)
         self.assertEqual(
@@ -189,8 +210,8 @@ class TestErnie55ChatEncodingAdapter(CustomTestCase):
         )
 
     def test_renderer_without_response_format_keeps_the_grammar(self):
-        """An older renderer without the response_format keyword would raise on
-        it; it must not receive it, and the grammar must stay on."""
+        """A renderer without the response_format keyword does not receive it,
+        and the grammar stays on."""
         accepted = frozenset({"add_generation_prompt", "enable_thinking"})
         with patch.object(
             serving_ernie55, "_accepted_render_kwargs", return_value=accepted
@@ -200,11 +221,10 @@ class TestErnie55ChatEncodingAdapter(CustomTestCase):
         self.assertNotIn("response_format", tokenizer.template_kwargs[-1])
 
     def test_request_effort_outranks_the_server_default(self):
-        """The handler moves a client chat_template_kwargs effort onto the request
-        before merging the server defaults, so a default effort of high kept the
-        prompt at high while the client asked for low."""
+        """The request's effort outranks a server default effort the handler
+        merged into chat_template_kwargs."""
         forwarded = self._encode(
-            default_chat_template_kwargs={"reasoning_effort": "high"},
+            chat_template_kwargs={"reasoning_effort": "high"},
             reasoning_effort="low",
         ).template_kwargs[-1]
         self.assertEqual(forwarded["reasoning_effort"], "low")
@@ -213,8 +233,7 @@ class TestErnie55ChatEncodingAdapter(CustomTestCase):
 class TestErnie55ChatEncodingSpec(CustomTestCase):
     def test_spec_needs_the_python_renderer(self):
         """A tokenizer without ErnieChatTokenizer's renderer (no
-        --trust-remote-code, or a base checkpoint's) was forced onto the Python
-        adapter, whose startup warm-up crashed without a chat template."""
+        --trust-remote-code, or a base checkpoint's) keeps the default path."""
         from types import SimpleNamespace
 
         from sglang.srt.entrypoints.openai.chat_encoding import (

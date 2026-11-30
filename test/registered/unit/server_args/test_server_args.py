@@ -729,9 +729,8 @@ class TestPrepareServerArgs(CustomTestCase):
                 validate_mega_moe_token_budget(args, "Qwen3MoeForCausalLM")
 
     def test_megamoe_token_budget_covers_eager_decode_for_ernie(self):
-        """ERNIE has no non-mega MoE fallback, so an eager decode past the largest
-        graph bucket (256 requests here, graph max 64) overflowed the MegaMoE
-        workspace even though the graph-bucket check passed."""
+        """ERNIE has no non-mega MoE fallback, so the check covers an eager decode
+        past the largest graph bucket (256 requests here, graph max 64)."""
         from sglang.srt.arg_groups.mega_moe_hook import validate_mega_moe_token_budget
         from sglang.srt.environ import envs
 
@@ -791,14 +790,31 @@ class TestPrepareServerArgs(CustomTestCase):
 
     def test_megamoe_token_budget_counts_ernie_eagle_draft_extend_graph(self):
         """The EAGLE draft-extend graph does not shard its batch over attention
-        TP, so its largest captured bucket (32 under a 33 limit) x 4 draft tokens
-        puts 128 rows on each rank; without that graph the draft extend runs
-        eagerly and sharded, so only 40 requests x 4 / 2 = 80 rows."""
+        TP, so its largest captured bucket x 4 draft tokens lands on each rank:
+        32 x 4 = 128 rows, as the attention-TP alignment drops the 33 bucket.
+        Without that graph, or with the draft on another MoE backend, only the
+        sharded 40 requests x 4 / 2 = 80 rows count."""
+        from sglang.srt.arg_groups.cuda_graph_hook import (
+            generate_decode_cuda_graph_batch_sizes,
+        )
         from sglang.srt.environ import envs
 
-        decode = SimpleNamespace(backend="full", max_bs=33, bs=[1, 2, 4, 8, 16, 32])
-        for disabled, floor in ((False, 128), (True, 80)):
-            with self.subTest(draft_extend_graph_disabled=disabled):
+        bs = generate_decode_cuda_graph_batch_sizes(
+            SimpleNamespace(
+                disable_cuda_graph_padding=False, speculative_algorithm="EAGLE"
+            ),
+            33,
+        )
+        self.assertEqual(bs[-2:], [32, 33])
+        decode = SimpleNamespace(backend="full", max_bs=33, bs=bs)
+        for disabled, draft_backend, floor in (
+            (False, None, 128),
+            (True, None, 80),
+            (False, "deepep", 80),
+        ):
+            with self.subTest(
+                draft_extend_graph_disabled=disabled, draft_backend=draft_backend
+            ):
                 with envs.SGLANG_DISABLE_DRAFT_EXTEND_CUDA_GRAPH.override(disabled):
                     self._assert_ernie_megamoe_buffer_floor(
                         floor,
@@ -807,14 +823,15 @@ class TestPrepareServerArgs(CustomTestCase):
                         declared={
                             "speculative_algorithm": "EAGLE",
                             "speculative_num_draft_tokens": 4,
+                            "speculative_moe_a2a_backend": draft_backend,
                             "cuda_graph_config": SimpleNamespace(decode=decode),
                         },
                     )
 
     def test_megamoe_token_budget_follows_ernie_mlp_gather_sharding(self):
         """With attention DP, disabling the attention gather still leaves the MLP
-        gather on, so ERNIE routes half of each worker's 128 rows; the check
-        treated the batch as unsharded and refused a 64-row buffer."""
+        gather on, so ERNIE routes half of each worker's 128 rows and a 64-row
+        buffer suffices."""
         self._assert_ernie_megamoe_buffer_floor(
             64,
             tp_size=4,

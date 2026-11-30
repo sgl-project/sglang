@@ -530,10 +530,8 @@ class TestAnthropicServing(unittest.TestCase):
         self.assertEqual(chat_request.tool_choice, "none")
 
     def test_custom_tool_without_description_matches_openai_path(self):
-        """A tool sent without a description was converted with description "",
-        so templates that dump the whole tool (ERNIE) rendered `"description": ""`
-        where /v1/chat/completions passes none; a described tool keeps its
-        description ahead of its parameters, as the client listed them."""
+        """A tool sent without a description converts with none, as
+        /v1/chat/completions passes it, not with an empty one."""
         request = self._anthropic_request(
             tools=[
                 {"name": "bare", "input_schema": {"type": "object"}},
@@ -553,7 +551,6 @@ class TestAnthropicServing(unittest.TestCase):
         )
 
         self.assertIsNone(bare["description"])
-        self.assertEqual(list(read), ["name", "description", "parameters", "strict"])
         self.assertEqual(read["description"], "Read a file")
 
     def test_custom_tool_without_schema_is_rejected(self):

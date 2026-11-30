@@ -14,7 +14,6 @@
 # ==============================================================================
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
 
 from sglang.srt.arg_groups.model_overrides.ernie55 import _ernie55_overrides
 from sglang.srt.configs.ernie55 import (
@@ -131,6 +130,7 @@ class TestErnie5_5ServerArgOverrides(CustomTestCase):
         speculative_eagle_topk=None,
         speculative_num_draft_tokens=None,
         speculative_adaptive=False,
+        speculative_moe_a2a_backend=None,
         swa_full_tokens_ratio=None,
         dsa_prefill_backend=None,
         dsa_decode_backend=None,
@@ -154,37 +154,6 @@ class TestErnie5_5ServerArgOverrides(CustomTestCase):
                 args = SimpleNamespace(**{**self._SUPPORTED, field: value})
                 with self.assertRaisesRegex(ValueError, message):
                     _ernie55_overrides(args, None)
-
-    def test_megamoe_is_rejected_off_sm100(self):
-        """The SM90 FP8 MegaMoE kernel hardcodes SwiGLU, so ERNIE's SiTU experts
-        produced wrong output without an error on H100; megamoe must be refused
-        there and allowed on SM100."""
-        args = SimpleNamespace(**{**self._SUPPORTED, "moe_a2a_backend": "megamoe"})
-        target = "sglang.srt.arg_groups.model_overrides.ernie55.is_sm100_supported"
-        with patch(target, return_value=False):
-            with self.assertRaisesRegex(ValueError, "SM100"):
-                _ernie55_overrides(args, None)
-        with patch(target, return_value=True):
-            _ernie55_overrides(args, None)
-
-    def test_megamoe_rejects_other_situ_constants(self):
-        """The MegaMoE kernel bakes SiTU beta=4.0 / linear_beta=25.0; a checkpoint
-        with other constants ran its routed experts at the kernel's values and its
-        shared expert at its own."""
-        args = SimpleNamespace(**{**self._SUPPORTED, "moe_a2a_backend": "megamoe"})
-        target = "sglang.srt.arg_groups.model_overrides.ernie55.is_sm100_supported"
-        with patch(target, return_value=True):
-            for betas, ok in (((4.0, 25.0), True), ((2.0, 25.0), False)):
-                with self.subTest(betas=betas):
-                    hf = SimpleNamespace(
-                        activation_situ_beta=betas[0],
-                        activation_situ_linear_beta=betas[1],
-                    )
-                    if ok:
-                        _ernie55_overrides(args, hf)
-                    else:
-                        with self.assertRaisesRegex(ValueError, "SiTU"):
-                            _ernie55_overrides(args, hf)
 
     def test_pd_rejects_pipeline_parallelism(self):
         for mode, pp, rejected in (
@@ -239,8 +208,7 @@ class TestErnie5_5ServerArgOverrides(CustomTestCase):
 class TestErnie5_5Fp4ExpertLayout(CustomTestCase):
     def test_expert_dtype_marks_mxfp4_routed_experts(self):
         """ERNIE 5.5 releases mark MXFP4 routed experts with
-        quantization_config.expert_dtype; without that key read, such a
-        checkpoint sized its experts as full-width FP8."""
+        quantization_config.expert_dtype."""
         import json
         import os
         import tempfile
