@@ -247,7 +247,6 @@ class OpenAIServingDecisions(OpenAIServingBase):
         return None
 
     def _chat_template_kwargs(self, request_kwargs: Dict[str, Any]) -> Dict[str, Any]:
-        """Use the trained encoder's defaults, or turn reasoning off for generic reads."""
         if self.question_encoder is not None:
             return {**self.default_chat_template_kwargs, **request_kwargs}
         kwargs = {}
