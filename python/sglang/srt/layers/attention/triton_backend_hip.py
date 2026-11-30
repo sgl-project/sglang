@@ -104,6 +104,16 @@ def init_inkling2_state(backend, model_runner, max_bs) -> None:
         # KV splits of 32 keys, up to 128 per request (swept on MI350X)
         backend.decode_split_min_tokens = _DECODE_SPLIT_MIN_TOKENS
         backend.max_kv_splits = max(backend.max_kv_splits, _DECODE_SPLIT_MAX)
+    # the sub-pool's window is w - 1 keys behind the new token; decode reads all w
+    window = getattr(
+        getattr(model_runner.model_config.hf_config, "text_config", None),
+        "sliding_window_size",
+        None,
+    )
+    if window and arch.startswith(INKLING2_ARCHS):
+        backend.window_lengths = {
+            name: max(length, window) for name, length in backend.window_lengths.items()
+        }
 
 
 def _window_rail(backend):
