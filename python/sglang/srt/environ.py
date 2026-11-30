@@ -2458,6 +2458,10 @@ class Envs:
     # Decode and MTP verify attention all-reduce through the push all-reduce
     # (rank-order FP32 sum) instead of the multimem one-shot.
     SGLANG_OPT_INKLING2_ATTN_PUSH_ALL_REDUCE = EnvBool(True)
+    # Inkling2's software MXFP8 expert tile (ROCm off gfx950) decodes its e4m3
+    # weights with integer ops instead of Triton's emulated fp8 convert; bitwise
+    # equal for all 256 codes.
+    SGLANG_OPT_INKLING2_ROCM_MXFP8_INT_DECODE = EnvBool(False)
     # EP MoE combine sums each rank's own top-k rows per token, then all-reduces
     # the FP32 token sums.
     SGLANG_OPT_INKLING2_EP_PARTIAL_COMBINE = EnvBool(True)
