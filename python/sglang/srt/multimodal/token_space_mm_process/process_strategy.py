@@ -1,4 +1,5 @@
 from collections.abc import Mapping
+from itertools import groupby
 from types import MappingProxyType
 
 import torch
@@ -31,12 +32,34 @@ def concat_media_features(item_features):
     }
 
 
-def _to_contiguous_spans(positions: torch.Tensor) -> list[tuple[int, int]]:
-    """[start, end) of each stretch of consecutive positions."""
-    breaks = (positions[1:] - positions[:-1] != 1).nonzero().squeeze(1) + 1
-    starts = torch.cat([positions[:1], positions[breaks]])
-    ends = torch.cat([positions[breaks - 1], positions[-1:]]) + 1
-    return list(zip(starts.tolist(), ends.tolist()))
+def _media_spans(
+    input_ids: list[int], *, token_id: int, counts: list[int]
+) -> list[list[tuple[int, int]]]:
+    """Give each media its next `count` token_id in input_ids as [start, end) spans.
+
+    A media may take several runs (video split by timestamps), and adjacent media
+    may divide one run.
+    """
+    spans_per_media = [[] for _ in counts]
+    left = list(counts)
+    media = 0
+    # list.index skips the text before the first media in C; groupby then scans
+    # and counts in C, and Python steps once per run, not per token.
+    end = input_ids.index(token_id) if any(counts) else len(input_ids)
+    for is_placeholder, run in groupby(input_ids[end:], key=token_id.__eq__):
+        begin, end = end, end + len(list(run))
+        while is_placeholder and begin < end:
+            if not left[media]:
+                media += 1
+                continue
+            take = min(end - begin, left[media])
+            spans_per_media[media].append((begin, begin + take))
+            begin += take
+            left[media] -= take
+        # The text after the last media holds none.
+        if media == len(counts) - 1 and not left[media]:
+            break
+    return spans_per_media
 
 
 class TokenSpaceProcessStrategy:
@@ -218,7 +241,8 @@ class TokenSpaceProcessStrategy:
         mm_token_expansion_params "<modality>_token_id", in list order, as many as
         their expansions hold, so a partial expansion's prefix needs its media too.
         """
-        ids = torch.as_tensor(input_ids, dtype=torch.long)
+        # No torch calls: on a processor worker thread each one releases the GIL,
+        # which costs a context switch when many workers contend for it.
         indices_by_modality = {}
         for index, (modality, *_) in enumerate(media_items):
             indices_by_modality.setdefault(modality, []).append(index)
@@ -231,15 +255,16 @@ class TokenSpaceProcessStrategy:
                 expansion.count(token_id)
                 for expansion in mm_token_expansion_spec[token_id]
             ]
-            positions = (ids == token_id).nonzero().squeeze(1)
-            if positions.numel() != sum(counts):
+            found = input_ids.count(token_id)
+            if found != sum(counts):
                 raise ValueError(
-                    f"{modality.name}: {positions.numel()} placeholder tokens in "
+                    f"{modality.name}: {found} placeholder tokens in "
                     f"input_ids for {len(indices)} media expanding to {sum(counts)}; "
                     "a partial expansion needs every media of its prefix"
                 )
-            for index, media_positions in zip(indices, torch.split(positions, counts)):
-                spans[index] = _to_contiguous_spans(media_positions)
+            media_spans = _media_spans(input_ids, token_id=token_id, counts=counts)
+            for index, item_spans in zip(indices, media_spans):
+                spans[index] = item_spans
         return spans
 
     def compute_mrope_positions(self, output: Mapping):

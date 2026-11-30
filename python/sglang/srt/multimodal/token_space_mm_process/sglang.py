@@ -2,6 +2,7 @@ import contextlib
 import functools
 import hashlib
 import os
+import sys
 from typing import Optional
 
 import torch
@@ -353,15 +354,23 @@ def _layout_digest(item: MultimodalDataItem, field_names: list[str]) -> str:
     for name in field_names:
         if name not in item.model_specific_data:
             continue
-        value = torch.as_tensor(item.model_specific_data[name]).detach().cpu()
-        parts += [
-            name.encode(),
-            str(value.dtype).encode(),
-            str(tuple(value.shape)).encode(),
-            value.contiguous().reshape(-1).view(torch.uint8).numpy().tobytes(),
-        ]
+        parts += [name.encode(), *_field_identity(item.model_specific_data[name])]
     hasher = hashlib.sha256()
     for part in parts:
         hasher.update(len(part).to_bytes(8, "big"))
         hasher.update(part)
     return CONTENT_HASH_PREFIX + hasher.hexdigest()
+
+
+def _field_identity(value) -> list[bytes]:
+    """dtype, shape and bytes of `value` as the tensor torch.as_tensor makes of it."""
+    if type(value) is int and -(1 << 63) <= value < (1 << 63):
+        # torch.as_tensor's int64 scalar, packed without torch: on a processor worker
+        # each torch call releases the GIL, a context switch when workers contend.
+        return [b"torch.int64", b"()", value.to_bytes(8, sys.byteorder, signed=True)]
+    value = torch.as_tensor(value).detach().cpu()
+    return [
+        str(value.dtype).encode(),
+        str(tuple(value.shape)).encode(),
+        value.contiguous().reshape(-1).view(torch.uint8).numpy().tobytes(),
+    ]
