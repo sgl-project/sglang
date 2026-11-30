@@ -59,6 +59,7 @@ class VideoDecoderWrapper:
 
             source = get_video_bytes(source)
         self._source = source
+        self._requested_device = device
         self._num_decode_threads = num_decode_threads
         self._source_bytes = source if isinstance(source, bytes) else None
         self._source_path = source if isinstance(source, str) else None
@@ -72,10 +73,7 @@ class VideoDecoderWrapper:
                 self._decoder = VideoDecoder(source, **kwargs)
             except RuntimeError:
                 if "device" in kwargs:
-                    logger.warning("CUDA video decoding failed, falling back to CPU.")
-                    kwargs.pop("device")
-                    self._tc_kwargs = kwargs
-                    self._decoder = VideoDecoder(source, **kwargs)
+                    self._fallback_to_cpu()
                 else:
                     raise
         else:
@@ -134,7 +132,49 @@ class VideoDecoderWrapper:
             return self._decoder.get_batch(indices).asnumpy()
 
     def get_frames_as_tensor(self, indices: list):
-        """Return frames at given indices as a torch tensor (NHWC, uint8, pinned memory)."""
+        """Return NHWC uint8 tensors; CPU frames may be pageable or pinned."""
+        try:
+            return self._get_frames_as_tensor(indices)
+        except RuntimeError:
+            # Opening a CUDA decoder can succeed while decoding or joining
+            # its frames fails. Retry on CPU once; propagate any CPU error.
+            if _BACKEND != "torchcodec" or self._tc_kwargs.get("device") != "cuda":
+                raise
+            self._fallback_to_cpu()
+            return self._get_frames_as_tensor(indices)
+
+    def _fallback_to_cpu(self):
+        logger.warning("CUDA video decoding failed, falling back to CPU.")
+        self._decoder = None
+        self._tc_kwargs = {
+            key: value for key, value in self._tc_kwargs.items() if key != "device"
+        }
+        self._decoder = VideoDecoder(self._source, **self._tc_kwargs)
+
+    def _maybe_pin_cpu_frames(self, output):
+        import torch
+
+        if output.is_cuda or _is_cpu_engine():
+            return output
+        if self._requested_device == "cuda" and (
+            _BACKEND != "torchcodec" or self._tc_kwargs.get("device") != "cuda"
+        ):
+            # CPU fallback must not re-enter CUDA just to pin host frames.
+            return output
+        if (
+            torch.version.cuda is not None or torch.version.hip is not None
+        ) and not torch.cuda.is_initialized():
+            # In a tokenizer process pin_memory() can create a CUDA context,
+            # consuming VRAM reserved for the separate inference process.
+            return output
+        try:
+            return output.pin_memory()
+        except RuntimeError:
+            # Pinning is an optional transfer optimization, not part of decode.
+            logger.warning("Could not pin video frames; using pageable CPU memory.")
+            return output
+
+    def _get_frames_as_tensor(self, indices: list):
         import torch
 
         if (
@@ -151,13 +191,10 @@ class VideoDecoderWrapper:
 
         if _BACKEND == "torchcodec":
             batch = self._decoder.get_frames_at(indices)
-            if _is_cpu_engine():
-                return batch.data
-            return batch.data if batch.data.is_cuda else batch.data.pin_memory()
+            return self._maybe_pin_cpu_frames(batch.data)
         else:
             arr = self._decoder.get_batch(indices).asnumpy()
-            output = torch.from_numpy(arr)
-            return output if _is_cpu_engine() else output.pin_memory()
+            return self._maybe_pin_cpu_frames(torch.from_numpy(arr))
 
     def _parallel_decode(self, indices, num_threads):
         """Decode frames using multiple VideoDecoder instances in parallel threads."""
@@ -191,9 +228,7 @@ class VideoDecoderWrapper:
                 results[idx] = future.result()
 
         output = torch.cat(results, dim=0)
-        if _is_cpu_engine():
-            return output
-        return output if output.is_cuda else output.pin_memory()
+        return self._maybe_pin_cpu_frames(output)
 
     @property
     def source_bytes(self) -> bytes | None:
