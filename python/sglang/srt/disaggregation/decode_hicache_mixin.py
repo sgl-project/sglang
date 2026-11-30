@@ -101,6 +101,14 @@ class DecodeHiCachePreallocMixin:
                     prefix_keys,
                     extra_key=req.extra_key,
                     cache_salt=req.cache_salt,
+                    kv_hints=req.kv_hints,
+                    # Only a namespaced binding reads the matched prefix.
+                    matched_prefix_tokens=(
+                        req.origin_input_ids[:matched_len]
+                        if (req.extra_key is not None or req.cache_salt is not None)
+                        and self.tree_cache.forwards_kv_hint_actions(req.kv_hints)
+                        else None
+                    ),
                 )
 
         return DecodePrefixMatch(
@@ -147,6 +155,7 @@ class DecodeHiCachePreallocMixin:
                 extra_key=req.extra_key,
                 cache_salt=req.cache_salt,
                 storage_hit_end=matched_len + prefix_match.l3_storage_hit_length,
+                kv_hints=req.kv_hints,
             )
             prefix_match.prefetch_registered = self.tree_cache.has_ongoing_prefetch(
                 req.cache_request_handle
@@ -219,7 +228,6 @@ class DecodeHiCacheTransferMixin:
         if pm.l3_storage_hit_length > 0:
             if not self.tree_cache.check_prefetch_progress(dr.req.cache_request_handle):
                 return False
-            self.tree_cache.pop_prefetch_loaded_tokens(dr.req.cache_request_handle)
 
         # The transfer suffix is already allocated: rematch only promised tokens,
         # without overwriting the request's preallocation state or lock receipt.
@@ -241,7 +249,7 @@ class DecodeHiCacheTransferMixin:
         owned_node = dr.req.last_node
         try:
             dr.req.last_node = rematch.last_device_node
-            loaded_len, restored_node = self.tree_cache.init_load_back(
+            loaded = self.tree_cache.init_load_back(
                 InitLoadBackParams(
                     best_match_node=rematch.best_match_node,
                     host_hit_length=rematch.host_hit_length,
@@ -250,6 +258,15 @@ class DecodeHiCacheTransferMixin:
             )
         finally:
             dr.req.last_node = owned_node
+        if loaded is None:
+            # The anchor's previous load-back is still in flight; retry next tick.
+            return False
+        # Consume the L3 span only once load-back is queued, not on deferred retries.
+        if pm.l3_storage_hit_length > 0:
+            dr.req.storage_hit_length, dr.req.storage_hit_start = (
+                self.tree_cache.pop_prefetch_loaded_span(dr.req.cache_request_handle)
+            )
+        loaded_len, restored_node = loaded
         # Failback: total coverage < required prefix means device alloc likely failed.
         if rematch.device_prefix_len + loaded_len < pm.decode_prefix_len:
             logger.warning(
@@ -267,6 +284,9 @@ class DecodeHiCacheTransferMixin:
             return False
 
         # The load published its span: the restored path holds the whole prefix.
+        dr.req.host_loaded_length = max(
+            0, pm.decode_prefix_len - rematch.device_prefix_len
+        )
         dr.hicache_restored_kv_indices = self.tree_cache.path_device_indices(
             restored_node
         )[pm.l1_prefix_len : pm.decode_prefix_len]
