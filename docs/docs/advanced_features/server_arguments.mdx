@@ -3209,7 +3209,7 @@ Use `--boundary-reduction` to choose which optional FFN output reductions may co
 | `ar` | Use all-reduce followed by token redistribution where needed. |
 | `rs` | Permit fixed-size reduce-scatter when the layout and backend support it; otherwise use `ar`. |
 | `rsv` | Permit variable-size reduce-scatter for eligible attention-DP paths; otherwise use `ar`. |
-| `rs+rsv` | Permit both, trying the eligible variable-size path first, then fixed-size, then `ar`. |
+| `rs+rsv` | Permit both, preferring eligible fixed-size reduce-scatter on equal-length `MAX_LEN` batches; otherwise try variable-size reduce-scatter, then fall back to `ar`. |
 
 `auto` selects `ar` for dense Qwen3 language backbones (including Qwen3-VL wrappers), Moss-VL and MiniCPM-V 4.5; `rsv` for BailingMoELinear/BailingMoeV2_5, LongCat Flash and Step3-VL; and `rs+rsv` otherwise. Qwen3-MoE, Qwen3-Next and Qwen3.5 are not matched by the dense Qwen3 rule and resolve to `rs+rsv`.
 
