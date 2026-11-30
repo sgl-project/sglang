@@ -3,6 +3,8 @@ python3 -m unittest test_skip_tokenizer_init.TestSkipTokenizerInit.test_parallel
 python3 -m unittest test_skip_tokenizer_init.TestSkipTokenizerInit.run_decode_stream
 """
 
+import base64
+import io
 import json
 import unittest
 
@@ -216,6 +218,12 @@ class TestSkipTokenizerInitVLM(TestSkipTokenizerInit):
     def setUpClass(cls):
         cls.image_url = DEFAULT_IMAGE_URL
         cls.image = download_image_with_retry(cls.image_url)
+        # Send the image inline: server-side URL fetching is not available on every CI runner.
+        buf = io.BytesIO()
+        cls.image.save(buf, format="PNG")
+        cls.image_data = (
+            "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
+        )
         cls.model = DEFAULT_SMALL_VLM_MODEL_NAME_FOR_TEST
         cls.tokenizer = AutoTokenizer.from_pretrained(cls.model, use_fast=False)
         cls.processor = AutoProcessor.from_pretrained(cls.model, trust_remote_code=True)
@@ -244,7 +252,7 @@ class TestSkipTokenizerInitVLM(TestSkipTokenizerInit):
 
     def get_request_json(self, *args, **kwargs):
         ret = super().get_request_json(*args, **kwargs)
-        ret["image_data"] = [self.image_url]
+        ret["image_data"] = [self.image_data]
         ret[
             "logprob_start_len"
         ] = -1  # Do not try to calculate logprobs of image embeddings.
