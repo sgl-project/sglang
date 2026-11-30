@@ -20,10 +20,13 @@ from sglang.multimodal_gen.runtime.models.dits.zimage import (
     ZImageTransformer2DModel,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=25, suite="base-a-test-cpu")
+# the assertions use CPU tensors and Gloo, but importing the model initializes CUDA kernels
+register_cuda_ci(
+    est_time=25, stage="base-b-diffusion-unit", runner_config="1-gpu-large"
+)
 
 MODULE = "sglang.multimodal_gen.configs.pipeline_configs.zimage"
 MODEL = "sglang.multimodal_gen.runtime.models.dits.zimage"
