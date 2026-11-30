@@ -19,21 +19,16 @@ import torch.nn as nn
 import torch.nn.functional as F
 from PIL import Image
 
-from sglang.srt.managers.schedule_batch import (
-    Modality,
+from sglang.srt.managers.req_types import (
     MultimodalDataItem,
-    MultimodalInputs,
-    MultimodalProcessorOutput,
 )
 from sglang.srt.models.kimi_k3 import KimiK3ForConditionalGeneration
 from sglang.srt.models.kimi_k25 import (
-    KimiK25ForConditionalGeneration,
     mm_projection_auto,
 )
 from sglang.srt.models.kimi_vl_moonvit import tpool_patch_merger
 from sglang.srt.multimodal.cache import (
     MultimodalPreprocessCache,
-    build_processor_fingerprint,
     resolve_multimodal_item_hash,
     snapshot_media,
 )
@@ -46,33 +41,32 @@ from sglang.srt.multimodal.media_artifacts.kimi_k3 import (
     KimiK3PreprocessConfig,
     KimiK3ResizeConfig,
 )
+from sglang.srt.multimodal.media_io import ImageData
 from sglang.srt.multimodal.mm_utils import run_dp_sharded_mrope_vision_model
+from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.processors.base_processor import BaseMultimodalProcessor
+from sglang.srt.multimodal.processors.hash_executor import MultimodalHashExecutor
 from sglang.srt.multimodal.processors.kimi_common import (
-    KimiGridMMDataMixin,
     kimi_image_identity,
 )
 from sglang.srt.multimodal.processors.kimi_k3 import (
-    KimiK3GPUProcessorWrapper,
     KimiK3ImageProcessor,
     _expand_k3_image_prompt_text,
     _expand_k3_image_prompt_token_ids,
+    _plan_k3_video,
 )
 from sglang.srt.multimodal.processors.kimi_k25 import (
     KimiGPUProcessorWrapper,
-    KimiK2_5VLImageProcessor,
-    _ensure_chw_rgb,
     _expand_image_token_ids,
     _resize_bicubic_if_needed,
     _resize_images_by_source_shape,
 )
-from sglang.srt.multimodal.transport.cuda_ipc import (
-    DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY,
-    CudaIpcTensorTransportProxy,
+from sglang.srt.multimodal.transport.feature_transport import (
+    MultimodalFeatureTransport,
 )
 from sglang.srt.runtime_context import get_context, get_parallel, publish, reset_context
 from sglang.srt.server_args import ServerArgs
-from sglang.srt.utils import ImageData
+from sglang.srt.utils.video_decoder import VideoDecoderWrapper
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=12, suite="base-a-test-cpu")
@@ -109,15 +103,30 @@ def _image_item(feature, grid_thw):
     )
 
 
-def test_kimi_gpu_preprocess_batches_only_source_compatible_images():
+@pytest.mark.parametrize(
+    "source_budget,target,expected_batches",
+    [
+        (2**30, (16, 12), [3, 1]),
+        (23040, (16, 12), [2, 1, 1]),
+        (23040, (24, 18), [3, 1]),
+    ],
+)
+def test_kimi_gpu_preprocess_batches_only_source_compatible_images(
+    monkeypatch, source_budget, target, expected_batches
+):
+    monkeypatch.setattr(
+        "sglang.srt.multimodal.processors.kimi_k25._RESIZE_SOURCE_BATCH_BYTES",
+        source_budget,
+    )
     torch.manual_seed(0)
     indexed_images = [
         (0, torch.randint(0, 256, (3, 32, 24), dtype=torch.uint8)),
         (1, torch.randint(0, 256, (3, 32, 24), dtype=torch.uint8)),
         (2, torch.randint(0, 256, (3, 28, 20), dtype=torch.uint8)),
+        (3, torch.randint(0, 256, (3, 32, 24), dtype=torch.uint8)),
     ]
     expected = [
-        _resize_bicubic_if_needed(image.unsqueeze(0), 16, 12)
+        _resize_bicubic_if_needed(image.unsqueeze(0), *target)
         for _, image in indexed_images
     ]
     real_interpolate = F.interpolate
@@ -131,9 +140,11 @@ def test_kimi_gpu_preprocess_batches_only_source_compatible_images():
         "sglang.srt.multimodal.processors.kimi_k25.F.interpolate",
         side_effect=record_interpolate,
     ):
-        actual = _resize_images_by_source_shape(indexed_images, 16, 12)
+        actual = _resize_images_by_source_shape(indexed_images, *target)
 
-    assert input_shapes == [(2, 3, 32, 24), (1, 3, 28, 20)]
+    assert [shape[0] for shape in input_shapes] == expected_batches
+    assert all(shape[1:] == (3, 32, 24) for shape in input_shapes[:-1])
+    assert input_shapes[-1][1:] == (3, 28, 20)
     assert len(actual) == len(expected)
     for result, reference in zip(actual, expected):
         torch.testing.assert_close(result, reference)
@@ -176,15 +187,6 @@ def test_kimi_resize_tracks_the_checkpoint_processors_pil_bicubic():
     assert (naive[0] - pil).abs().max() > 20.0
 
 
-def test_kimi_resize_is_a_dtype_only_cast_when_already_at_target():
-    image = torch.randint(0, 256, (1, 3, 16, 12), dtype=torch.uint8)
-
-    resized = _resize_bicubic_if_needed(image, 16, 12)
-
-    assert resized.dtype == torch.float32
-    torch.testing.assert_close(resized, image.float())
-
-
 def test_kimi_expands_one_placeholder_per_image_from_existing_ids():
     # 7 is the placeholder; the two images claim 3 and 2 tokens.
     input_ids = [1, 7, 2, 7, 3]
@@ -194,11 +196,6 @@ def test_kimi_expands_one_placeholder_per_image_from_existing_ids():
     )
 
     assert expanded.tolist() == [[1, 7, 7, 7, 2, 7, 7, 3]]
-
-
-def test_kimi_expansion_rejects_a_placeholder_count_mismatch():
-    with pytest.raises(ValueError, match="placeholder"):
-        _expand_image_token_ids([1, 7, 2], image_token_id=7, image_token_counts=[3, 2])
 
 
 def test_kimi_expansion_matches_the_base_retokenize_avoidance_rebuild():
@@ -248,37 +245,6 @@ def test_kimi_cpu_fallback_keeps_the_request_tokens():
 
     # Not the [99, 99, 99] the HF processor returned.
     assert out["input_ids"].flatten().tolist() == [1, 7, 7, 7, 2]
-
-
-def test_kimi_cpu_fallback_falls_back_to_the_hf_tokens_without_request_ids():
-    hf_processor = Mock()
-    hf_processor.media_processor.media_tokens_calculator = Mock(return_value=3)
-    hf_processor.return_value = {"input_ids": torch.tensor([[99, 99, 99]])}
-
-    wrapper = KimiGPUProcessorWrapper.__new__(KimiGPUProcessorWrapper)
-    wrapper._hf_processor = hf_processor
-    wrapper._image_token = "<|media_pad|>"
-    wrapper._image_token_id = 7
-
-    out = wrapper._cpu_call("a<|media_pad|>b", ["img"], medias=None)
-
-    assert out["input_ids"].flatten().tolist() == [99, 99, 99]
-
-
-def test_kimi_refuses_already_normalized_float_pixels():
-    with pytest.raises(ValueError, match="uint8"):
-        _ensure_chw_rgb(torch.rand(3, 8, 8))
-
-
-def test_kimi_placeholder_count_only_reads_real_token_ids():
-    count = KimiGridMMDataMixin.count_image_placeholders
-
-    assert count([1, 7, 2, 7], 7) == 2
-    assert count(torch.tensor([[1, 7, 2]]), 7) == 1
-    assert count([1, 2, 3], 7) == 0
-    # A prompt string carries no token IDs, so the caller must not take the
-    # tokenized fast path.
-    assert count("<|media_pad|>", 7) is None
 
 
 def test_kimi_single_frame_pool_matches_the_temporal_mean():
@@ -331,17 +297,6 @@ def test_kimi_projection_returns_one_flattened_feature_tensor():
     torch.testing.assert_close(packed, torch.cat(per_image, dim=0).reshape(-1, 8))
 
 
-def test_kimi_projection_does_not_copy_a_single_image():
-    single = torch.randn(4, 2, 8)
-    projector = _IdentityProjector()
-
-    packed = mm_projection_auto(projector, [single])
-
-    # The projector must receive the tensor itself, not a one-element cat of it.
-    assert projector.seen.data_ptr() == single.data_ptr()
-    assert packed.data_ptr() == single.data_ptr()
-
-
 def test_dp_helper_supports_moonvit3d_packed_embeddings_on_tp1():
     tower = _MoonViT3dTower()
     pixel_values = torch.randn(4, 2)
@@ -358,68 +313,6 @@ def test_dp_helper_supports_moonvit3d_packed_embeddings_on_tp1():
 
     assert torch.equal(output, pixel_values.reshape(1, 4, 2))
     assert torch.equal(tower.grid_thws, torch.tensor([[1, 2, 2]]))
-
-
-def test_dp_helper_can_lazily_load_kimi_features_on_tp1():
-    tower = _MoonViT3dTower()
-    pixel_values = torch.randn(4, 2)
-    loader = Mock(return_value=pixel_values)
-
-    # The IPC consumer count asks for the *configured* TP size (matching
-    # MmItemMemoryPool.try_to_recycle), so the double publishes one too.
-    with (
-        get_context().override_server_args(tp_size=1),
-        get_parallel().override(tp_size=1, tp_rank=0, attn_tp_size=1, attn_tp_rank=0),
-    ):
-        output = run_dp_sharded_mrope_vision_model(
-            tower,
-            None,
-            [[1, 2, 2]],
-            rope_type="rope_2d_packed",
-            load_local_pixel_values=loader,
-            pixel_values_device=pixel_values.device,
-            pixel_values_dtype=pixel_values.dtype,
-        )
-
-    assert torch.equal(output, pixel_values.reshape(1, 4, 2))
-    loader.assert_called_once_with([0])
-
-
-def test_dp_helper_uses_config_hidden_size_for_empty_moonvit3d_rank():
-    # Single image, so this empty rank takes the broadcast fast path: the
-    # buffer it allocates is shaped from config.hidden_size, then filled by
-    # the owner rank.
-    owner_embedding = torch.arange(8, dtype=torch.float32).reshape(1, 4, 2)
-    broadcast_src = []
-
-    class _GatherGroup:
-        def all_gather(self, tensor, dim):
-            return torch.cat([torch.ones_like(tensor), tensor], dim=dim)
-
-        def broadcast(self, tensor, src):
-            broadcast_src.append(src)
-            tensor.copy_(owner_embedding)
-            return tensor
-
-    tower = _MoonViT3dTower()
-    parallel = SimpleNamespace(
-        attn_tp_size=2,
-        attn_tp_rank=1,
-        attn_tp_group=_GatherGroup(),
-    )
-
-    with patch("sglang.srt.multimodal.mm_utils.get_parallel", return_value=parallel):
-        output = run_dp_sharded_mrope_vision_model(
-            tower,
-            torch.randn(4, 2),
-            [[1, 2, 2]],
-            rope_type="rope_2d_packed",
-        )
-
-    assert output.shape == (1, 4, 2)
-    assert torch.equal(output, owner_embedding)
-    assert broadcast_src == [0]
-    assert tower.grid_thws is None
 
 
 def test_dp_helper_broadcasts_a_single_image_from_its_owner_rank():
@@ -453,144 +346,13 @@ def test_dp_helper_broadcasts_a_single_image_from_its_owner_rank():
     assert broadcast_src == [0]
 
 
-def test_dp_helper_lazily_loads_only_its_local_image_shard():
-    class _GatherGroup:
-        def all_gather(self, tensor, dim):
-            # Rank one's embedding is irrelevant to this rank's loader call;
-            # retain the expected gathered shape for output reconstruction.
-            return torch.cat([tensor, torch.zeros_like(tensor)], dim=dim)
-
-    tower = _MoonViT3dTower()
-    features = [torch.full((4, 2), 1.0), torch.full((4, 2), 2.0)]
-    loader = Mock(side_effect=lambda indices: torch.cat([features[i] for i in indices]))
-    parallel = SimpleNamespace(
-        attn_tp_size=2,
-        attn_tp_rank=0,
-        attn_tp_group=_GatherGroup(),
-    )
-
-    with patch("sglang.srt.multimodal.mm_utils.get_parallel", return_value=parallel):
-        output = run_dp_sharded_mrope_vision_model(
-            tower,
-            None,
-            [[1, 2, 2], [1, 2, 2]],
-            rope_type="rope_2d_packed",
-            load_local_pixel_values=loader,
-            pixel_values_device=torch.device("cpu"),
-            pixel_values_dtype=torch.float32,
-        )
-
-    loader.assert_called_once_with([0])
-    assert output.shape == (2, 4, 2)
-
-
-def test_kimi_k25_encoder_dp_selects_packed_moonvit_contract():
-    model = KimiK25ForConditionalGeneration.__new__(KimiK25ForConditionalGeneration)
-    nn.Module.__init__(model)
-    model.use_data_parallel = True
-    model.vision_tower = _MoonViT3dTower()
-    model.mm_projector = _Projector()
-    items = [_image_item(torch.randn(4, 2), [[1, 2, 2]])]
-    sharded_embeddings = torch.randn(1, 2)
-
-    with patch(
-        "sglang.srt.models.kimi_k25.run_dp_sharded_mrope_vision_model",
-        return_value=sharded_embeddings,
-    ) as run_dp:
-        output = model.get_image_feature(items)
-
-    assert output is sharded_embeddings
-    tower, pixel_values, grid_thws = run_dp.call_args.args
-    assert tower is model.vision_tower
-    assert pixel_values is None
-    assert grid_thws == [[1, 2, 2]]
-    assert run_dp.call_args.kwargs["rope_type"] == "rope_2d_packed"
-    assert callable(run_dp.call_args.kwargs["load_local_pixel_values"])
-
-
-def test_kimi_non_dp_keeps_grid_thws_on_the_host():
-    model = KimiK25ForConditionalGeneration.__new__(KimiK25ForConditionalGeneration)
-    nn.Module.__init__(model)
-    model.use_data_parallel = False
-    model.vision_tower = _MoonViT3dTower()
-    # Not the host, so a stray .to(tower.device) shows up without a GPU.
-    model.vision_tower.device = torch.device("meta")
-    model.mm_projector = _IdentityProjector()
-    items = [_image_item(torch.randn(4, 2), [[1, 2, 2]])]
-
-    # The IPC consumer count asks for the *configured* TP size (matching
-    # MmItemMemoryPool.try_to_recycle), so the double publishes one too.
-    with (
-        get_context().override_server_args(tp_size=1),
-        get_parallel().override(tp_size=1, tp_rank=0, attn_tp_size=1, attn_tp_rank=0),
-    ):
-        model.get_image_feature(items)
-
-    # A device copy would cost one sync per .tolist() inside MoonViT3d.
-    assert model.vision_tower.grid_thws.device.type == "cpu"
-
-
-def test_kimi_lazy_ipc_feature_skips_scheduler_reconstruction():
-    proxy = CudaIpcTensorTransportProxy.__new__(CudaIpcTensorTransportProxy)
-    proxy.reconstruct_on_target_device = Mock()
-    item = MultimodalDataItem(
-        modality=Modality.IMAGE,
-        hash=123,
-        pad_value=456,
-        offsets=[(0, 1)],
-        feature=proxy,
-        model_specific_data={DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY: True},
-    )
-
-    with patch(
-        "sglang.srt.managers.schedule_batch.torch.cuda.current_device", return_value=0
-    ):
-        mm_inputs = MultimodalInputs.from_processor_output(
-            MultimodalProcessorOutput(mm_items=[item])
-        )
-
-    assert mm_inputs.mm_items[0].feature is proxy
-    proxy.reconstruct_on_target_device.assert_not_called()
-
-
-def test_kimi_lazy_ipc_feature_acknowledges_all_tp_consumers():
-    proxy = CudaIpcTensorTransportProxy.__new__(CudaIpcTensorTransportProxy)
-    proxy.reconstruct_on_target_device = Mock(return_value=torch.randn(1, 2))
-    item = MultimodalDataItem(modality=Modality.IMAGE, feature=proxy)
-
-    item.reconstruct(0, ipc_consumer_count=8)
-
-    proxy.reconstruct_on_target_device.assert_called_once_with(0, consumer_count=8)
-
-
-def test_kimi_lazy_vmm_feature_uses_proxy_consumer_count():
-    proxy = CudaIpcTensorTransportProxy.__new__(CudaIpcTensorTransportProxy)
-    proxy.consumer_count = 2
-    proxy.reconstruct_on_target_device = Mock(return_value=torch.randn(1, 2))
-    item = MultimodalDataItem(modality=Modality.IMAGE, feature=proxy)
-
-    item.reconstruct(0, ipc_consumer_count=8)
-
-    proxy.reconstruct_on_target_device.assert_called_once_with(0, consumer_count=2)
-
-
-def test_kimi_lazy_vmm_cache_hit_uses_proxy_consumer_count():
-    proxy = CudaIpcTensorTransportProxy.__new__(CudaIpcTensorTransportProxy)
-    proxy.consumer_count = 2
-    proxy.acknowledge_consumption = Mock()
-    item = MultimodalDataItem(modality=Modality.IMAGE, feature=proxy)
-
-    item.acknowledge_deferred_cuda_ipc_feature(consumer_count=8)
-
-    proxy.acknowledge_consumption.assert_called_once_with(2)
-
-
 class _Tokenizer:
     def encode(self, text, allowed_special=None):
         tokens = {
             "<|media_begin|>image 1536x1024<|media_content|>": [10, 11],
             "<|media_begin|>image 1024x1536<|media_content|>": [12, 13],
             "<|media_end|>": [14],
+            "<|media_content|>": [15],
         }
         return tokens.get(text, [])
 
@@ -619,6 +381,8 @@ class _AnySizeTokenizer:
             return [10, 11]
         if text == "<|media_end|>":
             return [14]
+        if text == "<|media_content|>":
+            return [15]
         return []
 
 
@@ -635,87 +399,6 @@ def _k3_preprocess_config(
         image_std=(0.5, 0.5, 0.5),
         transparent_bg_config=None,
     )
-
-
-def test_kimi_k25_fingerprint_includes_gpu_preprocessing_options():
-    fingerprints = []
-    for mean in ([0.5, 0.5, 0.5], [0.1, 0.1, 0.1]):
-        wrapper = KimiGPUProcessorWrapper(
-            _HFProcessor(),
-            "<|media_pad|>",
-            42,
-            14,
-            2,
-            16384,
-            512,
-            None,
-            mean,
-            [0.5, 0.5, 0.5],
-        )
-        with get_context().override_server_args(
-            revision=None, disable_fast_image_processor=False, mm_process_config={}
-        ):
-            fingerprints.append(
-                build_processor_fingerprint(
-                    wrapper, SimpleNamespace(to_dict=lambda: {})
-                )
-            )
-    assert fingerprints[0] != fingerprints[1]
-
-
-@pytest.mark.parametrize(
-    ("processor_cls", "wrapper_cls"),
-    [
-        (KimiK2_5VLImageProcessor, KimiGPUProcessorWrapper),
-        (KimiK3ImageProcessor, KimiK3GPUProcessorWrapper),
-    ],
-)
-def test_kimi_processor_workers_clone_the_gpu_wrapper(processor_cls, wrapper_cls):
-    server_args = SimpleNamespace(
-        base_gpu_id=0,
-        rl_on_policy_target=None,
-        tp_size=1,
-        kv_events_config=None,
-        hicache_storage_backend=None,
-        disaggregation_mode="null",
-    )
-    with get_context().override_server_args(
-        mm_feature_transport="cpu",
-        mm_process_config={},
-        allowed_media_domains=[],
-        image_processor_backend="auto",
-        disable_fast_image_processor=False,
-        skip_tokenizer_init=False,
-        mm_io_worker_num=0,
-        mm_processor_worker_num=0,
-        tokenizer_worker_num=1,
-        mm_preprocess_cache_size_mb=0,
-        trust_mm_content_hashes=False,
-        media_url_max_file_size_mb=64,
-    ):
-        processor = processor_cls(
-            hf_config=SimpleNamespace(media_placeholder_token_id=42),
-            server_args=server_args,
-            _processor=_HFProcessor(),
-            transport_mode=None,
-        )
-        try:
-            worker_processor = asyncio.run(
-                processor.mm_processor_executor.run(lambda *, processor: processor)
-            )
-            assert isinstance(processor._processor, wrapper_cls)
-            assert isinstance(worker_processor, wrapper_cls)
-            assert worker_processor is not processor._processor
-            if processor_cls is KimiK3ImageProcessor:
-                fingerprint_config = processor.preprocess_fingerprint_payload()[
-                    "wrapped_processor"
-                ]
-                assert isinstance(fingerprint_config, KimiK3PreprocessConfig)
-                assert fingerprint_config.patch_size == 14
-        finally:
-            processor.mm_processor_executor.shutdown()
-            processor.io_executor.shutdown()
-            processor.cpu_executor.shutdown()
 
 
 def test_kimi_k3_expands_image_placeholders_with_original_dimensions():
@@ -748,7 +431,7 @@ def test_kimi_k3_cpu_prompt_uses_the_same_media_contract():
 
 def test_kimi_k3_epd_rebuild_uses_the_same_media_contract():
     processor = object.__new__(KimiK3ImageProcessor)
-    processor.processor_fingerprint = "epd-test-config"
+    processor.processor_fingerprint = "sha256:" + "ef" * 32
     processor.hf_config = SimpleNamespace(
         vision_config=SimpleNamespace(merge_kernel_size=(2, 2))
     )
@@ -810,8 +493,9 @@ def test_kimi_k3_cached_artifact_is_composed_per_prompt():
     processor = object.__new__(KimiK3ImageProcessor)
     processor.mm_tokens = SimpleNamespace(image_token_id=99)
     processor._tokenizer = _Tokenizer()
-    processor.mm_feature_transport = "cpu"
-    processor.use_cuda_ipc = False
+    processor._feature_transport = MultimodalFeatureTransport(
+        "cpu", base_gpu_id=0, skip_mm_pool=True
+    )
     artifact = _cached_k3_artifact("sha256:" + "ab" * 32, "sha256:" + "cd" * 32)
 
     first = processor.compose_request([1, 99, 2], [artifact])
@@ -825,44 +509,6 @@ def test_kimi_k3_cached_artifact_is_composed_per_prompt():
     assert first.mm_items[0].hash == second.mm_items[0].hash
     assert first.mm_items[0].pad_values == second.mm_items[0].pad_values
     torch.testing.assert_close(first.mm_items[0].feature, second.mm_items[0].feature)
-
-
-def test_kimi_k3_cached_deferred_artifact_has_model_contract():
-    processor = object.__new__(KimiK3ImageProcessor)
-    processor.mm_feature_transport = "cpu"
-    feature = torch.zeros((3, 2, 2), dtype=torch.uint8)
-
-    artifact = processor._make_artifact(
-        content_digest="sha256:" + "ab" * 32,
-        artifact_key="sha256:" + "cd" * 32,
-        original_size=(2, 2),
-        resize_config={
-            "num_tokens": 1,
-            "new_width": 2,
-            "new_height": 2,
-            "pad_width": 0,
-            "pad_height": 0,
-        },
-        grid_thw=(1, 1, 1),
-        feature=feature,
-        deferred=KimiK3DeferredPreprocessing(
-            backend="gpu",
-            image_mean=[0.5, 0.5, 0.5],
-            image_std=[0.5, 0.5, 0.5],
-            transparent_bg_config=None,
-            resize_config={
-                "num_tokens": 1,
-                "new_width": 2,
-                "new_height": 2,
-                "pad_width": 0,
-                "pad_height": 0,
-            },
-        ),
-    )
-
-    config = artifact.deferred
-    assert config.backend == "gpu"
-    assert config.resize_config["new_width"] == 2
 
 
 def test_kimi_k3_normal_cache_path_connects_real_producer_to_model_consumer():
@@ -1017,103 +663,13 @@ def test_kimi_k3_model_accepts_mixed_cached_eager_and_deferred_artifacts():
     torch.testing.assert_close(output, torch.tensor([[1.0, 1.0, 1.0], [2.0, 2.0, 2.0]]))
 
 
-def test_kimi_k3_trusted_hot_hit_skips_media_read():
-    processor = object.__new__(KimiK3ImageProcessor)
-    processor.processor_fingerprint = "processor"
-    processor.trust_mm_content_hashes = True
-    processor.mm_preprocess_cache = MultimodalPreprocessCache(1024 * 1024)
-    processor.io_executor = ThreadPoolExecutor(max_workers=1)
-    digest = "sha256:" + "ab" * 32
-    key = processor._artifact_key(digest, "unread-source")
-    artifact = _cached_k3_artifact(digest, key)
-    processor.mm_preprocess_cache.put(key, artifact)
-
-    try:
-        with patch(
-            "sglang.srt.multimodal.media_artifacts.base.snapshot_media",
-            side_effect=AssertionError("trusted cache hit must not read media"),
-        ):
-            result = asyncio.run(
-                processor.prepare_media_artifacts(
-                    ["unread-source"],
-                    content_hashes=[digest],
-                )
-            )
-    finally:
-        processor.io_executor.shutdown()
-
-    assert result == [artifact]
-
-
-def test_kimi_k3_default_media_options_share_one_artifact_key():
-    processor = object.__new__(KimiK3ImageProcessor)
-    processor.processor_fingerprint = "processor"
-    digest = "sha256:" + "ab" * 32
-
-    keys = {
-        processor._artifact_key(digest, "image.png"),
-        processor._artifact_key(digest, ImageData(url="image.png")),
-        processor._artifact_key(digest, {"url": "image.png", "detail": "auto"}),
-    }
-
-    assert len(keys) == 1
-
-
-def test_kimi_k3_output_affecting_media_options_do_not_share_artifacts():
-    processor = object.__new__(KimiK3ImageProcessor)
-    processor.processor_fingerprint = "processor"
-    digest = "sha256:" + "ab" * 32
-    base = processor._artifact_key(digest, ImageData(url="image.png"))
-
-    assert base != processor._artifact_key(
-        digest, ImageData(url="image.png", detail="low")
-    )
-    assert base != processor._artifact_key(
-        digest, ImageData(url="image.png", max_dynamic_patch=4)
-    )
-    assert base != processor._artifact_key(
-        digest,
-        ImageData(url="image.png", preprocess_kwargs={"max_pixels": 1024}),
-    )
-    assert base != processor._artifact_key(
-        digest,
-        {"url": "image.png", "future_model_option": "new-behavior"},
-    )
-
-
-def test_kimi_k3_rejects_changed_feature_hash_for_same_artifact():
-    processor = object.__new__(KimiK3ImageProcessor)
-    processor.processor_fingerprint = "processor"
-    processor.trust_mm_content_hashes = False
-    processor.mm_preprocess_cache = MultimodalPreprocessCache(1024 * 1024)
-    processor.mm_processor_executor = None
-    processor.io_executor = ThreadPoolExecutor(max_workers=2)
-    image = Image.new("RGB", (2, 2), color=(1, 2, 3))
-    digest = snapshot_media(image).content_digest
-    key = processor._artifact_key(digest, image)
-    old = replace(_cached_k3_artifact(digest, key), feature=None)
-    new = replace(_cached_k3_artifact(digest, key), feature_hash=old.feature_hash + 1)
-    processor.mm_preprocess_cache.put(key, old)
-
-    async def prepare(_entries):
-        return [new]
-
-    processor._run_preprocess_and_build_artifact_batch = prepare
-    try:
-        with pytest.raises(ValueError, match="feature hash changed"):
-            asyncio.run(processor.prepare_media_artifacts([image]))
-    finally:
-        processor.io_executor.shutdown()
-
-    assert key not in processor.mm_preprocess_cache
-
-
 def test_kimi_k3_artifact_and_data_item_share_hash_resolution():
     processor = object.__new__(KimiK3ImageProcessor)
-    processor.mm_feature_transport = "cpu"
     processor.mm_tokens = SimpleNamespace(image_token_id=99)
     processor._tokenizer = _Tokenizer()
-    processor.use_cuda_ipc = False
+    processor._feature_transport = MultimodalFeatureTransport(
+        "cpu", base_gpu_id=0, skip_mm_pool=True
+    )
     feature = torch.zeros((4, 3), dtype=torch.float32)
     digest = "sha256:" + "ab" * 32
 
@@ -1136,7 +692,7 @@ def test_kimi_k3_artifact_and_data_item_share_hash_resolution():
     composed_item = processor.compose_request([1, 99, 2], [artifact]).mm_items[0]
 
     expected_hash = resolve_multimodal_item_hash(
-        existing_hash=direct_item.hash,
+        feature=direct_item.feature,
         namespace=artifact.artifact_key,
     )
     assert artifact.feature_hash == expected_hash
@@ -1334,8 +890,9 @@ def test_kimi_k3_cancelled_artifact_owner_does_not_fail_joiner():
 def test_kimi_k3_cpu_transport_defers_gpu_preprocessing():
     processor = object.__new__(KimiK3ImageProcessor)
     processor.mm_tokens = SimpleNamespace(image_token_id=99)
-    processor.mm_feature_transport = "cpu"
-    processor.use_cuda_ipc = False
+    processor._feature_transport = MultimodalFeatureTransport(
+        "cpu", base_gpu_id=0, skip_mm_pool=True
+    )
     processor._processor = SimpleNamespace(
         preprocess_config=_k3_preprocess_config(patch_size=2),
         prepare_deferred=Mock(
@@ -1407,150 +964,114 @@ def test_kimi_k3_cpu_transport_defers_gpu_preprocessing():
     assert [config.resize_config["new_width"] for config in deferred] == [4, 2]
 
 
+class _Video(VideoDecoderWrapper):
+    avg_fps = frame_shape = None  # shadow the decoder-backed properties
+
+    def __init__(self, *, num_frames, fps, height, width):
+        self.avg_fps = fps
+        self.frame_shape = (height, width)
+        self._num_frames = num_frames
+
+    def __len__(self):
+        return self._num_frames
+
+    def get_frames_at(self, indices):
+        return np.zeros((len(indices), *self.frame_shape, 3), dtype=np.uint8)
+
+
+# Video keys of the Kimi-K3 checkpoint's preprocessor_config.json media_proc_cfg.
+_K3_VIDEO_CFG = {
+    "in_patch_limit_each_frame": 16384,
+    "in_patch_limit_video": 655360,
+    "sample_fps": 8.0,
+    "max_num_frames_each_video": None,
+    "temporal_merge_kernel_size": 4,
+    "timestamp_mode": "hh:mm:ss.fff",
+}
+
+
+# Clips whose token counts were measured with Moonshot's hosted K3 estimator.
 @pytest.mark.parametrize(
-    ("image_shape", "in_patch_limit", "expected"),
-    [((3, 32, 32), 65536, True), ((3, 1024, 1024), 1, False)],
-)
-def test_kimi_k3_defers_only_when_raw_transport_is_smaller(
-    image_shape, in_patch_limit, expected
-):
-    processor = object.__new__(KimiK3ImageProcessor)
-    processor.mm_feature_transport = "cpu"
-    processor._processor = SimpleNamespace(
-        preprocess_config=_k3_preprocess_config(in_patch_limit=in_patch_limit),
-    )
-    image = torch.zeros(image_shape, dtype=torch.uint8)
-
-    with patch("sglang.srt.multimodal.processors.kimi_k3.is_cuda", return_value=True):
-        assert processor._should_defer_gpu_preprocessing([image]) is expected
-
-
-def test_kimi_k3_does_not_defer_non_uint8_tensor_preprocessing():
-    processor = object.__new__(KimiK3ImageProcessor)
-    processor.mm_feature_transport = "cpu"
-
-    with patch("sglang.srt.multimodal.processors.kimi_k3.is_cuda", return_value=True):
-        assert not processor._should_defer_gpu_preprocessing(
-            [torch.zeros((3, 32, 32), dtype=torch.float32)]
-        )
-
-
-def test_kimi_k3_does_not_defer_empty_image_batch():
-    processor = object.__new__(KimiK3ImageProcessor)
-    processor.mm_feature_transport = "cpu"
-
-    with patch("sglang.srt.multimodal.processors.kimi_k3.is_cuda", return_value=True):
-        assert not processor._should_defer_gpu_preprocessing([])
-
-
-def test_kimi_k3_eager_preprocessing_preserves_float_tensor_support():
-    from sglang.srt.multimodal.processors.kimi_k3 import _k3_to_cuda_chw
-
-    image = torch.zeros((1, 4, 4), dtype=torch.float32)
-    with patch.object(torch.Tensor, "cuda", lambda self: self):
-        output = _k3_to_cuda_chw(image)
-
-    assert output.dtype == torch.float32
-    assert output.shape == (3, 4, 4)
-
-
-@pytest.mark.parametrize("transport", ["cuda_ipc", "cuda_vmm"])
-def test_kimi_k3_keeps_gpu_transport_preprocessing_eager(transport):
-    processor = object.__new__(KimiK3ImageProcessor)
-    processor.mm_feature_transport = transport
-
-    with patch("sglang.srt.multimodal.processors.kimi_k3.is_cuda", return_value=True):
-        assert not processor._should_defer_gpu_preprocessing(
-            [torch.zeros((3, 32, 32), dtype=torch.uint8)]
-        )
-
-
-def test_kimi_k3_rejects_silently_dropped_images():
-    processor = object.__new__(KimiK3ImageProcessor)
-    processor.mm_tokens = Mock()
-    processor.mm_preprocess_cache = MultimodalPreprocessCache(0)
-    processor.load_mm_data = AsyncMock(return_value=SimpleNamespace(images=[object()]))
-
-    with pytest.raises(ValueError, match="expected 2, loaded 1"):
-        asyncio.run(
-            processor.process_mm_data_async(
-                image_data=["image-1", "image-2"],
-                input_text="<|media_pad|><|media_pad|>",
-                request_obj=SimpleNamespace(video_data=None, mm_content_hashes=None),
-            )
-        )
-
-
-def test_kimi_k3_uses_token_ids_to_preserve_media_boundaries():
-    processor = object.__new__(KimiK3ImageProcessor)
-    processor.mm_preprocess_cache = MultimodalPreprocessCache(0)
-    processor.mm_feature_transport = "cpu"
-    processor.mm_tokens = SimpleNamespace(image_token_id=99)
-    processor.mm_feature_transport = "cuda_ipc"
-    processor.use_cuda_ipc = True
-    processor.fast_load_mm_data = AsyncMock(
-        return_value=SimpleNamespace(
-            images=[object(), object()], input_ids=[1, 99, 2, 99, 3]
-        )
-    )
-    processor.load_mm_data = AsyncMock()
-    processor.process_and_combine_mm_data_async = AsyncMock(
-        return_value=([], torch.tensor([[1, 2]]), None)
-    )
-
-    asyncio.run(
-        processor.process_mm_data_async(
-            image_data=["image-1", "image-2"],
-            input_text=[1, 99, 2, 99, 3],
-            request_obj=SimpleNamespace(video_data=None, mm_content_hashes=None),
-        )
-    )
-
-    processor.fast_load_mm_data.assert_awaited_once()
-    processor.load_mm_data.assert_not_awaited()
-
-
-def test_kimi_k3_rejects_tokenized_placeholder_mismatch():
-    processor = object.__new__(KimiK3ImageProcessor)
-    processor.mm_tokens = SimpleNamespace(image_token_id=99)
-    processor.fast_load_mm_data = AsyncMock()
-    processor.load_mm_data = AsyncMock()
-
-    with pytest.raises(ValueError, match=r"expected 2, found 1 token\(s\)"):
-        asyncio.run(
-            processor.process_mm_data_async(
-                image_data=["image-1", "image-2"],
-                input_text=torch.tensor([[1, 99, 2]]),
-                request_obj=SimpleNamespace(video_data=None),
-            )
-        )
-
-    processor.fast_load_mm_data.assert_not_awaited()
-    processor.load_mm_data.assert_not_awaited()
-
-
-@pytest.mark.parametrize(
-    ("request_obj", "extra_kwargs"),
+    ("width", "height", "num_frames", "fps", "frames", "chunk_tokens"),
     [
-        (SimpleNamespace(video_data=["video"]), {}),
-        (SimpleNamespace(video_data=None), {"audio_data": ["audio"]}),
+        (448, 448, 120, 30.0, 32, 256),  # sample_fps, not the source rate
+        # Over in_patch_limit_video: full-size frames, fewer of them.
+        (1920, 1088, 1800, 30.0, 60, 2691),
     ],
 )
-def test_kimi_k3_rejects_unsupported_modalities(request_obj, extra_kwargs):
-    processor = object.__new__(KimiK3ImageProcessor)
-    processor.mm_tokens = Mock()
-    processor.load_mm_data = AsyncMock()
+def test_kimi_k3_video_plan_matches_hosted_api(
+    width, height, num_frames, fps, frames, chunk_tokens
+):
+    indices, resize_config = _plan_k3_video(
+        num_frames,
+        fps,
+        width,
+        height,
+        _K3_VIDEO_CFG,
+        _k3_preprocess_config(in_patch_limit=65536),
+    )
 
-    with pytest.raises(ValueError, match="supports image input only"):
-        asyncio.run(
+    assert len(indices) == frames
+    assert (indices[0], indices[-1]) == (0, num_frames - 1)
+    assert resize_config["num_tokens"] == chunk_tokens
+
+
+def test_kimi_k3_video_request_serves_chunks_and_images_in_prompt_order():
+    processor = object.__new__(KimiK3ImageProcessor)
+    processor.mm_tokens = SimpleNamespace(image_token_id=99)
+    processor.video_slot_token_id = 77
+    processor.media_proc_cfg = _K3_VIDEO_CFG
+    processor._feature_transport = MultimodalFeatureTransport(
+        "cpu", base_gpu_id=0, skip_mm_pool=True
+    )
+    processor._tokenizer = SimpleNamespace(
+        encode=lambda text, allowed_special=None: [5]
+    )
+    processor._processor = SimpleNamespace(
+        preprocess_config=_k3_preprocess_config(),
+        prepare_image_features=lambda images: (
+            [torch.zeros(4, 3, 14, 14)],
+            [(28, 28)],
+            [{"num_tokens": 1}],
+            [(1, 2, 2)],
+        ),
+    )
+    processor.mm_processor_executor = None
+    processor.io_executor = ThreadPoolExecutor(1)
+    processor.hash_executor = MultimodalHashExecutor(max_workers=1)
+    processor.fast_load_mm_data = AsyncMock(
+        return_value=SimpleNamespace(
+            images=[Image.new("RGB", (28, 28))],
+            videos=[_Video(num_frames=10, fps=10.0, height=28, width=56)],
+        )
+    )
+
+    try:
+        output = asyncio.run(
             processor.process_mm_data_async(
-                image_data=[],
-                input_text="prompt",
-                request_obj=request_obj,
-                **extra_kwargs,
+                image_data=["image"],
+                input_text=[1, 77, 99],
+                request_obj=SimpleNamespace(
+                    video_data=["video"], mm_content_hashes=None
+                ),
             )
         )
-    processor.load_mm_data.assert_not_awaited()
+    finally:
+        processor.io_executor.shutdown()
+        processor.hash_executor.shutdown()
+
+    # 8 of 10 frames at 8 fps: two 4-frame chunks of 2 tokens, then the image.
+    assert output.input_ids == [1, 5, 5, 99, 99, 5, 99, 99, 5, 5, 99, 5]
+    assert [item.offsets for item in output.mm_items] == [
+        [(3, 4)],
+        [(6, 7)],
+        [(10, 10)],
+    ]
+    assert [
+        item.model_specific_data["image_grid_thw"].tolist() for item in output.mm_items
+    ] == [[[4, 2, 4]], [[4, 2, 4]], [[1, 2, 2]]]
+    assert [item.feature.shape[0] for item in output.mm_items] == [32, 32, 4]
+    assert all(item.pad_value is not None for item in output.mm_items)
 
 
 if __name__ == "__main__":

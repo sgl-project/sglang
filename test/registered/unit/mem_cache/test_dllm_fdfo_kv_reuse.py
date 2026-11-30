@@ -10,7 +10,7 @@ import torch
 from sglang.srt.dllm.algorithm.joint_threshold import JointThreshold
 from sglang.srt.dllm.algorithm.low_confidence import LowConfidence
 from sglang.srt.dllm.config import DllmConfig
-from sglang.srt.dllm.mixin.scheduler import DllmManager, SchedulerDllmMixin
+from sglang.srt.dllm.mixin.scheduler import SchedulerDllmMixin
 from sglang.srt.managers.schedule_batch import Req, ReqKvInfo, ScheduleBatch
 from sglang.srt.mem_cache.allocation import alloc_for_extend
 from sglang.srt.mem_cache.base_prefix_cache import InsertParams
@@ -24,6 +24,9 @@ register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 
 class _FakeAllocator:
+    state = None  # no recurrent state
+    storage = None  # static pools
+
     def __init__(self, base=1000, page_size=1):
         self.base = base
         self.page_size = page_size
@@ -67,9 +70,10 @@ class _FakeAllocator:
 
 
 class _FakeTreeCache:
-    def __init__(self, allocator):
+    def __init__(self, allocator, req_to_token_pool=None):
         self.page_size = allocator.page_size
         self.token_to_kv_pool_allocator = allocator
+        self.req_to_token_pool = req_to_token_pool
 
     def supports_prefix_sharing(self):
         return False
@@ -87,7 +91,6 @@ def _make_req(rid, prefix, block_size, *, req_pool_idx=None, reuse=False):
         tree_prefix=torch.tensor(prefix, dtype=torch.int32),
         prefix_len=len(prefix),
         dllm_incomplete_ids=array("q", range(block_size)) if reuse else array("q"),
-        inflight_middle_chunks=1 if req_pool_idx is not None else 0,
         kv=ReqKvInfo(
             req_pool_idx=req_pool_idx,
             kv_committed_len=len(prefix) if req_pool_idx is not None else 0,
@@ -138,7 +141,7 @@ class TestDllmFdfoKvReuse(unittest.TestCase):
     def setUp(self):
         self.block_size = 4
         self.pool = ReqToTokenPool(
-            size=8, max_context_len=64, device="cpu", enable_memory_saver=False
+            size=8, row_width=64, device="cpu", enable_memory_saver=False
         )
         override = get_context().override_server_args(
             attention_backend="torch_native", dcp_size=1
@@ -226,22 +229,6 @@ class TestDllmFdfoKvReuse(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "full block"):
             alloc_for_extend(batch)
 
-    def test_dllm_manager_pop_aborted_reqs_removes_waiting_and_staging(self):
-        manager = DllmManager(SimpleNamespace(max_running_requests=4))
-        waiting = _make_req("abort-waiting", [1], self.block_size)
-        staging = _make_req("abort-staging", [2], self.block_size)
-        keep = _make_req("keep", [3], self.block_size)
-        manager.waiting_queue = [waiting, keep]
-        manager.staging_queue = [staging, waiting]
-
-        aborted = manager.pop_aborted_reqs(False, "abort")
-
-        self.assertEqual(
-            [req.rid for req in aborted], ["abort-waiting", "abort-staging"]
-        )
-        self.assertEqual(manager.waiting_queue, [keep])
-        self.assertEqual(manager.staging_queue, [])
-
 
 class TestDllmFdfoResolvedBlockKeepsRow(unittest.TestCase):
     def test_resolved_block_keeps_row_until_next_block(self):
@@ -250,7 +237,7 @@ class TestDllmFdfoResolvedBlockKeepsRow(unittest.TestCase):
         release_kv_cache (it only runs for row holders), leaking the request's
         tree lock and any KV the tree does not own."""
         pool = ReqToTokenPool(
-            size=4, max_context_len=16, device="cpu", enable_memory_saver=False
+            size=4, row_width=16, device="cpu", enable_memory_saver=False
         )
         req = SimpleNamespace(
             dllm_incomplete_ids=array("q"),
@@ -341,7 +328,7 @@ class TestDllmCommittedTokens(unittest.TestCase):
             features=SimpleNamespace(enable_encoder_swa_bounded_replay=False),
             mamba=SimpleNamespace(enable_mamba_extra_buffer=False),
         )
-        # Allocation and sampling are collaborators; exercise the scheduler's
+        # Allocation is a collaborator; exercise the scheduler's
         # real cache accounting on two revisits of the same fixed-size block.
         with (
             patch(
@@ -350,9 +337,6 @@ class TestDllmCommittedTokens(unittest.TestCase):
             patch(
                 "sglang.srt.managers.schedule_batch.alloc_for_extend",
                 return_value=(torch.arange(4), torch.tensor([0]), torch.tensor([0])),
-            ),
-            patch(
-                "sglang.srt.managers.schedule_batch.SamplingBatchInfo.from_schedule_batch"
             ),
         ):
             for _ in range(2):
