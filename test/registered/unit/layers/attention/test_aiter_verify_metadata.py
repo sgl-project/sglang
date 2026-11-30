@@ -1,4 +1,4 @@
-"""AITER backend on CPU: decode workspace, unified-verify metadata, DCP verify shard."""
+"""CPU tests for AITER opt-in, unified page tables, and DCP verify metadata."""
 
 import unittest
 from types import SimpleNamespace
@@ -13,6 +13,7 @@ from sglang.srt.layers.dcp import layout as dcp_layout
 from sglang.srt.layers.dcp import planner as dcp_planner
 from sglang.srt.mem_cache.kv.router import PlainPoolRouter
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -150,11 +151,11 @@ class _MHAPool:
         self.kv_cache_layout = kv_cache_layout
         self.layer_router = PlainPoolRouter(self, "full")
 
-    def get_value_buffer(self, _layer_id):
-        return torch.empty(1, 1, 8, 128)
+    def get_v_head_dim(self):
+        return 128
 
 
-def _init_mha_backend(kv_cache_layout, *, physical_write_loc=False):
+def _init_mha_backend(kv_cache_layout, *, physical_write_loc=False, runner_ids=None):
     pool = _MHAPool(kv_cache_layout)
     pool.requires_physical_write_loc = physical_write_loc
     model_config = SimpleNamespace(
@@ -174,27 +175,14 @@ def _init_mha_backend(kv_cache_layout, *, physical_write_loc=False):
         req_to_token_pool=SimpleNamespace(
             row_width=4096, req_to_token=None, size=_BATCH_SIZE
         ),
-        runner_ids=None,
+        runner_ids=runner_ids,
         token_to_kv_pool=pool,
         is_draft_worker=False,
         token_to_kv_pool_allocator=SimpleNamespace(get_kvcache=lambda: pool),
     )
-    spec = SimpleNamespace(
-        speculative_num_draft_tokens=None,
-        speculative_num_steps=None,
-        speculative_eagle_topk=None,
-    )
-    parallel = SimpleNamespace(attn_tp_size=1, attn_dcp_size=1)
-    exec_config = SimpleNamespace(
-        deterministic=SimpleNamespace(enable_deterministic_inference=False)
-    )
     with (
-        patch.object(
-            aiter_backend, "get_schedule", lambda: SimpleNamespace(page_size=1)
-        ),
-        patch.object(aiter_backend, "get_exec", lambda: exec_config),
-        patch.object(aiter_backend, "get_spec", lambda: spec),
-        patch.object(aiter_backend, "get_parallel", lambda: parallel),
+        get_context().override_server_args(page_size=1),
+        get_parallel().override(attn_tp_size=1, attn_dcp_size=1),
     ):
         return aiter_backend.AiterAttnBackend(model_runner, skip_prefill=True)
 
@@ -219,6 +207,18 @@ class TestAiterUnifiedMemoryOptIn(CustomTestCase):
             ),
         ):
             _init_mha_backend("nhd", physical_write_loc=True)
+
+    def test_fused_draft_is_rejected_even_with_arena_opt_in(self):
+        runner_ids = SimpleNamespace(
+            is_fused_draft=True,
+            needs_read_translate=True,
+            reads_are_translated=True,
+        )
+        with (
+            envs.SGLANG_ENABLE_AITER_UNIFIED_MEMORY.override("1"),
+            self.assertRaisesRegex(ValueError, "fused-draft caches are not supported"),
+        ):
+            _init_mha_backend("nhd", physical_write_loc=True, runner_ids=runner_ids)
 
 
 class TestAiterArenaPageTables(CustomTestCase):

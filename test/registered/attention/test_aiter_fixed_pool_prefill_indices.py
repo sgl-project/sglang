@@ -11,6 +11,7 @@ from sglang.srt.layers.attention.aiter_backend import AiterIndicesUpdaterPrefill
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpace, IdSpaceKind
 from sglang.srt.mem_cache.kv.alloc.runner_ids import RunnerIds
 from sglang.test.ci.ci_register import register_amd_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_amd_ci(est_time=10, suite="base-b-test-1-gpu-small-amd")
 
@@ -18,7 +19,7 @@ register_amd_ci(est_time=10, suite="base-b-test-1-gpu-small-amd")
 @unittest.skipUnless(
     torch.version.hip and torch.cuda.is_available(), "requires ROCm GPU"
 )
-class TestAiterFixedPoolPrefillIndices(unittest.TestCase):
+class TestAiterFixedPoolPrefillIndices(CustomTestCase):
     def test_page_sizes(self):
         with envs.SGLANG_ENABLE_AITER_UNIFIED_MEMORY.override("0"):
             for page_size in (1, 16):
