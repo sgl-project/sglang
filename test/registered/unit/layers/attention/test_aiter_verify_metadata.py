@@ -266,62 +266,65 @@ class TestFp8QAsmVerifyMetadataModes(CustomTestCase):
                     self.assertEqual(launch_modes, modes)
                     self.assertEqual(sized, [(*modes, split_cap)])
                     self.assertEqual(planned, [(*modes, split_cap)])
-
-    def test_draft_extend_planning_matches_an_instance_without_the_opt_in(self):
-        """Under PERSIST=0 the opt-in's split cap must not reach draft extend: no aiter plan, same metadata."""
-        results = []
-        for opt_in in (True, False):
-            planned = []
-            backend = self._opt_in_backend(use_mla_auto_kv_splits=False)
-            backend.use_mla_fp8_q_asm = opt_in
-            # Init leaves the cap unset under PERSIST=0 unless the opt-in takes the route.
-            backend.max_split_per_batch = 32 if opt_in else None
-            backend.topk = 1
-            backend.kv_last_page_len = torch.ones(_BATCH_SIZE, dtype=torch.int32)
-            backend._kv_indices_scratch = None
-            with (
-                patch.object(
-                    aiter_backend, "create_flashinfer_kv_indices_triton", _NoopKernel()
-                ),
-                patch.object(
-                    aiter_backend,
-                    "get_mla_metadata_v1",
-                    lambda *_a, **k: planned.append(k),
-                    create=True,
-                ),
-                patch.object(
-                    aiter_backend,
-                    "reset_verify_attn_plan_cache",
-                    lambda: None,
-                    create=True,
-                ),
-                patch.object(aiter_backend, "_use_mla_ps_kernel", False),
-            ):
-                backend.init_forward_metadata(
-                    SimpleNamespace(
-                        forward_mode=ForwardMode.DRAFT_EXTEND_V2,
-                        batch_size=_BATCH_SIZE,
-                        spec_info=None,
-                        seq_lens=_DCP_SEQ_LENS.clone(),
-                        seq_lens_sum=int(_DCP_SEQ_LENS.sum()),
-                        seq_lens_cpu=_DCP_SEQ_LENS,
-                        req_pool_indices=torch.arange(_BATCH_SIZE, dtype=torch.int32),
-                        extend_seq_lens=None,
-                        extend_seq_lens_cpu=None,
-                        out_cache_loc=None,
+        # Control: under PERSIST=0 the opt-in's split cap must not reach draft extend.
+        with self.subTest(control="draft extend"):
+            results = []
+            for opt_in in (True, False):
+                draft_planned = []
+                backend = self._opt_in_backend(use_mla_auto_kv_splits=False)
+                backend.use_mla_fp8_q_asm = opt_in
+                # Init leaves the cap unset under PERSIST=0 unless the opt-in takes the route.
+                backend.max_split_per_batch = 32 if opt_in else None
+                backend.topk = 1
+                backend.kv_last_page_len = torch.ones(_BATCH_SIZE, dtype=torch.int32)
+                backend._kv_indices_scratch = None
+                with (
+                    patch.object(
+                        aiter_backend,
+                        "create_flashinfer_kv_indices_triton",
+                        _NoopKernel(),
+                    ),
+                    patch.object(
+                        aiter_backend,
+                        "get_mla_metadata_v1",
+                        lambda *_a, **k: draft_planned.append(k),
+                        create=True,
+                    ),
+                    patch.object(
+                        aiter_backend,
+                        "reset_verify_attn_plan_cache",
+                        lambda: None,
+                        create=True,
+                    ),
+                    patch.object(aiter_backend, "_use_mla_ps_kernel", False),
+                ):
+                    backend.init_forward_metadata(
+                        SimpleNamespace(
+                            forward_mode=ForwardMode.DRAFT_EXTEND_V2,
+                            batch_size=_BATCH_SIZE,
+                            spec_info=None,
+                            seq_lens=_DCP_SEQ_LENS.clone(),
+                            seq_lens_sum=int(_DCP_SEQ_LENS.sum()),
+                            seq_lens_cpu=_DCP_SEQ_LENS,
+                            req_pool_indices=torch.arange(
+                                _BATCH_SIZE, dtype=torch.int32
+                            ),
+                            extend_seq_lens=None,
+                            extend_seq_lens_cpu=None,
+                            out_cache_loc=None,
+                        )
+                    )
+                metadata = backend.forward_metadata
+                self.assertEqual(draft_planned, [])
+                results.append(
+                    (
+                        metadata.work_metadata,
+                        metadata.num_kv_splits,
+                        metadata.max_q_len,
+                        metadata.qo_indptr.tolist(),
                     )
                 )
-            metadata = backend.forward_metadata
-            self.assertEqual(planned, [])
-            results.append(
-                (
-                    metadata.work_metadata,
-                    metadata.num_kv_splits,
-                    metadata.max_q_len,
-                    metadata.qo_indptr.tolist(),
-                )
-            )
-        self.assertEqual(results[0], results[1])
+            self.assertEqual(results[0], results[1])
 
     def test_graph_verify_rejects_a_window_other_than_the_selected_one(self):
         """CUDA-graph verify plans with the selected window,
@@ -330,9 +333,9 @@ class TestFp8QAsmVerifyMetadataModes(CustomTestCase):
         backend.dcp_world_size = 1
         backend.use_mla_fp8_q_asm = True
         for num_tokens, draft_token_num, got in (
-            (_BATCH_SIZE * 4, None, _BATCH_SIZE * 4),
-            (_BATCH_SIZE * _DRAFT_TOKENS + 1, None, _BATCH_SIZE * _DRAFT_TOKENS + 1),
-            (_BATCH_SIZE * _DRAFT_TOKENS, 4, _BATCH_SIZE * 4),
+            (_BATCH_SIZE * 4, None, "got 8 tokens for 2 requests"),
+            (_BATCH_SIZE * _DRAFT_TOKENS + 1, None, "got 17 tokens for 2 requests"),
+            (_BATCH_SIZE * _DRAFT_TOKENS, 4, "got a declared 4-token window"),
         ):
             with (
                 self.subTest(num_tokens=num_tokens, draft_token_num=draft_token_num),
@@ -342,10 +345,7 @@ class TestFp8QAsmVerifyMetadataModes(CustomTestCase):
                     lambda: None,
                     create=True,
                 ),
-                self.assertRaisesRegex(
-                    ValueError,
-                    f"8-token verify window, got {got} tokens for 2 requests",
-                ),
+                self.assertRaisesRegex(ValueError, f"8-token verify window, {got}"),
             ):
                 backend.init_forward_metadata_out_graph(
                     SimpleNamespace(
@@ -392,8 +392,8 @@ class TestFp8QAsmVerifyMetadataModes(CustomTestCase):
         backend.use_mla_fp8_q_asm = True
         backend.num_draft_tokens = 8
         for draft_token_num, num_tokens, got in (
-            (4, 2 * 4, 2 * 4),
-            (8, 2 * 8 + 1, 2 * 8 + 1),
+            (4, 2 * 4, "got a declared 4-token window"),
+            (8, 2 * 8 + 1, "got 17 tokens for 2 requests"),
         ):
             with (
                 self.subTest(draft_token_num=draft_token_num, num_tokens=num_tokens),
@@ -403,10 +403,7 @@ class TestFp8QAsmVerifyMetadataModes(CustomTestCase):
                     lambda: None,
                     create=True,
                 ),
-                self.assertRaisesRegex(
-                    ValueError,
-                    f"8-token verify window, got {got} tokens for 2 requests",
-                ),
+                self.assertRaisesRegex(ValueError, f"8-token verify window, {got}"),
             ):
                 backend.init_forward_metadata(
                     SimpleNamespace(

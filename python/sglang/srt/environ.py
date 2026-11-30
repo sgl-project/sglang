@@ -1324,7 +1324,7 @@ class Envs:
     # --decode-attention-backend triton; gfx1250 with bf16 activations, no DCP
     # and qk_rope_head_dim > 0, else startup raises). "auto" is "triton" there,
     # else "asm". Explicit values are honored as-is.
-    # "asm_fp8q" is "asm" plus the fp8-query asm route where its gates hold (environment_variables.mdx).
+    # Except "asm_fp8q": it resolves to "asm", plus the fp8-query asm route where its gates hold.
     SGLANG_AITER_MLA_DECODE_BACKEND = EnvStr("auto")
     # Select the AITER MLA kernel for target verify, "asm" or "gluon".
     SGLANG_AITER_MLA_VERIFY_BACKEND = EnvStr("asm")

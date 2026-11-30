@@ -1439,13 +1439,19 @@ class AiterAttnBackend(AttentionBackend):
         )
 
     def _check_mla_fp8_q_asm_verify_window(
-        self, *, num_tokens: int, batch_size: int
+        self, *, num_tokens: int, batch_size: int, declared_window: Optional[int]
     ) -> None:
         # The opt-in was selected for one window; 2-4 tokens are wrong (ROCm/aiter#7007).
-        if self.use_mla_fp8_q_asm and num_tokens != batch_size * self.num_draft_tokens:
+        if not self.use_mla_fp8_q_asm:
+            return
+        selected = f"fp8-Q asm MLA was selected for a {self.num_draft_tokens}-token verify window"
+        if declared_window is not None and declared_window != self.num_draft_tokens:
             raise ValueError(
-                f"fp8-Q asm MLA was selected for a {self.num_draft_tokens}-token "
-                f"verify window, got {num_tokens} tokens for {batch_size} requests"
+                f"{selected}, got a declared {declared_window}-token window"
+            )
+        if num_tokens != batch_size * self.num_draft_tokens:
+            raise ValueError(
+                f"{selected}, got {num_tokens} tokens for {batch_size} requests"
             )
 
     def _mla_ps_kernel_enabled(self) -> bool:
@@ -3096,12 +3102,14 @@ class AiterAttnBackend(AttentionBackend):
         ):
             # MLA graph verify plans with num_draft_tokens: check the exact token count,
             # and the declared window when replay has one (capture has no spec_info).
-            bs = forward_batch.batch_size
-            num_tokens = [forward_batch.input_ids.shape[0]]
-            if forward_batch.spec_info is not None:
-                num_tokens.append(bs * forward_batch.spec_info.draft_token_num)
-            for n in num_tokens:
-                self._check_mla_fp8_q_asm_verify_window(num_tokens=n, batch_size=bs)
+            spec_info = forward_batch.spec_info
+            self._check_mla_fp8_q_asm_verify_window(
+                num_tokens=forward_batch.input_ids.shape[0],
+                batch_size=forward_batch.batch_size,
+                declared_window=None
+                if spec_info is None
+                else spec_info.draft_token_num,
+            )
         self._apply_cuda_graph_metadata(
             bs=forward_batch.batch_size,
             req_pool_indices=forward_batch.req_pool_indices,
@@ -3433,14 +3441,11 @@ class AiterAttnBackend(AttentionBackend):
             if self.use_mla:
                 draft_num = spec_info.draft_token_num
                 if self.use_mla_fp8_q_asm:
-                    # Both the declared window and the batch's token count must match the selection.
-                    for num_tokens in (
-                        bs * draft_num,
-                        forward_batch.input_ids.shape[0],
-                    ):
-                        self._check_mla_fp8_q_asm_verify_window(
-                            num_tokens=num_tokens, batch_size=bs
-                        )
+                    self._check_mla_fp8_q_asm_verify_window(
+                        num_tokens=forward_batch.input_ids.shape[0],
+                        batch_size=bs,
+                        declared_window=draft_num,
+                    )
                 device = forward_batch.seq_lens.device
                 use_asm_cprr_verify = self._asm_cprr_supports_verify_shape(draft_num)
                 if self.dcp_world_size > 1 and not use_asm_cprr_verify:
