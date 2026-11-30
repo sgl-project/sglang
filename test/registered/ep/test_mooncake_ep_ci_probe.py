@@ -25,6 +25,12 @@ class TestMooncakeEPTP(_TestTP):
     extra_args = ["--moe-a2a-backend", "deepep"]
 
 
+# unittest discovers imported TestCase classes as well as local subclasses.
+# Keep the base implementation available for inheritance but hide it from
+# this one-test probe so CI launches exactly one server/test class.
+del _TestTP
+
+
 if __name__ == "__main__":
     import unittest
 
