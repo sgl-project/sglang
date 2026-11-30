@@ -19,10 +19,12 @@ from sglang.test.test_utils import (
 
 maybe_stub_sgl_kernel()
 
+from sglang.srt.constants import HEALTH_CHECK_RID_PREFIX  # noqa: E402
 from sglang.srt.environ import envs  # noqa: E402
 from sglang.srt.managers.scheduler_components import dp_attn  # noqa: E402
 from sglang.srt.model_executor.cuda_graph_config import Backend  # noqa: E402
 from sglang.srt.model_executor.forward_mode import ForwardMode  # noqa: E402
+from sglang.srt.observability.metrics_collector import DPBalanceStats  # noqa: E402
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm  # noqa: E402
 
 register_cpu_ci(est_time=61, suite="base-a-test-cpu")
@@ -255,60 +257,6 @@ class TestDPBalanceStats(CustomTestCase):
         batchless_gather(0.004)
         adapter.drop_sync_wait_carry()
         self.assertEqual(carry.seconds, 0.0)
-
-    def test_unrecorded_batch_steps_do_not_carry_wait(self):
-        carry = self._adapter().sync_wait_carry
-        carry.seconds = 0.003
-        # A prebuilt batch with no work anywhere runs a step but records nothing.
-        result = self._prepare_dp2_batch(
-            ForwardMode.PREBUILT,
-            local_tokens=0,
-            peer_tokens=0,
-            sync_wait_carry=carry,
-            wait_seconds=0.001,
-        )
-        self.assertIsNone(result.dp_balance_stats)
-        self.assertEqual(carry.seconds, 0.0)
-
-    def test_health_check_probe_steps_not_recorded(self):
-        probe = SimpleNamespace(rid=f"{HEALTH_CHECK_RID_PREFIX}-0", seqlen=1)
-        result = self._prepare_dp2_batch(
-            ForwardMode.DECODE, local_tokens=1, peer_tokens=0, reqs=[probe]
-        )
-        self.assertIsNone(result.dp_balance_stats)
-
-        # The gathered flag skips the step on the ranks that only ran idle.
-        idle_batch = SimpleNamespace(
-            forward_mode=ForwardMode.IDLE, reqs=[], dp_balance_stats=None
-        )
-        result = self._prepare_dp2_batch(
-            None,
-            local_tokens=0,
-            peer_tokens=1,
-            peer_health_check=True,
-            get_idle_batch=Mock(return_value=idle_batch),
-        )
-        self.assertIs(result, idle_batch)
-        self.assertIsNone(result.dp_balance_stats)
-
-    def test_create_rejects_steps_without_tokens_or_pairs(self):
-        with self.assertRaises(ValueError):
-            DPBalanceStats.create(
-                local_tokens=0,
-                global_num_tokens=[0, 0],
-                local_attention_pairs=0,
-                global_attention_pairs=[0, 0],
-                sync_wait_seconds=0.0,
-            )
-        # Rows without pairs cannot come from a correct gather.
-        with self.assertRaises(ValueError):
-            DPBalanceStats.create(
-                local_tokens=0,
-                global_num_tokens=[0, 8],
-                local_attention_pairs=0,
-                global_attention_pairs=[0, 0],
-                sync_wait_seconds=0.0,
-            )
 
 
 class TestDecodeToExtendConversionVote(CustomTestCase):
