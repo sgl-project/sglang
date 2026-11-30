@@ -501,9 +501,7 @@ class TestFp8QAsmPersistScope(CustomTestCase):
             ),
             mock.patch.object(aiter_backend, "_is_gfx950", return_value=gfx950),
             mock.patch.object(aiter_backend, "is_gfx95_supported", return_value=True),
-            mock.patch.object(
-                aiter_backend, "prefer_mla_gluon_decode", return_value=True
-            ),
+            mock.patch.object(aiter_mla_gluon, "_gluon_fn", return_value=object()),
             mock.patch.object(aiter_backend, "log_mla_gluon_capability"),
         ):
             return aiter_backend.AiterAttnBackend(model_runner, skip_prefill=True)
