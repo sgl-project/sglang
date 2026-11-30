@@ -30,7 +30,7 @@ from sglang.srt.hardware_backend.npu.attention.dsv41_a3_paged_indexer import (
     score_a3_candidate_pages,
 )
 from sglang.srt.hardware_backend.npu.dsv4.dsv4_rope import Dsv4NpuRoPE, rope_cos_sin
-from sglang.srt.hardware_backend.npu.utils import is_npu_arch22, is_npu_arch35
+from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 from sglang.srt.layers.cp.base import get_cp_strategy
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
@@ -2873,7 +2873,7 @@ class DeepseekV4AscendAttnBackend(
         self._dsv41_candidate_topk_blocks = int(getattr(hf, "candidate_topk_blocks", 0))
         self._dsv41_candidate_block_size = int(getattr(hf, "candidate_block_size", 0))
         self._dsv41_a3_paged_verify_indexer = (
-            envs.SGLANG_OPT_DSV41_A3_PAGED_VERIFY_INDEXER.get() and is_npu_arch22()
+            envs.SGLANG_OPT_DSV41_A3_PAGED_VERIFY_INDEXER.get()
         )
         # A candidate publisher is only useful with a later consumer layer;
         # resolved lazily because a draft worker empties the ratio list below.
