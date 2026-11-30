@@ -695,11 +695,19 @@ class TestPrefillCudaGraphRunnerChunkedPrefix(CustomTestCase):
 
 class TestPrefillCudaGraphRunnerLayerLoads(CustomTestCase):
     @staticmethod
-    def _runner(counter, is_full_backend=True):
+    def _runner(counter, is_full_backend=True, layer_split=False):
         runner = PrefillCudaGraphRunner.__new__(PrefillCudaGraphRunner)
         runner._is_full_backend = is_full_backend
+        pool = (
+            runner_module.LayerSplitDSATokenToKVPool.__new__(
+                runner_module.LayerSplitDSATokenToKVPool
+            )
+            if layer_split
+            else SimpleNamespace()
+        )
+        pool.layer_transfer_counter = counter
         runner.model_runner = SimpleNamespace(
-            token_to_kv_pool=SimpleNamespace(layer_transfer_counter=counter),
+            token_to_kv_pool=pool,
             model=torch.nn.Module(),
         )
         return runner
@@ -733,6 +741,34 @@ class TestPrefillCudaGraphRunnerLayerLoads(CustomTestCase):
         waiter.start()
         waiter.join(timeout=5)
         self.assertFalse(waiter.is_alive())
+
+    def test_layer_split_breakable_replay_uses_counter_registered_after_capture(self):
+        runner = self._runner(None, is_full_backend=False, layer_split=True)
+        runner._wait_for_layer_loads()
+        counter = LayerWiseLoadCounter(num_layers=3)
+        counter.set_consumer(counter.update_producer())
+        runner.model_runner.token_to_kv_pool.layer_transfer_counter = counter
+        replayed = threading.Event()
+
+        def replay():
+            runner._wait_for_layer_loads()
+            replayed.set()
+
+        waiter = threading.Thread(target=replay, daemon=True)
+        waiter.start()
+        for layer in range(2):
+            counter.complete(0, layer)
+        self.assertFalse(replayed.wait(timeout=0.2))
+        counter.complete(0, 2)
+        waiter.join(timeout=5)
+        self.assertFalse(waiter.is_alive())
+        self.assertTrue(replayed.is_set())
+
+    def test_layer_split_breakable_replay_without_host_load_skips_wait(self):
+        counter = SimpleNamespace(consumer_index=-1, wait_until=MagicMock())
+        runner = self._runner(counter, is_full_backend=False, layer_split=True)
+        runner._wait_for_layer_loads()
+        counter.wait_until.assert_not_called()
 
     def test_breakable_replay_of_an_external_body_waits_for_every_layer(self):
         counter = LayerWiseLoadCounter(num_layers=3)
