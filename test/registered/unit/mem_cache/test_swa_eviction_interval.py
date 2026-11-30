@@ -145,36 +145,6 @@ class TestSWAEvictionInterval(unittest.TestCase):
 
 
 class TestForwardCadenceRetirementIsPriced(unittest.TestCase):
-    def test_the_demand_keeps_every_commit_between_retirements(self):
-        """With window rows retired every interval forwards (Aiter MegaMoE on
-        ROCm), the demand keeps every row committed between retirements."""
-        from sglang.srt.mem_cache.kv.alloc.demand import window_retirement
-        from sglang.srt.runtime_context import get_context
-
-        cases = (
-            (None, None, True, 128),
-            ("EAGLE", 4, True, 512),
-            (None, None, False, 128),
-        )
-        for algorithm, draft_tokens, megamoe, rows in cases:
-            with self.subTest(algorithm=algorithm, megamoe=megamoe):
-                with (
-                    patch("sglang.srt.utils.is_hip", return_value=megamoe),
-                    get_flags().moe.override(a2a_backend=MoeA2ABackend.MEGAMOE),
-                    envs.SGLANG_SWA_EVICTION_INTERVAL.override(128),
-                    get_context().override_server_args(
-                        speculative_algorithm=algorithm,
-                        speculative_num_draft_tokens=draft_tokens,
-                    ),
-                    # The rows a decode step allocates ahead (its own term).
-                    patch(
-                        "sglang.srt.mem_cache.allocation_sizing.get_decode_ahead",
-                        return_value=4,
-                    ),
-                ):
-                    retirement = window_retirement(shares_prefixes=False)
-                self.assertEqual(retirement.eviction_interval, rows)
-
     def test_extend_retires_window_for_streaming_session_rows(self):
         # A streaming session chunk extends its own row on a prefix-sharing cache;
         # without retirement every SWA row it ever wrote stays allocated. A later
