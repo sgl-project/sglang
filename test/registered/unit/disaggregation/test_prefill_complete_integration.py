@@ -12,11 +12,13 @@ import numpy as np
 import torch
 
 from sglang.srt.disaggregation.base import KVPoll
+from sglang.srt.disaggregation.base.conn import StateType
 from sglang.srt.disaggregation.common.bootstrap import DeferredBootstrap
 from sglang.srt.disaggregation.common.conn import (
     CommonKVReceiver,
     KVTransferError,
     PrefillServerInfo,
+    check_deferred_allocation_state_types,
 )
 from sglang.srt.disaggregation.common.utils import TransferKVChunk
 from sglang.srt.disaggregation.decode import DecodePreallocQueue, DecodeRequest
@@ -94,6 +96,32 @@ class _BroadcastGroup:
         if obj is not None:
             self.obj = obj
         return self.obj
+
+
+class TestDeferredAllocationStateTypes(CustomTestCase):
+    def test_only_states_addressed_by_kv_rows_are_accepted(self):
+        for accepted in (
+            [],
+            [StateType.DSA],
+            [StateType.MINIMAX_INDEX_K, StateType.MINIMAX_DENSE_KV],
+            [StateType.MINIMAX_DENSE_KV],
+        ):
+            with self.subTest(accepted=accepted):
+                check_deferred_allocation_state_types(accepted)
+        for rejected in (
+            StateType.DSA_TAIL,
+            StateType.MAMBA,
+            StateType.SWA,
+            StateType.SWA_RING,
+            StateType.DRAFT_RING,
+            StateType.REQUEST_ROW,
+            StateType.DSV4_REQUEST_STATE,
+        ):
+            with self.subTest(rejected=rejected):
+                with self.assertRaisesRegex(ValueError, rejected.value):
+                    check_deferred_allocation_state_types(
+                        [StateType.MINIMAX_INDEX_K, rejected]
+                    )
 
 
 class TestAllocationIntegration(CustomTestCase):

@@ -256,6 +256,31 @@ class SendRecord:
         self.held: Optional[list] = None
 
 
+# Auxiliary states a decode worker can place once prefill has finished: each is
+# addressed through the request's own KV rows, so reserving those rows late
+# reserves the state too. A state with its own per-request slots is not listed.
+_DEFERRED_ALLOCATION_STATE_TYPES = frozenset(
+    {
+        StateType.DSA,
+        StateType.MINIMAX_INDEX_K,
+        StateType.MINIMAX_DENSE_KV,
+    }
+)
+
+
+def check_deferred_allocation_state_types(state_types) -> None:
+    unsupported = [
+        str(getattr(state, "value", state))
+        for state in state_types
+        if state not in _DEFERRED_ALLOCATION_STATE_TYPES
+    ]
+    if unsupported:
+        raise ValueError(
+            "prefill_complete supports full-attention, DSA and MiniMax sparse KV "
+            f"pools only; unsupported state: {', '.join(sorted(set(unsupported)))}"
+        )
+
+
 class CommonKVManager(BaseKVManager):
     # Header Ver -> inclusive (min, max) Transport Ver this transport speaks
     # under it; a transport adds Header Ver 1 (hv1) once it gains an hv1 codec.
@@ -451,10 +476,7 @@ class CommonKVManager(BaseKVManager):
         )
         self.deferred_bootstrap = None
         if self.defer_decode_allocation:
-            if any(state != StateType.DSA for state in args.state_types):
-                raise ValueError(
-                    "prefill_complete currently supports full-attention and DSA KV pools only"
-                )
+            check_deferred_allocation_state_types(args.state_types)
             if disaggregation_mode == DisaggregationMode.PREFILL:
                 self.deferred_bootstrap = DeferredBootstrap(
                     envs.SGLANG_DISAGGREGATION_WAITING_TIMEOUT.get()
