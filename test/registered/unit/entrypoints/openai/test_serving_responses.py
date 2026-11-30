@@ -1027,5 +1027,161 @@ def test_streaming_harmony_context_continues_after_tool_output():
     assert context.num_output_tokens == len(call_ids) + len(final_ids)
 
 
+def test_natural_stop_incomplete_tool_call_fails_responses_while_length_stays_incomplete():
+    """An incomplete tool call on natural stop must mark the Responses reply
+    failed (with error.code='tool_call_parse_error'), never completed; length
+    truncation remains incomplete in both streaming and non-streaming."""
+    from sglang.srt.entrypoints.openai.chat_encoding_adapters import (
+        ResponsesOutputParseResult,
+    )
+    from sglang.srt.function_call.core_types import ToolCallItem
+    from sglang.srt.function_call.kimik3_format import TOOLS_OPEN
+
+    tools = [
+        {
+            "type": "function",
+            "name": "write_note",
+            "parameters": {
+                "type": "object",
+                "properties": {"text": {"type": "string"}},
+            },
+        }
+    ]
+
+    # 1. Text-parser path (Kimi-K3 truncated XTML tool call).
+    kimi_truncated = (
+        TOOLS_OPEN
+        + '<|open|>call tool="write_note" index="1"<|sep|>'
+        + '<|open|>argument key="text" type="string"<|sep|>alpha '
+    )
+    for finish_type, expected_status in (("stop", "failed"), ("length", "incomplete")):
+        for stream in (False, True):
+            serving = make_serving()
+            serving.tool_call_parser = "kimi_k3"
+            request = ResponsesRequest(
+                model="x",
+                input="write a note",
+                tools=tools,
+                stream=stream,
+                store=False,
+            )
+            chunk = engine_chunk(kimi_truncated, finish=True)
+            chunk["meta_info"]["finish_reason"] = (
+                {"type": "stop", "matched": "ZZSTOPZZ"}
+                if finish_type == "stop"
+                else {"type": "length", "length": 16}
+            )
+            if stream:
+                events = StreamFixture(serving, request).run([chunk])
+                payloads = event_payloads(events)
+                assert payloads[-1]["type"] == f"response.{expected_status}"
+                final_resp = payloads[-1]["response"]
+                assert final_resp["status"] == expected_status
+                if expected_status == "failed":
+                    assert final_resp["error"]["code"] == "tool_call_parse_error"
+                    assert final_resp["output"][0]["status"] == "incomplete"
+                else:
+                    assert final_resp["error"] is None
+                    assert final_resp["output"][0]["status"] == "incomplete"
+            else:
+                context = SimpleContext()
+                context.append_output(chunk)
+
+                async def empty():
+                    if False:
+                        yield
+
+                response = asyncio.run(
+                    serving.responses_full_generator(
+                        request,
+                        {},
+                        empty(),
+                        context,
+                        "x",
+                        Mock(),
+                        RequestResponseMetadata(request_id=request.request_id),
+                        require_reasoning=False,
+                    )
+                )
+                assert response.status == expected_status
+                if expected_status == "failed":
+                    assert response.error["code"] == "tool_call_parse_error"
+                else:
+                    assert response.error is None
+
+    # 2. Token-level encoding_output path (e.g. DeepSeek-V4.1 recipe parser).
+    partial_item = ToolCallItem(
+        tool_index=0, name="write_note", parameters='{"text": "alpha '
+    )
+
+    class _FakeTokenStream:
+        def __init__(self):
+            self.incomplete_tool_call_indices = {0}
+
+        def step(self, chunk, finish_reason):
+            return "", "", [partial_item]
+
+    fake_adapter = Mock()
+    fake_adapter.parse_responses_output.return_value = ResponsesOutputParseResult(
+        reasoning="",
+        content="",
+        calls=[partial_item],
+        incomplete_tool_call_indices=frozenset({0}),
+    )
+    fake_adapter.new_responses_stream.side_effect = lambda **kw: _FakeTokenStream()
+
+    for finish_type, expected_status in (("stop", "failed"), ("length", "incomplete")):
+        for stream in (False, True):
+            serving = make_serving()
+            serving._encoding_output = Mock(return_value=fake_adapter)
+            request = ResponsesRequest(
+                model="x",
+                input="write a note",
+                tools=tools,
+                stream=stream,
+                store=False,
+            )
+            chunk = engine_chunk("", finish=True)
+            chunk["output_ids"] = [1, 2, 3]
+            chunk["meta_info"]["finish_reason"] = (
+                {"type": "stop", "matched": "ZZSTOPZZ"}
+                if finish_type == "stop"
+                else {"type": "length", "length": 3}
+            )
+            if stream:
+                events = StreamFixture(serving, request).run([chunk])
+                payloads = event_payloads(events)
+                assert payloads[-1]["type"] == f"response.{expected_status}"
+                final_resp = payloads[-1]["response"]
+                assert final_resp["status"] == expected_status
+                assert final_resp["output"][0]["status"] == "incomplete"
+                if expected_status == "failed":
+                    assert final_resp["error"]["code"] == "tool_call_parse_error"
+            else:
+                context = SimpleContext()
+                context.append_output(chunk)
+
+                async def empty():
+                    if False:
+                        yield
+
+                response = asyncio.run(
+                    serving.responses_full_generator(
+                        request,
+                        {},
+                        empty(),
+                        context,
+                        "x",
+                        Mock(),
+                        RequestResponseMetadata(request_id=request.request_id),
+                        require_reasoning=False,
+                    )
+                )
+                assert response.status == expected_status
+                assert response.output[0].status == "incomplete"
+                if expected_status == "failed":
+                    assert response.error["code"] == "tool_call_parse_error"
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))

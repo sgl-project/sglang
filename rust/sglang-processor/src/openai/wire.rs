@@ -35,6 +35,35 @@ pub(super) fn stream_error_event(message: &str, err_type: &str, code: u16) -> St
     format!("data: {}\n\n", python_json(&error, true))
 }
 
+pub(super) const TOOL_CALL_PARSE_ERROR_CODE: &str = "tool_call_parse_error";
+
+pub(super) fn tool_call_parse_error_reply(message: &str) -> Reply {
+    let body = json!({
+        "object": "error",
+        "message": message,
+        "type": TOOL_CALL_PARSE_ERROR_CODE,
+        "param": null,
+        "code": TOOL_CALL_PARSE_ERROR_CODE,
+    });
+    Reply {
+        status: 500,
+        body: body.to_string(),
+    }
+}
+
+pub(super) fn tool_call_parse_stream_error_event(message: &str) -> String {
+    let error = json!({
+        "error": {
+            "object": "error",
+            "message": message,
+            "type": TOOL_CALL_PARSE_ERROR_CODE,
+            "param": null,
+            "code": TOOL_CALL_PARSE_ERROR_CODE,
+        }
+    });
+    format!("data: {}\n\n", python_json(&error, true))
+}
+
 /// A native `/generate` error's message, OpenAI type and status. Python's
 /// `/generate` sends no code (a ValueError, so a 400); an engine that sends one
 /// keeps its status, typed as `create_error_response` types it.

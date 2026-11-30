@@ -132,10 +132,20 @@ async fn adapt(resp: Response<Body>, echo: Option<(EchoContext, bool)>) -> Respo
     // A non-streaming reply can be as large as a request body.
     off_worker::run_for_body(bytes.len(), || {
         match serde_json::from_slice::<serde_json::Value>(&bytes) {
-            Ok(chat) => {
-                let body = serde_json::to_vec(&chat_to_message(&chat, &echo)).expect("serialize");
-                rebuild(parts, body)
-            }
+            Ok(chat) => match chat_to_message(&chat, &echo) {
+                Ok(msg) => {
+                    let body = serde_json::to_vec(&msg).expect("serialize");
+                    rebuild(parts, body)
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "messages: upstream reply had invalid tool call arguments"
+                    );
+                    parts.status = StatusCode::INTERNAL_SERVER_ERROR;
+                    rebuild(parts, anthropic::error_body(500, &err))
+                }
+            },
             Err(e) => {
                 tracing::warn!(error = %e, "messages: upstream reply is not JSON");
                 parts.status = StatusCode::BAD_GATEWAY;

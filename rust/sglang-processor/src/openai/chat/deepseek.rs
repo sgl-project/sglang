@@ -51,16 +51,22 @@ pub(super) fn parsing(
 }
 
 impl DeepSeekParsing {
-    /// One choice's whole output as `(reasoning, content, tool calls)`.
-    pub(super) fn unary(&self, item: &GenerateResponse) -> (String, String, Vec<ToolCallItem>) {
+    /// One choice's whole output as `(reasoning, content, tool calls, incomplete indices)`.
+    pub(super) fn unary(
+        &self,
+        item: &GenerateResponse,
+    ) -> (String, String, Vec<ToolCallItem>, Vec<usize>) {
         let finish = item
             .meta_info
             .as_ref()
             .and_then(|meta| meta.finish_reason.as_ref());
-        let delta = self
-            .options
-            .parser()
-            .finish(output_ids(item), deepseek_finish(finish));
+        let mut parser = self.options.parser();
+        let delta = parser.finish(output_ids(item), deepseek_finish(finish));
+        let incomplete: Vec<usize> = parser
+            .incomplete_tool_call_indices()
+            .iter()
+            .copied()
+            .collect();
         let calls = delta
             .whole_tool_calls()
             .into_iter()
@@ -69,12 +75,13 @@ impl DeepSeekParsing {
                 name: call.name,
                 parameters: call.arguments,
             });
-        (delta.reasoning, delta.content, calls.collect())
+        (delta.reasoning, delta.content, calls.collect(), incomplete)
     }
 
     /// `stream_chat_chunks`: what one frame's new ids add to choice `index`, as
     /// `(reasoning, content, tool-call pieces)`, a piece's name empty after its
-    /// call's first; and whether the choice has called a tool.
+    /// call's first; whether the choice has called a tool; and whether any
+    /// named tool call ended incomplete.
     pub(super) fn stream(
         &mut self,
         index: u64,
@@ -82,7 +89,7 @@ impl DeepSeekParsing {
         meta: &GenerateMetaInfo,
         finish_type: Option<&str>,
         incremental: bool,
-    ) -> ((String, String, Vec<ToolCallItem>), bool) {
+    ) -> ((String, String, Vec<ToolCallItem>), bool, bool) {
         let parser = self
             .parsers
             .entry(index)
@@ -102,7 +109,11 @@ impl DeepSeekParsing {
             parameters: piece.arguments,
         });
         let parsed = (delta.reasoning, delta.content, pieces.collect());
-        (parsed, parser.has_tool_calls())
+        (
+            parsed,
+            parser.has_tool_calls(),
+            parser.has_incomplete_tool_calls(),
+        )
     }
 }
 

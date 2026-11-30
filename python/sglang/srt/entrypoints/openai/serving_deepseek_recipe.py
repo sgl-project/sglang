@@ -13,6 +13,8 @@ from sglang.srt.entrypoints.openai.chat_encoding_adapters import (
     OPENAI_CHAT_WIRE,
     NativePrompt,
     NativeProtocol,
+    ResponsesOutputParseResult,
+    ToolCallParseError,
     select_new_output_ids,
     token_output_sse_chunks,
 )
@@ -256,10 +258,18 @@ class DeepSeekRecipeChatEncodingAdapter:
         output_ids: list[int],
         finish_reason: dict[str, Any],
     ) -> tuple[Optional[str], str, Optional[list[ToolCall]], dict[str, Any]]:
-        delta = self._new_output_parser(request).finish(
+        parser = self._new_output_parser(request)
+        delta = parser.finish(
             output_ids, finish_reason, keep_matched_stop=request.no_stop_trim
         )
+        incomplete = parser.incomplete_tool_call_indices
+        if incomplete and finish_reason.get("type") == "stop":
+            raise ToolCallParseError(
+                "Model stopped naturally with incomplete or invalid tool call arguments."
+            )
         calls = whole_tool_calls(delta)
+        if incomplete:
+            calls = [call for call in calls if call.index not in incomplete]
         if not calls:
             return delta.reasoning or None, delta.content, None, finish_reason
         history_tool_calls_cnt = self._hooks.history_tool_calls_count(request)
@@ -348,12 +358,17 @@ class DeepSeekRecipeChatEncodingAdapter:
         finish_reason: Optional[dict[str, Any]],
         separate_reasoning: bool,
         parse_tool_calls: bool,
-    ) -> tuple[str, str, list[ToolCallItem]]:
+    ) -> ResponsesOutputParseResult:
         parser = self._new_responses_parser(
             request, require_reasoning, separate_reasoning, parse_tool_calls
         )
         delta = parser.finish(output_ids, finish_reason or {"type": "stop"})
-        return delta.reasoning, delta.content, _tool_call_items(whole_tool_calls(delta))
+        return ResponsesOutputParseResult(
+            reasoning=delta.reasoning,
+            content=delta.content,
+            calls=_tool_call_items(whole_tool_calls(delta)),
+            incomplete_tool_call_indices=frozenset(parser.incomplete_tool_call_indices),
+        )
 
     def new_responses_stream(
         self,
@@ -469,6 +484,10 @@ class DeepSeekRecipeResponsesStream:
     def __init__(self, parser: DeepSeekRecipeOutputParser):
         self._parser = parser
         self._incremental = get_serving().incremental_streaming_output
+
+    @property
+    def incomplete_tool_call_indices(self) -> set[int]:
+        return self._parser.incomplete_tool_call_indices
 
     def step(
         self, chunk: dict[str, Any], finish_reason: Optional[dict[str, Any]]

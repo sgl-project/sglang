@@ -921,7 +921,10 @@ pub(crate) fn chat_event_stream(
                 let delta = parser.step(&output.token_ids, finish);
                 let logprobs = want_logprobs.then(|| chat_logprobs(output.extras.as_deref()));
                 emitted = deepseek_choices(index, delta, logprobs);
-                if parser.has_tool_calls() && stopped(&output) {
+                if parser.has_tool_calls()
+                    && !parser.has_incomplete_tool_calls()
+                    && stopped(&output)
+                {
                     finish_reason = Some(OpenAIFinishReason::ToolCalls);
                 }
             } else if reasoning_enabled {

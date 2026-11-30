@@ -216,5 +216,38 @@ def test_nameless_call_is_skipped_like_non_streaming():
     assert json.loads(actual) == json.loads(expected[0].parameters)
 
 
+def test_detect_and_parse_tracks_incomplete_tool_calls() -> None:
+    detector = KimiK3Detector()
+    tools = [_make_tool("write_note")]
+
+    truncated = (
+        TOOLS_OPEN
+        + '<|open|>call tool="write_note" index="1"<|sep|>'
+        + '<|open|>argument key="text" type="string"<|sep|>alpha '
+    )
+    result = detector.detect_and_parse(truncated, tools)
+    assert result.calls == []
+    assert detector.incomplete_tool_call_indices == {0}
+
+    mixed = (
+        TOOLS_OPEN
+        + _call_block("write_note", 1, {"text": ("string", "ok")})
+        + '<|open|>call tool="write_note" index="2"<|sep|>'
+        + '<|open|>argument key="text" type="string"<|sep|>partial '
+    )
+    mixed_result = detector.detect_and_parse(mixed, tools)
+    assert len(mixed_result.calls) == 1
+    assert detector.incomplete_tool_call_indices == {1}
+
+    complete = (
+        TOOLS_OPEN
+        + _call_block("write_note", 1, {"text": ("string", "ok")})
+        + TOOLS_CLOSE
+    )
+    complete_result = detector.detect_and_parse(complete, tools)
+    assert len(complete_result.calls) == 1
+    assert detector.incomplete_tool_call_indices == set()
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))

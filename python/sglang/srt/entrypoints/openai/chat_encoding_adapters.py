@@ -23,6 +23,23 @@ EncodingBackend = Literal["builtin", "recipe"]
 HistoryToolCallArguments = Literal["strict", "lenient", "as_sent"]
 NativeProtocol = Literal["responses", "messages"]
 
+TOOL_CALL_PARSE_ERROR_CODE = "tool_call_parse_error"
+
+
+class ToolCallParseError(ValueError):
+    """Raised when natural-stop output ends with an incomplete or invalid tool call."""
+
+    code: str = TOOL_CALL_PARSE_ERROR_CODE
+
+
+class ResponsesOutputParseResult(msgspec.Struct, frozen=True):
+    """Parsed token-level Responses output, including any incomplete call indices."""
+
+    reasoning: str
+    content: str
+    calls: list[ToolCallItem]
+    incomplete_tool_call_indices: frozenset[int] = frozenset()
+
 
 class NativePrompt(msgspec.Struct, frozen=True, kw_only=True):
     """A Responses or Messages request rendered from its own wire form."""
@@ -183,6 +200,9 @@ def reported_prompt_tokens(meta_info: dict[str, Any], uncounted: int) -> int:
 
 
 class ResponsesOutputStream(Protocol):
+    @property
+    def incomplete_tool_call_indices(self) -> set[int]: ...
+
     def step(
         self, chunk: dict[str, Any], finish_reason: Optional[dict[str, Any]]
     ) -> tuple[str, str, list[ToolCallItem]]: ...
@@ -220,7 +240,7 @@ class ChatEncodingOutputAdapter(Protocol):
         finish_reason: Optional[dict[str, Any]],
         separate_reasoning: bool,
         parse_tool_calls: bool,
-    ) -> tuple[str, str, list[ToolCallItem]]: ...
+    ) -> ResponsesOutputParseResult: ...
 
     def new_responses_stream(
         self,

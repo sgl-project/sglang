@@ -62,6 +62,9 @@ from sglang.srt.entrypoints.harmony_utils import (
     parse_response_input,
     render_for_completion,
 )
+from sglang.srt.entrypoints.openai.chat_encoding_adapters import (
+    TOOL_CALL_PARSE_ERROR_CODE,
+)
 from sglang.srt.entrypoints.openai.protocol import (
     ChatCompletionMessageParam,
     ChatCompletionRequest,
@@ -1030,6 +1033,7 @@ class OpenAIServingResponses(OpenAIServingChat):
 
         status = "completed"
         finish_reason = None
+        incomplete_calls: set[int] = set()
         if self.use_harmony:
             assert isinstance(context, HarmonyContext)
             output = (
@@ -1063,7 +1067,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                 if request.is_include_output_logprobs() and isinstance(meta_info, dict)
                 else None
             )
-            output = self._make_response_output_items(
+            output, incomplete_calls = self._make_response_output_items_with_incomplete(
                 request,
                 self._settle_response_template_stop(
                     final_res["text"],
@@ -1130,6 +1134,17 @@ class OpenAIServingResponses(OpenAIServingChat):
             )
         request_metadata.final_usage_info = usage
 
+        has_natural_stop_incomplete_tool_call = bool(
+            incomplete_calls and self._finish_reason_is_stop(finish_reason)
+        )
+        if has_natural_stop_incomplete_tool_call:
+            logger.error(
+                "Responses natural stop with incomplete tool call(s) %s, rid=%s",
+                sorted(incomplete_calls),
+                request.request_id,
+            )
+            status = "failed"
+
         response = self._build_response(
             request,
             sampling_params,
@@ -1141,7 +1156,12 @@ class OpenAIServingResponses(OpenAIServingChat):
             usage=usage,
         )
 
-        response.error = self._error_from_finish_reason(finish_reason) or response.error
+        if has_natural_stop_incomplete_tool_call:
+            response.error = self._tool_call_parse_error()
+        else:
+            response.error = (
+                self._error_from_finish_reason(finish_reason) or response.error
+            )
         if self.enable_response_store and request.store:
             async with self.response_store_lock:
                 stored_response = self.response_store.get(response.id)
@@ -1240,6 +1260,19 @@ class OpenAIServingResponses(OpenAIServingChat):
             return "failed"
         return "completed"
 
+    @staticmethod
+    def _finish_reason_is_stop(finish_reason: Any) -> bool:
+        if isinstance(finish_reason, dict):
+            return finish_reason.get("type") == "stop"
+        return finish_reason == "stop"
+
+    @staticmethod
+    def _tool_call_parse_error() -> dict[str, str]:
+        return {
+            "code": TOOL_CALL_PARSE_ERROR_CODE,
+            "message": "Model stopped naturally with incomplete or invalid tool call arguments.",
+        }
+
     @classmethod
     def _error_from_finish_reason(cls, finish_reason: Any) -> Optional[dict]:
         if cls._status_from_finish_reason(finish_reason) != "failed":
@@ -1299,12 +1332,34 @@ class OpenAIServingResponses(OpenAIServingChat):
         require_reasoning: bool,
         output_ids: Optional[list[int]] = None,
         finish_reason: Optional[dict[str, Any]] = None,
-    ):
+    ) -> list:
+        output_items, _ = self._make_response_output_items_with_incomplete(
+            request,
+            final_output,
+            tokenizer,
+            output_logprobs=output_logprobs,
+            require_reasoning=require_reasoning,
+            output_ids=output_ids,
+            finish_reason=finish_reason,
+        )
+        return output_items
+
+    def _make_response_output_items_with_incomplete(
+        self,
+        request: ResponsesRequest,
+        final_output: Any,
+        tokenizer: Any,
+        output_logprobs: Optional[list] = None,
+        *,
+        require_reasoning: bool,
+        output_ids: Optional[list[int]] = None,
+        finish_reason: Optional[dict[str, Any]] = None,
+    ) -> tuple[list, set[int]]:
         chat_tools = self._response_tools_to_chat_tools(request)
         encoding_output = self._encoding_output()
         if encoding_output is not None:
             required_json = self._uses_required_tool_json(request, chat_tools)
-            reasoning_content, content, calls = encoding_output.parse_responses_output(
+            parsed = encoding_output.parse_responses_output(
                 request=request,
                 require_reasoning=require_reasoning,
                 output_ids=output_ids or [],
@@ -1315,9 +1370,12 @@ class OpenAIServingResponses(OpenAIServingChat):
                     and not required_json
                 ),
             )
+            reasoning_content = parsed.reasoning
+            content = parsed.content
+            calls = parsed.calls
+            incomplete_calls = set(parsed.incomplete_tool_call_indices)
             if required_json and content:
                 content, calls = self._parse_required_tool_json(content)
-            incomplete_calls = set()
         else:
             reasoning_content, content, calls, incomplete_calls = (
                 self._parse_text_output(
@@ -1327,13 +1385,16 @@ class OpenAIServingResponses(OpenAIServingChat):
                     require_reasoning=require_reasoning,
                 )
             )
-        return self._output_items(
-            request,
-            reasoning_content,
-            content,
-            calls,
+        return (
+            self._output_items(
+                request,
+                reasoning_content,
+                content,
+                calls,
+                incomplete_calls,
+                output_logprobs,
+            ),
             incomplete_calls,
-            output_logprobs,
         )
 
     def _parse_text_output(
@@ -3067,10 +3128,13 @@ class OpenAIServingResponses(OpenAIServingChat):
                     )
                 )
             else:
+                incomplete_indices = (
+                    token_stream.incomplete_tool_call_indices
+                    if token_stream is not None
+                    else _incomplete_tool_call_indices(tool_parser)
+                )
                 item_status = (
-                    "incomplete"
-                    if tool_index in _incomplete_tool_call_indices(tool_parser)
-                    else "completed"
+                    "incomplete" if tool_index in incomplete_indices else "completed"
                 )
                 completed_item = ResponseFunctionToolCall(
                     arguments=arguments,
@@ -3516,6 +3580,24 @@ class OpenAIServingResponses(OpenAIServingChat):
             )
         request_metadata.final_usage_info = usage
 
+        incomplete_indices = (
+            token_stream.incomplete_tool_call_indices
+            if token_stream is not None
+            else _incomplete_tool_call_indices(tool_parser)
+        )
+        has_natural_stop_incomplete_tool_call = bool(
+            incomplete_indices and self._finish_reason_is_stop(finish_reason)
+        )
+        if has_natural_stop_incomplete_tool_call:
+            logger.error(
+                "Responses stream natural stop with incomplete tool call(s) %s, rid=%s",
+                sorted(incomplete_indices),
+                request.request_id,
+            )
+            final_status = "failed"
+        else:
+            final_status = self._status_from_finish_reason(finish_reason)
+
         final_response = self._build_response(
             request,
             sampling_params,
@@ -3523,12 +3605,15 @@ class OpenAIServingResponses(OpenAIServingChat):
             model_name=model_name,
             created_time=created_time,
             output=final_output_items,
-            status=self._status_from_finish_reason(finish_reason),
+            status=final_status,
             usage=usage,
         )
-        final_response.error = (
-            self._error_from_finish_reason(finish_reason) or final_response.error
-        )
+        if has_natural_stop_incomplete_tool_call:
+            final_response.error = self._tool_call_parse_error()
+        else:
+            final_response.error = (
+                self._error_from_finish_reason(finish_reason) or final_response.error
+            )
         if self.enable_response_store and request.store:
             async with self.response_store_lock:
                 stored = self.response_store.get(final_response.id)

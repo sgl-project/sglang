@@ -172,7 +172,8 @@ class _ClosingStreamingResponse(StreamingResponse):
 
 def _incomplete_tool_call_indices(parser) -> set[int]:
     detector = getattr(parser, "detector", parser)
-    return getattr(detector, "incomplete_tool_call_indices", set())
+    indices = getattr(detector, "incomplete_tool_call_indices", None)
+    return set(indices) if isinstance(indices, (set, frozenset)) else set()
 
 
 def normalize_tool_content(role: str, content):
@@ -2505,6 +2506,7 @@ class OpenAIServingChat(OpenAIServingBase):
         ended_choices: set[int] = set()
 
         def end_frames(close_open_choices: bool):
+            nonlocal error_aborted
             finishes = dict(finish_reasons)
             if close_open_choices:
                 for idx in range(request.n):
@@ -2514,13 +2516,36 @@ class OpenAIServingChat(OpenAIServingBase):
                     continue
                 ended_choices.add(idx)
                 finish_reason_type = finish_reason_data["type"]
+                incomplete_indices = _incomplete_tool_call_indices(parser_dict.get(idx))
+
+                # On natural stop with an unclosed/invalid tool call, always
+                # emit an explicit typed parse error frame (even when
+                # wire.errors_end_choices is True) instead of silently closing
+                # with finish_reason="stop" over malformed JSON.
+                if finish_reason_type == "stop" and incomplete_indices:
+                    rid = content["meta_info"]["id"]
+                    logger.error(
+                        "Natural stop with incomplete tool call(s) %s on choice %d, rid=%s",
+                        sorted(incomplete_indices),
+                        idx,
+                        rid,
+                    )
+                    error_aborted = True
+                    error = self.create_streaming_error_response(
+                        "Model stopped naturally with incomplete or invalid tool call arguments.",
+                        err_type=chat_encoding_adapters.TOOL_CALL_PARSE_ERROR_CODE,
+                        status_code=500,
+                        code=chat_encoding_adapters.TOOL_CALL_PARSE_ERROR_CODE,
+                    )
+                    yield f"data: {error}\n\n"
+                    continue
 
                 # Change finish_reason to "tool_calls" if we had tool calls and stopped naturally
                 final_finish_reason = finish_reason_type
                 if (
                     has_tool_calls.get(idx, False)
                     and finish_reason_type == "stop"
-                    and not _incomplete_tool_call_indices(parser_dict.get(idx))
+                    and not incomplete_indices
                 ):
                     final_finish_reason = "tool_calls"
 
@@ -3024,57 +3049,72 @@ class OpenAIServingChat(OpenAIServingBase):
             reasoning_text = None
             tool_calls = None
             answer_started = False
-            if encoding_output is not None:
-                reasoning_text, text, tool_calls, finish_reason = (
-                    encoding_output.parse_chat_response(
-                        request=request,
-                        output_ids=ret_item["output_ids"],
-                        finish_reason=finish_reason,
+            try:
+                if encoding_output is not None:
+                    reasoning_text, text, tool_calls, finish_reason = (
+                        encoding_output.parse_chat_response(
+                            request=request,
+                            output_ids=ret_item["output_ids"],
+                            finish_reason=finish_reason,
+                        )
                     )
-                )
-            elif self.reasoning_parser and request.separate_reasoning:
-                force_reasoning = (
-                    self.template_manager.force_reasoning
-                    or self._get_reasoning_from_request(request)
-                )
-                try:
-                    parser = ReasoningParser(
-                        model_type=self.reasoning_parser,
-                        stream_reasoning=False,
-                        force_reasoning=force_reasoning,
-                        request=request,
-                        tokenizer=self.tokenizer_manager.tokenizer,
-                        tool_call_parser_active=self._tool_call_parsing_active(request),
+                elif self.reasoning_parser and request.separate_reasoning:
+                    force_reasoning = (
+                        self.template_manager.force_reasoning
+                        or self._get_reasoning_from_request(request)
                     )
-                    reasoning_text, text = parser.parse_non_stream(text)
-                    answer_started = self._answer_started(parser)
-                except Exception as e:
-                    logger.error(f"Reasoning parsing error: {e}")
-                    return self.create_error_response(
-                        "Failed to parse reasoning content",
-                        err_type="InternalServerError",
-                        status_code=500,
-                    )
+                    try:
+                        parser = ReasoningParser(
+                            model_type=self.reasoning_parser,
+                            stream_reasoning=False,
+                            force_reasoning=force_reasoning,
+                            request=request,
+                            tokenizer=self.tokenizer_manager.tokenizer,
+                            tool_call_parser_active=self._tool_call_parsing_active(
+                                request
+                            ),
+                        )
+                        reasoning_text, text = parser.parse_non_stream(text)
+                        answer_started = self._answer_started(parser)
+                    except Exception as e:
+                        logger.error(f"Reasoning parsing error: {e}")
+                        return self.create_error_response(
+                            "Failed to parse reasoning content",
+                            err_type="InternalServerError",
+                            status_code=500,
+                        )
 
-            # Handle tool calls
-            effective_tools = self._effective_tools(request)
-            if (
-                encoding_output is None
-                and self._tool_call_parsing_active(request)
-                and not answer_started
-            ):
-                history_tool_calls_cnt = self._get_history_tool_calls_cnt(request)
-                tool_calls, text, finish_reason = self._process_tool_calls(
-                    text,
-                    effective_tools,
-                    finish_reason,
-                    request.tool_choice,
-                    history_tool_calls_cnt,
-                    request._response_parser_prefix,
-                    grammar_holds_calls(
-                        request._response_parser_tool_grammar,
-                        request._response_parser_grammar_start,
-                    ),
+                # Handle tool calls
+                effective_tools = self._effective_tools(request)
+                if (
+                    encoding_output is None
+                    and self._tool_call_parsing_active(request)
+                    and not answer_started
+                ):
+                    history_tool_calls_cnt = self._get_history_tool_calls_cnt(request)
+                    tool_calls, text, finish_reason = self._process_tool_calls(
+                        text,
+                        effective_tools,
+                        finish_reason,
+                        request.tool_choice,
+                        history_tool_calls_cnt,
+                        request._response_parser_prefix,
+                        grammar_holds_calls(
+                            request._response_parser_tool_grammar,
+                            request._response_parser_grammar_start,
+                        ),
+                    )
+            except chat_encoding_adapters.ToolCallParseError as e:
+                logger.error(
+                    "Tool call parse error on natural stop: %s, rid=%s",
+                    e,
+                    ret_item["meta_info"]["id"],
+                )
+                return self.create_error_response(
+                    str(e),
+                    err_type=chat_encoding_adapters.TOOL_CALL_PARSE_ERROR_CODE,
+                    status_code=500,
+                    code=chat_encoding_adapters.TOOL_CALL_PARSE_ERROR_CODE,
                 )
 
             # Extract prompt_token_ids if requested
@@ -3246,6 +3286,7 @@ class OpenAIServingChat(OpenAIServingBase):
         err_type: str = "BadRequestError",
         status_code: int = 400,
         param: Optional[str] = None,
+        code: Optional[int | str] = None,
     ) -> ORJSONResponse:
         """An error in the shape of this handler's wire."""
         error = ErrorResponse(
@@ -3253,11 +3294,13 @@ class OpenAIServingChat(OpenAIServingBase):
             message=message,
             type=err_type,
             param=param,
-            code=status_code,
+            code=status_code if code is None else code,
         )
         body = self.chat_wire.error_body(error)
         if body is None:
-            return super().create_error_response(message, err_type, status_code, param)
+            return super().create_error_response(
+                message, err_type, status_code, param, code=code
+            )
         return ORJSONResponse(content=body, status_code=status_code)
 
     def _process_tool_call_id(
@@ -3311,43 +3354,51 @@ class OpenAIServingChat(OpenAIServingBase):
             if should_try_parser and parser.has_tool_call(text):
                 try:
                     text, call_info_list = parser.parse_non_stream(text)
-                    if not call_info_list:
-                        logger.warning(
-                            "Tool call marker present but no complete call parsed "
-                            "from %s output; dropping the incomplete call",
-                            self.tool_call_parser,
-                        )
-                        logger.debug(
-                            "Unparsed tool call output (%d chars): %r",
-                            len(text),
-                            text[:2000],
-                        )
-                        return ToolCallProcessingResult(None, text, finish_reason)
-
-                    tool_calls = []
-                    for index, call_info in enumerate(call_info_list):
-                        tool_id = self._process_tool_call_id(
-                            call_info, history_tool_calls_cnt
-                        )
-                        # Call ordinal, as in the streaming deltas;
-                        # tool_index is the tool's position in the request.
-                        tool_calls.append(
-                            ToolCall(
-                                id=tool_id,
-                                index=index,
-                                function=FunctionResponse(
-                                    name=call_info.name,
-                                    arguments=call_info.parameters,
-                                ),
-                            )
-                        )
-                    if finish_reason["type"] == "stop":
-                        finish_reason["type"] = "tool_calls"
-                        finish_reason["matched"] = None
-                    return ToolCallProcessingResult(tool_calls, text, finish_reason)
                 except Exception as e:
                     logger.error(f"Tool call parsing error: {e}")
                     return ToolCallProcessingResult(None, text, finish_reason)
+
+                incomplete_indices = _incomplete_tool_call_indices(parser)
+                if incomplete_indices and finish_reason["type"] == "stop":
+                    raise chat_encoding_adapters.ToolCallParseError(
+                        "Model stopped naturally with incomplete or invalid tool "
+                        f"call(s) in {self.tool_call_parser} output."
+                    )
+
+                if not call_info_list:
+                    logger.warning(
+                        "Tool call marker present but no complete call parsed "
+                        "from %s output; dropping the incomplete call",
+                        self.tool_call_parser,
+                    )
+                    logger.debug(
+                        "Unparsed tool call output (%d chars): %r",
+                        len(text),
+                        text[:2000],
+                    )
+                    return ToolCallProcessingResult(None, text, finish_reason)
+
+                tool_calls = []
+                for index, call_info in enumerate(call_info_list):
+                    tool_id = self._process_tool_call_id(
+                        call_info, history_tool_calls_cnt
+                    )
+                    # Call ordinal, as in the streaming deltas;
+                    # tool_index is the tool's position in the request.
+                    tool_calls.append(
+                        ToolCall(
+                            id=tool_id,
+                            index=index,
+                            function=FunctionResponse(
+                                name=call_info.name,
+                                arguments=call_info.parameters,
+                            ),
+                        )
+                    )
+                if finish_reason["type"] == "stop":
+                    finish_reason["type"] = "tool_calls"
+                    finish_reason["matched"] = None
+                return ToolCallProcessingResult(tool_calls, text, finish_reason)
 
             if is_required and detector_owns_format:
                 logger.warning(

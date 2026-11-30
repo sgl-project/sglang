@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 use super::{stop_reason, tool_input, usage_from_chat, EchoContext};
 use crate::protocol::new_id;
 
-pub fn chat_to_message(chat: &Value, echo: &EchoContext) -> Value {
+pub fn chat_to_message(chat: &Value, echo: &EchoContext) -> Result<Value, String> {
     let choice = chat.pointer("/choices/0");
     let message = choice.and_then(|c| c.get("message"));
     let str_field = |k: &str| {
@@ -31,12 +31,17 @@ pub fn chat_to_message(chat: &Value, echo: &EchoContext) -> Value {
         .into_iter()
         .flatten()
     {
+        let raw_args = tc
+            .pointer("/function/arguments")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let input = tool_input(raw_args)?;
         content.push(json!({
             "type": "tool_use",
             "id": tc.get("id").and_then(Value::as_str).map(str::to_owned)
                 .unwrap_or_else(|| new_id("toolu")),
             "name": tc.pointer("/function/name").and_then(Value::as_str).unwrap_or(""),
-            "input": tool_input(tc.pointer("/function/arguments").and_then(Value::as_str).unwrap_or("")),
+            "input": input,
         }));
     }
     if content.is_empty() {
@@ -49,7 +54,7 @@ pub fn chat_to_message(chat: &Value, echo: &EchoContext) -> Value {
         choice.and_then(|c| c.get("matched_stop")),
         echo,
     );
-    json!({
+    Ok(json!({
         "id": new_id("msg"),
         "type": "message",
         "role": "assistant",
@@ -58,7 +63,7 @@ pub fn chat_to_message(chat: &Value, echo: &EchoContext) -> Value {
         "stop_reason": reason,
         "stop_sequence": sequence,
         "usage": usage_from_chat(chat.get("usage")),
-    })
+    }))
 }
 
 #[cfg(test)]
@@ -79,7 +84,8 @@ mod tests {
                     "message": {"role": "assistant", "content": "OK", "reasoning_content": "hm"}}],
                     "usage": {"prompt_tokens": 5, "completion_tokens": 2}}),
             &echo(),
-        );
+        )
+        .unwrap();
         assert!(m["id"].as_str().unwrap().starts_with("msg_"));
         assert_eq!(m["type"], "message");
         assert_eq!(m["role"], "assistant");
@@ -102,7 +108,8 @@ mod tests {
                     "content": null, "tool_calls": [{"id": "call_1", "type": "function",
                     "function": {"name": "get_weather", "arguments": "{\"city\":\"bj\"}"}}]}}]}),
             &echo(),
-        );
+        )
+        .unwrap();
         assert_eq!(m["stop_reason"], "tool_use");
         assert_eq!(
             m["content"],
@@ -113,9 +120,36 @@ mod tests {
             &json!({"choices": [{"finish_reason": "length", "message": {"role": "assistant",
                     "content": null, "reasoning_content": "long"}}]}),
             &echo(),
-        );
+        )
+        .unwrap();
         assert_eq!(m["stop_reason"], "max_tokens");
         assert_eq!(m["content"].as_array().unwrap().len(), 1);
         assert_eq!(m["content"][0]["type"], "thinking");
+    }
+
+    #[test]
+    fn rejects_malformed_and_non_object_tool_arguments() {
+        for bad_args in [r#"{"text": "alpha "#, "[1, 2]", r#""scalar""#] {
+            let err = chat_to_message(
+                &json!({"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant",
+                        "content": null, "tool_calls": [{"id": "call_1", "type": "function",
+                        "function": {"name": "write_note", "arguments": bad_args}}]}}]}),
+                &echo(),
+            )
+            .unwrap_err();
+            assert!(
+                err.contains("tool_call_parse_error"),
+                "expected tool_call_parse_error for {bad_args}, got {err}"
+            );
+        }
+        // Empty arguments remain valid for zero-argument tools.
+        let m = chat_to_message(
+            &json!({"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant",
+                    "content": null, "tool_calls": [{"id": "call_1", "type": "function",
+                    "function": {"name": "ping", "arguments": ""}}]}}]}),
+            &echo(),
+        )
+        .unwrap();
+        assert_eq!(m["content"][0]["input"], json!({}));
     }
 }

@@ -51,6 +51,13 @@ class RecipeToolCall(msgspec.Struct, frozen=True):
     arguments: str
 
 
+def _is_valid_json_object(raw: str) -> bool:
+    try:
+        return isinstance(json.loads(raw), dict)
+    except (json.JSONDecodeError, TypeError):
+        return False
+
+
 def whole_tool_calls(delta: RecipeOutputDelta) -> list[RecipeToolCall]:
     calls: dict[int, list[str]] = {}
     for piece in delta.tool_calls:
@@ -112,6 +119,8 @@ class DeepSeekRecipeOutputParser:
         # recipe's index of each call so far, mapped to the index it is reported
         # at; None for a dropped call.
         self._call_indices: dict[int, Optional[int]] = {}
+        self._call_arguments: dict[int, list[str]] = {}
+        self.incomplete_tool_call_indices: set[int] = set()
         self.num_consumed_tokens = 0
 
     def feed(self, token_ids: Sequence[int]) -> RecipeOutputDelta:
@@ -122,9 +131,12 @@ class DeepSeekRecipeOutputParser:
         ready = self._release_pending_ids()
         if not ready:
             return RecipeOutputDelta()
-        return self._deltas(
+        delta = self._deltas(
             self._processor.push(self._recipe.InferenceChunk.tokens(ready))
         )
+        if self._processor.finished:
+            self._reconcile_incomplete_tool_calls()
+        return delta
 
     def _release_pending_ids(self) -> list[int]:
         held = len(self._pending_ids)
@@ -147,6 +159,7 @@ class DeepSeekRecipeOutputParser:
         """The last engine chunk: its ids, less the matched stop, and its reason."""
         self.num_consumed_tokens += len(token_ids)
         if self._processor.finished:
+            self._reconcile_incomplete_tool_calls()
             return RecipeOutputDelta()  # a sticky finish_reason re-sent
         token_ids = self._pending_ids + list(token_ids)
         self._pending_ids = []
@@ -178,7 +191,15 @@ class DeepSeekRecipeOutputParser:
                 chunks += self._processor.push(
                     self._recipe.InferenceChunk.finish(reason)
                 )
-        return self._deltas(chunks)
+        delta = self._deltas(chunks)
+        self._reconcile_incomplete_tool_calls()
+        return delta
+
+    def _reconcile_incomplete_tool_calls(self) -> None:
+        for index in list(self.incomplete_tool_call_indices):
+            raw_args = "".join(self._call_arguments.get(index, ()))
+            if _is_valid_json_object(raw_args):
+                self.incomplete_tool_call_indices.discard(index)
 
     def _cut_at_stop_string(
         self, token_ids: list[int], stop: str, *, keep_stop: bool
@@ -256,6 +277,12 @@ class DeepSeekRecipeOutputParser:
                 )
                 if call is not None
             )
+            for call in tool_calls:
+                if call.name is not None:
+                    self._call_arguments[call.index] = [call.arguments]
+                    self.incomplete_tool_call_indices.add(call.index)
+                elif call.index in self._call_arguments:
+                    self._call_arguments[call.index].append(call.arguments)
             if self._reasoning_as_content:
                 content, reasoning = reasoning + content, ""
             if self._hold_reasoning:

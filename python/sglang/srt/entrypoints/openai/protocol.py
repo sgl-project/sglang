@@ -143,7 +143,7 @@ class ErrorResponse(BaseModel):
     message: str
     type: str
     param: Optional[str] = None
-    code: int
+    code: Union[int, str]
 
 
 @runtime_checkable

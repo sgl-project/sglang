@@ -20,7 +20,7 @@ use super::request::{
 };
 use super::wire::{
     Reply, StreamState, abort_event, finish_fields, logprob_slice, logprobs_length, now,
-    unary_reply,
+    tool_call_parse_error_reply, tool_call_parse_stream_error_event, unary_reply,
 };
 use super::{OpenAiHeaders, OpenAiSettings, OpenAiTokenizer, Unsupported};
 use crate::py::python_json;
@@ -56,7 +56,10 @@ mod deepseek {
     }
 
     impl DeepSeekParsing {
-        pub(super) fn unary(&self, _: &GenerateResponse) -> (String, String, Vec<ToolCallItem>) {
+        pub(super) fn unary(
+            &self,
+            _: &GenerateResponse,
+        ) -> (String, String, Vec<ToolCallItem>, Vec<usize>) {
             match *self {}
         }
 
@@ -67,7 +70,7 @@ mod deepseek {
             _: &GenerateMetaInfo,
             _: Option<&str>,
             _: bool,
-        ) -> ((String, String, Vec<ToolCallItem>), bool) {
+        ) -> ((String, String, Vec<ToolCallItem>), bool, bool) {
             match *self {}
         }
     }
@@ -620,6 +623,7 @@ pub fn lower_chat(
         finish_reasons: Vec::new(),
         tool_detectors: HashMap::new(),
         has_tool_calls: HashSet::new(),
+        has_incomplete_tool_calls: HashSet::new(),
     };
     Ok((lowered, responder))
 }
@@ -1073,6 +1077,7 @@ pub struct ChatResponder {
     detectors: HashMap<u64, ThinkDetector>,
     tool_detectors: HashMap<u64, Box<dyn ToolDetector>>,
     has_tool_calls: HashSet<u64>,
+    has_incomplete_tool_calls: HashSet<u64>,
     finish_reasons: Vec<(u64, String, Value)>,
 }
 
@@ -1091,8 +1096,20 @@ impl ChatResponder {
             let logprobs = self.logprobs.then(|| {
                 json!({"content": self.token_logprobs(meta.output_token_logprobs.as_ref().map_or(&[], |p| &p.entries), &meta.output_top_logprobs)})
             });
-            let (reasoning, text, calls) = self.parse_output(item);
+            let (reasoning, text, mut calls, incomplete) = self.parse_output(item);
             let (mut finish_type, mut matched_stop) = finish_fields(meta.finish_reason.as_ref());
+            if !incomplete.is_empty() {
+                if finish_type.as_deref() == Some("stop") {
+                    return Some(tool_call_parse_error_reply(
+                        "Model stopped naturally with incomplete or invalid tool call arguments.",
+                    ));
+                }
+                calls.retain(|call| {
+                    usize::try_from(call.tool_index)
+                        .ok()
+                        .is_none_or(|idx| !incomplete.contains(&idx))
+                });
+            }
             let mut tool_calls = Value::Null;
             if !calls.is_empty() {
                 let calls = calls
@@ -1134,7 +1151,10 @@ impl ChatResponder {
 
     /// One choice's whole output as `(reasoning, content, tool calls)`; the
     /// text parsers' calls as `_process_tool_calls` parses them.
-    fn parse_output(&self, item: &GenerateResponse) -> (String, String, Vec<ToolCallItem>) {
+    fn parse_output(
+        &self,
+        item: &GenerateResponse,
+    ) -> (String, String, Vec<ToolCallItem>, Vec<usize>) {
         if let OutputParsing::DeepSeek(deepseek) = &self.parsing {
             return deepseek.unary(item);
         }
@@ -1151,7 +1171,7 @@ impl ChatResponder {
         {
             (text, calls) = detector.parse_non_stream(&text);
         }
-        (reasoning, text, calls)
+        (reasoning, text, calls, Vec::new())
     }
 
     /// One decoded `/generate` stream item, as `_generate_chat_stream` handles
@@ -1227,10 +1247,15 @@ impl ChatResponder {
 
         if let OutputParsing::DeepSeek(deepseek) = &mut self.parsing {
             let incremental = self.settings.incremental_streaming_output;
-            let (delta, called) =
+            let (delta, called, incomplete) =
                 deepseek.stream(index, content, &meta, finish_type.as_deref(), incremental);
             if called {
                 self.has_tool_calls.insert(index);
+            }
+            if incomplete {
+                self.has_incomplete_tool_calls.insert(index);
+            } else {
+                self.has_incomplete_tool_calls.remove(&index);
             }
             events.extend(self.token_output_chunks(index, delta, logprobs));
             return events;
@@ -1385,14 +1410,22 @@ impl ChatResponder {
         let mut events = Vec::new();
         if !self.stream.failed && self.stream.started {
             for (index, finish_type, matched_stop) in std::mem::take(&mut self.finish_reasons) {
+                let incomplete = self.has_incomplete_tool_calls.contains(&index);
+                if finish_type == "stop" && incomplete {
+                    events.push(tool_call_parse_stream_error_event(
+                        "Model stopped naturally with incomplete or invalid tool call arguments.",
+                    ));
+                    continue;
+                }
                 let mut chunk =
                     self.chunk_json(index, json!({"reasoning_content": null}), None, None);
                 let tool_calls = self.has_tool_calls.contains(&index);
-                chunk["choices"][0]["finish_reason"] = if finish_type == "stop" && tool_calls {
-                    "tool_calls".into()
-                } else {
-                    finish_type.into()
-                };
+                chunk["choices"][0]["finish_reason"] =
+                    if finish_type == "stop" && tool_calls && !incomplete {
+                        "tool_calls".into()
+                    } else {
+                        finish_type.into()
+                    };
                 chunk["choices"][0]["matched_stop"] = matched_stop;
                 events.push(format!("data: {chunk}\n\n"));
             }
