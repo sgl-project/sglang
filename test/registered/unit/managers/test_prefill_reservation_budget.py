@@ -26,6 +26,7 @@ class _Budget:
 
     has_state_slots = False
     requires_final_shape_check = False
+    prices_by_demand = False
 
     def request_rows(self, req):
         return 0
@@ -42,9 +43,13 @@ class _Budget:
         chunk_limit,
         state_slots=0,
         chunk_align=None,
+        per_req_token_overhead=None,
     ):
         assert state_slots == 0
         return chunk_limit
+
+    def can_allocate_prefill(self, **kwargs):
+        return True
 
     def reserve(self, *args, **kwargs):
         pass
@@ -94,6 +99,7 @@ class TestPrefillReservationBudget(CustomTestCase):
         adder.logical_page_size = page
         adder.mamba_chunk_grid = 1
         adder.strict_chunk_grid = False
+        adder.windows_retire_behind_checkpoints = False
         adder.dllm_config = None
         adder.rem_input_tokens = input_budget
         adder.rem_chunk_tokens = chunk_budget
@@ -133,6 +139,8 @@ class TestPrefillReservationBudget(CustomTestCase):
         policy = SchedulePolicy.__new__(SchedulePolicy)
         policy.policy = policy_kind
         policy.shortest_prefill_aging_factor = 0.0
+        policy.shortest_prefill_load_scaling = None
+        policy.shortest_prefill_class_boundary = float("inf")
         # SPF work reads staged storage through the tree cache; none here.
         policy.tree_cache = SimpleNamespace(staged_storage_prefix_end=lambda handle: 0)
         scheduler = SimpleNamespace(
