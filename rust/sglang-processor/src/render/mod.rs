@@ -243,6 +243,7 @@ impl ChatFormatter {
                 message_context,
                 request,
                 default_kwargs,
+                None,
             )
             .map(text),
             ChatFormatter::Qwen38 {
@@ -265,10 +266,37 @@ impl ChatFormatter {
             .map(text),
             _ => Err(RenderError::Declined("this formatter's requests".into())),
         }
-        .map_err(|error| match error {
-            RenderError::Declined(message) => TemplateError::NeedsRenderFallback { message },
-            RenderError::Failed(message) => TemplateError::Renderer { message },
-        })
+        .map_err(template_error)
+    }
+
+    pub fn render_request_with_images(
+        &self,
+        request: Value,
+        default_kwargs: &HashMap<String, Value>,
+    ) -> Result<(RenderedPrompt, String, Vec<String>), TemplateError> {
+        let ChatFormatter::MiniMaxM3 {
+            formatter,
+            xml_arguments,
+            content_parts,
+            message_context,
+        } = self
+        else {
+            return Err(template_error(RenderError::Declined(
+                "this formatter's images".into(),
+            )));
+        };
+        let mut images = Vec::new();
+        let (prompt, prefix) = render_minimax_m3(
+            formatter,
+            *xml_arguments,
+            *content_parts,
+            message_context,
+            request,
+            default_kwargs,
+            Some(&mut images),
+        )
+        .map_err(template_error)?;
+        Ok((RenderedPrompt::text(prompt), prefix, images))
     }
 
     /// DeepSeek-V4 or V4.1 through deepseek-recipe; `tokenizer_json`, the
@@ -511,6 +539,13 @@ pub(crate) enum RenderError {
     Declined(String),
     /// An invalid request, or one the template rejects.
     Failed(String),
+}
+
+fn template_error(error: RenderError) -> TemplateError {
+    match error {
+        RenderError::Declined(message) => TemplateError::NeedsRenderFallback { message },
+        RenderError::Failed(message) => TemplateError::Renderer { message },
+    }
 }
 
 impl From<String> for RenderError {
