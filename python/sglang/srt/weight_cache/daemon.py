@@ -468,26 +468,25 @@ class WeightCacheDaemon:
         # memory: clients map these tensors (and must treat them as read-only)
         # and would otherwise risk observing half-written weights.
         current_platform.synchronize()
-        current_platform.empty_cache()
-        self.preloaded_weights_bytes = max(
-            0, torch.cuda.memory_reserved(self.gpu_id) - memory_before_load
-        )
-
         # Describe the loaded model for clients (load_diff), then export its
         # storages through the transport backend. Nothing but the model and
         # the storage table refers to the originals by then.
         state_tensors = self._snapshot(constructed)
         del constructed
+        # Construction records can retain weights replaced during packing.
+        # Release them before CUDA IPC pins their allocator blocks.
+        gc.collect()
+        current_platform.empty_cache()
         self._export_state(state_tensors)
+        current_platform.empty_cache()
+        self.preloaded_weights_bytes = max(
+            0, torch.cuda.memory_reserved(self.gpu_id) - memory_before_load
+        )
         if self.transport_name == VMM_FD_BACKEND:
             # The packed weights live in cuMemCreate allocations, which the
             # caching allocator does not count. Add them to what it still
             # holds (originals that something else kept alive, if any).
-            current_platform.empty_cache()
-            self.preloaded_weights_bytes = (
-                max(0, torch.cuda.memory_reserved(self.gpu_id) - memory_before_load)
-                + self.transport_backend.exported_bytes
-            )
+            self.preloaded_weights_bytes += self.transport_backend.exported_bytes
 
         logger.info(
             f"[WeightCacheDaemon gpu={self.gpu_id} tp_rank={self.tp_rank}] "
