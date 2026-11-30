@@ -214,10 +214,24 @@ def _pp_model_config():
 
 
 class TestPPWrappersReportTheirStackRange(CustomTestCase):
-    """A PP wrapper reports the layer range its inner stack owns."""
+    """A PP wrapper reports its stack's range if every stage has both layer kinds."""
 
-    def _stack(self):
-        return SimpleNamespace(start_layer=PP_START, end_layer=PP_END)
+    def setUp(self):
+        env = patch.dict(os.environ)
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop("SGLANG_PP_LAYER_PARTITION", None)
+
+    def _stack(self, start=PP_START, end=PP_END, pp_size=2):
+        return SimpleNamespace(
+            start_layer=start,
+            end_layer=end,
+            pp_group=SimpleNamespace(world_size=pp_size),
+            config=SimpleNamespace(
+                num_hidden_layers=PP_LAYERS,
+                layer_types=["sliding_attention", "full_attention"] * (PP_LAYERS // 2),
+            ),
+        )
 
     def _check(self, model):
         layer_info = resolve_layer_indices(
@@ -243,6 +257,14 @@ class TestPPWrappersReportTheirStackRange(CustomTestCase):
         model = Gemma4ForConditionalGeneration.__new__(Gemma4ForConditionalGeneration)
         model.language_model = self._stack()
         self._check(model)
+
+    def test_every_stage_covers_all_layers_when_one_has_a_single_kind(self):
+        # Only the one-layer last stage lacks a kind; this model is the first.
+        os.environ["SGLANG_PP_LAYER_PARTITION"] = "29,1"
+        model = Gemma4ForCausalLM.__new__(Gemma4ForCausalLM)
+        model.model = self._stack(0, 29)
+
+        self.assertEqual((model.start_layer, model.end_layer), (0, PP_LAYERS))
 
 
 if __name__ == "__main__":

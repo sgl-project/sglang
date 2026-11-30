@@ -55,6 +55,7 @@ from sglang.srt.models.gemma4_causal import (
     Gemma4TextModel,
     load_tied_lm_head,
     pp_filter_load_weight,
+    reported_layer_range,
 )
 from sglang.srt.models.gemma4_vision import Gemma4VisionEncoder
 from sglang.srt.multimodal.modality import Modality
@@ -258,11 +259,11 @@ class Gemma4ForConditionalGeneration(PreTrainedModel):
 
     @property
     def start_layer(self) -> int:
-        return self.language_model.start_layer
+        return reported_layer_range(self.language_model)[0]
 
     @property
     def end_layer(self) -> int:
-        return self.language_model.end_layer
+        return reported_layer_range(self.language_model)[1]
 
     @property
     def model(self):
