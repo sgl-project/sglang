@@ -15,14 +15,17 @@ render = [
     "dep:dynamo-protocols",
     "dep:dynamo-renderer",
     "dep:minijinja",
+    "dep:jsonschema",
+    "dep:regex",
     "dep:deepseek-recipe",
     "dep:deepseek-recipe-core",
     "dep:deepseek-recipe-encoding",
     "dep:tokenizers",
+    "dep:unicode-general-category",
 ]
 tokenizer = ["dep:dynamo-tokenizers"]
 # OpenAI endpoints served through `/generate`.
-openai = ["dep:regex", "dep:uuid", "dep:sglang-api-types"]
+openai = ["dep:regex", "dep:uuid", "dep:sglang-api-types", "dep:unicode-general-category"]
 
 [dependencies]
 sglang-api-types = { version = "0.1.1", path = "../sglang-api-types", optional = true }
@@ -51,6 +54,8 @@ hf-hub = { version = "0.4", default-features = false }
 regex = { version = "1", optional = true }
 uuid = { workspace = true, optional = true }
 minijinja = { version = "2.24.0", features = ["unstable_machinery"], optional = true }
+jsonschema = { version = "0.58.6", default-features = false, optional = true }
+unicode-general-category = { version = "1.1.0", optional = true }
 
 # Keep this paired with the server until Dynamo exposes a smaller tokenizer API.
 dynamo-tokenizers = { version = "4.3.1", optional = true }

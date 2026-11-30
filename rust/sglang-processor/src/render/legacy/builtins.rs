@@ -302,9 +302,9 @@ mod tests {
 
     #[test]
     fn built_in_chatml_does_not_require_a_file() {
-        let formatter = ChatFormatter::Legacy(Box::new(LegacyFormatter {
-            spec: builtin_template("chatml").unwrap(),
-        }));
+        let formatter = ChatFormatter::Legacy(Box::new(LegacyFormatter::new(
+            builtin_template("chatml").unwrap(),
+        )));
         let rendered = formatter.render(&request()).unwrap();
         assert_eq!(
             rendered,
