@@ -255,6 +255,13 @@ class ChatEncodingAdapter(Protocol):
     """Whether media still has to be collected from the OpenAI messages after
     ``encode_messages`` returns prompt ids."""
 
+    renders_tool_results_in_call_order: bool
+    """Whether the encoding renders tool results in assistant ``tool_calls``
+    order regardless of their arrival order. Media is then collected from
+    the canonicalized message order, so ``image_data`` lines up with the
+    rendered slots (Kimi-K3's native template reorders tool results this
+    way; see #54114)."""
+
     history_tool_call_arguments: HistoryToolCallArguments
     """How history tool-call ``arguments`` reach ``encode_messages``: "strict"
     parsed as JSON, rejecting any that do not parse; "lenient" parsed where

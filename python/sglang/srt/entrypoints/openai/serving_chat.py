@@ -2065,8 +2065,17 @@ class OpenAIServingChat(OpenAIServingBase):
                 self._encoding_adapter is not None
                 and self._encoding_adapter.collects_openai_media
             ):
-                for message in request.messages:
-                    msg_dict = message.model_dump()
+                # Encodings whose template reorders tool results into
+                # tool_calls order (Kimi-K3's native template does this)
+                # render the image slots in call order, so the media must
+                # be collected from the same order or slots pair with the
+                # wrong images (#54114).
+                media_messages = [message.model_dump() for message in request.messages]
+                if self._encoding_adapter.renders_tool_results_in_call_order:
+                    media_messages = self._canonicalize_tool_message_order(
+                        media_messages
+                    )
+                for msg_dict in media_messages:
                     if msg_dict.get("content") is None:
                         msg_dict["content"] = ""
                     process_content_for_template_format(

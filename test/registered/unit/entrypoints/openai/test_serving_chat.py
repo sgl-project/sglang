@@ -667,6 +667,79 @@ class ServingChatTestCase(CustomTestCase):
         )
         self.assertEqual(self.tm.tokenizer.apply_chat_template.call_count, 1)
 
+    def test_adapter_path_collects_tool_result_images_in_call_order(self):
+        # Kimi-K3's native template reorders tool results into tool_calls
+        # order (#54114); an adapter whose rendering does the same must have
+        # its media collected from the canonical order, or image slots pair
+        # with the wrong images.
+        self.template_manager.chat_template_name = None
+        self.template_manager.jinja_template_content_format = "openai"
+
+        class _StubAdapter:
+            collects_openai_media = True
+            history_tool_call_arguments = "as_sent"
+
+            def __init__(self, renders_tool_results_in_call_order):
+                self.renders_tool_results_in_call_order = (
+                    renders_tool_results_in_call_order
+                )
+
+            def encode_messages(
+                self, *, messages, request, tools, thinking, image_data
+            ):
+                return [1, 2, 3]
+
+        request = ChatCompletionRequest(
+            model="x",
+            messages=[
+                {"role": "user", "content": "inspect"},
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "call-a",
+                            "type": "function",
+                            "function": {"name": "a", "arguments": {}},
+                        },
+                        {
+                            "id": "call-b",
+                            "type": "function",
+                            "function": {"name": "b", "arguments": {}},
+                        },
+                    ],
+                },
+                {
+                    "role": "tool",
+                    "tool_call_id": "call-b",
+                    "content": [{"type": "image_url", "image_url": {"url": "image-b"}}],
+                },
+                {
+                    "role": "tool",
+                    "tool_call_id": "call-a",
+                    "content": [{"type": "image_url", "image_url": {"url": "image-a"}}],
+                },
+            ],
+        )
+
+        self.chat._encoding_adapter = _StubAdapter(True)
+        result = self.chat._apply_jinja_template(request, None, is_multimodal=True)
+        self.assertEqual(
+            [item.url for item in result.image_data], ["image-a", "image-b"]
+        )
+        self.assertEqual(
+            [m.tool_call_id for m in request.messages if m.role == "tool"],
+            ["call-b", "call-a"],
+        )
+
+        # An adapter whose rendering keeps arrival order must keep collecting
+        # in arrival order.
+        self.chat._encoding_adapter = _StubAdapter(False)
+        result = self.chat._apply_jinja_template(request, None, is_multimodal=True)
+        self.assertEqual(
+            [item.url for item in result.image_data], ["image-b", "image-a"]
+        )
+
     def test_text_only_model_rejects_media_before_generation(self):
         media_parts = {
             "image_url": {

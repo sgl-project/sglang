@@ -105,6 +105,10 @@ def _validate_kimi_k3_message_tools(request: ChatCompletionRequest) -> str | Non
 
 class KimiK3ChatEncodingAdapter:
     collects_openai_media = True
+    # The native K3 template reorders tool results into tool_calls order
+    # (encoding_k3.normalize_xtml_tool_result_messages), so media must be
+    # collected from the same order; see #54114.
+    renders_tool_results_in_call_order = True
     # The encoder parses history tool-call arguments itself and keeps the
     # original bytes of nested values; parsing them first would re-serialize
     # them and change the prompt.
