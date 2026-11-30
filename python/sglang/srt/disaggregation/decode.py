@@ -47,6 +47,7 @@ import torch.distributed as dist
 
 from sglang.srt.configs.mamba_utils import Mamba2CacheParams
 from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
+from sglang.srt.disaggregation import admit_cap as _admit_cap
 from sglang.srt.disaggregation.base import KVPoll
 from sglang.srt.disaggregation.base.conn import KVTransferDestination, StateType
 from sglang.srt.disaggregation.checksum import (
@@ -4406,6 +4407,13 @@ class SchedulerDisaggregationDecodeMixin:
 
         num_not_used_batch = batch_size - curr_batch_size
 
+        # Optional decode admission cap (SGLANG_PD_DECODE_ADMIT_CAP); None when off.
+        admit_cap = _admit_cap.get(self)
+        if admit_cap is not None:
+            num_not_used_batch = admit_cap.allowance(
+                self.waiting_queue, running_batch.reqs, num_not_used_batch
+            )
+
         # pop req from waiting queue
         can_run_list: List[Req] = []
 
@@ -4435,6 +4443,8 @@ class SchedulerDisaggregationDecodeMixin:
                 if req.kv.kv_committed_len is not None:
                     req.extend_end = req.kv.kv_committed_len
 
+        if admit_cap is not None:
+            admit_cap.on_admitted(can_run_list)
         if len(can_run_list) == 0:
             return None
         # They run from here on; one the checksum or the prebuilt result ends
