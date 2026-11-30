@@ -303,6 +303,8 @@ class TreeComponent(ABC):
         if node is None or node is root_node:
             return None
 
+        # Bottom-up early exit assumes a stateless validator (Full, Mamba).
+        # Stateful top-down validators (e.g. SWAComponent) must override this.
         validator = self.create_match_validator(match_device_only=False)
         cur = node
         while cur is not None and cur is not root_node:
