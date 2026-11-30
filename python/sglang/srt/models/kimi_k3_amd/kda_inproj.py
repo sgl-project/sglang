@@ -303,9 +303,15 @@ def _kda_inproj_fp8_processed(
     # any pad scales must be positive and equal.
     pad_scale = tail_scale[n_fa + n_b :]
     if not (
-        _tail_holds(tail_weight[:n_fa], tail_scale[:n_fa], f_a_proj)
+        _tail_holds(
+            tail_weight=tail_weight[:n_fa],
+            tail_scale=tail_scale[:n_fa],
+            linear=f_a_proj,
+        )
         and _tail_holds(
-            tail_weight[n_fa : n_fa + n_b], tail_scale[n_fa : n_fa + n_b], b_proj
+            tail_weight=tail_weight[n_fa : n_fa + n_b],
+            tail_scale=tail_scale[n_fa : n_fa + n_b],
+            linear=b_proj,
         )
         and bool((pad_scale > 0).all())
         and bool((pad_scale == pad_scale[:1]).all())
@@ -324,10 +330,11 @@ def _kda_inproj_fp8_processed(
 
 
 def _tail_holds(
-    tail_weight: torch.Tensor, tail_scale: torch.Tensor, linear: nn.Module
+    *, tail_weight: torch.Tensor, tail_scale: torch.Tensor, linear: nn.Module
 ) -> bool:
     # tail_weight is [out, in] in the processed FP8 format.
-    # A linear without a scale is QuarkW8A8Fp8's BF16 dequant of an N % 16 != 0 partition.
+    # A linear without a scale is QuarkW8A8Fp8's BF16 dequant of an N % 16 != 0 partition;
+    # its rows can only be compared after the same dequant, not byte for byte.
     if linear.weight_scale is None:
         dequant = tail_weight.to(torch.float32) * tail_scale.view(-1, 1)
         return torch.equal(dequant.to(linear.weight.dtype), linear.weight.t())

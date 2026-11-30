@@ -148,11 +148,12 @@ def _is_quark_channel_fp8(module: nn.Module) -> bool:
 
 
 def _is_processed_quark_channel_fp8(module: nn.Module) -> bool:
-    # QuarkW8A8Fp8.process_weights_after_loading leaves a transposed [in, out] view.
+    # QuarkW8A8Fp8.process_weights_after_loading leaves a transposed [in, out] view,
+    # unit-strided along in even for a one-row partition ([in, 1]).
     weight = module.weight
     return (
         _is_quark_channel_fp8_scheme(module)
         and weight.dim() == 2
-        and weight.shape[1] > 1
-        and weight.stride(1) != 1
+        and weight.shape[0] > 1
+        and weight.stride(0) == 1
     )

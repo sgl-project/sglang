@@ -300,8 +300,8 @@ class TestKdaInprojFp8TailRows(CustomTestCase):
         self.assertEqual(96 + _tail_rows(), 128)
 
     def test_no_tail_when_any_linear_is_not_quark_fp8(self):
-        """Each linear is resolved by its own prefix: [q,k,v,g] kept BF16 while
-        f_a/b/f_b are FP8 (or the reverse) must keep the split projection."""
+        """Each linear is resolved by its own prefix;
+        [q,k,v,g] in BF16 with FP8 f_a/b/f_b, or the reverse, keeps the split projection."""
         for name in ("fused_qkvg_proj", "f_a_proj", "b_proj", "f_b_proj"):
             with self.subTest(name=name):
                 quant_config = _QuarkFp8Config(excluded=(f"kda.{name}",))
@@ -323,16 +323,16 @@ class TestKdaInprojFp8TailRows(CustomTestCase):
             self.assertEqual(_tail_rows(), 0)
 
     def test_other_quant_configs_are_not_probed(self):
-        """The probe is a linear without weights or parallel state; only Quark's
-        get_quant_method is known to resolve it, so other configs must not see it."""
+        """The probe is a linear without weights or parallel state;
+        only Quark's get_quant_method is known to resolve it, so others must not see it."""
         other = mock.Mock(spec=["get_quant_method"])
         other.get_quant_method.side_effect = AssertionError("probed")
         self.assertEqual(_tail_rows(other), 0)
 
 
 class TestMergeKdaInprojFp8(CustomTestCase):
-    """The merged buffer has to carry every projection's channel scales; a raw
-    row-cat of FP8 payloads would silently drop them."""
+    """The merged buffer has to carry every projection's channel scales;
+    a raw row-cat of FP8 payloads would silently drop them."""
 
     def setUp(self):
         _pin_kda_inproj_fusion_on(self)
@@ -357,8 +357,8 @@ class TestMergeKdaInprojFp8(CustomTestCase):
         torch.testing.assert_close(f_b, _dequant(mods["f_b_proj"]).to(torch.bfloat16))
 
     def test_merge_fills_the_reserved_rows_in_place(self):
-        """Swapping in a new, slightly wider buffer would free the wide weight
-        and strand caching-allocator segments on every KDA layer."""
+        """Swapping in a new, slightly wider buffer frees the wide weight,
+        which strands caching-allocator segments on every KDA layer."""
         mods = _kda_inproj_linears()
         weight, scale = mods["qkvg_proj"].weight, mods["qkvg_proj"].weight_scale
         ptrs = (weight.data_ptr(), scale.data_ptr())
@@ -395,28 +395,9 @@ class TestMergeKdaInprojFp8(CustomTestCase):
         self.assertIs(mods["qkvg_proj"].weight, weight)
         torch.testing.assert_close(weight.float(), before, rtol=0, atol=0)
 
-    def test_restored_state_runs_the_f_b_of_a_fresh_load(self):
-        """A restore must serve the BF16 f_b a fresh load caches, not f_b_proj's FP8 GEMM,
-        whether processing preshuffled the weights or moved them to e4m3fnuz (2x scales)."""
-        for fnuz in (False, True):
-            for preshuffle in (False, True):
-                mods = _kda_inproj_linears()
-                _, fresh_f_b = k3_merge_kda_inproj_fp8(**mods)
-                with (
-                    self.subTest(fnuz=fnuz, preshuffle=preshuffle),
-                    _quark_processing(fnuz=fnuz, preshuffle=preshuffle),
-                ):
-                    for name in ("qkvg_proj", "f_a_proj", "b_proj", "f_b_proj"):
-                        mods[name].scheme.process_weights_after_loading(mods[name])
-
-                    sizes, f_b = k3_merge_kda_inproj_fp8(**mods)
-
-                    self.assertEqual(sizes, [72, 24, 8, 3, 21])
-                    self.assertTrue(torch.equal(f_b, fresh_f_b))
-
     def test_processed_tail_that_was_never_merged_raises(self):
-        """A state saved without the tail loads into a narrowed view and leaves the
-        reserved rows uninitialized; serving them would corrupt f_a and beta."""
+        """A state saved without the tail leaves the reserved rows uninitialized;
+        serving them would corrupt f_a and beta."""
         mods = self._restored_processed_state()
         mods["qkvg_proj"].weight_scale[96:].normal_()
 
@@ -457,6 +438,22 @@ class TestMergeKdaInprojFp8(CustomTestCase):
 
         self.assertEqual(sizes, [72, 24, 8, 3, 21])
 
+    def test_processed_one_head_b_proj_restores(self):
+        """A one-head b_proj restores as a [hidden, 1] BF16 view and must still be recognized."""
+        mods = _kda_inproj_linears()
+        mods["b_proj"] = _quark_fp8_linear(1, in_features=_HIDDEN)
+        k3_merge_kda_inproj_fp8(**mods)
+        for name in ("qkvg_proj", "f_a_proj", "b_proj", "f_b_proj"):
+            self._process(mods[name])
+        b_proj = mods["b_proj"]
+        dequant = b_proj.weight.t().float() * b_proj.weight_scale
+        b_proj.weight = dequant.to(torch.bfloat16).t()
+        b_proj.weight_scale = None
+
+        sizes, _ = k3_merge_kda_inproj_fp8(**mods)
+
+        self.assertEqual(sizes, [72, 24, 8, 1, 23])
+
     def test_stale_tail_next_to_a_bf16_b_proj_raises(self):
         """With no b scale to compare, stale tail b rows must still be caught,
         by matching their dequantized values against the BF16 b_proj."""
@@ -471,12 +468,6 @@ class TestMergeKdaInprojFp8(CustomTestCase):
         self._process(mods["qkvg_proj"])
         with self.assertRaises(RuntimeError):
             k3_merge_kda_inproj_fp8(**mods)
-
-    def test_processed_state_without_a_tail_skips_the_merge(self):
-        mods = _kda_inproj_linears(tail=0)
-        for name in ("qkvg_proj", "f_a_proj", "b_proj", "f_b_proj"):
-            self._process(mods[name])
-        self.assertIsNone(k3_merge_kda_inproj_fp8(**mods))
 
 
 class TestKdaAttentionInprojFp8(CustomTestCase):
@@ -506,8 +497,8 @@ class TestKdaAttentionInprojFp8(CustomTestCase):
         return attn
 
     def test_merged_layer_rejects_online_weight_updates(self):
-        """f_a/b rows moved into fused_qkvg_proj and the cached BF16 f_b would
-        not follow a reload, so the updater must refuse before writing."""
+        """A reload would not reach the f_a/b rows in fused_qkvg_proj or the cached f_b,
+        so the updater must refuse before writing."""
         attn = self._kda_attention()
         model = torch.nn.Sequential(attn)
         self.assertIsNone(_unsupported_derived_weight_cache_error(model))
@@ -548,16 +539,49 @@ class TestKdaAttentionInprojFp8(CustomTestCase):
         self.assertEqual(bf16._bfa_f_b_w.dtype, torch.bfloat16)
 
     def test_reserved_tail_missing_after_load_raises(self):
-        """A layer built with the tail runs the merged forward, which has no split
-        without those rows; the load must fail with the same-setting hint instead."""
-        attn = self._kda_attention(_kda_inproj_linears(tail=0))
+        """A layer built with the tail has no forward split without those rows,
+        so a fresh load or a processed restore without them must fail with the hint."""
+        for processed in (False, True):
+            mods = _kda_inproj_linears(tail=0)
+            if processed:
+                for name in ("qkvg_proj", "f_a_proj", "b_proj", "f_b_proj"):
+                    TestMergeKdaInprojFp8._process(mods[name])
+            attn = self._kda_attention(mods)
 
-        with self.assertRaisesRegex(RuntimeError, "same"):
-            KimiK3DeltaAttention._merge_bfa_weights(attn)
+            with (
+                self.subTest(processed=processed),
+                self.assertRaisesRegex(RuntimeError, "same"),
+            ):
+                KimiK3DeltaAttention._merge_bfa_weights(attn)
+
+    def test_restored_state_caches_the_f_b_of_a_fresh_load(self):
+        """A restore must cache the BF16 f_b a fresh load caches, not run f_b_proj's FP8 GEMM,
+        whether processing preshuffled the weights or moved them to e4m3fnuz (2x scales)."""
+        for fnuz in (False, True):
+            for preshuffle in (False, True):
+                mods = _kda_inproj_linears()
+                # N % 64 == 0 and K % 32 == 0, so f_b is preshuffled too, as K3's [1536, 128] is.
+                mods["f_b_proj"] = _quark_fp8_linear(64, in_features=32)
+                fresh = self._kda_attention(mods)
+                KimiK3DeltaAttention._merge_bfa_weights(fresh)
+                with (
+                    self.subTest(fnuz=fnuz, preshuffle=preshuffle),
+                    _quark_processing(fnuz=fnuz, preshuffle=preshuffle),
+                ):
+                    for name in ("qkvg_proj", "f_a_proj", "b_proj", "f_b_proj"):
+                        mods[name].scheme.process_weights_after_loading(mods[name])
+                    restored = self._kda_attention(mods)
+
+                    KimiK3DeltaAttention._merge_bfa_weights(restored)
+
+                    self.assertEqual(
+                        restored._kda_inproj_fp8_hip.sizes, [72, 24, 8, 3, 21]
+                    )
+                    self.assertTrue(torch.equal(restored._bfa_f_b_w, fresh._bfa_f_b_w))
 
     def test_rerun_keeps_the_merge(self):
-        """A second post_load_weights must keep the FP8 merge, not fall back to the
-        BF16 merge over weights that no longer have the checkpoint layout."""
+        """A second post_load_weights must keep the FP8 merge,
+        not run the BF16 merge over weights that left the checkpoint layout."""
         attn = self._kda_attention()
         KimiK3DeltaAttention._merge_bfa_weights(attn)
         sizes, f_b = attn._kda_inproj_fp8_hip.sizes, attn._bfa_f_b_w

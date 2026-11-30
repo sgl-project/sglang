@@ -4,7 +4,6 @@ import os
 import re
 import unittest
 import warnings
-from unittest.mock import patch
 
 import sglang.srt.environ as environ_module
 from sglang.srt.environ import (
@@ -14,6 +13,7 @@ from sglang.srt.environ import (
     freeze_env_reads,
     validate_env_values,
 )
+from sglang.srt.utils.common import temp_set_env
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -180,12 +180,15 @@ class TestRenamedEnvAliases(CustomTestCase):
     def test_former_name_applies_with_a_visible_warning(self):
         for new_name, old_name, old_raw, old_value, _, _ in RENAMED_ENV_ALIASES:
             field = getattr(envs, new_name)
-            # The former name has no descriptor, so patch.dict scopes it;
+            # The former name has no descriptor, hence temp_set_env;
             # override() restores the canonical name, which the alias fallback writes.
-            with self.subTest(new_name), patch.dict(os.environ), field.override(None):
+            with (
+                self.subTest(new_name),
+                temp_set_env(allow_sglang=True, **{old_name: old_raw}),
+                field.override(None),
+            ):
                 self.assertEqual(vars(type(envs))[new_name].deprecated_name, old_name)
                 field.clear()
-                os.environ[old_name] = old_raw
                 value, deprecations = self._get(new_name)
                 self.assertEqual(value, old_value)
                 self.assertEqual(len(deprecations), 1)
@@ -196,10 +199,9 @@ class TestRenamedEnvAliases(CustomTestCase):
         for new_name, old_name, old_raw, _, new_raw, new_value in RENAMED_ENV_ALIASES:
             with (
                 self.subTest(new_name),
-                patch.dict(os.environ),
+                temp_set_env(allow_sglang=True, **{old_name: old_raw}),
                 getattr(envs, new_name).override(new_raw),
             ):
-                os.environ[old_name] = old_raw
                 value, deprecations = self._get(new_name)
                 self.assertEqual(value, new_value)
                 self.assertEqual(deprecations, [])
