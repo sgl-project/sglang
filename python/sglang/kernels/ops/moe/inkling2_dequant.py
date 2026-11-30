@@ -2,10 +2,8 @@
 
 """Load-time expansion of Inkling-2's block-scaled expert weights.
 
-Pre-Hopper GPUs (A100/SM80) have neither block-scaled MMA (SM90) nor tcgen05
-(SM100), so the NVFP4 / MXFP8 routed expert kernels cannot run and the generic
-BF16 grouped GEMM is the only option. These helpers decode the checkpoint
-formats exactly once, while the weights are loaded.
+With SGLANG_USE_INKLING2_BF16_EXPERTS, pre-Hopper GPUs run BF16 experts, not Marlin;
+these helpers decode the checkpoint formats once, while the weights are loaded.
 """
 
 import torch
