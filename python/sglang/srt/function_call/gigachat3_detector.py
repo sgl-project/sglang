@@ -10,6 +10,7 @@ from sglang.srt.function_call.core_types import (
     ToolCallItem,
     _GetInfoFunc,
 )
+from sglang.srt.observability.log_redaction import redact_content, redact_exception
 
 logger = logging.getLogger(__name__)
 
@@ -75,7 +76,7 @@ class GigaChat3Detector(BaseFormatDetector):
                 elif not isinstance(function_call["arguments"], dict):
                     function_call = None
             except json.JSONDecodeError as e:
-                logger.warning(f"[GigaChat3] JSON decode error: {e}")
+                logger.warning(f"[GigaChat3] JSON decode error: {redact_exception(e)}")
                 return StreamingParseResult(
                     normal_text=model_output,
                     calls=[],
@@ -170,7 +171,7 @@ class GigaChat3Detector(BaseFormatDetector):
         else:
             logger.warning(
                 f"[GigaChat3] Arguments overlap mismatch. "
-                f"prev='{prev_args[:50]}...' cur='{cur_args[:50]}...'"
+                f"prev={redact_content(prev_args[:50])}... cur={redact_content(cur_args[:50])}..."
             )
             return StreamingParseResult()
         if not delta_args:

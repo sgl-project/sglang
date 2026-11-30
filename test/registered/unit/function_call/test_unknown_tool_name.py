@@ -8,6 +8,8 @@ from sglang.srt.environ import envs
 from sglang.srt.function_call.base_format_detector import BaseFormatDetector
 from sglang.srt.function_call.core_types import StreamingParseResult
 from sglang.srt.function_call.internlm_detector import InternlmDetector
+from sglang.srt.function_call.qwen25_detector import Qwen25Detector
+from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(5, "base-a-test-cpu")
@@ -46,7 +48,7 @@ def test_unknown_tool_name_dropped_default(caplog):
                 '{"name":"unknown_tool","parameters":{"city":"Paris"}}', tools
             )
         assert any(
-            "Model attempted to call undefined function: unknown_tool" in m
+            "Model attempted to call undefined function: <redacted len=12>" in m
             for m in caplog.messages
         )
         assert len(result.calls) == 0  # dropped in default mode
@@ -70,7 +72,7 @@ def test_unknown_tool_name_forwarded(caplog):
                 '{"name":"unknown_tool","parameters":{"city":"Paris"}}', tools
             )
         assert any(
-            "Model attempted to call undefined function: unknown_tool" in m
+            "Model attempted to call undefined function: <redacted len=12>" in m
             for m in caplog.messages
         )
         assert len(result.calls) == 1
@@ -104,6 +106,30 @@ def test_internlm_forwards_unknown_tool_and_keeps_known_calls():
         ("unknown_tool", -1),
     ]
     assert json.loads(result.calls[1].parameters) == {"city": "Rome"}
+
+
+@pytest.mark.parametrize("flag", [False, True])
+def test_parser_log_redaction_follows_flag(caplog, flag):
+    canary = "canary_secret_payload"
+    tools = [
+        Tool(
+            function=Function(
+                name="get_weather", parameters={"type": "object", "properties": {}}
+            )
+        )
+    ]
+    detector = Qwen25Detector()
+    with (
+        get_context().override_server_args(log_request_content_on_error=flag),
+        caplog.at_level(
+            logging.WARNING, logger="sglang.srt.function_call.qwen25_detector"
+        ),
+    ):
+        detector.detect_and_parse(f"<tool_call>\n{canary}\n</tool_call>", tools)
+    joined = "\n".join(caplog.messages)
+    assert (canary in joined) is flag
+    if not flag:
+        assert "JSONDecodeError(<redacted len=" in joined
 
 
 if __name__ == "__main__":

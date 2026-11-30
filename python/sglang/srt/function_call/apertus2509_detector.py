@@ -11,6 +11,7 @@ from sglang.srt.function_call.core_types import (
     ToolCallItem,
     _GetInfoFunc,
 )
+from sglang.srt.observability.log_redaction import redact_content
 
 logger = logging.getLogger(__name__)
 
@@ -152,7 +153,7 @@ class Apertus2509Detector(BaseFormatDetector):
                     and not envs.SGLANG_FORWARD_UNKNOWN_TOOLS.get()
                 ):
                     logger.warning(
-                        f"Model attempted to call undefined function: {name}"
+                        f"Model attempted to call undefined function: {redact_content(name)}"
                     )
                     continue
 
@@ -236,7 +237,9 @@ class Apertus2509Detector(BaseFormatDetector):
                 name not in self._tool_indices
                 and not envs.SGLANG_FORWARD_UNKNOWN_TOOLS.get()
             ):
-                logger.warning(f"Model attempted to call undefined function: {name}")
+                logger.warning(
+                    f"Model attempted to call undefined function: {redact_content(name)}"
+                )
                 continue
 
             calls.append(

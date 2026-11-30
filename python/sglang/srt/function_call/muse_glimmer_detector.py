@@ -27,6 +27,7 @@ from sglang.srt.function_call.muse_glimmer_format import (
     has_atem_markers,
     partial_marker_len,
 )
+from sglang.srt.observability.log_redaction import redact_content
 
 logger = logging.getLogger(__name__)
 
@@ -93,7 +94,9 @@ class MuseGlimmerDetector(BaseFormatDetector):
         """Build one ToolCallItem, honoring the unknown-tool policy."""
         name = _normalize_name(name, registered)
         if name not in registered:
-            logger.warning("Model attempted to call undefined function: %s", name)
+            logger.warning(
+                "Model attempted to call undefined function: %s", redact_content(name)
+            )
             if not envs.SGLANG_FORWARD_UNKNOWN_TOOLS.get():
                 return None
         self.current_tool_id += 1

@@ -66,6 +66,7 @@ from sglang.srt.function_call.utils import (
     get_json_schema_constraint,
 )
 from sglang.srt.function_call.xing4_0_detector import Xing4_0Detector
+from sglang.srt.observability.log_redaction import redact_exception
 from sglang.srt.parser.response_template import ResponseTemplateToolDetector
 
 logger = logging.getLogger(__name__)
@@ -453,5 +454,5 @@ class FunctionCallParser:
                 )
                 return ("json_schema", json_schema)
         except Exception as e:
-            logger.error(f"Error getting structure constraint: {e}")
+            logger.error(f"Error getting structure constraint: {redact_exception(e)}")
             return None

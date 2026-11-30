@@ -41,6 +41,7 @@ from sglang.srt.function_call.response_template_structural_tag import (
     reasoning_end_markers,
     typed_parameters,
 )
+from sglang.srt.observability.log_redaction import redact_content
 from sglang.srt.parser.chat_parsing.content_parsers import _apply_transform
 from sglang.srt.parser.chat_parsing.response_parser import (
     ResponseParser,
@@ -540,7 +541,10 @@ class ResponseTemplateStreamAdapter:
             return value
         value = value[_RAW_MEMBERS_KEY]
         if not isinstance(value, list):
-            logger.warning("response_template: malformed tool call value: %r", value)
+            logger.warning(
+                "response_template: malformed tool call value: %s",
+                redact_content(value),
+            )
             return []
         json_values = _json_valued(self._template.fields[_TOOL_FIELD])
         members = []
@@ -553,7 +557,8 @@ class ResponseTemplateStreamAdapter:
                 )
             except (KeyError, TypeError, ValueError):
                 logger.warning(
-                    "response_template: malformed tool call value: %r", member
+                    "response_template: malformed tool call value: %s",
+                    redact_content(member),
                 )
         return members
 
@@ -842,15 +847,22 @@ class ResponseTemplateToolDetector(BaseFormatDetector):
             name = function["name"]
             arguments = function["arguments"]
         except (TypeError, KeyError):
-            logger.warning("response_template: malformed tool call value: %r", value)
+            logger.warning(
+                "response_template: malformed tool call value: %s",
+                redact_content(value),
+            )
             return None
 
         if not isinstance(name, str):
-            logger.warning("response_template: malformed tool name: %r", name)
+            logger.warning(
+                "response_template: malformed tool name: %s", redact_content(name)
+            )
             return None
 
         if name not in tool_indices:
-            logger.warning("Model attempted to call undefined function: %s", name)
+            logger.warning(
+                "Model attempted to call undefined function: %s", redact_content(name)
+            )
             if not envs.SGLANG_FORWARD_UNKNOWN_TOOLS.get():
                 return None
 

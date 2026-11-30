@@ -10,6 +10,7 @@ from sglang.srt.function_call.core_types import (
     ToolCallItem,
     _GetInfoFunc,
 )
+from sglang.srt.observability.log_redaction import redact_content
 
 logger = logging.getLogger(__name__)
 
@@ -119,7 +120,9 @@ class GigaChat35Detector(BaseFormatDetector):
             m = matches[i]
             name = m.group("name")
             if name not in self._tool_indices:
-                logger.warning(f"[GigaChat35] undefined function call: {name}")
+                logger.warning(
+                    f"[GigaChat35] undefined function call: {redact_content(name)}"
+                )
                 continue
             args = _parse_gcml_invoke_body(m.group("body"))
             args_json = json.dumps(args, ensure_ascii=False)

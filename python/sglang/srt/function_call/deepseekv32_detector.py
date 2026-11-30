@@ -10,6 +10,7 @@ from sglang.srt.function_call.core_types import (
     ToolCallItem,
     _GetInfoFunc,
 )
+from sglang.srt.observability.log_redaction import redact_content, redact_exception
 
 logger = logging.getLogger(__name__)
 
@@ -228,13 +229,15 @@ class DeepSeekV32Detector(BaseFormatDetector):
                     )
                     if not is_complete:
                         logger.warning(
-                            f"Dropping unclosed DeepSeek invoke '{func_name}'"
+                            f"Dropping unclosed DeepSeek invoke {redact_content(func_name)}"
                         )
                         continue
                     try:
                         func_args = self._parse_parameters_from_xml(invoke_content)
                     except ValueError as e:
-                        logger.warning(f"Dropping malformed DeepSeek invoke: {e}")
+                        logger.warning(
+                            f"Dropping malformed DeepSeek invoke: {redact_exception(e)}"
+                        )
                         continue
                     # construct match_result for parse_base_json
                     match_result = {
@@ -245,7 +248,7 @@ class DeepSeekV32Detector(BaseFormatDetector):
 
             return StreamingParseResult(normal_text=normal_text, calls=calls)
         except Exception as e:
-            logger.error(f"Error in detect_and_parse: {e}")
+            logger.error(f"Error in detect_and_parse: {redact_exception(e)}")
             # Fail closed: keep the prose, never surface DSML as content.
             return StreamingParseResult(normal_text=normal_text, calls=calls)
 
@@ -328,7 +331,9 @@ class DeepSeekV32Detector(BaseFormatDetector):
                     current_params = self._parse_parameters_from_xml(invoke_content)
                 except ValueError as e:
                     # Fail closed: drop this invoke, keep going for the next one.
-                    logger.warning(f"Dropping malformed DeepSeek invoke: {e}")
+                    logger.warning(
+                        f"Dropping malformed DeepSeek invoke: {redact_exception(e)}"
+                    )
                     self._buffer = current_text[invoke_match.end() :]
                     current_text = self._buffer
                     continue
@@ -363,7 +368,7 @@ class DeepSeekV32Detector(BaseFormatDetector):
             return StreamingParseResult(normal_text=preamble, calls=all_calls)
 
         except Exception as e:
-            logger.error(f"Error in parse_streaming_increment: {e}")
+            logger.error(f"Error in parse_streaming_increment: {redact_exception(e)}")
             # Fail closed: drop the buffer, keep any prose ahead of the DSML,
             # and never surface DSML as content.
             self._buffer = ""

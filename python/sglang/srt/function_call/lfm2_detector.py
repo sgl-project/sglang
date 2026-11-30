@@ -34,6 +34,7 @@ from sglang.srt.function_call.core_types import (
     _GetInfoFunc,
 )
 from sglang.srt.function_call.utils import safe_ast_parse
+from sglang.srt.observability.log_redaction import redact_content, redact_exception
 
 logger = logging.getLogger(__name__)
 
@@ -557,7 +558,7 @@ class Lfm2Detector(BaseFormatDetector):
         # Validate that the function exists in the tools
         if function_name not in tool_indices:
             logger.warning(
-                f"Model attempted to call undefined function: {function_name}"
+                f"Model attempted to call undefined function: {redact_content(function_name)}"
             )
             if not envs.SGLANG_FORWARD_UNKNOWN_TOOLS.get():
                 return None  # Skip unknown tools (default legacy behavior)
@@ -567,7 +568,9 @@ class Lfm2Detector(BaseFormatDetector):
             # values used to be dropped silently, emitting a
             # successful-looking call with arguments missing. Reject
             # instead (parseable sibling calls are kept).
-            logger.warning(f"Tool call {function_name} has positional arguments")
+            logger.warning(
+                f"Tool call {redact_content(function_name)} has positional arguments"
+            )
             return None
 
         # Parse arguments
@@ -581,7 +584,9 @@ class Lfm2Detector(BaseFormatDetector):
                 try:
                     unpacked = self._get_parameter_value(keyword.value)
                 except ValueError as e:
-                    logger.warning(f"Failed to parse **-unpacked arguments: {e}")
+                    logger.warning(
+                        f"Failed to parse **-unpacked arguments: {redact_exception(e)}"
+                    )
                     return None
                 if not isinstance(unpacked, dict):
                     logger.warning("**-unpacked arguments must be a dict literal")
@@ -591,7 +596,9 @@ class Lfm2Detector(BaseFormatDetector):
             try:
                 arguments[keyword.arg] = self._get_parameter_value(keyword.value)
             except ValueError as e:
-                logger.warning(f"Failed to parse argument {keyword.arg}: {e}")
+                logger.warning(
+                    f"Failed to parse argument {redact_content(keyword.arg)}: {redact_exception(e)}"
+                )
                 return None
 
         if restore_reserved_kwarg:
@@ -605,7 +612,9 @@ class Lfm2Detector(BaseFormatDetector):
             # which is not valid JSON for downstream clients.
             parameters = json.dumps(arguments, ensure_ascii=False, allow_nan=False)
         except (ValueError, TypeError) as e:
-            logger.warning(f"Arguments of {function_name} are not valid JSON: {e}")
+            logger.warning(
+                f"Arguments of {redact_content(function_name)} are not valid JSON: {redact_exception(e)}"
+            )
             return None
 
         return ToolCallItem(
@@ -696,10 +705,10 @@ class Lfm2Detector(BaseFormatDetector):
             return calls, ""
 
         except (SyntaxError, ValueError) as e:
-            return [], f"Python syntax error: {e}"
+            return [], f"Python syntax error: {redact_exception(e)}"
         except Exception as e:
             logger.exception("Unexpected error in pythonic tool call parsing")
-            return [], f"Unexpected error: {e}"
+            return [], f"Unexpected error: {redact_exception(e)}"
 
     def _parse_json_content(
         self, content: str, tools: List[Tool]

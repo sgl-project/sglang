@@ -25,6 +25,7 @@ from sglang.srt.function_call.utils import (
     _is_complete_json,
     _partial_json_loads,
 )
+from sglang.srt.observability.log_redaction import redact_content, redact_exception
 
 logger = logging.getLogger(__name__)
 
@@ -86,7 +87,9 @@ class BaseFormatDetector(ABC):
         for act in action:
             name = act.get("name")
             if not (name and name in tool_indices):
-                logger.warning(f"Model attempted to call undefined function: {name}")
+                logger.warning(
+                    f"Model attempted to call undefined function: {redact_content(name)}"
+                )
                 if not envs.SGLANG_FORWARD_UNKNOWN_TOOLS.get():
                     continue  # Skip unknown tools (default legacy behavior)
 
@@ -343,7 +346,7 @@ class BaseFormatDetector(ABC):
             return res
 
         except Exception as e:
-            logger.error(f"Error in parse_streaming_increment: {e}")
+            logger.error(f"Error in parse_streaming_increment: {redact_exception(e)}")
             return StreamingParseResult()
 
     def parse_streaming_segments(
