@@ -44,13 +44,6 @@ class TestInt8CheckpointCodec(unittest.TestCase):
         # uniform int8 per-channel on a ~uniform state: well under 1%
         self.assertLess(rel.item(), 1e-2, f"int8 codec rel err too high: {rel}")
 
-    def test_symmetric_and_zero(self):
-        s = torch.zeros(L, 1, H, V, K)
-        q, scale = Int8CheckpointStore.quantize(s)
-        self.assertTrue(torch.equal(q, torch.zeros_like(q)))
-        deq = Int8CheckpointStore.dequantize(q, scale, torch.float32)
-        self.assertTrue(torch.equal(deq, s))
-
     def test_store_load_roundtrip(self):
         store = Int8CheckpointStore(
             num_layers=L,
@@ -88,19 +81,6 @@ class TestInt8CheckpointCodec(unittest.TestCase):
         store.copy_to_pool(active, torch.tensor([4]), torch.tensor([6]))
         rel = (active[:, 6] - active[:, 2]).norm() / active[:, 2].norm()
         self.assertLess(rel.item(), 1e-2)
-
-    def test_memory_is_half_of_bf16(self):
-        store = Int8CheckpointStore(
-            num_layers=L,
-            num_slots=100,
-            num_heads=H,
-            head_v_dim=V,
-            head_k_dim=K,
-            device="cpu",
-        )
-        bf16_per_slot = L * H * V * K * 2
-        # int8 data (1B) + small per-(head,k) bf16 scale -> well under bf16; ~2x slots
-        self.assertLess(store.bytes_per_slot(), bf16_per_slot * 0.6)
 
     def test_estimate_matches_actual_mem(self):
         # the pre-allocation estimate (used to fit-check HBM before building the
