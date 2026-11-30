@@ -1029,6 +1029,20 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                 if id(req) not in decoding_req_ids
             )
 
+        lora_ids = []
+        rids = []
+        bidir_blocks = None
+        collect_bidir = batch.forward_mode.is_extend_without_speculative()
+        for i, req in enumerate(batch.reqs):
+            lora_ids.append(req.lora_id)
+            rids.append(req.rid)
+            if collect_bidir and req.bidir_prefix_len >= 0:
+                if bidir_blocks is None:
+                    bidir_blocks = [(-1, -1)] * i
+                bidir_blocks.append((req.bidir_prefix_len, len(req.origin_input_ids)))
+            elif bidir_blocks is not None:
+                bidir_blocks.append((-1, -1))
+
         ret = cls(
             # Required core inputs
             forward_mode=batch.forward_mode,
@@ -1103,8 +1117,9 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             mm_inputs=batch.multimodal_inputs,
             encoder_cached=batch.encoder_cached,
             encoder_lens_cpu=batch.encoder_lens_cpu,
-            lora_ids=[req.lora_id for req in batch.reqs],
-            rids=[req.rid for req in batch.reqs],
+            lora_ids=lora_ids,
+            rids=rids,
+            bidir_blocks=bidir_blocks,
             attention_kv_len_lower_bound=(
                 batch.reqs[0].kv.kv_committed_len if len(batch.reqs) == 1 else None
             ),
@@ -1121,7 +1136,6 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         if _is_npu and get_parallel().dcp_enabled and not model_runner.is_draft_worker:
             ret.origin_out_cache_loc = ret.out_cache_loc
         ret._maybe_init_non_generation_fields(batch)
-        ret._maybe_init_bidir_blocks(batch)
 
         device = model_runner.device
 
@@ -1316,19 +1330,6 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             )
 
         return ret
-
-    def _maybe_init_bidir_blocks(self, batch: ScheduleBatch):
-        if self.forward_mode.is_extend() and any(
-            r.bidir_prefix_len >= 0 for r in batch.reqs
-        ):
-            self.bidir_blocks = [
-                (
-                    (r.bidir_prefix_len, len(r.origin_input_ids))
-                    if r.bidir_prefix_len >= 0
-                    else (-1, -1)
-                )
-                for r in batch.reqs
-            ]
 
     def _maybe_init_non_generation_fields(self, batch: ScheduleBatch):
         """Derive non-generation (max_new_tokens==0) forward fields from reqs.

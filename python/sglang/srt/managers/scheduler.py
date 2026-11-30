@@ -4946,12 +4946,14 @@ class Scheduler(
                     self.policy.mark_admission_skipped(req)
                 continue
 
-            # A forward batch runs one pooling mode, so setwise readout requests
-            # (token_indices_to_pool) cannot share a batch with last-token ones.
-            # Admit only the first request's mode; the other stays queued.
+            # A forward batch runs one pooling mode and one input mode, so
+            # setwise readout (token_indices_to_pool) or input_embeds requests
+            # stay separate from requests of the opposite mode.
             if adder.can_run_list and (
                 (req.token_indices_to_pool is not None)
                 != (adder.can_run_list[0].token_indices_to_pool is not None)
+                or (req.input_embeds is not None)
+                != (adder.can_run_list[0].input_embeds is not None)
             ):
                 if bounded_active:
                     self.policy.mark_admission_skipped(req)

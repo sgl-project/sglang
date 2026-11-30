@@ -38,7 +38,9 @@ NUM_ROWS = 4
 class _Req:
     owner_list = None
 
-    def __init__(self, holds_row, rid=None, input_len=0, prefix_len=0):
+    def __init__(
+        self, holds_row, rid=None, input_len=0, prefix_len=0, input_embeds=None
+    ):
         self.rid = rid
         self.origin_input_ids = [0] * input_len
         self.output_ids = []
@@ -51,6 +53,7 @@ class _Req:
         self.kv = SimpleNamespace(holds_kv=holds_row)
         self.beam_group = None
         self.token_indices_to_pool = None
+        self.input_embeds = input_embeds
 
     @property
     def seqlen(self):
@@ -225,6 +228,44 @@ class TestHeldRowAdmission(CustomTestCase):
         self.assertIsNone(new_batch)
         self.assertIs(s.chunked_req, parked)
         self.assertEqual(list(s.waiting_queue), [waiting])
+
+    def test_input_embeds_and_input_ids_requests_stay_in_separate_prefill_batches(self):
+        for first_embeds in (True, False):
+            with self.subTest(first_embeds=first_embeds):
+                first = _Req(
+                    holds_row=False,
+                    rid="first",
+                    input_embeds=[[0.1, 0.2]] if first_embeds else None,
+                )
+                second = _Req(
+                    holds_row=False,
+                    rid="second",
+                    input_embeds=None if first_embeds else [[0.3, 0.4]],
+                )
+                third = _Req(
+                    holds_row=False,
+                    rid="third",
+                    input_embeds=[[0.5, 0.6]] if first_embeds else None,
+                )
+                s = self._scheduler(DisaggregationMode.NULL, [], first, [second, third])
+                move([first], s.waiting_queue, at=0)
+
+                def capture(can_run_list, *_args, **_kwargs):
+                    raise _BatchBuilt([r.rid for r in can_run_list])
+
+                with (
+                    get_context().override_server_args(
+                        pp_max_micro_batch_size=NUM_ROWS
+                    ),
+                    patch.object(ScheduleBatch, "init_new", side_effect=capture),
+                    patch("sglang.srt.managers.scheduler.set_time_batch"),
+                ):
+                    with self.assertRaises(_BatchBuilt) as built:
+                        s._get_new_batch_prefill_raw(
+                            prefill_delayer_single_pass=None,
+                            running_batch=ScheduleBatch(reqs=[]),
+                        )
+                self.assertEqual(built.exception.args[0], ["first", "third"])
 
     def _build_batch(self, s, running_batch, chunk_continues):
         adders = []

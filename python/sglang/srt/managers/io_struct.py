@@ -979,8 +979,8 @@ class GenerateReqInput:
 
     def _normalize_bidir_prefix_len(self, num):
         if self.bidir_prefix_len is None:
-            self.bidir_prefix_len = [-1] * num
-        elif not isinstance(self.bidir_prefix_len, list):
+            return
+        if not isinstance(self.bidir_prefix_len, list):
             self.bidir_prefix_len = [self.bidir_prefix_len] * num
         elif self.parallel_sample_num > 1:
             raise ValueError(
