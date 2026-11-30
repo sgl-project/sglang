@@ -635,8 +635,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     # which own no server. Class-level to leave the frozen __init__ alone.
     _server_stop_hook: Optional[Callable[[], None]] = None
     _engine_state_changed_callback: Optional[Callable[[], None]] = None
-    # Set by report_scheduler_exit, possibly from another thread, when a scheduler
-    # the subprocess watchdog cannot see has exited; requests then get 503.
+    # Set by report_scheduler_exit, possibly from another thread.
     scheduler_exit_error: Optional[str] = None
 
     def set_server_stop_hook(self, hook: Callable[[], None]) -> None:
@@ -1145,7 +1144,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             self.request_logger.log_received_request(obj, self.tokenizer, request)
 
             async with self.is_pause_cond:
-                # A scheduler exit also opens the gate: nothing may ever continue.
+                # After a scheduler exit, nothing may ever continue.
                 await self.is_pause_cond.wait_for(
                     lambda: not self.is_pause or self.scheduler_exit_error is not None
                 )
@@ -4249,23 +4248,28 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         pass
 
     def report_scheduler_exit(self, message: str) -> None:
-        """Fail every pending request with 503 and reject new ones.
-
-        For engines whose schedulers are not child processes of this one, so the
-        subprocess watchdog cannot see them exit. Safe to call from any thread.
-        """
-        # Set before reading event_loop. generate_request starts the handle loop
-        # and then checks this flag, so a request either sees the flag and gets
-        # 503, or has started the loop and is failed below.
+        """Fail pending and new requests with 503. Safe to call from any thread."""
+        # Set before reading event_loop: generate_request starts the loop before
+        # checking the flag, so each request is either rejected or failed below.
         self.scheduler_exit_error = message
         if self.event_loop is None:
-            # No request has started the handle loop, so none is pending.
             return
-        # Request state belongs to the handle loop and is not thread-safe.
-        self.event_loop.call_soon_threadsafe(self._fail_requests_after_scheduler_exit)
+        # Request state may only be touched on the handle loop.
+        future = asyncio.run_coroutine_threadsafe(
+            self._fail_requests_after_scheduler_exit(), self.event_loop
+        )
 
-    def _fail_requests_after_scheduler_exit(self) -> None:
-        """Runs on the handle loop after report_scheduler_exit set the flag."""
+        def log_failure(future) -> None:
+            # Nothing awaits the future, so log errors instead of dropping them.
+            if not future.cancelled() and future.exception() is not None:
+                logger.error(
+                    "Failing requests after a scheduler exit raised",
+                    exc_info=future.exception(),
+                )
+
+        future.add_done_callback(log_failure)
+
+    async def _fail_requests_after_scheduler_exit(self) -> None:
         self.server_status = ServerStatus.UnHealthy
         finished_reason = {
             "type": "abort",
@@ -4275,28 +4279,17 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         paused = False
         for rid, state in list(self.rid_to_state.items()):
             if state.dispatched:
-                # Its waiter already holds the state, so finishing it here is safe.
                 self._handle_abort_req(
                     AbortReq(rid=rid, finished_reason=finished_reason)
                 )
             else:
-                # Its handler may be suspended before dispatch (in tokenization,
-                # at the pause gate) and will look the state up again. Leave the
-                # state: a request at the gate fails with 503 once past it; one
-                # past it is kept from the scheduler by _skip_dispatch_if_aborted
-                # and failed with 503 by _wait_one_response.
+                # Its handler still reads the state (at the pause gate or in
+                # tokenization); it fails with 503 before dispatch.
                 state.abort_sent = True
                 paused = paused or state.waiting_at_pause_gate
         if paused:
-            # notify_all needs the condition's lock, which only a task can await.
-            task = self.event_loop.create_task(self._wake_pause_gate())
-            self.asyncio_tasks.add(task)
-            task.add_done_callback(self.asyncio_tasks.discard)
-
-    async def _wake_pause_gate(self) -> None:
-        """Let requests held by a pause see scheduler_exit_error and fail."""
-        async with self.is_pause_cond:
-            self.is_pause_cond.notify_all()
+            async with self.is_pause_cond:
+                self.is_pause_cond.notify_all()
 
     def _handle_abort_req(self, recv_obj: AbortReq):
         if is_health_check_generate_req(recv_obj):

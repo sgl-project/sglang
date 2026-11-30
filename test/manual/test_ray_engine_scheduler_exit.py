@@ -1,8 +1,4 @@
-"""Tests for RayEngine's scheduler-exit monitor and health probe (requires Ray, no GPU).
-
-Stand-in actors replace the scheduler actors: ``run_event_loop`` blocks, like
-the real one, until the test ends it or kills the actor. A stand-in tokenizer
-manager records what the engine forwards to it and answers, or ignores, probes.
+"""RayEngine scheduler-exit monitor and health probe (requires Ray, no GPU).
 
 Usage:
     python -m pytest test/manual/test_ray_engine_scheduler_exit.py -v
@@ -56,7 +52,6 @@ class TestRayEngineSchedulerExit(CustomTestCase):
             for _ in range(num_actors)
         ]
         refs = [actor.run_event_loop.remote(fail=fail) for actor in actors]
-        # Messages the engine passes to report_scheduler_exit.
         messages: queue.Queue = queue.Queue()
         engine = RayEngine.__new__(RayEngine)
         engine._scheduler_monitor_stopped = threading.Event()
@@ -144,8 +139,7 @@ class TestRayEngineHealthProbe(CustomTestCase):
         self.assertEqual(engine.tokenizer_manager.rid_to_state, {})
 
     def test_exit_during_probe_fails_it(self):
-        """Output that arrives after a scheduler exit (sent before it, or by
-        surviving ranks) must not pass a probe that was already waiting."""
+        """Output arriving after a scheduler exit must not pass a waiting probe."""
         engine = self._engine(answers=False)
 
         async def run():

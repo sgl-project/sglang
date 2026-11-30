@@ -259,6 +259,16 @@ def _make_tokenizer_manager(case) -> TokenizerManager:
     return tm
 
 
+async def _wait_until(predicate, timeout: float = 2) -> None:
+    """Yield to the event loop until predicate() is true."""
+
+    async def poll():
+        while not predicate():
+            await asyncio.sleep(0)
+
+    await asyncio.wait_for(poll(), timeout)
+
+
 def _make_req_state(rid: str = "test_rid") -> ReqState:
     """Create a minimal ReqState for testing."""
     obj = Mock(spec=GenerateReqInput)
@@ -475,11 +485,7 @@ class TestEngineResponseWait(unittest.IsolatedAsyncioTestCase):
 
 
 class TestSchedulerExit(unittest.IsolatedAsyncioTestCase):
-    """A scheduler the subprocess watchdog cannot see (a Ray actor) has exited.
-
-    Before report_scheduler_exit, pending and new requests waited forever for
-    outputs the dead scheduler would never send.
-    """
+    """report_scheduler_exit fails pending and new requests with 503."""
 
     async def asyncSetUp(self):
         self.tm = _make_tokenizer_manager(self)
@@ -508,25 +514,24 @@ class TestSchedulerExit(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.tm.is_healthy())
 
     async def test_report_from_another_thread_cleans_up_on_handle_loop(self):
-        """RayEngine reports from its monitor thread; request state must only be
-        touched on the handle loop."""
+        """Request state is only touched on the handle loop."""
         fail_requests = self.tm._fail_requests_after_scheduler_exit
         fail_threads = []
 
-        def record_thread_and_fail():
+        async def record_thread_and_fail():
             fail_threads.append(threading.current_thread())
-            fail_requests()
+            await fail_requests()
 
         self.tm._fail_requests_after_scheduler_exit = record_thread_and_fail
         await asyncio.to_thread(
             self.tm.report_scheduler_exit, "SGLang scheduler actor died"
         )
-        await asyncio.sleep(0)
+        await _wait_until(lambda: fail_threads)
         self.assertEqual(fail_threads, [threading.current_thread()])
         self.assertEqual(self.tm.server_status, ServerStatus.UnHealthy)
 
     async def test_report_before_handle_loop_only_sets_flag(self):
-        """With no handle loop no request is pending, so only the flag is set."""
+        """With no handle loop, only the flag is set."""
         self.tm.event_loop = None
         self.tm.report_scheduler_exit("SGLang scheduler actor died")
         self.assertEqual(self.tm.scheduler_exit_error, "SGLang scheduler actor died")
@@ -2114,9 +2119,7 @@ class TestAbortBeforeDispatch(CustomTestCase):
         side_effect=lambda obj, **kwargs: obj,
     )
     def test_scheduler_exit_during_preprocessing_fails_with_503(self, _wrap_shm):
-        """A scheduler exit while a request is suspended before dispatch must not
-        drop the state its handler still reads: the request is not dispatched and
-        fails with 503, not a KeyError."""
+        """A request suspended before dispatch fails with 503, not a KeyError."""
         for stage in ("tokenize", "publish"):
             with self.subTest(stage=stage):
                 tm = self._make_tm(self)
@@ -2144,11 +2147,9 @@ class TestAbortBeforeDispatch(CustomTestCase):
                     )
                     task = asyncio.create_task(tm.generate_request(obj).__anext__())
                     await asyncio.wait_for(entered.wait(), timeout=2)
-                    # generate_request started the handle loop on this loop.
                     tm.event_loop = asyncio.get_running_loop()
                     tm.report_scheduler_exit("SGLang scheduler actor died")
-                    await asyncio.sleep(0)
-                    self.assertIn(rid, tm.rid_to_state)
+                    await _wait_until(lambda: tm.rid_to_state[rid].abort_sent)
                     release.set()
                     return await asyncio.wait_for(task, timeout=2)
 
@@ -2164,18 +2165,15 @@ class TestAbortBeforeDispatch(CustomTestCase):
                 )
 
     def test_scheduler_exit_fails_request_held_by_pause(self):
-        """A request held by a pause must fail with 503 when the scheduler exits,
-        not wait for a continue that may never come."""
+        """A request held by a pause fails with 503 when the scheduler exits."""
         tm = self._make_tm(self)
-        tm.asyncio_tasks = set()
         rid = "held_by_pause"
         obj = GenerateReqInput(text="prompt", rid=rid, sampling_params={})
 
         async def drive():
             tm.is_pause = True
             task = asyncio.create_task(tm.generate_request(obj).__anext__())
-            while rid not in tm.rid_to_state:
-                await asyncio.sleep(0)
+            await _wait_until(lambda: rid in tm.rid_to_state)
             # No await between creating the state and the gate.
             self.assertTrue(tm.rid_to_state[rid].waiting_at_pause_gate)
             tm.event_loop = asyncio.get_running_loop()

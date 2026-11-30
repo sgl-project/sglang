@@ -47,11 +47,9 @@ from sglang.srt.server_args import PortArgs, ServerArgs, compute_world_size
 
 logger = logging.getLogger(__name__)
 
-# Bounds how long a stopped scheduler monitor keeps its thread alive; arbitrary.
 _SCHEDULER_MONITOR_POLL_S = 5.0
-# Same default as /health_generate's SGLANG_HEALTH_CHECK_TIMEOUT.
+# Same default as SGLANG_HEALTH_CHECK_TIMEOUT.
 _HEALTH_PROBE_TIMEOUT_S = 20.0
-# Arbitrary; sets how fast check_health returns once a scheduler answers.
 _HEALTH_PROBE_POLL_S = 0.1
 
 
@@ -60,8 +58,7 @@ class RaySchedulerInitResult(SchedulerInitResult):
     """SchedulerInitResult that also holds Ray actor handles for cleanup."""
 
     scheduler_actors: list = dataclasses.field(default_factory=list)
-    # One ref per scheduler actor's run_event_loop; it resolves only when the loop
-    # returns or the actor dies.
+    # One per scheduler actor; resolves when its event loop ends or the actor dies.
     event_loop_refs: list = dataclasses.field(default_factory=list)
 
 
@@ -266,12 +263,9 @@ class RayEngine(Engine):
         ).start()
 
     async def check_health(self, timeout_s: float = _HEALTH_PROBE_TIMEOUT_S) -> None:
-        """Raise if a scheduler exited or the schedulers stop answering.
+        """Raise if a scheduler exited or sends no output within timeout_s.
 
-        Sends a one-token probe as /health_generate does: an idle scheduler runs
-        it, a busy one acknowledges it from its event loop, and any scheduler
-        output within ``timeout_s`` counts as an answer. A host such as a serving
-        framework calls this to decide whether to replace the engine.
+        Sends a one-token probe, as /health_generate does.
         """
         if self._scheduler_exit_error is not None:
             raise self._scheduler_exit_error
@@ -304,11 +298,10 @@ class RayEngine(Engine):
         task = asyncio.create_task(send_probe())
         try:
             while True:
-                # Checked on every poll: a scheduler that exits during the probe
-                # fails it even if outputs it sent earlier still arrive.
+                # Outputs sent before an exit must not pass the probe.
                 if self._scheduler_exit_error is not None:
                     raise self._scheduler_exit_error
-                # Compared against real_time(), which is time.time().
+                # last_receive_tstamp is wall-clock time.
                 if self.tokenizer_manager.last_receive_tstamp > sent_at:
                     return
                 if task.done() and task.exception() is not None:
@@ -326,7 +319,7 @@ class RayEngine(Engine):
         """Report the first scheduler event loop to end, unless shutdown() ended it."""
         refs = self._scheduler_init_result.event_loop_refs
         done = []
-        # Poll so shutdown() and Ray teardown are not stuck behind a blocking wait.
+        # Poll so shutdown() and Ray teardown are not stuck behind ray.wait.
         while not done and not self._scheduler_monitor_stopped.is_set():
             if not ray.is_initialized():
                 return

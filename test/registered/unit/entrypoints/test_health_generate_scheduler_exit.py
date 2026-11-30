@@ -1,9 +1,4 @@
-"""/health_generate after a scheduler outside the process tree (a Ray actor) exited.
-
-Requests are rejected with 503 then, so the health endpoint must answer 503 too:
-output that arrives after the exit (sent before it, or by surviving data-parallel
-ranks) must not mark the server Up again.
-"""
+"""/health_generate returns 503 after report_scheduler_exit, even if output arrives."""
 
 import asyncio
 import time
