@@ -1181,6 +1181,11 @@ class DSV4Metadata:
     q_pad_buffer: Optional[torch.Tensor] = None
     # Set once a CUDA graph captures q_pad_buffer; it may not grow after that.
     q_pad_captured: bool = False
+    # Breakable prefill graph capture only: the backend's pool of padded query
+    # buffers, shared by every captured token shape. The shapes replay one at a
+    # time and only the real heads are written, so one zeroed buffer of the
+    # largest shape serves them all instead of one buffer per shape.
+    q_pad_pool: Optional[Dict[Tuple, List[torch.Tensor]]] = None
 
     # What the candidate-source layer published for the index-source layers after
     # it, in the implementation's own type; never copied from the host.
@@ -3367,6 +3372,9 @@ class DeepseekV4AttnBackend(
                     forward_batch.out_cache_loc
                 ).to(torch.int32)
             )
+        self.forward_metadata.q_pad_pool = self.__dict__.setdefault(
+            "_bcg_q_pad_pool", {}
+        )
         self._activate_request_window()
         with_tail = (
             self.enable_decoder_swa_bounded_replay
