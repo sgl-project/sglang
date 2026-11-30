@@ -38,6 +38,11 @@ class TransferKVChunk:
     # The room's send record this chunk was counted in when queued (a
     # `SendRecord`); the worker reports the chunk finished to it only.
     send_record: Optional[object] = None
+    # Send stats (SGLANG_PD_DCP_SEND_STATS): enqueue / dequeue times
+    # and the worker's wait on the host-index copy, in perf_counter seconds.
+    enq_ts: Optional[float] = None
+    deq_ts: Optional[float] = None
+    idx_wait_s: float = 0.0
 
 
 def bind_thread_to_device(gpu_id: int) -> None:

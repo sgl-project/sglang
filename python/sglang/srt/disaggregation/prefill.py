@@ -30,6 +30,7 @@ from typing import TYPE_CHECKING, Dict, List, Optional
 import numpy as np
 import torch
 
+from sglang.srt.disaggregation import pd_prefill_early_result as _early_result
 from sglang.srt.disaggregation.base import KVPoll
 from sglang.srt.disaggregation.base.conn import StateType
 from sglang.srt.disaggregation.checksum import (
@@ -990,11 +991,33 @@ class SchedulerDisaggregationPrefillMixin:
         batch = None
         batch_result = None
         war_barrier_pending = False
+        # Process a complete older result before the next launch.
+        early_result = self._early_result_enabled(
+            continuous_input_polling=self.enable_continuous_input_polling,
+            poll_transfers_while_waiting=poll_transfers_while_waiting,
+            poll_hicache_while_waiting=poll_hicache_while_waiting,
+        )
+        early_stats = _early_result.EarlyResultStats(
+            enabled=_early_result.STATS_ENABLED,
+            reorder=early_result,
+            rank_tag=f" [DP{get_parallel().attn_dp_rank} TP{get_parallel().tp_rank}]",
+        )
+        # Polling with the stock order: the check is skipped (it would need a
+        # shard collective outside the existing wait protocol).
+        early_check = early_result or (
+            early_stats.enabled
+            and not (
+                self.enable_continuous_input_polling
+                or poll_transfers_while_waiting
+                or poll_hicache_while_waiting
+            )
+        )
 
         while True:
             if self.gracefully_exit:
                 break
             self.increment_scheduler_iterations()
+            processed_early = False
 
             # A result wait takes new work only with continuous input polling.
             should_ingest_requests = (
@@ -1052,17 +1075,33 @@ class SchedulerDisaggregationPrefillMixin:
                 if batch:
                     if self.enable_staging:
                         self.maybe_prefetch_staging_for_batch(batch)
+                    processed_early = early_check and self._process_ready_result_early(
+                        batch,
+                        batch_result_completion_status,
+                        early_stats,
+                        reorder=early_result,
+                    )
+                    early_stats.run_begin()
                     batch_result = self.run_batch(batch)
-                    if self._war_barrier_is_coarse():
-                        # Defer a whole-forward barrier past result processing: it and
-                        # the transfer queue mutate no request in this forward (a
-                        # continuing chunked one is only read).
+                    early_stats.run_end()
+                    if processed_early:
+                        # Submit the backups queued by that processing where the
+                        # stock order does: after the launch, so their copies are
+                        # fenced behind this forward as before.
+                        self.tree_cache.flush_pending_backups()
+                    if early_result or self._war_barrier_is_coarse():
+                        # Defer the barrier past result processing: it and the
+                        # transfer queue mutate no request in this forward (a
+                        # continuing chunked one is only read). The early result send defers
+                        # the per-shared-read barrier too, so a send's host-index
+                        # copy never queues behind this forward.
                         war_barrier_pending = True
                     else:
                         self._apply_war_barrier()
                     self.result_queue.append((batch.copy(), batch_result))
                 else:
                     batch_result = None
+                    processed_early = False
 
             if self.last_batch:
                 # L3 I/O (fenced on forward_stream) also makes the wait poll, so
@@ -1102,9 +1141,15 @@ class SchedulerDisaggregationPrefillMixin:
                             )
                         self._yield_gil_if_needed()
                         continue
-                # Process the oldest batch result.
-                oldest_batch, oldest_batch_result = self.result_queue.popleft()
-                self.process_batch_result(oldest_batch, oldest_batch_result)
+                if not processed_early:
+                    # Process the oldest batch result.
+                    oldest_batch, oldest_batch_result = self.result_queue.popleft()
+                    t_pbr = time.perf_counter()
+                    self.process_batch_result(oldest_batch, oldest_batch_result)
+                    if early_check:
+                        early_stats.note_process(
+                            False, (time.perf_counter() - t_pbr) * 1e3, t_pbr
+                        )
             elif batch is None:
                 # When the server is idle, do self-check and re-init some states
                 self.on_idle()
@@ -1124,6 +1169,96 @@ class SchedulerDisaggregationPrefillMixin:
             self.last_batch = batch
             waiting_for_batch_result = False
             self.invariant_checker.run(CheckPhase.BUSY, batch)
+
+    def _early_result_enabled(
+        self: Scheduler,
+        *,
+        continuous_input_polling: bool,
+        poll_transfers_while_waiting: bool,
+        poll_hicache_while_waiting: bool,
+    ) -> bool:
+        """Whether to process a complete result before the next launch.
+
+        Only in the plain overlap loop: the wait-polling modes have their own
+        readiness protocol. The decision is shared by the attention-DP shard;
+        attention-CP peers sit outside it, so CP must be 1.
+        """
+        if not _early_result.ENABLED:
+            return False
+        reasons = []
+        if (
+            continuous_input_polling
+            or poll_transfers_while_waiting
+            or poll_hicache_while_waiting
+        ):
+            reasons.append("a result-wait polling mode is on")
+        if get_parallel().attn_cp_size != 1:
+            reasons.append("attention CP > 1")
+        if not self.is_generation or self.dllm_config is not None:
+            reasons.append("not autoregressive generation")
+        if reasons:
+            logger.warning(
+                "early prefill result processing disabled: %s",
+                "; ".join(reasons),
+            )
+            return False
+        logger.info(
+            "early prefill result processing on: a complete result is "
+            "processed (and its KV sent) before the next forward launch"
+        )
+        return True
+
+    def _process_ready_result_early(
+        self: Scheduler,
+        next_batch: ScheduleBatch,
+        status_buf: torch.Tensor,
+        stats: "_early_result.EarlyResultStats",
+        *,
+        reorder: bool,
+    ) -> bool:
+        """Process the oldest result now if its forward is complete on every
+        rank of the attention-DP shard. Never waits for the GPU.
+
+        ``next_batch`` is selected but not launched yet. Result processing reads
+        ``Req.inflight_steps`` (a chunked request whose final chunk is in the
+        next batch has left the chunked slot and is told apart from a yielded
+        one by its step in flight), and launch is what counts that step. It is
+        counted here for the duration of the processing, so the result sees the
+        request state of the stock order, where the next batch is launched first.
+        """
+        if not self.last_batch or not self.result_queue:
+            return False
+        oldest_batch, oldest_result = self.result_queue[0]
+        state = _early_result.local_result_state(oldest_result)
+        ready_local = state == 2
+        if not reorder:
+            # Stats only (stock order): no collective, no action.
+            stats.note_check(ready_local, ready_local)
+            return False
+        if self.dp_tp_group.world_size > 1:
+            status_buf.fill_(state)
+            torch.distributed.all_reduce(
+                status_buf,
+                op=torch.distributed.ReduceOp.MIN,
+                group=self.dp_tp_cpu_group,
+            )
+            state = int(status_buf.item())
+        ready = state == 2
+        stats.note_check(ready_local, ready)
+        if not ready:
+            return False
+        self.result_queue.popleft()
+        t_pbr = time.perf_counter()
+        pending = tuple(next_batch.reqs)
+        for req in pending:
+            req.inflight_steps += 1
+        try:
+            self.process_batch_result(oldest_batch, oldest_result, flush_backups=False)
+        finally:
+            for req in pending:
+                req.inflight_steps -= 1
+        stats.note_process(True, (time.perf_counter() - t_pbr) * 1e3, t_pbr)
+        return True
 
     def is_disagg_prefill_batch_result_ready(
         self: Scheduler,

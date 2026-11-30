@@ -5960,6 +5960,7 @@ class Scheduler(
         self,
         batch: ScheduleBatch,
         result: Union[GenerationBatchResult, EmbeddingBatchResult],
+        flush_backups: bool = True,
     ):
         self.deferred_responses.stream_released()
         # Flush async trace ops here: in overlap mode this CPU work runs while
@@ -6005,7 +6006,10 @@ class Scheduler(
         self._on_step_processed(batch, result)
 
         # Submit this batch's queued host backups before the next scheduler step.
-        self.tree_cache.flush_pending_backups()
+        # A result processed ahead of the next launch leaves the submit
+        # to the caller, after that launch (the copies fence on forward_stream).
+        if flush_backups:
+            self.tree_cache.flush_pending_backups()
 
         self._record_step_counters(batch, result)
 

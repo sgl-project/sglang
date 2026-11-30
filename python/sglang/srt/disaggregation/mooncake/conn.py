@@ -15,6 +15,7 @@ import numpy.typing as npt
 import torch
 from prometheus_client import Counter
 
+from sglang.srt.disaggregation import pd_prefill_early_result as _early_result
 from sglang.srt.disaggregation.base.conn import KVArgs, KVPoll, StateType
 from sglang.srt.disaggregation.common.conn import (
     ABORT_ACK_TAG,
@@ -3821,6 +3822,12 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 # the worker, not the scheduler, before reading source KV.
                 # A room that already failed skips the wait; the status check
                 # below then drops the chunk, including on an abort during it.
+                _t_wait = (
+                    time.perf_counter()
+                    if _early_result.SEND_STATS is not None
+                    and kv_chunk.deq_ts is None
+                    else None
+                )
                 if kv_chunk.wait_event is not None:
                     if (
                         kv_chunk.room in self.request_status
@@ -3831,6 +3838,12 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 if kv_chunk.indices_event is not None:
                     kv_chunk.indices_event.synchronize()
                     kv_chunk.indices_event = None
+                if _t_wait is not None:
+                    kv_chunk.deq_ts = _t_wait
+                    kv_chunk.idx_wait_s = time.perf_counter() - _t_wait
+                    _early_result.SEND_STATS.note_index_wait(
+                        kv_chunk.idx_wait_s * 1e3
+                    )
                 if isinstance(kv_chunk.prefill_kv_indices, torch.Tensor):
                     kv_chunk.prefill_kv_indices = kv_chunk.prefill_kv_indices.numpy()
 
@@ -4297,6 +4310,19 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 if kv_chunk.room in self._staging_outstanding:
                     self._staging_outstanding[kv_chunk.room] -= 1
                 self.note_send_finished(kv_chunk.room, kv_chunk.send_record)
+                if (
+                    _early_result.SEND_STATS is not None
+                    and kv_chunk.is_last_chunk
+                    and kv_chunk.enq_ts is not None
+                    and kv_chunk.deq_ts is not None
+                ):
+                    _now = time.perf_counter()
+                    _early_result.SEND_STATS.note_last_chunk(
+                        (kv_chunk.deq_ts - kv_chunk.enq_ts) * 1e3,
+                        kv_chunk.idx_wait_s * 1e3,
+                        (_now - kv_chunk.enq_ts) * 1e3,
+                        (_now - kv_chunk.deq_ts) * 1e3,
+                    )
                 if self.enable_deferred_decode_kv_release:
                     # In-flight write finished; if aborted and nothing outstanding,
                     # the pages are idle -> release the held ack.
@@ -4664,6 +4690,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 wait_event=wait_event,
                 indices_event=indices_event,
                 send_record=self.send_record(bootstrap_room),
+                enq_ts=(
+                    time.perf_counter() if _early_result.SEND_STATS is not None else None
+                ),
             )
         )
         self.note_send_enqueued(bootstrap_room)
