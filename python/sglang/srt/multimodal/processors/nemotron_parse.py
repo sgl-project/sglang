@@ -48,10 +48,16 @@ class NemotronParseProcessor(BaseMultimodalProcessor):
                 image_token="<pad>", image_token_id=self.hf_config.image_token_index
             ).build(self._processor),
         )
-        image_inputs = await asyncio.get_running_loop().run_in_executor(
-            self.io_executor,
-            lambda: self._processor.image_processor(base.images, return_tensors="pt"),
-        )
+
+        def preprocess_image(processor):
+            return processor.image_processor(base.images, return_tensors="pt")
+
+        if self.mm_processor_executor is None:
+            image_inputs = await asyncio.get_running_loop().run_in_executor(
+                self.io_executor, preprocess_image, self._processor
+            )
+        else:
+            image_inputs = await self._run_mm_processor(preprocess_image)
         image_size = image_inputs["image_sizes"][0].tolist()
         content_size = image_inputs["content_sizes"][0].tolist()
         patch = self.hf_config.encoder.patch_size

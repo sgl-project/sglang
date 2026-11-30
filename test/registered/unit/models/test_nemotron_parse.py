@@ -63,6 +63,7 @@ class TestParseProcessor(CustomTestCase):
         self.addCleanup(self.pool.shutdown)
         self.processor = object.__new__(NemotronParseProcessor)
         self.processor.io_executor = self.pool
+        self.processor.mm_processor_executor = None
         self.processor.hf_config = SimpleNamespace(
             image_token_index=1, encoder=SimpleNamespace(patch_size=16)
         )
@@ -99,6 +100,20 @@ class TestParseProcessor(CustomTestCase):
         self.processor._tokenizer.encode.assert_called_once_with(
             "</s><s><predict_bbox>", add_special_tokens=False
         )
+
+    def test_uses_worker_image_processor(self):
+        worker = Mock()
+        worker.image_processor.return_value = (
+            self.processor._processor.image_processor.return_value
+        )
+        self.processor.mm_processor_executor = Mock(
+            run=AsyncMock(side_effect=lambda fn: fn(processor=worker))
+        )
+        self.process([2, 0])
+        worker.image_processor.assert_called_once_with(
+            self.processor.load_mm_data.return_value.images, return_tensors="pt"
+        )
+        self.processor._processor.image_processor.assert_not_called()
 
     def test_geometry_is_part_of_cache_identity(self):
         first = self.process([2, 0]).mm_items[0]
