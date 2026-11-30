@@ -531,9 +531,15 @@ class Step5Detector(BaseReasoningFormatDetector):
         stream_reasoning: bool = True,
         force_reasoning: bool = True,
         continue_final_message: bool = False,
-        previous_content: str = "",
+        previous_content: str | list | None = "",
         force_nonempty_content: bool = False,
     ):
+        if isinstance(previous_content, list):
+            previous_content = " ".join(
+                part.text
+                for part in previous_content
+                if isinstance(part, ChatCompletionMessageContentTextPart)
+            )
         super().__init__(
             "<think>",
             "</think>",
@@ -541,20 +547,10 @@ class Step5Detector(BaseReasoningFormatDetector):
             stream_reasoning=stream_reasoning,
             tool_start_token="<tool_call>",
             continue_final_message=continue_final_message,
-            previous_content=previous_content,
+            previous_content=previous_content or "",
             force_nonempty_content=force_nonempty_content,
         )
-        previous_content = self.previous_content or ""
-        if isinstance(previous_content, list):
-            previous_content = "".join(
-                part.text
-                for part in previous_content
-                if isinstance(part, ChatCompletionMessageContentTextPart)
-            )
-        if (
-            self.think_end_token in previous_content
-            or self._find_tool_start(previous_content) != -1
-        ):
+        if self._find_tool_start(self.previous_content) != -1:
             self._in_reasoning = False
 
     def _parse_streaming_increment_impl(self, new_text: str) -> StreamingParseResult:
