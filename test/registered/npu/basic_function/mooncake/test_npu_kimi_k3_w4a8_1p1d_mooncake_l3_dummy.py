@@ -136,8 +136,10 @@ HICACHE_ARGS = [
     "--hicache-io-backend",
     "kernel_ascend",
     "--enable-cache-report",
+    # 1.2x the device pool, matching the K3 recipe: large enough that the L2
+    # host bench can retain the prefixes the device evicts.
     "--hicache-ratio",
-    0.5,
+    1.2,
     "--hicache-write-policy",
     "write_through",
     "--hicache-mem-layout",
@@ -202,9 +204,9 @@ def _build_dummy_override():
 class TestNPUKimiK3W4A8_1P1D_Dummy(TestNpuAccuracyMultiNodePdSepTestCaseBase):
     """Kimi-K3-w4a8 1P1D: PD hand-off + L2/L3 HiCache, no accuracy."""
 
-    # Any host/storage traffic must be non-zero; a zero threshold stays
-    # meaningful because assert_metrics checks strictly greater.
-    min_hit_rate_pcts = {"host": 0, "storage": 0}
+    # The asserted tiers are set per bench by _run_gsp_tier_bench: a uniform
+    # shared-prefix workload cannot hit L2 and L3 at the same time, so each
+    # tier gets a working set sized for it.
 
     @classmethod
     def setUpClass(cls):
@@ -320,24 +322,64 @@ class TestNPUKimiK3W4A8_1P1D_Dummy(TestNpuAccuracyMultiNodePdSepTestCaseBase):
             len(chunks), 1, "streaming completion returned no incremental chunks"
         )
 
-    def test_npu_kimi_k3_w4a8_1p1d_l2_l3_hit_rate(self):
-        """GSP bench; assert_metrics checks the L2 host and L3 storage hit rates."""
+    def _run_gsp_tier_bench(self, tiers, *, seed, **bench_kwargs):
+        """Run one GSP bench and assert only the requested HiCache tiers.
+
+        L2 and L3 cannot both be hit by one uniform shared-prefix workload with
+        a fixed device/host split: keeping a prefix in host until reuse needs
+        ``working_set <= device + host``, while forcing traffic to L3 needs
+        ``working_set > device + host``. Each tier therefore gets its own bench.
+        """
         metrics = run_bench_serving(
             host=self.host,
             port=self.port,
             model_path=self.model_config.get("model_path"),
             dataset_name="generated-shared-prefix",
-            num_prompts=64,
-            input_len=16384,
-            output_len=64,
-            max_concurrency=4,
-            gsp_num_groups=8,
-            gsp_prompts_per_group=8,
-            seed=42,
-            warmup_requests=2,
+            seed=seed,
             cache_report=True,
+            **bench_kwargs,
         )
-        assert_metrics(self, metrics)
+        previous = getattr(self, "min_hit_rate_pcts", None)
+        self.min_hit_rate_pcts = tiers
+        try:
+            assert_metrics(self, metrics)
+        finally:
+            self.min_hit_rate_pcts = previous
+
+    def test_npu_kimi_k3_w4a8_1p1d_l2_host_hit_rate(self):
+        """Hot prefixes overflow L1 but stay in the L2 host pool for reuse."""
+        # 3 groups x ~32k prefix = ~96k, above the 64k device pool. Two
+        # neighbouring prefixes (~64k) fit the 1.2x host pool, so a prefix
+        # evicted by the other two is reused from host.
+        self._run_gsp_tier_bench(
+            {"host": 0},
+            seed=7,
+            num_prompts=24,
+            input_len=32768,
+            output_len=32,
+            max_concurrency=3,
+            gsp_num_groups=3,
+            gsp_prompts_per_group=8,
+            repeat_rate=0.98,
+            warmup_requests=2,
+        )
+
+    def test_npu_kimi_k3_w4a8_1p1d_l3_storage_hit_rate(self):
+        """A working set above device+host forces hits from the L3 store."""
+        # 12 groups x ~16k prefix = ~192k, above the ~144k device+host pool, so
+        # evicted prefixes are dropped to the Mooncake store and read back.
+        self._run_gsp_tier_bench(
+            {"storage": 0},
+            seed=11,
+            num_prompts=36,
+            input_len=16384,
+            output_len=32,
+            max_concurrency=4,
+            gsp_num_groups=12,
+            gsp_prompts_per_group=3,
+            repeat_rate=0.98,
+            warmup_requests=2,
+        )
 
 
 if __name__ == "__main__":
