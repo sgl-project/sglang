@@ -97,10 +97,12 @@ class Ernie5_5LowLatencyMoE:
         enabled = (
             getattr(quant_config, "is_fp4_experts", False)
             and par.moe_tp_size == par.tp_size
+            and par.tp_size in (1, 4)
         )
         if not enabled:
             print_info_once(
-                "ERNIE5.5 mega_ll_moe: stock path (needs MXFP4 experts, MoE TP == TP)"
+                "ERNIE5.5 mega_ll_moe: stock path (needs MXFP4 experts, MoE TP == TP, "
+                "and TP 1 or 4)"
             )
         return enabled
 

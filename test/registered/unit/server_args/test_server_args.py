@@ -193,6 +193,64 @@ class TestServerArgsPositionalOrder(CustomTestCase):
         )
 
 
+class TestErnie55LowLatencyDecode(CustomTestCase):
+    def test_resolved_topology(self):
+        from sglang.srt.arg_groups.model_hook import handle_model_capability_adjustments
+        from sglang.srt.arg_groups.model_overrides import ernie55
+        from sglang.srt.configs.ernie55 import ERNIE5_5_MOE_ARCH
+
+        flag = envs.SGLANG_ERNIE55_LOW_LATENCY_DECODE
+        mega = envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION
+        sync = envs.SGLANG_SPEC_TP_SYNC
+        for requested, sm100, fields, enabled in (
+            (True, True, {}, True),
+            (True, True, {"dp_size": 2}, True),
+            (False, True, {}, False),
+            (True, False, {}, False),
+            (True, True, {"tp_size": 1}, False),
+            (True, True, {"tp_size": 2}, False),
+            (True, True, {"tp_size": 8, "attn_dp_size": 2, "ep_size": 2}, False),
+            (True, True, {"attn_dp_size": 2}, False),
+            (True, True, {"moe_a2a_backend": "deepep"}, False),
+        ):
+            args = ServerArgs(
+                model_path="dummy",
+                device="cuda",
+                kv_cache_dtype="fp8_e4m3",
+                **({"tp_size": 4} | fields),
+            )
+            args._model_config = SimpleNamespace(
+                hf_config=SimpleNamespace(architectures=[ERNIE5_5_MOE_ARCH]),
+                joint_head_config=None,
+                pointer_head=None,
+                is_multimodal=False,
+            )
+            rejected = requested and not enabled
+            with (
+                self.subTest(requested=requested, sm100=sm100, **fields),
+                patch.dict(os.environ),
+                flag.override(requested),
+                override_platform(is_sm100=sm100),
+            ):
+                mega.clear()
+                sync.clear()
+                with (self.assertLogs if rejected else self.assertNoLogs)(
+                    ernie55.logger, "WARNING"
+                ) as log:
+                    ernie55._ernie55_overrides(args, args._model_config.hf_config)
+                    handle_a2a_moe(args)
+                    handle_model_capability_adjustments(args)
+                if rejected:
+                    self.assertEqual(len(log.records), 1)
+                    self.assertIn(flag.name, log.output[0])
+                self.assertEqual(flag.get(), enabled)
+                self.assertEqual(mega.is_set(), enabled)
+                self.assertEqual(sync.is_set(), enabled)
+                if enabled:
+                    self.assertTrue(mega.get())
+                    self.assertEqual(sync.get(), "rng")
+
+
 class TestMuseSparkLaunchDefaults(CustomTestCase):
     """Minimal recipes must resolve before generic memory/backend defaults."""
 

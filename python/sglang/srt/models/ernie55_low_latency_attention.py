@@ -57,28 +57,39 @@ from sglang.srt.models.deepseek_v2 import DeepseekV2AttentionMLA
 from sglang.srt.models.deepseek_v4 import MQALayer
 from sglang.srt.models.deepseek_v4_mhc import AttnOutput
 from sglang.srt.models.ernie55 import Ernie5_5HcaAttention, Ernie5_5MlaAttention
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_parallel, get_platform
 from sglang.srt.state_capturer.indexer_topk import maybe_capture_indexer_topk
 from sglang.srt.utils import print_info_once
 
 
 class Ernie5_5LowLatencyAttentionMixin:
     def _init_low_latency(
-        self, last_linear: torch.nn.Module, supported: bool = True
+        self,
+        last_linear: torch.nn.Module,
+        push_elements_per_token: int,
+        *,
+        supported: bool,
     ) -> None:
         group = get_tp_group()
         comm = group.ca_comm
-        self._enabled = (
+        self._max_tokens = 0
+        if (
             supported
+            and get_platform().is_sm100
             and self._gate_stream is not None
             and get_parallel().attn_tp_size == group.world_size
             and isinstance(comm, CustomAllReduceV2)
             and not comm.disabled
-        )
-        if not self._enabled:
+        ):
+            self._max_tokens = min(
+                Ernie5_5LowLatencyGemm.MAX_TOKENS,
+                comm._max_push_size
+                // (push_elements_per_token * torch.bfloat16.itemsize),
+            )
+        if not self._max_tokens:
             print_info_once(
                 f"ERNIE5.5 low-latency {type(self).__name__}: stock path "
-                "(needs multi-stream overlap and custom all-reduce v2 over attn TP; "
+                "(needs SM100, multi-stream overlap and custom all-reduce v2 over attn TP; "
                 "MLA also needs an fp8 KV cache and DSA indexer fusion)"
             )
             return
@@ -96,8 +107,7 @@ class Ernie5_5LowLatencyAttentionMixin:
         return (
             get_is_capture_mode()
             and (mode.is_decode() or mode.is_target_verify())
-            and 1 <= x.shape[0] <= Ernie5_5LowLatencyGemm.MAX_TOKENS
-            and self._enabled
+            and 1 <= x.shape[0] <= self._max_tokens
         )
 
     def _convert_weights(self) -> None:
@@ -125,7 +135,11 @@ class Ernie5_5LowLatencyHcaAttention(
     def __init__(self, config, layer_id, quant_config, prefix, alt_streams=None):
         super().__init__(config, layer_id, quant_config, prefix, alt_streams)
         self._gate_stream = alt_streams[-1] if alt_streams else None
-        self._init_low_latency(self.wo_a)
+        self._init_low_latency(
+            self.wo_a,
+            self.n_local_heads * self.head_dim,
+            supported=self.wo_a_fp8 and self.fuse_wqa_wkv,
+        )
 
     def forward(
         self, x, positions, forward_batch, x_quant=None, defer_all_reduce=False
@@ -312,6 +326,7 @@ class Ernie5_5LowLatencyMlaAttention(
             self._gate_stream = alt_streams[-1]
         self._init_low_latency(
             self.q_b_proj,
+            self.num_local_heads * self.v_head_dim,
             supported=self.kv_cache_dtype == "fp8_e4m3"
             and self.indexer.use_dsa_indexer_fusion,
         )
@@ -329,23 +344,28 @@ class Ernie5_5LowLatencyMlaAttention(
             return super().forward(
                 positions, hidden_states, forward_batch, zero_allocator
             )
-        if x_quant is not None and self._use_low_latency(hidden_states, forward_batch):
-            with get_attn_backend().mla_layer_context():
+        with get_attn_backend().mla_layer_context():
+            backend = get_attn_backend()
+            if (
+                x_quant is not None
+                and self._use_low_latency(hidden_states, forward_batch)
+                and backend.use_fused_topk
+                and backend.hisparse_coordinator is None
+            ):
                 return AttnOutput(
                     self._low_latency_forward(
                         positions, hidden_states, forward_batch, x_quant
                     )
                 )
-        get_attn_tp_context().set_attn_inputs(
-            AttentionInputs(hidden_states, forward_batch, self.prepare_qkv_latent)
-        )
-        try:
-            with get_attn_backend().mla_layer_context():
+            get_attn_tp_context().set_attn_inputs(
+                AttentionInputs(hidden_states, forward_batch, self.prepare_qkv_latent)
+            )
+            try:
                 out = DeepseekV2AttentionMLA.forward(
                     self, positions, hidden_states, forward_batch, zero_allocator
                 )
-        finally:
-            get_attn_tp_context().clear_attn_inputs()
+            finally:
+                get_attn_tp_context().clear_attn_inputs()
         return AttnOutput(out[0])
 
     def _step_metadata(self, backend, forward_batch, num_tokens: int):

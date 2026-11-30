@@ -17,6 +17,9 @@ from sglang.srt.arg_groups.model_override_base import (
     resolving_view,
     use_mla_backend,
 )
+from sglang.srt.arg_groups.model_overrides.ernie55 import (
+    configure_ernie55_low_latency_decode,
+)
 from sglang.srt.arg_groups.model_overrides.gemma4 import gemma4_attention_backends
 from sglang.srt.arg_groups.overrides import (
     _deepseek_moe_quant_resolution,
@@ -36,6 +39,7 @@ from sglang.srt.arg_groups.overrides import (
 )
 from sglang.srt.arg_groups.resolution_hooks import run_hook
 from sglang.srt.configs.embedding_model_spec import BCGPrefillPolicy
+from sglang.srt.configs.ernie55 import ERNIE5_5_MOE_ARCH
 from sglang.srt.configs.linear_attn_model_registry import get_linear_attn_spec
 from sglang.srt.connector import ConnectorType
 from sglang.srt.environ import envs
@@ -686,6 +690,8 @@ def handle_model_capability_adjustments(server_args: Any):
 
     model_config = model_config_of(server_args)
     hf_config = model_config.hf_config
+    if ERNIE5_5_MOE_ARCH in getattr(hf_config, "architectures", []):
+        configure_ernie55_low_latency_decode(cfg)
 
     # HRM-Text needs bidirectional prompt attention (prefill), which only
     # the Triton backend honors at the kernel level. Radix/prefix reuse is

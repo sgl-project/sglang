@@ -29,6 +29,7 @@ from sglang.srt.arg_groups.model_overrides.deepseek_v4 import (
 )
 from sglang.srt.configs.ernie55 import ERNIE5_5_MOE_ARCH, check_mega_moe_situ_betas
 from sglang.srt.environ import envs
+from sglang.srt.runtime_context import get_platform, parallel_widths_of
 from sglang.srt.utils import is_sm100_supported
 
 logger = logging.getLogger(__name__)
@@ -140,8 +141,25 @@ def _validate_speculative(cfg: Any) -> None:
         )
 
 
-def _imply_low_latency_decode_envs() -> None:
-    if not envs.SGLANG_ERNIE55_LOW_LATENCY_DECODE.get():
+def configure_ernie55_low_latency_decode(cfg: Any) -> None:
+    flag = envs.SGLANG_ERNIE55_LOW_LATENCY_DECODE
+    if not flag.get():
+        return
+    widths = parallel_widths_of(cfg)
+    sm100 = cfg.device == "cuda" and get_platform().is_sm100
+    if not (
+        sm100 and cfg.tp_size == widths["attn_tp_size"] == widths["moe_tp_size"] == 4
+    ):
+        logger.warning(
+            "Disabling %s: requires SM100 and model, attention and MoE TP all equal to 4 "
+            "(got SM100=%s, model TP=%d, attention TP=%d, MoE TP=%d).",
+            flag.name,
+            sm100,
+            cfg.tp_size,
+            widths["attn_tp_size"],
+            widths["moe_tp_size"],
+        )
+        flag.set(False)
         return
     for env, value in (
         (envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION, True),
@@ -173,7 +191,6 @@ def _ernie55_overrides(server_args: Any, hf_config: Any) -> dict:
                 "ERNIE 5.5 Flash runs --moe-a2a-backend megamoe with MXFP4 routed "
                 "experts only; this checkpoint's experts are not FP4"
             )
-    _imply_low_latency_decode_envs()
     overrides: Dict[str, Any] = {
         "attention_backend": "ernie55",
         "page_size": DSV4_PAGE_SIZE,
