@@ -16,6 +16,7 @@ from sglang_activation_monitor_sidecar.routing import ScoreRoute
 from sglang_activation_monitor_sidecar.service import Sidecar, create_app
 from test_service import CumulativeScorer, finish, input_start, rows
 
+from sglang.srt.activation_monitors.request_id import reject_reserved_caller_rids
 from sglang.srt.arg_groups.serving_hook import handle_grpc_args
 from sglang.srt.environ import envs
 from sglang.srt.managers.io_struct import GenerateReqInput
@@ -260,6 +261,31 @@ def test_launcher_uses_private_address_and_preserves_custom_ids(tmp_path, monkey
         assert custom.rid == "caller-id"
     with get_context().override_server_args(activation_monitor_score_owner=None):
         assert re.fullmatch(r"[0-9a-f]{32}", custom.regenerate_rid())
+
+
+def test_caller_rids_cannot_abort_owner_tagged_requests(tmp_path, monkeypatch):
+    """With owner routing on, a caller rid that is a prefix of a generated rid
+    would abort every generated request on disconnect; admission rejects it."""
+    members = tmp_path / "monitor-replicas"
+    publish_members(members, [("192.0.2.10", 8001)])
+    monkeypatch.setenv("SGLANG_HOST_IP", "192.0.2.10")
+    abort_prefixes = ["", "a", "am", "am1", "am1_"]
+    impersonations = ["am1_x", "chatcmpl-am1_x", "cmpl-am1_x"]
+    with use_context(launcher_context("--replica-file", str(members))):
+        generated = GenerateReqInput(text="hello")
+        generated.normalize_batch_and_arguments()
+        assert all(generated.rid.startswith(rid) for rid in abort_prefixes)
+        for rid in abort_prefixes + impersonations:
+            with pytest.raises(ValueError, match="reserved"):
+                reject_reserved_caller_rids(GenerateReqInput(text="hello", rid=rid))
+        with pytest.raises(ValueError, match="reserved"):
+            reject_reserved_caller_rids(
+                GenerateReqInput(text=["x", "y"], rid=["ok", "a"])
+            )
+        for rid in (None, "caller-id", ["ok-1", "ok-2"], "b"):
+            reject_reserved_caller_rids(GenerateReqInput(text="hello", rid=rid))
+    with get_context().override_server_args(activation_monitor_score_owner=None):
+        reject_reserved_caller_rids(GenerateReqInput(text="hello", rid="a"))
 
 
 def test_advertised_address_and_startup_diagnostic(tmp_path, caplog, monkeypatch):
