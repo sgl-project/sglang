@@ -2,7 +2,7 @@ import asyncio
 import json
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from utils import (
     StreamFixture,
@@ -646,6 +646,374 @@ class MultiToolCallStreamingOrderTestCase(CustomTestCase):
         self.assertEqual(len(items), 2)
         self.assertTrue(all(i["name"] for i in items))
         self.assertEqual(items[0]["arguments"], '{"city": "Beijing"}')
+
+
+class NonHarmonyStreamChunkBufferingTestCase(CustomTestCase):
+    """Chunk-list buffering for reasoning, message, and standard tool calls."""
+
+    def tearDown(self):
+        reset_context()
+
+    @staticmethod
+    def _normalize_payload(payload: dict) -> dict:
+        """Strip random IDs and timestamps so two runs can be compared directly."""
+        clone = json.loads(json.dumps(payload))
+
+        def _scrub(obj):
+            if isinstance(obj, list):
+                for item in obj:
+                    _scrub(item)
+                return
+            if not isinstance(obj, dict):
+                return
+            for key in ("id", "item_id", "call_id"):
+                val = obj.get(key)
+                if isinstance(val, str) and "_" in val:
+                    obj[key] = val.split("_", 1)[0] + "_ID"
+            if "created_at" in obj:
+                obj["created_at"] = 0
+            for val in obj.values():
+                _scrub(val)
+
+        _scrub(clone)
+        return clone
+
+    def test_interleaved_items_incremental_and_cumulative_parity(self):
+        from sglang.srt.function_call.qwen3_coder_detector import Qwen3CoderDetector
+
+        det = Qwen3CoderDetector()
+        s, e = det.tool_call_start_token, det.tool_call_end_token
+        fp, fe = det.tool_call_prefix, det.function_end_token
+        pp, pe = det.parameter_prefix, det.parameter_end_token
+        call1 = f"{s}{fp}get_weather>{pp}city>Beijing{pe}{fe}{e}"
+        call2 = f"{s}{fp}get_time>{pp}tz>UTC{pe}{fe}{e}"
+
+        raw_deltas = [
+            "<think>",
+            "first ",
+            "thought",
+            "</think>",
+            "Checking ",
+            "now.",
+            call1[:18],
+            call1[18:],
+            "\n",
+            call2[:15],
+            call2[15:],
+            "Final ",
+            "answer.",
+        ]
+
+        runs = {}
+        for incremental in (False, True):
+            with self.subTest(incremental=incremental):
+                reset_context()
+                publish(
+                    ServerArgs(
+                        model_path="dummy",
+                        incremental_streaming_output=incremental,
+                    ),
+                    role="tokenizer",
+                )
+                serving = make_serving()
+                serving.reasoning_parser = "deepseek-v41"
+                serving.tool_call_parser = "qwen3_coder"
+                serving.enable_response_store = True
+
+                request = ResponsesRequest(
+                    model="x",
+                    input="weather and time",
+                    stream=True,
+                    store=True,
+                    reasoning={"summary": "auto"},
+                    tools=[
+                        {
+                            "type": "function",
+                            "name": "get_weather",
+                            "parameters": {"type": "object"},
+                        },
+                        {
+                            "type": "function",
+                            "name": "get_time",
+                            "parameters": {"type": "object"},
+                        },
+                    ],
+                )
+
+                chunks = []
+                acc = ""
+                for idx, delta in enumerate(raw_deltas, start=1):
+                    acc += delta
+                    chunks.append(engine_chunk(delta if incremental else acc, idx))
+                chunks.append(
+                    engine_chunk(
+                        "" if incremental else acc,
+                        len(raw_deltas) + 1,
+                        finish=True,
+                    )
+                )
+
+                events = StreamFixture(serving, request, require_reasoning=True).run(
+                    chunks
+                )
+                payloads = event_payloads(events)
+                runs[incremental] = [self._normalize_payload(p) for p in payloads]
+
+                completed = find_completed_event(events)["response"]
+                output = completed["output"]
+                self.assertEqual(
+                    [item["type"] for item in output],
+                    [
+                        "reasoning",
+                        "message",
+                        "function_call",
+                        "function_call",
+                        "message",
+                    ],
+                )
+                self.assertEqual(output[0]["content"][0]["text"], "first thought")
+                self.assertEqual(output[0]["summary"][0]["text"], "first thought")
+                self.assertEqual(output[1]["content"][0]["text"], "Checking now.")
+                self.assertEqual(output[2]["name"], "get_weather")
+                self.assertEqual(output[2]["arguments"], '{"city": "Beijing"}')
+                self.assertEqual(output[3]["name"], "get_time")
+                self.assertEqual(output[3]["arguments"], '{"tz": "UTC"}')
+                self.assertEqual(output[4]["content"][0]["text"], "Final answer.")
+
+                # Verify persisted response store matches streamed output.
+                self.assertEqual(
+                    serving.response_store[request.request_id].model_dump()["output"],
+                    output,
+                )
+
+                # Verify per-item deltas reconstruct each done item exactly.
+                for index, field, delta_type in (
+                    (0, "summary", "response.reasoning_summary_text.delta"),
+                    (1, "content", "response.output_text.delta"),
+                    (2, "arguments", "response.function_call_arguments.delta"),
+                    (3, "arguments", "response.function_call_arguments.delta"),
+                    (4, "content", "response.output_text.delta"),
+                ):
+                    joined = "".join(
+                        p["delta"]
+                        for p in payloads
+                        if p["type"] == delta_type and p["output_index"] == index
+                    )
+                    expected = output[index][field]
+                    self.assertEqual(
+                        joined,
+                        expected[0]["text"] if isinstance(expected, list) else expected,
+                    )
+
+        self.assertEqual(runs[False], runs[True])
+
+    def test_reopened_reasoning_and_message_items_do_not_bleed(self):
+        class _AlternatingReasoningParser:
+            def __init__(self, *args, **kwargs):
+                self.detector = None
+                self._steps = iter(
+                    [
+                        ("first ", ""),
+                        ("thought", ""),
+                        ("", "first "),
+                        ("", "answer"),
+                        ("second ", ""),
+                        ("thought", ""),
+                        ("", "second "),
+                        ("", "answer"),
+                    ]
+                )
+
+            def parse_stream_chunk(self, _text):
+                return next(self._steps, ("", ""))
+
+            def parse_stream_end(self):
+                return "", ""
+
+        reset_context()
+        publish(
+            ServerArgs(model_path="dummy", incremental_streaming_output=True),
+            role="tokenizer",
+        )
+        serving = make_serving()
+        serving.reasoning_parser = "deepseek-v41"
+        serving.tool_call_parser = None
+        request = ResponsesRequest(
+            model="x",
+            input="hi",
+            stream=True,
+            store=False,
+            reasoning={"summary": "auto"},
+        )
+        chunks = [engine_chunk(f"t{i}", i) for i in range(1, 9)] + [
+            engine_chunk("", 9, finish=True)
+        ]
+
+        with patch(
+            "sglang.srt.entrypoints.openai.serving_responses.ReasoningParser",
+            _AlternatingReasoningParser,
+        ):
+            events = StreamFixture(serving, request, require_reasoning=True).run(chunks)
+
+        output = find_completed_event(events)["response"]["output"]
+        self.assertEqual(
+            [item["type"] for item in output],
+            ["reasoning", "message", "reasoning", "message"],
+        )
+        self.assertEqual(output[0]["content"][0]["text"], "first thought")
+        self.assertEqual(output[0]["summary"][0]["text"], "first thought")
+        self.assertEqual(output[1]["content"][0]["text"], "first answer")
+        self.assertEqual(output[2]["content"][0]["text"], "second thought")
+        self.assertEqual(output[2]["summary"][0]["text"], "second thought")
+        self.assertEqual(output[3]["content"][0]["text"], "second answer")
+
+    def test_streaming_buffers_chunks_without_materializing_cumulative_strings(self):
+        piece = "a" * 64
+        num_pieces = 64
+        expected_payload = piece * num_pieces
+
+        cases = (
+            (
+                "message",
+                None,
+                None,
+                False,
+                [],
+                None,
+                [piece] * num_pieces,
+                "response.output_text.delta",
+                "message_state",
+            ),
+            (
+                "reasoning",
+                "deepseek-v41",
+                None,
+                True,
+                [],
+                None,
+                ["<think>"] + [piece] * num_pieces + ["</think>", "ok"],
+                "response.reasoning_text.delta",
+                "reasoning_state",
+            ),
+            (
+                "function_call",
+                None,
+                None,
+                False,
+                [
+                    {
+                        "type": "function",
+                        "name": "write_file",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {"body": {"type": "string"}},
+                        },
+                    }
+                ],
+                "required",
+                ['[{"name": "write_file", "parameters": {"body": "']
+                + [piece] * num_pieces
+                + ['"}}]'],
+                "response.function_call_arguments.delta",
+                "tool_call_states",
+            ),
+        )
+
+        for (
+            case_name,
+            reasoning_parser,
+            tool_call_parser,
+            require_reasoning,
+            tools,
+            tool_choice,
+            deltas,
+            delta_event_type,
+            state_var,
+        ) in cases:
+            with self.subTest(kind=case_name):
+                reset_context()
+                publish(
+                    ServerArgs(
+                        model_path="dummy",
+                        incremental_streaming_output=True,
+                    ),
+                    role="tokenizer",
+                )
+                serving = make_serving()
+                serving.reasoning_parser = reasoning_parser
+                serving.tool_call_parser = tool_call_parser
+
+                req_kwargs = {
+                    "model": "x",
+                    "input": "hi",
+                    "stream": True,
+                    "store": False,
+                }
+                if tools:
+                    req_kwargs["tools"] = tools
+                if tool_choice is not None:
+                    req_kwargs["tool_choice"] = tool_choice
+                request = ResponsesRequest(**req_kwargs)
+                request_metadata = RequestResponseMetadata(
+                    request_id=request.request_id
+                )
+
+                chunks = [engine_chunk(d, idx) for idx, d in enumerate(deltas, start=1)]
+                chunks.append(engine_chunk("", len(deltas) + 1, finish=True))
+
+                async def run_and_inspect():
+                    async def source():
+                        for ch in chunks:
+                            yield ch
+
+                    gen = serving._responses_stream_generator_non_harmony(
+                        request,
+                        sampling_params={},
+                        result_generator=source(),
+                        model_name="x",
+                        tokenizer=Mock(),
+                        request_metadata=request_metadata,
+                        require_reasoning=require_reasoning,
+                    )
+                    events = []
+                    delta_count = 0
+                    max_state_str_len = 0
+                    while True:
+                        try:
+                            ev = await gen.__anext__()
+                        except StopAsyncIteration:
+                            break
+                        events.append(ev)
+                        if f"event: {delta_event_type}\n" in ev:
+                            delta_count += 1
+                            frame = gen.ag_frame
+                            self.assertIsNotNone(frame)
+                            state = frame.f_locals[state_var]
+                            if state_var == "tool_call_states":
+                                state = state[0]
+                            for val in state.values():
+                                if isinstance(val, str):
+                                    max_state_str_len = max(max_state_str_len, len(val))
+                    return events, delta_count, max_state_str_len
+
+                events, delta_count, max_state_str_len = asyncio.run(run_and_inspect())
+                self.assertGreaterEqual(delta_count, num_pieces // 2)
+                # Chunk-list buffering must never materialize the growing
+                # multi-KiB cumulative string inside the live state dict.
+                self.assertLess(max_state_str_len, 256)
+
+                output = find_completed_event(events)["response"]["output"]
+                if case_name == "message":
+                    self.assertEqual(output[0]["content"][0]["text"], expected_payload)
+                elif case_name == "reasoning":
+                    self.assertEqual(output[0]["content"][0]["text"], expected_payload)
+                    self.assertEqual(output[1]["content"][0]["text"], "ok")
+                else:
+                    self.assertEqual(output[0]["type"], "function_call")
+                    self.assertEqual(
+                        json.loads(output[0]["arguments"]),
+                        {"body": expected_payload},
+                    )
 
 
 if __name__ == "__main__":
