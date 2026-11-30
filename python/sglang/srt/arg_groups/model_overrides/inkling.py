@@ -10,9 +10,22 @@ from sglang.srt.arg_groups.model_override_base import (
     resolving_view,
 )
 from sglang.srt.configs.inkling2 import INKLING2_ARCHS
+from sglang.srt.models.inkling_common.inkling2_arch import prefer_triton_fallbacks
 from sglang.srt.runtime_context import get_platform
 
 logger = logging.getLogger(__name__)
+
+
+def _validate_pre_hopper(cfg: Any, platform: Any) -> None:
+    if not prefer_triton_fallbacks(platform):
+        return
+    if cfg.tp_size > 1 or cfg.ep_size > 1:
+        raise ValueError(
+            "Inkling2 on pre-Hopper GPUs runs on a single GPU only: its tensor and "
+            "expert parallel collectives use NVLink multicast, which needs SM90 or "
+            f"newer. Got tp_size={cfg.tp_size}, ep_size={cfg.ep_size}; serve with "
+            "--tp-size 1 --ep-size 1."
+        )
 
 
 def _mega_moe_fits(text_config: Any) -> bool:
@@ -54,6 +67,7 @@ def _inkling_overrides(server_args: Any, hf_config: Any) -> dict:
     overrides: Dict[str, Any] = {}
     inkling2 = any(arch in INKLING2_ARCHS for arch in hf_config.architectures)
     if inkling2:
+        _validate_pre_hopper(cfg=cfg, platform=get_platform())
         if cfg.tool_call_parser is None:
             overrides["tool_call_parser"] = "inkling2"
         if cfg.reasoning_parser is None:

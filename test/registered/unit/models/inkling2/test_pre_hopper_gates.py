@@ -123,6 +123,24 @@ class TestInkling2PreHopperGates(CustomTestCase):
                 experts.w13_weight.dtype != torch.uint8, expanded, f"{platform}"
             )
 
+    def test_pre_hopper_refuses_multi_gpu_at_startup(self):
+        """Pre-Hopper TP dies at its first collective, which needs NVLink multicast;
+        Hopper keeps its multi-GPU recipes."""
+        from sglang.srt.arg_groups.model_overrides.inkling import _validate_pre_hopper
+
+        for tp_size, ep_size in ((2, 1), (1, 2), (2, 2)):
+            with self.assertRaisesRegex(ValueError, "single GPU"):
+                _validate_pre_hopper(
+                    cfg=SimpleNamespace(tp_size=tp_size, ep_size=ep_size),
+                    platform=_cuda(80),
+                )
+        _validate_pre_hopper(
+            cfg=SimpleNamespace(tp_size=1, ep_size=1), platform=_cuda(80)
+        )
+        _validate_pre_hopper(
+            cfg=SimpleNamespace(tp_size=4, ep_size=4), platform=_cuda(90)
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
