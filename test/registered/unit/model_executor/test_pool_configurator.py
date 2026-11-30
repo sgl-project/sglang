@@ -1105,8 +1105,7 @@ class TestEagleConfigurator(CustomTestCase):
         )
 
     def test_int8_draft_reserves_the_packed_record(self):
-        """An INT8 draft inherits the packed record, as an FP8 draft does on
-        arch35, so both reserve 656-byte rows next to a BF16 indexer."""
+        """An INT8 target and draft reserve packed rows and INT8 indexers."""
         import torch
 
         from sglang.srt.model_executor import pool_configurator
@@ -1128,10 +1127,10 @@ class TestEagleConfigurator(CustomTestCase):
         ):
             cfg = pool_configurator.create_memory_pool_configurator(mr)
 
-        bf16_index_k = 128 * 2
+        int8_index_k = 128 + 2  # INT8 key and FP16 scale
         self.assertEqual(
             cfg._cell_size,
-            (656 + bf16_index_k) * (num_layers + draft_num_layers),
+            (656 + int8_index_k) * (num_layers + draft_num_layers),
         )
 
     def test_bf16_draft_under_a_packed_target_reserves_bf16_rows(self):
