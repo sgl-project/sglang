@@ -37,6 +37,7 @@ readonly MUSA_TRITON_INDEX_URL="https://dl.mthreads.com/repo/api/pypi/pypi/simpl
 readonly MUSA_TORCHADA_VERSION="0.1.112"
 readonly MUSA_TORCHADA_SHA256="3795ee0d021a024a9552673569370ea1ed803eaee9ff4846324371bc845f8524"
 readonly MUSA_TORCHADA_INDEX_URL="https://pypi.org/simple"
+readonly MUSA_PACKAGING_SPEC="packaging>=23.2"
 readonly MUSA_SETUPTOOLS_SPEC="setuptools<82"
 MUSA_CI_SCRATCH="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/sglang-musa-ci.XXXXXX")"
 MUSA_CI_ISOLATED_USERBASE=""
@@ -56,7 +57,7 @@ fi
 
 # torchada has an unpinned Torch dependency. Installing it from the public
 # index before the MUSA wheel bundle can pull CUDA Torch and CUDA Triton.
-"${PIP_INSTALL[@]}" --upgrade pip "$MUSA_SETUPTOOLS_SPEC" --user
+"${PIP_INSTALL[@]}" --upgrade pip "$MUSA_PACKAGING_SPEC" "$MUSA_SETUPTOOLS_SPEC" --user
 
 echo "Checking stale torchada extension locks..."
 active_torchada_builds="$(
@@ -86,21 +87,27 @@ wheel_sha256() {
     sha256sum "$1" | awk '{print $1}'
 }
 
-find_bundled_musa_triton() {
-    local candidate
+find_compatible_bundled_wheel() {
+    local package="$1"
+    local version="$2"
     local -a candidates
     if [ ! -d "$WHL_DIR" ]; then
-        return
+        return 1
     fi
     mapfile -t candidates < <(
-        compgen -G "${WHL_DIR}/triton-${MUSA_TRITON_VERSION}-*.whl" || true
+        compgen -G "${WHL_DIR}/${package}-${version}-*.whl" || true
     )
-    for candidate in "${candidates[@]}"; do
-        if [ "$(wheel_sha256 "$candidate")" = "$MUSA_TRITON_SHA256" ]; then
-            MUSA_TRITON_WHEEL="$candidate"
-            return
-        fi
-    done
+    if [ "${#candidates[@]}" -eq 0 ]; then
+        return 1
+    fi
+    python3 "$STACK_HELPER" select-compatible-wheel "${candidates[@]}"
+}
+
+find_bundled_musa_triton() {
+    local selected
+    if selected="$(find_compatible_bundled_wheel triton "$MUSA_TRITON_VERSION")"; then
+        MUSA_TRITON_WHEEL="$selected"
+    fi
 }
 
 download_musa_triton() {
@@ -122,20 +129,10 @@ download_musa_triton() {
 }
 
 find_bundled_torchada() {
-    local candidate
-    local -a candidates
-    if [ ! -d "$WHL_DIR" ]; then
-        return
+    local selected
+    if selected="$(find_compatible_bundled_wheel torchada "$MUSA_TORCHADA_VERSION")"; then
+        MUSA_TORCHADA_WHEEL="$selected"
     fi
-    mapfile -t candidates < <(
-        compgen -G "${WHL_DIR}/torchada-${MUSA_TORCHADA_VERSION}-*.whl" || true
-    )
-    for candidate in "${candidates[@]}"; do
-        if [ "$(wheel_sha256 "$candidate")" = "$MUSA_TORCHADA_SHA256" ]; then
-            MUSA_TORCHADA_WHEEL="$candidate"
-            return
-        fi
-    done
 }
 
 download_torchada() {
