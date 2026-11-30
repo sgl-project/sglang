@@ -48,6 +48,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.l
     LTX2DurationStage,
     LTX2HalveResolutionStage,
     LTX2LoRASwitchStage,
+    LTX2ReferenceEncodingStage,
     LTX2RefinementStage,
     LTX2TextConnectorStage,
     LTX2UpsampleStage,
@@ -263,6 +264,11 @@ def _add_ltx2_stage1_generation_stages(
             ),
             LTX2ImageEncodingStage(
                 vae=pipeline.get_module("vae"),
+            ),
+            # IC-LoRA reference videos; a no-op without `reference_video_path`
+            LTX2ReferenceEncodingStage(
+                vae=pipeline.get_module("vae"),
+                pipeline=pipeline,
             ),
             LTX2AVDenoisingStage(
                 transformer=pipeline.get_module("transformer"),

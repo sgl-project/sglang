@@ -24,6 +24,18 @@ class LTX2SamplingParams(SamplingParams):
     generate_audio: bool = True
     use_diffusion_decoder: bool = False
 
+    # IC-LoRA reference conditioning (one-stage pipeline). Each path is a video,
+    # or an image used as a one-frame reference. The references are VAE-encoded
+    # at (height, width) / reference_downscale_factor and appended as clean
+    # tokens (timestep 0) after the target tokens; they are dropped before
+    # decoding. reference_downscale_factor is one int for every reference or a
+    # list with one per reference; None reads the active LoRA's safetensors
+    # metadata (`reference_downscale_factor`), else uses 1.
+    reference_video_path: str | list[str] | None = None
+    reference_downscale_factor: int | list[int] | None = None
+    # Turn off audio<->video cross-attention, e.g. for IC-LoRAs trained video-only.
+    isolate_modalities: bool = False
+
     # Denoising parameters
     guidance_scale: float = 4.0
     num_inference_steps: int = 40

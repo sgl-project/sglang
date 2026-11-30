@@ -651,26 +651,40 @@ class LTX2ImageEncodingStage(PipelineStage):
         video_condition: torch.Tensor,
         server_args: ServerArgs,
         generator: torch.Generator | None,
+        *,
+        tiling: bool | None = None,
     ) -> torch.Tensor:
-        """VAE encode → sample → per-channel normalize (LTX-2 convention)."""
+        """VAE encode → sample → per-channel normalize (LTX-2 convention).
+
+        tiling=None follows ``pipeline_config.vae_tiling``; False encodes whole.
+        """
         vae_dtype = resolve_precision(
             server_args, "vae", precision_attr="vae_precision"
         )
         vae_autocast_enabled = autocast_enabled(vae_dtype, server_args.disable_autocast)
+        if tiling is None:
+            tiling = server_args.pipeline_config.vae_tiling
 
         with autocast_context(vae_dtype, server_args.disable_autocast):
             try:
-                if server_args.pipeline_config.vae_tiling:
+                if tiling:
                     self.vae.enable_tiling()
             except Exception:
                 pass
+            previous_tiling = getattr(self.vae, "use_tiling", None)
+            if not tiling and previous_tiling:
+                self.vae.use_tiling = False
             should_cast_vae = not vae_autocast_enabled
             if not vae_autocast_enabled:
                 video_condition = video_condition.to(vae_dtype)
-            with temporary_module_dtype(
-                self.vae, vae_dtype, enabled=should_cast_vae
-            ) as vae:
-                latent_dist = vae.encode(video_condition)
+            try:
+                with temporary_module_dtype(
+                    self.vae, vae_dtype, enabled=should_cast_vae
+                ) as vae:
+                    latent_dist = vae.encode(video_condition)
+            finally:
+                if previous_tiling is not None:
+                    self.vae.use_tiling = previous_tiling
             if isinstance(latent_dist, AutoencoderKLOutput):
                 latent_dist = latent_dist.latent_dist
 
