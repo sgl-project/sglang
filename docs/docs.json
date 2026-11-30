@@ -1012,6 +1012,7 @@
               "docs/advanced_features/llm-d",
               "docs/advanced_features/deterministic_inference",
               "docs/advanced_features/observability",
+              "docs/advanced_features/activation_monitors",
               "docs/advanced_features/model_loading",
               "docs/advanced_features/object_storage",
               "docs/advanced_features/checkpoint_engine",
@@ -1801,7 +1802,14 @@
               "docs/sglang-diffusion/index",
               "docs/sglang-diffusion/installation",
               "docs/sglang-diffusion/compatibility_matrix",
-              "docs/sglang-diffusion/disaggregation",
+              {
+                "group": "Disaggregated serving",
+                "pages": [
+                  "docs/sglang-diffusion/disaggregation",
+                  "docs/sglang-diffusion/disaggregation/stage-deployments",
+                  "docs/sglang-diffusion/disaggregation/stage-contracts"
+                ]
+              },
               {
                 "group": "Usage",
                 "pages": [

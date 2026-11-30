@@ -14,6 +14,9 @@ from typing import Any
 
 import torch
 
+from sglang.multimodal_gen.runtime.breakable_cuda_graph.runner import (
+    in_warmup_forward,
+)
 from sglang.multimodal_gen.runtime.cache.cache_dit_integration import (
     CacheDitConfig,
     disable_cache_on_transformer,
@@ -1263,6 +1266,14 @@ class MiniMaxH3DenoisingStage(DenoisingStage):
                 video, audio, features = model(**call_kwargs, return_dwd_features=True)
                 batch.extra[MINIMAX_H3_DWD_FEATURES_EXTRA_KEY] = features
                 return video, audio
+            if getattr(batch, "enable_spectrum", False) or getattr(
+                getattr(batch, "sampling_params", None), "enable_spectrum", False
+            ):
+                # Spectrum switches on forward_batch.enable_spectrum inside
+                # MiniMaxH3DiTModel.forward() and skips the block stack on
+                # forecast steps; replaying a graph warmed with Spectrum off
+                # would skip begin_spectrum_step() and run the full blocks.
+                return model(**call_kwargs)
             runner = self._maybe_get_bcg_runner(model)
             if runner is None:
                 return model(**call_kwargs)
@@ -1291,7 +1302,7 @@ class MiniMaxH3DenoisingStage(DenoisingStage):
             call_kwargs.pop("adaln_timestep_bits", None)
             token = live_packed_prompt.set(packed_branches[key])
             try:
-                if capture_bcg and not self._bcg_is_warmup():
+                if capture_bcg and not in_warmup_forward():
                     padded = self._bcg_pad_prompt_kwargs(
                         call_kwargs, current_model=model
                     )
