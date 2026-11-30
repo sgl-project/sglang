@@ -63,7 +63,7 @@ class Schedule(msgspec.Struct):
     prefill_decode_interval: A[
         Optional[int],
         Arg(
-            help="The number of decode rounds to run after a prefill batch before scheduling the next prefill. By default, this is disabled except for profiled Qwen3-VL serving configurations on Hopper. Without data-parallel attention, the interval is skipped while no request is decoding or while at least --prefill-decode-interval-max-queue requests are waiting. In data-parallel attention mode, the interval is synchronized across all DP ranks. Set to 0 to disable.",
+            help="The number of decode rounds to run after a prefill batch before scheduling the next prefill. By default, this is disabled except for profiled Qwen3-VL serving configurations on Hopper. Without data-parallel attention, the interval is skipped while no request is decoding, while at least --prefill-decode-interval-max-queue requests are waiting, or while the next waiting request has at least --prefill-decode-interval-long-prompt-tokens prompt tokens. In data-parallel attention mode, the interval is synchronized across all DP ranks. Set to 0 to disable.",
             resolvable=True,
         ),
     ] = None
@@ -74,6 +74,10 @@ class Schedule(msgspec.Struct):
     prefill_decode_interval_max_queue: A[
         int,
         "Skip --prefill-decode-interval while at least this many requests are waiting. Such a backlog already fills the next prefill batch, so deferring it only keeps the running batch small. Not applied in data-parallel attention mode, where the interval stays synchronized across DP ranks. Set to 0 to disable.",
+    ] = 0
+    prefill_decode_interval_long_prompt_tokens: A[
+        int,
+        "Skip --prefill-decode-interval while the next waiting request has at least this many prompt tokens. Such a prompt makes a large prefill on its own, so deferring it to gather more requests mostly delays it. The count is the full prompt, before any prefix-cache hit. The next request is the head of the waiting queue as the last prefill pass ordered it, which is the oldest waiting request under the default fcfs policy. Not applied in data-parallel attention mode, where the interval stays synchronized across DP ranks. Set to 0 to disable.",
     ] = 0
     enable_dynamic_chunking: A[
         bool,

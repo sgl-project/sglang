@@ -600,5 +600,6 @@ POSITIONAL_FIELD_ORDER = (
     "_moe_runner_backend_explicitly_set",
     "_speculative_moe_runner_backend_explicitly_set",
     "prefill_decode_interval_max_queue",
+    "prefill_decode_interval_long_prompt_tokens",
 )
 # fmt: on

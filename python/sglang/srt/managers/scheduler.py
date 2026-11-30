@@ -1478,6 +1478,9 @@ class Scheduler(
         self.prefill_decode_interval_max_queue = (
             get_schedule().prefill_decode_interval_max_queue
         )
+        self.prefill_decode_interval_long_prompt_tokens = (
+            get_schedule().prefill_decode_interval_long_prompt_tokens
+        )
         uses_transformers_backend = (
             get_resolved_model_impl(self.model_config) == ModelImpl.TRANSFORMERS
         )
@@ -1529,14 +1532,26 @@ class Scheduler(
         # With nothing decoding there is no decode to protect, and waiting only
         # idles the GPU between chunks. A backlog of max_queue or more waiting
         # requests already fills the next prefill; deferring it only keeps the
-        # running batch small. DP attention keeps the synchronized cadence
-        # because peer ranks may still be decoding.
+        # running batch small. A next request with long_prompt_tokens or more
+        # prompt tokens makes a large prefill on its own; deferring it mostly
+        # delays it. That request is the queue head as the last prefill pass
+        # ranked it (calc_priority runs inside the pass), and its length is the
+        # raw prompt: this round's prefix match has not run yet. DP attention
+        # keeps the synchronized cadence because peer ranks may still be
+        # decoding.
         nothing_decodes = running_batch.is_empty() or running_batch.is_prefill_only
         backlogged = (
             0 < self.prefill_decode_interval_max_queue <= len(self.waiting_queue)
         )
+        long_prompt_next = (
+            self.prefill_decode_interval_long_prompt_tokens > 0
+            and len(self.waiting_queue) > 0
+            and len(self.waiting_queue[0].origin_input_ids)
+            >= self.prefill_decode_interval_long_prompt_tokens
+        )
         if running_batch.batch_size() < self.prefill_decode_interval_min_bs or (
-            (nothing_decodes or backlogged) and not self.require_mlp_sync
+            (nothing_decodes or backlogged or long_prompt_next)
+            and not self.require_mlp_sync
         ):
             self._prefill_decode_interval_remaining = 0
             return False

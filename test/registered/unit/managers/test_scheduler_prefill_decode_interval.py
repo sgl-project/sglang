@@ -36,6 +36,7 @@ def _make_scheduler(
     interval: int,
     min_bs: int,
     max_queue: int = 0,
+    long_prompt_tokens: int = 0,
     waiting: int = 0,
     require_mlp_sync: bool = False,
 ) -> Scheduler:
@@ -44,6 +45,7 @@ def _make_scheduler(
     scheduler._prefill_decode_interval_remaining = 0
     scheduler.prefill_decode_interval_min_bs = min_bs
     scheduler.prefill_decode_interval_max_queue = max_queue
+    scheduler.prefill_decode_interval_long_prompt_tokens = long_prompt_tokens
     scheduler.waiting_queue = [None] * waiting
     scheduler.require_mlp_sync = require_mlp_sync
     return scheduler
@@ -56,6 +58,10 @@ def _arm(scheduler: Scheduler) -> None:
             is_extend_in_batch=True,
         )
     )
+
+
+def _waiting(*prompt_lens: int) -> list:
+    return [SimpleNamespace(origin_input_ids=[0] * n) for n in prompt_lens]
 
 
 def _make_running_batch(batch_size: int, *, prefill_only: bool = False):
@@ -133,6 +139,37 @@ class TestPrefillDecodeIntervalWaitingQueue(unittest.TestCase):
         scheduler = _make_scheduler(
             interval=2, min_bs=0, max_queue=16, waiting=144, require_mlp_sync=True
         )
+        self._assert_defers_for_interval(scheduler)
+
+    def test_long_next_prompt_ends_interval(self):
+        # Without the rule, a prompt that makes a large prefill on its own
+        # waits out the interval, which mostly delays it.
+        # Only the next request counts, from the threshold up; an empty queue
+        # has no next request to read.
+        scheduler = _make_scheduler(interval=4, min_bs=0, long_prompt_tokens=4096)
+        _arm(scheduler)
+
+        self.assertTrue(scheduler._should_defer_prefill(_make_running_batch(8)))
+        scheduler.waiting_queue = _waiting(4095, 8192)
+        self.assertTrue(scheduler._should_defer_prefill(_make_running_batch(8)))
+        scheduler.waiting_queue = _waiting(4096)
+        self.assertFalse(scheduler._should_defer_prefill(_make_running_batch(8)))
+        self.assertEqual(scheduler._prefill_decode_interval_remaining, 0)
+
+    def test_long_prompt_zero_keeps_interval(self):
+        # 0 turns the rule off. Compared as a threshold of zero tokens, it would
+        # skip the interval whenever any request waits.
+        scheduler = _make_scheduler(interval=2, min_bs=0)
+        scheduler.waiting_queue = _waiting(8192)
+        self._assert_defers_for_interval(scheduler)
+
+    def test_dp_attention_ignores_long_prompt(self):
+        # A long prompt waits on one DP rank only. Skipping the interval there
+        # would leave the cadence the ranks share.
+        scheduler = _make_scheduler(
+            interval=2, min_bs=0, long_prompt_tokens=4096, require_mlp_sync=True
+        )
+        scheduler.waiting_queue = _waiting(8192)
         self._assert_defers_for_interval(scheduler)
 
 

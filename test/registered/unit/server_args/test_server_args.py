@@ -923,6 +923,19 @@ class TestPrepareServerArgs(CustomTestCase):
                 ["--model-path", "dummy", "--prefill-decode-interval-max-queue", "-1"]
             ).resolve_once()
 
+        with self.assertRaisesRegex(
+            ValueError,
+            "--prefill-decode-interval-long-prompt-tokens must be non-negative",
+        ):
+            prepare_server_args(
+                [
+                    "--model-path",
+                    "dummy",
+                    "--prefill-decode-interval-long-prompt-tokens",
+                    "-1",
+                ]
+            ).resolve_once()
+
     def test_sampling_mask_max_tokens(self):
         self.assertEqual(ServerArgs(model_path="dummy").sampling_mask_max_tokens, 4096)
         self.assertEqual(
