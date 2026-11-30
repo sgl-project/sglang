@@ -281,17 +281,17 @@ class Sampler(nn.Module):
                             torch.nn.functional.log_softmax(logits, dim=-1)
                         )
                     logits[:] = torch.softmax(logits, dim=-1)
-                elif need_log_softmax:
-                    # Derive returned logprobs from F.log_softmax before
-                    # sampler_softmax overwrites logits in-place, matching
-                    # prefill, greedy, Ascend, and deterministic paths and
-                    # avoiding torch.log(softmax(x)) drift and -inf underflow.
-                    logits.div_(sampling_info.temperatures)
-                    logprobs_via_logsoftmax_kernel = torch.nn.functional.log_softmax(
-                        logits, dim=-1
-                    )
-                    sampler_softmax(logits, out=logits)
                 else:
+                    if need_log_softmax:
+                        # Derive returned logprobs from F.log_softmax on a separate
+                        # scaled tensor before sampler_softmax overwrites logits
+                        # in-place, keeping the fused temperature path for the draw
+                        # so requesting logprobs cannot perturb sampled tokens.
+                        logprobs_via_logsoftmax_kernel = (
+                            torch.nn.functional.log_softmax(
+                                logits / sampling_info.temperatures, dim=-1
+                            )
+                        )
                     # Temperature fused; the probs overwrite the logits in place.
                     sampler_softmax(logits, sampling_info.temperatures, out=logits)
                 probs = logits
