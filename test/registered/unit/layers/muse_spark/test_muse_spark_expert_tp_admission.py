@@ -1,4 +1,5 @@
-"""Muse expert TP admits an NVFP4 shard that Marlin pads (96 wide at TP2) and
+"""Muse expert TP admits an NVFP4 shard that Marlin pads (96 wide at TP2) as
+long as the checkpoint splits into whole 16-value scale groups per rank, and
 keeps the 128-aligned shard check for TRT-LLM and for BF16 experts."""
 
 import unittest
@@ -39,13 +40,16 @@ class TestMuseExpertTpAdmission(CustomTestCase):
             moe_intermediate_size=192,
         )
         marlin, trtllm = MoeRunnerBackend.MARLIN, MoeRunnerBackend.FLASHINFER_TRTLLM
-        for backend, nvfp4, admitted in (
-            (marlin, True, True),
-            (trtllm, True, False),
-            (marlin, False, False),
+        for backend, nvfp4, width, refusal in (
+            (marlin, True, 192, None),
+            # 200 / 2 = 100 per rank splits a 16-value scale group.
+            (marlin, True, 200, "divisible by 32"),
+            (trtllm, True, 192, "divisible by 256"),
+            (marlin, False, 192, "divisible by 256"),
         ):
-            with self.subTest(backend=backend.value, nvfp4=nvfp4):
+            with self.subTest(backend=backend.value, nvfp4=nvfp4, width=width):
                 moe.runner_backend = backend
+                config.moe_intermediate_size = width
                 with (
                     mock.patch.object(
                         muse_spark, "get_parallel", return_value=parallel
@@ -64,8 +68,8 @@ class TestMuseExpertTpAdmission(CustomTestCase):
                 ):
                     expected = (
                         self.assertRaises(_Admitted)
-                        if admitted
-                        else self.assertRaisesRegex(ValueError, "divisible by 256")
+                        if refusal is None
+                        else self.assertRaisesRegex(ValueError, refusal)
                     )
                     with expected:
                         muse_spark.MuseSpark1xMoE(

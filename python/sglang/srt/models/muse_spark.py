@@ -496,16 +496,16 @@ class MuseSpark1xMoE(nn.Module):
                         "Muse expert TP for non-int4 experts requires an SM10x "
                         "GPU; use EP equal to TP"
                     )
-                # TRT-LLM MoE kernels need a 128-aligned intermediate shard;
-                # NVFP4 Marlin weight prep pads the shard instead.
+                # TRT-LLM MoE kernels need a 128-aligned intermediate shard.
+                # NVFP4 Marlin weight prep pads the shard, which still has to
+                # split evenly into whole 16-value block-scale groups.
                 nvfp4_marlin = nvfp4_checkpoint and get_moe_runner_backend().is_marlin()
-                if not nvfp4_marlin and (
-                    config.moe_intermediate_size % (128 * parallel.moe_tp_size)
-                ):
+                alignment = (16 if nvfp4_marlin else 128) * parallel.moe_tp_size
+                if config.moe_intermediate_size % alignment:
                     raise ValueError(
                         f"Muse expert TP{parallel.moe_tp_size} needs "
                         f"moe_intermediate_size ({config.moe_intermediate_size}) "
-                        f"divisible by {128 * parallel.moe_tp_size}"
+                        f"divisible by {alignment}"
                     )
         if config.num_local_experts % parallel.moe_ep_size:
             raise ValueError("num_experts must be divisible by expert parallel size")
