@@ -1,4 +1,5 @@
 import unittest
+from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -23,18 +24,25 @@ from sglang.test.test_utils import CustomTestCase
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 
-class _Capture:
-    """Stands in for a breakable prefill-graph capture: keeps the eager breaks
-    recorded between captured segments."""
+@contextmanager
+def recording_capture():
+    """Stands in for a breakable prefill-graph capture: records where captured
+    segments end and begin, the eager breaks run between them, and the values
+    each break keeps for replay."""
+    events, breaks, retained = [], [], []
 
-    def __init__(self):
-        self.cuda_graph = SimpleNamespace(_break_fns=[])
+    def retain(value):
+        retained.append(value)
+        return value
 
-    def _end_current_segment(self):
-        pass
-
-    def _begin_new_segment(self):
-        pass
+    recorder = SimpleNamespace(
+        end_current_segment=lambda: events.append("end"),
+        begin_next_segment=lambda: events.append("begin"),
+        register_eager_call=breaks.append,
+        retain_for_replay=retain,
+    )
+    with bcg.use_breakable_capture_recorder(recorder):
+        yield events, breaks, retained
 
 
 def _batch(marker=0.0):
@@ -82,23 +90,20 @@ class TestFalconH1MambaInBreakablePrefillGraph(CustomTestCase):
     def test_capture_records_the_mamba_extend_as_a_break_run_with_the_live_batch(self):
         calls = []
         layer, backend = _layer_and_backend(calls)
-        capture = _Capture()
-        token = bcg._current_capture_var.set(capture)
-        try:
-            with (
-                patch.object(falcon_h1, "get_attn_backend", return_value=backend),
-                enable_breakable_cuda_graph(),
-            ):
-                layer.forward(None, torch.ones(4, 8), _batch())
-        finally:
-            bcg._current_capture_var.reset(token)
+        with (
+            patch.object(falcon_h1, "get_attn_backend", return_value=backend),
+            enable_breakable_cuda_graph(),
+            recording_capture() as (events, breaks, retained),
+        ):
+            layer.forward(None, torch.ones(4, 8), _batch())
         self.assertEqual(calls, [], "the Mamba2 extend ran inside a captured segment")
-        self.assertEqual(len(capture.cuda_graph._break_fns), 1)
+        self.assertEqual(events, ["end", "begin"])
+        self.assertEqual(len(breaks), 1)
 
-        # Each replay runs the break with the batch live then, into the buffer
-        # the rest of the captured layer reads.
-        (brk,) = capture.cuda_graph._break_fns
-        output = brk.args[-1]
+        # Each replay runs the break with the batch live then, into the output
+        # buffer (the break's last argument) the rest of the captured layer reads.
+        (brk,) = breaks
+        output = retained[-1]
         for marker in (1.0, 5.0):
             live = _batch(marker)
             with (
