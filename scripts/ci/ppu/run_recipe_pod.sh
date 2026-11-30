@@ -149,10 +149,8 @@ else
     cache_key=$(python3 -B scripts/ci/ppu/recipe_bundle.py cache-key "$PPU_CI_WHEEL_DIR" "$PPU_CI_SOURCE_SHA")
 fi
 [[ -d "${PPU_CI_HF_CACHE_ROOT:?}/hub" && -d /recipe-jit ]]
-else
-    [[ "${RECIPE_PPU_COUNT:?}" =~ ^(1|2|4|8|16)$ ]]
-fi
-if [[ "$TIER" == model_sanity ]] && (( node_rank == 0 )); then
+if (( nnodes > 1 )); then
+    [[ "${RECIPE_PPU_COUNT:?}" == 8 ]]
     printf '%s\n' multinode_network > "$PPU_CI_ARTIFACT_DIR/worker-phase.txt"
     PPU_CI_DIST_INIT_ADDR=$(bash scripts/ci/ppu/recipe_multinode_rendezvous.sh "$ranks_dir")
     export PPU_CI_DIST_INIT_ADDR

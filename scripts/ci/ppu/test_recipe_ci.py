@@ -9722,6 +9722,32 @@ class MultiNodeRecipeTest(unittest.TestCase):
             self.assertFalse(state.exists())
             self.assertTrue(marker.is_file())
 
+    def test_ppu_ci_shell_scripts_pass_bash_syntax_check(self):
+        scripts = sorted((REPO_ROOT / "scripts/ci/ppu").glob("*.sh"))
+        self.assertIn("run_recipe_pod.sh", [script.name for script in scripts])
+        for script in scripts:
+            res = subprocess.run(
+                ["bash", "-n", str(script)],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(
+                res.returncode,
+                0,
+                f"{script.name}: {res.stdout}{res.stderr}",
+            )
+
+        pod_text = (REPO_ROOT / "scripts/ci/ppu/run_recipe_pod.sh").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn(
+            "if (( nnodes > 1 )); then\n"
+            '    [[ "${RECIPE_PPU_COUNT:?}" == 8 ]]\n'
+            "    printf '%s\\n' multinode_network > \"$PPU_CI_ARTIFACT_DIR/worker-phase.txt\"",
+            pod_text,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

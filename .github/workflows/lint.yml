@@ -73,6 +73,9 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha || '' }}
         run: |
           set -euo pipefail
+          for script in scripts/ci/ppu/*.sh; do
+            bash -n "$script"
+          done
           python3 -B scripts/ci/ppu/ppu_recipe.py validate --all --sglang-parser skip
           python3 -B scripts/ci/ppu/ppu_recipe.py render-matrix --check
           if [[ "$EVENT_NAME" == "pull_request" && -n "$BASE_SHA" ]]; then
