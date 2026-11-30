@@ -151,7 +151,6 @@ source /usr/local/Ascend/nnal/atb/set_env.sh
 export DEEP_NORMAL_MODE_USE_INT8_QUANT=1
 export DEEPEP_HCCL_BUFFSIZE=1200
 export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=96
-export SGLANG_ENABLE_OVERLAP_PLAN_STREAM=1
 
 python3 -m sglang.launch_server \
     --model-path $MODEL_PATH \

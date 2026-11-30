@@ -149,8 +149,6 @@ MODEL_PATH=/path/to/Qwen3-235B-A22B-Instruct-2507
 source /usr/local/Ascend/ascend-toolkit/set_env.sh
 source /usr/local/Ascend/nnal/atb/set_env.sh
 
-export SGLANG_ENABLE_OVERLAP_PLAN_STREAM=1
-
 python3 -m sglang.launch_server \
     --model-path $MODEL_PATH \
     --host 127.0.0.1 --port 6688 \
