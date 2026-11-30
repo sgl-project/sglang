@@ -323,6 +323,34 @@ class TestNemotronDecisionEncoding(CustomTestCase):
         self.assertNotIn(self.tokenizer.convert_tokens_to_ids("<|im_end|>"), ids[:-1])
         self.assertEqual(json.loads(self.tokenizer.decode(ids[:-1]))["state"], value)
 
+        self.tokenizer.add_special_tokens(
+            {"additional_special_tokens": ["\U0001f600TOKEN"]}
+        )
+        orig_added = self.tokenizer.get_added_vocab
+        self.tokenizer.get_added_vocab = lambda: {"": 999999, **orig_added()}
+        try:
+            surrogate_encoder = NemotronDecisionEncoder(
+                config=self.config,
+                metadata=self.metadata,
+                tokenizer=self.tokenizer,
+                max_prompt_tokens=4096,
+            )
+            surrogate_ids, _, _ = surrogate_encoder.encode(
+                {"emoji": "\U0001f600TOKEN"},
+                SimpleNamespace(type="noul", instructions="Check?", criteria=None),
+                {},
+            )
+            self.assertNotIn(
+                self.tokenizer.convert_tokens_to_ids("\U0001f600TOKEN"),
+                surrogate_ids[:-1],
+            )
+            self.assertEqual(
+                json.loads(self.tokenizer.decode(surrogate_ids[:-1]))["state"],
+                {"emoji": "\U0001f600TOKEN"},
+            )
+        finally:
+            self.tokenizer.get_added_vocab = orig_added
+
     def test_explicit_null_boolean_descriptions_differ_from_omitted_descriptions(self):
         from sglang.srt.entrypoints.systemone.protocol import (
             NemotronDecisionsRequest,
@@ -395,6 +423,32 @@ class TestNemotronDecisionEncoding(CustomTestCase):
         self.assertEqual(next(encoded), first)
         with self.assertRaisesRegex(ValueError, "question 'long'.*cannot be chunked"):
             next(encoded)
+
+        from sglang.srt.entrypoints.systemone.serving import SystemOneServing
+
+        chat_serving = SimpleNamespace(
+            tokenizer_manager=SimpleNamespace(
+                server_args=None,
+                model_config=SimpleNamespace(
+                    decision_config=None, joint_head_config=None, pointer_head=None
+                ),
+                tokenizer=self.tokenizer,
+                max_req_input_len=4096,
+            ),
+            template_manager=SimpleNamespace(
+                reasoning_config=None, suggested_reasoning_parser=None
+            ),
+            default_chat_template_kwargs={},
+            chat_encoding_spec=None,
+            _prompt_text_round_trip_is_lossy=False,
+            reasoning_parser=None,
+        )
+        with patch(
+            "sglang.srt.entrypoints.openai.serving_decisions.create_decision_encoder",
+            side_effect=AssertionError("should reuse shared question_encoder"),
+        ):
+            reused = SystemOneServing(chat_serving, question_encoder=self.encoder)
+        self.assertIs(reused.question_encoder, self.encoder)
 
     def test_serving_applies_each_question_temperature_without_changing_label_mass(
         self,
@@ -629,6 +683,7 @@ class TestNemotronDecisionEncoding(CustomTestCase):
         from fastapi.testclient import TestClient
 
         from sglang.srt.entrypoints.http_server import (
+            configure_decision_openapi_schemas,
             systemone_decisions,
             v1_decisions_request,
             validation_exception_handler,
@@ -636,6 +691,10 @@ class TestNemotronDecisionEncoding(CustomTestCase):
         from sglang.srt.entrypoints.openai.chat_encoding_adapters import (
             OPENAI_CHAT_WIRE,
         )
+        from sglang.srt.entrypoints.systemone.protocol import SystemOneRequest
+
+        self.assertNotIn("packing", SystemOneRequest.model_fields)
+        self.assertNotIn("long_mode", SystemOneRequest.model_fields)
 
         async def handle(request, raw_request):
             return request.model_dump()
@@ -653,6 +712,7 @@ class TestNemotronDecisionEncoding(CustomTestCase):
             app.state.openai_serving_chat = SimpleNamespace(chat_wire=OPENAI_CHAT_WIRE)
             app.add_api_route("/v1/systemone", systemone_decisions, methods=["POST"])
             app.add_api_route("/v1/decisions", v1_decisions_request, methods=["POST"])
+            configure_decision_openapi_schemas(app, native)
             with TestClient(app) as client:
                 response = client.post(
                     "/v1/systemone", json={"model": "test", "state": "s"}
@@ -732,12 +792,75 @@ class TestNemotronDecisionEncoding(CustomTestCase):
                     self.assertEqual(
                         response.status_code, 200 if native or count == 26 else 400
                     )
+                if native:
+                    base = {
+                        "model": "test",
+                        "state": "s",
+                        "questions": {
+                            "q": {
+                                "type": "noul",
+                                "instructions": "Ready?",
+                            }
+                        },
+                    }
+                    self.assertEqual(
+                        client.post(
+                            "/v1/systemone", json={**base, "assets": {}}
+                        ).status_code,
+                        200,
+                    )
+                    self.assertEqual(
+                        client.post(
+                            "/v1/systemone", json={**base, "assets": {"k": "v"}}
+                        ).status_code,
+                        422,
+                    )
                 schema = client.get("/openapi.json").json()
-                for route in ("/v1/systemone", "/v1/decisions"):
+                for route, native_name, key_field in (
+                    ("/v1/systemone", "NemotronDecisionRequest", "state"),
+                    ("/v1/decisions", "NemotronDecisionsRequest", "input"),
+                ):
                     body = schema["paths"][route]["post"]["requestBody"]["content"][
                         "application/json"
                     ]["schema"]
                     self.assertNotIn("anyOf", body)
+                    if native:
+                        self.assertEqual(
+                            body, {"$ref": f"#/components/schemas/{native_name}"}
+                        )
+                    else:
+                        self.assertNotEqual(
+                            body, {"$ref": f"#/components/schemas/{native_name}"}
+                        )
+                        resolved = (
+                            schema["components"]["schemas"][
+                                body["$ref"].rsplit("/", 1)[-1]
+                            ]
+                            if "$ref" in body
+                            else body
+                        )
+                        self.assertIn(key_field, resolved["properties"])
+                if native:
+                    req_schema = schema["components"]["schemas"][
+                        "NemotronDecisionRequest"
+                    ]
+                    self.assertIs(req_schema["additionalProperties"], False)
+                    req_props = req_schema["properties"]
+                    self.assertNotIn("packing", req_props)
+                    self.assertIn("long_mode", req_props)
+                    self.assertIn("assets", req_props)
+                    configure_decision_openapi_schemas(app, False)
+                    restored = client.get("/openapi.json").json()
+                    self.assertNotIn(
+                        "NemotronDecisionRequest",
+                        restored.get("components", {}).get("schemas", {}),
+                    )
+                    self.assertNotEqual(
+                        restored["paths"]["/v1/systemone"]["post"]["requestBody"][
+                            "content"
+                        ]["application/json"]["schema"],
+                        {"$ref": "#/components/schemas/NemotronDecisionRequest"},
+                    )
 
 
 if __name__ == "__main__":

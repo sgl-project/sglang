@@ -62,6 +62,27 @@ class TestNemotronDecisionAdmission(CustomTestCase):
         self.manager.is_single_token_read = False
         self.validate(65, 128)
 
+    def test_input_embeds_and_session_params_enforce_single_read_contract(self):
+        embeds_ok = GenerateReqInput(
+            input_embeds=[[0.0, 0.0]] * 10,
+            sampling_params={"max_new_tokens": 1},
+            session_id="stateless-session",
+        )
+        self.manager._validate_one_request(embeds_ok, None)
+        embeds_long = GenerateReqInput(
+            input_embeds=[[0.0, 0.0]] * 65,
+            sampling_params={"max_new_tokens": 1},
+        )
+        with self.assertRaisesRegex(ValueError, "complete prompt"):
+            self.manager._validate_one_request(embeds_long, None)
+        stateful = GenerateReqInput(
+            input_ids=[1] * 10,
+            sampling_params={"max_new_tokens": 1},
+            session_params={"id": "stateful-session"},
+        )
+        with self.assertRaisesRegex(ValueError, "session_params"):
+            self.manager._validate_one_request(stateful, stateful.input_ids)
+
 
 if __name__ == "__main__":
     unittest.main()

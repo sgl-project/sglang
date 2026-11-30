@@ -17,7 +17,7 @@ from pydantic import (
     field_validator,
     model_validator,
 )
-from pydantic.json_schema import SkipJsonSchema
+from pydantic.json_schema import SkipJsonSchema, WithJsonSchema
 
 from sglang.srt.entrypoints.openai.protocol import (
     DecisionChoiceQuestion,
@@ -106,10 +106,6 @@ class SystemOneRequest(BaseModel):
     # SGLang extension, for chat templates whose reasoning toggle needs a kwarg.
     chat_template_kwargs: Dict[str, Any] = Field(default_factory=dict)
 
-    # Captured so model-specific serving can reject unsupported execution modes.
-    packing: SkipJsonSchema[Any] = None
-    long_mode: SkipJsonSchema[Any] = None
-
     # /v1/decisions fields, which would change the answers if honored or ignored.
     # Declared only to refuse them by name, and hidden from the schema.
     temperature: SkipJsonSchema[Any] = None
@@ -155,6 +151,43 @@ class NemotronDecisionRequest(SystemOneRequest):
             Field(discriminator="type"),
         ],
     ] = Field(min_length=1)
+    # Captured so serving rejects unsupported execution modes with HTTP 400.
+    packing: SkipJsonSchema[Any] = None
+    long_mode: Annotated[
+        Any,
+        WithJsonSchema(
+            {
+                "anyOf": [
+                    {"const": "full", "type": "string"},
+                    {"type": "null"},
+                ],
+                "default": None,
+            }
+        ),
+    ] = None
+    assets: Annotated[
+        Optional[Dict[str, Any]],
+        WithJsonSchema(
+            {
+                "anyOf": [
+                    {
+                        "type": "object",
+                        "maxProperties": 0,
+                        "additionalProperties": False,
+                    },
+                    {"type": "null"},
+                ],
+                "default": None,
+            }
+        ),
+    ] = None
+
+    @field_validator("assets")
+    @classmethod
+    def _reject_non_empty_assets(cls, value):
+        if value:
+            raise ValueError("assets are not supported by this model")
+        return value
 
 
 class NemotronDecisionsChoiceQuestion(DecisionChoiceQuestion):

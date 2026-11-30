@@ -35,6 +35,7 @@ from sglang.srt.entrypoints.systemone.joint_schema import (
 )
 from sglang.srt.entrypoints.systemone.kev import encode_kev
 from sglang.srt.entrypoints.systemone.protocol import (
+    NemotronDecisionRequest,
     SystemOneChoiceAnswer,
     SystemOneChoiceQuestion,
     SystemOneNoulAnswer,
@@ -87,9 +88,14 @@ class SystemOneServing(OpenAIServingDecisions):
             error = self.question_encoder.validate_request(request)
             if error is not None:
                 return error
-            if request.packing is not None:
+            if (
+                isinstance(request, NemotronDecisionRequest)
+                and request.packing is not None
+            ):
                 return "Packing is selected by decision_attention_layout in the checkpoint or server model override, not by a request field."
-            if request.long_mode not in (None, "full"):
+            if isinstance(
+                request, NemotronDecisionRequest
+            ) and request.long_mode not in (None, "full"):
                 return "This model reads the full prompt; compaction is not supported."
         return (
             self._validate_server(request.model)

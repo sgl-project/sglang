@@ -53,6 +53,7 @@ _PARSER_TOGGLE_MODES = (
 )
 # Answer text of a finished reply, rendered only to see what precedes an answer.
 _REPLY_SENTINEL = "DECISION_ANSWER"
+_UNSET = object()
 
 
 class QuestionView(msgspec.Struct, frozen=True):
@@ -74,7 +75,7 @@ class OpenAIServingDecisions(OpenAIServingBase):
     # Named in setup refusals, so each decision route reports itself.
     route = "/v1/decisions"
 
-    def __init__(self, chat_serving: OpenAIServingChat):
+    def __init__(self, chat_serving: OpenAIServingChat, question_encoder: Any = _UNSET):
         super().__init__(chat_serving.tokenizer_manager)
         # Render the way the chat route does, and refuse where it renders differently.
         self.template_manager = chat_serving.template_manager
@@ -85,10 +86,14 @@ class OpenAIServingDecisions(OpenAIServingBase):
         self.joint_head_config = self.tokenizer_manager.model_config.joint_head_config
         self.pointer_head = self.tokenizer_manager.model_config.pointer_head
         tokenizer = self.tokenizer_manager.tokenizer
-        self.question_encoder = create_decision_encoder(
-            self.tokenizer_manager.model_config,
-            tokenizer,
-            self.tokenizer_manager.max_req_input_len,
+        self.question_encoder = (
+            create_decision_encoder(
+                self.tokenizer_manager.model_config,
+                tokenizer,
+                self.tokenizer_manager.max_req_input_len,
+            )
+            if question_encoder is _UNSET
+            else question_encoder
         )
         self.prompt_format_version = (
             PROMPT_FORMAT_VERSION
@@ -240,7 +245,6 @@ class OpenAIServingDecisions(OpenAIServingBase):
         return None
 
     def _chat_template_kwargs(self, request_kwargs: Dict[str, Any]) -> Dict[str, Any]:
-        """Use the trained encoder's defaults, or turn reasoning off for generic reads."""
         if self.question_encoder is not None:
             return {**self.default_chat_template_kwargs, **request_kwargs}
         kwargs = {}

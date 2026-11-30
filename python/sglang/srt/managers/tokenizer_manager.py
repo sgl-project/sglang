@@ -1555,15 +1555,30 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         # truncation below could cut the prompt.
         self._validate_joint_schema_request(obj, input_ids)
         if self.is_single_token_read:
+            if isinstance(obj, GenerateReqInput) and obj.session_params is not None:
+                raise ValueError(
+                    "Nemotron Decision does not support stateful session_params "
+                    "because every bidirectional read requires the complete prompt."
+                )
+            prompt_len = (
+                len(input_ids)
+                if input_ids is not None
+                else (
+                    len(obj.input_embeds)
+                    if isinstance(obj, GenerateReqInput)
+                    and obj.input_embeds is not None
+                    else 0
+                )
+            )
             limit = max_joint_prompt_tokens(
                 max_req_input_len=self.max_req_input_len,
                 max_prefill_tokens=get_schedule().max_prefill_tokens,
             )
             limit = min(limit, self.single_read_max_input_tokens)
-            if len(input_ids) > limit:
+            if prompt_len > limit:
                 raise ValueError(
                     f"Nemotron Decision requires the complete prompt in one prefill "
-                    f"({len(input_ids)} tokens, limit {limit}); shorten the input "
+                    f"({prompt_len} tokens, limit {limit}); shorten the input "
                     "or increase the server's prompt budget."
                 )
             max_new_tokens = obj.sampling_params.get("max_new_tokens")
