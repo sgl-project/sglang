@@ -435,7 +435,6 @@ from sglang.srt.utils import (
     is_mps,
     kill_itself_when_parent_died,
     rank_consensus_checker,
-    redact_url_credentials,
     set_gpu_proc_affinity,
     set_random_seed,
     suppress_other_loggers,
@@ -6759,13 +6758,10 @@ class Scheduler(
         return self.internal_state.set_internal_state(recv_req)
 
     def handle_rpc_request(self, recv_req: RpcReqInput):
-        # The parameters can carry connector URLs (save_remote_model's
-        # `url`/`draft_url`); the log shows them without the userinfo.
-        parameters = {
-            name: redact_url_credentials(value) if isinstance(value, str) else value
-            for name, value in (recv_req.parameters or {}).items()
-        }
-        logger.info(f"handle_rpc_request: {recv_req.method}, param: {parameters}")
+        # Parameters can carry connector URLs (save_remote_model's
+        # `url`/`draft_url`); logging them -- even redacted -- must not be
+        # able to raise here, ahead of the RPC's own try block.
+        logger.info(f"handle_rpc_request: {recv_req.method}")
 
         error = None
         try:

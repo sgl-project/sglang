@@ -131,6 +131,18 @@ class TestURLCredentialRedaction(CustomTestCase):
     def test_non_string_values_pass_through(self):
         self.assertIsNone(redact_url_credentials(None))
 
+    def test_malformed_urls_do_not_raise(self):
+        """urlparse rejects e.g. a mistyped IPv6 literal; a display surface
+        must not go down because of it, and the userinfo is still stripped
+        by the textual fallback."""
+        with_password = "redis://alice:secret@[::1:6379/model"
+        self.assertEqual(
+            redact_url_credentials(with_password),
+            "redis://[::1:6379/model",
+        )
+        without_password = "redis://[::1/model"
+        self.assertEqual(redact_url_credentials(without_password), "redis://[::1/model")
+
 
 class TestSaveRemoteModelLog(CustomTestCase):
     """`save_remote_model` logs the destination without the userinfo while

@@ -545,16 +545,32 @@ def handle_other_validations(server_args: Any):
 
 def _default_served_model_name(model_path: str) -> str:
     """The name clients address the server by when `--served-model-name` is
-    not set. A connector URL contributes its model-name segment: no
-    credentials, and no colon -- the colon is reserved for LoRA's
-    'model:adapter' syntax, so the full URL would be rejected by
-    `check_server_args`. RunAI object URIs keep the full URI (they are
-    exempt from that check); every other value is unchanged.
+    not set. A connector URL contributes a colon-free, credential-free name
+    derived from it: the colon is reserved for LoRA's 'model:adapter'
+    syntax, so the full URL -- and even a URL whose own model-name segment
+    carries a colon -- is rejected by `check_server_args`. The model name
+    comes first, then the host for an empty namespace, then the scheme.
+    RunAI object URIs keep the full URI (they are exempt from that check);
+    every other value is unchanged.
     """
     if is_remote_url(model_path) and not is_runai_obj_uri(model_path):
-        name = urlparse(model_path).path.lstrip("/")
-        if name:
-            return name
+        try:
+            parsed = urlparse(model_path)
+            candidates = (
+                parsed.path.lstrip("/"),
+                # Without userinfo: the host must not echo credentials.
+                parsed.netloc.rpartition("@")[-1],
+                parsed.scheme,
+            )
+        except ValueError:
+            # A malformed URL (e.g. a mistyped IPv6 literal) falls through
+            # to the redacted form; startup validation then rejects it with
+            # a clear error instead of a crash.
+            candidates = ()
+        for candidate in candidates:
+            name = candidate.replace(":", "-")
+            if name:
+                return name
     return redact_url_credentials(model_path)
 
 

@@ -1331,6 +1331,30 @@ class TestModelPathCredentialRedaction(CustomTestCase):
         self.assertEqual(resolving_view(args).served_model_name, "model")
         args.check_server_args()
 
+    def test_served_model_name_default_is_colon_free(self):
+        """The URL's own segments can carry colons (a version tag, an empty
+        namespace); the derived name must still pass the colon check, and
+        must not echo credentials through the host fallback."""
+        from sglang.srt.arg_groups.model_override_base import resolving_view
+
+        for model_path, expected in (
+            ("redis://alice:secret@localhost:6379/model:v2", "model-v2"),
+            ("redis://alice:secret@localhost:6379/", "localhost-6379"),
+            ("redis://alice:secret@localhost:6379", "localhost-6379"),
+            ("redis:///", "redis"),
+        ):
+            with self.subTest(model_path=model_path):
+                args = ServerArgs(
+                    model_path="dummy", device="cpu", chunked_prefill_size=-1
+                )
+                args.model_path = model_path
+                serving_hook.handle_missing_default_values(args)
+                name = resolving_view(args).served_model_name
+                self.assertEqual(name, expected)
+                self.assertNotIn(":", name)
+                self.assertNotIn("secret", name)
+                args.check_server_args()
+
 
 class TestWatermarkServerArgs(CustomTestCase):
     def test_unknown_algorithm_refused_with_watermarking_off(self):
