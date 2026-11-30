@@ -45,10 +45,7 @@ from sglang.srt.managers.overlap_utils import (
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
-from sglang.srt.sampling.sampling_batch_info import (
-    adjusts_logits,
-    need_truncated_sampling,
-)
+from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
 from sglang.srt.speculative.dflash_utils import build_speculative_verify_target_probs
@@ -104,12 +101,6 @@ def draft_folds_static_commit(
         and draft.key == target.key
         and target.write is None
     )
-
-
-def verify_logits_adjustments_are_noop(sampling_info, *, has_grammar: bool) -> bool:
-    if sampling_info is None:
-        return not has_grammar
-    return not adjusts_logits(sampling_info, has_grammar=has_grammar)
 
 
 class TargetVerifyResult(msgspec.Struct, frozen=True):
@@ -221,7 +212,7 @@ class TargetVerifyExecutor:
             rejection_noise=self._rejection_noise,
         )
         greedy_bonus = simulate_bonus_sampling_info is None and (
-            sampling_info is None or sampling_info.is_all_greedy
+            sampling_info is None or sampling_info.facts.all_greedy
         )
         sync_site = (
             SpecTpSyncSite.DSPARK_ACCEPT_GREEDY
@@ -1245,7 +1236,7 @@ def sample_simulated_bonus(
 ) -> torch.Tensor:
     """The bonus token at the (simulated) correct_len row, drawn from the target
     distribution the sampling accept uses: temperature, then top-k / top-p / min-p."""
-    if need_truncated_sampling(sampling_info):
+    if sampling_info.facts.truncates:
         probs = build_speculative_verify_target_probs(
             next_token_logits=target_logits.index_select(
                 0, _simulated_rows(correct_len, verify_num_draft_tokens)
@@ -1276,7 +1267,7 @@ def _simulated_rows(correct_len: torch.Tensor, rows_per_request: int) -> torch.T
 
 
 def _accepts_on_shards(
-    draft_block: DraftBlockResult, sampling_info, block_verification: bool
+    draft_block: DraftBlockResult, facts: SamplingFacts, block_verification: bool
 ) -> bool:
     # The sharded accept is a Triton chain rule on temperature-only target
     # probabilities; block verification and truncated sampling need the whole vocab.
@@ -1286,7 +1277,7 @@ def _accepts_on_shards(
         shard is not None
         and not getattr(draft_block, "greedy_draft", False)
         and not block_verification
-        and not need_truncated_sampling(sampling_info)
+        and not facts.truncates
     )
 
 
@@ -1313,14 +1304,12 @@ def _note_blockwise_rejection() -> None:
 
 def _blockwise_rejection_applies(
     *,
-    sampling_info,
+    facts: SamplingFacts,
     rejection_noise: Optional[RejectionNoise],
     block_verification: bool,
 ) -> bool:
     return (
-        rejection_noise is not None
-        and not block_verification
-        and not need_truncated_sampling(sampling_info)
+        rejection_noise is not None and not block_verification and not facts.truncates
     )
 
 
@@ -1359,7 +1348,7 @@ def accept_draft_tokens(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     greedy_mask = draft_block.greedy_mask
     cutoff_verify_lens = None if cutoff_layout is None else cutoff_layout.verify_lens
-    all_greedy = sampling_info is None or sampling_info.is_all_greedy
+    all_greedy = sampling_info is None or sampling_info.facts.all_greedy
     if all_greedy:
         return AcceptGreedy.execute(
             candidates=candidates,
@@ -1367,7 +1356,7 @@ def accept_draft_tokens(
             verify_num_draft_tokens=verify_num_draft_tokens,
             cutoff_verify_lens=cutoff_verify_lens,
         )
-    if _accepts_on_shards(draft_block, sampling_info, block_verification):
+    if _accepts_on_shards(draft_block, sampling_info.facts, block_verification):
         # Block-wise rejection scans the whole draft vocab. This kernel is the
         # same chain rule and reads the draft logits on the local shard.
         shard = draft_block.vocab_shard
@@ -1384,7 +1373,7 @@ def accept_draft_tokens(
             verify_lens=cutoff_verify_lens,
         )
     elif _blockwise_rejection_applies(
-        sampling_info=sampling_info,
+        facts=sampling_info.facts,
         rejection_noise=rejection_noise,
         block_verification=block_verification,
     ):
@@ -1414,7 +1403,7 @@ def accept_draft_tokens(
             cutoff_verify_lens=cutoff_verify_lens,
             block_verification=block_verification,
         )
-    if not sampling_info.is_any_greedy:
+    if not sampling_info.facts.any_greedy:
         return sampled
     greedy_len, greedy_bonus, greedy_trim = AcceptGreedy.execute(
         candidates=candidates,

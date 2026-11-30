@@ -60,13 +60,11 @@ class ReasonerGrammarObject(BaseGrammarObject):
         think_starts: Sequence[str] = (),
         decode: Optional[Callable[[List[int]], str]] = None,
         think_start_id: Optional[int] = None,
-        allow_tokens_fn=None,
         tool_start_ids: Optional[List[int]] = None,
     ):
         super().__init__()
         self.grammar = grammar
         self.think_start_id = think_start_id
-        self.allow_tokens_fn = allow_tokens_fn
         self.think_end_ids = tuple(think_end_ids)
         # Decoded openers match every tokenization the grammar admits; without any,
         # the reasoning starts at the first token.
@@ -383,7 +381,7 @@ class ReasonerGrammarObject(BaseGrammarObject):
         if self._awaits_opener:
             if self.grammar is not None:
                 self.grammar.fill_vocab_mask(vocab_mask, idx)
-                self.allow_tokens_fn(
+                self.token_filter_fn(
                     vocab_mask,
                     [self.think_start_id],
                     idx,
@@ -465,7 +463,6 @@ class ReasonerGrammarObject(BaseGrammarObject):
             think_starts=self.think_starts,
             decode=self.decode,
             think_start_id=self.think_start_id,
-            allow_tokens_fn=self.allow_tokens_fn,
             tool_start_ids=self.tool_start_ids,
         )
         new_obj._awaits_opener = self._awaits_opener
@@ -626,7 +623,6 @@ class ReasonerGrammarBackend(BaseGrammarBackend):
             think_starts=self.think_starts,
             decode=self._decode,
             think_start_id=self.think_start_id,
-            allow_tokens_fn=self.grammar_backend.set_token_filter,
             tool_start_ids=self.tool_start_ids,
             **mask_fns,
         )
