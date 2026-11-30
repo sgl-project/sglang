@@ -9,6 +9,7 @@ import torch
 from parameterized import parameterized
 
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.speculative import dflash_worker_v2
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
 from sglang.srt.speculative.dflash_worker_v2 import DFlashWorkerV2
@@ -66,6 +67,7 @@ class TestDFlashDraftGraphEligibility(CustomTestCase):
         )
         worker.selector = None
         worker.lilicorr = None
+        worker._draft_sampler = None
         worker._info_dumper = Mock()
 
         draft_input = DFlashDraftInputV2.create_idle_input(device="cpu")
@@ -73,7 +75,7 @@ class TestDFlashDraftGraphEligibility(CustomTestCase):
         batch = SimpleNamespace(
             forward_mode=ForwardMode.DECODE,
             is_extend_in_batch=False,
-            sampling_info=None,
+            sampling_info=SamplingBatchInfo.greedy(1, vocab_size=16, device="cpu"),
             spec_info=draft_input,
             seq_lens=torch.tensor([3]),
             seq_lens_cpu=torch.tensor([3]),

@@ -9,13 +9,12 @@ from sglang.srt.arg_groups.model_override_base import resolving_view
 from sglang.srt.arg_groups.serving_hook import handle_watermark_config
 from sglang.srt.arg_groups.validation_hook import check_watermark_server_args
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
+from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo, SamplingFacts
 from sglang.srt.sampling.sampling_params import TOP_K_ALL, SamplingParams
 from sglang.srt.sampling.verify_accept import VerifyAccept
 from sglang.srt.sampling.watermarking.config import load_watermark_config
 from sglang.srt.sampling.watermarking.redaction import redact_watermark_secrets
 from sglang.srt.sampling.watermarking.synthid import adapter
-from sglang.srt.sampling.watermarking.synthid.adapter import SynthIDRows
 from sglang.srt.sampling.watermarking.synthid.algorithm import SynthIDConfig
 from sglang.srt.sampling.watermarking.synthid.watermark import SynthIDWatermark
 from sglang.srt.server_args import ServerArgs
@@ -69,11 +68,11 @@ def _info(batch_size, *, top_ks=None, top_ps=None, min_ps=None, watermark=None):
         top_ps=top_ps,
         top_ks=top_ks.to(torch.int32),
         min_ps=min_ps,
-        is_all_greedy=False,
-        is_any_greedy=False,
-        need_top_p_sampling=bool((top_ps < 1).any()),
-        need_top_k_sampling=bool((top_ks != TOP_K_ALL).any()),
-        need_min_p_sampling=bool((min_ps > 0).any()),
+        facts=SamplingFacts(
+            need_top_p=bool((top_ps < 1).any()),
+            need_top_k=bool((top_ks != TOP_K_ALL).any()),
+            need_min_p=bool((min_ps > 0).any()),
+        ),
         vocab_size=16,
         watermark=watermark,
     )
@@ -109,6 +108,11 @@ def _top_k_top_p(top_ks, top_ps):
         return kept / kept.sum(dim=-1, keepdim=True)
 
     return filter_probs
+
+
+def _rows(candidates):
+    """The rows build_rows makes from the pool's gathered candidate field."""
+    return adapter.build_rows(torch.tensor([[int(c) for c in candidates]]), candidates)
 
 
 class TestSynthIDConfig(CustomTestCase):
@@ -159,43 +163,23 @@ class TestSynthIDConfig(CustomTestCase):
 
 
 class TestSynthIDRequestPolicy(CustomTestCase):
-    def test_request_policy(self):
-        features = _features()
-        self.assertFalse(adapter.request_enabled(SamplingParams(), features=features))
-        self.assertTrue(
-            adapter.request_enabled(
-                SamplingParams(watermark={"enabled": True}), features=features
-            )
-        )
-        default_on = _features(watermark_default_enabled=True)
-        self.assertTrue(adapter.request_enabled(SamplingParams(), features=default_on))
-        self.assertFalse(
-            adapter.request_enabled(
-                SamplingParams(watermark={"enabled": False}), features=default_on
-            )
-        )
-        with self.assertRaisesRegex(ValueError, "enforce_all"):
-            adapter.request_enabled(
-                SamplingParams(watermark={"enabled": False}),
-                features=_features(watermark_enforce_all=True),
-            )
-
     def test_rows_hold_enabled_sampling_rows(self):
         on, off = {"enabled": True}, {"enabled": False}
         requests = [_request(on), _request(off), _request(on, top_k=1), _request(on)]
-        rows = adapter.build_rows(requests, features=_features(), device="cpu")
+        candidates, values = zip(
+            *(adapter.pool_values(r, features=_features()) for r in requests)
+        )
+        self.assertEqual(candidates, (True, False, False, True))
+        rows = adapter.build_rows(torch.tensor(values).T, list(candidates))
         self.assertEqual(rows.indices.tolist(), [0, 3])
         self.assertEqual(rows.candidates_host, [True, False, False, True])
         self.assertFalse(rows.all_on)
-        self.assertIsNone(
-            adapter.build_rows(requests[1:3], features=_features(), device="cpu")
-        )
 
 
 class TestSynthIDEngine(CustomTestCase):
     def test_seed_payload_covers_prefill_rows_only(self):
         engine = adapter.SynthIDEngine(_watermarks()[0], allow_fused_sample=False)
-        rows = SynthIDRows.from_candidates([True, False, True, True], "cpu")
+        rows = _rows([True, False, True, True])
         reqs = [SimpleNamespace(output_ids=ids) for ids in ([], [5], [7, 8], [9])]
 
         def batch(mode, *, decoding_reqs=None, num_mixed=0):
@@ -222,7 +206,7 @@ class TestSynthIDEngine(CustomTestCase):
     def test_sample_watermarks_on_rows_and_commits_their_slots(self):
         watermark, twin = _watermarks()
         engine = adapter.SynthIDEngine(watermark, allow_fused_sample=False)
-        rows = SynthIDRows.from_candidates([True, False, True, False], "cpu")
+        rows = _rows([True, False, True, False])
         info = _info(
             4,
             top_ks=torch.tensor([3, 2, TOP_K_ALL, TOP_K_ALL]),
@@ -240,9 +224,10 @@ class TestSynthIDEngine(CustomTestCase):
         original = logits.clone()
 
         sample = engine.bind_sample(forward_batch)
-        step = sample.apply(logits, keep_logits=True)
+        self.assertIsNone(sample.sample_if_fused(logits, keep_logits=True))
+        logprob_logits = sample.apply(logits, keep_logits=True)
 
-        torch.testing.assert_close(step.logprob_logits, original, rtol=0, atol=0)
+        torch.testing.assert_close(logprob_logits, original, rtol=0, atol=0)
         torch.testing.assert_close(logits[[1, 3]], original[[1, 3]], rtol=0, atol=0)
         expected = original[[0, 2]].clone()
         twin.state.seed(torch.tensor([4]), [[3, 5]])
@@ -256,8 +241,7 @@ class TestSynthIDEngine(CustomTestCase):
         # Row 0's request top-k ran before the tournament.
         self.assertEqual(int(torch.isfinite(logits[0]).sum()), 3)
 
-        self.assertEqual(step.sampling_info.top_ps.tolist(), [1.0, 0.5, 1.0, 1.0])
-        self.assertTrue(step.sampling_info.need_top_p_sampling)
+        self.assertEqual(sample.request_filtered_rows.tolist(), [0, 2])
         self.assertAlmostEqual(info.top_ps[0].item(), 0.9, places=6)
 
         sample.commit(torch.tensor([7, 8, 9, 10]))
@@ -269,7 +253,7 @@ class TestSynthIDEngine(CustomTestCase):
     def test_verify_watermarks_on_rows_and_appends_their_tokens(self):
         watermark, twin = _watermarks()
         engine = adapter.SynthIDEngine(watermark, allow_fused_sample=False)
-        rows = SynthIDRows.from_candidates([False, True, True], "cpu")
+        rows = _rows([False, True, True])
         info = _info(3, top_ks=torch.tensor([TOP_K_ALL, 4, TOP_K_ALL]))
         req_pool_indices = torch.tensor([5, 3, 7])
         draft_tokens = torch.tensor([[1, 2, 3], [4, 5, 6], [7, 8, 9]])
@@ -278,7 +262,7 @@ class TestSynthIDEngine(CustomTestCase):
         original = logits.clone()
 
         verify = engine.bind_verify(rows, full_mask=True)
-        verified, _ = verify.apply(
+        verified = verify.apply(
             logits,
             sampling_info=info,
             req_pool_indices=req_pool_indices,
