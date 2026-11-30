@@ -2963,11 +2963,79 @@ class ReasoningParser:
                 )
 
         self.detector = detector_class(**kwargs)
+        # Set by parse_non_stream when it reclassified truncated reasoning as
+        # content; the caller must not treat that text as an answer for
+        # tool-call detection.
+        self.reasoning_promoted_to_content = False
+        # Caller-provided token stops. `Req.get_stop_token_ids()` unions these
+        # with the EOS ids, so a token finish alone does not mean the model
+        # ended on its own.
+        self.stop_token_ids = frozenset(getattr(request, "stop_token_ids", None) or ())
 
-    def parse_non_stream(self, full_text: str) -> Tuple[Optional[str], Optional[str]]:
+    def parse_non_stream(
+        self, full_text: str, finish_reason: Optional[dict] = None
+    ) -> Tuple[Optional[str], Optional[str]]:
         """Non-streaming call: one-time parsing"""
         ret = self.detector.detect_and_parse(full_text)
+        # An EOS can cut the output before the think_end token appeared. The
+        # detector then has no end marker and files everything under
+        # reasoning_text, so the response content would be empty even though the
+        # model stopped on its own. Reclassify the truncated reasoning as content
+        # in that case only.
+        #
+        # Deliberately narrow, because the neighbouring cases are ones where the
+        # caller asked for the cut and knows what it will get:
+        #   - a length cap keeps the reasoning (the model may still be thinking);
+        #   - a user stop string or stop_regex leaves the detector's split alone
+        #     (`stop=["</think>"]` yields `<think>plan`, and `stop=["The answer"]`
+        #     can trim a complete block's answer away entirely) — promoting there
+        #     would return the reasoning as the final answer;
+        #   - a complete thinking block whose answer is empty is left as-is.
+        self.reasoning_promoted_to_content = False
+        if (
+            finish_reason
+            and finish_reason.get("type") == "stop"
+            and not ret.normal_text
+            and ret.reasoning_text
+            and not self._think_end_present(full_text)
+            and self._finish_was_eos(finish_reason)
+        ):
+            ret.normal_text, ret.reasoning_text = ret.reasoning_text, ret.normal_text
+            self.reasoning_promoted_to_content = True
         return ret.reasoning_text, ret.normal_text
+
+    def _finish_was_eos(self, finish_reason: dict) -> bool:
+        """Whether a stop finish came from a natural EOS rather than from a
+        caller-supplied stop.
+
+        ``FINISH_MATCHED_TOKEN`` carries a token id (or a list) in ``matched``;
+        ``FINISH_MATCHED_STR`` and ``FINISHED_MATCHED_REGEX`` carry a str. But a
+        token finish alone is not enough: ``Req.get_stop_token_ids()`` unions the
+        caller's ``stop_token_ids`` with the EOS ids, so ``stop_token_ids=[151668]``
+        (``</think>``) lands here too and must not be treated as the model ending
+        on its own.
+        """
+        matched = finish_reason.get("matched")
+        if isinstance(matched, bool):
+            return False
+        if isinstance(matched, int):
+            return matched not in self.stop_token_ids
+        if isinstance(matched, list):
+            return bool(matched) and all(
+                isinstance(token, int)
+                and not isinstance(token, bool)
+                and token not in self.stop_token_ids
+                for token in matched
+            )
+        return False
+
+    def _think_end_present(self, full_text: str) -> bool:
+        """Whether the detector saw a complete thinking block in `full_text`."""
+        token = getattr(self.detector, "think_end_token", None)
+        if not token:
+            # A detector without an end token cannot have closed a block.
+            return True
+        return token in full_text
 
     def parse_non_stream_blocks(self, full_text: str) -> list[dict]:
         """Non-streaming call: return an ordered sequence of reasoning/text blocks"""
