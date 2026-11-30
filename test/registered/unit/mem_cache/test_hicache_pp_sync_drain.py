@@ -213,7 +213,10 @@ class TestUnifiedPPSyncBatching(unittest.TestCase):
         req1.finished.return_value = False
         req2 = MagicMock()
         req2.finished.return_value = False
-        manager.offloaded_state = {req1: OffloadedState(inc_len=4), req2: OffloadedState(inc_len=4)}
+        manager.offloaded_state = {
+            req1: OffloadedState(inc_len=4),
+            req2: OffloadedState(inc_len=4),
+        }
         manager.offload_inflight = {req1: 2, req2: 1}
         manager.ongoing_offload = {
             1: (req1, torch.arange(0, 4), [10, 11], 0.0, []),
