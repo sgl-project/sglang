@@ -466,10 +466,6 @@ class W4AFp8MoEMethod(FusedMoEMethodBase):
                 a1.expand(experts).contiguous(),
                 a2.expand(experts).contiguous(),
             ],
-            moe_tp_size=layer.moe_tp_size,
-            moe_tp_rank=layer.moe_tp_rank,
-            moe_ep_size=layer.moe_ep_size,
-            moe_ep_rank=layer.moe_ep_rank,
         )
         layer._flashinfer_w4afp8_prepared = True
 
