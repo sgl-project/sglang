@@ -126,7 +126,7 @@ def _bound_verify(batch, layout):
         watermark=None,
         watermark_full_mask=True,
     )
-    verify.build_row_inputs(None, tree=_host_tree(layout, 2), barrier=None)
+    verify.build_row_inputs(_host_tree(layout, 2), logits_output=None, barrier=None)
     return verify
 
 

@@ -304,9 +304,9 @@ class VerifyStep(msgspec.Struct):
 
     def build_row_inputs(
         self,
-        logits_output: LogitsProcessorOutput,
-        *,
         tree: Optional[HostVerifyTree],
+        *,
+        logits_output: LogitsProcessorOutput,
         barrier: Optional[Callable[[], None]],
     ) -> None:
         """Build the stages' per-row inputs from `tree`, the verify tree's host
