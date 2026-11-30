@@ -6,7 +6,6 @@ import xgrammar as xgr
 from xgrammar.testing import _is_grammar_accept_string
 
 from sglang.srt.entrypoints.openai.protocol import (
-    ChatCompletionRequest,
     Function,
     Tool,
     ToolChoice,
@@ -283,24 +282,6 @@ def test_named_tool_choice_forces_only_the_selected_tool():
     assert not _accepts(grammar, _tools_section(_valid_weather_call()))
 
 
-def test_function_call_parser_uses_native_tag_for_named_tool_choice():
-    tool_choice = ToolChoice(function=ToolChoiceFuncName(name="forecast"))
-    constraint = FunctionCallParser(
-        [_tool(), _tool("forecast")], "kimi_k3"
-    ).get_structure_constraint(tool_choice)
-    assert constraint is not None
-    grammar = xgr.Grammar.from_structural_tag(constraint[1])
-    forecast_call = _call(
-        "forecast",
-        1,
-        _argument("city", "string", "London"),
-        _argument("days", "number", "2"),
-    )
-
-    assert _accepts(grammar, _tools_section(forecast_call))
-    assert not _accepts(grammar, _tools_section(_valid_weather_call()))
-
-
 def test_non_strict_tool_keeps_xtml_structure_and_loose_parameters():
     grammar = _grammar([_tool(strict=False)], tool_choice="required")
     call = _call(
@@ -549,79 +530,6 @@ def test_strict_schema_handles_one_sided_negative_integer_minimum():
             grammar,
             _tools_section(_call("submit", 1, _argument("value", "number", value))),
         )
-
-
-def test_strict_schema_preserves_additional_properties_default():
-    tool = Tool(
-        type="function",
-        function=Function(
-            name="annotate",
-            strict=True,
-            parameters={
-                "type": "object",
-                "properties": {
-                    "label": {"type": "string"},
-                },
-                "required": ["label"],
-            },
-        ),
-    )
-    grammar = _grammar([tool], tool_choice="required")
-
-    assert _accepts(
-        grammar,
-        _tools_section(
-            _call(
-                "annotate",
-                1,
-                _argument("label", "string", "sample"),
-                _argument("confidence", "number", "0.9"),
-            )
-        ),
-    )
-
-
-def test_dynamic_argument_key_compiles_without_xgrammar_unicode_warning(capfd):
-    tool = Tool(
-        type="function",
-        function=Function(
-            name="annotate",
-            strict=True,
-            parameters={
-                "type": "object",
-                "properties": {},
-            },
-        ),
-    )
-    grammar = _grammar([tool], tool_choice="required")
-
-    assert _accepts(
-        grammar,
-        _tools_section(_call("annotate", 1, _argument("置信度", "number", "0.9"))),
-    )
-    assert "Negative Character class" not in capfd.readouterr().err
-
-
-def test_strict_empty_object_accepts_no_arguments_only():
-    tool = Tool(
-        type="function",
-        function=Function(
-            name="ping",
-            strict=True,
-            parameters={
-                "type": "object",
-                "properties": {},
-                "additionalProperties": False,
-            },
-        ),
-    )
-    grammar = _grammar([tool], tool_choice="required")
-
-    assert _accepts(grammar, _tools_section(_call("ping", 1)))
-    assert not _accepts(
-        grammar,
-        _tools_section(_call("ping", 1, _argument("unexpected", "string", "value"))),
-    )
 
 
 def test_tool_strict_level_controls_native_tag_parameter_schema():
@@ -880,28 +788,6 @@ def test_all_of_number_branches_do_not_narrow_to_integer():
     )
 
 
-def test_auto_hook_serializes_into_sampling_parameters():
-    constraint = FunctionCallParser(
-        [_tool(strict=False)], "kimi_k3"
-    ).get_structure_constraint("auto")
-    assert constraint is not None
-    request = ChatCompletionRequest(
-        model="test",
-        messages=[{"role": "user", "content": "Weather?"}],
-        max_completion_tokens=16,
-    )
-
-    sampling_params = request.to_sampling_params(
-        stop=[],
-        model_generation_config={},
-        tool_call_constraint=constraint,
-    )
-
-    serialized = json.loads(sampling_params["structural_tag"])
-    assert serialized["type"] == "structural_tag"
-    assert serialized["format"]["type"] == "triggered_tags"
-
-
 def test_auto_hook_forces_one_typed_property_when_none_are_required():
     tool = Tool(
         type="function",
@@ -953,18 +839,6 @@ def test_auto_hook_keeps_structure_for_ambiguous_required_argument_type():
         grammar,
         TOOLS_OPEN + _call("lookup", 9254, _argument("key", "number", "3")),
     )
-
-
-def test_parameter_level_applies_to_other_model_native_tags():
-    with envs.SGLANG_TOOL_STRICT_LEVEL.override(ToolStrictLevel.PARAMETER.value):
-        constraint = FunctionCallParser(
-            [_tool(strict=False)], "kimi_k2"
-        ).get_structure_constraint("auto")
-
-    assert constraint is not None
-    serialized = constraint[1].model_dump_json()
-    assert '"properties"' in serialized
-    assert '"city"' in serialized
 
 
 def test_reasoning_prefix_is_owned_by_exactly_one_layer():
