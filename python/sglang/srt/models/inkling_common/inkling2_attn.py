@@ -49,11 +49,14 @@ from sglang.srt.models.inkling_common.sconv import SconvType
 from sglang.srt.runtime_context import (
     get_disagg,
     get_exec,
+    get_flags,
     get_forward,
     get_model,
     get_parallel,
     get_platform,
+    get_spec,
 )
+from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.utils import get_device_core_count
 
 PADDED_DECODE_MIN_TOKENS = 8
@@ -77,12 +80,20 @@ def wave_fill_splits(tiles, sms, max_splits=128, min_fill=0.9):
 
 
 def _worker_can_decode():
-    # A PD prefill worker decodes only after a role switch or in a decode graph capture.
+    # A PD prefill worker decodes only after a role switch or in a decode graph
+    # capture, and capture_decode_graph skips that capture for a speculative target.
     disagg = get_disagg()
+    if disagg.disaggregation_mode != "prefill" or disagg.enable_pd_role_switch:
+        return True
+    # A draft model builds inside draft_model_build_scope.
+    speculative_target = (
+        SpeculativeAlgorithm.from_string(
+            get_spec().speculative_algorithm
+        ).is_speculative()
+        and not get_flags().moe.in_speculative_scope
+    )
     return not (
-        disagg.disaggregation_mode == "prefill"
-        and not disagg.enable_pd_role_switch
-        and check_cuda_graph_backend(Phase.DECODE, Backend.DISABLED)
+        speculative_target or check_cuda_graph_backend(Phase.DECODE, Backend.DISABLED)
     )
 
 

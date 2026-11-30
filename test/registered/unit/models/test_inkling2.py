@@ -609,8 +609,12 @@ def test_epd_rebuild_matches_colocated_expansion():
 def test_mxfp8_cache_needs_the_fused_decode_prologue():
     """SM90 and SM120 decode an MXFP8 cache only through the relative-bias decode
     kernel, so attention without the fused decode prologue fails at construction
-    on any worker that can decode. A PD prefill worker with no role switch and no
-    decode graph capture, other caches and FA4's MXFP8 path build as before."""
+    on any worker that can decode. A PD prefill worker with no role switch and
+    either no decode graph capture or a speculative target, other caches and
+    FA4's MXFP8 path build as before."""
+    from contextlib import nullcontext
+
+    from sglang.srt.layers.moe.utils import draft_model_build_scope
     from sglang.srt.model_executor.cuda_graph_config import Backend
     from sglang.srt.models.inkling_common import inkling2_attn
     from sglang.srt.runtime_context import get_context
@@ -622,6 +626,8 @@ def test_mxfp8_cache_needs_the_fused_decode_prologue():
         mode="null",
         role_switch=False,
         decode_graph=Backend.DISABLED,
+        spec=None,
+        draft=False,
     ):
         graphs = SimpleNamespace(decode=SimpleNamespace(backend=decode_graph))
         with (
@@ -630,22 +636,29 @@ def test_mxfp8_cache_needs_the_fused_decode_prologue():
                 disaggregation_mode=mode,
                 enable_pd_role_switch=role_switch,
                 cuda_graph_config=graphs,
+                speculative_algorithm=spec,
             ),
             override_platform(is_sm90=sm == 90, is_sm120=sm == 120, device_sm=sm),
+            draft_model_build_scope() if draft else nullcontext(),
         ):
             inkling2_attn._check_mxfp8_decode_prologue(fused)
 
+    full = Backend.FULL
     decoding_workers = [
         dict(mode="null"),
         dict(mode="decode"),
         dict(mode="prefill", role_switch=True),
-        dict(mode="prefill", decode_graph=Backend.FULL),
+        dict(mode="prefill", decode_graph=full),
+        dict(mode="null", spec="NGRAM", decode_graph=full),
+        dict(mode="prefill", spec="NGRAM", decode_graph=full, role_switch=True),
+        dict(mode="prefill", spec="EAGLE", decode_graph=full, draft=True),
     ]
     for sm in (90, 120):
         for worker in decoding_workers:
             with pytest.raises(ValueError, match=f"mxfp8 on SM{sm} needs"):
                 build(sm, **worker)
         build(sm, mode="prefill")
+        build(sm, mode="prefill", spec="NGRAM", decode_graph=full)
         build(sm, fused=True)
         build(sm, kv_cache_dtype="auto")
     build(100)
