@@ -22,6 +22,9 @@ from sglang.srt.mem_cache.device_pool_info import (
 from sglang.srt.mem_cache.hicache_storage import PoolName
 from sglang.srt.mem_cache.memory_pool import GB, HybridLinearKVPool, MambaPool
 from sglang.srt.mem_cache.page_interleave_pool import PageInterleaveKVPoolMixin
+from sglang.srt.utils import is_npu
+
+_is_npu = is_npu()
 
 logger = logging.getLogger(__name__)
 
@@ -263,7 +266,10 @@ class QSATokenToKVPool(HybridLinearKVPool):
         self, layer_id: int, loc: torch.Tensor, token_k: torch.Tensor
     ) -> None:
         buffer = self.get_qsa_key_state_buffer(layer_id)
-        buffer.index_copy_(0, loc.long(), token_k.to(buffer.dtype).contiguous())
+        if _is_npu:
+            buffer.index_copy_(0, loc.long(), token_k.to(buffer.dtype).contiguous())
+        else:
+            buffer[loc.long()] = token_k.to(buffer.dtype)
 
     def set_qsa_rope_position_buffer(
         self, loc: torch.Tensor, positions: torch.Tensor
@@ -275,9 +281,12 @@ class QSATokenToKVPool(HybridLinearKVPool):
             raise ValueError(
                 f"QSA RoPE positions must be [tokens] or [3, tokens], got {positions.shape}"
             )
-        self.qsa_rope_position_buffer.index_copy_(
-            0, loc.long(), positions.transpose(0, 1).contiguous()
-        )
+        if _is_npu:
+            self.qsa_rope_position_buffer.index_copy_(
+                0, loc.long(), positions.transpose(0, 1).contiguous()
+            )
+        else:
+            self.qsa_rope_position_buffer[loc.long()] = positions.transpose(0, 1)
 
     def get_qsa_rope_position_buffer(self, loc: torch.Tensor) -> torch.Tensor:
         return self.qsa_rope_position_buffer[loc.long()]
@@ -293,7 +302,12 @@ class QSATokenToKVPool(HybridLinearKVPool):
         self, layer_id: int, loc: torch.Tensor, compressed_k: torch.Tensor
     ) -> None:
         buffer = self.get_qsa_compressed_k_buffer(layer_id)
-        buffer.index_copy_(0, loc.long(), compressed_k.to(buffer.dtype).contiguous())
+        if _is_npu:
+            buffer.index_copy_(
+                0, loc.long(), compressed_k.to(buffer.dtype).contiguous()
+            )
+        else:
+            buffer[loc.long()] = compressed_k.to(buffer.dtype)
 
     @staticmethod
     def _get_paged_state_buf_infos(tensors, page_size: int):
