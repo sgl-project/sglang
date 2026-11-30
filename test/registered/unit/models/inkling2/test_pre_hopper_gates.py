@@ -10,6 +10,9 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import torch
+from torch import nn
+
 from sglang.srt.models.inkling_common.inkling2_arch import (
     prefer_triton_fallbacks,
     supports_fa4,
@@ -30,6 +33,23 @@ def _cuda(device_sm: int) -> SimpleNamespace:
 def _rocm(device_sm: int) -> SimpleNamespace:
     return SimpleNamespace(
         is_cuda=False, device_sm=device_sm, device_capability=(device_sm // 10, 0)
+    )
+
+
+def _nvfp4_experts() -> SimpleNamespace:
+    # NVFP4 w13 (one expert, 2 x 16) and a w2 already in BF16, so only w13 can expand.
+    def frozen(tensor):
+        return nn.Parameter(tensor, requires_grad=False)
+
+    return SimpleNamespace(
+        w13_weight=frozen(torch.zeros(1, 2, 8, dtype=torch.uint8)),
+        w13_scale=frozen(torch.ones(1, 2, 1).to(torch.float8_e4m3fn)),
+        w13_amax=frozen(torch.ones(1)),
+        w13_outer_scale_denominator=frozen(torch.full((1,), 448.0 * 6)),
+        w2_weight=frozen(torch.zeros(1, 2, 16, dtype=torch.bfloat16)),
+        _nvfp4_scale_shapes={"w13": (1, 2, 1)},
+        _routed_kernels=torch.uint8,
+        _lacks_routed_kernels=False,
     )
 
 
@@ -82,6 +102,26 @@ class TestInkling2PreHopperGates(CustomTestCase):
             return_value=_cuda(90),
         ):
             self.assertFalse(RMSNorm(128, pre_affine=True)._use_triton)
+
+    def test_only_pre_hopper_cuda_expands_experts_to_bf16(self):
+        """Expansion quadruples expert memory and drops SM100 / ROCm expert kernels;
+        SM80 has no quantized expert kernel and must still expand."""
+        from sglang.srt.models.inkling_common.inkling2_moe import Inkling2Experts
+
+        for platform, expanded in (
+            (_cuda(100), False),
+            (_rocm(9), False),
+            (_cuda(80), True),
+        ):
+            experts = _nvfp4_experts()
+            with patch(
+                "sglang.srt.models.inkling_common.inkling2_arch.get_platform",
+                return_value=platform,
+            ):
+                Inkling2Experts.dequantize_experts_to_bf16(experts)
+            self.assertIs(
+                experts.w13_weight.dtype != torch.uint8, expanded, f"{platform}"
+            )
 
 
 if __name__ == "__main__":

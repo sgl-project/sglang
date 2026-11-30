@@ -24,3 +24,7 @@ def prefer_triton_fallbacks(platform=None) -> bool:
     if platform is None:
         platform = get_platform()
     return bool(platform.is_cuda and platform.device_sm < 90)
+
+
+def needs_bf16_experts(platform=None) -> bool:
+    return prefer_triton_fallbacks(platform)

@@ -70,6 +70,7 @@ from sglang.srt.layers.moe.utils import get_moe_a2a_backend
 from sglang.srt.layers.quantization.inkling2 import Inkling2QuantConfig
 from sglang.srt.layers.quantization.utils import swizzle_blockscale
 from sglang.srt.layers.utils.common import set_weight_attrs
+from sglang.srt.models.inkling_common.inkling2_arch import needs_bf16_experts
 from sglang.srt.models.inkling_common.moe import renorm_topk_logits_scaled
 from sglang.srt.runtime_context import (
     cutedsl_moe_max_num_tokens,
@@ -556,10 +557,10 @@ class Inkling2Experts(nn.Module):
 
         Pre-Hopper GPUs (A100/SM80) have neither block-scaled MMA (SM90) nor
         tcgen05 (SM100), so none of the routed expert kernels can run and the
-        generic BF16 grouped GEMM is the only option. Hopper/SM120 keep their
-        quantized (or Marlin) layouts and are left untouched.
+        generic BF16 grouped GEMM is the only option. Every other device keeps its
+        quantized layout (see ``needs_bf16_experts``).
         """
-        if self.native_sm120 or self.use_marlin:
+        if not needs_bf16_experts():
             return
         dtype = torch.get_default_dtype()
         expanded_any = False
