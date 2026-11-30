@@ -159,8 +159,10 @@ class K31VerifyHostBinding:
                         folded_index_layout,
                     )
 
-                    base = sum(p.shape[0] for p in parts)
-                    index = (m.indexer.wk.weight, m.indexer.weights_proj.weight)
+                    # parts already carry [wk | weights_proj] after [q_a | kv_a | gate]; the
+                    # folded layout only pads them to the plugin's alignment.
+                    base = parts[0].shape[0] + parts[1].shape[0]
+                    index = parts[2:]
                     if tuple(tuple(p.shape) for p in index) != (
                         (128, 7168),
                         (32, 7168),
@@ -168,7 +170,6 @@ class K31VerifyHostBinding:
                         raise ValueError(
                             "K31 verify folds BF16 indexer wk [128, 7168] and weights_proj [32, 7168]"
                         )
-                    parts += index
                     padding = folded_index_layout(base)[2] - base - 160
             else:
                 parts = (m.fused_qkvg_proj.weight, m.f_a_proj.weight, m.b_proj.weight)
