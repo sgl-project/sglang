@@ -96,6 +96,23 @@ class UnitLayout:
         return ops
 
 
+def tp_replica_group_layout(
+    ranks: Sequence[int], group_size: int, tp_rank: int
+) -> Tuple[List[List[int]], int, int]:
+    """``shard_group_layout`` for weights every TP rank holds whole (pure TP, no
+    attention DP): groups of ``group_size`` consecutive TP ranks."""
+    if group_size < 2 or len(ranks) % group_size != 0:
+        raise ValueError(
+            f"--kda-dwdp-size {group_size} must be >= 2 and divide the TP size "
+            f"{len(ranks)}"
+        )
+    members = [
+        list(ranks[start : start + group_size])
+        for start in range(0, len(ranks), group_size)
+    ]
+    return members, tp_rank // group_size, tp_rank % group_size
+
+
 def shard_group_layout(
     ranks: Sequence[int], attn_tp: int, group_size: int, tp_rank: int
 ) -> Tuple[List[List[int]], int, int]:

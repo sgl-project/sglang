@@ -557,6 +557,60 @@ def _padded_sparse_top_k(top_k: int) -> int:
     return (top_k + 3) // 4 * 4
 
 
+# trtllm-gen sparse MLA (FlashInfer 0.7.x; main without flashinfer #9980) maps K
+# with INT_MAX rows, a large-class TMA tensor map. PTX ISA 5.5.3.3 leaves its
+# out-of-bound accesses (every -1 top-k entry) undefined unless
+# [base, base + CU_DEVICE_ATTRIBUTE_TENSOR_MAP_LARGE_ALLOC_MIN_SIZE) is
+# accessible; 128 KiB per #9980 where the attribute cannot be read.
+_SPARSE_MLA_TMA_MIN_BYTES_FLOOR = 128 * 1024
+_sparse_mla_tma_min_bytes_cache: dict = {}
+
+
+def _sparse_mla_tma_min_bytes(device: torch.device) -> int:
+    index = device.index if device.index is not None else torch.cuda.current_device()
+    cached = _sparse_mla_tma_min_bytes_cache.get(index)
+    if cached is not None:
+        return cached
+    value = 0
+    try:
+        from cuda.bindings import driver
+
+        attr = getattr(
+            driver.CUdevice_attribute,
+            "CU_DEVICE_ATTRIBUTE_TENSOR_MAP_LARGE_ALLOC_MIN_SIZE",
+            None,
+        )
+        if attr is not None:
+            err, got = driver.cuDeviceGetAttribute(attr, index)
+            if err == driver.CUresult.CUDA_SUCCESS:
+                value = int(got)
+    except Exception:
+        value = 0
+    value = max(value, _SPARSE_MLA_TMA_MIN_BYTES_FLOOR)
+    _sparse_mla_tma_min_bytes_cache[index] = value
+    return value
+
+
+def _page_pad_gathered_rows(
+    gathered: torch.Tensor, page_size: int, min_bytes: int
+) -> torch.Tensor:
+    """``gathered`` [n, W] zero-padded to whole pages, as a view of the first
+    pages of an allocation of at least ``min_bytes`` (whole pages). The rows
+    past the view are zero and never indexed; they keep the memory a -1 top-k
+    entry may touch inside this allocation."""
+    n, width = gathered.shape
+    rows = -(-n // page_size) * page_size
+    min_rows = -(-min_bytes // width)
+    min_rows = -(-min_rows // page_size) * page_size
+    alloc_rows = max(rows, min_rows)
+    if alloc_rows == n:
+        return gathered
+    out = gathered.new_empty((alloc_rows, width))
+    out[:n].copy_(gathered)
+    out[n:].zero_()
+    return out[:rows]
+
+
 def _prims_ts_prefill_max_rows(max_context_len: int) -> int:
     """Query rows of the largest prefill batch, including PP dynamic-chunk growth."""
     chunked_limit = max_prefill_buffer_tokens()
@@ -1540,9 +1594,13 @@ class DeepseekSparseAttnBackend(
         gathered = dcp_gather_request_rows(
             rows[metadata.dcp_local_kv_rows], forward_batch.seq_lens_cpu
         )
-        pad = -gathered.shape[0] % self.physical_page_size
-        if pad:
-            gathered = torch.cat([gathered, gathered.new_zeros(pad, gathered.shape[1])])
+        # A short batch's buffer can be smaller than trtllm-gen sparse MLA's K
+        # map may touch through -1 top-k entries; allocate at least that much.
+        gathered = _page_pad_gathered_rows(
+            gathered,
+            self.physical_page_size,
+            _sparse_mla_tma_min_bytes(gathered.device),
+        )
         return gathered.view(kv_cache.dtype)
 
     def _read_v2p(self) -> Optional[torch.Tensor]:
