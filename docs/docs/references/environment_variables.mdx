@@ -802,6 +802,41 @@ SGLang supports various environment variables that can be used to configure its 
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Run single-token Beam MoE decode through a fused GEMV on SM103 (GB300) for BF16 experts with MoE TP4 and EP1, where Beam fuses the expert sum into its all-reduce (Triton MoE runner). Requires <code>SGLANG_OPT_FUSE_SWIGLU_INTERLEAVED=1</code>. Unsupported setups and forwards keep their normal MoE path. Only a failed static check (device, BF16 experts, MoE TP/EP or expert shape) logs that the switch is unused.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>false</code></td>
     </tr>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_ENABLE_MUSE_SPARK_DECODE_PROJECTION_KERNEL</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>For Muse Spark on SM90 GPUs with 132 SMs, run decode-sized (256 rows or fewer) dense BF16 projections and router products on TMA + WGMMA tile kernels, and at TP 8 compute the pre- and post-expert projections as per-rank column slices gathered with the multicast all-gather. Every table entry is compared bit for bit with the existing GEMM on the device at start and dropped if it differs.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>false</code></td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_ENABLE_MUSE_SPARK_MARLIN_DECODE_KERNEL</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>For Muse Spark NVFP4 experts on SM90 with the Marlin backend (32 local of 256 experts, no expert TP), run decode-sized expert calls (256 rows or fewer) on route tiles with the pre-expert RMSNorm fused into the route-table launch.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>false</code></td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_ENABLE_MUSE_SPARK_MARLIN_PREFILL_KERNEL</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>For Muse Spark NVFP4 experts on SM90 with the Marlin backend (no expert TP), run expert calls above 256 rows on a TMA + WGMMA grouped GEMM. Accumulation stays FP32 with a BF16 store, but large passes can differ from the Marlin kernel in FP32 rounding.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>false</code></td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_ENABLE_MUSE_SPARK_VERIFY_ATTENTION</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>For Muse Spark on SM90 with DFLASH (8 draft tokens) and FP8 KV pages, run the speculative-verify attention as one preparation launch plus one paged-attention launch. The path is self-tested bit for bit against FA3 and the norm gate at start and stays off if the test fails.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>false</code></td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_ENABLE_MUSE_SPARK_EXCHANGE</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>For Muse Spark on 8 SM90 GPUs (TP 8 / EP 8, NVLink multicast), reduce large prefill passes in a multicast-mapped symmetric buffer and keep the residual stream row-owned between layers (row-owned layer boundaries, pre-expert projection, router and attention output). Reserves up to 368 MB of symmetric memory per GPU. Sums use FP32 accumulation in the interconnect's order, so output bits can differ from the existing all-reduce.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>false</code></td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_ENABLE_MUSE_SPARK_LARGE_FP32_SUMS</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Read only when <code>SGLANG_ENABLE_MUSE_SPARK_EXCHANGE</code> is on. Set to <code>0</code> to keep the exchange buffer and the row-owned pass but make every sum with the existing all-reduce.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>true</code></td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_ENABLE_MUSE_SPARK_EXPERT_SHARE</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>For Muse Spark on 8 SM90 GPUs (TP 8 / EP 8) with <code>SGLANG_ENABLE_MUSE_SPARK_MARLIN_PREFILL_KERNEL</code> on, let a less loaded rank compute up to three of a peer's experts in a full prefill chunk through CUDA IPC mappings; the owner recomputes rows that do not return within 10 ms.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>false</code></td>
+    </tr>
   </tbody>
 </table>
 
@@ -1885,6 +1920,11 @@ SGLang supports various environment variables that can be used to configure its 
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_SANITIZE_NAN_LOGITS</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Sanitize NaN logits before sampling kernels and emit a throttled warning.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>true</code></td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_DFLASH_NGRAM_DRAFT</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>With DFLASH speculative decoding on CUDA, overwrite draft tokens with text the request already contains (4-gram lookup over the prompt and the reply so far) in greedy, grammar-free batches. The target model still verifies every token, but replies are not token-identical to drafting off. Uses about 64 MiB on the worker's GPU.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>false</code></td>
     </tr>
   </tbody>
 </table>
