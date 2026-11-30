@@ -217,9 +217,10 @@ class RadixKey:
                     offset=(offset + lo) * t1.itemsize,
                 )
                 mismatches = left != right
-                if mismatches.any():
-                    # argmax returns the index of the first True in the mask.
-                    matched_tokens = lo + int(mismatches.argmax())
+                # A boolean argmax is the first mismatch, or zero if all match.
+                first_mismatch = int(mismatches.argmax())
+                if mismatches[first_mismatch]:
+                    matched_tokens = lo + first_mismatch
                     break
             elif t0[lo:hi] != t1[offset + lo : offset + hi]:
                 while hi - lo > 1:

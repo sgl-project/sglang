@@ -263,7 +263,11 @@ class TestRadixKey(unittest.TestCase):
         tokens = array("q", range(32_768))
         offset = 3
         query_limit = offset + 28_160
-        for mismatch_at, matched_tokens in ((20_480, 20_480), (30_000, 28_160)):
+        for mismatch_at, matched_tokens in (
+            (8_191, 8_191),  # First element of the first large window.
+            (20_480, 20_480),
+            (30_000, 28_160),
+        ):
             query_tokens = array("q", [-1]) * offset + tokens
             query_tokens[offset + mismatch_at] = -1
             query_tokens[offset + mismatch_at + 1] = -1
