@@ -143,6 +143,7 @@ from sglang.srt.layers.quantization.fp8_utils import initialize_fp8_gemm_config
 from sglang.srt.layers.quantization.unquant import initialize_bf16_gemm_config
 from sglang.srt.lora.lora_drainer import LoRADrainer
 from sglang.srt.lora.lora_overlap_loader import LoRAOverlapLoader
+from sglang.srt.managers.decode_rows import DecodeRows
 from sglang.srt.managers.deferred_output import ResponseCompletion
 from sglang.srt.managers.disagg_service import maybe_create_ascend_config_store
 from sglang.srt.managers.hisparse_coordinator import HiSparseCoordinator
@@ -242,6 +243,7 @@ from sglang.srt.managers.prefill_delayer import (
     PrefillDelayerSinglePassExecutor,
     RecentPrefillBatchSizeTracker,
 )
+from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import (
     FINISH_ABORT,
     MultimodalInputs,
@@ -249,7 +251,6 @@ from sglang.srt.managers.req_types import (
 )
 from sglang.srt.managers.schedule_batch import (
     NextBatchPlan,
-    Req,
     ScheduleBatch,
     retract_all,
     schedule_batch_field_names,
@@ -5519,15 +5520,19 @@ class Scheduler(
         return forward_done
 
     def _set_sampling_step_state(self, batch: ScheduleBatch) -> None:
-        # A beam tail's member rows follow the requests' rows; they take no params.
-        num_reqs = len(batch.reqs)
-        batch.sampling_info.set_step_state(
-            batch.reqs,
-            self.sampling_params_pool.gather(
+        if batch.forward_mode.is_decode():
+            if batch.decode_rows is None or not batch.decode_rows.matches(batch):
+                batch.decode_rows = DecodeRows.build(batch, self.sampling_params_pool)
+            rows = batch.decode_rows.sampling_rows.for_another_launch()
+        else:
+            # A beam tail's member rows follow the requests' rows; they take no params.
+            num_reqs = len(batch.reqs)
+            rows = self.sampling_params_pool.gather(
                 batch.req_pool_indices[:num_reqs],
                 batch.req_pool_indices_cpu[:num_reqs],
-            ),
-            num_prefill_rows=batch.num_prefill_rows(),
+            )
+        batch.sampling_info.set_step_state(
+            batch.reqs, rows, num_prefill_rows=batch.num_prefill_rows()
         )
 
     @scheduler_stage_method(SCHEDULER_STAGE_RUN_BATCH)

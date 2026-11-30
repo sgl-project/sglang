@@ -22,7 +22,7 @@ from sglang.srt.layers.sampling_renorm import (
     top_k_renorm_prob,
     top_p_renorm_prob,
 )
-from sglang.srt.managers.schedule_batch import Req
+from sglang.srt.managers.req import Req
 from sglang.srt.model_executor.runner_utils.pool import borrow_graph_pool
 from sglang.srt.runtime_context import get_spec
 from sglang.srt.sampling.penalties import uses_penalty
