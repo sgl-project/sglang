@@ -1108,6 +1108,10 @@ class CPUGraphRunner:
         if self.enable_torch_compile:
             _install_cpu_compile_layer_caches(self.model_runner)
         self.enable_dynamic_graph = envs.SGLANG_TORCH_DYNAMIC_SHAPE.get()
+        self.skip_guard_eval_on_replay = (
+            self.enable_torch_compile
+            and envs.SGLANG_ENABLE_SKIP_GUARD_EVAL_UNSAFE.get()
+        )
         self.disable_padding = get_exec().graph.disable_cuda_graph_padding
         self.is_encoder_decoder = model_runner.model_config.is_encoder_decoder
         self.model_is_mrope = model_runner.model_config.model_is_mrope
@@ -1906,9 +1910,18 @@ class CPUGraphRunner:
                     prepared_forward_batch = self.prepare_replay(
                         forward_batch, skip=skip
                     )
-                    with forward_context(
-                        ForwardContext(attn_backend=self.model_runner.attn_backend),
-                        forward_batch=prepared_forward_batch,
+                    # scoped to this call: prefill compiles helpers with new shapes
+                    skip_guard_context = (
+                        torch.compiler.set_stance(skip_guard_eval_unsafe=True)
+                        if self.skip_guard_eval_on_replay
+                        else empty_context()
+                    )
+                    with (
+                        skip_guard_context,
+                        forward_context(
+                            ForwardContext(attn_backend=self.model_runner.attn_backend),
+                            forward_batch=prepared_forward_batch,
+                        ),
                     ):
                         output = graphs[prepared_forward_batch.batch_size](
                             prepared_forward_batch.input_ids,
