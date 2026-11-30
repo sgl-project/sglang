@@ -40,22 +40,16 @@ _PAGE, _HEADS, _DIM = 2, 1, 8
 def _static_window_pool():
     """A static full + window pool: its window view writes at ids the mapping gives."""
     window = PublicSubPool(name=IdSpaceKind.SLIDING_WINDOW, layer_ids=(1,))
-    views = {
-        IdSpaceKind.SLIDING_WINDOW: SimpleNamespace(requires_physical_write_loc=False)
-    }
     buffer = torch.zeros(_FULL_TO_SWA.numel(), _HEADS, _DIM)
     layer_kv = SimpleNamespace(key=lambda: buffer, value=lambda: buffer)
-    router = SimpleNamespace(
-        sub_pool=lambda name: window if name == window.name else None,
-        view=lambda name: views[name],
-        read=lambda layer_id: layer_kv,
-    )
     return SimpleNamespace(
-        layer_router=router,
+        layer_router=SimpleNamespace(
+            sub_pool=lambda name: window if name == window.name else None,
+            read=lambda layer_id: layer_kv,
+        ),
         page_size=_PAGE,
+        requires_physical_write_loc=False,
         full_to_swa_index_mapping=_FULL_TO_SWA,
-        get_key_buffer=lambda layer_id: buffer,
-        get_value_buffer=lambda layer_id: buffer,
     )
 
 
@@ -95,20 +89,17 @@ def _hip_write_slots(pool, layer, out_cache_loc):
     return slots
 
 
-def _hip_gate(pool, dcp_kv_mask=None, mode=ForwardMode.DECODE) -> bool:
-    with (
-        patch.object(model_utils, "_is_hip", True),
-        patch.object(model_utils, "_is_cuda", False),
-        patch.object(
-            model_utils,
-            "get_parallel",
-            return_value=SimpleNamespace(dcp_enabled=False),
-        ),
-        patch.object(model_utils, "get_token_to_kv_pool", return_value=pool),
+def _hip_gate(pool, *, rl_on_policy_target=None) -> bool:
+    deterministic = SimpleNamespace(rl_on_policy_target=rl_on_policy_target)
+    with patch.multiple(
+        model_utils,
+        _is_hip=True,
+        _is_cuda=False,
+        get_parallel=lambda: SimpleNamespace(dcp_enabled=False),
+        get_exec=lambda: SimpleNamespace(deterministic=deterministic),
+        get_token_to_kv_pool=lambda: pool,
     ):
-        return model_utils.enable_fused_set_kv_buffer(
-            SimpleNamespace(dcp_kv_mask=dcp_kv_mask, forward_mode=mode)
-        )
+        return model_utils.enable_fused_set_kv_buffer(SimpleNamespace(dcp_kv_mask=None))
 
 
 class TestHipFusedStoreGate(CustomTestCase):
@@ -117,17 +108,22 @@ class TestHipFusedStoreGate(CustomTestCase):
         full_only = _unified_pool(
             chain="mamba", full_layer_ids=(0,), state_layer_ids=(1,)
         )
-        self.assertTrue(_hip_gate(pool, mode=ForwardMode.EXTEND))  # eager prefill
+        self.assertTrue(_hip_gate(pool))  # eager
         with prefill_graph_scope(full_graph=True):
-            self.assertTrue(_hip_gate(pool, mode=ForwardMode.EXTEND))
+            self.assertTrue(_hip_gate(pool))
         with enable_breakable_cuda_graph():
             self.assertTrue(_hip_gate(pool))  # breakable decode
             with prefill_graph_scope(full_graph=False):
-                self.assertFalse(_hip_gate(pool, mode=ForwardMode.EXTEND))
-                self.assertTrue(_hip_gate(full_only, mode=ForwardMode.EXTEND))
-                self.assertTrue(
-                    _hip_gate(_static_window_pool(), mode=ForwardMode.EXTEND)
-                )
+                self.assertFalse(_hip_gate(pool))
+                self.assertTrue(_hip_gate(full_only))
+                self.assertTrue(_hip_gate(_static_window_pool()))
+
+    def test_declines_native_rope_and_non_power_of_two_pages(self):
+        pool = _static_window_pool()
+        self.assertTrue(_hip_gate(pool))
+        self.assertFalse(_hip_gate(pool, rl_on_policy_target="fsdp"))
+        pool.page_size = 24
+        self.assertFalse(_hip_gate(pool))
 
     def test_unified_three_band_pool_stays_fused(self):
         pool = _unified_pool(
@@ -151,13 +147,7 @@ class TestHipFusedStoreGate(CustomTestCase):
         self.assertFalse(torch.equal(full, window))
 
     def test_arena_full_and_window_borrow_physical_replay_buffers(self):
-        pool = _unified_pool(
-            chain="swa",
-            full_layer_ids=(0,),
-            swa_layer_ids=(1,),
-            head_dim=_DIM,
-            swa_head_dim=_DIM,
-        )
+        pool = _unified_pool(chain="swa", full_layer_ids=(0,), swa_layer_ids=(1,))
         full_ids = torch.tensor([17, 18, 0])
         window_ids = torch.tensor([65, 66, 0, 0])
         batch = SimpleNamespace(
@@ -185,9 +175,7 @@ class TestHipFusedStoreGate(CustomTestCase):
         torch.testing.assert_close(args[1]["slot_mapping"], window_ids[:3])
 
     def test_full_only_arena_preserves_sink_and_static_pool_keeps_slot_zero(self):
-        pool = _unified_pool(
-            chain="mamba", full_layer_ids=(0,), state_layer_ids=(1,), head_dim=_DIM
-        )
+        pool = _unified_pool(chain="mamba", full_layer_ids=(0,), state_layer_ids=(1,))
         batch = SimpleNamespace(
             out_cache_loc=torch.tensor([17, 0]), out_cache_loc_is_physical=True
         )
@@ -305,9 +293,7 @@ class TestHipFusedStoreGate(CustomTestCase):
                 model_utils._fused_window_cache_loc(batch, "selected")
 
     def test_arena_refuses_unmarked_virtual_locations(self):
-        pool = _unified_pool(
-            chain="mamba", full_layer_ids=(0,), state_layer_ids=(1,), head_dim=_DIM
-        )
+        pool = _unified_pool(chain="mamba", full_layer_ids=(0,), state_layer_ids=(1,))
         with self.assertRaises(AssertionError):
             _hip_fused_args(
                 pool,

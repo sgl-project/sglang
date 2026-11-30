@@ -329,11 +329,21 @@ def enable_fused_set_kv_buffer(forward_batch: ForwardBatch):
     if get_parallel().dcp_enabled:
         return False
     pool = get_token_to_kv_pool()
+    if _is_hip:
+        # On-policy RoPE forces forward_native, which cannot store KV. The
+        # Triton fused store also requires a power-of-two cache block size.
+        page_size = pool.page_size
+        if (
+            get_exec().deterministic.rl_on_policy_target is not None
+            or page_size <= 0
+            or page_size & (page_size - 1)
+        ):
+            return False
     if (
         _is_hip
         and is_in_breakable_cuda_graph()
         and is_in_prefill_graph_scope()
-        and getattr(pool, "requires_physical_write_loc", False)
+        and pool.requires_physical_write_loc
     ):
         # Breakable prefill can rebuild window write ids on replay instead of
         # refilling the tensor whose address a fused store would capture.
@@ -413,11 +423,10 @@ def create_fused_set_kv_buffer_arg(
     else:
         # ROCm path.
         page_size = token_to_kv_pool.page_size
-        # A non-hybrid pool has no full->SWA remap: SWA and full layers
-        # share one slot space indexed directly by out_cache_loc (as --disable-hybrid-swa-memory
-        # gives). Leaving swa_slot_mapping=None makes the fused store write at
-        # out_cache_loc, matching the CUDA path (which never fuses the hybrid pool).
-        translated = getattr(token_to_kv_pool, "requires_physical_write_loc", False)
+        # A non-hybrid pool (e.g. --disable-hybrid-swa-memory) shares one slot
+        # space across full and SWA layers. Without a remap, write directly at
+        # out_cache_loc, like the CUDA path (which never fuses the hybrid pool).
+        translated = token_to_kv_pool.requires_physical_write_loc
         slot_mapping = forward_batch.out_cache_loc
         slot_mapping_swa = None
         if translated:
