@@ -109,10 +109,10 @@ class TestFp8QAsmMlaNumerics(CustomTestCase):
             modes[1],
         )
         layer = SimpleNamespace(tp_q_head_num=NUM_HEADS, v_head_dim=KV_LORA)
-        q_fp8_view = be._quantize_q_fp8(q.view(bs * qlen, NUM_HEADS, HEAD_DIM))
-        q_ref = (
-            q_fp8_view[0].view(bs * qlen, NUM_HEADS, HEAD_DIM).float() * q_fp8_view[1]
-        )
+        # Independent of the backend's quantizer: divide by the scale, saturate, round to fp8.
+        fp8_limit = torch.finfo(fp8_dtype).max
+        q_ref = (q.float() / q_scale_value).clamp(-fp8_limit, fp8_limit)
+        q_ref = q_ref.to(fp8_dtype).float() * q_scale_value
         schedule = be._mla_decode_launch_schedule(default_num_kv_splits=None)
         out = be._mla_decode_fwd_with_head_pad(
             q,
@@ -149,9 +149,10 @@ class TestFp8QAsmMlaNumerics(CustomTestCase):
                     torch.testing.assert_close(out, ref, atol=ATOL, rtol=0)
 
     def test_out_of_range_query_saturates_instead_of_nan(self):
-        """A query beyond the fp8 range must saturate; a plain cast turns it into NaN output."""
-        out, _ = self._run(qlen=1, auto_kv_splits=False, q_amp=1e4)
+        """An out-of-range query must saturate at the static scale; a plain cast gives NaN output."""
+        out, ref = self._run(qlen=1, auto_kv_splits=False, q_scale_value=2.0, q_amp=2e3)
         self.assertTrue(torch.isfinite(out).all())
+        torch.testing.assert_close(out, ref, atol=ATOL, rtol=0)
 
 
 if __name__ == "__main__":

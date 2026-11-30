@@ -146,34 +146,52 @@ class TestAiterDcpVerifyGraphReplay(CustomTestCase):
         )
 
 
+_TORCH_EMPTY = torch.empty
+
+
+def _host_empty(*args, device=None, **kwargs):
+    # The PS buffer allocator pins device="cuda"; these CPU tests keep its buffers on the host.
+    return _TORCH_EMPTY(*args, device="cpu" if device == "cuda" else device, **kwargs)
+
+
+def _static_fp8_quant(x, scale):
+    # Stands in for aiter's static quant; its saturation is aiter's contract.
+    return (x.float() / scale).to(fp8_dtype), scale
+
+
 class TestFp8QAsmVerifyMetadataModes(CustomTestCase):
     """With SGLANG_AITER_MLA_PERSIST=0 the module modes are off,
     so the opt-in's verify metadata must be planned with the modes its launch passes."""
 
     def _planned_modes(self, use_mla_auto_kv_splits):
-        recorded = {}
+        sized, planned = [], []
+
+        def metadata_info(*_args, **kwargs):
+            sized.append((kwargs["fast_mode"], kwargs["intra_batch_mode"]))
+            return ((1, torch.int32),) * 6
+
+        def metadata(*_args, **kwargs):
+            planned.append((kwargs["fast_mode"], kwargs["intra_batch_mode"]))
+
         backend = _dcp_verify_backend(asm_cprr=False)
+        # Run SGLang's own planners; only the aiter calls under them are stubbed.
+        del backend.make_mla_decode_meta_data_buffer, backend.make_mla_meta_data
         backend.dcp_world_size = 1
         backend.cprr_kernel_heads = 0
         backend.use_mla_fp8_q_asm = True
         backend.use_mla_auto_kv_splits = use_mla_auto_kv_splits
-
-        def make_buffer(*_args, **kwargs):
-            recorded["buffer"] = (
-                kwargs.get("metadata_fast_mode"),
-                kwargs.get("metadata_intra_batch_mode"),
-            )
-            return (torch.zeros(1),) * 6
-
-        def make_meta(*_args, **kwargs):
-            recorded["plan"] = (kwargs.get("fast_mode"), kwargs.get("intra_batch_mode"))
-
-        backend.make_mla_decode_meta_data_buffer = make_buffer
-        backend.make_mla_meta_data = make_meta
+        backend.mla_kernel_num_head_padded = 16
+        backend.kv_cache_dtype = fp8_dtype
+        backend.attn_dp_enabled = False
         with (
             patch.object(
                 aiter_backend, "create_flashinfer_kv_indices_triton", _NoopKernel()
             ),
+            patch.object(
+                aiter_backend, "get_mla_metadata_info_v1", metadata_info, create=True
+            ),
+            patch.object(aiter_backend, "get_mla_metadata_v1", metadata, create=True),
+            patch.object(torch, "empty", _host_empty),
             patch.object(aiter_backend, "_use_mla_ps_kernel", False),
             patch.object(aiter_backend, "fast_mode", False),
             patch.object(aiter_backend, "intra_batch_mode", False),
@@ -191,14 +209,16 @@ class TestFp8QAsmVerifyMetadataModes(CustomTestCase):
                 seq_lens_cpu=None,
                 verify_tokens_per_req=_DRAFT_TOKENS,
             )
-        return recorded, backend._mla_decode_metadata_modes()
+        return sized, planned, backend._mla_decode_metadata_modes()
 
     def test_verify_metadata_is_planned_with_the_launch_modes(self):
         for auto_kv_splits, modes in ((False, (False, True)), (True, (True, False))):
             with self.subTest(use_mla_auto_kv_splits=auto_kv_splits):
-                recorded, launch_modes = self._planned_modes(auto_kv_splits)
+                sized, planned, launch_modes = self._planned_modes(auto_kv_splits)
                 self.assertEqual(launch_modes, modes)
-                self.assertEqual(recorded, {"buffer": modes, "plan": modes})
+                # aiter sizes the graph buffers and plans the replay with the launch modes.
+                self.assertEqual(sized, [modes])
+                self.assertEqual(planned, [modes])
 
     def test_graph_verify_rejects_a_window_other_than_the_selected_one(self):
         backend = _dcp_verify_backend(asm_cprr=False)
@@ -550,7 +570,10 @@ class TestFp8QAsmLaunchMatchesPlan(CustomTestCase):
         be.num_head = 12
         be.head_pad_mode = "zero"
         be.kv_cache_dtype = fp8_dtype
+        be.num_head_padded = 16
         be.mla_kernel_num_head_padded = 16
+        be.input_dtype = torch.bfloat16
+        be.q_scale = torch.tensor([1.0])
         be.dcp_world_size = 1
         be.use_mla_dcp_asm = False
         be.use_mla_fp8_q_asm = fp8_q_asm
@@ -566,9 +589,6 @@ class TestFp8QAsmLaunchMatchesPlan(CustomTestCase):
         # make_mla_meta_data takes -1 as the auto split cap.
         be.forward_metadata = mock.Mock(
             max_q_len=qlen, num_kv_splits=-1 if auto_kv_splits else 32
-        )
-        be._mla_decode_fwd_with_head_pad = mock.Mock(
-            return_value=torch.zeros(qlen, 12, 512)
         )
         q = torch.zeros(qlen, 12, 576, dtype=torch.bfloat16)
         # The opt-in runs under PERSIST=0 (module modes off);
@@ -593,6 +613,10 @@ class TestFp8QAsmLaunchMatchesPlan(CustomTestCase):
                 aiter_backend, "prefer_mla_gluon_decode", return_value=True
             ),
             mock.patch.object(aiter_backend, "is_gfx95_supported", return_value=True),
+            mock.patch.object(
+                aiter_backend, "scaled_fp8_quant", side_effect=_static_fp8_quant
+            ),
+            mock.patch.object(aiter_backend, "mla_decode_fwd", create=True) as kernel,
         ):
             if verify:
                 forward_batch = mock.Mock(attn_attend_prefix_cache=False)
@@ -608,7 +632,8 @@ class TestFp8QAsmLaunchMatchesPlan(CustomTestCase):
                 )
             else:
                 be._forward_mla_decode(q, _layer(), mock.Mock(), k_descale=1.0)
-        return be._mla_decode_fwd_with_head_pad.call_args.kwargs
+        # The schedule aiter's kernel receives, past SGLang's head-pad wrapper.
+        return kernel.call_args.kwargs
 
     def test_opt_in_launches_with_the_planned_schedule(self):
         """Under PERSIST=0 the module modes are off, but the opt-in plans with the PERSIST=1 schedule;
@@ -685,16 +710,12 @@ class TestFp8QAsmQueryCast(CustomTestCase):
         def decode(q, kv, out, **kwargs):
             out.fill_(2)
 
-        def static_quant(x, scale):
-            # Stands in for aiter's static quant; its saturation is aiter's contract.
-            return (x.float() / scale).to(fp8_dtype), scale
-
         with (
             mock.patch.object(
                 aiter_backend, "mla_decode_fwd", side_effect=decode, create=True
             ) as kernel,
             mock.patch.object(
-                aiter_backend, "scaled_fp8_quant", side_effect=static_quant
+                aiter_backend, "scaled_fp8_quant", side_effect=_static_fp8_quant
             ) as quant,
             mock.patch.object(aiter_backend, "is_gfx95_supported", return_value=True),
             mock.patch.object(aiter_backend, "_use_mla_ps_kernel", False),
