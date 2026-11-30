@@ -1265,12 +1265,21 @@ class ChatCompletionRequest(PDRoutingFields):
         if json_schema:
             return values
 
-        if schema:
+        if schema is not None:
+            if not isinstance(schema, dict):
+                raise ValueError("response_format.schema must be a JSON object")
             name_ = schema.get("title", "Schema")
             strict_ = None
-            if "properties" in schema and "strict" in schema["properties"]:
-                item = schema["properties"].pop("strict", None)
-                strict_ = bool(item and item.get("default", False))
+            # A missing key is fine; an explicit null is as invalid as a list.
+            properties = schema.get("properties", {})
+            if not isinstance(properties, dict):
+                raise ValueError(
+                    "response_format.schema.properties must be a JSON object"
+                )
+            # Only a model field's subschema doubles as the strict switch.
+            if isinstance(properties.get("strict"), dict):
+                item = properties.pop("strict")
+                strict_ = bool(item.get("default", False))
 
             response_format["json_schema"] = {
                 "name": name_,
