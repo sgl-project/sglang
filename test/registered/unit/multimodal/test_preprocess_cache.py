@@ -254,6 +254,19 @@ class TestMultimodalPreprocessCache(unittest.TestCase):
         self.assertNotIn("key", cache)
         self.assertEqual(cache.current_size_bytes, 0)
 
+    def test_pop_if_releases_only_the_size_of_an_accepted_entry(self):
+        cache = MultimodalPreprocessCache[str, bytes](max_size_bytes=1024)
+        cache.put("kept", b"kept", size_bytes=10)
+        cache.put("key", b"metadata-only", size_bytes=20)
+
+        self.assertIsNone(cache.pop_if("key", lambda value: False))
+        self.assertIn("key", cache)
+        self.assertEqual(cache.current_size_bytes, 30)
+
+        self.assertEqual(cache.pop_if("key", lambda value: True), b"metadata-only")
+        self.assertNotIn("key", cache)
+        self.assertEqual(cache.current_size_bytes, 10)
+
     def test_gpu_backed_values_are_not_implicitly_copied(self):
         if not torch.cuda.is_available():
             self.skipTest("CUDA is not available")

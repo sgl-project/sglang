@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import io
+import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
@@ -8,11 +9,17 @@ from typing import Optional
 
 from PIL import Image
 
-from sglang.srt.multimodal.cache import MultimodalPreprocessCache, snapshot_media
+from sglang.srt.environ import envs
+from sglang.srt.multimodal.cache import (
+    MultimodalPreprocessCache,
+    resolve_multimodal_item_hash,
+    snapshot_media,
+)
 from sglang.srt.multimodal.media_artifacts import (
     MediaArtifactCacheMixin,
     MediaArtifactInput,
 )
+from sglang.srt.multimodal.media_artifacts import base as artifact_base
 from sglang.srt.multimodal.modality import Modality
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -43,6 +50,13 @@ class _Artifact:
         )
 
 
+class _DeviceFeatureArtifact(_Artifact):
+    """Caches only its metadata, like an artifact whose feature stays on the GPU."""
+
+    def cache_value(self):
+        return replace(self, feature=None)
+
+
 @dataclass(frozen=True)
 class _FutureMediaInput:
     url: str
@@ -54,17 +68,20 @@ class _Processor(MediaArtifactCacheMixin):
     artifact_modality = Modality.IMAGE
     artifact_option_defaults = {"detail": "auto", "frame_sampling": 2}
 
-    def __init__(self):
+    def __init__(self, artifact_cls=_Artifact):
         self.processor_fingerprint = "processor"
         self.trust_mm_content_hashes = False
         self.mm_preprocess_cache = MultimodalPreprocessCache(1024 * 1024)
         self.mm_processor_executor = None
         self.io_executor = ThreadPoolExecutor(max_workers=4)
         self.batches = []
+        self.artifact_cls = artifact_cls
+        # Changing it between requests stands in for a decode fallback.
+        self.decode_suffix = b""
 
     def decode_media_snapshot(self, snapshot, modality):
         self.assert_artifact_modality(modality)
-        return snapshot.data
+        return snapshot.data + self.decode_suffix
 
     @staticmethod
     def assert_artifact_modality(modality):
@@ -76,10 +93,12 @@ class _Processor(MediaArtifactCacheMixin):
     ) -> list[_Artifact]:
         self.batches.append(entries)
         return [
-            _Artifact(
+            self.artifact_cls(
                 content_digest=entry.content_digest,
                 artifact_key=entry.artifact_key,
-                feature_hash=int(entry.content_digest[-16:], 16),
+                feature_hash=resolve_multimodal_item_hash(
+                    feature=entry.media, namespace=entry.artifact_key
+                ),
                 feature=entry.media,
             )
             for entry in entries
@@ -225,6 +244,110 @@ class TestMediaArtifactProcessor(CustomTestCase):
         self.assertEqual(artifacts[0].content_digest, digest)
         self.assertEqual(artifacts[0].feature, b"fresh")
         self.assertEqual(len(processor.batches), 1)
+
+    def test_remade_artifact_with_changed_feature_replaces_cached_entry(self):
+        """A re-made feature-less entry with a new feature is served and cached."""
+        processor = _Processor(artifact_cls=_DeviceFeatureArtifact)
+        try:
+            (old,) = asyncio.run(processor.prepare_media_artifacts([b"image"]))
+            processor.decode_suffix = b"-fallback"
+            with self.assertLogs(artifact_base.logger, level="WARNING") as logs:
+                (new,) = asyncio.run(processor.prepare_media_artifacts([b"image"]))
+        finally:
+            processor.close()
+
+        self.assertEqual(new.feature, b"image-fallback")
+        self.assertEqual(processor.mm_preprocess_cache.stats()["drifts"], 1)
+        self.assertEqual(
+            processor.mm_preprocess_cache.pop(new.artifact_key), new.cache_value()
+        )
+        (message,) = logs.output
+        for logged in (
+            new.artifact_key,
+            f"{old.feature_hash:x}",
+            f"{new.feature_hash:x}",
+        ):
+            self.assertIn(logged, message)
+        self.assertNotIn("fallback", message)
+
+    def test_feature_drift_does_not_fail_batch_mates(self):
+        """Media batched with a drifting re-make still resolve."""
+        processor = _Processor(artifact_cls=_DeviceFeatureArtifact)
+        try:
+            asyncio.run(processor.prepare_media_artifacts([b"image"]))
+            processor.decode_suffix = b"-fallback"
+            artifacts = asyncio.run(
+                processor.prepare_media_artifacts([b"image", b"other"])
+            )
+        finally:
+            processor.close()
+
+        self.assertEqual(
+            [artifact.feature for artifact in artifacts],
+            [b"image-fallback", b"other-fallback"],
+        )
+        self.assertEqual([len(batch) for batch in processor.batches], [1, 2])
+        self.assertEqual(len(processor.mm_preprocess_cache), 2)
+
+    def test_remake_with_skipped_hashing_does_not_report_drift(self):
+        """Skipped hashing is random, so a re-make is neither logged nor counted."""
+        processor = _Processor(artifact_cls=_DeviceFeatureArtifact)
+        try:
+            with envs.SGLANG_MM_SKIP_COMPUTE_HASH.override(True):
+                asyncio.run(processor.prepare_media_artifacts([b"image"]))
+                with self.assertNoLogs(artifact_base.logger, level="WARNING"):
+                    (artifact,) = asyncio.run(
+                        processor.prepare_media_artifacts([b"image"])
+                    )
+        finally:
+            processor.close()
+
+        self.assertEqual(artifact.feature, b"image")
+        self.assertEqual(len(processor.batches), 2)
+        self.assertEqual(processor.mm_preprocess_cache.stats()["drifts"], 0)
+
+    def test_entry_published_during_lookup_is_a_hit_not_a_remake(self):
+        """An entry published while this request reads later media is reused."""
+
+        class _RaceProcessor(_Processor):
+            def __init__(self):
+                super().__init__()
+                self.lookup_missed = asyncio.Event()
+                self.release_later_media = threading.Event()
+
+            def snapshot_media_source(self, source, modality):
+                if source == b"later":
+                    self.release_later_media.wait()
+                return super().snapshot_media_source(source, modality)
+
+            def _get_cached_artifact(self, *args, **kwargs):
+                artifact = super()._get_cached_artifact(*args, **kwargs)
+                if artifact is None:
+                    self.lookup_missed.set()
+                return artifact
+
+        processor = _RaceProcessor()
+
+        async def run():
+            racing = asyncio.create_task(
+                processor.prepare_media_artifacts([b"image", b"later"])
+            )
+            await processor.lookup_missed.wait()
+            first = await processor.prepare_media_artifacts([b"image"])
+            processor.release_later_media.set()
+            return first, await racing
+
+        try:
+            first, racing = asyncio.run(asyncio.wait_for(run(), timeout=10))
+        finally:
+            processor.release_later_media.set()
+            processor.close()
+
+        self.assertIs(racing[0], first[0])
+        self.assertEqual(
+            [[entry.media for entry in batch] for batch in processor.batches],
+            [[b"image"], [b"later"]],
+        )
 
     def test_without_cache_still_validates_caller_content_hash(self):
         processor = _Processor()

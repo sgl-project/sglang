@@ -144,6 +144,7 @@ class MultimodalPreprocessCache(Generic[K, V]):
         self.misses = 0
         self.evictions = 0
         self.singleflight_joins = 0
+        self.drifts = 0
 
     @property
     def enabled(self) -> bool:
@@ -242,6 +243,26 @@ class MultimodalPreprocessCache(Generic[K, V]):
                 return None
             self.current_size_bytes -= entry.size_bytes
             return entry.value
+
+    def pop_if(self, key: K, predicate: Callable[[V], bool]) -> Optional[V]:
+        """Remove and return an entry only if ``predicate`` accepts it.
+
+        The predicate runs while holding the cache lock, so it sees the entry
+        as it is at removal time, including one another request published
+        after the caller's lookup.
+        """
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is None or not predicate(entry.value):
+                return None
+            self._entries.pop(key)
+            self.current_size_bytes -= entry.size_bytes
+            return entry.value
+
+    def record_drift(self) -> None:
+        """Count a recomputed value that disagreed with the entry it replaced."""
+        with self._lock:
+            self.drifts += 1
 
     def clear(self) -> None:
         """Drop values and prevent older in-flight work from repopulating them."""
@@ -444,4 +465,5 @@ class MultimodalPreprocessCache(Generic[K, V]):
                 "evictions": self.evictions,
                 "singleflight_joins": self.singleflight_joins,
                 "inflight": len(self._inflight),
+                "drifts": self.drifts,
             }
