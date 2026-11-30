@@ -86,7 +86,7 @@ jobs:
         run: node --test .github/actions/check-pr-test-health/action.test.cjs
 
       - name: Test AMD performance outcome reporting
-        run: node --test .github/actions/report-amd-perf-outcome/action.test.cjs
+        run: node --test .github/scripts/amd-perf-outcome.test.cjs
 
       # docs/ (Mintlify) internal-link check. Runs only in CI — contributors
       # are NOT required to install `mint` for local pre-commit. External links

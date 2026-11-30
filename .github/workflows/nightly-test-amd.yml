@@ -813,11 +813,19 @@ jobs:
           echo "$(<github_summary.md )" >> $GITHUB_STEP_SUMMARY || true
           exit ${TEST_EXIT_CODE:-0}
 
-      - name: Report performance outcome
+      # Keep the reporter in the workflow so inputs.ref can select older code.
+      - &report_perf_outcome
+        name: Report performance outcome
         if: always()
-        uses: ./.github/actions/report-amd-perf-outcome
-        with:
-          outcome: ${{ steps.performance.outcome }}
+        shell: bash
+        env:
+          TEST_OUTCOME: ${{ steps.performance.outcome }}
+        run: |
+          outcome="${TEST_OUTCOME:-unknown}"
+          printf '### Performance test\n\nOutcome before `continue-on-error`: **%s**\n' "$outcome" >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$outcome" != "success" ]]; then
+            echo "::warning::AMD performance test outcome: $outcome. This is not a passing performance result."
+          fi
 
   nightly-8-gpu-mi35x-grok1-int4:
     name: ${{ format('nightly-8-gpu-mi35x-grok1-int4 ({0}, linux-mi35x-gpu-8)', matrix.rocm_version) }}
@@ -875,11 +883,7 @@ jobs:
           echo "$(<github_summary.md )" >> $GITHUB_STEP_SUMMARY || true
           exit ${TEST_EXIT_CODE:-0}
 
-      - name: Report performance outcome
-        if: always()
-        uses: ./.github/actions/report-amd-perf-outcome
-        with:
-          outcome: ${{ steps.performance.outcome }}
+      - *report_perf_outcome
 
   # ==============================================================================
   # 8-GPU Grok2 (MI30x + MI35x)
@@ -938,11 +942,7 @@ jobs:
           echo "$(<github_summary.md )" >> $GITHUB_STEP_SUMMARY || true
           exit ${TEST_EXIT_CODE:-0}
 
-      - name: Report performance outcome
-        if: always()
-        uses: ./.github/actions/report-amd-perf-outcome
-        with:
-          outcome: ${{ steps.performance.outcome }}
+      - *report_perf_outcome
 
   nightly-8-gpu-mi35x-grok2:
     name: ${{ format('nightly-8-gpu-mi35x-grok2 ({0}, linux-mi35x-gpu-8)', matrix.rocm_version) }}
@@ -1000,11 +1000,7 @@ jobs:
           echo "$(<github_summary.md )" >> $GITHUB_STEP_SUMMARY || true
           exit ${TEST_EXIT_CODE:-0}
 
-      - name: Report performance outcome
-        if: always()
-        uses: ./.github/actions/report-amd-perf-outcome
-        with:
-          outcome: ${{ steps.performance.outcome }}
+      - *report_perf_outcome
 
   # ==============================================================================
   # 8-GPU DeepSeek-R1 (MI35x only)
@@ -1067,11 +1063,7 @@ jobs:
           echo "$(<github_summary.md )" >> $GITHUB_STEP_SUMMARY || true
           exit ${TEST_EXIT_CODE:-0}
 
-      - name: Report performance outcome
-        if: always()
-        uses: ./.github/actions/report-amd-perf-outcome
-        with:
-          outcome: ${{ steps.performance.outcome }}
+      - *report_perf_outcome
 
   nightly-8-gpu-mi35x-deepseek-r1-mxfp4-tp4:
     name: ${{ format('nightly-8-gpu-mi35x-deepseek-r1-mxfp4-tp4 ({0}, linux-mi35x-gpu-8)', matrix.rocm_version) }}
@@ -1184,11 +1176,7 @@ jobs:
           echo "$(<github_summary.md )" >> $GITHUB_STEP_SUMMARY || true
           exit ${TEST_EXIT_CODE:-0}
 
-      - name: Report performance outcome
-        if: always()
-        uses: ./.github/actions/report-amd-perf-outcome
-        with:
-          outcome: ${{ steps.performance.outcome }}
+      - *report_perf_outcome
 
   nightly-8-gpu-mi35x-deepseek-r1-mxfp4-ar-fusion:
     name: ${{ format('nightly-8-gpu-mi35x-deepseek-r1-mxfp4-ar-fusion ({0}, linux-mi35x-gpu-8)', matrix.rocm_version) }}
@@ -1247,11 +1235,7 @@ jobs:
           echo "$(<github_summary.md )" >> $GITHUB_STEP_SUMMARY || true
           exit ${TEST_EXIT_CODE:-0}
 
-      - name: Report performance outcome
-        if: always()
-        uses: ./.github/actions/report-amd-perf-outcome
-        with:
-          outcome: ${{ steps.performance.outcome }}
+      - *report_perf_outcome
 
   nightly-8-gpu-mi35x-deepseek-r1-hicache:
     name: ${{ format('nightly-8-gpu-mi35x-deepseek-r1-hicache ({0}, linux-mi35x-gpu-8)', matrix.rocm_version) }}
@@ -1762,11 +1746,7 @@ jobs:
           echo "$(<github_summary.md )" >> $GITHUB_STEP_SUMMARY || true
           exit ${TEST_EXIT_CODE:-0}
 
-      - name: Report performance outcome
-        if: always()
-        uses: ./.github/actions/report-amd-perf-outcome
-        with:
-          outcome: ${{ steps.performance.outcome }}
+      - *report_perf_outcome
 
   # ==============================================================================
   # 8-GPU Muse Spark Open MXFP4 (MI35x only - native MXFP4 needs gfx95x)
@@ -1889,11 +1869,7 @@ jobs:
           echo "$(<github_summary.md )" >> $GITHUB_STEP_SUMMARY || true
           exit ${TEST_EXIT_CODE:-0}
 
-      - name: Report performance outcome
-        if: always()
-        uses: ./.github/actions/report-amd-perf-outcome
-        with:
-          outcome: ${{ steps.performance.outcome }}
+      - *report_perf_outcome
 
   nightly-8-gpu-mi35x-qwen35:
     name: ${{ format('nightly-8-gpu-mi35x-qwen35 ({0}, linux-mi35x-gpu-8)', matrix.rocm_version) }}
@@ -1952,11 +1928,7 @@ jobs:
           echo "$(<github_summary.md )" >> $GITHUB_STEP_SUMMARY || true
           exit ${TEST_EXIT_CODE:-0}
 
-      - name: Report performance outcome
-        if: always()
-        uses: ./.github/actions/report-amd-perf-outcome
-        with:
-          outcome: ${{ steps.performance.outcome }}
+      - *report_perf_outcome
 
   nightly-8-gpu-mi35x-qwen35-triton-dcp:
     name: ${{ format('nightly-8-gpu-mi35x-qwen35-triton-dcp ({0}, linux-mi35x-gpu-8)', matrix.rocm_version) }}
@@ -2249,11 +2221,7 @@ jobs:
           echo "$(<github_summary.md )" >> $GITHUB_STEP_SUMMARY || true
           exit ${TEST_EXIT_CODE:-0}
 
-      - name: Report performance outcome
-        if: always()
-        uses: ./.github/actions/report-amd-perf-outcome
-        with:
-          outcome: ${{ steps.performance.outcome }}
+      - *report_perf_outcome
 
   # ==============================================================================
   # 4-GPU MiniMax-M3.1-Flash MXFP4 + DSpark (MI35x)
@@ -2358,11 +2326,7 @@ jobs:
           echo "$(<github_summary.md )" >> $GITHUB_STEP_SUMMARY || true
           exit ${TEST_EXIT_CODE:-0}
 
-      - name: Report performance outcome
-        if: always()
-        uses: ./.github/actions/report-amd-perf-outcome
-        with:
-          outcome: ${{ steps.performance.outcome }}
+      - *report_perf_outcome
 
   # ==============================================================================
   # Diffusion (MI30x)
