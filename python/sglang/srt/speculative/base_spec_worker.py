@@ -363,7 +363,10 @@ class BaseSpecWorker(ABC):
             # A linker-only plan has no host pages; its device group can hold a
             # draft whose rows differ, so keep it packed there.
             host_pools_enabled = memory.enable_hierarchical_cache
-            if not host_pools_enabled and not memory.enable_unified_cache_external_linker:
+            if (
+                not host_pools_enabled
+                and not memory.enable_unified_cache_external_linker
+            ):
                 host_pools_enabled = (
                     get_disagg().disaggregation_decode_retraction_backup == "host_pool"
                 )
