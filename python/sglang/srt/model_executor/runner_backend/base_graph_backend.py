@@ -67,6 +67,10 @@ class BaseGraphBackend(ABC):
         """Whether device-specific replay input preparation is complete."""
         return False
 
+    def captured_output(self, shape_key: ShapeKey) -> Any:
+        """Static output identity, when this backend retains one per graph."""
+        return None
+
     def prepare_capture_forward(self, model, enable_compile, **kwargs):
         """Yield the capture forward callable; restore temporary state on exit."""
         from sglang.srt.compilation import torch_compile_decoration

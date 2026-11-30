@@ -46,6 +46,12 @@ from sglang.srt.kernel_plugins.nvidia.binding import (
     megakernel_tensor_graph_variants,
     megakernel_verify_variants,
 )
+from sglang.srt.kernel_plugins.nvidia.dspark_runtime_binding import (
+    GraphKey,
+    GraphMetadataPhase,
+    GraphMetadataPhaseAdapter,
+    GraphReplayPreparation,
+)
 from sglang.srt.layers.attention.base_attn_backend import (
     SharedReadEnds,
 )
@@ -991,7 +997,9 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             forward_batch.ragged_verify_layout if self.ragged_verify_mode else None
         )
         if ragged_layout is not None:
-            return self._can_run_ragged_verify_graph(forward_batch, ragged_layout)
+            return self._can_run_ragged_verify_graph(
+                forward_batch, ragged_layout
+            ) and self._dspark_can_run_graph(forward_batch)
         if self.ragged_verify_mode and forward_batch.forward_mode.is_target_verify():
             return False
 
@@ -1069,7 +1077,50 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             and is_encoder_lens_supported
             and is_tbo_supported
             and is_ngram_supported
+            and self._dspark_can_run_graph(forward_batch)
         )
+
+    def _dspark_graph_key(self, shape_key):
+        role = "draft" if self.model_runner.is_draft_worker else "target"
+        return GraphKey(id(self), role, shape_key)
+
+    def _dspark_can_run_graph(self, forward_batch):
+        owners = getattr(self.model_runner, "dspark_graph_owners", None)
+        if owners is None:
+            return True
+        layout = forward_batch.ragged_verify_layout if self.ragged_verify_mode else None
+        if layout is not None:
+            size = layout.graph_num_tokens
+            bs = self._ragged_capture_slots(size)
+        else:
+            bs = (
+                self._max_dp_batch_size(forward_batch)
+                if self.require_mlp_tp_gather
+                else forward_batch.batch_size
+            )
+            if not self.disable_padding:
+                bs = self._pad_to_bucket(bs, self.capture_bs)
+            size = bs
+        key = self._with_logits_variant(
+            self._make_graph_key(
+                size,
+                self._resolve_lora_variant(forward_batch),
+                self._resolve_attention_variant(forward_batch, bs),
+            ),
+            self._resolve_logits_variant(
+                forward_batch,
+                padded=self._replay_pads_rows(
+                    raw_bs=forward_batch.batch_size, bs=bs, is_ragged=layout is not None
+                ),
+            ),
+        )
+        return owners.can_replay(self._dspark_graph_key(key))
+
+    def _graph_metadata_phase(self, key, backend, forward_batch):
+        def install_metadata(snapshot):
+            backend.forward_metadata = snapshot
+
+        return GraphMetadataPhase(key, backend, forward_batch, install_metadata)
 
     def _can_run_beam_graph(self, forward_batch: ForwardBatch) -> bool:
         return False
@@ -1496,6 +1547,23 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         forward_batch, attn_backend, pp_proxy_tensors = self.capture_prepare(
             bs, num_tokens=num_tokens
         )
+        shape_key = self._with_logits_variant(
+            self._make_graph_key(
+                self._capture_graph_size(bs=bs, num_tokens=num_tokens),
+                variant_label,
+                attention_variant,
+            ),
+            get_capture_logits_variant(),
+        )
+        owners = getattr(self.model_runner, "dspark_graph_owners", None)
+        key = self._dspark_graph_key(shape_key)
+        phase = self._graph_metadata_phase(key, attn_backend, forward_batch)
+        owner = owners.select(key) if owners is not None else None
+        metadata = owner.metadata if owner is not None else GraphMetadataPhaseAdapter()
+        if owners is not None:
+            if not hasattr(self, "_dspark_metadata_phases"):
+                self._dspark_metadata_phases = {}
+            self._dspark_metadata_phases[shape_key] = phase
 
         # All setup hooks below read get_attn_backend() (TboForwardBatchPreparer,
         # DeepEP adapter, …) so they must run inside the same ForwardContext
@@ -1508,7 +1576,12 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             if forward_batch.lora_ids is not None:
                 self.model_runner.lora_manager.prepare_lora_batch(forward_batch)
 
-            attn_backend.init_forward_metadata_out_graph(forward_batch, in_capture=True)
+            metadata.capture(
+                phase,
+                lambda: attn_backend.init_forward_metadata_out_graph(
+                    forward_batch, in_capture=True
+                ),
+            )
 
             def run_once():
                 if self.uocr_graph_io is not None:
@@ -1524,7 +1597,12 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                         capture_hook(self, forward_batch)
                     # Backends may gather live pool mappings into their static
                     # metadata here; these nodes run before any model KV reads.
-                    self._run_in_graph_metadata_prep(attn_backend, forward_batch)
+                    metadata.record(
+                        phase,
+                        lambda: self._run_in_graph_metadata_prep(
+                            attn_backend, forward_batch
+                        ),
+                    )
 
                     forward_batch.dp_local_start_pos = (
                         forward_batch.dp_local_num_tokens
@@ -1581,6 +1659,8 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                         )
                     for capture_hook in self.model_runner.capture_tail_hooks:
                         capture_hook(self, out, forward_batch, num_tokens)
+                    if owner is not None and owner.tail is not None:
+                        owner.tail(self, out, forward_batch, num_tokens)
                     return out
 
             self.deepep_adapter.capture(is_extend_in_batch=False)
@@ -1591,19 +1671,14 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             )
 
             with canary_ctx:
-                shape_key = self._with_logits_variant(
-                    self._make_graph_key(
-                        self._capture_graph_size(bs=bs, num_tokens=num_tokens),
-                        variant_label,
-                        attention_variant,
-                    ),
-                    get_capture_logits_variant(),
-                )
                 # Adaptive runners may own a different backend than model_runner.
-                post_warmup_hook = getattr(
+                stock_post_warmup = getattr(
                     attn_backend,
                     "on_after_cuda_graph_warmup",
-                    None,
+                    lambda: None,
+                )
+                post_warmup_hook = lambda: metadata.post_warmup(
+                    phase, stock_post_warmup
                 )
                 maybe_flashinfer_autotune_speculative_draft(
                     self,
@@ -1623,6 +1698,9 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                     run_once,
                     post_warmup_hook,
                 )
+                if owners is not None:
+                    output = self.backend.captured_output(shape_key)
+                    owners.captured(key, getattr(output, "hidden_states", None))
 
     def _set_dp_real_num_tokens(self, raw_num_token: int) -> None:
         # An idle DP rank replays a fabricated batch whose count may not reach
@@ -1753,9 +1831,33 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         glue_key = self._glue_key(
             bs, str(forward_batch.forward_mode), attention_variant
         )
-        early_staged = self._take_early_verify_metadata(
-            forward_batch, raw_bs=raw_bs, bs=bs, is_ragged=is_ragged, key=glue_key
+        replay_key = self._with_logits_variant(
+            self._make_graph_key(
+                graph_size_key,
+                self._resolve_lora_variant(forward_batch),
+                attention_variant,
+            ),
+            self._resolve_logits_variant(
+                forward_batch,
+                padded=self._replay_pads_rows(
+                    raw_bs=raw_bs, bs=bs, is_ragged=is_ragged
+                ),
+            ),
         )
+
+        def stock_replay_prepare():
+            early_staged = self._take_early_verify_metadata(
+                forward_batch, raw_bs=raw_bs, bs=bs, is_ragged=is_ragged, key=glue_key
+            )
+            return GraphReplayPreparation(
+                skip_slots=STAGED_SLOTS if early_staged else frozenset(),
+                early_staged=early_staged,
+            )
+
+        preparation = self._prepare_graph_metadata_replay(
+            replay_key, forward_batch, stock_replay_prepare
+        )
+        early_staged = preparation.early_staged
         self.buffer_registry.fill_from(
             forward_batch,
             raw_bs=raw_bs,
@@ -1763,7 +1865,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             raw_num_tokens=raw_num_token,
             padded_num_tokens=padded_num_tokens,
             pp_proxy_tensors=pp_proxy_tensors,
-            skip_slots=STAGED_SLOTS if early_staged else frozenset(),
+            skip_slots=preparation.skip_slots,
         )
         if self._restage_skip and not early_staged:
             self._staged_inputs = self._staged_signature(forward_batch)
@@ -1800,15 +1902,16 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             # Idle replay uses the same mask mode as capture.
             forward_batch.spec_info.custom_mask = self._capture_custom_mask
 
-        self._init_replay_attn_metadata(
-            forward_batch,
-            raw_bs=raw_bs,
-            bs=bs,
-            num_tokens=padded_num_tokens,
-            glue_key=glue_key,
-            early_staged=early_staged,
-            attention_variant=attention_variant,
-        )
+        if not preparation.metadata_ready:
+            self._init_replay_attn_metadata(
+                forward_batch,
+                raw_bs=raw_bs,
+                bs=bs,
+                num_tokens=padded_num_tokens,
+                glue_key=glue_key,
+                early_staged=early_staged,
+                attention_variant=attention_variant,
+            )
         if self._draft_metadata_glue or self._target_metadata_glue:
             self._maybe_log_draft_glue()
 
@@ -1821,20 +1924,28 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         if self.model_runner.hisparse_coordinator is not None:
             self.model_runner.hisparse_coordinator.num_real_reqs.fill_(raw_bs)
 
-        variant_label = self._resolve_lora_variant(forward_batch)
         if self._early_verify_metadata is not None:
             self._early_verify_metadata.count_variant(
                 attention_variant, taken=early_staged
             )
-        self._replay_graph_key = self._with_logits_variant(
-            self._make_graph_key(graph_size_key, variant_label, attention_variant),
-            self._resolve_logits_variant(
-                forward_batch,
-                padded=self._replay_pads_rows(
-                    raw_bs=raw_bs, bs=bs, is_ragged=is_ragged
-                ),
-            ),
+        self._replay_graph_key = replay_key
+
+    def _prepare_graph_metadata_replay(self, shape_key, forward_batch, stock):
+        owners = getattr(self.model_runner, "dspark_graph_owners", None)
+        if owners is None:
+            return stock()
+        captured = self._dspark_metadata_phases[shape_key]
+        phase = self._graph_metadata_phase(
+            captured.key, captured.backend, forward_batch
         )
+        owner = owners.validate_replay(
+            captured.key,
+            getattr(self.backend.captured_output(shape_key), "hidden_states", None),
+        )
+        result = owner.metadata.replay_prepare(phase, stock)
+        if not isinstance(result, GraphReplayPreparation):
+            raise TypeError("DSpark metadata replay must return GraphReplayPreparation")
+        return result
 
     def _staged_signature(self, forward_batch: ForwardBatch) -> Optional[tuple]:
         input_ids, positions = forward_batch.input_ids, forward_batch.positions
@@ -2201,7 +2312,18 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             if shared_read_ends is SharedReadEnds.PRE_REPLAY:
                 self._publish_read_done(in_graph=False)
 
+            owners = getattr(self.model_runner, "dspark_graph_owners", None)
+            if owners is not None:
+                key = self._dspark_graph_key(self._replay_graph_key)
+                hidden = getattr(
+                    self.backend.captured_output(self._replay_graph_key),
+                    "hidden_states",
+                    None,
+                )
+                owners.validate_replay(key, hidden)
             output = self.backend.replay(self._replay_graph_key, forward_batch)
+            if owners is not None:
+                owners.replay(key, hidden)
 
             if shared_read_ends is SharedReadEnds.IN_REPLAY:
                 self._publish_read_done(in_graph=True)

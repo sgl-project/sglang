@@ -9,6 +9,7 @@ from sglang.kernels.ops.speculative.dspark.blockwise_rejection import (
 )
 from sglang.srt.configs.hybrid_arch import mambaish_config
 from sglang.srt.environ import envs
+from sglang.srt.kernel_plugins.nvidia.dspark_runtime_binding import bind_dspark_runtime
 from sglang.srt.layers.dp_attention import get_dp_tp_group
 from sglang.srt.lora.layers import unwrap_lora_layer
 from sglang.srt.managers.schedule_batch import ScheduleBatch
@@ -173,6 +174,7 @@ class DSparkWorkerV2(BaseSpecWorker):
     num_folded_verify_ids_steps = 0
     num_relayed_in_graph_steps = 0
     _verify_inputs_ready = None
+    _dspark_runtime = None
 
     def weight_update_runners(self) -> list[tuple[str, "ModelRunner"]]:
         return [("draft", self.draft_model_runner)] if self._hosts_draft else []
@@ -541,9 +543,6 @@ class DSparkWorkerV2(BaseSpecWorker):
                     ),
                 ),
             )
-            self.model_runner.capture_tail_hooks.append(
-                self._verify_epilogue.capture_hook
-            )
             if (
                 envs.SGLANG_OPT_DSV41_SAMPLING_ACCEPT_GRAPH.get()
                 and static_epilogue_supported
@@ -606,6 +605,18 @@ class DSparkWorkerV2(BaseSpecWorker):
 
         if self._is_pd_prefill and not self._draft_is_moe:
             self.draft_model.prune_to_ctx_kv_injection()
+
+        self._dspark_runtime = bind_dspark_runtime(self, self.model_runner.model)
+        if self._dspark_runtime is not None:
+            owners = self._dspark_runtime.graph_owners
+            self.model_runner.dspark_graph_owners = owners
+            self.draft_model_runner.dspark_graph_owners = owners
+            if self._verify_epilogue is not None:
+                owners.set_stock_tail("target", self._verify_epilogue.capture_hook)
+        elif self._verify_epilogue is not None:
+            self.model_runner.capture_tail_hooks.append(
+                self._verify_epilogue.capture_hook
+            )
 
     def _build_verify_executor(self, **kwargs):
         return TargetVerifyExecutor(**kwargs)
@@ -739,6 +750,14 @@ class DSparkWorkerV2(BaseSpecWorker):
                     "memory is available after target backend initialization.",
                     available_mem,
                 )
+        if self._dspark_runtime is not None:
+            return self._dspark_runtime.capture_draft_graphs(
+                self._capture_draft_graphs,
+                capture_decode_cuda_graph=capture_decode_cuda_graph,
+            )
+        self._capture_draft_graphs(capture_decode_cuda_graph=capture_decode_cuda_graph)
+
+    def _capture_draft_graphs(self, *, capture_decode_cuda_graph):
         with draft_pp_context(), self._draft_context():
             if capture_decode_cuda_graph:
                 # Keep the draft model graph enabled when folded proposal is
@@ -750,9 +769,13 @@ class DSparkWorkerV2(BaseSpecWorker):
                 if envs.SGLANG_DSPARK_FOLDED_PROPOSAL.get():
                     self._draft_sampler = self._maybe_build_draft_sampler()
                     if self._draft_sampler is not None:
-                        self.draft_model_runner.capture_tail_hooks.append(
-                            make_draft_sampler_capture_hook(self._draft_sampler)
-                        )
+                        tail = make_draft_sampler_capture_hook(self._draft_sampler)
+                        if self._dspark_runtime is not None:
+                            self._dspark_runtime.graph_owners.set_stock_tail(
+                                "draft", tail
+                            )
+                        else:
+                            self.draft_model_runner.capture_tail_hooks.append(tail)
                 self._proposer.attach_draft_sampler(self._draft_sampler)
             deferred_draft_kv = self._deferred_draft_kv
             if deferred_draft_kv is not None:
@@ -786,6 +809,8 @@ class DSparkWorkerV2(BaseSpecWorker):
     def clear_cache_pool(self):
         if not self._hosts_draft:
             return
+        if self._dspark_runtime is not None:
+            self._dspark_runtime.reset_cache()
         # The staged rows' slots were just freed.
         if self._deferred_draft_kv is not None:
             self._deferred_draft_kv.disarm()
@@ -833,6 +858,8 @@ class DSparkWorkerV2(BaseSpecWorker):
             if on_publish is not None:
                 on_publish(batch_output.new_seq_lens)
             return batch_output
+        if self._dspark_runtime is not None:
+            self._dspark_runtime.finish_previous_round()
         if batch.forward_mode.is_extend() or batch.is_extend_in_batch:
             if batch.is_extend_in_batch and self.enable_dp_spec_prefill_coordination:
                 plan = DPSpecPrefillCoordinationPlan(
@@ -1038,6 +1065,15 @@ class DSparkWorkerV2(BaseSpecWorker):
         grammar_barrier=None,
         coordination_plan=None,
     ) -> GenerationBatchResult:
+        if self._dspark_runtime is not None:
+            result = self._dspark_runtime.decode_round(
+                batch,
+                on_publish=on_publish,
+                grammar_barrier=grammar_barrier,
+                coordination_plan=coordination_plan,
+            )
+            if result is not None:
+                return result
         if batch.spec_info is None:
             batch.spec_info = DFlashDraftInputV2.create_idle_input(device=self.device)
         draft_input = batch.spec_info
