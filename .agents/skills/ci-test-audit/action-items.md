@@ -1,20 +1,18 @@
 # CI / Test Action Items
 
-Patterns that have been applied to this repo's tests and CI. Each entry is a general
-rule plus a way to spot it in this repo; the PR numbers are evidence, not definitions,
-and are expected to be replaced as newer examples appear.
-
-Sections follow the order of questions an audit asks about a test: should it exist, is
-it in the right place, does it test the right thing, is it stable. The remaining
-sections are about the pipeline around the tests.
+Patterns applied to this repo's tests and CI. Each entry is a general rule, a way to
+spot it, what is not the pattern, and example PRs; the PRs are evidence, replaced as newer
+examples appear. Sections A-D follow the questions an audit asks about a test (should it
+exist, is it in the right place, does it test the right thing, is it stable); E-H cover
+the pipeline around the tests.
 
 ---
 
 ## A. Should this test exist in this form?
 
 **A1. Every case answers "what future diff would turn this red?"; if the only answer is editing the test, delete it.**
-The admission criteria in `.claude/rules/unit-test-admission.md` apply to existing cases as
-much as new ones. Spot: a test for a code path or kernel that no longer exists;
+The [admission criteria](../../../.claude/rules/unit-test-admission.md) apply to existing
+cases as much as new ones. Spot: a test for a code path or kernel that no longer exists;
 assertions that only check a mock was called; a stress loop that cannot reproduce the
 failure it claims to guard; a case whose every assertion is also made by another case in
 the group; a structural assertion written so hackily that no real structure stands behind
@@ -28,9 +26,8 @@ one-liner; and a path that was renamed is not a path that no longer exists, so c
 before declaring a test orphaned. Examples: #53964, #34464, #34667, #39013, #38881.
 
 **A2. A test earns its cost by what it protects; a guard on a standalone, rarely touched, rarely used surface can be deleted outright.**
-Tests exist to stop other people's changes from breaking code. That value scales with
-how often the code changes, how many users hit it, and how entangled it is with other
-paths. Spot: the module under test has had no non-test commits in months; it has few
+A test's value scales with how often the code changes, how many users hit it, and how
+entangled it is with other paths. Spot: the module under test has had no non-test commits in months; it has few
 importers; the feature sits behind a flag almost nobody enables or serves one model few
 people run. The heavier the test (server launch, multi-GPU), the higher this bar.
 Not this pattern: low churn alone. A stable, load-bearing path (cache eviction, PD
@@ -111,8 +108,8 @@ used (check its downloads), or superseded by a newer model in its family on the 
 file; a perf-budget assertion (an overhead percentage, a throughput floor) on an extra
 tier; twins of a test that differ only by a non-default implementation (a Python fallback
 next to the default Rust core), where one twin stays per PR as the guard and the rest
-run nightly. Demoting is not deleting -- the nightly and weekly grids exist to hold this
-coverage at the right cost. The tier policy is in
+run nightly. Demoting is not deleting: the nightly and weekly grids hold this coverage at
+the right cost. The tier policy is in
 [write-sglang-test, Choosing a Tier](../write-sglang-test/SKILL.md#choosing-a-tier).
 Examples: #54045, #47619, #38011, #37990, #33809, #36814, #37532, #34204, #37586.
 
@@ -122,16 +119,6 @@ packs shards with it when live stats are missing); a shard count or job timeout 
 not moved while the suite's contents have. Not this pattern: small drift on a file that
 already has live stats, which override `est_time`. Examples: #35407, #36242,
 #38238, #32408, #37435, #37452, #39194, #37532.
-
-**B4. A CPU unit test spends its time on its own work, not on starting interpreters or re-reading the tree.**
-Spot: `torch.multiprocessing.spawn` or a `spawn` context in a CPU test, where each child
-re-imports torch and sglang (about 10 s); an AST scan over all of `python/sglang/srt` that
-parses every file; a per-test `gc.collect()` that walks the whole import-time heap. Use
-`fork_ranks` / `run_in_child` from `sglang.test.test_utils` (each child sets one thread,
-since the parent's OpenMP pool does not survive a fork), skip files that do not contain
-the scanned name before parsing them, and `gc.freeze()` once in `setUpClass`. Not this
-pattern: a process that already runs threads (a server started in an earlier test) must
-not fork; a test that needs CUDA in the child keeps spawn. Examples: #54015.
 
 ---
 
@@ -240,7 +227,7 @@ that runs a whole workspace's tests when none of its files moved. Examples: #361
 
 ---
 
-## F. Install and cache cost
+## F. Install, cache, and repeated work
 
 **F1. Build caches persist across jobs and runs, and every cache has a miss path.**
 Spot: caches rebuilt per job; a cache miss that fails the job instead of falling back; a
@@ -254,12 +241,20 @@ from whatever main was at build time rather than the workflow commit; a site-pac
 copy of the package under test taking precedence over the working tree. Examples:
 #33437, #37508, #34768, #34322, #33738, #33441.
 
-**F3. Repeated work inside the test process is cut.**
-Spot: a checker that re-parses the whole package on every scan; a fixture that reloads a
-tokenizer or model per case; independent subprocesses run serially; lint environments
-rebuilt on every run; a suite of short files where each file pays the same import
-(measure the common test import with `python -X importtime` before reading test content).
-Examples: #47592, #36240, #36235, #36241, #37203, #34309.
+**F3. Repeated work inside the test process is cut: a test spends its time on its own work, not on starting interpreters or re-reading the tree.**
+Spot: a checker or AST scan that re-parses the whole package (all of `python/sglang/srt`)
+on every scan; a fixture that reloads a tokenizer or model per case; independent
+subprocesses run serially; lint environments rebuilt on every run; a suite of short files
+where each file pays the same import (measure the common test import with
+`python -X importtime` before reading test content); `torch.multiprocessing.spawn` or a
+`spawn` context in a CPU test, where each child re-imports torch and sglang (about 10 s);
+a per-test `gc.collect()` that walks the whole import-time heap. Use `fork_ranks` /
+`run_in_child` from `sglang.test.test_utils` (each child sets one thread, since the
+parent's OpenMP pool does not survive a fork), skip files that do not contain the scanned
+name before parsing them, and `gc.freeze()` once in `setUpClass`. Not this pattern: a
+process that already runs threads (a server started in an earlier test) must not fork; a
+test that needs CUDA in the child keeps spawn. Examples: #54015, #47592, #36240, #36235,
+#36241, #37203, #34309.
 
 **F4. Work whose precondition already holds is skipped: installs, disk reclamation, cache refreshes.**
 Spot: unconditional installs; a skip check whose matching is too strict to fire on real
