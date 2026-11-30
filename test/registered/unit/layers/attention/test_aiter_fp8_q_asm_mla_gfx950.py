@@ -89,20 +89,21 @@ class TestFp8QAsmMlaNumerics(CustomTestCase):
         kv_indices = torch.arange(1, total + 1, dtype=torch.int32, device=device)
         last_page = torch.ones(bs, dtype=torch.int32, device=device)
         bufs = be.make_mla_decode_meta_data_buffer(
-            qlen,
-            bs,
+            max_seqlen_qo=qlen,
+            batch_size=bs,
             metadata_fast_mode=modes[0],
             metadata_intra_batch_mode=modes[1],
         )
-        work_metadata, work_indptr, work_info_set, *reduce_bufs = bufs
         be.make_mla_meta_data(
-            qo_indptr,
-            kv_indptr,
-            last_page,
-            work_metadata,
-            work_info_set,
-            work_indptr,
-            *reduce_bufs,
+            qo_indptr=qo_indptr,
+            kv_indptr=kv_indptr,
+            kv_last_page_len=last_page,
+            work_metadata=bufs[0],
+            work_indptr=bufs[1],
+            work_info_set=bufs[2],
+            reduce_indptr=bufs[3],
+            reduce_final_map=bufs[4],
+            reduce_partial_map=bufs[5],
             max_q_len=qlen,
             fast_mode=modes[0],
             max_split_per_batch=be.max_split_per_batch,
