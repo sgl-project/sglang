@@ -1,7 +1,9 @@
 #include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAException.h>
 #include <c10/cuda/CUDAGuard.h>
 
 #include <algorithm>
+#include <cstdint>
 #include <optional>
 
 #include "pytorch_extension_utils.h"
@@ -162,6 +164,18 @@ void merge_attn_states_launcher(
   const uint head_size = output.size(2);
   const uint pack_size = 16 / sizeof(scalar_t);
   TORCH_CHECK(head_size % pack_size == 0, "headsize must be multiple of pack_size:", pack_size);
+  if (num_tokens == 0 || num_heads == 0) {
+    return;
+  }
+  TORCH_CHECK(
+      reinterpret_cast<uintptr_t>(prefix_output.data_ptr()) % 16 == 0,
+      "prefix_output data pointer must be 16-byte aligned");
+  TORCH_CHECK(
+      reinterpret_cast<uintptr_t>(suffix_output.data_ptr()) % 16 == 0,
+      "suffix_output data pointer must be 16-byte aligned");
+  TORCH_CHECK(
+      reinterpret_cast<uintptr_t>(output.data_ptr()) % 16 == 0,
+      "output data pointer must be 16-byte aligned");
   // Process one pack elements per thread. for float, the
   // pack_size is 4 for half/bf16, the pack_size is 8.
   const uint threads_per_head = head_size / pack_size;
@@ -174,6 +188,7 @@ void merge_attn_states_launcher(
   auto stream = at::cuda::getCurrentCUDAStream();
 
   LAUNCH_MERGE_ATTN_STATES(scalar_t, NUM_THREADS);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 #define CALL_MERGE_ATTN_STATES_LAUNCHER(scalar_t)                                 \
@@ -183,23 +198,29 @@ void merge_attn_states_launcher(
 
 void merge_state_v2(
     at::Tensor v_a, at::Tensor s_a, at::Tensor v_b, at::Tensor s_b, at::Tensor v_merged, at::Tensor s_merged) {
-  // Input tensors must be contiguous
-  CHECK_INPUT(v_a);  // v_a prefix_output (seq_len, num_heads, head_dim)
-  CHECK_INPUT(s_a);  // s_a prefix_lse (seq_len, num_heads)
-  CHECK_INPUT(v_b);  // v_b suffix_output (seq_len, num_heads, head_dim)
-  CHECK_INPUT(s_b);  // s_b suffix_lse (seq_len, num_heads)
-  // v_merged output (seq_len, num_heads, head_dim)
-  // s_merged output_lse (seq_len, num_heads)
+  // Input and output tensors must be contiguous
+  CHECK_INPUT(v_a);       // v_a prefix_output (seq_len, num_heads, head_dim)
+  CHECK_INPUT(s_a);       // s_a prefix_lse (seq_len, num_heads)
+  CHECK_INPUT(v_b);       // v_b suffix_output (seq_len, num_heads, head_dim)
+  CHECK_INPUT(s_b);       // s_b suffix_lse (seq_len, num_heads)
+  CHECK_INPUT(v_merged);  // v_merged output (seq_len, num_heads, head_dim)
+  CHECK_INPUT(s_merged);  // s_merged output_lse (seq_len, num_heads)
   auto device = v_a.device();
   CHECK_EQ(s_a.device(), device);
   CHECK_EQ(v_b.device(), device);
   CHECK_EQ(s_b.device(), device);
+  CHECK_EQ(v_merged.device(), device);
+  CHECK_EQ(s_merged.device(), device);
   CHECK_DIM(3, v_a);
   CHECK_DIM(2, s_a);
   CHECK_DIM(3, v_b);
   CHECK_DIM(2, s_b);
+  CHECK_DIM(3, v_merged);
+  CHECK_DIM(2, s_merged);
   CHECK_SHAPE(v_a, v_b);
   CHECK_SHAPE(s_a, s_b);
+  CHECK_SHAPE(v_merged, v_a);
+  CHECK_SHAPE(s_merged, s_a);
   CHECK_EQ(v_a.size(0), s_a.size(0));
   CHECK_EQ(v_a.size(1), s_b.size(1));
   DISPATCH_BY_SCALAR_DTYPE(v_merged.dtype(), CALL_MERGE_ATTN_STATES_LAUNCHER);
