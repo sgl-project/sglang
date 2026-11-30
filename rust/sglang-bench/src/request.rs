@@ -314,12 +314,12 @@ async fn read_stream(
             let end = scanned + offset;
             let line = buffer.split_to(end + 1);
             scanned = 0;
-            state.feed(&line[..end], start, output);
+            state.feed(&line[..end], start, output)?;
         }
         scanned = buffer.len();
     }
     if !buffer.is_empty() {
-        state.feed(&buffer, start, output);
+        state.feed(&buffer, start, output)?;
     }
 
     state.finish(output)
@@ -355,24 +355,41 @@ impl StreamState {
         }
     }
 
-    fn feed(&mut self, line: &[u8], start: Instant, output: &mut RequestOutput) {
+    fn feed(
+        &mut self,
+        line: &[u8],
+        start: Instant,
+        output: &mut RequestOutput,
+    ) -> Result<(), String> {
         let line = trim(line);
         if line.is_empty() {
-            return;
+            return Ok(());
         }
         let payload = line.strip_prefix(b"data: ").unwrap_or(line);
         if payload == b"[DONE]" {
             self.latency = Some(start.elapsed().as_secs_f64());
-            return;
+            return Ok(());
         }
         let Ok(data) = serde_json::from_slice::<Value>(payload) else {
             // A frame this client cannot read is not the server's failure to
             // report; skip it as the Python parsers' `json.loads` would raise
             // and end the request.
             self.latency = Some(start.elapsed().as_secs_f64());
-            return;
+            return Ok(());
         };
+        // HTTP headers may already be 200 when generation fails. Reject the
+        // error before counting tokens, including after a partial response.
+        if let Some(error) = data.get("error") {
+            let message = error
+                .get("message")
+                .and_then(Value::as_str)
+                .or_else(|| error.as_str())
+                .map(str::to_owned)
+                .unwrap_or_else(|| error.to_string());
+            return Err(format!("server returned an error: {message}"));
+        }
         self.feed_value(&data, start, output);
+        Ok(())
     }
 
     /// One decoded frame, from either transport.
@@ -631,7 +648,10 @@ mod tests {
         let start = Instant::now();
         let mut state = StreamState::new(api, 16);
         for line in lines {
-            state.feed(line.as_bytes(), start, &mut output);
+            if let Err(error) = state.feed(line.as_bytes(), start, &mut output) {
+                output.error = error;
+                return output;
+            }
         }
         let result = state.finish(&mut output);
         output.success = result.is_ok();
@@ -639,6 +659,110 @@ mod tests {
             output.error = error;
         }
         output
+    }
+
+    /// HTTP 200 commits the stream headers, not the generation's success.
+    /// A server failure after partial output must stay out of token/latency
+    /// totals, and an error before output must retain the server's message.
+    #[tokio::test]
+    async fn stream_failures_are_excluded_from_success_metrics() {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+        async fn request(api: Api, body: String) -> RequestOutput {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut socket = BufReader::new(socket);
+                let mut length = 0;
+                loop {
+                    let mut line = String::new();
+                    assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = value.trim().parse::<usize>().unwrap();
+                    }
+                }
+                socket.read_exact(&mut vec![0; length]).await.unwrap();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len(),
+                );
+                socket
+                    .get_mut()
+                    .write_all(response.as_bytes())
+                    .await
+                    .unwrap();
+            });
+            let mut template = template(api);
+            template.api_url = format!("http://{addr}/generate");
+            let output = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                send(
+                    &reqwest::Client::builder().no_proxy().build().unwrap(),
+                    &template,
+                    &row(Prompt::Text("hi".into())),
+                    Instant::now(),
+                ),
+            )
+            .await
+            .expect("loopback request completes");
+            server.await.unwrap();
+            output
+        }
+
+        for (api, token) in [
+            (
+                Api::SglangGenerate,
+                r#"{"text":"a","meta_info":{"completion_tokens":1}}"#,
+            ),
+            (
+                Api::OpenaiCompletions,
+                r#"{"choices":[{"text":"a"}],"usage":{"completion_tokens":1}}"#,
+            ),
+            (
+                Api::OpenaiChat,
+                r#"{"choices":[{"delta":{"content":"a"}}],"usage":{"completion_tokens":1}}"#,
+            ),
+        ] {
+            let healthy = request(api, format!("data: {token}\n\ndata: [DONE]\n\n")).await;
+            assert!(healthy.success, "{}", healthy.error);
+            for partial in [true, false] {
+                for error in [
+                    r#"{"error":{"message":"scheduler unavailable","code":503}}"#,
+                    r#"{"error":"scheduler unavailable"}"#,
+                ] {
+                    let prefix = if partial {
+                        format!("data: {token}\n\n")
+                    } else {
+                        String::new()
+                    };
+                    let failed =
+                        request(api, format!("{prefix}data: {error}\n\ndata: [DONE]\n\n")).await;
+                    eprintln!(
+                        "{api:?} partial={partial}: success={}, error={:?}",
+                        failed.success, failed.error
+                    );
+                    assert!(
+                        !failed.success,
+                        "an explicit stream error is a failed request"
+                    );
+                    assert!(
+                        failed.error.contains("scheduler unavailable"),
+                        "{}",
+                        failed.error
+                    );
+                    let metrics =
+                        crate::metrics::calculate(&[healthy.clone(), failed], &[0, 0], 1.0);
+                    assert_eq!(metrics.completed, 1);
+                    assert_eq!(metrics.total_output, healthy.output_len);
+                    assert_eq!(metrics.ttft.mean, healthy.ttft * 1e3);
+                    assert_eq!(metrics.e2e.mean, healthy.latency * 1e3);
+                }
+            }
+        }
     }
 
     /// `/generate` sends `text` and `sampling_params`, and the token-id form
