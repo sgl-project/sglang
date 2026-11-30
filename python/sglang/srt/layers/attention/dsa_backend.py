@@ -2101,23 +2101,24 @@ class DeepseekSparseAttnBackend(
         """
         # Whether we can skip the wide [max_num_tokens, max_kv_len] page_size=1
         # page table in the decode CUDA graph. It is dead weight there only when the
-        # decode top-k routes to the fused v2 kernel: attention reads topk_indices
-        # and the indexer reads the compact real_page_table, so nothing reads the
-        # page_size=1 table. This MUST match the exact condition under which
-        # `DSATopKBackend.topk_transform` dispatches decode PAGED to
+        # decode-shaped top-k routes to the fused v2 kernel: attention reads
+        # topk_indices and the indexer reads the compact real_page_table, so nothing
+        # reads the page_size=1 table. This MUST match the exact condition under
+        # which `DSATopKBackend.topk_transform` dispatches decode-shaped PAGED to
         # `_topk_transform_v2_paged` -- otherwise the legacy transform would read a
-        # dropped (None) table. Hence: SGL top-k backend AND fused top-k AND v2
-        # enabled AND index_topk in the kernel's supported range, on CUDA with
-        # page_size>1. Excludes HIP (its indexer reads page_table_1), hisparse
-        # (needs page_size=1 loc translation), and spec decoding (MTP precompute
-        # fast-path + target-verify/draft-extend still consume the wide table).
+        # dropped (None) table. The PAGED spec modes (decode / TARGET_VERIFY /
+        # DRAFT_EXTEND_V2) all dispatch to v2 and consume real_page_table, and the
+        # MTP precompute/copy paths accept a missing page_table_1. Hence: SGL top-k
+        # backend AND fused top-k AND v2 enabled AND index_topk in the kernel's
+        # supported range, on CUDA with page_size>1. Excludes HIP (its indexer reads
+        # page_table_1), hisparse (needs page_size=1 loc translation), and kpool
+        # (its PAGED fused-topk mapping still reads page_table_1).
         # Computed once from stable config; the graph is captured once per process.
         self.dsa_drop_wide_page_table = (
             is_cuda()
             and not _is_hip
             and self.physical_page_size > 1
             and self.hisparse_coordinator is None
-            and not self.speculative_num_draft_tokens
             # kpool's PAGED fused-topk mapping still reads page_table_1.
             and self.dsa_index_kpool <= 1
             and self.use_fused_topk
@@ -5402,8 +5403,10 @@ class DeepseekSparseAttnMultiStepBackend:
                 )
             return
 
-        # Use multi-backend fused copy when we have 3 or more backends
-        # This is 3x faster than calling the single-backend copy 3 times
+        # Use multi-backend fused copy when we have 3 or more backends.
+        # This is 3x faster than calling the single-backend copy 3 times.
+        # The wide page_size=1 table may be dropped; the kernel takes
+        # page_indices/page_table_1 as Optional and skips only that copy loop.
         if self.speculative_num_steps > 3:
             try:
                 from sglang.kernels.ops.attention.dsa.fused_metadata_copy import (
