@@ -532,12 +532,7 @@ struct ScaleResidualNormScaleShiftNvfp4Kernel {
     device.set_options<kDLCUDA>();
 
     TensorMatcher({N, kHidden}).with_dtype<bf16_t>().with_device(device).verify(x).verify(residual).verify(res_out);
-    TensorMatcher({kHidden})
-        .with_dtype<bf16_t>()
-        .with_device(device)
-        .verify(gate)
-        .verify(scale)
-        .verify(shift);
+    TensorMatcher({kHidden}).with_dtype<bf16_t>().with_device(device).verify(gate).verify(scale).verify(shift);
     if (input_bias.has_value()) {
       TensorMatcher({kHidden}).with_dtype<bf16_t>().with_device(device).verify(input_bias.value());
     }
