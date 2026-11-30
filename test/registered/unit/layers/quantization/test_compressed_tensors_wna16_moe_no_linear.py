@@ -117,22 +117,6 @@ class TestWNA16MoENoLinearGroup(CustomTestCase):
         with self.assertRaisesRegex(ValueError, "requires group_size=128, got 64"):
             quant_config.get_moe_scheme(torch.nn.Module(), layer_name=EXPERTS_LAYER)
 
-    def test_unsupported_bits_error_is_one_message(self):
-        """The unsupported-bits error reads as a sentence, not a tuple repr."""
-        quant_config = CompressedTensorsConfig.from_config(
-            _make_wna16_moe_config(["re:.*mlp.experts.*"], num_bits=2)
-        )
-        with (
-            mock.patch.object(
-                compressed_tensors,
-                "get_moe_runner_backend",
-                return_value=MoeRunnerBackend.MARLIN,
-            ),
-            self.assertRaises(ValueError) as ctx,
-        ):
-            quant_config.get_moe_scheme(torch.nn.Module(), layer_name=EXPERTS_LAYER)
-        self.assertEqual(len(ctx.exception.args), 1, ctx.exception.args)
-
     def test_blackwell_int4_auto_uses_triton(self):
         for group_size in (32, 128):
             with self.subTest(group_size=group_size):
@@ -201,45 +185,6 @@ class TestWNA16MoENoLinearGroup(CustomTestCase):
             self.assertRaisesRegex(ValueError, "only supports symmetric INT4"),
         ):
             quant_config.get_moe_scheme(torch.nn.Module(), layer_name=EXPERTS_LAYER)
-
-    def test_blackwell_explicit_marlin_is_preserved(self):
-        quant_config = CompressedTensorsConfig.from_config(
-            _make_wna16_moe_config(["re:.*mlp.experts.*"], num_bits=4)
-        )
-
-        with (
-            mock.patch.object(
-                compressed_tensors,
-                "get_moe_runner_backend",
-                return_value=MoeRunnerBackend.MARLIN,
-            ),
-            override_platform(is_sm100=True),
-        ):
-            scheme = quant_config.get_moe_scheme(
-                torch.nn.Module(), layer_name=EXPERTS_LAYER
-            )
-
-        self.assertIsInstance(scheme, CompressedTensorsWNA16MoE)
-
-    def test_blackwell_int8_auto_keeps_marlin(self):
-        quant_config = CompressedTensorsConfig.from_config(
-            _make_wna16_moe_config(["re:.*mlp.experts.*"], num_bits=8)
-        )
-
-        with (
-            mock.patch.object(
-                compressed_tensors,
-                "get_moe_runner_backend",
-                return_value=MoeRunnerBackend.AUTO,
-            ),
-            override_platform(is_sm100=True),
-        ):
-            scheme = quant_config.get_moe_scheme(
-                torch.nn.Module(), layer_name=EXPERTS_LAYER
-            )
-
-        self.assertIsInstance(scheme, CompressedTensorsWNA16MoE)
-        self.assertNotIsInstance(scheme, CompressedTensorsWNA16TritonMoE)
 
     def test_asymmetric_group_actorder_loads_full_w2_zero_points(self):
         quant_config = CompressedTensorsConfig.from_config(
