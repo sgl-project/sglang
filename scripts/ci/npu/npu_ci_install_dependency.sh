@@ -9,7 +9,7 @@ CANN_VERSION="${CANN_VERSION:-9.2.0}"
 PYTORCH_VERSION="${PYTORCH_VERSION:-2.13.0}"
 TORCHVISION_VERSION="${TORCHVISION_VERSION:-0.28.0}"
 TORCHAUDIO_VERSION="${TORCHAUDIO_VERSION:-2.11.0}"
-SGLANG_KERNEL_NPU_TAG="${SGLANG_KERNEL_NPU_TAG:-2026.11.0.post17}"
+SGLANG_KERNEL_NPU_TAG="${SGLANG_KERNEL_NPU_TAG:-2026.11.0.post18}"
 PYARROW_VERSION="${PYARROW_VERSION:-23.0.1}"
 
 ASCEND_HOME_PATH="${ASCEND_HOME_PATH:-/usr/local/Ascend/cann-${CANN_VERSION}}"
@@ -81,7 +81,7 @@ case "${DEVICE_TYPE}" in
         ;;
 esac
 
-${PIP_INSTALL} "memfabric-hybrid==1.5.0.dev20261124" \
+${PIP_INSTALL} "memfabric-hybrid==1.5.0.dev20261127" \
     --index-url https://mirrors.huaweicloud.com/ascend/repos/pypi/nightly/
 
 command -v mfcli
