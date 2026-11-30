@@ -1049,7 +1049,8 @@ class ChatCompletionRequest(PDRoutingFields):
 
     # Pre-computed prompt token IDs: when provided, bypasses chat template
     # tokenization entirely.  Messages are still used to derive stop tokens
-    # and tool_call_constraint.
+    # and tool_call_constraint; a multimodal model also takes their media,
+    # one placeholder in input_ids per media item.
     input_ids: Optional[List[int]] = None
     # See GenerateReqInput.mm_token_expansion_start_len.
     mm_token_expansion_start_len: int = 0

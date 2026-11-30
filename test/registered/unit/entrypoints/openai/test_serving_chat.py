@@ -2056,13 +2056,18 @@ class ServingChatTestCase(CustomTestCase):
         self.assertEqual(adapted.video_data, ["turn2.mp4"])
         self.assertEqual(adapted.audio_data, ["turn2.wav"])
 
-    def test_input_ids_without_start_len_still_drop_message_media(self):
+    def test_input_ids_at_start_zero_keep_every_turn_media_on_a_multimodal_model(self):
+        """A pre-tokenized client's first turn sends one placeholder per media
+        item at expansion start 0; its media must reach the processor."""
+        self.tm.model_config.is_multimodal = True
         adapted = self._convert_input_ids_request()
 
         self.assertEqual(adapted.mm_token_expansion_start_len, 0)
-        self.assertIsNone(adapted.image_data)
-        self.assertIsNone(adapted.video_data)
-        self.assertIsNone(adapted.audio_data)
+        self.assertEqual(
+            [image.url for image in adapted.image_data], ["turn1.png", "turn2.png"]
+        )
+        self.assertEqual(adapted.video_data, ["turn2.mp4"])
+        self.assertEqual(adapted.audio_data, ["turn2.wav"])
 
     def test_kimi_k3_usage_excludes_assistant_generation_stub(self):
         self.chat.chat_encoding_spec = "kimi_k3"
