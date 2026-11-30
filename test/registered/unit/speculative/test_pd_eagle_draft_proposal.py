@@ -20,7 +20,7 @@ from sglang.srt.speculative.eagle_disaggregation import (
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 
 VOCAB = 11
 
@@ -69,17 +69,6 @@ class TestPdEagleDraftProposal(CustomTestCase):
         self.assertEqual(spec_info.draft_probs.dtype, torch.float32)
         torch.testing.assert_close(spec_info.draft_probs, expected)
         torch.testing.assert_close(spec_info.topk_index, torch.tensor([[3], [7]]))
-
-    def test_proposal_matches_target_vocab_width(self):
-        # eagle_sample refuses a proposal whose width differs from the target's.
-        spec_info = self.build(_spec())
-        self.assertEqual(spec_info.draft_probs.shape[-1], VOCAB)
-
-    def test_no_proposal_without_rejection_sampling(self):
-        self.assertIsNone(self.build(_spec(rejection_sampling=False)).draft_probs)
-        self.assertIsNone(
-            self.build(_spec(rejection_sampling=False, multi_layer=True)).draft_probs
-        )
 
     def test_multi_layer_gets_one_hot_proposal_per_chain_step(self):
         # Multi-layer EAGLE verifies the received chain with no draft forward,

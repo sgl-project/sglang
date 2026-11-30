@@ -29,8 +29,8 @@ from sglang.srt.speculative.clover_info import (
     CloverVerifyInput,
 )
 from sglang.srt.speculative.clover_penalty import (
+    CloverPenaltyState,
     apply_clover_penalties,
-    copy_clover_sampling_info,
 )
 from sglang.srt.speculative.clover_utils import (
     clover_accept_tokens,
@@ -76,6 +76,7 @@ class CloverWorker(BaseSpecWorker):
         self.verify_graph_replay_ct = 0
         self._accept_graph = None
         self._accept_graph_key = None
+        self._penalty_state = CloverPenaltyState()
 
     def alloc_memory_pool(self, **kwargs):
         self.req_to_token_pool, self.token_to_kv_pool_allocator = (
@@ -150,7 +151,7 @@ class CloverWorker(BaseSpecWorker):
             capture_hidden_mode=CaptureHiddenMode.NULL,
             mrope_positions=positions.unsqueeze(0).expand(3, -1),
         )
-        plan.bind(fb, self.model_runner.kv_index_translator)
+        plan.bind(fb, self.model_runner.runner_ids)
         return fb
 
     def _draft(self, fb, reqs, *, penalty_state, penalties):
@@ -240,7 +241,6 @@ class CloverWorker(BaseSpecWorker):
     @torch.no_grad()
     def forward_batch_generation(self, batch, on_publish=None, pp_proxy_tensors=None):
         if batch.forward_mode.is_extend() or batch.is_extend_in_batch:
-            batch.sampling_info = copy_clover_sampling_info(batch.sampling_info)
             result = self.target_worker.forward_batch_generation(
                 batch, pp_proxy_tensors=pp_proxy_tensors
             )
@@ -258,13 +258,6 @@ class CloverWorker(BaseSpecWorker):
         state = batch.spec_info
         if not isinstance(state, CloverDraftInput):
             raise RuntimeError("CLOVER decode requires pending tokens from prefill")
-        penalty_state = state.penalty_state
-        penalties = (
-            batch.sampling_info.acc_additive_penalties,
-            batch.sampling_info.acc_scaling_penalties,
-        )
-        # Avoid applying block penalties again in the boundary sampler.
-        batch.sampling_info = copy_clover_sampling_info(batch.sampling_info)
         if bs == 0:
             empty = torch.empty(0, device=self.device, dtype=torch.int64)
             return GenerationBatchResult(
@@ -274,6 +267,10 @@ class CloverWorker(BaseSpecWorker):
                 next_draft_input=CloverDraftInput.from_tokens(empty, empty),
                 speculative_num_draft_tokens=width,
             )
+        step_penalties = batch.sampling_info.step_penalties
+        penalties = (
+            step_penalties.logit_penalties() if step_penalties is not None else None
+        )
         prefix = batch.seq_lens
         cache_loc = assign_extend_cache_locs_func(
             req_pool_indices=batch.req_pool_indices,
@@ -284,7 +281,7 @@ class CloverWorker(BaseSpecWorker):
             draft_token_num=width,
             device=self.device,
         )
-        plan = self.model_runner.kv_index_translator.plan(
+        plan = self.model_runner.runner_ids.plan(
             req_pool_indices=batch.req_pool_indices,
             seq_lens=prefix,
             seq_lens_cpu=batch.seq_lens_cpu,
@@ -300,7 +297,7 @@ class CloverWorker(BaseSpecWorker):
         candidates = self._draft(
             draft_fb,
             batch.reqs,
-            penalty_state=penalty_state,
+            penalty_state=self._penalty_state,
             penalties=penalties,
         )
 
@@ -308,7 +305,7 @@ class CloverWorker(BaseSpecWorker):
             draft_token=candidates.reshape(-1),
             positions=positions,
             draft_token_num=width,
-            kv_loc_plan=plan,
+            iteration_ids=plan,
         )
         batch.out_cache_loc = cache_loc
         cpu_lengths, lengths_sum = batch.seq_lens_cpu, batch.seq_lens_sum
@@ -331,15 +328,15 @@ class CloverWorker(BaseSpecWorker):
             logits,
             batch.reqs,
             candidates,
-            state=penalty_state,
+            state=self._penalty_state,
             penalties=penalties,
         )
         greedy = (
             result.can_run_cuda_graph
             and bs == 1
             and get_parallel().tp_size == 1
-            and batch.sampling_info.is_all_greedy
-            and not batch.sampling_info.has_custom_logit_processor
+            and batch.sampling_info.facts.all_greedy
+            and not batch.sampling_info.facts.custom_logit_processor
             and batch.sampling_info.sampling_mask_batch_indices is None
             and batch.sampling_info.sampling_support_logprobs_capture_indices is None
             and not envs.SGLANG_SANITIZE_NAN_LOGITS.get()
@@ -365,6 +362,11 @@ class CloverWorker(BaseSpecWorker):
             accept_tokens = clover_accept_tokens(
                 candidates, num_correct_drafts, bonus_tokens
             )
+        if step_penalties is not None:
+            step_penalties.commit(
+                accept_tokens,
+                accept_mask=self.offsets[None, :] < accept_lens[:, None],
+            )
         accept_indices = torch.arange(
             bs * width, device=self.device, dtype=torch.int32
         ).view(bs, width)
@@ -380,7 +382,6 @@ class CloverWorker(BaseSpecWorker):
             on_publish(new_seq_lens)
         batch.forward_mode = ForwardMode.DECODE
         next_draft_input = CloverDraftInput.from_tokens(bonus_tokens, new_seq_lens)
-        next_draft_input.penalty_state = penalty_state
         return GenerationBatchResult(
             logits_output=result.logits_output,
             next_token_ids=accept_tokens.reshape(-1),

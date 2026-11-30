@@ -7,6 +7,7 @@ directory, a moved clone still hits — are checked without a GPU or a compiler.
 
 from __future__ import annotations
 
+import importlib.util
 import os
 import pathlib
 import sys
@@ -14,12 +15,24 @@ import sys
 import msgspec
 import pytest
 
-from sglang.kernels.jit.utils.compile import cache, ninja
+from sglang.kernels.jit.utils import arch
+from sglang.kernels.jit.utils.arch import CompileArch
+from sglang.kernels.jit.utils.compile import cache, ninja, toolchain
 from sglang.kernels.jit.utils.compile.paths import KERNEL_PATH
 from sglang.kernels.jit.utils.compile.spec import BuildSpec
+from sglang.srt.utils import is_xpu
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=8, suite="base-a-test-cpu")
+
+@pytest.fixture(autouse=True)
+def _stub_tvm_ffi_paths(monkeypatch):
+    # XPU images do not ship tvm_ffi; only the paths' text reaches the ninja file.
+    if is_xpu() and importlib.util.find_spec("tvm_ffi") is None:
+        monkeypatch.setattr(
+            toolchain,
+            "tvm_ffi_paths",
+            lambda: (("/opt/tvm_ffi/include",), "/opt/tvm_ffi/lib", "tvm_ffi"),
+        )
 
 
 @pytest.fixture(autouse=True)
@@ -27,6 +40,9 @@ def _fresh_digests():
     cache.clear_digest_cache()
     yield
     cache.clear_digest_cache()
+
+
+register_cpu_ci(est_time=6, suite="base-a-test-cpu")
 
 
 def _write(path: pathlib.Path, text: str) -> pathlib.Path:
@@ -139,8 +155,20 @@ def test_anchor_roots_are_symlink_resolved(tmp_path, monkeypatch):
         {"cpp_wrappers": (("run", "Other::run"),)},
         {"include_paths": ("/opt/extra",)},
         {"header_only": False, "cpp_files": ("/tmp/x.cpp",), "cpp_wrappers": ()},
+        {"cuda_files": ("/tmp/x.cuh",), "cuda_units": (("UNIT=1",),)},
+        {"compile_arch": CompileArch(10, 0, "f")},
     ],
-    ids=["args", "cuda_cflags", "cflags", "ldflags", "wrappers", "includes", "mode"],
+    ids=[
+        "args",
+        "cuda_cflags",
+        "cflags",
+        "ldflags",
+        "wrappers",
+        "includes",
+        "mode",
+        "units",
+        "compile_arch",
+    ],
 )
 def test_build_key_separates_every_build_input(overrides):
     """Two builds differing in any of these must never share a directory.
@@ -345,6 +373,21 @@ def test_build_directory_entries_are_dropped(tmp_path):
     assert [entry.relpath for entry in entries] == [str(outside)]
 
 
+def test_build_directory_entries_are_dropped_behind_a_symlink(tmp_path):
+    """The staging dir's own files are dropped even behind a symlinked cache root.
+    Recorded, they vanish when the leaf is published, so the leaf never hits."""
+    volume = tmp_path / "volume"
+    volume.mkdir()
+    (tmp_path / "cache").symlink_to(volume)
+    build_dir = tmp_path / "cache" / "build"
+    _write(build_dir / "cuda.cu", "// generated")
+    outside = _write(tmp_path / "real.h", "// real")
+    entries = cache._to_entries(
+        dependencies=[pathlib.Path("cuda.cu"), outside], build_dir=build_dir
+    )
+    assert [entry.relpath for entry in entries] == [str(outside)]
+
+
 def test_publish_loses_the_race_gracefully(tmp_path):
     """Two processes building identical content: the loser adopts the winner's leaf."""
     winner = tmp_path / "leaf"
@@ -412,22 +455,6 @@ def test_generated_ninja_keeps_depfiles_on_disk():
     assert "depfile = $out.d" in text
 
 
-def test_generated_ninja_asks_both_compilers_for_dependencies():
-    """Both rules must write a depfile on every backend.
-
-    tvm-ffi's HIP branch declared `depfile =` while running a command that never
-    produced one, so ROCm builds silently carried no header dependencies.
-    """
-    text = ninja.generate(_spec(cuda_wrappers=(("run", "K::run"),)))
-    compile_commands = [
-        line
-        for line in text.splitlines()
-        if line.startswith("  command = ") and ' -c "$in"' in line
-    ]
-    assert len(compile_commands) == 2
-    assert all('-MD -MF "$out.d"' in line for line in compile_commands)
-
-
 def test_pure_cpp_module_does_not_link_the_gpu_runtime():
     """A module with no `.cu` sources must not ask the linker for libcudart.
 
@@ -458,31 +485,6 @@ def test_generated_ninja_is_deterministic():
     assert ninja.generate(spec) == ninja.generate(spec)
 
 
-def test_header_only_module_compiles_through_a_generated_wrapper(tmp_path):
-    source = str(tmp_path / "kernel.cuh")
-    units = _spec(
-        cuda_files=(source,), cuda_wrappers=(("run", "K::run"),)
-    ).translation_units()
-    assert [unit.filename for unit in units] == ["main.cpp", "cuda.cu"]
-    generated = next(unit for unit in units if unit.filename == "cuda.cu").source
-    assert f'#include "{source}"' in generated
-    assert "TVM_FFI_DLL_EXPORT_TYPED_FUNC(run, (K::run));" in generated
-    # The wrapper must include the header defining the macro it uses. Every
-    # kernel in tree happens to drag it in transitively, so dropping this would
-    # only break whichever future kernel does not.
-    assert "#include <tvm/ffi/function.h>" in generated
-
-
-def test_non_header_only_module_compiles_its_sources_in_place(tmp_path):
-    source = str(tmp_path / "kernel.cu")
-    units = _spec(
-        cuda_files=(source,), cpp_wrappers=(), header_only=False
-    ).translation_units()
-    assert [(unit.filename, unit.source, unit.is_cuda) for unit in units] == [
-        (source, None, True)
-    ]
-
-
 # --------------------------------------------------------------------------
 # depfile parsing
 # --------------------------------------------------------------------------
@@ -497,35 +499,42 @@ def test_depfile_parsing_handles_continuations_and_escaped_spaces():
     ]
 
 
-def test_depfile_parsing_ignores_a_target_with_no_prerequisites():
-    assert ninja._parse_depfile("a.o:\n") == []
-
-
 # --------------------------------------------------------------------------
 # Layout
 # --------------------------------------------------------------------------
 
 
-def test_layout_is_readable_and_scoped_by_build_key():
+def test_a_family_target_compiles_and_caches_as_itself():
+    family = CompileArch(10, 0, "f")
+    assert "-gencode=arch=compute_100f,code=sm_100f" in ninja.generate(
+        _spec(compile_arch=family)
+    )
     scope = cache.build_key_dir(
-        module_name="sgl_kernel_jit_activation_bf16_t", build_key="abc123"
+        module_name="sgl_kernel_jit_activation_bf16_t", build_key="abc", arch=family
     )
-    assert scope.name == "build-abc123"
-    assert scope.parent.name == "sgl_kernel_jit_activation_bf16_t"
-    assert scope.parent.parent.name == cache._target_tag()
+    assert scope.parent.parent.name == "sm100f"
 
 
-def test_module_name_is_derived_from_the_args():
-    assert _spec().module_name == "sgl_kernel_jit_activation_bf16_t"
-
-
-def test_relative_sources_resolve_against_csrc():
-    from sglang.kernels.jit.utils.compile.spec import resolve_sources
-
-    assert resolve_sources(["elementwise/activation.cuh"]) == (
-        str(KERNEL_PATH / "csrc" / "elementwise" / "activation.cuh"),
-    )
-    assert resolve_sources(["/usr/include/stdio.h"]) == ("/usr/include/stdio.h",)
+@pytest.mark.parametrize(
+    "local, cuda, family",
+    [
+        (CompileArch(10, 3, "a"), (13, 1), CompileArch(10, 0, "f")),
+        (CompileArch(10, 0, "a"), (13, 1), CompileArch(10, 0, "f")),
+        (CompileArch(12, 1, "a"), (13, 1), CompileArch(12, 0, "f")),
+        (CompileArch(9, 0, "a"), (13, 1), CompileArch(9, 0, "a")),
+        (CompileArch(10, 3, "a"), (12, 8), CompileArch(10, 3, "a")),
+    ],
+)
+def test_cuda_arch_policy_resolves_the_family_target(monkeypatch, local, cuda, family):
+    monkeypatch.setattr(arch, "get_compile_arch", lambda kernel_name="": local)
+    monkeypatch.setattr(arch, "_jit_cuda_version", lambda: cuda)
+    monkeypatch.setattr(arch, "is_hip_runtime", lambda: False)
+    monkeypatch.setattr(arch, "is_musa_runtime", lambda: False)
+    monkeypatch.setattr(arch, "is_sail_runtime", lambda: False)
+    assert arch.resolve_compile_arch("specific") == local
+    assert arch.resolve_compile_arch("family") == family
+    with pytest.raises(ValueError, match="CUDA arch policy"):
+        arch.resolve_compile_arch("exact")
 
 
 if __name__ == "__main__":

@@ -119,8 +119,9 @@ class TestCloverPlanning(CustomTestCase):
                     seq_lens_sum=101,
                     encoder_lens=None,
                     positions=torch.arange(16),
-                    kv_loc_plan=object(),
+                    iteration_ids=object(),
                     out_cache_loc=None,
+                    ragged_verify_layout=None,
                 )
                 if (
                     backend_type is CloverPreviewFlashInferBackend
@@ -149,7 +150,7 @@ class TestCloverPlanning(CustomTestCase):
         worker = CloverWorker.__new__(CloverWorker)
         worker.block_size = width
         worker.device = "cpu"
-        worker.model_runner = SimpleNamespace(kv_index_translator=None)
+        worker.model_runner = SimpleNamespace(runner_ids=None)
         prefixes = torch.arange(bs) * 7 + 7
         batch = SimpleNamespace(
             batch_size=lambda: bs,
@@ -190,7 +191,7 @@ class TestCloverPlanning(CustomTestCase):
             FlashInferIndicesUpdaterPrefill
         )
         updater.attn_backend = SimpleNamespace(
-            kv_index_translator=SimpleNamespace(
+            runner_ids=SimpleNamespace(
                 reads_are_translated=False,
                 pack_read_stream=lambda plan, **kwargs: kwargs["out"].zero_(),
             ),
@@ -258,9 +259,18 @@ def make_backend(device="cpu", block_size=4):
     physical = torch.tensor([0, 3, 2, 1], device=device, dtype=torch.int32)
     backend.req_to_token_pool = SimpleNamespace(
         get_mamba_indices=lambda reqs: mapping[reqs.long()],
-        translate_mamba_indices=lambda slots: physical[slots.long()],
-        mamba_pool=SimpleNamespace(size=4, enable_linear_replayssm=False),
     )
+    backend._state_ids = SimpleNamespace(
+        ids=lambda slots: physical[slots.long()],
+    )
+    backend.state_pool = SimpleNamespace(
+        size=4, enable_linear_replayssm=False, replayssm_request_ring=False
+    )
+    backend._ring_ids = SimpleNamespace(ids=lambda reqs: reqs)
+    backend.replayssm_write_pos_list = None
+    backend.replayssm_force_flush_list = None
+    backend.replayssm_ring_indices_list = None
+    backend.mamba_track_indices_buf = None
     for name in (
         "state_indices_list",
         "query_start_loc_list",
@@ -340,6 +350,7 @@ def test_flashinfer_context_and_preview_have_distinct_attention_masks(
     backend = object.__new__(FlashInferAttnBackend)
     backend.is_dllm_model = True
     backend.prefill_uses_dequant_workspace = False
+    backend.dispatch_reason = None
     backend.kv_cache_quant_method = SimpleNamespace(needs_global_scale=lambda: False)
     backend._get_wrapper_idx = lambda layer: 0
     wrapper = SimpleNamespace(forward=Mock(return_value=torch.zeros(4, 1, 8)))
@@ -350,8 +361,16 @@ def test_flashinfer_context_and_preview_have_distinct_attention_masks(
         extend_no_prefix=True,
         multi_item_params=None,
         swa_out_cache_loc=None,
+        cp_wrapper=None,
     )
-    backend.token_to_kv_pool = Mock()
+    layer_view = SimpleNamespace(kv=Mock(return_value=None), store=Mock())
+    backend.runner_ids = SimpleNamespace(is_translating=False)
+    backend.token_to_kv_pool = SimpleNamespace(
+        layer_router=SimpleNamespace(
+            read=lambda layer_id: layer_view,
+            layer=lambda layer_id: layer_view,
+        )
+    )
     from sglang.srt.layers import radix_attention
     from sglang.srt.models.clover_moe import CloverAttentionDecoderLayer
 

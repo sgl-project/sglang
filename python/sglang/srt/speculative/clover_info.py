@@ -1,13 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 """Draft state and preview/verify metadata for Clover."""
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 import torch
 
-from sglang.srt.mem_cache.kv_loc_plan import IdSpaceKind
+from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.model_executor.forward_batch_info import CaptureHiddenMode
-from sglang.srt.speculative.clover_penalty import CloverPenaltyState
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
 from sglang.srt.speculative.spec_info import SpecInput, SpecInputType
@@ -15,18 +14,6 @@ from sglang.srt.speculative.spec_info import SpecInput, SpecInputType
 
 @dataclass
 class CloverDraftInput(DFlashDraftInputV2):
-    penalty_state: CloverPenaltyState = field(
-        default_factory=CloverPenaltyState, repr=False
-    )
-
-    def prepare_for_decode(self, batch):
-        super().prepare_for_decode(batch)
-        self.penalty_state.sync_native(batch.sampling_info.penalizer_orchestrator)
-
-    def merge_batch(self, other):
-        super().merge_batch(other)
-        self.penalty_state.merge(other.penalty_state)
-
     def __post_init__(self):
         super().__post_init__()
         self.spec_input_type = SpecInputType.CLOVER_DRAFT
@@ -71,9 +58,11 @@ class CloverPreviewInput(SpecInput):
         req_pool_indices,
         paged_kernel_lens,
         paged_kernel_lens_sum,
-        translator,
+        runner_ids,
         plan,
+        kv_indices_buf=None,
         kind=IdSpaceKind.FULL,
+        window=None,
     ):
         bs = req_pool_indices.numel()
         device = req_pool_indices.device
@@ -83,15 +72,19 @@ class CloverPreviewInput(SpecInput):
         )
         kv_indptr = torch.zeros(bs + 1, dtype=torch.int32, device=device)
         kv_indptr[1:] = torch.cumsum(paged_kernel_lens, dim=0)
-        kv_indices = torch.empty(
-            paged_kernel_lens_sum + 256, dtype=torch.int32, device=device
-        )
-        translator.pack_read_stream(
+        if kv_indices_buf is not None:
+            kv_indices = kv_indices_buf
+        else:
+            kv_indices = torch.empty(
+                paged_kernel_lens_sum + 256, dtype=torch.int32, device=device
+            )
+        runner_ids.pack_read_stream(
             plan,
             req_pool_indices=req_pool_indices,
             seq_lens=paged_kernel_lens,
             indptr=kv_indptr,
             out=kv_indices,
+            kv_start_idx=None if window is None else window.start,
             kind=kind,
         )
         return kv_indices, kv_indptr, qo_indptr, None

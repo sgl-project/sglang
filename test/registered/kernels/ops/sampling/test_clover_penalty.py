@@ -6,7 +6,7 @@ import unittest
 import torch
 
 from sglang.kernels.ops.sampling.clover_penalty import clover_penalty
-from sglang.srt.sampling.penaltylib.repetition_penalty import apply_scaling_penalties
+from sglang.srt.sampling.penalties import apply_scaling_penalties
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 

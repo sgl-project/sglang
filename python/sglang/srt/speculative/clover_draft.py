@@ -54,7 +54,7 @@ class CloverPreviewFlashInferBackend(FlashInferAttnBackend):
             fixed_split_size=self.prefill_split_tile_size,
             extend_prefix_lens_cpu=forward_batch.extend_prefix_lens_cpu,
             custom_kv_indices=self.dq_page_table,
-            plan=forward_batch.kv_loc_plan,
+            plan=forward_batch.iteration_ids,
         )
         self.forward_metadata = PrefillMetadata(
             self.prefill_wrappers_paged,
@@ -95,7 +95,7 @@ class CloverPreviewFlashInferBackend(FlashInferAttnBackend):
                 else None
             ),
             spec_info=spec_info,
-            plan=forward_batch.kv_loc_plan,
+            plan=forward_batch.iteration_ids,
         )
         if (
             in_capture

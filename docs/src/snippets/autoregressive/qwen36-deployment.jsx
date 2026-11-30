@@ -11,6 +11,18 @@ export const Qwen36Deployment = () => {
         { id: 'b300', label: 'B300', default: false },
         { id: 'xeon', label: 'XEON', default: false },
         { id: 'rtx-spark', label: 'RTX Spark', default: false },
+        { id: 'a3', label: 'A3 (NPU)', default: false },
+        { id: 'arc_b', label: 'BMG', default: false },
+      ],
+    },
+    // Atlas 800I A3: 1 card = 2 dies, so --tp-size is twice the card count.
+    npuCards: {
+      name: 'npuCards',
+      title: 'Ascend Cards',
+      condition: (values) => values.hardware === 'a3',
+      items: [
+        { id: '1', label: '1 Card (2 dies)', default: true },
+        { id: '2', label: '2 Cards (4 dies)', default: false },
       ],
     },
     modelSize: {
@@ -27,8 +39,15 @@ export const Qwen36Deployment = () => {
       name: 'quantization',
       title: 'Quantization',
       // NVFP4 checkpoints are available for both model sizes on Blackwell (B200/B300).
+      // Ascend NPU deployment offers BF16 for both model sizes.
       // RTX Spark only has a validated NVFP4 recipe (35B-A3B).
       getDynamicItems: (values) => {
+        if (values.hardware === 'a3') {
+          return [{ id: 'bf16', label: 'BF16', default: true }];
+        }
+        if (values.hardware === 'arc_b') {
+          return [{ id: 'bf16', label: 'BF16', default: true }];
+        }
         if (values.hardware === 'rtx-spark') {
           return [{ id: 'nvfp4', label: 'NVFP4', default: true }];
         }
@@ -67,19 +86,25 @@ export const Qwen36Deployment = () => {
       getDynamicItems: (values) => {
         const isXeon = values.hardware === 'xeon';
         const isSpark = values.hardware === 'rtx-spark';
-        const noSpec = isXeon || isSpark;
+        const isArcB = values.hardware === 'arc_b';
+        const noSpec = isXeon || isSpark || isArcB;
         return [
           { id: 'disabled', label: 'Disabled', default: noSpec },
           { id: 'enabled', label: 'Enabled', default: !noSpec, disabled: noSpec,
-            disabledReason: isXeon ? 'Speculative decoding is not supported on Xeon' : isSpark ? 'Speculative decoding is not validated on RTX Spark' : '' },
+            disabledReason: isXeon ? 'Speculative decoding is not supported on Xeon' : isSpark ? 'Speculative decoding is not validated on RTX Spark' : isArcB ? 'Speculative decoding is not enabled for this BMG recipe' : '' },
         ];
       },
-      commandRule: (value) => value === 'enabled' ? '--speculative-algorithm EAGLE \\\n  --speculative-num-steps 3 \\\n  --speculative-eagle-topk 1 \\\n  --speculative-num-draft-tokens 4' : null,
+      commandRule: (value, values) => {
+        if (value !== 'enabled') return null;
+        // Ascend NPU uses the built-in MTP weights via the NEXTN algorithm.
+        const algo = values.hardware === 'a3' ? 'NEXTN' : 'EAGLE';
+        return `--speculative-algorithm ${algo} \\\n  --speculative-num-steps 3 \\\n  --speculative-eagle-topk 1 \\\n  --speculative-num-draft-tokens 4`;
+      },
     },
     mambaCache: {
       name: 'mambaCache',
       title: 'Mamba Radix Cache',
-      condition: (values) => values.hardware !== 'xeon',
+      condition: (values) => values.hardware !== 'xeon' && values.hardware !== 'a3' && values.hardware !== 'arc_b',
       getDynamicItems: (values) => {
         const mtpEnabled = values.speculative === 'enabled';
         if (values.hardware === 'rtx-spark') {
@@ -112,6 +137,7 @@ export const Qwen36Deployment = () => {
       b200: { bf16: { tp: 1, mem: 0.8 }, fp8: { tp: 1, mem: 0.8 }, nvfp4: { tp: 1 } },
       b300: { bf16: { tp: 1, mem: 0.8 }, fp8: { tp: 1, mem: 0.8 }, nvfp4: { tp: 1 } },
       xeon: { bf16: { tp: 3 },           fp8: { tp: 3 } },
+      arc_b: { bf16: { tp: 4, mem: 0.8 } },
       'rtx-spark': { nvfp4: { tp: 1, mem: 0.8 } },
     },
     '27b': {
@@ -121,6 +147,7 @@ export const Qwen36Deployment = () => {
       b200: { bf16: { tp: 1, mem: 0.8 }, fp8: { tp: 1, mem: 0.8 }, nvfp4: { tp: 1 } },
       b300: { bf16: { tp: 1, mem: 0.8 }, fp8: { tp: 1, mem: 0.8 }, nvfp4: { tp: 1 } },
       xeon: { bf16: { tp: 6 },           fp8: { tp: 6 } },
+      arc_b: { bf16: { tp: 4, mem: 0.8 } },
     },
   };
 
@@ -175,12 +202,44 @@ export const Qwen36Deployment = () => {
   }, [values.speculative, values.hardware, values.modelSize]);
 
   const handleRadioChange = (optionName, value) => {
-    setValues((prev) => ({ ...prev, [optionName]: value }));
+    setValues((prev) => {
+      const next = { ...prev, [optionName]: value };
+      if (optionName === 'hardware' && value === 'arc_b') {
+        next.reasoning = 'disabled';
+        next.toolcall = 'disabled';
+        next.speculative = 'disabled';
+      }
+      return next;
+    });
   };
 
   const generateCommand = () => {
     const { hardware, modelSize, quantization, speculative } = values;
     const sizeConfig = modelConfigs[modelSize];
+
+    // Atlas 800I A3 (Ascend NPU): PD-mixed single-node serving. Follows the
+    // baseline settings in the Ascend NPU tutorials — ascend attention
+    // backend, bfloat16 mamba state, NEXTN speculative decoding on the built-in
+    // MTP weights, with BF16 checkpoints for both model sizes.
+    if (hardware === 'a3') {
+      const cards = Number(values.npuCards) || 1;
+      const modelName = `Qwen/Qwen3.6-${sizeConfig.baseName}`;
+      let cmd = `sglang serve --model-path ${modelName}`;
+      cmd += ` \\\n  --tp-size ${cards * 2} --nnodes 1`;
+      cmd += ` \\\n  --attention-backend ascend --device npu`;
+      const reasoningRule = options.reasoning.commandRule(values.reasoning, values);
+      if (reasoningRule) cmd += ` \\\n  ${reasoningRule}`;
+      const toolcallRule = options.toolcall.commandRule(values.toolcall, values);
+      if (toolcallRule) cmd += ` \\\n  ${toolcallRule}`;
+      if (speculative === 'enabled') {
+        cmd += ` \\\n  --speculative-algorithm NEXTN --speculative-num-steps 3 \\\n  --speculative-eagle-topk 1 --speculative-num-draft-tokens 4`;
+      }
+      cmd += ` \\\n  --mamba-ssm-dtype bfloat16`;
+      cmd += ` \\\n  --mem-fraction-static 0.7`;
+      cmd += ` \\\n  --host 0.0.0.0 --port 30000`;
+      return cmd;
+    }
+
     const hwConfig = sizeConfig?.[hardware]?.[quantization];
     if (!hwConfig) {
       return '# Please select a valid hardware and quantization combination';
@@ -232,6 +291,8 @@ export const Qwen36Deployment = () => {
     let cmd = `sglang serve --model-path ${modelName}`;
     if (hardware === 'xeon') {
       cmd += ` \\\n  --device cpu \\\n  --disable-overlap-schedule`;
+    } else if (hardware === 'arc_b') {
+      cmd += ` \\\n  --device xpu \\\n  --linear-attn-backend intel_xpu \\\n  --attention-backend intel_xpu`;
     }
     if (hwConfig.tp > 1) {
       cmd += ` \\\n  --tp ${hwConfig.tp}`;
@@ -241,7 +302,7 @@ export const Qwen36Deployment = () => {
       if (key === 'quantization' || key === 'hardware' || key === 'modelSize') continue;
       if (option.condition && !option.condition(values)) continue;
       if (!option.commandRule) continue;
-      const rule = option.commandRule(adjustedValues[key]);
+      const rule = option.commandRule(adjustedValues[key], values);
       if (rule) {
         cmd += ` \\\n  ${rule}`;
       }
@@ -252,6 +313,9 @@ export const Qwen36Deployment = () => {
     }
     if (hwConfig.mem !== undefined) {
       cmd += ` \\\n  --mem-fraction-static ${hwConfig.mem}`;
+    }
+    if (hardware === 'arc_b') {
+      cmd += ` \\\n  --host 127.0.0.1 --port 30000`;
     }
     return cmd;
   };

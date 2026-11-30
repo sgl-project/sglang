@@ -12,18 +12,18 @@ from typing import Callable, ContextManager, Iterator, Optional, Union
 import msgspec
 import torch
 
+from sglang.kernels.ops.speculative.dflash import (
+    compute_dflash_correct_drafts_and_bonus,
+)
 from sglang.srt.environ import envs
 from sglang.srt.kv_canary.runner.future_tensor import FutureTensors
 from sglang.srt.runtime_context import get_parallel
+from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 from sglang.srt.sampling.sampling_params import TOP_K_ALL
-from sglang.srt.speculative.dflash_utils import compute_dflash_correct_drafts_and_bonus
 from sglang.srt.speculative.dspark_components.dspark_block_accept_estimator import (
     create_block_accept_estimate_recorder,
 )
 from sglang.srt.speculative.dspark_components.dspark_sts import StsDataRecorder
-from sglang.srt.speculative.dspark_components.dspark_verify import (
-    verify_logits_adjustments_are_noop,
-)
 
 logger = logging.getLogger(__name__)
 
@@ -830,6 +830,7 @@ class DsparkStepObservers:
         draft_tokens: torch.Tensor,
         draft_block,
         sampling_info,
+        facts: SamplingFacts,
         correct_len: torch.Tensor,
         cap_trim_lens: torch.Tensor,
         bonus: torch.Tensor,
@@ -859,25 +860,22 @@ class DsparkStepObservers:
                 forward_ct=forward_ct,
                 rids=[req.rid for req in reqs],
                 draft_tokens=draft_tokens,
-                corrected_logits=draft_block.corrected_logits,
+                # Only rank 0 records, so it cannot gather a sharded vocab.
+                corrected_logits=(
+                    None
+                    if draft_block.vocab_shard is not None
+                    else draft_block.corrected_logits
+                ),
                 draft_temperatures=draft_block.temperatures,
                 greedy_mask=draft_block.greedy_mask,
                 target_logits=target_logits,
-                target_temperatures=(
-                    sampling_info.temperatures
-                    if sampling_info is not None
-                    else draft_block.temperatures
-                ),
+                target_temperatures=sampling_info.temperatures,
                 truncated_sampling_mask=(
                     (sampling_info.top_ks != TOP_K_ALL)
                     | (sampling_info.top_ps != 1.0)
                     | (sampling_info.min_ps > 0)
-                    if sampling_info is not None
-                    else None
                 ),
-                logits_adjustments_are_noop=verify_logits_adjustments_are_noop(
-                    sampling_info
-                ),
+                logits_adjustments_are_noop=not facts.edits_logits,
                 correct_len=correct_len,
                 cap_trim_lens=cap_trim_lens,
                 bonus=bonus,

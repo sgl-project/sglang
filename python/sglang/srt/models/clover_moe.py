@@ -8,7 +8,7 @@ from sglang.kernels.ops.attention.clover_gdn_triton import (
     clover_local_memory_triton,
     supports_clover_local_memory_triton,
 )
-from sglang.kernels.ops.attention.fla.fused_gdn_gating import fused_gdn_gating
+from sglang.kernels.ops.attention.linear.fused_gdn_gating import fused_gdn_gating
 from sglang.kernels.ops.elementwise.elementwise import (
     fused_sigmoid_mul,
 )
@@ -21,6 +21,7 @@ from sglang.kernels.ops.moe.clover_coreset_triton import (
     supports_clover_block_coreset_triton,
 )
 from sglang.srt.configs.clover_moe import CloverMoeConfig
+from sglang.srt.hf_transformers import get_rope_config
 from sglang.srt.layers.layer_boundary import append_stages, declare_attn, declare_ffn
 from sglang.srt.layers.layer_boundary.residual.add_norm import (
     NORM_QUANT_READOUT,
@@ -40,12 +41,10 @@ from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.radix_attention import AttentionType, RadixAttention
 from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
 from sglang.srt.layers.rotary_embedding import get_rope
+from sglang.srt.layers.utils.common import add_prefix, set_weight_attrs
 from sglang.srt.layers.vocab_parallel_embedding import ParallelLMHead
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
-from sglang.srt.model_executor.forward_context import (
-    get_attn_backend,
-    get_req_to_token_pool,
-)
+from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
     sharded_weight_loader,
@@ -59,13 +58,10 @@ from sglang.srt.models.qwen3_5 import (
 )
 from sglang.srt.runtime_context import get_parallel, linear_attn_parallel_group
 from sglang.srt.utils import (
-    add_prefix,
     get_bool_env_var,
     is_cuda,
     is_hip,
-    set_weight_attrs,
 )
-from sglang.srt.utils.hf_transformers_utils import get_rope_config
 
 _is_cuda = is_cuda()
 _use_aiter = get_bool_env_var("SGLANG_USE_AITER") and is_hip()
@@ -189,7 +185,7 @@ class CloverRadixLinearAttention(RadixLinearAttention):
         assert isinstance(mixed_qkv, torch.Tensor)
         seq_len = mixed_qkv.shape[0]
         cache_indices = backend.forward_metadata.mamba_cache_indices
-        cache = get_req_to_token_pool().mamba2_layer_cache(self.layer_id)
+        cache = backend.state_layer_cache(self.layer_id)
         conv_states = cache.conv[0]
         ssm_states = cache.temporal
         valid_mask = torch.ones(seq_len, dtype=torch.bool, device=mixed_qkv.device)

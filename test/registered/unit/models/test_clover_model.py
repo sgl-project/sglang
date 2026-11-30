@@ -23,7 +23,7 @@ def test_config_preserves_irregular_layers_and_rope():
     )
     assert c.full_attention_layer_ids == [0, 2]
     assert c.linear_layer_ids == [1]
-    from sglang.srt.utils.hf_transformers.common import get_rope_config
+    from sglang.srt.hf_transformers import get_rope_config
 
     assert get_rope_config(c) == (12345, c.rope_parameters)
     assert c.model_type == "clover_moe"

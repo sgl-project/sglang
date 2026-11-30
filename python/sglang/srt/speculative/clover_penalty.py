@@ -1,40 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
-import dataclasses
 import math
-import weakref
 
 import torch
 
 
-def copy_clover_sampling_info(sampling_info):
-    """Disable standard penalties; Clover applies output penalties explicitly."""
-    return dataclasses.replace(
-        sampling_info,
-        penalizer_orchestrator=None,
-        acc_additive_penalties=None,
-        acc_scaling_penalties=None,
-    )
-
-
 class CloverPenaltyState:
-    """CPU history metadata; vocabulary-sized tensors belong to native penalizers."""
+    """CPU history metadata for think-end tracking alongside PenaltyStatusPool."""
 
     def __init__(self):
         self._histories = {}
-        self._owner = None
-        self._synced = {}
-
-    def merge(self, other):
-        self._synced.update(other._synced)
-        self._histories.update(other._histories)
 
     def retain(self, reqs):
         active = {id(req) for req in reqs}
         self._histories = {
             key: value for key, value in self._histories.items() if key in active
-        }
-        self._synced = {
-            key: value for key, value in self._synced.items() if key in active
         }
 
     def history(self, req, vocab_size):
@@ -53,75 +32,6 @@ class CloverPenaltyState:
         self._histories[id(req)] = (req, output, len(output), seen)
         return seen
 
-    def sync_native(self, orchestrator):
-        """Sync committed suffixes into the rows carried by native filter and merge."""
-        from sglang.srt.sampling import penaltylib
-
-        reqs = orchestrator.reqs()
-        self.retain(reqs)
-        specs = (
-            (penaltylib.BatchedFrequencyPenalizer, "cumulated_frequency_penalties", 0),
-            (penaltylib.BatchedPresencePenalizer, "cumulated_presence_penalties", 0),
-            (
-                penaltylib.BatchedRepetitionPenalizer,
-                "cumulated_repetition_penalties",
-                1,
-            ),
-        )
-        penalizers = [orchestrator.penalizers.get(cls) for cls, _, _ in specs]
-        buffers = tuple(
-            getattr(p, name) if p is not None and p.is_prepared() else None
-            for p, (_, name, _) in zip(penalizers, specs)
-        )
-        if self._owner is not None and self._owner() is not orchestrator:
-            self._synced.clear()
-        self._owner = weakref.ref(orchestrator)
-        if not any(buf is not None for buf in buffers):
-            return buffers
-        device = torch.device(orchestrator.device)
-        vocab = orchestrator.vocab_size
-        for row, req in enumerate(reqs):
-            previous = self._synced.get(id(req))
-            output = req.output_ids
-            reset = (
-                previous is None
-                or previous[0] is not output
-                or previous[1] > len(output)
-            )
-            old_len = 0 if reset else previous[1]
-            if reset:
-                for buf, (_, _, default) in zip(buffers, specs):
-                    if buf is not None:
-                        buf[row].fill_(default)
-            changed = [t for t in output[old_len:] if 0 <= t < vocab]
-            if buffers[0] is None:
-                changed = list(dict.fromkeys(changed))
-            if buffers[0] is None and not reset:
-                # Without frequency penalties, only newly seen tokens need updates.
-                previous_history = self._histories[id(req)][3]
-                changed = [t for t in changed if t not in previous_history]
-            self.history(req, vocab)
-            if changed:
-                ids = torch.tensor(
-                    changed, dtype=torch.long, pin_memory=device.type == "cuda"
-                ).to(device, non_blocking=True)
-                frequency, presence, repetition = buffers
-                if frequency is not None:
-                    # The native update accepts only one token per request.
-                    frequency[row].scatter_add_(
-                        0, ids, penalizers[0].frequency_penalties[row].expand(ids.shape)
-                    )
-                if presence is not None:
-                    presence[row].index_fill_(
-                        0, ids, req.sampling_params.presence_penalty
-                    )
-                if repetition is not None:
-                    repetition[row].index_fill_(
-                        0, ids, req.sampling_params.repetition_penalty
-                    )
-            self._synced[id(req)] = (output, len(output))
-        return buffers
-
 
 def _apply_native_penalties(scores, additive, scaling):
     if (
@@ -137,9 +47,7 @@ def _apply_native_penalties(scores, additive, scaling):
     if additive is not None:
         scores.add_(additive)
     if scaling is not None:
-        from sglang.srt.sampling.penaltylib.repetition_penalty import (
-            apply_scaling_penalties,
-        )
+        from sglang.srt.sampling.penalties import apply_scaling_penalties
 
         apply_scaling_penalties(scores, scaling[None, :])
 
@@ -242,7 +150,8 @@ def apply_clover_penalties(
             additive, scaling = (
                 buf[row] if buf is not None else None for buf in penalties
             )
-            _apply_native_penalties(scores, additive, scaling)
+            if additive is not None or scaling is not None:
+                _apply_native_penalties(scores, additive, scaling)
 
         # One-based response positions of the token predicted by each row.
         first_position = len(req.output_ids) + (0 if preview else 1)

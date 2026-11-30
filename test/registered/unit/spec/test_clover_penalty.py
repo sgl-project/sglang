@@ -4,8 +4,10 @@
 import unittest
 from types import SimpleNamespace
 
+import numpy as np
 import torch
 
+from sglang.srt.sampling.penalties import PenaltyStatusPool, StepPenalties
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.speculative.clover_config import validate_clover_request
 from sglang.srt.speculative.clover_penalty import (
@@ -20,47 +22,24 @@ from sglang.test.test_utils import CustomTestCase
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 
-class NativeBatch:
-    def __init__(self, reqs, device="cpu", vocab_size=8):
-        from sglang.srt.sampling import penaltylib
-
-        self.reqs = reqs
-        self.device = device
-        self.orchestrator = penaltylib.BatchedPenalizerOrchestrator(
-            vocab_size=vocab_size,
-            batch=self,
-            penalizers={
-                penaltylib.BatchedFrequencyPenalizer,
-                penaltylib.BatchedPresencePenalizer,
-                penaltylib.BatchedRepetitionPenalizer,
-            },
-        )
-
-    def sampling_info(self):
-        from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
-
-        values = torch.ones(len(self.reqs), device=self.device)
-        return SamplingBatchInfo(
-            temperatures=values[:, None],
-            top_ps=values,
-            top_ks=values.int(),
-            min_ps=values * 0,
-            is_all_greedy=True,
-            is_any_greedy=True,
-            need_top_p_sampling=False,
-            need_top_k_sampling=False,
-            need_min_p_sampling=False,
-            vocab_size=self.orchestrator.vocab_size,
-            penalizer_orchestrator=self.orchestrator,
-        )
+def make_step_penalties(reqs, device="cpu", vocab_size=8, pool=None):
+    pool = pool or PenaltyStatusPool(vocab_size=vocab_size, device=device)
+    pool.alloc(reqs)
+    pool.reset_history(reqs)
+    indices_host = np.array(
+        [-1 if r.penalty_index is None else r.penalty_index for r in reqs],
+        dtype=np.int64,
+    )
+    indices = torch.from_numpy(indices_host).to(device)
+    return pool, StepPenalties.build(pool, indices, indices_host)
 
 
 def apply_clover_penalties(logits, reqs, visible_tokens, *, state=None, **kwargs):
     state = state or CloverPenaltyState()
-    batch = NativeBatch(reqs, logits.device, logits.shape[-1])
-    state.sync_native(batch.orchestrator)
-    info = batch.sampling_info().copy_for_forward()
-    penalties = (info.acc_additive_penalties, info.acc_scaling_penalties)
+    _, step_penalties = make_step_penalties(reqs, logits.device, logits.shape[-1])
+    penalties = (
+        step_penalties.logit_penalties() if step_penalties is not None else None
+    )
     _apply_clover_penalties(
         logits, reqs, visible_tokens, state=state, penalties=penalties, **kwargs
     )
@@ -74,6 +53,7 @@ def request(history=(), **params):
         eos_token_ids={7},
         tokenizer=None,
         vocab_size=None,
+        penalty_index=None,
         return_logprob=False,
         return_sampling_mask=False,
         custom_logit_processor=None,
@@ -133,121 +113,35 @@ class TestCloverPenalties(CustomTestCase):
         out_of_vocab.vocab_size = 8
         self.assertIn("valid vocabulary ID", validate_clover_request(out_of_vocab))
 
-    def test_native_history_increment_filter_merge_and_rebuild(self):
-        from sglang.srt.speculative.clover_info import CloverDraftInput
-
-        class SuffixOnly(list):
-            consumed = 0
-
-            def __getitem__(self, key):
-                if isinstance(key, slice) and (key.start or 0) < self.consumed:
-                    raise AssertionError("replayed committed history")
-                return super().__getitem__(key)
-
-        def draft(req):
-            req.output_ids = SuffixOnly(req.output_ids)
-            batch = NativeBatch([req])
-            pending = torch.tensor([req.output_ids[-1]])
-            state = CloverDraftInput.from_tokens(
-                pending, torch.tensor([len(req.output_ids)])
-            )
-            state.penalty_state.sync_native(batch.orchestrator)
-            req.output_ids.consumed = len(req.output_ids)
-            return batch, state
-
-        a = request([1, 1], presence_penalty=0.5, repetition_penalty=1.25)
+    def test_step_penalties_commit_mask_reset_and_release(self):
+        a = request([1], presence_penalty=0.5, repetition_penalty=1.25)
         b = request([2, 2], frequency_penalty=0.25)
-        batch, current = draft(a)
-        other, incoming = draft(b)
-        batch.orchestrator.merge(other.orchestrator)
-        batch.reqs += other.reqs
-        current.merge_batch(incoming)
-
-        def check():
-            buffers = current.penalty_state.sync_native(batch.orchestrator)
-            for row, req in enumerate(batch.reqs):
-                counts = torch.bincount(
-                    torch.tensor(req.output_ids, dtype=torch.long), minlength=8
-                )
-                sp = req.sampling_params
-                expected = (
-                    counts * sp.frequency_penalty,
-                    (counts > 0).float() * sp.presence_penalty,
-                    torch.where(counts > 0, sp.repetition_penalty, 1.0),
-                )
-                for buf, ref in zip(buffers, expected):
-                    if buf is not None:
-                        torch.testing.assert_close(buf[row], ref, atol=0, rtol=0)
-            return buffers
-
-        for req in (a, b):
-            req.output_ids.append(3)
-        self.assertTrue(all(buf is not None for buf in check()))
-        check()  # A second sync must not double-count.
-        batch.reqs = [b]
-        keep = torch.tensor([1])
-        batch.orchestrator.filter(keep)
-        current.filter_batch(keep)
-        b.output_ids.consumed = len(b.output_ids)
-        b.output_ids.append(2)
-        freq, presence, repetition = check()
-        self.assertIsNotNone(freq)
-        self.assertIsNone(presence)
-        self.assertIsNone(repetition)
-
+        pool, step = make_step_penalties([a, b])
+        accepted = torch.tensor([[3, 4, 5], [2, 6, 7]], dtype=torch.int64)
+        mask = torch.tensor([[True, False, False], [True, True, False]])
+        step.commit(accepted, accept_mask=mask)
+        _, next_step = make_step_penalties([a, b], pool=pool)
+        # Re-query without reset_history to verify masked commit counts.
+        pool.pending_init.clear()
+        additive, scaling = next_step.logit_penalties()
+        expected_a_add = torch.tensor([0.0, -0.5, 0.0, -0.5, 0.0, 0.0, 0.0, 0.0])
+        expected_b_add = torch.tensor([0.0, 0.0, -0.75, 0.0, 0.0, 0.0, -0.25, 0.0])
+        expected_a_scale = torch.tensor([1.0, 1.25, 1.0, 1.25, 1.0, 1.0, 1.0, 1.0])
+        torch.testing.assert_close(additive[0], expected_a_add, atol=0, rtol=0)
+        torch.testing.assert_close(additive[1], expected_b_add, atol=0, rtol=0)
+        torch.testing.assert_close(scaling[0], expected_a_scale, atol=0, rtol=0)
+        torch.testing.assert_close(scaling[1], torch.ones(8), atol=0, rtol=0)
         b.output_ids = [5, 5]
-        check()
-        del b.output_ids[1:]
-        check()
-        batch = NativeBatch(batch.reqs)  # Fresh storage needs the full history.
-        check()
-
-    def test_block_frequency_matches_native_token_updates(self):
-        from sglang.srt.sampling import penaltylib
-
-        for coefficient in (0.1, -0.3):
-            with self.subTest(coefficient=coefficient):
-                req = request([], frequency_penalty=coefficient)
-                batch = NativeBatch([req])
-                reference = NativeBatch([req])
-                native = reference.orchestrator.penalizers[
-                    penaltylib.BatchedFrequencyPenalizer
-                ]
-                state = CloverPenaltyState()
-                for block in ([1] * 37 + [2, 2], [1, 3, 1] * 20, []):
-                    req.output_ids.extend(block)
-                    for token in block:
-                        native.cumulate_output_tokens(torch.tensor([token]))
-                    frequency, _, _ = state.sync_native(batch.orchestrator)
-                    torch.testing.assert_close(
-                        frequency, native.cumulated_frequency_penalties, atol=0, rtol=0
-                    )
-
-    def test_presence_and_repetition_only_track_committed_first_occurrences(self):
-        req = request([1, 2], presence_penalty=0.9, repetition_penalty=1.05)
-        batch = NativeBatch([req])
-        state = CloverPenaltyState()
-
-        def check():
-            frequency, presence, repetition = state.sync_native(batch.orchestrator)
-            self.assertIsNone(frequency)
-            seen = torch.tensor([t in req.output_ids for t in range(8)])
-            torch.testing.assert_close(presence[0], seen.float() * 0.9, atol=0, rtol=0)
-            torch.testing.assert_close(
-                repetition[0], torch.where(seen, 1.05, 1.0), atol=0, rtol=0
-            )
-
-        check()
-        req.output_ids.extend([2, 3, 3])  # Only 3 becomes newly present.
-        check()
-        req.output_ids.extend([1, 2, 3])  # Entirely repeated committed block.
-        check()
-        req.output_ids = [4]  # Same native storage, different history.
-        check()
+        _, reset_step = make_step_penalties([b], pool=pool)
+        reset_add, reset_scale = reset_step.logit_penalties()
+        self.assertIsNone(reset_scale)
+        self.assertEqual(reset_add[0, 5].item(), -0.5)
+        self.assertEqual(reset_add[0, 2].item(), 0.0)
+        pool.free(a)
+        pool.free(b)
+        self.assertIsNone(pool.live_tables())
 
     def test_explicit_history_tracks_committed_close_across_rounds(self):
-        # Resolving native buffers must not hide new tokens from think-bias
-        # history, including when all standard penalties are disabled.
         for presence in (0.0, 0.9):
             with self.subTest(presence=presence):
                 req = request(
@@ -260,9 +154,8 @@ class TestCloverPenalties(CustomTestCase):
                         "dllm_think_end_token_id": 6,
                     },
                 )
-                batch = NativeBatch([req])
+                pool = PenaltyStatusPool(vocab_size=8, device="cpu")
                 visible = torch.tensor([[1, 2]])
-
                 state = CloverPenaltyState()
 
                 def apply(buffers):
@@ -273,9 +166,8 @@ class TestCloverPenalties(CustomTestCase):
                     return logits
 
                 def prepare():
-                    state.sync_native(batch.orchestrator)
-                    info = batch.sampling_info().copy_for_forward()
-                    return info.acc_additive_penalties, info.acc_scaling_penalties
+                    _, step = make_step_penalties([req], pool=pool)
+                    return step.logit_penalties() if step is not None else None
 
                 first = prepare()
                 initial = apply(first)
@@ -287,15 +179,6 @@ class TestCloverPenalties(CustomTestCase):
                 req.output_ids = [1]
                 reset = apply(prepare())
                 torch.testing.assert_close(reset, initial, atol=0, rtol=0)
-
-    def test_native_release_does_not_leave_a_clover_gpu_buffer_owner(self):
-        import weakref
-
-        batch = NativeBatch([request([1], frequency_penalty=0.5)])
-        state = CloverPenaltyState()
-        buffer_ref = weakref.ref(state.sync_native(batch.orchestrator)[0])
-        batch.orchestrator.release()
-        self.assertIsNone(buffer_ref())
 
     def test_min_new_tokens_rejected(self):
         error = validate_clover_request(request(min_new_tokens=1))

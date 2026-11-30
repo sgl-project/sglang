@@ -4,7 +4,7 @@ import logging
 from typing import Any
 
 from sglang.srt.arg_groups.model_override_base import _register_for, resolving_view
-from sglang.srt.utils.common import get_device_sm
+from sglang.srt.utils.device import get_device_sm
 
 logger = logging.getLogger(__name__)
 

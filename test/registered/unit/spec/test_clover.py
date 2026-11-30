@@ -268,8 +268,8 @@ class TestCloverConfig(CustomTestCase):
     def test_request_row_holds_decode_reserve_at_context_limit(self):
         """A full-context request's Clover reserve must stay inside its req_to_token row."""
         from sglang.srt.mem_cache.allocation_sizing import (
-            get_req_to_token_extra_context_len,
-            page_aligned_decode_alloc_lens,
+            decode_alloc_targets,
+            get_req_to_token_row_width,
         )
         from sglang.srt.runtime_context import get_context, get_parallel
 
@@ -292,12 +292,8 @@ class TestCloverConfig(CustomTestCase):
                 get_parallel().override(attn_dcp_size=1),
             ):
                 # CloverDraftInput inherits the DFlash 2 * width decode reserve.
-                _, ends, _ = page_aligned_decode_alloc_lens(
-                    [req], reserve=2 * width, page_size=page_size
-                )
-                self.assertLessEqual(
-                    ends[0], context_len + get_req_to_token_extra_context_len()
-                )
+                _, ends, _ = decode_alloc_targets([req], page_size=page_size)
+                self.assertLessEqual(ends[0], get_req_to_token_row_width(context_len))
 
     def test_penalty_defaults_preserve_explicit_server_preferences(self):
         defaults = resolving_view(self.configure()).preferred_sampling_params

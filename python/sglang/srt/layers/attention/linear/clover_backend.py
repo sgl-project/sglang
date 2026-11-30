@@ -52,6 +52,7 @@ class CloverGDNAttnBackend(GDNAttnBackend):
         num_padding=None,
         in_capture=False,
         mamba_track_indices=None,
+        ragged_verify_layout=None,
     ):
         preview = forward_mode.is_dllm_extend()
         # Preview offsets span whole blocks, and padded rows carry the -1 sentinel.
@@ -64,6 +65,7 @@ class CloverGDNAttnBackend(GDNAttnBackend):
             num_padding,
             in_capture,
             mamba_track_indices,
+            ragged_verify_layout,
         )
         if preview:
             metadata.query_start_loc.copy_(
@@ -91,7 +93,7 @@ class CloverGDNAttnBackend(GDNAttnBackend):
             return super().forward_extend(
                 layer, forward_batch, mixed_qkv, a, b, **kwargs
             )
-        cache = self.req_to_token_pool.mamba2_layer_cache(layer.layer_id)
+        cache = self.state_layer_cache(layer.layer_id)
         width = spec.draft_token_num
         batch_size = mixed_qkv.shape[0] // width
         packed = mixed_qkv.view(batch_size, width, -1)
