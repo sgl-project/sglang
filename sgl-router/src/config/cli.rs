@@ -202,6 +202,9 @@ pub struct ServerArgs {
     /// Log output format.
     #[arg(long, value_enum, default_value = "text")]
     pub log_format: LogFormat,
+    /// JSON file for optional bounded KV orchestration (trusted caller and control bearer).
+    #[arg(long, value_name = "FILE")]
+    pub kv_orchestration_config: Option<std::path::PathBuf>,
 }
 
 #[derive(clap::Args, Debug)]
@@ -681,6 +684,16 @@ impl Cli {
             .as_deref()
             .map(|key| bearer(key, "--worker-management-api-key"))
             .transpose()?;
+        let orchestration = self
+            .server
+            .kv_orchestration_config
+            .map(|path| {
+                let config: crate::orchestration::OrchestrationConfig =
+                    serde_json::from_slice(&std::fs::read(path)?)?;
+                config.validate()?;
+                Ok::<_, anyhow::Error>(config)
+            })
+            .transpose()?;
         let config = Config {
             server: ServerConfig {
                 host: self.server.host,
@@ -690,6 +703,7 @@ impl Cli {
                 termination_grace_secs: self.server.termination_grace_secs,
                 worker_auth,
                 worker_management_auth,
+                orchestration,
             },
             observability: ObservabilityConfig {
                 log_level: self.server.log_level,
