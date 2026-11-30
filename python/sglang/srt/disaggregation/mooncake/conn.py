@@ -113,6 +113,9 @@ from sglang.srt.disaggregation.utils import (
     should_send_replicated_state,
     slice_dsa_tail_dst_ptrs_for_pp,
 )
+from sglang.srt.distributed.device_communicators.mooncake_transfer_engine import (
+    MooncakeTransferEngine,
+)
 from sglang.srt.distributed.parallel_state import get_mooncake_transfer_engine
 from sglang.srt.environ import envs
 from sglang.srt.observability.mooncake_trace import (
@@ -253,8 +256,9 @@ def _uses_flat_entry_layout(
 
 class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     sender_trace_module = "mooncake"
-    supported_versions = {0: (0, 0), 1: (1, 1)}
+    supported_versions = {0: (0, 0), 1: (1, 2)}
     wire_bodies = mooncake_v1.BODIES
+    _refresh_rkeys = False
 
     # Implements teardown() below, so runtime PD role switching is supported.
     supports_role_switch = True
@@ -408,6 +412,13 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 t.start()
                 self._worker_threads.append(t)
         elif self.disaggregation_mode == DisaggregationMode.DECODE:
+            if (
+                server_args.enable_pd_role_switch
+                and server_args.disaggregation_transfer_backend == "mooncake"
+                and isinstance(self.engine, MooncakeTransferEngine)
+            ):
+                self._refresh_rkeys = self.engine.had_pd_decode_pool
+                self.engine.had_pd_decode_pool = True
             self._staging_ctx = DecodeStagingContext() if self.enable_staging else None
             if self.enable_staging:
                 self._init_staging_allocator()
@@ -952,6 +963,14 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         kv_layout_mismatch = self._kv_layout_mismatch(decode_kv_args)
         fully_checked, state_mismatch = self._validate_peer_state_layout(decode_kv_args)
         mismatch = kv_layout_mismatch or state_mismatch
+        if mismatch is None and decode_kv_args.refresh_rkeys:
+            try:
+                self.engine.refresh_peer_registration(mooncake_session_id)
+            except (AttributeError, RuntimeError) as exc:
+                # Keep this registration rejected until D registers successfully.
+                mismatch = (
+                    f"Cannot refresh rebuilt decode's Mooncake registration: {exc}"
+                )
         self.check_peer_aux_buffer_count(
             mooncake_session_id, len(decode_kv_args.dst_aux_ptrs)
         )
@@ -4230,6 +4249,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             dst_draft_rows_dcp_collapsed=self.kv_args.draft_rows_dcp_collapsed,
             num_draft_entries=self.kv_args.num_draft_entries,
             dst_needs_full_draft_kv=self.decode_enable_radix_cache,
+            refresh_rkeys=self._refresh_rkeys,
             staging_base_ptr=staging_base_ptr,
             staging_total_size=staging_total_size,
             staging=StagingRegisterInfo(
@@ -4245,7 +4265,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     def build_registration_frames(self, *, version: WireVersion) -> List[bytes]:
         if version.header_ver == 0:
             return self.build_receiver_registration_message()
-        body, blobs = mooncake_v1.encode_register(self._registration())
+        body, blobs = mooncake_v1.encode_register(
+            self._registration(), transport_ver=version.transport_ver
+        )
         return self.wire_codec.encode(body, version=version, blobs=blobs)
 
     def build_transfer_frames(
@@ -4309,7 +4331,16 @@ class MooncakeKVSender(CommonKVSender):
 
 
 class MooncakeKVReceiver(CommonKVReceiver):
-    pass
+    def _register_kv_args(self) -> bool:
+        if self.kv_mgr._refresh_rkeys and self.wire_version == WireVersion(1, 1):
+            self.kv_mgr.record_failure(
+                self.bootstrap_room,
+                "Mooncake transport v1 cannot refresh a rebuilt decode pool; upgrade prefill",
+            )
+            self.conclude_state = KVPoll.Failed
+            self.kv_mgr.update_status(self.bootstrap_room, KVPoll.Failed)
+            return False
+        return super()._register_kv_args()
 
 
 class MooncakeKVBootstrapServer(CommonKVBootstrapServer):
