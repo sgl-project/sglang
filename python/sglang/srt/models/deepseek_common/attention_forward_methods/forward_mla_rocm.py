@@ -585,6 +585,8 @@ class DeepseekMLARocmForwardMixin:
     does dispatch ``run_mla_indexer``.
     """
 
+    save_kv_cache: bool = True
+
     def forward_absorb_rocm_prepare(
         self: DeepseekV2AttentionMLA,
         positions: torch.Tensor,

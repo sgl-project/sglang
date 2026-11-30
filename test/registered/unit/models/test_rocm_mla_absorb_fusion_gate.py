@@ -100,8 +100,6 @@ def _rope(rope_cls=RotaryEmbedding, **kwargs):
 class _RocmAttn(forward_mla_rocm.DeepseekMLARocmForwardMixin):
     """An attention module every gfx1250 term accepts, before a case breaks one."""
 
-    save_kv_cache = True
-
     def __init__(self, **overrides):
         self.current_attention_backend = "aiter"
         self.kv_cache_dtype = "auto"
