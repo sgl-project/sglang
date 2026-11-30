@@ -63,7 +63,7 @@ class LogitBiasStore:
 
     def __init__(self, num_rows: int, device):
         # Row 0 token ids, row 1 fp32 value bits.
-        self.entries = torch.empty((2, 0), dtype=torch.int32, device=device)
+        self.buffer = torch.empty((2, 0), dtype=torch.int32, device=device)
         self.offsets_host = np.zeros(num_rows, dtype=np.int64)
         self.counts_host = np.zeros(num_rows, dtype=np.int64)
         # A request with an empty logit_bias counts: the stage runs for it.
@@ -82,7 +82,7 @@ class LogitBiasStore:
         )
         num_new = int(counts.sum())
         moved = np.empty(0, dtype=np.int64)
-        if self.end + num_new > self.entries.shape[1]:
+        if self.end + num_new > self.buffer.shape[1]:
             moved = self._compact(num_new)
         self.offsets_host[slots] = self.end + np.cumsum(counts) - counts
         self.counts_host[slots] = counts
@@ -93,9 +93,9 @@ class LogitBiasStore:
                 [e.token_ids for e in biased] + [e.values for e in biased]
             )
             staged = async_h2d_tensor(
-                torch.frombuffer(block, dtype=torch.int32), self.entries.device
+                torch.frombuffer(block, dtype=torch.int32), self.buffer.device
             )
-            self.entries[:, self.end : self.end + num_new] = staged.view(2, num_new)
+            self.buffer[:, self.end : self.end + num_new] = staged.view(2, num_new)
             self.end += num_new
         return moved
 
@@ -105,18 +105,18 @@ class LogitBiasStore:
         counts = self.counts_host[live]
         num_live = int(counts.sum())
         # Half the buffer stays free, so steady admissions compact rarely.
-        capacity = max(self.entries.shape[1], 2 * (num_live + num_new))
-        entries = torch.empty(
-            (2, capacity), dtype=torch.int32, device=self.entries.device
+        capacity = max(self.buffer.shape[1], 2 * (num_live + num_new))
+        buffer = torch.empty(
+            (2, capacity), dtype=torch.int32, device=self.buffer.device
         )
         starts = self.offsets_host[live]
         new_starts = np.cumsum(counts) - counts
         if num_live:
             positions = np.arange(num_live) + np.repeat(starts - new_starts, counts)
-            positions = async_h2d_tensor(torch.from_numpy(positions), entries.device)
-            entries[:, :num_live] = self.entries[:, positions]
+            positions = async_h2d_tensor(torch.from_numpy(positions), buffer.device)
+            buffer[:, :num_live] = self.buffer[:, positions]
             self.offsets_host[live] = new_starts
-        self.entries = entries
+        self.buffer = buffer
         self.end = num_live
         return live[starts != new_starts]
 
@@ -136,7 +136,7 @@ class LogitBiasStore:
         # before row r, plus its index among all entries.
         starts = offsets.long() - (counts.cumsum(0) - counts)
         positions = torch.arange(num_entries, device=device) + starts[rows]
-        entries = self.entries[:, positions]
+        entries = self.buffer[:, positions]
         return LogitBiasRows(
             rows=rows,
             token_ids=entries[0].long(),

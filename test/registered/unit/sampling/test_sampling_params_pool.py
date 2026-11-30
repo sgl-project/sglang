@@ -427,7 +427,7 @@ class TestLogitBias(_PoolTestCase):
         # Compaction drops rewritten runs, so the buffer stays within twice the
         # largest live total.
         self.assertLessEqual(
-            pool.logit_bias_store.entries.shape[1], 2 * BIAS_VOCAB_SIZE * NUM_ROWS
+            pool.logit_bias_store.buffer.shape[1], 2 * BIAS_VOCAB_SIZE * NUM_ROWS
         )
 
 

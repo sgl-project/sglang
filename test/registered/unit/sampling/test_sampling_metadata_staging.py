@@ -81,7 +81,7 @@ def _write_logit_bias(reqs, store):
     slots, and their offsets and counts as the table holds them."""
     slots = np.arange(len(reqs))
     store.write(slots.tolist(), [r.logit_bias_entries for r in reqs])
-    device = store.entries.device
+    device = store.buffer.device
     return (
         slots,
         torch.tensor(store.offsets_host[slots], dtype=torch.int32, device=device),
