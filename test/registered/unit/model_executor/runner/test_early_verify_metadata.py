@@ -85,12 +85,15 @@ def _staging_runner(calls, *, captured=lambda key: key[0] != 4):
         stage=lambda **kw: calls.append(("stage", kw["key"], kw["after"])),
         take=lambda **kw: calls.append(("take", kw["key"])) or True,
         discard=lambda: calls.append(("discard", None)),
+        refused_logged=False,
     )
     runner.capture_forward_mode = ForwardMode.TARGET_VERIFY
     runner.capture_bs = [1, 2, 4]
     runner.captured_req_width = 3
     runner.buffer_registry = None
     runner.attention_graph_variants = _variants()
+    runner.attention_variant_sizes = None
+    runner._verify_checkpoint_ids = None
     runner._metadata_glue = SimpleNamespace(is_captured=captured)
     return runner
 
@@ -120,6 +123,81 @@ def test_runner_stages_only_captured_unpadded_early_variant_keys():
     assert runner._glue_key(2, mode, DSV41_CANDIDATE_UNFILTERED) == key
     assert runner._glue_key(2, mode, "candidate_all") != key
     assert calls == [("discard", None)] * 2 + [("stage", key, HEAD)] * 3
+
+
+def test_runner_stages_the_replays_own_variant_outside_dsv4():
+    """Variants other than DSV4's stage the label the replay resolves from the host
+    length (unknown: not staged); without variants, the one glue graph per bs."""
+    mode = str(ForwardMode.TARGET_VERIFY)
+    calls = []
+    runner = _staging_runner(calls)
+    runner.attention_graph_variants = SimpleNamespace(
+        select_for_max_seq_len=lambda n: (
+            None if n is None else ("dense" if n < 100 else "sparse")
+        )
+    )
+
+    def stage(max_seq_len):
+        return runner.stage_verify_metadata_early(
+            seq_lens=torch.zeros(2),
+            req_pool_indices=torch.zeros(2),
+            out_cache_loc=torch.zeros(6),
+            positions=torch.zeros(6),
+            max_seq_len=max_seq_len,
+            after=HEAD,
+        )
+
+    assert stage(10) and stage(500)
+    assert not stage(None)
+    assert calls[:2] == [
+        ("stage", runner._glue_key(2, mode, "dense"), HEAD),
+        ("stage", runner._glue_key(2, mode, "sparse"), HEAD),
+    ]
+    calls.clear()
+    runner.attention_graph_variants = None
+    assert stage(None)
+    assert calls == [("stage", runner._glue_key(2, mode, None), HEAD)]
+
+
+def test_runner_stages_the_track_build_into_the_checkpoint_buffer():
+    """With a checkpoint-id buffer, the stage gets this step's track-id build (run on
+    its side stream, copied into the buffer before the glue replay); without the
+    build, or without the buffer, nothing is staged for them."""
+    staged = []
+    runner = _staging_runner([])
+    runner._early_verify_metadata.stage = lambda **kw: staged.append(kw.get("track"))
+    runner.attention_graph_variants = None
+    runner._verify_checkpoint_ids = torch.zeros(4, dtype=torch.int64)
+
+    def build():
+        return torch.tensor([5, 6])
+
+    def stage(**kw):
+        return runner.stage_verify_metadata_early(
+            seq_lens=torch.zeros(2),
+            req_pool_indices=torch.zeros(2),
+            out_cache_loc=torch.zeros(6),
+            positions=torch.zeros(6),
+            max_seq_len=None,
+            after=HEAD,
+            **kw,
+        )
+
+    assert stage(mamba_track_build=build) and stage()
+    dst, fn = staged[0]
+    assert fn is build and dst.data_ptr() == runner._verify_checkpoint_ids.data_ptr()
+    assert staged[1] is None
+    runner._verify_checkpoint_ids = None
+    assert stage(mamba_track_build=build) and staged[2] is None
+
+
+def test_runner_discard_orders_an_eager_verify_after_the_stage():
+    calls = []
+    runner = _staging_runner(calls)
+    runner.discard_verify_metadata_early()
+    assert calls == [("discard", None)]
+    runner._early_verify_metadata = None
+    runner.discard_verify_metadata_early()  # nothing staged early: nothing to order
 
 
 def test_runner_takes_only_an_unpadded_captured_replay():

@@ -184,6 +184,16 @@ class AttentionBackend(ABC):
         (reads only runner slots and backend buffers), else the reason it may not."""
         return "the attention backend declares no host-free target verify prep"
 
+    def enable_early_verify_metadata(self) -> None:
+        """Called by a target verify runner that stages its metadata beside the draft
+        (early_verify_metadata.py). A backend whose verify metadata is all built out of
+        the graph has nothing to move; one with an in-graph build overrides this."""
+
+    def refresh_verify_track_indices(self, track_indices, bs: int) -> None:
+        """After an early-staged verify prep, refresh the verify's state-track buffer
+        from this step's ids (computed on the host after the draft launch, so not among
+        the staged sources). Only state-tracking backends override this."""
+
     def glue_draft_metadata(self) -> str:
         """Empty if the draft prep may be captured into the metadata glue graph (host
         inputs constant per replay key), else the reason it may not."""

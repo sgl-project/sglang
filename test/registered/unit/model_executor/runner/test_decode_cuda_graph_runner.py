@@ -650,6 +650,10 @@ class TestReplayAttnMetadataWiring(CustomTestCase):
         runner._metadata_glue = glue
         runner._skip_glued_replay_view = skip
         runner._padded_glue = padded_glue
+        # A staged replay took an early stage (here without state-track ids).
+        runner._early_verify_metadata = (
+            SimpleNamespace(took_track=False) if staged else None
+        )
         runner.enable_two_batch_overlap = False
         runner.model_runner = SimpleNamespace(lora_manager=None)
         runner.capture_forward_mode = mod.ForwardMode.TARGET_VERIFY
