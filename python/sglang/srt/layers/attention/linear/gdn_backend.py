@@ -554,6 +554,11 @@ class GDNKernelDispatcher:
     def extend_honors_slot_pitch(self) -> bool:
         return self.extend_kernel.extend_honors_slot_pitch
 
+    def packed_prefill(self, mixed_qkv, a, b, **kwargs):
+        """Return None when the selected kernel needs the existing split path."""
+        packed = getattr(self.extend_kernel, "packed_prefill", None)
+        return None if packed is None else packed(mixed_qkv, a, b, **kwargs)
+
     def packed_decode(
         self,
         mixed_qkv: torch.Tensor,
@@ -697,6 +702,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
     supports_mis: bool = True
     requires_contiguous_prefill_state: bool = True
     kernel_prefill_metadata = None
+    _kernel_dispatcher_cls = GDNKernelDispatcher
 
     # Set while a breakable prefill CUDA graph captures or replays a bucket:
     # forward_extend then runs the graph-safe chain on these static tables.
@@ -713,7 +719,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 False,
             )
         )
-        return GDNKernelDispatcher(
+        return self._kernel_dispatcher_cls(
             backends.decode,
             backends.prefill,
             backends.verify,
@@ -1620,31 +1626,62 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 state_cache_indices,
             )
 
-        actual_seq_len = mixed_qkv.shape[0]
-        qkv_dim = layer.q_dim + layer.k_dim + layer.v_dim
+        packed_prefill_result = None
         if (
-            (is_cuda() or is_hip() or is_xpu())
-            and qkv_dim <= MAX_FUSED_QKV_SPLIT_DIM
-            and not self._use_strided_target_verify_qkv
+            not is_target_verify
+            and layer.num_q_heads == layer.num_k_heads
+            and (layer.head_q_dim == layer.head_k_dim == layer.head_v_dim == 128)
         ):
-            query, key, value = fused_qkv_split_gdn_prefill(
+            packed_prefill_result = self.kernel_dispatcher.packed_prefill(
                 mixed_qkv,
-                layer.num_q_heads,
-                layer.num_k_heads,
-                layer.num_v_heads,
-                layer.head_q_dim,
-                layer.head_k_dim,
-                layer.head_v_dim,
+                a,
+                b,
+                A_log=layer.A_log,
+                dt_bias=layer.dt_bias,
+                num_qk_heads=layer.num_k_heads,
+                num_v_heads=layer.num_v_heads,
+                ssm_states=ssm_states_contig,
+                cache_indices=state_cache_indices,
+                query_start_loc=query_start_loc,
+                seq_lens_cpu=forward_batch.extend_seq_lens_cpu,
+                num_state_checkpoints=forward_metadata.num_state_checkpoints,
+                needs_track_state=(
+                    forward_metadata.has_mamba_track_mask
+                    and forward_metadata.track_ssm_h_src is not None
+                    and forward_metadata.track_ssm_h_src.numel() > 0
+                ),
             )
-        else:
-            query, key, value = torch.split(
-                mixed_qkv,
-                [layer.q_dim, layer.k_dim, layer.v_dim],
-                dim=-1,
-            )
-            query = query.view(1, actual_seq_len, layer.num_q_heads, layer.head_q_dim)
-            key = key.view(1, actual_seq_len, layer.num_k_heads, layer.head_k_dim)
-            value = value.view(1, actual_seq_len, layer.num_v_heads, layer.head_v_dim)
+
+        if packed_prefill_result is None:
+            actual_seq_len = mixed_qkv.shape[0]
+            qkv_dim = layer.q_dim + layer.k_dim + layer.v_dim
+            if (
+                (is_cuda() or is_hip() or is_xpu())
+                and qkv_dim <= MAX_FUSED_QKV_SPLIT_DIM
+                and not self._use_strided_target_verify_qkv
+            ):
+                query, key, value = fused_qkv_split_gdn_prefill(
+                    mixed_qkv,
+                    layer.num_q_heads,
+                    layer.num_k_heads,
+                    layer.num_v_heads,
+                    layer.head_q_dim,
+                    layer.head_k_dim,
+                    layer.head_v_dim,
+                )
+            else:
+                query, key, value = torch.split(
+                    mixed_qkv,
+                    [layer.q_dim, layer.k_dim, layer.v_dim],
+                    dim=-1,
+                )
+                query = query.view(
+                    1, actual_seq_len, layer.num_q_heads, layer.head_q_dim
+                )
+                key = key.view(1, actual_seq_len, layer.num_k_heads, layer.head_k_dim)
+                value = value.view(
+                    1, actual_seq_len, layer.num_v_heads, layer.head_v_dim
+                )
 
         if is_target_verify:
             # ReplaySSM verify protocols: fold-every-commit (ring-write during
@@ -1707,59 +1744,64 @@ class GDNAttnBackend(MambaAttnBackendBase):
                     stable_rows=pp_spec_stable_rows_enabled(),
                 )
         else:
-            if self.kernel_dispatcher.extend_kernel.defers_prefill_gates:
-                g = beta = None
-            else:
-                g, beta = self._prefill_gates(layer, a, b)
             h_track_buf = None
-            if (
-                forward_metadata.has_mamba_track_mask
-                and forward_metadata.track_ssm_h_src.numel() > 0
-                and use_track_state_snapshot(self.kernel_dispatcher.extend_kernel)
-            ):
-                # Snapshot-capable kernels can supply just the selected FP32
-                # checkpoint instead of materializing all per-chunk states.
-                assert forward_metadata.track_chunk_idx is not None
-                h_track_buf = torch.empty(
-                    (len(cache_indices), *ssm_states.shape[1:]),
-                    dtype=torch.float32,
-                    device=ssm_states.device,
-                )
-            core_attn_out, last_recurrent_state, h = self.kernel_dispatcher.extend(
-                q=query,
-                k=key,
-                v=value,
-                g=g,
-                beta=beta,
-                ssm_states=ssm_states_contig,
-                cache_indices=state_cache_indices,
-                query_start_loc=query_start_loc,
-                state_checkpoint_cu_starts=(
-                    forward_metadata.state_checkpoint_cu_starts
-                ),
-                num_state_checkpoints=forward_metadata.num_state_checkpoints,
-                state_checkpoint_every_n_tokens=(
-                    forward_metadata.state_checkpoint_every_n_tokens
-                ),
-                a=a,
-                b=b,
-                A_log=layer.A_log,
-                dt_bias=layer.dt_bias,
-                output=kwargs.get("linear_attn_output"),
-                prefill_metadata=self.kernel_prefill_metadata,
-                layer_id=layer.layer_id,
-                extend_prefix_lens=forward_batch.extend_prefix_lens,
-                track_state=h_track_buf,
-                needs_track_state=(
+            if packed_prefill_result is not None:
+                core_attn_out, last_recurrent_state, h = packed_prefill_result
+            else:
+                if self.kernel_dispatcher.extend_kernel.defers_prefill_gates:
+                    g = beta = None
+                else:
+                    g, beta = self._prefill_gates(layer, a, b)
+                needs_track_state = (
                     forward_metadata.has_mamba_track_mask
+                    and forward_metadata.track_ssm_h_src is not None
                     and forward_metadata.track_ssm_h_src.numel() > 0
-                ),
-                track_chunk_idx=(
-                    forward_metadata.track_chunk_idx
-                    if h_track_buf is not None
-                    else None
-                ),
-            )
+                )
+                if needs_track_state and use_track_state_snapshot(
+                    self.kernel_dispatcher.extend_kernel
+                ):
+                    # Snapshot-capable kernels can supply just the selected FP32
+                    # checkpoint instead of materializing all per-chunk states.
+                    assert forward_metadata.track_chunk_idx is not None
+                    h_track_buf = torch.empty(
+                        (len(cache_indices), *ssm_states.shape[1:]),
+                        dtype=torch.float32,
+                        device=ssm_states.device,
+                    )
+                core_attn_out, last_recurrent_state, h = self.kernel_dispatcher.extend(
+                    q=query,
+                    k=key,
+                    v=value,
+                    g=g,
+                    beta=beta,
+                    ssm_states=ssm_states_contig,
+                    cache_indices=state_cache_indices,
+                    query_start_loc=query_start_loc,
+                    seq_lens_cpu=forward_batch.extend_seq_lens_cpu,
+                    requires_intermediate_states=bool(needs_track_state),
+                    state_checkpoint_cu_starts=(
+                        forward_metadata.state_checkpoint_cu_starts
+                    ),
+                    num_state_checkpoints=forward_metadata.num_state_checkpoints,
+                    state_checkpoint_every_n_tokens=(
+                        forward_metadata.state_checkpoint_every_n_tokens
+                    ),
+                    a=a,
+                    b=b,
+                    A_log=layer.A_log,
+                    dt_bias=layer.dt_bias,
+                    output=kwargs.get("linear_attn_output"),
+                    prefill_metadata=self.kernel_prefill_metadata,
+                    layer_id=layer.layer_id,
+                    extend_prefix_lens=forward_batch.extend_prefix_lens,
+                    track_state=h_track_buf,
+                    needs_track_state=bool(needs_track_state),
+                    track_chunk_idx=(
+                        forward_metadata.track_chunk_idx
+                        if h_track_buf is not None
+                        else None
+                    ),
+                )
 
             if is_npu() and last_recurrent_state is not None:
                 last_recurrent_state = last_recurrent_state.to(

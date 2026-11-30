@@ -64,6 +64,8 @@ class TestPPUCISuite(CustomTestCase):
                 "radix_cache/test_radix_attention.py",
                 "ppu/test_sail_attention_backends.py",
                 "e2e/moe/test_sail_deepgemm_fused_moe.py",
+                "kernels/ops/attention/test_gdn_pla_prefill.py",
+                "unit/layers/attention/test_gdn_pla_prefill.py",
                 "kernels/ops/activation/test_silu_and_mul_masked_post_per_token_quant_fp8.py",
                 "kernels/ops/activation/test_silu_and_mul_masked_post_quant_mxfp4.py",
                 "kernels/ops/activation/test_silu_and_mul_post_per_token_quant_fp8.py",
