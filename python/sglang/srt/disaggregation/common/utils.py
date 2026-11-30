@@ -227,3 +227,267 @@ def build_dcp_token_transfer_plan(
         )
     draft_src, draft_dst = rows(draft_offsets, virtual_page_size, draft_local)
     return DCPTokenTransferPlan(target_src, target_dst, draft_src, draft_dst)
+
+
+# ---------------------------------------------------------------------------
+# DCP-kN prefill -> DCP-N decode fan-in (e.g. a TP8/DCP8 prefill feeding the
+# attention groups of a DCP4 decoder).
+#
+# Token p lives on DCP rank p % dcp on both sides, at local row
+# (p % (dcp * page)) // dcp of its virtual page. With S = kN prefill ranks and
+# D = N decode ranks, decode rank d holds the tokens of prefill ranks
+# d, d + D, ..., d + (k - 1) * D ("slots" s = 0 .. k - 1), interleaved: row
+# r = k * j + s of a decode page is the j-th token the page takes from slot s.
+# Prefill page V (one physical page per rank) covers decode pages kV .. kV+k-1:
+# its rows (i * page/k + j) are slot s's tokens j of decode page kV + i.
+#
+# Transfer layout ("slot-major page groups"): the transfer's decode pages are
+# cut into groups of DCP_FAN_IN_GROUP_PAGES pages from its first page. In a
+# group of Ge pages (Ge rounded down to a multiple of k), slot s owns group
+# pages [s * Ge/k, (s+1) * Ge/k) and copies its Ge/k prefill pages into them
+# WHOLE (every KV entry's page, and every DSA index-K page with its keys and
+# scales), in order. Whole-page copies of physically consecutive pages on both
+# sides merge into one block, as the equal-DCP path's do. A trailing odd page
+# (only in a transfer's last group) takes each slot's page/k rows at rows
+# s * page/k (in-page slot-major). The decode then restores token order in
+# place once every slot has landed (sglang.kernels.ops.kvcache.pd_dcp_fan_in).
+# ---------------------------------------------------------------------------
+
+DCP_FAN_IN_GROUP_PAGES = 16
+
+
+def dcp_fan_in(
+    src_dcp_size: int, src_tp_size: int, dst_dcp_size: int, dst_tp_size: int
+) -> int:
+    """k when a DCP-kN prefill feeds a DCP-N decode, else 0.
+
+    Both sides must run DCP across their whole attention-TP group (a DCP rank
+    is an attention-TP rank on either side), and the decode must be DCP > 1."""
+    if (
+        dst_dcp_size <= 1
+        or src_dcp_size <= dst_dcp_size
+        or src_dcp_size % dst_dcp_size != 0
+        or src_dcp_size != src_tp_size
+        or dst_dcp_size != dst_tp_size
+    ):
+        return 0
+    return src_dcp_size // dst_dcp_size
+
+
+def dcp_fan_in_sources(
+    dst_rank: int, src_dcp_size: int, dst_dcp_size: int
+) -> Tuple[List[int], List[int]]:
+    """Prefill attention-TP ranks one fan-in decode rank pulls from.
+
+    Returns ``(kv_ranks, state_ranks)``: the prefill DCP ranks owning this
+    decode rank's tokens (``p % N == dst_rank``), and the prefill TP ranks
+    holding the head shards of its state (``p // k == dst_rank``), as a stock
+    TP kN -> N aggregation pairs them."""
+    k = src_dcp_size // dst_dcp_size
+    kv_ranks = [dst_rank + s * dst_dcp_size for s in range(k)]
+    state_ranks = [dst_rank * k + j for j in range(k)]
+    return kv_ranks, state_ranks
+
+
+def dcp_fan_in_roles(
+    src_rank: int, src_dcp_size: int, dst_rank: int, dst_dcp_size: int
+) -> Tuple[bool, bool]:
+    """``(kv_peer, state_peer)`` of prefill rank ``src_rank`` for decode rank
+    ``dst_rank`` (both attention-TP == DCP ranks)."""
+    k = src_dcp_size // dst_dcp_size
+    return src_rank % dst_dcp_size == dst_rank, src_rank // k == dst_rank
+
+
+def dcp_fan_in_num_dsts(src_rank: int, src_dcp_size: int, dst_dcp_size: int) -> int:
+    """Decode ranks (of one decode attention group) pulling from ``src_rank``."""
+    kv_peer, state_peer = src_rank % dst_dcp_size, src_rank // (
+        src_dcp_size // dst_dcp_size
+    )
+    return 1 if kv_peer == state_peer else 2
+
+
+def dcp_fan_in_group_layout(num_pages: int, k: int, group_pages: int):
+    """``[(first_page, pages_in_group, page_level_pages)]`` of a transfer of
+    ``num_pages`` decode pages; ``page_level_pages`` is the group's page count
+    rounded down to a multiple of k (the rest is the in-page trailing part)."""
+    out = []
+    for g0 in range(0, num_pages, group_pages):
+        gg = min(group_pages, num_pages - g0)
+        out.append((g0, gg, gg - gg % k))
+    return out
+
+
+@dataclasses.dataclass(frozen=True)
+class DCPFanInPlan:
+    """What one prefill rank sends for one chunk of a fan-in transfer.
+
+    ``page_src`` / ``page_dst`` / ``page_len``: runs of whole pages (physical
+    page ids; ``page_len`` consecutive pages on both sides). ``row_src`` /
+    ``row_dst``: trailing in-page runs of ``rows_per_run`` rows (physical row
+    ids, ``page * page_size + offset``)."""
+
+    page_src: npt.NDArray[np.int64]
+    page_dst: npt.NDArray[np.int64]
+    page_len: npt.NDArray[np.int64]
+    row_src: npt.NDArray[np.int64]
+    row_dst: npt.NDArray[np.int64]
+    rows_per_run: int
+    num_src_pages: int
+
+    @property
+    def num_runs(self) -> int:
+        return int(self.page_src.size + self.row_src.size)
+
+
+def build_dcp_fan_in_plan(
+    src_page_indices: npt.NDArray[np.integer],
+    dst_page_indices: npt.NDArray[np.integer],
+    *,
+    physical_page_size: int,
+    src_dcp_size: int,
+    src_dcp_rank: int,
+    dst_dcp_size: int,
+    src_page_offset: int,
+    decode_prefix_len: int,
+    num_kv_tokens: int,
+    group_pages: int = DCP_FAN_IN_GROUP_PAGES,
+) -> DCPFanInPlan:
+    """Runs of one chunk of a DCP-kN -> DCP-N fan-in, for prefill rank
+    ``src_dcp_rank`` (slot ``src_dcp_rank // N``) and its KV decode rank.
+
+    ``src_page_indices`` are the chunk's prefill pages, starting at prefill
+    page ``src_page_offset`` of the transfer; ``dst_page_indices`` are every
+    decode page of the transfer (from ``decode_prefix_len`` on, which must
+    align to the prefill virtual page so prefill page V covers decode pages
+    kV .. kV+k-1). Whole-page copies may carry rows past the request's last
+    token inside its (owned) pages; nothing reads them."""
+    pps = int(physical_page_size)
+    if src_dcp_size % dst_dcp_size or src_dcp_size <= dst_dcp_size:
+        raise ValueError(
+            f"PD DCP fan-in needs prefill DCP to be a multiple of decode DCP, "
+            f"got {src_dcp_size} -> {dst_dcp_size}"
+        )
+    k = src_dcp_size // dst_dcp_size
+    if pps % k or group_pages % k:
+        raise ValueError(
+            f"PD DCP fan-in needs page_size ({pps}) and group pages "
+            f"({group_pages}) divisible by {k}"
+        )
+    src_vps = pps * src_dcp_size
+    if decode_prefix_len % src_vps:
+        raise ValueError(
+            "PD DCP fan-in requires decode_prefix_len to align to the prefill "
+            f"virtual DCP page ({src_vps}), got {decode_prefix_len}"
+        )
+    h = pps // k
+    slot = src_dcp_rank // dst_dcp_size
+    src_pages = np.asarray(src_page_indices, dtype=np.int64)
+    dst_pages = np.asarray(dst_page_indices, dtype=np.int64)
+    n_dst = int(dst_pages.size)
+    empty = np.empty((0,), dtype=np.int64)
+    n = int(num_kv_tokens)
+    if n <= 0 or src_pages.size == 0 or n_dst == 0:
+        return DCPFanInPlan(empty, empty, empty, empty, empty, h, 0)
+    if n > src_pages.size * src_vps:
+        raise ValueError(
+            f"PD DCP fan-in chunk of {n} tokens exceeds its {src_pages.size} "
+            f"prefill pages of {src_vps}"
+        )
+    m = -(-n // src_vps)  # prefill pages holding this chunk's tokens
+    V = int(src_page_offset) + np.arange(m, dtype=np.int64)
+    v0 = k * V
+    keep = v0 < n_dst
+    V, v0 = V[keep], v0[keep]
+    src_ids = src_pages[: m][keep]
+    g0 = (v0 // group_pages) * group_pages
+    gg = np.minimum(group_pages, n_dst - g0)
+    gge = gg - gg % k
+    q = gge // k
+    page_level = (v0 - g0) < gge
+    p = g0 + slot * q + (v0 - g0) // k
+    ps = src_ids[page_level]
+    pd = dst_pages[p[page_level]]
+    if ps.size:
+        brk = np.flatnonzero((np.diff(ps) != 1) | (np.diff(pd) != 1)) + 1
+        starts = np.concatenate(([0], brk)).astype(np.int64)
+        lens = np.diff(np.concatenate((starts, [ps.size]))).astype(np.int64)
+        page_src, page_dst, page_len = ps[starts], pd[starts], lens
+    else:
+        page_src = page_dst = page_len = empty
+    row_src, row_dst = [], []
+    for vs, ts in zip(src_ids[~page_level], v0[~page_level]):
+        for i in range(k):
+            v = int(ts) + i
+            if v < n_dst:
+                row_src.append(int(vs) * pps + i * h)
+                row_dst.append(int(dst_pages[v]) * pps + slot * h)
+    return DCPFanInPlan(
+        page_src,
+        page_dst,
+        page_len,
+        np.asarray(row_src, dtype=np.int64),
+        np.asarray(row_dst, dtype=np.int64),
+        h,
+        int(V.size),
+    )
+
+
+def dcp_fan_in_blocks(
+    plan: DCPFanInPlan,
+    *,
+    page_size: int,
+    kv_src_ptrs: List[int],
+    kv_dst_ptrs: List[int],
+    kv_widths: List[int],
+    idx_src_ptrs: List[int] = (),
+    idx_dst_ptrs: List[int] = (),
+    idx_value_bytes: int = 0,
+    idx_scale_bytes: int = 0,
+    idx_page_bytes: int = 0,
+) -> List[Tuple[List[int], List[int], List[int]]]:
+    """Per-entry RDMA blocks ``(src, dst, length)`` of a fan-in chunk.
+
+    KV entries are token-linear (``row * width``, a page is ``page * width``
+    bytes); a DSA index-K page holds its tokens' keys and then their scales
+    (``idx_page_bytes``), so a whole-page run copies both and a trailing
+    in-page run yields a key block and a scale block."""
+    out = []
+    if plan.num_runs == 0:
+        return out
+    ps = int(page_size)
+    h = plan.rows_per_run
+    for src, dst, width in zip(kv_src_ptrs, kv_dst_ptrs, kv_widths):
+        w = int(width)
+        pb = ps * w
+        out.append(
+            (
+                np.concatenate((src + plan.page_src * pb, src + plan.row_src * w)).tolist(),
+                np.concatenate((dst + plan.page_dst * pb, dst + plan.row_dst * w)).tolist(),
+                np.concatenate(
+                    (plan.page_len * pb, np.full(plan.row_src.size, h * w, dtype=np.int64))
+                ).tolist(),
+            )
+        )
+    if idx_src_ptrs:
+        pb = int(idx_page_bytes)
+        rs_page, rs_off = plan.row_src // ps, plan.row_src % ps
+        rd_page, rd_off = plan.row_dst // ps, plan.row_dst % ps
+        for src, dst in zip(idx_src_ptrs, idx_dst_ptrs):
+            srcs = [src + plan.page_src * pb]
+            dsts = [dst + plan.page_dst * pb]
+            lens = [plan.page_len * pb]
+            for width, region in (
+                (idx_value_bytes, 0),
+                (idx_scale_bytes, ps * idx_value_bytes),
+            ):
+                srcs.append(src + rs_page * pb + region + rs_off * width)
+                dsts.append(dst + rd_page * pb + region + rd_off * width)
+                lens.append(np.full(plan.row_src.size, h * width, dtype=np.int64))
+            out.append(
+                (
+                    np.concatenate(srcs).tolist(),
+                    np.concatenate(dsts).tolist(),
+                    np.concatenate(lens).tolist(),
+                )
+            )
+    return out

@@ -40,7 +40,9 @@ from sglang.srt.disaggregation.common.utils import (
     FastQueue,
     TransferKVChunk,
     bind_thread_to_device,
+    build_dcp_fan_in_plan,
     build_dcp_token_transfer_plan,
+    dcp_fan_in_blocks,
     group_concurrent_contiguous,
     pack_int_lists,
     run_on_device,
@@ -189,6 +191,11 @@ class KVArgsRegisterInfo:
     requires_dcp_relayout: bool = False
     dcp_token_item_lens: Optional[List[int]] = None
     dst_draft_rows_dcp_collapsed: bool = False
+    # DCP-kN prefill -> DCP-N decode (k = dcp_fan_in, 0 otherwise): this
+    # prefill rank sends the peer its KV rows and/or its state and aux.
+    dcp_fan_in: int = 0
+    dcp_kv_peer: bool = True
+    dcp_state_peer: bool = True
     dst_kv_item_lens: List[int] = dataclasses.field(default_factory=list)
     staging_base_ptr: int = 0
     staging_total_size: int = 0
@@ -304,6 +311,19 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         _validate_efa_allocator_compatibility(
             enable_custom_mem_pool, custom_mem_pool_type
         )
+        # DCP fan-in send stats: decode sessions whose first transfer was
+        # logged, and running chunk/run/byte/time totals (logged periodically).
+        self._dcp_fan_in_logged: Set[str] = set()
+        self._dcp_fan_in_stats_lock = threading.Lock()
+        self._dcp_fan_in_stats = {
+            "chunks": 0,
+            "runs": 0,
+            "blocks": 0,
+            "bytes": 0,
+            "seconds": 0.0,
+            "failures": 0,
+        }
+        self._dcp_fan_in_last_log = 0.0
         super().__init__(args, disaggregation_mode, server_args, is_mla_backend)
         self.init_engine()
         self.register_buffer_to_engine()
@@ -1710,6 +1730,258 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             page_bytes.pop(),
         )
 
+    def _register_dcp_fan_in_peer(self, info: KVArgsRegisterInfo) -> Optional[str]:
+        """Set one decode peer's roles for a DCP-kN -> DCP-N fan-in, or say
+        why the pair cannot relayout (the peer is then rejected)."""
+        k = self.dcp_fan_in_factor(info.dst_dcp_size)
+        try:
+            kv_peer, state_peer = self.dcp_fan_in_roles_for(
+                info.dst_dcp_size,
+                info.dst_dcp_rank,
+                info.dst_tp_rank,
+                info.dst_attn_tp_size,
+            )
+        except RuntimeError as exc:
+            return str(exc)
+        info.dcp_fan_in = k
+        info.dcp_kv_peer = kv_peer
+        info.dcp_state_peer = state_peer
+        if self.kv_args.page_size % k:
+            return (
+                f"PD DCP fan-in needs page_size ({self.kv_args.page_size}) "
+                f"divisible by {k}"
+            )
+        state_types = getattr(self.kv_args, "state_types", [])
+        unsupported = [
+            st.value
+            for st in state_types
+            if st
+            not in (
+                StateType.MAMBA,
+                StateType.DSA,
+                StateType.DRAFT_RING,
+                StateType.REQUEST_ROW,
+            )
+        ]
+        if unsupported:
+            return f"PD DCP fan-in does not relayout state types {unsupported}"
+        if StateType.DRAFT_RING in state_types and any(
+            self.kv_args.state_data_ptrs[state_types.index(st)]
+            for st in (StateType.DRAFT_RING, StateType.REQUEST_ROW)
+            if st in state_types
+        ):
+            return "PD DCP fan-in does not relayout a DFLASH draft KV ring"
+        if StateType.DSA in state_types and self.kv_args.dsa_index_k_token_bytes is None:
+            return "PD DCP fan-in needs a token-shardable DSA index-K (no kpool)"
+        num_draft = self.kv_args.num_draft_entries
+        if num_draft:
+            # A draft row moves with its target row only when both pools keep
+            # each position's draft row on its DCP owner at the target's row.
+            src_collapsed = getattr(self.kv_args, "draft_rows_dcp_collapsed", False)
+            src_draft = list(self.kv_args.kv_item_lens[-num_draft:])
+            dst_draft = list(info.dst_kv_item_lens[-num_draft:])
+            if (
+                not src_collapsed
+                or not info.dst_draft_rows_dcp_collapsed
+                or (dst_draft and dst_draft != src_draft)
+            ):
+                return (
+                    "PD DCP fan-in needs per-rank (DCP-collapsed) draft rows on "
+                    f"both peers: prefill collapsed={src_collapsed}, decode "
+                    f"collapsed={info.dst_draft_rows_dcp_collapsed}, draft item "
+                    f"lens prefill={src_draft} decode={dst_draft}"
+                )
+        logger.info(
+            "DCP relayout %d->%d fan-in %d:1 plan: prefill dcp rank %d -> decode "
+            "dcp rank %d (tp %d): kv=%s state=%s (slot %d of %d per decode page)",
+            self.dcp_size,
+            info.dst_dcp_size,
+            k,
+            self.dcp_rank,
+            info.dst_dcp_rank,
+            info.dst_tp_rank,
+            kv_peer,
+            state_peer,
+            self.dcp_rank // info.dst_dcp_size,
+            k,
+        )
+        return None
+
+    def _dcp_kv_entry_ptrs(
+        self, info: KVArgsRegisterInfo
+    ) -> Tuple[List[int], List[int], List[int]]:
+        """Source and destination KV entry pointers, and the destination item
+        lengths, for one DCP peer, paired as ``send_kvcache_dcp`` pairs them
+        (layer ids or the PP slice)."""
+        dst_kv_ptrs = info.dst_kv_ptrs
+        dst_item_lens = list(info.dst_kv_item_lens or [])
+        dst_layer_ids = info.dst_kv_layer_ids
+        src_layer_ids = self.kv_args.kv_layer_ids
+        if src_layer_ids or dst_layer_ids:
+            dst_indices = resolve_dcp_dst_entry_indices(
+                src_layer_ids,
+                dst_layer_ids,
+                len(self.kv_args.kv_data_ptrs),
+                len(dst_kv_ptrs),
+            )
+            return (
+                list(self.kv_args.kv_data_ptrs),
+                [dst_kv_ptrs[j] for j in dst_indices],
+                [dst_item_lens[j] for j in dst_indices] if dst_item_lens else [],
+            )
+        src_kv_ptrs, dst_kv_ptrs, _ = self.get_mla_kv_ptrs_with_pp(
+            self.kv_args.kv_data_ptrs, dst_kv_ptrs
+        )
+        if dst_item_lens:
+            _, dst_item_lens, _ = self.get_mla_kv_ptrs_with_pp(
+                self.kv_args.kv_item_lens, dst_item_lens
+            )
+        return list(src_kv_ptrs), list(dst_kv_ptrs), list(dst_item_lens)
+
+    def send_kvcache_dcp_fan_in(
+        self,
+        mooncake_session_id: str,
+        info: KVArgsRegisterInfo,
+        prefill_kv_indices: npt.NDArray[np.int32],
+        dst_kv_indices: npt.NDArray[np.int32],
+        *,
+        src_page_offset: int,
+        decode_prefix_len: int,
+        num_kv_tokens: int,
+        executor: concurrent.futures.ThreadPoolExecutor,
+    ) -> int:
+        """Send this prefill rank's pages of one chunk to its fan-in KV peer.
+
+        Each prefill page is copied whole (every KV entry's page and every DSA
+        index-K page) into this rank's slot (``dcp_rank // N``) of its decode
+        page group, so physically consecutive pages merge into one block per
+        entry; a trailing odd decode page takes page/k-row runs. The decode
+        permutes the groups into token order once the request's transfer
+        completes. The draft's DCP-collapsed KV rows share the target's rows
+        and ride as extra KV entries. Byte copies only (bit-exact)."""
+        if num_kv_tokens is None:
+            raise ValueError("PD DCP fan-in transfer requires num_kv_tokens")
+        t0 = time.perf_counter()
+        ps = self.kv_args.page_size
+        plan = build_dcp_fan_in_plan(
+            prefill_kv_indices,
+            dst_kv_indices,
+            physical_page_size=ps,
+            src_dcp_size=self.dcp_size,
+            src_dcp_rank=self.dcp_rank,
+            dst_dcp_size=info.dst_dcp_size,
+            src_page_offset=src_page_offset,
+            decode_prefix_len=decode_prefix_len,
+            num_kv_tokens=num_kv_tokens,
+        )
+        if plan.num_runs == 0:
+            return 0
+        src_ptrs, dst_ptrs, _ = self._dcp_kv_entry_ptrs(info)
+        widths = list(info.dcp_token_item_lens or [])
+        if len(widths) < len(src_ptrs) or len(dst_ptrs) != len(src_ptrs):
+            raise RuntimeError(
+                "PD DCP fan-in: KV entry geometry mismatch "
+                f"(src={len(src_ptrs)} dst={len(dst_ptrs)} widths={len(widths)})"
+            )
+        widths = widths[: len(src_ptrs)]
+        dsa = self.dsa_index_k_dcp_entries(info)
+        idx_kwargs = {}
+        if dsa is not None:
+            value_bytes, scale_bytes = self.kv_args.dsa_index_k_token_bytes
+            page_bytes = dsa[2]
+            if page_bytes != ps * (value_bytes + scale_bytes):
+                raise RuntimeError(
+                    f"DSA index-K page of {page_bytes} bytes does not split into "
+                    f"{ps} x ({value_bytes} + {scale_bytes})"
+                )
+            idx_kwargs = dict(
+                idx_src_ptrs=list(dsa[0]),
+                idx_dst_ptrs=list(dsa[1]),
+                idx_value_bytes=value_bytes,
+                idx_scale_bytes=scale_bytes,
+                idx_page_bytes=page_bytes,
+            )
+        per_entry = dcp_fan_in_blocks(
+            plan,
+            page_size=ps,
+            kv_src_ptrs=src_ptrs,
+            kv_dst_ptrs=dst_ptrs,
+            kv_widths=widths,
+            **idx_kwargs,
+        )
+
+        def submit(blocks) -> int:
+            src, dst, lengths = blocks
+            if not src:
+                return 0
+            return self.engine.batch_transfer_sync(
+                mooncake_session_id, src, dst, lengths, TransferIntent.FOREGROUND
+            )
+
+        if self.enable_custom_mem_pool:
+            futures = [executor.submit(submit, b) for b in per_entry]
+            ret = self._await_transfer_futures(futures)
+        else:
+            src_all, dst_all, len_all = [], [], []
+            for src, dst, lengths in per_entry:
+                src_all += src
+                dst_all += dst
+                len_all += lengths
+            ret = submit((src_all, dst_all, len_all))
+        dt = time.perf_counter() - t0
+        num_blocks = sum(len(b[0]) for b in per_entry)
+        num_bytes = sum(sum(b[2]) for b in per_entry)
+        with self._dcp_fan_in_stats_lock:
+            st = self._dcp_fan_in_stats
+            st["chunks"] += 1
+            st["runs"] += plan.num_runs
+            st["blocks"] += num_blocks
+            st["bytes"] += num_bytes
+            st["seconds"] += dt
+            st["failures"] += int(ret != 0)
+            now = time.monotonic()
+            log_stats = now - self._dcp_fan_in_last_log >= 60.0
+            if log_stats:
+                self._dcp_fan_in_last_log = now
+                snapshot = dict(st)
+        if mooncake_session_id not in self._dcp_fan_in_logged:
+            self._dcp_fan_in_logged.add(mooncake_session_id)
+            logger.info(
+                "DCP relayout %d->%d fan-in %d:1 first transfer: prefill dcp rank "
+                "%d -> decode dcp rank %d slot %d, %d chunk tokens (page offset %d, "
+                "decode prefix %d): %d prefill pages in %d page runs + %d row "
+                "runs, %d entries, %d blocks, %.1f KiB in %.2f ms, rc=%d",
+                self.dcp_size,
+                info.dst_dcp_size,
+                info.dcp_fan_in,
+                self.dcp_rank,
+                info.dst_dcp_rank,
+                self.dcp_rank // info.dst_dcp_size,
+                num_kv_tokens,
+                src_page_offset,
+                decode_prefix_len,
+                plan.num_src_pages,
+                int(plan.page_src.size),
+                int(plan.row_src.size),
+                len(per_entry),
+                num_blocks,
+                num_bytes / 1024.0,
+                dt * 1e3,
+                ret,
+            )
+        if log_stats:
+            logger.info(
+                "DCP fan-in send stats: chunks=%d runs=%d blocks=%d bytes=%d "
+                "seconds=%.3f failures=%d fallbacks=0",
+                snapshot["chunks"],
+                snapshot["runs"],
+                snapshot["blocks"],
+                snapshot["bytes"],
+                snapshot["seconds"],
+                snapshot["failures"],
+            )
+        return ret
+
     def send_kvcache_dcp(
         self,
         mooncake_session_id: str,
@@ -3038,12 +3310,45 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                         skip_kv, skip_state = self._get_dsa_cache_transfer_skip_flags(
                             target_rank_registration_info
                         )
+                        if target_rank_registration_info.dcp_fan_in:
+                            # Every prefill DCP rank owns distinct KV rows: KV
+                            # goes from the KV peer, state from the state peer.
+                            skip_kv = not target_rank_registration_info.dcp_kv_peer
+                            skip_state = (
+                                skip_state
+                                or not target_rank_registration_info.dcp_state_peer
+                            )
                         if (
                             len(kv_chunk.prefill_kv_indices) == 0
                             or not self.kv_args.kv_data_ptrs
                             or skip_kv
                         ):
                             ret = 0
+                        elif is_dcp_transfer and target_rank_registration_info.dcp_fan_in:
+                            try:
+                                ret = self.send_kvcache_dcp_fan_in(
+                                    req.mooncake_session_id,
+                                    target_rank_registration_info,
+                                    kv_chunk.prefill_kv_indices,
+                                    chunked_dst_kv_indice,
+                                    src_page_offset=kv_chunk.index_slice.start or 0,
+                                    decode_prefix_len=req.decode_prefix_len or 0,
+                                    num_kv_tokens=kv_chunk.num_kv_tokens,
+                                    executor=executor,
+                                )
+                            except (ValueError, RuntimeError) as exc:
+                                # A geometry error fails this room, not the
+                                # worker (an escaping exception kills it).
+                                logger.error(
+                                    "PD DCP fan-in send of room %s failed: %s",
+                                    kv_chunk.room,
+                                    exc,
+                                )
+                                self.conclude_failure(
+                                    bootstrap_room=kv_chunk.room,
+                                    failure_reason=f"PD DCP fan-in send failed: {exc}",
+                                )
+                                break
                         elif is_dcp_transfer:
                             dcp_token_item_lens = (
                                 target_rank_registration_info.dcp_token_item_lens
@@ -3415,12 +3720,26 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                             decode_kv_args.dst_dcp_size,
                             draft_rows_collapsed=decode_kv_args.dst_draft_rows_dcp_collapsed,
                         )
-                        self._init_dcp_pack_buffers_once(
-                            decode_kv_args.dst_dcp_size, include_draft=True
+                        if not self.dcp_fan_in_factor(decode_kv_args.dst_dcp_size):
+                            self._init_dcp_pack_buffers_once(
+                                decode_kv_args.dst_dcp_size, include_draft=True
+                            )
+                    fan_in_mismatch = None
+                    if decode_kv_args.requires_dcp_relayout and self.dcp_fan_in_factor(
+                        decode_kv_args.dst_dcp_size
+                    ):
+                        fan_in_mismatch = self._register_dcp_fan_in_peer(
+                            decode_kv_args
                         )
                     layout_mismatch = self._publish_peer_registration(
                         mooncake_session_id, decode_kv_args
                     )
+                    if fan_in_mismatch is not None:
+                        with self.session_lock:
+                            self.state_layout_rejections[mooncake_session_id] = (
+                                fan_in_mismatch
+                            )
+                        layout_mismatch = layout_mismatch or fan_in_mismatch
                     if layout_mismatch is not None:
                         logger.error(
                             "Rejecting transfers to decode session %s: %s",
