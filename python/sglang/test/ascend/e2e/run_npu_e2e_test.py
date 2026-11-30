@@ -32,6 +32,60 @@ rbac_api = client.RbacAuthorizationV1Api()
 
 LOCAL_TIMEOUT = 12600
 
+# A container that keeps crashing otherwise stays in CrashLoopBackOff until the
+# workflow step timeout: restartPolicy=OnFailure has no restart cap, and Volcano
+# cannot see the failure while the pod phase stays Running. Abort once a
+# container has restarted this many times and dump its previous logs instead.
+MAX_POD_RESTARTS = int(os.environ.get("NPU_E2E_MAX_POD_RESTARTS", "2"))
+
+
+def _dump_previous_container_logs(namespace, pod_name, container_name, tail_lines=200):
+    """Print the tail of the crashed (previous) container instance."""
+    try:
+        logs = core_api.read_namespaced_pod_log(
+            name=pod_name,
+            namespace=namespace,
+            container=container_name,
+            previous=True,
+            tail_lines=tail_lines,
+        )
+    except ApiException as exc:
+        logger.error(
+            f"Could not read previous logs for {pod_name}/{container_name}: {exc}"
+        )
+        return
+    logger.error(
+        f"----- previous container logs: {pod_name}/{container_name} "
+        f"(last {tail_lines} lines) -----"
+    )
+    for line in (logs or "").splitlines():
+        logger.error(line)
+    logger.error("----- end previous container logs -----")
+
+
+def find_restart_looping_containers(pods, pod_name_key_str, max_restarts=None):
+    """Return (pod, container, restart_count) for containers that restarted too often."""
+    if max_restarts is None:
+        max_restarts = MAX_POD_RESTARTS
+    offenders = []
+    for pod in pods.items:
+        pod_name = pod.metadata.name
+        if pod_name_key_str not in pod_name:
+            continue
+        status = pod.status
+        if status is None:
+            continue
+        container_statuses = list(status.container_statuses or []) + list(
+            status.init_container_statuses or []
+        )
+        for container_status in container_statuses:
+            if container_status.restart_count >= max_restarts:
+                offenders.append(
+                    (pod_name, container_status.name, container_status.restart_count)
+                )
+    return offenders
+
+
 script_path = os.path.dirname(os.path.abspath(__file__))
 
 KUBE_JOB_SINGLE = "single"
@@ -239,6 +293,23 @@ def check_pods_ready(namespace, pod_name_key_str, timeout=300):
             time.sleep(5)
             continue
 
+        offenders = find_restart_looping_containers(pods, pod_name_key_str)
+        if offenders:
+            details = []
+            for pod_name, container_name, restart_count in offenders:
+                details.append(f"{pod_name}/{container_name}={restart_count}")
+                logger.error(
+                    f"Pod {pod_name} container {container_name} has restarted "
+                    f"{restart_count} times (limit {MAX_POD_RESTARTS}); its "
+                    "process keeps crashing."
+                )
+                _dump_previous_container_logs(namespace, pod_name, container_name)
+            raise RuntimeError(
+                "Pods are crash-looping before the test starts "
+                f"({', '.join(details)}); aborting instead of waiting for the "
+                f"{timeout}s timeout. See the previous container logs above."
+            )
+
         all_running = True
         sglang_pods_found = False
         for pod in pods.items:
@@ -403,6 +474,13 @@ def monitor_pod_logs(
         # Shared variables
         match_event = threading.Event()
         pod_error_event = threading.Event()
+        reported_restarts = set()
+        pod_error_detail = []
+
+        def _error(message):
+            if not pod_error_detail:
+                return message
+            return f"{message}: {'; '.join(pod_error_detail)}"
 
         def read_logs():
             """Thread function to read logs continuously"""
@@ -449,10 +527,27 @@ def monitor_pod_logs(
                     pod_error_event.set()
 
         def check_pods_running(namespace, pod_name_key_str):
-            """check pods are running"""
+            """check pods are running and not crash-looping"""
             pods = core_api.list_namespaced_pod(namespace=namespace)
             if len(pods.items) == 0:
                 logger.warning(f"No pods found in the namespace {namespace}")
+                return False
+
+            offenders = find_restart_looping_containers(pods, pod_name_key_str)
+            for pod_name, container_name, restart_count in offenders:
+                if (pod_name, container_name) in reported_restarts:
+                    continue
+                reported_restarts.add((pod_name, container_name))
+                logger.error(
+                    f"Pod {pod_name} container {container_name} restarted "
+                    f"{restart_count} times (limit {MAX_POD_RESTARTS}); its "
+                    "process keeps crashing."
+                )
+                _dump_previous_container_logs(namespace, pod_name, container_name)
+                pod_error_detail.append(
+                    f"{pod_name}/{container_name} restarted {restart_count} times"
+                )
+            if offenders:
                 return False
 
             for pod in pods.items:
@@ -463,6 +558,7 @@ def monitor_pod_logs(
                 phase = status.phase
                 if phase != "Running":
                     logger.error(f"Pod {pod_name} is not running, status: {phase}")
+                    pod_error_detail.append(f"{pod_name} is {phase}")
                     return False
 
             return True
@@ -507,7 +603,7 @@ def monitor_pod_logs(
         while not match_event.is_set() and not pod_error_event.is_set():
             if time.time() - start_time > timeout:
                 raise Exception(
-                    f"Timeout exceeded, the thread is {timeout} seconds long."
+                    _error(f"Timeout exceeded, the thread is {timeout} seconds long.")
                 )
             time.sleep(0.1)
 
@@ -521,10 +617,12 @@ def monitor_pod_logs(
                     raise Exception(f"kubectl command error: {stderr_output}")
                 else:
                     raise Exception(
-                        "Pod logs ended but target pattern was not detected"
+                        _error("Pod logs ended but target pattern was not detected")
                     )
             else:
-                raise Exception("Monitoring ended but target pattern was not detected")
+                raise Exception(
+                    _error("Monitoring ended but target pattern was not detected")
+                )
         elif not is_success:
             raise Exception("The test result was FAILED!")
         else:

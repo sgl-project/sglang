@@ -116,6 +116,12 @@ COMMON_ARGS = [
     0.8,
     "--max-running-requests",
     16,
+    # Cap the KV pool on both pools. With the graph disabled the NPU MLA
+    # decode path concatenates the whole per-layer KV cache every step, so a
+    # pool that fills the device (the default sizes from mem-fraction) makes
+    # that temporary copy OOM. 65536 tokens is plenty for this test.
+    "--max-total-tokens",
+    65536,
     "--max-mamba-cache-size",
     64,
     "--watchdog-timeout",
@@ -140,9 +146,6 @@ HICACHE_ARGS = [
     "wait_complete",
     "--hicache-storage-backend",
     "mooncake",
-    # Small enough that the GSP prefixes overflow into the L3 store.
-    "--max-total-tokens",
-    65536,
 ]
 
 
@@ -172,9 +175,7 @@ def _build_dummy_override():
 
     if linear:
         linear["kda_layers"] = [l for l in kda_layers if l <= num_layers]
-        linear["full_attn_layers"] = [
-            l for l in full_attn_layers if l <= num_layers
-        ]
+        linear["full_attn_layers"] = [l for l in full_attn_layers if l <= num_layers]
 
     text_override = {
         "num_hidden_layers": num_layers,
