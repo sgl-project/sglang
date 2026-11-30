@@ -26,7 +26,7 @@ class LogitBiasEntries(NamedTuple):
     @classmethod
     def parse(cls, logit_bias: Dict[str, float]) -> LogitBiasEntries:
         # Dedup on int(key) first ("1" and "01" collide): duplicate indices make
-        # the index_put in apply_logit_bias nondeterministic on CUDA.
+        # the index_put in LogitBiasRows.apply nondeterministic on CUDA.
         row_bias = {int(key): value for key, value in logit_bias.items()}
         return cls(
             token_ids=array("i", row_bias.keys()).tobytes(),
@@ -41,6 +41,14 @@ class LogitBiasRows(NamedTuple):
     rows: torch.Tensor  # [n] int64
     token_ids: torch.Tensor  # [n] int64
     values: torch.Tensor  # [n] fp32
+
+    def apply(self, logits: torch.Tensor, rows_per_request: int) -> None:
+        """Add each request's entries to its `rows_per_request` consecutive logits
+        rows, in place."""
+        logits = logits.unflatten(0, (-1, rows_per_request))
+        index = (self.rows, slice(None), self.token_ids)
+        # In the bias's own dtype, so the sum rounds once to the logits dtype.
+        logits[index] = (logits[index] + self.values[:, None]).to(logits.dtype)
 
 
 class LogitBiasStore:
@@ -143,10 +151,5 @@ def apply_logit_bias(
     rows_per_request: int = 1,
 ) -> None:
     """Add each request's bias to its `rows_per_request` consecutive logits rows."""
-    bias = sampling_info.logit_bias
-    if bias is None:
-        return
-    logits = logits.unflatten(0, (-1, rows_per_request))
-    index = (bias.rows, slice(None), bias.token_ids)
-    # In the bias's own dtype, so the sum rounds once to the logits dtype.
-    logits[index] = (logits[index] + bias.values[:, None]).to(logits.dtype)
+    if sampling_info.logit_bias is not None:
+        sampling_info.logit_bias.apply(logits, rows_per_request)
