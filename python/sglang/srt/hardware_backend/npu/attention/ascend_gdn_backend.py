@@ -397,6 +397,10 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
                         draft_token_num=draft_token_num,
                         topk=self.topk,
                     )
+                    and (
+                        not torch.get_device_module().is_current_stream_capturing()
+                        or self._fused_verify_ws.rec_k_all is not None
+                    )
                     and self._fused_verify_ws.ensure_allocated(
                         num_layers=num_linear_layers,
                         min_bs=max(batch_size, self._max_graph_bs),
@@ -523,6 +527,10 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
                     batch_size=batch_size,
                     draft_token_num=draft_token_num,
                     topk=self.topk,
+                )
+                and (
+                    not torch.get_device_module().is_current_stream_capturing()
+                    or self._fused_verify_ws.rec_k_all is not None
                 )
                 and self._fused_verify_ws.ensure_allocated(
                     num_layers=num_linear_layers,

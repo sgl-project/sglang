@@ -160,6 +160,14 @@ from sglang.srt.utils import (
 logger = logging.getLogger(__name__)
 _is_cuda = is_cuda()
 _is_npu = is_npu()
+
+
+def _is_npu_arch35() -> bool:
+    if not _is_npu:
+        return False
+    from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+
+    return is_npu_arch35()
 _is_cpu = is_cpu()
 _is_gfx95 = is_gfx95_supported()
 _is_hip = is_hip()
@@ -1025,6 +1033,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             and isinstance(projected_states_ba, torch.Tensor)
             and projected_states_qkvz.is_contiguous()
             and projected_states_ba.is_contiguous()
+            and _is_npu_arch35()
         ):
             qkv_dim = (self.key_dim * 2 + self.value_dim) // self.attn_tp_size
             mixed_qkv = (projected_states_qkvz, projected_states_ba)

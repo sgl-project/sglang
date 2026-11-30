@@ -9,6 +9,21 @@ from sgl_kernel_npu.operators.mamba import (
     move_intermediate_cache,
 )
 
+from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
+from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
+    HybridLinearAttnBackend,
+    MambaAttnBackendBase,
+)
+from sglang.srt.layers.attention.mamba.mamba2_metadata import (
+    ForwardMetadata,
+)
+from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.model_executor.model_runner import ModelRunner
+from sglang.srt.speculative.eagle_info import EagleDraftInput, EagleVerifyInput
+from sglang.srt.speculative.spec_info import SpecInput
+
+logger = logging.getLogger(__name__)
+
 try:
     from sgl_kernel_npu.operators.mamba import (
         copy_tracked_conv_states as _sgl_copy_tracked_conv_states,
@@ -26,21 +41,6 @@ except ImportError:
 _CONV_ROLLBACK_SUPPORTS_ACTIVE_TAIL = (
     "active_tail" in inspect.signature(conv_state_rollback).parameters
 )
-
-from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
-from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
-    HybridLinearAttnBackend,
-    MambaAttnBackendBase,
-)
-from sglang.srt.layers.attention.mamba.mamba2_metadata import (
-    ForwardMetadata,
-)
-from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.srt.model_executor.model_runner import ModelRunner
-from sglang.srt.speculative.eagle_info import EagleDraftInput, EagleVerifyInput
-from sglang.srt.speculative.spec_info import SpecInput
-
-logger = logging.getLogger(__name__)
 
 # Ascend Unified Buffer budget for the mamba gather-scatter kernel. The kernel
 # tile is H_BLOCK_SIZE * next_pow2(V) * next_pow2(K) elements, and the Bisheng
