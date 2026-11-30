@@ -1483,6 +1483,9 @@ class DFlashDraftModel(nn.Module):
         """Whether the target may project its own context rows with project_target_rows."""
         return (
             _FAST_PATH
+            # one tap: fc is square, so project_target_hidden cannot tell projected
+            # rows from raw ones by width and would project them again
+            and self.num_context_features > 1
             and type(self).project_target_hidden
             is DFlashDraftModel.project_target_hidden
             and not self.quantizable

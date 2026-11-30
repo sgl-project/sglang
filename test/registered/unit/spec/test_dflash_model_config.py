@@ -90,6 +90,29 @@ def test_context_projection_uses_the_same_norm_convention(gemma):
     torch.testing.assert_close(model.project_target_hidden(context), expected)
 
 
+@pytest.mark.parametrize("target_layer_ids", [[1], [0, 2]])
+def test_sp_prefill_draft_context_matches_ordinary_prefill(target_layer_ids):
+    """Under SP prefill a target that the worker let project its own rows applies
+    project_target_rows, and the draft must not project them again; ordinary
+    prefill hands the draft raw taps. A one-tap draft has a square fc, so the
+    width of the rows the draft receives cannot tell the two apart."""
+    dflash_config = dict(_config().dflash_config, target_layer_ids=target_layer_ids)
+    model = dflash.DFlash2DraftModel(_config(dflash_config=dflash_config))
+    _load_norm(model.hidden_norm)
+    width = 8 * len(target_layer_ids)
+    with torch.no_grad():
+        model.fc.weight.copy_(torch.linspace(-1, 1, 8 * width).reshape(8, width))
+    taps = torch.linspace(-2, 3, 3 * width).reshape(3, width)
+    ordinary = model.project_target_hidden(taps)
+
+    with patch.object(dflash, "_FAST_PATH", True):
+        # What the worker does before the target installs the projector.
+        model.target_projects_rows = model.projects_rows
+        rows = model.project_target_rows(taps) if model.projects_rows else taps
+        sp = model.project_target_hidden(rows)
+    torch.testing.assert_close(sp, ordinary)
+
+
 @pytest.mark.parametrize(
     "activation,alpha,limit",
     [("silu", 1.0, 7.0), ("swigluoai", 1.702, 7.0), ("swigluoai", 0.75, 2.5)],
