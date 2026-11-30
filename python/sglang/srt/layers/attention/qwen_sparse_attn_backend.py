@@ -1243,6 +1243,8 @@ class QwenSparseAttnBackend(AttentionBackend):
         self._graph_write_locs = torch.zeros(
             max_num_tokens, dtype=torch.int32, device=self.device
         )
+        if _is_npu:
+            self._graph_write_locs.copy_(-self._graph_token_to_batch - 1)
         self._graph_write_owner_mask = torch.zeros(
             max_num_tokens, dtype=torch.bool, device=self.device
         )
@@ -1550,7 +1552,7 @@ class QwenSparseAttnBackend(AttentionBackend):
         metadata.graph_compressed_lengths.copy_(compressed_lengths.to(torch.int32))
 
         # Boundary rows write their group's slot (last raw slot // ratio);
-        # every other row keeps the inert reserved slot 0.
+        # Inactive NPU rows use unique negative slots; other devices use slot 0.
         boundary = (lengths % ratio == 0) & (lengths > 0)
         if metadata.write_owner_mask is not None:
             metadata.write_owner_mask.copy_(boundary)
@@ -1558,7 +1560,7 @@ class QwenSparseAttnBackend(AttentionBackend):
         write_locs = torch.where(
             boundary,
             last_locs // ratio,
-            torch.zeros_like(lengths),
+            (-metadata.token_to_batch_idx - 1) if _is_npu else 0,
         )
         metadata.graph_write_locs.copy_(write_locs.to(torch.int32))
 

@@ -498,17 +498,13 @@ class QSAIndexer(MultiPlatformOp):
         elif _is_npu:
             import torch_npu
 
-            # ATB skips unique negative slots and copies FP8 bytes via int8 views.
             keys, cache = compressed.to(buffer.dtype).contiguous(), buffer
             if buffer.dtype == torch.float8_e4m3fn:
                 keys, cache = keys.view(torch.int8), cache.view(torch.int8)
-            inactive = -1 - torch.arange(keys.shape[0], device=keys.device)
-            slots = torch.where(owner_mask, metadata.graph_write_locs, inactive)
             torch_npu._npu_reshape_and_cache_siso(
-                keys, cache.unsqueeze(1), slots.to(torch.int32)
+                keys, cache.unsqueeze(1), metadata.graph_write_locs
             )
         else:
-            # Serial reference updates preserve inactive rows sharing slot zero.
             local_locs = metadata.graph_write_locs.long()
             for row in range(compressed.shape[0]):
                 loc = local_locs[row : row + 1]
@@ -856,14 +852,13 @@ class QSAIndexer(MultiPlatformOp):
         )
         if defer_expansion:
             return block_indices
-        selected = expand_qsa_block_indices(
+        return expand_qsa_block_indices(
             block_indices,
             query_positions,
             sequence_lengths,
             compress_ratio=self.compress_ratio,
             token_topk=self.token_topk,
         )
-        return selected
 
     def forward_cuda_cp(
         self,
