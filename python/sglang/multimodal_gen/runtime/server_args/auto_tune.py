@@ -673,7 +673,6 @@ class ServerArgsAutoTuner:
                     "allocator returns freed weight copies to the pool.",
                     " ".join(f"{name}={os.environ[name]}" for name in applied),
                 )
-        if sys.platform == "linux" and current_platform.device_shares_host_memory():
             try:
                 import psutil
 
@@ -720,26 +719,24 @@ class ServerArgsAutoTuner:
                     "vm.swappiness=0).",
                     swap_total / 1024**3,
                 )
-        if (
-            current_platform.device_shares_host_memory()
-            and not current_platform.is_mps()
-            and (args.dit_cpu_offload or args.text_encoder_cpu_offload)
-        ):
-            # Whole-component offload holds a component twice while it
-            # moves: the device copy plus a host copy the size of the
-            # component. On a shared pool both come out of the same
-            # memory. Measured on a GB10: a 57 GiB DiT moving back to
-            # the host at the end of a denoise stage exhausted the pool.
-            logger.warning(
-                "Host and device share one memory pool and whole-component "
-                "CPU offload is enabled (dit_cpu_offload=%s, "
-                "text_encoder_cpu_offload=%s): moving a component holds it "
-                "twice while it moves. Prefer layerwise offload, where "
-                "residency is armed layer by layer from the checkpoint "
-                "mapping.",
-                bool(args.dit_cpu_offload),
-                bool(args.text_encoder_cpu_offload),
-            )
+            if not current_platform.is_mps() and (
+                args.dit_cpu_offload or args.text_encoder_cpu_offload
+            ):
+                # Whole-component offload holds a component twice while it
+                # moves: the device copy plus a host copy the size of the
+                # component. On a shared pool both come out of the same
+                # memory. Measured on a GB10: a 57 GiB DiT moving back to
+                # the host at the end of a denoise stage exhausted the pool.
+                logger.warning(
+                    "Host and device share one memory pool and whole-component "
+                    "CPU offload is enabled (dit_cpu_offload=%s, "
+                    "text_encoder_cpu_offload=%s): moving a component holds it "
+                    "twice while it moves. Prefer layerwise offload, where "
+                    "residency is armed layer by layer from the checkpoint "
+                    "mapping.",
+                    bool(args.dit_cpu_offload),
+                    bool(args.text_encoder_cpu_offload),
+                )
 
     def _normalize_performance_mode(self) -> str:
         args = self.server_args
