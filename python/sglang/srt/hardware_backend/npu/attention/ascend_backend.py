@@ -751,7 +751,9 @@ class AscendAttnBackend(AttentionBackend):
             self.forward_metadata.extend_seq_lens = forward_batch.extend_seq_lens
             if forward_batch.extend_seq_lens_cpu is not None:
                 self.forward_metadata.extend_seq_lens_cpu_int = torch.as_tensor(
-                    forward_batch.extend_seq_lens_cpu, dtype=torch.int32
+                    forward_batch.extend_seq_lens_cpu,
+                    dtype=torch.int32,
+                    device="cpu",
                 )
             else:
                 self.forward_metadata.extend_seq_lens_cpu_int = (
@@ -820,8 +822,9 @@ class AscendAttnBackend(AttentionBackend):
                 device=self.device,
             )
         elif forward_batch.forward_mode.is_decode_or_idle():
-            self.forward_metadata.actual_seq_lengths_q = torch.tensor(
-                [1 + i for i in range(forward_batch.seq_lens.shape[0])],
+            self.forward_metadata.actual_seq_lengths_q = torch.arange(
+                1,
+                forward_batch.seq_lens.shape[0] + 1,
                 dtype=torch.int32,
                 device=self.device,
             )
