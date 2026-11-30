@@ -105,11 +105,22 @@ python3 -m sglang.launch_server \
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--attention-backend`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>string; default: fa3</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>string; default: by platform (see below)</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>Choose attention backend (flashinfer, fa3, or triton)</td>
     </tr>
   </tbody>
 </table>
+
+### Default Attention Backend
+
+When `--attention-backend` is not set, SGLang picks a deterministic backend for the platform:
+
+- **Hopper (SM90) and older NVIDIA GPUs**: `fa3`
+- **Blackwell (SM100 / SM120)**: `flashinfer`, or `triton` for DeepSeek-architecture models and for head dims FlashInfer's prefill cannot serve
+- **AMD ROCm**: `triton`
+- **Intel XPU**: `intel_xpu`
+
+On AMD gfx950, `--prefill-attention-backend aiter` and `--decode-attention-backend aiter` are also accepted with deterministic inference, for non-MLA models without speculative decoding; AITER prefill additionally requires a bf16 KV cache.
 
 ### Example Configurations
 
