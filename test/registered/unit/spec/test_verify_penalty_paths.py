@@ -17,7 +17,7 @@ from sglang.srt.sampling.sampling_batch_info import (
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.sampling.sampling_pipeline import VerifyStep
 from sglang.srt.speculative import eagle_utils
-from sglang.srt.speculative.host_verify_tree import verify_row_prefixes
+from sglang.srt.speculative.host_verify_tree import HostVerifyTree
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.sampling_test_utils import (
     build_step_penalties,
@@ -170,9 +170,9 @@ class TestVerifyPenaltyPaths(CustomTestCase):
             next_token_logits=logits, next_token_logits_vocab_shard=None
         )
         verify = _verify(batch, grammar_mask)
-        verify.row_prefixes = verify_row_prefixes(
+        verify.row_prefixes = HostVerifyTree.from_host(
             next_child, next_sibling, verify_tokens
-        )
+        ).row_prefixes()
         with self.assertRaises(_Stop):
             eagle_utils.eagle_sample(verify_input, verify, logits_output)
         self.assertEqual(len(seen), 1)

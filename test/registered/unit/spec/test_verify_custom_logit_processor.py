@@ -27,10 +27,7 @@ from sglang.srt.speculative import eagle_utils
 from sglang.srt.speculative.dspark_components.dspark_verify import AcceptOuts
 from sglang.srt.speculative.dspark_components.dspark_worker_v2 import DSparkWorkerV2
 from sglang.srt.speculative.eagle_worker_common import accept_draft_tree
-from sglang.srt.speculative.host_verify_tree import (
-    HostVerifyTree,
-    verify_row_prefixes,
-)
+from sglang.srt.speculative.host_verify_tree import HostVerifyTree
 from sglang.srt.speculative.ngram_info import NgramVerifyInput
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cuda_ci
@@ -140,7 +137,7 @@ class TestRowPrefixes(CustomTestCase):
         """DFlash and DSpark verify a chain whose column 0 is the committed token."""
         chain = torch.tensor([[ROOT, 2, 3, 4], [ROOT, 7, 8, 9]])
         self.assertEqual(
-            verify_row_prefixes(*HostVerifyTree.from_linear_chain(chain).resolve()),
+            HostVerifyTree.from_linear_chain(chain).row_prefixes(),
             [[], [2], [2, 3], [2, 3, 4], [], [7], [7, 8], [7, 8, 9]],
         )
 

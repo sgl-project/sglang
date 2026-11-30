@@ -40,10 +40,6 @@ from sglang.srt.sampling.custom_logit_processor import (
 )
 from sglang.srt.sampling.grammar_mask import apply_grammar_mask
 from sglang.srt.sampling.logit_bias import apply_logit_bias
-from sglang.srt.speculative.host_verify_tree import (
-    HostVerifyTree,
-    verify_row_prefixes,
-)
 from sglang.srt.utils.async_probe import maybe_detect_nan, sanitize_nan_logits
 
 if TYPE_CHECKING:
@@ -63,6 +59,7 @@ if TYPE_CHECKING:
         WatermarkEngine,
     )
     from sglang.srt.speculative.eagle_info import EagleVerifyInput
+    from sglang.srt.speculative.host_verify_tree import HostVerifyTree
 
 
 class SamplingPipeline(msgspec.Struct, frozen=True):
@@ -339,7 +336,7 @@ class VerifyStep(msgspec.Struct):
                 barrier=barrier,
             )
         if self.facts.custom_logit_processor:
-            self.row_prefixes = verify_row_prefixes(*tree.resolve())
+            self.row_prefixes = tree.row_prefixes()
             self.first_row_only_indices = first_row_only_indices(batch.sampling_info)
 
     def adjust(
