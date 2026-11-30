@@ -5,7 +5,7 @@ maybe_stub_sgl_kernel()  # must precede any import that pulls in sgl_kernel
 import asyncio
 import json
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from tokenizers import Tokenizer, models, pre_tokenizers, processors
 from transformers import PreTrainedTokenizerFast
@@ -169,6 +169,31 @@ class TestDetokenize(CustomTestCase):
                 self.assertEqual(
                     self._detokenize(tokens, skip_special_tokens=False).text, kept
                 )
+
+    def test_passes_parsed_ids_to_the_tokenizer_without_copying(self):
+        tokenizer = self.serving.tokenizer_manager.tokenizer
+        for tokens, expected in (
+            (["8", 9.0], "hi hello"),
+            ([[8], [], ["9"]], ["hi", "", "hello"]),
+        ):
+            with self.subTest(tokens=tokens):
+                request = DetokenizeRequest.model_validate({"tokens": tokens})
+                with patch.object(
+                    tokenizer, "decode", wraps=tokenizer.decode
+                ) as decode:
+                    result = asyncio.run(
+                        self.serving._handle_non_streaming_request(
+                            request, request, None
+                        )
+                    )
+
+                self.assertEqual(result.text, expected)
+                rows = (
+                    request.tokens if isinstance(expected, list) else [request.tokens]
+                )
+                self.assertEqual(decode.call_count, len(rows))
+                for call, row in zip(decode.call_args_list, rows):
+                    self.assertIs(call.args[0], row)
 
     def test_out_of_vocab_ids_are_rejected(self):
         for tokens, first_invalid in (
