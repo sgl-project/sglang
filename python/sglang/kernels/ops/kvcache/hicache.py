@@ -8,6 +8,7 @@ import torch
 from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import (
     cache_once,
+    cuda_stubs_dir,
     is_hip_runtime,
     load_jit,
     make_cpp_args,
@@ -55,6 +56,10 @@ def _jit_hicache_module(*, element_size: int, unroll: int, block_quota: int) -> 
     )
 
 
+def _write_back_ldflags() -> list[str]:
+    return [] if _is_hip else [f"-L{cuda_stubs_dir()}", "-lcuda"]
+
+
 @cache_once
 def _jit_hicache_staged_module(
     *, element_size: int, unroll: int, block_quota: int
@@ -68,6 +73,7 @@ def _jit_hicache_staged_module(
     return load_jit(
         "hicache_staged",
         *args,
+        extra_ldflags=_write_back_ldflags(),
         cuda_files=[
             "kvcacheio/staged_write_back.cuh",
         ],
@@ -720,6 +726,7 @@ def _jit_page_unified_write_back(group_bytes: int, *, is_mla: bool = False) -> M
     return load_jit(
         "hicache_page_unified_write_back",
         *args,
+        extra_ldflags=_write_back_ldflags(),
         cuda_files=["kvcacheio/staged_write_back.cuh"],
         cuda_wrappers=[("launch", f"&HiCachePageUnifiedWriteBackKernel<{args}>::run")],
     )
