@@ -1,5 +1,6 @@
 """gfx950 AITER paged-MQA logits: one next_n query per request in target verify."""
 
+import itertools
 import unittest
 from types import SimpleNamespace
 
@@ -63,11 +64,11 @@ class TestAiterPagedMqaLogitsNextN(CustomTestCase):
     @torch.no_grad()
     def test_next_n_matches_one_row_per_query(self):
         # pooled k lengths of each request's last draft row, around page edges
-        last_lens = [3, 64, 65, 130, 257]
-        bs = len(last_lens)
-        for next_n in NEXT_NS:
-            with self.subTest(next_n=next_n):
-                torch.manual_seed(next_n)
+        batches = [[257], [3, 64, 65, 130, 257], [3 + 61 * i for i in range(16)]]
+        for next_n, last_lens in itertools.product(NEXT_NS, batches):
+            bs = len(last_lens)
+            with self.subTest(next_n=next_n, bs=bs):
+                torch.manual_seed(next_n * 100 + bs)
                 rows = bs * next_n
                 width = (max(last_lens) + next_n + BLOCK_KV - 1) // BLOCK_KV + 1
                 num_blocks = bs * width + 1
@@ -116,11 +117,11 @@ class TestAiterPagedMqaLogitsNextN(CustomTestCase):
         from sglang.srt.model_executor.forward_batch_info import ForwardMode
 
         # tokens before each request's draft rows
-        write_start = [13, 255, 517, 1025]
-        bs = len(write_start)
-        for next_n in NEXT_NS:
-            with self.subTest(next_n=next_n):
-                torch.manual_seed(next_n)
+        batches = [[1025], [13, 255, 517, 1025], [13 + 67 * i for i in range(16)]]
+        for next_n, write_start in itertools.product(NEXT_NS, batches):
+            bs = len(write_start)
+            with self.subTest(next_n=next_n, bs=bs):
+                torch.manual_seed(next_n * 100 + bs)
                 plan = _alloc_kpool_write_plan_buffers(
                     max_bs=bs,
                     num_draft_tokens=next_n,
