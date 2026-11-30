@@ -432,6 +432,10 @@ class Parallel(msgspec.Struct):
             "does not renumber it."
         )
     )
+    launch_pp_size = Derived(
+        fn="sglang.srt.runtime_context.launch_pp_size_of",
+        doc="Published PP width, unaffected by the last-stage draft's scoped PP1 topology.",
+    )
     launch_world_size = Derived(
         fn="sglang.srt.runtime_context.launch_world_size_of",
         doc="Width the WORLD group was built at -- what a scale-up leaves "

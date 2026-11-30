@@ -133,7 +133,27 @@ class TestPrefillCudaGraphRunnerChunkedPrefix(CustomTestCase):
             ),
             self.assertRaisesRegex(RuntimeError, "reached base initialization"),
         ):
-            PrefillCudaGraphRunner(object())
+            PrefillCudaGraphRunner(SimpleNamespace(is_draft_worker=False))
+
+    def test_qwen_mtp_rejects_full_capture_before_initialization(self):
+        """FULL currently bypasses MTP fusion and must fail before capture."""
+        runner = SimpleNamespace(
+            is_draft_worker=True,
+            model_config=SimpleNamespace(
+                hf_config=SimpleNamespace(
+                    architectures=["Qwen4ExpForConditionalGeneration"]
+                )
+            ),
+        )
+        with (
+            get_context().override_server_args(
+                cuda_graph_config=SimpleNamespace(
+                    prefill=SimpleNamespace(backend=Backend.FULL)
+                ),
+            ),
+            self.assertRaisesRegex(ValueError, "retain target-state fusion"),
+        ):
+            PrefillCudaGraphRunner(runner)
 
     @patch(
         "sglang.srt.model_executor.model_runner.require_gathered_buffer",

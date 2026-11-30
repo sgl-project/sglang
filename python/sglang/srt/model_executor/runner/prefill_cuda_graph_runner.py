@@ -366,6 +366,16 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         return isinstance(self.model_runner.attn_backend, DeepseekSparseAttnBackend)
 
     def __init__(self, model_runner: ModelRunner):
+        prefill_backend = get_exec().graph.cuda_graph_config.prefill.backend
+        if (
+            prefill_backend == Backend.FULL
+            and model_runner.is_draft_worker
+            and is_qwen4_exp(model_runner.model_config.hf_config)
+        ):
+            raise ValueError(
+                "Qwen4 MTP draft does not support --cuda-graph-backend-prefill full; "
+                "use breakable, tc_piecewise or disabled to retain target-state fusion."
+            )
         if get_schedule().enable_mixed_chunk:
             backend = get_exec().graph.cuda_graph_config.prefill.backend
             assert backend in (Backend.BREAKABLE, Backend.FULL), (
@@ -983,9 +993,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                             kwargs[embeds_name] = None
                             break
                 if self._qwen_bcg_mtp_draft:
-                    mtp_input_fusion = getattr(
-                        self.model_runner.model, "_mtp_input_fusion", None
-                    )
+                    mtp_input_fusion = self.model_runner.model._mtp_input_fusion
                     if mtp_input_fusion is not None:
                         kwargs["mtp_input_fusion"] = mtp_input_fusion
                 output = self.layer_model.forward(

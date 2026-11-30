@@ -2,6 +2,7 @@ import concurrent.futures
 import ctypes
 import unittest
 from collections import defaultdict
+from contextlib import nullcontext
 from queue import SimpleQueue
 from threading import Event, Lock
 from types import SimpleNamespace
@@ -13,7 +14,11 @@ import torch
 from sglang.srt.disaggregation.base.conn import KVPoll, StateType
 from sglang.srt.disaggregation.common.utils import TransferKVChunk
 from sglang.srt.disaggregation.mode import DisaggregationMode
-from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager, MooncakeKVSender
+from sglang.srt.disaggregation.mooncake.conn import (
+    MooncakeKVManager,
+    MooncakeKVSender,
+    _KVHeadSlicePacker,
+)
 from sglang.srt.distributed.device_communicators.kv_transfer_engine import (
     TransferIntent,
 )
@@ -223,11 +228,85 @@ class TestMooncakeKVHeadSlicePacking(CustomTestCase):
     def test_rejects_out_of_bounds_source_before_packing(self):
         self.src_pages[1] = 4
 
-        with self.assertRaisesRegex(ValueError, "exceeds its registered source"):
-            self._send()
+        self.assertEqual(self._send(), -1)
 
         self.manager._kv_head_slice_packer.send.assert_not_called()
         self.manager.engine.batch_transfer_sync.assert_not_called()
+
+    def test_optional_setup_failure_uses_existing_per_token_path(self):
+        self.manager._kv_head_slice_packer.send.return_value = None
+        self.assertEqual(self._send(), 0)
+        calls = self.manager.engine.batch_transfer_sync.call_args_list
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0].args[3], [8] * 8)
+
+
+class TestHeadSlicePackerSetup(CustomTestCase):
+    def test_allocation_and_registration_failures_disable_only_optional_packing(self):
+        for failure in ("allocation", "registration"):
+            with self.subTest(failure=failure):
+                engine = MagicMock()
+                buffer = MagicMock()
+                buffer.get_ptr.return_value = 1234
+                buffer.get_size.return_value = 64
+                packer = _KVHeadSlicePacker(engine, 0)
+                with (
+                    patch(
+                        "sglang.srt.disaggregation.mooncake.conn._PACK_BUFFER_BYTES", 64
+                    ),
+                    patch(
+                        "sglang.srt.disaggregation.mooncake.conn.torch.cuda.device",
+                        return_value=nullcontext(),
+                    ),
+                    patch(
+                        "sglang.srt.disaggregation.mooncake.conn._get_custom_mem_pool",
+                        return_value=("pool", "NVLINK"),
+                    ),
+                    patch(
+                        "sglang.srt.disaggregation.common.staging_buffer.StagingBuffer",
+                        return_value=buffer,
+                    ) as allocate,
+                ):
+                    if failure == "allocation":
+                        allocate.side_effect = RuntimeError("out of memory")
+                    else:
+                        engine.register.side_effect = RuntimeError(
+                            "registration failed"
+                        )
+                    args = (
+                        "session",
+                        [(1000, 5000)],
+                        np.array([1]),
+                        np.array([2]),
+                        4,
+                        32,
+                        8,
+                        24,
+                    )
+                    self.assertIsNone(packer.send(*args))
+                    self.assertIsNone(packer.send(*args))
+                    self.assertEqual(allocate.call_count, 1)
+                    self.assertEqual(
+                        allocate.call_args.kwargs["custom_mem_pool"], "pool"
+                    )
+                    if failure == "registration":
+                        engine.deregister.assert_called_once_with(1234)
+                    buffer.get_gather_stream.assert_not_called()
+                    engine.batch_transfer_sync.assert_not_called()
+                packer.close()
+
+    def test_feature_rename_keeps_legacy_setting_and_canonical_precedence(self):
+        import os
+
+        from sglang.srt.environ import envs
+
+        field = envs.SGLANG_ENABLE_MOONCAKE_KV_HEAD_SLICE_PACKING
+        with patch.dict(os.environ, {"SGLANG_MOONCAKE_PACK_KV_HEAD_SLICES": "1"}):
+            field.clear()
+            with self.assertWarns(FutureWarning):
+                self.assertTrue(field.get())
+            with field.override(False):
+                self.assertFalse(field.get())
 
 
 class TestMiniMaxStateTransfer(CustomTestCase):

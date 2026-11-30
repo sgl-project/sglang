@@ -32,6 +32,7 @@ from sglang.srt.disaggregation.common.staging_handler import (
     StagingManagerMixin,
     StagingRegisterInfo,
     StagingTransferInfo,
+    _get_custom_mem_pool,
     handle_staging_rsp,
     handle_watermark_msg,
 )
@@ -282,6 +283,37 @@ _unsettled_buffers: list[StagingBuffer] = []
 
 
 class _KVHeadSlicePacker:
+    """Give each transfer worker its own bounded buffer and send lock."""
+
+    def __init__(self, engine, gpu_id):
+        self.engine = engine
+        self.gpu_id = gpu_id
+        self.local = threading.local()
+        self.workers = []
+        self.lock = threading.Lock()
+        self.closed = False
+
+    def send(self, *args, **kwargs):
+        with self.lock:
+            if self.closed:
+                return None
+            worker = getattr(self.local, "packer", None)
+            if worker is None:
+                worker = _KVHeadSlicePackBuffer(self.engine, self.gpu_id)
+                self.workers.append(worker)
+                self.local.packer = worker
+        # Do not hold the registry lock during gather or blocking network I/O.
+        return worker.send(*args, **kwargs)
+
+    def close(self):
+        with self.lock:
+            self.closed = True
+            workers = list(self.workers)
+        for worker in workers:
+            worker.close()
+
+
+class _KVHeadSlicePackBuffer:
     """Pack source KV head slices for Mooncake transfers across attention TP sizes.
 
     When a source slice fills a Decode KV row, pack the slices on Prefill
@@ -297,6 +329,7 @@ class _KVHeadSlicePacker:
 
     def close(self):
         with self.lock:
+            self.failed = True
             if self.buffer is not None:
                 self.engine.deregister(self.buffer.get_ptr())
                 self.buffer = None
@@ -328,14 +361,35 @@ class _KVHeadSlicePacker:
             if self.failed:
                 return None
             if self.buffer is None:
-                buffer = StagingBuffer(
-                    _PACK_BUFFER_BYTES, self.device, self.device.index
-                )
-                self.engine.register(buffer.get_ptr(), buffer.get_size())
+                buffer = None
+                try:
+                    custom_mem_pool, _ = _get_custom_mem_pool(str(self.device))
+                    buffer = StagingBuffer(
+                        _PACK_BUFFER_BYTES,
+                        self.device,
+                        self.device.index,
+                        custom_mem_pool=custom_mem_pool,
+                    )
+                    self.engine.register(buffer.get_ptr(), buffer.get_size())
+                except Exception:
+                    # Packing is optional. Keep this worker alive and let the
+                    # caller use its existing per-token transfer path.
+                    self.failed = True
+                    if buffer is not None:
+                        try:
+                            self.engine.deregister(buffer.get_ptr())
+                        except Exception:
+                            _unsettled_buffers.append(buffer)
+                    logger.warning(
+                        "Disabling KV packing for this worker after setup failure",
+                        exc_info=True,
+                    )
+                    return None
                 self.buffer = buffer
 
             # transfer_worker has already synchronized the chunk's KV-ready event.
             stream = self.buffer.get_gather_stream()
+            stream.wait_stream(self.buffer.producer_stream())
             for start in range(0, src_pages.size, pages_per_chunk):
                 src = src_pages[start : start + pages_per_chunk]
                 dst = dst_pages[start : start + pages_per_chunk]
@@ -403,7 +457,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         self.init_engine()
         self._kv_head_slice_packer = None
         if (
-            envs.SGLANG_MOONCAKE_PACK_KV_HEAD_SLICES.get()
+            envs.SGLANG_ENABLE_MOONCAKE_KV_HEAD_SLICE_PACKING.get()
             and disaggregation_mode == DisaggregationMode.PREFILL
             and torch.device(get_device().device).type == "cuda"
         ):
@@ -2203,7 +2257,11 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             if prefill_kv_indices.min() < 0 or any(
                 required > buffer_sizes[src] for src, _ in layer_ptr_pairs
             ):
-                raise ValueError("Packed KV slice exceeds its registered source")
+                logger.error(
+                    "[%s] Packed KV slice exceeds its registered source",
+                    mooncake_session_id,
+                )
+                return -1
             result = packer.send(
                 mooncake_session_id,
                 layer_ptr_pairs,

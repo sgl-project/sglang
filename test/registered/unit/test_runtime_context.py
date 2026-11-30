@@ -156,6 +156,17 @@ class TestTheTwoWorldWidths(_IsolatedOverrides):
     def test_the_launch_width_is_a_rank_per_stage_of_each_group(self):
         self.assertEqual(self._published(tp_size=4, pp_size=2).launch_world_size, 8)
 
+    def test_launch_pp_width_is_independent_of_the_draft_scope(self):
+        parallel = self._published(tp_size=4, pp_size=2)
+        with parallel.override(pp_size=1):
+            self.assertEqual(parallel.pp_size, 1)
+            self.assertEqual(parallel.launch_pp_size, 2)
+        self.assertEqual(parallel.pp_size, 2)
+
+    def test_launch_pp_width_requires_published_configuration(self):
+        with self.assertRaisesRegex(RuntimeError, "not available"):
+            ParallelContext().launch_pp_size
+
     def test_the_launch_width_spans_the_ranks_a_joiner_came_in_above(self):
         parallel = self._published(tp_size=4, pp_size=1, ep_join_rank_offset=8)
         self.assertEqual(parallel.launch_world_size, 12)
