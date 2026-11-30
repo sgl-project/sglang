@@ -171,6 +171,9 @@ class TestFp8QAsmVerifyMetadataModes(CustomTestCase):
         backend.cprr_kernel_heads = 0
         backend.use_mla_fp8_q_asm = True
         backend.use_mla_auto_kv_splits = use_mla_auto_kv_splits
+        # Init sets these: aiter plans the split count (-1) with auto KV splits, else caps it at 32.
+        backend.max_split_per_batch = -1 if use_mla_auto_kv_splits else 32
+        backend.fix_max_split_per_batch = backend.max_split_per_batch
         backend.mla_kernel_num_head_padded = 16
         backend.kv_cache_dtype = fp8_dtype
         backend.attn_dp_enabled = False
@@ -180,11 +183,23 @@ class TestFp8QAsmVerifyMetadataModes(CustomTestCase):
         sized, planned = [], []
 
         def metadata_info(*_args, **kwargs):
-            sized.append((kwargs["fast_mode"], kwargs["intra_batch_mode"]))
+            sized.append(
+                (
+                    kwargs["fast_mode"],
+                    kwargs["intra_batch_mode"],
+                    kwargs["num_kv_splits"],
+                )
+            )
             return ((1, torch.int32),) * 6
 
         def metadata(*_args, **kwargs):
-            planned.append((kwargs["fast_mode"], kwargs["intra_batch_mode"]))
+            planned.append(
+                (
+                    kwargs["fast_mode"],
+                    kwargs["intra_batch_mode"],
+                    kwargs["max_split_per_batch"],
+                )
+            )
 
         backend = self._opt_in_backend(use_mla_auto_kv_splits)
         with (
@@ -211,6 +226,9 @@ class TestFp8QAsmVerifyMetadataModes(CustomTestCase):
                         forward_mode=ForwardMode.TARGET_VERIFY,
                         batch_size=_BATCH_SIZE,
                         spec_info=SimpleNamespace(draft_token_num=_DRAFT_TOKENS),
+                        input_ids=torch.zeros(
+                            _BATCH_SIZE * _DRAFT_TOKENS, dtype=torch.int64
+                        ),
                         seq_lens=_DCP_SEQ_LENS.clone(),
                         seq_lens_sum=int(_DCP_SEQ_LENS.sum()),
                         seq_lens_cpu=_DCP_SEQ_LENS,
@@ -235,23 +253,24 @@ class TestFp8QAsmVerifyMetadataModes(CustomTestCase):
         return sized, planned, backend._mla_decode_metadata_modes()
 
     def test_verify_metadata_is_planned_with_the_launch_modes(self):
-        """Eager verify and CUDA-graph verify both size and plan aiter's work schedule with the launch modes."""
+        """Eager and CUDA-graph verify size and plan aiter's work schedule with the launch modes
+        and the instance's split cap (-1, aiter's choice, with auto KV splits)."""
         for eager in (False, True):
-            for auto_kv_splits, modes in (
-                (False, (False, True)),
-                (True, (True, False)),
+            for auto_kv_splits, modes, split_cap in (
+                (False, (False, True), 32),
+                (True, (True, False), -1),
             ):
                 with self.subTest(eager=eager, use_mla_auto_kv_splits=auto_kv_splits):
                     sized, planned, launch_modes = self._planned_modes(
                         auto_kv_splits, eager=eager
                     )
                     self.assertEqual(launch_modes, modes)
-                    self.assertEqual(sized, [modes])
-                    self.assertEqual(planned, [modes])
+                    self.assertEqual(sized, [(*modes, split_cap)])
+                    self.assertEqual(planned, [(*modes, split_cap)])
 
     def test_graph_verify_rejects_a_window_other_than_the_selected_one(self):
-        """CUDA-graph verify plans with the selected window, so a batch whose token count is not
-        that window per request must raise, including one the per-request floor division hides."""
+        """CUDA-graph verify plans with the selected window,
+        so a mismatched or non-divisible token count must raise."""
         backend = _dcp_verify_backend(asm_cprr=False)
         backend.dcp_world_size = 1
         backend.use_mla_fp8_q_asm = True
@@ -304,29 +323,37 @@ class TestFp8QAsmVerifyMetadataModes(CustomTestCase):
 
     def test_eager_verify_rejects_a_window_other_than_the_selected_one(self):
         """The route was selected for one verify window (2-4 tokens are wrong on current aiter);
-        eager verify with another window must raise, even under python -O."""
+        a mismatched declared window or token count must raise, even under python -O."""
         backend = _dcp_verify_backend(asm_cprr=False)
         backend.use_mla_fp8_q_asm = True
         backend.num_draft_tokens = 8
-        forward_batch = SimpleNamespace(
-            forward_mode=ForwardMode.TARGET_VERIFY,
-            batch_size=_BATCH_SIZE,
-            spec_info=SimpleNamespace(draft_token_num=4),
-            seq_lens_cpu=_DCP_SEQ_LENS,
-            out_cache_loc=None,
-        )
-        with (
-            patch.object(
-                aiter_backend,
-                "reset_verify_attn_plan_cache",
-                lambda: None,
-                create=True,
-            ),
-            self.assertRaisesRegex(
-                ValueError, "8-token verify window, got 8 tokens for 2 requests"
-            ),
+        for draft_token_num, num_tokens, got in (
+            (4, 2 * 4, 2 * 4),
+            (8, 2 * 8 + 1, 2 * 8 + 1),
         ):
-            backend.init_forward_metadata(forward_batch)
+            with (
+                self.subTest(draft_token_num=draft_token_num, num_tokens=num_tokens),
+                patch.object(
+                    aiter_backend,
+                    "reset_verify_attn_plan_cache",
+                    lambda: None,
+                    create=True,
+                ),
+                self.assertRaisesRegex(
+                    ValueError,
+                    f"8-token verify window, got {got} tokens for 2 requests",
+                ),
+            ):
+                backend.init_forward_metadata(
+                    SimpleNamespace(
+                        forward_mode=ForwardMode.TARGET_VERIFY,
+                        batch_size=_BATCH_SIZE,
+                        spec_info=SimpleNamespace(draft_token_num=draft_token_num),
+                        input_ids=torch.zeros(num_tokens, dtype=torch.int64),
+                        seq_lens_cpu=_DCP_SEQ_LENS,
+                        out_cache_loc=None,
+                    )
+                )
 
 
 def _layer(num_head=12, qk_head_dim=576, v_head_dim=512):

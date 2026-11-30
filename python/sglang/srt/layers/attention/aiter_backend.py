@@ -217,7 +217,7 @@ _use_fp8_prefill_attn = (
 _MLA_ASM_PS_MAX_QLEN = 4
 _MLA_FP8_Q_ASM_DECODE_BACKEND = "asm_fp8q"
 # 2-4 token windows return wrong output at 16 padded heads; allow them once the AITER pin fixes ROCm/aiter#7007.
-# 5-8 fold onto aiter's qlen-4 kernel, faster than Gluon on MI355X only past ~128K context.
+# 5-8 fold onto aiter's qlen-4 kernel; in MI355X kernel benchmarks it beat Gluon only past ~128K context.
 _MLA_FP8_Q_ASM_QLENS = frozenset((1, *range(5, 8 + 1)))
 
 
@@ -3425,9 +3425,15 @@ class AiterAttnBackend(AttentionBackend):
         elif forward_batch.forward_mode.is_target_verify():
             if self.use_mla:
                 draft_num = spec_info.draft_token_num
-                self._check_mla_fp8_q_asm_verify_window(
-                    num_tokens=bs * draft_num, batch_size=bs
-                )
+                if self.use_mla_fp8_q_asm:
+                    # Both the declared window and the batch's token count must match the selection.
+                    for num_tokens in (
+                        bs * draft_num,
+                        forward_batch.input_ids.shape[0],
+                    ):
+                        self._check_mla_fp8_q_asm_verify_window(
+                            num_tokens=num_tokens, batch_size=bs
+                        )
                 device = forward_batch.seq_lens.device
                 use_asm_cprr_verify = self._asm_cprr_supports_verify_shape(draft_num)
                 if self.dcp_world_size > 1 and not use_asm_cprr_verify:
