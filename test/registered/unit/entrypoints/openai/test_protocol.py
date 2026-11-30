@@ -399,6 +399,72 @@ class TestChatCompletionRequest(CustomTestCase):
         self.assertEqual(name, "VoiceNote")
         self.assertEqual(strict, True)
 
+    def test_json_schema_legacy_shortcut_rejects_non_object_schema(self):
+        # `set_json_schema` used to assume schema/properties were dicts, so a
+        # malformed legacy shortcut raised AttributeError/TypeError inside a
+        # mode="before" validator and the request surfaced as HTTP 500 instead
+        # of a validation error.
+        messages = [{"role": "user", "content": "hi"}]
+        for bad_schema in (True, False, "{}", [1], 1):
+            with self.subTest(schema=bad_schema), self.assertRaises(ValidationError):
+                ChatCompletionRequest(
+                    model="test-model",
+                    messages=messages,
+                    response_format={"type": "json_schema", "schema": bad_schema},
+                )
+
+    def test_json_schema_legacy_shortcut_rejects_non_object_properties(self):
+        messages = [{"role": "user", "content": "hi"}]
+        for bad_properties in (["strict"], "strict", 1):
+            with self.subTest(properties=bad_properties), self.assertRaises(
+                ValidationError
+            ):
+                ChatCompletionRequest(
+                    model="test-model",
+                    messages=messages,
+                    response_format={
+                        "type": "json_schema",
+                        "schema": {"type": "object", "properties": bad_properties},
+                    },
+                )
+
+    def test_json_schema_legacy_shortcut_leaves_boolean_strict_in_schema(self):
+        # A boolean `strict` is a valid JSON Schema subschema, not a model field
+        # switch: it must survive in the schema instead of being popped.
+        messages = [{"role": "user", "content": "hi"}]
+        request = ChatCompletionRequest(
+            model="test-model",
+            messages=messages,
+            response_format={
+                "type": "json_schema",
+                "schema": {"type": "object", "properties": {"strict": True}},
+            },
+        )
+        json_format = request.response_format.json_schema
+        self.assertIsNone(json_format.strict)
+        self.assertEqual(json_format.schema_["properties"], {"strict": True})
+
+    def test_json_schema_legacy_shortcut_extracts_strict_subschema(self):
+        messages = [{"role": "user", "content": "hi"}]
+        request = ChatCompletionRequest(
+            model="test-model",
+            messages=messages,
+            response_format={
+                "type": "json_schema",
+                "schema": {
+                    "title": "T",
+                    "properties": {
+                        "strict": {"type": "boolean", "default": True},
+                        "a": {"type": "string"},
+                    },
+                },
+            },
+        )
+        json_format = request.response_format.json_schema
+        self.assertEqual(json_format.name, "T")
+        self.assertTrue(json_format.strict)
+        self.assertNotIn("strict", json_format.schema_["properties"])
+
     def test_schema_derived_strict_false_constraint_gated_on_renderer(self):
         """A `strict` field on the user's model doubles as the protocol switch.
 
