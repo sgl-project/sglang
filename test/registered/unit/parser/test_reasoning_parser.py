@@ -473,6 +473,29 @@ class TestStep5Detector(CustomTestCase):
         self.assertEqual(result.reasoning_text, "")
         self.assertEqual(result.normal_text, "<function=write>")
 
+    def test_text_parts_join_like_the_rendered_prefix(self):
+        detector = Step5Detector(
+            continue_final_message=True,
+            previous_content=[
+                ChatCompletionMessageContentTextPart(type="text", text="plan<tool_"),
+                ChatCompletionMessageContentTextPart(type="text", text="call>"),
+            ],
+        )
+        result = detector.parse_streaming_increment("more reasoning")
+        self.assertEqual(result.reasoning_text, "more reasoning")
+        self.assertEqual(result.normal_text, "")
+
+    def test_closed_text_part_prefix_without_streaming(self):
+        detector = Step5Detector(
+            continue_final_message=True,
+            previous_content=[
+                ChatCompletionMessageContentTextPart(type="text", text="plan</think>")
+            ],
+        )
+        result = detector.detect_and_parse("Use <think> here.")
+        self.assertEqual(result.reasoning_text, "")
+        self.assertEqual(result.normal_text, "Use <think> here.")
+
     def test_think_in_tool_arguments_of_the_first_chunk_is_kept(self):
         result = Step5Detector().parse_streaming_increment(
             'plan<tool_call>{"code": "<think>x"}</tool_call>'
