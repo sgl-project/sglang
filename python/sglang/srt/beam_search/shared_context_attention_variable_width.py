@@ -13,26 +13,12 @@
 # ==============================================================================
 """Variable-width shared-context attention: the host side.
 
-The beam decode graphs that take any beam width
-(SGLANG_BEAM_DECODE_GRAPH_FIXED_WIDTH unset) cannot record a width at capture. So
-instead of per-width buckets of gathered KV slots, a decode batch describes its
-beams in one small int32 layout that the kernels read on the GPU. One kernel
-launch then serves every beam width in the batch, and a graph captured for a row
-count replays any batch of at most that many rows.
-
-Terms:
-- group: the beams of one request. Its leader is the request's own batch row; its
-  members are rows appended after all requests' rows.
-- tile: up to BEAMS_PER_TILE consecutive beams of one group. The kernels work
-  tile by tile.
-- layout: one int32 tensor that lists a batch's tiles and, for the stream-K
-  kernel, its plan: the share of the batch's work that each of the kernel's CTAs
-  does. Its format is in
-  kernels/ops/attention/beam_shared_context_variable_width.py.
-
-The layout is built on the host once per decode step and uploaded once: into the
-graph's buffer when a graph replays the batch, into a tensor of its own otherwise.
-Every layer of the step reads that one upload.
+The beam decode graphs that take any beam width cannot record a width at capture.
+So a decode batch describes its beams in one small int32 layout (format:
+kernels/ops/attention/beam_shared_context_variable_width.py), built on the host
+once per decode step and uploaded once: into the graphs' buffer when a graph
+replays the batch, into a tensor of its own otherwise. One launch per layer then
+serves every beam width in the batch.
 """
 
 from __future__ import annotations
@@ -173,9 +159,8 @@ def build_variable_width_metadata(
     if rows_in_groups != num_rows:
         return None
 
-    # Header [tile count, real rows], then the stream-K plan, then each tile's
-    # fields: the order split_layout reads them in. The plan is before the tiles
-    # because its length does not depend on the batch.
+    # Header [tile count, real rows], the stream-K plan, then each tile's fields, in
+    # split_layout's order. The plan's length does not depend on the batch.
     parts = [np.array([len(tiles), num_rows], dtype=np.int32)]
     if stream_k_grid is not None:
         parts.append(
@@ -225,10 +210,8 @@ def allocate_graph_metadata(
     *,
     stream_k_grid: Optional[StreamKGrid],
 ) -> VariableWidthBeamAttentionMetadata:
-    """The metadata every beam graph captures: one zeroed layout buffer, long
-    enough for any batch of up to max_rows rows. A zeroed layout has no tiles and
-    no real rows, so the captured launch attends nothing and writes every output
-    row as zeros."""
+    """The metadata every beam graph captures: one zeroed layout buffer, long enough
+    for any batch of up to max_rows rows. A zeroed layout attends nothing."""
     from sglang.kernels.ops.attention.beam_shared_context_variable_width import (
         header_and_tiles_len,
     )
@@ -250,9 +233,8 @@ def allocate_graph_metadata(
 
 
 def device_layout(metadata: VariableWidthBeamAttentionMetadata, device) -> torch.Tensor:
-    """The layout on the GPU. The graphs' buffer is there already. A batch's is
-    uploaded by the first layer that runs it outside a graph, and kept for the
-    step's other layers."""
+    """The layout on the GPU: the graphs' buffer, or a batch's own upload, made by
+    the first layer that runs outside a graph and kept for the step's other layers."""
     if metadata.layout is None:
         metadata.layout = metadata.host_layout.to(device, non_blocking=True)
     return metadata.layout
@@ -261,9 +243,8 @@ def device_layout(metadata: VariableWidthBeamAttentionMetadata, device) -> torch
 def device_layout_parts(
     metadata: VariableWidthBeamAttentionMetadata, device
 ) -> LayoutParts:
-    """The layout on the GPU as its parts, which the kernels take. A batch's layout
-    is split once per decode step and the graphs' buffer once, so a layer's launch
-    makes no views."""
+    """The layout on the GPU as the parts the kernels take, split once per decode
+    step (the graphs' buffer once in all), so a layer's launch makes no views."""
     if metadata.layout_parts is None:
         from sglang.kernels.ops.attention.beam_shared_context_variable_width import (
             split_layout,
@@ -281,9 +262,8 @@ def device_layout_parts(
 
 
 def _attention_kernel(stream_k: bool):
-    """The kernel a layout runs, chosen by SGLANG_USE_BEAM_SHARED_CONTEXT_STREAM_K.
-    Both take the same inputs; the stream-K kernel also takes its plan and grid
-    size. Its module says how the two differ."""
+    """The kernel a layout runs, chosen by SGLANG_USE_BEAM_SHARED_CONTEXT_STREAM_K;
+    the stream-K kernel also takes its plan and grid size."""
     if stream_k:
         from sglang.kernels.ops.attention.beam_shared_context_variable_width_stream_k import (
             shared_context_attention_variable_width_stream_k,

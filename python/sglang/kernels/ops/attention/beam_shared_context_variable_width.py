@@ -13,38 +13,13 @@
 # ==============================================================================
 """Shared-context beam attention for beam requests of any widths, in one launch.
 
-Every beam of a request attends to the request's prompt and to the tokens that
-beam has generated. The beams of a request share the prompt's K/V, so a program
-reads each prompt block once for up to BLOCK_M beams.
-
-Terms:
-- group: the rows of one beam request, a leader row and member rows. Beam 0 is
-  the leader; beam i >= 1 is member row `first member row + i - 1`.
-- pool row: a batch row's row of req_to_token, req_pool_indices[row]. It lists
-  the KV slots of the row's tokens.
-- tile: up to BLOCK_M consecutive beams of one group. A kernel attends a tile's
-  beams together.
-- real rows: the rows of the batch; each is in exactly one tile. A CUDA graph
-  captured for more rows has padding rows after them; they are in no tile and
-  their output is written as zeros.
-- work unit: one step of attending a tile for one query head. A tile's work
-  units are its prompt blocks (BLOCK_N tokens each), then its decode steps.
-
-The layout is one int32 tensor that the host writes per batch
-(srt/beam_search/shared_context_attention_variable_width.py), its parts back to back:
-- header: [number of tiles, number of real rows]
-- for the stream-K kernel only: its plan
-  (beam_shared_context_variable_width_stream_k.py), of one length for any batch
-- per tile: (leader row, first member row, members, prompt length, first beam)
-The kernels take the parts as separate tensors, views of that one upload
-(split_layout). The tensor may be longer than a batch's layout:
-the header counts the tiles, and no tile past them is read.
-Beam widths live in this tensor, not in the launch arguments, so a graph captured
-for a row count replays for any widths that add up to at most that many rows.
-
-KV slots come from req_to_token. Prompt tokens are read through the leader's pool
-row. A beam's generated tokens are read through its own pool row, from the prompt
-length up to the leader's sequence length: the beams of a group are equally long.
+Every beam attends to its request's prompt and to its own generated tokens. A tile
+is up to BLOCK_M consecutive beams of one request: beam 0 is the leader row, beam i
+the member row `first member row + i - 1`. The host writes one int32 layout per
+batch (srt/beam_search/shared_context_attention_variable_width.py): [tiles, real
+rows], the stream-K plan if any, then (leader row, first member row, members,
+prompt length, first beam) per tile. Rows past the real rows are a graph's padding
+and are written as zeros.
 """
 
 from __future__ import annotations
@@ -66,9 +41,8 @@ from sglang.kernels.ops.attention.beam_shared_context import (
 _BLOCK_N = 64
 _NUM_STAGES = 3
 _NUM_WARPS = 8
-# Programs per SM. The grid is fixed, so that a graph can keep it, and program p
-# of a query head takes tiles p, p + programs_per_head, ...; more programs than
-# SMs even out tiles of different lengths. Chosen by measurement.
+# Programs per SM; program p of a query head takes tiles p, p + programs_per_head,
+# and so on. The grid is fixed so that a graph can keep it. Chosen by measurement.
 _PROGRAMS_PER_SM = 8
 
 # int32 entries of the layout's header and of one tile.
@@ -113,11 +87,7 @@ def read_tile(
     TILE_FIELDS: tl.constexpr,
 ):
     """Batch rows of a tile's beams: (rows, beam_mask, leader_row, prompt_len).
-
-    A group's last tile can hold fewer than BLOCK_M beams. beam_mask is False at
-    the positions past them; their row is the leader's, so that it is a valid
-    index, and callers mask every load and store with beam_mask.
-    """
+    Positions past a short last tile are masked and point at the leader's row."""
     tile_fields = tiles + TILE_FIELDS * tile_idx
     leader_row = tl.load(tile_fields)
     first_member_row = tl.load(tile_fields + 1)
@@ -211,12 +181,8 @@ def zero_padding_rows(
     BLOCK_M: tl.constexpr,  # rows zeroed per store
     BLOCK_D: tl.constexpr,  # HEAD_DIM rounded up to a power of 2
 ):
-    """Zero one query head of the padding rows [num_real_rows, num_rows).
-
-    No tile writes them and the output buffer starts uninitialized. The programs
-    share the rows in blocks of BLOCK_M: program p takes blocks p,
-    p + num_programs, and so on.
-    """
+    """Zero one query head of the padding rows [num_real_rows, num_rows), which no
+    tile writes. Program p takes row blocks p, p + num_programs, and so on."""
     row_offsets = tl.arange(0, BLOCK_M)
     dim_offsets = tl.arange(0, BLOCK_D)
     first_row = num_real_rows + program * BLOCK_M
@@ -401,11 +367,7 @@ def attend_tile(
     INT64_KV_OFFSETS: tl.constexpr,  # False needs every K/V element offset < 2^31
 ):
     """Attend one tile for one query head over its work units [work_start, work_end).
-
-    Returns (rows, beam_mask, max_values, normalizers, accumulator): the tile's
-    batch rows, which of its beams exist, and the softmax state after those work
-    units. The attention output of a whole tile is accumulator / normalizers.
-    """
+    Returns (rows, beam_mask, max_values, normalizers, accumulator)."""
     kv_head = q_head // Q_PER_KV
     beam_offsets = tl.arange(0, BLOCK_M)
     dim_offsets = tl.arange(0, BLOCK_D)
@@ -586,9 +548,8 @@ def _variable_width_shared_context_kernel(
 
 
 def _programs_per_head(q_heads: int) -> int:
-    """Programs per query head, the grid's first axis; the whole grid then has
-    about _PROGRAMS_PER_SM programs per SM. It depends on the device and the
-    model only, so a graph keeps it for any batch."""
+    """Programs per query head, the grid's first axis: about _PROGRAMS_PER_SM per
+    SM. It depends on the device and the model only, so a graph keeps it."""
     return max(1, triton.cdiv(_PROGRAMS_PER_SM * current_arch().num_sms, q_heads))
 
 
@@ -635,34 +596,21 @@ def check_variable_width_inputs(
 
 
 def shared_context_attention_variable_width(
-    q: torch.Tensor,
-    k_buffer: torch.Tensor,
+    q: torch.Tensor,  # [rows, q_heads, head_dim], float16 or bfloat16
+    k_buffer: torch.Tensor,  # [kv_slots, kv_heads, head_dim], the dtype of q
     v_buffer: torch.Tensor,
-    req_to_token: torch.Tensor,
-    req_pool_indices: torch.Tensor,
-    seq_lens: torch.Tensor,
-    tile_count: torch.Tensor,
+    req_to_token: torch.Tensor,  # [pool rows, max context] int32, each token's KV slot
+    req_pool_indices: torch.Tensor,  # [rows] int32 or int64, each row's pool row
+    seq_lens: torch.Tensor,  # [rows] int32 or int64
+    tile_count: torch.Tensor,  # with row_count and tiles: the layout's parts
     row_count: torch.Tensor,
     tiles: torch.Tensor,
     *,
-    block_m: int,
+    block_m: int,  # beams per tile, as the layout was built
     softmax_scale: float,
 ) -> torch.Tensor:
-    """Attention of every beam of every group in one launch, for any beam widths.
-
-    - `q`: [rows, q_heads, head_dim], float16 or bfloat16.
-    - `k_buffer`, `v_buffer`: [kv_slots, kv_heads, head_dim], the dtype of `q`.
-    - `req_to_token`: [pool rows, max context] int32, the KV slot of each token.
-    - `req_pool_indices`, `seq_lens`: [rows] int32 or int64, each row's pool row
-      and sequence length.
-    - `tile_count`, `row_count`, `tiles`: the parts of the batch's layout
-      (split_layout).
-    - `block_m`: beams per tile; it must be the tile size the layout was built with.
-    Returns the output, like `q`. The padding rows, those past the layout's real
-    rows, are zeros.
-    One program reads a tile's whole prompt; the stream-K kernel of this layout
-    splits long prompts over programs.
-    """
+    """Attention of every beam of every request in one launch, for any beam widths.
+    Returns the output, shaped like `q`; rows past the layout's real rows are zeros."""
     check_variable_width_inputs(
         q=q,
         k_buffer=k_buffer,
