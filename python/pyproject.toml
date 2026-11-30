@@ -37,7 +37,7 @@ dependencies = [
   "easydict",  # Required by remote model code (e.g. DeepSeek-OCR) loaded via trust_remote_code; validated by transformers 5.4+ check_imports
   "einops",
   "fastapi",
-  "flashinfer_python[cu13]==0.7.4", # keep it aligned with jit-cache version in Dockerfile
+  "flashinfer_python[cu13]==0.7.5.post1", # keep it aligned with jit-cache version in Dockerfile
   "gguf",
   "grpcio>=1.81.1",
   "grpcio-health-checking>=1.81.1",
@@ -166,7 +166,7 @@ http2 = [
 ]
 
 fastokens = [
-  "fastokens>=0.3.2",
+  "fastokens>=0.3.5",
 ]
 
 # --cuda-graph-persistence (docs/advanced_features/cuda_graph_persistence).

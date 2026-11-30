@@ -5,6 +5,7 @@ from unittest.mock import patch
 
 import torch
 
+from sglang.srt.sampling.logit_bias import LogitBiasEntries, apply_logit_bias
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.sampling.sampling_params import TOP_K_ALL
 from sglang.srt.sampling.sampling_params_pool import SamplingParamsPool, SamplingRows
@@ -30,6 +31,7 @@ def _req(
     filler_seed=0,
     penalty_index=None,
     watermark=None,
+    logit_bias=None,
 ):
     return SimpleNamespace(
         kv=SimpleNamespace(req_pool_idx=slot),
@@ -40,9 +42,13 @@ def _req(
             min_p=min_p,
             sampling_seed=seed,
             watermark=watermark,
+            logit_bias=logit_bias,
         ),
         filler_seed=filler_seed,
         penalty_index=penalty_index,
+        logit_bias_entries=(
+            None if logit_bias is None else LogitBiasEntries.parse(logit_bias)
+        ),
     )
 
 
@@ -190,7 +196,7 @@ class TestSamplerParams(_PoolTestCase):
         self.assertEqual(rest.facts.max_top_k, 20)
 
     def test_rows_fields_are_sampling_batch_info_fields(self):
-        """set_rows sets the rows by name and copy_for_forward copies only
+        """set_step_state sets the rows by name and copy_for_forward copies only
         dataclass fields, so a SamplingRows field SamplingBatchInfo does not
         declare would not reach the forward."""
         fields = {f.name for f in dataclasses.fields(SamplingBatchInfo)}
@@ -279,24 +285,6 @@ class TestPenaltyIndices(_PoolTestCase):
         self.assertEqual(step.kinds, 5)
         self.assertIsNone(_gather(pool, [1, 4]).step_penalties)
 
-    def test_set_rows_reads_the_step_penalties_from_the_pool(self):
-        pool = SamplingParamsPool(
-            num_rows=NUM_ROWS, vocab_size=VOCAB_SIZE, device=DEVICE
-        )
-        req = _req(2)
-        req.sampling_params.frequency_penalty = 0.5
-        req.sampling_params.presence_penalty = 0.0
-        req.sampling_params.repetition_penalty = 1.0
-        req.sampling_params.min_new_tokens = 0
-        pool.penalty_status_pool.alloc([req])
-        pool.write([req, _req(3)])
-        info = SamplingBatchInfo(vocab_size=8, device=DEVICE)
-
-        info.set_rows(_gather(pool, [3, 2]))
-
-        self.assertEqual(info.step_penalties.batch_indices.tolist(), [1])
-        self.assertEqual(info.step_penalties.penalty_indices.tolist(), [0])
-
 
 class TestSlotLifecycle(_PoolTestCase):
     def test_readmission_after_retraction_keeps_the_penalty_index(self):
@@ -335,6 +323,72 @@ class TestSlotLifecycle(_PoolTestCase):
         self.assertIsNone(rows.watermark)
         self.assertEqual(pool.table.values[pool.table.PENALTY_INDEX, 3].item(), -1)
         self.assertEqual(pool.table.values[pool.table.WATERMARK, 3].item(), 0)
+
+
+BIAS_VOCAB_SIZE = 16
+
+
+def _applied_bias(rows: SamplingRows) -> torch.Tensor:
+    """The gathered logit_bias added to zero logits, one row per batch row."""
+    logits = torch.zeros(len(rows.top_ks), BIAS_VOCAB_SIZE)
+    apply_logit_bias(logits, SimpleNamespace(logit_bias=rows.logit_bias))
+    return logits
+
+
+def _dense(*row_biases) -> torch.Tensor:
+    expected = torch.zeros(len(row_biases), BIAS_VOCAB_SIZE)
+    for row, bias in enumerate(row_biases):
+        for token_id, value in bias.items():
+            expected[row, int(token_id)] = value
+    return expected
+
+
+class TestLogitBias(_PoolTestCase):
+    def test_gather_reads_each_rows_entries_in_batch_order(self):
+        pool = SamplingParamsPool(
+            num_rows=NUM_ROWS, vocab_size=VOCAB_SIZE, device=DEVICE
+        )
+        a, c = {"1": 2.0, "15": -1.5}, {"0": -100.0, "7": 0.25, "8": 3.0}
+        pool.write([_req(5, logit_bias=a), _req(2), _req(4, logit_bias=c)])
+
+        rows = _gather(pool, [4, 2, 5])
+
+        self.assertTrue(torch.equal(_applied_bias(rows), _dense(c, {}, a)))
+
+    def test_compaction_keeps_every_live_run(self):
+        """Admissions of one to three requests past the store's capacity compact
+        and grow it; every slot still reads its latest request's entries."""
+        pool = SamplingParamsPool(
+            num_rows=NUM_ROWS, vocab_size=VOCAB_SIZE, device=DEVICE
+        )
+        generator = torch.Generator().manual_seed(0)
+        latest = [{} for _ in range(NUM_ROWS)]
+        for _ in range(40):
+            num_reqs = int(torch.randint(1, 4, (1,), generator=generator))
+            admitted = (1 + torch.randperm(NUM_ROWS - 1, generator=generator))[
+                :num_reqs
+            ]
+            for slot in admitted.tolist():
+                num_entries = int(
+                    torch.randint(0, BIAS_VOCAB_SIZE, (1,), generator=generator)
+                )
+                token_ids = torch.randperm(BIAS_VOCAB_SIZE, generator=generator)[
+                    :num_entries
+                ]
+                values = torch.randn(num_entries, generator=generator)
+                latest[slot] = dict(zip(map(str, token_ids.tolist()), values.tolist()))
+            pool.write([_req(s, logit_bias=latest[s]) for s in admitted.tolist()])
+
+            slots = list(range(1, NUM_ROWS))
+            rows = _gather(pool, slots)
+            self.assertTrue(
+                torch.equal(_applied_bias(rows), _dense(*(latest[s] for s in slots)))
+            )
+        # Compaction drops rewritten runs, so the buffer stays within twice the
+        # largest live total.
+        self.assertLessEqual(
+            pool.logit_bias_store.buffer.shape[1], 2 * BIAS_VOCAB_SIZE * NUM_ROWS
+        )
 
 
 class TestWatermarkFields(_PoolTestCase):
