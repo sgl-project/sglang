@@ -1079,7 +1079,10 @@ mod tests {
             .try_send(ResponseItem::Done(ChunkEvent {
                 completion_tokens: 1,
                 finish_reason: Some(crate::message::finish_reason::FinishReason::Known(
-                    crate::message::finish_reason::FinishKind::Stop { matched: None },
+                    crate::message::finish_reason::FinishKind::Stop {
+                        matched: None,
+                        matched_offset_from_end: None,
+                    },
                 )),
                 ..Default::default()
             }))

@@ -1208,7 +1208,10 @@ mod tests {
     }
 
     fn stop() -> Option<FinishReason> {
-        Some(FinishReason::Known(FinishKind::Stop { matched: None }))
+        Some(FinishReason::Known(FinishKind::Stop {
+            matched: None,
+            matched_offset_from_end: None,
+        }))
     }
 
     /// A terminal chunk with the given extras metadata.

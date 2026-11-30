@@ -478,7 +478,11 @@ fn handle_chunk(
     };
     // Stop STRING: trim it (and anything after) from the decoded delta's tail.
     if let Some(Matched::Str(stop)) = &matched {
-        trim_stop_str(&mut delta_text, stop, no_stop_trim);
+        let offset_from_end = ev
+            .finish_reason
+            .as_ref()
+            .and_then(|fr| fr.matched_offset_from_end());
+        trim_stop_str(&mut delta_text, stop, offset_from_end, no_stop_trim);
     }
 
     // Streaming → Streaming (finish:false) or Streaming → Finalizing (finish:true).
@@ -557,13 +561,20 @@ fn trim_matched_stop_token<'a>(
 }
 
 /// Remove the matched stop string from the decoded final chunk (Python
-/// `trim_matched_stop`, string branch); `no_stop_trim` keeps it. Truncates at
-/// the FIRST occurrence.
-fn trim_stop_str(text: &mut String, stop: &str, no_stop_trim: bool) {
+/// `trim_matched_stop`, string branch); `no_stop_trim` keeps it. Truncates where
+/// `offset_from_end` (characters back from the end of the output) puts the stop
+/// string, if the chunk holds it there: a reasoning section in the same chunk
+/// may quote the stop string. Otherwise truncates at the FIRST occurrence.
+fn trim_stop_str(text: &mut String, stop: &str, offset_from_end: Option<u64>, no_stop_trim: bool) {
     if stop.is_empty() {
         return;
     }
-    if let Some(pos) = text.find(stop) {
+    let reported = offset_from_end
+        .and_then(|offset| usize::try_from(offset).ok()?.checked_sub(1))
+        .and_then(|back| text.char_indices().nth_back(back))
+        .map(|(pos, _)| pos)
+        .filter(|&pos| text[pos..].starts_with(stop));
+    if let Some(pos) = reported.or_else(|| text.find(stop)) {
         text.truncate(if no_stop_trim { pos + stop.len() } else { pos });
     }
 }
@@ -622,26 +633,94 @@ mod tests {
     #[test]
     fn trim_stop_str_matches_base() {
         let mut t = " 1, 2, 3".to_string();
-        trim_stop_str(&mut t, "3", false);
+        trim_stop_str(&mut t, "3", None, false);
         assert_eq!(t, " 1, 2, ");
 
         let mut t = " 1, 2, 3".to_string();
-        trim_stop_str(&mut t, "3", true);
+        trim_stop_str(&mut t, "3", None, true);
         assert_eq!(t, " 1, 2, 3");
 
         // Empty / absent stop is a no-op.
         let mut t = "abc".to_string();
-        trim_stop_str(&mut t, "", false);
+        trim_stop_str(&mut t, "", None, false);
         assert_eq!(t, "abc");
 
         // The stop can occur twice in the final chunk
         let mut t = "a STOP b STOP".to_string();
-        trim_stop_str(&mut t, "STOP", false);
+        trim_stop_str(&mut t, "STOP", None, false);
         assert_eq!(t, "a ");
 
         let mut t = "a STOP b STOP".to_string();
-        trim_stop_str(&mut t, "STOP", true);
+        trim_stop_str(&mut t, "STOP", None, true);
         assert_eq!(t, "a STOP");
+    }
+
+    /// The reported offset counts characters back from the end, like Python's
+    /// `len(output) - offset` ("STOPé" is 5 characters, 6 bytes). The trim falls
+    /// back to the first occurrence when the stop string is not at the reported
+    /// position, or the position is before the chunk.
+    #[test]
+    fn trim_stop_str_prefers_the_reported_occurrence() {
+        let trim = |offset, no_stop_trim| {
+            let mut t = "a STOP b STOPé".to_string();
+            trim_stop_str(&mut t, "STOP", offset, no_stop_trim);
+            t
+        };
+        assert_eq!(trim(Some(5), false), "a STOP b ");
+        assert_eq!(trim(Some(5), true), "a STOP b STOP");
+        for offset in [Some(0), Some(4), Some(6), Some(100)] {
+            assert_eq!(trim(offset, false), "a ", "{offset:?}");
+        }
+    }
+
+    /// A final chunk that holds the reasoning section and the answer (a
+    /// non-streaming request's last chunk, or a speculative block) is trimmed
+    /// at the occurrence the finish reason reports, not at the quote in the
+    /// reasoning; without the key it is trimmed at the first occurrence.
+    #[test]
+    fn final_chunk_trims_the_stop_string_at_the_reported_occurrence() {
+        let (backend, _) = byte_level_backend("reported-stop");
+        let ids: TokenIds = "say STOP</think>a STOP"
+            .bytes()
+            .map(|b| i64::from(byte_id(b)))
+            .collect();
+        for (finish, expected) in [
+            (
+                serde_json::json!({
+                    "type": "stop", "matched": "STOP", "matched_offset_from_end": 4
+                }),
+                "say STOP</think>a ",
+            ),
+            (
+                serde_json::json!({ "type": "stop", "matched": "STOP" }),
+                "say ",
+            ),
+        ] {
+            let (tx, mut rx) = mpsc::channel::<ResponseItem>(4);
+            let mut table = HashMap::new();
+            table.insert(
+                Rid::from("1"),
+                DetokState {
+                    sink: ResponseSink::Local(tx),
+                    decode_logprob_text: false,
+                    no_stop_trim: false,
+                    decoder: backend.new_decoder(false, true),
+                    fsm: RequestState::Queued,
+                },
+            );
+            let (tm_tx, _tm_rx) = flume::unbounded::<AbortSource>();
+            let ev = ChunkEvent {
+                rid: Rid::from("1"),
+                token_ids: ids.clone(),
+                finish_reason: Some(serde_json::from_value(finish.clone()).unwrap()),
+                ..Default::default()
+            };
+            handle_chunk(&mut table, ev, &backend, &tm_tx);
+            match rx.try_recv() {
+                Ok(ResponseItem::Done(out)) => assert_eq!(out.text, expected, "{finish}"),
+                other => panic!("expected Done, got {other:?}"),
+            }
+        }
     }
 
     #[test]

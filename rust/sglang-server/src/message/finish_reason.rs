@@ -14,7 +14,9 @@ use serde::{Deserialize, Serialize};
 pub enum Matched {
     Token(i64),
     Str(String),
-    Tokens(Vec<i64>),
+    /// Boxed, as the rarest shape, so `Stop` holds `matched_offset_from_end`
+    /// without widening every [`ChunkEvent`] (see `chunk_event_frame_stays_small`).
+    Tokens(Box<[i64]>),
 }
 
 /// The finish reasons this build knows, keyed by the `type` tag Python writes.
@@ -28,6 +30,12 @@ pub enum FinishKind {
     Stop {
         #[serde(default)]
         matched: Option<Matched>,
+        /// `FINISH_MATCHED_STR`: characters from the start of the stop string
+        /// that ended the request to the end of the kept output. Python writes
+        /// it only when a reasoning section, which may quote the stop string,
+        /// precedes the answer; boxed so every [`ChunkEvent`] stays small.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        matched_offset_from_end: Option<Box<u64>>,
     },
     /// `FINISH_LENGTH` — hit `max_new_tokens` (or the context limit).
     Length {
@@ -102,7 +110,19 @@ impl FinishReason {
     /// length/abort and for an unknown type.
     pub fn matched(&self) -> Option<&Matched> {
         match self {
-            FinishReason::Known(FinishKind::Stop { matched }) => matched.as_ref(),
+            FinishReason::Known(FinishKind::Stop { matched, .. }) => matched.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// Where the matched stop string starts, in characters back from the end of
+    /// the kept output, when the scheduler reports it.
+    pub fn matched_offset_from_end(&self) -> Option<u64> {
+        match self {
+            FinishReason::Known(FinishKind::Stop {
+                matched_offset_from_end,
+                ..
+            }) => matched_offset_from_end.as_deref().copied(),
             _ => None,
         }
     }
@@ -195,7 +215,7 @@ mod tests {
         );
         assert_eq!(
             m(serde_json::json!({"type": "stop", "matched": [9, 10]})),
-            Some(Matched::Tokens(vec![9, 10]))
+            Some(Matched::Tokens(vec![9, 10].into()))
         );
         // A stop with no `matched`, and the non-stop reasons.
         assert_eq!(m(serde_json::json!({"type": "stop"})), None);
@@ -213,6 +233,7 @@ mod tests {
             serde_json::json!({"type": "stop", "matched": 9}),
             serde_json::json!({"type": "stop", "matched": "</s>"}),
             serde_json::json!({"type": "stop", "matched": [9, 10]}),
+            serde_json::json!({"type": "stop", "matched": "</s>", "matched_offset_from_end": 4}),
             serde_json::json!({"type": "length", "length": 8, "ignored_stop": null}),
             serde_json::json!({"type": "length", "length": 8, "ignored_stop": {"position": 2}}),
             serde_json::json!({
