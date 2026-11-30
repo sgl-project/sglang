@@ -185,9 +185,11 @@ class Spec(msgspec.Struct):
         bool,
         Arg(
             help="(Resolved) A DFLASH draft keeps its KV in a per-request ring of "
-            "window + verify-block rows. On for an all-sliding-window MLA draft on "
-            "trtllm_mla / cutedsl_mla, and for an all-sliding-window MHA draft on "
-            "trtllm_mha / fa4, unless SGLANG_ENABLE_DFLASH_DRAFT_KV_RING=0.",
+            "window + verify-block rows. Off unless "
+            "SGLANG_ENABLE_DFLASH_DRAFT_KV_RING=1; then on for an "
+            "all-sliding-window MLA draft on trtllm_mla / cutedsl_mla, and for an "
+            "all-sliding-window MHA draft on trtllm_mha / fa4. Under PD, set it on "
+            "both roles.",
             no_cli=True,
             resolvable=True,
         ),
@@ -203,6 +205,12 @@ class Spec(msgspec.Struct):
             choices=MOE_RUNNER_BACKEND_CHOICES,
             resolvable=True,
         ),
+    ] = None
+    # Recorded by the speculative hook: a draft backend the user passed, or the
+    # target's explicit one the draft inherits unchanged.
+    _speculative_moe_runner_backend_explicitly_set: A[
+        Optional[bool],
+        Arg(no_cli=True),
     ] = None
     speculative_moe_a2a_backend: A[
         Optional[str],
