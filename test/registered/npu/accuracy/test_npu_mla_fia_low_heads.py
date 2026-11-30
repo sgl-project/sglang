@@ -1,4 +1,4 @@
-"""Single-card Ascend 950 accuracy for the framework's paged MLA decode path."""
+"""Single-card A3/A5 accuracy for the framework's eager MLA FIA decode path."""
 
 import math
 import sys
@@ -10,19 +10,18 @@ import torch
 
 from sglang.test.ci.ci_register import register_npu_ci
 
+register_npu_ci(est_time=45, suite="extra-b-test-1-npu-a3")
+register_npu_ci(est_time=45, suite="nightly-test-1-npu-a3", nightly=True)
 register_npu_ci(est_time=90, suite="nightly-acc-test-4-npu-a5", nightly=True)
 
 
 @pytest.fixture(scope="module")
-def a5():
-    from sgl_kernel_npu.operators.utils.generation import Generation, get_hardware
-
+def npu():
     from sglang.srt.hardware_backend.npu.attention.mla_preprocess import (
         is_fia_nz,
         is_mla_preprocess_enabled,
     )
 
-    assert get_hardware().generation is Generation.ARCH35
     with pytest.MonkeyPatch.context() as env:
         env.setenv("SGLANG_USE_FIA_NZ", "0")
         env.setenv("SGLANG_NPU_USE_MLAPO", "0")
@@ -35,8 +34,9 @@ def a5():
 
 @pytest.mark.parametrize("heads", range(1, 9), ids=lambda n: f"{n}q-1kv")
 @pytest.mark.parametrize("modelslim", [False, True], ids=["bf16-fia-v1", "fp8-fia-v2"])
-def test_paged_mla_decode(a5, heads, modelslim):
+def test_paged_mla_decode(npu, heads, modelslim):
     from sgl_kernel_npu.operators import attention
+    from sgl_kernel_npu.operators.utils.generation import Generation, get_hardware
 
     from sglang.srt.hardware_backend.npu.attention import ascend_backend
     from sglang.srt.hardware_backend.npu.memory_pool_npu import NPUMLATokenToKVPool
@@ -45,6 +45,9 @@ def test_paged_mla_decode(a5, heads, modelslim):
     )
     from sglang.srt.layers.radix_attention import RadixAttention
     from sglang.srt.runtime_context import get_parallel
+
+    if modelslim and get_hardware().generation is Generation.ARCH22:
+        pytest.skip("The ModelSlim MLA FP8 KV cache requires A5")
 
     # DeepSeek-V2 MLA uses the pre-absorption QK scale, including YaRN.
     latent, rope, page = 512, 64, 128
@@ -61,8 +64,8 @@ def test_paged_mla_decode(a5, heads, modelslim):
 
     query = randn(2, heads, latent + rope)
     cache = randn(5, page, 1, latent + rope)
-    q, q_rope = (t.contiguous().to(a5) for t in query.split((latent, rope), dim=-1))
-    kv, k_rope = (t.contiguous().to(a5) for t in cache.split((latent, rope), dim=-1))
+    q, q_rope = (t.contiguous().to(npu) for t in query.split((latent, rope), dim=-1))
+    kv, k_rope = (t.contiguous().to(npu) for t in cache.split((latent, rope), dim=-1))
     ref_q_rope = query[..., latent:].float()
     q_descale = None
     if modelslim:
@@ -73,7 +76,7 @@ def test_paged_mla_decode(a5, heads, modelslim):
             qk_rope_head_dim=rope,
             params_dtype=torch.bfloat16,
         )
-        layer.to(a5)
+        layer.to(npu)
         layer.fa_k_scale.data.fill_(1 / 32)
         layer.fa_k_scale.modelslim_loaded = True
         scheme.process_weights_after_loading(layer)
@@ -98,7 +101,7 @@ def test_paged_mla_decode(a5, heads, modelslim):
             kv_lora_rank=latent,
             qk_rope_head_dim=rope,
             layer_num=1,
-            device=a5.type,
+            device=npu.type,
             enable_memory_saver=False,
             modelslim_cache_layout=(
                 scheme.get_cache_layout(use_mla_backend=True) if modelslim else None
@@ -118,7 +121,7 @@ def test_paged_mla_decode(a5, heads, modelslim):
         key_buffer.flatten(0, 1)[slot].view(torch.uint8).zero_()
         rope_buffer.flatten(0, 1)[slot].zero_()
     current_k, current_rope = (
-        t.contiguous().to(a5)
+        t.contiguous().to(npu)
         for t in cache.flatten(0, 1)[slots].split((latent, rope), dim=-1)
     )
 
@@ -131,12 +134,12 @@ def test_paged_mla_decode(a5, heads, modelslim):
         rope,
     )
     backend.forward_metadata = ascend_backend.ForwardMetadata(
-        block_tables=table.to(a5), seq_lens_cpu_list=lengths
+        block_tables=table.to(npu), seq_lens_cpu_list=lengths
     )
     backend.token_to_kv_pool = pool
     batch = SimpleNamespace(
         batch_size=len(lengths),
-        out_cache_loc=torch.tensor(slots, dtype=torch.int64, device=a5),
+        out_cache_loc=torch.tensor(slots, dtype=torch.int64, device=npu),
     )
     public_op = getattr(attention, operator)
     assert getattr(ascend_backend, operator) is public_op

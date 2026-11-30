@@ -2900,11 +2900,6 @@ class AscendAttnBackend(AttentionBackend):
                             dtype=query.dtype,
                             device=query.device,
                         )
-                        if is_npu_arch35():
-                            raise RuntimeError(
-                                "Legacy flash_attention_qlens is unavailable on A5. "
-                                "Restart with ASCEND_USE_FIA=1 or select a supported attention backend."
-                            )
                         flash_attention_qlens(
                             query=query,
                             key_cache=k_cache,
@@ -4388,10 +4383,6 @@ class AscendAttnBackend(AttentionBackend):
                 topk_indices,
             )
 
-        is_a5_mla = self.use_mla and is_npu_arch35()
-        if is_a5_mla and not self.use_fia:
-            raise RuntimeError("A5 MLA decode requires ASCEND_USE_FIA=1.")
-
         if (
             self.graph_mode
             and not self.enable_torch_compile
@@ -4636,11 +4627,6 @@ class AscendAttnBackend(AttentionBackend):
                         device=query.device,
                     )
 
-                    if is_npu_arch35():
-                        raise RuntimeError(
-                            "Legacy paged_attention is unavailable on A5. "
-                            "Restart with ASCEND_USE_FIA=1 or select a supported attention backend."
-                        )
                     paged_attention(
                         query=query,
                         key_cache=k_cache,
@@ -4718,9 +4704,7 @@ class AscendAttnBackend(AttentionBackend):
             kv_c = self.token_to_kv_pool.get_key_buffer(layer.layer_id)
             k_pe = self.token_to_kv_pool.get_value_buffer(layer.layer_id)
 
-            if self.use_fia and (
-                is_a5_mla or layer.tp_q_head_num // layer.tp_k_head_num >= 8
-            ):
+            if self.use_fia:
                 if is_fia_nz():
                     kv_c = _reshape_kv_for_fia_nz(
                         kv_c, layer.tp_k_head_num, self.kv_lora_rank, self.page_size
