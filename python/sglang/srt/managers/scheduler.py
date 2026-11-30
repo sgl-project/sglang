@@ -242,6 +242,7 @@ from sglang.srt.managers.prefill_delayer import (
     PrefillDelayerSinglePassExecutor,
     RecentPrefillBatchSizeTracker,
 )
+from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import (
     FINISH_ABORT,
     MultimodalInputs,
@@ -249,7 +250,6 @@ from sglang.srt.managers.req_types import (
 )
 from sglang.srt.managers.schedule_batch import (
     NextBatchPlan,
-    Req,
     ScheduleBatch,
     retract_all,
     schedule_batch_field_names,
