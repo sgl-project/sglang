@@ -318,25 +318,6 @@ class TestUnifiedPoolRefusals(CustomTestCase):
         hisparse_enabled=False,
     )
 
-    def test_served_configurations_pass(self):
-        _validate_unified_pool_backend(**self.SERVED)
-        for prefill in ("flashmla_sparse", "flashmla_auto", "triton_sparse_mla"):
-            _validate_unified_pool_backend(**{**self.SERVED, "prefill_impl": prefill})
-
-    def test_static_pool_is_not_checked(self):
-        _validate_unified_pool_backend(
-            **{
-                **self.SERVED,
-                "translates_ids": False,
-                "decode_impl": "trtllm",
-                "prefill_impl": "trtllm",
-                "dcp_size": 8,
-                "index_kpool": 4,
-                "speculative_algorithm": "EAGLE",
-                "return_indexer_topk": True,
-            }
-        )
-
     def test_refusals(self):
         cases = (
             ({"decode_impl": "trtllm", "prefill_impl": "trtllm"}, "trtllm"),

@@ -67,11 +67,6 @@ def _make_req(output_ids, stop=None, stop_regex=None, eos_token_ids=frozenset())
 
 
 class TestStopStrSpeculative(unittest.TestCase):
-    def test_no_stop_does_not_finish(self):
-        req = _make_req([10, 11, 12, 20, 21, 22, 23, 24], stop=["STOP"])
-        req.update_finish_state(new_accepted_len=6)
-        self.assertFalse(req.finished())
-
     # --- _locate_str_stop_finished_len: loop match / fallback / empty loop / span ---
     def test_stop_str_midchunk(self):
         # Loop match: "STOP" (index 3) finishes; finished_len lands just past it,

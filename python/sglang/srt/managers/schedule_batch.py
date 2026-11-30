@@ -574,8 +574,8 @@ class Req(ReqDllmMixin):
         self.sampling_params = sampling_params
         # Seed this row samples with in a seeded batch when it has no sampling_seed.
         self.filler_seed = filler_seed
-        # Index in the scheduler's PenaltyStatusPool, held while the request uses
-        # a penalty; a retraction keeps it.
+        # Index in the sampling params pool's PenaltyStatusPool, held while the
+        # request uses a penalty; a retraction keeps it.
         self.penalty_index: Optional[int] = None
         self.custom_logit_processor = custom_logit_processor
         # Running page count of DeepseekOCRNoRepeatNGramLogitProcessor's page guard.
@@ -916,7 +916,7 @@ class Req(ReqDllmMixin):
 
     @cached_property
     def logit_bias_entries(self) -> Optional[LogitBiasEntries]:
-        """sampling_params.logit_bias parsed at the first launch, None without
+        """sampling_params.logit_bias parsed at the first admission, None without
         one; the request's sampling_params no longer change once it is admitted."""
         if self.sampling_params.logit_bias is None:
             return None
@@ -1147,6 +1147,12 @@ class Req(ReqDllmMixin):
     @property
     def extend_len(self) -> int:
         return self.extend_end - self.prefix_len
+
+    @property
+    def extend_is_final(self) -> bool:
+        """Whether this round's extend reaches the end of the fill ids: the last
+        chunk of a prefill."""
+        return self.extend_end == len(self.full_untruncated_fill_ids)
 
     def get_fill_ids(self) -> array:
         return self.full_untruncated_fill_ids[: self.extend_end]
@@ -2263,6 +2269,17 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     def is_empty(self):
         return len(self.reqs) == 0
 
+    def num_prefill_rows(self) -> int:
+        """The leading rows of the batch that prefill; the rest decode. 0 unless the
+        batch extends."""
+        if not self.forward_mode.is_extend_without_speculative():
+            return 0
+        if self.forward_mode.is_mixed():
+            return len(self.reqs) - len(self.mix_running_indices_cpu)
+        if self.decoding_reqs is not None:
+            return 0
+        return len(self.reqs)
+
     def add_inflight_step(self) -> None:
         self.launched_reqs = tuple(self.reqs)
         for req in self.launched_reqs:
@@ -3214,8 +3231,9 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             vocab_size=self.model_config.vocab_size, device=self.device
         )
         # Workers launch some idle batches themselves, without the scheduler's builds.
-        self.sampling_info.set_rows(SamplingRows.empty(self.device))
-        self.sampling_info.set_step_state([])
+        self.sampling_info.set_step_state(
+            [], SamplingRows.empty(self.device), num_prefill_rows=0
+        )
 
     def _alloc_tracking_slots(self, candidates: List[Tuple[Req, int]]) -> List[bool]:
         return alloc_tracking_slots(
