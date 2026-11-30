@@ -72,7 +72,6 @@ from sglang.srt.layers.quantization.compressed_tensors.utils import (
     should_ignore_layer,
 )
 from sglang.srt.layers.quantization.fp4_utils import get_fp4_gemm_runner_backend
-from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod
 from sglang.srt.layers.quantization.kv_cache import BaseKVCacheMethod
 from sglang.srt.layers.quantization.unquant import (
     UnquantizedFusedMoEMethod,
@@ -231,7 +230,13 @@ class CompressedTensorsConfig(QuantizationConfig):
             # If linear_fp8_config is set, use FP8 for linear layers
             # This allows mixed quantization: experts with int4, linear layers with fp8
             if self.linear_fp8_config is not None:
-                return Fp8LinearMethod(self.linear_fp8_config)
+                if should_ignore_layer(
+                    prefix,
+                    ignore=self.ignore,
+                    fused_mapping=self.packed_modules_mapping,
+                ):
+                    return UnquantizedLinearMethod()
+                return self.linear_fp8_config.get_quant_method(layer, prefix)
             scheme = self.get_linear_scheme(layer=layer, layer_name=prefix)
             if scheme is None:
                 return UnquantizedLinearMethod()
@@ -769,6 +774,22 @@ class CompressedTensorsConfig(QuantizationConfig):
 
     def _is_mxfp4_moe(self, layer_name: str) -> bool:
         """Detect MXFP4-quantized MoE from global format or target scheme."""
+        if layer_name and (
+            should_ignore_layer(
+                layer_name,
+                ignore=self.ignore,
+                fused_mapping=self.packed_modules_mapping,
+            )
+            or any(
+                should_ignore_layer(
+                    layer_name + proj_name,
+                    ignore=self.ignore,
+                    fused_mapping=self.packed_modules_mapping,
+                )
+                for proj_name in (".0.gate_proj", ".0.up_proj", ".0.down_proj")
+            )
+        ):
+            return False
         if "mxfp4" in (self.quant_format or ""):
             return True
         self._add_fused_moe_to_target_scheme_map()
@@ -1009,6 +1030,12 @@ class CompressedTensorsConfig(QuantizationConfig):
         # FusedMoE was made by combining multiple Linears so need to
         # make sure quantization config for Linear can target it
         self._add_fused_moe_to_target_scheme_map()
+        if layer_name is not None and should_ignore_layer(
+            layer_name,
+            ignore=self.ignore,
+            fused_mapping=self.packed_modules_mapping,
+        ):
+            return None
         unfused_names = [
             layer_name + proj_name
             for proj_name in [".0.gate_proj", ".0.up_proj", ".0.down_proj"]
