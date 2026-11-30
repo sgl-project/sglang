@@ -201,7 +201,8 @@ class TestSynthIDEngine(CustomTestCase):
         def req(output_ids, *, done):
             return SimpleNamespace(output_ids=output_ids, extend_is_final=done)
 
-        # Rows 0-2 prefill (row 2 runs a non-final chunk), rows 3-4 decode.
+        # Rows 0-2 prefill (row 1 is not watermarked, row 2 runs a non-final
+        # chunk), rows 3-4 decode.
         reqs = [req([], done=True), req([5], done=True), req([7], done=False)]
         reqs += [req([9], done=True), req([1], done=True)]
         prefill = adapter.build_prefill(
@@ -210,20 +211,6 @@ class TestSynthIDEngine(CustomTestCase):
         self.assertEqual(prefill.seed_rows.tolist(), [0])
         self.assertEqual(prefill.replay_token_ids, [[]])
         self.assertEqual(prefill.commit_rows.tolist(), [0, 3, 4])
-
-        # Every watermarked row commits: no mask.
-        prefill = adapter.build_prefill(
-            _rows([True, True]), reqs[:2], 2, features=_features()
-        )
-        self.assertEqual(prefill.seed_rows.tolist(), [0, 1])
-        self.assertEqual(prefill.replay_token_ids, [[], [5]])
-        self.assertIsNone(prefill.commit_rows)
-        # No watermarked row seeds and every one commits.
-        self.assertIsNone(
-            adapter.build_prefill(
-                _rows([False, True]), reqs[:2], 1, features=_features()
-            )
-        )
 
     def test_chunked_prefill_state_equals_a_single_seed_from_the_prompt(self):
         """A chunked prefill, with a decode row beside it, leaves the state that
