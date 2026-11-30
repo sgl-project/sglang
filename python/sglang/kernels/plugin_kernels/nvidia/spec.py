@@ -24,7 +24,7 @@ if TYPE_CHECKING:
     from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 
 # bumped on any breaking change to the contracts in this module
-MEGAKERNEL_API_VERSION = 3
+MEGAKERNEL_API_VERSION = 4
 
 # the sglang.srt.plugins entry point that registers the specs
 ENTRY_POINT = "nvidia_megakernel"
