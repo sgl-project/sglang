@@ -1,10 +1,10 @@
 """MI35x fixed-sequence benchmark for Qwen3.5-397B-A17B FP8 with EAGLE MTP,
 one server cell per run.
 
-The owner's TP4 recipe (aiter unified attention, fp8 KV, page 16, EAGLE 3/1/4)
-caps --max-running-requests at the concurrency it is measured at, so each
-concurrency is its own server cell (``tp4-c<conc>``) and runs 1K/1K, 8K/1K and
-70K/300 on it. See ``sglang.test.amd.fixed_seq_common``.
+The owner's TP4 recipe (aiter unified attention, fp8 KV, page 16, EAGLE 3/1/4,
+AMD monokernel) caps --max-running-requests at the concurrency it is measured
+at, so each concurrency is its own server cell (``tp4-c<conc>``) and runs 1K/1K,
+8K/1K and 70K/300 on it. See ``sglang.test.amd.fixed_seq_common``.
 
 Registry: nightly-perf-test-8-gpu-amd-mi35x-qwen35-fp8-fixed-seq suite
 """
@@ -66,6 +66,7 @@ def _server_args(conc: int) -> list:
         "4",
         "--page-size",
         "16",
+        "--enable-amd-monokernel",
     ]
 
 
