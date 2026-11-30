@@ -584,18 +584,62 @@ class Glm4vImageProcessor(SGLangBaseProcessor):
             if "video_grid_thw" in item.model_specific_data:
                 video_grid_thw = item.model_specific_data["video_grid_thw"]
 
-        import torch
+        return self._get_mrope_positions(input_ids, image_grid_thw, video_grid_thw)
 
+    def _get_mrope_positions(self, input_ids, image_grid_thw, video_grid_thw):
         input_ids_tensor = torch.tensor(input_ids, dtype=torch.long).unsqueeze(0)
-        attention_mask = torch.ones_like(input_ids_tensor)
         mrope_positions, mrope_position_delta = MRotaryEmbedding.get_rope_index_glm4v(
             input_ids=input_ids_tensor,
             hf_config=self.hf_config,
             image_grid_thw=image_grid_thw,
             video_grid_thw=video_grid_thw,
-            attention_mask=attention_mask,
+            attention_mask=torch.ones_like(input_ids_tensor),
         )
         return mrope_positions.squeeze(1), mrope_position_delta
+
+    def get_mm_data(self, prompt, embeddings, **kwargs):
+        video_grid = kwargs.get("video_grid_thw")
+        if self.hf_config.model_type != "glm5_next" or video_grid is None:
+            return super().get_mm_data(prompt, embeddings, **kwargs)
+
+        from transformers.video_utils import VideoMetadata
+
+        metadata = kwargs.get("glm_video_metadata")
+        if metadata is None or len(metadata) != len(video_grid):
+            raise ValueError("GLM5Next EPD requires sampling metadata for each video")
+        video_inputs = {
+            "video_grid_thw": video_grid,
+            "video_metadata": [VideoMetadata(**item) for item in metadata],
+        }
+
+        output = super().get_mm_data(prompt, embeddings, **kwargs)
+        old_ids = output.input_ids
+        input_ids = []
+        cursor = video_index = 0
+        for item in output.mm_items:
+            ((start, end),) = item.offsets
+            input_ids.extend(old_ids[cursor:start])
+            offset = len(input_ids)
+            if item.modality == Modality.VIDEO:
+                body = self._processor.replace_video_token(video_inputs, video_index)
+                body_ids = self._tokenizer.encode(body, add_special_tokens=False)
+                spans = self.get_mm_items_offset(
+                    torch.tensor(body_ids), self.IM_TOKEN_ID
+                )
+                item.offsets = [(offset + lo, offset + hi) for lo, hi in spans]
+                input_ids.extend(body_ids)
+                video_index += 1
+            else:
+                item.offsets = [(offset, offset + end - start)]
+                input_ids.extend(old_ids[start : end + 1])
+            cursor = end + 1
+        input_ids.extend(old_ids[cursor:])
+        output.input_ids = input_ids
+        output.video_token_id = self.IM_TOKEN_ID
+        output.mrope_positions, output.mrope_position_delta = self._get_mrope_positions(
+            input_ids, kwargs.get("img_grid_thw"), video_grid
+        )
+        return output
 
     async def process_mm_data_async(
         self,

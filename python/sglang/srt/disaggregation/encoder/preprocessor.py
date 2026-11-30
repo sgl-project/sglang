@@ -614,6 +614,9 @@ class EncoderPreprocessor:
                                 glm_sample_and_decode_sync,
                                 video,
                                 video_configs[index],
+                                self.video_processor
+                                if self.model_type == "glm5_next"
+                                else None,
                             )
                             for index, video in enumerate(video_items)
                         ]
@@ -768,7 +771,13 @@ class EncoderPreprocessor:
             ),
         )
 
-        if (
+        if self.model_type == "glm5_next":
+            # Keep the original sampling metadata as plain values for the wire.
+            # GLM5Next uses the first timestamp of each temporal group.
+            processor_input["glm_video_metadata"] = video_processor_kwargs.get(
+                "video_metadata"
+            )
+        elif (
             self.model_type
             in [
                 "qwen3_vl",

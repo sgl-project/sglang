@@ -1,12 +1,22 @@
+import asyncio
+import re
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 import torch
 
+from sglang.srt.disaggregation.encoder.receiver import (
+    EmbeddingData,
+    MultiModalEmbeddingData,
+)
+from sglang.srt.layers.rotary_embedding import MRotaryEmbedding
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.processors import glm4v as glm4v_module
 from sglang.srt.multimodal.processors.base_processor import MultimodalSpecialTokens
 from sglang.srt.multimodal.processors.glm4v import (
     Glm4vImageProcessor,
+    _glm_video_metadata,
     _merge_glm_video_configs,
     glm_decode_frames_at,
     glm_processor_video_config,
@@ -90,6 +100,141 @@ def test_glm4v_keeps_interleaved_media_offsets_in_their_modalities():
         (8, 8),
         (10, 10),
     ]
+
+
+def test_glm5next_epd_preserves_video_timestamps_and_positions():
+    from transformers.models.glm5_next.processing_glm5_next import Glm5NextProcessor
+
+    processor = _processor()
+    processor.VIDEO_TOKEN_ID = 98
+    processor.IM_START_TOKEN_ID = 103
+    processor.IM_END_TOKEN_ID = 104
+    processor.hf_config = SimpleNamespace(
+        model_type="glm5_next",
+        image_token_id=99,
+        video_start_token_id=101,
+        video_end_token_id=102,
+        vision_config=SimpleNamespace(spatial_merge_size=2),
+    )
+    processor._processor = Glm5NextProcessor.__new__(Glm5NextProcessor)
+    processor._processor.video_processor = SimpleNamespace(merge_size=2)
+    processor._processor.image_token = "<|image|>"
+    token_ids = {
+        "<|begin_of_image|>": 103,
+        "<|image|>": 99,
+        "<|end_of_image|>": 104,
+        "1.0": 201,
+        "5.0": 202,
+        "2.0": 203,
+        "seconds": 204,
+    }
+
+    def encode(text, add_special_tokens=False):
+        assert not add_special_tokens
+        return [token_ids[part] for part in re.findall(r"<\|[^|]+\|>|[^<\s]+", text)]
+
+    processor._tokenizer = SimpleNamespace(encode=encode)
+    image_grid = torch.tensor([[1, 2, 4]])
+    video_grids = torch.tensor([[2, 2, 4], [1, 4, 2]])
+    first = EmbeddingData(
+        "request",
+        3,
+        0,
+        video_grids[:1],
+        Modality.VIDEO,
+        torch.arange(8).reshape(4, 2).to(torch.bfloat16),
+        glm_video_metadata=[_glm_video_metadata(180, 30, 6, [30, 31, 150, 151])],
+    )
+    image = EmbeddingData(
+        "request",
+        3,
+        1,
+        image_grid,
+        Modality.IMAGE,
+        torch.ones(2, 2, dtype=torch.bfloat16),
+    )
+    last = EmbeddingData(
+        "request",
+        3,
+        2,
+        video_grids[1:],
+        Modality.VIDEO,
+        torch.full((2, 2), 10, dtype=torch.bfloat16),
+        glm_video_metadata=[_glm_video_metadata(90, 30, 3, [60])],
+    )
+    # Independent encoders need not complete in prompt order.
+    parts = MultiModalEmbeddingData.from_embedding_data(last, model_type="glm5_next")
+    parts.add(first)
+    parts.add(image)
+    prompt = [101, 98, 102, 7, 103, 99, 104, 8, 101, 98, 102]
+    metadata = parts.get_mm_extra_meta()
+    embeddings = parts.get_embedding(is_concat=True)
+    output = processor.get_validated_mm_data(prompt, embeddings, **metadata)
+
+    expected_ids = [
+        101,
+        103,
+        99,
+        99,
+        104,
+        201,
+        204,
+        103,
+        99,
+        99,
+        104,
+        202,
+        204,
+        102,
+        7,
+        103,
+        99,
+        99,
+        104,
+        8,
+        101,
+        103,
+        99,
+        99,
+        104,
+        203,
+        204,
+        102,
+    ]
+    assert output.input_ids == expected_ids
+    assert [item.offsets for item in output.mm_items] == [
+        [(2, 3), (8, 9)],
+        [(16, 17)],
+        [(22, 23)],
+    ]
+    for item, part in zip(output.mm_items, (first, image, last)):
+        torch.testing.assert_close(item.precomputed_embeddings, part.embedding)
+    positions, delta = MRotaryEmbedding.get_rope_index_glm4v(
+        torch.tensor([expected_ids]), processor.hf_config, image_grid, video_grids, None
+    )
+    torch.testing.assert_close(output.mrope_positions, positions.squeeze(1))
+    torch.testing.assert_close(output.mrope_position_delta, delta)
+
+    metadata.pop("glm_video_metadata")
+    with pytest.raises(ValueError, match="requires sampling metadata for each video"):
+        processor.get_validated_mm_data(prompt, embeddings, **metadata)
+
+
+def test_glm5next_epd_encoder_exports_sampled_metadata():
+    from sglang.srt.disaggregation.encoder.preprocessor import EncoderPreprocessor
+
+    preprocessor = EncoderPreprocessor.__new__(EncoderPreprocessor)
+    preprocessor.model_type = "glm5_next"
+    preprocessor.preproc_executor = None
+    metadata = [_glm_video_metadata(180, 30, 6, [30, 31, 150, 151])]
+
+    async def load_videos(_):
+        return [object()], {"video_metadata": metadata}
+
+    preprocessor._flatten_and_load_videos = load_videos
+    preprocessor.video_processor = lambda **_: {"video_grid_thw": [[2, 2, 4]]}
+    result = asyncio.run(preprocessor._process_video_items(["video"], None))
+    assert result["glm_video_metadata"] == metadata
 
 
 class _Glm5NextLikeVideoProcessor:
