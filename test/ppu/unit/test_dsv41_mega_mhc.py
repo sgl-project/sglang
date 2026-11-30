@@ -130,7 +130,6 @@ def adapter_namespace():
         "envs": ENV_NS["envs"],
         "ENABLE_JIT_DEEPGEMM": True,
         "get_device_sm": lambda: 89,
-        "get_device_name": lambda: "T-HEAD M890",
         "_is_sail": True,
         "is_cuda": lambda: True,
     }
@@ -183,15 +182,18 @@ class MegaMHCFixture:
 
 
 class TestMegaMHCDispatch(MegaMHCFixture, CustomTestCase):
-    def test_sail_sm89_m890_and_nvidia_sm10x(self):
+    def test_sail_sm80_and_newer_and_nvidia_sm10x(self):
         with self.env.override(True):
             for sail, sm, expected in [
-                (True, 80, False),
-                (True, 88, False),
+                (True, 75, False),
+                (True, 79, False),
+                (True, 80, True),
+                (True, 88, True),
                 (True, 89, True),
-                (True, 90, False),
-                (True, 100, False),
-                (True, 120, False),
+                (True, 90, True),
+                (True, 100, True),
+                (True, 120, True),
+                (False, 80, False),
                 (False, 89, False),
                 (False, 90, False),
                 (False, 100, True),
@@ -206,7 +208,7 @@ class TestMegaMHCDispatch(MegaMHCFixture, CustomTestCase):
                         self.ns["can_use_mega_mhc_prefill"](self.batch), expected
                     )
 
-    def test_decode_verify_modes_and_m890_name_guard(self):
+    def test_decode_verify_modes(self):
         env = self.ns["envs"].SGLANG_OPT_DSV41_MEGA_MHC_DECODE
         with env.override(True):
             for decode, verify, expected in (
@@ -219,10 +221,6 @@ class TestMegaMHCDispatch(MegaMHCFixture, CustomTestCase):
                 self.assertEqual(
                     self.ns["can_use_mega_mhc_decode"](self.batch), expected
                 )
-            self.ns["get_device_name"] = lambda: "another SM89 device"
-            self.assertFalse(self.ns["can_use_mega_mhc_decode"](self.batch))
-            self.assertFalse(self.ns["can_use_mega_mhc_prefill"](self.batch))
-        self.ns["get_device_name"] = lambda: "T-HEAD M890"
         with env.override(False):
             self.assertFalse(self.ns["can_use_mega_mhc_decode"](self.batch))
 
