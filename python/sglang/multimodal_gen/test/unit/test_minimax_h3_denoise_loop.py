@@ -11,6 +11,9 @@ import torch
 from sglang.multimodal_gen.configs.models.dits.minimax_h3 import (
     MINIMAX_H3_ADALN_MODALITY_NUM,
 )
+from sglang.multimodal_gen.configs.pipeline_configs.minimax_h3 import (
+    MiniMaxH3PipelineConfig,
+)
 from sglang.multimodal_gen.configs.post_training.rl_rollout import (
     AUDIO_STREAM,
     PRIMARY_STREAM,
@@ -28,6 +31,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.m
     finalize_minimax_h3_rollout,
     minimax_h3_rollout_step_kwargs,
     prepare_minimax_h3_rollout,
+    record_minimax_h3_rollout_env,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.packed_sequence import (
     minimax_h3_packed_sequence,
@@ -572,3 +576,50 @@ def test_stopped_rollout_records_each_step_and_lands_on_x0(
     x0_prediction = latents[stop_step_index] + sigma_i * velocity
     torch.testing.assert_close(latents[-1], x0_prediction, rtol=0, atol=1e-5)
     assert torch.equal(video[branch.video_target_slice], latents[-1])
+
+
+def test_env_carries_reference_rows_only_for_a_request_that_pins_them():
+    """miles_diffusion's H3 replay reads reference rows whenever h3_reference_visual
+    is present and then writes both kinds, so a request that pins condition rows
+    exports both (an absent kind empty) and a t2va request neither; a key missing
+    from the pipeline config's registration would be dropped silently."""
+
+    def recorded_env(reference_visual_rows):
+        batch = Req(
+            sampling_params=MiniMaxH3SamplingParams(
+                prompt="test", rollout=True, rollout_return_denoising_env=True
+            )
+        )
+        with rollout_scope(batch):
+            record_minimax_h3_rollout_env(
+                batch,
+                text_embeddings=torch.zeros(3, 8),
+                packed={},
+                token_tags=torch.zeros(3, dtype=torch.long),
+                reference_visual_rows=reference_visual_rows,
+                reference_audio_rows=None,
+                imgvid_noise_aug=0.999,
+                audio_noise_aug=1.0,
+                pipeline_config=MiniMaxH3PipelineConfig(),
+            )
+            return batch._rollout_denoising_env_state.pos_cond_kwargs
+
+    assert set(recorded_env(None)) == {
+        "encoder_hidden_states",
+        "h3_packed_layout",
+        "h3_token_tags",
+    }
+    reference_visual = torch.randn(4, 96)
+    env = recorded_env(reference_visual)
+    assert env["h3_reference_visual"] is reference_visual
+    assert env["h3_reference_audio"].shape == (0, 32)
+    assert env["h3_reference_visual_timestep"] == 0.999
+    assert env["h3_reference_audio_timestep"] == 1.0
+
+
+def test_rollout_accepts_t2va_and_ref2va_only():
+    """fl2va pins keyframe rows whose replay miles_diffusion has not validated."""
+    for task in ("t2va", "ref2va"):
+        MiniMaxH3SamplingParams(prompt="test", rollout=True, task=task)
+    with pytest.raises(ValueError, match="t2va or ref2va"):
+        MiniMaxH3SamplingParams(prompt="test", rollout=True, task="fl2va")

@@ -803,6 +803,10 @@ class MiniMaxH3DenoisingStage(DenoisingStage):
                 text_embeddings=emb["hidden_states"],
                 packed=packed,
                 token_tags=tags,
+                reference_visual_rows=ctx.cond_rows,
+                reference_audio_rows=ctx.audio_ref_rows,
+                imgvid_noise_aug=imgvid_noise_aug,
+                audio_noise_aug=audio_noise_aug,
                 pipeline_config=server_args.pipeline_config,
             )
             with (

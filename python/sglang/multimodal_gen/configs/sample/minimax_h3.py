@@ -264,9 +264,10 @@ class MiniMaxH3SamplingParams(SamplingParams):
             apply_h3_spectrum_param_defaults(self.spectrum_params)
         if self.rollout:
             task = str(self.task or "t2va").lower()
-            if task not in ("t2va",):
+            # fl2va replay is not validated in miles_diffusion yet.
+            if task not in ("t2va", "ref2va"):
                 raise ValueError(
-                    f"MiniMax H3 rollout currently supports task=t2va only, got {task!r}"
+                    f"MiniMax H3 rollout supports task=t2va or ref2va, got {task!r}"
                 )
         if self.return_trajectory_latents or self.return_trajectory_decoded:
             raise ValueError(

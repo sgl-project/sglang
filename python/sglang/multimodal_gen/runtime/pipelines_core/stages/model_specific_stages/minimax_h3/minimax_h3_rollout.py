@@ -18,6 +18,8 @@ from sglang.multimodal_gen.configs.post_training.rl_rollout import (
 )
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.denoise_loop import (
+    MINIMAX_H3_AUDIO_ROW_WIDTH,
+    MINIMAX_H3_VIDEO_ROW_WIDTH,
     _minimax_h3_update_target_rows_,
 )
 from sglang.multimodal_gen.runtime.post_training.flow_rollout_controller import (
@@ -175,10 +177,18 @@ def record_minimax_h3_rollout_env(
     text_embeddings: torch.Tensor,
     packed: dict[str, Any],
     token_tags: torch.Tensor,
+    reference_visual_rows: torch.Tensor | None,
+    reference_audio_rows: torch.Tensor | None,
+    imgvid_noise_aug: float,
+    audio_noise_aug: float,
     pipeline_config: Any,
 ) -> None:
     """Record the cond branch's env under the names miles_diffusion's H3 replay
     reads; a request that does not ask for the env builds nothing.
+
+    ``reference_*_rows`` are the noised rows the loop pins every step. A request
+    that pins any exports both kinds, an absent kind as an empty tensor: the
+    replay writes both whenever it sees one.
     """
     if not (batch.rollout and batch.rollout_return_denoising_env):
         return
@@ -187,6 +197,21 @@ def record_minimax_h3_rollout_env(
         "h3_packed_layout": packed,
         "h3_token_tags": token_tags,
     }
+    if reference_visual_rows is not None or reference_audio_rows is not None:
+        env.update(
+            h3_reference_visual=(
+                reference_visual_rows
+                if reference_visual_rows is not None
+                else torch.empty(0, MINIMAX_H3_VIDEO_ROW_WIDTH)
+            ),
+            h3_reference_audio=(
+                reference_audio_rows
+                if reference_audio_rows is not None
+                else torch.empty(0, MINIMAX_H3_AUDIO_ROW_WIDTH)
+            ),
+            h3_reference_visual_timestep=imgvid_noise_aug,
+            h3_reference_audio_timestep=audio_noise_aug,
+        )
     # cfg-distilled: one forward per step, no unconditional branch.
     init_rollout_env_if_enabled(
         batch=batch,

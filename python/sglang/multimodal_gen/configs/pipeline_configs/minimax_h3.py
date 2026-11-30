@@ -43,6 +43,10 @@ logger = init_logger(__name__)
         "encoder_hidden_states",
         "h3_packed_layout",
         "h3_token_tags",
+        "h3_reference_visual",
+        "h3_reference_audio",
+        "h3_reference_visual_timestep",
+        "h3_reference_audio_timestep",
     ]
 )
 @dataclass
