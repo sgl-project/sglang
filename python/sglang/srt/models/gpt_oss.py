@@ -832,6 +832,14 @@ class GptOssForCausalLM(nn.Module):
     def end_layer(self):
         return self.model.end_layer
 
+    def _is_layer_on_other_pp_rank(self, name: str) -> bool:
+        layer_id = get_layer_id(name)
+        return (
+            layer_id is not None
+            and isinstance(self.model, GptOssModel)
+            and not self.start_layer <= layer_id < self.end_layer
+        )
+
     def _get_default_weight_mapping(self):
         """Generate default weight name mapping for GptOss safetensors."""
         weight_mapping = {}
@@ -974,7 +982,8 @@ class GptOssForCausalLM(nn.Module):
         weight_device = next(iter(params_dict.values())).device
 
         for name, weight in weights:
-            weight = weight.to(weight_device)
+            if self._is_layer_on_other_pp_rank(name):
+                continue
 
             if not any(
                 suffix in name
@@ -988,6 +997,7 @@ class GptOssForCausalLM(nn.Module):
                 )
             ):
                 continue
+            weight = weight.to(weight_device)
             experts = self.get_submodule(name.rsplit(".", 1)[0])
             moe_tp_rank = experts.moe_tp_rank
             moe_tp_size = experts.moe_tp_size
@@ -1230,25 +1240,16 @@ class GptOssForCausalLM(nn.Module):
         params_dict = dict(self.named_parameters())
 
         for name, loaded_weight in weights:
-            loaded_weight = _WeightCreator.maybe_materialize(loaded_weight)
-
             # Apply weight name mapping if provided
             if weight_name_mapping and name in weight_name_mapping:
                 name = weight_name_mapping[name]
 
-            layer_id = get_layer_id(name)
-            if (
-                layer_id is not None
-                and hasattr(self.model, "start_layer")
-                and (
-                    layer_id < self.model.start_layer
-                    or layer_id >= self.model.end_layer
-                )
-            ):
+            if self._is_layer_on_other_pp_rank(name):
                 continue
 
             if "rotary_emb.inv_freq" in name:
                 continue
+            loaded_weight = _WeightCreator.maybe_materialize(loaded_weight)
             for param_name, weight_name, shard_id in stacked_params_mapping:
                 if weight_name not in name:
                     continue

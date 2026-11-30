@@ -71,7 +71,7 @@ def _load_gptoss_quark_expert_weights(model, weights, quark_expert_pat):
         # `experts.{N}.{gate_up_proj|down_proj}.{suffix}`; pull the
         # expert id out of the name (mxfp4 has it as axis 0 instead).
         m = quark_expert_pat.match(name)
-        if m is None:
+        if m is None or model._is_layer_on_other_pp_rank(name):
             continue
         prefix, expert_str, proj, suffix = m.groups()
         experts = model.get_submodule(prefix)
