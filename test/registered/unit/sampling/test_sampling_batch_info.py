@@ -93,7 +93,7 @@ class TestSamplingPipelineOrder(CustomTestCase):
         class Watermark:
             request_filtered_rows = None
 
-            def fused_sample(self, logits, *, keep_logits):
+            def sample_if_fused(self, logits, *, keep_logits):
                 return None
 
             def apply(self, logits, *, keep_logits):
@@ -216,7 +216,7 @@ class TestSamplingPipelineOrder(CustomTestCase):
         class Watermark:
             request_filtered_rows = torch.tensor([0])
 
-            def fused_sample(self, logits, *, keep_logits):
+            def sample_if_fused(self, logits, *, keep_logits):
                 return None
 
             def apply(self, logits, *, keep_logits=False, **kwargs):

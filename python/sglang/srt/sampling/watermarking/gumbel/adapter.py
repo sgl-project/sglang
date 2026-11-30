@@ -16,6 +16,7 @@ from ..config import (
     WatermarkRequestConfig,
     parse_watermark_key,
 )
+from ..interface import SampleWatermark, VerifyWatermark
 from .detector import hash_context
 from .state import WatermarkState
 
@@ -273,19 +274,13 @@ class GumbelEngine:
         return GumbelVerify(self.state, rows, full_mask)
 
 
-class GumbelSample:
+class GumbelSample(SampleWatermark):
     def __init__(
         self, state: WatermarkState, rows: GumbelRows, forward_batch: ForwardBatch
     ) -> None:
         self.state = state
         self.rows = rows
         self.forward_batch = forward_batch
-        self.request_filtered_rows = None
-
-    def fused_sample(
-        self, logits: torch.Tensor, *, keep_logits: bool
-    ) -> Optional[torch.Tensor]:
-        return None
 
     def apply(
         self, logits: torch.Tensor, *, keep_logits: bool
@@ -319,7 +314,7 @@ class GumbelSample:
         self.state.append(req_pool_indices, token_ids)
 
 
-class GumbelVerify:
+class GumbelVerify(VerifyWatermark):
     """One verify's forcing; also the provider ABI v2 ``WatermarkStateView``."""
 
     def __init__(
@@ -328,7 +323,6 @@ class GumbelVerify:
         self.state = state
         self.rows = rows
         self.full_mask = full_mask
-        self.request_filtered_rows = None
         # (req_pool_indices, context_hashes, selected) of the applied verify.
         self._forced: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None
         self._chain_width: Optional[int] = None

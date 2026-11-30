@@ -92,7 +92,7 @@ class SamplingPipeline(msgspec.Struct, frozen=True):
         logprob_logits = None
         next_token_ids = None
         if watermark is not None:
-            next_token_ids = watermark.fused_sample(
+            next_token_ids = watermark.sample_if_fused(
                 logits_output.next_token_logits,
                 keep_logits=forward_batch.return_logprob,
             )
@@ -101,10 +101,9 @@ class SamplingPipeline(msgspec.Struct, frozen=True):
                     logits_output.next_token_logits,
                     keep_logits=forward_batch.return_logprob,
                 )
-                if watermark.request_filtered_rows is not None:
-                    sampler_info = _without_request_filters(
-                        sampling_info, watermark.request_filtered_rows
-                    )
+                sampler_info = _without_request_filters(
+                    sampling_info, watermark.request_filtered_rows
+                )
         if next_token_ids is None:
             next_token_ids = graph_token_ids
 
@@ -241,11 +240,13 @@ def _adjust_after_watermark(
 
 
 def _without_request_filters(
-    sampling_info: SamplingBatchInfo, rows: torch.Tensor
+    sampling_info: SamplingBatchInfo, rows: Optional[torch.Tensor]
 ) -> SamplingBatchInfo:
     """The sampling info the sampler or the accept draws with when the watermark
-    already ran the request top-p and min-p of `rows`. The facts stay, so the
-    other rows keep their sampling path."""
+    already ran the request top-p and min-p of `rows` (None: no such rows). The
+    facts stay, so the other rows keep their sampling path."""
+    if rows is None:
+        return sampling_info
     return dataclasses.replace(
         sampling_info,
         top_ps=sampling_info.top_ps.index_fill(0, rows, 1.0),
@@ -355,10 +356,9 @@ class VerifyStep(msgspec.Struct):
                 keep_logits=batch.return_logprob,
                 **geometry,
             )
-            if self.watermark.request_filtered_rows is not None:
-                sampling_info = _without_request_filters(
-                    sampling_info, self.watermark.request_filtered_rows
-                )
+            sampling_info = _without_request_filters(
+                sampling_info, self.watermark.request_filtered_rows
+            )
         if self.facts.custom_logit_processor:
             _custom_logit_processor_stage(
                 verify_logits,
