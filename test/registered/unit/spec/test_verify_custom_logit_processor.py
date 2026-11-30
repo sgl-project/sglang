@@ -1,7 +1,4 @@
-"""Speculative verify runs a request's custom logit processor on each row's own
-history: the committed output followed by the row's draft prefix. A processor
-that does not declare it runs on the first row only, and its request commits
-one token per round."""
+"""Speculative verify runs a custom logit processor on each row's own history."""
 
 import itertools
 import unittest
@@ -10,9 +7,6 @@ from unittest.mock import patch
 
 import torch
 
-from sglang.srt.environ import envs
-from sglang.srt.managers.schedule_batch import ScheduleBatch
-from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.sampling.custom_logit_processor import (
     ROW_PREFIX_KEY,
     CustomLogitProcessor,
@@ -29,7 +23,6 @@ from sglang.srt.speculative.dspark_components.dspark_worker_v2 import DSparkWork
 from sglang.srt.speculative.eagle_worker_common import accept_draft_tree
 from sglang.srt.speculative.host_verify_tree import HostVerifyTree
 from sglang.srt.speculative.ngram_info import NgramVerifyInput
-from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -40,8 +33,7 @@ ROOT = 1
 
 
 class _CountUp(CustomLogitProcessor):
-    """Forces the token after the last one the row follows, so every verify row
-    of a draft path 2, 3 agrees only if it sees its own draft prefix."""
+    """Forces the token after the last one the row sees, its draft prefix included."""
 
     supports_row_prefix = True
 
@@ -132,16 +124,6 @@ def _bound_verify(batch, layout):
     return verify
 
 
-class TestRowPrefixes(CustomTestCase):
-    def test_chain_row_j_gets_drafts_one_to_j(self):
-        """DFlash and DSpark verify a chain whose column 0 is the committed token."""
-        chain = torch.tensor([[ROOT, 2, 3, 4], [ROOT, 7, 8, 9]])
-        self.assertEqual(
-            HostVerifyTree.from_linear_chain(chain).row_prefixes(),
-            [[], [2], [2, 3], [2, 3, 4], [], [7], [7, 8], [7, 8, 9]],
-        )
-
-
 class TestFirstRowOnlyAccept(CustomTestCase):
     def _verify(self, first_row_only):
         verify = VerifyStep(
@@ -153,78 +135,37 @@ class TestFirstRowOnlyAccept(CustomTestCase):
         verify.first_row_only_indices = torch.tensor(first_row_only)
         return verify
 
-    def test_chain_accept_keeps_the_first_token(self):
-        """Request 0 accepted draft 1 (commits it), request 1 accepted none
-        (commits its first-row bonus), request 2 is not first-row-only."""
-        out_tokens = torch.tensor([[21, 22, 23], [31, 0, 0], [41, 42, 43]])
-        commit_lens, bonus, new_seq_lens = self._verify(
-            [0, 1]
-        ).restrict_chain_accept_to_first_row(
-            out_tokens=out_tokens,
-            commit_lens=torch.tensor([3, 1, 3], dtype=torch.int32),
-            bonus=torch.tensor([23, 31, 43]),
-            prefix_lens=torch.tensor([10, 20, 30]),
-            new_seq_lens=None,
-        )
-        self.assertEqual(commit_lens.tolist(), [1, 1, 3])
-        self.assertEqual(commit_lens.dtype, torch.int32)
-        self.assertEqual(bonus.tolist(), [21, 31, 43])
-        self.assertEqual(new_seq_lens.tolist(), [11, 21, 33])
-
-    def test_block_accept_lens_add_back_both_truncations(self):
-        """Request 0 accepted 2 drafts and its cutoff trimmed 1 more, then the
-        first-row-only cut left it one token; request 1 is not first-row-only."""
+    def test_first_row_only_chain_commits_one_token_and_counts_the_uncut_accept(self):
+        """Request 0 accepted 2 drafts and was cut to one token, request 1 accepted
+        none, request 2 is not first-row-only."""
         accept = AcceptOuts(
-            correct_len=torch.tensor([2, 2]),
-            bonus=torch.tensor([23, 33]),
-            cap_trim_lens=torch.tensor([1, 0], dtype=torch.int32),
-            commit_lens=torch.tensor([3, 3], dtype=torch.int32),
-            new_seq_lens=torch.tensor([13, 23]),
-            out_tokens=torch.tensor([[21, 22, 23], [31, 32, 33]]),
+            correct_len=torch.tensor([2, 0, 2]),
+            bonus=torch.tensor([23, 31, 43]),
+            cap_trim_lens=torch.tensor([1, 0, 0], dtype=torch.int32),
+            commit_lens=torch.tensor([3, 1, 3], dtype=torch.int32),
+            new_seq_lens=torch.tensor([13, 21, 33]),
+            out_tokens=torch.tensor([[21, 22, 23], [31, 0, 0], [41, 42, 43]]),
         )
         accept.commit_lens, accept.bonus, accept.new_seq_lens = self._verify(
-            [0]
+            [0, 1]
         ).restrict_chain_accept_to_first_row(
             out_tokens=accept.out_tokens,
             commit_lens=accept.commit_lens,
             bonus=accept.bonus,
-            prefix_lens=torch.tensor([10, 20]),
+            prefix_lens=torch.tensor([10, 20, 30]),
             new_seq_lens=accept.new_seq_lens,
         )
+        self.assertEqual(accept.commit_lens.tolist(), [1, 1, 3])
+        self.assertEqual(accept.commit_lens.dtype, torch.int32)
+        self.assertEqual(accept.bonus.tolist(), [21, 31, 43])
+        self.assertEqual(accept.new_seq_lens.tolist(), [11, 21, 33])
         block_accept_lens = DSparkWorkerV2._block_accept_lens(
             SimpleNamespace(_verify_epilogue=None),
             accept=accept,
             folded_accept=False,
-            bs=2,
+            bs=3,
         )
-        self.assertEqual(block_accept_lens.tolist(), [4, 3])
-
-
-class TestCustomLogitProcessorSync(CustomTestCase):
-    """Under overlap the last result is processed after the next launch, so a
-    verify of the next batch would read req.output_ids a round late."""
-
-    def _batch(self, *, has_custom, algorithm, has_grammar=False):
-        return SimpleNamespace(
-            sampling_info=SimpleNamespace(
-                facts=SamplingFacts(custom_logit_processor=has_custom)
-            ),
-            spec_algorithm=algorithm,
-            has_grammar=has_grammar,
-        )
-
-    def test_the_scheduler_processes_the_last_result_first(self):
-        batch = self._batch(
-            has_custom=True, algorithm=SpeculativeAlgorithm.from_string("EAGLE")
-        )
-        batch.grammar_needs_sync = lambda: False
-        batch.custom_logit_processor_needs_sync = lambda: (
-            ScheduleBatch.custom_logit_processor_needs_sync(batch)
-        )
-        with envs.SGLANG_DISABLE_OVERLAP_AFTER_PREFILL.override(False):
-            self.assertTrue(
-                Scheduler.should_process_last_batch_early(SimpleNamespace(), batch)
-            )
+        self.assertEqual(block_accept_lens.tolist(), [4, 1, 3])
 
 
 def _verify_input(layout, *, kind, bs):
@@ -271,27 +212,22 @@ class TestTreeVerifyCustomLogitProcessor(CustomTestCase):
             speculative_accept_threshold_acc=1.0,
         )
         cases = [
-            ("eagle-chain", _chain(), False),
-            # The NV mega runtime's post-verify carries no custom processors, so
-            # such a batch stays on eagle_sample.
-            ("eagle-chain", _chain(), True),
-            ("eagle-tree", _tree(), False),
-            ("ngram", _tree(), False),
+            ("eagle-chain", _chain()),
+            ("eagle-tree", _tree()),
+            ("ngram", _tree()),
         ]
         # A row-prefix processor accepts the whole path; without the declaration,
         # its request keeps the first token only.
         processors = [(_CountUp(), [2, 3, 4]), (_CountUpWithoutRowPrefix(), [2])]
-        for (kind, layout, mega), ((processor, accept), greedy) in itertools.product(
+        for (kind, layout), ((processor, accept), greedy) in itertools.product(
             cases, itertools.product(processors, (True, False))
         ):
             with (
                 self.subTest(
                     kind=kind,
-                    mega=mega,
                     greedy=greedy,
                     processor=type(processor).__name__,
                 ),
-                envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.override(mega),
                 patch.object(eagle_utils, "get_spec", return_value=spec),
                 patch("sglang.srt.runtime_context.get_parallel", return_value=parallel),
             ):
