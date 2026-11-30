@@ -93,8 +93,17 @@ def get_shard_q_exchange(group: dist.ProcessGroup) -> Optional[ShardQExchange]:
     if key not in _exchanges:
         try:
             probe = symm_mem.empty(16, dtype=torch.uint8, device="cuda")
-            symm_mem.rendezvous(probe, group)
-            _exchanges[key] = ShardQExchange(group)
         except Exception:
-            _exchanges[key] = None
+            probe = None
+        # rendezvous is collective: enter it only if every rank allocated.
+        ok = torch.tensor([probe is not None], dtype=torch.int32, device="cuda")
+        dist.all_reduce(ok, op=dist.ReduceOp.MIN, group=group)
+        exchange = None
+        if ok.item():
+            try:
+                symm_mem.rendezvous(probe, group)
+                exchange = ShardQExchange(group)
+            except Exception:
+                pass
+        _exchanges[key] = exchange
     return _exchanges[key]

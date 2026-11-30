@@ -5190,6 +5190,9 @@ class DeepseekSparseAttnBackend(
                 partial=replicated_dcp or dcp_partial,
                 clamp_lengths=not dcp_partial,
                 row_plan=row_plan,
+                shard_q=is_prefill
+                and forward_batch.forward_mode.is_extend_without_speculative()
+                and not torch.cuda.is_current_stream_capturing(),
             )
 
         multi_ctas_kv_counter_buffer = self._multi_ctas_kv_counter_for(batch_size)
@@ -5273,6 +5276,7 @@ class DeepseekSparseAttnBackend(
         partial: bool,
         clamp_lengths: bool,
         row_plan: _RowPlan,
+        shard_q: bool = False,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         assert self._prims_ts is not None
         if k_scale != 1.0:
@@ -5292,7 +5296,7 @@ class DeepseekSparseAttnBackend(
             # slots of a row hold its selected keys.
             lengths = torch.clamp(lengths, max=page_table_1.shape[1])
         if (
-            is_prefill
+            shard_q
             and not partial
             and self._prims_ts_prefill_shard_q
             and (
@@ -5351,6 +5355,9 @@ class DeepseekSparseAttnBackend(
             or sum(extend_lens) < _PRIMS_TS_SHARD_Q_MIN_ROWS
             or envs.SGLANG_DSA_TOPK_BROADCAST.get()
             or torch.cuda.is_current_stream_capturing()
+            # The MTP seed export reads each request's last row on every rank.
+            or getattr(forward_batch.spec_info, "dsa_seed_topk_capture", None)
+            is not None
         ):
             return {}
         group, rank = self._shard_q_group()
@@ -5401,7 +5408,7 @@ class DeepseekSparseAttnBackend(
             )
         if metadata.shard_q_bounds is not None:
             bounds, bounds_gpu = metadata.shard_q_bounds, metadata.shard_q_bounds_gpu
-            assert bounds[-1] == rows, (bounds[-1], rows)
+            assert bounds[-1] <= rows, (bounds[-1], rows)
         else:
             per = -(-rows // world)
             bounds = [min(r * per, rows) for r in range(world + 1)]
@@ -5410,8 +5417,9 @@ class DeepseekSparseAttnBackend(
                 bounds_gpu = torch.tensor(bounds, dtype=torch.int32, device=self.device)
                 self._shard_q_even_bounds[rows] = bounds_gpu
         lo, hi = bounds[rank], bounds[rank + 1]
+        live = bounds[-1]
         q_rows = exchange.exchange_q(
-            q_all,
+            q_all[:live],
             bounds_gpu,
             max_count=max(b - a for a, b in zip(bounds, bounds[1:])),
             count=hi - lo,
@@ -5424,7 +5432,10 @@ class DeepseekSparseAttnBackend(
             sm_scale=layer.scaling,
             kv_scale=k_scale,
         )
-        return exchange.exchange_out(out, row0=lo, rows=rows)
+        out = exchange.exchange_out(out, row0=lo, rows=live)
+        if live < rows:
+            out = torch.cat([out, out.new_zeros((rows - live, *out.shape[1:]))])
+        return out
 
     def _forward_prims_ts_shard_q_nccl(
         self, q_all, indices, lengths, kv_cache, layer, k_scale, group, rank
