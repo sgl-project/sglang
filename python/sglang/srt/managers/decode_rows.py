@@ -8,7 +8,8 @@ from typing import TYPE_CHECKING, List
 from sglang.srt.sampling.sampling_params_pool import SamplingParamsPool, SamplingRows
 
 if TYPE_CHECKING:
-    from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
+    from sglang.srt.managers.req import Req
+    from sglang.srt.managers.schedule_batch import ScheduleBatch
 
 
 @dataclasses.dataclass(frozen=True, eq=False)
