@@ -29,7 +29,7 @@ from sglang.srt.rust_server.multimodal import (  # noqa: E402
 )
 from sglang.srt.server_args import ServerArgs
 
-register_cpu_ci(est_time=16, suite="base-a-test-cpu")
+register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 
 
 def processor_cls_for(architecture, model_type):

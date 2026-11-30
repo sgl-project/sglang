@@ -11,7 +11,7 @@ from sglang.benchmark.utils import get_model
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=9, suite="base-a-test-cpu")
 
 MODEL_ID = "org/model"
 MODELSCOPE_PATH = "/modelscope-cache/org/model"

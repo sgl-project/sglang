@@ -12,7 +12,7 @@ from sglang.srt.models import deepseek_v4_platform_stage
 from sglang.srt.models.deepseek_common.amd import deepseek_v4_hip
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 def _cfg(*, mult=4, hidden=5120, cp_prefill=False):

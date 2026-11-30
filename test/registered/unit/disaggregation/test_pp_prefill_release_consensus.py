@@ -50,7 +50,7 @@ from sglang.test.scheduler_test_utils import (  # noqa: E402
     leaving_retirer,
 )
 
-register_cpu_ci(est_time=6, suite="base-a-test-cpu")
+register_cpu_ci(est_time=12, suite="base-a-test-cpu")
 
 
 class _PPGroup:

@@ -13,7 +13,7 @@ from sglang.test.ci.ci_register import register_cuda_ci
 
 # Diffusion-only PRs use one B300. The full GPU suite also covers this path.
 register_cuda_ci(est_time=10, stage="base-b-diffusion-unit", runner_config="1-gpu-b300")
-register_cuda_ci(est_time=10, stage="base-c", runner_config="8-gpu-b300")
+register_cuda_ci(est_time=16, stage="base-c", runner_config="8-gpu-b300")
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3),
