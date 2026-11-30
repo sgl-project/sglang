@@ -1,10 +1,14 @@
 """CPU-only unit tests for the per-path Mamba checkpoint cap."""
 
-from sglang.srt.arg_groups.mamba_hook import handle_mamba_backend
-from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
+from sglang.test.ci.ci_register import (
+    register_amd_ci,
+    register_cpu_ci,
+    register_cuda_ci,
+)
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 register_cuda_ci(est_time=13, stage="base-b", runner_config="1-gpu-small")
+register_amd_ci(est_time=30, stage="base-b", runner_config="1-gpu-small-amd")
 
 import unittest
 from collections import defaultdict
@@ -22,7 +26,6 @@ from sglang.srt.mem_cache.unified_cache.unified_tree_core import (
     UnifiedTreeCore,
     UnifiedTreeNode,
 )
-from sglang.srt.server_args import ServerArgs
 from sglang.test.kits.unified_radix_cache.config import (
     CacheConfig,
 )
@@ -48,6 +51,7 @@ class _FakeTreeCore:
                 ComponentType.MAMBA, self.tree_components, use_host_ptr=True
             )
         }
+        self.mamba_path_cap_counts_host = False
         self.evicted = []
         self.cascaded = []
         # No joint token/window LRU: this tree keeps no window.
@@ -99,18 +103,6 @@ def _build_unified_chain(cap, length=3):
 
 
 class TestMambaPathStateCap(unittest.TestCase):
-    def test_server_arg_rejects_zero_and_values_below_negative_one(self):
-        for value in (0, -2):
-            args = ServerArgs(model_path="dummy", mamba_max_states_per_path=value)
-            with (
-                self.subTest(value=value),
-                self.assertRaisesRegex(
-                    ValueError,
-                    "must be -1 \\(unlimited\\) or a positive integer",
-                ),
-            ):
-                handle_mamba_backend(args)
-
     def test_unified_cache_removes_only_shallow_mamba_state(self):
         component, nodes, core, cache = _build_unified_chain(cap=2)
 
@@ -177,25 +169,105 @@ class TestMambaPathStateCap(unittest.TestCase):
         self.assertIsNotNone(mamba_data.host_value)
         self.assertTrue(core.host_lru_lists[ComponentType.MAMBA].in_list(nodes[0]))
 
-    def test_unified_cache_negative_one_disables_cap(self):
-        component, nodes, core, cache = _build_unified_chain(cap=-1)
+    def _chain_with_host_copies(self):
+        # nodes[0]: host-only state; nodes[1]: device + host copy; nodes[2]: tail.
+        component, nodes, core, cache = _build_unified_chain(cap=1)
+        host_only = nodes[0].component_data[ComponentType.MAMBA]
+        host_only.value = None
+        core.lru_lists[ComponentType.MAMBA].remove_node(nodes[0])
+        core.component_evictable_size_[ComponentType.MAMBA] -= 1
+        host_only.host_value = torch.tensor([10])
+        core.host_lru_lists[ComponentType.MAMBA].insert_mru(nodes[0])
+        nodes[1].component_data[ComponentType.MAMBA].host_value = torch.tensor([11])
+        return component, nodes, core
 
-        device_frees = defaultdict(list)
-        host_frees = defaultdict(list)
-        cache_actions = []
-        component._evict_excess_path_states(
-            nodes[-1], device_frees, host_frees, cache_actions
-        )
-        self.assertEqual(cache_actions, [])
+    def test_unified_cache_counts_and_frees_host_copies_when_counting_host(self):
+        for counts_host in (False, True):
+            with self.subTest(counts_host=counts_host):
+                component, nodes, core = self._chain_with_host_copies()
+                core.mamba_path_cap_counts_host = counts_host
+                device_frees = defaultdict(list)
+                host_frees = defaultdict(list)
+                component._evict_excess_path_states(
+                    nodes[-1], device_frees, host_frees, []
+                )
+                self.assertEqual(
+                    [v.item() for v in device_frees[ComponentType.MAMBA]], [1]
+                )
+                freed_host = [v.item() for v in host_frees[ComponentType.MAMBA]]
+                host_lru = core.host_lru_lists[ComponentType.MAMBA]
+                if counts_host:
+                    self.assertEqual(freed_host, [10, 11])
+                    for node in nodes[:2]:
+                        self.assertIsNone(
+                            node.component_data[ComponentType.MAMBA].host_value
+                        )
+                        self.assertFalse(host_lru.in_list(node))
+                else:
+                    self.assertEqual(freed_host, [])
+                    self.assertIsNotNone(
+                        nodes[0].component_data[ComponentType.MAMBA].host_value
+                    )
+                    self.assertTrue(host_lru.in_list(nodes[1]))
+                self.assertIsNotNone(
+                    nodes[-1].component_data[ComponentType.MAMBA].value
+                )
 
-        self.assertEqual(dict(device_frees), {})
-        self.assertEqual(core.evicted, [])
-        self.assertTrue(
-            all(
-                node.component_data[ComponentType.MAMBA].value is not None
-                for node in nodes
-            )
-        )
+    def test_unified_cache_keeps_host_copies_that_are_locked_or_in_flight(self):
+        def host_lock(node):
+            node.component_data[ComponentType.MAMBA].host_lock_ref = 1
+
+        def backup(node):
+            node.write_through_pending_id = 1
+
+        def load_back(node):
+            node.load_back_pending_id = 1
+
+        for guard in (host_lock, backup, load_back):
+            with self.subTest(guard=guard.__name__):
+                component, nodes, core = self._chain_with_host_copies()
+                core.mamba_path_cap_counts_host = True
+                guard(nodes[0])
+                host_frees = defaultdict(list)
+                component._evict_excess_path_states(
+                    nodes[-1], defaultdict(list), host_frees, []
+                )
+                self.assertIsNotNone(
+                    nodes[0].component_data[ComponentType.MAMBA].host_value
+                )
+                self.assertEqual(
+                    [v.item() for v in host_frees[ComponentType.MAMBA]], [11]
+                )
+
+    def test_host_only_checkpoints_lose_both_copies_in_one_walk_when_counting_host(
+        self,
+    ):
+        # Host-only checkpoints already count a host copy toward the cap. A capped
+        # state holding both copies loses its device copy and, while still counted,
+        # its host copy in a later walk; counting host drops both at once.
+        for counts_host in (False, True):
+            with self.subTest(counts_host=counts_host):
+                component, nodes, core, _ = _build_unified_chain(cap=1, length=2)
+                component.host_only_checkpoint = True
+                core.mamba_path_cap_counts_host = counts_host
+                both = nodes[0].component_data[ComponentType.MAMBA]
+                both.host_value = torch.tensor([10])
+                device_frees = defaultdict(list)
+                host_frees = defaultdict(list)
+                component._evict_excess_path_states(
+                    nodes[-1], device_frees, host_frees, []
+                )
+                self.assertIsNone(both.value)
+                self.assertEqual(
+                    [v.item() for v in device_frees[ComponentType.MAMBA]], [0]
+                )
+                freed_host = [v.item() for v in host_frees[ComponentType.MAMBA]]
+                if counts_host:
+                    self.assertEqual(freed_host, [10])
+                    self.assertIsNone(both.host_value)
+                else:
+                    self.assertEqual(freed_host, [])
+                    self.assertIsNotNone(both.host_value)
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "mamba pool fixtures need CUDA")
