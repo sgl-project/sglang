@@ -214,9 +214,12 @@ pub async fn send(
     // single frame that the streaming parser already handles.
     if !template.stream && template.api == Api::OpenaiChat {
         match response.json::<Value>().await {
-            Ok(data) => {
-                finish_non_streaming_chat(&data, start.elapsed().as_secs_f64(), &mut output)
-            }
+            Ok(data) => match frame_error(&data) {
+                Some(error) => output.error = error,
+                None => {
+                    finish_non_streaming_chat(&data, start.elapsed().as_secs_f64(), &mut output)
+                }
+            },
             Err(error) => output.error = format!("response was not JSON: {error}"),
         }
         return output;
@@ -289,6 +292,29 @@ async fn send_grpc(mut client: GrpcClient, body: Value, base: Instant, output: &
     }
 }
 
+/// The failure a body reports inside an HTTP 200: a non-null `error`, or a
+/// `/generate` abort with a 4xx/5xx `status_code`, the server's own error rule.
+fn frame_error(data: &Value) -> Option<String> {
+    let error = data
+        .get("error")
+        .filter(|error| !error.is_null())
+        .or_else(|| {
+            data.get("meta_info")?
+                .get("finish_reason")
+                .filter(|reason| {
+                    reason["type"] == "abort"
+                        && matches!(reason["status_code"].as_u64(), Some(400..600))
+                })
+        })?;
+    let message = error
+        .get("message")
+        .and_then(Value::as_str)
+        .or_else(|| error.as_str())
+        .map(str::to_owned)
+        .unwrap_or_else(|| error.to_string());
+    Some(format!("server returned an error: {message}"))
+}
+
 /// Consume the response body line by line, feeding each line to the
 /// protocol's parser. aiohttp's `async for chunk in response.content` yields
 /// newline-delimited pieces, which is what the Python parsers assume, so the
@@ -314,12 +340,12 @@ async fn read_stream(
             let end = scanned + offset;
             let line = buffer.split_to(end + 1);
             scanned = 0;
-            state.feed(&line[..end], start, output);
+            state.feed(&line[..end], start, output)?;
         }
         scanned = buffer.len();
     }
     if !buffer.is_empty() {
-        state.feed(&buffer, start, output);
+        state.feed(&buffer, start, output)?;
     }
 
     state.finish(output)
@@ -355,24 +381,35 @@ impl StreamState {
         }
     }
 
-    fn feed(&mut self, line: &[u8], start: Instant, output: &mut RequestOutput) {
+    fn feed(
+        &mut self,
+        line: &[u8],
+        start: Instant,
+        output: &mut RequestOutput,
+    ) -> Result<(), String> {
         let line = trim(line);
         if line.is_empty() {
-            return;
+            return Ok(());
         }
         let payload = line.strip_prefix(b"data: ").unwrap_or(line);
         if payload == b"[DONE]" {
             self.latency = Some(start.elapsed().as_secs_f64());
-            return;
+            return Ok(());
         }
         let Ok(data) = serde_json::from_slice::<Value>(payload) else {
             // A frame this client cannot read is not the server's failure to
             // report; skip it as the Python parsers' `json.loads` would raise
             // and end the request.
             self.latency = Some(start.elapsed().as_secs_f64());
-            return;
+            return Ok(());
         };
+        // HTTP headers may already be 200 when generation fails. Reject the
+        // failure before counting tokens, including after a partial response.
+        if let Some(error) = frame_error(&data) {
+            return Err(error);
+        }
         self.feed_value(&data, start, output);
+        Ok(())
     }
 
     /// One decoded frame, from either transport.
@@ -631,7 +668,10 @@ mod tests {
         let start = Instant::now();
         let mut state = StreamState::new(api, 16);
         for line in lines {
-            state.feed(line.as_bytes(), start, &mut output);
+            if let Err(error) = state.feed(line.as_bytes(), start, &mut output) {
+                output.error = error;
+                return output;
+            }
         }
         let result = state.finish(&mut output);
         output.success = result.is_ok();
@@ -639,6 +679,154 @@ mod tests {
             output.error = error;
         }
         output
+    }
+
+    const GENERATE_TOKEN: &str = r#"data: {"text":"a","meta_info":{"completion_tokens":1}}"#;
+
+    /// HTTP 200 commits the headers, not the generation's success: an error
+    /// envelope fails the request, before or after output.
+    #[test]
+    fn error_frames_fail_the_request() {
+        for (api, token) in [
+            (Api::SglangGenerate, GENERATE_TOKEN),
+            (
+                Api::OpenaiCompletions,
+                r#"data: {"choices":[{"text":"a"}]}"#,
+            ),
+            (
+                Api::OpenaiChat,
+                r#"data: {"choices":[{"delta":{"content":"a"}}]}"#,
+            ),
+        ] {
+            for error in [
+                r#"data: {"error":{"message":"scheduler unavailable","code":503}}"#,
+                r#"data: {"error":"scheduler unavailable"}"#,
+            ] {
+                for lines in [
+                    &[token, error, "data: [DONE]"][..],
+                    &[error, "data: [DONE]"],
+                ] {
+                    let output = feed_all(api, lines);
+                    assert!(!output.success, "{api:?} {lines:?}");
+                    assert_eq!(
+                        output.error,
+                        "server returned an error: scheduler unavailable"
+                    );
+                }
+            }
+        }
+    }
+
+    /// `/generate` reports a server abort only in `finish_reason`; without a
+    /// status code the abort is graceful and the request succeeded.
+    #[test]
+    fn generate_abort_fails_only_with_a_status_code() {
+        let finish = |reason: &str| {
+            let last = format!(
+                r#"data: {{"text":"a","meta_info":{{"completion_tokens":1,"finish_reason":{reason}}}}}"#
+            );
+            feed_all(Api::SglangGenerate, &[GENERATE_TOKEN, &last])
+        };
+        let failed = finish(r#"{"type":"abort","message":"queue full","status_code":503}"#);
+        assert!(!failed.success);
+        assert_eq!(failed.error, "server returned an error: queue full");
+        for reason in [
+            r#"{"type":"abort","message":"m"}"#,
+            r#"{"type":"abort","message":"m","status_code":null}"#,
+        ] {
+            let output = finish(reason);
+            assert!(output.success, "{reason}: {}", output.error);
+        }
+    }
+
+    #[test]
+    fn a_null_error_field_is_not_a_failure() {
+        let output = feed_all(
+            Api::OpenaiCompletions,
+            &[r#"data: {"choices":[{"text":"a"}],"error":null}"#],
+        );
+        assert!(output.success, "{}", output.error);
+    }
+
+    /// A failed 200 reply must stay out of the metrics on both read paths of
+    /// `send`: the whole-body chat reply and the stream.
+    #[tokio::test]
+    async fn send_leaves_failed_200_replies_out_of_metrics() {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+        async fn request(api: Api, stream: bool, body: &str) -> RequestOutput {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len(),
+            );
+            let server = tokio::spawn(async move {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut socket = BufReader::new(socket);
+                let mut length = 0;
+                loop {
+                    let mut line = String::new();
+                    assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = value.trim().parse::<usize>().unwrap();
+                    }
+                }
+                socket.read_exact(&mut vec![0; length]).await.unwrap();
+                socket
+                    .get_mut()
+                    .write_all(response.as_bytes())
+                    .await
+                    .unwrap();
+            });
+            let mut template = template(api);
+            template.stream = stream;
+            template.api_url = format!("http://{addr}/");
+            let output = send(
+                &reqwest::Client::builder().no_proxy().build().unwrap(),
+                &template,
+                &row(Prompt::Text("hi".into())),
+                Instant::now(),
+            )
+            .await;
+            server.await.unwrap();
+            output
+        }
+
+        let healthy = request(
+            Api::OpenaiChat,
+            false,
+            r#"{"choices":[{"message":{"content":"a"}}],"usage":{"completion_tokens":1}}"#,
+        )
+        .await;
+        assert!(healthy.success, "{}", healthy.error);
+        let abort = r#"data: {"text":"ab","meta_info":{"completion_tokens":2,"finish_reason":{"type":"abort","message":"scheduler unavailable","status_code":503}}}"#;
+        for (api, stream, body) in [
+            (
+                Api::OpenaiChat,
+                false,
+                r#"{"error":{"message":"scheduler unavailable"}}"#.to_owned(),
+            ),
+            (
+                Api::SglangGenerate,
+                true,
+                format!("{GENERATE_TOKEN}\n\n{abort}\n\ndata: [DONE]\n\n"),
+            ),
+        ] {
+            let failed = request(api, stream, &body).await;
+            assert!(!failed.success, "{api:?} counted a failed reply as success");
+            assert_eq!(
+                failed.error,
+                "server returned an error: scheduler unavailable"
+            );
+            let metrics = crate::metrics::calculate(&[healthy.clone(), failed], &[0, 0], 1.0);
+            assert_eq!(metrics.completed, 1);
+            assert_eq!(metrics.total_output, healthy.output_len);
+            assert_eq!(metrics.e2e.mean, healthy.latency * 1e3);
+        }
     }
 
     /// `/generate` sends `text` and `sampling_params`, and the token-id form
