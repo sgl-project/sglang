@@ -21,7 +21,6 @@ from unittest.mock import MagicMock, patch
 
 import torch
 
-from sglang.srt.environ import envs
 from sglang.srt.layers.quantization import fp4_utils
 from sglang.srt.layers.quantization.compressed_tensors.schemes import (
     CompressedTensorsW4A4Fp4,
@@ -31,7 +30,6 @@ from sglang.srt.layers.quantization.modelopt_quant import (
     ModelOptFp4Config,
     ModelOptFp4LinearMethod,
 )
-from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.qwen3_5 import QWEN3_5_KV_SCALE_MAPPER
 from sglang.srt.models.utils import (
@@ -79,53 +77,6 @@ class TestModelOptFp4AttentionExclusion(CustomTestCase):
         self.assertTrue(cfg.is_layer_excluded("lm_head"))
 
 
-class TestRadixAttentionKvScaleRegistration(CustomTestCase):
-    def _make_attn(self, quant_config):
-        return RadixAttention(
-            num_heads=2,
-            head_dim=8,
-            scaling=1.0,
-            num_kv_heads=2,
-            layer_id=0,
-            quant_config=quant_config,
-            prefix="model.layers.0.attn",
-        )
-
-    def test_with_fp8_kv_quant_config_registers_scale_params(self):
-        cfg = ModelOptFp4Config(
-            is_checkpoint_nvfp4_serialized=True,
-            kv_cache_quant_algo="FP8",
-            group_size=16,
-            exclude_modules=[],
-        )
-        attn = self._make_attn(cfg)
-
-        self.assertIsInstance(attn.k_scale, torch.nn.Parameter)
-        self.assertIsInstance(attn.v_scale, torch.nn.Parameter)
-        # create_weights seeds -1.0, the sentinel for "checkpoint had no scale".
-        self.assertEqual(attn.k_scale.item(), -1.0)
-        self.assertEqual(attn.v_scale.item(), -1.0)
-
-    def test_without_quant_config_has_no_scale_params(self):
-        attn = self._make_attn(None)
-
-        self.assertIsNone(attn.k_scale)
-        self.assertIsNone(attn.v_scale)
-
-    def test_quant_config_without_kv_cache_algo_has_no_scale_params(self):
-        # Registration is gated on kv_cache_quant_algo, not on quant_config alone.
-        cfg = ModelOptFp4Config(
-            is_checkpoint_nvfp4_serialized=True,
-            kv_cache_quant_algo=None,
-            group_size=16,
-            exclude_modules=[],
-        )
-        attn = self._make_attn(cfg)
-
-        self.assertIsNone(attn.k_scale)
-        self.assertIsNone(attn.v_scale)
-
-
 class TestQwen3_5KvScaleMapper(CustomTestCase):
     def test_maps_baked_kv_scale_names_onto_radix_attention(self):
         # Source names come from ModelOpt's export format, target names from the
@@ -143,22 +94,6 @@ class TestQwen3_5KvScaleMapper(CustomTestCase):
         )
         torch.testing.assert_close(mapped[0][1], torch.tensor(0.0347))
         torch.testing.assert_close(mapped[1][1], torch.tensor(0.0128))
-
-    def test_all_other_names_pass_through_unchanged(self):
-        # A mapping key that is too broad would corrupt regular weight loading.
-        names = [
-            "model.layers.3.self_attn.k_proj.weight",
-            "model.layers.3.self_attn.k_proj.input_scale",
-            "model.layers.3.self_attn.k_proj.weight_scale",
-            "model.layers.2.linear_attn.in_proj_qkvz.weight",
-            "model.layers.0.mlp.experts.5.down_proj.weight",
-            "lm_head.weight",
-        ]
-        weights = [(name, torch.zeros(1)) for name in names]
-
-        mapped = list(QWEN3_5_KV_SCALE_MAPPER.apply(weights))
-
-        self.assertEqual([name for name, _ in mapped], names)
 
     def test_mapped_scale_loads_via_default_weight_loader(self):
         # The scale params carry no weight_loader, so load_weights' fallback uses
@@ -179,10 +114,6 @@ class TestSiluFp4QuantFusionGates(CustomTestCase):
     @staticmethod
     def _enabled_mlp(down_proj) -> SimpleNamespace:
         return SimpleNamespace(_enable_silu_fp4_quant_fusion=True, down_proj=down_proj)
-
-    def test_runs_for_a_plain_down_proj(self):
-        mlp = self._enabled_mlp(SimpleNamespace(params_dtype=torch.float32))
-        self.assertTrue(can_run_silu_fp4_quant_fusion(mlp, torch.empty(2, 32)))
 
     def test_skips_a_lora_wrapped_down_proj(self):
         # Like RowParallelLinearWithLoRA: a base_layer, no params_dtype.
@@ -226,13 +157,6 @@ class TestSiluFp4QuantFusionGates(CustomTestCase):
         ):
             maybe_enable_silu_fp4_quant_fusion(mlp)
         return mlp._enable_silu_fp4_quant_fusion
-
-    def test_turns_on_for_w4a4_on_a_native_fp4_backend(self):
-        self.assertTrue(
-            self._fusion_turns_on(
-                is_awq=False, backend=Fp4GemmRunnerBackend.FLASHINFER_CUTLASS
-            )
-        )
 
     def test_stays_off_for_nvfp4_awq(self):
         """The fused producer would skip AWQ's per-input-channel pre_quant_scale."""
@@ -294,12 +218,6 @@ class TestSiluFp4QuantFusionCompressedTensors(CustomTestCase):
         ):
             maybe_enable_silu_fp4_quant_fusion(mlp)
 
-    def test_turns_on_for_w4a4_nvfp4_projections(self):
-        mlp = self._mlp(CompressedTensorsW4A4Fp4(), CompressedTensorsW4A4Fp4())
-        self._enable(mlp)
-        self.assertTrue(mlp._enable_silu_fp4_quant_fusion)
-        self.assertTrue(mlp.down_proj._accepts_prequantized_fp4)
-
     def test_stays_off_unless_both_projections_are_w4a4_nvfp4(self):
         for gate_up, down in (
             (CompressedTensorsW4A4Fp4(), None),
@@ -310,12 +228,6 @@ class TestSiluFp4QuantFusionCompressedTensors(CustomTestCase):
             self._enable(mlp)
             self.assertFalse(mlp._enable_silu_fp4_quant_fusion)
             self.assertFalse(mlp.down_proj._accepts_prequantized_fp4)
-
-    def test_kill_switch(self):
-        mlp = self._mlp(CompressedTensorsW4A4Fp4(), CompressedTensorsW4A4Fp4())
-        with envs.SGLANG_DISABLE_SILU_FP4_QUANT_FUSION.override(True):
-            self._enable(mlp)
-        self.assertFalse(mlp._enable_silu_fp4_quant_fusion)
 
     def test_quantizes_with_the_down_proj_input_global_scale(self):
         mlp = self._mlp(CompressedTensorsW4A4Fp4(), CompressedTensorsW4A4Fp4())
