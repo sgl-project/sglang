@@ -98,6 +98,13 @@ def test_jit_rejects_invalid_row_experts(
     module = _jit_tp_module(False, H, True)
     with pytest.raises(RuntimeError, match=f"row_experts {error}"):
         module.run(gateup, quant, scale, 0.0, experts)
+    from sglang.kernels.ops.activation.silu_mul_quant import (
+        silu_and_mul_post_quant_mxfp4,
+    )
+
+    # The public wrapper delegates metadata errors to the descriptive launcher.
+    with pytest.raises(RuntimeError, match=f"row_experts {error}"):
+        silu_and_mul_post_quant_mxfp4(gateup, expert_ids=experts)
 
 
 def _check_valid_prefix(num_rows, valid_rows, H, block_n, limit) -> None:

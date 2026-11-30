@@ -170,6 +170,11 @@ def parallel_widths_of(cfg: Any) -> dict:
     )
 
 
+def launch_pp_size_of(cfg: Any) -> int:
+    """Published launch PP width, before the draft's scoped PP1 topology."""
+    return cfg.pp_size
+
+
 def launch_world_size_of(cfg: Any):
     """Return the initial WORLD width, including existing ranks below a joiner.
 

@@ -79,10 +79,6 @@ def silu_and_mul_post_quant_mxfp4(
     # Fused MoE metadata contains a compact valid prefix and a -1 tail.
     # The tail is not consumed by Down or output restoration and is left unwritten.
     use_valid_prefix = expert_ids is not None
-    if use_valid_prefix:
-        assert expert_ids.ndim == 1 and expert_ids.numel() == N
-        assert expert_ids.dtype == torch.int32 and expert_ids.device == gateup.device
-        assert expert_ids.is_contiguous()
     module = _jit_tp_module(apply_clamp, block_n, use_valid_prefix)
     module.run(gateup, out_quant, out_scale, limit_val, expert_ids)
 

@@ -45,7 +45,6 @@ from sglang.srt.model_loader.utils import resolve_language_model
 from sglang.srt.platforms import current_platform
 from sglang.srt.platforms.interface import require_out_of_tree_impl
 from sglang.srt.runtime_context import (
-    get_context,
     get_disagg,
     get_exec,
     get_flags,
@@ -352,7 +351,7 @@ def refresh_deep_gemm_layout_memory_budget(
     parallel = get_parallel()
     # The draft runs only on the last PP stage, even though its scope
     # temporarily sets pp_size to one. Use the launch PP topology here.
-    if get_context().config_bag("parallel").pp_size > 1:
+    if parallel.launch_pp_size > 1:
         memory_group = parallel.tp_group
         distributed = memory_group.world_size > 1
     else:
