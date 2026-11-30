@@ -55,8 +55,6 @@ class TestRocmDeterministicFp8MoeRunner(CustomTestCase):
             stack.enter_context(
                 mock.patch("sglang.srt.runtime_context.get_exec", return_value=exec_cfg)
             )
-            fp8_module._rocm_deterministic_fp8_moe_on_triton.cache_clear()
-            stack.callback(fp8_module._rocm_deterministic_fp8_moe_on_triton.cache_clear)
             return fp8_module._block_fp8_experts_on_triton(
                 block_quant=block_quant,
                 is_fp4_expert=is_fp4_expert,
