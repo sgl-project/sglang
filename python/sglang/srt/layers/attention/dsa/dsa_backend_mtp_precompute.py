@@ -38,7 +38,9 @@ class PrecomputedMetadata:
     req_pool_indices: torch.Tensor  # int64, [bs]
 
     # Page table
-    page_indices: torch.Tensor  # int32, [bs, max_len] or [expanded_bs, max_len]
+    page_indices: Optional[
+        torch.Tensor
+    ]  # int32, [bs, max_len] or [expanded_bs, max_len]
     real_page_table: Optional[torch.Tensor]  # int32, transformed version
 
     # DSA seqlens
@@ -120,7 +122,8 @@ class DeepseekSparseAttnBackendMTPPrecomputeMixin:
         seq_lens_cpu: torch.Tensor,
     ) -> PrecomputedMetadata:
         """Precompute metadata for normal decode mode."""
-        max_len = self.decode_cuda_graph_metadata[bs].page_table_1.shape[1]
+        graph_metadata = self.decode_cuda_graph_metadata[bs]
+        max_len = graph_metadata.max_seq_len_k
         seq_lens = self._with_draft_chain(seq_lens)
 
         if (
@@ -128,9 +131,11 @@ class DeepseekSparseAttnBackendMTPPrecomputeMixin:
         ) or self.experimental_kpool_metadata_fusion:
             cache_seqlens = torch.empty(bs, dtype=torch.int32, device=self.device)
             cu_seqlens_k = torch.empty(bs + 1, dtype=torch.int32, device=self.device)
-            page_indices = torch.empty(
-                (bs, max_len), dtype=torch.int32, device=self.device
-            )
+            page_indices = None
+            if graph_metadata.page_table_1 is not None:
+                page_indices = torch.empty(
+                    (bs, max_len), dtype=torch.int32, device=self.device
+                )
             dsa_cache_seqlens = torch.empty(bs, dtype=torch.int32, device=self.device)
             dsa_cu_seqlens_k = torch.empty(
                 bs + 1, dtype=torch.int32, device=self.device
@@ -191,6 +196,8 @@ class DeepseekSparseAttnBackendMTPPrecomputeMixin:
         cache_seqlens = seq_lens.to(torch.int32)
         cu_seqlens_k = compute_cu_seqlens(cache_seqlens)
 
+        # The dropped wide table only combines with the fused CUDA path above.
+        assert graph_metadata.page_table_1 is not None
         # Get page indices from cache
         page_indices = self.req_to_token[req_pool_indices, :max_len].contiguous()
 
@@ -243,7 +250,8 @@ class DeepseekSparseAttnBackendMTPPrecomputeMixin:
         seq_lens_cpu: torch.Tensor,
     ) -> PrecomputedMetadata:
         """Precompute metadata for target verify mode."""
-        max_seqlen_k = self.decode_cuda_graph_metadata[bs].page_table_1.shape[1]
+        graph_metadata = self.decode_cuda_graph_metadata[bs]
+        max_seqlen_k = graph_metadata.max_seq_len_k
         seqlens_expanded_size = bs * self.speculative_num_draft_tokens
 
         if (
@@ -251,11 +259,13 @@ class DeepseekSparseAttnBackendMTPPrecomputeMixin:
         ) or self.experimental_kpool_metadata_fusion:
             cache_seqlens = torch.empty(bs, dtype=torch.int32, device=self.device)
             cu_seqlens_k = torch.empty(bs + 1, dtype=torch.int32, device=self.device)
-            page_indices = torch.empty(
-                (seqlens_expanded_size, max_seqlen_k),
-                dtype=torch.int32,
-                device=self.device,
-            )
+            page_indices = None
+            if graph_metadata.page_table_1 is not None:
+                page_indices = torch.empty(
+                    (seqlens_expanded_size, max_seqlen_k),
+                    dtype=torch.int32,
+                    device=self.device,
+                )
             seqlens_expanded = torch.empty(
                 seqlens_expanded_size, dtype=torch.int32, device=self.device
             )
@@ -325,6 +335,8 @@ class DeepseekSparseAttnBackendMTPPrecomputeMixin:
         cache_seqlens = (seq_lens + self.speculative_num_draft_tokens).to(torch.int32)
         cu_seqlens_k = compute_cu_seqlens(cache_seqlens)
 
+        # The dropped wide table only combines with the fused CUDA path above.
+        assert graph_metadata.page_table_1 is not None
         # Page indices (repeated for each draft token)
         page_indices = self.req_to_token[req_pool_indices, :max_seqlen_k]
         page_indices = torch.repeat_interleave(
