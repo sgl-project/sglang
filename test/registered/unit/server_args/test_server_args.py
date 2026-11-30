@@ -1338,9 +1338,9 @@ class TestModelPathCredentialRedaction(CustomTestCase):
         from sglang.srt.arg_groups.model_override_base import resolving_view
 
         for model_path, expected in (
-            ("redis://alice:secret@localhost:6379/model:v2", "model-v2"),
-            ("redis://alice:secret@localhost:6379/", "localhost-6379"),
-            ("redis://alice:secret@localhost:6379", "localhost-6379"),
+            ("redis://alice:secret@localhost:6379/model:v2", "model%3Av2"),
+            ("redis://alice:secret@localhost:6379/", "localhost%3A6379"),
+            ("redis://alice:secret@localhost:6379", "localhost%3A6379"),
             ("redis:///", "redis"),
         ):
             with self.subTest(model_path=model_path):
@@ -1353,6 +1353,29 @@ class TestModelPathCredentialRedaction(CustomTestCase):
                 self.assertEqual(name, expected)
                 self.assertNotIn(":", name)
                 self.assertNotIn("secret", name)
+                args.check_server_args()
+
+    def test_served_model_name_default_keeps_namespaces_distinct(self):
+        """The default served name namespaces shared storage keys (e.g.
+        Mooncake): "model:v2" and a checkpoint literally named "model-v2"
+        must derive different names, or a shared store can serve one
+        checkpoint's KV pages to the other. The percent-encoding is
+        injective, so a literal "%3A" escapes its own '%' and cannot
+        collide with the encoding of ':'."""
+        from sglang.srt.arg_groups.model_override_base import resolving_view
+
+        for model_path, expected in (
+            ("redis://alice:secret@localhost:6379/model:v2", "model%3Av2"),
+            ("redis://alice:secret@localhost:6379/model-v2", "model-v2"),
+            ("redis://alice:secret@localhost:6379/model%3Av2", "model%253Av2"),
+        ):
+            with self.subTest(model_path=model_path):
+                args = ServerArgs(
+                    model_path="dummy", device="cpu", chunked_prefill_size=-1
+                )
+                args.model_path = model_path
+                serving_hook.handle_missing_default_values(args)
+                self.assertEqual(resolving_view(args).served_model_name, expected)
                 args.check_server_args()
 
 

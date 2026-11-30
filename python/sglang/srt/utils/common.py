@@ -400,7 +400,7 @@ def redact_url_credentials(url: str) -> str:
     except ValueError:
         # The authority ends at the first "/", "?" or "#"; strip everything
         # from the scheme separator up to the last "@" inside it.
-        return re.sub(r"^([a-zA-Z][a-zA-Z0-9+.\-]*://)[^/@?#]*@", r"\1", url)
+        return re.sub(r"^([a-zA-Z][a-zA-Z0-9+.\-]*://)[^/?#]*@", r"\1", url)
 
 
 def run_with_deadline(fn: Callable[[], Any], *, timeout_s: float, what: str) -> Any:

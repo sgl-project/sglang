@@ -548,10 +548,14 @@ def _default_served_model_name(model_path: str) -> str:
     not set. A connector URL contributes a colon-free, credential-free name
     derived from it: the colon is reserved for LoRA's 'model:adapter'
     syntax, so the full URL -- and even a URL whose own model-name segment
-    carries a colon -- is rejected by `check_server_args`. The model name
-    comes first, then the host for an empty namespace, then the scheme.
-    RunAI object URIs keep the full URI (they are exempt from that check);
-    every other value is unchanged.
+    carries a colon -- is rejected by `check_server_args`. Colons are
+    percent-encoded (with '%' escaped first) so distinct segments stay
+    distinct: the default served name namespaces shared storage keys
+    (e.g. Mooncake), and "model:v2" collapsing onto a checkpoint literally
+    named "model-v2" would serve one checkpoint's KV pages to the other.
+    The model name comes first, then the host for an empty namespace, then
+    the scheme. RunAI object URIs keep the full URI (they are exempt from
+    that check); every other value is unchanged.
     """
     if is_remote_url(model_path) and not is_runai_obj_uri(model_path):
         try:
@@ -568,7 +572,9 @@ def _default_served_model_name(model_path: str) -> str:
             # a clear error instead of a crash.
             candidates = ()
         for candidate in candidates:
-            name = candidate.replace(":", "-")
+            # Injective and colon-free: '%' escapes first, so a literal
+            # "%3A" in a name cannot collide with the encoding of ':'.
+            name = candidate.replace("%", "%25").replace(":", "%3A")
             if name:
                 return name
     return redact_url_credentials(model_path)

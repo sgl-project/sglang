@@ -143,6 +143,15 @@ class TestURLCredentialRedaction(CustomTestCase):
         without_password = "redis://[::1/model"
         self.assertEqual(redact_url_credentials(without_password), "redis://[::1/model")
 
+    def test_malformed_url_strips_through_the_last_at(self):
+        """The textual fallback strips through the LAST '@' of the
+        authority: userinfo that itself contains '@' -- an email-style
+        username, or a password with '@' -- must not survive into a log."""
+        self.assertEqual(
+            redact_url_credentials("redis://alice@corp.com:p@ss@[::1:6379/model"),
+            "redis://[::1:6379/model",
+        )
+
 
 class TestSaveRemoteModelLog(CustomTestCase):
     """`save_remote_model` logs the destination without the userinfo while
