@@ -98,6 +98,7 @@ class KimiK3KdaInprojFp8Hip:
         merged = k3_merge_kda_inproj_fp8(
             qkvg_proj=qkvg_proj,
             qkvg_sizes=qkvg_sizes,
+            tail_rows=self.tail_rows,
             f_a_proj=f_a_proj,
             b_proj=b_proj,
             f_b_proj=f_b_proj,
@@ -223,6 +224,7 @@ def k3_merge_kda_inproj_fp8(
     *,
     qkvg_proj: nn.Module,
     qkvg_sizes: list[int],
+    tail_rows: int,
     f_a_proj: nn.Module,
     b_proj: nn.Module,
     f_b_proj: nn.Module,
@@ -235,6 +237,7 @@ def k3_merge_kda_inproj_fp8(
         return _kda_inproj_fp8_processed(
             qkvg_proj=qkvg_proj,
             qkvg_sizes=qkvg_sizes,
+            tail_rows=tail_rows,
             f_a_proj=f_a_proj,
             b_proj=b_proj,
             f_b_proj=f_b_proj,
@@ -245,7 +248,6 @@ def k3_merge_kda_inproj_fp8(
     tail = weight.shape[0] - wide
     if tail == 0:
         return None
-    scale = qkvg_proj.weight_scale.data
     n_fa, n_b = f_a_proj.weight.shape[0], b_proj.weight.shape[0]
     if not (
         all(_is_quark_channel_fp8(m) for m in mods)
@@ -256,6 +258,7 @@ def k3_merge_kda_inproj_fp8(
             "fused_qkvg_proj reserved a [f_a | b] tail but the KDA in-proj "
             "weights are not the Quark per-channel FP8 layout it was sized for."
         )
+    scale = qkvg_proj.weight_scale.data
     fa_end, b_end = wide + n_fa, wide + n_fa + n_b
     weight[wide:fa_end].copy_(f_a_proj.weight.data)
     weight[fa_end:b_end].copy_(b_proj.weight.data)
@@ -274,6 +277,7 @@ def _kda_inproj_fp8_processed(
     *,
     qkvg_proj: nn.Module,
     qkvg_sizes: list[int],
+    tail_rows: int,
     f_a_proj: nn.Module,
     b_proj: nn.Module,
     f_b_proj: nn.Module,
@@ -285,7 +289,9 @@ def _kda_inproj_fp8_processed(
         return None
     n_fa, n_b = f_a_proj.weight.shape[1], b_proj.weight.shape[1]
     if not (
-        all(_is_processed_quark_channel_fp8(m) for m in (f_a_proj, b_proj, f_b_proj))
+        tail == tail_rows
+        and _is_processed_fp8(qkvg_proj)
+        and all(_is_processed_layout(m) for m in (f_a_proj, b_proj, f_b_proj))
         and f_a_proj.weight.shape[0] == b_proj.weight.shape[0] == in_dim
         and tail >= n_fa + n_b
     ):
@@ -318,13 +324,36 @@ def _kda_inproj_fp8_processed(
         )
     # The same BF16 f_b a fresh load caches; e4m3fnuz bytes with 2x scales dequantize equal.
     if f_b_proj.weight_scale is None:
-        # QuarkW8A8Fp8 already dequantized this N % 16 != 0 partition, as in _tail_holds.
+        # QuarkW8A8Fp8 already dequantized this N % 16 != 0 partition.
         f_b = f_b_proj.weight.t().to(torch.bfloat16).contiguous()
     else:
         f_b = _k3_channel_fp8_to_bf16(
             module=f_b_proj, weight=_k3_channel_fp8_checkpoint_weight(f_b_proj)
         ).contiguous()
     return [*qkvg_sizes, n_fa, n_b, tail - n_fa - n_b], f_b
+
+
+def _is_processed_fp8(linear: nn.Module) -> bool:
+    # QuarkW8A8Fp8's processed [in, out] FP8 weight with one scale per output channel.
+    weight, scale = linear.weight, linear.weight_scale
+    return (
+        _is_processed_quark_channel_fp8(linear)
+        and weight.dtype in (torch.float8_e4m3fn, torch.float8_e4m3fnuz)
+        and isinstance(scale, torch.Tensor)
+        and scale.numel() == weight.shape[1]
+    )
+
+
+def _is_processed_layout(linear: nn.Module) -> bool:
+    # FP8 as above, or the scale-less out_dtype weight ROCm Quark serves for N % 16 != 0.
+    weight = linear.weight
+    if linear.weight_scale is not None:
+        return _is_processed_fp8(linear)
+    return (
+        _is_processed_quark_channel_fp8(linear)
+        and weight.shape[1] % 16 != 0
+        and weight.dtype == linear.scheme.out_dtype
+    )
 
 
 def _tail_holds(

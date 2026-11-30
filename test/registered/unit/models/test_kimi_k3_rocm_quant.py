@@ -198,9 +198,8 @@ def _aiter_shuffle_16x16(weight: torch.Tensor) -> torch.Tensor:
 
 @contextlib.contextmanager
 def _quark_processing(*, fnuz: bool, preshuffle: bool = False, hip: bool = False):
-    # QuarkW8A8Fp8.process_weights_after_loading as an fnuz or OCP GPU runs it;
-    # with hip, N % 16 != 0 partitions are dequantized to BF16, else they stay FP8.
-    # AITER preshuffles only N % 64 == 0 (use_aiter_bpreshuffle_gemm).
+    # QuarkW8A8Fp8.process_weights_after_loading on an fnuz or OCP GPU; with hip, N % 16 != 0
+    # partitions become BF16. AITER preshuffles only N % 64 == 0 (use_aiter_bpreshuffle_gemm).
     def shuffles(rows):
         return preshuffle and rows % 64 == 0
 
@@ -279,10 +278,12 @@ def _tail_rows(quant_config=None) -> int:
 
 def _kda_inproj_linears(tail: int = None) -> dict:
     # [q,k,v,g] = 96 rows plus the tail k3_kda_inproj_fp8_tail_rows reserves.
-    tail = _tail_rows() if tail is None else tail
+    tail_rows = _tail_rows()
+    tail = tail_rows if tail is None else tail
     return dict(
         qkvg_proj=_quark_fp8_linear(96 + tail, in_features=_HIDDEN),
         qkvg_sizes=_QKVG_SIZES,
+        tail_rows=tail_rows,
         f_a_proj=_quark_fp8_linear(_HEAD_DIM, in_features=_HIDDEN),
         b_proj=_quark_fp8_linear(_HEADS, in_features=_HIDDEN),
         f_b_proj=_quark_fp8_linear(_HEAD_DIM * _HEADS, in_features=_HEAD_DIM),
@@ -338,6 +339,9 @@ class TestKdaInprojFp8TailRows(CustomTestCase):
         other = mock.Mock(spec=["get_quant_method"])
         other.get_quant_method.side_effect = AssertionError("probed")
         self.assertEqual(_tail_rows(other), 0)
+
+
+_PROCESSED_LAYOUT_ERROR = "not the processed Quark per-channel FP8 layout"
 
 
 class TestMergeKdaInprojFp8(CustomTestCase):
@@ -467,8 +471,44 @@ class TestMergeKdaInprojFp8(CustomTestCase):
     def test_mixed_processed_and_checkpoint_layouts_raise(self):
         mods = _kda_inproj_linears()
         self._process(mods["qkvg_proj"])
-        with self.assertRaises(RuntimeError):
+        with self.assertRaisesRegex(RuntimeError, _PROCESSED_LAYOUT_ERROR):
             k3_merge_kda_inproj_fp8(**mods)
+
+    def test_processed_restore_rejects_layouts_it_was_not_sized_for(self):
+        """The forward splits the restored rows by the reserved width and caches f_b in BF16,
+        so another width, a wide weight without channel scales, or an f_b layout
+        QuarkW8A8Fp8 does not produce must fail with the layout error."""
+
+        def other_width(mods):
+            mods["tail_rows"] += 64
+
+        def scale_less_wide(mods):
+            qkvg = mods["qkvg_proj"]
+            dense = qkvg.weight.t().float() * qkvg.weight_scale
+            qkvg.weight, qkvg.weight_scale = dense.to(torch.bfloat16).t(), None
+
+        def fp8_f_b_without_scales(mods):
+            mods["f_b_proj"].weight_scale = None
+
+        def bf16_f_b_quark_keeps_in_fp8(mods):
+            # N % 16 == 0: QuarkW8A8Fp8 keeps this width in FP8 with its scales.
+            f_b = _quark_fp8_linear(32, in_features=_HEAD_DIM)
+            f_b.weight, f_b.weight_scale = _dequant(f_b).to(torch.bfloat16).t(), None
+            mods["f_b_proj"] = f_b
+
+        for corrupt in (
+            other_width,
+            scale_less_wide,
+            fp8_f_b_without_scales,
+            bf16_f_b_quark_keeps_in_fp8,
+        ):
+            mods = self._restored_processed_state()
+            corrupt(mods)
+            with (
+                self.subTest(corrupt.__name__),
+                self.assertRaisesRegex(RuntimeError, _PROCESSED_LAYOUT_ERROR),
+            ):
+                k3_merge_kda_inproj_fp8(**mods)
 
 
 class TestKdaAttentionInprojFp8(CustomTestCase):

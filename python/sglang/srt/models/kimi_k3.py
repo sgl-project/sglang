@@ -2672,9 +2672,10 @@ class KimiK3DeltaAttention(nn.Module):
                     and self._qkvgbfa_sizes is not None
                     and 0 < hidden_states.shape[0] <= self._qkvgbfa_bs_limit
                 ):
-                    # ROCm only. One GEMM for the whole in-proj: the [f_a|b]
-                    # tail rides the wide projection's bandwidth (~30% of the
-                    # in-proj at decode on gfx950, SGLANG_OPT_HIP_K3_FUSE_KDA_INPROJ).
+                    # ROCm only. One GEMM for [q,k,v,g | f_a | b]; f_b stays separate.
+                    # The [f_a|b] tail rides the wide projection's bandwidth
+                    # (~30% of the in-proj at decode on gfx950,
+                    # SGLANG_OPT_HIP_K3_FUSE_KDA_INPROJ).
                     fused_states = self.fused_qkvg_proj.quant_method.apply(
                         self._qkvgbfa_layer, hidden_states, None
                     )
@@ -4296,8 +4297,8 @@ class KimiK3LinearForCausalLM(nn.Module):
                         k3_kv_b_for_absorb,
                     )
 
-                    # Dequantize (or, opt-in, requantize per-tensor) while dim 0 is
-                    # still the channel axis weight_scale indexes, before the head split.
+                    # Dequantize (opt-in: requantize per-tensor) before the head split,
+                    # while dim 0 is still the channel axis weight_scale indexes.
                     kv_b_weight, kv_b_tensor_scale = k3_kv_b_for_absorb(
                         module=self_attn.kv_b_proj, w_scale=self_attn.w_scale
                     )

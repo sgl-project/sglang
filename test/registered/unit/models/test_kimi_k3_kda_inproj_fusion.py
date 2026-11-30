@@ -1,9 +1,9 @@
 """Layout check for the ROCm fused Kimi-K3 KDA input projection.
 
-Below SGLANG_OPT_HIP_K3_FUSE_KDA_INPROJ_MAX_TOKENS the whole in-proj is one GEMM
-over ``[q,k,v,g | f_a | b | pad]`` instead of a wide GEMM plus a tiny [f_a|b]
-GEMV. Both layouts are views over the same buffer, so the two paths have to
-agree; this pins the slice offsets, the tail view the split path still reads,
+Below SGLANG_OPT_HIP_K3_FUSE_KDA_INPROJ_MAX_TOKENS ``[q,k,v,g | f_a | b | pad]``
+is one GEMM instead of a wide GEMM plus a tiny [f_a|b] GEMV; f_b stays separate.
+Both layouts are views over the same buffer, so the two paths have to agree;
+this pins the slice offsets, the tail view the split path still reads,
 and the fact that the strided f_a slice is a legal input to the f_b GEMM and
 to the fused decode kernel's shape gate.
 
@@ -11,7 +11,8 @@ The two paths run different GEMM kernels (N=6288 has no tuned aiter config,
 N=6144 does), so they agree to bf16 rounding, not bitwise.
 
 Quark per-channel FP8 instead moves the [f_a | b] rows into fused_qkvg_proj, so
-every batch size runs the merged FP8 GEMM; it must match the split linears.
+every batch size runs the merged FP8 GEMM: qkv, g and f_a must match the split
+linears, beta and the forget gate an FP32 reference of the dequantized weights.
 """
 
 import copy
