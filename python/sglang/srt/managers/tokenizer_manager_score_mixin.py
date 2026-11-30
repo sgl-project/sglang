@@ -938,7 +938,7 @@ class TokenizerManagerScoreMixin:
             )
         if items is None:
             raise ValueError("items must be provided")
-        if not items:
+        if not isinstance(items, str) and not items:
             return ScoreResult(
                 scores=[], token_logprobs=[] if return_token_logprobs else None
             )

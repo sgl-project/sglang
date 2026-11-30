@@ -272,7 +272,7 @@ class TestMisEmptyItemRejection(CustomTestCase):
                     )
                 self.assertEqual(manager.requests, [])
 
-        for bad_text_items in ([""], [" Option A", ""]):
+        for bad_text_items in ("", [""], [" Option A", ""]):
             with self.subTest(bad_text_items=bad_text_items):
                 manager = ScoringManager(enable_mis=True)
                 manager.tokenizer = _make_word_tokenizer()
@@ -282,22 +282,53 @@ class TestMisEmptyItemRejection(CustomTestCase):
                     )
                 self.assertEqual(manager.requests, [])
 
+        for bad_request in (
+            ScoringRequest(
+                query=[4],
+                items=[[]],
+                label_token_ids=[1, 3],
+                apply_softmax=True,
+            ),
+            ScoringRequest(
+                query="Rate:",
+                items="",
+                label_token_ids=[5, 6],
+                apply_softmax=True,
+            ),
+        ):
+            with self.subTest(bad_http_items=bad_request.items):
+                manager = ScoringManager(enable_mis=True)
+                if isinstance(bad_request.items, str):
+                    manager.tokenizer = _make_word_tokenizer()
+                response = await OpenAIServingScore(
+                    manager
+                )._handle_non_streaming_request(
+                    adapted_request=bad_request,
+                    request=bad_request,
+                    raw_request=None,
+                )
+                self.assertEqual(response.status_code, 400)
+                body = json.loads(response.body)
+                self.assertEqual(body["type"], "BadRequestError")
+                self.assertIn("empty items", body["message"])
+                self.assertEqual(manager.requests, [])
+
         manager = ScoringManager(enable_mis=True)
-        request = ScoringRequest(
-            query=[4],
-            items=[[]],
-            label_token_ids=[1, 3],
+        empty_batch_req = ScoringRequest(
+            query="Rate:",
+            items=[],
+            label_token_ids=[5, 6],
             apply_softmax=True,
         )
-        response = await OpenAIServingScore(manager)._handle_non_streaming_request(
-            adapted_request=request,
-            request=request,
+        empty_http_resp = await OpenAIServingScore(
+            manager
+        )._handle_non_streaming_request(
+            adapted_request=empty_batch_req,
+            request=empty_batch_req,
             raw_request=None,
         )
-        self.assertEqual(response.status_code, 400)
-        body = json.loads(response.body)
-        self.assertEqual(body["type"], "BadRequestError")
-        self.assertIn("empty items", body["message"])
+        self.assertEqual(empty_http_resp.status_code, 200)
+        self.assertEqual(json.loads(empty_http_resp.body)["scores"], [])
         self.assertEqual(manager.requests, [])
 
         empty_result = await manager.score_request(
