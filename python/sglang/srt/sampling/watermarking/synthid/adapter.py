@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import dataclasses
-from typing import TYPE_CHECKING, Any, Optional, Sequence
+from typing import TYPE_CHECKING, Any, Optional
 
 import msgspec
 import torch
@@ -10,7 +10,7 @@ from sglang.kernels.ops.sampling.synthid import MAX_CHAIN_WIDTH
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils.async_probe import sanitize_nan_logits
-from sglang.srt.utils.device import async_h2d, is_cuda
+from sglang.srt.utils.device import is_cuda, rows_where
 
 from ..batch_layout import num_prefill_rows
 from ..config import SYNTHID_CONFIG_FIELDS, WatermarkRequestConfig
@@ -32,18 +32,6 @@ class SynthIDRows(msgspec.Struct, frozen=True):
     # Batch indices of the watermarked rows, int64 on the batch device.
     indices: torch.Tensor
     candidates_host: list[bool]
-
-    @classmethod
-    def from_candidates(
-        cls, candidates_host: list[bool], device: torch.device | str
-    ) -> Optional[SynthIDRows]:
-        indices = [index for index, on in enumerate(candidates_host) if on]
-        if not indices:
-            return None
-        return cls(
-            indices=async_h2d(indices, dtype=torch.int64, device=device),
-            candidates_host=candidates_host,
-        )
 
     def __repr__(self) -> str:
         return f"SynthIDRows(rows={len(self.candidates_host)!r})"
@@ -90,24 +78,26 @@ def _resolve_enabled(
     return enabled
 
 
-def build_rows(
-    requests: Sequence[Req],
-    *,
-    features: ExecFeatures,
-    device: torch.device | str,
-) -> Optional[SynthIDRows]:
-    return SynthIDRows.from_candidates(
-        [
-            _resolve_enabled(
-                request.sampling_params.watermark,
-                server_enabled=True,
-                default_enabled=features.watermark_default_enabled,
-                enforce_all=features.watermark_enforce_all,
-            )
-            and request.sampling_params.top_k > 1
-            for request in requests
-        ],
-        device,
+NUM_POOL_FIELDS = 1
+
+
+def pool_values(request: Req, *, features: ExecFeatures) -> tuple[bool, tuple[int]]:
+    candidate = (
+        _resolve_enabled(
+            request.sampling_params.watermark,
+            server_enabled=True,
+            default_enabled=features.watermark_default_enabled,
+            enforce_all=features.watermark_enforce_all,
+        )
+        and request.sampling_params.top_k > 1
+    )
+    return candidate, (int(candidate),)
+
+
+def build_rows(values: torch.Tensor, candidates_host: list[bool]) -> SynthIDRows:
+    return SynthIDRows(
+        indices=rows_where(values[0] != 0, sum(candidates_host)),
+        candidates_host=candidates_host,
     )
 
 
@@ -193,11 +183,7 @@ def _request_filter(
 ) -> Optional[FilterProbs]:
     """The watermarked rows' request top-k, top-p, and min-p, each repeated
     ``width`` times, as the stock sampler applies them."""
-    if not (
-        sampling_info.need_top_k_sampling
-        or sampling_info.need_top_p_sampling
-        or sampling_info.need_min_p_sampling
-    ):
+    if not sampling_info.facts.truncates:
         return None
 
     # lazy: sampling_batch_info imports this module, and the stock sampler it.
@@ -214,7 +200,7 @@ def _request_filter(
     def filter_probs(probs: torch.Tensor) -> torch.Tensor:
         probs_sort, probs_idx = probs.sort(dim=-1, descending=True)
         top_k_top_p_min_p_filter_sorted_probs_torch(
-            probs_sort, top_ks, top_ps, min_ps, sampling_info.need_min_p_sampling
+            probs_sort, top_ks, top_ps, min_ps, sampling_info.facts.need_min_p
         )
         filtered = torch.zeros_like(probs).scatter_(1, probs_idx, probs_sort)
         return filtered / filtered.sum(dim=-1, keepdim=True)
@@ -298,11 +284,11 @@ class SynthIDSample:
             self.allow_fused_sample
             and self.rows.all_on
             and not keep_logits
-            and not sampling_info.need_top_k_sampling
-            and not sampling_info.need_top_p_sampling
-            and not sampling_info.need_min_p_sampling
-            and sampling_info.sampling_seed is None
+            and not sampling_info.facts.truncates
+            and not sampling_info.facts.seeded
             and sampling_info.sampling_mask_batch_indices is None
+            # The fused sample skips the stages after the watermark.
+            and not sampling_info.facts.custom_logit_processor
         )
 
 

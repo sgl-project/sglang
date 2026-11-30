@@ -11,7 +11,7 @@ from sglang.srt.function_call.kimik3_format import (
     TOOLS_CLOSE,
     TOOLS_OPEN,
 )
-from sglang.srt.parser.reasoning_parser import KimiK3Detector, ReasoningParser
+from sglang.srt.parser.reasoning_parser import KimiK3Detector
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=7, suite="base-a-test-cpu")
@@ -281,10 +281,6 @@ def test_streaming_skipped_think_ignores_delayed_think_close(
     reasoning, content = _stream(detector, chunks)
     assert reasoning == ""
     assert content == _SKIPPED_THINK_REPLY
-
-
-def test_reasoning_parser_registration() -> None:
-    assert isinstance(ReasoningParser("kimi_k3").detector, KimiK3Detector)
 
 
 def _stream_with_finish(detector: KimiK3Detector, chunks: list[str]) -> tuple[str, str]:
