@@ -10,193 +10,55 @@ from sglang.test.ci.ci_register import register_cpu_ci
 register_cpu_ci(1.0, "base-a-test-cpu")
 
 
-def make_tools_weather():
-    return [
-        Tool(
-            function=Function(
-                name="get_weather",
-                parameters={
-                    "type": "object",
-                    "properties": {
-                        "city": {"type": "string"},
-                        "date": {"type": "string"},
-                    },
-                    "required": ["city"],
-                },
-            )
+def _tool(name: str, properties: dict, required: list[str] | None = None) -> Tool:
+    return Tool(
+        function=Function(
+            name=name,
+            parameters={
+                "type": "object",
+                "properties": properties,
+                "required": list(required or []),
+            },
         )
-    ]
-
-
-def make_tools_sum():
-    return [
-        Tool(
-            function=Function(
-                name="sum_values",
-                parameters={
-                    "type": "object",
-                    "properties": {
-                        "nums": {"type": "array"},
-                        "exact": {"type": "boolean"},
-                    },
-                    "required": ["nums"],
-                },
-            )
-        )
-    ]
-
-
-def make_tools_exec():
-    return [
-        Tool(
-            function=Function(
-                name="exec",
-                parameters={
-                    "type": "object",
-                    "properties": {
-                        "command": {"type": "string"},
-                    },
-                    "required": ["command"],
-                },
-            )
-        )
-    ]
-
-
-def make_tools_no_required():
-    return [
-        Tool(
-            function=Function(
-                name="noop",
-                parameters={
-                    "type": "object",
-                    "properties": {"note": {"type": "string"}},
-                    "required": [],
-                },
-            )
-        )
-    ]
-
-
-def make_tools_untyped_command():
-    return [
-        Tool(
-            function=Function(
-                name="run",
-                parameters={
-                    "type": "object",
-                    "properties": {},
-                    "required": [],
-                },
-            )
-        )
-    ]
-
-
-def make_tools_string_list():
-    return [
-        Tool(
-            function=Function(
-                name="store",
-                parameters={
-                    "type": "object",
-                    "properties": {
-                        "items": {"type": "string"},
-                    },
-                    "required": ["items"],
-                },
-            )
-        )
-    ]
-
-
-def test_detect_and_parse_single_call_v3():
-    detector = MiniCPM5Detector()
-    tools = make_tools_weather()
-    text = (
-        "Intro before.\n"
-        '<function name="get_weather">'
-        '<param name="city">上海</param>'
-        '<param name="date">2024-06-27</param>'
-        "</function>\n"
-        "Outro after.\n"
     )
-    res = detector.detect_and_parse(text, tools)
-    assert len(res.calls) == 1
-    args = json.loads(res.calls[0].parameters)
-    assert args["city"] == "上海"
-    assert args["date"] == "2024-06-27"
-    assert "Intro before." in res.normal_text and "Outro after." in res.normal_text
-    assert "<tool_sep>" not in res.normal_text
 
 
-def test_detect_and_parse_cdata_multiline_v3():
-    detector = MiniCPM5Detector()
-    tools = make_tools_weather()
-    text = (
-        '<function name="get_weather">'
-        '<param name="city"><![CDATA[北\n京]]></param>'
-        '<param name="date">2024-06-27</param>'
-        "</function>\n"
+WEATHER_TOOLS = [
+    _tool(
+        "get_weather",
+        {"city": {"type": "string"}, "date": {"type": "string"}},
+        ["city"],
     )
-    res = detector.detect_and_parse(text, tools)
-    assert len(res.calls) == 1
-    args = json.loads(res.calls[0].parameters)
-    assert args["city"] == "北\n京"
-    assert args["date"] == "2024-06-27"
+]
+EXEC_TOOLS = [_tool("exec", {"command": {"type": "string"}}, ["command"])]
 
 
-def test_unknown_tool_block_preserved_v3():
-    detector = MiniCPM5Detector()
-    tools = make_tools_weather()
-    text = '<function name="unknown"><param name="x">1</param></function>\n'
-    res = detector.detect_and_parse(text, tools)
-    assert len(res.calls) == 0
-    assert "unknown" in res.normal_text
-
-
-def test_missing_required_param_call_dropped_v3():
-    detector = MiniCPM5Detector()
-    tools = make_tools_weather()
-    text = 'a<function name="get_weather"><param name="date">x</param></function>b'
-    res = detector.detect_and_parse(text, tools)
-    assert len(res.calls) == 0
-    assert res.normal_text == "ab"
-
-
-def test_non_string_types_v3():
-    detector = MiniCPM5Detector()
-    tools = make_tools_sum()
-    text = (
-        '<function name="sum_values">'
-        '<param name="nums">[1, 2, 3]</param>'
-        '<param name="exact">true</param>'
-        "</function>\n"
-    )
-    res = detector.detect_and_parse(text, tools)
-    assert len(res.calls) == 1
-    args = json.loads(res.calls[0].parameters)
-    assert args["nums"] == [1, 2, 3]
-    assert args["exact"] is True
-
-
-def test_multiple_calls_interleaved_text_v3():
-    detector = MiniCPM5Detector()
-    tools = make_tools_weather() + make_tools_sum()
+def test_detect_and_parse_calls_and_interleaved_text():
+    tools = WEATHER_TOOLS + [
+        _tool(
+            "sum_values",
+            {"nums": {"type": "array"}, "exact": {"type": "boolean"}},
+            ["nums"],
+        ),
+        _tool("noop", {"note": {"type": "string"}}),
+    ]
     text = (
         "Head\n"
-        '<function name="get_weather"><param name="city">北京</param></function>\n'
+        "<function name='get_weather' ><param name='city'>北京</param></function>\n"
         "TXT\n"
-        '<function name="sum_values"><param name="nums">[7,8,9]</param><param name="exact">false</param></function>\n'
+        '<function name="sum_values"><param name="nums">[7,8,9]</param>'
+        '<param name="exact">false</param></function>\n'
+        '<function name="noop"></function>'
+        '<function name="noop"><param name="note"></param></function>\n'
         "Tail\n"
     )
-    res = detector.detect_and_parse(text, tools)
-    assert len(res.calls) == 2
-    args0 = json.loads(res.calls[0].parameters)
-    assert args0["city"] == "北京"
-    args1 = json.loads(res.calls[1].parameters)
-    assert args1["nums"] == [7, 8, 9]
-    assert args1["exact"] is False
+    res = MiniCPM5Detector().detect_and_parse(text, tools)
+    assert [(c.name, json.loads(c.parameters)) for c in res.calls] == [
+        ("get_weather", {"city": "北京"}),
+        ("sum_values", {"nums": [7, 8, 9], "exact": False}),
+        ("noop", {}),
+        ("noop", {"note": ""}),
+    ]
     assert (
         "Head" in res.normal_text
         and "TXT" in res.normal_text
@@ -205,161 +67,36 @@ def test_multiple_calls_interleaved_text_v3():
     assert "<tool_sep>" not in res.normal_text
 
 
-def test_incomplete_missing_function_end_v3():
+def test_invalid_blocks_and_param_filtering():
     detector = MiniCPM5Detector()
-    tools = make_tools_weather()
-    text = '<function name="get_weather"><param name="city">北京</param>'
-    res = detector.detect_and_parse(text, tools)
-    assert len(res.calls) == 0
-    assert "get_weather" in res.normal_text
 
-
-def test_param_missing_name_invalid_v3():
-    detector = MiniCPM5Detector()
-    tools = make_tools_weather()
-    text = (
-        '<function name="get_weather">'
-        "<param>北京</param>"
-        '<param name="date">2024-06-27</param>'
-        "</function>\n"
+    unknown = detector.detect_and_parse(
+        '<function name="unknown"><param name="x">1</param></function>\n', WEATHER_TOOLS
     )
-    res = detector.detect_and_parse(text, tools)
-    assert len(res.calls) == 0
-    assert "<function" not in res.normal_text
+    assert unknown.calls == [] and "unknown" in unknown.normal_text
 
-
-def test_duplicate_param_names_invalid_v3():
-    detector = MiniCPM5Detector()
-    tools = make_tools_weather()
-    text = (
-        '<function name="get_weather">'
-        '<param name="city">北京</param>'
-        '<param name="city">上海</param>'
-        "</function>\n"
+    unclosed = detector.detect_and_parse(
+        '<function name="get_weather"><param name="city">北京</param>', WEATHER_TOOLS
     )
-    res = detector.detect_and_parse(text, tools)
-    assert len(res.calls) == 1
-    args = json.loads(res.calls[0].parameters)
-    assert args["city"] == "北京"
+    assert unclosed.calls == [] and "get_weather" in unclosed.normal_text
 
-
-def test_case_sensitive_param_name_invalid_v3():
-    detector = MiniCPM5Detector()
-    tools = make_tools_weather()
-    text = '<function name="get_weather"><param name="City">北京</param></function>\n'
-    res = detector.detect_and_parse(text, tools)
-    assert len(res.calls) == 0
-
-
-def test_no_required_and_zero_param_valid_v3():
-    detector = MiniCPM5Detector()
-    tools = make_tools_no_required()
-    text = '<function name="noop"></function>\n'
-    res = detector.detect_and_parse(text, tools)
-    assert len(res.calls) == 1
-    args = json.loads(res.calls[0].parameters)
-    assert args == {}
-
-
-def test_streaming_increment_v3():
-    detector = MiniCPM5Detector()
-    tools = make_tools_weather()
-    c1 = 'Hello\n<function name="get_weather">\n  <param name="city">'
-    c2 = '北京</param>\n  <param name="date">2024-06-27</param>\n</function>\n'
-
-    r1 = detector.parse_streaming_increment(c1, tools)
-    assert r1.normal_text == "Hello\n"
-    assert len(r1.calls) == 0
-
-    r2 = detector.parse_streaming_increment(c2, tools)
-    assert len(r2.calls) == 1
-    args = json.loads(r2.calls[0].parameters)
-    assert args["city"] == "北京"
-    assert args["date"] == "2024-06-27"
-
-
-def _exec_block(command: str) -> str:
-    return f'<function name="exec"><param name="command">{command}</param></function>'
-
-
-@pytest.mark.parametrize(
-    "raw,expected",
-    [
-        ("<![CDATA[ls 2>&1]]>", "ls 2>&1"),
-        ("ls 2>&1", "ls 2>&1"),
-        ("<![CDATA[cat '<stdin>']]>", "cat '<stdin>'"),
-        ("cat '<stdin>'", "cat '<stdin>'"),
-    ],
-)
-def test_exec_special_chars_exact_stream_and_non_stream(raw, expected):
-    tools = make_tools_exec()
-    block = _exec_block(raw)
-
-    non_stream = MiniCPM5Detector().detect_and_parse(block, tools)
-    assert len(non_stream.calls) == 1
-    assert json.loads(non_stream.calls[0].parameters) == {"command": expected}
-    assert non_stream.normal_text == ""
-
-    cut = block.index(expected) + len(expected) // 2
-    detector = MiniCPM5Detector()
-    r1 = detector.parse_streaming_increment(block[:cut], tools)
-    assert r1.calls == []
-    r2 = detector.parse_streaming_increment(block[cut:], tools)
-    calls = r2.calls + detector.finish(tools).calls
-    assert len(calls) == 1
-    assert json.loads(calls[0].parameters) == {"command": expected}
-    assert r1.normal_text + r2.normal_text == ""
-
-
-def test_dropped_block_does_not_affect_following_call():
-    tools = make_tools_exec()
-    text = (
-        '<function name="exec"><param name="nope">x</param></function>'
-        + _exec_block("ls 2>&1")
+    dropped = detector.detect_and_parse(
+        'a<function name="get_weather"><param name="date">x</param></function>'
+        '<function name="get_weather"><param>北京</param></function>'
+        '<function name="get_weather"><param name="City">北京</param></function>'
+        '<function name="get_weather"><param name="city">上海</param>'
+        '<param name="city">深圳</param><param name="extra">ignored</param></function>b',
+        WEATHER_TOOLS,
     )
-    res = MiniCPM5Detector().detect_and_parse(text, tools)
-    assert len(res.calls) == 1
-    assert json.loads(res.calls[0].parameters) == {"command": "ls 2>&1"}
-    assert res.normal_text == ""
-
-
-def test_unknown_param_ignored_but_call_kept():
-    tools = make_tools_exec()
-    text = (
-        '<function name="exec">'
-        '<param name="nope">x</param>'
-        '<param name="command">echo ok</param>'
-        "</function>"
-    )
-    res = MiniCPM5Detector().detect_and_parse(text, tools)
-    assert len(res.calls) == 1
-    assert json.loads(res.calls[0].parameters) == {"command": "echo ok"}
-
-
-def test_entity_not_decoded():
-    tools = make_tools_exec()
-    res = MiniCPM5Detector().detect_and_parse(_exec_block("echo a &amp; b"), tools)
-    assert len(res.calls) == 1
-    assert json.loads(res.calls[0].parameters) == {"command": "echo a &amp; b"}
-
-
-def test_untyped_and_string_params_not_json_parsed():
-    untyped_res = MiniCPM5Detector().detect_and_parse(
-        '<function name="run"><param name="command">2</param></function>',
-        make_tools_untyped_command(),
-    )
-    assert json.loads(untyped_res.calls[0].parameters) == {"command": "2"}
-
-    str_res = MiniCPM5Detector().detect_and_parse(
-        '<function name="store"><param name="items">[1,2,3]</param></function>',
-        make_tools_string_list(),
-    )
-    assert json.loads(str_res.calls[0].parameters) == {"items": "[1,2,3]"}
+    assert [json.loads(c.parameters) for c in dropped.calls] == [{"city": "上海"}]
+    assert dropped.normal_text == "ab"
 
 
 @pytest.mark.parametrize(
     ("schema", "raw", "expected"),
     [
+        ({}, "2", "2"),
+        ({"type": "string"}, "[1,2,3]", "[1,2,3]"),
         ({"anyOf": [{"type": "integer"}, {"type": "null"}]}, "5", 5),
         ({"anyOf": [{"type": "string"}, {"type": "null"}]}, "5", "5"),
         ({"type": ["string", "null"]}, "5", "5"),
@@ -369,14 +106,7 @@ def test_untyped_and_string_params_not_json_parsed():
     ],
 )
 def test_parameter_schema_types(schema, raw, expected):
-    tools = [
-        Tool(
-            function=Function(
-                name="lookup",
-                parameters={"type": "object", "properties": {"value": schema}},
-            )
-        )
-    ]
+    tools = [_tool("lookup", {"value": schema})] if schema else [_tool("lookup", {})]
     opening = '<function name="lookup"><param name="value">'
     closing = "</param></function>"
     full = MiniCPM5Detector().detect_and_parse(opening + raw + closing, tools)
@@ -384,187 +114,131 @@ def test_parameter_schema_types(schema, raw, expected):
     assert detector.parse_streaming_increment(opening + raw, tools).calls == []
     stream = detector.parse_streaming_increment(closing, tools)
     for result in (full, stream):
-        assert [json.loads(call.parameters) for call in result.calls] == [
-            {"value": expected}
-        ]
+        assert [json.loads(c.parameters) for c in result.calls] == [{"value": expected}]
 
 
-def test_missing_param_close_stops_at_next_param():
-    tools = make_tools_weather()
-    text = (
-        '<function name="get_weather">'
-        '<param name="city">北京'
-        '<param name="date">2024-06-27</param>'
-        "</function>"
+def test_missing_param_close_and_raw_chars():
+    recovered = MiniCPM5Detector().detect_and_parse(
+        '<function name="get_weather"><param name="city">北京'
+        '<param name="date">2024-06-27</param></function>',
+        WEATHER_TOOLS,
     )
-    res = MiniCPM5Detector().detect_and_parse(text, tools)
-    assert len(res.calls) == 1
-    assert json.loads(res.calls[0].parameters) == {"city": "北京", "date": "2024-06-27"}
-
-
-def test_cdata_with_literal_close_tags():
-    tools = make_tools_exec()
-    text = (
-        '<function name="exec">'
-        '<param name="command"><![CDATA[doc </param> and </function>]]></param>'
-        "</function>"
-    )
-    res = MiniCPM5Detector().detect_and_parse(text, tools)
-    assert len(res.calls) == 1
-    assert json.loads(res.calls[0].parameters) == {
-        "command": "doc </param> and </function>"
-    }
-
-
-def test_broken_cdata_falls_back_to_nearest_boundary():
-    tools = make_tools_exec()
-    text = (
-        '<function name="exec">'
-        '<param name="command"><![CDATA[ls 2>&1</param>'
-        '<param name="ignored">x</param>'
-        "</function>"
-    )
-    res = MiniCPM5Detector().detect_and_parse(text, tools)
-    assert len(res.calls) == 1
-    assert json.loads(res.calls[0].parameters) == {"command": "ls 2>&1"}
-
-
-def test_empty_param_value():
-    res = MiniCPM5Detector().detect_and_parse(
-        '<function name="noop"><param name="note"></param></function>',
-        make_tools_no_required(),
-    )
-    assert len(res.calls) == 1
-    assert json.loads(res.calls[0].parameters) == {"note": ""}
-
-
-def test_single_quotes_and_extra_space_in_tags():
-    res = MiniCPM5Detector().detect_and_parse(
-        "<function name='get_weather' ><param name='city'>北京</param></function>",
-        make_tools_weather(),
-    )
-    assert len(res.calls) == 1
-    assert json.loads(res.calls[0].parameters) == {"city": "北京"}
-
-
-def test_streaming_broken_cdata_recovers_at_finish():
-    detector = MiniCPM5Detector()
-    tools = make_tools_exec()
-    c1 = '<function name="exec"><param name="command"><![CDATA[ls 2>&1'
-    c2 = "</function>"
-    assert detector.parse_streaming_increment(c1, tools).calls == []
-    assert detector.parse_streaming_increment(c2, tools).calls == []
-    result = detector.finish(tools)
-    assert len(result.calls) == 1
-    assert json.loads(result.calls[0].parameters) == {"command": "ls 2>&1"}
-
-
-def test_final_delta_drains_multiple_complete_calls():
-    detector = MiniCPM5Detector()
-    tools = make_tools_weather()
-    beijing = (
-        '<function name="get_weather"><param name="city">Beijing</param></function>'
-    )
-    shanghai = beijing.replace("Beijing", "Shanghai")
-    result = detector.parse_streaming_increment(beijing + shanghai, tools)
-    assert [call.tool_index for call in result.calls] == [0, 1]
-    assert [json.loads(call.parameters) for call in result.calls] == [
-        {"city": "Beijing"},
-        {"city": "Shanghai"},
-    ]
-    assert detector.finish(tools).calls == []
-
-
-def test_streaming_text_between_and_after_calls():
-    tools = make_tools_weather()
-    detector = MiniCPM5Detector()
-    block = '<function name="get_weather"><param name="city">Beijing</param></function>'
-    first = detector.parse_streaming_increment(block, tools)
-    between = detector.parse_streaming_increment(" Between. <func", tools)
-    second = detector.parse_streaming_increment(
-        block[len("<func") :].replace("Beijing", "Shanghai"), tools
-    )
-    trailing = detector.parse_streaming_increment(" After. <fun", tools)
-    end = detector.finish(tools)
-    assert [
-        first.normal_text,
-        between.normal_text,
-        second.normal_text,
-        trailing.normal_text,
-        end.normal_text,
-    ] == ["", " Between. ", "", " After. ", "<fun"]
-    calls = first.calls + between.calls + second.calls + trailing.calls + end.calls
-    assert [(c.tool_index, json.loads(c.parameters)) for c in calls] == [
-        (0, {"city": "Beijing"}),
-        (1, {"city": "Shanghai"}),
+    assert [json.loads(c.parameters) for c in recovered.calls] == [
+        {"city": "北京", "date": "2024-06-27"}
     ]
 
+    cmd = "ls 2>&1 && echo a &amp; '<stdin>'"
+    block = f'<function name="exec"><param name="command">{cmd}</param></function>'
+    full = MiniCPM5Detector().detect_and_parse(block, EXEC_TOOLS)
+    assert [json.loads(c.parameters) for c in full.calls] == [{"command": cmd}]
 
-def test_literal_function_marker_does_not_hide_later_call():
+    cut = block.index(cmd) + len(cmd) // 2
     detector = MiniCPM5Detector()
-    tools = make_tools_weather()
-    prefix = "Use <function> to describe a tool call."
-    block = '<function name="get_weather"><param name="city">Beijing</param></function>'
-    non_stream = detector.detect_and_parse(prefix + block, tools)
-    assert len(non_stream.calls) == 1
-    assert non_stream.normal_text == prefix
-
-    first = detector.parse_streaming_increment(prefix, tools)
-    second = detector.parse_streaming_increment(block, tools)
-    assert first.normal_text + second.normal_text == prefix
-    assert [json.loads(call.parameters) for call in second.calls] == [
-        {"city": "Beijing"},
-    ]
+    r1 = detector.parse_streaming_increment(block[:cut], EXEC_TOOLS)
+    r2 = detector.parse_streaming_increment(block[cut:], EXEC_TOOLS)
+    calls = r1.calls + r2.calls + detector.finish(EXEC_TOOLS).calls
+    assert [json.loads(c.parameters) for c in calls] == [{"command": cmd}]
+    assert r1.normal_text + r2.normal_text == ""
 
 
-def test_cdata_preserves_literal_adjacent_function_markup():
-    detector = MiniCPM5Detector()
-    tools = make_tools_weather()
-    city = 'Beijing</function><function name="get_weather"><param name="city">example'
+def test_cdata_boundaries_and_recovery():
+    literal = (
+        '北\n京</param></function><function name="get_weather"><param name="city">x'
+    )
     opening = '<function name="get_weather"><param name="city"><![CDATA['
-    first = detector.parse_streaming_increment(opening + city, tools)
-    assert first.calls == []
-    second = detector.parse_streaming_increment("]]></param></function>", tools)
-    assert [json.loads(call.parameters) for call in second.calls] == [{"city": city}]
+    closing = "]]></param></function>"
+    full = MiniCPM5Detector().detect_and_parse(
+        opening + literal + closing, WEATHER_TOOLS
+    )
+    assert [json.loads(c.parameters) for c in full.calls] == [{"city": literal}]
 
-
-def test_finish_preserves_unclosed_function_text():
     detector = MiniCPM5Detector()
-    tools = make_tools_weather()
-    prefix = "Reading an example: "
-    suffix = '<function name="get_weather"> has no closing tag. Keep this text.'
-    streamed = detector.parse_streaming_increment(prefix + suffix, tools)
-    finished = detector.finish(tools)
-    assert streamed.calls + finished.calls == []
-    assert streamed.normal_text + finished.normal_text == prefix + suffix
-    assert detector.finish(tools).normal_text == ""
-
-
-def test_complete_cdata_owns_all_text_through_its_terminator():
-    tools = make_tools_weather()
-    first = (
-        '<function name="get_weather"><param name="city"><![CDATA[Beijing'
-        "</param></function>"
+    assert (
+        detector.parse_streaming_increment(opening + literal, WEATHER_TOOLS).calls == []
     )
-    second = (
-        '\n<function name="get_weather">'
-        '<param name="city"><![CDATA[Shanghai]]></param></function>'
-    )
+    done = detector.parse_streaming_increment(closing, WEATHER_TOOLS)
+    assert [json.loads(c.parameters) for c in done.calls] == [{"city": literal}]
+
+    part1 = '<function name="get_weather"><param name="city"><![CDATA[Beijing</param></function>'
+    part2 = '\n<function name="get_weather"><param name="city"><![CDATA[Shanghai]]></param></function>'
     expected = [
         {
             "city": 'Beijing</param></function>\n<function name="get_weather">'
             '<param name="city"><![CDATA[Shanghai'
         }
     ]
-    non_stream = MiniCPM5Detector().detect_and_parse(first + second, tools)
+    assert [
+        json.loads(c.parameters)
+        for c in MiniCPM5Detector().detect_and_parse(part1 + part2, WEATHER_TOOLS).calls
+    ] == expected
     detector = MiniCPM5Detector()
-    first_result = detector.parse_streaming_increment(first, tools)
-    assert first_result.calls == []
-    second_result = detector.parse_streaming_increment(second, tools)
-    calls = second_result.calls + detector.finish(tools).calls
-    assert [json.loads(call.parameters) for call in calls] == expected
-    assert [call.tool_index for call in calls] == [0]
-    assert [json.loads(call.parameters) for call in non_stream.calls] == expected
+    assert detector.parse_streaming_increment(part1, WEATHER_TOOLS).calls == []
+    stream_calls = (
+        detector.parse_streaming_increment(part2, WEATHER_TOOLS).calls
+        + detector.finish(WEATHER_TOOLS).calls
+    )
+    assert [json.loads(c.parameters) for c in stream_calls] == expected
+
+    broken = '<function name="exec"><param name="command"><![CDATA[ls 2>&1</param></function>'
+    assert [
+        json.loads(c.parameters)
+        for c in MiniCPM5Detector().detect_and_parse(broken, EXEC_TOOLS).calls
+    ] == [{"command": "ls 2>&1"}]
+    detector = MiniCPM5Detector()
+    assert detector.parse_streaming_increment(broken[:-11], EXEC_TOOLS).calls == []
+    assert detector.parse_streaming_increment(broken[-11:], EXEC_TOOLS).calls == []
+    assert [json.loads(c.parameters) for c in detector.finish(EXEC_TOOLS).calls] == [
+        {"command": "ls 2>&1"}
+    ]
+
+
+def test_streaming_multi_call_boundaries_and_finish():
+    beijing = (
+        '<function name="get_weather"><param name="city">Beijing</param></function>'
+    )
+    shanghai = beijing.replace("Beijing", "Shanghai")
+
+    detector = MiniCPM5Detector()
+    batch = detector.parse_streaming_increment(beijing + shanghai, WEATHER_TOOLS)
+    assert [(c.tool_index, json.loads(c.parameters)) for c in batch.calls] == [
+        (0, {"city": "Beijing"}),
+        (1, {"city": "Shanghai"}),
+    ]
+    assert detector.finish(WEATHER_TOOLS).calls == []
+
+    detector = MiniCPM5Detector()
+    prefix = "Use <function> here. "
+    r1 = detector.parse_streaming_increment(prefix + beijing, WEATHER_TOOLS)
+    r2 = detector.parse_streaming_increment(" Between. <func", WEATHER_TOOLS)
+    r3 = detector.parse_streaming_increment(shanghai[len("<func") :], WEATHER_TOOLS)
+    r4 = detector.parse_streaming_increment(" After. <fun", WEATHER_TOOLS)
+    end = detector.finish(WEATHER_TOOLS)
+    assert [
+        r1.normal_text,
+        r2.normal_text,
+        r3.normal_text,
+        r4.normal_text,
+        end.normal_text,
+    ] == [
+        prefix,
+        " Between. ",
+        "",
+        " After. ",
+        "<fun",
+    ]
+    calls = r1.calls + r2.calls + r3.calls + r4.calls + end.calls
+    assert [(c.tool_index, json.loads(c.parameters)) for c in calls] == [
+        (0, {"city": "Beijing"}),
+        (1, {"city": "Shanghai"}),
+    ]
+
+    detector = MiniCPM5Detector()
+    unclosed = 'Reading: <function name="get_weather"> no close.'
+    streamed = detector.parse_streaming_increment(unclosed, WEATHER_TOOLS)
+    finished = detector.finish(WEATHER_TOOLS)
+    assert streamed.calls + finished.calls == []
+    assert streamed.normal_text + finished.normal_text == unclosed
+    assert detector.finish(WEATHER_TOOLS).normal_text == ""
 
 
 if __name__ == "__main__":
