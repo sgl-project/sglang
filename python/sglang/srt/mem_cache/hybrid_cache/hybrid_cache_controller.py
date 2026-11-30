@@ -1639,6 +1639,11 @@ class HybridCacheController(BaseHiCacheController):
                 storage_hit_count = self._sync_prefetch_hit_query(
                     operation, storage_hit_count
                 )
+                hash_value, storage_hit_count = self._touch_prefetch_hit(
+                    operation, hash_value, storage_hit_count
+                )
+                if storage_hit_count < self.prefetch_threshold:
+                    storage_hit_count = 0
                 if operation.host_indices is not None:
                     tail = operation.host_indices[storage_hit_count:]
                     if tail.numel():
@@ -1736,6 +1741,23 @@ class HybridCacheController(BaseHiCacheController):
             hash_value[:kv_hit_pages],
             kv_hit_pages * self.page_size,
         )
+
+    def _touch_prefetch_hit(
+        self, operation, hash_value: List[str], storage_hit_count: int
+    ) -> tuple[List[str], int]:
+        hash_value, touched = super()._touch_prefetch_hit(
+            operation, hash_value, storage_hit_count
+        )
+        if storage_hit_count and not touched:
+            # A miss is never sent to the transfer worker, so finish its span here.
+            _finish_op_trace(operation)
+        return hash_value, touched
+
+    def _prepare_prefetch_requery(self, operation) -> None:
+        # Query again rather than trust an earlier hit, and drop the
+        # accumulated KV pages so the new hit can be shorter.
+        operation.assume_stored = False
+        operation.pool_storage_result = PoolTransferResult.empty()
 
     def _sync_prefetch_hit_query(self, operation, storage_hit_count: int) -> int:
         """One MIN collective for the folded hit count and every host pool's

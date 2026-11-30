@@ -535,5 +535,90 @@ class TestUMBPStoreDefensiveSemantics(unittest.TestCase):
         self.assertEqual(result[PoolName.DEEPSEEK_V4_C4], [False, False])
 
 
+class TestUMBPStoreTouchHit(unittest.TestCase):
+    """`touch_hit` touches and checks what a settled hit reads, and nothing else."""
+
+    @staticmethod
+    def _store(*, logical_anchor):
+        from sglang.srt.mem_cache.hicache_storage import PoolName
+
+        store = TestUMBPStoreDefensiveSemantics._make_v2_store()
+        store._kv_anchor_is_logical = logical_anchor
+        store._anchor_key_suffixes = lambda: ["_k", "_v"]
+        store.client.batch_touch_and_check.side_effect = lambda keys: [True] * len(keys)
+        store.register_mem_host_pool_v2(MockHybridSidePool(), PoolName.SWA)
+        return store
+
+    def test_plain_kv_touches_every_anchor(self):
+        store = self._store(logical_anchor=False)
+        self.assertTrue(store.touch_hit(["p0", "p1"]))
+        store.client.batch_touch_and_check.assert_called_once_with(
+            ["p1_v", "p1_k", "p0_v", "p0_k"]
+        )
+
+    def test_a_lost_object_reports_the_hit_unconfirmed(self):
+        store = self._store(logical_anchor=False)
+        store.client.batch_touch_and_check.side_effect = None
+        store.client.batch_touch_and_check.return_value = [True, True, False, True]
+        self.assertFalse(store.touch_hit(["p0", "p1"]))
+        store.client.batch_exists.assert_not_called()
+
+    def test_an_empty_answer_is_checked_by_lookup(self):
+        store = self._store(logical_anchor=False)
+        store.client.batch_touch_and_check.side_effect = None
+        store.client.batch_touch_and_check.return_value = []
+        store.client.batch_exists.return_value = [True, True, True, False]
+        self.assertFalse(store.touch_hit(["p0", "p1"]))
+        store.client.batch_exists.assert_called_once_with(
+            ["p1_v", "p1_k", "p0_v", "p0_k"]
+        )
+
+    def test_a_trailing_pool_touches_only_its_window_at_the_last_page(self):
+        from sglang.srt.mem_cache.hicache_storage import (
+            PoolHitPolicy,
+            PoolName,
+            PoolTransfer,
+        )
+
+        store = self._store(logical_anchor=True)
+        pages = [f"p{i}" for i in range(6)]
+        window = PoolTransfer(
+            name=PoolName.SWA,
+            keys=["p4", "p5"],
+            hit_policy=PoolHitPolicy.TRAILING_PAGES,
+        )
+        self.assertTrue(store.touch_hit(pages, [window]))
+        store.client.batch_touch_and_check.assert_called_once_with(
+            [f"p5__{PoolName.SWA}", f"p4__{PoolName.SWA}"]
+        )
+
+    def test_an_all_pages_pool_touches_every_page_after_the_anchors(self):
+        from sglang.srt.mem_cache.hicache_storage import (
+            PoolHitPolicy,
+            PoolName,
+            PoolTransfer,
+        )
+
+        store = self._store(logical_anchor=False)
+        pages = ["p0", "p1"]
+        pool = PoolTransfer(
+            name=PoolName.SWA, keys=pages, hit_policy=PoolHitPolicy.ALL_PAGES
+        )
+        self.assertTrue(store.touch_hit(pages, [pool]))
+        store.client.batch_touch_and_check.assert_called_once_with(
+            [f"{page}__{PoolName.SWA}" for page in reversed(pages)]
+            + ["p1_v", "p1_k", "p0_v", "p0_k"]
+        )
+
+    def test_no_keys_touch_nothing_and_a_client_without_it_looks_up(self):
+        store = self._store(logical_anchor=False)
+        self.assertTrue(store.touch_hit([]))
+        store.client.batch_touch_and_check.assert_not_called()
+        del store.client.batch_touch_and_check
+        store.client.batch_exists.side_effect = lambda keys: [True] * len(keys)
+        self.assertTrue(store.touch_hit(["p0", "p1"]))
+        store.client.batch_exists.assert_called_once()
+
+
 if __name__ == "__main__":
     unittest.main()

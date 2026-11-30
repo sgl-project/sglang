@@ -58,6 +58,14 @@ from sglang.srt.utils.device import async_h2d_tensor
 
 logger = logging.getLogger(__name__)
 
+# Queries of a prefetch hit whose objects keep being lost before the touch,
+# after which it loads nothing.
+_TOUCH_ATTEMPTS = 3
+# Outcome of touching a hit's objects; the ranks agree on the MIN.
+_TOUCH_FAILED = 0  # some rank could not touch: load nothing
+_TOUCH_LOST = 1  # some rank lost an object of the hit: query it again
+_TOUCH_HELD = 2  # every object was touched: load
+
 device_module = get_device_module()
 
 
@@ -1632,12 +1640,76 @@ class HiCacheController:
             storage_hit_count = self._sync_prefetch_hit_query(
                 operation, storage_hit_count
             )
+            hash_value, storage_hit_count = self._touch_prefetch_hit(
+                operation, hash_value, storage_hit_count
+            )
 
             # Record the TP-synced hit count; the scheduler thread decides
             # at drain time whether to revoke (below threshold) or allocate.
             operation.hash_value = hash_value[: (storage_hit_count // self.page_size)]
             operation.storage_hit_count = storage_hit_count
             self.prefetch_hit_queue.put(operation)
+
+    def _touch_prefetch_hit(
+        self, operation, hash_value: List[str], storage_hit_count: int
+    ) -> tuple[List[str], int]:
+        """Keep a settled hit ahead of eviction until its transfer reads it.
+
+        The hit query changes nothing in a backend that touches (`touch_hit`),
+        so the objects the hit reads are touched here, on every rank. When some
+        rank lost one, the hit is queried and reduced again, which counts what
+        was lost as a miss, up to _TOUCH_ATTEMPTS times; past those, or when a
+        rank could not touch at all, the prefetch loads nothing.
+        """
+        # A backend opts in by defining touch_hit on its class; a proxy or
+        # mock that answers for any attribute name does not.
+        touch_hit = getattr(type(self.storage_backend), "touch_hit", None)
+        if touch_hit is None:
+            return hash_value, storage_hit_count
+        for _ in range(_TOUCH_ATTEMPTS):
+            if storage_hit_count < self.prefetch_threshold:
+                # Revoked at drain time anyway (a miss included): nothing to read.
+                return hash_value, storage_hit_count
+            pages = storage_hit_count // self.page_size
+            try:
+                held = touch_hit(
+                    self.storage_backend, hash_value[:pages], operation.pool_transfers
+                )
+                verdict = _TOUCH_HELD if held else _TOUCH_LOST
+            except Exception:
+                logger.exception(
+                    "HiCache storage touch failed for request %s",
+                    operation.request_id,
+                )
+                verdict = _TOUCH_FAILED
+            agreed = torch.tensor(verdict, dtype=torch.int)
+            self._all_reduce(
+                agreed, torch.distributed.ReduceOp.MIN, self.prefetch_hits_sync_groups
+            )
+            if int(agreed.item()) == _TOUCH_HELD:
+                return hash_value, storage_hit_count
+            if int(agreed.item()) == _TOUCH_FAILED:
+                return hash_value, 0
+            try:
+                self._prepare_prefetch_requery(operation)
+                hash_value, hit = self._storage_hit_query(operation)
+            except Exception:
+                logger.exception(
+                    "HiCache storage query failed for request %s",
+                    operation.request_id,
+                )
+                hash_value, hit = [], 0
+            hit = self._sync_prefetch_hit_query(operation, hit)
+            if hit >= storage_hit_count:
+                # The query finds the hit whole again (the object came back).
+                # The hit never grows here, where host space may be sized to it.
+                return hash_value, storage_hit_count
+            storage_hit_count = hit
+        return hash_value, 0
+
+    def _prepare_prefetch_requery(self, operation) -> None:
+        """Ready an operation whose hit query runs again (see
+        `_touch_prefetch_hit`); the base query keeps no state to clear."""
 
     def _sync_prefetch_hit_query(self, operation, storage_hit_count: int) -> int:
         """Rank-reduce a hit query (MIN) so every rank agrees on the usable

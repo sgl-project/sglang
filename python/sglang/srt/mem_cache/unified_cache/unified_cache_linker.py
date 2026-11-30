@@ -247,6 +247,21 @@ class UnifiedCacheLinker(ABC):
         Local to this rank; the tree intersects the sets across ranks.
         """
 
+    # True when ``touch_and_check`` keeps what a queued load will read ahead
+    # of the store's eviction; the wrapper then agrees the outcome across
+    # ranks before it queues the load.
+    touches_loads = False
+
+    def touch_and_check(self, rid: str, transfers: list[PoolTransfer]) -> bool:
+        """Count the objects a load of ``transfers`` will read as just used;
+        True when every one of them is still stored.
+
+        ``lookup`` asks about far more than a load reads and changes nothing,
+        so a store that evicts by recency is told here, on exactly the objects
+        read. Local to this rank; the wrapper takes the MIN across ranks.
+        """
+        return True
+
     @abstractmethod
     def load(self, rid: str, transfers: list[PoolTransfer]) -> bool:
         """Queue a load into the given device indices.
@@ -293,6 +308,19 @@ class UnifiedCacheLinker(ABC):
     @abstractmethod
     def close(self) -> None:
         """Quiesce all transfers and release backend resources."""
+
+
+# Matches of a hit whose objects keep being lost before the touch, after which
+# the request loads nothing.
+_TOUCH_ATTEMPTS = 3
+
+
+class _TouchVerdict:
+    """Outcome of touching a load's objects; ranks agree on the MIN."""
+
+    FAILED = 0  # some rank could not touch: load nothing
+    LOST = 1  # some rank lost an object since the lookup: match again
+    HELD = 2  # every object is held: load
 
 
 class ExternalCacheHitMarker(NamedTuple):
@@ -368,6 +396,9 @@ class UnifiedCacheLinkerWrapper:
         )
         # rid -> what match found, consumed by the next init_load_back.
         self.hit_markers: dict[str, ExternalCacheHitMarker] = {}
+        # Loads refused because an object was lost between lookup and touch;
+        # the request is matched again, at most _TOUCH_ATTEMPTS times.
+        self.lost_touches: dict[str, int] = {}
         self.prefetches: dict[CacheRequestHandle, _ExternalCachePrefetch] = {}
         # Requests loading in the batch being built, then its counter index once
         # the batch starts; finish_loads consumes both after its forward.
@@ -717,13 +748,14 @@ class UnifiedCacheLinkerWrapper:
 
     # ---- init_load_back: remote -> request-private device slots ----
 
-    def load_back(self, req: Req) -> tuple[int, NodeId]:
+    def load_back(self, req: Req) -> Optional[tuple[int, NodeId]]:
         """Queue the external hit into device slots owned by ``req``.
 
         The loaded tail extends the request's prefix but stays out of the
         tree (``req.last_node`` is unchanged): the request inserts it like
         computed KV after its forward, once :meth:`finish_loads` has confirmed
-        the load.
+        the load. None when an object of the hit was lost since the lookup:
+        admission retries, and the next match counts it as a miss.
         """
         cache = self.cache
         hit = self.hit_markers.pop(req.rid, None)
@@ -756,8 +788,10 @@ class UnifiedCacheLinkerWrapper:
         # the allocations to undo before falling back to recompute. The result
         # depends on the transfers alone, so every rank takes the same branch.
         try:
-            queued = self.cache_linker.load(
-                req.rid, [transfer for _, transfer in component_transfers]
+            load_transfers = [transfer for _, transfer in component_transfers]
+            touched = self._touch_load(req.rid, load_transfers)
+            queued = touched == _TouchVerdict.HELD and self.cache_linker.load(
+                req.rid, load_transfers
             )
         except BaseException:
             self._update_load(
@@ -768,6 +802,8 @@ class UnifiedCacheLinkerWrapper:
             self._update_load(
                 ExternalLinkerLoadPhase.ABORT, req, component_transfers, prefix_len
             )
+            if touched == _TouchVerdict.LOST:
+                return None
             return 0, req.last_node
         self._update_load(
             ExternalLinkerLoadPhase.PREPARE,
@@ -797,6 +833,37 @@ class UnifiedCacheLinkerWrapper:
         # The tail comes from the external store, not a host tier.
         req.host_hit_is_storage = True
         return len(full_transfer.device_indices), req.last_node
+
+    def _touch_load(self, rid: str, transfers: list[PoolTransfer]) -> int:
+        """Touch what the load will read; the verdict every rank agrees on.
+
+        An object evicted since the lookup would fail the layer-wise load and
+        abort every request of its batch. When any rank lost one the load is
+        refused and the request matched again, where the lookup counts it as a
+        miss, up to _TOUCH_ATTEMPTS times; past those, or when a rank could not
+        touch at all, the request loads nothing and recomputes. The ranks MIN
+        the verdict (collectives must match).
+        """
+        if not self.cache_linker.touches_loads:
+            return _TouchVerdict.HELD
+        try:
+            held = self.cache_linker.touch_and_check(rid, transfers)
+            local = _TouchVerdict.HELD if held else _TouchVerdict.LOST
+        except Exception:
+            logger.exception("External linker touch failed for rid=%s", rid)
+            local = _TouchVerdict.FAILED
+        verdict = torch.tensor([local], dtype=torch.int)
+        self.cache._all_reduce_attn_groups(verdict, torch.distributed.ReduceOp.MIN)
+        verdict = int(verdict.item())
+        if verdict != _TouchVerdict.LOST:
+            self.lost_touches.pop(rid, None)
+            return verdict
+        lost = self.lost_touches.get(rid, 0) + 1
+        if lost >= _TOUCH_ATTEMPTS:
+            self.lost_touches.pop(rid, None)
+            return _TouchVerdict.FAILED
+        self.lost_touches[rid] = lost
+        return verdict
 
     def _update_load(
         self,
@@ -1007,6 +1074,7 @@ class UnifiedCacheLinkerWrapper:
             state.stop_reason = state.stop_reason or "released"
             self._finish_prefetch(request, publish=False)
         self.hit_markers.clear()
+        self.lost_touches.clear()
         self.inflight_load_rids.clear()
         self.private_load_indices.clear()
         self.inflight_load_index = -1
@@ -1022,6 +1090,7 @@ class UnifiedCacheLinkerWrapper:
     def release_request(self, request: CacheRequestHandle) -> None:
         rid = request.rid
         self.hit_markers.pop(rid, None)
+        self.lost_touches.pop(rid, None)
         self._cancel_prefetch(request, reason="released")
         # A queued load targets slots the request owns and is about to free.
         # A started one is finished by finish_loads before anything is freed.
