@@ -43,7 +43,7 @@ _is_hip = is_hip()
 _is_xpu = is_xpu()
 _is_musa = is_musa()
 _is_npu = is_npu()
-_musa_apply_gguf_moe_weights = None
+_aot_apply_gguf_moe_weights = None
 
 if _is_cuda:
     from sgl_kernel import moe_sum
@@ -57,7 +57,7 @@ if _is_cuda:
     from sglang.kernels.ops.activation.activation import gelu_and_mul, silu_and_mul
     from sglang.kernels.ops.moe.gguf_moe_vec import gguf_moe_a8_vec as ggml_moe_a8_vec
     from sglang.kernels.ops.moe.gguf_moe_weights import apply_gguf_moe_weights
-elif _is_musa:
+elif _is_musa or _is_hip:
     from sgl_kernel import gelu_and_mul, moe_sum, silu_and_mul
     from sgl_kernel.quantization import (
         ggml_dequantize,
@@ -69,7 +69,10 @@ elif _is_musa:
 
     from sglang.kernels.ops.moe.gguf_moe_weights_aot import resolve_gguf_moe_weights
 
-    _musa_apply_gguf_moe_weights = resolve_gguf_moe_weights("musa")
+    # ROCm registers its operators under the CUDA dispatch key.
+    _aot_apply_gguf_moe_weights = resolve_gguf_moe_weights(
+        "musa" if _is_musa else "cuda"
+    )
 elif _is_npu:
     from gguf import dequantize as gguf_dequantize
 
@@ -92,9 +95,14 @@ class GGUFConfig(QuantizationConfig):
 
     def __init__(self, modules_to_not_convert: list[str] | None = None) -> None:
         super().__init__()
-        if _is_hip or not (_is_cuda or _is_musa or _is_npu):
+        if not (_is_cuda or _is_hip or _is_musa or _is_npu):
             warnings.warn(
-                f"Only CUDA, MUSA and NPU support GGUF quantization currently."
+                f"Only CUDA, ROCm, MUSA and NPU support GGUF quantization currently."
+            )
+        if _is_hip and _aot_apply_gguf_moe_weights is None:
+            raise RuntimeError(
+                "GGUF on ROCm requires an sgl-kernel build that includes the GGUF "
+                "kernels; rebuild sgl-kernel with setup_rocm.py."
             )
         self.modules_to_not_convert = modules_to_not_convert or []
 
@@ -256,23 +264,23 @@ def fused_moe_gguf(
             activation_fn = gelu_and_mul
         else:
             raise ValueError(f"Unsupported activation: {activation}")
-        if routed and _is_musa and not native_musa:
+        if routed and _is_musa and not native_aot:
             x.masked_fill_(inactive.reshape(-1, 1), 0.0)
         return activation_fn(x)
 
     def sum_expert_outputs(out: torch.Tensor):
         if _is_cuda:
             apply_gguf_moe_weights(out, topk_weights, topk_ids)
-        elif native_musa:
-            _musa_apply_gguf_moe_weights(out, topk_weights, topk_ids)
+        elif native_aot:
+            _aot_apply_gguf_moe_weights(out, topk_weights, topk_ids)
         else:
             out.masked_fill_(inactive.reshape(-1, 1), 0.0)
             valid_weights = topk_weights.masked_fill(inactive, 0.0)
             out.view(*topk_ids.shape, -1).mul_(valid_weights.unsqueeze(-1))
         moe_sum(out.view(*topk_ids.shape, -1), out_hidden_states)
 
-    native_musa = _is_musa and _musa_apply_gguf_moe_weights is not None
-    if _is_musa and not native_musa:
+    native_aot = _aot_apply_gguf_moe_weights is not None
+    if _is_musa and not native_aot:
         inactive = topk_ids < 0
     out_hidden_states = torch.empty_like(x)
     # unless we decent expert reuse we are better off running moe_vec kernel
@@ -289,7 +297,7 @@ def fused_moe_gguf(
         sorted_token_ids, expert_ids, num_tokens_post_padded = moe_align_block_size(
             topk_ids, BLOCK_SIZE, E, pad_expert_ids=_is_cuda
         )
-        if _is_musa and not native_musa:
+        if _is_musa and not native_aot:
             # Released MMQ kernels inspect a slack block before their bound check.
             block_starts = (
                 torch.arange(expert_ids.numel(), device=expert_ids.device) * BLOCK_SIZE
@@ -325,7 +333,7 @@ def fused_moe_gguf(
         E, N, _ = w1.shape
         top_k = topk_ids.shape[1]
 
-        if _is_cuda or native_musa:
+        if _is_cuda or native_aot:
             # The vector ABI reads compact int32 IDs. Normal routes keep their
             # storage; exceptional int64 routes canonicalize negative IDs.
             safe_ids = (
@@ -605,6 +613,9 @@ class GGUFMoEMethod(FusedMoEMethodBase):
 
         set_weight_attrs(w2_qweight_type, extra_weight_attrs)
         layer.register_parameter("w2_qweight_type", w2_qweight_type)
+
+    def process_weights_after_loading(self, layer: torch.nn.Module):
+        layer.materialize_gguf_weights()
 
     def create_moe_runner(
         self, layer: torch.nn.Module, moe_runner_config: MoeRunnerConfig

@@ -2277,6 +2277,7 @@ class ModelConfig:
             "awq",
             "fp8",
             "gptq",
+            "gguf",
             "compressed_tensors",
             "compressed-tensors",
             "w8a8_fp8",

@@ -31,6 +31,8 @@ __global__ void apply_gguf_moe_weights_kernel(
       const float value = static_cast<float>(outputs[index]);
 #ifdef USE_MUSA
       const float product = value * weight;
+#elif defined(USE_ROCM)
+      const float product = __fmul_rn(value, weight);
 #else
       // SM90 enables fast math; preserve subnormal operands and products here.
       float product;
