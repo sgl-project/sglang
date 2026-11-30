@@ -715,7 +715,7 @@ class TestTranslatedDraftExtendStaging(CustomTestCase):
         b = FlashAttentionBackend.__new__(FlashAttentionBackend)
         b.topk = 1
         b.page_size = ps
-        b.max_context_len = self.PAGES * ps
+        b.max_kv_len = self.PAGES * ps
         b.needs_cpu_seq_lens = False
         b.use_sliding_window_kv_pool = use_swa
         b.req_to_token = runner_ids.req_to_token
