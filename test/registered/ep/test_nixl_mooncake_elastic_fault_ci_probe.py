@@ -13,21 +13,24 @@ from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.server_fixtures.disaggregation_fixture import get_rdma_devices_args
 from sglang.test.sgl_eval_utils import run_sgl_eval
 from sglang.test.test_utils import (
-    DEFAULT_MLA_MODEL_NAME_FOR_TEST,
+    DEFAULT_MLA_FP8_MODEL_NAME_FOR_TEST,
     DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
     DEFAULT_URL_FOR_TEST,
     CustomTestCase,
     popen_launch_server,
+    try_cached_model,
 )
 
 register_cuda_ci(est_time=600, stage="extra-b", runner_config="8-gpu-h200")
 
-TEST_MODEL = os.environ.get("NIXL_EP_TEST_MODEL", DEFAULT_MLA_MODEL_NAME_FOR_TEST)
+os.environ.setdefault("DEFAULT_MODEL_CACHE_DIR", "/mnt/qjh000/models")
+TEST_MODEL = os.environ.get(
+    "NIXL_EP_TEST_MODEL", try_cached_model(DEFAULT_MLA_FP8_MODEL_NAME_FOR_TEST)
+)
 os.environ.setdefault("SGLANG_NIXL_EP_NUM_MAX_DISPATCH_TOKENS_PER_RANK", "1024")
 IB_DEVICES = get_rdma_devices_args()
 
 
-@unittest.skip("Draft selector: validate one EP test per CI run")
 class TestNixlMooncakeElasticFault(CustomTestCase):
     pkill_process = "sglang::scheduler_DP1_TP1_EP1"
 
