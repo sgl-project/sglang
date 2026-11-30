@@ -1428,5 +1428,49 @@ class TestGraniteThinkingDetector(CustomTestCase):
         self.assertEqual(normal, "truncated")
 
 
+class TestParseNonStreamStopTruncated(CustomTestCase):
+    """A user stop / eos can cut the output before ``</think>``. The detector
+    then has no end marker and files everything under reasoning, leaving the
+    response content empty. ``parse_non_stream`` takes the finish_reason so the
+    stop case can reclassify the text; a length cap keeps it as reasoning (the
+    model was still thinking)."""
+
+    TRUNCATED = "<think>the user asked hello, I should answer and append fei chang "
+
+    def _parser(self):
+        return ReasoningParser("qwen3", stream_reasoning=False, force_reasoning=True)
+
+    def test_stop_finish_moves_truncated_reasoning_to_content(self):
+        parser = self._parser()
+        reasoning, normal = parser.parse_non_stream(
+            self.TRUNCATED, finish_reason={"type": "stop", "matched": "jingcai"}
+        )
+        self.assertEqual(reasoning, "")
+        self.assertEqual(normal, self.TRUNCATED[len("<think>") :])
+
+    def test_length_finish_keeps_truncated_reasoning(self):
+        parser = self._parser()
+        reasoning, normal = parser.parse_non_stream(
+            self.TRUNCATED, finish_reason={"type": "length", "length": 64}
+        )
+        self.assertEqual(reasoning, self.TRUNCATED[len("<think>") :])
+        self.assertEqual(normal, "")
+
+    def test_no_finish_reason_keeps_legacy_behavior(self):
+        parser = self._parser()
+        reasoning, normal = parser.parse_non_stream(self.TRUNCATED)
+        self.assertEqual(reasoning, self.TRUNCATED[len("<think>") :])
+        self.assertEqual(normal, "")
+
+    def test_complete_answer_is_untouched(self):
+        parser = self._parser()
+        reasoning, normal = parser.parse_non_stream(
+            "<think>plan</think>The answer is 42.",
+            finish_reason={"type": "stop", "matched": "42."},
+        )
+        self.assertEqual(reasoning, "plan")
+        self.assertEqual(normal, "The answer is 42.")
+
+
 if __name__ == "__main__":
     unittest.main()
