@@ -856,6 +856,12 @@ fn media_item(item: &MmItem) -> Value {
             if let Some(detail) = &hints.detail {
                 item.insert("detail".into(), detail.as_str().into());
             }
+            if let Some(num_frames) = hints.num_frames {
+                item.insert("num_frames".into(), num_frames.into());
+            }
+            if let Some(min_frames) = hints.min_frames {
+                item.insert("min_frames".into(), min_frames.into());
+            }
             if let Some(max_frames) = hints.max_frames {
                 item.insert("max_frames".into(), max_frames.into());
             }
@@ -984,8 +990,8 @@ impl Drop for RequestRecord {
 }
 
 /// `output`'s `/generate` frame, with its keys in the order of Python's output
-/// dict (`text`, `output_ids`, `meta_info`) and `output_ids` present even when
-/// empty as Python's is.
+/// dict (`text`, `output_ids`, `meta_info`). `frame()` always sets `output_ids`,
+/// so the empty-list fallback below is only defensive.
 fn python_out(output: CoreOutput, rid: &str, e2e_latency: f64) -> Map<String, Value> {
     let frame = output.frame(rid, None, Some(e2e_latency));
     let Value::Object(mut frame) = serde_json::to_value(&frame).expect("frames serialize") else {

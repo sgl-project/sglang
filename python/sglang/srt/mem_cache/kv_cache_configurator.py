@@ -122,6 +122,7 @@ from sglang.srt.runtime_context import (
     max_speculative_num_draft_tokens,
     pre_capture_activation_reserve_mb,
 )
+from sglang.srt.sampling.sampling_params_pool import SamplingParamsPool
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.draft_parallel import legacy_draft_attn_tp_size
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
@@ -315,6 +316,7 @@ class KVCacheConfigResult(msgspec.Struct, frozen=True, kw_only=True):
     full_max_total_num_tokens: Optional[int]
     swa_max_total_num_tokens: Optional[int]
     req_to_token_pool: ReqToTokenPool
+    sampling_params_pool: SamplingParamsPool
     token_to_kv_pool: KVCache
     token_to_kv_pool_allocator: BaseTokenToKVPoolAllocator
     memory_pool_config: MemoryPoolConfig
@@ -427,6 +429,7 @@ class KVCacheConfigurator:
     layer_info: ModelLayerInfo
     forward_stream: Any
     req_to_token_pool: Optional[ReqToTokenPool]
+    sampling_params_pool: Optional[SamplingParamsPool]
     token_to_kv_pool_allocator: Optional[BaseTokenToKVPoolAllocator]
     memory_pool_config: Optional[MemoryPoolConfig]
     draft_parallel_layout: DraftParallelLayout | None = None
@@ -647,12 +650,23 @@ class KVCacheConfigurator:
             f"avail mem={get_available_gpu_memory(self.device, self.gpu_id):.2f} GB"
         )
 
+        # One entry per request slot, before graph capture so draft graphs can
+        # read its table; a draft runner is handed the target's.
+        sampling_params_pool = self.sampling_params_pool
+        if sampling_params_pool is None:
+            sampling_params_pool = SamplingParamsPool(
+                num_rows=pools.req_to_token_pool.req_to_token.shape[0],
+                vocab_size=self.model_config.vocab_size,
+                device=pools.req_to_token_pool.device,
+            )
+
         return KVCacheConfigResult(
             max_total_num_tokens=sizes.max_total_num_tokens,
             max_running_requests=sizes.max_running_requests,
             full_max_total_num_tokens=sizes.full_max_total_num_tokens,
             swa_max_total_num_tokens=swa_max_total_num_tokens,
             req_to_token_pool=pools.req_to_token_pool,
+            sampling_params_pool=sampling_params_pool,
             token_to_kv_pool=pools.token_to_kv_pool,
             token_to_kv_pool_allocator=pools.token_to_kv_pool_allocator,
             memory_pool_config=config,
@@ -3053,6 +3067,20 @@ class KVCacheConfigurator:
         self, *, mha_pool_class: type, mla_pool_class: type, dsa_pool_class: type
     ) -> type:
         if self.use_mla_backend and is_deepseek_dsa(self.model_config.hf_config):
+            if (
+                _is_npu
+                and get_parallel().enable_dsa_cache_layer_split
+                and not self.is_draft_worker
+            ):
+                from sglang.srt.hardware_backend.npu.dsa_cache_layer_split import (
+                    LayerSplitNPUDSATokenToKVPool,
+                )
+
+                return partial(
+                    LayerSplitNPUDSATokenToKVPool,
+                    layer_shard_rank=get_parallel().attn_cp_rank,
+                    layer_shard_size=get_parallel().attn_cp_size,
+                )
             if _is_npu and get_dsa_index_kpool(self.model_config.hf_config) > 1:
                 from sglang.srt.hardware_backend.npu.memory_pool_npu import (
                     NPUMLATokenToKVPool,
@@ -3354,10 +3382,11 @@ class KVCacheConfigurator:
         # measured against an understated free-memory figure and the pool can be
         # sized orders of magnitude too small while GPU memory sits idle.
         gc.collect()
+        solo_join = get_exec().moe.is_ep_offset_joiner  # No WORLD peers to poll.
         available_gpu_memory = get_available_gpu_memory(
             self.device,
             self.gpu_id,
-            distributed=get_parallel().launch_world_size > 1,
+            distributed=not solo_join and get_parallel().launch_world_size > 1,
             cpu_group=get_parallel().world_group.cpu_group,
         )
 
