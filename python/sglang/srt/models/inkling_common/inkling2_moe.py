@@ -224,11 +224,19 @@ class Inkling2Experts(nn.Module):
                 if quantized
                 else torch.get_default_dtype()
             )
+            fnuz_check = quantized and hip_path and not nvfp4
             weight = nn.Parameter(
                 self._empty_weight(weight_shape, weight_dtype), requires_grad=False
             )
             self.register_parameter(name + "_weight", weight)
-            set_weight_attrs(weight, {"weight_loader": loader})
+            set_weight_attrs(
+                weight,
+                {
+                    "weight_loader": (
+                        partial(loader, fnuz_check="weight") if fnuz_check else loader
+                    )
+                },
+            )
             if quantized:
                 scale = nn.Parameter(
                     torch.empty(
@@ -247,6 +255,8 @@ class Inkling2Experts(nn.Module):
                     )
                 if scale_reorder is not None:
                     loader = partial(loader, reorder=scale_reorder)
+                if fnuz_check:
+                    loader = partial(loader, fnuz_check="scale")
                 set_weight_attrs(scale, {"weight_loader": loader})
             else:
                 self.register_buffer(name + "_scale", None, persistent=False)
@@ -335,7 +345,14 @@ class Inkling2Experts(nn.Module):
         return torch.empty(shape, dtype=dtype)
 
     def _load_shard(
-        self, param, loaded, dim, expert_axis=True, checkpoint_shape=None, reorder=None
+        self,
+        param,
+        loaded,
+        dim,
+        expert_axis=True,
+        checkpoint_shape=None,
+        reorder=None,
+        fnuz_check=None,
     ):
         # Reload in place: captured CUDA graphs hold the swizzled buffer address.
         swizzled = (
@@ -362,6 +379,12 @@ class Inkling2Experts(nn.Module):
         )
         if swizzled:
             param.data.copy_(swizzle_blockscale(target).flatten(1))
+        if fnuz_check is not None:
+            from sglang.kernels.ops.moe.inkling2_experts_hip import fnuz_compatible
+
+            if not fnuz_compatible(target, fnuz_check):
+                # Sticky: one bad shard keeps the whole tensor on the exact path.
+                param.fnuz_incompatible = True
         if reorder is not None:
             # One expert at a time bounds the temporary.
             for expert in param.data:
@@ -374,6 +397,14 @@ class Inkling2Experts(nn.Module):
         order = getattr(weight, "mfma_order", False)
         assert order == getattr(scale, "mfma_order", False), name
         return order
+
+    def fnuz_ok(self, name):
+        """Whether name's MXFP8 weights and scales may take the gfx942 FNUZ tile."""
+        weight, scale = getattr(self, name + "_weight"), getattr(self, name + "_scale")
+        return not (
+            getattr(weight, "fnuz_incompatible", False)
+            or getattr(scale, "fnuz_incompatible", False)
+        )
 
     def _mega_covers(self, low, high):
         return self.mega is not None and (low > high or self.mega.min_tokens <= low)
