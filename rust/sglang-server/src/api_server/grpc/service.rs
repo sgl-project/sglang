@@ -2245,6 +2245,7 @@ mod tests {
                 service.core.clone(),
                 &ServerArgs::default(),
             )),
+            request_status_key: None,
             server_args: service.server_args.clone(),
             chat_formatter: None,
         };
