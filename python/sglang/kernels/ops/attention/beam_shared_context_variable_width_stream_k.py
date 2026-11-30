@@ -376,6 +376,16 @@ def _variable_width_merge_kernel(
             )
 
 
+def _partial_slots(
+    *, num_ctas: int, block_m: int, head_dim: int, device: torch.device
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The parts' outputs and log2 softmax sums: two slots per CTA."""
+    shape = (2 * num_ctas, block_m)
+    partial_output = torch.empty((*shape, head_dim), dtype=torch.float32, device=device)
+    partial_lse = torch.empty(shape, dtype=torch.float32, device=device)
+    return partial_output, partial_lse
+
+
 def shared_context_attention_variable_width_stream_k(
     q: torch.Tensor,
     k_buffer: torch.Tensor,
@@ -411,12 +421,8 @@ def shared_context_attention_variable_width_stream_k(
     num_rows, q_heads, head_dim = q.shape
     kv_heads = k_buffer.shape[1]
 
-    # Two partial slots per CTA.
-    partial_output = torch.empty(
-        (2 * num_ctas, block_m, head_dim), dtype=torch.float32, device=q.device
-    )
-    partial_lse = torch.empty(
-        (2 * num_ctas, block_m), dtype=torch.float32, device=q.device
+    partial_output, partial_lse = _partial_slots(
+        num_ctas=num_ctas, block_m=block_m, head_dim=head_dim, device=q.device
     )
     block_d = triton.next_power_of_2(head_dim)
     _variable_width_stream_k_kernel[(num_ctas,)](
