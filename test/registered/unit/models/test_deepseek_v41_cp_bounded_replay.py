@@ -32,6 +32,10 @@ from sglang.srt.model_executor.cuda_graph_config import (
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
+from sglang.srt.model_executor.model_interfaces import (
+    CPOutputPostprocessing,
+    DecoderTailGraphCapture,
+)
 from sglang.srt.model_executor.runner import eager_runner, prefill_cuda_graph_runner
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.breakable_cuda_graph import (
     use_breakable_capture_recorder,
@@ -67,6 +71,16 @@ def make_model(capture=True, bounded=True):
     model.lm_head = object()
     model.logits_processor = mock.Mock(return_value=SimpleNamespace())
     return model
+
+
+class _CPPostprocessingModel(SimpleNamespace, CPOutputPostprocessing):
+    def postprocess_cp_output(self, output, forward_batch):
+        return self.postprocess(output, forward_batch)
+
+
+class _TailCaptureModel(SimpleNamespace, DecoderTailGraphCapture):
+    def capture_decoder_tail_graphs(self, model_runner, eager_runner, prefill_runner):
+        return self.capture(model_runner, eager_runner, prefill_runner)
 
 
 def make_batch():
@@ -377,12 +391,12 @@ class TestEagerCpOutputHook(CustomTestCase):
     def test_middle_pp_stage_preserves_proxy_with_aux_capture(self):
         """An intermediate PP stage returns its proxy without output processing."""
         proxy = object()
-        model = SimpleNamespace(
+        model = _CPPostprocessingModel(
             prepare_cp_inputs=lambda *_args, **_kwargs: (None, None, {}),
             model=mock.Mock(spec=[], return_value=proxy),
             pp_group=SimpleNamespace(is_last_rank=False),
             capture_aux_hidden_states=True,
-            postprocess_cp_output=mock.Mock(side_effect=AssertionError("PP hook")),
+            postprocess=mock.Mock(side_effect=AssertionError("PP hook")),
         )
         runner = SimpleNamespace(model_runner=SimpleNamespace(model=model))
 
@@ -398,11 +412,11 @@ class TestEagerCpOutputHook(CustomTestCase):
 
     def test_model_hook_receives_raw_output_before_generic_gather(self):
         raw, result = object(), object()
-        model = SimpleNamespace(
+        model = _CPPostprocessingModel(
             prepare_cp_inputs=lambda *_args, **_kwargs: (None, None, {}),
             model=mock.Mock(spec=[], return_value=raw),
             pp_group=SimpleNamespace(is_last_rank=True),
-            postprocess_cp_output=mock.Mock(return_value=result),
+            postprocess=mock.Mock(return_value=result),
         )
         runner = SimpleNamespace(model_runner=SimpleNamespace(model=model))
         batch = make_batch()
@@ -417,8 +431,39 @@ class TestEagerCpOutputHook(CustomTestCase):
         ):
             actual = eager_runner.EagerRunner._execute_extend_cp(runner, batch, {})
         self.assertIs(actual, result)
-        model.postprocess_cp_output.assert_called_once_with(raw, batch)
+        model.postprocess.assert_called_once_with(raw, batch)
         generic.assert_not_called()
+
+    def test_undeclared_eager_cp_output_hook_keeps_generic_logits(self):
+        batch = make_batch()
+        raw = torch.ones(6, 3)
+        expected = object()
+        model = SimpleNamespace(
+            prepare_cp_inputs=lambda *_args, **_kwargs: (None, None, {}),
+            model=mock.Mock(spec=[], return_value=raw),
+            pp_group=SimpleNamespace(is_last_rank=True),
+            capture_aux_hidden_states=False,
+            postprocess_cp_output=mock.Mock(side_effect=AssertionError("unowned hook")),
+            lm_head=object(),
+            logits_processor=mock.Mock(return_value=expected),
+        )
+        runner = SimpleNamespace(model_runner=SimpleNamespace(model=model))
+
+        @contextlib.contextmanager
+        def shard(*_args):
+            yield None, None, None
+
+        with (
+            mock.patch.object(eager_runner, "cp_shard_model_inputs", shard),
+            mock.patch.object(
+                eager_runner, "cp_gather_after_forward", side_effect=lambda x, *_: x
+            ),
+            mock.patch.object(torch.cuda, "current_stream", return_value=None),
+        ):
+            actual = eager_runner.EagerRunner._execute_extend_cp(runner, batch, {})
+        self.assertIs(actual, expected)
+        self.assertIs(model.logits_processor.call_args.args[3], batch)
+        model.postprocess_cp_output.assert_not_called()
 
 
 class TestCpBoundedReplayConfiguration(CustomTestCase):
@@ -1236,9 +1281,9 @@ class TestCpBoundedBCGBridge(CustomTestCase):
     def test_bcg_delegates_model_output_before_full_row_trimming(self):
         raw = torch.arange(128)
         batch = make_batch()
-        model = SimpleNamespace(
+        model = _CPPostprocessingModel(
             pp_group=SimpleNamespace(is_last_rank=True),
-            postprocess_cp_output=lambda value, fb: (
+            postprocess=lambda value, fb: (
                 value[-1].item(),
                 len(fb.input_ids),
             ),
@@ -2186,6 +2231,7 @@ class TestTailGraphStartup(CustomTestCase):
             "dspark_draft",
             "draft_with_body",
             "standalone_target",
+            "undeclared_hook",
             "deferred_target",
         ):
             with self.subTest(case=case):
@@ -2200,6 +2246,12 @@ class TestTailGraphStartup(CustomTestCase):
                     if case == "draft_with_body"
                     else torch.nn.Module()
                 )
+                if case == "undeclared_hook":
+                    model = SimpleNamespace(
+                        capture_decoder_tail_graphs=mock.Mock(
+                            side_effect=AssertionError("unowned tail capture")
+                        )
+                    )
                 draft = case in ("dspark_draft", "draft_with_body")
                 phase = "draft_prefill" if draft else "prefill"
                 eager, prefill_runner = object(), object()
@@ -2254,7 +2306,7 @@ class TestTailGraphStartup(CustomTestCase):
             capture_at_startup=lambda *args: order.append("tail") or (0.5, 5.0)
         )
         model_runner = SimpleNamespace(
-            model=SimpleNamespace(capture_decoder_tail_graphs=tail.capture_at_startup),
+            model=_TailCaptureModel(capture=tail.capture_at_startup),
             is_draft_worker=False,
             maybe_init_uocr_greedy_graph=lambda: None,
         )

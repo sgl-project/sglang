@@ -162,6 +162,7 @@ from sglang.srt.model_executor.graph_memory_usage import (
     replace_graph_time_usage,
 )
 from sglang.srt.model_executor.graph_shared_output import GraphSharedOutput
+from sglang.srt.model_executor.model_interfaces import prepare_model_for_forward
 from sglang.srt.model_executor.model_runner_components import misc_utils
 from sglang.srt.model_executor.model_runner_components.attention_backend_setup import (
     build_attention_backends,
@@ -2180,9 +2181,7 @@ class ModelRunner:
         forward_batch: ForwardBatch,
         pp_proxy_tensors: Optional[PPProxyTensors],
     ) -> ModelRunnerOutput:
-        prepare = getattr(self.model, "prepare_for_forward", None)
-        if prepare is not None:
-            prepare(forward_batch)
+        prepare_model_for_forward(self.model, forward_batch)
         if has_forward_context():
             ctx_mgr = forward_context(
                 get_forward_context(), forward_batch=forward_batch

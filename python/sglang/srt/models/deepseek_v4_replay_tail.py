@@ -884,21 +884,33 @@ def _unpadded_batch(forward_batch: ForwardBatch) -> ForwardBatch:
     bs, num_tokens = len(extend_lens), int(sum(extend_lens))
     view = copy.copy(forward_batch)
     view.batch_size = bs
-    for name in (
-        "req_pool_indices",
-        "seq_lens",
-        "seq_lens_cpu",
-        "extend_seq_lens",
-        "extend_prefix_lens",
-        "extend_start_loc",
-    ):
-        value = getattr(forward_batch, name, None)
-        if value is not None:
-            setattr(view, name, value[:bs])
-    for name in ("positions", "out_cache_loc", "input_ids"):
-        value = getattr(forward_batch, name, None)
-        if value is not None:
-            setattr(view, name, value[:num_tokens])
+    view.req_pool_indices = forward_batch.req_pool_indices[:bs]
+    view.seq_lens = forward_batch.seq_lens[:bs]
+    view.seq_lens_cpu = (
+        None if forward_batch.seq_lens_cpu is None else forward_batch.seq_lens_cpu[:bs]
+    )
+    view.extend_seq_lens = (
+        None
+        if forward_batch.extend_seq_lens is None
+        else forward_batch.extend_seq_lens[:bs]
+    )
+    view.extend_prefix_lens = (
+        None
+        if forward_batch.extend_prefix_lens is None
+        else forward_batch.extend_prefix_lens[:bs]
+    )
+    view.extend_start_loc = (
+        None
+        if forward_batch.extend_start_loc is None
+        else forward_batch.extend_start_loc[:bs]
+    )
+    view.positions = (
+        None
+        if forward_batch.positions is None
+        else forward_batch.positions[:num_tokens]
+    )
+    view.out_cache_loc = forward_batch.out_cache_loc[:num_tokens]
+    view.input_ids = forward_batch.input_ids[:num_tokens]
     return view
 
 
