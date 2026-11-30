@@ -2616,6 +2616,12 @@ class Envs:
     # TP4/TP8 GB300 and TP16 GB200/GB300 tuning; set 0/1 to override. See
     # srt/layers/communication/k3_sp_collective.py.
     SGLANG_K3_SP_COLLECTIVE = EnvBool(False)
+    # Kimi-K3 shared experts sharded over the attention-TP group under an
+    # EP a2a MoE backend with SBO (--enable-shared-experts-attn-tp): run their
+    # K3 push all-gather / reduce-scatter and GEMMs on a side stream, off the
+    # MegaMoE critical path (KimiK3MoE._forward_unfused_se_offcrit). Off by
+    # default (the main-stream gather / reduce-scatter).
+    SGLANG_K3_SHARED_TP_OFFCRIT = EnvBool(False)
     # On a K3 LayerNorm-SP pass, hide the attention block's all-gather
     # behind the KDA input projections (copy-engine gather + per-shard GEMMs)
     # and run o_proj (KDA and MLA) as one GEMM with a multicast reduce-scatter
