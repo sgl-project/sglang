@@ -324,15 +324,19 @@ def resolve_hicache_key_scheme(server_args: Any):
             cfg.hicache_mem_layout,
         )
         resolutions["hicache_mem_layout"] = "page_unified"
-    if cfg.hicache_io_backend != "kernel":
-        # Only the kernel backend relayouts; the copy engine moves a page block
+    # The relayout runs in the device backend: the CUDA JIT kernels on GPU,
+    # the torch relayout under the Ascend io backend on NPU.
+    required_io_backend = "kernel_ascend" if get_platform().is_npu else "kernel"
+    if cfg.hicache_io_backend != required_io_backend:
+        # Only these backends relayout; the copy engine moves a page block
         # verbatim and cannot produce this order.
         logger.warning(
-            "--hicache-storage-key-scheme unified needs the kernel io backend; "
+            "--hicache-storage-key-scheme unified needs the %s io backend; "
             "replacing --hicache-io-backend %r.",
+            required_io_backend,
             cfg.hicache_io_backend,
         )
-        resolutions["hicache_io_backend"] = "kernel"
+        resolutions["hicache_io_backend"] = required_io_backend
     if resolutions:
         declare_resolution(server_args, "_resolve_hicache_key_scheme", **resolutions)
 
@@ -340,13 +344,18 @@ def resolve_hicache_key_scheme(server_args: Any):
 def resolve_layout_io_compatibility(server_args: Any):
     cfg = resolving_view(server_args)
     if cfg.hicache_mem_layout == "page_unified":
-        # page_unified is only ever driven by the kernel backend's relayout
-        # pair; the rewrites below are about the other page layouts.
-        if cfg.hicache_io_backend != "kernel":
+        # page_unified is only ever driven by a relayout backend (the CUDA JIT
+        # kernels, or the Ascend torch relayout); the rewrites below are about
+        # the other page layouts.
+        allowed_backends = (
+            ("kernel_ascend",) if get_platform().is_npu else ("kernel",)
+        )
+        if cfg.hicache_io_backend not in allowed_backends:
             raise ValueError(
                 "--hicache-mem-layout page_unified requires "
-                "--hicache-io-backend kernel: the direct backend copies a page "
-                "block verbatim and cannot produce this byte order."
+                f"--hicache-io-backend {' or '.join(allowed_backends)}: the "
+                "direct backend copies a page block verbatim and cannot "
+                "produce this byte order."
             )
         return
     if (

@@ -74,6 +74,8 @@ class NPUSRTPlatform(NPUDeviceMixin, SRTPlatform):
     capabilities = PlatformCapabilities(
         supports_triton=True,
         graph_capture=True,
+        # The page_unified host relayout runs as torch permute/copy on Ascend.
+        hicache_page_unified_torch=True,
     )
 
     def get_default_attention_backend(self) -> str:

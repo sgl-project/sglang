@@ -51,6 +51,7 @@ from sglang.srt.mem_cache.hicache_key_scheme import (
 )
 from sglang.srt.mem_cache.kv.memory.views import KVLayoutView, MLAKVView
 from sglang.srt.mem_cache.l2_transfer import L2Transfer, L2TransferEngine
+from sglang.srt.mem_cache.pool_host.base import page_unified_torch_active
 from sglang.srt.mem_cache.utils import get_storage_hash_str
 from sglang.srt.runtime_context import get_memory, get_parallel
 from sglang.srt.utils import get_device_module
@@ -1182,6 +1183,13 @@ class HiCacheController:
                     f"Unsupported layout {self.mem_pool_host.layout!r} for io backend 'direct'"
                 )
         elif self.io_backend == "kernel_ascend":
+            if page_unified_torch_active(
+                self.mem_pool_host.layout,
+                self.mem_pool_host.can_use_write_back_jit,
+            ):
+                # The torch relayout reads host page ids on the CPU and
+                # addresses device pages directly; neither index needs moving.
+                return host_indices, device_indices
             from sglang.srt.mem_cache.pool_host.npu_host_memory import (
                 ascendc_io_enabled,
                 to_device_no_sync,
@@ -1211,7 +1219,7 @@ class HiCacheController:
         if (
             self.io_backend == "kernel"
             and self.mem_pool_host.layout in ("page_first", "page_unified")
-            and getattr(self.mem_pool_host, "can_use_write_back_jit", False)
+            and self.mem_pool_host.can_use_write_back_jit
         ):
             return op.host_indices, op.device_indices, op.pool_transfers
         return self._move_op_indices(op)

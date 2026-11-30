@@ -30,6 +30,7 @@ from sglang.srt.mem_cache.storage.mmap.mmap_allocator import (
     hugepage_mode,
     hugepage_size_requested,
 )
+from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import is_cuda, is_gfx95_supported, is_hip
 
@@ -44,6 +45,22 @@ HICACHE_HOST_MEMORY_RESERVE_BYTES: int = 10 * (1024**3)
 _WRITE_BACK_STAGING_PAGE_CHUNK = 64
 
 
+def _page_unified_torch_available() -> bool:
+    return bool(current_platform.capabilities.hicache_page_unified_torch)
+
+
+def page_unified_torch_active(layout: str, can_use_write_back_jit: bool) -> bool:
+    """Whether the torch page_unified relayout drives a pool's I/O.
+
+    The JIT path keeps ``kernel`` as its io backend, so only Ascend gets here.
+    """
+    return (
+        layout == "page_unified"
+        and can_use_write_back_jit
+        and _page_unified_torch_available()
+    )
+
+
 def prepare_page_unified_write_back_staging(
     geometry: PageUnifiedLayout,
     *,
@@ -53,18 +70,20 @@ def prepare_page_unified_write_back_staging(
     staging: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Prepare scratch before KV sizing, or reuse it when the host pool is built."""
-    if not (
+    jit_available = (
         (_is_cuda or _is_hip)
         and can_use_page_unified_write_back_jit_kernel(
             group_bytes=geometry.group_bytes, is_mla=geometry.is_mla
         )
         and can_use_page_unified_load_back_jit_kernel(group_bytes=geometry.group_bytes)
-    ):
+    )
+    torch_available = _page_unified_torch_available()
+    if not (jit_available or torch_available):
         row_kind = "latent" if geometry.is_mla else "head-group"
         raise ValueError(
             "the 'page_unified' host layout requires the staged write-back "
-            "and load-back JIT kernels, which could not be built for a "
-            f"{geometry.group_bytes}-byte {row_kind} row."
+            "and load-back JIT kernels (or a torch relayout backend), which "
+            f"are unavailable for a {geometry.group_bytes}-byte {row_kind} row."
         )
     shape = geometry.page_dims(min(page_capacity, _WRITE_BACK_STAGING_PAGE_CHUNK))
     if staging is None:
@@ -607,8 +626,9 @@ class HostKVCache(abc.ABC):
             raise NotImplementedError(
                 f"HiCache: {kernel} steps device rows by the row width "
                 f"({self.token_stride_size} B), but this device pool's rows are "
-                f"{self.device_row_stride_bytes} B apart. Use the JIT HiCache "
-                "kernels with a layer_first or page_first host layout."
+                f"{self.device_row_stride_bytes} B apart. Use a layer_first or "
+                "page_first host layout, or a page_unified pool with packed "
+                "device rows."
             )
 
     def _page_ids(self, token_indices: torch.Tensor) -> torch.Tensor:
@@ -649,6 +669,9 @@ class HostKVCache(abc.ABC):
             staging=staging,
         )[: self.staging_page_capacity]
         self.can_use_write_back_jit = True
+
+    def _page_unified_active(self) -> bool:
+        return page_unified_torch_active(self.layout, self.can_use_write_back_jit)
 
     @abc.abstractmethod
     def get_size_per_token(self):

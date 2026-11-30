@@ -79,9 +79,11 @@ def prepare_hicache_staging(
     *, tp_worker: BaseTpWorker, draft_plan: Optional[HiCacheDraftPlan] = None
 ) -> None:
     """Materialize transfer buffers before the final KV budget is measured."""
-    if is_npu():
-        return
     memory = get_memory()
+    # NPU builds staging from its own host pools; the page_unified staged
+    # write-back has a torch relayout there, so it still needs the buffer.
+    if is_npu() and memory.hicache_mem_layout != "page_unified":
+        return
     page_size = get_schedule().page_size
     if memory.hicache_mem_layout not in ("page_first", "page_unified") or not (
         memory.enable_hierarchical_cache

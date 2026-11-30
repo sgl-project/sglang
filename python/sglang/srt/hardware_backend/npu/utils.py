@@ -222,33 +222,36 @@ def set_default_server_args(args: "ServerArgs"):
         )
         from sglang.srt.configs.model_config import is_deepseek_v4
 
-        # DSV4 and MLA require their own host layouts; other models use direct pages.
-        if is_deepseek_v4(model_config_of(args).hf_config):
-            declare_resolution(
-                args,
-                "set_default_server_args",
-                hicache_mem_layout=(
-                    "layer_first"
-                    if cfg.hicache_mem_layout == "layer_first"
-                    else "page_first"
-                ),
-            )
-        elif use_mla_backend(args):
-            declare_resolution(
-                args,
-                "set_default_server_args",
-                hicache_mem_layout=(
-                    "layer_first_kv_split"
-                    if cfg.hicache_mem_layout in ("layer_first", "layer_first_kv_split")
-                    else "page_first_kv_split"
-                ),
-            )
-        else:
-            declare_resolution(
-                args,
-                "set_default_server_args",
-                hicache_mem_layout="page_first_direct",
-            )
+        # DSV4 and MLA require their own host layouts; other models use direct
+        # pages. A requested page_unified is model-independent, so leave it be.
+        if cfg.hicache_mem_layout != "page_unified":
+            if is_deepseek_v4(model_config_of(args).hf_config):
+                declare_resolution(
+                    args,
+                    "set_default_server_args",
+                    hicache_mem_layout=(
+                        "layer_first"
+                        if cfg.hicache_mem_layout == "layer_first"
+                        else "page_first"
+                    ),
+                )
+            elif use_mla_backend(args):
+                declare_resolution(
+                    args,
+                    "set_default_server_args",
+                    hicache_mem_layout=(
+                        "layer_first_kv_split"
+                        if cfg.hicache_mem_layout
+                        in ("layer_first", "layer_first_kv_split")
+                        else "page_first_kv_split"
+                    ),
+                )
+            else:
+                declare_resolution(
+                    args,
+                    "set_default_server_args",
+                    hicache_mem_layout="page_first_direct",
+                )
 
 
 def _patch_npu_seed_trace_rules():

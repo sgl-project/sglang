@@ -157,7 +157,12 @@ def build_kv_host_pool(
         kv_host_pool_cls, mha_kwargs = MLATokenToKVPoolHost, {}
         # An fp8 DSA store is wider than kv_lora_rank + qk_rope_head_dim. NPU bf16
         # pools report kv_lora_rank here and keep rope rows in a separate buffer.
-        override_kv_cache_dim = kv_pool.kv_cache_dim
+        # The unified page is one fused row, so it must use the key+value width;
+        # the split layouts keep the legacy per-component override.
+        if get_memory().hicache_mem_layout == "page_unified":
+            override_kv_cache_dim = host_input.kv_cache_dim
+        else:
+            override_kv_cache_dim = kv_pool.kv_cache_dim
     else:
         kv_host_pool_cls, mha_kwargs = _mha_host_inputs(
             kv_pool, host_input, mtp_draft_device_pools
@@ -1741,7 +1746,11 @@ def _build_mha_mla_host_pool(
         start_layer=pool.start_layer,
         end_layer=pool.end_layer,
         target_layer_num=pool.layer_num,
-        override_kv_cache_dim=pool.kv_cache_dim,
+        # A unified page is one fused row; NPU bf16 pools report only the latent
+        # width as kv_cache_dim. Split layouts keep the legacy per-component width.
+        override_kv_cache_dim=(
+            buffer_info.kv_cache_dim if layout == "page_unified" else pool.kv_cache_dim
+        ),
         dcp_size=dcp_size,
         dcp_rank=dcp_rank,
         write_back_staging=pool.hicache_write_back_staging,

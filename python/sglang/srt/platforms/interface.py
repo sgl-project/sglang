@@ -66,6 +66,9 @@ class PlatformCapabilities(msgspec.Struct, frozen=True, kw_only=True):
     ``hicache_device_kernels``: the sgl_kernel HiCache transfer / write-back
     kernels are available; otherwise the host pools skip their staging
     buffers.
+    ``hicache_page_unified_torch``: the ``page_unified`` host relayout has a
+    torch implementation on this device, so its staging buffer is prepared
+    even without the device JIT kernels.
     ``supports_pynccl``: model-parallel groups create a PyNccl communicator
     when the caller does not choose. Read for out-of-tree platforms; in-tree
     devices decide in ``parallel_state``.
@@ -75,6 +78,7 @@ class PlatformCapabilities(msgspec.Struct, frozen=True, kw_only=True):
     graph_capture: bool = False
     piecewise_graph: bool = False
     hicache_device_kernels: bool = False
+    hicache_page_unified_torch: bool = False
     supports_pynccl: bool = False
 
 
