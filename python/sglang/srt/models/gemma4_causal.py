@@ -58,6 +58,7 @@ from sglang.srt.layers.moe.expert_executor import MoeExpertExecutorContext
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.layers.moe.topk import TopK
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.layers.quantization.kv_cache import share_kv_cache_scales
 from sglang.srt.layers.quantization.utils import reads_scoped_fused_shards
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.rotary_embedding import get_rope
@@ -1001,6 +1002,15 @@ class Gemma4TextModel(PreTrainedModel):
             prefix=add_prefix("layers", prefix),
             stage_facts=lambda idx: Gemma4DecoderLayer.stage_facts(config, idx),
         )
+        for idx in range(self.start_layer, self.end_layer):
+            attn = self.layers[idx].self_attn
+            donor_idx = attn.kv_shared_layer_index
+            if (
+                attn.is_kv_shared_layer
+                and donor_idx is not None
+                and self.start_layer <= donor_idx < self.end_layer
+            ):
+                share_kv_cache_scales(self.layers[donor_idx].self_attn.attn, attn.attn)
 
         if self.pp_group.is_last_rank:
             self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)

@@ -284,7 +284,9 @@ def test_unified_target_verify_uses_resolved_metadata(with_spec_info):
     )
 
 
-def _run_shared_kv_extend(k_buffer, v_buffer, cache_loc, q_dtype, scales=(None, None)):
+def _run_shared_kv_extend(
+    k_buffer, v_buffer, cache_loc, q_dtype, scales=(None, None), layer=None
+):
     extend_len = cache_loc.numel()
     k_scale, v_scale = scales
     recorded = {}
@@ -308,11 +310,12 @@ def _run_shared_kv_extend(k_buffer, v_buffer, cache_loc, q_dtype, scales=(None, 
     )
     backend.extend_attention_fwd = record_extend
 
-    layer = _make_layer(sliding_window_size=-1)
-    if k_scale is not None:
-        layer.k_scale = torch.tensor(k_scale, dtype=torch.float32)
-        layer.v_scale = torch.tensor(v_scale, dtype=torch.float32)
-        layer.k_scale_float, layer.v_scale_float = k_scale, v_scale
+    if layer is None:
+        layer = _make_layer(sliding_window_size=-1)
+        if k_scale is not None:
+            layer.k_scale = torch.tensor(k_scale, dtype=torch.float32)
+            layer.v_scale = torch.tensor(v_scale, dtype=torch.float32)
+            layer.k_scale_float, layer.v_scale_float = k_scale, v_scale
 
     forward_batch = SimpleNamespace(
         batch_size=1,
@@ -321,7 +324,9 @@ def _run_shared_kv_extend(k_buffer, v_buffer, cache_loc, q_dtype, scales=(None, 
         out_cache_loc=cache_loc,
         extend_seq_lens_cpu=[extend_len],
     )
-    q = torch.zeros((extend_len, 4), dtype=q_dtype)
+    q = torch.zeros(
+        (extend_len, layer.tp_q_head_num * layer.qk_head_dim), dtype=q_dtype
+    )
     backend.forward_extend(q, None, None, layer, forward_batch, save_kv_cache=False)
     return recorded
 
@@ -377,6 +382,206 @@ def test_shared_kv_matching_dtype_skips_scale_reapplication():
     assert rec["v_extend"].dtype == torch.bfloat16
     torch.testing.assert_close(rec["k_extend"], k_buf[cache_loc])
     torch.testing.assert_close(rec["v_extend"], v_buf[cache_loc])
+
+
+@pytest.mark.parametrize("owner_first", (True, False))
+def test_gemma_shared_kv_binds_donor_scales_for_one_token_extend(owner_first):
+    """Regression: KV-shared Gemma layers must inherit their donor's KV scales.
+
+    With a donor v_scale of 0.5 and no scale on the shared layer, leaving the
+    reader at default scale 1.0 returns 2x V even on a 1-token Triton prefill
+    (and stale reader scales in Gemma 3n must also be overwritten regardless of
+    weight-processing order).
+    """
+    import socket
+    from unittest.mock import patch
+
+    from transformers import Gemma3nTextConfig, Gemma4TextConfig
+
+    from sglang.srt.distributed.parallel_state import (
+        destroy_distributed_environment,
+        destroy_model_parallel,
+        init_distributed_environment,
+        initialize_model_parallel,
+    )
+    from sglang.srt.layers.dp_attention import initialize_dp_attention
+    from sglang.srt.layers.linear import LinearBase
+    from sglang.srt.layers.quantization.base_config import QuantizationConfig
+    from sglang.srt.layers.quantization.kv_cache import BaseKVCacheMethod
+    from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+    from sglang.srt.layers.radix_attention import RadixAttention
+    from sglang.srt.models.gemma3n_causal import Gemma3nTextModel
+    from sglang.srt.models.gemma4_causal import Gemma4TextModel
+    from sglang.srt.runtime_context import SpawnRanks, publish, reset_context
+    from sglang.srt.server_args import ServerArgs
+
+    if torch.distributed.is_initialized():
+        pytest.skip("requires an isolated distributed test process")
+
+    class _KVQuantCfg(QuantizationConfig):
+        def get_name(self):
+            return "fp8"
+
+        def get_supported_act_dtypes(self):
+            return [torch.bfloat16]
+
+        @classmethod
+        def get_min_capability(cls):
+            return 0
+
+        @classmethod
+        def get_config_filenames(cls):
+            return []
+
+        @classmethod
+        def from_config(cls, config):
+            return cls()
+
+        def get_quant_method(self, layer, prefix):
+            if isinstance(layer, RadixAttention):
+                return BaseKVCacheMethod(self)
+            if isinstance(layer, LinearBase):
+                return UnquantizedLinearMethod()
+            return None
+
+        def get_scaled_act_names(self):
+            return []
+
+    reset_context()
+    server = ServerArgs(model_path="dummy", device="cpu", tp_size=1)
+    publish(server, role="test", ranks=SpawnRanks(world_rank=0, gpu_id=0))
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    init_distributed_environment(
+        world_size=1,
+        rank=0,
+        local_rank=0,
+        distributed_init_method=f"tcp://127.0.0.1:{port}",
+        backend="gloo",
+    )
+    initialize_model_parallel()
+    initialize_dp_attention(server)
+    try:
+        common = dict(
+            hidden_size=16,
+            intermediate_size=32,
+            num_hidden_layers=4,
+            num_kv_shared_layers=2,
+            num_attention_heads=2,
+            num_key_value_heads=1,
+            head_dim=8,
+            vocab_size=32,
+            vocab_size_per_layer_input=32,
+            hidden_size_per_layer_input=4,
+            max_position_embeddings=32,
+            sliding_window=16,
+            layer_types=[
+                "sliding_attention",
+                "full_attention",
+                "sliding_attention",
+                "full_attention",
+            ],
+        )
+        with patch("sglang.srt.layers.rotary_embedding.base._is_cpu", True):
+            m4 = Gemma4TextModel(
+                Gemma4TextConfig(global_head_dim=8, **common),
+                quant_config=_KVQuantCfg(),
+            )
+            m3 = Gemma3nTextModel(
+                Gemma3nTextConfig(**common),
+                quant_config=_KVQuantCfg(),
+            )
+
+        order = (0, 1, 2, 3) if owner_first else (3, 2, 1, 0)
+        for model, stale_reader_v_scale in ((m4, None), (m3, 4.0)):
+            model.layers[0].self_attn.attn.k_scale.fill_(1.0)
+            model.layers[0].self_attn.attn.v_scale.fill_(0.5)
+            model.layers[1].self_attn.attn.k_scale.fill_(2.0)
+            model.layers[1].self_attn.attn.v_scale.fill_(0.25)
+            if stale_reader_v_scale is not None:
+                model.layers[2].self_attn.attn.v_scale.fill_(stale_reader_v_scale)
+            for idx in order:
+                attn = model.layers[idx].self_attn.attn
+                attn.quant_method.process_weights_after_loading(attn)
+
+            for donor_idx, reader_idx, exp_k, exp_v in (
+                (0, 2, 1.0, 0.5),
+                (1, 3, 2.0, 0.25),
+            ):
+                donor = model.layers[donor_idx].self_attn.attn
+                reader = model.layers[reader_idx].self_attn.attn
+                assert reader.k_scale_float == exp_k and reader.v_scale_float == exp_v
+                assert reader.k_scale.item() == exp_k and reader.v_scale.item() == exp_v
+                # Binding must not register submodules or cycles on either module.
+                assert dict(donor.named_modules()) == {"": donor}
+                assert dict(reader.named_modules()) == {"": reader}
+
+        # 1-token prefill on shared Gemma 4 layer reading donor 0's FP8 KV pool
+        # (donor wrote v / 0.5 into v_buf, so missing donor scale would return 2x V).
+        reader = m4.layers[2].self_attn.attn
+        k_true = torch.tensor([[[1.0, 2.0, -1.0, 0.5, 1.5, -2.0, 0.25, 3.0]]])
+        v_true = torch.tensor([[[0.5, -1.0, 1.5, 2.0, -0.5, 1.0, -1.5, 0.25]]])
+        k_buf = (k_true / 1.0).to(torch.float8_e4m3fn)
+        v_buf = (v_true / 0.5).to(torch.float8_e4m3fn)
+        rec = _run_shared_kv_extend(
+            k_buf,
+            v_buf,
+            torch.tensor([0], dtype=torch.int64),
+            torch.bfloat16,
+            layer=reader,
+        )
+        assert rec["k_descale"] == 1.0 and rec["v_descale"] == 0.5
+        torch.testing.assert_close(rec["k_extend"], k_true.to(torch.bfloat16))
+        torch.testing.assert_close(rec["v_extend"], v_true.to(torch.bfloat16))
+    finally:
+        destroy_model_parallel()
+        destroy_distributed_environment()
+        reset_context()
+
+
+def test_mxfp8_kv_cache_rejects_triton_backend():
+    """Regression: Triton kernels do not apply MXFP8 per-32-element block scales.
+
+    Startup validation must reject --kv-cache-dtype mxfp8 whenever Triton is
+    selected (base, prefill, decode, or draft inheriting mxfp8) while allowing FA4.
+    """
+    from sglang.srt.arg_groups.kv_cache_hook import handle_mxfp8_kv_cache_compatibility
+    from sglang.srt.runtime_context import override_platform
+    from sglang.srt.server_args import ServerArgs
+
+    with override_platform(
+        is_cuda=True, is_blackwell=True, is_sm100=True, is_sm120=False
+    ):
+        for kwargs in (
+            dict(attention_backend="triton", page_size=128),
+            dict(attention_backend="fa4", prefill_attention_backend="triton"),
+            dict(attention_backend="fa4", decode_attention_backend="triton"),
+            dict(attention_backend="fa4", speculative_draft_attention_backend="triton"),
+            dict(
+                attention_backend="fa4",
+                speculative_draft_attention_backend="triton",
+                speculative_draft_kv_cache_dtype="mxfp8",
+            ),
+        ):
+            args = ServerArgs(model_path="dummy", kv_cache_dtype="mxfp8", **kwargs)
+            with pytest.raises(ValueError, match="Triton"):
+                handle_mxfp8_kv_cache_compatibility(args)
+
+        handle_mxfp8_kv_cache_compatibility(
+            ServerArgs(
+                model_path="dummy", kv_cache_dtype="mxfp8", attention_backend="fa4"
+            )
+        )
+        handle_mxfp8_kv_cache_compatibility(
+            ServerArgs(
+                model_path="dummy",
+                kv_cache_dtype="mxfp8",
+                attention_backend="fa4",
+                speculative_draft_attention_backend="triton",
+                speculative_draft_kv_cache_dtype="bf16",
+            )
+        )
 
 
 if __name__ == "__main__":

@@ -16,6 +16,7 @@ from sglang.srt.layers.linear import (
 )
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.layers.quantization.kv_cache import share_kv_cache_scales
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.rotary_embedding import get_rope
 from sglang.srt.layers.utils.common import add_prefix
@@ -653,6 +654,11 @@ class Gemma3nTextModel(PreTrainedModel):
             ),
             prefix=add_prefix("layers", prefix),
         )
+        for layer in self.layers:
+            attn = layer.self_attn
+            donor_idx = attn.kv_shared_layer_index
+            if attn.is_kv_shared_layer and donor_idx is not None:
+                share_kv_cache_scales(self.layers[donor_idx].self_attn.attn, attn.attn)
 
         # Per-layer input embeddings
         self.hidden_size = config.hidden_size

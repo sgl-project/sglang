@@ -129,6 +129,14 @@ def handle_mxfp8_kv_cache_compatibility(server_args: Any) -> None:
             f"--kv-cache-dtype mxfp8 on SM{platform.device_sm} does not support "
             "--enable-unified-memory."
         )
+    if "triton" in attention_backends_of(resolved_view(server_args)) or (
+        cfg.speculative_draft_attention_backend == "triton"
+        and cfg.speculative_draft_kv_cache_dtype in (None, "mxfp8")
+    ):
+        raise ValueError(
+            "--kv-cache-dtype mxfp8 is not supported with the Triton attention "
+            "backend (Triton kernels do not apply MXFP8 per-block scales)."
+        )
 
 
 def handle_platform_kv_cache_dtype_compatibility(server_args: Any) -> None:
