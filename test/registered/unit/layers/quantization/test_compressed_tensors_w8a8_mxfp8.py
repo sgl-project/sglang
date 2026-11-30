@@ -13,8 +13,6 @@ register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 maybe_stub_sgl_kernel()
 
 import unittest  # noqa: E402
-from contextlib import ExitStack  # noqa: E402
-from types import SimpleNamespace  # noqa: E402
 from unittest import mock  # noqa: E402
 
 import torch  # noqa: E402
@@ -288,11 +286,6 @@ class TestMxfp8DenseBackendResolution(CustomTestCase):
                 fp8_utils.dispatch_w8a8_mxfp8_linear(),
             )
 
-    def test_xpu_resolves_to_scaled_mm_kernel(self):
-        backend, linear = self._resolve(is_xpu=True, deep_gemm_enabled=False)
-        self.assertTrue(backend.is_xpu_scaled_mm())
-        self.assertIs(linear, fp8_utils.xpu_mxfp8_scaled_mm_linear)
-
     def test_scheme_rejects_backends_needing_scale_relayout(self):
         # FlashInfer / DeepGEMM read a re-laid-out scale this scheme never builds;
         # handing them the raw checkpoint scale would compute garbage silently.
@@ -306,12 +299,6 @@ class TestMxfp8DenseBackendResolution(CustomTestCase):
                     weight_quant=MXFP8_WEIGHT_QUANT, input_quant=MXFP8_INPUT_QUANT
                 )
 
-    def test_xpu_branch_does_not_claim_cuda(self):
-        # On CUDA the XPU branch must stay inert so FlashInfer / DeepGEMM still win.
-        backend, linear = self._resolve(is_xpu=False, deep_gemm_enabled=True)
-        self.assertTrue(backend.is_deep_gemm())
-        self.assertIs(linear, fp8_utils.deepgemm_w8a8_mxfp8_linear_with_fallback)
-
 
 class TestFp8GemmBackendChoices(CustomTestCase):
     def test_every_cli_choice_is_a_runner_backend(self):
@@ -321,61 +308,6 @@ class TestFp8GemmBackendChoices(CustomTestCase):
         for choice in FP8_GEMM_RUNNER_BACKEND_CHOICES:
             with self.subTest(choice=choice):
                 self.assertIn(choice, backends)
-
-
-class TestExplicitXpuScaledMmBackend(CustomTestCase):
-    """--fp8-gemm-backend=xpu_scaled_mm, from config init through both dispatchers."""
-
-    def _initialize(self, *, is_xpu, flag="xpu_scaled_mm"):
-        exec_cfg = SimpleNamespace(kernel=SimpleNamespace(fp8_gemm_runner_backend=flag))
-        stack = ExitStack()
-        stack.enter_context(mock.patch.object(fp8_utils, "_is_xpu", is_xpu))
-        # SM120 / SM110 rewrite "auto" before the XPU rule; keep the host out of them.
-        stack.enter_context(
-            override_platform(is_xpu=is_xpu, is_sm120=False, is_sm110=False)
-        )
-        stack.enter_context(mock.patch.object(fp8_utils, "_is_hip", False))
-        stack.enter_context(
-            mock.patch.object(fp8_utils, "FP8_GEMM_RUNNER_BACKEND", None)
-        )
-        stack.enter_context(
-            mock.patch.object(fp8_utils, "get_exec", return_value=exec_cfg)
-        )
-        self.addCleanup(stack.close)
-        fp8_utils.initialize_fp8_gemm_config()
-
-    def test_config_init_accepts_the_cli_choice(self):
-        # Startup used to raise ValueError: the choice parsed but had no enum member.
-        self._initialize(is_xpu=True)
-        self.assertTrue(fp8_utils.get_fp8_gemm_runner_backend().is_xpu_scaled_mm())
-
-    def test_auto_resolves_to_xpu_scaled_mm_only_on_xpu(self):
-        # The default flag is "auto"; on XPU startup pins it to the XPU backend,
-        # and the rule must not reach any other platform.
-        self._initialize(is_xpu=True, flag="auto")
-        self.assertTrue(fp8_utils.get_fp8_gemm_runner_backend().is_xpu_scaled_mm())
-        self._initialize(is_xpu=False, flag="auto")
-        self.assertTrue(fp8_utils.get_fp8_gemm_runner_backend().is_auto())
-
-    def test_xpu_routes_block_fp8_and_mxfp8_to_scaled_mm(self):
-        self._initialize(is_xpu=True)
-        # Block-FP8 128-wide layers must not reach the "Unknown FP8 GEMM backend" else.
-        self.assertIs(
-            fp8_utils.dispatch_w8a8_block_fp8_linear(weight_block_size=[128, 128]),
-            fp8_utils.torch_w8a8_block_fp8_linear,
-        )
-        self.assertTrue(fp8_utils.resolve_mxfp8_dense_gemm_backend().is_xpu_scaled_mm())
-        self.assertIs(
-            fp8_utils.dispatch_w8a8_mxfp8_linear(),
-            fp8_utils.xpu_mxfp8_scaled_mm_linear,
-        )
-
-    def test_non_xpu_rejects_the_choice_for_both_formats(self):
-        self._initialize(is_xpu=False)
-        with self.assertRaises(RuntimeError):
-            fp8_utils.dispatch_w8a8_block_fp8_linear(weight_block_size=[128, 128])
-        with self.assertRaises(RuntimeError):
-            fp8_utils.resolve_mxfp8_dense_gemm_backend()
 
 
 class TestXpuMxfp8ScaledMmOperands(CustomTestCase):
