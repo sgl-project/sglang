@@ -1442,14 +1442,16 @@ def test_fused_marlin_moe_mxfp8(m, no_combine, keep_router_weight):
 
 @pytest.mark.parametrize("m", [1, 73])
 @pytest.mark.parametrize("topk", [1, 2])
-@pytest.mark.parametrize("no_combine", [False, True])
+@pytest.mark.parametrize("combine", ["sum", "rows", "unweighted_rows"])
 @pytest.mark.parametrize("apply_router_weight_on_input", [False, True])
 @pytest.mark.parametrize("weights_dtype", [torch.float32, torch.bfloat16])
 def test_fused_marlin_moe_mxfp8_router_weight_placement(
-    m, topk, no_combine, apply_router_weight_on_input, weights_dtype
+    m, topk, combine, apply_router_weight_on_input, weights_dtype
 ):
     """A router weight on the input weights each route's expert input, not its
-    output, also in no_combine rows; BF16 router weights are read as BF16."""
+    output, also in no_combine rows, which then carry it even when asked for
+    rows without router weights; BF16 router weights are read as BF16."""
+    no_combine = combine != "sum"
     torch.manual_seed(0)
     e, k, n = 8, 256, 128
     layer, ref13, ref2 = _mxfp8_marlin_experts(e, k, n)
@@ -1468,12 +1470,8 @@ def test_fused_marlin_moe_mxfp8_router_weight_placement(
         topk_ids=ids.to(torch.int32),
         num_bits=8,
         no_combine=no_combine,
-        # Omitted for output weights, so those cases also run on code without it.
-        **(
-            {"apply_router_weight_on_input": True}
-            if apply_router_weight_on_input
-            else {}
-        ),
+        no_combine_keep_router_weight=combine != "unweighted_rows",
+        apply_router_weight_on_input=apply_router_weight_on_input,
     )
     route_weights = weights.float()[..., None]
     expert_inputs = x.float()[:, None].expand(m, topk, k)
@@ -1483,7 +1481,7 @@ def test_fused_marlin_moe_mxfp8_router_weight_placement(
     gate, up = gate_up.bfloat16().float().chunk(2, dim=-1)
     act = (torch.nn.functional.silu(gate) * up).bfloat16().float()
     routes = torch.einsum("mrn,mrkn->mrk", act, ref2[ids])
-    if not apply_router_weight_on_input:
+    if not apply_router_weight_on_input and combine != "unweighted_rows":
         routes = routes * route_weights
     expected = routes if no_combine else routes.sum(1)
     assert output.shape == expected.shape
