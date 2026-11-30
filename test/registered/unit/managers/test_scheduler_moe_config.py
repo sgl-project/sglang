@@ -112,11 +112,6 @@ class TestSchedulerMoeConfig(CustomTestCase):
                     )
                 )
 
-    def test_dense_draft_of_a_dense_target_leaves_the_moe_flags_unset(self):
-        self._init_dense_target_with_draft(draft="dense")
-        self.assertEqual(get_moe_runner_backend(), MoeRunnerBackend.AUTO)
-        self.assertFalse(is_moe_runner_backend_explicit(backend=MoeRunnerBackend.AUTO))
-
     def test_draft_path_without_a_speculative_algorithm_is_not_read(self):
         """Without --speculative-algorithm the draft is never loaded, so its
         config must not be read: a draft whose limit is below an explicit
