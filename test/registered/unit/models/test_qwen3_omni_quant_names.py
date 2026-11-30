@@ -129,6 +129,25 @@ class TestQwen3OmniQuantNames(CustomTestCase):
             with self.subTest(name=name):
                 self.assertIsNotNone(self.scheme(name))
 
+    def test_fused_vision_qkv_entry_is_not_renamed_again(self):
+        """An ignore entry already naming `attn.qkv_proj` keeps that name."""
+        mapper = Qwen3OmniMoeForConditionalGeneration.get_hf_to_sglang_mapper(
+            SimpleNamespace(
+                thinker_config=SimpleNamespace(
+                    audio_config=SimpleNamespace(encoder_layers=32)
+                )
+            )
+        )
+        self.assertEqual(
+            mapper.apply_list(
+                [
+                    "thinker.visual.blocks.0.attn.qkv_proj",
+                    "thinker.visual.blocks.0.attn.qkv",
+                ]
+            ),
+            ["visual.blocks.0.attn.qkv_proj", "visual.blocks.0.attn.qkv_proj"],
+        )
+
     def test_text_model_names_are_renamed_to_language_model(self):
         self.assertIsNone(self.scheme("model.language_model.layers.0.mlp.gate"))
         self.assertIsNone(self.scheme("lm_head"))

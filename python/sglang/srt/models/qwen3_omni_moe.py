@@ -520,13 +520,16 @@ class Qwen3OmniMoeForConditionalGeneration(PreTrainedModel):
                 audio_attn[ckpt + shard] = sglang + "qkv_proj"
             audio_attn[ckpt + "out_proj"] = sglang + "proj"
         return WeightsMapper(
-            orig_to_new_substr={"attn.qkv": "attn.qkv_proj", **audio_attn},
+            orig_to_new_substr=audio_attn,
             orig_to_new_prefix={
                 "thinker.model.": "model.language_model.",
                 "thinker.lm_head": "lm_head",
                 "thinker.visual.": "visual.",
                 "thinker.audio_tower.": "audio_tower.",
             },
+            # Rename only a complete trailing `attn.qkv` component, so a name
+            # already in fused form (`attn.qkv_proj`) is left as it is.
+            orig_to_new_suffix={".attn.qkv": ".attn.qkv_proj"},
         )
 
     def __init__(
