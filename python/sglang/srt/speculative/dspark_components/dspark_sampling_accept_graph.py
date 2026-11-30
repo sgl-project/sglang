@@ -18,11 +18,13 @@ accept draws at the same generator state; with block-wise rejection they come fr
 worker's one RejectionNoise, whose device step counter a replay advances like an eager
 call. The DSPARK_ACCEPT_SAMPLE broadcast stays in
 the region (pynccl inside the graph), so TP ranks agree as in the eager path. With the
-deferred context-KV commit, the verify graph already joined this step's projection, so
+deferred draft KV store, the verify graph already joined this step's projection, so
 the region stages the stores from it.
 
-The caller routes only all-sampled steps without top-k / top-p, logit adjustments,
-grammar or a simulated sampled bonus; everything else keeps the eager accept.
+The caller routes only all-sampled steps without top-k / top-p, logit adjustments or
+grammar; everything else keeps the eager accept. Under SGLANG_SIMULATE_ACC_LEN the region
+draws the bonus at the simulated row from the buffers the caller stages with
+begin_sim_bonus.
 """
 
 from __future__ import annotations
@@ -37,6 +39,7 @@ import torch
 
 from sglang.kernels.ops.speculative.dspark.blockwise_rejection import RejectionNoise
 from sglang.srt.distributed.parallel_state import graph_capture
+from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 from sglang.srt.speculative.dspark_components.dspark_draft import DraftBlockResult
 from sglang.srt.speculative.dspark_components.dspark_verify import (
     AcceptOuts,
@@ -52,13 +55,10 @@ logger = logging.getLogger(__name__)
 
 class GraphSamplingInfo(msgspec.Struct, frozen=True):
     """The SamplingBatchInfo fields the sampling accept reads, for an all-sampled
-    batch without top-k / top-p."""
+    batch without top-k / top-p / min-p."""
 
     temperatures: torch.Tensor
-    is_all_greedy: bool = False
-    is_any_greedy: bool = False
-    need_top_k_sampling: bool = False
-    need_top_p_sampling: bool = False
+    facts: SamplingFacts = SamplingFacts()
 
 
 def sampling_accept_commit_lens(
@@ -70,7 +70,6 @@ def sampling_accept_commit_lens(
     draft_sampler,
     epilogue: DsparkVerifyEpilogue,
     tp_sync: SpecTpSync,
-    fused_argmax: bool,
     block_verification: bool,
     rejection_noise: Optional[RejectionNoise],
 ) -> Optional[torch.Tensor]:
@@ -92,15 +91,21 @@ def sampling_accept_commit_lens(
         candidates=io.candidates,
         target_logits=io.logits,
         draft_block=draft_block,
-        # params.temperatures is the batch's, clamped at 1e-5 (resolve_draft_params).
+        # params.temperatures is the batch's, clamped at 1e-5
+        # (resolve_draft_params_by_slot).
+        # Default facts: only steps without logit edits or truncated sampling
+        # reach here.
         sampling_info=GraphSamplingInfo(temperatures=params.temperatures[:bs]),
         draft_input=None,
         gamma=stride - 1,
         verify_num_draft_tokens=stride,
-        fused_argmax=fused_argmax,
         block_verification=block_verification,
         rejection_noise=rejection_noise,
     )
+    bonus_logits = io.logits
+    if epilogue.simulated_correct_len is not None:
+        bonus = epilogue.sim_bonus(io.logits, bs).to(bonus.dtype).view_as(bonus)
+        bonus_logits = None
     commit_lens = build_accept_outs(
         correct_len=correct_len,
         bonus=bonus,
@@ -112,7 +117,7 @@ def sampling_accept_commit_lens(
         tp_sync=tp_sync,
         sync_site=SpecTpSyncSite.DSPARK_ACCEPT_SAMPLE,
         simulated_correct_len=epilogue.simulated_correct_len,
-        target_logits=io.logits,
+        target_logits=bonus_logits,
         out=epilogue.read_accept(bs),
         block_accept_lens_out=epilogue.read_block_accept_lens(bs),
     ).commit_lens
@@ -134,7 +139,6 @@ class DsparkSamplingAcceptGraph:
         epilogue: DsparkVerifyEpilogue,
         resolve_draft_sampler: Callable[[], Optional[object]],
         tp_sync: SpecTpSync,
-        fused_argmax: bool,
         block_verification: bool,
         device,
         rejection_noise: Optional[RejectionNoise] = None,
@@ -142,7 +146,6 @@ class DsparkSamplingAcceptGraph:
         self._epilogue = epilogue
         self._resolve_draft_sampler = resolve_draft_sampler
         self._tp_sync = tp_sync
-        self._fused_argmax = fused_argmax
         self._block_verification = block_verification
         self._rejection_noise = rejection_noise
         # The region always commits; padded rows are gated by verify_lens.
@@ -189,7 +192,6 @@ class DsparkSamplingAcceptGraph:
                 draft_sampler=draft_sampler,
                 epilogue=epilogue,
                 tp_sync=self._tp_sync,
-                fused_argmax=self._fused_argmax,
                 block_verification=self._block_verification,
                 rejection_noise=self._rejection_noise,
             ),

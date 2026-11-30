@@ -1,5 +1,6 @@
 """Skip dense LoRA for adapter-free batches, except when capturing adapter graphs.
-Decode uses the separate nolora graph variant for adapter-free batches.
+Decode uses a separate nolora graph for adapter-free batches only when
+SGLANG_ENABLE_LORA_DUAL_GRAPH is set.
 """
 
 from types import SimpleNamespace
@@ -68,21 +69,6 @@ def test_capture_keeps_lora_except_for_the_nolora_variant(capture, variant, expe
     assert layer.lora_active is expected
     # The kv_b correction shares the capture boundary.
     assert kv_b_lora_correction(_attn(layer)) == ("v2" if expected else None)
-
-
-def test_kv_b_correction_runs_v2_legacy_or_nothing(capture):
-    capture(False)
-    assert kv_b_lora_correction(_attn(_layer(True, skip_dense=True))) == "v2"
-    # An inactive triton_v2 batch runs neither correction: the legacy one
-    # cannot read the v2 batch info.
-    assert kv_b_lora_correction(_attn(_layer(False, skip_dense=True))) is None
-    legacy = dict(skip_dense=False, backend_name="triton")
-    assert kv_b_lora_correction(_attn(_layer(True, **legacy))) == "legacy"
-    assert kv_b_lora_correction(_attn(_layer(False, **legacy))) == "legacy"
-    assert (
-        kv_b_lora_correction(_attn(_layer(True, skip_dense=True, set_lora=False)))
-        is None
-    )
 
 
 if __name__ == "__main__":

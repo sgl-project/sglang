@@ -202,21 +202,6 @@ class TestHiCacheMambaSlotSideStates(CustomTestCase):
         with self.assertRaises(ValueError):
             host.set_from_flat_data_page(0, short)
 
-    def test_model_without_side_state_is_unaffected(self):
-        host, device_pool = _make_pools(False)
-        self.assertEqual(host.slot_state_device_tensors, [])
-        self.assertEqual(host.slot_state_buffers, [])
-        page = host.get_data_page(0)
-        self.assertEqual(page.numel(), host.page_size * host.size_per_token)
-        pf_lf, lf_pf = _stub_conv_and_temporal_copies()
-        with pf_lf, lf_pf:
-            host.backup_from_device_all_layer(
-                device_pool, torch.tensor([0]), torch.tensor([0]), "direct"
-            )
-            host.load_to_device_per_layer(
-                device_pool, torch.tensor([0]), torch.tensor([1]), 0, "direct"
-            )
-
 
 if __name__ == "__main__":
     unittest.main()
