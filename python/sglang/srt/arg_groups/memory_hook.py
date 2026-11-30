@@ -7,6 +7,7 @@ import copy
 import logging
 from typing import Any
 
+from sglang.srt.arg_groups.arg_utils import with_fallback
 from sglang.srt.arg_groups.model_override_base import (
     model_config_of,
     resolved_view,
@@ -25,6 +26,40 @@ from sglang.srt.utils.device import get_device_memory_capacity
 logger = logging.getLogger(__name__)
 
 _DEFAULT_PP_PREFILL_CUDA_GRAPH_MAX_TOKENS = 8192
+
+
+def finalize_prefill_token_budget(server_args: Any) -> None:
+    """Raise ``max_prefill_tokens`` to the resolved chunk size when it is smaller.
+
+    Compares with the raw input rather than an earlier resolution, so a caller
+    that later changes the chunk size can run it again to refit the budget.
+    """
+    cfg = resolving_view(server_args)
+    requested = with_fallback(
+        type(server_args), "max_prefill_tokens", server_args.max_prefill_tokens
+    )
+    if server_args.max_prefill_tokens is None:
+        # Keep model defaults, without reusing this pass's earlier chunk expansion.
+        for source, values in reversed(server_args._resolved_overrides):
+            if (
+                source != "finalize_prefill_token_budget"
+                and "max_prefill_tokens" in values
+            ):
+                requested = values["max_prefill_tokens"]
+                break
+    chunk = cfg.chunked_prefill_size
+    target = requested if chunk is None or chunk <= 0 else max(chunk, requested)
+    if target == cfg.max_prefill_tokens:
+        return
+    declare_resolution(
+        server_args, "finalize_prefill_token_budget", max_prefill_tokens=target
+    )
+    if target > requested:
+        logger.info(
+            "Raising max_prefill_tokens from %d to the chunked prefill size %d.",
+            requested,
+            target,
+        )
 
 
 def handle_offload_compatibility(server_args: Any) -> None:

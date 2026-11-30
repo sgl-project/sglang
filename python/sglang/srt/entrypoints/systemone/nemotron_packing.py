@@ -45,8 +45,6 @@ async def score_packed_decisions(
     limit = min(
         encoder.max_prompt_tokens,
         max_joint_prompt_tokens(
-            context_len=manager.context_len,
-            num_reserved_tokens=manager.num_reserved_tokens,
             max_req_input_len=manager.max_req_input_len,
             max_prefill_tokens=get_schedule().max_prefill_tokens,
         ),

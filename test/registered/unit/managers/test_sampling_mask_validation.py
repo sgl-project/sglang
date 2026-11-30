@@ -26,7 +26,8 @@ class TestSamplingMaskValidation(CustomTestCase):
         self.manager = TokenizerManager.__new__(TokenizerManager)
         self.manager.is_single_token_read = False
         self.manager.is_packed_decision = False
-        self.manager.context_len = 128
+        self.manager.max_req_len = 128
+        self.manager.max_req_input_len = 122
         self.manager.num_reserved_tokens = 0
         self.manager.allow_auto_truncate = False
         self.manager.validate_total_tokens = False

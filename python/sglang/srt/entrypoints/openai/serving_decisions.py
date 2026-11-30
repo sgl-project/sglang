@@ -26,7 +26,7 @@ from sglang.srt.entrypoints.openai.protocol import (
 )
 from sglang.srt.entrypoints.openai.serving_base import OpenAIServingBase
 from sglang.srt.entrypoints.openai.serving_chat import _CHAT_TEMPLATE_CLIENT_ERRORS
-from sglang.srt.entrypoints.systemone.nemotron_decide import create_decision_encoder
+from sglang.srt.entrypoints.systemone.nemotron_decision import create_decision_encoder
 from sglang.srt.multimodal.media_io import ImageData
 from sglang.srt.parser.jinja_template_utils import process_content_for_template_format
 from sglang.srt.parser.reasoning_parser import ReasoningParser
@@ -88,7 +88,7 @@ class OpenAIServingDecisions(OpenAIServingBase):
         self.question_encoder = create_decision_encoder(
             self.tokenizer_manager.model_config,
             tokenizer,
-            self.tokenizer_manager.context_len,
+            self.tokenizer_manager.max_req_input_len,
         )
         self.prompt_format_version = (
             PROMPT_FORMAT_VERSION
@@ -371,11 +371,12 @@ class OpenAIServingDecisions(OpenAIServingBase):
                 )
         prompt_ids = tokenizer.encode(prompt, add_special_tokens=False)
         # Refuse here because --allow-auto-truncate would cut off the answer position.
-        context_len = self.tokenizer_manager.context_len
-        if len(prompt_ids) + self.tokenizer_manager.num_reserved_tokens >= context_len:
+        max_req_input_len = self.tokenizer_manager.max_req_input_len
+        if len(prompt_ids) > max_req_input_len:
             raise ValueError(
                 f"the prompt has {len(prompt_ids)} tokens, which does not fit "
-                f"the context length of {context_len} tokens"
+                f"the context length on this server (at most {max_req_input_len} "
+                "prompt tokens)"
             )
         label_ids = _encode_labels(
             tokenizer=tokenizer,
@@ -523,7 +524,7 @@ async def _encode_all(
         prompts.append(prompt_ids)
         label_token_ids.append(label_ids)
         image_data.append(images)
-        # Each question renders and tokenizes the whole input on the event loop.
+        # Yield between questions to keep other requests moving.
         await asyncio.sleep(0)
     return prompts, label_token_ids, image_data
 
