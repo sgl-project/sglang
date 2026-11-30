@@ -51,11 +51,9 @@ DEEPSEEK_V4_FLASH_W8A8_DSPARK_8P_ENVS = {
     "SGLANG_RAGGED_VERIFY_MODE": "static",
     # mtp
     "SGLANG_ENABLE_OVERLAP_PLAN_STREAM": "1",
-    # deepep
-    "DEEP_NORMAL_MODE_USE_INT8_QUANT": "1",
+    # ascend_ops
     "DEEPEP_HCCL_BUFFSIZE": "2500",
     "SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK": "96",
-    "DEEPEP_HYBRID_DEPLOYMENT": "1",
     # war barrier
     "SGLANG_ENABLE_WAR_BARRIER": "1",
     "SGLANG_FORCE_COARSE_WAR_BARRIER": "1",
@@ -86,9 +84,9 @@ DEEPSEEK_V4_FLASH_W8A8_DSPARK_8P_OTHER_ARGS = [
     "--attn-dp-size",
     16,
     "--moe-a2a-backend",
-    "deepep",
-    "--deepep-mode",
-    "auto",
+    "ascend_ops",
+    "--moe-ascend-ops-config",
+    '{"prefill": "alltoallv", "decode": "low_latency"}',
     "--quantization",
     "modelslim",
     "--enable-dp-lm-head",

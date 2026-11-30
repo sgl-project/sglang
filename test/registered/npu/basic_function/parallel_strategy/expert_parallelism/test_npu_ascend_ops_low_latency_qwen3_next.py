@@ -18,11 +18,11 @@ register_npu_ci(
 
 class TestQwen3Next(GSM8KAscendMixin, TestMMLU, CustomTestCase):
     """
-    Testcase:Test the Qwen3-Next-80B-A3B-Instruct-W8A8 model with DeepEP's low_latency mode enabled, and verify that
-    there is no drop in accuracy compared to when DeepEP is not enabled.
+    Testcase:Test the Qwen3-Next-80B-A3B-Instruct-W8A8 model with the Ascend Ops MoE A2A backend (prefill alltoallv,
+    decode low_latency) enabled, and verify that there is no drop in accuracy compared to when the A2A backend is not enabled.
 
     [Test Category] Parameter
-    [Test Target] --moe-a2a-backend deepep, --deepep-mode low_latency
+    [Test Target] --moe-a2a-backend ascend_ops, --moe-ascend-ops-config
     """
 
     model = QWEN3_NEXT_80B_A3B_INSTRUCT_WEIGHTS_PATH
@@ -53,24 +53,16 @@ class TestQwen3Next(GSM8KAscendMixin, TestMMLU, CustomTestCase):
         "--max-total-tokens",
         450560,
         "--moe-a2a-backend",
-        "deepep",
-        "--deepep-mode",
-        "low_latency",
+        "ascend_ops",
+        "--moe-ascend-ops-config",
+        '{"prefill": "alltoallv", "decode": "low_latency"}',
     ]
     env = {
-        # The product of the following two environment variables must be greater than --max-prefill-tokens
-        # divide by dp size
-        "DEEPEP_NORMAL_LONG_SEQ_PER_ROUND_TOKENS": "3000",
-        "DEEPEP_NORMAL_LONG_SEQ_ROUND": "10",
-        # In NPU scenarios, operators only support BF16 precision.
-        # This environment variable needs to be set for quantizing weights.
-        "SGLANG_DEEPEP_BF16_DISPATCH": "1",
         "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True",
         "STREAMS_PER_DEVICE": "32",
         "HCCL_OP_EXPANSION_MODE": "AIV",
         "HCCL_ALGO": "level0:NA;level1:ring",
         "SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK": "160",
-        "DEEPEP_HYBRID_DEPLOYMENT": "1",
         "HCCL_BUFFSIZE": "2048",
         "GDN_ATTN_BACKEND_TRITON": "1",
         **os.environ,

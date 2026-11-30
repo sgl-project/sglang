@@ -7,20 +7,21 @@ from sglang.test.ascend.test_mmlu import TestMMLU
 from sglang.test.ci.ci_register import register_npu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_npu_ci(est_time=400, suite="full-test-16-npu-a3", nightly=True)
+register_npu_ci(est_time=200, suite="full-test-16-npu-a3", nightly=True)
 
 
-class TestDeepEpDeepseekV32(GSM8KAscendMixin, TestMMLU, CustomTestCase):
+class TestAscendOpsDeepseekV32LowLatency(GSM8KAscendMixin, TestMMLU, CustomTestCase):
     """Testcase: Verify that for the DeepSeek V3.2 model in the single-machine colocation scenario,
-    its inference accuracy on the MMLU and GSM8K dataset meets the preset standard when the parameter --deepep-mode auto is configured.
+    its inference accuracy on the MMLU and GSM8K dataset meets the preset standard when the Ascend Ops MoE A2A backend
+    is configured with prefill alltoallv and decode low_latency.
 
     [Test Category] Expert Parallelism
-    [Test Target] --moe-a2a-backend deepep;--deepep-mode
+    [Test Target] --moe-a2a-backend ascend_ops;--moe-ascend-ops-config
+    [Test Suggestions] Mixing deployment + low_latency mode is not recommended.
     """
 
     model = DEEPSEEK_V3_2_W8A8_WEIGHTS_PATH
-
-    timeout_for_server_launch = 60000
+    timeout_for_server_launch = 6000
     other_args = [
         "--trust-remote-code",
         "--tp-size",
@@ -28,9 +29,9 @@ class TestDeepEpDeepseekV32(GSM8KAscendMixin, TestMMLU, CustomTestCase):
         "--quantization",
         "modelslim",
         "--moe-a2a-backend",
-        "deepep",
-        "--deepep-mode",
-        "auto",
+        "ascend_ops",
+        "--moe-ascend-ops-config",
+        '{"prefill": "alltoallv", "decode": "low_latency"}',
         "--mem-fraction-static",
         0.82,
         "--disable-decode-cuda-graph",
@@ -39,29 +40,31 @@ class TestDeepEpDeepseekV32(GSM8KAscendMixin, TestMMLU, CustomTestCase):
         "--context-length",
         40960,
         "--max-prefill-tokens",
-        40960,
+        128,
         "--max-total-tokens",
         40960,
         "--watchdog-timeout",
         900,
     ]
-
     env = {
-        **os.environ,
         "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True",
         "STREAMS_PER_DEVICE": "32",
-        "SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK": "16",
-        "DEEPEP_HYBRID_DEPLOYMENT": "1",
-        "HCCL_BUFFSIZE": "1600",
+        "SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK": "128",
+        "HCCL_BUFFSIZE": "2048",
         "HCCL_OP_EXPANSION_MODE": "AIV",
-        "SGLANG_NPU_USE_MLAPO": "0",
-        "SGLANG_NPU_USE_MULTI_STREAM": "1",
         "TASK_QUEUE_ENABLE": "0",
         "TRANSFORMERS_VERBOSITY": "error",
+        **os.environ,
     }
 
-    accuracy = 0.95  # Test GSM8K accuracy ≥0.95
-    accuracy_mmlu = 0.85  # Test MMLU accuracy ≥0.85
+    # MMLU Configs
+    mmlu_num_examples = 128
+    accuracy_mmlu_threshold = 0.85  # MMLU accuracy ≥0.85
+
+    # GSM8K Configs
+    accuracy = 0.95  # GSM8K accuracy ≥0.95
+    num_questions = 200
+    gsm8k_num_shots = 8
 
 
 if __name__ == "__main__":

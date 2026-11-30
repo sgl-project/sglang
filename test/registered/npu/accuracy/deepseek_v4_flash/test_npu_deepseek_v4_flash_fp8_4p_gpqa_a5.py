@@ -25,14 +25,10 @@ DEEPSEEK_V4_FLASH_FP8_4P_ENVS = {
     "INF_NAN_MODE_FORCE_DISABLE": "1",
     "SGLANG_DEFAULT_THINKING": "1",
     "SGLANG_DSV4_REASONING_EFFORT": "max",
-    # HCCL deepep
+    # HCCL for the MoE A2A group
     "DEEPEP_HCCL_BUFFSIZE": "2560",
     "HCCL_SOCKET_IFNAME": "lo",
     "GLOO_SOCKET_IFNAME": "lo",
-    # DeepEP long-sequence normal combine (ROUND * TOKENS >= chunked_prefill_size / tp * dp)
-    "DEEPEP_NORMAL_COMBINE_ENABLE_LONG_SEQ": "1",
-    "DEEPEP_NORMAL_LONG_SEQ_ROUND": "16",
-    "DEEPEP_NORMAL_LONG_SEQ_PER_ROUND_TOKENS": "2048",
     "SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK": "256",
     # dsv4
     "IS_DEEPSEEK_V4": "1",
@@ -104,9 +100,9 @@ DEEPSEEK_V4_FLASH_FP8_4P_OTHER_ARGS = [
     "--speculative-dspark-block-size",
     5,
     "--moe-a2a-backend",
-    "deepep",
-    "--deepep-mode",
-    "auto",
+    "ascend_ops",
+    "--moe-ascend-ops-config",
+    '{"prefill": "alltoallv", "decode": "low_latency"}',
     "--quantization",
     "fp8",
 ]
