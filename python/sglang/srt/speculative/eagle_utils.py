@@ -31,10 +31,7 @@ from sglang.srt.layers.sampling_renorm import (
     top_p_renorm_prob,
 )
 from sglang.srt.mem_cache.allocation import alloc_for_spec_decode
-from sglang.srt.mem_cache.allocation_sizing import (
-    get_alloc_reserve_per_decode,
-    page_aligned_decode_alloc_lens,
-)
+from sglang.srt.mem_cache.allocation_sizing import decode_alloc_targets
 from sglang.srt.runtime_context import get_spec
 from sglang.srt.speculative.sharded_verify import (
     VocabShard,
@@ -60,7 +57,7 @@ if TYPE_CHECKING:
     from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
     from sglang.srt.model_executor.model_runner import ModelRunner
     from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
-    from sglang.srt.sampling.sampling_pipeline import VerifyRoute, VerifyStep
+    from sglang.srt.sampling.sampling_pipeline import VerifyStep
     from sglang.srt.speculative.eagle_info import EagleVerifyInput
 
 _is_cuda = is_cuda()
@@ -464,8 +461,6 @@ def eagle_prepare_for_verify(
     req_to_token_pool: ReqToTokenPool,
     batch: ScheduleBatch,
     target_worker: TpModelWorker,
-    *,
-    route: VerifyRoute,
 ):
     # Imports must stay lazy (import-cycle safety) but only need to resolve
     # once, not on every decode cycle of this hot path.
@@ -558,7 +553,6 @@ def eagle_prepare_for_verify(
         return_hidden_states_before_norm=False,
         spec_mrope_positions=verify_input.prepared_mrope_positions,
         iteration_ids=verify_input.iteration_ids,
-        verify_route=route,
     )
 
     # Run attention backend plan and cuda graph preparation
@@ -678,8 +672,8 @@ def _can_use_sparse_uno_tree_target_sampling(
     return bool(
         _is_cuda
         and max_top_k <= _SPARSE_TOP_K_LIMIT
-        and sampling_info.sampling_seed is None
-        and not sampling_info.need_min_p_sampling
+        and not sampling_info.facts.seeded
+        and not sampling_info.facts.need_min_p
         and not get_spec().speculative_use_rejection_sampling
     )
 
@@ -692,13 +686,13 @@ def _apply_joint_top_k_top_p(
     top_p_renorm_prob,
 ) -> torch.Tensor:
     """Apply top-p to the original distribution before top-k renormalization."""
-    if sampling_info.need_top_p_sampling:
+    if sampling_info.facts.need_top_p:
         probs = top_p_renorm_prob(
             probs,
             torch.repeat_interleave(sampling_info.top_ps, draft_token_num, dim=0),
         )
         maybe_detect_nan(probs, "verify: target_probs after top_p_renorm")
-    if sampling_info.need_top_k_sampling:
+    if sampling_info.facts.need_top_k:
         probs = top_k_renorm_prob(
             probs,
             torch.repeat_interleave(sampling_info.top_ks, draft_token_num, dim=0),
@@ -781,15 +775,13 @@ def _sharded_sampling_applies(
     rows require a local key policy; a policy that declines returns to the stock
     gathered path before sampling. Anything that reads or edits full logits also
     stays on the stock gathered path. A padded CUDA-graph replay keeps the shards
-    whatever the route says, so this gate still gathers them.
+    whatever the facts say, so this gate still gathers them.
     """
     return (
         _is_cuda
         and verify_input.tree_topk == 1
         and sampling_allows_vocab_shards(
-            verify.batch.sampling_info,
-            adjusts_logits=verify.route.adjusts_logits,
-            need_truncated_sampling=verify.route.need_truncated_sampling,
+            verify.facts,
             return_logprob=verify.batch.return_logprob,
             has_local_keys=has_local_keys,
         )
@@ -813,7 +805,7 @@ def eagle_sample(
     """
     Verify and find accepted tokens: the tree accept over `logits` and
     `sampling_info`, as `VerifyStep.run` gives them after the stages. `verify`
-    gives the batch (which contains spec decoding information) and the route
+    gives the batch (which contains spec decoding information) and the facts
     the shard gate reads. simulated_acc_len: the
     injected acceptance length already drawn on the host, as a device int64 [1],
     so a CUDA graph can replay the injection. simulated_acc_len_rng: the
@@ -889,7 +881,7 @@ def _tree_accept(
     predict_shape = list(next_token_logits.shape)[:-1]
     use_rejection_sampling = get_spec().speculative_use_rejection_sampling
     greedy = _verify_uses_greedy(
-        is_all_greedy=sampling_info.is_all_greedy,
+        is_all_greedy=sampling_info.facts.all_greedy,
         is_cpu=_is_cpu,
         is_hip=_is_hip,
         is_xpu=_is_xpu,
@@ -1087,7 +1079,7 @@ def _tree_accept(
             top_k_renorm_prob,
             top_p_renorm_prob,
         )
-        if sampling_info.need_min_p_sampling:
+        if sampling_info.facts.need_min_p:
             target_probs = min_p_renorm_prob(
                 target_probs,
                 torch.repeat_interleave(
@@ -1327,40 +1319,21 @@ def _verify_outputs(
 def eagle_prepare_for_decode(batch: ScheduleBatch):
     batch.maybe_evict_swa()
 
-    page_size = batch.token_to_kv_pool_allocator.page_size
-    double_alloc = get_alloc_reserve_per_decode()
-
-    cur_kv_lens, nxt_kv_lens, num_needed_tokens = page_aligned_decode_alloc_lens(
-        batch.reqs,
-        reserve=double_alloc,
-        page_size=page_size,
+    allocated_lens, target_lens, num_new_tokens = decode_alloc_targets(
+        batch.reqs, page_size=batch.token_to_kv_pool_allocator.page_size
     )
     for r in batch.reqs:
         r.decode_batch_idx += 1
 
-    cur_kv_lens_cpu = torch.tensor(cur_kv_lens, dtype=torch.int32, device="cpu")
-    nxt_kv_lens_cpu = torch.tensor(nxt_kv_lens, dtype=torch.int32, device="cpu")
+    cur_kv_lens_cpu = torch.tensor(allocated_lens, dtype=torch.int32, device="cpu")
+    nxt_kv_lens_cpu = torch.tensor(target_lens, dtype=torch.int32, device="cpu")
 
     # Mirrorless opt-out: publish the host-side max of the page-aligned
-    # kv_allocated_len (>= committed + alloc reserve, so it upper-bounds
+    # kv_allocated_len (>= committed + decode-ahead, so it upper-bounds
     # every length attention can read next round) for the NPU backend's
     # D2H-free block-table gather sizing.
     if batch.seq_lens_cpu is None:
         batch.max_seq_len_host = int(cur_kv_lens_cpu.max())
-
-    # Fail fast if the page>1 + topk>1 draft over-allocation
-    # (get_alloc_reserve_per_decode) outgrows the req_to_token row: the write below
-    # would OOB and free would leak KV. The row is widened to hold it in _init_pools
-    # (PR #26972); fail here with a clear error, not on a later cryptic CUDA assert.
-
-    if page_size > 1 and (get_spec().speculative_eagle_topk or 1) > 1:
-        max_alloc_len = int(nxt_kv_lens_cpu.max())
-        row_width = batch.req_to_token_pool.req_to_token.shape[1]
-        assert max_alloc_len <= row_width, (
-            f"spec v2 page>1 topk>1 draft over-allocation ({max_alloc_len}) exceeds "
-            f"req_to_token row width ({row_width}); page_size={page_size}. Widen the "
-            f"row to hold committed + get_alloc_reserve_per_decode (PR #26972)."
-        )
 
     # non_blocking H2D: a blocking .to() syncs the schedule stream, which the WAR
     # barrier has chained to the prev forward -> host stalls a full forward.
@@ -1381,6 +1354,6 @@ def eagle_prepare_for_decode(batch: ScheduleBatch):
         cur_kv_lens_cpu=cur_kv_lens_cpu,
         nxt_kv_lens=nxt_kv_lens,
         nxt_kv_lens_cpu=nxt_kv_lens_cpu,
-        num_needed_tokens=num_needed_tokens,
+        num_needed_tokens=num_new_tokens,
         batch=batch,
     )

@@ -31,11 +31,10 @@ from sglang.srt.speculative.eagle_utils import (
     eagle_prepare_for_verify,
     eagle_sample,
 )
+from sglang.srt.speculative.host_verify_tree import HostVerifyTree
 from sglang.srt.speculative.spec_utils import (
-    HostVerifyTree,
     commit_mamba_states_after_verify,
     move_accept_tokens_to_target_kvcache,
-    needs_verify_tree,
     record_stream_each,
     record_stream_for_v2_verify,
 )
@@ -125,11 +124,11 @@ def accept_draft_tree(
     batch = verify.batch
     local_keys = None
     simulated_acc_len = None
-    # A custom logit processor edits the logits, so verify keeps the stock gathered
-    # path: no local keys and no device-drawn forced length.
+    # Custom logit processor rounds keep the forced length drawn on the host, and
+    # need no local keys: verify gathers the logits a stage edits.
     if (
         envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get()
-        and not batch.sampling_info.has_custom_logit_processor
+        and not verify.facts.custom_logit_processor
     ):
         local_keys = speculative_runtime_hooks.local_keys
         # Without its forced length on the device, eagle_sample would leave the fused
@@ -542,7 +541,7 @@ def build_eagle_verify_input(
             # Preallocated, or a QLEN_ONLY allocation sized off bs alone.
             seq_lens_sum = 0
         else:
-            seq_lens_sum = bs * target_attn_backend.max_context_len
+            seq_lens_sum = bs * target_worker.model_runner.req_to_token_pool.row_width
 
     prepared_out_cache_loc = None
     prepared_mrope_positions = None
@@ -719,7 +718,6 @@ def run_eagle_verify(
             req_to_token_pool,
             batch,
             target_worker,
-            route=verify.route,
         )
 
     # Cover post-prepare rebinds: draft_token, plan_stream-allocated out_cache_loc.
@@ -760,7 +758,7 @@ def run_eagle_verify(
             verify_input.retrieve_next_sibling,
             verify_input.draft_token.view(verify_input.retrieve_next_token.shape),
         )
-        if needs_verify_tree(batch)
+        if verify.needs_host_tree
         else None
     )
 
@@ -788,7 +786,6 @@ def run_eagle_verify(
         if post_verify_graphs is not None and not clears_c128:
             post = post_verify_graphs.run(
                 batch=batch,
-                route=verify.route,
                 verify_input=verify_input,
                 logits_output=logits_output,
                 can_run_cuda_graph=can_run_cuda_graph,
