@@ -6,6 +6,7 @@ It is based on https://github.com/pytorch-labs/gpt-fast/blob/32971d3129541c5bfb4
 import torch
 from torch.nn import functional as F
 
+from sglang.srt.environ import envs
 from sglang.srt.layers.activation import GeluAndMul, SiluAndMul, SituAndMul
 from sglang.srt.layers.moe.moe_runner import MoeRunnerConfig
 from sglang.srt.layers.moe.moe_runner.triton_utils.fused_moe import (
@@ -16,6 +17,9 @@ from sglang.srt.layers.moe.token_dispatcher import (
     StandardDispatchOutput,
 )
 from sglang.srt.layers.moe.topk import StandardTopKOutput
+from sglang.srt.utils import is_hip
+
+_use_aiter = envs.SGLANG_USE_AITER.get() and is_hip()
 
 
 def _apply_ungated_activation(x: torch.Tensor, activation: str) -> torch.Tensor:
@@ -72,13 +76,12 @@ def fused_moe_forward_native(
     expert_outs = torch.einsum(
         "tai,ta -> ti", expert_outs, topk_weights.to(expert_outs.dtype)
     )
-    # Scale the combined routed output like the Triton runner, unless TopK
-    # already folded the factor into topk_weights: because the layer fuses it
-    # there, or because the selected router applies it on its own.
+    # Match Triton/AITER eager runners: skip scaling when TopK fuses it or
+    # under AITER, where TopK or the model wrapper owns routed_scaling_factor.
     if (
-        moe_runner_config.routed_scaling_factor is not None
+        moe_runner_config.routed_scaling_factor not in (None, 1.0)
         and not layer.should_fuse_routed_scaling_factor_in_topk
-        and not topk_output.routed_scaling_factor_applied
+        and not _use_aiter
     ):
         expert_outs = expert_outs * moe_runner_config.routed_scaling_factor
     return StandardCombineInput(hidden_states=expert_outs)

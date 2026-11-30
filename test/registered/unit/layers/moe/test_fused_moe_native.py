@@ -5,15 +5,17 @@ from unittest import mock
 import torch
 from torch.nn import functional as F
 
-from sglang.srt.layers.moe import topk
+from sglang.srt.layers.moe import fused_moe_native, topk
 from sglang.srt.layers.moe.fused_moe_native import (
     fused_moe_forward_native,
     moe_forward_native,
 )
+from sglang.srt.layers.moe.token_dispatcher import StandardDispatchOutput
 from sglang.srt.layers.moe.topk import (
-    ScaledStandardTopKOutput,
     StandardTopKOutput,
     TopKConfig,
+    fused_shared_expert_weight,
+    is_routed_scaling_factor_fused_in_topk,
     select_experts,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -153,22 +155,22 @@ class TestFusedMoeNative(CustomTestCase):
                 torch.testing.assert_close(looped_output, reference)
 
     def test_fused_native_applies_routed_scaling_factor(self):
-        """Matches the Triton runner, which scales the combined routed output
-        unless TopK already folded the factor into topk_weights: because the
-        layer fuses it there, or because the router applied it on its own."""
         num_experts, hidden_size, intermediate_size, top_k = 4, 8, 6, 2
         cases = [
-            (activation, is_gated, fused_in_topk, output_cls)
+            (activation, is_gated, fused_in_topk, use_aiter)
             for activation, is_gated in (("relu2", False), ("silu", True))
             for fused_in_topk in (False, True)
-            for output_cls in (StandardTopKOutput, ScaledStandardTopKOutput)
+            for use_aiter in (False, True)
         ]
-        for activation, is_gated, fused_in_topk, output_cls in cases:
-            with self.subTest(
-                activation=activation,
-                is_gated=is_gated,
-                fused_in_topk=fused_in_topk,
-                output_cls=output_cls.__name__,
+        for activation, is_gated, fused_in_topk, use_aiter in cases:
+            with (
+                self.subTest(
+                    activation=activation,
+                    is_gated=is_gated,
+                    fused_in_topk=fused_in_topk,
+                    use_aiter=use_aiter,
+                ),
+                mock.patch.object(fused_moe_native, "_use_aiter", use_aiter),
             ):
                 torch.manual_seed(0)
                 w13_rows = intermediate_size * (2 if is_gated else 1)
@@ -196,50 +198,121 @@ class TestFusedMoeNative(CustomTestCase):
                     activation,
                     is_gated,
                 )
+                topk_output = (
+                    StandardTopKOutput(topk_weights, topk_ids, None)
+                    if is_gated
+                    else (topk_weights, topk_ids, None)
+                )
 
                 output = fused_moe_forward_native(
                     layer,
                     SimpleNamespace(
                         hidden_states=hidden_states,
-                        topk_output=output_cls(topk_weights, topk_ids, None),
+                        topk_output=topk_output,
                     ),
                 ).hidden_states
 
-                folded_in_topk = (
-                    fused_in_topk or output_cls.routed_scaling_factor_applied
+                expected = (
+                    reference if (fused_in_topk or use_aiter) else 2.5 * reference
                 )
-                expected = reference if folded_in_topk else 2.5 * reference
                 torch.testing.assert_close(output, expected)
 
+        torch.manual_seed(0)
+        unit_layer = SimpleNamespace(
+            w13_weight=torch.randn(num_experts, intermediate_size, hidden_size),
+            w2_weight=torch.randn(num_experts, hidden_size, intermediate_size),
+            moe_runner_config=_make_config(
+                activation="relu2",
+                is_gated=False,
+                routed_scaling_factor=1.0,
+            ),
+            should_fuse_routed_scaling_factor_in_topk=False,
+        )
+        hidden_states = torch.randn(1, hidden_size)
+        topk_weights = torch.rand(1, top_k)
+        topk_ids = torch.tensor([[0, 2]])
+        captured_graphs = []
+
+        def _capture_backend(gm, example_inputs):
+            captured_graphs.append(gm)
+            return gm.forward
+
+        with mock.patch.object(fused_moe_native, "_use_aiter", False):
+            torch._dynamo.reset()
+            compiled = torch.compile(
+                lambda x, w, i: (
+                    fused_moe_forward_native(
+                        unit_layer,
+                        StandardDispatchOutput(
+                            hidden_states=x,
+                            hidden_states_scale=None,
+                            topk_output=StandardTopKOutput(w, i, None),
+                        ),
+                    ).hidden_states
+                ),
+                backend=_capture_backend,
+                fullgraph=True,
+            )
+            unit_output = compiled(hidden_states, topk_weights, topk_ids)
+            torch._dynamo.reset()
+
+        self.assertEqual(len(captured_graphs), 1)
+        self.assertFalse(
+            any(
+                node.op == "call_function" and 1.0 in node.args
+                for node in captured_graphs[0].graph.nodes
+            )
+        )
+        torch.testing.assert_close(
+            unit_output,
+            _reference_moe(
+                hidden_states,
+                unit_layer.w13_weight,
+                unit_layer.w2_weight,
+                topk_weights,
+                topk_ids,
+                "relu2",
+                False,
+            ),
+        )
+
     def test_routed_scaling_factor_applied_once_per_router(self):
-        """Through select_experts, the factor reaches the routed output exactly
-        once: aiter's biased grouped kernel folds it into topk_weights, while the
-        grouped router without a correction bias leaves it to the MoE."""
         num_experts, hidden_size, intermediate_size, top_k = 8, 8, 6, 2
         factor = 2.5
-        # aiter_biased_grouped_topk scales the routed weights unconditionally.
         biased_weights = torch.tensor([[0.7, 0.3]])
         biased_ids = torch.tensor([[1, 5]])
         cases = [
-            (use_aiter, has_bias)
-            for use_aiter in (False, True)
-            for has_bias in (False, True)
+            (False, False, False),
+            (False, True, False),
+            (True, False, False),
+            (True, True, False),
+            (True, True, True),
         ]
-        for use_aiter, has_bias in cases:
+        for use_aiter, has_bias, with_shared_slot in cases:
 
             def biased_grouped_topk(**kwargs):
                 scale = kwargs["routed_scaling_factor"] if use_aiter else 1.0
                 return biased_weights * scale, biased_ids
 
             with (
-                self.subTest(use_aiter=use_aiter, has_bias=has_bias),
+                self.subTest(
+                    use_aiter=use_aiter,
+                    has_bias=has_bias,
+                    with_shared_slot=with_shared_slot,
+                ),
                 mock.patch.object(topk, "_use_aiter", use_aiter),
+                mock.patch.object(fused_moe_native, "_use_aiter", use_aiter),
                 mock.patch.object(topk, "biased_grouped_topk", biased_grouped_topk),
             ):
                 torch.manual_seed(0)
+                total_experts = num_experts + (1 if with_shared_slot else 0)
                 layer = SimpleNamespace(
-                    w13_weight=torch.randn(num_experts, intermediate_size, hidden_size),
-                    w2_weight=torch.randn(num_experts, hidden_size, intermediate_size),
+                    w13_weight=torch.randn(
+                        total_experts, intermediate_size, hidden_size
+                    ),
+                    w2_weight=torch.randn(
+                        total_experts, hidden_size, intermediate_size
+                    ),
                     moe_runner_config=_make_config(
                         activation="relu2",
                         is_gated=False,
@@ -248,33 +321,35 @@ class TestFusedMoeNative(CustomTestCase):
                     should_fuse_routed_scaling_factor_in_topk=False,
                 )
                 hidden_states = torch.randn(1, hidden_size)
+                topk_config = TopKConfig(
+                    top_k=top_k,
+                    use_grouped_topk=True,
+                    topk_group=1,
+                    num_expert_group=2,
+                    correction_bias=torch.zeros(num_experts) if has_bias else None,
+                    routed_scaling_factor=factor,
+                )
                 topk_output = select_experts(
                     hidden_states=hidden_states,
                     router_logits=torch.randn(1, num_experts),
-                    topk_config=TopKConfig(
-                        top_k=top_k,
-                        use_grouped_topk=True,
-                        topk_group=1,
-                        num_expert_group=2,
-                        correction_bias=torch.zeros(num_experts) if has_bias else None,
-                        routed_scaling_factor=factor,
-                    ),
+                    topk_config=topk_config,
                 )
-                self.assertEqual(
-                    topk_output.routed_scaling_factor_applied, use_aiter and has_bias
-                )
-                unscaled_weights = (
-                    biased_weights if has_bias else topk_output.topk_weights
-                )
-                reference = _reference_moe(
-                    hidden_states,
-                    layer.w13_weight,
-                    layer.w2_weight,
-                    unscaled_weights,
-                    topk_output.topk_ids,
-                    "relu2",
-                    False,
-                )
+                fused_in_topk = is_routed_scaling_factor_fused_in_topk(topk_config)
+                self.assertEqual(fused_in_topk, use_aiter and has_bias)
+                if with_shared_slot:
+                    shared_weight = torch.full(
+                        (1, 1),
+                        fused_shared_expert_weight(
+                            routed_scaling_factor=factor,
+                            fused_in_topk=fused_in_topk,
+                        ),
+                    )
+                    shared_id = torch.tensor([[num_experts]], dtype=torch.int64)
+                    topk_output = StandardTopKOutput(
+                        torch.cat([topk_output.topk_weights, shared_weight], dim=-1),
+                        torch.cat([topk_output.topk_ids, shared_id], dim=-1),
+                        topk_output.router_logits,
+                    )
 
                 output = fused_moe_forward_native(
                     layer,
@@ -282,8 +357,44 @@ class TestFusedMoeNative(CustomTestCase):
                         hidden_states=hidden_states, topk_output=topk_output
                     ),
                 ).hidden_states
+                if use_aiter and not fused_in_topk:
+                    # Mirrors DeepseekV2MoE scaling after the runner on AITER.
+                    expected_before_model = _reference_moe(
+                        hidden_states,
+                        layer.w13_weight,
+                        layer.w2_weight,
+                        topk_output.topk_weights,
+                        topk_output.topk_ids,
+                        "relu2",
+                        False,
+                    )
+                    torch.testing.assert_close(output, expected_before_model)
+                    output = output * factor
 
-                torch.testing.assert_close(output, factor * reference)
+                unscaled_routed_weights = (
+                    biased_weights if has_bias else topk_output.topk_weights
+                )
+                expected = factor * _reference_moe(
+                    hidden_states,
+                    layer.w13_weight,
+                    layer.w2_weight,
+                    unscaled_routed_weights,
+                    biased_ids if has_bias else topk_output.topk_ids,
+                    "relu2",
+                    False,
+                )
+                if with_shared_slot:
+                    expected = expected + _reference_moe(
+                        hidden_states,
+                        layer.w13_weight,
+                        layer.w2_weight,
+                        torch.ones((1, 1)),
+                        torch.tensor([[num_experts]], dtype=torch.int64),
+                        "relu2",
+                        False,
+                    )
+
+                torch.testing.assert_close(output, expected)
 
     def test_non_gated_rejects_unknown_activation(self):
         layer = SimpleNamespace(
