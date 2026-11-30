@@ -143,6 +143,7 @@ from sglang.srt.layers.quantization.fp8_utils import initialize_fp8_gemm_config
 from sglang.srt.layers.quantization.unquant import initialize_bf16_gemm_config
 from sglang.srt.lora.lora_drainer import LoRADrainer
 from sglang.srt.lora.lora_overlap_loader import LoRAOverlapLoader
+from sglang.srt.managers.decode_rows import DecodeRows
 from sglang.srt.managers.deferred_output import ResponseCompletion
 from sglang.srt.managers.disagg_service import maybe_create_ascend_config_store
 from sglang.srt.managers.hisparse_coordinator import HiSparseCoordinator
@@ -242,6 +243,7 @@ from sglang.srt.managers.prefill_delayer import (
     PrefillDelayerSinglePassExecutor,
     RecentPrefillBatchSizeTracker,
 )
+from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import (
     FINISH_ABORT,
     MultimodalInputs,
@@ -249,7 +251,6 @@ from sglang.srt.managers.req_types import (
 )
 from sglang.srt.managers.schedule_batch import (
     NextBatchPlan,
-    Req,
     ScheduleBatch,
     retract_all,
     schedule_batch_field_names,
@@ -405,7 +406,6 @@ from sglang.srt.rust_server.server import (
     drain_notify_name,
 )
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
-from sglang.srt.sampling.sampling_pipeline import VerifyRoute
 from sglang.srt.server_args import PortArgs, ServerArgs
 from sglang.srt.session.session_controller import SessionController
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
@@ -2365,32 +2365,21 @@ class Scheduler(
             if last_batch_is_extend:
                 return True
 
-        # The next batch's grammar bitmask needs this result's FSM advance, and its
-        # custom logit processors at verify need its tokens, when the worker's
-        # verify cannot take them from the barrier.
+        # The next batch's grammar bitmask needs this result's FSM advance.
         return (
             last_batch.grammar_needs_sync()
             or last_batch.custom_logit_processor_needs_sync()
         )
 
-    def _resolve_pending_results(self) -> Dict[Req, List[int]]:
-        """Grammar barrier (spec-v2 overlap): over the not-yet-processed results
-        still in the queue, advance the grammar FSM, so a following verify()'s
-        bitmask sees the previous batch's committed tokens, and return the tokens
-        each custom logit processor request will append to req.output_ids, for
-        the verify's row prefixes. Invoked mid-worker, after the target verify
-        launches, so the CPU work overlaps that forward. Idempotent; empty when
-        the queue is.
+    def _advance_pending_grammar(self):
+        """Grammar barrier (spec-v2 overlap): advance the FSM over any not-yet
+        -processed decode result still in the queue, so a following verify()'s
+        bitmask sees the previous batch's committed tokens. Invoked mid-worker
+        (before generate_token_bitmask) so the CPU advance overlaps the target
+        verify forward. Idempotent; no-op when the queue is empty or has no grammar.
         """
-        pending: Dict[Req, List[int]] = {}
         for prev_batch, prev_result in self.result_queue:
             self.batch_result_processor.advance_grammar_fsm(prev_result, prev_batch)
-            tokens = self.batch_result_processor.pending_output_tokens(
-                prev_result, prev_batch
-            )
-            for req, req_tokens in tokens.items():
-                pending.setdefault(req, []).extend(req_tokens)
-        return pending
 
     def ingest_requests(self, stop_at_pause: bool = False) -> List:
         """Receive and broadcast input, then dispatch queued requests in order.
@@ -3648,12 +3637,13 @@ class Scheduler(
             )
             return
 
-        if self.spec_algorithm.is_dflash_family():
+        if self.spec_algorithm.uses_block_verify():
             error_msg = validate_dflash_request(
                 req,
                 self.enable_overlap,
                 bound_runtime=isinstance(self.draft_worker, BaseSpecWorker)
                 and self.draft_worker.has_bound_runtime,
+                supports_grammar=not self.spec_algorithm.is_dfly(),
             )
             if error_msg is not None:
                 req.set_finish_with_abort(error_msg)
@@ -5532,6 +5522,22 @@ class Scheduler(
         self._on_step_forward_recorded(forward_done)
         return forward_done
 
+    def _set_sampling_step_state(self, batch: ScheduleBatch) -> None:
+        if batch.forward_mode.is_decode():
+            if batch.decode_rows is None or not batch.decode_rows.matches(batch):
+                batch.decode_rows = DecodeRows.build(batch, self.sampling_params_pool)
+            rows = batch.decode_rows.sampling_rows.for_another_launch()
+        else:
+            # A beam tail's member rows follow the requests' rows; they take no params.
+            num_reqs = len(batch.reqs)
+            rows = self.sampling_params_pool.gather(
+                batch.req_pool_indices[:num_reqs],
+                batch.req_pool_indices_cpu[:num_reqs],
+            )
+        batch.sampling_info.set_step_state(
+            batch.reqs, rows, num_prefill_rows=batch.num_prefill_rows()
+        )
+
     @scheduler_stage_method(SCHEDULER_STAGE_RUN_BATCH)
     def run_batch(
         self,
@@ -5564,15 +5570,7 @@ class Scheduler(
 
         # Run forward
         if self.is_generation:
-            # A beam tail's member rows follow the requests' rows; they take no params.
-            num_reqs = len(batch.reqs)
-            batch.sampling_info.set_rows(
-                self.sampling_params_pool.gather(
-                    batch.req_pool_indices[:num_reqs],
-                    batch.req_pool_indices_cpu[:num_reqs],
-                )
-            )
-            batch.sampling_info.set_step_state(batch.reqs)
+            self._set_sampling_step_state(batch)
             if self.enable_overlap:
                 # Self-gates on batch.spec_info.future_indices; non-spec_v2
                 # no-ops (ForwardBatch.init_new lazily computes the sum).
@@ -5611,13 +5609,13 @@ class Scheduler(
                             fwd_kwargs["on_publish"] = partial(
                                 self.future_map.publish, future_indices
                             )
-                            # Grammar-overlap-capable workers call the barrier inside
-                            # verify(), after the target forward launches, for the
-                            # previous batch's committed tokens: the grammar bitmask
-                            # and the custom logit processors' row prefixes read them.
+                            # Grammar-overlap-capable workers advance the grammar FSM
+                            # inside verify() before building the bitmask; hand them the
+                            # barrier that resolves the previous batch's committed
+                            # tokens (overlapping the target forward).
                             if batch.spec_algorithm.supports_grammar_overlap():
                                 fwd_kwargs["grammar_barrier"] = (
-                                    self._resolve_pending_results
+                                    self._advance_pending_grammar
                                 )
 
                         if input_ids_from_graph:
@@ -5697,15 +5695,6 @@ class Scheduler(
                             eagle_prepare_for_verify,
                         )
 
-                        # PP speculative decoding refuses the watermark, so
-                        # only the route is needed, not a bound verify step.
-                        sampling_info = batch.sampling_info
-                        verify_route = VerifyRoute.derive(
-                            sampling_info,
-                            has_grammar=batch.has_grammar,
-                            has_watermark=sampling_info is not None
-                            and sampling_info.watermark is not None,
-                        )
                         # Isolation is load-bearing: eagle_prepare_for_verify
                         # mutates SB fields (forward_mode -> TARGET_VERIFY,
                         # input_ids, out_cache_loc); without the restore the
@@ -5718,7 +5707,6 @@ class Scheduler(
                                     self.req_to_token_pool,
                                     batch,
                                     self.tp_worker,
-                                    route=verify_route,
                                 )
                             )
                             batch_result = self.tp_worker.forward_batch_generation(

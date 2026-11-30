@@ -7,7 +7,6 @@ from typing import TYPE_CHECKING, Any, Optional
 import torch
 
 from sglang.kernels.ops.attention.clamp_position import clamp_position
-from sglang.srt.environ import envs
 
 if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import ScheduleBatch
@@ -56,14 +55,8 @@ class UOCRDecodeGraphIO:
             and batch.input_ids is None
             and batch.beam_tail is None
             and batch.return_logprob is False
-            and sampling.is_all_greedy
-            and sampling.logit_bias is None
-            and sampling.grammars is None
-            and not sampling.has_custom_logit_processor
-            and sampling.watermark is None
-            and sampling.step_penalties is None
-            # The graph's argmax reads the logits before the sanitize.
-            and not envs.SGLANG_SANITIZE_NAN_LOGITS.get()
+            and sampling.facts.all_greedy
+            and not sampling.facts.edits_logits
         )
 
     def seed(self, indices: torch.Tensor, tokens: torch.Tensor) -> None:

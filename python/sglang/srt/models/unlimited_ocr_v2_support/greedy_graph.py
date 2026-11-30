@@ -11,7 +11,6 @@ from typing import TYPE_CHECKING, Any, Callable, Optional
 import torch
 
 from sglang.srt.configs.model_config import is_unlimited_ocr_v2
-from sglang.srt.environ import envs
 
 if TYPE_CHECKING:
     from sglang.srt.configs.model_config import ModelConfig
@@ -82,23 +81,15 @@ class UocrGreedyGraph:
         if forward_batch is not self._replayed_batch:
             return None
         sampling_info = forward_batch.sampling_info
-        if sampling_info.watermark is not None:
-            return None
         if (
             not forward_batch.forward_mode.is_decode()
-            or not sampling_info.is_all_greedy
+            or not sampling_info.facts.all_greedy
             or forward_batch.return_logprob
         ):
             return None
         # The argmax ran inside the graph, before the sampling pipeline's
         # adjustments, so any transform of the logits invalidates it.
-        if (
-            envs.SGLANG_SANITIZE_NAN_LOGITS.get()
-            or sampling_info.logit_bias is not None
-            or sampling_info.grammars is not None
-            or sampling_info.has_custom_logit_processor
-            or sampling_info.step_penalties is not None
-        ):
+        if sampling_info.facts.edits_logits:
             return None
         rows = int(logits_output.next_token_logits.shape[0])
         if rows > self.ids.shape[0]:

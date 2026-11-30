@@ -5,7 +5,7 @@ import logging
 import os
 import time
 from contextlib import contextmanager
-from typing import TYPE_CHECKING, Any, List, Literal, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Callable, List, Literal, Optional, Tuple
 
 import torch
 from huggingface_hub import snapshot_download
@@ -57,7 +57,6 @@ from sglang.srt.utils import (
 )
 from sglang.srt.utils.async_probe import maybe_detect_oob
 from sglang.srt.utils.common import fast_topk
-from sglang.srt.utils.device import async_d2h as _async_d2h
 from sglang.srt.utils.nvtx_utils import forward_nvtx_range
 
 _is_cuda = is_cuda()
@@ -68,10 +67,12 @@ _is_xpu = is_xpu()
 if TYPE_CHECKING:
     from sglang.srt.constrained.base_grammar_backend import BaseGrammarObject
     from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardStateSlots
-    from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
+    from sglang.srt.managers.req import Req
+    from sglang.srt.managers.schedule_batch import ScheduleBatch
     from sglang.srt.managers.tp_worker import TpModelWorker
     from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
     from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
+    from sglang.srt.speculative.host_verify_tree import HostVerifyTree
 
 
 if _is_cuda:
@@ -871,118 +872,22 @@ def generate_token_bitmask(
     return allocate_token_bitmask, grammar
 
 
-def needs_verify_tree(batch: ScheduleBatch) -> bool:
-    """Whether a verify of ``batch`` needs its draft tree on the host: for the
-    grammar bitmask or the custom logit processors' row prefixes."""
-    info = batch.sampling_info
-    return batch.has_grammar or (info is not None and info.has_custom_logit_processor)
-
-
-class HostVerifyTree:
-    """The verify tree on the host, for the grammar bitmask and the custom logit
-    processors' row prefixes (``VerifyStep.build_row_inputs``).
-
-    ``from_device`` starts an async copy, so build it before the target verify
-    launch; ``from_host`` is for algorithms that build the tree there (NGRAM).
-    """
-
-    def __init__(self, host: Tuple[torch.Tensor, ...], done_event):
-        self._host = host
-        self._done = done_event
-
-    @classmethod
-    def from_device(
-        cls,
-        retrieve_next_token: torch.Tensor,
-        retrieve_next_sibling: torch.Tensor,
-        draft_token: torch.Tensor,
-    ) -> HostVerifyTree:
-        tensors = (retrieve_next_token, retrieve_next_sibling, draft_token)
-        host = tuple(_async_d2h(t) for t in tensors)
-        # Sources may be mixed -- an algorithm can synthesize part of the tree on
-        # the host -- so the event has to key off whichever one is on device.
-        device = next((t.device for t in tensors if t.device.type != "cpu"), None)
-        if device is None:
-            return cls(host, None)
-        done = torch.get_device_module(device).Event()
-        done.record()
-        return cls(host, done)
-
-    @classmethod
-    def from_host(
-        cls,
-        retrieve_next_token: torch.Tensor,
-        retrieve_next_sibling: torch.Tensor,
-        draft_token: torch.Tensor,
-    ) -> HostVerifyTree:
-        return cls((retrieve_next_token, retrieve_next_sibling, draft_token), None)
-
-    @classmethod
-    def from_linear_chain(cls, verify_ids_2d: torch.Tensor) -> HostVerifyTree:
-        """Degenerate tree for chain-verify algorithms: node i's only child is i + 1.
-
-        ``verify_ids_2d`` is (bs, chain_len) with column 0 the already-committed
-        token, so mask rows line up with the target's logits rows one-for-one.
-        Only the ids need a copy; the links are fixed by the shape.
-        """
-        bs, chain_len = verify_ids_2d.shape
-        next_token = torch.full((bs, chain_len), -1, dtype=torch.int64)
-        next_token[:, :-1] = torch.arange(1, chain_len, dtype=torch.int64)
-        next_sibling = torch.full((bs, chain_len), -1, dtype=torch.int64)
-        return cls.from_device(next_token, next_sibling, verify_ids_2d)
-
-    def resolve(self) -> Tuple[torch.Tensor, ...]:
-        if self._done is not None:
-            self._done.synchronize()
-        return self._host
-
-
-def verify_row_prefixes(
-    retrieve_next_token: torch.Tensor,
-    retrieve_next_sibling: torch.Tensor,
-    draft_tokens: torch.Tensor,
-    *,
-    pending_tokens: List[List[int]],
-) -> List[List[int]]:
-    """Per verify row, the request's `pending_tokens`, then the draft tokens on
-    the path from the root to the row's node, the root excluded: it is the
-    request's last committed token. A chain's row j gets drafts 1..j. The tree
-    arguments are the (bs, num_draft_tokens) host tree; `pending_tokens` holds,
-    per request, the committed tokens not yet in req.output_ids (overlap).
-    """
-    row_prefixes = []
-    for next_token, next_sibling, tokens, pending in zip(
-        retrieve_next_token.tolist(),
-        retrieve_next_sibling.tolist(),
-        draft_tokens.tolist(),
-        pending_tokens,
-    ):
-        prefixes = [list(pending) for _ in tokens]
-        stack = [0]
-        while stack:
-            node = stack.pop()
-            child = next_token[node]
-            while child != -1:
-                prefixes[child] = [*prefixes[node], tokens[child]]
-                stack.append(child)
-                child = next_sibling[child]
-        row_prefixes.extend(prefixes)
-    return row_prefixes
-
-
 def build_grammar_vocab_mask(
     *,
     reqs: List[Req],
     tree: HostVerifyTree,
     sampling_info: SamplingBatchInfo,
     device,
+    barrier: Optional[Callable[[], None]],
 ) -> Optional[GrammarMask]:
     """Build the constrained-decoding bitmask over a verify tree and stage it on device.
 
     Call it after the target verify launch -- every step here is host work, so it all
-    overlaps that forward -- and after the barrier has advanced the FSM over the
-    previous batch's committed tokens, which the traversal reads.
+    overlaps that forward. ``barrier`` advances the previous batch's FSM over its
+    committed tokens, which the traversal then reads, so it has to run first.
     """
+    if barrier is not None:
+        barrier()
     vocab_mask, grammar = generate_token_bitmask(
         reqs,
         *tree.resolve(),
@@ -1521,7 +1426,7 @@ def spec_prepare_for_decode(batch: ScheduleBatch) -> None:
             mamba_track_grid(batch.tree_cache.page_size),
             max_speculative_num_draft_tokens(),
         )
-    if batch.spec_algorithm.is_dflash_family():
+    if batch.spec_algorithm.uses_block_verify():
         batch.spec_info.prepare_for_decode(batch)
     elif batch.spec_algorithm.is_uno():
         from sglang.srt.speculative.uno_info import UnoDraftInput
