@@ -81,6 +81,7 @@ except ImportError:
     initialize_mamba_selective_state_update_backend = None
 import traceback
 
+from sglang.srt.beam_search.batch_tail import is_beam_only_batch
 from sglang.srt.beam_search.coordinator import BeamCoordinator
 from sglang.srt.configs.model_config import (
     ModelConfig,
@@ -739,6 +740,9 @@ class Scheduler(
 
         # Init schedule policy and new token estimation
         self.init_schedule_policy()
+        self.metrics_reporter.shortest_prefill_load_scaling = (
+            self.policy.shortest_prefill_load_scaling
+        )
 
         # Init watchdog, memory saver, input blocker and recv skipper
         self.init_watch_dog_memory_saver_input_blocker()
@@ -1080,7 +1084,24 @@ class Scheduler(
             "moe_top_k",
             "moe_topk",
         )
-        if any(hasattr(config_to_check, attr) for attr in moe_topk_attrs):
+        uses_moe = any(hasattr(config_to_check, attr) for attr in moe_topk_attrs)
+        spec = get_spec()
+        if (
+            not uses_moe
+            and not self.spec_algorithm.is_none()
+            and spec.speculative_draft_model_path is not None
+        ):
+            # A dense target can run an MoE draft (e.g. STANDALONE), whose
+            # layers read the same MoE flags. Without a speculative algorithm
+            # the draft is never loaded, so its config is not read.
+            draft_config = ModelConfig.from_server_args(
+                self.server_args,
+                model_path=spec.speculative_draft_model_path,
+                model_revision=spec.speculative_draft_model_revision,
+                is_draft_model=True,
+            ).hf_text_config
+            uses_moe = any(hasattr(draft_config, attr) for attr in moe_topk_attrs)
+        if uses_moe:
             initialize_moe_config()
 
         # Initialize GEMM-related configuration for FP8 and FP4 backends.
@@ -1955,8 +1976,9 @@ class Scheduler(
         Without DCP the prefix-relative rule already donates, so leave the
         existing alignment alone, except where unified memory retires window
         rows behind the checkpoints (`mamba_prefill_chunk_grid`): there every
-        cut lands on the checkpoint grid. Use the LCM to preserve any alignment
-        that is already set."""
+        cut lands on the checkpoint grid. Under deterministic inference with a
+        mamba cache every cut also lands on the kernel chunk grid. Use the LCM
+        to preserve any alignment that is already set."""
         chunk_size = mamba_prefill_chunk_grid(getattr(self, "tree_cache", None))
         if chunk_size <= 1:
             return
@@ -1989,11 +2011,12 @@ class Scheduler(
             f"chunked prefill size is {chunk}{dp_note}; a prompt longer than "
             f"{chunk} tokens could never be scheduled. Raise --chunked-prefill-size "
             f"to at least {align * attn_dp_size}. The alignment includes the Mamba "
-            f"state checkpoint grid under DCP, and under --enable-unified-memory "
+            f"state checkpoint grid (under DCP, or under --enable-unified-memory "
             f"when sliding-window layers retire their rows behind the cached "
-            f"checkpoints; with the flashinfer backend under deterministic "
-            f"inference, lowering SGLANG_FLASHINFER_PREFILL_SPLIT_TILE_SIZE also "
-            f"helps."
+            f"checkpoints) and the Mamba kernel chunk grid (under "
+            f"--enable-deterministic-inference); with the flashinfer backend "
+            f"under deterministic inference, lowering "
+            f"SGLANG_FLASHINFER_PREFILL_SPLIT_TILE_SIZE also helps."
         )
 
     def init_request_dispatcher(self):
@@ -2130,13 +2153,6 @@ class Scheduler(
             # The main process waits for this process's crash dump.
             result_dict["rust_server_pid"] = os.getpid()
         result_dict["hicache_object_layout"] = self._hicache_l3_layout()
-
-        if get_serving().grpc_port is not None:
-            result_dict["kv_event_sources"] = (
-                self.kv_events_publisher.local_kv_event_sources(
-                    self.page_size * get_parallel().dcp_size
-                )
-            )
         return result_dict
 
     def release_host_resources(self) -> None:
@@ -2714,8 +2730,8 @@ class Scheduler(
         # The rust server *is* the ingress source: SchedulerRequestReceiver
         # drains its request ring (rust_server_mode) instead of a zmq socket.
         self.recv_from_tokenizer = rust_server
-        # The idle loop parks in the server's wait_request, on the request ring
-        # only with --sleep-on-idle (see RustServer.wait_request).
+        # The idle loop parks on the request ring in the server's wait_request,
+        # only with --sleep-on-idle or the Python MM fallback.
         self.idle_sleeper = RustServerIdleSleeper(
             rust_server, can_empty_cache=lambda: not self.pause_state.paused
         )
@@ -5196,6 +5212,9 @@ class Scheduler(
         # Read at call time: a PD role switch rebuilds the PD queues.
         if self.disagg_prefill_bootstrap_queue is not None:
             lists[ListKind.PD_BOOTSTRAP] = self.disagg_prefill_bootstrap_queue.queue
+            lists[ListKind.PD_ROOM_WAITERS] = (
+                self.disagg_prefill_bootstrap_queue.room_waiters
+            )
         lists[ListKind.PD_SENDING] = self.disagg_prefill_transfer_queue
         if self.dllm_config is not None:
             # It also holds the requests the current round runs.
@@ -5889,6 +5908,12 @@ class Scheduler(
             if batch_result.next_draft_input is not None:
                 payload = RelayPayload.from_ngram(batch_result.next_draft_input)
                 self.future_map.stash(future_indices, payload)
+            return
+        if is_beam_only_batch(batch):
+            # Nothing was sampled; the coordinator relays every row.
+            self.beam_coordinator.maybe_select_and_relay(
+                batch, batch_result, chunked_req=self.chunked_req
+            )
             return
         if batch_result.next_draft_input is not None:
             payload = RelayPayload.from_draft_input(batch_result.next_draft_input)
