@@ -21,10 +21,10 @@ from fastapi import (
 from fastapi.responses import FileResponse
 
 from sglang.multimodal_gen.configs.sample.sampling_params import (
-    DataType,
     SamplingParams,
     generate_request_id,
 )
+from sglang.multimodal_gen.configs.task_type import DataType
 from sglang.multimodal_gen.runtime.entrypoints.openai.prompt_enhancement import (
     maybe_enhance_prompt,
 )
@@ -43,13 +43,14 @@ from sglang.multimodal_gen.runtime.entrypoints.openai.utils import (
     flatten_extra_params,
     get_declared_request_extra_fields,
     merge_image_input_list,
+    parse_form_extra_value,
     process_generation_batch,
     request_extra_value,
     request_field_value,
     request_model_kwargs,
     resolve_sampling_params_cls,
-    sanitize_upload_filename,
-    save_image_to_path,
+    save_first_input_image,
+    select_output_variant,
     temp_dir_if_disabled,
 )
 from sglang.multimodal_gen.runtime.entrypoints.openai.video_cancel import (
@@ -62,7 +63,10 @@ from sglang.multimodal_gen.runtime.entrypoints.openai.video_progress import (
 from sglang.multimodal_gen.runtime.entrypoints.utils import prepare_request
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
 from sglang.multimodal_gen.runtime.server_args import get_global_server_args
-from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+from sglang.multimodal_gen.runtime.utils.logging_utils import (
+    init_logger,
+    log_generation_failure,
+)
 from sglang.srt.observability.trace import extract_trace_headers
 
 logger = init_logger(__name__)
@@ -106,15 +110,6 @@ async def shutdown_video_jobs() -> None:
             await task
 
 
-def _parse_form_extra_value(value: Any) -> Any:
-    if not isinstance(value, str):
-        return value
-    try:
-        return json.loads(value)
-    except Exception:
-        return value
-
-
 _MULTIPART_EXTRA_FORM_FIELDS = (
     "attention_backend_override",
     "cache_dit_params",
@@ -156,7 +151,7 @@ def _merge_multipart_extra_form_fields(
 ) -> None:
     for key in _multipart_extra_form_keys(sampling_params_cls):
         if key in raw_form:
-            extra_from_form[key] = _parse_form_extra_value(raw_form[key])
+            extra_from_form[key] = parse_form_extra_value(raw_form[key])
 
 
 def _multipart_video_extras(
@@ -260,6 +255,7 @@ def _build_video_sampling_params(request_id: str, request: VideoGenerationsReque
         "task_type": request.task_type,
         "request_data_type": DataType.VIDEO,
         "num_outputs_per_prompt": max(1, min(int(num_outputs), 10)),
+        "allow_dynamic_batching": request.allow_dynamic_batching,
         "size": request.size,
         "width": request.width,
         "height": request.height,
@@ -342,44 +338,6 @@ def _video_job_from_sampling(
     }
 
 
-async def _save_first_input_image(
-    image_sources,
-    request_id: str,
-    uploads_dir: str,
-    *,
-    prefer_remote_source: bool = False,
-) -> str | None:
-    """Save the first input image from a list of sources and return its path."""
-    image_list = merge_image_input_list(image_sources)
-    if not image_list:
-        return None
-    image = image_list[0]
-
-    os.makedirs(uploads_dir, exist_ok=True)
-
-    filename = image.filename if hasattr(image, "filename") else "url_image"
-    safe_name = sanitize_upload_filename(filename, "url_image")
-    target_path = os.path.join(uploads_dir, f"{request_id}_{safe_name}")
-    return await save_image_to_path(
-        image,
-        target_path,
-        prefer_remote_source=prefer_remote_source,
-        uploads_root=uploads_dir,
-    )
-
-
-async def _upload_and_cleanup_videos(paths: list[str]) -> list[str | None]:
-    results = await asyncio.gather(
-        *(cloud_storage.upload_and_cleanup(path) for path in paths),
-        return_exceptions=True,
-    )
-    # join every upload before a cancellation or failure permits directory cleanup
-    for result in results:
-        if isinstance(result, BaseException):
-            raise result
-    return results
-
-
 async def _cleanup_video_request(batch: Req) -> None:
     try:
         await asyncio.to_thread(batch.sampling_params.cleanup_video_request, batch)
@@ -418,15 +376,13 @@ async def _dispatch_job_async(
                     os.remove(output_path)
                 except FileNotFoundError:
                     pass
-                except OSError:
+                except OSError as exc:
                     logger.warning(
-                        "Failed to remove rejected video output %s",
-                        output_path,
-                        exc_info=True,
+                        "Failed to remove rejected video output (errno=%s)", exc.errno
                     )
             raise
 
-        cloud_urls = await _upload_and_cleanup_videos(save_file_path_list)
+        cloud_urls = await cloud_storage.upload_all_and_cleanup(save_file_path_list)
         if not output_persistent and not all(cloud_urls):
             # The temp output dir is removed in `finally`, so an output that was
             # not uploaded would be unretrievable once the job reports completed.
@@ -464,14 +420,14 @@ async def _dispatch_job_async(
     except Exception as e:
         if await VIDEO_STORE.get(job_id) is None:
             # DELETE removed the job and stopped its generation
-            logger.info("Video job %s was deleted: %s", job_id, e)
+            logger.info("Video job %s was deleted", job_id)
             return
-        logger.exception("Video job %s failed", job_id)
+        log_generation_failure(logger, "Video", job_id, e)
         await VIDEO_STORE.update_fields(
             job_id,
             {
                 "status": "failed",
-                "error": {"message": str(e)},
+                "error": {"message": "Video generation failed"},
                 "url": None,
                 "urls": None,
                 "file_path": None,
@@ -484,7 +440,6 @@ async def _dispatch_job_async(
         await resources.aclose()
 
 
-# TODO: support image to video generation
 @router.post("", response_model=VideoResponse)
 async def create_video(
     request: Request,
@@ -500,6 +455,7 @@ async def create_video(
     task_type: Optional[str] = Form(None),
     n: Optional[int] = Form(1),
     num_outputs_per_prompt: Optional[int] = Form(None),
+    allow_dynamic_batching: Optional[bool] = Form(None),
     seconds: Optional[int] = Form(None),
     size: Optional[str] = Form(None),
     fps: Optional[int] = Form(None),
@@ -562,22 +518,20 @@ async def create_video(
                 video_input_path = None
                 image_sources = merge_image_input_list(input_reference, reference_url)
                 if video_reference is not None:
-                    video_input_path = await _save_first_input_image(
+                    video_input_path = await save_first_input_image(
                         video_reference,
                         request_id,
                         uploads_dir,
-                        prefer_remote_source=server_args.input_save_path is None,
                     )
                 elif video_path or video_url:
                     video_input_path = video_path or video_url
                 elif input_reference is not None and _is_probably_video_source(
                     input_reference
                 ):
-                    video_input_path = await _save_first_input_image(
+                    video_input_path = await save_first_input_image(
                         input_reference,
                         request_id,
                         uploads_dir,
-                        prefer_remote_source=server_args.input_save_path is None,
                     )
                     image_sources = merge_image_input_list(reference_url)
                 elif reference_url and _is_probably_video_source(reference_url):
@@ -587,11 +541,10 @@ async def create_video(
                 input_path = None
                 if image_sources:
                     try:
-                        input_path = await _save_first_input_image(
+                        input_path = await save_first_input_image(
                             image_sources,
                             request_id,
                             uploads_dir,
-                            prefer_remote_source=server_args.input_save_path is None,
                         )
                     except Exception as e:
                         raise HTTPException(
@@ -601,13 +554,13 @@ async def create_video(
 
                 def form_value(name: str, value: Any) -> Any:
                     selected = value if value is not None else extra_from_form.get(name)
-                    return _parse_form_extra_value(selected)
+                    return parse_form_extra_value(selected)
 
                 def form_text_value(name: str, value: Any) -> Any:
                     """Resolve a text field without JSON-decoding it.
 
                     Some models take a serialized JSON object as the prompt text, which
-                    ``_parse_form_extra_value`` would turn back into a dict and fail
+                    ``parse_form_extra_value`` would turn back into a dict and fail
                     request validation.
                     """
                     return value if value is not None else extra_from_form.get(name)
@@ -637,6 +590,9 @@ async def create_video(
                     model=form_value("model", model),
                     task_type=form_text_value("task_type", task_type),
                     n=form_value("n", n),
+                    allow_dynamic_batching=form_value(
+                        "allow_dynamic_batching", allow_dynamic_batching
+                    ),
                     num_outputs_per_prompt=form_value(
                         "num_outputs_per_prompt", num_outputs_per_prompt
                     ),
@@ -722,12 +678,10 @@ async def create_video(
                         payload.get("reference_url")
                     ):
                         try:
-                            input_path = await _save_first_input_image(
+                            input_path = await save_first_input_image(
                                 payload.get("reference_url"),
                                 request_id,
                                 uploads_dir,
-                                prefer_remote_source=server_args.input_save_path
-                                is None,
                             )
                         except Exception as e:
                             raise HTTPException(
@@ -748,7 +702,6 @@ async def create_video(
             req.output_path = resources.enter_context(
                 temp_dir_if_disabled(effective_output_path)
             )
-            logger.debug(f"Server received from create_video endpoint: req={req}")
 
             image_path = _resolve_image_path(req, _resolve_video_path(req))
             req.prompt = await maybe_enhance_prompt(
@@ -873,25 +826,6 @@ async def delete_video(video_id: str = Path(...)):
     return VideoResponse(**job)
 
 
-def _parse_video_variant_index(variant: str | None) -> int | None:
-    try:
-        return 0 if variant is None else int(variant)
-    except (TypeError, ValueError):
-        return None
-
-
-def _select_video_variant_url(job: dict, variant: str | None) -> str | None:
-    urls = job.get("urls")
-    if urls:
-        variant_index = _parse_video_variant_index(variant)
-        if variant_index is not None and 0 <= variant_index < len(urls):
-            return urls[variant_index]
-        return None
-    if _parse_video_variant_index(variant) != 0:
-        return None
-    return job.get("url")
-
-
 _ARTIFACT_MEDIA_TYPES = {
     ".mp4": "video/mp4",
     ".safetensors": "application/octet-stream",
@@ -907,18 +841,6 @@ def _select_lidar_artifact_path(job: dict, variant: str | None) -> str | None:
     return files.get(variant) if isinstance(files, dict) else None
 
 
-def _select_video_variant_path(job: dict, variant: str | None) -> str | None:
-    file_paths = job.get("file_paths")
-    if file_paths:
-        variant_index = _parse_video_variant_index(variant)
-        if variant_index is not None and 0 <= variant_index < len(file_paths):
-            return file_paths[variant_index]
-        return None
-    if _parse_video_variant_index(variant) != 0:
-        return None
-    return job.get("file_path")
-
-
 @router.get("/{video_id}/content")
 async def download_video_content(
     video_id: str = Path(...), variant: Optional[str] = Query(None)
@@ -927,18 +849,19 @@ async def download_video_content(
     if not job:
         raise HTTPException(status_code=404, detail="Video not found")
 
-    cloud_url = _select_video_variant_url(job, variant)
+    if job.get("status") != "completed":
+        raise HTTPException(status_code=404, detail="Video output is not available")
+
+    cloud_url = select_output_variant(job, variant, "urls", "url")
     if cloud_url:
         raise HTTPException(
             status_code=400,
             detail=f"Video has been uploaded to cloud storage. Please use the cloud URL: {cloud_url}",
         )
 
-    file_path = _select_lidar_artifact_path(job, variant) or _select_video_variant_path(
-        job, variant
+    file_path = _select_lidar_artifact_path(job, variant) or select_output_variant(
+        job, variant, "file_paths", "file_path"
     )
-    if job.get("status") not in {"completed", "failed"}:
-        raise HTTPException(status_code=404, detail="Generation is still in-progress")
     if not file_path or not os.path.exists(file_path):
         raise HTTPException(
             status_code=404, detail=f"Video variant {variant} not found"
