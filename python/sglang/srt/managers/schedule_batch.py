@@ -574,8 +574,8 @@ class Req(ReqDllmMixin):
         self.sampling_params = sampling_params
         # Seed this row samples with in a seeded batch when it has no sampling_seed.
         self.filler_seed = filler_seed
-        # Index in the scheduler's PenaltyStatusPool, held while the request uses
-        # a penalty; a retraction keeps it.
+        # Index in the sampling params pool's PenaltyStatusPool, held while the
+        # request uses a penalty; a retraction keeps it.
         self.penalty_index: Optional[int] = None
         self.custom_logit_processor = custom_logit_processor
         # Running page count of DeepseekOCRNoRepeatNGramLogitProcessor's page guard.
@@ -916,7 +916,7 @@ class Req(ReqDllmMixin):
 
     @cached_property
     def logit_bias_entries(self) -> Optional[LogitBiasEntries]:
-        """sampling_params.logit_bias parsed at the first launch, None without
+        """sampling_params.logit_bias parsed at the first admission, None without
         one; the request's sampling_params no longer change once it is admitted."""
         if self.sampling_params.logit_bias is None:
             return None
@@ -3186,8 +3186,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             vocab_size=self.model_config.vocab_size, device=self.device
         )
         # Workers launch some idle batches themselves, without the scheduler's builds.
-        self.sampling_info.set_rows(SamplingRows.empty(self.device))
-        self.sampling_info.set_step_state([])
+        self.sampling_info.set_step_state([], SamplingRows.empty(self.device))
 
     def _alloc_tracking_slots(self, candidates: List[Tuple[Req, int]]) -> List[bool]:
         return alloc_tracking_slots(
