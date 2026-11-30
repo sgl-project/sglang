@@ -188,7 +188,7 @@ def _selection_inputs(positions):
     mapping = _request_mapping(rows, capacity)
     num_pages = int(mapping.max()) // STEP5_PAGE_SIZE + 2
     num_blocks = num_pages * (STEP5_PAGE_SIZE // REGION)
-    compressed = (torch.rand(num_blocks, INDEX_DIM, device="cuda") + 0.1).to(
+    compressed = torch.randn(num_blocks, INDEX_DIM, device="cuda").to(
         torch.float8_e4m3fn
     )
     return dict(
@@ -196,7 +196,7 @@ def _selection_inputs(positions):
         compressed=compressed,
         row_to_req=torch.arange(1, rows + 1, dtype=torch.int32, device="cuda"),
         positions=torch.tensor(positions, dtype=torch.int32, device="cuda"),
-        index_q=(torch.rand(rows, 4, INDEX_DIM, device="cuda") + 0.1).bfloat16(),
+        index_q=torch.randn(rows, 4, INDEX_DIM, device="cuda").bfloat16(),
         index_weights=torch.rand(rows, 4, device="cuda") + 0.1,
     )
 
