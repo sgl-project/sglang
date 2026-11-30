@@ -1,3 +1,4 @@
+import math
 from typing import Optional
 
 import torch
@@ -13,6 +14,23 @@ except ImportError:
 _FLASHINFER_NORM_SUPPORTED_DTYPES = {torch.float16, torch.bfloat16}
 
 
+def _check_norm_alignment(*tensors: torch.Tensor) -> None:
+    if torch.compiler.is_dynamo_compiling():
+        return
+    for t in tensors:
+        if t.numel() == 0:
+            continue
+        align_bytes = math.gcd(16, t.shape[-1] * t.element_size())
+        if t.data_ptr() % align_bytes != 0:
+            raise ValueError(
+                f"Tensor data pointer must be {align_bytes}-byte aligned for vectorized norm"
+            )
+        if t.ndim >= 2 and (t.stride(-2) * t.element_size()) % align_bytes != 0:
+            raise ValueError(
+                f"Tensor row stride must be a multiple of {align_bytes} bytes for vectorized norm"
+            )
+
+
 def _rmsnorm_internal(
     input: torch.Tensor,
     weight: torch.Tensor,
@@ -22,6 +40,9 @@ def _rmsnorm_internal(
 ) -> torch.Tensor:
     if out is None:
         out = torch.empty_like(input)
+    if not torch.compiler.is_dynamo_compiling() and input.numel() == 0:
+        return out
+    _check_norm_alignment(input, weight, out)
     if enable_pdl is None:
         enable_pdl = is_arch_support_pdl()
     torch.ops.sgl_kernel.rmsnorm.default(out, input, weight, eps, enable_pdl)
@@ -35,6 +56,9 @@ def _fused_add_rmsnorm_internal(
     eps: float,
     enable_pdl: Optional[bool],
 ) -> None:
+    if not torch.compiler.is_dynamo_compiling() and input.numel() == 0:
+        return
+    _check_norm_alignment(input, residual, weight)
     if enable_pdl is None:
         enable_pdl = is_arch_support_pdl()
     torch.ops.sgl_kernel.fused_add_rmsnorm.default(
@@ -51,6 +75,9 @@ def _gemma_rmsnorm_internal(
 ) -> torch.Tensor:
     if out is None:
         out = torch.empty_like(input)
+    if not torch.compiler.is_dynamo_compiling() and input.numel() == 0:
+        return out
+    _check_norm_alignment(input, weight, out)
     if enable_pdl is None:
         enable_pdl = is_arch_support_pdl()
     torch.ops.sgl_kernel.gemma_rmsnorm.default(out, input, weight, eps, enable_pdl)
@@ -64,6 +91,9 @@ def _gemma_fused_add_rmsnorm_internal(
     eps: float,
     enable_pdl: Optional[bool],
 ) -> None:
+    if not torch.compiler.is_dynamo_compiling() and input.numel() == 0:
+        return
+    _check_norm_alignment(input, residual, weight)
     if enable_pdl is None:
         enable_pdl = is_arch_support_pdl()
     torch.ops.sgl_kernel.gemma_fused_add_rmsnorm.default(
