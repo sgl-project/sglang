@@ -134,8 +134,7 @@ class TestMambaRatioEnvGate(CustomTestCase):
         from sglang.srt.environ import envs
         from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
 
-        fake = SimpleNamespace(
-            _mamba2_spec_replay_enabled=False,server_args=SimpleNamespace())
+        fake = SimpleNamespace(server_args=SimpleNamespace())
         # Every input is a published leaf now: the extra-buffer predicates read
         # the radix-cache strategy off the bags, so the fixture publishes the
         # strategy that produces the combination under test.

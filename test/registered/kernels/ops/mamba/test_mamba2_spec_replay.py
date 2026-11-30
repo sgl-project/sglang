@@ -29,7 +29,10 @@ class TestMamba2SpecReplay(CustomTestCase):
             HybridLinearAttnBackend,
         )
         from sglang.srt.layers.attention.mamba.mamba import MambaMixer2
-        from sglang.srt.layers.attention.mamba.mamba2_metadata import Mamba2Metadata
+        from sglang.srt.layers.attention.mamba.mamba2_metadata import (
+            ForwardStateSlots,
+            Mamba2Metadata,
+        )
         from sglang.srt.mem_cache.memory_pool import MambaPool
         from sglang.srt.runtime_context import get_context, get_parallel
 
@@ -143,7 +146,12 @@ class TestMamba2SpecReplay(CustomTestCase):
                 _update_ple_state_after_mtp_verify=lambda *a: None,
             )
             HybridLinearAttnBackend.update_mamba_state_after_mtp_verify(
-                backend, last, tracks, track_steps, model=None
+                backend,
+                last,
+                tracks,
+                track_steps,
+                model=None,
+                state_slots=ForwardStateSlots(working=slots, track=tracks),
             )
 
         inputs = torch.empty(batch * width, 64, device="cuda", dtype=torch.bfloat16)

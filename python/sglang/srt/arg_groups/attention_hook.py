@@ -7,6 +7,7 @@ import logging
 import os
 from typing import Any
 
+from sglang.srt.arg_groups.mamba_hook import mamba2_spec_replay_requested
 from sglang.srt.arg_groups.model_override_base import (
     attention_backends_of,
     mamba_extra_buffer_of,
@@ -15,7 +16,6 @@ from sglang.srt.arg_groups.model_override_base import (
     resolving_view,
     use_mla_backend,
 )
-from sglang.srt.arg_groups.mamba_hook import mamba2_spec_replay_requested
 from sglang.srt.arg_groups.overrides import (
     _attention_backend_default,
     _attention_backend_fa3_fp8_fallback,
