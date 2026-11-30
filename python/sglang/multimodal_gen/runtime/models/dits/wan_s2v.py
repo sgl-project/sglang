@@ -43,6 +43,9 @@ from sglang.multimodal_gen.runtime.layers.linear import (
     RowParallelLinear,
 )
 from sglang.multimodal_gen.runtime.layers.mlp import MLP
+from sglang.multimodal_gen.runtime.layers.quantization.configs.base_config import (
+    QuantizationConfig,
+)
 from sglang.multimodal_gen.runtime.managers.forward_context import get_forward_context
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
     LayerwiseOffloadableModuleMixin,
@@ -50,6 +53,7 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload im
 from sglang.multimodal_gen.runtime.models.dits.base import BaseDiT
 from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+from sglang.srt.utils import add_prefix
 
 logger = init_logger(__name__)
 
@@ -167,17 +171,43 @@ class WanSelfAttention(nn.Module):
         supported_attention_backends: set[AttentionBackendEnum] | None = None,
         skip_sequence_parallel: bool = False,
         is_cross_attention: bool = False,
+        quant_config: QuantizationConfig | None = None,
+        prefix: str = "",
     ):
         super().__init__()
         assert dim % num_heads == 0
         self.num_heads = num_heads
         self.head_dim = dim // num_heads
         self.window_size = window_size
-        self.to_q = ColumnParallelLinear(dim, dim, gather_output=False, prefix="to_q")
-        self.to_k = ColumnParallelLinear(dim, dim, gather_output=False, prefix="to_k")
-        self.to_v = ColumnParallelLinear(dim, dim, gather_output=False, prefix="to_v")
+        # Full module prefixes: a checkpoint quant config selects linears by them.
+        self.to_q = ColumnParallelLinear(
+            dim,
+            dim,
+            gather_output=False,
+            quant_config=quant_config,
+            prefix=add_prefix("to_q", prefix),
+        )
+        self.to_k = ColumnParallelLinear(
+            dim,
+            dim,
+            gather_output=False,
+            quant_config=quant_config,
+            prefix=add_prefix("to_k", prefix),
+        )
+        self.to_v = ColumnParallelLinear(
+            dim,
+            dim,
+            gather_output=False,
+            quant_config=quant_config,
+            prefix=add_prefix("to_v", prefix),
+        )
         self.to_out = RowParallelLinear(
-            dim, dim, input_is_parallel=True, reduce_results=True, prefix="to_out"
+            dim,
+            dim,
+            input_is_parallel=True,
+            reduce_results=True,
+            quant_config=quant_config,
+            prefix=add_prefix("to_out", prefix),
         )
         self.norm_q = RMSNorm(dim, eps=eps) if qk_norm else nn.Identity()
         self.norm_k = RMSNorm(dim, eps=eps) if qk_norm else nn.Identity()
@@ -263,6 +293,8 @@ class WanCrossAttention(WanSelfAttention):
         qk_norm=True,
         eps=1e-6,
         supported_attention_backends: set[AttentionBackendEnum] | None = None,
+        quant_config: QuantizationConfig | None = None,
+        prefix: str = "",
     ):
         super().__init__(
             dim,
@@ -275,6 +307,8 @@ class WanCrossAttention(WanSelfAttention):
             # Lets the selector fall back to a dense backend when a sparse one is
             # requested; the audio injector inherits it.
             is_cross_attention=True,
+            quant_config=quant_config,
+            prefix=prefix,
         )
 
     def forward(self, x, context, context_lens):
@@ -310,6 +344,8 @@ class WanAttentionBlock(nn.Module):
         cross_attn_norm=False,
         eps=1e-6,
         supported_attention_backends: set[AttentionBackendEnum] | None = None,
+        quant_config: QuantizationConfig | None = None,
+        prefix: str = "",
     ):
         super().__init__()
         self.norm1 = LayerNormScaleShift(
@@ -322,6 +358,8 @@ class WanAttentionBlock(nn.Module):
             qk_norm,
             eps,
             supported_attention_backends=supported_attention_backends,
+            quant_config=quant_config,
+            prefix=add_prefix("self_attn", prefix),
         )
         self.norm3 = (
             FP32LayerNorm(dim, eps=eps, elementwise_affine=True)
@@ -335,11 +373,20 @@ class WanAttentionBlock(nn.Module):
             qk_norm,
             eps,
             supported_attention_backends=supported_attention_backends,
+            quant_config=quant_config,
+            prefix=add_prefix("cross_attn", prefix),
         )
         self.norm2 = LayerNormScaleShift(
             dim, eps=eps, elementwise_affine=False, dtype=torch.float32
         )
-        self.ffn = MLP(dim, ffn_dim, dim, act_type="gelu_pytorch_tanh")
+        self.ffn = MLP(
+            dim,
+            ffn_dim,
+            dim,
+            act_type="gelu_pytorch_tanh",
+            quant_config=quant_config,
+            prefix=add_prefix("ffn", prefix),
+        )
         self.modulation = nn.Parameter(torch.randn(1, 6, dim) / dim**0.5)
         self.self_attn_residual = MulAdd()
         self.mlp_residual = MulAdd()
@@ -527,6 +574,8 @@ class AudioInjectorWAN(nn.Module):
         enable_adain=False,
         adain_dim=2048,
         need_adain_ont=False,
+        quant_config: QuantizationConfig | None = None,
+        prefix: str = "",
     ):
         super().__init__()
         self.injected_block_id = {}
@@ -539,8 +588,14 @@ class AudioInjectorWAN(nn.Module):
                         audio_injector_id += 1
         self.injector = nn.ModuleList(
             [
-                AudioCrossAttention(dim=dim, num_heads=num_heads, qk_norm=True)
-                for _ in range(audio_injector_id)
+                AudioCrossAttention(
+                    dim=dim,
+                    num_heads=num_heads,
+                    qk_norm=True,
+                    quant_config=quant_config,
+                    prefix=add_prefix(f"injector.{i}", prefix),
+                )
+                for i in range(audio_injector_id)
             ]
         )
         self.injector_pre_norm_feat = nn.ModuleList(
@@ -738,6 +793,8 @@ class WanS2VAttentionBlock(WanAttentionBlock):
         cross_attn_norm=False,
         eps=1e-6,
         supported_attention_backends: set[AttentionBackendEnum] | None = None,
+        quant_config: QuantizationConfig | None = None,
+        prefix: str = "",
     ):
         super().__init__(
             dim,
@@ -748,6 +805,8 @@ class WanS2VAttentionBlock(WanAttentionBlock):
             cross_attn_norm,
             eps,
             supported_attention_backends=supported_attention_backends,
+            quant_config=quant_config,
+            prefix=prefix,
         )
         self.self_attn = WanS2VSelfAttention(
             dim,
@@ -756,6 +815,8 @@ class WanS2VAttentionBlock(WanAttentionBlock):
             qk_norm,
             eps,
             supported_attention_backends=supported_attention_backends,
+            quant_config=quant_config,
+            prefix=add_prefix("self_attn", prefix),
         )
 
     def forward(
@@ -834,6 +895,7 @@ class WanModelS2V(ModelMixin, ConfigMixin):
         "qk_norm",
         "text_dim",
         "window_size",
+        "quant_config",
     ]
     _no_split_modules = ["WanS2VAttentionBlock"]
     # Not a BaseDiT, so take the default set the other Wan DiTs inherit.
@@ -872,6 +934,7 @@ class WanModelS2V(ModelMixin, ConfigMixin):
         qk_norm=True,
         cross_attn_norm=True,
         eps=1e-6,
+        quant_config: QuantizationConfig | None = None,
         *args,
         **kwargs,
     ):
@@ -915,8 +978,10 @@ class WanModelS2V(ModelMixin, ConfigMixin):
                     cross_attn_norm,
                     eps,
                     supported_attention_backends=self._supported_attention_backends,
+                    quant_config=quant_config,
+                    prefix=f"blocks.{i}",
                 )
-                for _ in range(num_layers)
+                for i in range(num_layers)
             ]
         )
         self.head = HeadS2V(dim, out_dim, patch_size, eps)
@@ -958,6 +1023,8 @@ class WanModelS2V(ModelMixin, ConfigMixin):
             enable_adain=enable_adain,
             adain_dim=self.dim,
             need_adain_ont=adain_mode != "attn_norm",
+            quant_config=quant_config,
+            prefix="audio_injector",
         )
         self.adain_mode = adain_mode
         self.trainable_cond_mask = nn.Embedding(3, self.dim)
@@ -1355,9 +1422,8 @@ class WanS2VTransformer3DModel(WanModelS2V, LayerwiseOffloadableModuleMixin):
         self,
         config: WanS2VConfig,
         hf_config: dict[str, Any],
-        quant_config=None,
+        quant_config: QuantizationConfig | None = None,
     ) -> None:
-        del quant_config
         arch = config.arch_config
         super().__init__(
             cond_dim=arch.cond_dim,
@@ -1389,6 +1455,7 @@ class WanS2VTransformer3DModel(WanModelS2V, LayerwiseOffloadableModuleMixin):
             qk_norm=arch.qk_norm,
             cross_attn_norm=arch.cross_attn_norm,
             eps=arch.eps,
+            quant_config=quant_config,
         )
         self.hf_config = hf_config
         self.param_dtype = next(self.parameters()).dtype
