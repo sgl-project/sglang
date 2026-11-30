@@ -2458,6 +2458,9 @@ class Envs:
     # Decode and MTP verify attention all-reduce through the push all-reduce
     # (rank-order FP32 sum) instead of the multimem one-shot.
     SGLANG_OPT_INKLING2_ATTN_PUSH_ALL_REDUCE = EnvBool(True)
+    # Inkling2's software expert GEMM (ROCm off gfx950) takes the MI300X-swept tile
+    # shapes in place of the MI350X ones; same split-K, so bitwise equal.
+    SGLANG_OPT_INKLING2_ROCM_EXPERT_TILES = EnvBool(False)
     # EP MoE combine sums each rank's own top-k rows per token, then all-reduces
     # the FP32 token sums.
     SGLANG_OPT_INKLING2_EP_PARTIAL_COMBINE = EnvBool(True)
