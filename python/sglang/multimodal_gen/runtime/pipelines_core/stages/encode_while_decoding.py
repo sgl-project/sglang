@@ -16,7 +16,10 @@ from sglang.multimodal_gen.runtime.distributed import (
 )
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
-from sglang.multimodal_gen.runtime.utils.logging_utils import CYAN, RESET, init_logger
+from sglang.multimodal_gen.runtime.utils.logging_utils import (
+    init_logger,
+    log_saved_output,
+)
 
 logger = init_logger(__name__)
 
@@ -59,7 +62,10 @@ def streamed_video_output_path(
 
 
 class EncodeWhileDecoding:
-    """Feed each run of finished frames to the MP4 encoder while the VAE decodes the rest."""
+    """Feed each run of finished frames to the MP4 encoder while the VAE decodes the rest.
+
+    ``audio`` may be a zero-argument callable (``CudaVideoEncoder.open``).
+    """
 
     def __init__(
         self,
@@ -130,7 +136,7 @@ class EncodeWhileDecoding:
         except Exception:
             self._fail()
             return None
-        logger.info(f"Output saved to {CYAN}{self.save_file_path}{RESET}")
+        log_saved_output(logger, self.save_file_path)
         return [self.save_file_path]
 
     def abort(self) -> None:
