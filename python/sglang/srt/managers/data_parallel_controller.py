@@ -374,6 +374,8 @@ class DataParallelController:
             }
 
     def _dispatch_elastic_scale_update(self, msg: ElasticScaleUpdateReq) -> None:
+        if not msg.terminal:
+            return
         # Terminal either way: the slots are gone, or the shrink failed and they stay.
         self._draining_slots = set()
         # A failure reaches here only when ranks departed; it carries their slots.

@@ -31,8 +31,24 @@ def _scheduler():
 
 def _admit(new_ep_size, *, effective, scaling=False, pending=None, widths=None):
     """Run the scheduler's admission at ``effective``; slots past it are retired."""
-    parallel = SimpleNamespace(max_world_size=8, attn_tp_size=1, attn_cp_size=1)
+    parallel = SimpleNamespace(
+        max_world_size=8,
+        attn_tp_size=1,
+        attn_cp_size=1,
+        elastic_ep_allocation_width=None,
+    )
     active = [1] * effective + [0] * (LAUNCH_EP - effective)
+    state = eep.ElasticEPState(
+        active_ranks=None,
+        last_active_ranks=None,
+        active_ranks_cpu=active,
+        effective_ep_size=effective,
+        pending_ep_size=pending,
+        runtime_instance_id="runtime-1",
+        operation_id="scale-1" if pending else None,
+        operation_target_ep_size=pending,
+        operation_expected_joining_allocation_ids=[],
+    )
     with ExitStack() as stack:
         for target in (
             "sglang.srt.managers.scheduler.get_parallel",
@@ -45,7 +61,7 @@ def _admit(new_ep_size, *, effective, scaling=False, pending=None, widths=None):
             "get_inactive_ranks": (),
             "get_pending_ep_size": pending,
             "get_scale_phase": "pending" if scaling else "idle",
-            "instance": SimpleNamespace(active_ranks_cpu=active),
+            "instance": state,
         }.items():
             stack.enter_context(
                 patch.object(ElasticEPStateManager, name, return_value=value)
@@ -57,7 +73,14 @@ def _admit(new_ep_size, *, effective, scaling=False, pending=None, widths=None):
             patch.object(eep, "announced_recover_widths", return_value=widths)
         )
         result = Scheduler.handle_scale_elastic_ep(
-            _scheduler(), ScaleElasticEPReqInput(new_ep_size=new_ep_size)
+            _scheduler(),
+            ScaleElasticEPReqInput(
+                new_ep_size=new_ep_size,
+                runtime_instance_id="runtime-1",
+                operation_id="other"
+                if pending and pending != new_ep_size
+                else "scale-1",
+            ),
         )
     return result, request_scale
 
@@ -78,6 +101,13 @@ class TestPendingResend(CustomTestCase):
 
 
 class TestRecoverWidths(CustomTestCase):
+    def test_a_target_matching_the_announced_width_is_admitted(self):
+        result, request_scale = _admit(4, effective=2, widths={4})
+        self.assertTrue(result.success, result.message)
+        request_scale.assert_called_once_with(
+            4, "runtime-1", "scale-1", None, recover_ranks=[2, 3]
+        )
+
     def test_a_target_past_the_announced_width_is_rejected(self):
         """The joiner sizes its map to 3, so a grow to 4 would kill it."""
         result, request_scale = _admit(4, effective=2, widths={3})

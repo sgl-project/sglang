@@ -544,8 +544,9 @@ class ElasticEPStateManager:
         inst.effective_ep_size = inst.pending_ep_size
         inst.pending_ep_size = None
         inst.has_scaled = True
-        inst.scale_phase = "serving_expanded"
-        inst.operation_succeeded = True
+        inst.operation_succeeded = (
+            True if inst.scale_phase == "serving_shrunk" else None
+        )
         inst.last_error = None
         inst.pending_since = None
         inst.pending_recover_ranks = []
@@ -573,6 +574,7 @@ class ElasticEPStateManager:
             return
         if served or time.monotonic() >= inst.warmup_deadline:
             inst.scale_phase = "serving_expanded"
+            inst.operation_succeeded = True
             inst.warmup_deadline = None
 
     @classmethod
