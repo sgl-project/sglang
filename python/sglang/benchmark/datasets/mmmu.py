@@ -80,6 +80,7 @@ def sample_mmmu_requests(
     for i, example in enumerate(sample_dataset):
         try:
             images = []
+            image_numbers = []
             image_data = []
             # The MMMU schema provides up to seven numbered image columns.
             for image_index in range(1, 8):
@@ -95,6 +96,7 @@ def sample_mmmu_requests(
                 image.save(buffered, format="PNG")
                 img_str = pybase64.b64encode(buffered.getvalue()).decode("utf-8")
                 images.append(image)
+                image_numbers.append(image_index)
                 image_data.append(f"data:image/png;base64,{img_str}")
 
             if not images:
@@ -103,7 +105,13 @@ def sample_mmmu_requests(
             text_prompt = f"Question: {question}\n\nAnswer: "
             output_len = fixed_output_len if fixed_output_len is not None else 256
             data_row = create_mm_data_row(
-                text_prompt, images, image_data, output_len, processor, backend
+                text_prompt,
+                images,
+                image_data,
+                output_len,
+                processor,
+                backend,
+                image_numbers=image_numbers,
             )
             filtered_dataset.append(data_row)
 

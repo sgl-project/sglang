@@ -5,6 +5,7 @@ import io
 import unittest
 from unittest.mock import patch
 
+import torch
 from PIL import Image
 
 from sglang.benchmark.datasets import mmmu
@@ -16,6 +17,31 @@ register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 class TestMMMUImages(CustomTestCase):
+    def test_phi4_native_uses_one_placeholder_per_image(self):
+        class Phi4MMProcessor:
+            def apply_chat_template(self, messages, **kwargs):
+                return messages[0]["content"]
+
+            def __call__(self, text, images=(), **kwargs):
+                if text[0].count("<|endoftext10|>") != len(images):
+                    raise ValueError("Expected one Phi-4 token per image")
+                return {"input_ids": torch.zeros(1, 2 + len(images))}
+
+        examples = [
+            {
+                "question": "Compare <image 3> with <image 1>. See <image 3> again.",
+                "image_1": Image.new("RGB", (2, 2), "red"),
+                "image_3": Image.new("RGB", (2, 2), "blue"),
+            }
+        ]
+        with patch.object(mmmu, "load_dataset", return_value=examples):
+            rows = mmmu.sample_mmmu_requests(1, processor=Phi4MMProcessor())
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertEqual(len(row.image_data), 2)
+        self.assertIn("Image 1: <|endoftext10|>\nImage 3: <|endoftext10|>", row.prompt)
+        self.assertIn(examples[0]["question"], row.prompt)
+
     def test_keeps_all_images_in_column_order(self):
         examples = [
             {
@@ -29,7 +55,9 @@ class TestMMMUImages(CustomTestCase):
         ]
         observed = []
 
-        def build_row(prompt, images, image_data, output_len, processor, backend):
+        def build_row(
+            prompt, images, image_data, output_len, processor, backend, *, image_numbers
+        ):
             pixels = []
             for img, uri in zip(images, image_data, strict=True):
                 self.assertEqual(img.mode, "RGB")
