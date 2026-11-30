@@ -182,6 +182,7 @@ class MiniMaxM3Nvfp4MoE(CompressedTensorsW4A4Nvfp4MoE):
 
     def _process_marlin_weights(self, layer: torch.nn.Module) -> None:
         from sglang.srt.layers.quantization.marlin_utils_fp4 import (
+            check_gated_w13_scale_collapse_for_marlin,
             prepare_moe_nvfp4_layer_for_marlin,
         )
 
@@ -198,6 +199,10 @@ class MiniMaxM3Nvfp4MoE(CompressedTensorsW4A4Nvfp4MoE):
             if w13_global_scale.shape[1] >= 2 and not torch.allclose(
                 w13_global_scale[:, 0], w13_global_scale[:, 1]
             ):
+                if layer.moe_runner_config.is_gated:
+                    check_gated_w13_scale_collapse_for_marlin(
+                        layer.w13_weight_packed.shape[1] // 2
+                    )
                 logger.warning_once(
                     "Gate and up global scales differ; Marlin keeps only the "
                     "gate scale and accuracy may be affected."

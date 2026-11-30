@@ -559,6 +559,34 @@ def prepare_moe_mxfp4_layer_for_marlin(layer: torch.nn.Module) -> None:
             delattr(layer, stale)
 
 
+def _nvfp4_moe_marlin_padded_intermediate_size(
+    intermediate_size: int, num_shards: int
+) -> int:
+    # GEMM1's N (num_shards * intermediate size) needs a multiple of 128.
+    return round_up(intermediate_size, 128 // num_shards)
+
+
+def check_gated_w13_scale_collapse_for_marlin(intermediate_size: int) -> None:
+    """Refuse a gated layer whose w1 and w3 global scales differ when Marlin
+    pads its shard; callers check the scales first."""
+    # Stopgap until #48931 applies the up projection's own global scale. Such
+    # shards did not run on Marlin before it padded them; refuse them rather
+    # than run w3 on w1's scale.
+    padded_size = _nvfp4_moe_marlin_padded_intermediate_size(
+        intermediate_size, num_shards=2
+    )
+    if padded_size != intermediate_size:
+        raise ValueError(
+            "The gate (w1) and up (w3) global weight scales of this NVFP4 MoE "
+            "layer differ, and NVFP4 Marlin MoE applies the gate's global scale "
+            "to both halves of w13. The intermediate size per partition "
+            f"{intermediate_size} is padded to {padded_size}, and Marlin does "
+            "not take such a layer until it applies the up projection's own "
+            "global scale, a pending fix. A checkpoint whose w1 and w3 share one "
+            "global scale per expert loads."
+        )
+
+
 def prepare_moe_nvfp4_layer_for_marlin(
     layer: torch.nn.Module, group_size: Optional[int] = None
 ) -> None:
@@ -606,7 +634,9 @@ def prepare_moe_nvfp4_layer_for_marlin(
     layer.workspace = marlin_make_workspace(device, 4)
     perm = torch.empty(0, dtype=torch.int, device=device)
 
-    padded_intermediate_size = round_up(intermediate_size, 128 // num_shards)
+    padded_intermediate_size = _nvfp4_moe_marlin_padded_intermediate_size(
+        intermediate_size, num_shards
+    )
     intermediate_size_pad = padded_intermediate_size - intermediate_size
     if intermediate_size_pad:
         w13 = _pad_w13_shards(

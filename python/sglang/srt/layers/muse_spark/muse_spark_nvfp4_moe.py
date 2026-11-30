@@ -127,6 +127,13 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
     def _process_weights_for_marlin(self, layer):
         for alias, native in self._MARLIN_PARAM_ALIASES:
             setattr(layer, alias, getattr(layer, native))
+        # Hand the base only the gate's global scale: _forward_marlin requires
+        # the post-expert norm, which cancels the gain of running up on the
+        # gate's scale (see the ValueError in muse_spark_fp4_moe.py).
+        layer.w13_weight_scale_2 = torch.nn.Parameter(
+            layer.gate_up_proj_weight_scale_2.data[:, 0].contiguous(),
+            requires_grad=False,
+        )
         result = super().process_weights_after_loading(layer)
         # Marlin repacks into freshly allocated parameters. Drop the native
         # names so the unpacked originals are freed instead of being kept

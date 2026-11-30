@@ -112,11 +112,15 @@ class TestNvFp4MoeBackends(CustomTestCase):
                         torch.randn(rows, cols, dtype=torch.bfloat16, device="cuda")
                         / 10
                     )
-                # auto runs flashinfer_cutlass on SM110/SM120, which refuses
-                # differing w1 and w3 global scales unless it was passed, so there
-                # the auto cases quantize both with one scale that fits either.
+                # Marlin applies w1's global scale to both halves (and refuses
+                # differing ones on a shard it pads), and auto runs
+                # flashinfer_cutlass on SM110/SM120, which refuses them unless it
+                # was passed, so those cases quantize w1 and w3 with one scale
+                # that fits either.
                 gs13 = None
-                if backend == "auto" and get_device_sm() // 10 != 10:
+                if backend == "marlin" or (
+                    backend == "auto" and get_device_sm() // 10 != 10
+                ):
                     amax = torch.maximum(ws["w1"].abs().max(), ws["w3"].abs().max())
                     gs13 = FLOAT8_E4M3_MAX * FLOAT4_E2M1_MAX / amax.to(torch.float32)
                 for shard_id, w in ws.items():
