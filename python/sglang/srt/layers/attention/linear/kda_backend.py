@@ -1109,6 +1109,15 @@ class KDAAttnBackend(MambaAttnBackendBase):
                 mixed_qkv = mixed_qkv[:logical_num_tokens]
                 a = a[:, :logical_num_tokens]
                 b = b[:, :logical_num_tokens]
+                # The model's fused output-norm gate stash (forward_pre_o_proj
+                # in kimi_k3 / glm5_next) is row-aligned with the physical
+                # tokens; trim it with them so a verify kernel that folds the
+                # gated RMSNorm (_run_dspark_cutedsl_mtp) sees one row count.
+                # Eager DP-attention verify reaches this: tokens are padded to
+                # a multiple of attn_tp_size, not of draft_token_num.
+                onorm_gate = getattr(layer, "_k3_onorm_gate", None)
+                if onorm_gate is not None and onorm_gate.shape[0] > logical_num_tokens:
+                    layer._k3_onorm_gate = onorm_gate[:logical_num_tokens]
             core_attn_out = self._forward_target_verify(
                 layer, forward_batch, mixed_qkv, a, b
             )
