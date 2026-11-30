@@ -13,6 +13,7 @@ import torch
 from sglang.multimodal_gen.configs.pipeline_configs import WanI2V480PConfig
 from sglang.multimodal_gen.configs.pipeline_configs.mova import MOVAPipelineConfig
 from sglang.multimodal_gen.configs.task_type import ModelTaskType, get_request_task_type
+from sglang.multimodal_gen.runtime.cache.conditioning import cached_condition_image
 from sglang.multimodal_gen.runtime.pipelines_core.request_utils import (
     expand_request_outputs,
 )
@@ -80,7 +81,7 @@ class InputValidationStage(PipelineStage):
         self.vae_image_processor = vae_image_processor
 
     def load_condition_image(self, image):
-        return load_image(image)
+        return cached_condition_image(image, load_image)
 
     def iter_sequential_requests(
         self, batch: Req, server_args: ServerArgs
@@ -204,8 +205,8 @@ class InputValidationStage(PipelineStage):
                 batch.condition_image = [batch.condition_image]
 
             processed_images = []
-            final_image = batch.condition_image[-1]
             config = server_args.pipeline_config
+            final_image = config.output_size_condition_image(batch.condition_image)
             config.preprocess_vae_image(batch, self.vae_image_processor)
 
             for img in batch.condition_image:
