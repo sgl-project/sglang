@@ -80,7 +80,7 @@ class DeferredBootstrap:
             return state
 
     def register(
-        self, room: int, endpoint: Endpoint, fan_in: int = 1
+        self, room: int, endpoint: Endpoint, *, fan_in: int = 1
     ) -> BootstrapNotification:
         with self.lock:
             state = self._room(room)
