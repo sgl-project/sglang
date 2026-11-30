@@ -191,6 +191,7 @@ class GatedResidual(nn.Module):
         self._packed_up_weight = None
         self._packed_up_weight_key = None
         self._direct_weight_update_error: Optional[str] = None
+        self._has_run_forward = False
         self._jit_combine_logits_ok = False
         if use_combine:
             self.block_inject_weight = nn.Linear(
@@ -315,10 +316,11 @@ class GatedResidual(nn.Module):
         weight loading (before any CUDA graph capture).
 
         Aliasing ``input_mix_weight_down`` and ``block_inject_weight`` onto one
-        shared padded backing buffer ONLY runs here (pre-capture), never lazily
-        inside ``forward()``, so previously captured CUDA graphs can never have
-        their captured weight storage freed or recycled while in-place hot
-        reloads (``param.data.copy_``) still update the fused buffer directly.
+        shared padded backing buffer ONLY runs here before the first forward or
+        graph capture, never lazily inside ``forward()`` or on a post-capture
+        live reload, so previously captured CUDA graphs can never have their
+        captured weight storage freed or recycled while in-place hot reloads
+        (``param.data.copy_``) still update the fused buffer directly.
         """
         if (
             self._jit_combine_logits_ok
@@ -334,15 +336,21 @@ class GatedResidual(nn.Module):
             w_down = self.input_mix_weight_down.weight
             w_gate = self.block_inject_weight.weight
             if not self._is_fused_down_gate_aliased(w_down, w_gate):
-                lowrank = w_down.shape[0]
-                total_out = lowrank + w_gate.shape[0]
-                padded_out = ((total_out + 15) // 16) * 16
-                fused = w_down.new_zeros((padded_out, w_down.shape[1]))
-                fused[:lowrank].copy_(w_down)
-                fused[lowrank:total_out].copy_(w_gate)
-                w_down.data = fused[:lowrank]
-                w_gate.data = fused[lowrank:total_out]
-                self._fused_down_gate_weight = fused
+                if not self._has_run_forward:
+                    lowrank = w_down.shape[0]
+                    total_out = lowrank + w_gate.shape[0]
+                    padded_out = ((total_out + 15) // 16) * 16
+                    fused = w_down.new_zeros((padded_out, w_down.shape[1]))
+                    fused[:lowrank].copy_(w_down)
+                    fused[lowrank:total_out].copy_(w_gate)
+                    w_down.data = fused[:lowrank]
+                    w_gate.data = fused[lowrank:total_out]
+                    self._fused_down_gate_weight = fused
+                else:
+                    # Forward or CUDA graph capture already ran before
+                    # prepare_fused_weights(); preserve the existing parameter
+                    # storage pointers and refresh the separate buffer in place.
+                    self._get_fused_down_gate_weight()
         if (
             getattr(self, "_jit_mix_prefill_ok", False)
             and hasattr(self, "input_mix_weight_up")
@@ -488,6 +496,7 @@ class GatedResidual(nn.Module):
         None makes ``mix`` compute whichever one its path needs.
         """
         assert hyper_input.shape[-1] == self.hc_count * self.hidden_size
+        self._has_run_forward = True
         if hyper_input.shape[0] == 0:
             mixed_input = hyper_input.new_empty(
                 (*hyper_input.shape[:-1], self.hidden_size), dtype=self.params_dtype
@@ -702,6 +711,7 @@ class GatedResidual(nn.Module):
         and None otherwise or when ``next_norm`` is None.
         Pass ``next_norm`` only when no PLE or other update touches the residual first.
         """
+        self._has_run_forward = True
         hyper_input, _, gate_state = residuals
         # Fused mix: gate_state is [M, HC] inject logits; SM100 decode: [M, 8, 4]
         # gate partials; CUDA prefill: [M, HC] inject logits (disabled on ROCm).
@@ -756,6 +766,7 @@ class GatedResidual(nn.Module):
         block_output: torch.Tensor,
         residuals: tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]],
     ) -> torch.Tensor:
+        self._has_run_forward = True
         hyper_input, hyper_input_normed, gate_state = residuals
         if self._fused_hc_ok and gate_state is not None:
             from sglang.kernels.ops.gemm.hc_fused_flydsl import hc_apply_inject

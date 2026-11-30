@@ -469,6 +469,192 @@ def test_gated_residual_direct_weight_update_rejected_and_default_refresh_update
     assert torch.all(hc._get_packed_up_weight() == 7.0)
 
 
+@pytest.mark.skipif(_IS_HIP, reason="CUDA-only HyperConnection prefill fusion")
+def test_gated_residual_post_capture_prepare_fused_weights_preserves_graph_pointers():
+    """Regression: if a loader (e.g. dummy) captures CUDA graphs before
+    prepare_fused_weights() runs, the first post-capture live reload calling
+    prepare_fused_weights() must NOT rebind w_down.data / w_gate.data (which
+    would free storage referenced by captured graphs), and must refresh the
+    separate fused and packed buffers in place."""
+    import gc
+
+    from sglang.srt.layers.hyperconnection import GatedResidual, HyperConnectionConfig
+
+    cfg = HyperConnectionConfig(
+        hc_count=4,
+        hidden_size=256,
+        params_dtype=torch.bfloat16,
+        hc_lowrank=16,
+        hc_per_branch_norm=True,
+    )
+    hc = GatedResidual(cfg).to(device="cuda", dtype=torch.bfloat16).eval()
+    torch.manual_seed(7)
+    with torch.no_grad():
+        hc.input_mix_weight_down.weight.copy_(
+            torch.randn_like(hc.input_mix_weight_down.weight) * 0.05
+        )
+        hc.input_mix_weight_up.weight.copy_(
+            torch.randn_like(hc.input_mix_weight_up.weight) * 0.05
+        )
+        hc.block_inject_weight.weight.copy_(
+            torch.randn_like(hc.block_inject_weight.weight) * 0.05
+        )
+    ptr_down_orig = hc.input_mix_weight_down.weight.data_ptr()
+    ptr_gate_orig = hc.block_inject_weight.weight.data_ptr()
+
+    # 1) Capture a decode graph BEFORE prepare_fused_weights() has ever run.
+    x_dec = torch.randn(8, 4 * 256, device="cuda", dtype=torch.bfloat16) * 0.2
+    y_dec = torch.randn(8, 256, device="cuda", dtype=torch.bfloat16) * 0.2
+    with torch.no_grad():
+        _, warm_res = hc.mix(x_dec)
+        hc.combine(y_dec, warm_res)
+    torch.cuda.synchronize()
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g), torch.no_grad():
+        g_mix, g_res = hc.mix(x_dec)
+        g_comb = hc.combine(y_dec, g_res)
+    torch.cuda.synchronize()
+
+    # 2) Simulate first live reload: overwrite weights in place and call prepare_fused_weights().
+    new_down = torch.randn_like(hc.input_mix_weight_down.weight) * 0.05 + 0.02
+    new_up = torch.randn_like(hc.input_mix_weight_up.weight) * 0.05 - 0.03
+    new_gate = torch.randn_like(hc.block_inject_weight.weight) * 0.05 + 0.4
+    with torch.no_grad():
+        hc.input_mix_weight_down.weight.data.copy_(new_down)
+        hc.input_mix_weight_up.weight.data.copy_(new_up)
+        hc.block_inject_weight.weight.data.copy_(new_gate)
+        hc.prepare_fused_weights()
+
+    # Captured parameter pointers must remain intact (no rebind / UAF).
+    assert hc.input_mix_weight_down.weight.data_ptr() == ptr_down_orig
+    assert hc.block_inject_weight.weight.data_ptr() == ptr_gate_orig
+    assert not hc._is_fused_down_gate_aliased(
+        hc.input_mix_weight_down.weight, hc.block_inject_weight.weight
+    )
+
+    gc.collect()
+    poison = [
+        torch.full((32, 1024), float("nan"), device="cuda", dtype=torch.bfloat16)
+        for _ in range(32)
+    ]
+    del poison
+
+    # 3) Replaying the captured decode graph must stay valid and reflect updated weights.
+    with torch.no_grad():
+        xn_dec = hc.hc_norm(x_dec)
+        ref_t = torch.nn.functional.silu(
+            torch.nn.functional.linear(xn_dec, new_down) / 4.0
+        )
+        ref_g = torch.sigmoid(torch.nn.functional.linear(ref_t, new_up)).unflatten(
+            -1, (4, 256)
+        )
+        ref_mix_dec = (ref_g * xn_dec.unflatten(-1, (4, 256))).mean(dim=-2)
+        ref_inj_dec = (
+            2.0 * torch.sigmoid(torch.nn.functional.linear(xn_dec, new_gate) / 4.0)
+        ).unsqueeze(-1)
+        ref_comb_dec = (
+            x_dec.unflatten(-1, (4, 256)) + ref_inj_dec * y_dec.unsqueeze(-2)
+        ).flatten(-2)
+
+    g.replay()
+    torch.cuda.synchronize()
+    torch.testing.assert_close(g_mix, ref_mix_dec, atol=1e-2, rtol=1e-2)
+    torch.testing.assert_close(g_comb, ref_comb_dec, atol=1e-2, rtol=1e-2)
+
+    # 4) Prefill / medium-batch fused paths must also reflect updated weights.
+    x_mid = torch.randn(64, 4 * 256, device="cuda", dtype=torch.bfloat16) * 0.2
+    with torch.no_grad():
+        out_mid, _ = hc.mix(x_mid)
+        xn_mid = hc.hc_norm(x_mid)
+        ref_t_mid = torch.nn.functional.silu(
+            torch.nn.functional.linear(xn_mid, new_down) / 4.0
+        )
+        ref_g_mid = torch.sigmoid(
+            torch.nn.functional.linear(ref_t_mid, new_up)
+        ).unflatten(-1, (4, 256))
+        ref_mix_mid = (ref_g_mid * xn_mid.unflatten(-1, (4, 256))).mean(dim=-2)
+    torch.testing.assert_close(out_mid, ref_mix_mid, atol=1e-2, rtol=1e-2)
+
+
+@pytest.mark.skipif(_IS_HIP, reason="CUDA-only HyperConnection prefill fusion")
+def test_qwen4_exp_and_mtp_post_load_weights_refresh_hc_packed_weights(monkeypatch):
+    """Regression: both Qwen4ExpForConditionalGeneration and Qwen4ExpForCausalLMMTP
+    must prepare HC weights on post_load_weights() (dummy/sharded loaders) and
+    refresh packed HC weights in place after MTP load_weights() reloads."""
+    from sglang.srt.layers.hyperconnection import GatedResidual, HyperConnectionConfig
+    from sglang.srt.models.qwen3_5_mtp import Qwen3_5ForCausalLMMTP
+    from sglang.srt.models.qwen4_exp import Qwen4ExpForConditionalGeneration
+    from sglang.srt.models.qwen4_exp_mtp import Qwen4ExpForCausalLMMTP
+
+    cfg = HyperConnectionConfig(
+        hc_count=4,
+        hidden_size=256,
+        params_dtype=torch.bfloat16,
+        hc_lowrank=16,
+        hc_per_branch_norm=True,
+    )
+
+    class _DummyTarget(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.hc = GatedResidual(cfg).to(device="cuda", dtype=torch.bfloat16).eval()
+
+    # Target post_load_weights() aliases down+gate and packs up-weights pre-capture.
+    target = _DummyTarget()
+    Qwen4ExpForConditionalGeneration.post_load_weights(target)
+    assert target.hc._is_fused_down_gate_aliased(
+        target.hc.input_mix_weight_down.weight, target.hc.block_inject_weight.weight
+    )
+    assert target.hc._packed_up_weight is not None
+
+    # MTP post_load_weights() and load_weights() refresh packed up-weights in place
+    # so 48-512 token draft batches see reloaded weights immediately.
+    class _DummyMTP(Qwen4ExpForCausalLMMTP):
+        def __init__(self):
+            torch.nn.Module.__init__(self)
+            self.hc = GatedResidual(cfg).to(device="cuda", dtype=torch.bfloat16).eval()
+
+    mtp = _DummyMTP()
+    with torch.no_grad():
+        mtp.hc.input_mix_weight_down.weight.data.fill_(0.05)
+        mtp.hc.input_mix_weight_up.weight.data.fill_(1.0)
+        mtp.hc.block_inject_weight.weight.data.fill_(0.2)
+    mtp.post_load_weights()
+    packed_ptr = mtp.hc._packed_up_weight.data_ptr()
+
+    x = torch.randn(64, 4 * 256, device="cuda", dtype=torch.bfloat16) * 0.2
+    with torch.no_grad():
+        out_before, _ = mtp.hc.mix(x)
+
+    def _fake_parent_load(self, weights, is_mtp=False):
+        with torch.no_grad():
+            for name, tensor in weights:
+                if name == "up":
+                    self.hc.input_mix_weight_up.weight.data.copy_(tensor)
+        return {"up"}
+
+    monkeypatch.setattr(Qwen3_5ForCausalLMMTP, "load_weights", _fake_parent_load)
+    new_up = torch.full_like(mtp.hc.input_mix_weight_up.weight.data, -2.0)
+    loaded = mtp.load_weights([("up", new_up)])
+    assert loaded == {"up"}
+    assert mtp.hc._packed_up_weight.data_ptr() == packed_ptr
+    assert torch.all(mtp.hc._get_packed_up_weight() == -2.0)
+
+    with torch.no_grad():
+        out_after, _ = mtp.hc.mix(x)
+        xn = mtp.hc.hc_norm(x)
+        ref_t = torch.nn.functional.silu(
+            torch.nn.functional.linear(xn, mtp.hc.input_mix_weight_down.weight) / 4.0
+        )
+        ref_g = torch.sigmoid(torch.nn.functional.linear(ref_t, new_up)).unflatten(
+            -1, (4, 256)
+        )
+        ref_after = (ref_g * xn.unflatten(-1, (4, 256))).mean(dim=-2)
+
+    assert not torch.allclose(out_before, out_after, atol=1e-2, rtol=1e-2)
+    torch.testing.assert_close(out_after, ref_after, atol=1e-2, rtol=1e-2)
+
+
 if __name__ == "__main__":
     import sys
 
