@@ -5,12 +5,12 @@ from unittest.mock import patch
 from sglang.multimodal_gen.runtime.managers.memory_managers.component_loading_order import (
     ComponentLoadSpec,
     component_load_risk_rank,
-    infer_component_weight_size_bytes,
     order_component_load_specs,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.component_weight_inventory import (
     ComponentWeightSource,
     estimate_component_weight_inventory,
+    infer_component_weight_size_bytes,
     infer_safetensors_weight_stats_by_prefix,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.composed_pipeline_base import (
