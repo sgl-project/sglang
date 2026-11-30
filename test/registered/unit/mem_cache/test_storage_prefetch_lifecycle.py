@@ -34,6 +34,7 @@ from sglang.srt.mem_cache.unified_radix_cache import (
 )
 from sglang.srt.mem_cache.utils import get_hash_str
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import fork_ranks
 from sglang.test.tree_slots import index_slots
 
 
@@ -435,10 +436,8 @@ class TestStoragePrefetchTimeout(unittest.TestCase):
         prefetch sets; the next tick's ready-count sync fails loud on both
         ranks before the vote could be issued with mismatched lengths."""
         with tempfile.TemporaryDirectory() as tmpdir:
-            torch.multiprocessing.spawn(
-                _two_rank_divergent_live_sets,
-                args=(f"{tmpdir}/gloo",),
-                nprocs=2,
+            fork_ranks(
+                _two_rank_divergent_live_sets, args=(f"{tmpdir}/gloo",), nprocs=2
             )
 
 
