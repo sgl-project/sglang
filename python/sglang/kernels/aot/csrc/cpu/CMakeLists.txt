@@ -31,7 +31,8 @@ include_directories(
 file(GLOB_RECURSE SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/*.cpp")
 
 # Exclude all arch dependent files, then add back only files for this arch
-set(ARCH_DIRS "x86_64|aarch64|ppc64")
+# The standalone RVV build has its own CMake entry point.
+set(ARCH_DIRS "x86_64|aarch64|ppc64|riscv64")
 list(FILTER SOURCES EXCLUDE REGEX "^${CMAKE_CURRENT_SOURCE_DIR}/(${ARCH_DIRS})/")
 
 # Platform-specific source and library directory
