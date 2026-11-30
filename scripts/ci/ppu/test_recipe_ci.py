@@ -141,6 +141,7 @@ class RecipeContractTest(unittest.TestCase):
                     {"model": "deepseek-v4-flash-tp8", "ppu_count": 8},
                     {"model": "deepseek-v4-flash", "ppu_count": 8},
                     {"model": "deepseek-v4-pro", "ppu_count": 8},
+                    {"model": "deepseek-v4.1-flash-1017", "ppu_count": 8},
                     {"model": "deepseek-v4.1-flash", "ppu_count": 8},
                     {"model": "glm-5.3-flash", "ppu_count": 2},
                     {"model": "glm-5.3-tp4", "ppu_count": 4},
@@ -226,6 +227,45 @@ class RecipeContractTest(unittest.TestCase):
             self.assertNotIn(flag, flags)
         with self.assertRaises(ValueError):
             select("model_sanity", model)
+
+    def test_deepseek_v41_1017_uses_engram_snapshot_for_both_tiers(self):
+        policy_path = DEFAULT_POLICY_ROOT / "models/deepseek-v4.1-flash-1017.yaml"
+        policy = _load_yaml(policy_path)
+        recipe = REPO_ROOT / policy["recipe"]
+        fast = resolve_recipe(recipe, policy_path=policy_path, tier="fast_sanity")
+        nightly = resolve_recipe(recipe, policy_path=policy_path, tier="model_sanity")
+        legacy = resolve_recipe(recipe.with_name("DeepSeek-V4.1-Flash.yaml"))
+        for config in (fast, nightly):
+            self.assertEqual(config["ppu_count"], 8)
+            self.assertIsNone(config["layer_override"])
+            self.assertNotIn(
+                "SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE", config["server_env"]
+            )
+            self.assertNotEqual(config["hf_model_id"], legacy["hf_model_id"])
+            engram_idx = config["flags"].index("--engram-config")
+            self.assertEqual(config["flags"][engram_idx + 1], '{"lookup":"all_reduce"}')
+            legacy_idx = legacy["flags"].index("--engram-config")
+            self.assertEqual(
+                config["flags"][engram_idx + 1], legacy["flags"][legacy_idx + 1]
+            )
+        self.assertTrue(fast["dummy_weights"])
+        self.assertFalse(nightly["dummy_weights"])
+        golden_path = (
+            REPO_ROOT
+            / "test/ppu/golden"
+            / f"accuracy_{nightly['golden_model_key']}_890p.json"
+        )
+        golden = json.loads(golden_path.read_text())
+        stage = next(
+            stage
+            for stage in policy["tiers"]["model_sanity"]["stages"]
+            if stage["kind"] == "evalscope"
+        )
+        self.assertEqual(fast["hf_model_id"], golden["checkpoint"])
+        self.assertEqual(nightly["hf_model_id"], golden["checkpoint"])
+        self.assertEqual(stage["generation"], golden["generation"])
+        self.assertEqual(golden["dataset"]["num_expected"], 1319)
+        self.assertEqual(golden["score_num"], 1281)
 
     def test_minimax_fp8_selects_the_fp8_checkpoint(self):
         model = "minimax-m3-fp8"
@@ -3591,7 +3631,7 @@ class PresetCatalogContractTest(unittest.TestCase):
                 auto_selected = select("fast_sanity", "", hardware="zhenwu_m890")[
                     "include"
                 ]
-                self.assertEqual(len(auto_selected), 14)
+                self.assertEqual(len(auto_selected), 15)
                 auto_keys = {item["model"] for item in auto_selected}
                 for slug in extra_policies:
                     self.assertNotIn(slug, auto_keys)
@@ -6251,13 +6291,13 @@ class PresetCatalogContractTest(unittest.TestCase):
             },
         )
 
-        # Nightly/model_sanity runs all 20 policies (12 M890 + 8 810E).
+        # Nightly/model_sanity runs all 21 policies (13 M890 + 8 810E).
         all_nightly = select("model_sanity", "")["include"]
-        self.assertEqual(len(all_nightly), 20)
+        self.assertEqual(len(all_nightly), 21)
         self.assertEqual(
             sum(1 for item in all_nightly if item.get("board") == "OAM-810E"), 8
         )
-        self.assertEqual(sum(1 for item in all_nightly if "board" not in item), 12)
+        self.assertEqual(sum(1 for item in all_nightly if "board" not in item), 13)
 
         with self.assertRaisesRegex(ValueError, "missing golden_model_key"):
             golden_path_for({"hardware": "zhenwu_810e"})
@@ -9212,10 +9252,10 @@ class MultiNodeRecipeTest(unittest.TestCase):
                     for k in ("models", "multinode_models")
                 ]
 
-            # 1) Nightly label schedules 19 single-node + 0 multi-node.
+            # 1) Nightly label schedules 20 single-node + 0 multi-node.
             runs_json.write_text('{"workflow_runs":[]}\n', encoding="utf-8")
             jobs_json.write_text('{"jobs":[]}\n', encoding="utf-8")
-            self.assertEqual(run_plan("run-ci-ppu-nightly", False), [19, 0])
+            self.assertEqual(run_plan("run-ci-ppu-nightly", False), [20, 0])
 
             # 2) Prior non-cancelled run whose single-node jobs were skipped must NOT suppress single-node.
             runs_json.write_text(
@@ -9232,7 +9272,7 @@ class MultiNodeRecipeTest(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
-            self.assertEqual(run_plan("run-ci-ppu-multinode", True), [19, 1])
+            self.assertEqual(run_plan("run-ci-ppu-multinode", True), [20, 1])
 
             # 3) Prior run with active/completed single-node jobs suppresses duplicate 11 single-node jobs.
             jobs_json.write_text(
@@ -9302,7 +9342,7 @@ class MultiNodeRecipeTest(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
-            self.assertEqual(run_plan("run-ci-ppu-multinode", True), [19, 1])
+            self.assertEqual(run_plan("run-ci-ppu-multinode", True), [20, 1])
 
     def test_recent_failures_ignores_passing_image_resolution_archive_and_catches_real_failures(
         self,
