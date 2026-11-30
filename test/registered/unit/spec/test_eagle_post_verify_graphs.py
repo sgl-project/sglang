@@ -21,13 +21,15 @@ from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import msgspec
 import torch
 
 from sglang.kernels.ops.speculative.eagle import prepare_verify_commit_outputs
 from sglang.srt.environ import envs
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import publish, reset_context
-from sglang.srt.sampling.sampling_pipeline import SamplingPipeline, VerifyRoute
+from sglang.srt.sampling.sampling_batch_info import SamplingFacts
+from sglang.srt.sampling.sampling_pipeline import SamplingPipeline
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative import (
     eagle_post_verify_graphs,
@@ -149,20 +151,15 @@ def _round(bs, generator, vocab=VOCAB):
         seq_lens=torch.randint(16, 512, (bs,), device="cuda", generator=generator),
         req_pool_indices=torch.randperm(bs, device="cuda", generator=generator),
         sampling_info=SimpleNamespace(
-            is_all_greedy=True,
-            need_top_k_sampling=False,
-            need_top_p_sampling=False,
-            need_min_p_sampling=False,
+            facts=SamplingFacts(all_greedy=True),
             step_penalties=None,
             logit_bias=None,
-            has_custom_logit_processor=False,
             sampling_seed=None,
             watermark=None,
             temperatures=None,
             top_ks=None,
             top_ps=None,
         ),
-        has_grammar=False,
         hisparse_coordinator=None,
         mamba_track_indices=None,
         tree_cache=SimpleNamespace(page_size=64),
@@ -355,11 +352,6 @@ class TestPostVerifyGraphsMatchEager(CustomTestCase):
                     tree_kernel.reset_mock()
                     got = graphs.run(
                         batch=batch,
-                        route=VerifyRoute.derive(
-                            batch.sampling_info,
-                            has_grammar=batch.has_grammar,
-                            has_watermark=batch.sampling_info.watermark is not None,
-                        ),
                         verify_input=verify_input,
                         logits_output=SimpleNamespace(
                             next_token_logits=logits_buf,
@@ -418,9 +410,9 @@ def _sampled(batch, *, generator):
     """The round's batch with T0.6 / top-k / top-p sampling on every request."""
     bs = len(batch.seq_lens)
     info = SimpleNamespace(**vars(batch.sampling_info))
-    info.is_all_greedy = False
-    info.need_top_k_sampling = True
-    info.need_top_p_sampling = True
+    info.facts = msgspec.structs.replace(
+        info.facts, all_greedy=False, need_top_k=True, need_top_p=True
+    )
     info.temperatures = torch.full((bs, 1), 0.6, device="cuda")
     info.top_ks = torch.randint(2, TOP_K + 1, (bs,), device="cuda", generator=generator)
     info.top_ps = torch.full((bs,), 0.95, device="cuda")
@@ -544,7 +536,9 @@ class TestSideStreamCommitWritesTheForwardSlots(CustomTestCase):
                         req_pool_indices=request_rows,
                         seq_lens=torch.tensor([9, 9], device=device),
                         mamba_track_indices=None,
-                        sampling_info=SimpleNamespace(is_all_greedy=True),
+                        sampling_info=SimpleNamespace(
+                            facts=SamplingFacts(all_greedy=True)
+                        ),
                         tree_cache=SimpleNamespace(page_size=4),
                     )
                     verify_input = SimpleNamespace(
@@ -719,11 +713,6 @@ class TestAsyncHostCopyReadsItsOwnRound(CustomTestCase):
         def verify_round():
             outputs = graphs.run(
                 batch=batch,
-                route=VerifyRoute.derive(
-                    batch.sampling_info,
-                    has_grammar=batch.has_grammar,
-                    has_watermark=batch.sampling_info.watermark is not None,
-                ),
                 verify_input=verify_input,
                 logits_output=logits_output,
                 can_run_cuda_graph=True,

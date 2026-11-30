@@ -4,6 +4,7 @@ import unittest
 
 import torch
 
+from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 from sglang.srt.speculative.sharded_verify import (
     VocabShard,
     gather_full_logits,
@@ -72,6 +73,10 @@ class TestGatherFullLogits(CustomTestCase):
                 shard = VocabShard(start=0, valid=width, vocab_size=1000)
                 got = gather_full_logits(shards[0], shard, _FakeGroup(shards))
                 self.assertTrue(torch.equal(got, full.float()))
+
+
+_TEMPERATURE_ONLY = dict(facts=SamplingFacts())
+_AGENTX_SAMPLING = dict(facts=SamplingFacts(need_top_k=True, need_top_p=True))
 
 
 if __name__ == "__main__":
