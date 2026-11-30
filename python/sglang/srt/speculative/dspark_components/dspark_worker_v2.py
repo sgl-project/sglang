@@ -681,6 +681,7 @@ class DSparkWorkerV2(BaseSpecWorker):
         memory_pool_config=None,
         req_to_token_pool=None,
         token_to_kv_pool_allocator=None,
+        sampling_params_pool=None,
     ):
         if not self._hosts_draft:
             return
@@ -688,6 +689,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             memory_pool_config=memory_pool_config,
             req_to_token_pool=req_to_token_pool,
             token_to_kv_pool_allocator=token_to_kv_pool_allocator,
+            sampling_params_pool=sampling_params_pool,
         )
         if self._static_epilogue_needs_draft_fold and not draft_folds_static_commit(
             draft_model=self.draft_model, kv_injector=self._kv_injector
@@ -771,6 +773,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             noise=self._proposer.noise,
             greedy_draft=self._greedy_draft,
             tp_sync=self._tp_sync,
+            sampling_params_table=self.draft_model_runner.sampling_params_pool.table,
             sharded_accept=self._sharded_accept,
             out=(
                 self._verify_epilogue.draft_tokens_buf
@@ -1120,7 +1123,7 @@ class DSparkWorkerV2(BaseSpecWorker):
         if (
             self._simulated_correct_len is not None
             and sampling_info is not None
-            and not sampling_info.is_all_greedy
+            and not sampling_info.facts.all_greedy
         ):
             simulate_bonus_sampling_info = sampling_info
             if (
@@ -1197,7 +1200,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             # The epilogue's in-graph accept is greedy (AcceptGreedy);
             # sampling batches must take the eager accept path even when the
             # draft proposal itself folded.
-            and (sampling_info is None or sampling_info.is_all_greedy)
+            and (sampling_info is None or sampling_info.facts.all_greedy)
             # A live grammar forces the eager path: the folded epilogue accepts inside
             # the cuda graph off its own buffers, where the mask below never lands.
             and not verify.route.adjusts_logits
@@ -1438,7 +1441,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             and proposal_folded
             and self._verify_planner.mode_value == "static"
             and sampling_info is not None
-            and not sampling_info.is_any_greedy
+            and not sampling_info.facts.any_greedy
             and not route.need_truncated_sampling
             and not route.adjusts_logits
             # A simulated bonus is drawn in the region from this batch's temperatures.
