@@ -8,6 +8,8 @@ quantized checkpoint is needed. The projection set is the one the ModelOpt FP8 p
 
 from __future__ import annotations
 
+from functools import cache
+
 import torch
 from torch import nn
 
@@ -54,6 +56,20 @@ def _quantize_weight_per_channel(
     return q, scale.contiguous()
 
 
+@cache
+def _int8_scaled_mm_for_device(device: torch.device):
+    # The native INT8 kernel dispatches through SM90. Later architectures
+    # use Triton's INT32 accumulation with the same token and channel scales.
+    if torch.cuda.get_device_capability(device) > (9, 0):
+        from sglang.kernels.ops.gemm.fp8_kernel import triton_scaled_mm
+
+        return triton_scaled_mm
+
+    from sgl_kernel import int8_scaled_mm
+
+    return int8_scaled_mm
+
+
 class Pi05Int8Linear(nn.Module):
     """Drop-in for a Pi0.5 projection: keeps the caller's tensor or (output, bias) interface."""
 
@@ -94,8 +110,6 @@ class Pi05Int8Linear(nn.Module):
         )
 
     def forward(self, x: torch.Tensor):
-        from sgl_kernel import int8_scaled_mm
-
         from sglang.kernels.ops.quantization.int8_kernel import per_token_quant_int8
 
         leading = x.shape[:-1]
@@ -103,7 +117,8 @@ class Pi05Int8Linear(nn.Module):
             x.reshape(-1, self.in_features).to(torch.bfloat16)
         )
         # int8_scaled_mm takes the weight as a [K, N] column-major operand.
-        out = int8_scaled_mm(
+        scaled_mm = _int8_scaled_mm_for_device(x.device)
+        out = scaled_mm(
             x_q, self.weight.t(), x_scale, self.weight_scale, torch.bfloat16, self.bias
         )
         out = out.reshape(*leading, self.out_features).to(self.output_dtype)
