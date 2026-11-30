@@ -27,13 +27,16 @@
 
 use std::time::Duration;
 
+use anyhow::{Context, Result};
 use reqwest::header::{HeaderValue, AUTHORIZATION};
 use serde::Deserialize;
 use sglang_processor::openai::OpenAiSettings;
 use tracing::warn;
 use url::Url;
 
+use crate::config::WorkerTlsConfig;
 use crate::state::kv_events::EventConfig;
+use crate::workers::tls::apply_worker_tls;
 
 /// Default timeout for `/server_info`. Conservative for a small JSON
 /// payload served by SGLang's HTTP server.
@@ -107,11 +110,22 @@ pub enum DisaggregationRole {
 /// Client for the router's own requests to workers, sending `auth` (from
 /// `--worker-api-key`) as the `Authorization` header when set.
 pub fn worker_client(timeout: Duration, auth: Option<HeaderValue>) -> reqwest::Client {
-    reqwest::Client::builder()
-        .timeout(timeout)
+    worker_client_with_tls(timeout, auth, &WorkerTlsConfig::default())
+        .expect("default worker http client builds")
+}
+
+/// Build the shared HTTP client for worker metadata and KV-event discovery.
+/// The custom roots remain additive to the platform roots, and normal
+/// certificate and hostname verification is always enabled.
+pub fn worker_client_with_tls(
+    timeout: Duration,
+    auth: Option<HeaderValue>,
+    tls: &WorkerTlsConfig,
+) -> Result<reqwest::Client> {
+    apply_worker_tls(reqwest::Client::builder().timeout(timeout), tls)?
         .default_headers(auth.map(|v| (AUTHORIZATION, v)).into_iter().collect())
         .build()
-        .expect("worker http client builds")
+        .context("build worker HTTP client")
 }
 
 /// Performs the two round-trips concurrently and projects the responses into

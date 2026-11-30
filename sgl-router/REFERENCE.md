@@ -13,6 +13,7 @@ design, policies and bucket configuration are in [ARCHITECTURE.md](ARCHITECTURE.
 - [Anthropic Messages](#anthropic-messages)
 - Per-model rendering: [DeepSeek V4 and V4.1](#deepseek-v4-and-v41), [GLM-5.3](#glm-53), [Qwen3.8](#qwen38), [Kimi-K3](#kimi-k3), [MiniMax-M3](#minimax-m3), [StepFun](#stepfun)
 - [HTTP/2](#http2)
+- [TLS](#tls)
 - [Native gRPC](#native-grpc)
 - [Upgrading from `cache_aware_zmq`](#upgrading-from-cache_aware_zmq)
 
@@ -766,10 +767,12 @@ There is nothing to configure. The router negotiates per connection inbound and
 resolves the protocol per worker outbound; every combination below is reached
 automatically, and HTTP/1.1 remains a supported peer on both edges.
 
-**Inbound.** The listener accepts cleartext HTTP/2 (h2c, prior knowledge) and
-HTTP/1.1 on the same `--port`, chosen per connection. A mesh sidecar or
-load balancer that prefers h2c multiplexes over one connection instead of
-opening one per request; an HTTP/1.1 client is unaffected.
+**Inbound.** Without `--tls-cert-path`, the listener accepts cleartext HTTP/2
+(h2c, prior knowledge) and HTTP/1.1 on the same `--port`, chosen per connection.
+With the TLS certificate and key configured, that listener serves HTTPS instead
+and negotiates HTTP/2 or HTTP/1.1 over ALPN. A mesh sidecar or load balancer that
+prefers h2c multiplexes over one cleartext connection instead of opening one per
+request; an HTTP/1.1 client is unaffected.
 
 **Outbound.** At registration the router reads each worker's `/server_info` and
 forwards over cleartext h2c only when that worker reports `--enable-http2` (the
@@ -803,6 +806,42 @@ fresh reading; under `--worker-urls` the fan-out happens once at startup and
 nothing re-registers. So a worker registered over h2c that later stops serving
 it (a proxy interposed on its port, say) is not detected until it
 is re-registered; its circuit breaker will open in the meantime.
+
+## TLS
+
+The router has separate TLS settings for its HTTP listener and its HTTP
+connections to workers:
+
+```bash
+sgl-router \
+  --model-id qwen3 \
+  --worker-urls https://worker-0:30000 https://worker-1:30000 \
+  --tls-cert-path /etc/sgl-router/tls/tls.crt \
+  --tls-key-path /etc/sgl-router/tls/tls.key \
+  --client-cert-path /etc/sgl-router/worker-client/tls.crt \
+  --client-key-path /etc/sgl-router/worker-client/tls.key \
+  --ca-cert-paths /etc/sgl-router/worker-ca/roots.pem
+```
+
+`--tls-cert-path` and `--tls-key-path` are an optional pair for HTTPS on the
+router's existing `--port`. They do not configure native gRPC or require
+clients to present a certificate. If omitted, the listener stays cleartext.
+The router loads and validates the PEM files before it marks itself ready.
+
+`--client-cert-path` and `--client-key-path` are a separate optional pair: the
+router presents them when connecting to HTTPS workers that require mTLS.
+`--ca-cert-paths` accepts one or more PEM bundles (and can be repeated) to add
+private CA roots for worker certificate validation. These roots supplement the
+system roots; they do not turn off certificate-chain or hostname checks. HTTPS
+workers signed by a publicly trusted CA need no custom root. With no client
+identity, ordinary HTTPS server validation still works.
+
+The worker trust and identity settings apply consistently to request forwarding,
+`/flush_cache`, `/server_info`, `/model_info`, and worker KV metadata discovery.
+They do not alter router-to-router snapshot fetching. Cleartext h2c workers keep
+using the h2c client; HTTPS workers use the negotiating client and can reach HTTP/2
+through ALPN. Native gRPC is a separate, currently cleartext path; gRPC TLS and
+mTLS are not enabled by these flags.
 
 ## Native gRPC
 

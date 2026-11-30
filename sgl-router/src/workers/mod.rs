@@ -6,6 +6,7 @@ pub mod decode_gate;
 pub mod introspect;
 pub mod manager;
 pub mod registry;
+pub(crate) mod tls;
 pub mod worker;
 
 pub use decode_gate::{DecodeGate, DecodeSlot};

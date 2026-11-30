@@ -7,6 +7,7 @@ use anyhow::{anyhow, bail, ensure, Context, Result};
 use clap::Parser;
 use reqwest::header::HeaderValue;
 use std::num::NonZeroU32;
+use std::path::PathBuf;
 
 use crate::config::sampling::{parse_sampling_overrides, ConflictPolicy};
 use crate::config::types::is_selector_empty;
@@ -14,12 +15,14 @@ use crate::config::{
     default_cb_cool_down, default_cb_threshold, default_host, default_port,
     default_proxy_request_timeout_secs, default_shutdown_drain_secs,
     default_stale_request_timeout_secs, resolve_mode, AffinityConfig, AffinityMode, BalancedBy,
-    CacheAwareConfig, CachePrefixProvider, ChatRoutingKind, CircuitBreakerConfig, Config,
-    DecodePolicyKind, DiscoveryBackend, DpRankPolicy, EligibilityConfig, FilterKind, FusedTerm,
-    InflightLoadConfig, K8sDiscoveryConfig, K8sDiscoveryMode, KvIndexerEndpointConfig, LogFormat,
-    ModelConfig, ObservabilityConfig, PolicyKind, ProxyConfig, ServerConfig, SessionAffinityMode,
+    CacheAwareConfig, CachePrefixProvider, ChatRoutingKind, CircuitBreakerConfig,
+    ClientIdentityConfig, Config, DecodePolicyKind, DiscoveryBackend, DpRankPolicy,
+    EligibilityConfig, FilterKind, FusedTerm, InflightLoadConfig, K8sDiscoveryConfig,
+    K8sDiscoveryMode, KvIndexerEndpointConfig, LogFormat, ModelConfig, ObservabilityConfig,
+    PolicyKind, ProxyConfig, ServerConfig, ServerTlsConfig, SessionAffinityMode,
     StaticUrlsDiscoveryConfig, StickyConfig, StickyFallbackKind, TokenizerBackend, TokenizerConfig,
-    DEFAULT_FUSE, DEFAULT_KV_BOOTSTRAP_FETCH_TIMEOUT_CAP_MS, DEFAULT_KV_BOOTSTRAP_TIMEOUT_MS,
+    WorkerTlsConfig, DEFAULT_FUSE, DEFAULT_KV_BOOTSTRAP_FETCH_TIMEOUT_CAP_MS,
+    DEFAULT_KV_BOOTSTRAP_TIMEOUT_MS,
 };
 use crate::policies_reorg::admission::AdmissionLimits;
 use crate::policies_reorg::factory::AffinitySpec;
@@ -37,7 +40,7 @@ const DEFAULT_KV_INDEXER_QUERY_MAX_INFLIGHT: usize = sgl_kv_indexer::DEFAULT_QUE
 pub struct Cli {
     #[command(flatten, next_help_heading = "Model, tokenizer and sampling")]
     pub model: ModelArgs,
-    #[command(flatten, next_help_heading = "Server, timeouts and logging")]
+    #[command(flatten, next_help_heading = "Server, timeouts, logging and TLS")]
     pub server: ServerArgs,
     #[command(
         flatten,
@@ -130,6 +133,26 @@ pub struct ServerArgs {
     /// Port to bind the HTTP server to.
     #[arg(long, default_value_t = default_port())]
     pub port: u16,
+
+    /// PEM certificate chain for HTTPS on the router's HTTP listener; requires --tls-key-path.
+    #[arg(long, value_name = "PEM")]
+    pub tls_cert_path: Option<PathBuf>,
+
+    /// PEM private key for HTTPS on the router's HTTP listener; requires --tls-cert-path.
+    #[arg(long, value_name = "PEM")]
+    pub tls_key_path: Option<PathBuf>,
+
+    /// PEM client certificate sent to HTTPS workers; requires --client-key-path.
+    #[arg(long, value_name = "PEM")]
+    pub client_cert_path: Option<PathBuf>,
+
+    /// PEM private key sent to HTTPS workers; requires --client-cert-path.
+    #[arg(long, value_name = "PEM")]
+    pub client_key_path: Option<PathBuf>,
+
+    /// Additional PEM CA bundles for verifying HTTPS workers; repeatable or accepts multiple paths.
+    #[arg(long, value_name = "PEM", num_args = 1..)]
+    pub ca_cert_paths: Vec<PathBuf>,
 
     /// Port for the native gRPC server (`sglang.api.v1.SglangService`, which
     /// engines serve with `--grpc-port`); requests reach engines over their gRPC port.
@@ -688,6 +711,35 @@ impl Cli {
             .as_deref()
             .map(|key| bearer(key, "--worker-management-api-key"))
             .transpose()?;
+        ensure!(
+            self.server.tls_cert_path.is_some() == self.server.tls_key_path.is_some(),
+            "--tls-cert-path and --tls-key-path must be provided together"
+        );
+        let inbound_tls = self
+            .server
+            .tls_cert_path
+            .take()
+            .zip(self.server.tls_key_path.take())
+            .map(|(cert_path, key_path)| ServerTlsConfig {
+                cert_path,
+                key_path,
+            });
+        ensure!(
+            self.server.client_cert_path.is_some() == self.server.client_key_path.is_some(),
+            "--client-cert-path and --client-key-path must be provided together"
+        );
+        let worker_tls = WorkerTlsConfig {
+            client_identity: self
+                .server
+                .client_cert_path
+                .take()
+                .zip(self.server.client_key_path.take())
+                .map(|(cert_path, key_path)| ClientIdentityConfig {
+                    cert_path,
+                    key_path,
+                }),
+            ca_cert_paths: std::mem::take(&mut self.server.ca_cert_paths),
+        };
         let config = Config {
             server: ServerConfig {
                 host: self.server.host,
@@ -697,6 +749,8 @@ impl Cli {
                 termination_grace_secs: self.server.termination_grace_secs,
                 worker_auth,
                 worker_management_auth,
+                inbound_tls,
+                worker_tls,
             },
             observability: ObservabilityConfig {
                 log_level: self.server.log_level,
@@ -1451,6 +1505,77 @@ mod tests {
         let argv = std::iter::once("sgl-router").chain(args.iter().copied());
         let cli = Cli::try_parse_from(argv).map_err(|e| anyhow!("{e}"))?;
         cli.into_config()
+    }
+
+    #[test]
+    fn tls_credentials_must_be_supplied_in_pairs() {
+        for (args, expected) in [
+            (
+                vec!["--tls-cert-path", "server.pem"],
+                "--tls-cert-path and --tls-key-path must be provided together",
+            ),
+            (
+                vec!["--tls-key-path", "server-key.pem"],
+                "--tls-cert-path and --tls-key-path must be provided together",
+            ),
+            (
+                vec!["--client-cert-path", "client.pem"],
+                "--client-cert-path and --client-key-path must be provided together",
+            ),
+            (
+                vec!["--client-key-path", "client-key.pem"],
+                "--client-cert-path and --client-key-path must be provided together",
+            ),
+        ] {
+            let error = into_config(
+                &[
+                    "--model-id",
+                    "tiny",
+                    "--worker-urls",
+                    "http://localhost:30000",
+                ]
+                .into_iter()
+                .chain(args.iter().copied())
+                .collect::<Vec<_>>(),
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains(expected), "got: {error:#}");
+        }
+    }
+
+    #[test]
+    fn tls_config_preserves_server_and_worker_roles_and_ca_paths() {
+        let config = into_config(&[
+            "--model-id",
+            "tiny",
+            "--worker-urls",
+            "https://localhost:30000",
+            "--tls-cert-path",
+            "router-chain.pem",
+            "--tls-key-path",
+            "router-key.pem",
+            "--client-cert-path",
+            "router-client-chain.pem",
+            "--client-key-path",
+            "router-client-key.pem",
+            "--ca-cert-paths",
+            "private-root.pem",
+            "intermediate-roots.pem",
+        ])
+        .unwrap();
+        let inbound = config.server.inbound_tls.unwrap();
+        assert_eq!(inbound.cert_path, PathBuf::from("router-chain.pem"));
+        assert_eq!(inbound.key_path, PathBuf::from("router-key.pem"));
+        let worker = config.server.worker_tls;
+        let identity = worker.client_identity.unwrap();
+        assert_eq!(identity.cert_path, PathBuf::from("router-client-chain.pem"));
+        assert_eq!(identity.key_path, PathBuf::from("router-client-key.pem"));
+        assert_eq!(
+            worker.ca_cert_paths,
+            ["private-root.pem", "intermediate-roots.pem"]
+                .map(PathBuf::from)
+                .to_vec()
+        );
     }
 
     const MODEL_ARGS: &[&str] = &[

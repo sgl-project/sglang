@@ -2,6 +2,7 @@ use crate::config::sampling::SamplingOverrides;
 use reqwest::header::HeaderValue;
 use serde::Deserialize;
 use std::num::NonZeroU32;
+use std::path::PathBuf;
 
 /// Single-model configuration built and validated by [`crate::config::Cli::into_config`].
 #[derive(Debug, Clone)]
@@ -309,6 +310,28 @@ impl std::fmt::Display for StickyFallbackKind {
     }
 }
 
+/// PEM certificate and key for the router's HTTPS listener.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerTlsConfig {
+    pub cert_path: PathBuf,
+    pub key_path: PathBuf,
+}
+
+/// Client identity presented by the router to HTTPS workers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientIdentityConfig {
+    pub cert_path: PathBuf,
+    pub key_path: PathBuf,
+}
+
+/// TLS trust and optional client identity shared by all worker HTTP requests.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WorkerTlsConfig {
+    pub client_identity: Option<ClientIdentityConfig>,
+    /// Additional PEM trust bundles, added to the platform's normal roots.
+    pub ca_cert_paths: Vec<PathBuf>,
+}
+
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
     pub host: String,
@@ -325,6 +348,10 @@ pub struct ServerConfig {
     pub worker_auth: Option<HeaderValue>,
     /// `Authorization` required by Worker management mutation endpoints.
     pub worker_management_auth: Option<HeaderValue>,
+    /// Optional TLS for the router's HTTP listener; native gRPC remains separate.
+    pub inbound_tls: Option<ServerTlsConfig>,
+    /// TLS settings for every router-to-worker HTTP request.
+    pub worker_tls: WorkerTlsConfig,
 }
 
 impl ServerConfig {
@@ -357,6 +384,8 @@ impl Default for ServerConfig {
             termination_grace_secs: None,
             worker_auth: None,
             worker_management_auth: None,
+            inbound_tls: None,
+            worker_tls: WorkerTlsConfig::default(),
         }
     }
 }
