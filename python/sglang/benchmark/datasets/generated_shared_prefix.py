@@ -1,3 +1,5 @@
+import hashlib
+import json
 import math
 import pickle
 import random
@@ -141,7 +143,7 @@ def get_gen_prefix_cache_path(
     ordered: bool = False,
     fast_prepare: bool = False,
 ):
-    """Use a versioned key because legacy caches mixed ordered and fast modes."""
+    """Key generated prompts to the active tokenizer configuration."""
     cache_dir = Path.home() / ".cache" / "sglang" / "benchmark"
 
     suffix = ""
@@ -157,10 +159,27 @@ def get_gen_prefix_cache_path(
     if fast_prepare:
         suffix += "_fast"
 
+    backend = getattr(tokenizer, "backend_tokenizer", None)
+    backend_config = (
+        backend.to_str()
+        if backend is not None
+        else json.dumps(tokenizer.get_vocab(), sort_keys=True)
+    )
+    tokenizer_type = type(tokenizer)
+    identity = json.dumps(
+        (
+            tokenizer_type.__module__,
+            tokenizer_type.__qualname__,
+            str(getattr(tokenizer, "name_or_path", "")),
+            getattr(tokenizer, "all_special_ids", []),
+            getattr(tokenizer, "clean_up_tokenization_spaces", None),
+            backend_config,
+        )
+    )
+    tokenizer_key = hashlib.sha256(identity.encode()).hexdigest()[:20]
     cache_key = (
-        f"gen_shared_prefix_v2_{seed}_{num_groups}_{prompts_per_group}_"
-        f"{system_prompt_len}_{question_len}_{output_len}{suffix}_"
-        f"{tokenizer.__class__.__name__}.pkl"
+        f"gen_shared_prefix_v3_{seed}_{num_groups}_{prompts_per_group}_"
+        f"{system_prompt_len}_{question_len}_{output_len}{suffix}_{tokenizer_key}.pkl"
     )
     return cache_dir / cache_key
 
@@ -198,31 +217,33 @@ def sample_generated_shared_prefix_requests(
     if input_ids and num_turns > 1:
         raise ValueError("Token-id prompts require num_turns=1")
 
-    cache_path = get_gen_prefix_cache_path(
-        seed,
-        num_groups,
-        prompts_per_group,
-        system_prompt_len,
-        question_len,
-        output_len,
-        tokenizer,
-        group_distribution=group_distribution,
-        zipf_alpha=zipf_alpha,
-        input_ids=input_ids,
-        ordered=ordered,
-        fast_prepare=fast_prepare,
-    )
     # range_ratio != 1 / num_turns > 1 perturb the payload but are not in the
     # cache key; send_routing_key embeds a per-run uuid + timestamp that is
     # meaningless to cache. Bypass for these pre-existing reasons only.
-    should_cache = range_ratio == 1 and not send_routing_key and num_turns == 1
 
-    if should_cache and cache_path.exists():
+    cache_path = None
+    if range_ratio == 1 and not send_routing_key and num_turns == 1:
+        cache_path = get_gen_prefix_cache_path(
+            seed,
+            num_groups,
+            prompts_per_group,
+            system_prompt_len,
+            question_len,
+            output_len,
+            tokenizer,
+            group_distribution=group_distribution,
+            zipf_alpha=zipf_alpha,
+            input_ids=input_ids,
+            ordered=ordered,
+            fast_prepare=fast_prepare,
+        )
+
+    if cache_path is not None and cache_path.exists():
         print(f"\nLoading cached generated input data from {cache_path}")
         with open(cache_path, "rb") as f:
             return pickle.load(f)
 
-    if not should_cache:
+    if cache_path is None:
         print(f"\nCache bypassed ({range_ratio=}, {send_routing_key=}, {num_turns=})")
 
     print(
@@ -358,7 +379,7 @@ def sample_generated_shared_prefix_requests(
             f"Average question length: {sum(question_token_lens) / len(all_questions):.1f} tokens\n"
         )
 
-    if should_cache:
+    if cache_path is not None:
         cache_path.parent.mkdir(parents=True, exist_ok=True)
         print(f"Caching generated input data to {cache_path}")
         with open(cache_path, "wb") as f:
