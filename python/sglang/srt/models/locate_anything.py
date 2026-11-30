@@ -40,8 +40,8 @@ from sglang.srt.models.kimi_vl_moonvit import MoonVitPretrainedModel
 from sglang.srt.models.qwen2 import Qwen2ForCausalLM
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.sampling.custom_logit_processor import (
-    ROW_PREFIX_KEY,
     CustomLogitProcessor,
+    row_output_ids,
 )
 
 logger = logging.getLogger(__name__)
@@ -366,7 +366,7 @@ class LocateAnythingBoxGrammarLogitProcessor(CustomLogitProcessor):
             # <box>: a closed <box>...</box> in a few-shot / multi-turn prompt is
             # harmless (last_open finds no open box here), but an unclosed <box>
             # left dangling in the prompt would not be constrained.
-            output_ids = [*req.output_ids, *params.get(ROW_PREFIX_KEY, ())]
+            output_ids = list(row_output_ids(req, params))
 
             # Find the last box_start; if a box_end follows it, no box is open.
             try:
