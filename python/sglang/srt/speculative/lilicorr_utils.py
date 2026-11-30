@@ -15,7 +15,6 @@ from sglang.srt.runtime_context import get_exec
 from sglang.srt.speculative.dflash_utils import _get_dflash_config
 from sglang.srt.speculative.dspark_components.dspark_draft import (
     ForceGreedy,
-    resolve_greedy_mask,
     resolve_greedy_rows_by_slot,
 )
 
@@ -187,7 +186,7 @@ def propose_lilicorr_block(
     lm_head,
     embed_tokens,
     anchor: Optional[torch.Tensor],
-    sampling_info=None,
+    sampling_info,
     sampling_enabled: bool = False,
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
     bs, block_size, hidden_size = draft_hidden.shape
@@ -222,13 +221,13 @@ def propose_lilicorr_block(
         anchor_valid=anchor_valid,
     )
     device = draft_hidden.device
-    if sampling_enabled and sampling_info is not None:
+    if sampling_enabled:
         # A greedy row's temperature may be 0, and it divides before greedy_mask applies.
         temperatures = sampling_info.temperatures.view(-1)[:bs].float().clamp_min(1e-5)
     else:
         temperatures = torch.ones(bs, dtype=torch.float32, device=device)
     greedy_mask = (
-        resolve_greedy_mask(bs=bs, sampling_info=sampling_info, device=device)
+        (sampling_info.top_ks <= 1).view(-1)
         if sampling_enabled
         else torch.ones(bs, dtype=torch.bool, device=device)
     )
@@ -315,7 +314,7 @@ class LiLiCorrDraftSampler:
             self.anchor_valid[count:].fill_(False)
 
     def prepare_step(self, *, bs: int, sampling_info) -> None:
-        self._force_greedy.set(sampling_info is None)
+        self._force_greedy.set(sampling_info.facts.all_greedy)
 
     def __call__(
         self, hidden_states: torch.Tensor, input_ids, req_pool_indices
