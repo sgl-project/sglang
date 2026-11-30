@@ -390,8 +390,8 @@ class StepPenalties:
         )
 
     def for_another_launch(self) -> StepPenalties:
-        """The same rows for another launch, whose penalties are built from the
-        counts then."""
+        """A copy without this launch's built penalties: the copy builds its own
+        from the counts at its launch."""
         return dataclasses.replace(self)
 
     def _params(self, tables: PenaltyTables) -> _StepParams:

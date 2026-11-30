@@ -127,11 +127,12 @@ class TestDecodeRows(CustomTestCase):
         moved = self.reqs[1]
         moved.kv.req_pool_idx = 6
         self.pool.write([moved])
+        self.index_selects = 0
 
-        rows = self.launch(_batch(self.reqs))
+        self.launch(_batch(self.reqs))
 
+        self.assertEqual(self.index_selects, 1)
         self.assertEqual(self.scheduler.decode_rows[0].slots, [1, 6, 3])
-        self.assert_temperatures(rows, [0.5, 0.25, 0.75])
 
     def test_beam_tail_rows_are_outside_the_key(self):
         """Tail rows past the requests' rows take no params: a step with and

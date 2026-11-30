@@ -5512,26 +5512,23 @@ class Scheduler(
             rows = self.sampling_params_pool.gather(
                 req_pool_indices, req_pool_indices_cpu
             )
-            batch.sampling_info.set_step_state(batch.reqs, rows)
-            return
-
-        decode_rows = self.decode_rows.get(mb_id)
-        slots = req_pool_indices_cpu.tolist()
-        if (
-            decode_rows is None
-            or decode_rows.reqs != batch.reqs
-            or decode_rows.slots != slots
-        ):
-            decode_rows = self.decode_rows[mb_id] = DecodeRows(
-                reqs=list(batch.reqs),
-                slots=slots,
-                sampling_rows=self.sampling_params_pool.gather(
-                    req_pool_indices, req_pool_indices_cpu
-                ),
-            )
-        batch.sampling_info.set_step_state(
-            batch.reqs, decode_rows.sampling_rows.for_another_launch()
-        )
+        else:
+            decode_rows = self.decode_rows.get(mb_id)
+            slots = req_pool_indices_cpu.tolist()
+            if (
+                decode_rows is None
+                or decode_rows.reqs != batch.reqs
+                or decode_rows.slots != slots
+            ):
+                decode_rows = self.decode_rows[mb_id] = DecodeRows(
+                    reqs=list(batch.reqs),
+                    slots=slots,
+                    sampling_rows=self.sampling_params_pool.gather(
+                        req_pool_indices, req_pool_indices_cpu
+                    ),
+                )
+            rows = decode_rows.sampling_rows.for_another_launch()
+        batch.sampling_info.set_step_state(batch.reqs, rows)
 
     @scheduler_stage_method(SCHEDULER_STAGE_RUN_BATCH)
     def run_batch(
