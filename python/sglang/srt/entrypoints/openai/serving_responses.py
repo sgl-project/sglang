@@ -2019,6 +2019,8 @@ class OpenAIServingResponses(OpenAIServingChat):
             return "".join(p.get("text", "") for p in parts)
         # Other parts keep only their text, as in the string path above, so
         # parts chat validation rejects (input_file, untyped, refusal) drop out.
+        # NOTE: adjacent text parts merge with "" like the string path; chat
+        # templates join separate text parts with " " or render each one apart.
         chat_parts = []
         skipped_image = False
         for part in parts:
@@ -2028,7 +2030,11 @@ class OpenAIServingResponses(OpenAIServingChat):
             elif part_type in _TOOL_OUTPUT_MEDIA_PART_TYPES:
                 chat_parts.append(cls._normalize_response_content_part_for_chat(part))
             elif "text" in part:
-                chat_parts.append({"type": "text", "text": part["text"]})
+                if chat_parts and chat_parts[-1]["type"] == "text":
+                    text = chat_parts[-1]["text"] + part["text"]
+                    chat_parts[-1] = {"type": "text", "text": text}
+                else:
+                    chat_parts.append({"type": "text", "text": part["text"]})
         if skipped_image and not any(
             p["type"] != "text" or p["text"] for p in chat_parts
         ):

@@ -202,8 +202,7 @@ class CustomToolReplayTestCase(CustomTestCase):
         self.assertEqual(
             with_image["content"],
             [
-                {"type": "text", "text": "/work"},
-                {"type": "text", "text": "space"},
+                {"type": "text", "text": "/workspace"},
                 {
                     "type": "image_url",
                     "image_url": {"url": "data:image/png;base64,AA", "detail": "auto"},
