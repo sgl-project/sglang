@@ -655,6 +655,60 @@ def test_qwen4_exp_and_mtp_post_load_weights_refresh_hc_packed_weights(monkeypat
     torch.testing.assert_close(out_after, ref_after, atol=1e-2, rtol=1e-2)
 
 
+@pytest.mark.skipif(_IS_HIP, reason="CUDA-only HyperConnection prefill fusion")
+def test_gated_residual_prepare_fused_weights_skips_in_deterministic_mode(monkeypatch):
+    """Regression: --enable-deterministic-inference is resolved in RuntimeContext
+    before ModelRunner.maybe_enable_batch_invariant_mode() runs after load_model().
+    prepare_fused_weights() must skip packing and down+gate aliasing when
+    deterministic mode is configured, avoiding ~600 MiB of dead packed weights
+    and preserving load_format='direct' compatibility."""
+    from types import SimpleNamespace
+
+    from sglang.srt.layers import hyperconnection as hc_mod
+    from sglang.srt.layers.hyperconnection import GatedResidual, HyperConnectionConfig
+    from sglang.srt.model_executor.model_runner_components.weight_updater import (
+        _direct_weight_update_error,
+    )
+
+    cfg = HyperConnectionConfig(
+        hc_count=4,
+        hidden_size=256,
+        params_dtype=torch.bfloat16,
+        hc_lowrank=16,
+        hc_per_branch_norm=True,
+    )
+
+    # Simulate ModelRunner.load_model() order: RuntimeContext reports
+    # enable_deterministic_inference=True before is_batch_invariant_mode_enabled().
+    monkeypatch.setattr(hc_mod, "is_batch_invariant_mode_enabled", lambda: False)
+    monkeypatch.setattr(
+        hc_mod,
+        "get_exec",
+        lambda: SimpleNamespace(
+            deterministic=SimpleNamespace(enable_deterministic_inference=True)
+        ),
+    )
+
+    hc = GatedResidual(cfg).to(device="cuda", dtype=torch.bfloat16).eval()
+    ptr_down = hc.input_mix_weight_down.weight.data_ptr()
+    ptr_gate = hc.block_inject_weight.weight.data_ptr()
+    hc.prepare_fused_weights()
+
+    assert hc._fused_down_gate_weight is None
+    assert hc._packed_up_weight is None
+    assert _direct_weight_update_error(hc) is None
+    assert hc.input_mix_weight_down.weight.data_ptr() == ptr_down
+    assert hc.block_inject_weight.weight.data_ptr() == ptr_gate
+
+    x = torch.randn(64, 4 * 256, device="cuda", dtype=torch.bfloat16) * 0.2
+    with torch.no_grad():
+        _, res = hc.mix(x)
+    assert res[2] is None
+    assert hc._fused_down_gate_weight is None
+    assert hc._packed_up_weight is None
+    assert _direct_weight_update_error(hc) is None
+
+
 if __name__ == "__main__":
     import sys
 

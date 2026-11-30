@@ -15,11 +15,21 @@ from sglang.srt.layers.hc_mix_flydsl import (
     flydsl_hc_mix_weights_supported,
     weight_cache_key,
 )
+from sglang.srt.runtime_context import get_exec
 from sglang.srt.utils import is_gfx95_supported, is_hip, is_npu
 
 _is_hip = is_hip()
 _use_aiter = envs.SGLANG_USE_AITER.get() and _is_hip
 _is_npu = is_npu()
+
+
+def _is_deterministic_inference() -> bool:
+    if is_batch_invariant_mode_enabled():
+        return True
+    try:
+        return bool(get_exec().deterministic.enable_deterministic_inference)
+    except ValueError:
+        return False
 
 
 @lru_cache(None)
@@ -322,6 +332,8 @@ class GatedResidual(nn.Module):
         captured weight storage freed or recycled while in-place hot reloads
         (``param.data.copy_``) still update the fused buffer directly.
         """
+        if _is_deterministic_inference():
+            return
         if (
             self._jit_combine_logits_ok
             and hasattr(self, "input_mix_weight_down")
@@ -586,8 +598,8 @@ class GatedResidual(nn.Module):
             and self.input_mix_weight_down.weight.dtype == hyper_input_normed.dtype
             and self.input_mix_weight_up.weight.dtype == hyper_input_normed.dtype
             and self.input_mix_weight_up.weight.is_contiguous()
-            and not is_batch_invariant_mode_enabled()
             and not torch.compiler.is_compiling()
+            and not _is_deterministic_inference()
         ):
             from sglang.kernels.ops.elementwise.hc_mix import hc_mix_up_gate
 
@@ -629,8 +641,8 @@ class GatedResidual(nn.Module):
             and hyper_input_normed.dtype in (torch.bfloat16, torch.float16)
             and self.input_mix_weight_down.weight.dtype == hyper_input_normed.dtype
             and self.block_inject_weight.weight.dtype == hyper_input_normed.dtype
-            and not is_batch_invariant_mode_enabled()
             and not torch.compiler.is_compiling()
+            and not _is_deterministic_inference()
         ):
             # Fallback when up-projection cannot use hc_mix_up_gate.
             mixed_input, gate_state = self._mix_and_gate_compute(
