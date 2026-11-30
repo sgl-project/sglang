@@ -787,6 +787,7 @@ def redact_secret_cli_args(
         if argument == "--":
             # Everything after "--" is positional; redacting is a no-op
             # unless a value is a URL with userinfo.
+            result.append(argument)
             result.extend(redact_url_credentials(arg) for arg in argv[index + 1 :])
             break
         name, separator, value = argument.partition("=")

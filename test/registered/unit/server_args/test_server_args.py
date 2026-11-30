@@ -1282,6 +1282,27 @@ class TestModelPathCredentialRedaction(CustomTestCase):
             ],
         )
 
+    def test_cli_redaction_preserves_separator_and_redacts_positional_tail(self):
+        for tail in (
+            [],
+            ["--looks-like-an-option", "plain-model"],
+            [
+                "--api-key",
+                "positional-value",
+                "redis://alice:secret@localhost:6379/model",
+            ],
+        ):
+            with self.subTest(tail=tail):
+                argv = ["--port", "30000", "--", *tail]
+                expected_tail = [
+                    "redis://localhost:6379/model" if arg.startswith("redis://") else arg
+                    for arg in tail
+                ]
+                self.assertEqual(
+                    server_args_module.redact_secret_cli_args(argv),
+                    ["--port", "30000", "--", *expected_tail],
+                )
+
     def test_launch_command_strips_url_userinfo(self):
         args = prepare_server_args(
             [
