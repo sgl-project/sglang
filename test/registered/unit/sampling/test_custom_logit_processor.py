@@ -21,6 +21,7 @@ from sglang.srt.parser.inkling_tokenizer import (
 )
 from sglang.srt.sampling.custom_logit_processor import (
     NGRAM_OUTPUT_ONLY_KEY,
+    ROW_PREFIX_KEY,
     CustomLogitProcessor,
     DeepseekOCRNoRepeatNGramLogitProcessor,
     DeepSeekR1ThinkingBudgetLogitProcessor,
@@ -32,7 +33,9 @@ from sglang.srt.sampling.custom_logit_processor import (
 from sglang.srt.sampling.sampling_batch_info import (
     ProcessorEntry,
     SamplingBatchInfo,
+    SamplingFacts,
 )
+from sglang.srt.sampling.sampling_params_pool import SamplingRows
 from sglang.test.test_utils import CustomTestCase
 
 
@@ -66,13 +69,8 @@ class TestApplyCustomLogitProcessor(CustomTestCase):
             top_ps=torch.ones(batch_size),
             top_ks=torch.zeros(batch_size, dtype=torch.int32),
             min_ps=torch.zeros(batch_size),
-            is_all_greedy=False,
-            is_any_greedy=False,
-            need_top_p_sampling=False,
-            need_top_k_sampling=False,
-            need_min_p_sampling=False,
             vocab_size=4,
-            has_custom_logit_processor=True,
+            facts=SamplingFacts(custom_logit_processor=True),
             custom_params=params,
             custom_logit_processor={
                 0: ProcessorEntry(
@@ -133,7 +131,9 @@ class TestCustomLogitProcessorRows(CustomTestCase):
                     "sglang.srt.sampling.sampling_batch_info.get_exec",
                     return_value=exec_context,
                 ):
-                    info.set_step_state(reqs)
+                    rows = SamplingRows(**dict.fromkeys(SamplingRows._fields))
+                    rows = rows._replace(facts=SamplingFacts())
+                    info.set_step_state(reqs, rows, num_prefill_rows=0)
                 logits = torch.full((3, 4), -1.0)
                 apply_custom_logit_processor(logits, info)
                 want = [float(rid) if rid in opted_in else -1.0 for rid in order]
@@ -868,6 +868,72 @@ class TestNGramProcessorBatchEdits(CustomTestCase):
         finally:
             torch.cuda.set_sync_debug_mode(previous)
         self.assertTrue(torch.equal(result.cpu(), self._expected()))
+
+
+class TestRowPrefixReadsAsOutput(CustomTestCase):
+    """A verify row with a draft prefix reads as a request whose output holds it."""
+
+    def _check(self, processor, params, prompt, output, prefixes, vocab):
+        for prefix in prefixes:
+            with self.subTest(processor=type(processor).__name__, prefix=prefix):
+                as_prefix = processor(
+                    torch.zeros(1, vocab),
+                    [
+                        {
+                            **params,
+                            "__req__": _make_req(prompt, output),
+                            ROW_PREFIX_KEY: prefix,
+                        }
+                    ],
+                )
+                as_output = processor(
+                    torch.zeros(1, vocab),
+                    [{**params, "__req__": _make_req(prompt, output + prefix)}],
+                )
+                self.assertTrue(torch.equal(as_prefix, as_output))
+
+    def test_thinking_budget(self):
+        p = Qwen3ThinkingBudgetLogitProcessor
+        # Under the budget, at it without a newline, at it after one.
+        self._check(
+            p(),
+            {"thinking_budget": 4},
+            [p.THINKING_START_TOKEN_ID],
+            [100, 101, 102],
+            [[], [103], [103, p.NEW_LINE_TOKEN_ID]],
+            vocab=200000,
+        )
+
+    def test_page_guard(self):
+        page, eos, img = 7, 1, 50
+        params = {"max_page_tokens": 3, "page_token_id": page, "eos_token_id": eos}
+        # One page open of two, then the page's cap, then the last page open.
+        self._check(
+            DeepseekOCRNoRepeatNGramLogitProcessor(),
+            params,
+            [page, img, page, img],
+            [page, 10],
+            [[], [11, 12], [page]],
+            vocab=100,
+        )
+
+    def test_page_guard_state_counts_committed_output_only(self):
+        page = 7
+        req = _make_req([page, 50, page, 50], [page, 10])
+        DeepseekOCRNoRepeatNGramLogitProcessor()(
+            torch.zeros(1, 100),
+            [
+                {
+                    "__req__": req,
+                    "max_page_tokens": 3,
+                    "page_token_id": page,
+                    "eos_token_id": 1,
+                    ROW_PREFIX_KEY: [page, 11],
+                }
+            ],
+        )
+        st = req.page_guard_state
+        self.assertEqual((st.seen, st.marks, st.last), (2, 1, 0))
 
 
 if __name__ == "__main__":
