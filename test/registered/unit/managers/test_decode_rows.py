@@ -29,11 +29,12 @@ def _req(slot, temperature=1.0, penalty_index=None):
         ),
         filler_seed=0,
         penalty_index=penalty_index,
+        logit_bias_entries=None,
     )
 
 
 class _SamplingInfo:
-    def set_step_state(self, reqs, rows):
+    def set_step_state(self, reqs, rows, *, num_prefill_rows):
         self.rows = rows
 
 
@@ -46,6 +47,7 @@ def _batch(reqs, slots=None, forward_mode=ForwardMode.DECODE):
         req_pool_indices=indices,
         req_pool_indices_cpu=indices.clone(),
         forward_mode=forward_mode,
+        num_prefill_rows=lambda: 0,
         sampling_info=_SamplingInfo(),
     )
 
