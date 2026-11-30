@@ -1295,6 +1295,9 @@ class SchedulerBatchResultProcessor:
                     self._accept_grammar_tokens(req, next_token_id)
                 req.grammar.finished = req.finished()
 
+        if get_disagg().disaggregation_decode_enable_offload_kvcache:
+            self.decode_offload_manager.flush_offloads()
+
         if auxiliary_output is not None:
             self.consume_auxiliary_output(
                 batch,
@@ -1626,7 +1629,7 @@ class SchedulerBatchResultProcessor:
             get_disagg().disaggregation_decode_enable_offload_kvcache
             and not req.finished()
         ):
-            self.decode_offload_manager.offload_kv_cache(req)
+            self.decode_offload_manager.offload_kv_cache(req, flush=False)
 
         if req.finished():
             if not self._mamba_can_cache_finished_req(req, result, i):
@@ -1648,7 +1651,7 @@ class SchedulerBatchResultProcessor:
 
             if get_disagg().disaggregation_decode_enable_offload_kvcache:
                 # The release waits for every Device->Host copy of the request to land.
-                self.decode_offload_manager.offload_kv_cache(req)
+                self.decode_offload_manager.offload_kv_cache(req, flush=False)
                 self.decode_offload_manager.finalize_release_on_finish(req)
             else:
                 self._prepare_kv_cache_release(req)

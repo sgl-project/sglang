@@ -378,7 +378,7 @@ class TestFinishedMambaSpecCheckpoint(CustomTestCase):
                 _make_processor(),
                 tree_cache=tree,
                 decode_offload_manager=SimpleNamespace(
-                    offload_kv_cache=lambda req: True,
+                    offload_kv_cache=MagicMock(return_value=True),
                     finalize_release_on_finish=lambda req: None,
                 ),
             )
@@ -388,6 +388,9 @@ class TestFinishedMambaSpecCheckpoint(CustomTestCase):
             self.assertTrue(req.finished())
 
             processor._handle_finish_state_updated_req(req, batch, result, 0, None)
+            processor.decode_offload_manager.offload_kv_cache.assert_called_once_with(
+                req, flush=False
+            )
             self.assertTrue(req.skip_radix_cache_insert)
             self.assertFalse(req.kv.is_kv_released)
             release_kv_cache(req, tree, checkpoint=True)

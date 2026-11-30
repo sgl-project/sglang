@@ -18,7 +18,7 @@ from sglang.srt.disaggregation.decode_kvcache_offload_manager import (
     DecodeKVCacheOffloadManager,
     OffloadedState,
 )
-from sglang.srt.managers.cache_controller import HiCacheAck
+from sglang.srt.managers.cache_controller import HiCacheAck, HiCacheController
 from sglang.srt.managers.schedule_batch import ReqKvInfo
 from sglang.srt.managers.scheduler_components.batch_result_processor import (
     SchedulerBatchResultProcessor,
@@ -208,6 +208,51 @@ class TestReleaseFinishedReq(unittest.TestCase):
         self.assertEqual(manager.offloaded_state[new_req].inc_len, 4)
         self.assertEqual(manager.offload_inflight[new_req], 1)
         self.assertIn(2, manager.ongoing_offload)
+
+    def test_batched_offloads_keep_request_ownership_through_host_pressure(self):
+        manager, _ = _make_manager(pool_size=32, page_size=4)
+        manager.request_counter = 0
+        manager.offload_stride = 4
+        cc = object.__new__(HiCacheController)
+        cc.mem_pool_host = manager.decode_host_mem_pool = MagicMock()
+        cc.mem_pool_host.layout = "layer_first"
+        cc.mem_pool_host.size_per_token = 2
+        cc.mem_pool_host.alloc.side_effect = [torch.arange(4), None, torch.arange(4, 8)]
+        cc.mem_pool_device = MagicMock()
+        cc.io_backend = "direct"
+        cc.kv_storage = cc.write_fence_stream = None
+        cc.ack_write_queue, cc.write_queue = [], []
+        cc.l2_transfer_engine = MagicMock()
+        cc.get_hash_str = get_hash_str
+        cc.write_storage = MagicMock(side_effect=[10, 11])
+        manager.cache_controller = cc
+        reqs = [
+            _make_mock_req(0, kv_committed_len=4, kv_allocated_len=4, rid=i)
+            for i in range(3)
+        ]
+        for i, req in enumerate(reqs):
+            req.output_ids = [i] * 5
+        self.assertTrue(manager.offload_kv_cache(reqs[0], flush=False))
+        self.assertFalse(manager.offload_kv_cache(reqs[1], flush=False))
+        self.assertTrue(manager.offload_kv_cache(reqs[2], flush=False))
+        manager.finalize_release_on_finish(reqs[0])
+        self.assertEqual(cc.ack_write_queue, [])
+        self.assertEqual(manager.offloaded_state[reqs[1]].inc_len, 0)
+
+        manager.flush_offloads()
+        (ack,) = cc.ack_write_queue
+        self.assertEqual(ack.node_ids, [1, 3])
+        self.assertEqual(ack.num_tokens, 8)
+        cc.l2_transfer_engine.submit_device_to_host.assert_called_once()
+        manager._check_offload_progress(1)
+        self.assertNotIn(reqs[0], manager.offloading_reqs)
+        self.assertEqual(manager.ongoing_backup[10][0], 0)
+        self.assertEqual(manager.ongoing_backup[11][0], 2)
+        for call, token, start in zip(cc.write_storage.call_args_list, (0, 2), (0, 4)):
+            slots, tokens = call.args
+            self.assertEqual(slots.tolist(), list(range(start, start + 4)))
+            self.assertEqual(tokens, [token] * 4)
+            self.assertEqual(call.kwargs["hash_value"], [get_hash_str(tokens, "")])
 
     def test_finished_offload_ack_waits_for_other_inflight_writes(self):
         manager, freed = _make_manager(pool_size=32)
