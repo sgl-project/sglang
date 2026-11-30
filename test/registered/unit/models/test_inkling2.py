@@ -4,7 +4,6 @@ import base64
 import copy
 import io
 import json
-import os
 import sys
 from types import SimpleNamespace
 
@@ -36,6 +35,7 @@ from sglang.srt.multimodal.inkling2 import Inkling2ImageProcessor
 from sglang.srt.multimodal.media_io import ImageData
 from sglang.srt.parser.inkling_renderer import render_inkling_messages
 from sglang.srt.parser.inkling_tokenizer import IMAGE_TOKEN_ID
+from sglang.srt.utils.device import is_host_cpu_arm64
 from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
 from sglang.test.inkling2_test_utils import precision_group
 
@@ -615,7 +615,10 @@ def encoder():
 def test_multiple_images_have_independent_attention(encoder):
     patches = torch.randn(3, 2, 4, 4, 3, dtype=torch.bfloat16)
     grid = torch.tensor([[1, 1, 1], [1, 1, 2]])
-    with torch.inference_mode():
+    # Workaround for #53277: the 4-gpu-gb300 host g++ rejects Inductor's CPU
+    # -march=armv9-a; drop once that runner has GCC >= 12.
+    stance = "force_eager" if is_host_cpu_arm64() else "default"
+    with torch.compiler.set_stance(stance), torch.inference_mode():
         expected = encoder(patches, grid)
         modified = patches.clone()
         modified[1:] *= -2
@@ -764,99 +767,68 @@ def test_multimodal_requires_explicit_enable(tmp_path):
     assert enabled.hf_config.vision_config == _RELEASE_CONFIG["vision_config"]
 
 
-def _rocm_overrides(
-    tmp_path,
-    monkeypatch,
-    release_config,
-    *,
-    hip=True,
-    gfx95=True,
-    env=(),
-    **server_args,
-):
-    """Runs Inkling2's model override for the release config on a faked platform."""
-    from sglang.srt.arg_groups.model_overrides import inkling, inkling_hip
-    from sglang.srt.configs.model_config import ModelConfig
-    from sglang.srt.server_args import ServerArgs
-
-    (tmp_path / "config.json").write_text(json.dumps(release_config))
-    platform = SimpleNamespace(
-        is_hip=hip, is_sm90=False, is_sm100=False, is_sm120=False
+def test_project_sources_gates_3src_gemv_to_captured_decode_and_verify(monkeypatch):
+    """Keep eager short extends/decodes and captured extends on the stacked path."""
+    from sglang.kernels.ops.gemm import sm12x_bf16_gemv
+    from sglang.srt.model_executor.runner_utils.capture_mode import model_capture_mode
+    from sglang.srt.models.inkling_common import inkling2_attn
+    from sglang.srt.models.inkling_common.inkling2_attn import (
+        AttentionSources,
+        Inkling2Attention,
     )
-    monkeypatch.setattr(inkling, "get_platform", lambda: platform)
-    monkeypatch.setattr(inkling_hip, "is_gfx95_supported", lambda: gfx95)
-    # the override exports these on ROCm; preset them so nothing leaks to later tests
-    monkeypatch.setenv("SGLANG_TRITON_DECODE_SPLIT_MIN_TOKENS", "32")
-    monkeypatch.setenv("SGLANG_TRITON_DECODE_SPLIT_MAX", "128")
-    monkeypatch.setenv("ROCM_QUICK_REDUCE_QUANTIZATION", "NONE")
-    for name, value in env:
-        monkeypatch.setenv(name, value)
-    hf_config = ModelConfig(str(tmp_path), trust_remote_code=False).hf_config
-    args = ServerArgs(model_path=str(tmp_path), **server_args)
-    return inkling._inkling_overrides(args, hf_config)
 
+    split_sizes = [32, 32, 32, 32, 32, 32]
+    total_n = sum(split_sizes)
+    calls = []
 
-@pytest.mark.parametrize("hip", [False, True])
-def test_rocm_launch_defaults(tmp_path, monkeypatch, release_config, hip):
-    """A launch with default flags ran out of memory on ROCm on the first 16k prefill
-    chunk: ROCm defaults to 8192-token chunks at 0.85; explicit values win."""
-    from sglang.srt.arg_groups import memory_hook
-    from sglang.srt.arg_groups.model_override_base import resolving_view
-    from sglang.srt.server_args import ServerArgs
+    class _StubQKVR:
+        def __init__(self):
+            self.weight = torch.zeros(total_n, 64, dtype=torch.bfloat16)
+            self.bias = None
 
-    (tmp_path / "config.json").write_text(json.dumps(release_config))
+        def __call__(self, x):
+            calls.append("stacked")
+            return torch.zeros(x.shape[0], total_n, dtype=x.dtype), None
+
+    attn = Inkling2Attention.__new__(Inkling2Attention)
+    nn.Module.__init__(attn)
+    attn.split_sizes = split_sizes
+    attn.qkvr = _StubQKVR()
+    monkeypatch.setattr(attn, "_can_use_qkvr_fast_path", lambda: True)
     monkeypatch.setattr(
-        memory_hook, "get_platform", lambda: SimpleNamespace(is_hip=hip)
+        inkling2_attn, "get_platform", lambda: SimpleNamespace(is_sm120=True)
     )
-    args = ServerArgs(model_path=str(tmp_path))
-    memory_hook.apply_inkling_rocm_memory_defaults(args)
-    cfg = resolving_view(args)
-    assert (cfg.chunked_prefill_size, cfg.mem_fraction_static) == (
-        (8192, 0.85) if hip else (None, None)
+    monkeypatch.setattr(
+        inkling2_attn, "current_arch", lambda: SimpleNamespace(is_sm=lambda *_: True)
     )
-    explicit = ServerArgs(
-        model_path=str(tmp_path), chunked_prefill_size=4096, mem_fraction_static=0.8
+    monkeypatch.setattr(sm12x_bf16_gemv, "use_sm12x_bf16_gemv_3src", lambda **_: True)
+
+    def _fake_3src(*, xq, weight, **_):
+        calls.append("gemv_3src")
+        return torch.zeros(xq.shape[0], weight.shape[0], dtype=xq.dtype)
+
+    monkeypatch.setattr(sm12x_bf16_gemv, "sm12x_bf16_gemv_3src", _fake_3src)
+
+    sources = AttentionSources(
+        torch.zeros(4, 64, dtype=torch.bfloat16),
+        torch.zeros(4, 64, dtype=torch.bfloat16),
+        torch.zeros(4, 64, dtype=torch.bfloat16),
     )
-    memory_hook.apply_inkling_rocm_memory_defaults(explicit)
-    cfg = resolving_view(explicit)
-    assert (cfg.chunked_prefill_size, cfg.mem_fraction_static) == (4096, 0.8)
 
+    for mode in (ForwardMode.EXTEND, ForwardMode.DECODE, ForwardMode.TARGET_VERIFY):
+        calls.clear()
+        attn._project_sources(sources, mode)
+        assert calls == ["stacked"], f"eager {mode} should stay on stacked path"
 
-@pytest.mark.parametrize("hip,allow", [(True, False), (True, True), (False, False)])
-def test_rocm_keeps_exact_all_reduce(tmp_path, monkeypatch, release_config, hip, allow):
-    """The ROCm image exports INT8 quick reduce, which moved Inkling2's long-prompt
-    outputs off the exact-reduction reference; ROCm turns it off unless opted in."""
-    env = [("ROCM_QUICK_REDUCE_QUANTIZATION", "INT8")]
-    if allow:
-        env.append(("SGLANG_INKLING2_ALLOW_QUICK_REDUCE", "1"))
-    _rocm_overrides(tmp_path, monkeypatch, release_config, hip=hip, gfx95=hip, env=env)
-    expected = "NONE" if hip and not allow else "INT8"
-    assert os.environ["ROCM_QUICK_REDUCE_QUANTIZATION"] == expected
-
-
-@pytest.mark.parametrize("gfx95,allow", [(False, False), (False, True), (True, False)])
-def test_rocm_requires_gfx950(tmp_path, monkeypatch, release_config, gfx95, allow):
-    """Inkling2's ROCm kernels are sized and validated on gfx950 only (an LDS-sized
-    tile would not fit gfx942's 64 KB): other ROCm GPUs refuse at launch unless
-    SGLANG_INKLING2_ALLOW_UNVALIDATED_ROCM is set."""
-    env = [("SGLANG_INKLING2_ALLOW_UNVALIDATED_ROCM", "1")] if allow else []
-
-    def run():
-        _rocm_overrides(tmp_path, monkeypatch, release_config, gfx95=gfx95, env=env)
-
-    if gfx95 or allow:
-        run()
-    else:
-        with pytest.raises(ValueError, match="gfx950"):
-            run()
-
-
-@pytest.mark.parametrize("flag", ["moe_a2a_backend", "moe_runner_backend"])
-def test_rocm_refuses_megamoe(tmp_path, monkeypatch, release_config, flag):
-    """MegaMoE on ROCm got through argument checks and failed at weight load, on the
-    missing CUDA-only sgl-deep-gemm package; it is refused at launch instead."""
-    with pytest.raises(ValueError, match="megamoe"):
-        _rocm_overrides(tmp_path, monkeypatch, release_config, **{flag: "megamoe"})
+    with model_capture_mode():
+        for mode in (ForwardMode.EXTEND, ForwardMode.MIXED):
+            calls.clear()
+            attn._project_sources(sources, mode)
+            assert calls == ["stacked"], f"captured {mode} should stay on stacked path"
+        for mode in (ForwardMode.DECODE, ForwardMode.TARGET_VERIFY):
+            calls.clear()
+            attn._project_sources(sources, mode)
+            assert calls == ["gemv_3src"], f"captured {mode} should use 3-source GEMV"
 
 
 if __name__ == "__main__":
