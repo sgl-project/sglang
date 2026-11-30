@@ -2017,6 +2017,11 @@ class Envs:
     SGLANG_OPT_DFLASH_FUSED_CANDIDATE_AG = EnvBool(
         SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION.get
     )
+    # Row-shard DFLASH target-verify sampling across the attention-TP group when
+    # the LM head is vocab-sharded (--enable-dp-lm-head). Opt in; off keeps the
+    # full logits gather and the deferred vocab-shard paths
+    # (speculative/verify_row_shard.py).
+    SGLANG_OPT_DFLASH_VERIFY_ROW_SHARD = EnvBool(False)
     # Capture the DFLASH aux append (draft KV) as CUDA graphs.
     SGLANG_OPT_DFLASH_AUX_GRAPH = EnvBool(
         SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION.get
