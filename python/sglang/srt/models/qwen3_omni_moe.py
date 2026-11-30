@@ -507,17 +507,38 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(Qwen3VLMoeForConditionalGenera
         return audio_features
 
 
-# The vision tower's unfused `attn.qkv` as a whole name component, in every form
-# a quant config hands the mapper: a module name (`blocks.0.attn.qkv`), a tensor
-# name (`blocks.0.attn.qkv.weight`), a bare substring entry (`attn.qkv`) or a
-# regex entry (`re:visual.*attn.qkv$`, `re:.*attn\.qkv$`). The fused
+# The vision tower's unfused `attn.qkv` as a whole name component: a module
+# name (`blocks.0.attn.qkv`), a tensor name (`blocks.0.attn.qkv.weight`) or a
+# bare substring / glob entry (`attn.qkv`, `*attn.qkv*`). The fused
 # `attn.qkv_proj` and the text model's `self_attn.*` do not match.
-_VISION_QKV_RE = re.compile(r"(?<!\w)(attn\\?\.qkv)(?!\w)")
+_VISION_QKV_NAME_RE = re.compile(r"(?<!\w)attn\.qkv(?!\w)")
+# Appended after `attn.qkv` in a `re:` entry: an optional `_proj` the matched
+# name may carry only on a vision block (`blocks.<n>.attn.qkv_proj`). The text
+# model (`self_attn.qkv_proj`) and audio tower (`layers.<n>.attn.qkv_proj`) fuse
+# split `q/k/v_proj` checkpoint layers, which a pattern on `attn.qkv` never named.
+# Its dots are `[.]` so a second mapping pass does not widen the suffix itself.
+_VISION_QKV_FUSED_SUFFIX = (
+    r"(?:(?:(?<=blocks[.]\d[.]attn[.]qkv)|(?<=blocks[.]\d\d[.]attn[.]qkv)"
+    r"|(?<=blocks[.]\d\d\d[.]attn[.]qkv))_proj)?"
+)
+# `attn.qkv` inside a `re:` entry, dot escaped or not, unless a word character,
+# a quantifier or an already-appended suffix follows it.
+_VISION_QKV_PATTERN_RE = re.compile(
+    r"(?<!\w)attn\\?\.qkv(?![\w{*+?]|" + re.escape(_VISION_QKV_FUSED_SUFFIX) + ")"
+)
 
 
 class _Qwen3OmniQuantNameMapper(WeightsMapper):
     def _map_name(self, key: str) -> Optional[str]:
-        return super()._map_name(_VISION_QKV_RE.sub(r"\1_proj", key, count=1))
+        if key.startswith("re:"):
+            # Only widen a regex: an empty suffix keeps every name the pattern
+            # already matched (`re:.*(?:attn\.qkv|mlp\.gate_up)_proj$`).
+            key = _VISION_QKV_PATTERN_RE.sub(
+                lambda m: m.group(0) + _VISION_QKV_FUSED_SUFFIX, key
+            )
+        else:
+            key = _VISION_QKV_NAME_RE.sub("attn.qkv_proj", key, count=1)
+        return super()._map_name(key)
 
 
 class Qwen3OmniMoeForConditionalGeneration(PreTrainedModel):
