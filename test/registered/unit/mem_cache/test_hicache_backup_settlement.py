@@ -38,6 +38,7 @@ from sglang.test.kits.unified_radix_cache.fixtures import (
     drop_hicache_atexit_pin,
     node_host_lock_ref,
 )
+from sglang.test.test_utils import fork_ranks
 
 register_cpu_ci(est_time=60, suite="base-a-test-cpu")
 
@@ -441,9 +442,7 @@ def _two_rank_settlement(rank, rendezvous_dir, skip_rank):
 class TestTwoRankSettlement(unittest.TestCase):
     def _spawn(self, skip_rank):
         with tempfile.TemporaryDirectory(prefix="hicache-backup-settle-") as directory:
-            torch.multiprocessing.spawn(
-                _two_rank_settlement, args=(directory, skip_rank), nprocs=2, join=True
-            )
+            fork_ranks(_two_rank_settlement, args=(directory, skip_rank), nprocs=2)
 
     def test_rank_local_failure_settles_both_ranks_at_the_agreed_prefix(self):
         self._spawn(skip_rank=False)
