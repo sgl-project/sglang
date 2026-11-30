@@ -343,3 +343,14 @@ class Memory(msgspec.Struct):
             "variable."
         ),
     ] = None
+
+    # -------------------------------------------------------------------------
+    # KV cache control
+    # -------------------------------------------------------------------------
+    kv_control_config: A[
+        Optional[Dict[str, Any]],
+        Arg(
+            help="Enable standalone Engine KV cache control (PIN, PREFETCH, DEMOTE) with a JSON object containing the model/weight namespace, optional engine_id and bounded limits.",
+            type_parser=json.loads,
+        ),
+    ] = None
