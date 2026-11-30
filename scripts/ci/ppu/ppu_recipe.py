@@ -755,7 +755,7 @@ def _validate_topology_block(
         context=context,
     )
     kind = checked["kind"]
-    if kind not in {"single_node", "multi_node_ep", "pd_disagg"}:
+    if kind not in {"single_node", "multi_node", "multi_node_ep", "pd_disagg"}:
         raise ValidationError(f"{context}.kind invalid: {kind!r}")
     nodes = checked["nodes"]
     devices = checked["devices_per_node"]
@@ -766,6 +766,10 @@ def _validate_topology_block(
     if kind == "single_node" and nodes != 1:
         raise ValidationError(
             f"{context}: single_node topology requires nodes=1, got {nodes}"
+        )
+    if kind == "multi_node" and (nodes < 2 or devices != 8):
+        raise ValidationError(
+            f"{context}: multi_node topology requires nodes >= 2 and devices_per_node == 8"
         )
     if kind == "multi_node_ep" and nodes < 2:
         raise ValidationError(
@@ -2027,6 +2031,29 @@ def _validate_resolved_topology_and_placeholders(
                 f"{context}: single_node topology must not set disaggregation flag(s) "
                 f"({', '.join(bad_pd)}); declare paired pd_disagg presets instead"
             )
+    elif topo_kind == "multi_node":
+        if placeholders:
+            raise ValidationError(
+                f"{context}: multi_node topology must not contain placeholders: "
+                f"{', '.join(sorted(placeholders))}"
+            )
+        bad_mn = sorted(flag_names & MULTI_NODE_LAUNCH_FLAGS)
+        if bad_mn:
+            raise ValidationError(
+                f"{context}: framework runner owns multi-node flag(s) for multi_node topology: "
+                f"{', '.join(bad_mn)}"
+            )
+        bad_pd = sorted(flag_names & PD_DISAGG_FLAGS)
+        if bad_pd:
+            raise ValidationError(
+                f"{context}: multi_node topology must not set disaggregation flag(s) "
+                f"({', '.join(bad_pd)}); declare paired pd_disagg presets instead"
+            )
+        if ppu_count != topo_capacity:
+            raise ValidationError(
+                f"{context}: multi_node parallelism ({ppu_count}) must match "
+                f"declared topology capacity ({topo_nodes}x{topo['devices_per_node']}={topo_capacity})"
+            )
     elif topo_kind == "multi_node_ep":
         bad_pd = sorted(flag_names & PD_DISAGG_FLAGS)
         if bad_pd:
@@ -2677,6 +2704,8 @@ def _resolve_recipe_from_doc(
         "flags": flags_only,
         "server_env": server_env,
         "ppu_count": ppu_count,
+        "nodes": int(eff_topology["nodes"]),
+        "devices_per_node": int(eff_topology["devices_per_node"]),
         "dp_size": dp_val,
         "tp_size": tp_val,
         "pp_size": pp_val,
@@ -4701,7 +4730,7 @@ def _format_topology_summary(resolved: Mapping[str, Any]) -> str:
     cards = int(resolved["ppu_count"])
     topo = resolved["topology"]
     kind = str(topo["kind"])
-    if kind == "multi_node_ep":
+    if kind in {"multi_node", "multi_node_ep"}:
         return (
             f"{hw} / {cards} / {_md_code(kind)} "
             f"({topo['nodes']}x{topo['devices_per_node']})"
