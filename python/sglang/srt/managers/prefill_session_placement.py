@@ -2,18 +2,80 @@
 
 from __future__ import annotations
 
+import math
 import time
 from collections import OrderedDict
 from dataclasses import dataclass
+from statistics import median
 
 
 @dataclass(slots=True)
 class _Session:
     rank: int
+    last_input: int
     peak_input: int
     footprint: int
     slot: int | None
     last_seen: float
+
+
+class PrefillQueueLoad:
+    """Waiting requests and estimated uncached work, including sends awaiting receipt."""
+
+    def __init__(self, size: int):
+        self.waiting = [0] * size
+        self.uncached = [0.0] * size
+        self.miss_rate = [1.0] * size
+        self.us_per_token = [0.0] * size
+
+    def update(self, load, pending: int, pending_tokens: int) -> None:
+        r = load.dp_rank
+        self.miss_rate[r] = 1.0 - min(1.0, max(0.0, load.cache_hit_rate))
+        self.waiting[r] = load.num_waiting_reqs + pending
+        self.uncached[r] = (
+            load.num_waiting_uncached_tokens + pending_tokens * self.miss_rate[r]
+        )
+        tokens = load.total_prefill_uncached_tokens
+        self.us_per_token[r] = load.total_prefill_busy_us / tokens if tokens else 0.0
+
+    def dispatched(self, rank: int, tokens: int) -> None:
+        self.waiting[rank] += 1
+        self.uncached[rank] += tokens * self.miss_rate[rank]
+
+    def spill(self, home, candidates, prompt, warm_prefix, ratio, gap):
+        if not candidates:
+            return home
+        waiting = self.waiting
+        midpoint = median(waiting[r] for r in candidates)
+        if waiting[home] < ratio * max(1, midpoint) or waiting[home] - midpoint < gap:
+            return home
+        alternatives = [r for r in candidates if waiting[r] < waiting[home]]
+        if not alternatives:
+            return home
+
+        # Estimate time through prefill. A soft session key does not prove that a
+        # prefix is resident. Credit its previous prompt on the home rank and
+        # charge a cold prompt elsewhere to avoid gratuitous cache misses.
+        def finish_us(r):
+            work = self.uncached[r] + prompt
+            if r == home and warm_prefix is not None:
+                work -= warm_prefix
+            return work * self.us_per_token[r]
+
+        measured = [r for r in alternatives if self.us_per_token[r] > 0]
+        if self.us_per_token[home] > 0 and measured:
+            target = min(measured, key=lambda r: (finish_us(r), waiting[r], r))
+            if finish_us(target) < finish_us(home):
+                return target
+            # Equal estimated work can still mean a shorter bootstrap queue.
+            if warm_prefix is None and finish_us(target) == finish_us(home):
+                return target
+            return home
+        if warm_prefix is not None:
+            return home
+        # Cold start: no throughput sample yet. Keep burst routing useful for
+        # new work, while retaining a bound session until costs are comparable.
+        return min(alternatives, key=lambda r: (waiting[r], self.uncached[r], r))
 
 
 class PrefillSessionPlacement:
@@ -22,6 +84,8 @@ class PrefillSessionPlacement:
         num_ranks: int,
         *,
         slots_per_rank: int = 3,
+        skew_ratio: float = 3.0,
+        skew_min_gap: int = 4,
         max_sessions: int = 4096,
         idle_seconds: int = 1800,
     ):
@@ -33,6 +97,10 @@ class PrefillSessionPlacement:
             raise ValueError(
                 "prefill session history needs a positive size and timeout"
             )
+        if not math.isfinite(skew_ratio) or skew_ratio < 1 or skew_min_gap < 1:
+            raise ValueError("Prefill skew ratio must be finite and >= 1, and gap >= 1")
+        self.skew_ratio = skew_ratio
+        self.skew_min_gap = skew_min_gap
         self.sessions: OrderedDict[str, _Session] = OrderedDict()
         self.retained = [0] * num_ranks
         self.occupied = [set() for _ in range(num_ranks)]
@@ -87,6 +155,7 @@ class PrefillSessionPlacement:
         live_requests: list[int],
         capacity: list[int],
         forced_rank: int | None = None,
+        queue: PrefillQueueLoad | None = None,
     ) -> int:
         if not active:
             raise RuntimeError("No active DP workers are available for prefill.")
@@ -111,7 +180,8 @@ class PrefillSessionPlacement:
         if rank is None and previous is not None and previous.rank in active:
             rank = previous.rank
         candidates = active
-        if rank is None and normalize:
+        fitting = active
+        if forced_rank is None and normalize:
             fitting = [
                 r
                 for r in active
@@ -140,9 +210,30 @@ class PrefillSessionPlacement:
 
             rank = min(candidates, key=score)
 
+        if forced_rank is None and queue is not None:
+            warm_prefix = (
+                min(previous.last_input, input_tokens)
+                if previous is not None and previous.rank == rank
+                else None
+            )
+            target = queue.spill(
+                rank,
+                fitting,
+                input_tokens,
+                warm_prefix,
+                self.skew_ratio,
+                self.skew_min_gap,
+            )
+            if target != rank:
+                rank, slot = target, None
+                if session_id and normalize and self.slots_per_rank:
+                    _, slot = self._cold_slot([rank], footprint, live_tokens, capacity)
+
         if session_id:
             estimate = min(footprint, capacity[rank]) if capacity[rank] else footprint
-            self.sessions[session_id] = _Session(rank, peak, estimate, slot, now)
+            self.sessions[session_id] = _Session(
+                rank, input_tokens, peak, estimate, slot, now
+            )
             self.retained[rank] += estimate
             if slot is not None:
                 self.occupied[rank].add(slot)
