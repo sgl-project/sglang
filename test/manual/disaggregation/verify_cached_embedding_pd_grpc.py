@@ -22,15 +22,15 @@ def generate(stub, body):
         if item.HasField("error"):
             raise RuntimeError(item.error)
         frames.append(item.frame)
-    if not frames or not frames[-1].meta_info.HasField("finish_reason"):
-        raise RuntimeError("native Generate did not return a terminal frame")
+    if not frames:
+        raise RuntimeError("native Generate returned no frames")
+    finish = frames[-1].meta_info.finish_reason.WhichOneof("kind")
+    if finish not in ("stop", "length"):
+        raise RuntimeError(f"native Generate did not complete successfully: {finish}")
     return frames[-1]
 
 
-def serve_case(args, case, prefill, decode, executor):
-    rid = uuid.uuid4().hex
-    images = case["images"]
-    # The native E request shape and correlation are the #51754 contract.
+def encode(encoder, rid, images):
     body = {
         "req_id": f"{rid}_local_part_0",
         "mm_items": images,
@@ -40,13 +40,18 @@ def serve_case(args, case, prefill, decode, executor):
     }
     with urlopen(
         Request(
-            f"{args.encoder.rstrip('/')}/encode",
+            f"{encoder.rstrip('/')}/encode",
             data=json.dumps(body).encode(),
             headers={"Content-Type": "application/json"},
         ),
         timeout=60,
     ) as response:
         response.read()
+
+
+def serve_case(args, case, prefill, decode, executor):
+    rid = uuid.uuid4().hex
+    images = case["images"]
     room = uuid.uuid4().int & ((1 << 62) - 1)
     p = generate_pb2.GenerateRequest(stream=True)
     p.rid.one = rid
@@ -69,9 +74,12 @@ def serve_case(args, case, prefill, decode, executor):
         }
     )
     # D receives the expanded prompt and bootstrap info, no media or E handoff.
-    pending = executor.submit(generate, decode, d)
+    # ZMQ /encode can wait for Prefill to register its receive address.
+    encoded = executor.submit(encode, args.encoder, rid, images)
+    decoded = executor.submit(generate, decode, d)
     p_frame = generate(prefill, p)
-    d_frame = pending.result()
+    encoded.result()
+    d_frame = decoded.result()
     if p_frame.meta_info.prompt_tokens != len(case["decode_ids"]):
         raise AssertionError("Prefill's expanded prompt size differs from Decode's")
     if "output_ids" in case and list(d_frame.output_ids.ids) != case["output_ids"]:
@@ -103,7 +111,7 @@ def main():
         open(args.cases, encoding="utf-8") as source,
         grpc.insecure_channel(args.prefill) as p_channel,
         grpc.insecure_channel(args.decode) as d_channel,
-        ThreadPoolExecutor(max_workers=1) as executor,
+        ThreadPoolExecutor(max_workers=2) as executor,
     ):
         prefill = service_pb2_grpc.SglangServiceStub(p_channel)
         decode = service_pb2_grpc.SglangServiceStub(d_channel)
