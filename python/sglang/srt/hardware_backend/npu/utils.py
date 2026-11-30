@@ -82,9 +82,11 @@ def get_grouped_matmul_swiglu_quant(*, require_w4a8: bool) -> Optional[Callable]
     except ImportError:
         return None
 
-    if not any(
+    manifest = getattr(sgl_kernel_npu, "_manifest", {})
+    native_ops = manifest.get("operators_by_type", {}).get("cann", ())
+    if "grouped_matmul_swiglu_quant" not in native_ops and not any(
         "sgl_grouped_matmul_swiglu_quant" in item.get("ops", ())
-        for item in getattr(sgl_kernel_npu, "_manifest", {}).get("third_party", ())
+        for item in manifest.get("third_party", ())
     ):
         return None
     from sgl_kernel_npu.operators.moe import grouped_matmul_swiglu_quant
