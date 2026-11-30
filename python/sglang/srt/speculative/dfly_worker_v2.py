@@ -210,6 +210,7 @@ class DFlyWorkerV2(BaseSpecWorker):
             batch=None, forward_batch=verify_forward_batch, is_verify=True
         )
         logits_output = target_out.logits_output
+        verify.build_row_inputs(None, logits_output=logits_output, barrier=None)
         candidates = self.dfly.candidates_out[: bs * width].view(bs, width)
         num_correct_drafts, bonus, target_predict = self._accept(
             verify, draft_input, candidates, logits_output.next_token_logits
