@@ -40,7 +40,8 @@ _GLM53_DSA_INDEX_TOPK = 2048
 _GLM53_DSA_INDEX_KPOOL = 4
 GLM53_MAX_TOKENS_BY_HEADS = {8: 131072, 16: 65536}
 # Rows where the gfx950 FP8 tuning beats the untuned path for a GLM-5.3 FP8 KV cache.
-_GLM53_FP8_TUNED_MIN_ROWS = 128
+# From 65 rows the untuned split-K halves its split count; below that it is not slower.
+_GLM53_FP8_TUNED_MIN_ROWS = 65
 _GLM53_FP8_TUNED_MAX_ROWS_BY_HEADS = {8: GLM53_MAX_TOKENS_BY_HEADS[8], 16: 512}
 
 _SUPPORTED_INPUT_DTYPES = (

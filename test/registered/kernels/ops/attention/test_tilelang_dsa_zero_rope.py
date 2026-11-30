@@ -106,10 +106,18 @@ class TestPackedRowInference(CustomTestCase):
         from sglang.kernels.ops.attention.dsa import triton_sparse_mla
 
         rows_tuned = triton_sparse_mla._glm53_fp8_rows_tuned
-        for heads, rows in ((16, 128), (16, 512), (8, 128), (8, 32768), (8, 131072)):
+        for heads, rows in (
+            (16, 65),
+            (16, 128),
+            (16, 512),
+            (8, 65),
+            (8, 128),
+            (8, 32768),
+            (8, 131072),
+        ):
             with self.subTest(heads=heads, rows=rows):
                 self.assertTrue(rows_tuned(heads, rows))
-        for heads, rows in ((16, 127), (16, 513), (8, 64), (8, 131073), (4, 256)):
+        for heads, rows in ((16, 64), (16, 513), (8, 64), (8, 131073), (4, 256)):
             with self.subTest(heads=heads, rows=rows):
                 self.assertFalse(rows_tuned(heads, rows))
 
@@ -686,7 +694,18 @@ class TestTritonDSAZeroRope(CustomTestCase):
         self.assertTrue(torch.equal(buffer[0], torch.zeros_like(buffer[0])))
 
     def test_glm53_fp8_kv_matches_torch(self):
-        cases = ((17, 16), (128, 16), (513, 16), (17, 8), (128, 8), (1024, 8))
+        # 65 and 96 rows: the tuned split-K with the doubled split count
+        cases = (
+            (17, 16),
+            (65, 16),
+            (96, 16),
+            (128, 16),
+            (513, 16),
+            (17, 8),
+            (96, 8),
+            (128, 8),
+            (1024, 8),
+        )
         for tokens, heads in cases:
             for seed in (7, 11):
                 for live_topk in (1, 512, 2051):
@@ -714,7 +733,7 @@ class TestTritonDSAZeroRope(CustomTestCase):
                             )
 
     def test_glm53_fp8_kv_masked_rows_and_cuda_graph_replay(self):
-        for tokens, heads in ((17, 16), (128, 16), (128, 8)):
+        for tokens, heads in ((17, 16), (96, 16), (128, 16), (128, 8)):
             with self.subTest(tokens=tokens, heads=heads):
                 q, kv, indices = self._fp8_inputs(tokens, heads, seed=7)
                 indices[0].fill_(-1)
