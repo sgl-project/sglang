@@ -73,23 +73,6 @@ from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
 )
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.mem_cache.allocation_sizing import get_mamba_tracking_slots
-
-_NPU_CLEAR_MAMBA_SLOTS_UNSET = object()
-_npu_clear_mamba_slots_fn = _NPU_CLEAR_MAMBA_SLOTS_UNSET
-
-
-def _get_npu_clear_mamba_slots():
-    global _npu_clear_mamba_slots_fn
-    if _npu_clear_mamba_slots_fn is _NPU_CLEAR_MAMBA_SLOTS_UNSET:
-        try:
-            from sgl_kernel_npu.operators.mem_cache import clear_mamba_slots
-
-            _npu_clear_mamba_slots_fn = clear_mamba_slots
-        except ImportError:
-            _npu_clear_mamba_slots_fn = None
-    return _npu_clear_mamba_slots_fn
-
-
 from sglang.srt.mem_cache.allocator.mamba import MambaSlotAllocator
 from sglang.srt.mem_cache.index_key_cache import IndexKeyCache
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpace, IdSpaceKind
@@ -127,6 +110,21 @@ if TYPE_CHECKING:
 
 
 logger = logging.getLogger(__name__)
+
+_NPU_CLEAR_MAMBA_SLOTS_UNSET = object()
+_npu_clear_mamba_slots_fn = _NPU_CLEAR_MAMBA_SLOTS_UNSET
+
+
+def _get_npu_clear_mamba_slots():
+    global _npu_clear_mamba_slots_fn
+    if _npu_clear_mamba_slots_fn is _NPU_CLEAR_MAMBA_SLOTS_UNSET:
+        try:
+            from sgl_kernel_npu.operators.mem_cache import clear_mamba_slots
+
+            _npu_clear_mamba_slots_fn = clear_mamba_slots
+        except ImportError:
+            _npu_clear_mamba_slots_fn = None
+    return _npu_clear_mamba_slots_fn
 
 # Debug-only invariant in the Mamba slot-donation path calls tensor.item(), which
 # forces a per-request cudaStreamSynchronize on the scheduler thread and can stall
@@ -1220,17 +1218,20 @@ class MambaPool:
         if _is_npu and idx64.numel() > 0:
             clear_mamba_slots = _get_npu_clear_mamba_slots()
             if clear_mamba_slots is not None:
+                idx64_c = idx64.contiguous()
                 for conv in self.mamba_cache.conv:
-                    if conv.numel() > 0 and conv[0, 0].is_contiguous():
-                        clear_mamba_slots(conv, idx64)
+                    if conv.numel() == 0:
+                        continue
+                    if conv[0, 0].is_contiguous():
+                        clear_mamba_slots(conv, idx64_c)
                     else:
-                        conv.index_fill_(1, idx64, 0)
+                        conv.index_fill_(1, idx64_c, 0)
                 temporal = self.mamba_cache.temporal
                 if temporal.numel() > 0:
                     if temporal[0, 0].is_contiguous():
-                        clear_mamba_slots(temporal, idx64)
+                        clear_mamba_slots(temporal, idx64_c)
                     else:
-                        temporal.index_fill_(1, idx64, 0)
+                        temporal.index_fill_(1, idx64_c, 0)
                 return
         if self._should_fuse_slot_ops():
             from sglang.srt.mem_cache.mamba_slot_fused import fused_clear_conv_slots

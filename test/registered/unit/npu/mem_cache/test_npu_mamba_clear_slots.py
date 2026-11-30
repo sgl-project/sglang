@@ -69,6 +69,23 @@ class TestNPUMambaClearSlots(CustomTestCase):
         self.assertEqual(pool.mamba_cache.conv[0][:, 0].min().item(), 1.0)
         self.assertEqual(pool.mamba_cache.temporal[:, 0].min().item(), 1.0)
 
+    def test_clear_slots_non_contiguous_int64_indices(self):
+        pool = _make_dummy_mamba_pool(device="cpu")
+        indices = torch.tensor([0, 1, 2, 5, 6], dtype=torch.int64)[1::2]
+        self.assertFalse(indices.is_contiguous())
+        mock_clear = MagicMock()
+
+        with (
+            patch.object(mp, "_is_npu", True),
+            patch.object(mp, "_get_npu_clear_mamba_slots", return_value=mock_clear),
+        ):
+            pool.clear_slots(indices)
+
+        self.assertEqual(mock_clear.call_count, 2)
+        passed = mock_clear.call_args_list[0].args[1]
+        self.assertTrue(passed.is_contiguous())
+        self.assertEqual(passed.tolist(), [1, 5])
+
     def test_clear_slots_empty_indices_noop(self):
         pool = _make_dummy_mamba_pool(device="cpu")
         indices = torch.empty((0,), dtype=torch.int64)
