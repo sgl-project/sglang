@@ -272,7 +272,7 @@ class Sidecar:
             self._start(message)
         elif isinstance(message, Gap):
             self.gaps += 1
-            if message.key == "*":
+            if message.key is None:
                 for request in self.requests.values():
                     if not request.terminal and producer in request.active_producers:
                         self._fail(request, "export_gap", message.position)

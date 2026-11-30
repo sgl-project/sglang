@@ -66,7 +66,7 @@ def recover(
             or live["hicache_storage_backend"] is not None
         ):
             raise ValueError("L3 is enabled or unknown; recovery refused")
-    monitors = {p["name"] for p in info["activation_monitor_sidecar_probes"]}
+    monitors = {p["name"] for p in info.get("activation_monitor_sidecar_probes") or ()}
     if not monitors:
         raise ValueError("Engine has no configured sidecar probes")
     radix_disabled = info.get("disable_radix_cache", False)

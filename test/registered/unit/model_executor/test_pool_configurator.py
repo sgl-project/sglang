@@ -1536,6 +1536,7 @@ class TestDflashDraftKvBudget(CustomTestCase):
                     layer_info=runner.layer_info,
                     forward_stream=None,
                     req_to_token_pool=None,
+                    sampling_params_pool=None,
                     token_to_kv_pool_allocator=None,
                     memory_pool_config=None,
                 )
@@ -1662,6 +1663,7 @@ class TestDflashDraftKvBudget(CustomTestCase):
             layer_info=runner.layer_info,
             forward_stream=None,
             req_to_token_pool=None,
+            sampling_params_pool=None,
             token_to_kv_pool_allocator=None,
             memory_pool_config=None,
         )

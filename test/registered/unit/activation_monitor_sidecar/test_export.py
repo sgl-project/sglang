@@ -41,6 +41,7 @@ from sglang.srt.mem_cache.kv.routed_cache import RoutedKVCache
 from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
@@ -55,6 +56,7 @@ def binding(role="aggregated", page_size=1):
     result.started = {}
     result.scheduled = weakref.WeakKeyDictionary()
     result.epochs = weakref.WeakKeyDictionary()
+    result.admitted = weakref.WeakSet()
     result.next_epoch = 0
     result.public_rid = str
     result.input_scores = False
@@ -145,9 +147,8 @@ class TestExport(unittest.TestCase):
             pool.get_kv_size_bytes = lambda: (100, 100)
             pool.memory_saver_adapter = SimpleNamespace(region=lambda _: nullcontext())
             args = ()
-        with patch(
-            "sglang.srt.activation_monitors.sidecar_binding.get_tp_group",
-            return_value=SimpleNamespace(broadcast_object=lambda _: 123 << 64),
+        with get_parallel().override(
+            tp_group=SimpleNamespace(broadcast_object=lambda _: 123 << 64)
         ):
             b.bind_cache(owner, request_pool, *args)
         if unified:
@@ -545,7 +546,7 @@ class TestExport(unittest.TestCase):
                     )
 
     def test_wire_version_one_accepts_optional_page_size(self):
-        self.assertEqual(VERSION, 1)
+        self.assertEqual(VERSION, 2)
         start = next(binding(page_size=64).start(snapshot(), 3))
         messages = (
             start,
@@ -555,7 +556,7 @@ class TestExport(unittest.TestCase):
         )
         for sequence, message in enumerate(messages):
             payload = msgspec.msgpack.decode(
-                encoder.encode(Envelope(1, sequence, message))
+                encoder.encode(Envelope(VERSION, sequence, message))
             )
             if isinstance(message, RequestStart):
                 payload["message"].pop("cache_page_size")
@@ -607,6 +608,7 @@ class TestExport(unittest.TestCase):
                 return True
 
         req, b, pending = Req(), binding("decode"), []
+        b.admitted.add(req)
         b.publisher = SimpleNamespace(submit=lambda event, size, requests: False)
         with patch("sglang.srt.activation_monitors.sidecar_binding._active_binding", b):
             notify_lifecycle([req])
@@ -642,6 +644,7 @@ class TestExport(unittest.TestCase):
             ):
                 pending.clear()
                 non_token = Req()
+                b.admitted.add(non_token)
                 setattr(non_token, field, object())
                 notify_lifecycle([non_token])
                 events = [e for generate in pending for e in generate()]
@@ -807,7 +810,7 @@ class TestExport(unittest.TestCase):
             self.assertEqual(event.message.key, "request")
             event = decoder.decode(receiver.recv())
             self.assertIsInstance(event.message, Gap)
-            self.assertEqual(event.message.key, "*")
+            self.assertIsNone(event.message.key)
             self.assertGreater(event.sequence, 0)
             self.assertTrue(
                 publisher.submit(lambda: iter([Gap("healthy", 0, "producer")]), 1024)
@@ -816,7 +819,7 @@ class TestExport(unittest.TestCase):
                 event = decoder.decode(receiver.recv())
                 if event.message.key == "healthy":
                     break
-                self.assertEqual(event.message.key, "*")
+                self.assertIsNone(event.message.key)
         finally:
             release.set()
             publisher.close()
@@ -947,6 +950,7 @@ class TestExport(unittest.TestCase):
             enable_nvidia_megakernel=False,
             enable_amd_monokernel=False,
             disaggregation_mode="prefill",
+            enable_pd_role_switch=False,
             disaggregation_transfer_backend="mooncake",
             enable_unified_memory=False,
             enable_hierarchical_cache=False,

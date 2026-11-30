@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING, Callable, Optional
 
+from sglang.srt.activation_monitors.runtime import notify_sidecar_lifecycle
 from sglang.srt.environ import envs
 from sglang.srt.managers.req_types import FINISH_ABORT
 from sglang.srt.managers.scheduler_components.exit_ledger import record_exit
@@ -26,7 +27,7 @@ if TYPE_CHECKING:
     from sglang.srt.models.unlimited_ocr_v2_support.scheduler_runtime import (
         UocrSchedulerRuntime,
     )
-    from sglang.srt.sampling.penalties import PenaltyStatusPool
+    from sglang.srt.sampling.sampling_params_pool import SamplingParamsPool
 
 
 class RequestRetirer:
@@ -43,7 +44,7 @@ class RequestRetirer:
         beam_coordinator: BeamCoordinator,
         hisparse_coordinator: Optional[HiSparseCoordinator],
         uocr_runtime: Optional[UocrSchedulerRuntime],
-        penalty_status_pool: PenaltyStatusPool,
+        sampling_params_pool: SamplingParamsPool,
         send_abort_output: Callable[[AbortReq, Req], None],
         stream_output: Callable[..., None],
     ):
@@ -51,7 +52,7 @@ class RequestRetirer:
         self.beam_coordinator = beam_coordinator
         self.hisparse_coordinator = hisparse_coordinator
         self.uocr_runtime = uocr_runtime
-        self.penalty_status_pool = penalty_status_pool
+        self.sampling_params_pool = sampling_params_pool
         self.send_abort_output = send_abort_output
         self.stream_output = stream_output
         # Called once per ended request; gamma-Ada records its latency.
@@ -76,6 +77,7 @@ class RequestRetirer:
             make_abort_req(req, finished_reason=finished_reason), req
         )
         self.release(req, checkpoint=checkpoint)
+        notify_sidecar_lifecycle([req], "aborted")
 
     def retire_unadmitted(self, req: Req) -> None:
         """Finish a request rejected before it was queued. It holds no device KV,
@@ -97,7 +99,7 @@ class RequestRetirer:
         record_exit(req, "release")
         if self.release_observer is not None:
             self.release_observer(req)
-        self.penalty_status_pool.free(req)
+        self.sampling_params_pool.release(req)
         if isinstance(req.finished_reason, FINISH_ABORT):
             self._detach(req)
             # A checkpoint hands the KV to the cache, whose store settles the attempt.
@@ -144,7 +146,7 @@ class RequestRetirer:
         _leave_owner_list(req)
         record_exit(req, "abort_retracted")
         # retract kept the penalty index for the re-admission.
-        self.penalty_status_pool.free(req)
+        self.sampling_params_pool.release(req)
         self._detach(req)
         # retract released the KV without a checkpoint.
         self.tree_cache.finish(req.cache_request_handle, CacheRequestOutcome.ABORT)
@@ -152,6 +154,7 @@ class RequestRetirer:
         self.send_abort_output(
             make_abort_req(req, finished_reason=reason.to_json()), req
         )
+        notify_sidecar_lifecycle([req], "aborted")
 
     def abandon(self, req: Req, error: Exception) -> None:
         """Take out a request whose release raised `error`, freeing nothing.

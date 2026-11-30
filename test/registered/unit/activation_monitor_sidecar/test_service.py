@@ -359,7 +359,7 @@ def test_pd_decode_start_before_prefill_joins_and_keeps_first_score(
     send(service, RequestEnd("room", "handed_off", 1, "p"))
     service.tick()
     assert service.result("client")["complete"] == cached_tail
-    send(service, Gap("*", 0, "p"))  # A later prefill outage must not affect decode.
+    send(service, Gap(None, 0, "p"))  # A later prefill outage must not affect decode.
     finish(service, 2, key="room", producer="d")
     assert scores(service, "client") == (
         [[3.0], [4.0]] if pointwise else [[33.0], [37.0]]
@@ -661,7 +661,7 @@ def test_transport_failures_preserve_prior_scores_only(service, kind):
         send(service, Gap("r", 3, "worker"))
     elif kind == "sequence":
         service.receive(
-            Envelope(VERSION, service.sequences["worker"] + 2, Gap("*", 3, "worker"))
+            Envelope(VERSION, service.sequences["worker"] + 2, Gap(None, 3, "worker"))
         )
     elif kind == "overflow":
         service.pending_limit = 1
@@ -677,7 +677,7 @@ def test_gap_after_finish_does_not_change_stored_result(service):
     start(service)
     rows(service, 0, [1, 2, 3])
     finish(service, 1)
-    send(service, Gap("*", 0, "worker"))
+    send(service, Gap(None, 0, "worker"))
     assert service.result("r")["status"] == "completed"
 
 
