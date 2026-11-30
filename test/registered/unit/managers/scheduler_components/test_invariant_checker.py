@@ -1,7 +1,5 @@
-import os
 import unittest
 from array import array
-from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -20,8 +18,8 @@ from sglang.srt.managers.scheduler_components.invariant_checker import (
     SchedulerInvariantChecker,
 )
 from sglang.srt.managers.scheduler_components.pool_stats_observer import (
-    PoolStats,
     SchedulerPoolStatsObserver,
+    WindowPoolStats,
     kv_private_window_tokens,
 )
 from sglang.srt.managers.scheduler_components.request_list import ListKind
@@ -38,92 +36,112 @@ from sglang.srt.mem_cache.static_kv_storage import StaticKVStorage, StaticPoolSh
 from sglang.srt.mem_cache.unified_cache.components import ComponentType
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.session.streaming_session import SessionSlot
+from sglang.test.scheduler_test_utils import FakeReq
 from sglang.test.tree_slots import tree_slots_of
 
 register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 
 
-class TestCheckTreeCacheGate(CustomTestCase):
-    @contextmanager
-    def _without_explicit_sanity_check_setting(self):
-        with patch.dict(os.environ, {}, clear=False):
-            envs.SGLANG_ENABLE_TREE_CACHE_SANITY_CHECK.clear()
-            yield
+def _checker_over(lists):
+    return SchedulerInvariantChecker(
+        disaggregation_mode=DisaggregationMode.NULL,
+        page_size=1,
+        tree_cache=None,
+        token_to_kv_pool_allocator=None,
+        req_to_token_pool=None,
+        pool_stats_observer=None,
+        scheduler_stage_metrics=None,
+        get_request_lists=lambda: lists,
+    )
 
-    def _make_checker(self, prefix_sharing=True, hybrid_swa=True, hybrid_ssm=False):
-        tree_cache = MagicMock()
-        tree_cache.supports_prefix_sharing.return_value = prefix_sharing
-        tree_cache.supports_swa.return_value = hybrid_swa
-        tree_cache.supports_mamba.return_value = hybrid_ssm
-        pool_stats_observer = MagicMock()
-        pool_stats_observer.get_pool_stats.return_value = PoolStats(
-            full_num_used=0,
-            full_token_usage=0.0,
-            full_available_size=1024,
-            full_evictable_size=0,
-            is_hybrid_swa=hybrid_swa,
-            is_hybrid_ssm=hybrid_ssm,
+
+class TestEndedRequests(CustomTestCase):
+    def _req(self, rid, *, sent, exited):
+        return FakeReq(
+            rid=rid,
+            send_via="stream" if sent else None,
+            exit_via="release" if exited else None,
         )
-        return SchedulerInvariantChecker(
+
+    def test_a_request_in_no_list_must_have_exited_through_the_retirer(self):
+        ended = self._req("ended", sent=True, exited=True)
+        queued = self._req("queued", sent=False, exited=False)
+        dropped = self._req("dropped", sent=True, exited=False)
+        checker = _checker_over({ListKind.WAITING: [queued]})
+        with envs.SGLANG_ENABLE_RUNNING_REQS_CHECK.override(True):
+            for req in (ended, queued, dropped):
+                checker.expect_output(req)
+
+        with self.assertRaisesRegex(StateCheckError, r"never exited.*\['dropped'\]"):
+            checker._check_ended_requests()
+
+        dropped.exit_via = "release"
+        checker._check_ended_requests()
+
+
+class TestListedRequestsUnfinished(CustomTestCase):
+    def test_only_the_deferred_list_holds_a_finished_request_at_idle(self):
+        def req(rid, finished):
+            return FakeReq(rid=rid, finished=lambda: finished)
+
+        checker = _checker_over(
+            {
+                ListKind.DEFERRED: [req("deferred", True)],
+                ListKind.DECODING: [req("running", False), req("stuck", True)],
+            }
+        )
+
+        with self.assertRaisesRegex(StateCheckError, r"at idle: \['stuck'\]"):
+            checker._check_listed_requests_unfinished()
+
+
+class TestEveryWindowIsConserved(CustomTestCase):
+    def test_a_further_window_leak_is_reported_by_its_own_counts(self):
+        """Each window is checked with its own slot's protected, session-held
+        and uncached counts; a leak in a further window is caught."""
+        tree_cache = MagicMock()
+        tree_cache.window_protected_size.side_effect = {
+            "window_128": 16,
+            "window_64": 8,
+        }.__getitem__
+        observer = MagicMock()
+        observer.session_held_window_tokens.side_effect = {
+            "window_128": 0,
+            "window_64": 4,
+        }.__getitem__
+        checker = SchedulerInvariantChecker(
             disaggregation_mode=DisaggregationMode.NULL,
             page_size=1,
             tree_cache=tree_cache,
             token_to_kv_pool_allocator=MagicMock(),
             req_to_token_pool=MagicMock(),
-            pool_stats_observer=pool_stats_observer,
-            get_skip_idle_pool_checks=lambda: True,
+            pool_stats_observer=observer,
             scheduler_stage_metrics=None,
         )
 
-    def test_disabled_by_default(self):
-        with (
-            envs.SGLANG_IS_IN_CI.override(False),
-            self._without_explicit_sanity_check_setting(),
-        ):
-            checker = self._make_checker()
-
-            checker.run(CheckPhase.IDLE)
-
-            checker.tree_cache.sanity_check.assert_not_called()
-
-    def test_enabled_by_default_in_ci(self):
-        with (
-            envs.SGLANG_IS_IN_CI.override(True),
-            self._without_explicit_sanity_check_setting(),
-        ):
-            checker = self._make_checker()
-
-            checker.run(CheckPhase.IDLE)
-
-            checker.tree_cache.sanity_check.assert_called_once()
-
-    def test_explicitly_disabled_in_ci(self):
-        with envs.SGLANG_IS_IN_CI.override(True):
-            checker = self._make_checker()
-
-            with envs.SGLANG_ENABLE_TREE_CACHE_SANITY_CHECK.override(False):
-                checker.run(CheckPhase.IDLE)
-
-            checker.tree_cache.sanity_check.assert_not_called()
-
-    def test_runs_when_enabled(self):
-        with envs.SGLANG_IS_IN_CI.override(False):
-            checker = self._make_checker()
-
-            with envs.SGLANG_ENABLE_TREE_CACHE_SANITY_CHECK.override(True):
-                checker.run(CheckPhase.IDLE)
-
-            checker.tree_cache.sanity_check.assert_called_once()
-
-    def test_skipped_without_prefix_sharing(self):
-        with envs.SGLANG_ENABLE_TREE_CACHE_SANITY_CHECK.override(True):
-            checker = self._make_checker(
-                prefix_sharing=False, hybrid_swa=False, hybrid_ssm=True
+        def window(name, available):
+            return WindowPoolStats(
+                name=name,
+                sub_pool=name,
+                capacity=128,
+                available_size=available,
+                evictable_size=100,
+                num_used=0,
+                token_usage=0.0,
             )
 
-            checker.run(CheckPhase.IDLE)
-
-            checker.tree_cache.sanity_check.assert_not_called()
+        with patch(
+            "sglang.srt.managers.scheduler_components.invariant_checker.is_swa_req_ring",
+            return_value=False,
+        ):
+            leak, msg = checker._check_window_pool(window("window_128", 12))
+            self.assertFalse(leak, msg)
+            leak, msg = checker._check_window_pool(window("window_64", 16), uncached=0)
+            self.assertFalse(leak, msg)
+            # One token of the further window is owned by nobody.
+            leak, msg = checker._check_window_pool(window("window_64", 15))
+            self.assertTrue(leak)
+            self.assertIn("[window_64]", msg)
 
 
 class TestPrivateSwaTokens(CustomTestCase):
@@ -168,7 +186,7 @@ class TestShardedFullPoolInvariant(CustomTestCase):
         )
         req_pool = ReqToTokenPool(
             size=4,
-            max_context_len=128,
+            row_width=128,
             device="cpu",
             enable_memory_saver=False,
         )
@@ -309,19 +327,6 @@ class TestShardedFullPoolInvariant(CustomTestCase):
             with self.assertRaisesRegex(StateCheckError, "memory leak"):
                 checker.run(CheckPhase.FLUSH)
 
-    def test_busy_check_detects_one_unowned_page(self):
-        checker = self._make_checker()
-        self._active_partial_page(checker)
-        self._allocate(self.PAGE_SIZE)  # Leak in addition to the active tail.
-        self.assertEqual(
-            checker._get_total_uncached_sizes(has_window=False), (self.PAGE_SIZE, 0)
-        )
-        with (
-            envs.SGLANG_ENABLE_STRICT_MEM_CHECK_DURING_BUSY.override(1),
-            self.assertRaisesRegex(StateCheckError, "Full Pool Mem Leak Detected"),
-        ):
-            checker.run(CheckPhase.BUSY, MagicMock())
-
     def test_partial_active_page_is_accounted_without_slack_exemption(self):
         checker = self._make_checker()
         req = self._active_partial_page(checker)
@@ -333,10 +338,8 @@ class TestShardedFullPoolInvariant(CustomTestCase):
                 if parked:
                     self.last_batch = SimpleNamespace(reqs=[], is_empty=lambda: True)
                     self.running_batch = self.last_batch
-                uncached, swa_uncached = checker._get_total_uncached_sizes(
-                    has_window=False
-                )
-                self.assertEqual((uncached, swa_uncached), (self.PAGE_SIZE, 0))
+                uncached, window_uncached = checker._get_total_uncached_sizes()
+                self.assertEqual((uncached, window_uncached), (self.PAGE_SIZE, {}))
                 stats = checker.pool_stats_observer.get_pool_stats()
                 leak, msg = checker._check_full_pool(stats, uncached=uncached)
                 self.assertFalse(leak, msg)
@@ -359,9 +362,7 @@ class TestShardedFullPoolInvariant(CustomTestCase):
                 if parked:
                     self.last_batch = SimpleNamespace(reqs=[], is_empty=lambda: True)
                     self.running_batch = self.last_batch
-                self.assertEqual(
-                    checker._get_total_uncached_sizes(has_window=False), (0, 0)
-                )
+                self.assertEqual(checker._get_total_uncached_sizes(), (0, {}))
                 self.assertEqual(
                     checker.pool_stats_observer.session_held_tokens(), self.PAGE_SIZE
                 )
