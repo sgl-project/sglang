@@ -14,11 +14,9 @@ see [SGLang installation with NPUs support](/docs/hardware-platforms/ascend-npus
 
 ### Supported Devices
 
-- A3 Series Products
-- 950PR/DT Series Products
+- **A3 Series Products** — run `npu-smi info -l`; each NPU reports `Chip Count: 2`.
+- **950PR/DT Series Products** — run `npu-smi info -m`; the `Chip Name` column reports `Ascend950PR` or `Ascend950DT`.
 
-To identify your device, run `npu-smi info -l`: A3 Series reports `Chip Count: 2` per NPU, and 950PR/DT Series
-reports `Chip Count: 1` per NPU.
 For hardware details, see the [Ascend NPU Reference](/docs/hardware-platforms/ascend-npus/reference/glossary#hardware).
 
 <Tip>
