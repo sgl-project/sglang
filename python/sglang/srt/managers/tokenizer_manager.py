@@ -1103,24 +1103,25 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     ):
         self.auto_create_handle_loop()
 
-        # Admission and fan-out need the effective n and beam mode. Leave other
-        # defaults at tokenization, preserving their existing validation order.
-        if isinstance(obj, GenerateReqInput) and self.preferred_sampling_params:
+        # Per-item admission must compare effective counts and beam modes.
+        # Scalar/shared parameters keep their existing tokenization-time defaults.
+        if (
+            isinstance(obj, GenerateReqInput)
+            and isinstance(obj.sampling_params, list)
+            and self.preferred_sampling_params
+        ):
             parallel_defaults = {
                 key: self.preferred_sampling_params[key]
                 for key in ("n", "beam_width")
                 if key in self.preferred_sampling_params
             }
-            # Copy each mapping rather than changing caller-owned parameters.
-            if isinstance(obj.sampling_params, list):
-                obj.sampling_params = [
-                    {**parallel_defaults, **params} for params in obj.sampling_params
-                ]
-            else:
-                obj.sampling_params = {
-                    **parallel_defaults,
-                    **(obj.sampling_params or {}),
-                }
+            # SamplingParams maps inherited null n to one. Explicit values
+            # still go through the existing admission validation.
+            if parallel_defaults.get("n", 1) is None:
+                parallel_defaults["n"] = 1
+            obj.sampling_params = [
+                {**parallel_defaults, **params} for params in obj.sampling_params
+            ]
 
         # Normalize the request
         obj.normalize_batch_and_arguments()
