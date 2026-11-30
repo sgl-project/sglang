@@ -68,7 +68,7 @@ dependencies = [
   "tiktoken",
   "timm==1.0.25",
   "tqdm",
-  "transformers==5.24.0",
+  "transformers==5.24.1",
   "urllib3>=2.3",
   "uvicorn",
   "uvloop",

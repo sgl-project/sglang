@@ -137,7 +137,7 @@ srt_hip = [
   "sglang[monokernels_hip]",
   "sglang[runtime_common]",
   "torch",
-  "transformers==5.24.0",
+  "transformers==5.24.1",
   "petit_kernel==0.0.2",
   "wave-lang==3.8.2",
 ]
@@ -151,7 +151,7 @@ srt_hip_rocm724 = [
   "sglang[monokernels_hip]",
   "sglang[runtime_common]",
   "torch==2.11.0",
-  "transformers==5.24.0",
+  "transformers==5.24.1",
   "wave-lang==3.8.2",
 ]
 
@@ -162,7 +162,7 @@ srt_hip_rocm101 = [
   "petit_kernel==0.0.2",
   "sglang[runtime_common]",
   "torch==2.12.0",
-  "transformers==5.24.0",
+  "transformers==5.24.1",
   "wave-lang==3.8.2",
 ]
 
@@ -179,7 +179,7 @@ diffusion_hip = [
 # https://docs.vllm.ai/en/latest/getting_started/gaudi-installation.html
 srt_hpu = [
   "sglang[runtime_common]",
-  "transformers==5.24.0",
+  "transformers==5.24.1",
 ]
 
 # https://docs.sglang.io/hardware-platforms/sail
@@ -190,7 +190,7 @@ srt_sail = [
   "sailify==1.0.0",
   "sglang[runtime_common]",
   "torch-for-sail",
-  "transformers==5.24.0",
+  "transformers==5.24.1",
   "triton-for-sail",
 ]
 
@@ -199,7 +199,7 @@ srt_mlu = [
   "sglang[runtime_common]",
   "torch-mlu==1.35.1+torch2.14.0",
   "torch-mlu-ops==1.15.1+torch2.14.0",
-  "transformers==5.24.0",
+  "transformers==5.24.1",
   "triton==3.4.0+mlu2.1.4",
 ]
 
@@ -245,7 +245,7 @@ srt_mps = [
     "torchaudio==2.11.0",
     "torchcodec==0.15.0",
     "torchvision==0.28.0",
-    "transformers==5.24.0",
+    "transformers==5.24.1",
 ]
 
 diffusion_mps = [
