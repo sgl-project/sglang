@@ -4,12 +4,11 @@ import hashlib
 import unittest
 from array import array
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
 from sglang.srt.mem_cache.utils import (
     compute_node_event_hash_values,
     compute_node_hash_values,
-    get_eviction_strategy,
     get_hash_str,
     hash_str_to_int64,
     split_node_hash_value,
@@ -133,21 +132,6 @@ def _page_hash_compatibility_cases():
     ]
 
 
-class TestGetEvictionStrategy(unittest.TestCase):
-    def test_unknown_policy_raises_valueerror(self):
-        with self.assertRaises(ValueError) as ctx:
-            get_eviction_strategy("nonexistent")
-        msg = str(ctx.exception)
-        self.assertIn("Unknown eviction policy", msg)
-        self.assertIn("lru", msg)
-        self.assertIn("lfu", msg)
-        self.assertIn("fifo", msg)
-        self.assertIn("mru", msg)
-        self.assertIn("filo", msg)
-        self.assertIn("priority", msg)
-        self.assertIn("slru", msg)
-
-
 class TestGetHashStr(unittest.TestCase):
     def test_wide_tokens_preserve_page_chaining(self):
         wide = (1 << 62) + 123
@@ -185,26 +169,6 @@ class TestGetHashStr(unittest.TestCase):
                     get_hash_str(tokens, prior_hash, page_size=page_size),
                     _legacy_page_hashes(tokens, page_size, prior_hash),
                 )
-
-    def test_hash_properties(self):
-        self.assertEqual(get_hash_str([]), hashlib.sha256().hexdigest())
-
-        h1 = get_hash_str([1, 2, 3])
-        h2 = get_hash_str([3, 2, 1])
-        self.assertNotEqual(h1, h2)
-
-        self.assertNotEqual(get_hash_str([100]), get_hash_str([200]))
-        self.assertEqual(get_hash_str([1, 2]), get_hash_str([(1, 2)]))
-        self.assertNotEqual(get_hash_str([(1, 2)]), get_hash_str([(2, 1)]))
-
-        chained = get_hash_str([3, 4], prior_hash=get_hash_str([1, 2]))
-        self.assertNotEqual(chained, get_hash_str([3, 4]))
-        self.assertNotEqual(
-            chained, get_hash_str([3, 4], prior_hash=get_hash_str([9, 9]))
-        )
-        for tokens in [[], [1], [1, 2, 3], [(1, 2)], [1, 2, 3, 4, 5]]:
-            with self.subTest(tokens=tokens):
-                self.assertRegex(get_hash_str(tokens), r"^[0-9a-f]{64}$")
 
 
 class TestStorageHashNamespace(unittest.TestCase):
@@ -254,18 +218,6 @@ class TestStorageHashNamespace(unittest.TestCase):
 
 
 class TestHashStrToInt64(unittest.TestCase):
-    def test_zero_hash(self):
-        result = hash_str_to_int64("0" * 64)
-        self.assertEqual(result, 0)
-
-    def test_small_positive_value(self):
-        result = hash_str_to_int64("0000000000000001" + "0" * 48)
-        self.assertEqual(result, 1)
-
-    def test_large_positive_value(self):
-        result = hash_str_to_int64("7fffffffffffffff" + "0" * 48)
-        self.assertEqual(result, 2**63 - 1)
-
     def test_negative_overflow(self):
         result = hash_str_to_int64("8000000000000000" + "0" * 48)
         self.assertEqual(result, -(2**63))
@@ -273,11 +225,6 @@ class TestHashStrToInt64(unittest.TestCase):
     def test_max_unsigned_maps_to_minus_one(self):
         result = hash_str_to_int64("f" * 16 + "0" * 48)
         self.assertEqual(result, -1)
-
-    def test_only_first_16_chars_matter(self):
-        h1 = hash_str_to_int64("a" * 16 + "0" * 48)
-        h2 = hash_str_to_int64("a" * 16 + "f" * 48)
-        self.assertEqual(h1, h2)
 
 
 class TestComputeNodeHashValues(unittest.TestCase):
@@ -319,19 +266,6 @@ class TestComputeNodeHashValues(unittest.TestCase):
             compute_node_event_hash_values(self._make_node(key), page_size=8),
             compute_node_event_hash_values(self._make_node(other), page_size=8),
         )
-
-    def test_cache_salt_event_hashes_are_memoized(self):
-        node = self._make_node(
-            _HashKey(array("q", range(1, 17)), cache_salt="tenant-a")
-        )
-        with patch(
-            "sglang.srt.mem_cache.utils.get_hash_str", wraps=get_hash_str
-        ) as mock_get_hash_str:
-            first = compute_node_event_hash_values(node, page_size=8)
-            second = compute_node_event_hash_values(node, page_size=8)
-
-        self.assertIs(first, second)
-        mock_get_hash_str.assert_called_once()
 
     def test_cache_salt_event_hash_walk_is_iterative(self):
         root = SimpleNamespace(

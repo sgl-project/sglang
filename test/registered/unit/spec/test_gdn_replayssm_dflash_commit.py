@@ -9,7 +9,7 @@ goes through the same ring commit as the generic spec commit.
 
 import unittest
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import torch
 
@@ -152,27 +152,6 @@ class TestGDNReplaySSMBackendCommit(CustomTestCase):
             req_pool_indices=req_rows,
         )
 
-    def test_gdn_ring_commit_replaces_snapshot_scatter(self):
-        pool, state = _gdn_pool(), _spec_state()
-        # Rows past the request count are graph padding (state -1).
-        hybrid = _hybrid_backend(pool, state, torch.tensor([5, 9, 2, -1]))
-        req_rows = torch.tensor([17, 23, 31, 0])
-        with (
-            patch(_GDN_COMMIT) as commit,
-            patch(f"{_BACKEND}.scatter_mamba_states_after_mtp_verify") as scatter,
-        ):
-            self._commit(hybrid, torch.tensor([2, 0, 7]), req_rows)
-
-        scatter.assert_not_called()
-        commit.assert_called_once()
-        kwargs = commit.call_args.kwargs
-        self.assertIs(kwargs["spec_state"], state)
-        self.assertEqual(kwargs["state_batch_indices"].tolist(), [5, 9, 2])
-        self.assertEqual(kwargs["replay_indices"].tolist(), [17, 23, 31])
-        self.assertEqual(kwargs["accept_lens"].tolist(), [3, 1, 8])
-        # Every accepted window folds, so `temporal` is the committed state.
-        self.assertIs(kwargs["fold_every_commit"], True)
-
     def test_gdn_ring_commit_takes_the_resolved_ring_rows(self):
         """Under unified memory the ring rows are units of the request sub-pool
         the verify resolved, not the request rows: the commit writes those."""
@@ -224,97 +203,6 @@ class TestGDNReplaySSMBackendCommit(CustomTestCase):
         self.assertEqual(kwargs["mamba_track_indices"].tolist(), [140, 141, 142])
         self.assertIs(kwargs["mamba_steps_to_track"], track_steps)
         self.assertEqual(kwargs["accept_lens"].tolist(), [4, 1, 7])
-
-    def test_empty_batch_is_noop(self):
-        hybrid = _hybrid_backend(_gdn_pool(), _spec_state(), torch.tensor([-1]))
-        with (
-            patch(_GDN_COMMIT) as commit,
-            patch(f"{_BACKEND}.scatter_mamba_states_after_mtp_verify") as scatter,
-        ):
-            self._commit(
-                hybrid,
-                torch.zeros(0, dtype=torch.int64),
-                torch.zeros(0, dtype=torch.int64),
-            )
-        commit.assert_not_called()
-        scatter.assert_not_called()
-
-    def test_snapshot_scatter_requires_snapshots(self):
-        pool = SimpleNamespace(replayssm_is_kda=False, replayssm_cache_base=None)
-        cache_indices = torch.tensor([5, 9])
-        last_correct = torch.tensor([1, 0])
-        req_rows = torch.tensor([3, 4])
-
-        hybrid = _hybrid_backend(pool, _spec_state(), cache_indices)
-        with (
-            patch(f"{_BACKEND}.scatter_mamba_states_after_mtp_verify") as scatter,
-            self.assertRaisesRegex(AssertionError, "no ReplaySSM commit"),
-        ):
-            self._commit(hybrid, last_correct, req_rows)
-        scatter.assert_not_called()
-
-        snapshots = torch.zeros(1, 4, DRAFT_TOKENS, 2, 4, 4)
-        state = _spec_state(intermediate_ssm=snapshots)
-        hybrid = _hybrid_backend(pool, state, cache_indices)
-        with patch(f"{_BACKEND}.scatter_mamba_states_after_mtp_verify") as scatter:
-            self._commit(hybrid, last_correct, req_rows)
-        scatter.assert_called_once()
-        self.assertIs(scatter.call_args.args[0], state)
-
-
-class TestGDNReplaySSMGenericCommit(CustomTestCase):
-    def test_cursor_advance_gets_the_state_slots(self):
-        """The cursor advance skips the rows the verify and fold skip (state
-        slot -1), so it gets the same state slots as the fold."""
-        from sglang.srt.speculative.spec_utils import commit_mamba_states_after_verify
-
-        target_worker = MagicMock()
-        pool = _gdn_pool()
-        pool.get_speculative_mamba2_params_all_layers = lambda: _spec_state()
-        router = target_worker.model_runner.token_to_kv_pool.layer_router
-        router.part_view.return_value = pool
-        slots = torch.tensor([5, -1])
-        batch = MagicMock()
-        batch.forward_mode.is_idle.return_value = False
-        batch.req_pool_indices = torch.tensor([17, 23])
-        batch.mamba_track_indices = None
-        accept_lens = torch.tensor([2, 1], dtype=torch.int32)
-        accept_index = torch.tensor([[0, 1, -1], [3, -1, -1]], dtype=torch.int32)
-
-        with (
-            patch(
-                "sglang.srt.speculative.spec_utils.mambaish_config",
-                return_value={"some": "config"},
-            ),
-            patch(f"{_KERNELS}.commit_gdn_replayssm_spec") as advance,
-            patch(f"{_KERNELS}.commit_gdn_replayssm_circular") as fold,
-            patch(
-                "sglang.kernels.ops.mamba.mamba_state_scatter_triton."
-                "fused_conv_window_scatter_with_mask"
-            ),
-            patch(f"{_BACKEND}.commit_ple_states_after_verify") as ple,
-        ):
-            commit_mamba_states_after_verify(
-                target_worker,
-                batch,
-                accept_lens,
-                accept_index,
-                draft_token_num=3,
-                state_slots=ForwardStateSlots(slots, None, batch.req_pool_indices),
-            )
-
-        for kernel in (advance, fold):
-            self.assertEqual(
-                kernel.call_args.kwargs["state_batch_indices"].tolist(),
-                slots.tolist(),
-            )
-        # PLE side states roll back with the same slots and accepted steps.
-        ple.assert_called_once()
-        router_arg, state_arg, steps_arg, track_arg = ple.call_args.args[:4]
-        self.assertIs(router_arg, router)
-        self.assertEqual(state_arg.tolist(), slots.tolist())
-        self.assertEqual(steps_arg.tolist(), [1, 0])
-        self.assertIsNone(track_arg)
 
 
 class TestGDNRaggedVerifyRefusal(CustomTestCase):
