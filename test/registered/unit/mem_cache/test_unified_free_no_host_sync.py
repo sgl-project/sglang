@@ -215,7 +215,7 @@ class TestIndependentWindowFree(unittest.TestCase):
         """Unequal window cursors must not force a device count read during cleanup."""
         from kv.test_declared_parts import _build
 
-        from sglang.srt.managers.schedule_batch import ReqKvInfo
+        from sglang.srt.managers.req import ReqKvInfo
         from sglang.srt.mem_cache.cache_init_params import CacheInitParams
         from sglang.srt.mem_cache.layout.fused_draft import (
             DenseDraftRegion,
