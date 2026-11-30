@@ -574,6 +574,8 @@ def check_gated_w13_scale_collapse_for_marlin(
     # Stopgap until #48931 applies the up projection's own global scale. Such
     # shards did not run on Marlin before it padded them; refuse them rather
     # than run w3 on w1's scale. Exact: 2e-9 and 8e-9 pass torch.allclose.
+    if intermediate_size % 16 != 0:
+        return  # prep refuses a split block-scale group with its own error
     padded_size = _nvfp4_moe_marlin_padded_intermediate_size(
         intermediate_size, num_shards=2
     )

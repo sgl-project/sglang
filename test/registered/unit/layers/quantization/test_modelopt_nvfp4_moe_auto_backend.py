@@ -443,7 +443,8 @@ class TestNvFp4MoeAutoBackend(CustomTestCase):
         layer whose w1 and w3 scales are not exactly equal stops before any
         weight is touched, under auto on Hopper and an explicit marlin alike,
         including scales 2e-9 and 8e-9 that torch.allclose calls equal. Equal
-        scales, an aligned shard (handed to prep with the gate column) and
+        scales, an aligned shard (handed to prep with the gate column), a
+        24-wide shard (prep refuses its split block-scale group itself) and
         non-gated layers go on to weight prep."""
         marlin = MoeRunnerBackend.MARLIN
         for live, size, is_gated, (w1, w3), raises in (
@@ -452,6 +453,7 @@ class TestNvFp4MoeAutoBackend(CustomTestCase):
             (MoeRunnerBackend.AUTO, 96, True, (2e-9, 8e-9), True),
             (MoeRunnerBackend.AUTO, 96, True, (0.5, 0.5), False),
             (MoeRunnerBackend.AUTO, 128, True, (0.5, 0.25), False),
+            (MoeRunnerBackend.AUTO, 24, True, (0.5, 0.25), False),
             (MoeRunnerBackend.AUTO, 96, False, (0.5, 0.5), False),
         ):
             with self.subTest(

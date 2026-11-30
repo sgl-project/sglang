@@ -222,8 +222,9 @@ class TestNvFp4MoeBackends(CustomTestCase):
             assert_output_close(self, out, ref)
             if check_magnitude:
                 # The cosine check cannot see a scale error, such as a router
-                # weight applied twice or not at all, or a wrong gate or up
-                # global scale.
+                # weight applied twice or not at all, or a wrong global scale
+                # (with separate w1 and w3 scales, as every backend but Marlin
+                # gets here, a wrong one of the two).
                 norm_ratio = (out.float().norm() / ref.norm()).item()
                 self.assertLess(abs(norm_ratio - 1), 0.1)
             if check_halves:
