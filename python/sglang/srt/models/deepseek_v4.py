@@ -116,6 +116,7 @@ from sglang.srt.layers.moe.utils import (
 from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8LinearMethod
 from sglang.srt.layers.quantization.fp8_utils import (
     Mxfp8DenseGemmBackend,
+    triton_w8a8_block_fp8_linear,
     view_aiter_fused_rms_transposed_fp8_scale,
 )
 from sglang.srt.layers.quantization.mxfp8_input import (
@@ -1018,6 +1019,7 @@ class MqaAttentionBase(nn.Module):
     wo_a_fp8: bool = False
     wo_a_fp8_block128: bool = False
     use_mega_attention: bool = False
+    wo_b_fp32_reduction: bool = False
 
     def __init__(
         self,
@@ -1191,6 +1193,33 @@ class MqaAttentionBase(nn.Module):
             prefix=add_prefix("wo_b", prefix),
             parallel_group="attn_tp",
         )
+        self.wo_b_fp32_reduction = (
+            self.is_dsv41 and envs.SGLANG_ENABLE_DSV41_WOB_FP32_REDUCTION.get()
+        )
+        if self.wo_b_fp32_reduction:
+            method = self.wo_b.quant_method
+            if not (
+                _is_cuda
+                and get_platform().is_sm90
+                and isinstance(method, Fp8LinearMethod)
+                and method.weight_block_size == [32, 32]
+                and not method.use_marlin
+                and not method.use_mxfp8
+            ):
+                raise ValueError(
+                    "SGLANG_ENABLE_DSV41_WOB_FP32_REDUCTION requires "
+                    "Hopper block32 FP8 WoB without Marlin or MXFP8."
+                )
+            # Preserve checkpoint weights and activation quantization. Only
+            # WoB uses this backend; other FP8 linears keep their dispatch.
+            method.block_fp8_as_mxfp8 = False
+            method.w8a8_block_fp8_linear = functools.partial(
+                triton_w8a8_block_fp8_linear,
+                act_scale_ue8m0=isinstance(quant_config, Fp8Config)
+                and quant_config.scale_fmt == "ue8m0",
+                output_dtype=torch.float32,
+            )
+            self.wo_b.keep_plain_weight_layout = True
 
         from sglang.kernels.ops.attention.dsv4.rope import precompute_freqs_cis
 
@@ -3208,6 +3237,23 @@ class MQALayer(MqaAttentionBase):
 
     def _project_wo_b(self, o, defer_all_reduce: bool = False):
         from sglang.srt.layers.moe.utils import should_skip_mlp_all_reduce
+
+        if self.wo_b_fp32_reduction:
+            if (
+                get_forward().sp_active
+                or should_skip_mlp_all_reduce()
+                or self.wo_b.use_decode_attn_tp
+            ):
+                raise ValueError(
+                    "FP32 WoB reduction does not support sequence parallelism, "
+                    "MLP reduce-scatter, or CP decode attention TP."
+                )
+            # Own the sum here: CUDA decoder layers disable the linear's sum,
+            # and the deferred all-reduce/mHC kernel only accepts BF16.
+            o, _ = self.wo_b(o.flatten(1), skip_all_reduce=True)
+            if self.attn_tp_size > 1:
+                o = attn_tp_all_reduce(o)
+            return o.to(torch.bfloat16)
 
         defer_all_reduce = defer_all_reduce and (
             self.attn_tp_size > 1
