@@ -128,11 +128,7 @@ RUST_SERVER_UNSUPPORTED_ARGS = (
     "ssl_ca_certs",
     "ssl_keyfile_password",
     "enable_ssl_refresh",
-    "allowed_media_domains",
     "allowed_local_media_paths",
-    "allow_private_media_hosts",
-    # The Rust media fetcher caps a download at this field's default, 64 MiB.
-    "media_url_max_file_size_mb",
     "enable_trace",
     "completion_template",
     "hf_chat_template_name",
