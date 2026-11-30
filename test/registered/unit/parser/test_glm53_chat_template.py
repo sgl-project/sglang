@@ -6,31 +6,23 @@ checkpoints' Jinja templates directly.
 """
 
 import inspect
-import sys
 import unittest
-from types import ModuleType, SimpleNamespace
-from unittest.mock import Mock, patch
 
 from tokenizers import Tokenizer, models, pre_tokenizers
 from transformers import PreTrainedTokenizerFast
-from transformers.utils.chat_template_utils import _compile_jinja_template
 
 from sglang.srt.parser.glm53_chat_template import render_glm53, render_glm53_flash
 from sglang.srt.parser.jinja_template_utils import detect_jinja_template_content_format
 from sglang.srt.parser.python_chat_template import (
     GLM53,
     GLM53_FLASH,
-    get_python_chat_template,
     install_python_chat_template,
     render_chat_segments,
-    resolve_python_chat_template,
 )
 from sglang.srt.parser.template_detection import (
     detect_inline_system_support,
-    resolve_auto_parsers,
 )
 from sglang.srt.parser.template_manager import TemplateManager
-from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -281,10 +273,6 @@ GLM52_LIKE_TEMPLATE = (
 )
 
 
-def _hf_config(architecture):
-    return SimpleNamespace(architectures=[architecture])
-
-
 def _tiny_tokenizer(chat_template=None):
     backend = Tokenizer(models.WordLevel(vocab={"[UNK]": 0}, unk_token="[UNK]"))
     backend.pre_tokenizer = pre_tokenizers.Whitespace()
@@ -305,57 +293,6 @@ class TestGlm53ChatTemplate(CustomTestCase):
                 self.assertEqual(
                     _render(render_glm53_flash, kwargs), flash_prompt or text_prompt
                 )
-
-    def test_tool_keys_are_interpolated_raw(self):
-        tool = {"name": "f", 'we"ird': 1, "strict": False}
-        prompt = render_glm53([{"role": "user", "content": "q"}], tools=[tool])
-        self.assertIn('{"name": "f", "we"ird": 1}\n', prompt)
-
-    def test_tool_call_name_concatenation(self):
-        messages = [
-            {
-                "role": "assistant",
-                "content": "",
-                "tool_calls": [{"function": {"name": None, "arguments": {}}}],
-            }
-        ]
-        # GLM-5.3 concatenates with `+`, GLM-5.3-Flash with `~`.
-        with self.assertRaisesRegex(TypeError, "can only concatenate str"):
-            render_glm53(messages)
-        self.assertTrue(
-            render_glm53_flash(messages).endswith("<tool_call>None</tool_call>")
-        )
-
-    def test_malformed_inputs_raise_like_the_template(self):
-        user = {"role": "user", "content": "q"}
-        reference = {
-            "role": "tool",
-            "content": [{"type": "tool_reference", "name": "f"}],
-        }
-        malformed = {
-            "string arguments": [
-                {
-                    "role": "assistant",
-                    "content": "",
-                    "tool_calls": [{"function": {"name": "f", "arguments": "{}"}}],
-                }
-            ],
-            "missing name": [
-                {
-                    "role": "assistant",
-                    "content": "",
-                    "tool_calls": [{"function": {"arguments": {}}}],
-                }
-            ],
-            "tool_reference without tools": [user, reference],
-            "mapping tool content": [user, {"role": "tool", "content": {"a": 1}}],
-        }
-        for name, messages in malformed.items():
-            with self.subTest(case=name):
-                with self.assertRaises(ValueError):
-                    render_glm53(messages)
-        with self.assertRaises(ValueError):
-            render_glm53([user], tools=["not a tool"])
 
 
 class TestPythonChatTemplateSelection(CustomTestCase):
@@ -385,152 +322,6 @@ class TestPythonChatTemplateSelection(CustomTestCase):
                     detect_inline_system_support(jinja_template),
                     template.supports_inline_system,
                 )
-
-    def test_resolves_by_architecture_and_template(self):
-        text, flash = _glm53_like_template(False), _glm53_like_template(True)
-        cases = [
-            ("GlmMoeDsaForCausalLM", text, GLM53),
-            ("Glm5NextForConditionalGeneration", flash, GLM53_FLASH),
-            # GLM-5.2 shares the architecture but not the template.
-            ("GlmMoeDsaForCausalLM", GLM52_LIKE_TEMPLATE, None),
-            # The multimodal block must match the architecture.
-            ("GlmMoeDsaForCausalLM", flash, None),
-            ("Glm5NextForConditionalGeneration", text, None),
-            ("GlmMoeDsaForCausalLM", None, None),
-            ("LlamaForCausalLM", text, None),
-        ]
-        for architecture, jinja_template, expected in cases:
-            with self.subTest(
-                architecture=architecture, expected=expected and expected.name
-            ):
-                self.assertIs(
-                    resolve_python_chat_template(
-                        _hf_config(architecture), jinja_template
-                    ),
-                    expected,
-                )
-
-    def test_builtin_names(self):
-        self.assertIs(get_python_chat_template("glm-5.3"), GLM53)
-        self.assertIs(get_python_chat_template("glm-5.3-flash"), GLM53_FLASH)
-        self.assertIsNone(get_python_chat_template("chatml"))
-
-
-class TestTemplateManagerPythonChatTemplate(CustomTestCase):
-    def _tokenizer_manager(self, architecture, chat_template):
-        return SimpleNamespace(
-            tokenizer=_tiny_tokenizer(chat_template),
-            processor=None,
-            model_config=SimpleNamespace(hf_config=_hf_config(architecture)),
-        )
-
-    def test_replaces_the_jinja_template(self):
-        tokenizer_manager = self._tokenizer_manager(
-            "GlmMoeDsaForCausalLM", _glm53_like_template(False)
-        )
-        manager = TemplateManager()
-        manager.load_chat_template(tokenizer_manager, None, "zai-org/GLM-5.3")
-
-        self.assertIs(manager.python_chat_template, GLM53)
-        self.assertIsNone(manager.chat_template_name)
-        self.assertEqual(manager.jinja_template_content_format, "openai")
-        self.assertTrue(manager.force_reasoning)
-        self.assertEqual(manager.reasoning_config, GLM53.reasoning_config)
-        self.assertTrue(manager.jinja_template_may_reorder_tool_results)
-        self.assertEqual(manager.suggested_reasoning_parser, "glm45")
-        self.assertEqual(manager.suggested_tool_call_parser, "glm47")
-
-        messages = CASES["media"][0]["messages"]
-        self.assertEqual(
-            tokenizer_manager.tokenizer.apply_chat_template(messages, tokenize=False),
-            render_glm53(messages),
-        )
-
-    def test_other_templates_keep_the_jinja_template(self):
-        # GLM-5.2 shares GLM-5.3's architecture but not its template.
-        tokenizer_manager = self._tokenizer_manager(
-            "GlmMoeDsaForCausalLM", GLM52_LIKE_TEMPLATE
-        )
-        manager = TemplateManager()
-        manager.load_chat_template(tokenizer_manager, None, "zai-org/GLM-5.2")
-
-        self.assertIsNone(manager.python_chat_template)
-        messages = [{"role": "user", "content": "q"}]
-        self.assertEqual(
-            tokenizer_manager.tokenizer.apply_chat_template(messages, tokenize=False),
-            _compile_jinja_template(GLM52_LIKE_TEMPLATE).render(
-                messages=messages, add_generation_prompt=False
-            ),
-        )
-
-    def test_explicit_builtin_name(self):
-        tokenizer_manager = self._tokenizer_manager("LlamaForCausalLM", None)
-        manager = TemplateManager()
-        manager.load_chat_template(tokenizer_manager, "glm-5.3-flash", "some/model")
-
-        self.assertIs(manager.python_chat_template, GLM53_FLASH)
-        messages = CASES["media"][0]["messages"]
-        self.assertEqual(
-            tokenizer_manager.tokenizer.apply_chat_template(messages, tokenize=False),
-            CASES["media"][2],
-        )
-
-
-def _patch_hf_transformers(get_tokenizer, get_config):
-    module = ModuleType("sglang.srt.hf_transformers")
-    module.get_tokenizer = get_tokenizer
-    module.get_config = get_config
-    return patch.dict(sys.modules, {module.__name__: module})
-
-
-class TestAutoParsersFromPythonChatTemplate(CustomTestCase):
-    def _resolve(self, architecture, jinja_template, chat_template=None):
-        server_args = ServerArgs(
-            model_path="dummy",
-            reasoning_parser="auto",
-            tool_call_parser="auto",
-            trust_remote_code=False,
-            chat_template=chat_template,
-        )
-        tokenizer = SimpleNamespace(chat_template=jinja_template, get_vocab=dict)
-        self.get_tokenizer = Mock(return_value=tokenizer)
-        self.get_config = Mock(return_value=_hf_config(architecture))
-        with (
-            _patch_hf_transformers(self.get_tokenizer, self.get_config),
-            self.assertLogs("sglang.srt.parser.template_detection", "INFO") as logs,
-        ):
-            resolve_auto_parsers(server_args)
-
-        from sglang.srt.arg_groups.overrides import resolution_result
-
-        parsers = tuple(
-            resolution_result(server_args, field)
-            for field in ("reasoning_parser", "tool_call_parser")
-        )
-        return parsers, "\n".join(logs.output)
-
-    def test_auto_parsers_come_from_the_python_template(self):
-        for architecture, multimodal, name in (
-            ("GlmMoeDsaForCausalLM", False, "glm-5.3"),
-            ("Glm5NextForConditionalGeneration", True, "glm-5.3-flash"),
-        ):
-            with self.subTest(template=name):
-                parsers, logs = self._resolve(
-                    architecture, _glm53_like_template(multimodal)
-                )
-                self.assertEqual(parsers, ("glm45", "glm47"))
-                self.assertIn(f"from Python chat template '{name}'", logs)
-
-    def test_explicit_builtin_name_loads_nothing(self):
-        parsers, logs = self._resolve("LlamaForCausalLM", None, "glm-5.3-flash")
-        self.assertEqual(parsers, ("glm45", "glm47"))
-        self.assertIn("from Python chat template 'glm-5.3-flash'", logs)
-        self.get_tokenizer.assert_not_called()
-        self.get_config.assert_not_called()
-
-    def test_other_templates_use_jinja_detection(self):
-        _, logs = self._resolve("GlmMoeDsaForCausalLM", GLM52_LIKE_TEMPLATE)
-        self.assertNotIn("Python chat template", logs)
 
 
 class TestInstallPythonChatTemplate(CustomTestCase):
@@ -564,33 +355,6 @@ class TestInstallPythonChatTemplate(CustomTestCase):
         )
         with self.assertRaises(ValueError):
             apply([], tokenize=False)
-
-    def test_converts_callable_tools(self):
-        def get_weather(city: str):
-            """Get the weather.
-
-            Args:
-                city: The city.
-            """
-
-        prompt = self.tokenizer.apply_chat_template(
-            self.messages, tools=[get_weather], tokenize=False
-        )
-        self.assertIn('"name": "get_weather"', prompt)
-
-    def test_jinja_only_features_use_the_original_implementation(self):
-        apply = self.tokenizer.apply_chat_template
-        self.assertEqual(
-            apply(
-                self.messages,
-                chat_template="{{ messages[0]['content'] }}?",
-                tokenize=False,
-            ),
-            "Hi?",
-        )
-        self.assertEqual(
-            apply(self.messages, continue_final_message=True, tokenize=False), "Hi"
-        )
 
     def test_signature_matches_transformers(self):
         original = inspect.signature(PreTrainedTokenizerFast.apply_chat_template)

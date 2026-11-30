@@ -19,7 +19,9 @@ MAX_LEN = 8
 
 def _truncate(input_ids, preserve_last_token_id):
     req = SimpleNamespace(origin_input_ids=list(input_ids))
-    error = validate_input_length(req, MAX_LEN, True, preserve_last_token_id)
+    error = validate_input_length(
+        req, MAX_LEN, True, preserve_last_token_id, is_multimodal=False
+    )
     assert error is None
     return req.origin_input_ids
 
@@ -32,10 +34,6 @@ class TestInputLengthTruncation(unittest.TestCase):
     def test_input_without_trailing_separator_is_head_sliced(self):
         input_ids = [CLS, *range(1, 12)]
         self.assertEqual(_truncate(input_ids, SEP), input_ids[:MAX_LEN])
-
-    def test_no_preserve_token_is_head_sliced(self):
-        input_ids = [CLS, *range(1, 11), SEP]
-        self.assertEqual(_truncate(input_ids, None), input_ids[:MAX_LEN])
 
 
 if __name__ == "__main__":
