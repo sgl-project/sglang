@@ -48,8 +48,10 @@ maybe_stub_sgl_kernel()
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 
-def _request(feature, rid="request"):
-    return TokenizedEmbeddingReqInput(
+def _request(
+    feature, rid="request", *, request_type=TokenizedEmbeddingReqInput, **kwargs
+):
+    return request_type(
         rid=rid,
         input_text="",
         input_ids=array("q", [1]),
@@ -59,6 +61,7 @@ def _request(feature, rid="request"):
         token_type_ids=None,
         sampling_params=SamplingParams(max_new_tokens=1),
         time_stats=APIServerReqTimeStats(),
+        **kwargs,
     )
 
 
@@ -109,8 +112,17 @@ def test_async_dispatch_preserves_enqueue_future(pickle_ipc):
     asyncio.run(drive())
 
 
+class _CustomGenerateRequest(TokenizedGenerateReqInput, kw_only=True):
+    extension_data: str
+
+
+@pytest.mark.parametrize(
+    "request_type", [TokenizedEmbeddingReqInput, _CustomGenerateRequest]
+)
 @pytest.mark.parametrize("pickle_ipc", [False, True])
-def test_worker_shm_handoff_preserves_features_and_reply_route(pickle_ipc):
+def test_worker_shm_handoff_preserves_features_and_reply_route(
+    pickle_ipc, request_type
+):
     async def run():
         context = zmq.asyncio.Context()
         worker, router_in, router_out, scheduler = (
@@ -129,18 +141,35 @@ def test_worker_shm_handoff_preserves_features_and_reply_route(pickle_ipc):
         router.send_to_scheduler = router_out
         router._shm_reaper = tokenizer_shm.TokenizerShmReaper(endpoint)
         source = torch.arange(16384, dtype=torch.float32)
-        request = _request(source)
+        extra = {}
+        if request_type is _CustomGenerateRequest:
+            extra = dict(
+                input_embeds=None,
+                return_logprob=False,
+                logprob_start_len=-1,
+                top_logprobs_num=0,
+                token_ids_logprob=None,
+                stream=False,
+                extension_data="custom-field",
+            )
+        request = _request(source, request_type=request_type, **extra)
         task = None
         try:
             with (
                 patch.object(io_struct, "_USE_PICKLE_IPC", pickle_ipc),
+                patch.multiple(
+                    io_struct,
+                    _all_types=io_struct._all_types,
+                    _msgpack_decoder=io_struct._msgpack_decoder,
+                ),
                 # Darwin has a shorter POSIX SHM name limit; exercise the
-                # same IPC envelope there with a short producer name.
+                # same IPC handoff there with a short producer name.
                 patch.object(tokenizer_shm, "_worker_kind", "test"),
                 patch.object(
                     router._shm_reaper, "adopt", wraps=router._shm_reaper.adopt
                 ) as adopt,
             ):
+                io_struct.hook_custom_types(_CustomGenerateRequest)
                 if sys.platform == "linux":
                     tokenizer_shm.configure_tokenizer_shm(endpoint)
                 # Deliver a frame after its dead producer's unadopted segment
@@ -158,8 +187,11 @@ def test_worker_shm_handoff_preserves_features_and_reply_route(pickle_ipc):
                 received = await asyncio.wait_for(
                     io_struct.async_sock_recv(scheduler), 5
                 )
-                assert isinstance(received, TokenizedEmbeddingReqInput)
+                assert type(received) is request_type
+                if request_type is _CustomGenerateRequest:
+                    assert received.extension_data == "custom-field"
                 assert received.http_worker_ipc == manager.tokenizer_ipc_name
+                assert received.mm_inputs.tokenizer_shm_names is None
                 adopt.assert_called_once()
                 names = adopt.call_args.args[0]
                 received.unwrap_pickle_fields()

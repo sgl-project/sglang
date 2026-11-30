@@ -2190,13 +2190,6 @@ class TokenizerWorkerRegistrationReq(BaseReq, kw_only=True):
     uses_mm_shm: bool = False
 
 
-class TokenizerWorkerShmReq(BaseReq, kw_only=True):
-    """Worker-to-router handoff. The scheduler receives the original request."""
-
-    request: Union[TokenizedGenerateReqInput, TokenizedEmbeddingReqInput]
-    shm_names: list[str]
-
-
 class PauseContinueBroadcastReq(BaseReq, kw_only=True):
     """Broadcast from router to all workers to set is_pause state."""
 

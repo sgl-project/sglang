@@ -123,7 +123,6 @@ from sglang.srt.managers.io_struct import (
     TokenizedEmbeddingReqInput,
     TokenizedGenerateReqInput,
     TokenizerWorkerRegistrationReq,
-    TokenizerWorkerShmReq,
     UpdateWeightFromDiskReqInput,
     UpdateWeightFromDiskReqOutput,
     async_sock_recv,
@@ -889,8 +888,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
     def _dispatch_to_scheduler(self, obj: Any) -> Optional[asyncio.Future]:
         if self.tokenizer_ipc_name is not None:
-            request = obj.request if isinstance(obj, TokenizerWorkerShmReq) else obj
-            stamp_http_worker_ipc(request, self.tokenizer_ipc_name)
+            stamp_http_worker_ipc(obj, self.tokenizer_ipc_name)
         return sock_send(self.send_to_scheduler, obj)
 
     async def _async_dispatch_to_scheduler(self, obj: Any) -> None:
@@ -2218,17 +2216,15 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             )
             time_stats = tokenized_obj.time_stats
             tokenized_obj.wrap_pickle_fields()
-            packet = tokenized_obj
             if (
                 pending_handles
                 and self.tokenizer_ipc_name is not None
                 and tokenizer_shm_kind() != "mm"
             ):
-                packet = TokenizerWorkerShmReq(
-                    request=tokenized_obj,
-                    shm_names=[p.shm_name for p in pending_handles],
-                )
-            send_future = self._dispatch_to_scheduler(packet)
+                tokenized_obj.mm_inputs.tokenizer_shm_names = [
+                    p.shm_name for p in pending_handles
+                ]
+            send_future = self._dispatch_to_scheduler(tokenized_obj)
             try:
                 tokenized_obj.time_stats = time_stats
                 tokenized_obj.time_stats.set_api_server_dispatch_finish_time()

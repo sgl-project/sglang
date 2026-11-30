@@ -53,7 +53,6 @@ from sglang.srt.managers.io_struct import (
     PauseContinueBroadcastReq,
     PauseGenerationReqInput,
     TokenizerWorkerRegistrationReq,
-    TokenizerWorkerShmReq,
     async_sock_recv,
     async_sock_send,
     flatten_output_ids,
@@ -68,6 +67,7 @@ from sglang.srt.managers.load_snapshot import (
     zmq_reader_owner,
 )
 from sglang.srt.managers.mm_utils import discard_shm_features
+from sglang.srt.managers.req_types import MultimodalProcessorOutput
 from sglang.srt.observability.cpu_monitor import start_cpu_monitor_thread
 from sglang.srt.observability.trace import process_tracing_init
 from sglang.srt.runtime_context import get_observability
@@ -512,10 +512,14 @@ class MultiTokenizerRouter:
                     )
                 continue
 
-            if isinstance(recv_obj, TokenizerWorkerShmReq):
+            mm_inputs = getattr(recv_obj, "mm_inputs", None)
+            if (
+                isinstance(mm_inputs, MultimodalProcessorOutput)
+                and mm_inputs.tokenizer_shm_names
+            ):
                 if self._shm_reaper is not None:
-                    self._shm_reaper.adopt(recv_obj.shm_names)
-                recv_obj = recv_obj.request
+                    self._shm_reaper.adopt(mm_inputs.tokenizer_shm_names)
+                mm_inputs.tokenizer_shm_names = None
 
             if isinstance(
                 recv_obj, (PauseGenerationReqInput, ContinueGenerationReqInput)
