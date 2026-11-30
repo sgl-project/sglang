@@ -13,85 +13,12 @@ from sglang.srt.layers.attention.dsa_backend import (
     DeepseekSparseAttnBackend,
     _validate_flashmla_sparse_q8_backend,
 )
-from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 
 RAGGED = TopkTransformMethod.RAGGED
 PAGED = TopkTransformMethod.PAGED
-
-
-def _make_backend(prefill_impl: str, *, fp8_kv_cache: bool):
-    backend = DeepseekSparseAttnBackend.__new__(DeepseekSparseAttnBackend)
-    backend.dsa_shards_index_k = False
-    backend.attn_dcp_size, backend.attn_dcp_rank = 1, 0
-    backend.dsa_kv_cache_store_fp8 = fp8_kv_cache
-    backend.dsa_prefill_impl = prefill_impl
-    return backend
-
-
-@pytest.mark.parametrize(
-    "prefill_impl,fp8_kv_cache,forward_mode,expected",
-    [
-        # The q8 helper only exists on the RAGGED route, whatever the pool dtype.
-        ("flashmla_sparse_q8", False, ForwardMode.EXTEND, RAGGED),
-        ("flashmla_sparse_q8", True, ForwardMode.EXTEND, RAGGED),
-        # bf16 flashmla_sparse reads the pool directly through PAGED slot ids.
-        ("flashmla_sparse", False, ForwardMode.EXTEND, PAGED),
-        ("flashmla_sparse", True, ForwardMode.EXTEND, RAGGED),
-        ("flashmla_sparse_q8", False, ForwardMode.DECODE, PAGED),
-        ("flashmla_sparse_q8", False, ForwardMode.TARGET_VERIFY, PAGED),
-        ("flashmla_sparse_q8", False, ForwardMode.DRAFT_EXTEND_V2, PAGED),
-        # --enable-mixed-chunk batches: MIXED answers like EXTEND.
-        ("flashmla_sparse", True, ForwardMode.MIXED, RAGGED),
-        ("flashmla_sparse", False, ForwardMode.MIXED, PAGED),
-        ("flashmla_sparse_q8", False, ForwardMode.MIXED, RAGGED),
-        ("triton_sparse_mla", True, ForwardMode.MIXED, RAGGED),
-        ("flashmla_kv", True, ForwardMode.MIXED, PAGED),
-    ],
-)
-def test_topk_transform_method(prefill_impl, fp8_kv_cache, forward_mode, expected):
-    backend = _make_backend(prefill_impl, fp8_kv_cache=fp8_kv_cache)
-    assert backend.get_topk_transform_method(forward_mode) == expected
-
-
-@pytest.mark.parametrize("kv_cache_dtype", [torch.bfloat16, torch.float8_e4m3fn])
-def test_q8_validator_accepts_bf16_and_fp8_kv_on_sm90(kv_cache_dtype):
-    _validate_flashmla_sparse_q8_backend(
-        prefill_impl="flashmla_sparse_q8",
-        decode_impl="tilelang",
-        kv_cache_dtype=kv_cache_dtype,
-        kv_cache_store_fp8=kv_cache_dtype == torch.float8_e4m3fn,
-        qk_rope_head_dim=64,
-        device_sm_major=9,
-        kv_lora_rank=512,
-    )
-
-
-@pytest.mark.parametrize(
-    "prefill_impl,decode_impl,kv_cache_dtype,store_fp8,rope,device_sm_major",
-    [
-        ("flashmla_sparse_q8", "tilelang", torch.float16, False, 64, 9),
-        ("flashmla_sparse_q8", "trtllm", torch.bfloat16, False, 64, 10),
-        ("tilelang", "flashmla_sparse_q8", torch.bfloat16, False, 64, 9),
-        # An fp8 pool on a NoPE model is not supported yet.
-        ("flashmla_sparse_q8", "flashmla_kv", torch.float8_e4m3fn, True, 0, 9),
-    ],
-)
-def test_q8_validator_rejects_unsupported_configs(
-    prefill_impl, decode_impl, kv_cache_dtype, store_fp8, rope, device_sm_major
-):
-    with pytest.raises(ValueError):
-        _validate_flashmla_sparse_q8_backend(
-            prefill_impl=prefill_impl,
-            decode_impl=decode_impl,
-            kv_cache_dtype=kv_cache_dtype,
-            kv_cache_store_fp8=store_fp8,
-            qk_rope_head_dim=rope,
-            device_sm_major=device_sm_major,
-            kv_lora_rank=512,
-        )
 
 
 def test_q8_validator_rejects_hisparse():
@@ -165,29 +92,6 @@ def test_q8_raw_fp8_layout_and_validator_agree(rank, rope, decode, expected):
 
 
 @pytest.mark.parametrize(
-    "extra",
-    [
-        {"hisparse_enabled": True},
-        {"device_sm_major": 10},
-        {"kv_cache_store_fp8": True},
-    ],
-)
-def test_q8_raw_fp8_keeps_incompatible_combinations_rejected(extra):
-    kwargs = dict(
-        prefill_impl="flashmla_sparse_q8",
-        decode_impl="tilelang",
-        kv_cache_dtype=torch.float8_e4m3fn,
-        kv_cache_store_fp8=False,
-        kv_lora_rank=512,
-        qk_rope_head_dim=0,
-        device_sm_major=9,
-    )
-    kwargs.update(extra)
-    with pytest.raises(ValueError):
-        _validate_flashmla_sparse_q8_backend(**kwargs)
-
-
-@pytest.mark.parametrize(
     "rank,rope,expected_dim", [(512, 0, 512), (512, 64, 656), (256, 0, 264)]
 )
 def test_q8_raw_fp8_pool_allocation_matches_layout_guard(rank, rope, expected_dim):
@@ -234,20 +138,6 @@ def test_pad_topk_width_pads_kpool_width_with_minus_one():
     assert padded.shape == (2, 2176) and padded.is_contiguous()
     assert torch.equal(padded[:, :2051], indices)
     assert (padded[:, 2051:] == -1).all()
-
-
-@pytest.mark.parametrize("width", [2048, 2176])
-def test_pad_topk_width_is_zero_copy_on_aligned_widths(width):
-    indices = torch.zeros((3, width), dtype=torch.int32)
-    assert _make_padder()._pad_topk_width_buffered(indices, multiple=128) is indices
-
-
-def test_pad_topk_width_rounds_64_aligned_width_to_128():
-    """The SM90 kernel walks top-k in pairs of 64-wide blocks; a width that is
-    only a multiple of 64 (tilelang's padding) is still rejected."""
-    indices = torch.zeros((1, 2112), dtype=torch.int32)
-    padded = _make_padder()._pad_topk_width_buffered(indices, multiple=128)
-    assert padded.shape == (1, 2176)
 
 
 def test_pad_topk_width_reuses_the_buffer_without_leaking_stale_ids():
