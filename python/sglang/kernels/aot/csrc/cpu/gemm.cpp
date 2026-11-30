@@ -784,3 +784,89 @@ at::Tensor fused_linear_sigmoid_mul(
 
   return out;
 }
+
+namespace {
+
+// out[r, n] = dot(x[r, :], w[n, :]) for ROWS rows; two accumulators hide the dpbf16 latency.
+template <int ROWS>
+inline void small_oc_dot(
+    const at::BFloat16* __restrict__ x,
+    int64_t ldx,
+    const at::BFloat16* __restrict__ w,
+    int64_t K,
+    at::BFloat16* __restrict__ out,
+    int64_t ldo) {
+#if defined(CPU_CAPABILITY_AVX512)
+  __m512 acc[ROWS][2];
+  for (int r = 0; r < ROWS; ++r) {
+    acc[r][0] = _mm512_setzero_ps();
+    acc[r][1] = _mm512_setzero_ps();
+  }
+  int64_t k = 0;
+  for (; k + 64 <= K; k += 64) {
+    const __m512bh w0 = (__m512bh)_mm512_loadu_si512(w + k);
+    const __m512bh w1 = (__m512bh)_mm512_loadu_si512(w + k + 32);
+    for (int r = 0; r < ROWS; ++r) {
+      acc[r][0] = _mm512_dpbf16_ps(acc[r][0], (__m512bh)_mm512_loadu_si512(x + r * ldx + k), w0);
+      acc[r][1] = _mm512_dpbf16_ps(acc[r][1], (__m512bh)_mm512_loadu_si512(x + r * ldx + k + 32), w1);
+    }
+  }
+  if (k < K) {
+    const __m512bh w0 = (__m512bh)_mm512_loadu_si512(w + k);
+    for (int r = 0; r < ROWS; ++r) {
+      acc[r][0] = _mm512_dpbf16_ps(acc[r][0], (__m512bh)_mm512_loadu_si512(x + r * ldx + k), w0);
+    }
+  }
+  for (int r = 0; r < ROWS; ++r) {
+    out[r * ldo] = static_cast<at::BFloat16>(_mm512_reduce_add_ps(_mm512_add_ps(acc[r][0], acc[r][1])));
+  }
+#else
+  TORCH_CHECK(false, "small_oc_linear_cpu: scalar path not implemented!");
+#endif
+}
+
+}  // namespace
+
+// x : [M, K] bf16 with M <= 4, w : [N, K] bf16 row-major (not packed), out : [M, N].
+// For output widths too small or misaligned for the packed GEMM (e.g. the GDN in_proj_ba with N=36):
+// one output column per thread, each weight row streams once.
+at::Tensor small_oc_linear_cpu(at::Tensor& x, at::Tensor& w) {
+  CHECK_LAST_DIM_CONTIGUOUS_INPUT(x);
+  CHECK_INPUT(w);
+  CHECK_DIM(2, x);
+  CHECK_DIM(2, w);
+  TORCH_CHECK(x.scalar_type() == at::kBFloat16 && w.scalar_type() == at::kBFloat16, "expect bfloat16 inputs");
+
+  const int64_t M = x.size(0);
+  const int64_t K = x.size(1);
+  const int64_t N = w.size(0);
+  CHECK_EQ(w.size(1), K);
+  TORCH_CHECK(M >= 1 && M <= 4, "small_oc_linear_cpu supports 1 <= M <= 4, got ", M);
+  TORCH_CHECK(K % 32 == 0, "K must be a multiple of 32, got ", K);
+
+  auto out = at::empty({M, N}, x.options());
+  const at::BFloat16* x_data = x.data_ptr<at::BFloat16>();
+  const at::BFloat16* w_data = w.data_ptr<at::BFloat16>();
+  at::BFloat16* out_data = out.data_ptr<at::BFloat16>();
+  const int64_t ldx = x.stride(0);
+
+  at::parallel_for(0, N, 1, [&](int64_t begin, int64_t end) {
+    for (int64_t n = begin; n < end; ++n) {
+      switch (M) {
+        case 1:
+          small_oc_dot<1>(x_data, ldx, w_data + n * K, K, out_data + n, N);
+          break;
+        case 2:
+          small_oc_dot<2>(x_data, ldx, w_data + n * K, K, out_data + n, N);
+          break;
+        case 3:
+          small_oc_dot<3>(x_data, ldx, w_data + n * K, K, out_data + n, N);
+          break;
+        default:
+          small_oc_dot<4>(x_data, ldx, w_data + n * K, K, out_data + n, N);
+          break;
+      }
+    }
+  });
+  return out;
+}
