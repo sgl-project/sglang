@@ -113,6 +113,7 @@ from sglang.srt.observability.scheduler_stage_metrics import (
 from sglang.srt.runtime_context import (
     get_device,
     get_disagg,
+    get_memory,
     get_parallel,
     get_schedule,
     get_spec,
@@ -196,6 +197,25 @@ class _DeviceRows:
 
     def __init__(self, ids: torch.Tensor):
         self.ids = ids
+
+
+def dsa_suffix_pages_payload(
+    req_to_token: torch.Tensor,
+    req_pool_idx: int,
+    prefix_len: int,
+    seq_len: int,
+    page_size: int,
+    *,
+    device_rows: bool,
+):
+    """The DSA indexer pages of tokens [prefix_len, seq_len): device rows the send
+    copies to the host asynchronously, or (``device_rows`` off) a host array."""
+    if not device_rows:
+        return suffix_page_indices(
+            req_to_token, req_pool_idx, prefix_len, seq_len, page_size
+        )
+    tokens = req_to_token[req_pool_idx, prefix_len:seq_len]
+    return _DeviceRows(tokens[::page_size] // page_size)
 
 
 def _rows_on_host(payload):
@@ -2102,12 +2122,21 @@ class SchedulerDisaggregationPrefillMixin:
                 # (decode_prefix_len, page-aligned), and its rows for a prefix
                 # still being restored point at no page yet: send only the
                 # suffix, positionally matching decode's _dsa_pages_payload.
-                return suffix_page_indices(
+                return dsa_suffix_pages_payload(
                     self.req_to_token_pool.req_to_token,
                     req.kv.req_pool_idx,
                     req.disagg_decode_prefix_len,
                     seq_len,
                     page_size,
+                    # Sharded senders read DSA pages on this thread (metrics) before
+                    # the worker waits on indices_event, and unified memory moves
+                    # rows under a transfer: both keep the host array.
+                    device_rows=(
+                        host_indices
+                        and envs.SGLANG_ENABLE_PD_PREFILL_DSA_PAGES_ASYNC_D2H.get()
+                        and not get_parallel().enable_kv_cache_sharding
+                        and not get_memory().enable_unified_memory
+                    ),
                 )
 
             def _dsa_tail_payload():

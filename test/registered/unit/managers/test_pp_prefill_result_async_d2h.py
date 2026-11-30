@@ -3,7 +3,8 @@ on the copy stream (SGLANG_ENABLE_PP_PREFILL_RESULT_ASYNC_D2H).
 
 The result event that the loop synchronizes on must follow the copies, and the
 result processing must read only those host copies, so that decode receives the
-same draft rows as with the synchronous copies.
+same draft rows as with the synchronous copies. The DSA indexer pages of a KV send
+(SGLANG_ENABLE_PD_PREFILL_DSA_PAGES_ASYNC_D2H) take the same asynchronous route.
 """
 
 import unittest
@@ -25,6 +26,8 @@ maybe_stub_sgl_kernel()
 
 from sglang.srt.disaggregation.prefill import (  # noqa: E402
     SchedulerDisaggregationPrefillMixin,
+    _rows_on_host,
+    dsa_suffix_pages_payload,
 )
 from sglang.srt.disaggregation.utils import MetadataBuffers  # noqa: E402
 from sglang.srt.managers import scheduler_pp_mixin as pp_mod  # noqa: E402
@@ -313,6 +316,22 @@ class TestPrefillResultReadsHostRows(CustomTestCase):
                     self.assertTrue(
                         torch.equal(getattr(buf, name), getattr(ref_buf, name)), name
                     )
+
+
+class TestDsaSuffixPagesPayload(CustomTestCase):
+    def test_device_rows_reach_the_host_as_the_same_pages(self):
+        """Decode pairs the DSA pages positionally with its own list: the asynchronous
+        rows must land on the host as exactly the synchronous array."""
+        gen = torch.Generator().manual_seed(0)
+        req_to_token = torch.randint(0, 1 << 20, (4, 4096), generator=gen)
+        cases = ((64, 0, 4096), (64, 1024, 3000), (1, 7, 9))
+        for page_size, prefix_len, seq_len in cases:
+            with self.subTest(page_size=page_size, prefix_len=prefix_len):
+                args = (req_to_token, 2, prefix_len, seq_len, page_size)
+                host = dsa_suffix_pages_payload(*args, device_rows=False)
+                rows = _rows_on_host(dsa_suffix_pages_payload(*args, device_rows=True))
+                self.assertEqual(rows.dtype, host.dtype)
+                self.assertEqual(rows.tolist(), host.tolist())
 
 
 if __name__ == "__main__":
