@@ -191,8 +191,8 @@ struct tinygemm_kernel_nn<at::BFloat16, at::Float8_e4m3fn, float, has_bias, BLOC
 
     const int64_t KB = div_up(K, (int64_t)BLOCK_K);
 
-    // prefetch distance
-    constexpr int PREFETCH_SIZE_K = 64;
+    // prefetch distance (in k-pairs); 32 is the best point once the cvt is cheap
+    constexpr int PREFETCH_SIZE_K = 32;
     constexpr int PREFETCH_SIZE_KB = 1;
 
     __m512bh va;
@@ -205,6 +205,19 @@ struct tinygemm_kernel_nn<at::BFloat16, at::Float8_e4m3fn, float, has_bias, BLOC
 
     const __m512 vexp = _mm512_castsi512_ps(_mm512_set1_epi32(kFP8_BIAS));
 
+    // Byte-level fp8 -> bf16: hi byte = (sign, 1, e3 e2 e1) from a nibble LUT, lo byte = (e0 m2 m1 m0) << 4;
+    // unpack lo/hi gives bf16 pairs but leaves each 32-col group as acc[0] = cols {0-3,8-11,16-19,24-27} and
+    // acc[1] = cols {4-7,12-15,20-23,28-31}; bias is permuted in and the result permuted back before the store.
+    const __m512i vlut = _mm512_broadcast_i32x4(_mm_setr_epi8(
+        0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47, (char)0xC0, (char)0xC1, (char)0xC2, (char)0xC3, (char)0xC4,
+        (char)0xC5, (char)0xC6, (char)0xC7));
+    const __m512i vmask_lo4 = _mm512_set1_epi8(0x0F);
+    const __m512i vmask_hi4 = _mm512_set1_epi8((char)0xF0);
+    const __m512i vidx_acc0 = _mm512_set_epi32(27, 26, 25, 24, 19, 18, 17, 16, 11, 10, 9, 8, 3, 2, 1, 0);
+    const __m512i vidx_acc1 = _mm512_set_epi32(31, 30, 29, 28, 23, 22, 21, 20, 15, 14, 13, 12, 7, 6, 5, 4);
+    const __m512i vidx_nat0 = _mm512_set_epi32(23, 22, 21, 20, 7, 6, 5, 4, 19, 18, 17, 16, 3, 2, 1, 0);
+    const __m512i vidx_nat1 = _mm512_set_epi32(31, 30, 29, 28, 15, 14, 13, 12, 27, 26, 25, 24, 11, 10, 9, 8);
+
     auto loadc = [&](auto i) {
       constexpr int col = i % COLS;
       if constexpr (has_bias) {
@@ -214,6 +227,16 @@ struct tinygemm_kernel_nn<at::BFloat16, at::Float8_e4m3fn, float, has_bias, BLOC
       }
     };
     Unroll<ROWS * COLS>{}(loadc);
+    if constexpr (has_bias) {
+      Unroll<ROWS * COLS>{}([&](auto i) {
+        constexpr int col = i % COLS;
+        if constexpr (col % 2 == 0) {
+          const __m512 n0 = vc[i], n1 = vc[i + 1];
+          vc[i] = _mm512_permutex2var_ps(n0, vidx_acc0, n1);
+          vc[i + 1] = _mm512_permutex2var_ps(n0, vidx_acc1, n1);
+        }
+      });
+    }
 
     const int64_t lda2 = lda >> 1;
     const int64_t ldb2 = ldb;  // ldb * 2 >> 1;
@@ -236,8 +259,10 @@ struct tinygemm_kernel_nn<at::BFloat16, at::Float8_e4m3fn, float, has_bias, BLOC
           if constexpr (PREFETCH_SIZE_K > 0) {
             _mm_prefetch(b_ptr + (k + PREFETCH_SIZE_K) * ldb2 + col * 16, _MM_HINT_T0);
           }
-          vb[col + 0] = CVT_FP8_TO_BF16_EXT(_mm512_extracti32x8_epi32(b8, 0));
-          vb[col + 1] = CVT_FP8_TO_BF16_EXT(_mm512_extracti32x8_epi32(b8, 1));
+          const __m512i hi = _mm512_shuffle_epi8(vlut, _mm512_and_si512(_mm512_srli_epi16(b8, 4), vmask_lo4));
+          const __m512i lo = _mm512_and_si512(_mm512_slli_epi16(b8, 4), vmask_hi4);
+          vb[col + 0] = (__m512bh)_mm512_unpacklo_epi8(lo, hi);
+          vb[col + 1] = (__m512bh)_mm512_unpackhi_epi8(lo, hi);
         }
       }
       vsum[i] = _mm512_dpbf16_ps(vsum[i], va, vb[col]);
@@ -262,6 +287,16 @@ struct tinygemm_kernel_nn<at::BFloat16, at::Float8_e4m3fn, float, has_bias, BLOC
       // 4. apply scale
       Unroll<ROWS * COLS>{}([&](auto i) { vc[i] = _mm512_fmadd_ps(vsum[i], vscale, vc[i]); });
     }
+
+    // restore natural column order
+    Unroll<ROWS * COLS>{}([&](auto i) {
+      constexpr int col = i % COLS;
+      if constexpr (col % 2 == 0) {
+        const __m512 a0 = vc[i], a1 = vc[i + 1];
+        vc[i] = _mm512_permutex2var_ps(a0, vidx_nat0, a1);
+        vc[i + 1] = _mm512_permutex2var_ps(a0, vidx_nat1, a1);
+      }
+    });
 
     auto storec = [&](auto i) {
       constexpr int row = i / COLS;
