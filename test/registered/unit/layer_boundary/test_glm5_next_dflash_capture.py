@@ -5,6 +5,9 @@ into the widened hidden state and returns residual=None, so CUDA-graph
 capture used to crash on `hidden_states + residual`. DFLASH also has to
 contract that widened state back to the draft hidden size; skipping the
 contract is a silent shape/quality bug the crash-guard alone would miss.
+
+Under a MoE that runs on each rank's attention-TP rows, the capture is gathered
+over attention TP only for a batch whose captured rows are on those slices.
 """
 
 import unittest

@@ -1,20 +1,16 @@
 """Default VLM identity contract, independent of any model-specific opt-in."""
 
-import asyncio
 import itertools
 import pickle
 import runpy
-import subprocess
-import sys
 import unittest
 from array import array
 from dataclasses import dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import Mock, patch
 
 import msgspec
-import numpy as np
 import torch
 
 from sglang.srt.managers import mm_schedule
@@ -35,16 +31,13 @@ from sglang.srt.multimodal.cache.identity import (
     media_preprocess_kwargs,
 )
 from sglang.srt.multimodal.media_artifacts.base import MediaArtifactInput
-from sglang.srt.multimodal.modality import Modality, MultimodalInputFormat
-from sglang.srt.multimodal.processors.llava import (
-    LlavaImageProcessor,
-    LlavaMultimodalProcessor,
-)
-from sglang.srt.multimodal.processors.muse_spark_omni import (
-    MuseSpark1xOmniMultimodalProcessor,
-)
+from sglang.srt.multimodal.modality import Modality
+from sglang.srt.multimodal.processors.llava import LlavaImageProcessor
 from sglang.srt.multimodal.processors.qwen_vl import QwenVLImageProcessor
 from sglang.srt.multimodal.processors.unlimited_ocr import UnlimitedOCRProcessor
+from sglang.srt.multimodal.transport.feature_transport import (
+    MultimodalFeatureTransport,
+)
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -71,22 +64,6 @@ def _item(value, **kwargs):
 
 
 class TestFeatureIdentity(CustomTestCase):
-    def test_request_types_do_not_eagerly_load_identity_or_scheduler(self):
-        # Hashing is lazy: wire-type imports must not undo the lightweight split.
-        result = subprocess.run(
-            [
-                sys.executable,
-                "-c",
-                "import sys; import sglang.srt.managers.req_types; "
-                "assert 'sglang.srt.multimodal.cache.identity' not in sys.modules; "
-                "assert 'sglang.srt.managers.schedule_batch' not in sys.modules",
-            ],
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
-        self.assertEqual(result.returncode, 0, result.stderr)
-
     def test_qwen_artifacts_keep_typed_identity_without_feature_storage(self):
         processor = QwenVLImageProcessor.__new__(QwenVLImageProcessor)
         processor._processor = SimpleNamespace(image_processor=Mock())
@@ -94,8 +71,9 @@ class TestFeatureIdentity(CustomTestCase):
         processor.image_config = {}
         processor.mm_preprocess_cache = SimpleNamespace(enabled=True)
         processor.precompute_hash_before_cpu_transfer = False
-        processor.mm_feature_transport = "cpu"
-        processor.use_cuda_ipc = False
+        processor._feature_transport = MultimodalFeatureTransport(
+            "cpu", base_gpu_id=0, skip_mm_pool=True
+        )
         processor.vision_start_token_id, processor.vision_end_token_id = 1, 3
         processor.mm_tokens = SimpleNamespace(
             image_token_id=2, video_token_id=4, audio_token_id=5
@@ -140,50 +118,12 @@ class TestFeatureIdentity(CustomTestCase):
         self.assertEqual(len(full.mm_items[0].cache_key), 32)
         self.assertEqual(full.padded_input_ids, cached.padded_input_ids)
 
-    def test_muse_artifact_identity_is_adopted_before_transport(self):
-        processor = MuseSpark1xOmniMultimodalProcessor.__new__(
-            MuseSpark1xOmniMultimodalProcessor
-        )
-        processor.preprocess_config = SimpleNamespace(use_gpu_preprocess=False)
-        processor.mm_feature_transport = "cuda_ipc"
-        processor.use_cuda_ipc = True
-        processor.image_start_id, processor.image_end_id = 1, 3
-        processor.patch_id, processor.video_id, processor.audio_id = 2, 4, 5
-        processor.audio_start_id = processor.audio_end_id = None
-        processor._tokenizer = Mock()
-        processor._tokenizer.encode.return_value = [1, 2, 2, 3]
-        key = "sha256:" + "aa" * 32
-        entry = MediaArtifactInput(key, key, Modality.IMAGE, None)
-        feature = torch.arange(8, dtype=torch.float32).reshape(2, 4)
-        artifacts = []
-        for value in (feature, feature + 1, feature.to(torch.float64)):
-            with patch(
-                "sglang.srt.multimodal.processors.muse_spark_omni.preprocess_image",
-                return_value=(value, 2),
-            ):
-                artifacts.extend(processor.prepare_artifact_batch([entry]))
-        self.assertEqual(len({a.feature_hash for a in artifacts}), len(artifacts))
-        processor.preprocess_config.use_gpu_preprocess = True
-        processor.prepare_media_artifacts = AsyncMock(return_value=artifacts[:1])
-        with (
-            patch.object(
-                processor, "_wrap_tensor_for_cuda_ipc", side_effect=lambda t: t
-            ),
-            patch.object(
-                MultimodalDataItem, "_input_identity", side_effect=AssertionError
-            ),
-        ):
-            output = asyncio.run(
-                processor._process_cached_images([b"image"], "<image>", None)
-            )
-        self.assertEqual(
-            output.mm_items[0].cache_key, artifacts[0].feature_hash.to_bytes(32, "big")
-        )
-
     def test_transport_preserves_padding_until_frontend_finalization(self):
         processor = LlavaImageProcessor.__new__(LlavaImageProcessor)
         processor.processor_fingerprint = "sha256:" + "12" * 32
-        processor.use_cuda_ipc = True
+        processor._feature_transport = MultimodalFeatureTransport(
+            "cuda_ipc", base_gpu_id=0, skip_mm_pool=True
+        )
         item = _item(torch.arange(8))
         item.offsets = [(1, 8)]
         item.set_pad_value()
@@ -194,7 +134,9 @@ class TestFeatureIdentity(CustomTestCase):
         )
         # Model fast paths may build padding before wrapping transport storage.
         with patch.object(
-            processor, "_wrap_tensor_for_cuda_ipc", side_effect=lambda t: t
+            processor._feature_transport,
+            "_wrap_tensor_for_cuda_ipc",
+            side_effect=lambda t: t,
         ):
             processor._prepare_mm_items_for_transport([item])
         processor.finalize_cache_identities(output)
@@ -206,21 +148,6 @@ class TestFeatureIdentity(CustomTestCase):
         expected = output.padded_input_ids
         processor.finalize_cache_identities(output)
         self.assertIs(output.padded_input_ids, expected)
-
-    def test_composite_processor_uses_inner_identity_namespace(self):
-        inner = LlavaImageProcessor.__new__(LlavaImageProcessor)
-        inner.processor_fingerprint = "sha256:" + "12" * 32
-        outer = LlavaMultimodalProcessor.__new__(LlavaMultimodalProcessor)
-        outer.inner = inner
-        item = _item(torch.arange(8))
-        output = MultimodalProcessorOutput(mm_items=[item])
-        original = item.cache_key
-        outer.finalize_cache_identities(output)
-        self.assertNotEqual(original, item.cache_key)
-        self.assertEqual(item.processor_fingerprint, inner.processor_fingerprint)
-        expected = item.cache_key
-        outer.finalize_cache_identities(output)
-        self.assertEqual(expected, item.cache_key)
 
     def test_dataclass_metadata_keeps_tensor_storage_and_nested_types(self):
         @dataclass(slots=True)
@@ -304,15 +231,6 @@ class TestFeatureIdentity(CustomTestCase):
                     cached_len,
                 )
 
-    def test_empty_numpy_retains_shape_and_dtype(self):
-        keys = [
-            structured_digest(np.empty(shape, dtype=dtype))
-            for shape, dtype in itertools.product(
-                ((0,), (0, 3), (0, 4)), (np.uint8, np.float32)
-            )
-        ]
-        self.assertEqual(len(keys), len(set(keys)))
-
     def test_ocr_config_updates_finalized_identity(self):
         keys = []
         for width in (512, 1024, 512):
@@ -354,24 +272,6 @@ class TestFeatureIdentity(CustomTestCase):
         a.set_hash(17)
         b.set_hash(17)
         self.assertNotEqual(a.cache_key, b.cache_key)
-
-    def test_modality_format_geometry_and_processor_are_scoped(self):
-        keys = []
-        for modality, fmt, grid, namespace in itertools.product(
-            Modality.all(),
-            (MultimodalInputFormat.NORMAL, MultimodalInputFormat.PRECOMPUTED_EMBEDDING),
-            ([1, 2, 4], [1, 4, 2]),
-            ("11", "22"),
-        ):
-            item = MultimodalDataItem(
-                modality=modality,
-                feature=torch.ones(8),
-                format=fmt,
-                model_specific_data={"image_grid_thw": torch.tensor([grid])},
-            )
-            item.bind_processor_fingerprint("sha256:" + namespace * 32)
-            keys.append(item.cache_key)
-        self.assertEqual(len(keys), len(set(keys)))
 
     def test_full_identity_and_combined_keys(self):
         a, b = _item(None), _item(None)

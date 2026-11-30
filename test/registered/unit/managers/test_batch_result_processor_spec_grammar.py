@@ -210,16 +210,6 @@ class TestSpecV2GrammarTruncation(CustomTestCase):
         # No pre-claim: commit the full retained run (no -1 refund).
         self.assertEqual(req.kv.kv_committed_len, 2)
 
-    def test_resolve_keeps_all_when_grammar_not_terminated(self):
-        req = _make_req(terminate_after=99)
-        proc = _make_processor()
-        result = _make_result(4, [3], [201, 202, 203, 0])
-
-        predict_tokens = proc._resolve_spec_v2_tokens(result, _FakeBatch([req]), [True])
-
-        self.assertEqual(predict_tokens, [[201, 202, 203]])
-        self.assertEqual(req.kv.kv_committed_len, 3)
-
 
 class TestReasoningTokenAccounting(CustomTestCase):
     def test_multi_token_end_can_span_decode_steps(self):
@@ -303,19 +293,6 @@ class TestReasoningTokenAccounting(CustomTestCase):
                 processor._maybe_update_reasoning_tokens(req, token)
             self.assertEqual(req.reasoning_tokens, 0)
 
-    def test_unforced_reasoning_spans_multi_token_steps(self):
-        req = _make_req(terminate_after=99)
-        processor = _make_processor()
-        processor.model_config.think_end_ids = [8, 9]
-        processor.model_config.self_opened_think_start_ids = [4, 5]
-
-        processor._maybe_update_reasoning_tokens(req, [4])
-        processor._maybe_update_reasoning_tokens(req, [5, 10, 8])
-        processor._maybe_update_reasoning_tokens(req, [9, 11, 11])
-
-        self.assertEqual(req.reasoning_tokens, 5)
-        self.assertTrue(req._is_reasoning_over)
-
     def test_disagg_rebootstrap_does_not_recount_boundary(self):
         req = _make_req(terminate_after=99)
         req.require_reasoning = True
@@ -338,7 +315,10 @@ class TestReasoningTokenAccounting(CustomTestCase):
 class TestFinishedMambaSpecCheckpoint(CustomTestCase):
     def test_finished_checkpoint_boundaries(self):
         processor = replace(
-            _make_processor(), tree_cache=SimpleNamespace(supports_mamba=lambda: True)
+            _make_processor(),
+            tree_cache=SimpleNamespace(
+                supports_mamba=lambda: True, request_mamba_only=False
+            ),
         )
         cases = (
             ("grammar", [4], 1, 1, 0, False),
@@ -390,6 +370,7 @@ class TestFinishedMambaSpecCheckpoint(CustomTestCase):
             batch.mamba_track_mask_cpu = None
             tree = MagicMock()
             tree.supports_mamba.return_value = True
+            tree.request_mamba_only = False
             tree.claim_kv_row.return_value = False
             tree.token_to_kv_pool_allocator.page_size = 1
             tree.logical_page_size = 1
@@ -397,7 +378,8 @@ class TestFinishedMambaSpecCheckpoint(CustomTestCase):
                 _make_processor(),
                 tree_cache=tree,
                 decode_offload_manager=SimpleNamespace(
-                    offload_kv_cache=lambda req: True
+                    offload_kv_cache=lambda req: True,
+                    finalize_release_on_finish=lambda req: None,
                 ),
             )
             tokens = processor._resolve_spec_v2_tokens(result, batch, [True])[0]

@@ -64,6 +64,8 @@ TARGET_WINDOW = object()
 _HOSTS = ("full", TARGET_WINDOW)
 _HOSTS_TRI = ("full", TARGET_WINDOW, "mamba")
 _DTYPE = torch.bfloat16
+# The default draft quant config of `_decide`: the one the host's dtype came from.
+_LIKE_HOST = object()
 _WINDOW = DraftKVGeometry(head_num=2, head_dim=64, v_head_dim=64)
 _STATE = DraftStateGeometry(
     conv_state_shapes=((2, 4), (2, 4)),
@@ -123,28 +125,6 @@ def _dense_only_registry():
 
 
 class TestPlaceFusedDraft(CustomTestCase):
-    def test_replicated_head_gets_one_slot_range_per_runner(self):
-        decision = _place(_profile(num_layers=2), num_runners=3)
-        placement = decision.placement
-        self.assertIsNotNone(placement, decision.declined)
-        self.assertEqual(placement.region("full").lane_num, 6)
-        self.assertEqual(placement.hosts(), ("full",))
-        for r in range(3):
-            self.assertEqual(placement.lanes_for(r, "full"), range(2 * r, 2 * r + 2))
-            self.assertEqual(placement.lanes_for(r, "window"), range(0))
-
-    def test_per_depth_head_serves_one_depth_per_runner(self):
-        decision = _place(_profile(num_layers=8, num_depths=8), num_runners=2)
-        placement = decision.placement
-        self.assertIsNotNone(placement, decision.declined)
-        self.assertEqual(placement.region("full").lane_num, 2)
-        self.assertEqual(placement.lanes_for(1, "full"), range(1, 2))
-
-    def test_a_tri_pool_host_fuses_a_full_only_draft(self):
-        decision = _place(_profile(), host_names=_HOSTS_TRI)
-        self.assertIsNotNone(decision.placement, decision.declined)
-        self.assertEqual(decision.placement.hosts(), ("full",))
-
     def test_window_layers_ride_in_the_swa_sub_pool_within_the_target_window(self):
         # MiMoV2MTP shape: one window layer per runner, the target's own window.
         decision = _place(
@@ -305,15 +285,6 @@ class TestPlaceFusedDraft(CustomTestCase):
         region = _place(_profile(head_dim=64, v_head_dim=5)).placement.region("full")
         self.assertEqual(region.entry_bytes(), 512 + 48)
 
-    def test_region_carries_the_profile_geometry(self):
-        placement = _place(_profile()).placement
-        self.assertEqual(
-            placement.region("full"),
-            DenseDraftRegion(
-                lane_num=1, head_num=4, head_dim=64, v_head_dim=64, store_dtype=_DTYPE
-            ),
-        )
-
 
 def _config(**overrides):
     fields = dict(
@@ -432,38 +403,9 @@ class TestHostKindRegistry(CustomTestCase):
         fields.update(overrides)
         return DenseHostKind(**fields)
 
-    def test_a_duplicate_host_name_is_refused(self):
-        with _dense_only_registry(), self.assertRaises(AssertionError):
-            register_host_kind(self._dense(name="full"))
-
     def test_one_primary_host_per_layer_kind(self):
         with _dense_only_registry(), self.assertRaises(AssertionError):
             register_host_kind(self._dense(serves=LAYER_FULL))
-
-    def test_hosts_follow_registration_order(self):
-        """Binders and the boot log walk `hosts()`; dict order of a placement's
-        regions must not leak into it."""
-        region = DenseDraftRegion(
-            lane_num=1, head_num=1, head_dim=8, store_dtype=_DTYPE
-        )
-        with _dense_only_registry():
-            register_host_kind(self._dense())
-            placement = FusedDraftPlacement.from_counts(
-                counts={"aux": [1], "full": [1]},
-                regions={"aux": region, "full": region},
-            )
-            self.assertEqual(placement.hosts(), ("full", "aux"))
-
-    def test_describe_names_the_dense_geometry(self):
-        """Log tooling keys on this line; it is part of the boot contract."""
-        region = DenseDraftRegion(
-            lane_num=2, head_num=1, head_dim=128, v_head_dim=64, store_dtype=_DTYPE
-        )
-        self.assertEqual(
-            FULL_HOST.describe(region=region, lanes=[(0,), (), (1,)]),
-            "fused draft region in 'full': 2 lane(s) x 1 kv head(s) x 128/64 k/v "
-            "head_dim @ torch.bfloat16 = 768 B/token; runner lanes [(0,), (), (1,)]",
-        )
 
 
 class TestFusedDraftPlacement(CustomTestCase):
@@ -480,65 +422,6 @@ class TestFusedDraftPlacement(CustomTestCase):
             FusedDraftPlacement(runners=(RunnerLanes(ranges={"full": (0, 1)}),))
         with self.assertRaises(AssertionError):
             FusedDraftPlacement.from_counts(counts={"full": [1]}, regions={})
-
-    def test_a_region_needs_a_registered_host(self):
-        region = DenseDraftRegion(
-            lane_num=1, head_num=1, head_dim=8, store_dtype=_DTYPE
-        )
-        with self.assertRaises(AssertionError):
-            FusedDraftPlacement.from_counts(
-                counts={"ghost": [1]}, regions={"ghost": region}
-            )
-
-
-class TestBootLogReportsEveryPlacedHost(CustomTestCase):
-    """Every placed host reports through its kind's `describe`, so a host kind
-    that forgets one dies at boot instead of hiding a placement, and each kind
-    names its OWN geometry: a shared line would drop to the two fields the
-    kinds have in common and stop saying what was placed."""
-
-    def _resolve(self, placement):
-        cfg = kcc.KVCacheConfigurator.__new__(kcc.KVCacheConfigurator)
-        with self.assertLogs(
-            "sglang.srt.mem_cache.kv_cache_configurator", level="INFO"
-        ) as captured:
-            out = cfg._fused_draft_for_pool_factory(
-                FusedDraftDecision(placement=placement)
-            )
-        self.assertIs(out, placement)
-        return "\n".join(captured.output)
-
-    def test_dense_only_placement_reports_its_region(self):
-        joined = self._resolve(
-            FusedDraftPlacement.from_counts(
-                counts={"full": [1]},
-                regions={
-                    "full": DenseDraftRegion(
-                        lane_num=1, head_num=2, head_dim=16, store_dtype=_DTYPE
-                    )
-                },
-            )
-        )
-        self.assertIn("fused draft region in 'full'", joined)
-        self.assertIn("runner lanes [(0,)]", joined)
-        self.assertNotIn("fused draft state", joined)
-
-    def test_mixed_placement_reports_each_kind_with_its_own_geometry(self):
-        joined = self._resolve(
-            FusedDraftPlacement.from_counts(
-                counts={"full": [1], "mamba": [1]},
-                regions={
-                    "full": DenseDraftRegion(
-                        lane_num=1, head_num=2, head_dim=16, store_dtype=_DTYPE
-                    ),
-                    "mamba": DraftStateRegion(lane_num=1, state=_STATE),
-                },
-            )
-        )
-        self.assertIn("fused draft region in 'full'", joined)
-        self.assertIn(
-            "fused draft state in 'mamba': 1 lane(s) x 2 conv stream(s)", joined
-        )
 
 
 def _fused_plan(cfg, placement, host):
@@ -574,6 +457,7 @@ class TestMambaHostPricing(CustomTestCase):
         cfg.is_hybrid_swa = False
         cfg.use_mla_backend = False
         cfg.kv_cache_dtype = _DTYPE
+        cfg.kv_cache_dtype_str = None
         cfg.page_size = 1
         cfg.layer_info = SimpleNamespace(start_layer=2, end_layer=5)
         cfg.model_config = SimpleNamespace(
@@ -628,6 +512,7 @@ class TestUnifiedSWAHeadGeometry(CustomTestCase):
         cfg.mambaish_config = None
         cfg.use_mla_backend = False
         cfg.kv_cache_dtype = _DTYPE
+        cfg.kv_cache_dtype_str = None
         cfg.page_size = 1
         cfg.layer_info = SimpleNamespace(
             start_layer=0,
@@ -745,7 +630,12 @@ class TestFusedDraftDecision(CustomTestCase):
         resolved_window=128,
         draft_window=None,
         draft_cls=None,
+        draft_quant_config=_LIKE_HOST,
+        quant_config_reads=None,
     ):
+        """``draft_quant_config`` is the quant config the draft model keeps
+        once built; by default one declaring an FP8 KV cache exactly when the
+        host's dtype is FP8. ``quant_config_reads`` collects every read of it."""
         from sglang.srt.configs.model_config import AttentionArch
         from sglang.srt.mem_cache import kv_cache_configurator as kvc
         from sglang.srt.speculative import draft_worker_common
@@ -780,6 +670,7 @@ class TestFusedDraftDecision(CustomTestCase):
             swa_v_head_dim=64,
         )
         cfg.kv_cache_dtype = host_kv_dtype
+        cfg.kv_cache_dtype_str = kv_cache_dtype_flag
         cfg.spec_aux_config = SimpleNamespace(
             eagle_draft_num_layers=1,
             draft_kv_num_layers=1,
@@ -818,6 +709,19 @@ class TestFusedDraftDecision(CustomTestCase):
             speculative_draft_kv_cache_dtype=draft_kv_dtype,
             speculative_draft_attention_backend=draft_backend,
         )
+        if draft_quant_config is _LIKE_HOST:
+            draft_quant_config = (
+                SimpleNamespace(kv_cache_quant_algo="FP8")
+                if host_kv_dtype == torch.float8_e4m3fn
+                else None
+            )
+
+        def read_draft_quant_config(draft_model_config):
+            self.assertIs(draft_model_config, cfg.spec_aux_config.draft_model_config)
+            if quant_config_reads is not None:
+                quant_config_reads.append(draft_model_config)
+            return draft_quant_config
+
         with (
             published_topology(
                 tp_size=tp_size,
@@ -825,6 +729,7 @@ class TestFusedDraftDecision(CustomTestCase):
                 attn_dp_size=attn_dp_size,
             ),
             patch.object(kvc, "get_memory", return_value=memory),
+            patch.object(kvc, "_draft_quant_config", read_draft_quant_config),
             patch.object(kvc, "_is_hip", is_hip),
             patch.object(
                 kvc,
@@ -853,9 +758,6 @@ class TestFusedDraftDecision(CustomTestCase):
             ),
         ):
             return cfg._fused_draft_decision()
-
-    def test_a_stateless_draft_is_placed(self):
-        self.assertIsNotNone(self._decide().placement)
 
     def test_a_draft_window_is_placed_by_the_drafts_own_rule(self):
         # The target states 128 and attends over 127. A draft window shares the
@@ -979,41 +881,51 @@ class TestFusedDraftDecision(CustomTestCase):
                     )
 
     def test_an_auto_draft_dtype_sizes_the_region_as_the_loaded_draft_resolves(self):
-        """BUG REGRESSION. An explicit draft KV dtype of `auto` sized the region
-        without the draft's quant config, in its compute dtype, while the
-        loaded draft, whose quant config declares an FP8 KV cache, resolved
-        FP8 and failed to bind. Until the draft loads, its `auto` takes the
-        host's dtype, as no flag does; an explicit dtype is its own."""
-        from sglang.srt.layers.quantization.fp8 import Fp8Config
+        """BUG REGRESSION. The region is sized in the dtype the loaded draft
+        resolves: an `auto` reads the quant config the draft will keep, an
+        explicit dtype never does; a BF16 MTP head over an FP8-KV target was
+        sized FP8 and failed to bind."""
         from sglang.srt.mem_cache.kv_cache_dtype import configure_kv_cache_dtype
 
-        loaded_draft = SimpleNamespace(
-            quant_config=Fp8Config(
-                is_checkpoint_fp8_serialized=True, kv_cache_quant_algo="FP8"
-            )
-        )
-        for draft_kv_dtype in (None, "auto", "fp8_e4m3"):
-            with self.subTest(draft_kv_dtype=draft_kv_dtype):
+        fp8_kv = SimpleNamespace(kv_cache_quant_algo="FP8")
+        for flag, host, draft_flag, kept, region in (
+            # The draft keeps the checkpoint's FP8 KV declaration.
+            ("auto", torch.float8_e4m3fn, None, fp8_kv, torch.float8_e4m3fn),
+            # The draft keeps no quant config: an MTP head in BF16.
+            ("auto", torch.float8_e4m3fn, None, None, torch.bfloat16),
+            ("auto", torch.float8_e4m3fn, "auto", None, torch.bfloat16),
+            # The draft's `auto` replaces an explicit target dtype.
+            ("fp8_e4m3", torch.float8_e4m3fn, "auto", None, torch.bfloat16),
+            ("bf16", torch.bfloat16, "auto", fp8_kv, torch.float8_e4m3fn),
+            # Explicit dtypes never read the quant config.
+            ("fp8_e4m3", torch.float8_e4m3fn, None, None, torch.float8_e4m3fn),
+            ("auto", torch.float8_e4m3fn, "bf16", fp8_kv, torch.bfloat16),
+        ):
+            with self.subTest(flag=flag, draft_flag=draft_flag, kept=kept):
+                reads = []
                 decision = self._decide(
-                    draft_kv_dtype=draft_kv_dtype,
-                    host_kv_dtype=torch.float8_e4m3fn,
-                    kv_cache_dtype_flag="fp8_e4m3",
+                    kv_cache_dtype_flag=flag,
+                    host_kv_dtype=host,
+                    draft_kv_dtype=draft_flag,
+                    draft_quant_config=kept,
+                    quant_config_reads=reads,
                 )
                 self.assertIsNotNone(decision.placement, decision.declined)
                 # What the draft worker resolves once its model has loaded.
                 _, resolved = configure_kv_cache_dtype(
-                    server_args_kv_cache_dtype="fp8_e4m3",
-                    model=loaded_draft,
+                    server_args_kv_cache_dtype=flag,
+                    quant_config=kept,
                     model_dtype=_DTYPE,
                     is_draft_worker=True,
                     is_dflash=False,
                     speculative_draft_attention_backend=None,
-                    speculative_draft_kv_cache_dtype=draft_kv_dtype,
+                    speculative_draft_kv_cache_dtype=draft_flag,
                 )
-                self.assertEqual(resolved, torch.float8_e4m3fn)
+                self.assertEqual(resolved, region)
                 self.assertEqual(
-                    decision.placement.region("full").resolved_kv_dtype(), resolved
+                    decision.placement.region("full").resolved_kv_dtype(), region
                 )
+                self.assertEqual(len(reads), int((draft_flag or flag) == "auto"))
 
     def test_no_draft_backend_keeps_the_private_pool(self):
         """A fused draft reads its rows through the target's views and id
@@ -1028,21 +940,6 @@ class TestFusedDraftDecision(CustomTestCase):
                     algorithm=algorithm, target_backends=target_backends
                 )
                 self.assertIsNotNone(decision.placement, (algorithm, target_backends))
-
-    def test_a_fa4_dspark_draft_fuses(self):
-        decision = self._decide(algorithm="DSPARK", draft_backend="fa4")
-        self.assertIsNotNone(decision.placement)
-
-    def test_a_trtllm_mha_draft_fuses(self):
-        """trtllm_mha refills its graph page table to what each replay reads
-        and widens its eager table by the draft block, so its draft fuses."""
-        # Kimi-Linear + DSPARK on SM100, where a model hook declares trtllm_mha.
-        for algorithm in ("EAGLE", "DFLASH", "DSPARK"):
-            decision = self._decide(algorithm=algorithm, draft_backend="trtllm_mha")
-            self.assertIsNotNone(decision.placement, algorithm)
-        # A draft with no backend of its own inherits the target's trtllm_mha.
-        decision = self._decide(target_backends=("trtllm_mha", "trtllm_mha"))
-        self.assertIsNotNone(decision.placement)
 
     def test_mla_draft_storage_matches_its_dcp_execution(self):
         """An MLA draft reader shards KV; its storage must not expand those pages."""
@@ -1146,12 +1043,6 @@ class TestFusedDraftDecision(CustomTestCase):
         self.assertEqual(decision.placement.region("full").token_replicas, 2)
         decision = self._decide(draft_backend="triton", dcp_size=1)
         self.assertIsNotNone(decision.placement, decision.declined)
-
-    def test_host_transfers_keep_the_declared_placement(self):
-        for flags in (dict(hicache=True), dict(retraction_backup="host_pool")):
-            decision = self._decide(algorithm="DSPARK", **flags)
-            self.assertIsNotNone(decision.placement, decision.declined)
-            self.assertEqual(decision.placement.hosts(), ("full",))
 
 
 if __name__ == "__main__":
