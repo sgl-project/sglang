@@ -3162,6 +3162,27 @@ class DeepseekV4AscendAttnBackend(
         fm = self.forward_metadata
         bs = fm.block_tables.shape[0]
         ctx = SimpleNamespace(fm=fm, bs=bs, forward_batch=forward_batch)
+        if fm.seq_lens is not None:
+            # Uniform graphs derive metadata from staged, zero-padded raw lengths.
+            # Idle rows follow the same device path; no runtime Python branch is captured.
+            ctx.graph_mode = forward_batch.forward_mode
+            ctx.device = fm.seq_lens.device
+            ctx.live_seq_lens = fm.seq_lens
+            ctx.tokens_per_bs = fm.dsv4_max_input_capacity
+            ctx.final_seq_lens_cpu = (
+                ctx.live_seq_lens + ctx.tokens_per_bs
+                if ctx.graph_mode.is_target_verify()
+                else ctx.live_seq_lens
+            )
+            ctx.mirrorless = True
+            ctx.ragged_layout = None
+            ctx.is_idle_replay = False
+            ctx.has_compress = self._dsv4_has_c4 or self._dsv4_has_c128
+            self._refresh_graph_seq_metadata(ctx)
+            if ctx.graph_mode.is_decode():
+                self._refresh_graph_decode_rows(ctx, update_cache_locs=False)
+            elif ctx.graph_mode.is_target_verify():
+                self._refresh_graph_verify_rows(ctx, update_cache_locs=False)
         # Keep device planning before the final shared-map reads and read-done.
         if self._prepare_device_metadata_in_graph:
             fm.actual_seq_lengths_kv.clamp_(min=1)
@@ -3263,6 +3284,9 @@ class DeepseekV4AscendAttnBackend(
             dtype=torch.int32,
             device=device,
         )
+        if self._prepare_device_metadata_in_graph and ragged_layout is None:
+            # Keep raw inputs separate: warmup/capture must not reuse derived KV lengths.
+            metadata.seq_lens = torch.zeros_like(metadata.actual_seq_lengths_kv)
 
         metadata.swa_page_table = self.graph_metadata["swa_page_table"][:bs, :]
         metadata.swa_loc = torch.zeros(n_tok, dtype=torch.int64, device=device)
@@ -3710,7 +3734,7 @@ class DeepseekV4AscendAttnBackend(
                 ctx.forward_batch.req_pool_indices[: ctx.bs]
             )
 
-    def _refresh_graph_decode_rows(self, ctx) -> None:
+    def _refresh_graph_decode_rows(self, ctx, *, update_cache_locs=True) -> None:
         """Decode replay rows: shared seq scalars (start_pos = last live
         position, seqused = live flag), then each generation's slots and
         paddings. Idle replays feed zero-length rows through the same
@@ -3722,11 +3746,15 @@ class DeepseekV4AscendAttnBackend(
         fm.start_pos.copy_(positions_last.to(torch.int32))
         fm.seqused.copy_(valid.to(torch.int32))
         if ctx.has_compress:
+            if update_cache_locs:
+                self._refresh_v4_cache_locs(
+                    fm, getattr(ctx.forward_batch, "out_cache_loc_dsv4", None)
+                )
             self._refresh_v4_decode_compress_1d(ctx, valid, positions_last)
         if self._dsv4_has_low_ratio:
             self._refresh_graph_dsv41_1d(ctx)
 
-    def _refresh_graph_verify_rows(self, ctx) -> None:
+    def _refresh_graph_verify_rows(self, ctx, *, update_cache_locs=True) -> None:
         """Verify replay rows for the compression-owning generation. The DSpark
         draft worker (empty ratio list) plans none: its block forward is served
         by _refresh_graph_dspark_sparse_metadata. Idle replays neutralize the
@@ -3757,6 +3785,10 @@ class DeepseekV4AscendAttnBackend(
             self._refresh_graph_dsv41_verify_1d(ctx)
         else:
             self._refresh_v4_verify_compress_1d(ctx)
+            if update_cache_locs:
+                self._refresh_v4_cache_locs(
+                    fm, getattr(ctx.forward_batch, "out_cache_loc_dsv4", None)
+                )
 
     def _refresh_v4_compress_page_tables(self, ctx) -> None:
         if not ctx.has_compress:
@@ -3781,17 +3813,11 @@ class DeepseekV4AscendAttnBackend(
                 self._copy_page_table_into_graph(key, result[key])
 
     def _refresh_v4_decode_compress_1d(self, ctx, valid, positions_last) -> None:
-        """V4 c4/c128 decode rows: slots from the allocator bundle, paddings
-        from the compression-boundary mask."""
+        """V4 c4/c128 decode paddings from the compression-boundary mask."""
         fm = ctx.fm
-        bundle = getattr(ctx.forward_batch, "out_cache_loc_dsv4", None)
         for ratio in self._dsv4_unique_compress_ratios:
             if ratio not in (4, 128):
                 continue
-            loc = None
-            if bundle is not None:
-                loc = bundle.out_c4_loc if ratio == 4 else bundle.out_c128_loc
-            self._copy_1d_with_zero_tail(getattr(fm, f"c{ratio}_loc"), loc)
             should_compress = ((ctx.live_seq_lens % ratio) == 0) & valid
             dst = getattr(fm, f"positions_cmp_padding_c{ratio}")
             self._stable_compact_1d(
@@ -3801,8 +3827,7 @@ class DeepseekV4AscendAttnBackend(
             )
 
     def _refresh_v4_verify_compress_1d(self, ctx) -> None:
-        """V4 c4/c128 verify rows: paddings from the verify geometry, slots
-        from the allocator bundle."""
+        """V4 c4/c128 verify paddings from the verify geometry."""
         fm = ctx.fm
         if ctx.ragged_layout is not None:
             verify_seq_lens_cpu = torch.where(
@@ -3860,13 +3885,18 @@ class DeepseekV4AscendAttnBackend(
                 verify_seq_lens_cpu,
                 n_draft=ctx.tokens_per_bs,
             )
-        bundle = getattr(ctx.forward_batch, "out_cache_loc_dsv4", None)
+
+    def _refresh_v4_cache_locs(self, fm, bundle, *, is_idle=False) -> None:
+        """Stage allocator-owned slots outside replay; only their destinations are fixed."""
         # Metadata storage is reused by every replay of this token tier.  A
         # missing bundle must clear locations left by the previous request.
         # Compressor state is fixed ring storage and is refreshed through
         # dsv4_explicit_state_block_tables, not this allocation bundle.
         for ratio in self._dsv4_unique_compress_ratios:
             if ratio not in (4, 128):
+                continue
+            if is_idle:
+                getattr(fm, f"c{ratio}_loc").fill_(_loc_pad_value())
                 continue
             loc = None
             if bundle is not None:
@@ -4071,6 +4101,32 @@ class DeepseekV4AscendAttnBackend(
         self.forward_metadata = metadata
         self.graph_mode = True
         if in_capture:
+            return
+
+        if metadata.seq_lens is not None:
+            # Only inputs are staged here; uniform device planning runs in the graph.
+            runtime_mode = (
+                getattr(forward_batch, "actual_forward_mode", None)
+                or forward_batch.forward_mode
+            )
+            if runtime_mode.is_idle():
+                metadata.seq_lens.zero_()
+            else:
+                metadata.seq_lens.copy_(forward_batch.seq_lens[:bs])
+                if forward_batch.forward_mode.is_target_verify():
+                    raw_bs = bs - int(getattr(forward_batch, "num_padding", 0) or 0)
+                    if raw_bs < bs:
+                        metadata.seq_lens[raw_bs:].zero_()
+            if (self._dsv4_has_c4 or self._dsv4_has_c128) and (
+                forward_batch.forward_mode.is_decode()
+                or forward_batch.forward_mode.is_target_verify()
+            ):
+                self._refresh_v4_cache_locs(
+                    metadata,
+                    getattr(forward_batch, "out_cache_loc_dsv4", None),
+                    is_idle=runtime_mode.is_idle()
+                    and forward_batch.forward_mode.is_target_verify(),
+                )
             return
 
         ctx = self._build_dsv4_graph_replay_ctx(forward_batch)
