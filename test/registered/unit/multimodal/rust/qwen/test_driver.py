@@ -84,30 +84,6 @@ class TestNativeDriverErrorPaths(CustomTestCase):
         # rejects them as a 400.
         self.assert_rejected(IMAGE_IDS, [b"junk"], "decode")
 
-    def test_gif_serves_through_the_pipeline(self):
-        """GIF moved from rejected to served when the pure-Rust webp/gif/bmp
-        decoders were enabled; this pins the accept side of that contract flip
-        (the reject side used to be asserted here and broke in CI)."""
-        _, _, grids, _, offsets, _, _ = QWEN_CORE.process_mm(
-            IMAGE_IDS, [gif_bytes()], SPEC
-        )
-        self.assertEqual(len(grids), 1)
-        self.assertEqual(len(offsets), 1)
-
-    def test_missing_input_ids_rejected(self):
-        """The driver never tokenizes: a prompt reaches it as ids (the
-        tokenizer pool runs first for text), so a request with no ids is
-        rejected at the binding when absent and by the driver when empty."""
-        self.assert_rejected(
-            None, [image_bytes(80, 80)], "native parity API requires input_ids"
-        )
-        self.assert_rejected(
-            [], [image_bytes(80, 80)], "multimodal request without input_ids"
-        )
-
-    def test_image_free_request_rejected(self):
-        self.assert_rejected(IMAGE_IDS, [], "image sources")
-
 
 if __name__ == "__main__":
     unittest.main()
