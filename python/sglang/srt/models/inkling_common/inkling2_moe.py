@@ -1,3 +1,4 @@
+import logging
 import math
 from functools import partial
 from itertools import groupby
@@ -47,6 +48,7 @@ from sglang.kernels.ops.gemm.inkling2_nvfp4 import (
 from sglang.kernels.ops.moe import inkling2_experts_sm90 as experts_sm90
 from sglang.kernels.ops.moe import inkling2_experts_sm120 as experts_sm120
 from sglang.kernels.ops.moe import inkling2_moe_lowm_sm120 as moe_lowm_sm120
+from sglang.kernels.ops.moe.eplb_map_record import eplb_map_rank_invariant
 from sglang.kernels.ops.moe.inkling2_moe import (
     routed_partial,
     routed_rows,
@@ -70,6 +72,12 @@ from sglang.kernels.ops.quantization.inkling2_mxfp8_scales_sm120 import (
     mxfp8_weight_scales,
 )
 from sglang.srt.environ import envs
+from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
+from sglang.srt.eplb.expert_location import get_global_expert_location_metadata
+from sglang.srt.eplb.expert_location_dispatch import (
+    ExpertLocationDispatchInfo,
+    topk_ids_logical_to_physical,
+)
 from sglang.srt.layers.moe.utils import get_moe_a2a_backend
 from sglang.srt.layers.quantization.inkling2 import Inkling2QuantConfig
 from sglang.srt.layers.quantization.utils import swizzle_blockscale
@@ -114,6 +122,29 @@ class RoutedOutput(NamedTuple):
     top_k: int
 
 
+logger = logging.getLogger(__name__)
+_warned = set()
+
+
+def _warn_once(message, *args):
+    if message not in _warned:
+        _warned.add(message)
+        logger.warning(message, *args)
+
+
+def logical_to_physical(ids, info):
+    """The gate's logical expert ids as physical ones. The rank-invariant dynamic pick
+    takes one Triton launch (eplb_map_rank_invariant) instead of the shared torch
+    path's ~6; other models keep the torch path."""
+    if info.ep_dispatch_algorithm == "dynamic" and info.rank_invariant and ids.is_cuda:
+        return eplb_map_rank_invariant(
+            ids,
+            info.partial_logical_to_all_physical_map,
+            info.partial_logical_to_all_physical_map_num_valid,
+        )
+    return topk_ids_logical_to_physical(ids, info)
+
+
 class Inkling2Gate(nn.Module):
     def __init__(self, config):
         super().__init__()
@@ -156,7 +187,9 @@ class Inkling2Gate(nn.Module):
 
 
 class Inkling2Experts(nn.Module):
-    def __init__(self, config, num_experts, checkpoint_prefix, quant_config):
+    def __init__(
+        self, config, num_experts, checkpoint_prefix, quant_config, layer_id=None
+    ):
         super().__init__()
         parallel = get_parallel()
         self.tp_rank, self.tp_size = parallel.moe_tp_rank, parallel.moe_tp_size
@@ -165,7 +198,6 @@ class Inkling2Experts(nn.Module):
         self.num_global_experts = num_experts
         if num_experts % self.ep_size:
             raise ValueError("The expert count must be divisible by expert parallelism")
-        num_experts //= self.ep_size
         if config.intermediate_size % self.tp_size:
             raise ValueError(
                 "Expert intermediate size must be divisible by tensor parallelism"
@@ -181,6 +213,8 @@ class Inkling2Experts(nn.Module):
         self.hip = get_platform().is_hip
         # The ROCm path (uses_hip_path) loads quantized experts in MFMA order.
         hip_path = self.uses_hip_path()
+        self._init_placement(layer_id, hip_path)
+        num_experts = self.num_physical_experts // self.ep_size
         for name, shape, dim, quantized in (
             (
                 "w13",
@@ -323,6 +357,76 @@ class Inkling2Experts(nn.Module):
             platform.is_sm120 and not self.native_sm120
         )
 
+    def _init_placement(self, layer_id, hip_path):
+        """The physical experts this rank holds (--init-expert-location,
+        --ep-num-redundant-experts). local_logical_experts is the logical expert in
+        each local slot, None for the contiguous block of the trivial placement;
+        dispatch_info maps the gate's logical ids to physical ones, None to use them
+        as they are. A placement without replicas is a permutation of the experts:
+        gate_order then holds the logical expert of every physical one, and
+        Inkling2MoE.order_gate reorders the router's rows so that the gate (and its
+        fused decode route) emits physical ids directly, at no runtime cost."""
+        self.num_physical_experts = self.num_global_experts
+        self.local_logical_experts = None
+        self.dispatch_info = None
+        self.gate_order = None
+        placement = None if layer_id is None else get_global_expert_location_metadata()
+        if placement is None:
+            return
+        if placement.num_logical_experts != self.num_global_experts:
+            raise ValueError(
+                f"The expert placement has {placement.num_logical_experts} logical "
+                f"experts; the model has {self.num_global_experts}"
+            )
+        if placement.ep_size != self.ep_size or (
+            placement.num_physical_experts % self.ep_size
+        ):
+            raise ValueError(
+                f"The expert placement's {placement.num_physical_experts} physical "
+                f"experts over {placement.ep_size} ranks do not split over the "
+                f"{self.ep_size} expert-parallel ranks"
+            )
+        order = placement.physical_to_logical_map_cpu[layer_id]
+        missing = sorted(set(range(self.num_global_experts)) - set(order.tolist()))
+        if missing:
+            raise ValueError(
+                f"The expert placement of layer {layer_id} has no physical expert for "
+                f"logical experts {missing}"
+            )
+        num_local = placement.num_local_physical_experts
+        first = self.ep_rank * num_local
+        local = placement.physical_to_logical_map_cpu[
+            layer_id, first : first + num_local
+        ]
+        if placement.num_physical_experts != self.num_global_experts or not torch.equal(
+            local,
+            torch.arange(first, first + num_local, dtype=local.dtype, device="cpu"),
+        ):
+            self.local_logical_experts = local.tolist()
+        self.num_physical_experts = placement.num_physical_experts
+        self.dispatch_info = ExpertLocationDispatchInfo.init_new(layer_id)
+        if self.num_physical_experts > self.num_global_experts and (
+            self.dispatch_info is None
+        ):
+            _warn_once(
+                "Inkling2 loads %d redundant experts (--ep-num-redundant-experts) that "
+                "no token routes to: without --init-expert-location (or "
+                "--ep-dispatch-algorithm) the gate's ids index the logical experts",
+                self.num_physical_experts - self.num_global_experts,
+            )
+        placed = (
+            self.local_logical_experts is not None or self.dispatch_info is not None
+        )
+        if placed and not hip_path:
+            raise ValueError(
+                "Inkling2 expert placement (--init-expert-location, "
+                "--ep-num-redundant-experts) needs the ROCm quantized expert path"
+            )
+        if self.dispatch_info is not None and torch.equal(
+            order.sort().values, torch.arange(self.num_global_experts, device="cpu")
+        ):
+            self.gate_order, self.dispatch_info = order.clone(), None
+
     def _empty_weight(self, shape, dtype):
         if (
             torch.get_default_device().type == "cuda"
@@ -344,7 +448,7 @@ class Inkling2Experts(nn.Module):
         target = param.data.new_empty(checkpoint_shape) if swizzled else param.data
         expected = list(target.shape)
         if expert_axis:
-            expected[0] *= self.ep_size
+            expected[0] = self.num_global_experts
         if dim is not None:
             expected[dim] *= self.tp_size
         if tuple(loaded.shape) != tuple(expected):
@@ -356,7 +460,7 @@ class Inkling2Experts(nn.Module):
                 f"Expert tensor dtype mismatch: {loaded.dtype} != {param.dtype}"
             )
         if expert_axis:
-            loaded = loaded.chunk(self.ep_size, dim=0)[self.ep_rank]
+            loaded = self._local_experts(loaded)
         target.copy_(
             loaded if dim is None else loaded.chunk(self.tp_size, dim=dim)[self.tp_rank]
         )
@@ -367,6 +471,17 @@ class Inkling2Experts(nn.Module):
             for expert in param.data:
                 expert.copy_(reorder(expert[None])[0])
             param.mfma_order = True
+
+    def _local_experts(self, loaded):
+        """This rank's experts of a checkpoint tensor stacked over all logical ones."""
+        if self.local_logical_experts is None:
+            return loaded.chunk(self.ep_size, dim=0)[self.ep_rank]
+        if loaded.element_size() == 1:
+            # through bytes: CPU indexing has no FP8 kernels
+            return loaded.view(torch.uint8)[self.local_logical_experts].view(
+                loaded.dtype
+            )
+        return loaded[self.local_logical_experts]
 
     def in_mfma_order(self, name):
         """Whether name's quantized weights and scales were loaded in MFMA order."""
@@ -666,6 +781,8 @@ class Inkling2Experts(nn.Module):
                 forward_experts,
             )
 
+            if self.dispatch_info is not None:
+                ids = logical_to_physical(ids, self.dispatch_info)
             return forward_experts(self, x, weights, ids, combine)
         if self.hip:
             # The other ROCm paths return combined rows; the layer wraps them.
@@ -1344,10 +1461,11 @@ class Inkling2MoE(nn.Module):
             parallel.moe_ep_size > 1 and parallel.moe_tp_size > 1
         ):
             raise ValueError("Inkling2 experts support tensor or expert parallelism")
+        self.layer_id = layer_id
         self.gate = Inkling2Gate(config)
         checkpoint_prefix = "model." + prefix + ".experts."
         self.experts = Inkling2Experts(
-            config, config.n_routed_experts, checkpoint_prefix, quant_config
+            config, config.n_routed_experts, checkpoint_prefix, quant_config, layer_id
         )
 
     def local_input_rows(self, tokens, combine):
@@ -1397,9 +1515,27 @@ class Inkling2MoE(nn.Module):
             return self.experts._forward_mega(
                 x, weights, ids, combine, tokens=total_tokens
             )
+        self.record_experts(ids)
         if not combine and get_parallel().moe_tp_size == 1:
             return self.experts(x, weights, ids, combine=False)
         out = self.experts(x, weights, ids)
         if get_parallel().moe_tp_size > 1:
             out = all_reduce(out, get_parallel().moe_tp_group)
         return out
+
+    def order_gate(self):
+        """After loading: router rows in physical expert order for a permutation
+        placement (Inkling2Experts.gate_order), so the routed ids are physical."""
+        order = self.experts.gate_order
+        if order is None:
+            return
+        order = order.to(self.gate.weight.device)
+        for param in (self.gate.weight, self.gate.bias):
+            if param is not None:
+                param.data.copy_(param.data[order])
+
+    def record_experts(self, ids):
+        """Count the (physical) routed ids for --expert-distribution-recorder-mode."""
+        recorder = get_global_expert_distribution_recorder()
+        with recorder.with_current_layer(self.layer_id):
+            recorder.on_select_experts(ids)

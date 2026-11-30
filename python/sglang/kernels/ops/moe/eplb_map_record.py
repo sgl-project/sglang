@@ -82,6 +82,63 @@ def _launch_map_record_hist(
     )
 
 
+@triton.jit
+def _eplb_map_rank_invariant_kernel(
+    topk_ids_ptr,
+    all_physical_ptr,
+    num_valid_ptr,
+    out_ids_ptr,
+    numel,
+    num_logical,
+    map_stride,
+    TOP_K: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < numel
+    logical_id = tl.load(topk_ids_ptr + offs, mask=mask, other=-1).to(tl.int64)
+    # padded / masked slots (-1) and out-of-range ids read nothing and stay -1
+    valid = mask & (logical_id >= 0) & (logical_id < num_logical)
+    num_valid = tl.load(num_valid_ptr + logical_id, mask=valid, other=0).to(tl.int64)
+    valid &= num_valid > 0
+    replica = (offs // TOP_K) % tl.maximum(num_valid, 1)
+    physical_id = tl.load(
+        all_physical_ptr + logical_id * map_stride + replica, mask=valid, other=-1
+    )
+    tl.store(
+        out_ids_ptr + offs,
+        tl.where(valid, physical_id, -1).to(out_ids_ptr.dtype.element_ty),
+        mask=mask,
+    )
+
+
+def eplb_map_rank_invariant(
+    topk_ids: torch.Tensor,
+    logical_to_all_physical_map: torch.Tensor,
+    num_valid: torch.Tensor,
+) -> torch.Tensor:
+    """One launch of the row-indexed replica pick: (token row) % replicas of the
+    logical expert, the same on every rank. Same result and dtype as the torch path
+    in expert_location_dispatch for valid ids; an id outside [0, num_logical) (e.g. a
+    -1 padded slot) or one without replicas maps to -1."""
+    topk_ids = topk_ids.contiguous()
+    output = torch.empty_like(topk_ids)
+    numel = topk_ids.numel()
+    if numel:
+        _eplb_map_rank_invariant_kernel[(triton.cdiv(numel, 256),)](
+            topk_ids,
+            logical_to_all_physical_map,
+            num_valid,
+            output,
+            numel,
+            logical_to_all_physical_map.shape[0],
+            logical_to_all_physical_map.stride(0),
+            TOP_K=topk_ids.shape[-1] if topk_ids.dim() > 1 else 1,
+            BLOCK=256,
+        )
+    return output
+
+
 def eplb_map_and_record(
     topk_ids: torch.Tensor,
     dispatch: Optional[torch.Tensor],
@@ -104,4 +161,8 @@ def record_physical_counts(topk_ids: torch.Tensor, load_buffer: torch.Tensor) ->
     _launch_map_record_hist(topk_ids.contiguous(), load_buffer)
 
 
-__all__ = ["eplb_map_and_record", "record_physical_counts"]
+__all__ = [
+    "eplb_map_and_record",
+    "eplb_map_rank_invariant",
+    "record_physical_counts",
+]
