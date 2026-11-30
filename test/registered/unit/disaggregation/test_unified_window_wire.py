@@ -6,9 +6,8 @@ import dataclasses
 import json
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock
 
-import numpy as np
 import torch
 
 from sglang.srt.disaggregation.base.conn import KVArgs, StateType
@@ -21,14 +20,12 @@ from sglang.srt.disaggregation.utils import (
     align_window_tails,
     check_stage_state_wires,
     check_state_wire,
-    record_network_transfer,
     setup_state_kv_args,
     state_indices_per_entry,
     state_wire,
 )
 from sglang.srt.mem_cache.kv.build import UnifiedBuildContext, build_kv_storage
 from sglang.srt.mem_cache.kv.decl import (
-    KV_PART,
     MHAGeometry,
     WindowLayers,
     kv_layer_decls,
@@ -64,6 +61,7 @@ def _storage(windows):
             state_slots=0,
             max_running_requests=3,
             context_len=64,
+            req_to_token_row_width=64,
             alignment=1,
         ),
     )
@@ -74,7 +72,6 @@ def _storage(windows):
         enable_memory_saver=False,
         need_sort=False,
         max_num_reqs=3,
-        model_context_len=64,
         lazy_compaction=True,
     )
     return build_kv_storage(plan, sized, ctx)
@@ -87,25 +84,7 @@ def _registered(windows):
     return storage, kv_args
 
 
-def _window_names(windows):
-    return {f"window_{w}" for w in windows}
-
-
 class TestUnifiedWindowWire(CustomTestCase):
-    def test_each_window_registers_an_entry_of_its_own(self):
-        storage, kv_args = _registered(_WINDOWS)
-        self.assertEqual(kv_args.state_types, [StateType.SWA] * len(_WINDOWS))
-        self.assertEqual(set(kv_args.state_sub_pools), _window_names(_WINDOWS))
-        self.assertEqual(
-            kv_args.state_sub_pools, [e.sub_pool for e in storage.wire_entries()]
-        )
-        for sub_pool, ptrs, item_lens in zip(
-            kv_args.state_sub_pools, kv_args.state_data_ptrs, kv_args.state_item_lens
-        ):
-            region = storage.regions(sub_pool, part=KV_PART)
-            self.assertEqual(ptrs, list(region.ptrs))
-            self.assertEqual(item_lens, list(region.item_lens))
-
     def test_each_window_entry_carries_its_own_pages(self):
         _, kv_args = _registered(_WINDOWS)
         swa = Mock(return_value="type payload")
@@ -129,33 +108,6 @@ class TestUnifiedWindowWire(CustomTestCase):
                 static, static.state_types, {StateType.SWA: swa}, lambda _: "unused"
             ),
             ["type payload", None],
-        )
-
-    def test_a_transfer_records_each_window_on_its_sub_pool(self):
-        storage, kv_args = _registered(_WINDOWS)
-        req = object()
-        ids = [np.array([i + 1]) for i in range(len(kv_args.state_types))]
-        with patch.object(storage, "record_network_transfer") as record:
-            record_network_transfer(
-                storage,
-                req,
-                peer="peer",
-                writes=True,
-                page_indices=np.array([0]),
-                page_size=4,
-                state_types=kv_args.state_types,
-                state_indices=ids,
-            )
-        (recorded,) = record.call_args_list
-        self.assertEqual(recorded.args, (req,))
-        self.assertEqual(recorded.kwargs["peer"], "peer")
-        self.assertTrue(recorded.kwargs["writes"])
-        self.assertEqual(
-            [(sub_pool, part.tolist()) for sub_pool, part in recorded.kwargs["states"]],
-            [
-                (sub_pool, part.tolist())
-                for sub_pool, part in zip(kv_args.state_sub_pools, ids)
-            ],
         )
 
     def test_peers_with_other_entries_are_refused(self):

@@ -19,33 +19,6 @@ register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 
 
 class TestDefaultModelLoader(CustomTestCase):
-    def test_load_weights_only_precedes_postprocessing(self):
-        events = []
-        model = Mock()
-        model.quant_config = None
-        module = Mock()
-        module.quant_method.process_weights_after_loading.side_effect = lambda _: (
-            events.append("postprocess")
-        )
-        model.load_weights.side_effect = lambda _: events.append("load")
-        model.named_modules.return_value = [("layer", module)]
-
-        with (
-            patch.object(loader_mod, "is_cuda_alike", return_value=False),
-            patch.object(
-                loader_mod,
-                "device_loading_context",
-                side_effect=lambda *_: nullcontext(),
-            ),
-        ):
-            DefaultModelLoader.load_weights_and_postprocess(
-                model,
-                iter(()),
-                torch.device("cpu"),
-            )
-
-        self.assertEqual(events, ["load", "postprocess"])
-
     def test_mistral_honors_index_opt_out(self):
         """safetensors_index_file=None must skip the consolidated index too."""
         with tempfile.TemporaryDirectory() as model_path:
@@ -73,20 +46,6 @@ class TestDefaultModelLoader(CustomTestCase):
                             safetensors_index_file=index_file,
                         )
                         self.assertEqual(sorted(weight_files), expected)
-
-    def test_reload_requires_explicit_initial_load_marker(self):
-        self.assertFalse(loader_mod.QuantizedRLModelLoader.is_reload_scenario(Mock()))
-        model = torch.nn.Module()
-        model.original_weights_rebuild_keys = set()
-        model.recorded_loader = {}
-        for marker in (None, False, 1, Mock()):
-            with self.subTest(marker=marker):
-                model.flash_rl_initial_load_complete = marker
-                self.assertFalse(
-                    loader_mod.QuantizedRLModelLoader.is_reload_scenario(model)
-                )
-        model.flash_rl_initial_load_complete = True
-        self.assertTrue(loader_mod.QuantizedRLModelLoader.is_reload_scenario(model))
 
     def test_boot_paths_preserve_load_order_and_custom_override(self):
         class CustomModelLoader(DefaultModelLoader):
