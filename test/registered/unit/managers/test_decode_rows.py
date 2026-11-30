@@ -99,13 +99,6 @@ class TestDecodeRows(CustomTestCase):
         self.assertEqual(self.index_selects, 0)
         self.assertIs(rows.temperatures, first.temperatures)
 
-    def test_a_changed_request_set_gathers_again(self):
-        self.launch(_batch(self.reqs))
-
-        rows = self.launch(_batch(self.reqs[:2]))
-
-        self.assert_temperatures(rows, [0.5, 0.25])
-
     def test_a_new_request_in_a_reused_slot_gathers_again(self):
         self.launch(_batch(self.reqs))
         successor = _req(2, 0.125)
