@@ -2183,6 +2183,13 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 "re-copy (first step)."
             )
 
+    def keep_replay_input_copies(self) -> None:
+        """Always copy input_ids / positions at replay: for a caller that plans the verify
+        before the draft writes the tokens into the same tensors, where the identity
+        check of the prefilled-input skip would replay the planned (stale) tokens."""
+        self._skips_prefilled_inputs = False
+        self._prefilled_inputs = None
+
     def _resolve_skips_prefilled_inputs(self) -> bool:
         """A DSpark (behind its switch) or DFlash target verify runner, whose verify
         batches are pre-planned by prepare_for_verify and then replayed from the same

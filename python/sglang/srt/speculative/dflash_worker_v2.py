@@ -1402,6 +1402,18 @@ class DFlashWorkerV2(BaseSpecWorker):
                 # verify buffers.
                 if getattr(self._runtime, "plans_verify_beside_draft", False):
                     self.draft_model_runner.private_graph_inputs = True
+                # A runtime that loads the verify's graph inputs before the draft writes the
+                # tokens needs the verify replay to copy them again.
+                target_runner = self.target_worker.model_runner.decode_cuda_graph_runner
+                if target_runner is not None and getattr(
+                    self._runtime, "plans_verify_before_draft_writes", False
+                ):
+                    target_runner.keep_replay_input_copies()
+                    if self._target_tp_rank == 0:
+                        logger.info(
+                            "DFLASH target verify replays copy their input_ids / positions "
+                            "again: the runtime plans the verify before the draft writes them"
+                        )
                 if self._draft_sampler is not None:
                     self.draft_model_runner.capture_tail_hooks.append(
                         self._draft_sampler.capture_hook
