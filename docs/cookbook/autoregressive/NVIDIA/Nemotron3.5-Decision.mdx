@@ -10,6 +10,8 @@ Install SGLang using the [installation guide](/docs/get-started/install). Until 
 
 Choose your GPU to generate a BF16 launch command. Each recipe uses one GPU and SGLang's default attention, graph, and memory settings.
 
+These model repositories may require Hugging Face access approval and authentication via `HF_TOKEN` (or `hf auth login`). If you downloaded a local checkpoint, pass `--model-path /path/to/checkpoint` instead.
+
 import { Deployment } from "/src/snippets/_deployment.jsx";
 import { config } from "/src/snippets/configs/nvidia/nemotron-3.5-decision.jsx";
 
