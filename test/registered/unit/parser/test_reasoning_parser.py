@@ -2,6 +2,7 @@
 
 import unittest
 
+from sglang.srt.entrypoints.openai.protocol import ChatCompletionMessageContentTextPart
 from sglang.srt.parser.reasoning_parser import (
     Apertus2509Detector,
     BaseReasoningFormatDetector,
@@ -459,6 +460,18 @@ class TestStep5Detector(CustomTestCase):
         result = detector.parse_streaming_increment("print(1)\n</parameter>")
         self.assertEqual(result.reasoning_text, "")
         self.assertEqual(result.normal_text, "print(1)\n</parameter>")
+
+    def test_continued_prefix_given_as_text_parts(self):
+        detector = Step5Detector(
+            continue_final_message=True,
+            previous_content=[
+                ChatCompletionMessageContentTextPart(type="text", text="plan"),
+                ChatCompletionMessageContentTextPart(type="text", text="<tool_call>\n"),
+            ],
+        )
+        result = detector.parse_streaming_increment("<function=write>")
+        self.assertEqual(result.reasoning_text, "")
+        self.assertEqual(result.normal_text, "<function=write>")
 
     def test_think_in_tool_arguments_of_the_first_chunk_is_kept(self):
         result = Step5Detector().parse_streaming_increment(
