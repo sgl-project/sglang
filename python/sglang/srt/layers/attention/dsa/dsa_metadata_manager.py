@@ -11,7 +11,9 @@ from sglang.kernels.ops.attention.dsa.metadata import (
     fused_dsa_draft_extend_metadata,
     fused_dsa_target_verify_metadata,
 )
+from sglang.srt.environ import envs
 from sglang.srt.utils import is_cuda, is_hip
+from sglang.srt.utils.log_utils import log_info_on_rank0
 
 if TYPE_CHECKING:
     from sglang.srt.layers.attention.dsa.dsa_backend_mtp_precompute import (
@@ -44,9 +46,24 @@ class DSAMetadataManagementMixin:
         self.experimental_kpool_metadata_fusion = (
             supported and is_cuda() and not is_hip()
         )
-        self._fused_decode_metadata = fused_dsa_decode_metadata
+        bounded_grid = envs.SGLANG_OPT_DSA_METADATA_BOUNDED_GRID.get()
+        self._fused_decode_metadata = partial(
+            fused_dsa_decode_metadata, bounded_grid=bounded_grid
+        )
         self._fused_verify_metadata = fused_dsa_target_verify_metadata
-        self._fused_draft_extend_metadata = fused_dsa_draft_extend_metadata
+        self._fused_draft_extend_metadata = partial(
+            fused_dsa_draft_extend_metadata, bounded_grid=bounded_grid
+        )
+        if bounded_grid:
+            log_info_on_rank0(
+                logger,
+                "SGLANG_OPT_DSA_METADATA_BOUNDED_GRID: "
+                + (
+                    "set but inactive (the KPool metadata kernels serve this geometry)"
+                    if self.experimental_kpool_metadata_fusion
+                    else "DSA decode / draft-extend page-table metadata over a bounded grid"
+                ),
+            )
         if self.experimental_kpool_metadata_fusion:
             from sglang.kernels.ops.attention.dsa.kpool_metadata.decode import (
                 fused_dsa_decode_metadata_kpool as decode,

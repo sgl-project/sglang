@@ -2446,6 +2446,9 @@ class Envs:
     # Speculative decoding: the DSA decode / verify / draft-extend CUDA graphs keep only the
     # compact page table, as plain decode graphs already do; refuses configs with a wide-table reader.
     SGLANG_OPT_DSA_SPEC_DROP_WIDE_PAGE_TABLE = EnvBool(False)
+    # DSA decode / draft-extend replay metadata: at most ~8192 page-table programs in all, each
+    # walking its row's live blocks, instead of one per column block of the whole table width.
+    SGLANG_OPT_DSA_METADATA_BOUNDED_GRID = EnvBool(False)
     # DCP8 decode: the indexer's local top-k, candidate exchange, merge and
     # localization in one kernel (DcpFusedTopK, SM100, multicast).
     SGLANG_ENABLE_DSA_DCP_FUSED_TOPK = EnvBool(False)
