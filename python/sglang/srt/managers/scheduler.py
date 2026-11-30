@@ -5547,7 +5547,9 @@ class Scheduler(
                     ),
                 )
             rows = decode_rows.sampling_rows.for_another_launch()
-        batch.sampling_info.set_step_state(batch.reqs, rows)
+        batch.sampling_info.set_step_state(
+            batch.reqs, rows, num_prefill_rows=batch.num_prefill_rows()
+        )
 
     @scheduler_stage_method(SCHEDULER_STAGE_RUN_BATCH)
     def run_batch(
