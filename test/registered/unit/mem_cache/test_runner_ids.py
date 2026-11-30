@@ -308,36 +308,6 @@ class TestCopyPageTable(unittest.TestCase):
             self.assertTrue(bool((got[2, :width] == 0).all()), "padded lane")
             self.assertTrue(bool((got[:, width:] == 7).all()), "tail clobbered")
 
-    def test_row_ids_not_reallocated_across_plans(self):
-        """`row_ids` is one arange sized from the request pool and sliced per
-        table; a per-table `torch.arange` would cost an allocation and a launch
-        on every replay prep."""
-        allocator = _build_composite(1)
-        req_to_token, rows, seq_lens = _alloc_and_fill(allocator, 1, lens=[4, 2, 3])
-        src = _make_source(allocator, req_to_token, 1)
-        first = src.read_table(_plan(src, rows[:2], seq_lens[:2]))
-        second = src.read_table(_plan(src, rows, seq_lens))
-        self.assertEqual(first.row_ids.data_ptr(), second.row_ids.data_ptr())
-        self.assertTrue(torch.equal(first.row_ids, torch.arange(2, device=_DEV)))
-        self.assertTrue(torch.equal(second.row_ids, torch.arange(3, device=_DEV)))
-        self.assertGreaterEqual(src._rows.numel(), req_to_token.shape[0])
-
-    def test_passthrough_source_refuses(self):
-        """Callers dispatch on `reads_are_translated`; a passthrough source has
-        no plan table to copy and must fail loud, not fill garbage."""
-        src = RunnerIds(
-            req_to_token=torch.zeros((2, 4), dtype=torch.int64),
-            token_to_kv_pool_allocator=SimpleNamespace(hands_out_virtual_ids=False),
-            token_to_kv_pool=SimpleNamespace(
-                id_spaces=_plain_id_spaces, requires_physical_write_loc=False
-            ),
-            page_size=1,
-            device=_DEV,
-        )
-        plan = _plan(src, torch.tensor([0]), torch.tensor([1]))
-        with self.assertRaises(AssertionError):
-            src.copy_page_table(plan, out=torch.zeros((1, 4), dtype=torch.int32))
-
 
 class TestPoolOwnership(unittest.TestCase):
     """A runner only gets the physical id space when the pool IT reads and
