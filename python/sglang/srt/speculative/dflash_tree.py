@@ -145,6 +145,12 @@ class TreeStats:
         if self._verifies % self.LOG_EVERY == 0:
             self.log()
 
+    def accept(self, *, tree: TreeBuffers, **kwargs):
+        """accept_tree, recording the step."""
+        out, commit_lens, bonus = accept_tree(tree=tree, **kwargs)
+        self.record(tree=tree, bs=commit_lens.numel(), commit_lens=commit_lens)
+        return out, commit_lens, bonus
+
     def log(self) -> None:
         steps, branched, committed, committed_branched = self._counts.tolist()
         chain = steps - branched
@@ -158,6 +164,12 @@ class TreeStats:
             committed_branched / max(branched, 1),
             (committed - committed_branched) / max(chain, 1),
         )
+
+
+def select_tree_accept(tree: TreeBuffers, *, record_stats: bool):
+    """The greedy tree accept, instrumented with TreeStats when ``record_stats``;
+    chosen once, so the plain accept checks nothing per step."""
+    return TreeStats(tree).accept if record_stats else accept_tree
 
 
 class TreeKVMove:

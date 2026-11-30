@@ -90,9 +90,8 @@ from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
 from sglang.srt.speculative.dflash_tree import (
     TREE_NODES,
     TreeKVMove,
-    TreeStats,
-    accept_tree,
     build_tree,
+    select_tree_accept,
     tree_buffers,
     tree_max_batch,
 )
@@ -860,12 +859,11 @@ class DFlashWorkerV2(BaseSpecWorker):
             logger.info("DFLASH aux graph runs on a side stream beside the draft prep")
         self._init_verify_planner()
         self._tree = self._maybe_tree_buffers()
-        self._tree_stats = (
-            TreeStats(self._tree)
-            if self._tree is not None
+        self._accept_tree = select_tree_accept(
+            self._tree,
+            record_stats=self._tree is not None
             and envs.SGLANG_DEBUG_DFLASH_TREE_STATS.get()
-            and get_parallel().tp_rank == 0
-            else None
+            and get_parallel().tp_rank == 0,
         )
         self._kv_move = None
         if hasattr(target_model, "set_dflash_context_projector") and getattr(
@@ -3006,16 +3004,12 @@ class DFlashWorkerV2(BaseSpecWorker):
                     self._kv_move = TreeKVMove(
                         self.model_runner.token_to_kv_pool, self.device
                     )
-                out_tokens, commit_lens, bonus = accept_tree(
+                out_tokens, commit_lens, bonus = self._accept_tree(
                     tree=self._tree,
                     target_predict=target_predict,
                     verify_cache_loc=tree_loc,
                     kv_move=self._kv_move,
                 )
-                if self._tree_stats is not None:
-                    self._tree_stats.record(
-                        tree=self._tree, bs=bs, commit_lens=commit_lens
-                    )
                 return None, commit_lens, bonus, out_tokens, None, None
             target_predict = target_predict.view(bs, int(self.block_size))
             self._tp_sync.sync(SpecTpSyncSite.DFLASH_ACCEPT_GREEDY, target_predict)

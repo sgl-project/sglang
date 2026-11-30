@@ -172,6 +172,23 @@ class TestDFlashDraftGraphEligibility(unittest.TestCase):
         self.assertEqual(stats._counts.tolist(), [4, 2, 11, 7])
         stats.log()
 
+    def test_tree_accept_is_chosen_once(self):
+        """With stats off the worker holds the plain accept_tree, so a greedy tree
+        accept checks nothing per step; with them on, each accept is recorded."""
+        from sglang.srt.speculative import dflash_tree
+
+        tree = dflash_tree.TreeBuffers(max_bs=2, device="cpu")
+        plain = dflash_tree.select_tree_accept(tree, record_stats=False)
+        self.assertIs(plain, dflash_tree.accept_tree)
+        recorded = dflash_tree.select_tree_accept(tree, record_stats=True)
+        result = ("out", torch.tensor([3, 5]), "bonus")
+        with patch.object(dflash_tree, "accept_tree", return_value=result) as accept:
+            out, commit_lens, bonus = recorded(tree=tree, kv_move=None)
+        self.assertEqual((out, bonus), ("out", "bonus"))
+        self.assertIs(commit_lens, result[1])
+        accept.assert_called_once_with(tree=tree, kv_move=None)
+        self.assertEqual(recorded.__self__._counts.tolist(), [2, 0, 8, 0])
+
     def test_tree_lookup_skips_cuda_on_other_devices(self):
         """A target decode graph captured on XPU must verify chains without asking
         CUDA for its current device."""
