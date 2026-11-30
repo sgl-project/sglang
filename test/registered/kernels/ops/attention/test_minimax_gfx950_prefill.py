@@ -288,8 +288,10 @@ def test_fused_indexer_on_nvfp4_matches_two_pass_selection(
 @pytest.mark.parametrize("prefix,q_len", [(20000, 300), (0, 2048)])
 @pytest.mark.parametrize("kv_scale", [1.0, 0.5])
 @pytest.mark.parametrize("pair_min_tokens", [1 << 30, 1], ids=["decode", "pair"])
+# 64 heads at tp8 leave 8 per KV head; the pair kernel needs 16 and is not used there
+@pytest.mark.parametrize("num_q_heads", [NUM_Q_HEADS, 8])
 def test_gluon_prefill_on_fp8_kv_matches_triton(
-    monkeypatch, prefix, q_len, kv_scale, pair_min_tokens
+    monkeypatch, prefix, q_len, kv_scale, pair_min_tokens, num_q_heads
 ):
     """Gluon on an fp8 pool must attend like the Triton kernel, scales included."""
     monkeypatch.setattr(
@@ -297,7 +299,7 @@ def test_gluon_prefill_on_fp8_kv_matches_triton(
     )
     seq, b = _extend(prefix, q_len)
     topk = _topk(q_len, seq, b)
-    q = torch.randn(q_len, NUM_Q_HEADS, 128, device=DEVICE, dtype=torch.bfloat16)
+    q = torch.randn(q_len, num_q_heads, 128, device=DEVICE, dtype=torch.bfloat16)
     k = (torch.randn(seq + 256, 1, 128, device=DEVICE) * 2).to(FP8)
     v = (torch.randn(seq + 256, 1, 128, device=DEVICE) * 2).to(FP8)
     seq_lens_cpu = torch.tensor([seq])

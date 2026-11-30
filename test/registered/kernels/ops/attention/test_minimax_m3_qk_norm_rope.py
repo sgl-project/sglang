@@ -187,7 +187,8 @@ def test_qk_gemma_rmsnorm_rope_matches_reference(
 @pytest.mark.parametrize("is_neox_style", [True, False])
 @pytest.mark.parametrize(
     "num_tokens,q_heads,k_heads,idx_q_heads,head_dim,rotary_dim",
-    [(1, 16, 1, 16, 128, 64), (19, 16, 1, 16, 128, 64)],
+    # the last is a tp8 rank of 64 query heads: 8 per KV head, one index head
+    [(1, 16, 1, 16, 128, 64), (19, 16, 1, 16, 128, 64), (19, 8, 1, 1, 128, 64)],
 )
 @torch.inference_mode()
 def test_sparse_qk_index_gemma_rmsnorm_rope_matches_reference(
@@ -435,12 +436,14 @@ def test_sparse_cache_fusion_matches_unfused_pool_store(
         assert torch.equal(got_idx, ref_idx)
 
 
+# 16 and 8 query heads per KV head: 64 heads at tp4 and tp8
+@pytest.mark.parametrize("q_heads", [16, 8])
 @torch.inference_mode()
-def test_sparse_cache_kernel_matches_the_per_head_kernel_on_a_prefill_chunk():
+def test_sparse_cache_kernel_matches_the_per_head_kernel_on_a_prefill_chunk(q_heads):
     """The fused kernel's bf16 outputs equal the per-head kernel's bit for bit, so its
     sum of squares keeps that add order; any other flips roundings at this size."""
     torch.manual_seed(5)
-    num_tokens, q_heads, head_dim, rotary_dim = 4096, 16, 128, 64
+    num_tokens, head_dim, rotary_dim = 4096, 128, 64
     # Strided views of one fused projection row per token, as the M3.1 layer splits it.
     widths = [q_heads * head_dim] + [head_dim] * 4
     packed = torch.randn(num_tokens, sum(widths), device=DEVICE, dtype=torch.bfloat16)
