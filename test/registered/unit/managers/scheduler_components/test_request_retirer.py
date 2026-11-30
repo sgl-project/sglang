@@ -14,6 +14,9 @@ from sglang.srt.managers.scheduler_components.request_list import (
     move,
 )
 from sglang.srt.mem_cache.base_prefix_cache import CacheRequestOutcome
+from sglang.srt.sampling import sampling_params_pool
+from sglang.srt.sampling.sampling_params import SamplingParams
+from sglang.srt.sampling.sampling_params_pool import SamplingParamsPool
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.scheduler_test_utils import FakeReq, release_only_retirer
 from sglang.test.test_utils import CustomTestCase, enter_scope
@@ -138,6 +141,37 @@ class TestRelease(CustomTestCase):
         calls = []
         self._release(_req(FINISH_LENGTH(length=0), calls), calls)
         self.assertEqual(calls, [False])
+
+
+class TestPenaltyIndexExit(CustomTestCase):
+    def _penalized(self, finished_reason):
+        retirer = release_only_retirer(MagicMock())
+        retirer.send_abort_output = lambda abort_req, req: None
+        with patch.object(sampling_params_pool, "num_watermark_fields", return_value=0):
+            pool = SamplingParamsPool(num_rows=1, vocab_size=1, device="cpu")
+        retirer.sampling_params_pool = pool
+        req = _req(finished_reason, [])
+        req.penalty_index = None
+        req.sampling_params = SamplingParams(presence_penalty=1.0)
+        req.output_ids = []
+        pool.penalty_status_pool.alloc([req])
+        return retirer, req, pool.penalty_status_pool
+
+    def test_release_frees_the_index(self):
+        retirer, req, penalties = self._penalized(FINISH_LENGTH(length=0))
+        with patch.object(request_retirer, "release_kv_cache"):
+            retirer.release(req, checkpoint=False)
+        self.assertIsNone(req.penalty_index)
+        self.assertEqual(penalties.num_indices, 0)
+
+    def test_abort_retracted_frees_the_index(self):
+        # A retracted request holds no KV but keeps its row.
+        retirer, req, penalties = self._penalized(FINISH_ABORT())
+        req.kv = SimpleNamespace(holds_kv=False, holds_mamba=False)
+        with patch.object(request_retirer, "make_abort_req"):
+            retirer.abort_retracted(req, reason=FINISH_ABORT())
+        self.assertIsNone(req.penalty_index)
+        self.assertEqual(penalties.num_indices, 0)
 
 
 class TestTakeOutWithoutRelease(CustomTestCase):
