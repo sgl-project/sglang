@@ -6,7 +6,7 @@ step's requests. The mask is built when the stage runs, from the grammar
 objects' state at that point. The scheduler owns everything around it:
 
 - Host-side matching: it advances each grammar over the sampled tokens.
-- With overlap scheduling, `sampling_info.grammars is not None` makes
+- With overlap scheduling, `sampling_info.facts.grammar` makes
   `TpModelWorker.forward_batch_generation` defer the sample until the previous
   step's tokens were accepted, so the mask sees the advanced grammars.
 - `Sampler` syncs the sampled tokens across TP ranks when `grammars` is set.
