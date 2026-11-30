@@ -354,7 +354,7 @@ class TestDSV41TopKSelector(CustomTestCase):
 
     @torch.inference_mode()
     def test_ragged_matches_reference(self):
-        """Prefill picks plus per-row offsets from padded score rows."""
+        """Prefill picks (request-local and plus per-row offsets) from padded score rows."""
         width = 4096
         lens = torch.tensor(
             [0, 1, K - 1, K, K + 1, width], dtype=torch.int32, device=DEV
@@ -362,54 +362,105 @@ class TestDSV41TopKSelector(CustomTestCase):
         offsets = (torch.arange(6, device=DEV, dtype=torch.int32) * 10007) % 65536
         for dtype in (torch.bfloat16, torch.float32):
             reference = distinct_scores(lens, width, dtype, seed=7, stride=width + 64)
-            want = [
-                {c + int(o) for c in row}
-                for row, o in zip(reference_columns(reference, lens, K), offsets)
+            base_want = reference_columns(reference, lens, K)
+            shifted_want = [
+                {c + int(o) for c in row} for row, o in zip(base_want, offsets)
             ]
-            for variant in [SGL_KERNEL] + FLASHINFER:
-                with self.subTest(dtype=dtype, variant=variant):
-                    # top-k v2 may mask columns in place, so each run gets its own rows
-                    scores = distinct_scores(
-                        lens, width, dtype, seed=7, stride=width + 64
-                    )
-                    out = torch.full((6, K), -2, dtype=torch.int32, device=DEV)
-                    with make_selector(*variant) as selector:
-                        selector.ragged(scores, lens, out=out, offsets=offsets)
-                    self.assert_picks(out, want)
+            for with_offsets, want in ((True, shifted_want), (False, base_want)):
+                for variant in [SGL_KERNEL] + FLASHINFER:
+                    with self.subTest(
+                        dtype=dtype, with_offsets=with_offsets, variant=variant
+                    ):
+                        # top-k v2 may mask columns in place, so each run gets its own rows
+                        scores = distinct_scores(
+                            lens, width, dtype, seed=7, stride=width + 64
+                        )
+                        out = torch.full((6, K), -2, dtype=torch.int32, device=DEV)
+                        with make_selector(*variant) as selector:
+                            selector.ragged(
+                                scores,
+                                lens,
+                                out=out,
+                                offsets=offsets if with_offsets else None,
+                            )
+                        self.assert_picks(out, want)
+
+    @torch.inference_mode()
+    def test_raw_matches_reference(self):
+        """Raw positions among each row's first ``lens`` columns from padded fp32 rows."""
+        width = 4096
+        lens = torch.tensor(
+            [0, 1, K - 1, K, K + 1, width], dtype=torch.int32, device=DEV
+        )
+        plan = plan_topk_v2(lens)
+        reference = distinct_scores(
+            lens, width, torch.float32, seed=9, stride=width + 64
+        )
+        want = reference_columns(reference, lens, K)
+        for variant in [SGL_KERNEL] + FLASHINFER:
+            with self.subTest(variant=variant):
+                scores = distinct_scores(
+                    lens, width, torch.float32, seed=9, stride=width + 64
+                )
+                out = torch.full((6, K), -2, dtype=torch.int32, device=DEV)
+                with make_selector(*variant) as selector:
+                    selector.raw(scores, lens, out=out, plan=plan)
+                self.assert_picks(out, want)
 
     @torch.inference_mode()
     def test_amax_blocks_match_reference(self):
         """The candidate source's top 2048 blocks by block maximum, the newest block
-        always kept, for rows below, at and above 2048 blocks."""
+        always kept, for rows below, at and above 2048 blocks (bf16 and fp32 logits)."""
         topk_blocks, width = 2048, 4096 * BLOCK
         lens = torch.tensor(
             [1, 9, BLOCK * topk_blocks, BLOCK * topk_blocks + 1, width - 5, width],
             dtype=torch.int32,
             device=DEV,
         )
-        scores = block_scores_with_distinct_maxima(lens, width, seed=11)
-        want = reference_blocks(scores, lens, topk_blocks)
+        base_scores = block_scores_with_distinct_maxima(lens, width, seed=11)
+        want = reference_blocks(base_scores, lens, topk_blocks)
         nblocks = (lens + BLOCK - 1) // BLOCK
-        for variant in [SGL_KERNEL] + FLASHINFER:
-            with self.subTest(variant=variant):
-                with make_selector(*variant) as selector:
-                    blocks = selector.amax_blocks(scores, lens, nblocks, topk_blocks)
-                self.assert_picks(blocks, want)
+        for dtype in (torch.bfloat16, torch.float32):
+            scores = base_scores.to(dtype)
+            for variant in [SGL_KERNEL] + FLASHINFER:
+                with self.subTest(dtype=dtype, variant=variant):
+                    with make_selector(*variant) as selector:
+                        blocks = selector.amax_blocks(
+                            scores, lens, nblocks, topk_blocks
+                        )
+                    self.assert_picks(blocks, want)
 
     @torch.inference_mode()
     def test_dense_matches_reference(self):
-        """The torch-scored paths' plain top-k, as (values, indices)."""
+        """The torch-scored paths' plain top-k, as (values, indices), unsorted and sorted,
+        including empty shapes."""
         width = 3000
         lens = torch.full((4,), width, dtype=torch.int32, device=DEV)
         for dtype in (torch.bfloat16, torch.float32):
             scores = distinct_scores(lens, width, dtype, seed=13)
             want = reference_columns(scores, lens, K)
-            for variant in [SGL_KERNEL] + FLASHINFER:
-                with self.subTest(dtype=dtype, variant=variant):
-                    with make_selector(*variant) as selector:
-                        values, indices = selector.dense(scores, K)
-                    self.assertEqual([set(r) for r in indices.tolist()], want)
-                    torch.testing.assert_close(values, scores.gather(1, indices))
+            for sorted_ in (False, True):
+                for variant in [SGL_KERNEL] + FLASHINFER:
+                    with self.subTest(dtype=dtype, sorted=sorted_, variant=variant):
+                        with make_selector(*variant) as selector:
+                            values, indices = selector.dense(scores, K, sorted=sorted_)
+                        self.assertEqual([set(r) for r in indices.tolist()], want)
+                        torch.testing.assert_close(values, scores.gather(1, indices))
+                        if sorted_:
+                            self.assertTrue(
+                                torch.equal(
+                                    values, values.sort(dim=-1, descending=True).values
+                                )
+                            )
+            for rows, cols, k in ((0, width, K), (4, 0, 0)):
+                empty = torch.empty((rows, cols), dtype=dtype, device=DEV)
+                for variant in [SGL_KERNEL] + FLASHINFER:
+                    with self.subTest(empty=(rows, cols, k), variant=variant):
+                        with make_selector(*variant) as selector:
+                            values, indices = selector.dense(empty, k)
+                        self.assertEqual(tuple(values.shape), (rows, k))
+                        self.assertEqual(tuple(indices.shape), (rows, k))
+                        self.assertEqual(indices.dtype, torch.int64)
 
     @torch.inference_mode()
     def test_flashinfer_ties_follow_logical_positions(self):
@@ -437,7 +488,7 @@ class TestDSV41TopKSelector(CustomTestCase):
             first = list(range(K)) if small else list(range(valid - K, valid))
             with self.subTest(variant=variant), make_selector(*variant) as selector:
                 out = torch.full((rows, K), -2, dtype=torch.int32, device=DEV)
-                selector.ragged(ties, lens, out=out, offsets=torch.zeros_like(lens))
+                selector.ragged(ties, lens, out=out)
                 self.assert_picks(out, [set(first)] * rows)
 
                 selector.paged_from_metadata(ties, metadata, out)

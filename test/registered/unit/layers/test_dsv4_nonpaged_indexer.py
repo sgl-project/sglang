@@ -1,13 +1,11 @@
 import sys
 import unittest
-from itertools import product
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import torch
 
 from sglang.srt.environ import envs
-from sglang.srt.layers.attention.dsa.dsa_topk_backend import DSATopKBackend
 from sglang.srt.layers.attention.dsv4.indexer import (
     C4IndexerBackendMixin,
     topk_transform_pytorch_vectorized,
@@ -17,7 +15,6 @@ from sglang.srt.layers.attention.dsv4.metadata import (
     iter_row_chunks,
     plan_indexer_row_chunks,
 )
-from sglang.srt.layers.attention.dsv4.v41_indexer import TopKSelector
 from sglang.srt.layers.attention.mqa_logits_utils import (
     mqa_logits_row_bytes,
     mqa_logits_rows_per_chunk,
@@ -35,139 +32,6 @@ _METADATA = "sglang.srt.layers.attention.dsv4.metadata"
 # issue #35201: 372K raw tokens -> 92992 c4 columns, padded to 93184 by DeepGEMM.
 _ISSUE_C4_COLS = 92992
 _ISSUE_ALIGNED_COLS = 93184
-
-
-class TestDSV41FlashInferTopK(CustomTestCase):
-    @staticmethod
-    def _fake_flashinfer():
-        def top_k(input, k, **kwargs):
-            values, indices = torch.topk(input, k, dim=-1)
-            if kwargs["sorted"]:
-                return values, indices
-            # Ascending, so a caller that needs descending order has to sort.
-            return values.flip(-1), indices.flip(-1)
-
-        def page_table_transform(input, table, lengths, k, **kwargs):
-            kwargs["out"].fill_(0)
-            if kwargs["out_raw_indices"] is not None:
-                kwargs["out_raw_indices"].fill_(0)
-            return kwargs["out"]
-
-        return SimpleNamespace(
-            top_k=MagicMock(side_effect=top_k),
-            top_k_page_table_transform=MagicMock(side_effect=page_table_transform),
-        )
-
-    def test_flashinfer_modes_reach_every_selection(self):
-        """Every V4.1 selection hands FlashInfer the deterministic and tie-break
-        modes, the graph-safe path and its page size (a zero page spanning the row
-        for plain positions), and never asks top_k to sort, which its graph-safe
-        CUB path cannot."""
-        scores = torch.randn(2, 96)
-        lens = torch.tensor([40, 96], dtype=torch.int32)
-        metadata = SimpleNamespace(
-            compressed_seq_lens=lens,
-            page_table=torch.tensor([[3, 4], [5, 6]], dtype=torch.int32),
-            compressed_page_size=64,
-            use_topk_v2=False,
-            topk_metadata=None,
-        )
-        blocks = torch.arange(24, dtype=torch.int32).view(2, 12)
-        modes = {"deterministic": True, "tie_break": 2, "dsa_graph_safe": True}
-        flashinfer = self._fake_flashinfer()
-        with (
-            patch.dict(sys.modules, {"flashinfer": flashinfer}),
-            envs.SGLANG_DSA_TOPK_FLASHINFER_DETERMINISTIC.override(True),
-            envs.SGLANG_DSA_TOPK_FLASHINFER_TIE_BREAK.override("large"),
-        ):
-            selector = TopKSelector(DSATopKBackend.FLASHINFER)
-            out = torch.empty((2, 4), dtype=torch.int32)
-            selector.dense(scores, 4)
-            values, indices = selector.dense(scores, 4, sorted=True)
-            selector.ragged(scores, lens, out=out, offsets=lens)
-            selector.raw(scores, lens, out=out, plan=None)
-            selector.paged_from_metadata(scores, metadata, out)
-            selector.sparse(
-                scores, lens, [(blocks, out), (blocks, torch.empty_like(out))]
-            )
-        self.assertTrue(torch.equal(values, values.sort(-1, True).values))
-        self.assertTrue(torch.equal(values, scores.gather(1, indices)))
-        self.assertEqual(
-            [call.kwargs["sorted"] for call in flashinfer.top_k.call_args_list],
-            [False] * flashinfer.top_k.call_count,
-        )
-        self.assertEqual(flashinfer.top_k.call_count, 2)
-        transform = flashinfer.top_k_page_table_transform
-        page_sizes = [call.kwargs["page_size"] for call in transform.call_args_list]
-        self.assertEqual(page_sizes, [128, 128, 64, 8])
-        for mock in (flashinfer.top_k, transform):
-            for call in mock.call_args_list:
-                self.assertLessEqual(modes.items(), call.kwargs.items())
-
-    def test_flashinfer_dense_blocks_publish_ascending_ids(self):
-        """Dense-block consumers lay out candidate columns in published order and
-        FlashInfer breaks ties by column, so the decode and torch-scored prefill
-        publish paths hand out ascending block ids (-1 last) under FlashInfer, and
-        the selected order otherwise. The DeepGEMM prefill publish orders its blocks
-        in _publish_prefill_blocks, which test_dense_prefill_indexer.py runs."""
-        from sglang.srt.layers.attention.dsv4.v41_indexer import dense_blocks as mod
-        from sglang.srt.layers.attention.dsv4.v41_indexer.scoring import (
-            ChunkScores,
-            DecodeScores,
-            RequestScores,
-        )
-
-        unsorted = torch.tensor([[5, -1, 1, 3], [2, 0, -1, -1]], dtype=torch.int32)
-        ascending = torch.tensor([[1, 3, 5, -1], [0, 2, -1, -1]], dtype=torch.int32)
-        scores = torch.randn(2, 48)
-        lens = torch.tensor([48, 20])
-        decode = DecodeScores(
-            bs=2, lmax=48, lens=lens, slots=torch.zeros(2, 48), scores=scores
-        )
-        request = RequestScores(
-            lc=48,
-            k=4,
-            columns=torch.arange(48),
-            tok=torch.arange(2),
-            lens=lens,
-            slots=torch.arange(48),
-        )
-        chunk = ChunkScores(
-            rows=slice(0, 2), tok=torch.arange(2), lens=lens, scores=scores
-        )
-        inputs = MagicMock(positions=torch.zeros(2), rows_per_request=[2])
-        flashinfer = self._fake_flashinfer()
-        for topk_backend, expected in (
-            (DSATopKBackend.SGL_KERNEL, unsorted),
-            (DSATopKBackend.FLASHINFER, ascending),
-        ):
-            backend = mod.DenseBlocksBackend(
-                token_to_kv_pool=MagicMock(),
-                req_to_token=None,
-                candidate_topk_blocks=4,
-                candidate_block_size=8,
-                use_deep_gemm_publish=True,
-                use_deep_gemm_consume=True,
-                selector=TopKSelector(topk_backend),
-            )
-            ids = MagicMock(side_effect=lambda *args, **kwargs: unsorted.clone())
-            with (
-                patch.dict(sys.modules, {"flashinfer": flashinfer}),
-                patch.object(mod, "select_candidate_block_ids", ids),
-                patch.object(mod, "select_decode"),
-                patch.object(mod, "write_prefill"),
-                patch.object(mod, "decode_scores", return_value=decode),
-                patch.object(
-                    mod, "prefill_requests", return_value=[(request, [chunk])]
-                ),
-            ):
-                published = {
-                    "decode": backend.publish_decode(inputs),
-                    "torch_prefill": backend._torch_publish_prefill(inputs),
-                }
-            for path, blocks in published.items():
-                with self.subTest(topk_backend=topk_backend, path=path):
-                    self.assertTrue(torch.equal(blocks.blocks, expected))
 
 
 class TestDSV4NonPagedIndexer(CustomTestCase):

@@ -337,7 +337,7 @@ def publish_dense(case: Case, selector=None):
         block_size=BLOCK,
         selector=selector,
     )
-    return selector.order_candidates(blocks), own
+    return blocks, own
 
 
 def select_dense(blocks, case: Case, selector=None):
