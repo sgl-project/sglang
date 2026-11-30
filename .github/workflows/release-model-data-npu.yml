@@ -1,6 +1,6 @@
 # Key-model performance/accuracy data collection for NPU releases.
 #
-# Runs the curated release case: the multi-node PD-mix Kimi-K3-w4a8 32p case
+# Runs the curated release case: the multi-node 1P1D Kimi-K3-w4a8 dummy case
 # through the multi-node template. Metrics land in the versioned shared-disk
 # layout (/root/.cache/tests/output/...) consumed by the data dashboard, and are
 # also uploaded as workflow artifacts for direct download.
@@ -92,9 +92,9 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  # Multi-node PD mix: Kimi-K3-w4a8 32p (four nodes), PD mixed deployment with
-  # the L3 store over Mooncake. The case file runs both its test methods
-  # (GPQA accuracy and the GSP L2/L3 hit-rate check).
+  # Multi-node PD separation: Kimi-K3-w4a8 1P1D (two nodes) with a dummy,
+  # structurally truncated model, so PD hand-off and the L2/L3 Mooncake HiCache
+  # tiers can be exercised without the six-node full-model pool. No accuracy.
   collect-multi-node:
     name: ${{ matrix.name }}
     needs: [metadata, prepare-sgl-router]
@@ -103,17 +103,21 @@ jobs:
       max-parallel: 1
       matrix:
         include:
-          - name: test_npu_kimi_k3_w4a8_32p_mooncake_l3
-            test_type: accuracy
-            prefill_decode_deployment: mix
-            node_size: 4
-            test_case: test/registered/npu/basic_function/mooncake/test_npu_kimi_k3_w4a8_32p_mooncake_l3.py
+          - name: test_npu_kimi_k3_w4a8_1p1d_mooncake_l3_dummy
+            test_type: perf
+            prefill_decode_deployment: separation
+            prefill_size: 1
+            decode_size: 1
+            router_size: 1
+            test_case: test/registered/npu/basic_function/mooncake/test_npu_kimi_k3_w4a8_1p1d_mooncake_l3_dummy.py
     uses: ./.github/workflows/nightly-test-npu-e2e-multi-node.yml
     with:
       runner: linux-amd64-cpu-4
       test_type: ${{ matrix.test_type }}
       test_config_name: ${{ matrix.name }}
-      node_size: ${{ matrix.node_size }}
+      prefill_size: ${{ matrix.prefill_size }}
+      decode_size: ${{ matrix.decode_size }}
+      router_size: ${{ matrix.router_size }}
       test_case: ${{ matrix.test_case }}
       # workflow_dispatch defaults the image; pull_request runs have no inputs,
       # so fall back to the a3 image here as well.
