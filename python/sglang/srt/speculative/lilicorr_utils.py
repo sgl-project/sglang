@@ -15,7 +15,6 @@ from sglang.srt.runtime_context import get_exec
 from sglang.srt.speculative.dflash_utils import _get_dflash_config
 from sglang.srt.speculative.dspark_components.dspark_draft import (
     ForceGreedy,
-    resolve_greedy_mask,
     resolve_greedy_rows_by_slot,
 )
 
@@ -228,7 +227,7 @@ def propose_lilicorr_block(
     else:
         temperatures = torch.ones(bs, dtype=torch.float32, device=device)
     greedy_mask = (
-        resolve_greedy_mask(sampling_info)
+        (sampling_info.top_ks <= 1).view(-1)
         if sampling_enabled
         else torch.ones(bs, dtype=torch.bool, device=device)
     )

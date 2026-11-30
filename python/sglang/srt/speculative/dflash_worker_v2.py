@@ -113,7 +113,6 @@ from sglang.srt.speculative.draft_worker_common import (
 )
 from sglang.srt.speculative.dspark_components.dspark_draft import (
     ForceGreedy,
-    resolve_greedy_mask,
     resolve_greedy_rows_by_slot,
 )
 from sglang.srt.speculative.dspark_components.dspark_observability import (
@@ -1928,7 +1927,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         greedy_mask = (
             torch.ones(bs, dtype=torch.bool, device=device)
             if not self._selector_sampling_enabled
-            else resolve_greedy_mask(sampling_info)
+            else (sampling_info.top_ks <= 1).view(-1)
         )
         tokens, q_rows = self.selector.sample_path(
             candidate_ids=candidate_ids,

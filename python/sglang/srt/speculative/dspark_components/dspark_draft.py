@@ -107,10 +107,6 @@ def make_next_draft_input(
     return make_draft_input_v2(bonus_tokens=bonus_tokens, new_seq_lens=new_seq_lens)
 
 
-def resolve_greedy_mask(sampling_info) -> torch.Tensor:
-    return (sampling_info.top_ks <= 1).view(-1)
-
-
 class DraftParams(NamedTuple):
     temperatures: torch.Tensor
     greedy_mask: torch.Tensor
@@ -604,8 +600,8 @@ class DraftBlockProposer:
         verify_window: VerifyWindow,
         bs: int,
         embed_module,
-        draft_sampler=None,
         sampling_info,
+        draft_sampler=None,
         anchor_prepared: bool = False,
     ) -> DraftForwardResult:
         gamma = self.gamma
