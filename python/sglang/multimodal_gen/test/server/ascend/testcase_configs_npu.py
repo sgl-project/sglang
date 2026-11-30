@@ -1,4 +1,5 @@
 import os
+from dataclasses import replace
 
 from sglang.multimodal_gen.test.server.testcase_configs import (
     T2V_PROMPT,
@@ -36,6 +37,9 @@ WAN2_2_T2V_A14B_DIFFUSERS_W8A8_WEIGHTS_PATH = use_modelscope(
 Z_IMAGE_WEIGHTS_PATH = use_modelscope("Tongyi-MAI/Z-Image")
 
 EXTRAS_DISABLE_WARMUP = ["--warmup-mode", "request"]
+
+# Upload the image from the client so the server can keep its direct-route policy.
+TI2VA_sampling_params = replace(TI2V_sampling_params, direct_url_test=False)
 
 ONE_NPU_CASES: list[DiffusionTestCase] = [
     # === Text to Image (T2I) ===
@@ -209,7 +213,7 @@ TWO_NPU_CASES: list[DiffusionTestCase] = [
             ulysses_degree=2,
             extras=EXTRAS_DISABLE_WARMUP,
         ),
-        TI2V_sampling_params,
+        TI2VA_sampling_params,
         run_consistency_check=False,
     ),
     DiffusionTestCase(
@@ -224,6 +228,7 @@ TWO_NPU_CASES: list[DiffusionTestCase] = [
             },
             extras=EXTRAS_DISABLE_WARMUP,
         ),
+        TI2VA_sampling_params,
         run_consistency_check=False,
     ),
 ]
