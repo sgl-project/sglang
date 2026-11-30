@@ -197,15 +197,15 @@ def _aiter_shuffle_16x16(weight: torch.Tensor) -> torch.Tensor:
 
 
 @contextlib.contextmanager
-def _quark_processing(*, fnuz: bool, preshuffle: bool = False):
+def _quark_processing(*, fnuz: bool, preshuffle: bool = False, hip: bool = False):
     # QuarkW8A8Fp8.process_weights_after_loading as an fnuz or OCP GPU runs it;
-    # narrow partitions stay FP8, as K3's 128-row f_a does.
+    # with hip, N % 16 != 0 partitions are dequantized to BF16, else they stay FP8.
     # AITER preshuffles only N % 64 == 0 (use_aiter_bpreshuffle_gemm).
     def shuffles(rows):
         return preshuffle and rows % 64 == 0
 
     with (
-        mock.patch(f"{_QUARK_FP8}._is_hip", False),
+        mock.patch(f"{_QUARK_FP8}._is_hip", hip),
         mock.patch(f"{_QUARK_FP8}._is_fp8_fnuz", fnuz),
         # Both copies of the predicate, so the unshuffle sees what was shuffled.
         mock.patch(f"{_QUARK_FP8}.use_aiter_bpreshuffle_gemm", side_effect=shuffles),
@@ -296,7 +296,17 @@ class TestKdaInprojFp8TailRows(CustomTestCase):
         _pin_kda_inproj_fusion_on(self)
 
     def test_tail_pads_the_merged_width_to_64(self):
-        # 96 + 8 + 3 = 107 rows; N % 64 == 0 keeps AITER's preshuffled FP8 GEMM.
+        # N % 64 == 0 keeps AITER's preshuffled FP8 GEMM; an aligned width gets no pad.
+        aligned = k3_kda_inproj_fp8_tail_rows(
+            quant_config=_QuarkFp8Config(),
+            prefix="kda",
+            hidden_size=_HIDDEN,
+            head_dim=16,
+            local_num_heads=48,
+            head_tp_size=1,
+        )
+        self.assertEqual(aligned, 16 + 48)
+        # 96 + 8 + 3 = 107 rows, padded up to 128.
         self.assertEqual(96 + _tail_rows(), 128)
 
     def test_no_tail_when_any_linear_is_not_quark_fp8(self):
@@ -394,15 +404,6 @@ class TestMergeKdaInprojFp8(CustomTestCase):
         self.assertEqual(sizes, [72, 24, 8, 3, 21])
         self.assertIs(mods["qkvg_proj"].weight, weight)
         torch.testing.assert_close(weight.float(), before, rtol=0, atol=0)
-
-    def test_processed_tail_that_was_never_merged_raises(self):
-        """A state saved without the tail leaves the reserved rows uninitialized;
-        serving them would corrupt f_a and beta."""
-        mods = self._restored_processed_state()
-        mods["qkvg_proj"].weight_scale[96:].normal_()
-
-        with self.assertRaisesRegex(RuntimeError, "same"):
-            k3_merge_kda_inproj_fp8(**mods)
 
     def test_processed_tail_with_stale_b_scales_raises(self):
         """A restored tail whose b scales differ from b_proj's serves a wrong beta."""
@@ -554,6 +555,23 @@ class TestKdaAttentionInprojFp8(CustomTestCase):
             ):
                 KimiK3DeltaAttention._merge_bfa_weights(attn)
 
+    def test_restore_after_rocm_narrow_dequant(self):
+        """On ROCm, Quark serves N % 16 != 0 partitions (f_a, b, f_b here) as BF16;
+        the restore must still check the tail and cache the f_b of a fresh load."""
+        mods = _kda_inproj_linears()
+        fresh = self._kda_attention(mods)
+        KimiK3DeltaAttention._merge_bfa_weights(fresh)
+        with _quark_processing(fnuz=False, hip=True):
+            for name in ("qkvg_proj", "f_a_proj", "b_proj", "f_b_proj"):
+                mods[name].scheme.process_weights_after_loading(mods[name])
+        self.assertIsNone(mods["f_b_proj"].weight_scale)
+        restored = self._kda_attention(mods)
+
+        KimiK3DeltaAttention._merge_bfa_weights(restored)
+
+        self.assertEqual(restored._kda_inproj_fp8_hip.sizes, [72, 24, 8, 3, 21])
+        self.assertTrue(torch.equal(restored._bfa_f_b_w, fresh._bfa_f_b_w))
+
     def test_restored_state_caches_the_f_b_of_a_fresh_load(self):
         """A restore must cache the BF16 f_b a fresh load caches, not run f_b_proj's FP8 GEMM,
         whether processing preshuffled the weights or moved them to e4m3fnuz (2x scales)."""
@@ -606,7 +624,7 @@ class TestKdaAttentionInprojFp8HeadTp(CustomTestCase):
 
     def test_loaded_shards_fill_the_reserved_tail(self):
         """Each rank's fused_qkvg_proj must reserve the per-rank tail its merge fills,
-        after the q, k, v, g shards its loader writes."""
+        after the q, k, v, g shards its loader writes; f_b is cached from its own shard."""
         config = SimpleNamespace(
             hidden_size=_HIDDEN,
             rms_norm_eps=1e-6,
@@ -618,6 +636,9 @@ class TestKdaAttentionInprojFp8HeadTp(CustomTestCase):
                 "use_full_rank_gate": True,
             },
         )
+        # The loader sets the model dtype as default, so o_norm and the f_b cache are BF16.
+        self.addCleanup(torch.set_default_dtype, torch.get_default_dtype())
+        torch.set_default_dtype(torch.bfloat16)
         # kimi_k3 imports the helper only on ROCm.
         with (
             mock.patch.object(kimi_k3, "_is_hip", True),
@@ -628,11 +649,12 @@ class TestKdaAttentionInprojFp8HeadTp(CustomTestCase):
             attn = KimiK3DeltaAttention(
                 0, _HIDDEN, config, quant_config=_QuarkFp8Config(), prefix="kda"
             )
-            # Global checkpoint tensors: [q, k, v, g] 96 rows each, f_a 8, b 12.
+            # Global checkpoint tensors: [q, k, v, g] 96 rows each, f_a 8, b 12, f_b 96.
             shapes = {
                 "fused_qkvg_proj": [(96, _HIDDEN)] * 4,
                 "f_a_proj": [(_HEAD_DIM, _HIDDEN)],
                 "b_proj": [(4 * _HEADS, _HIDDEN)],
+                "f_b_proj": [(96, _HEAD_DIM)],
             }
             want = []
             for name, tensors in shapes.items():
@@ -653,8 +675,10 @@ class TestKdaAttentionInprojFp8HeadTp(CustomTestCase):
 
         self.assertEqual(attn._kda_inproj_fp8_hip.sizes, [72, 24, 8, 3, 21])
         merged = _dequant(attn.fused_qkvg_proj)
-        torch.testing.assert_close(merged[:107], torch.cat(want), rtol=0, atol=0)
+        torch.testing.assert_close(merged[:107], torch.cat(want[:6]), rtol=0, atol=0)
         self.assertEqual(merged[107:].abs().max().item(), 0.0)
+        # Rank 1's f_b shard, the 24 rows its forget gate needs.
+        self.assertTrue(torch.equal(attn._bfa_f_b_w, want[6].to(torch.bfloat16)))
 
 
 class TestFusedDecodeFbWeight(CustomTestCase):

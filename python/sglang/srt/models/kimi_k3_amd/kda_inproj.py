@@ -1,9 +1,9 @@
 """Kimi-K3 KDA input projection for Quark per-channel FP8 on ROCm.
 
 fused_qkvg_proj reserves rows after ``[q,k,v,g]`` that the post-load merge fills
-with the ``[f_a | b | pad]`` rows and channel scales, so one FP8 GEMM covers the
-whole in-proj at every batch size. A KDA layer has a ``KimiK3KdaInprojFp8Hip``
-only when that tail is reserved.
+with the ``[f_a | b | pad]`` rows and channel scales, so one FP8 GEMM computes
+``[q,k,v,g,f_a,b]`` at every batch size; f_b stays a separate GEMM.
+A KDA layer has a ``KimiK3KdaInprojFp8Hip`` only when that tail is reserved.
 """
 
 from __future__ import annotations
@@ -132,7 +132,7 @@ class KimiK3KdaInprojFp8Hip:
         elif self.f_b_weight is None:
             forget_gate = f_b_proj(f_a.contiguous())[0]
         else:
-            forget_gate = k3_kda_inproj_fp8_f_b(f_a=f_a, f_b_weight=self.f_b_weight)
+            forget_gate = _k3_kda_inproj_fp8_f_b(f_a=f_a, f_b_weight=self.f_b_weight)
         return qkv, beta, forget_gate, g_proj_states
 
 
@@ -203,13 +203,12 @@ def k3_kda_inproj_fp8_tail_rows(
     ):
         return 0
     rows = head_dim + local_num_heads
-    # Reserved at init so the merge fills them in place;
-    # a post-load row-cat strands allocator segments (~1 GB per GPU at K3 TP8).
+    # Reserved at init and filled in place: a post-load row-cat strands ~1 GB/GPU at K3 TP8.
     # N % 64 == 0 keeps AITER's preshuffled FP8 GEMM (use_aiter_bpreshuffle_gemm).
     return rows + (-(wide_rows + rows)) % 64
 
 
-def k3_kda_inproj_fp8_f_b(
+def _k3_kda_inproj_fp8_f_b(
     *, f_a: torch.Tensor, f_b_weight: torch.Tensor
 ) -> torch.Tensor:
     # f_a is a strided column slice of the merged output; AITER's GEMM reads it in place.
@@ -288,7 +287,6 @@ def _kda_inproj_fp8_processed(
     if not (
         all(_is_processed_quark_channel_fp8(m) for m in (f_a_proj, b_proj, f_b_proj))
         and f_a_proj.weight.shape[0] == b_proj.weight.shape[0] == in_dim
-        and f_b_proj.weight.element_size() == 1
         and tail >= n_fa + n_b
     ):
         raise RuntimeError(
@@ -299,9 +297,7 @@ def _kda_inproj_fp8_processed(
     # so the tail must hold f_a_proj/b_proj's own bytes and scales.
     tail_weight = _k3_channel_fp8_checkpoint_weight(qkvg_proj)[wide:]
     tail_scale = qkvg_proj.weight_scale.reshape(-1)[wide:]
-    # The merge writes pad scales of 1.0 that processing may rescale (2x for e4m3fnuz);
-    # any pad scales must be positive and equal.
-    pad_scale = tail_scale[n_fa + n_b :]
+    # The pad rows' outputs are split off and dropped, so only f_a and b are compared.
     if not (
         _tail_holds(
             tail_weight=tail_weight[:n_fa],
@@ -313,8 +309,6 @@ def _kda_inproj_fp8_processed(
             tail_scale=tail_scale[n_fa : n_fa + n_b],
             linear=b_proj,
         )
-        and bool((pad_scale > 0).all())
-        and bool((pad_scale == pad_scale[:1]).all())
     ):
         raise RuntimeError(
             "The restored fused_qkvg_proj tail does not hold the merged [f_a | b] "
@@ -323,9 +317,13 @@ def _kda_inproj_fp8_processed(
             "from the original checkpoint."
         )
     # The same BF16 f_b a fresh load caches; e4m3fnuz bytes with 2x scales dequantize equal.
-    f_b = _k3_channel_fp8_to_bf16(
-        module=f_b_proj, weight=_k3_channel_fp8_checkpoint_weight(f_b_proj)
-    ).contiguous()
+    if f_b_proj.weight_scale is None:
+        # QuarkW8A8Fp8 already dequantized this N % 16 != 0 partition, as in _tail_holds.
+        f_b = f_b_proj.weight.t().to(torch.bfloat16).contiguous()
+    else:
+        f_b = _k3_channel_fp8_to_bf16(
+            module=f_b_proj, weight=_k3_channel_fp8_checkpoint_weight(f_b_proj)
+        ).contiguous()
     return [*qkvg_sizes, n_fa, n_b, tail - n_fa - n_b], f_b
 
 
@@ -333,8 +331,7 @@ def _tail_holds(
     *, tail_weight: torch.Tensor, tail_scale: torch.Tensor, linear: nn.Module
 ) -> bool:
     # tail_weight is [out, in] in the processed FP8 format.
-    # A linear without a scale is QuarkW8A8Fp8's BF16 dequant of an N % 16 != 0 partition;
-    # its rows can only be compared after the same dequant, not byte for byte.
+    # A scale-less linear is QuarkW8A8Fp8's BF16 dequant (N % 16 != 0); compare after that dequant.
     if linear.weight_scale is None:
         dequant = tail_weight.to(torch.float32) * tail_scale.view(-1, 1)
         return torch.equal(dequant.to(linear.weight.dtype), linear.weight.t())

@@ -4296,8 +4296,8 @@ class KimiK3LinearForCausalLM(nn.Module):
                         k3_kv_b_for_absorb,
                     )
 
-                    # Fold the per-channel scale while dim 0 is still the
-                    # channel axis it indexes, i.e. before the head split.
+                    # Dequantize (or, opt-in, requantize per-tensor) while dim 0 is
+                    # still the channel axis weight_scale indexes, before the head split.
                     kv_b_weight, kv_b_tensor_scale = k3_kv_b_for_absorb(
                         module=self_attn.kv_b_proj, w_scale=self_attn.w_scale
                     )
