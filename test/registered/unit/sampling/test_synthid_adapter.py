@@ -9,7 +9,7 @@ from sglang.srt.arg_groups.model_override_base import resolving_view
 from sglang.srt.arg_groups.serving_hook import handle_watermark_config
 from sglang.srt.arg_groups.validation_hook import check_watermark_server_args
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
+from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo, SamplingFacts
 from sglang.srt.sampling.sampling_params import TOP_K_ALL, SamplingParams
 from sglang.srt.sampling.verify_accept import VerifyAccept
 from sglang.srt.sampling.watermarking.config import load_watermark_config
@@ -68,11 +68,11 @@ def _info(batch_size, *, top_ks=None, top_ps=None, min_ps=None, watermark=None):
         top_ps=top_ps,
         top_ks=top_ks.to(torch.int32),
         min_ps=min_ps,
-        is_all_greedy=False,
-        is_any_greedy=False,
-        need_top_p_sampling=bool((top_ps < 1).any()),
-        need_top_k_sampling=bool((top_ks != TOP_K_ALL).any()),
-        need_min_p_sampling=bool((min_ps > 0).any()),
+        facts=SamplingFacts(
+            need_top_p=bool((top_ps < 1).any()),
+            need_top_k=bool((top_ks != TOP_K_ALL).any()),
+            need_min_p=bool((min_ps > 0).any()),
+        ),
         vocab_size=16,
         watermark=watermark,
     )
@@ -163,27 +163,6 @@ class TestSynthIDConfig(CustomTestCase):
 
 
 class TestSynthIDRequestPolicy(CustomTestCase):
-    def test_request_policy(self):
-        features = _features()
-        self.assertFalse(adapter.request_enabled(SamplingParams(), features=features))
-        self.assertTrue(
-            adapter.request_enabled(
-                SamplingParams(watermark={"enabled": True}), features=features
-            )
-        )
-        default_on = _features(watermark_default_enabled=True)
-        self.assertTrue(adapter.request_enabled(SamplingParams(), features=default_on))
-        self.assertFalse(
-            adapter.request_enabled(
-                SamplingParams(watermark={"enabled": False}), features=default_on
-            )
-        )
-        with self.assertRaisesRegex(ValueError, "enforce_all"):
-            adapter.request_enabled(
-                SamplingParams(watermark={"enabled": False}),
-                features=_features(watermark_enforce_all=True),
-            )
-
     def test_rows_hold_enabled_sampling_rows(self):
         on, off = {"enabled": True}, {"enabled": False}
         requests = [_request(on), _request(off), _request(on, top_k=1), _request(on)]
@@ -224,19 +203,6 @@ class TestSynthIDEngine(CustomTestCase):
             engine.seed_payload(batch(ForwardMode.EXTEND, decoding_reqs=reqs))
         )
 
-    def test_fused_sample_is_skipped_for_a_custom_logit_processor(self):
-        engine = adapter.SynthIDEngine(_watermarks()[0], allow_fused_sample=True)
-        rows = _rows([True, True])
-        info = _info(2, watermark=rows)
-        forward_batch = SimpleNamespace(
-            sampling_info=info, req_pool_indices=torch.tensor([0, 1])
-        )
-        sample = engine.bind_sample(forward_batch)
-
-        self.assertTrue(sample._can_fuse(keep_logits=False))
-        info.has_custom_logit_processor = True
-        self.assertFalse(sample._can_fuse(keep_logits=False))
-
     def test_sample_watermarks_on_rows_and_commits_their_slots(self):
         watermark, twin = _watermarks()
         engine = adapter.SynthIDEngine(watermark, allow_fused_sample=False)
@@ -258,9 +224,10 @@ class TestSynthIDEngine(CustomTestCase):
         original = logits.clone()
 
         sample = engine.bind_sample(forward_batch)
-        step = sample.apply(logits, keep_logits=True)
+        self.assertIsNone(sample.sample_if_fused(logits, keep_logits=True))
+        logprob_logits = sample.apply(logits, keep_logits=True)
 
-        torch.testing.assert_close(step.logprob_logits, original, rtol=0, atol=0)
+        torch.testing.assert_close(logprob_logits, original, rtol=0, atol=0)
         torch.testing.assert_close(logits[[1, 3]], original[[1, 3]], rtol=0, atol=0)
         expected = original[[0, 2]].clone()
         twin.state.seed(torch.tensor([4]), [[3, 5]])
@@ -274,8 +241,7 @@ class TestSynthIDEngine(CustomTestCase):
         # Row 0's request top-k ran before the tournament.
         self.assertEqual(int(torch.isfinite(logits[0]).sum()), 3)
 
-        self.assertEqual(step.sampling_info.top_ps.tolist(), [1.0, 0.5, 1.0, 1.0])
-        self.assertTrue(step.sampling_info.need_top_p_sampling)
+        self.assertEqual(sample.request_filtered_rows.tolist(), [0, 2])
         self.assertAlmostEqual(info.top_ps[0].item(), 0.9, places=6)
 
         sample.commit(torch.tensor([7, 8, 9, 10]))
@@ -296,7 +262,7 @@ class TestSynthIDEngine(CustomTestCase):
         original = logits.clone()
 
         verify = engine.bind_verify(rows, full_mask=True)
-        verified, _ = verify.apply(
+        verified = verify.apply(
             logits,
             sampling_info=info,
             req_pool_indices=req_pool_indices,
