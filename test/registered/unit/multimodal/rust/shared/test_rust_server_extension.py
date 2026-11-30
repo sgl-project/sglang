@@ -1310,6 +1310,45 @@ class TestRustServerExtension(CustomTestCase):
             instance.server.start_mm_workers.assert_not_called()
             resolve_mm.assert_not_called()
 
+    def test_ordered_image_handoff_addresses_only_selected_sources(self):
+        from sglang.srt.multimodal.modality import Modality
+
+        server = RustServer.__new__(RustServer)
+        server._external_encoder = True
+        cache, encoder = "http://cache", "http://encoder"
+        server._allowed_encoder_urls = frozenset([cache, encoder])
+        with (
+            server_module.envs.SGLANG_EPD_IMAGE_EMBEDDING_NAMESPACE.override("pinned"),
+            server_module.envs.SGLANG_PD_MEDIA_METADATA_MODE.override("transfer"),
+            patch.object(
+                server_module,
+                "get_disagg",
+                return_value=SimpleNamespace(disaggregation_mode="prefill"),
+            ),
+            patch.object(
+                server_module,
+                "get_mm",
+                return_value=SimpleNamespace(limit_mm_data_per_request={"image": 2}),
+            ),
+        ):
+            for order in ((cache, encoder), (encoder, cache), (cache, cache)):
+                obj = SimpleNamespace()
+                handoff = {"image_sources": [{"url": url, "items": 1} for url in order]}
+                server._attach_encoder_handoff(obj, json.dumps(handoff).encode())
+                self.assertEqual(obj.encoder_urls, list(order))
+                self.assertEqual(obj.num_items_assigned[Modality.IMAGE], [1, 1])
+                self.assertTrue(obj.ordered_image_handoff)
+            for invalid in (
+                [{"url": "http://unknown", "items": 1}],
+                [{"url": cache, "items": 3}],
+                [],
+            ):
+                with self.assertRaises(ValueError):
+                    server._attach_encoder_handoff(
+                        SimpleNamespace(),
+                        json.dumps({"image_sources": invalid}).encode(),
+                    )
+
     def test_encoder_handoff_selects_the_receivers_encoder(self):
         from sglang.srt.multimodal.modality import Modality
 

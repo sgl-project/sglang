@@ -59,6 +59,21 @@ def grid_row(value, *, merge_size: int) -> tuple[int, int, int]:
     return t, h, w
 
 
+def validate_encoded_image_layout(part, *, items, merge_size, width, dtype, namespace):
+    """Check the native E artifact before allocating or reading its feature rows."""
+    if getattr(part, "encoder_namespace", None) != namespace:
+        raise ValueError("incompatible encoder model or processor namespace")
+    grids = part.get_grid()
+    if grids is None or len(grids) != items:
+        raise ValueError("image grid count differs from the requested part")
+    rows = 0
+    for grid in grids:
+        _, h, w = grid_row(grid, merge_size=merge_size)
+        rows += (h // merge_size) * (w // merge_size)
+    if part.shape is None or tuple(part.shape) != (rows, width) or part.dtype != dtype:
+        raise ValueError("incompatible encoded image shape or dtype")
+
+
 def expand_image_prompt(ids, grids, image_token_id: int, merge_size: int, limit: int):
     """Expand exactly one placeholder per image, with a bounded allocation."""
     counts = [t * h * w // merge_size**2 for t, h, w in grids]

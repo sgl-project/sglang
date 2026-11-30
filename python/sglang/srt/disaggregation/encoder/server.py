@@ -638,6 +638,7 @@ class MMEncoder:
             self.model_config.hf_config,
             extra={"encoder_model_path": self.model_config.model_path},
         )
+        logger.info("Encoder embedding cache namespace: %s", self.cache_namespace)
 
         self.context = zmq.asyncio.Context(2)
         self.sync_context = zmq.Context()  # Reuse sync context for thread pool
@@ -1921,6 +1922,7 @@ class MMEncoder:
                 ctx.modality,
                 embedding_shape=[token_count, embedding_dim],
                 dtype=self._embedding_dtype,
+                encoder_namespace=self.cache_namespace,
             )
             await meta_registry.publish(
                 req_id,
@@ -2193,6 +2195,7 @@ class MMEncoder:
                     ctx.preprocess_result.grid_thw[item_offset:item_end],
                     ctx.modality,
                     embedding,
+                    encoder_namespace=self.cache_namespace,
                     **req_aux_data,
                 )
                 # Global-cache embeddings keep registering per /send instead.

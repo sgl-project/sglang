@@ -109,13 +109,20 @@ class EncoderHandoffPart(msgspec.Struct, frozen=True, forbid_unknown_fields=True
     items: int
 
 
+class ImageEmbeddingSource(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+    url: str
+    items: int
+
+
 class EncoderHandoff(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     """The ``encoder_handoff`` request field. The router has sent this encoder
     one native encode request per part, under request ids
     ``{rid}_local_part_{index}``, with ``num_parts=len(parts)``."""
 
-    encoder_url: str
-    parts: list[EncoderHandoffPart]
+    encoder_url: str | None = None
+    parts: list[EncoderHandoffPart] = msgspec.field(default_factory=list)
+    # Each source serves one contiguous part under {rid}_local_part_{index}.
+    image_sources: list[ImageEmbeddingSource] | None = None
 
 
 def _is_loopback(host: str) -> bool:
@@ -1019,6 +1026,36 @@ class RustServer:
                 "encoder_handoff requires SGLANG_ENABLE_EXTERNAL_ENCODER_HANDOFF=1"
             )
         selected = msgspec.json.decode(memoryview(handoff), type=EncoderHandoff)
+        if selected.image_sources is not None:
+            if (
+                selected.encoder_url is not None
+                or selected.parts
+                or not selected.image_sources
+            ):
+                raise ValueError("image_sources must be nonempty and used on its own")
+            if not envs.SGLANG_EPD_IMAGE_EMBEDDING_NAMESPACE.get():
+                raise ValueError(
+                    "image_sources requires a pinned encoder cache namespace"
+                )
+            if (
+                get_disagg().disaggregation_mode != "prefill"
+                or envs.SGLANG_PD_MEDIA_METADATA_MODE.get() != "transfer"
+            ):
+                raise ValueError("image_sources requires metadata transfer on Prefill")
+            urls = [source.url.rstrip("/") for source in selected.image_sources]
+            if any(url not in self._allowed_encoder_urls for url in urls):
+                raise ValueError("image source outside --encoder-urls")
+            counts = [source.items for source in selected.image_sources]
+            limit = (get_mm().limit_mm_data_per_request or {}).get("image")
+            if min(counts) < 1 or (limit is not None and sum(counts) > limit):
+                raise ValueError("invalid image count for encoder handoff")
+            obj.need_wait_for_mm_inputs = True
+            obj.num_items_assigned = {Modality.IMAGE: counts}
+            obj.encoder_urls = urls
+            obj.ordered_image_handoff = True
+            return
+        if not selected.encoder_url:
+            raise ValueError("encoder_handoff requires encoder_url")
         url = selected.encoder_url.rstrip("/")
         if self._allowed_encoder_urls and url not in self._allowed_encoder_urls:
             raise ValueError("encoder_handoff names an encoder outside --encoder-urls")

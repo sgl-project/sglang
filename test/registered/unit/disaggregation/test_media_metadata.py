@@ -206,3 +206,35 @@ def test_registered_metadata_buffers_roundtrip_and_slot_reuse():
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-x"]))
+
+
+@pytest.mark.parametrize(
+    "change", [None, "namespace", "rows", "width", "dtype", "grid_count"]
+)
+def test_external_image_artifact_compatibility(change):
+    from sglang.srt.disaggregation.media_metadata import validate_encoded_image_layout
+
+    part = SimpleNamespace(
+        encoder_namespace="producer-v1",
+        shape=(4, 32),
+        dtype="bfloat16",
+        get_grid=lambda: [(1, 4, 4)],
+    )
+    if change == "namespace":
+        part.encoder_namespace = "older"
+    elif change == "rows":
+        part.shape = (3, 32)
+    elif change == "width":
+        part.shape = (4, 16)
+    elif change == "dtype":
+        part.dtype = "float16"
+    elif change == "grid_count":
+        part.get_grid = lambda: []
+    kwargs = dict(
+        items=1, merge_size=2, width=32, dtype="bfloat16", namespace="producer-v1"
+    )
+    if change:
+        with pytest.raises(ValueError):
+            validate_encoded_image_layout(part, **kwargs)
+    else:
+        validate_encoded_image_layout(part, **kwargs)
