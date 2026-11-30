@@ -66,7 +66,7 @@ class K31SparseVerifyGraphVariants:
 class K31SparseVerifyHostBinding(K31VerifyHostBinding):
     def weights_view(self, context_length, *, query_width=8):
         # optional plugin: imported only when the megakernel is installed
-        from sglang.srt._vendor.sgl_nvidia_mega.kimi_k31 import verify_binding
+        from sgl_nvidia_mega.kimi_k31 import verify_binding
 
         # The plugin's sparse verify folds the indexer's wk / weights_proj into the projection when it says so.
         self.fold_index_projection = bool(
@@ -75,7 +75,7 @@ class K31SparseVerifyHostBinding(K31VerifyHostBinding):
         base = super().weights_view(context_length, query_width=query_width)
         self.request_batches = base.request_batches
         # optional plugin: imported only when the megakernel is installed
-        from sglang.srt._vendor.sgl_nvidia_mega.kimi_k31.dsa.split import SPLIT_MIN
+        from sgl_nvidia_mega.kimi_k31.dsa.split import SPLIT_MIN
 
         self.graph_policy = K31SparseVerifyGraphVariants(
             query_width, split_min=SPLIT_MIN, context_length=context_length
@@ -111,7 +111,7 @@ class K31SparseVerifyHostBinding(K31VerifyHostBinding):
         return self.graph_policy
 
     def can_run_graph(self, built, forward_batch):
-        from sglang.srt._vendor.sgl_nvidia_mega.kimi_k31.verify_contract import request_capacity
+        from sgl_nvidia_mega.kimi_k31.verify_contract import request_capacity
 
         return (
             forward_batch.forward_mode.is_target_verify()
@@ -137,8 +137,8 @@ class K31SparseVerifyHostBinding(K31VerifyHostBinding):
     def forward(
         self, built, step, input_ids, positions, forward_batch, *args, **kwargs
     ):
-        from sglang.srt._vendor.sgl_nvidia_mega.kimi_k31.dsa.verify import SparseVerifyStep
-        from sglang.srt._vendor.sgl_nvidia_mega.kimi_k31.verify_binding import KdaVerifyStep
+        from sgl_nvidia_mega.kimi_k31.dsa.verify import SparseVerifyStep
+        from sgl_nvidia_mega.kimi_k31.verify_binding import KdaVerifyStep
 
         backend = get_attn_backend()
         full = backend.full_attn_backend.forward_metadata
