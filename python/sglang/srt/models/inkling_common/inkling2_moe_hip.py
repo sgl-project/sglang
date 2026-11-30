@@ -22,9 +22,14 @@ from sglang.srt.models.inkling_common.inkling2_moe import (
 from sglang.srt.runtime_context import get_parallel
 
 
-def mfma_reorders(shape):
+def mfma_reorders(shape, nvfp4=None):
     """(weight, scale) reorders that load quantized experts of this shape in
-    experts_gluon's MFMA order, or (None, None) where Gluon does not take them."""
+    experts_gluon's MFMA order, or off gfx950 NVFP4 ones in experts_hip.encode_nvfp4's
+    encoding; (None, None) where neither takes them."""
+    if experts_hip.ENCODED:
+        if nvfp4 and shape[-1] % 32 == 0:
+            return experts_hip.encode_nvfp4, experts_hip.keep_scales
+        return None, None
     if not (experts_hip.MFMA_ORDER and experts_hip.experts_gluon.fits(*shape[1:])):
         return None, None
     gluon = experts_hip.experts_gluon
