@@ -69,7 +69,7 @@ class GroupedGemmaRMSNorm(nn.Module):
             )
         if (
             self._jit_group_size is not None
-            and (x.is_cuda or _is_musa)
+            and (x.is_cuda or x.device.type == "musa")
             and x.dtype in (torch.bfloat16, torch.float16)
         ):
             from sglang.kernels.ops.layernorm.grouped_gemma_rmsnorm import (
@@ -511,7 +511,7 @@ class GatedResidual(nn.Module):
 
         if (
             self._jit_combine_ok
-            and (block_output.is_cuda or _is_musa)
+            and (block_output.is_cuda or block_output.device.type == "musa")
             and block_output.dtype in (torch.bfloat16, torch.float16)
             and hyper_input.dtype == block_output.dtype
             and hyper_input_normed.dtype == block_output.dtype

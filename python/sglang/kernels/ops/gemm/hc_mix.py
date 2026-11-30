@@ -179,7 +179,7 @@ def fused_hc_mix_supported(
         and w_up.dtype == hyper_input_normed.dtype
         and (is_musa or hyper_input_normed.shape[0] <= _FUSED_MIX_MAX_ROWS)
         and hyper_input_normed.dim() == 2
-        and hyper_input_normed.shape[1] % 2048 == 0
+        and (is_musa or hyper_input_normed.shape[1] % 2048 == 0)
         and hyper_input_normed.is_contiguous()
         and w_down.is_contiguous()
         and w_up.is_contiguous()

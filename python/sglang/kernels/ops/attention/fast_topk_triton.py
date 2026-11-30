@@ -43,8 +43,17 @@ def _pack_kernel(
             start = tl.load(starts + row)
         values = tl.load(
             scores + row * stride + start + cols,
+            cols < length,
+            other=0.0,
+        )
+        # torch.topk does not define which tied entries it returns. Keep every
+        # valid -inf entry ahead of the fixed-width padding so a long row can
+        # never return a padding index.
+        values = tl.where(values == -float("inf"), -3.402823466e38, values)
+        values = tl.where(
             (cols < length) & (length > topk),
-            other=-float("inf"),
+            values,
+            -float("inf"),
         )
         tl.store(
             packed + row * packed_width + cols,

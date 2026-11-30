@@ -52,8 +52,8 @@ def hc_mix_triton(
     hidden_size: int,
 ) -> torch.Tensor:
     rows, hidden = hyper_input_normed.shape
-    if hc_count != 4:
-        raise ValueError("the MUSA HC mix kernel supports hc_count=4")
+    if hc_count <= 0 or hc_count & (hc_count - 1):
+        raise ValueError("the MUSA HC mix kernel requires a power-of-two hc_count")
     if hidden != hc_count * hidden_size:
         raise ValueError("hidden dimension must equal hc_count * hidden_size")
     lowrank = w_down.shape[0]
