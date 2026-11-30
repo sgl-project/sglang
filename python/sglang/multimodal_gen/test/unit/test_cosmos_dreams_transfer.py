@@ -48,6 +48,9 @@ from sglang.multimodal_gen.runtime.models.vaes.wanvae import AutoencoderKLWan
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.cosmos3_simulation import (
     control_clip,
 )
+from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.cosmos3_simulation import (
+    transfer as transfer_stage,
+)
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.cosmos3_simulation.control_clip import (
     ControlClipDecode,
 )
@@ -702,6 +705,53 @@ class TestTransferFramesAndHistory(unittest.TestCase):
             )
             self.assertEqual((mem_vae.calls, mem_cache.hits), (2, 1))
             self.assertTrue(torch.equal(m1, m2))
+
+        zero_cache = ConditioningCache(0)
+        release_tail = threading.Event()
+        stalled = False
+        first_group_before_eof = False
+
+        class _GatedVae(_CountingVae):
+            def encoder(self, x):
+                nonlocal first_group_before_eof
+                if self.calls == 0:
+                    first_group_before_eof = not release_tail.is_set()
+                    release_tail.set()
+                return super().encoder(x)
+
+        def _gated_frames(p, max_frames):
+            nonlocal stalled
+            yield clip[0].numpy()
+            if not release_tail.wait(timeout=1.0):
+                stalled = True
+            for frame in clip.numpy()[1:max_frames]:
+                yield frame
+
+        zero_vae = _GatedVae().eval()
+        with (
+            mock.patch.object(
+                control_clip, "iter_video_frames", side_effect=_gated_frames
+            ),
+            mock.patch.object(
+                transfer_stage,
+                "_frame_digest",
+                wraps=transfer_stage._frame_digest,
+            ) as digest_spy,
+        ):
+            zero_decode = ControlClipDecode("gated.mp4", max_frames=5)
+            try:
+                with torch.no_grad(), zero_cache.scope():
+                    zero_latent, zero_frames = encode_decoding_control_latent(
+                        zero_vae, zero_decode, fit=fit_a, device=device
+                    )
+            finally:
+                zero_decode.close()
+        self.assertFalse(stalled)
+        self.assertTrue(first_group_before_eof)
+        digest_spy.assert_not_called()
+        self.assertEqual(zero_vae.calls, 2)
+        self.assertTrue(torch.equal(zero_latent, first_latent))
+        self.assertTrue(torch.equal(zero_frames, first_frames))
 
     def test_long_prompt_is_truncated_like_training(self):
         tokenizer = _FakeTokenizer()

@@ -515,8 +515,10 @@ def encode_decoding_control_latent(
             return vae.encode_causal_groups(groups())
 
     cache = _inference_cache(vae)
-    use_cache = cache is not None and not (
-        model_parallel_is_initialized() and get_world_size() > 1
+    use_cache = (
+        cache is not None
+        and cache.max_bytes > 0
+        and not (model_parallel_is_initialized() and get_world_size() > 1)
     )
     if use_cache:
         for latent_frames in count(1):
