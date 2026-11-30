@@ -73,9 +73,9 @@ class TestNgramFullVerifyMask(CustomTestCase):
         seq_lens_cpu = [5, 11, 2]
         seq_lens = torch.tensor(seq_lens_cpu, dtype=torch.int32)
         rng = np.random.default_rng(7)
-        mask = rng.integers(0, 2, size=(bs * draft_token_num * draft_token_num,)).astype(
-            np.bool_
-        )
+        mask = rng.integers(
+            0, 2, size=(bs * draft_token_num * draft_token_num,)
+        ).astype(np.bool_)
         req_drafts = np.arange(bs * draft_token_num, dtype=np.int64)
 
         worker = object.__new__(NGRAMWorker)
@@ -109,6 +109,7 @@ class TestNgramFullVerifyMask(CustomTestCase):
             seq_lens_cpu=seq_lens_cpu,
             seq_lens_sum=None,
             has_grammar=False,
+            sampling_info=SimpleNamespace(facts=SimpleNamespace(grammar=False)),
             req_pool_indices=torch.arange(bs, dtype=torch.int32),
             req_to_token_pool=SimpleNamespace(
                 req_to_token=torch.zeros((bs, 32), dtype=torch.int32)
@@ -116,18 +117,25 @@ class TestNgramFullVerifyMask(CustomTestCase):
             mamba_track_indices=None,
         )
 
+        reconstruct_fn_name = (
+            "reconstruct_indices_from_tree_mask_func"
+            if hasattr(ngram_worker_mod, "reconstruct_indices_from_tree_mask_func")
+            else "reconstruct_indices_from_tree_mask"
+        )
         with (
             patch.object(ngram_worker_mod, "_is_cpu", False),
             patch.object(ngram_worker_mod, "USE_FULL_MASK", True),
             patch.object(
                 ngram_worker_mod,
-                "reconstruct_indices_from_tree_mask_func",
-                 lambda *args, **kwargs: None,
+                reconstruct_fn_name,
+                lambda *args, **kwargs: None,
             ),
             patch.object(
                 ngram_worker_mod,
                 "assign_extend_cache_locs_func",
-                lambda **kwargs: torch.zeros((bs * draft_token_num,), dtype=torch.int64),
+                lambda **kwargs: torch.zeros(
+                    (bs * draft_token_num,), dtype=torch.int64
+                ),
             ),
             patch.object(
                 ngram_worker_mod,
@@ -139,9 +147,7 @@ class TestNgramFullVerifyMask(CustomTestCase):
 
         expected = _reference_full_verify_mask(seq_lens_cpu, mask, draft_token_num)
         self.assertTrue(torch.equal(batch.spec_info.custom_mask, expected))
-        self.assertTrue(
-            torch.equal(worker.tree_mask_batch[bs], torch.from_numpy(mask))
-        )
+        self.assertTrue(torch.equal(worker.tree_mask_batch[bs], torch.from_numpy(mask)))
 
 
 if __name__ == "__main__":
