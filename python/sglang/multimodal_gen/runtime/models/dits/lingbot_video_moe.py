@@ -24,10 +24,17 @@ from sglang.multimodal_gen.configs.models.dits.lingbot_video_moe import (
 )
 from sglang.multimodal_gen.runtime.distributed import (
     divide,
-    get_sp_group,
     get_sp_world_size,
     get_tp_world_size,
-    sequence_model_parallel_all_gather,
+)
+from sglang.multimodal_gen.runtime.distributed.parallel_state import (
+    get_ulysses_parallel_world_size,
+)
+from sglang.multimodal_gen.runtime.distributed.sp_shard_utils import (
+    build_shard_plan,
+    gather_seq,
+    shard_like,
+    tail_attn_meta,
 )
 from sglang.multimodal_gen.runtime.layers.attention import (
     USPAttention,
@@ -81,6 +88,10 @@ LINGBOT_VIDEO_FP32_MODULES = (
 logger = logging.getLogger(__name__)
 EXPERT_PARAM_SUFFIXES = (".ffn.experts.w13_weight", ".ffn.experts.w2")
 
+# Latched when the fused RMSNorm+modulate kernel fails; a failed Triton build
+# would otherwise be retried at two sites per block on every step.
+_norm_modulate_fusion_failed = False
+
 
 def is_lingbot_block(name: str, _module: object) -> bool:
     return "blocks" in name and name.split(".")[-1].isdigit()
@@ -129,6 +140,11 @@ def should_keep_in_fp32(name: str) -> bool:
     )
 
 
+def is_compute_dtype(dtype: torch.dtype) -> bool:
+    # Quantized weights (fp8) are storage, not a dtype activations can carry.
+    return dtype.is_floating_point and dtype.itemsize >= 2
+
+
 class LingBotVideoRMSNorm(nn.Module):
     def __init__(self, dim: int, eps: float = 1e-6):
         super().__init__()
@@ -156,17 +172,12 @@ def _lingbot_gated_residual(
     update: torch.Tensor,
     gate: torch.Tensor,
 ) -> torch.Tensor:
-    """``residual + (gate * update).to(residual.dtype)`` at a block update.
-
-    Uses the request-gated per-token ``residual_gate_add`` fast path when the
-    block's quality-gated site is enabled; otherwise the reference FP32
-    multiply form (bit-exact for ``quality="exact"``).
-    """
     fused = try_gated_residual(
         LINGBOT_VIDEO_GATED_RESIDUAL, block, residual, update, gate
     )
     if fused is not None:
         return fused
+    # The reference FP32 multiply form, which "exact" requests always take.
     return residual + (gate * update).to(residual.dtype)
 
 
@@ -184,16 +195,22 @@ def _lingbot_norm_modulate(
     quality-gated site is enabled; otherwise the reference chain. ``scale`` is
     the raw ``scale_msa/mlp``; the kernel applies ``x * (1 + scale)``.
     """
-    if LINGBOT_VIDEO_GATED_RESIDUAL.is_enabled(
-        block
-    ) and can_use_rmsnorm_scale_shift_per_token(x, norm.weight, scale, shift):
+    global _norm_modulate_fusion_failed
+    if (
+        not _norm_modulate_fusion_failed
+        and LINGBOT_VIDEO_GATED_RESIDUAL.is_enabled(block)
+        and can_use_rmsnorm_scale_shift_per_token(x, norm.weight, scale, shift)
+    ):
         try:
             out = rmsnorm_scale_shift_per_token(
                 x, norm.weight, scale, shift, norm.variance_epsilon
             )
             return out if out.dtype == out_dtype else out.to(out_dtype)
-        except Exception:
-            pass
+        except Exception as exc:
+            _norm_modulate_fusion_failed = True
+            logger.warning(
+                "Disabling LingBot Video fused RMSNorm+modulate fast path: %s", exc
+            )
     return (norm(x) * (1.0 + scale) + shift).to(out_dtype)
 
 
@@ -205,7 +222,7 @@ def _joint_position_ids(
     text_len_padded: int,
     device: torch.device,
 ) -> torch.Tensor:
-    # Joint video;text positions for rotary_emb; on-device, padding masked in attention.
+    # Padding rows are masked in attention, not here.
     B = text_lens.shape[0]
     n_video = grid_t * grid_h * grid_w
     seq_len = n_video + text_len_padded
@@ -257,10 +274,16 @@ class LingBotVideoAttention(nn.Module):
         quant_config: Optional[QuantizationConfig] = None,
     ):
         super().__init__()
-        self.num_heads = num_heads
         self.head_dim = hidden_size // num_heads
         tp_size = get_tp_world_size()
         self.local_num_heads = divide(num_heads, tp_size)
+        # The ulysses all-to-all splits the TP-local heads again.
+        ulysses_size = max(get_ulysses_parallel_world_size(), 1)
+        if self.local_num_heads % ulysses_size != 0:
+            raise ValueError(
+                f"num_heads ({num_heads}) / tp_size ({tp_size}) must be "
+                f"divisible by ulysses_degree ({ulysses_size})."
+            )
 
         self.to_q = ColumnParallelLinear(
             hidden_size,
@@ -298,6 +321,7 @@ class LingBotVideoAttention(nn.Module):
         )
         self.attn = USPAttention(
             num_heads=self.local_num_heads,
+            global_num_heads=num_heads,
             head_size=self.head_dim,
             dropout_rate=0,
             softmax_scale=None,
@@ -313,7 +337,6 @@ class LingBotVideoAttention(nn.Module):
         freqs_cis: tuple[torch.Tensor, torch.Tensor],
         attention_mask: Optional[torch.Tensor] = None,
         attn_mask_meta: Optional[dict] = None,
-        num_replicated_suffix: int = 0,
         skip_sequence_parallel_override: bool = False,
     ) -> torch.Tensor:
         cos, sin = freqs_cis
@@ -338,7 +361,6 @@ class LingBotVideoAttention(nn.Module):
             v,
             attn_mask=attention_mask,
             attn_mask_meta=attn_mask_meta,
-            num_replicated_suffix=num_replicated_suffix,
             skip_sequence_parallel_override=skip_sequence_parallel_override,
         )
         out = out.flatten(2)
@@ -349,23 +371,23 @@ class LingBotVideoAttention(nn.Module):
 class LingBotVideoBlock(nn.Module):
     def __init__(
         self,
-        hidden_size,
-        num_attention_heads,
-        intermediate_size,
-        norm_eps,
-        qkv_bias,
-        out_bias,
-        num_experts,
-        num_experts_per_tok,
-        moe_intermediate_size,
-        decoder_sparse_step,
-        mlp_only_layers,
-        n_shared_experts,
-        score_func,
-        norm_topk_prob,
-        n_group,
-        topk_group,
-        routed_scaling_factor,
+        hidden_size: int,
+        num_attention_heads: int,
+        intermediate_size: int,
+        norm_eps: float,
+        qkv_bias: bool,
+        out_bias: bool,
+        num_experts: int,
+        num_experts_per_tok: int,
+        moe_intermediate_size: int,
+        decoder_sparse_step: int,
+        mlp_only_layers: tuple[int, ...],
+        n_shared_experts: int,
+        score_func: str,
+        norm_topk_prob: bool,
+        n_group: int,
+        topk_group: int,
+        routed_scaling_factor: float,
         layer_idx: int,
         ep_info: MoeExpertParallelInfo,
         prefix: str = "",
@@ -373,7 +395,6 @@ class LingBotVideoBlock(nn.Module):
         quant_config: Optional[QuantizationConfig] = None,
     ):
         super().__init__()
-        self.layer_idx = layer_idx
         h = hidden_size
         self.scale_shift_table = nn.Parameter(torch.zeros(1, 6 * h))
         LINGBOT_VIDEO_GATED_RESIDUAL.mark(self)
@@ -417,39 +438,36 @@ class LingBotVideoBlock(nn.Module):
         freqs_cis: tuple[torch.Tensor, torch.Tensor],
         attention_mask: Optional[torch.Tensor] = None,
         attn_mask_meta: Optional[dict] = None,
-        num_replicated_suffix: int = 0,
         skip_sequence_parallel_override: bool = False,
     ) -> torch.Tensor:
-        expected_tokens = x.shape[0] * x.shape[1]
-        if temb6.ndim != 2 or temb6.shape[0] != expected_tokens:
+        if temb6.ndim != 2 or temb6.shape[0] != x.shape[0]:
             raise ValueError(
-                "LingBotVideoBlock expects token-level temb6 with shape "
-                f"(B*S, 6D); got {tuple(temb6.shape)} for hidden states {tuple(x.shape)}."
+                "LingBotVideoBlock expects per-sample temb6 with shape "
+                f"(B, 6D); got {tuple(temb6.shape)} for hidden states {tuple(x.shape)}."
             )
-        mod = temb6.view(x.shape[0], x.shape[1], -1) + self.scale_shift_table.unsqueeze(
-            0
-        )
+        mod = (temb6 + self.scale_shift_table).unsqueeze(1)  # (B, 1, 6D)
+        if LINGBOT_VIDEO_GATED_RESIDUAL.is_enabled(self):
+            # The fused per-token kernels need (B, S, D) modulation views.
+            mod = mod.expand(-1, x.shape[1], -1).contiguous()
         shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = mod.chunk(
             6, dim=-1
         )
         gate_msa, gate_mlp = gate_msa.tanh(), gate_mlp.tanh()
 
-        bulk_dtype = self.attn.to_q.weight.dtype
         attn_in = _lingbot_norm_modulate(
-            self, self.norm1, x, scale_msa, shift_msa, bulk_dtype
+            self, self.norm1, x, scale_msa, shift_msa, x.dtype
         )
         attn_out = self.attn(
             attn_in,
             freqs_cis,
             attention_mask=attention_mask,
             attn_mask_meta=attn_mask_meta,
-            num_replicated_suffix=num_replicated_suffix,
             skip_sequence_parallel_override=skip_sequence_parallel_override,
         )
         x = _lingbot_gated_residual(self, x, self.norm_post_attn(attn_out), gate_msa)
 
         ffn_in = _lingbot_norm_modulate(
-            self, self.norm2, x, scale_mlp, shift_mlp, bulk_dtype
+            self, self.norm2, x, scale_mlp, shift_mlp, x.dtype
         )
         ffn_out = self.ffn(ffn_in)
         ffn_normed = self.norm_post_ffn(ffn_out)
@@ -459,10 +477,14 @@ class LingBotVideoBlock(nn.Module):
 
 class LingBotVideoTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
     _no_split_modules = ("LingBotVideoBlock",)
-    _keep_in_fp32_modules = tuple(LINGBOT_VIDEO_FP32_MODULES)
+    # norms, router and time embedder stay fp32; FSDP must gather them in their
+    # own dtype instead of the bf16 default.
+    _fsdp_mixed_dtype_params = True
 
     _fsdp_shard_conditions = [is_lingbot_block]
     _compile_conditions = [is_lingbot_block]
+    # The experts are bare Parameters, so get_quant_method never reaches them.
+    supports_runtime_quantization = False
     param_names_mapping = LingBotVideoMoEConfig().param_names_mapping
     reverse_param_names_mapping = LingBotVideoMoEConfig().reverse_param_names_mapping
     lora_param_names_mapping = LingBotVideoMoEConfig().lora_param_names_mapping
@@ -470,18 +492,14 @@ class LingBotVideoTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixi
     def to(self, *args, **kwargs):
         # _parse_to is private but the only exact parser for .to() overloads.
         device, dtype, non_blocking, _ = torch._C._nn._parse_to(*args, **kwargs)
-        if dtype is None or dtype == torch.float32:
-            return super().to(*args, **kwargs)
-
-        dtype_is_floating = torch.is_floating_point(torch.empty((), dtype=dtype))
-        if not dtype_is_floating:
+        if dtype is None or not is_compute_dtype(dtype):
             return super().to(*args, **kwargs)
 
         if device is not None:
             super().to(device=device, non_blocking=non_blocking)
 
         for name, param in self.named_parameters():
-            if not torch.is_floating_point(param):
+            if not is_compute_dtype(param.dtype):
                 continue
             target_dtype = torch.float32 if should_keep_in_fp32(name) else dtype
             param.data = param.data.to(dtype=target_dtype, non_blocking=non_blocking)
@@ -491,7 +509,7 @@ class LingBotVideoTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixi
                 )
 
         for name, buffer in self.named_buffers():
-            if not torch.is_floating_point(buffer):
+            if not is_compute_dtype(buffer.dtype):
                 continue
             target_dtype = torch.float32 if should_keep_in_fp32(name) else dtype
             buffer.data = buffer.data.to(dtype=target_dtype, non_blocking=non_blocking)
@@ -605,6 +623,13 @@ class LingBotVideoTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixi
 
         self.__post_init__()
         self.layer_names = ["blocks"]
+        self.sp_size = get_sp_world_size()
+
+    def _shard_sequence(self) -> bool:
+        if self.sp_size <= 1:
+            return False
+        forward_batch = get_forward_context().forward_batch
+        return forward_batch is not None and forward_batch.enable_sequence_shard
 
     def forward(
         self,
@@ -632,61 +657,52 @@ class LingBotVideoTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixi
             pF * pH * pW * C,
         )
         x = self.patch_embedder(patch_tokens)
-
-        forward_batch = get_forward_context().forward_batch
-        sp_size = get_sp_world_size()
-        sequence_shard_enabled = (
-            forward_batch is not None
-            and forward_batch.enable_sequence_shard
-            and sp_size > 1
-        )
-
-        positions = _joint_position_ids(text_lens, gt, gh, gw, L, device).view(
-            B, n_video + L, 3
-        )
-        if sequence_shard_enabled:
-            if n_video % sp_size != 0:
-                raise ValueError(
-                    f"LingBot video token count ({n_video}) must be divisible by "
-                    f"sp_degree ({sp_size})"
-                )
-            local_n_video = n_video // sp_size
-            start = get_sp_group().rank_in_group * local_n_video
-            stop = start + local_n_video
-            x = x[:, start:stop].contiguous()
-            positions = torch.cat(
-                [positions[:, start:stop], positions[:, n_video:]], dim=1
-            )
-        else:
-            local_n_video = n_video
-
         text = self.text_embedder(encoder_hidden_states)
         joint = torch.cat([x, text], dim=1)  # [video; text]
-        joint_seq_len = joint.shape[1]
 
-        cos, sin = self.rotary_emb.forward_uncached(positions.reshape(-1, 3))
-        freqs_cis = (cos.float(), sin.float())
-
-        attention_mask = attn_mask_meta = None
+        attention_mask = None
         # B==1 text is trimmed to true length upstream, so no mask; B>1 may pad, build a key mask.
         if B > 1 and encoder_attention_mask is not None:
             attention_mask = torch.cat(
                 [
-                    torch.ones(B, local_n_video, dtype=torch.bool, device=device),
+                    torch.ones(B, n_video, dtype=torch.bool, device=device),
                     encoder_attention_mask.bool(),
                 ],
                 dim=1,
             )
-            attn_mask_meta = build_varlen_mask_meta(attention_mask)
 
-        timestep_for_embed = timestep.float()
-        timestep_proj = self.time_proj(timestep_for_embed)
+        positions = _joint_position_ids(text_lens, gt, gh, gw, L, device)
+
+        # Text shards with the video: attention refuses a replicated segment
+        # combined with a key mask.
+        shard = None
+        if self._shard_sequence():
+            joint_seq_len = joint.shape[1]
+            shard = build_shard_plan(joint_seq_len)
+            joint = shard_like(joint, shard)
+            positions = shard_like(
+                positions.reshape(B, joint_seq_len, 3), shard, pad_mode="repeat_last"
+            ).reshape(-1, 3)
+            if attention_mask is not None:
+                attention_mask = shard_like(attention_mask, shard)
+
+        if attention_mask is not None:
+            # Under SP the layer all-gathers the mask and rebuilds this itself.
+            attn_mask_meta = (
+                None if shard is not None else build_varlen_mask_meta(attention_mask)
+            )
+        else:
+            attn_mask_meta = None if shard is None else tail_attn_meta(shard, B, device)
+
+        cos, sin = self.rotary_emb.forward_uncached(positions)
+        freqs_cis = (cos.float(), sin.float())
+
+        timestep_proj = self.time_proj(timestep.float())
         t_emb = self.time_embedder(timestep_proj)  # (B, D)
-        temb_input = t_emb.unsqueeze(1).expand(B, joint_seq_len, -1)  # (B, S, D)
-        temb6 = self.time_modulation(temb_input.reshape(B * joint_seq_len, -1))
-        temb6 = temb6.reshape(B, joint_seq_len, -1)  # (B, S, 6D)
-        temb6 = temb6.reshape(temb6.shape[0] * temb6.shape[1], -1)
+        # Modulation depends only on the timestep, so project once per sample.
+        temb6 = self.time_modulation(t_emb)  # (B, 6D)
 
+        skip_sp = self.sp_size > 1 and shard is None
         for block in self.blocks:
             joint = block(
                 joint,
@@ -694,22 +710,16 @@ class LingBotVideoTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixi
                 freqs_cis,
                 attention_mask,
                 attn_mask_meta,
-                num_replicated_suffix=L if sequence_shard_enabled else 0,
-                skip_sequence_parallel_override=sp_size > 1
-                and not sequence_shard_enabled,
+                skip_sequence_parallel_override=skip_sp,
             )
 
-        final_mod = self.norm_out_modulation(
-            temb_input.reshape(joint.shape[0] * joint.shape[1], -1)
-        )
-        shift, scale = final_mod.reshape(joint.shape[0], joint.shape[1], -1).chunk(
-            2, dim=-1
-        )
+        if shard is not None:
+            joint = gather_seq(joint, shard.orig_len)
+
+        shift, scale = self.norm_out_modulation(t_emb).unsqueeze(1).chunk(2, dim=-1)
         final_hidden = self.norm_out(joint) * (1.0 + scale) + shift
         projected = self.proj_out(final_hidden.to(self.proj_out.weight.dtype))
-        x = projected[:, :local_n_video]
-        if sequence_shard_enabled:
-            x = sequence_model_parallel_all_gather(x.contiguous(), dim=1)
+        x = projected[:, :n_video]
 
         Cout = self.out_channels
         x = x.reshape(B, gt, gh, gw, pF, pH, pW, Cout)
