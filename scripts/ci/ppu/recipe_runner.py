@@ -38,6 +38,8 @@ MODEL_SANITY_READY_TIMEOUTS = {
     "MiniMaxAI/MiniMax-M3": 6600,
     # Both real-weight TP8 jobs were still loading MoE weights at 2400 seconds.
     "deepseek-ai/DeepSeek-V4-Pro": 6000,
+    # DeepSeek V4 Flash 810E W8A8 DSPARK TP8 cold load + warmup hit 2396s against the 2400s default.
+    "deepseek-ai/DeepSeek-V4-Flash": 6000,
     "moonshotai/Kimi-K2.6": 6000,
     # DeepSeek V4.1 Flash 810E W8A8 TP16 cold load + warmup headroom.
     "deepseek-ai/DeepSeek-V4.1-Flash": 5100,

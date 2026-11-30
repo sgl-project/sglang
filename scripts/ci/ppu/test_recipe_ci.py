@@ -517,42 +517,66 @@ class RecipeContractTest(unittest.TestCase):
                 self.assertNotIn("fallback_reason", result)
 
     def test_model_sanity_startup_budget_accounts_for_slow_weight_loads(self):
-        for model, width, expected_timeout in (
-            ("glm-5.3-flash", 2, 6600),
-            ("minimax-m3", 8, 6600),
-            ("minimax-m3-fp8", 8, 6600),
-            ("deepseek-v4-pro", 8, 6000),
-            ("kimi-k2.6", 8, 6000),
-            ("glm-5.3", 8, 6600),
-            ("glm-5.3-tp4", 4, 6600),
-            ("qwen3.8-flash-next", 8, 5100),
-            ("qwen3.8-flash-next-tp4", 4, 5100),
-            ("deepseek-v4-flash", 8, 2400),
+        for model, width, expected_timeout, board in (
+            ("glm-5.3-flash", 2, 6600, "ZW-M890P"),
+            ("minimax-m3", 8, 6600, "ZW-M890P"),
+            ("minimax-m3-fp8", 8, 6600, "ZW-M890P"),
+            ("deepseek-v4-pro", 8, 6000, "ZW-M890P"),
+            ("deepseek-v4-flash", 8, 6000, "ZW-M890P"),
+            ("deepseek-v4-flash-tp8", 8, 6000, "ZW-M890P"),
+            ("deepseek-v4-flash-810e-w8a8", 8, 6000, "OAM-810E"),
+            ("kimi-k2.6", 8, 6000, "ZW-M890P"),
+            ("glm-5.3", 8, 6600, "ZW-M890P"),
+            ("glm-5.3-tp4", 4, 6600, "ZW-M890P"),
+            ("qwen3.8-flash-next", 8, 5100, "ZW-M890P"),
+            ("qwen3.8-flash-next-tp4", 4, 5100, "ZW-M890P"),
+            ("qwen3.8-27b-810e-bf16", 1, 2400, "OAM-810E"),
         ):
+            env = {
+                "PPU_CI_BOARD": board,
+                "RECIPE_PPU_COUNT": str(width),
+            }
+            if board == "OAM-810E":
+                # Non-default 810E variants resolve weights through PPU_CI_HF_CACHE_ROOT.
+                use_cache_ref = True
+            else:
+                use_cache_ref = False
             with (
                 self.subTest(model=model),
                 tempfile.TemporaryDirectory() as temp,
-                patch.dict(
-                    os.environ,
-                    {
-                        "PPU_RECIPE_CONTAINER_MODEL": temp,
-                        "RECIPE_PPU_COUNT": str(width),
-                    },
-                ),
-                patch("recipe_runner.RESULTS", Path(temp) / "results"),
-                patch(
-                    "recipe_runner.server", side_effect=RuntimeError("stop at launch")
-                ) as launch,
             ):
-                with self.assertRaisesRegex(RuntimeError, "stop at launch"):
-                    run(
-                        DEFAULT_POLICY_ROOT / f"models/{model}.yaml",
-                        "model_sanity",
-                        0,
+                run_env = dict(env)
+                if use_cache_ref:
+                    run_env["PPU_CI_HF_CACHE_ROOT"] = temp
+                else:
+                    run_env["PPU_RECIPE_CONTAINER_MODEL"] = temp
+                with (
+                    patch.dict(os.environ, run_env, clear=False),
+                    patch("recipe_runner.RESULTS", Path(temp) / "results"),
+                    patch(
+                        "recipe_runner.cached_model_path",
+                        return_value=(temp, "a" * 40),
+                    ) as mock_cache,
+                    patch(
+                        "recipe_runner.server",
+                        side_effect=RuntimeError("stop at launch"),
+                    ) as launch,
+                ):
+                    with self.assertRaisesRegex(RuntimeError, "stop at launch"):
+                        run(
+                            DEFAULT_POLICY_ROOT / f"models/{model}.yaml",
+                            "model_sanity",
+                            0,
+                        )
+                    if use_cache_ref:
+                        mock_cache.assert_called_once()
+                    else:
+                        mock_cache.assert_not_called()
+                    config, tier, _, timeout = launch.call_args.args
+                    self.assertEqual(
+                        (tier, timeout), ("model_sanity", expected_timeout)
                     )
-                config, tier, _, timeout = launch.call_args.args
-                self.assertEqual((tier, timeout), ("model_sanity", expected_timeout))
-                self.assertNotIn("dummy", config["flags"])
+                    self.assertNotIn("dummy", config["flags"])
 
     def test_worker_rejects_recipe_with_wrong_allocation(self):
         with (
