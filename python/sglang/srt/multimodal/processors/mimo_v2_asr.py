@@ -126,6 +126,8 @@ class MiMoV2ASRProcessor(BaseMultimodalProcessor):
             audio_data = getattr(request_obj, "audio_data", [])
         if not audio_data:
             return None
+        if isinstance(input_text, list):
+            input_text = self.tokenizer.decode(input_text)
         if not self.AUDIO_REGEX.search(input_text):
             input_text = f"{self.mm_tokens.audio_token}{input_text}"
 
