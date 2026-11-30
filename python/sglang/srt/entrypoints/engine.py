@@ -113,6 +113,11 @@ from sglang.srt.managers.tokenizer_manager import (
 )
 from sglang.srt.mem_cache.hicache_storage import merge_scheduler_info_layouts
 from sglang.srt.observability import metrics_collector
+from sglang.srt.observability.log_redaction import (
+    log_loop_exception,
+    redact_exception_logs,
+    redact_exception_messages,
+)
 from sglang.srt.observability.metrics_collector import (
     STAT_LOGGER_ROLE_TOKENIZER,
     resolve_collector_class,
@@ -396,7 +401,7 @@ class Engine(EngineScoreMixin, EngineBase):
                 thread_label = "Decode Tokenizer"
             trace_set_thread_info(thread_label)
 
-        self.loop = self._ensure_event_loop()
+        self._start_handling_requests()
 
     def get_all_child_pids(self) -> List[int]:
         """Returns a list of all child process PIDs."""
@@ -1443,6 +1448,17 @@ class Engine(EngineScoreMixin, EngineBase):
         tokenizer_manager.set_startup_time(scheduler_info["startup_time"])
         return tokenizer_manager, template_manager
 
+    def _start_handling_requests(self) -> None:
+        self.loop = self._ensure_event_loop()
+        # Opt-in: leaves the embedding program's loggers and event loop
+        # untouched unless --redact-exception-messages is set. Once installed,
+        # the record factory stays active after Engine.shutdown() and assumes
+        # any later host factory chains logging.getLogRecordFactory().
+        if redact_exception_messages():
+            redact_exception_logs("sglang")
+            if self.loop.get_exception_handler() is None:
+                self.loop.set_exception_handler(log_loop_exception)
+
     @staticmethod
     def _ensure_event_loop() -> asyncio.AbstractEventLoop:
         try:
@@ -1486,7 +1502,7 @@ class Engine(EngineScoreMixin, EngineBase):
         self.tokenizer_manager, self.template_manager = self._init_tokenizer_worker(
             server_args, port_args, scheduler_info
         )
-        self.loop = self._ensure_event_loop()
+        self._start_handling_requests()
         return self
 
     def shutdown(self):

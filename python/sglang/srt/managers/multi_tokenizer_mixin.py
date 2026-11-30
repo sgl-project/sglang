@@ -27,7 +27,6 @@ import pickle
 import signal
 import sys
 import threading
-import traceback
 import zlib
 from functools import lru_cache
 from multiprocessing import shared_memory
@@ -68,6 +67,11 @@ from sglang.srt.managers.load_snapshot import (
 )
 from sglang.srt.managers.mm_utils import discard_shm_features
 from sglang.srt.observability.cpu_monitor import start_cpu_monitor_thread
+from sglang.srt.observability.log_redaction import (
+    configure_redact_exception_messages,
+    redact_exception_logs,
+    traceback_for_log,
+)
 from sglang.srt.observability.trace import process_tracing_init
 from sglang.srt.runtime_context import get_observability
 from sglang.srt.server_args import PortArgs, ServerArgs
@@ -641,11 +645,11 @@ def run_multi_detokenizer_router_process(
         if enable_metrics:
             start_cpu_monitor_thread("detokenizer_router")
         router = MultiDetokenizerRouter(ipc_name_list, port_args)
+        configure_redact_exception_messages(server_args.redact_exception_messages)
+        redact_exception_logs()
         router.event_loop()
     except Exception:
-        logger.error(
-            f"MultiDetokenizerRouter hit an exception: {traceback.format_exc()}"
-        )
+        logger.exception("MultiDetokenizerRouter hit an exception")
         if router is not None:
             router.socket_mapping.clear_all_sockets()
         parent_process.send_signal(signal.SIGQUIT)
@@ -658,8 +662,9 @@ async def print_exception_wrapper(func):
     """
     try:
         await func()
-    except Exception:
-        logger.error(f"MultiTokenizerRouter hit an exception: {traceback.format_exc()}")
+    except Exception as e:
+        # Runs in the launcher process, which keeps startup error messages.
+        logger.error("MultiTokenizerRouter hit an exception\n%s", traceback_for_log(e))
         kill_process_tree(os.getpid(), include_parent=True)
         sys.exit(1)
 

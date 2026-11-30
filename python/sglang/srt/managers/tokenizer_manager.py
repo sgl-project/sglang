@@ -28,7 +28,6 @@ import socket
 import sys
 import threading
 import time
-import traceback
 from array import array
 from collections import deque
 from contextlib import nullcontext
@@ -5184,7 +5183,7 @@ async def print_exception_wrapper(func):
     try:
         await func()
     except Exception:
-        logger.error(f"TokenizerManager hit an exception: {traceback.format_exc()}")
+        logger.exception("TokenizerManager hit an exception")
         if hasattr(func, "__self__") and isinstance(func.__self__, TokenizerManager):
             func.__self__.dump_requests_before_crash()
         kill_process_tree(os.getpid(), include_parent=True)
