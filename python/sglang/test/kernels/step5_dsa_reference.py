@@ -39,8 +39,11 @@ def indexer_norm_rope(
 
 
 def compress_region(index_keys: torch.Tensor, logits: torch.Tensor) -> torch.Tensor:
-    weights = torch.softmax(logits.float(), dim=0)
-    key = (weights * index_keys.float()).sum(0).bfloat16().float()
+    logits = logits.float()
+    weights = torch.exp(logits - logits.max())
+    denominator = weights.sum(0)
+    key = (weights * index_keys.float()).sum(0) / denominator.clamp_min(1e-20)
+    key = torch.where(denominator > 0, key, 0.0).bfloat16().float()
     return key.clamp(-FP8_MAX, FP8_MAX).to(torch.float8_e4m3fn)
 
 

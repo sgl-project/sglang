@@ -6,16 +6,13 @@ import torch
 from sglang.kernels.ops.attention.deep_select import is_deep_select_supported
 from sglang.kernels.ops.attention.step5_dsa_indexer import (
     STEP5_PAGE_SIZE,
+    deepselect_score_width,
     step5_dsa_append_ring,
     step5_dsa_indexer_norm_rope,
     step5_dsa_select_blocks,
 )
 from sglang.kernels.ops.attention.step5_dsa_sparse_attention import (
     step5_dsa_sparse_attention,
-)
-from sglang.srt.layers.attention.step5_backend import (
-    Step5CompressionPlan,
-    Step5SelectionWorkspace,
 )
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.kernels import step5_dsa_reference as ref
@@ -63,17 +60,29 @@ def test_indexer_norm_rope_matches_reference(heads):
     torch.testing.assert_close(k_out, k_ref, atol=2e-2, rtol=2e-2)
 
 
+def _plan(*, slots, bases, lengths, mapping):
+    rows = slots.numel()
+    blocks = int(((bases % REGION + lengths) // REGION).max())
+    offsets = torch.arange(blocks, device="cuda")[:, None]
+    logical = (bases // REGION + offsets) * REGION
+    physical = mapping[slots, logical.clamp_max(mapping.shape[1] - 1)].long()
+    valid = torch.ones(rows, dtype=torch.bool, device="cuda")
+    return dict(
+        slots=slots,
+        bases=bases,
+        sources=torch.cumsum(lengths, 0) - lengths,
+        lengths=lengths,
+        active=valid,
+        admitted=valid,
+        count_valid=valid[:1],
+        physical_blocks=(physical // REGION).contiguous(),
+    )
+
+
 def _append(plan, state, index_key, logits):
-    rows = plan.request_slots.numel()
+    rows = plan["slots"].numel()
     step5_dsa_append_ring(
-        slots=plan.request_slots,
-        bases=plan.input_start_positions,
-        sources=plan.input_start_rows,
-        lengths=plan.input_lengths,
-        active=plan.request_active,
-        admitted=plan.request_mapping_valid,
-        count_valid=plan.request_count_valid,
-        physical_blocks=plan.compressed_key_write_indices,
+        **plan,
         enabled=torch.empty(rows, dtype=torch.bool, device="cuda"),
         success=torch.empty(rows, dtype=torch.bool, device="cuda"),
         index_key=index_key,
@@ -104,13 +113,11 @@ def test_ring_compression_matches_reference():
     logits = [torch.randn(n, 1, INDEX_DIM, device="cuda").bfloat16() for n in lengths]
     slots = torch.arange(1, len(prefill) + 1, device="cuda")
 
-    plan = Step5CompressionPlan.for_prefill(
-        request_slots=slots,
-        prefix_lengths=[0] * len(prefill),
-        append_lengths=list(prefill),
-        req_to_token=mapping,
-        compressed_index_key_pages=num_pages,
-        region_size=REGION,
+    plan = _plan(
+        slots=slots,
+        bases=torch.zeros_like(slots),
+        lengths=torch.tensor(prefill, device="cuda"),
+        mapping=mapping,
     )
     _append(
         plan,
@@ -119,15 +126,11 @@ def test_ring_compression_matches_reference():
         torch.cat([z[:n] for z, n in zip(logits, prefill)]),
     )
     for step in range(decode_steps):
-        positions = torch.tensor([n + step for n in prefill], device="cuda")
-        plan, _, _ = Step5CompressionPlan.for_decode(
-            request_slots=slots,
-            positions=positions,
-            valid_rows=torch.tensor([len(prefill)], dtype=torch.int32, device="cuda"),
-            req_to_token=mapping,
-            compressed_index_key_pages=num_pages,
-            context_len=capacity,
-            region_size=REGION,
+        plan = _plan(
+            slots=slots,
+            bases=torch.tensor([n + step for n in prefill], device="cuda"),
+            lengths=torch.ones_like(slots),
+            mapping=mapping,
         )
         _append(
             plan,
@@ -145,6 +148,37 @@ def test_ring_compression_matches_reference():
             torch.testing.assert_close(
                 blocks[address].float(), expected.float(), atol=1e-2, rtol=0.13
             )
+
+
+def test_region_compression_shares_one_shift_across_channels():
+    mapping = _request_mapping(1, 64)
+    num_pages = int(mapping.max()) // STEP5_PAGE_SIZE + 2
+    compressed = torch.zeros(
+        num_pages, STEP5_PAGE_SIZE // REGION, 1, INDEX_DIM, dtype=torch.uint8
+    ).cuda()
+    state = dict(
+        index_key_ring=torch.empty(2, REGION, 1, INDEX_DIM).bfloat16().cuda(),
+        compression_logits_ring=torch.empty(2, REGION, 1, INDEX_DIM).bfloat16().cuda(),
+        ring_positions=torch.full((2, REGION), -1, device="cuda"),
+        compressed_index_keys=compressed,
+    )
+    keys = torch.ones(REGION, 1, INDEX_DIM, device="cuda").bfloat16()
+    logits = torch.zeros(REGION, 1, INDEX_DIM, device="cuda").bfloat16()
+    logits[:, :, 0] = 64
+    slots = torch.ones(1, dtype=torch.int64, device="cuda")
+    plan = _plan(
+        slots=slots,
+        bases=torch.zeros_like(slots),
+        lengths=torch.full_like(slots, REGION),
+        mapping=mapping,
+    )
+    _append(plan, state, keys, logits)
+
+    address = int(mapping[1, 0]) // REGION
+    got = compressed.view(-1, INDEX_DIM).view(torch.float8_e4m3fn)[address]
+    expected = ref.compress_region(keys[:, 0], logits[:, 0])
+    assert torch.equal(got.view(torch.uint8), expected.view(torch.uint8))
+    assert got[0].float() == 1 and not got[1:].float().any()
 
 
 def _selection_inputs(positions):
@@ -168,15 +202,20 @@ def _selection_inputs(positions):
 
 
 def _select(inputs):
-    rows = inputs["positions"].numel()
-    workspace = Step5SelectionWorkspace.allocate(
-        rows=rows,
-        score_width=-(-(int(inputs["positions"].max()) + 1) // REGION),
-        max_score_width=inputs["mapping"].shape[1] // REGION,
-        row_to_req=inputs["row_to_req"],
-        positions=inputs["positions"],
-        topk=TOPK,
-        region_size=REGION,
+    positions, row_to_req = inputs["positions"], inputs["row_to_req"]
+    rows = positions.numel()
+    score_width = -(-(int(positions.max()) + 1) // REGION)
+    use_deepselect = score_width > TOPK
+    if use_deepselect:
+        score_width = deepselect_score_width(score_width)
+    workspace = dict(
+        indexer_logits=torch.empty(rows, score_width, device="cuda"),
+        ids=torch.empty(rows, TOPK + 1, dtype=torch.int32, device="cuda"),
+        packed=torch.empty(rows, TOPK + 1, dtype=torch.int64, device="cuda"),
+        counts=torch.empty(rows, dtype=torch.int32, device="cuda"),
+        lengths=torch.empty(rows, dtype=torch.int32, device="cuda"),
+        topk_lengths=torch.where(row_to_req > 0, positions // REGION, 0).int(),
+        topk_ids=torch.empty(rows, TOPK, dtype=torch.int32, device="cuda"),
     )
     step5_dsa_select_blocks(
         index_q=inputs["index_q"],
@@ -185,17 +224,11 @@ def _select(inputs):
         .view(torch.uint8)
         .view(-1, STEP5_PAGE_SIZE // REGION, 1, INDEX_DIM),
         req_to_token=inputs["mapping"],
-        row_to_req=inputs["row_to_req"],
-        positions=inputs["positions"],
-        tiles=workspace.tiles,
-        indexer_logits=workspace.indexer_logits,
-        ids=workspace.ids,
-        packed=workspace.packed,
-        counts=workspace.counts,
-        lengths=workspace.lengths,
-        use_deepselect=workspace.use_deepselect,
-        topk_lengths=workspace.topk_lengths,
-        topk_ids=workspace.topk_ids,
+        row_to_req=row_to_req,
+        positions=positions,
+        tiles=((0, rows),),
+        use_deepselect=use_deepselect,
+        **workspace,
         topk_size=TOPK,
         region_size=REGION,
     )
@@ -233,17 +266,17 @@ def test_selection_and_sparse_attention_match_reference(positions):
         q,
         k_cache,
         v_cache,
-        packed=workspace.packed,
-        counts=workspace.counts,
-        lengths=workspace.lengths,
+        packed=workspace["packed"],
+        counts=workspace["counts"],
+        lengths=workspace["lengths"],
         out=torch.empty_like(q),
         scale=scale,
         region_size=REGION,
     )
     for row in range(rows):
         expected = _expected_blocks(inputs, row)
-        count = int(workspace.counts[row])
-        assert workspace.ids[row, :count].tolist() == expected
+        count = int(workspace["counts"][row])
+        assert workspace["ids"][row, :count].tolist() == expected
         position = int(inputs["positions"][row])
         logical = torch.tensor(expected, device="cuda")[:, None] * REGION
         logical = (logical + torch.arange(REGION, device="cuda")).flatten()
@@ -259,8 +292,8 @@ def test_selection_is_deterministic():
     inputs = _selection_inputs([100, 4100, 6000])
     first = _select(inputs)
     second = _select(inputs)
-    assert torch.equal(first.packed, second.packed)
-    assert torch.equal(first.counts, second.counts)
+    assert torch.equal(first["packed"], second["packed"])
+    assert torch.equal(first["counts"], second["counts"])
 
 
 if __name__ == "__main__":
