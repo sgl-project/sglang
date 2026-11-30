@@ -1761,7 +1761,8 @@ class SchedulerBatchResultProcessor:
         post-decode cleanup to free the temporary second slot.
         """
         if (
-            req.kv.mamba_ping_pong_track_buffer is None
+            req.bidir_prefix_len >= 0
+            or req.kv.mamba_ping_pong_track_buffer is None
             or not batch.token_to_kv_pool_allocator.state.tracks_decode_state
         ):
             return

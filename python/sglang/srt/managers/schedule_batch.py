@@ -1843,6 +1843,8 @@ def mamba_lazy_spec_in_window(
     kv_committed_len lags device seq_lens by up to one verify under overlap;
     the 2x window absorbs it.
     """
+    if req.bidir_prefix_len >= 0:
+        return False
     seq_len = req.kv.kv_committed_len
     window = 2 * max_draft_tokens
     return seq_len // mamba_track_interval != (seq_len + window) // mamba_track_interval
@@ -2794,10 +2796,16 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
 
         prefix_len = req.prefix_len
         seq_end = req.extend_end
+        track_end = (
+            min(seq_end, req.bidir_prefix_len) if req.bidir_prefix_len >= 0 else seq_end
+        )
+        track_extend_len = max(0, track_end - prefix_len)
         if get_parallel().dcp_enabled:
             # DCP widens radix pages beyond scheduler chunk boundaries. Pick an
             # absolute page depth only when the kernel produced an h snapshot.
-            mamba_track_seqlen_aligned = (seq_end // checkpoint_grid) * checkpoint_grid
+            mamba_track_seqlen_aligned = (
+                track_end // checkpoint_grid
+            ) * checkpoint_grid
             mask = (
                 mamba_track_seqlen_aligned > prefix_len
                 and (mamba_track_seqlen_aligned - prefix_len) % cache_chunk_size == 0
@@ -2807,7 +2815,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             # checkpoint grid. Without DCP, keep tracking snapshots relative to
             # that request prefix so later chunks can continue donating states.
             boundary = prefill_checkpoint_boundary(
-                prefix_len, req.extend_len, checkpoint_grid
+                prefix_len, track_extend_len, checkpoint_grid
             )
             mask = boundary is not None
             mamba_track_seqlen_aligned = prefix_len if boundary is None else boundary
@@ -3399,6 +3407,10 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             mamba_track_interval = mamba_track_grid(self.tree_cache.page_size)
             track_remainders_cpu = self.seq_lens_cpu % mamba_track_interval
             track_mask_cpu = track_remainders_cpu == 0
+            if track_mask_cpu.any():
+                for i, req in enumerate(self.reqs):
+                    if req.bidir_prefix_len >= 0:
+                        track_mask_cpu[i] = False
 
             if len(self.reqs) == 0:
                 self.mamba_track_indices = torch.empty(
@@ -3413,11 +3425,15 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                 set_mamba_track_indices_from_reqs(self)
 
             self.mamba_track_mask_cpu = track_mask_cpu.tolist()
-            self.mamba_track_mask_next_cpu = (
-                (track_remainders_cpu == mamba_track_interval - 1).tolist()
-                if self.enable_overlap
-                else None
-            )
+            if self.enable_overlap:
+                track_mask_next = track_remainders_cpu == mamba_track_interval - 1
+                if track_mask_next.any():
+                    for i, req in enumerate(self.reqs):
+                        if req.bidir_prefix_len >= 0:
+                            track_mask_next[i] = False
+                self.mamba_track_mask_next_cpu = track_mask_next.tolist()
+            else:
+                self.mamba_track_mask_next_cpu = None
             # ScheduleBatch.copy() snapshots the list of requests, but the Req
             # objects remain shared. The next overlapped decode can therefore
             # advance their counters before this batch's result is processed.

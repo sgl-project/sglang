@@ -1694,6 +1694,8 @@ class UnifiedRadixCache(BasePrefixCache):
         # A finished request hands its component state (mamba) to the tree
         # instead of forking it, and the tree frees what the request still held.
         is_finished = req.finished()
+        if req.bidir_prefix_len >= 0:
+            up_to = min(up_to, req.bidir_prefix_len)
         token_ids = req.full_untruncated_fill_ids[:up_to]
 
         if self.disable:
@@ -1729,13 +1731,14 @@ class UnifiedRadixCache(BasePrefixCache):
             effective_cache_len = comp.floor_cache_len(effective_cache_len)
 
         cleanup_params = insert_params
-        effective_cache_len, insert_params = self._bidir_state_block_fallback(
-            req=req,
-            token_ids_len=len(token_ids),
-            is_finished=is_finished,
-            effective_cache_len=effective_cache_len,
-            insert_params=insert_params,
-        )
+        if req.bidir_prefix_len > 0:
+            effective_cache_len, insert_params = self._bidir_state_block_fallback(
+                req=req,
+                token_ids_len=len(token_ids),
+                is_finished=is_finished,
+                effective_cache_len=effective_cache_len,
+                insert_params=insert_params,
+            )
 
         radix_key = RadixKey(
             token_ids[:effective_cache_len],

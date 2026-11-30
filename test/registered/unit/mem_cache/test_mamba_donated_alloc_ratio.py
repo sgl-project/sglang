@@ -327,6 +327,7 @@ class TestMambaDonatedAllocRatio(CustomTestCase):
                         mamba_last_track_seqlen=8, mamba_pool_idx=owned[0]
                     ),
                     lock=None,
+                    bidir_prefix_len=-1,
                 )
                 params = InsertParams()
 
@@ -758,6 +759,341 @@ class TestExtraMambaCacheSizing(CustomTestCase):
                     ),
                     (8, 44 << 20),
                 )
+
+
+class TestBidirMambaCacheBoundaries(CustomTestCase):
+    def test_state_only_and_no_buffer_and_checkpoint_and_decode_guards(self):
+        import sys
+        import types
+
+        from sglang.srt.managers.schedule_batch import (
+            ScheduleBatch,
+            mamba_lazy_spec_in_window,
+        )
+        from sglang.srt.managers.scheduler_components.batch_result_processor import (
+            SchedulerBatchResultProcessor,
+        )
+        from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+        from sglang.srt.runtime_context import get_context
+
+        override = get_context().override_server_args()
+        override.install()
+        self.addCleanup(override.restore)
+
+        # State-only prefill with synthetic output token keeps exact 80-token state.
+        copied = []
+        component = object.__new__(MambaComponent)
+        component.tree_core = SimpleNamespace(page_size=1)
+        component.cache = SimpleNamespace(
+            enable_mamba_extra_buffer=True,
+            req_to_token_pool=SimpleNamespace(
+                get_mamba_ping_pong_keep_idx=lambda _r: 1
+            ),
+        )
+        component._state = lambda: (
+            SimpleNamespace(copy_state=lambda **kw: copied.append(kw)),
+            "mamba",
+        )
+        req_state = Req(
+            rid="state80",
+            origin_input_text="",
+            origin_input_ids=array("q", range(80)),
+            sampling_params=SamplingParams(max_new_tokens=0),
+            bidir_prefix_len=80,
+        )
+        req_state.kv.set_row_len(80)
+        req_state.output_ids.append(999)
+        req_state.refresh_fill_ids()
+        req_state.kv.mamba_last_track_seqlen = 64
+        req_state.kv.mamba_pool_idx = torch.tensor(3, dtype=torch.int64)
+        req_state.kv.mamba_ping_pong_track_buffer = torch.tensor(
+            [1, 2], dtype=torch.int64
+        )
+        component._track_state_only_end(req_state, 80)
+        self.assertEqual(len(copied), 1)
+        self.assertEqual(req_state.kv.mamba_last_track_seqlen, 80)
+
+        # State+question prefill must skip state-only copy and no_buffer donate.
+        req_sq = Req(
+            rid="sq120",
+            origin_input_text="",
+            origin_input_ids=array("q", range(120)),
+            sampling_params=SamplingParams(max_new_tokens=0),
+            bidir_prefix_len=80,
+        )
+        req_sq.kv.set_row_len(120)
+        req_sq.kv.mamba_last_track_seqlen = 64
+        req_sq.kv.mamba_pool_idx = torch.tensor(4, dtype=torch.int64)
+        req_sq.kv.mamba_ping_pong_track_buffer = torch.tensor([5, 6], dtype=torch.int64)
+        component._track_state_only_end(req_sq, 80)
+        self.assertEqual(len(copied), 1)
+
+        component.cache.enable_mamba_extra_buffer = False
+        component.host_only_checkpoint = False
+        component._state = lambda: (
+            SimpleNamespace(
+                settle_replay=lambda *_a: 0,
+                quantizes_checkpoints=lambda _s: False,
+            ),
+            "mamba",
+        )
+        self.assertEqual(
+            component.prepare_for_caching_req(
+                req_sq, InsertParams(), token_ids_len=80, is_finished=True
+            ),
+            0,
+        )
+        self.assertEqual(
+            component.prepare_for_caching_req(
+                req_state, InsertParams(), token_ids_len=80, is_finished=True
+            ),
+            80,
+        )
+
+        # Unfinished checkpoint returns 0 if tracked depth exceeds token_ids_len.
+        component.cache.enable_mamba_extra_buffer = True
+        req_over = SimpleNamespace(
+            bidir_prefix_len=80,
+            kv=SimpleNamespace(mamba_last_track_seqlen=128),
+        )
+        self.assertEqual(
+            component.prepare_for_caching_req(
+                req_over, InsertParams(), token_ids_len=80, is_finished=False
+            ),
+            0,
+        )
+
+        # UnifiedRadixCache caps up_to at bidir_prefix_len and skips fallback on causal.
+        seen_lens = []
+        fallback_calls = []
+
+        class _CaptureComp:
+            def prepare_for_caching_req(self, *, token_ids_len, **_kw):
+                seen_lens.append(token_ids_len)
+                return 0
+
+            def floor_cache_len(self, n):
+                return n
+
+            def free_out_of_window_slots(self, *_a):
+                return None
+
+            def cleanup_after_caching_req(self, *_a, **_kw):
+                return None
+
+        ucache = UnifiedRadixCache.__new__(UnifiedRadixCache)
+        ucache.disable = False
+        ucache.req_to_token_pool = SimpleNamespace(
+            req_to_token=torch.arange(16, dtype=torch.int64).unsqueeze(0)
+        )
+        ucache._components_tuple = (_CaptureComp(),)
+        ucache.tree_core = SimpleNamespace(is_eagle=False)
+        ucache._bidir_state_block_fallback = lambda **kw: (
+            fallback_calls.append(kw) or (0, kw["insert_params"])
+        )
+        req_sq.kv.req_pool_idx = 0
+        req_sq.full_untruncated_fill_ids = array("q", range(120))
+        ucache._checkpoint_into_tree(req_sq, up_to=120)
+        self.assertEqual(seen_lens[-1], 80)
+        self.assertEqual(len(fallback_calls), 1)
+
+        req_causal = Req(
+            rid="causal",
+            origin_input_text="",
+            origin_input_ids=array("q", range(12)),
+            sampling_params=SamplingParams(),
+            bidir_prefix_len=-1,
+        )
+        req_causal.kv.req_pool_idx = 0
+        req_causal.full_untruncated_fill_ids = array("q", range(12))
+        ucache._checkpoint_into_tree(req_causal, up_to=12)
+        self.assertEqual(len(fallback_calls), 1)
+
+        # LMCacheUnifiedRadixCache.checkpoint caps up_to at bidir_prefix_len.
+        fake_meta = types.ModuleType("lmcache.integration.sglang.lmcache_mp_metadata")
+        fake_meta.LMCacheExternalFlow = object
+        fake_meta.LMCachePendingStore = object
+        fake_conn = types.ModuleType(
+            "lmcache.integration.sglang.unified_lmcache_mp_connector"
+        )
+        fake_conn.UnifiedLMCacheMPConnector = object
+        fake_modules = {
+            "lmcache": types.ModuleType("lmcache"),
+            "lmcache.integration": types.ModuleType("lmcache.integration"),
+            "lmcache.integration.sglang": types.ModuleType(
+                "lmcache.integration.sglang"
+            ),
+            "lmcache.integration.sglang.lmcache_mp_metadata": fake_meta,
+            "lmcache.integration.sglang.unified_lmcache_mp_connector": fake_conn,
+        }
+        lm_seen = []
+        with patch.dict(sys.modules, fake_modules):
+            from sglang.srt.mem_cache.storage.lmcache.lmcache_unified_radix_cache import (
+                LMCacheUnifiedRadixCache,
+            )
+
+            lm_cache = LMCacheUnifiedRadixCache.__new__(LMCacheUnifiedRadixCache)
+            lm_cache._publish_external_loaded_prefix = lambda _r, token_ids_len: (
+                lm_seen.append(token_ids_len)
+            )
+            lm_cache._retire_loaded_flow = lambda _rid: None
+            lm_cache._submit_store = lambda _r, toks: lm_seen.append(len(toks))
+            lm_cache._request_session_finish = lambda _rid: None
+            with patch.object(
+                UnifiedRadixCache,
+                "checkpoint",
+                lambda _s, _r, up_to: lm_seen.append(up_to),
+            ):
+                lm_cache.checkpoint(req_sq, up_to=120)
+        self.assertEqual(lm_seen, [80, 80, 80])
+
+        # Decode Mamba tracking is suppressed for bidir requests.
+        req_sq.kv.set_row_len(126)
+        self.assertFalse(
+            mamba_lazy_spec_in_window(
+                req_sq, mamba_track_interval=64, max_draft_tokens=4
+            )
+        )
+        req_causal.kv.set_row_len(126)
+        self.assertTrue(
+            mamba_lazy_spec_in_window(
+                req_causal, mamba_track_interval=64, max_draft_tokens=4
+            )
+        )
+        proc = SimpleNamespace(
+            _mamba_check_track_boundary=lambda *_a: self.fail(
+                "bidir decode must not advance mamba tracking"
+            )
+        )
+        SchedulerBatchResultProcessor._mamba_prefix_cache_update(
+            proc,
+            req_sq,
+            SimpleNamespace(
+                token_to_kv_pool_allocator=SimpleNamespace(
+                    state=SimpleNamespace(tracks_decode_state=True)
+                )
+            ),
+            SimpleNamespace(),
+            0,
+        )
+
+        # Prefill Mamba track end caps at bidir_prefix_len.
+        sb = ScheduleBatch.__new__(ScheduleBatch)
+        sb.model_config = SimpleNamespace(
+            hf_text_config=SimpleNamespace(mamba_chunk_size=64)
+        )
+        sb.tree_cache = SimpleNamespace(page_size=1)
+        sb.req_to_token_pool = SimpleNamespace(
+            get_mamba_ping_pong_other_idx=lambda idx: 1 - idx
+        )
+        sb.token_to_kv_pool_allocator = SimpleNamespace()
+        req_pref = Req(
+            rid="pref",
+            origin_input_text="",
+            origin_input_ids=array("q", range(140)),
+            sampling_params=SamplingParams(),
+            bidir_prefix_len=80,
+        )
+        req_pref.prefix_len = 0
+        req_pref.extend_end = 140
+        req_pref.kv.mamba_next_track_idx = 0
+        with (
+            patch(
+                "sglang.srt.managers.schedule_batch.mamba_cache_chunk_size",
+                return_value=64,
+            ),
+            patch(
+                "sglang.srt.managers.schedule_batch.mamba_checkpoint_grid",
+                return_value=64,
+            ),
+            patch(
+                "sglang.srt.managers.schedule_batch.kv_storage_of",
+                return_value=SimpleNamespace(advance=lambda *_a, **_kw: None),
+            ),
+        ):
+            entry = sb._mamba_radix_cache_v2_req_prepare_for_extend(req_pref)
+        self.assertTrue(entry.track_mask)
+        self.assertEqual(entry.track_seqlen, 65)
+
+        # Decode prepare_for_decode clears track masks on bidir requests only.
+        dec_bidir = Req(
+            rid="dec-b",
+            origin_input_text="",
+            origin_input_ids=array("q", range(63)),
+            sampling_params=SamplingParams(),
+            bidir_prefix_len=40,
+        )
+        dec_causal = Req(
+            rid="dec-c",
+            origin_input_text="",
+            origin_input_ids=array("q", range(63)),
+            sampling_params=SamplingParams(),
+            bidir_prefix_len=-1,
+        )
+        dec_bidir.kv.mamba_next_track_idx = 0
+        dec_causal.kv.mamba_next_track_idx = 0
+        dec_sb = ScheduleBatch.__new__(ScheduleBatch)
+        dec_sb.reqs = [dec_bidir, dec_causal]
+        dec_sb.device = "cpu"
+        dec_sb.enable_overlap = True
+        dec_sb.model_config = SimpleNamespace(is_encoder_decoder=False)
+        dec_sb.spec_algorithm = SimpleNamespace(is_none=lambda: True)
+        dec_sb.hisparse_coordinator = None
+        dec_sb.tree_cache = SimpleNamespace(page_size=1)
+        dec_sb.req_pool_indices = torch.tensor([0, 1], dtype=torch.int64)
+        dec_sb.req_to_token_pool = SimpleNamespace(
+            req_index_to_mamba_ping_pong_track_buffer_mapping=torch.tensor(
+                [[10, 11], [20, 21]], dtype=torch.int64
+            )
+        )
+        dec_sb.out_cache_loc = torch.tensor([1, 2], dtype=torch.int64)
+        dec_sb.beam_tail = None
+        dec_sb.token_to_kv_pool_allocator = SimpleNamespace(page_size=1)
+        with (
+            patch(
+                "sglang.srt.managers.schedule_batch.get_exec",
+                return_value=SimpleNamespace(
+                    mamba=SimpleNamespace(
+                        enable_mamba_extra_buffer=True,
+                        enable_mamba_extra_buffer_lazy=False,
+                    )
+                ),
+            ),
+            patch(
+                "sglang.srt.managers.schedule_batch.mamba_track_grid",
+                return_value=64,
+            ),
+            patch(
+                "sglang.srt.managers.schedule_batch.strip_beam_tail",
+                lambda _b: None,
+            ),
+            patch(
+                "sglang.srt.managers.schedule_batch.append_beam_tail",
+                lambda _b: None,
+            ),
+            patch(
+                "sglang.srt.managers.schedule_batch.alloc_for_decode",
+                return_value=torch.tensor([1, 2], dtype=torch.int64),
+            ),
+            patch.object(torch.Tensor, "pin_memory", lambda self: self),
+        ):
+            # Test both hit (63->64) and next-step overlap boundary (62->63).
+            for start_len, expected_mask, expected_next in (
+                (63, [False, True], [False, False]),
+                (62, [False, False], [False, True]),
+            ):
+                dec_sb.seq_lens = torch.tensor(
+                    [start_len, start_len], dtype=torch.int64
+                )
+                dec_sb.seq_lens_cpu = torch.tensor(
+                    [start_len, start_len], dtype=torch.int64
+                )
+                dec_sb.orig_seq_lens = torch.tensor(
+                    [start_len, start_len], dtype=torch.int64
+                )
+                dec_sb.prepare_for_decode()
+                self.assertEqual(dec_sb.mamba_track_mask_cpu, expected_mask)
+                self.assertEqual(dec_sb.mamba_track_mask_next_cpu, expected_next)
 
 
 if __name__ == "__main__":

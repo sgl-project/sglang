@@ -431,6 +431,9 @@ class UnifiedCacheLinkerWrapper:
         if hit_pages == 0:
             return result
         hit_tokens = hit_pages * page
+        total_hit = device_hit_len + hit_tokens
+        if req.bidir_prefix_len >= 0 and total_hit < req.bidir_prefix_len:
+            return result
 
         # Mamba keeps a single state slot per node, so a hit is worth one slot.
         mamba_host_hit_length = 1 if PoolName.MAMBA in by_pool else 0
@@ -448,6 +451,7 @@ class UnifiedCacheLinkerWrapper:
         return result._replace(
             last_host_node=result.best_match_node,
             host_hit_length=hit_tokens,
+            full_kv_hit_length=max(result.full_kv_hit_length, total_hit),
             window_host_hit_lengths=window_hits,
             mamba_host_hit_length=max(
                 result.mamba_host_hit_length, mamba_host_hit_length
@@ -501,6 +505,8 @@ class UnifiedCacheLinkerWrapper:
         if not pages:
             return
         end = start + pages * page
+        if req.bidir_prefix_len >= 0 and end < req.bidir_prefix_len:
+            return
         state = _ExternalCachePrefetch(
             key[:end],
             req.last_node,

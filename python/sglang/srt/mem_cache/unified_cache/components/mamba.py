@@ -997,12 +997,14 @@ class MambaComponent(TreeComponent):
             and token_ids_len >= len(req.origin_input_ids)
         )
 
-    # A state-only block-bidirectional prefill ends where its key ends;
-    # keeping its exact state spares the questions on it a recompute.
+    # A state-only block-bidirectional prefill ends where its key ends,
+    # so keeping its exact state spares later questions a recompute.
     def _track_state_only_end(self, req: Req, token_ids_len: int) -> None:
         tracked = req.kv.mamba_last_track_seqlen
+        live_len = max(req.kv.kv_committed_len, len(req.origin_input_ids))
         if (
             req.bidir_prefix_len != token_ids_len
+            or live_len != token_ids_len
             or not req.is_prefill_only
             or token_ids_len % self.tree_core.page_size != 0
             or tracked is None
@@ -1030,6 +1032,10 @@ class MambaComponent(TreeComponent):
         if self.cache.enable_mamba_extra_buffer:
             cache_len = req.kv.mamba_last_track_seqlen
         else:
+            if req.bidir_prefix_len >= 0 and token_ids_len < max(
+                req.kv.kv_committed_len, len(req.origin_input_ids)
+            ):
+                return 0
             cache_len = token_ids_len
             # ReplaySSM (no_buffer): `temporal[slot]` lags the live state by the
             # slot's unflushed ring depth (`write_pos`), so on request finish cap
@@ -1065,7 +1071,7 @@ class MambaComponent(TreeComponent):
                 insert_params.mamba_value = active_value
             return cache_len
         else:
-            if cache_len is None:
+            if cache_len is None or cache_len > token_ids_len:
                 return 0
             if self._defers_checkpoint(req, token_ids_len, cache_len):
                 insert_params.mamba_checkpoint_deferred = True

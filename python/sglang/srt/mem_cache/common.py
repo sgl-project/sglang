@@ -219,7 +219,10 @@ def match_kv_cache(
         )
     if req.bidir_prefix_len >= 0:
         # The state block attends to itself in full, so a partial match is a miss.
-        state_hit = match_result.full_kv_hit_length or match_result.device_prefix_len
+        state_hit = max(
+            match_result.full_kv_hit_length,
+            match_result.device_prefix_len + match_result.host_hit_length,
+        )
         if 0 < state_hit < req.bidir_prefix_len:
             match_result = zero_match_result(
                 tree_cache=tree_cache,

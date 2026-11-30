@@ -2040,7 +2040,9 @@ def test_linker_filters_unstored_swa_from_lookup(full_linker_component):
         best_match_node=0,
     )
     matched = wrapper.match(
-        RadixKey(array("q", [1, 2, 3, 4])), SimpleNamespace(rid="match"), result
+        RadixKey(array("q", [1, 2, 3, 4])),
+        SimpleNamespace(rid="match", bidir_prefix_len=-1),
+        result,
     )
     assert matched.host_hit_length == 4
     assert [c.args[0] for c in full.build_external_linker_transfer.call_args_list] == [
@@ -2196,6 +2198,72 @@ def test_linker_load_preserves_swa_boundaries(
     if not participates:
         swa.build_external_linker_transfer.assert_not_called()
         swa.update_external_linker_load.assert_not_called()
+
+
+def test_bidir_linker_rejects_partial_and_preserves_complete_split_state(
+    full_linker_component,
+):
+    full = full_linker_component
+    cache = _cache_for_wrapper(
+        _components_tuple=(full,),
+        components={ComponentType.FULL: full},
+        tree_core=SimpleNamespace(enable_external_cache_linker=False, is_eagle=False),
+        page_size=2,
+        disable=False,
+        prefetch_timeout_base=1.0,
+        prefetch_timeout_per_page=0.1,
+        _all_reduce_attn_groups=lambda _value, _op: None,
+        get_last_hash_value=lambda _node: "prev",
+        inc_lock_ref=lambda _node: SimpleNamespace(to_dec_params=lambda: object()),
+    )
+    backend = _FakeLinker()
+    wrapper = UnifiedCacheLinkerWrapper(cache, backend)
+    key = RadixKey(array("q", [1, 2, 3, 4]))
+
+    with patch(
+        "sglang.srt.mem_cache.unified_cache.unified_cache_linker.get_storage_hash_str",
+        return_value=["h0", "h1"],
+    ):
+        backend.restorable = [1]
+        partial_res = MatchResult(
+            device_prefix_len=0,
+            last_device_node=0,
+            last_host_node=0,
+            best_match_node=0,
+        )
+        req_partial = SimpleNamespace(rid="bidir-partial", bidir_prefix_len=4)
+        out_partial = wrapper.match(key, req_partial, partial_res)
+        assert out_partial.host_hit_length == 0
+        assert "bidir-partial" not in wrapper.hit_markers
+
+        split_res = MatchResult(
+            device_prefix_len=2,
+            last_device_node=1,
+            last_host_node=1,
+            best_match_node=1,
+        )
+        req_split = SimpleNamespace(rid="bidir-split", bidir_prefix_len=4)
+        out_split = wrapper.match(key, req_split, split_res)
+        assert out_split.host_hit_length == 2
+        assert out_split.full_kv_hit_length == 4
+        assert "bidir-split" in wrapper.hit_markers
+
+        wrapper.load_mode = "prefetch"
+        prefetch_req = SimpleNamespace(
+            rid="bidir-prefetch",
+            cache_request_handle=CacheRequestHandle("bidir-prefetch", 0),
+            bidir_prefix_len=4,
+            prefix_len=0,
+            last_node=0,
+            positional_embed_overrides=None,
+            full_untruncated_fill_ids=array("q", [1, 2, 3, 4, 5, 6]),
+            extra_key=None,
+            cache_salt=None,
+            init_next_round_input=lambda *_args, **_kwargs: None,
+            _compute_max_prefix_len=lambda _n: 4,
+        )
+        wrapper.prefetch(prefetch_req)
+        assert prefetch_req.cache_request_handle not in wrapper.prefetches
 
 
 if __name__ == "__main__":
