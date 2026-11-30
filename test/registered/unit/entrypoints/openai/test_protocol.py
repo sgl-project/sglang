@@ -872,6 +872,36 @@ class TestThinkingObject(unittest.TestCase):
         request = self._request(reasoning_effort="none", thinking={"keep": "all"})
         self.assertIs(request.chat_template_kwargs["thinking"], False)
 
+    # --- top-level enable_thinking (qwen3 / glm templates read it by name) ---
+    def test_top_level_enable_thinking_false_turns_reasoning_off(self):
+        # Not a declared field; without the mapping it was silently dropped.
+        request = self._request(enable_thinking=False)
+        self.assertIs(request.chat_template_kwargs["thinking"], False)
+        self.assertIs(request.chat_template_kwargs["enable_thinking"], False)
+
+    def test_top_level_enable_thinking_true_turns_reasoning_on(self):
+        request = self._request(enable_thinking=True)
+        self.assertIs(request.chat_template_kwargs["thinking"], True)
+        self.assertIs(request.chat_template_kwargs["enable_thinking"], True)
+
+    def test_top_level_enable_thinking_is_outranked_by_effort(self):
+        # A more specific input wins, same as for the other toggles.
+        request = self._request(enable_thinking=False, reasoning_effort="high")
+        self.assertIs(request.chat_template_kwargs["thinking"], True)
+
+    def test_top_level_enable_thinking_is_outranked_by_thinking_object(self):
+        request = self._request(enable_thinking=True, thinking={"type": "disabled"})
+        self.assertIs(request.chat_template_kwargs["thinking"], False)
+
+    def test_explicit_chat_template_kwargs_win_over_top_level(self):
+        request = self._request(
+            enable_thinking=False, chat_template_kwargs={"enable_thinking": True}
+        )
+        self.assertIs(request.chat_template_kwargs["enable_thinking"], True)
+
+    def test_absent_top_level_enable_thinking_sets_nothing(self):
+        self.assertIsNone(self._request().chat_template_kwargs)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
