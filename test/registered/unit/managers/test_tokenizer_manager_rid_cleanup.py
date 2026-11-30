@@ -38,7 +38,9 @@ import torch  # noqa: E402
 import zmq.asyncio  # noqa: E402
 from zmq.utils.monitor import recv_monitor_message  # noqa: E402
 
+from sglang.srt.disaggregation.encoder.receiver import MMReceiverHTTP  # noqa: E402
 from sglang.srt.disaggregation.mode import DisaggregationMode  # noqa: E402
+from sglang.srt.environ import envs  # noqa: E402
 from sglang.srt.lora.lora_registry import LoRARef, LoRARegistry  # noqa: E402
 from sglang.srt.managers import io_struct, mm_utils  # noqa: E402
 from sglang.srt.managers.io_struct import (  # noqa: E402
@@ -70,7 +72,7 @@ from sglang.srt.observability.req_time_stats import (  # noqa: E402
     SchedulerReqTimeStats,
 )
 from sglang.srt.observability.request_logger import RequestLogger  # noqa: E402
-from sglang.srt.runtime_context import get_context
+from sglang.srt.runtime_context import get_context, get_disagg  # noqa: E402
 from sglang.srt.sampling.sampling_mask import SamplingMaskChunk  # noqa: E402
 from sglang.srt.sampling.sampling_params import SamplingParams  # noqa: E402
 from sglang.srt.utils.aio_rwlock import RWLock  # noqa: E402
@@ -2999,6 +3001,256 @@ class TestReadsInputIdsLate(CustomTestCase):
                 )
                 self.assertEqual(tm.dump_requests.called, not released)
                 self.assertEqual(tm.record_request_for_crash_dump.called, not released)
+
+
+class TestEpdDecisionReachesCachedSubRequests(CustomTestCase):
+    """zmq_to_tokenizer EPD batch/n>1 requests must honor the encoder decision.
+
+    _init_req_state slices and caches the per-request sub-objects before the
+    EPD handler writes need_wait_for_mm_inputs on the parent, and
+    GenerateReqInput.__getitem__ does not forward that field. Without an
+    explicit pass-down, batched and parallel-sampled multimodal requests used
+    to miss the remote embedding wait, run local vision processing instead,
+    and skip the missing-embedding 503 rejection
+    (upstream issue sgl-project/sglang#27217).
+
+    These tests drive the unmodified generate_request entry; only model
+    processing, the encoder socket/receive, and scheduler I/O are doubles.
+    """
+
+    IMAGE = (
+        "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HA"
+        "wCAAAAC0lEQVR42mP8/x8AAwMCAO+aWZkAAAAASUVORK5CYII="
+    )
+    REMOTE_IDS = [101]
+    LOCAL_IDS = [202]
+    TEXT_IDS = [7]
+
+    def setUp(self):
+        self.tm = _make_tm_for_generate(self)
+        disagg = get_disagg()
+        saved = {
+            name: getattr(disagg, name)
+            for name in (
+                "language_only",
+                "encoder_transfer_backend",
+                "enable_adaptive_dispatch_to_encoder",
+                "language_model_only",
+            )
+        }
+        self.addCleanup(get_context().override, "epd-flag-test-restore", **saved)
+        get_context().override(
+            "epd-flag-test",
+            language_only=True,
+            encoder_transfer_backend="zmq_to_tokenizer",
+            enable_adaptive_dispatch_to_encoder=False,
+            language_model_only=False,
+        )
+
+    def _configure_manager(self, encoder_failure=False):
+        tm = self.tm
+        tm.model_config = SimpleNamespace(
+            hf_config=SimpleNamespace(
+                architectures=["Qwen2_5_VLForConditionalGeneration"]
+            ),
+            vocab_size=1000,
+            token_id_vocab_size=1000,
+            is_embedding_gemma=False,
+            joint_head_config=None,
+            pointer_head=None,
+        )
+        tm.context_len = 4096
+        tm.max_req_len = 4096
+        tm.num_reserved_tokens = 0
+        tm.validate_total_tokens = True
+        tm.is_generation = True
+        tm.max_req_input_len = 4096
+        tm.preferred_sampling_params = None
+        tm.sampling_params_class = SamplingParams
+        tm.tokenized_generate_req_type = TokenizedGenerateReqInput
+        tm.tokenizer = SimpleNamespace(
+            is_fast=False, encode=lambda text: [7], eos_token_id=2
+        )
+        tm.async_dynamic_batch_tokenizer = None
+
+        seen = {"encode": [], "local": [], "wire": []}
+        self.seen = seen
+
+        async def process_local(**kwargs):
+            seen["local"].append(kwargs["request_obj"].rid)
+            return SimpleNamespace(
+                input_ids=self.LOCAL_IDS, token_type_ids=None, mm_items=[]
+            )
+
+        tm.mm_processor = SimpleNamespace(
+            prefer_tokenized_input=False, process_mm_data_async=process_local
+        )
+
+        receiver = MMReceiverHTTP.__new__(MMReceiverHTTP)
+        receiver.encode_urls = ["http://encoder.invalid:8000"]
+        receiver.context = None
+        receiver.host = "127.0.0.1"
+        receiver.recv_timeout = 2
+
+        async def encode(req_id, mm_data, port, action, **kwargs):
+            seen["encode"].append(
+                {"req_id": req_id, "mm_data": mm_data, "action": action}
+            )
+
+        async def receive(req_id, socket, processor, prompt):
+            if encoder_failure:
+                return None
+            return SimpleNamespace(
+                input_ids=self.REMOTE_IDS, token_type_ids=None, mm_items=[]
+            )
+
+        receiver.encode = encode
+        receiver._recv_mm_data = receive
+        tm.mm_receiver = receiver
+
+        async def send(wire):
+            seen["wire"].append(wire)
+
+        async def wait(obj, request=None, *, state=None):
+            self.tm.rid_to_state.pop(obj.rid, None)
+            yield {"text": "scheduler fixture", "meta_info": {"id": obj.rid}}
+
+        tm._send_one_request = send
+        tm._wait_one_response = wait
+
+    def _drive(self, obj, encoder_failure=False):
+        self._configure_manager(encoder_failure=encoder_failure)
+
+        async def collect():
+            return [r async for r in self.tm.generate_request(obj)]
+
+        with patch(
+            "sglang.srt.disaggregation.encoder.receiver.get_zmq_socket_on_host",
+            return_value=(8001, Mock()),
+        ):
+            results = asyncio.run(collect())
+        return results, self.seen
+
+    def test_batch_mm_requests_use_remote_embedding(self):
+        obj = GenerateReqInput(
+            text=["describe", "again"],
+            image_data=[[self.IMAGE, self.IMAGE], [self.IMAGE, self.IMAGE]],
+            sampling_params={"max_new_tokens": 4},
+        )
+        _, seen = self._drive(obj)
+
+        self.assertEqual(len(seen["encode"]), 2)
+        self.assertEqual(seen["local"], [])
+        self.assertEqual(len(seen["wire"]), 2)
+        wire_by_text = {w.input_text: w for w in seen["wire"]}
+        self.assertEqual(set(wire_by_text), {"describe", "again"})
+        for wire in seen["wire"]:
+            self.assertEqual(list(wire.input_ids), self.REMOTE_IDS)
+        self.assertFalse(self.tm.rid_to_state)
+
+    def test_parallel_n2_uses_remote_embedding_once(self):
+        obj = GenerateReqInput(
+            text="describe",
+            image_data=[self.IMAGE, self.IMAGE],
+            sampling_params={"max_new_tokens": 4, "n": 2},
+        )
+        _, seen = self._drive(obj)
+
+        self.assertEqual(len(seen["encode"]), 1)
+        self.assertEqual(seen["local"], [])
+        self.assertEqual(len(seen["wire"]), 3)
+        self.assertEqual(len({w.rid for w in seen["wire"]}), 3)
+        for wire in seen["wire"]:
+            self.assertEqual(list(wire.input_ids), self.REMOTE_IDS)
+        warmups = [w for w in seen["wire"] if w.sampling_params.max_new_tokens == 0]
+        samples = [w for w in seen["wire"] if w.sampling_params.max_new_tokens == 4]
+        self.assertEqual(len(warmups), 1)
+        self.assertEqual(len(samples), 2)
+        self.assertFalse(self.tm.rid_to_state)
+
+    def test_mixed_batch_prompts_keep_their_own_paths(self):
+        obj = GenerateReqInput(
+            text=["describe", "text only"],
+            image_data=[[self.IMAGE, self.IMAGE], []],
+            sampling_params={"max_new_tokens": 4},
+        )
+        _, seen = self._drive(obj)
+
+        self.assertEqual(len(seen["encode"]), 1)
+        self.assertEqual(seen["local"], [])
+        wire_by_text = {w.input_text: w for w in seen["wire"]}
+        self.assertEqual(set(wire_by_text), {"describe", "text only"})
+        self.assertEqual(list(wire_by_text["describe"].input_ids), self.REMOTE_IDS)
+        self.assertEqual(list(wire_by_text["text only"].input_ids), self.TEXT_IDS)
+        self.assertFalse(self.tm.rid_to_state)
+
+    def test_missing_embedding_rejected_503_parallel(self):
+        obj = GenerateReqInput(
+            text="describe",
+            image_data=[self.IMAGE, self.IMAGE],
+            sampling_params={"max_new_tokens": 4, "n": 2},
+        )
+        with self.assertRaises(HTTPException) as ctx:
+            self._drive(obj, encoder_failure=True)
+        self.assertEqual(ctx.exception.status_code, 503)
+        self.assertEqual(len(self.seen["encode"]), 1)
+        self.assertEqual(self.seen["local"], [])
+        self.assertEqual(self.seen["wire"], [])
+        self.assertFalse(self.tm.rid_to_state)
+
+    def test_missing_embedding_rejected_503_batch(self):
+        obj = GenerateReqInput(
+            text=["describe", "again"],
+            image_data=[[self.IMAGE, self.IMAGE], [self.IMAGE, self.IMAGE]],
+            sampling_params={"max_new_tokens": 4},
+        )
+        with self.assertRaises(HTTPException) as ctx:
+            self._drive(obj, encoder_failure=True)
+        self.assertEqual(ctx.exception.status_code, 503)
+        self.assertEqual(self.seen["local"], [])
+        self.assertEqual(self.seen["wire"], [])
+        self.assertFalse(self.tm.rid_to_state)
+
+    def test_adaptive_single_image_keeps_local_processing(self):
+        # Pin the dispatch threshold so the test is independent of the
+        # process environment: one image must stay below it.
+        with envs.SGLANG_ENCODER_DISPATCH_MIN_ITEMS.override(2):
+            get_context().override(
+                "epd-flag-test-adaptive", enable_adaptive_dispatch_to_encoder=True
+            )
+            obj = GenerateReqInput(
+                text="describe",
+                image_data=[self.IMAGE],
+                sampling_params={"max_new_tokens": 4},
+            )
+            _, seen = self._drive(obj)
+
+        self.assertEqual(seen["encode"], [])
+        self.assertEqual(len(seen["local"]), 1)
+        self.assertEqual(len(seen["wire"]), 1)
+        self.assertEqual(list(seen["wire"][0].input_ids), self.LOCAL_IDS)
+        self.assertFalse(self.tm.rid_to_state)
+
+    def test_adaptive_batch_single_image_keeps_existing_local_policy(self):
+        # Batched requests are rejected by the adaptive dispatch policy
+        # regardless of the threshold; pin it for the same reason as above.
+        with envs.SGLANG_ENCODER_DISPATCH_MIN_ITEMS.override(2):
+            get_context().override(
+                "epd-flag-test-adaptive", enable_adaptive_dispatch_to_encoder=True
+            )
+            obj = GenerateReqInput(
+                text=["describe", "again"],
+                image_data=[[self.IMAGE], [self.IMAGE]],
+                sampling_params={"max_new_tokens": 4},
+            )
+            _, seen = self._drive(obj)
+
+        self.assertEqual(seen["encode"], [])
+        self.assertEqual(len(seen["local"]), 2)
+        self.assertEqual(len(seen["wire"]), 2)
+        for wire in seen["wire"]:
+            self.assertEqual(list(wire.input_ids), self.LOCAL_IDS)
+        self.assertFalse(self.tm.rid_to_state)
 
 
 if __name__ == "__main__":

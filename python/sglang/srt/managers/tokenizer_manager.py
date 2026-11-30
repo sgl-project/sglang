@@ -4843,6 +4843,16 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             else:
                 obj.need_wait_for_mm_inputs = False
 
+            # _init_req_state cached the sub-requests before this decision.
+            # The tokenizer-side receiver consumes those objects, so update
+            # every cached slice, including the parallel-sampling entries.
+            if (
+                get_disagg().encoder_transfer_backend == "zmq_to_tokenizer"
+                and not obj.is_single
+            ):
+                for i in range(len(obj.rid)):
+                    obj[i].need_wait_for_mm_inputs = obj.need_wait_for_mm_inputs
+
     def convert_to_span_attrs(
         self,
         state: ReqState,
