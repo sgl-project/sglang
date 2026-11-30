@@ -23,8 +23,8 @@ use tonic::{Code, Status};
 use super::core::{CoreError, ReceivedAs};
 use super::handlers::{CoreCall, CoreHandle};
 use super::http::openai::chat::{
-    OutputParsing, SamplingDefaults, chat_sampling, prepare_chat_prompt, starts_in_reasoning,
-    unary_chat_response,
+    OutputParsing, SamplingDefaults, chat_sampling, prepare_chat_prompt,
+    resolve_chat_reasoning_state, unary_chat_response,
 };
 use super::http::openai::pd_routing::PDRoutingFields;
 use super::http::openai::{ChatFormatter, unix_seconds_u32};
@@ -1133,7 +1133,7 @@ impl Responses<'_> {
         }
         let rendered: RenderedChat = prepare_chat_prompt(
             formatter,
-            body,
+            body.clone(),
             &mut chat_request,
             &self.server_args.default_chat_template_kwargs,
         )
@@ -1178,8 +1178,14 @@ impl Responses<'_> {
         if let Some(schema) = plan.json_schema.clone() {
             sampling.json_schema = Some(schema);
         }
-        let starts_in_reasoning =
-            starts_in_reasoning(reasoning_parser.as_deref(), rendered.prompt.as_str());
+        let force_reasoning = resolve_chat_reasoning_state(
+            formatter,
+            reasoning_parser.as_deref(),
+            &body,
+            &self.server_args.default_chat_template_kwargs,
+            rendered.prompt.as_str(),
+            &mut sampling,
+        );
         let routing = PDRoutingFields {
             bootstrap_host: request.bootstrap_host.clone(),
             bootstrap_port: request.bootstrap_port.clone(),
@@ -1223,7 +1229,7 @@ impl Responses<'_> {
             parsing: OutputParsing::Text {
                 reasoning_parser,
                 reasoning_options: ReasoningOptions {
-                    force_reasoning: starts_in_reasoning.then_some(true),
+                    force_reasoning,
                     ..Default::default()
                 },
                 tool_parser: parser,
@@ -2109,5 +2115,75 @@ mod tests {
         assert!(encoded.starts_with(ENCRYPTED_REASONING_PREFIX));
         assert_eq!(decode_reasoning_state(&encoded).as_deref(), Some("why not"));
         assert_eq!(decode_reasoning_state("nope"), None);
+    }
+
+    #[tokio::test]
+    async fn kimi_k3_submit_respects_reasoning_effort_and_keeps_special_tokens() {
+        use crate::api_server::handlers::{CoreConfig, CoreHandle, CoreMetadata};
+        use crate::message::request::RequestKind;
+        use crate::tokenizer_manager::wiring::TmEvent;
+
+        let server_args = ServerArgs {
+            reasoning_parser: Some("kimi_k3".into()),
+            served_model_name: "m".into(),
+            ..Default::default()
+        };
+        let (tx, rx) = flume::unbounded::<TmEvent>();
+        let core = CoreHandle::new(
+            tx,
+            flume::unbounded().0,
+            CoreConfig {
+                response_capacity: 4,
+                response_activity: Default::default(),
+                startup_ready: true,
+                is_disaggregation: false,
+                mm_limits: Default::default(),
+                multimodal: false,
+                peer_endpoints: vec![],
+                metadata: CoreMetadata::from(&server_args),
+                metrics: None,
+                request_log: None,
+                generate_validator: None,
+                abort_hook: None,
+            },
+        );
+        let formatter = ChatFormatter::KimiK3;
+        let responses = Responses {
+            core: &core,
+            chat_formatter: Some(&formatter),
+            server_args: &server_args,
+        };
+        for (reasoning, expected_force) in [
+            (Some(json!({"effort": "none"})), Some(false)),
+            (None, Some(true)),
+        ] {
+            let mut payload = json!({
+                "model": "m",
+                "store": false,
+                "input": [{"role": "user", "content": "hi"}],
+            });
+            if let Some(reasoning) = reasoning {
+                payload["reasoning"] = reasoning;
+            }
+            let req: api::OpenAiResponsesRequest = serde_json::from_value(payload).unwrap();
+            let submitted = responses.submit(&req, false).await.unwrap();
+            let OutputParsing::Text {
+                reasoning_options, ..
+            } = submitted.parsing
+            else {
+                panic!("expected text output parsing");
+            };
+            assert_eq!(reasoning_options.force_reasoning, expected_force);
+            let TmEvent::Intake { request, .. } = rx.try_recv().unwrap() else {
+                panic!("expected generation intake");
+            };
+            let RequestKind::Generate(generate) = request.kind else {
+                panic!("expected generate request");
+            };
+            assert!(
+                !generate.sampling_params.skip_special_tokens,
+                "Kimi K3 must preserve special tokens on /v1/responses"
+            );
+        }
     }
 }

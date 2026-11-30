@@ -10,17 +10,25 @@ import json
 import pathlib
 import sys
 import tempfile
-from types import SimpleNamespace
 
 from huggingface_hub import hf_hub_download
 from tokenizers import AddedToken
 
-from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
-from sglang.srt.entrypoints.openai.serving_chat import (
-    OpenAIServingChat,
-    ThinkingMode,
-    normalize_assistant_tool_call_arguments,
+# Both fixture suites exercise the same serving entry point with different vocabularies.
+sys.path.insert(
+    0,
+    str(
+        pathlib.Path(__file__).resolve().parents[3]
+        / "rust/sglang-processor/tests/scripts"
+    ),
 )
+from generate_parity import (  # noqa: E402
+    generate_chat_ids,
+    publish,
+    reset_context,
+    serving_chat,
+)
+from sglang.srt.server_args import ServerArgs  # noqa: E402
 
 REVISION = "f831ab66814297da540d832a5235f8e904f29d06"
 for name in ("encoding_k3.py", "tokenization_kimi.py"):
@@ -42,31 +50,26 @@ with tempfile.NamedTemporaryFile(suffix=".model", mode="w+") as model:
     model.write(vocab)
     model.flush()
     tokenizer = TikTokenTokenizer(model.name, **config)
-server = object.__new__(OpenAIServingChat)
-server.chat_encoding_spec = "kimi_k3"
-# A server without a reasoning parser or a custom encoding adapter, as the
-# router renders: the assistant prefix is appended with no answer opener.
-server._encoding_adapter = None
-server._reasoning_detector = None
-server.tokenizer_manager = SimpleNamespace(tokenizer=tokenizer)
+checkpoint = str(pathlib.Path(source).parent)
+model = "moonshotai/Kimi-K3"
+reset_context()
+publish(ServerArgs(model_path=checkpoint), role="tokenizer")
+server = serving_chat(
+    model, checkpoint, REVISION, {"model_type": "kimi_k3"}, tokenizer, "kimi_k3"
+)
+server.default_chat_template_kwargs = None
 cases = json.loads((fixture / "prompts.json").read_text())
 for case in cases:
     data = copy.deepcopy(case["request"])
     if "repeat" in case:
         data["messages"][0]["content"] *= case["repeat"]
-    request = ChatCompletionRequest(**data)
-    # _convert_to_internal_request runs before _encode_messages and promotes
-    # the request kwarg over the top-level effort.
-    if request.chat_template_kwargs:
-        effort = request.chat_template_kwargs.pop("reasoning_effort", None)
-        if effort is not None:
-            request.reasoning_effort = effort
-    messages = [message.model_dump() for message in request.messages]
-    for message in messages:
-        normalize_assistant_tool_call_arguments(message, strict=False)
-    ids = server._encode_messages(
-        messages, request, ThinkingMode.THINKING, image_data=[]
-    )
+    for field in ("error", "token_count", "sha256"):
+        case.pop(field, None)
+    try:
+        ids = generate_chat_ids(server, data)
+    except ValueError as error:
+        case["error"] = str(error)
+        continue
     case["token_count"] = len(ids)
     case["sha256"] = hashlib.sha256(
         b"".join(token.to_bytes(4, "little") for token in ids)

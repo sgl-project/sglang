@@ -176,7 +176,7 @@ pub async fn serve(
     // they stay on the typed handler.
     let openai_chat = chat_formatter
         .as_ref()
-        .filter(|formatter| !matches!(formatter, openai::ChatFormatter::Legacy(_)))
+        .filter(|formatter| formatter.supports_openai_lowering())
         .zip(tokenizer)
         .map(|(formatter, tokenizer)| openai::OpenAiChat::new(&server_args, formatter, tokenizer));
     let generation_policy = GenerationPolicy::from(server_args.as_ref());
