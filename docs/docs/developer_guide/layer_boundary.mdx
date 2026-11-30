@@ -241,7 +241,7 @@ The `--boundary-reduction` option controls optional FFN output transport choices
 | `ar` | All-reduce path |
 | `rs` | Fixed-size reduce-scatter where eligible |
 | `rsv` | Variable-size attention-DP reduce-scatter (RSv) where eligible |
-| `rs+rsv` | Both scatter choices where eligible, with RSv tried first |
+| `rs+rsv` | Prefer eligible fixed-size reduce-scatter on equal-length `MAX_LEN` batches; otherwise try RSv, then fall back to all-reduce |
 | `auto` | Default. Resolves a per-architecture policy during server-argument processing; a separate draft checkpoint resolves its own `speculative_boundary_reduction`. See [FFN boundary reduction](/docs/advanced_features/server_arguments#ffn-boundary-reduction) |
 
 Required attention and MoE collectives are unaffected. These are permissions, not commands to force unsupported collectives; an ineligible optional scatter falls back to the all-reduce path. Shape, topology, producer behavior, and required token movement still constrain the selected path. The resolved policy must be available before model construction. Model defaults are defined in `python/sglang/srt/arg_groups/boundary_reduction.py`. Reduction fusion has its own backend enablement and eligibility checks; selecting `ar` alone does not disable all-reduce fusion.
