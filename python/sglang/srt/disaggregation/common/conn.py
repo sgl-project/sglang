@@ -350,6 +350,11 @@ class CommonKVManager(BaseKVManager):
     DEFAULT_PREFILL_FAILURE_REASON = (
         "Failed to get kvcache from prefill instance, it might be dead"
     )
+    _BOOTSTRAP_FAILURE_REASON = "Prefill bootstrap failed"
+    _GENERIC_PREFILL_FAILURE_REASONS = (
+        DEFAULT_PREFILL_FAILURE_REASON,
+        _BOOTSTRAP_FAILURE_REASON,
+    )
 
     def __init__(
         self,
@@ -909,15 +914,27 @@ class CommonKVManager(BaseKVManager):
                     self.request_status[bootstrap_room] = max(current, status)
                 return
             if failure_reason is not None:
-                # A receiver can retire this room while a peer's failure is in flight.
-                # Publish the reason with the status, preserving a prior local cause.
+                # Older peers can send a generic bootstrap notification before
+                # their specific transfer error. Keep the first specific cause.
                 with self.failure_lock:
-                    self.failure_records.setdefault(bootstrap_room, failure_reason)
+                    recorded = self.failure_records.get(bootstrap_room)
+                    if recorded is None or (
+                        recorded in self._GENERIC_PREFILL_FAILURE_REASONS
+                        and failure_reason not in self._GENERIC_PREFILL_FAILURE_REASONS
+                    ):
+                        self.failure_records[bootstrap_room] = failure_reason
             self.request_status[bootstrap_room] = KVPoll.Failed
             if self.deferred_bootstrap is None:
                 return
             notification = self.deferred_bootstrap.fail(bootstrap_room)
-        self._notify_bootstrap(bootstrap_room, notification)
+            if notification is None:
+                return
+            # The receiver can report this first notification immediately.
+            with self.failure_lock:
+                failure_reason = self.failure_records.get(bootstrap_room)
+        self._notify_bootstrap(
+            bootstrap_room, notification, failure_reason=failure_reason
+        )
 
     def send_record(self, bootstrap_room: int) -> SendRecord:
         """The room's send record, created by its first send (scheduler
@@ -952,7 +969,13 @@ class CommonKVManager(BaseKVManager):
         if self._send_records is not None:
             self._send_records.pop(bootstrap_room, None)
 
-    def _notify_bootstrap(self, room: int, notification: BootstrapNotification) -> None:
+    def _notify_bootstrap(
+        self,
+        room: int,
+        notification: BootstrapNotification,
+        *,
+        failure_reason: Optional[str] = None,
+    ) -> None:
         if notification is None:
             return
         endpoint, failed = notification
@@ -962,7 +985,9 @@ class CommonKVManager(BaseKVManager):
             targets=[endpoint],
             bootstrap_room=room,
             status=KVPoll.Failed if failed else KVPoll.WaitingForInput,
-            failure_reason="Prefill bootstrap failed" if failed else None,
+            failure_reason=(failure_reason or self._BOOTSTRAP_FAILURE_REASON)
+            if failed
+            else None,
         )
 
     def _handle_bootstrap_message(self, msg: List[bytes]) -> bool:
@@ -1208,10 +1233,16 @@ class CommonKVManager(BaseKVManager):
         failure_reason: Optional[str] = None,
     ) -> None:
         """Decode-side handling of one prefill rank's bootstrap/transfer status."""
+        if status == KVPoll.Failed:
+            # Observe the room and publish the failure under the same status
+            # lock. A separate existence check can observe a previous receiver.
+            self.update_status(
+                bootstrap_room,
+                KVPoll.Failed,
+                failure_reason=failure_reason or self.DEFAULT_PREFILL_FAILURE_REASON,
+            )
+            return
         if bootstrap_room not in self.request_status:
-            # The room concluded and was cleared. Recording a failure now would
-            # leave an entry that a later request reusing this bootstrap_room
-            # would pick up as its own root cause.
             logger.debug("Dropping late status for cleared room %s", bootstrap_room)
             return
         if status == KVPoll.WaitingForInput and self.defer_decode_allocation:
@@ -1244,13 +1275,6 @@ class CommonKVManager(BaseKVManager):
                 if handler.is_staging_room(bootstrap_room):
                     handler.submit_last_scatter_async(bootstrap_room)
             self.update_status(bootstrap_room, KVPoll.Success)
-            return
-        if status == KVPoll.Failed:
-            self.update_status(
-                bootstrap_room,
-                KVPoll.Failed,
-                failure_reason=failure_reason or self.DEFAULT_PREFILL_FAILURE_REASON,
-            )
             return
         logger.warning(
             "Ignoring non-terminal status %s for room %s from prefill rank %s",
@@ -1532,7 +1556,7 @@ class CommonKVManager(BaseKVManager):
         ``AbortReq``.
         """
         with kv_receiver._lifecycle_lock:
-            if self.defer_decode_allocation and (
+            if (
                 not kv_receiver._owns_bootstrap_room
                 or kv_receiver.conclude_state == KVPoll.Success
                 or self.request_status.get(kv_receiver.bootstrap_room) == KVPoll.Success
@@ -2893,8 +2917,9 @@ class CommonKVReceiver(BaseKVReceiver):
         self.bootstrap_room = bootstrap_room
         self.bootstrap_addr = bootstrap_addr
         self.kv_mgr = mgr
-        if mgr.defer_decode_allocation:
-            self._lifecycle_lock = threading.RLock()
+        # Retraction can submit an asynchronous prefill recompute in either
+        # allocation policy. Its failure callback races polling and retirement.
+        self._lifecycle_lock = threading.RLock()
         self.conclude_state: Optional[KVPoll] = None
         self.require_staging: bool = False
         # Filled by send_metadata; staging cleanup can run before it under overlap.

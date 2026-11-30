@@ -962,6 +962,7 @@ class TestCommonKVManagerPrefillRecompute(unittest.TestCase):
         mgr._prefill_recompute_executor_lock = threading.Lock()
         mgr._prefill_recompute_sessions = threading.local()
         mgr.waiting_timeout = 300
+        mgr.request_status = {7: KVPoll.Bootstrapping}
         mgr.failure_records = {}
         mgr.failure_lock = threading.Lock()
         # Only the attn-tp/attn-cp group leader on the first PP stage issues the

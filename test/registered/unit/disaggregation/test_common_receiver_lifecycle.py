@@ -64,18 +64,37 @@ class TestReceiverFailureLifecycle(unittest.TestCase):
                 with self.assertRaisesRegex(KVTransferError, "second transfer failed"):
                     replacement.failure_exception()
 
-    def test_failure_reply_racing_receiver_retirement_leaves_no_record(self):
+    def test_early_failure_observed_before_retirement_cannot_fail_replacement(self):
+        self._check_failure_racing_replacement(deferred=False)
+
+    def test_deferred_failure_observed_before_retirement_cannot_fail_replacement(self):
+        self._check_failure_racing_replacement(deferred=True)
+
+    def _check_failure_racing_replacement(self, *, deferred):
+        self.decode.defer_decode_allocation = deferred
         receiver = MooncakeKVReceiver(self.decode, "prefill:8998", 42)
-        checked = threading.Event()
-        resume = threading.Event()
+        observed, replaced = threading.Event(), threading.Event()
+
+        def after_lookup():
+            if observed.is_set():
+                return
+            locked = self.decode._status_lock.locked()
+            observed.set()
+            # Only an unlocked observation allows retirement before
+            # the reply commits. Force that interleaving if it exists.
+            if not locked and not replaced.wait(timeout=5):
+                raise TimeoutError("receiver was not replaced")
 
         class Statuses(dict):
             def __contains__(self, key):
                 present = super().__contains__(key)
-                checked.set()
-                if not resume.wait(timeout=5):
-                    raise TimeoutError("failure reply did not resume")
+                after_lookup()
                 return present
+
+            def get(self, key, default=None):
+                status = super().get(key, default)
+                after_lookup()
+                return status
 
         self.decode.request_status = Statuses(self.decode.request_status)
         with ThreadPoolExecutor(max_workers=1) as executor:
@@ -84,15 +103,49 @@ class TestReceiverFailureLifecycle(unittest.TestCase):
                 bootstrap_room=42,
                 status=KVPoll.Failed,
                 prefill_rank=0,
+                failure_reason="old prefill failure",
             )
             try:
-                self.assertTrue(checked.wait(timeout=5))
+                self.assertTrue(observed.wait(timeout=5))
                 receiver.clear()
+                self.assertNotIn(42, self.decode.failure_records)
+                replacement = MooncakeKVReceiver(self.decode, "prefill:8998", 42)
             finally:
-                resume.set()
+                replaced.set()
             pending.result(timeout=5)
-        self.assertEqual(self.decode.request_status, {})
-        self.assertEqual(self.decode.failure_records, {})
+        self.assertEqual(replacement.poll(), KVPoll.Bootstrapping)
+        self.assertNotIn(42, self.decode.failure_records)
+        replacement.clear()
+
+    def test_early_recompute_error_after_retirement_leaves_new_receiver_alone(self):
+        self.decode.defer_decode_allocation = False
+        old = MooncakeKVReceiver(self.decode, "prefill:8998", 42)
+        old.clear()
+        self.decode._fail_prefill_recompute(old, "old HTTP error")
+        self.assertNotIn(42, self.decode.failure_records)
+
+        replacement = MooncakeKVReceiver(self.decode, "prefill:8998", 42)
+        self.decode.apply_prefill_status(
+            bootstrap_room=42,
+            status=KVPoll.Failed,
+            prefill_rank=0,
+            failure_reason="new prefill failure",
+        )
+        self.decode._fail_prefill_recompute(old, "old HTTP error")
+        with self.assertRaisesRegex(KVTransferError, "new prefill failure"):
+            replacement.failure_exception()
+
+    def test_specific_peer_error_supersedes_legacy_bootstrap_fallback(self):
+        receiver = MooncakeKVReceiver(self.decode, "prefill:8998", 42)
+        for reason in ("Prefill bootstrap failed", "state transfer failed", None):
+            self.decode.apply_prefill_status(
+                bootstrap_room=42,
+                status=KVPoll.Failed,
+                prefill_rank=0,
+                failure_reason=reason,
+            )
+        with self.assertRaisesRegex(KVTransferError, "state transfer failed"):
+            receiver.failure_exception()
 
 
 if __name__ == "__main__":
