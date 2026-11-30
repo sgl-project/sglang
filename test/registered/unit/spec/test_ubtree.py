@@ -54,7 +54,8 @@ class TestUBTreeKernelCompatibility(CustomTestCase):
                 "intermediate_states_buffer intermediate_state_indices cache_steps "
                 "retrieve_parent_token cache_ring replayssm_rawv replayssm_rawk "
                 "replayssm_g replayssm_beta ring_indices match_cutedsl_decode "
-                "round_beta_to_input_dtype",
+                "round_beta_to_input_dtype u_states_buffer k_states_buffer "
+                "g_states_buffer",
                 {"tree_depths": object(), "force_factorized_tree": True},
             ),
         )
@@ -572,17 +573,11 @@ class TestUBTreeRequestValidation(CustomTestCase):
             exec_cfg.deterministic.enable_deterministic_inference = True
             self.assertIn("deterministic", validate_ubtree_request(req))
 
+        from sglang.srt.sampling.sampling_batch_info import SamplingFacts
         from sglang.srt.speculative.ubtree_worker_v2 import UBTreeWorkerV2
 
         base_info = SimpleNamespace(
-            is_all_greedy=True,
-            need_top_k_sampling=False,
-            need_top_p_sampling=False,
-            need_min_p_sampling=False,
-            step_penalties=None,
-            logit_bias=None,
-            has_custom_logit_processor=False,
-            watermark=None,
+            facts=SamplingFacts(all_greedy=True),
             sampling_seed=None,
         )
         self.assertTrue(
@@ -594,13 +589,15 @@ class TestUBTreeRequestValidation(CustomTestCase):
             SimpleNamespace(sampling_info=base_info, has_grammar=True),
             SimpleNamespace(
                 sampling_info=SimpleNamespace(
-                    **(vars(base_info) | {"watermark": object()})
+                    facts=SamplingFacts(all_greedy=True, watermark=True),
+                    sampling_seed=None,
                 ),
                 has_grammar=False,
             ),
             SimpleNamespace(
                 sampling_info=SimpleNamespace(
-                    **(vars(base_info) | {"logit_bias": object()})
+                    facts=SamplingFacts(all_greedy=True, logit_bias=True),
+                    sampling_seed=None,
                 ),
                 has_grammar=False,
             ),

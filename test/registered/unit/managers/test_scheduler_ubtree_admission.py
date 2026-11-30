@@ -12,7 +12,7 @@ from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.scheduler_test_utils import idle_penalty_status_pool
+from sglang.test.scheduler_test_utils import idle_sampling_params_pool
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
@@ -70,7 +70,7 @@ class TestSchedulerUBTreeAdmission(CustomTestCase):
         scheduler.hisparse_coordinator = None
         scheduler.uocr_runtime = None
         scheduler._embedding_preserve_last_token_id = False
-        scheduler.penalty_status_pool = idle_penalty_status_pool()
+        scheduler.sampling_params_pool = idle_sampling_params_pool()
         scheduler.init_request_retirer()
         scheduler._add_request_to_queue = Mock()
 

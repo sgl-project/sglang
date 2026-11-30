@@ -639,20 +639,16 @@ def test_worker_commits_once_and_keeps_scheduler_outputs_alive(
     epilogue = worker._verify_epilogue = CountingEpilogue(
         max_bs=1, node_count=5, max_depth=3, device="cuda"
     )
+    from sglang.srt.sampling.sampling_batch_info import SamplingFacts
+
     batch = SimpleNamespace(
         forward_mode=ForwardMode.DECODE,
         is_extend_in_batch=False,
         return_logprob=False,
         has_grammar=False,
         sampling_info=SimpleNamespace(
-            is_all_greedy=True,
-            need_top_k_sampling=False,
-            need_top_p_sampling=False,
-            need_min_p_sampling=False,
-            step_penalties=None,
-            logit_bias=None,
-            has_custom_logit_processor=False,
-            watermark=None,
+            facts=SamplingFacts(all_greedy=True),
+            sampling_seed=None,
         ),
         spec_info=DFlashDraftInputV2.create_idle_input(device="cuda"),
         seq_lens=torch.tensor([3], dtype=torch.int32, device="cuda"),
@@ -703,7 +699,7 @@ def test_worker_commits_once_and_keeps_scheduler_outputs_alive(
     monkeypatch.setattr(
         worker_module,
         "eagle_prepare_for_verify",
-        lambda verify_input, pool, batch, target_worker, *, route: (
+        lambda verify_input, pool, batch, target_worker: (
             forward,
             graph_replay,
         ),
@@ -727,6 +723,7 @@ def test_worker_commits_once_and_keeps_scheduler_outputs_alive(
 
 def test_worker_rejects_penalties_before_prefill():
     from sglang.srt.model_executor.forward_mode import ForwardMode
+    from sglang.srt.sampling.sampling_batch_info import SamplingFacts
     from sglang.srt.speculative.ubtree_worker_v2 import UBTreeWorkerV2
 
     worker = UBTreeWorkerV2.__new__(UBTreeWorkerV2)
@@ -736,14 +733,8 @@ def test_worker_rejects_penalties_before_prefill():
         return_logprob=False,
         has_grammar=False,
         sampling_info=SimpleNamespace(
-            is_all_greedy=True,
-            need_top_k_sampling=False,
-            need_top_p_sampling=False,
-            need_min_p_sampling=False,
-            step_penalties=None,
-            logit_bias={1: 1},
-            has_custom_logit_processor=False,
-            watermark=None,
+            facts=SamplingFacts(all_greedy=True, logit_bias=True),
+            sampling_seed=None,
         ),
     )
     with pytest.raises(ValueError, match="without penalties"):
@@ -1111,12 +1102,14 @@ def test_sampling_and_tree_walk_match_joint_ar_distribution(
     )
     candidates = torch.tensor([tokens], device="cuda").repeat(num_draws, 1)
     logits = node_logits.cuda().repeat(num_draws, 1)
+    from sglang.srt.sampling.sampling_batch_info import SamplingFacts
+
     info = SimpleNamespace(
         temperatures=torch.tensor([[temperature]], device="cuda"),
         top_ks=torch.tensor([top_k], dtype=torch.int32, device="cuda"),
         top_ps=torch.tensor([top_p], device="cuda"),
         min_ps=torch.tensor([min_p], device="cuda"),
-        need_min_p_sampling=min_p > 0,
+        facts=SamplingFacts(need_min_p=min_p > 0),
     )
     generator = torch.Generator(device="cuda").manual_seed(7183)
     seed = torch.empty(1, dtype=torch.int64, device="cuda")
@@ -1210,13 +1203,14 @@ def test_sampling_graph_refreshes_coins_parameters_and_logits(monkeypatch):
         metadata,
         width,
     )
+    from sglang.srt.sampling.sampling_batch_info import SamplingFacts
+
     sampling_info = SimpleNamespace(
         temperatures=torch.ones((1, 1), device="cuda"),
         top_ks=torch.tensor([20], dtype=torch.int32, device="cuda"),
         top_ps=torch.ones((1,), device="cuda"),
         min_ps=torch.zeros((1,), device="cuda"),
-        need_min_p_sampling=False,
-        is_all_greedy=False,
+        facts=SamplingFacts(all_greedy=False, need_min_p=False),
         sampling_seed=None,
     )
     runner = UBTreeSamplingGraphRunner("cuda")
@@ -1256,7 +1250,7 @@ def test_sampling_graph_refreshes_coins_parameters_and_logits(monkeypatch):
         run()
         assert torch.all(captured.target_predict == 5)
 
-        sampling_info.need_min_p_sampling = True
+        sampling_info.facts = SamplingFacts(all_greedy=False, need_min_p=True)
         sampling_info.min_ps.fill_(0.9)
         sampling_info.top_ps.fill_(1.0)
         run()
@@ -1400,13 +1394,14 @@ def test_verify_graphs_retain_materializer_workspace_after_prefill_growth(
     assert all(ref() is not None for ref in target_refs)
     sampling_refs = workspace_refs()
     runner = sampling_graph.UBTreeSamplingGraphRunner("cuda")
+    from sglang.srt.sampling.sampling_batch_info import SamplingFacts
+
     sampling_info = SimpleNamespace(
         temperatures=torch.ones(1, 1, device="cuda"),
         top_ks=torch.tensor([20], dtype=torch.int32, device="cuda"),
         top_ps=torch.tensor([0.95], device="cuda"),
         min_ps=torch.zeros(1, device="cuda"),
-        need_min_p_sampling=False,
-        is_all_greedy=False,
+        facts=SamplingFacts(all_greedy=False, need_min_p=False),
         sampling_seed=None,
     )
 

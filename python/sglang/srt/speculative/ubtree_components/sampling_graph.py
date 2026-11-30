@@ -44,7 +44,7 @@ def _sample_target_tokens(
     probs = torch.softmax(logits / sampling_info.temperatures, dim=-1)
     top_ks = torch.repeat_interleave(sampling_info.top_ks, node_count, dim=0)
     top_ps = torch.repeat_interleave(sampling_info.top_ps, node_count, dim=0)
-    if sampling_info.need_min_p_sampling:
+    if sampling_info.facts.need_min_p:
         probs = top_p_renorm_prob(probs, top_ps)
         probs = top_k_renorm_prob(probs, top_ks)
         min_ps = torch.repeat_interleave(sampling_info.min_ps, node_count, dim=0)
@@ -137,7 +137,7 @@ class UBTreeSamplingGraphRunner:
             top_ks=torch.empty_like(sampling_info.top_ks),
             top_ps=torch.empty_like(sampling_info.top_ps),
             min_ps=torch.empty_like(sampling_info.min_ps),
-            need_min_p_sampling=bool(sampling_info.need_min_p_sampling),
+            facts=sampling_info.facts,
         )
         self._stage_inputs(graph_sampling_info, sampling_info)
 
@@ -186,9 +186,9 @@ class UBTreeSamplingGraphRunner:
         forward_batch: ForwardBatch,
         can_run_cuda_graph: bool,
     ) -> UBTreeVerifyResult:
-        if forward_batch.batch_size != 1 or sampling_info.is_all_greedy:
+        if forward_batch.batch_size != 1 or sampling_info.facts.all_greedy:
             raise ValueError("UBTREE sampling tail requires one non-greedy request")
-        if sampling_info.sampling_seed is not None:
+        if sampling_info.facts.seeded or sampling_info.sampling_seed is not None:
             raise ValueError("UBTREE does not support deterministic sampling yet")
 
         logits = logits[: epilogue.node_count]
@@ -218,7 +218,7 @@ class UBTreeSamplingGraphRunner:
         # must not reuse a tail that still reads previous allocations.
         key = (
             id(epilogue),
-            bool(sampling_info.need_min_p_sampling),
+            bool(sampling_info.facts.need_min_p),
             *(
                 (tensor.data_ptr(), tensor.shape, tensor.stride(), tensor.dtype)
                 if tensor is not None

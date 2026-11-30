@@ -257,6 +257,7 @@ class UBTreeWorkerV2(DFlashWorkerV2):
         memory_pool_config=None,
         req_to_token_pool=None,
         token_to_kv_pool_allocator=None,
+        sampling_params_pool=None,
     ):
         # DFlash only needs these objects while allocating its aliased draft
         # pool, whereas UBTree also consumes them later in the EAGLE verify
@@ -267,6 +268,7 @@ class UBTreeWorkerV2(DFlashWorkerV2):
             memory_pool_config=memory_pool_config,
             req_to_token_pool=req_to_token_pool,
             token_to_kv_pool_allocator=token_to_kv_pool_allocator,
+            sampling_params_pool=sampling_params_pool,
         )
         if req_to_token_pool is not None and token_to_kv_pool_allocator is not None:
             target_kvcache = token_to_kv_pool_allocator.get_kvcache()
@@ -454,16 +456,12 @@ class UBTreeWorkerV2(DFlashWorkerV2):
         sampling_info = batch.sampling_info
         if sampling_info is None:
             return False
-        from sglang.srt.sampling.sampling_pipeline import VerifyRoute
-
-        if VerifyRoute.derive(
-            sampling_info,
-            has_grammar=batch.has_grammar,
-            has_watermark=sampling_info.watermark is not None,
-        ).adjusts_logits:
+        facts = sampling_info.facts
+        if batch.has_grammar or facts.edits_logits:
             return False
-        if not sampling_info.is_all_greedy and (
-            sampling_info.sampling_seed is not None
+        if not facts.all_greedy and (
+            facts.seeded
+            or sampling_info.sampling_seed is not None
             or get_exec().kernel.sampling_backend != "flashinfer"
             or get_exec().deterministic.enable_deterministic_inference
         ):
@@ -562,25 +560,17 @@ class UBTreeWorkerV2(DFlashWorkerV2):
         batch.spec_info = verify_input
         batch_size = tree.batch_size
         verify_epilogue = self._verify_epilogue
-        is_greedy = batch.sampling_info.is_all_greedy
+        is_greedy = batch.sampling_info.facts.all_greedy
         # The target model is captured once with its greedy tail. Sampling
         # must leave persistent state intact until its own path is selected.
         verify_epilogue.set_armed(is_greedy)
         if not tree.preverify_staged:
             verify_epilogue.begin_tree_step(tree, prefix_lens)
-        from sglang.srt.sampling.sampling_pipeline import VerifyRoute
-
-        verify_route = VerifyRoute.derive(
-            batch.sampling_info,
-            has_grammar=batch.has_grammar,
-            has_watermark=batch.sampling_info.watermark is not None,
-        )
         verify_forward_batch, can_run_cuda_graph = eagle_prepare_for_verify(
             verify_input,
             self.req_to_token_pool,
             batch,
             self.target_worker,
-            route=verify_route,
         )
         target_output = self.target_worker.forward_batch_generation(
             batch=None,
