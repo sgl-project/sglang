@@ -44,6 +44,25 @@ class TestSchedulerClearHiCacheStorage(unittest.TestCase):
                 self.assertIs(result.success, expected)
                 scheduler.tree_cache.clear_storage_backend.assert_called_once_with()
 
+    def test_failed_backend_does_not_log_success(self):
+        scheduler = Scheduler.__new__(Scheduler)
+        scheduler.enable_hierarchical_cache = True
+        scheduler.enable_lmcache = False
+        scheduler.tree_cache = SimpleNamespace(
+            clear_storage_backend=MagicMock(return_value=False)
+        )
+
+        with self.assertLogs(level="INFO") as logs:
+            result = scheduler.clear_hicache_storage_wrapped(ClearHiCacheReqInput())
+
+        self.assertFalse(result.success)
+        self.assertTrue(any(record.levelname == "WARNING" for record in logs.records))
+        self.assertFalse(
+            any(
+                "cleared successfully" in record.getMessage() for record in logs.records
+            )
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
