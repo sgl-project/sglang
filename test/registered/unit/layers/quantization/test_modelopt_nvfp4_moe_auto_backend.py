@@ -440,20 +440,22 @@ class TestNvFp4MoeAutoBackend(CustomTestCase):
     def test_marlin_refuses_padded_gated_shards_with_unequal_global_scales(self):
         """Marlin applies w1's global scale to both halves of w13, and pads a
         gated shard whose intermediate size is not a multiple of 64; such a
-        layer with unequal w1 and w3 scales stops before any weight is
-        touched, under auto on Hopper and an explicit marlin alike. Equal
+        layer whose w1 and w3 scales are not exactly equal stops before any
+        weight is touched, under auto on Hopper and an explicit marlin alike,
+        including scales 2e-9 and 8e-9 that torch.allclose calls equal. Equal
         scales, an aligned shard (handed to prep with the gate column) and
         non-gated layers go on to weight prep."""
         marlin = MoeRunnerBackend.MARLIN
-        for live, size, is_gated, unequal, raises in (
-            (MoeRunnerBackend.AUTO, 96, True, True, True),
-            (marlin, 96, True, True, True),
-            (MoeRunnerBackend.AUTO, 96, True, False, False),
-            (MoeRunnerBackend.AUTO, 128, True, True, False),
-            (MoeRunnerBackend.AUTO, 96, False, False, False),
+        for live, size, is_gated, (w1, w3), raises in (
+            (MoeRunnerBackend.AUTO, 96, True, (0.5, 0.25), True),
+            (marlin, 96, True, (0.5, 0.25), True),
+            (MoeRunnerBackend.AUTO, 96, True, (2e-9, 8e-9), True),
+            (MoeRunnerBackend.AUTO, 96, True, (0.5, 0.5), False),
+            (MoeRunnerBackend.AUTO, 128, True, (0.5, 0.25), False),
+            (MoeRunnerBackend.AUTO, 96, False, (0.5, 0.5), False),
         ):
             with self.subTest(
-                live=live.value, size=size, is_gated=is_gated, unequal=unequal
+                live=live.value, size=size, is_gated=is_gated, w1=w1, w3=w3
             ):
                 method, layer = _create_layer(
                     live,
@@ -464,9 +466,9 @@ class TestNvFp4MoeAutoBackend(CustomTestCase):
                 self.assertTrue(method.get_moe_runner_backend(None).is_marlin())
                 for param in layer.parameters():
                     param.data.copy_(torch.arange(param.numel()).view(param.shape))
-                layer.w13_weight_scale_2.data.fill_(0.5)
-                if unequal:
-                    layer.w13_weight_scale_2.data[2, 1] = 0.25
+                layer.w13_weight_scale_2.data.fill_(w1)
+                if is_gated:
+                    layer.w13_weight_scale_2.data[2, 1] = w3
                 before = {
                     name: param.detach().clone()
                     for name, param in layer.named_parameters()

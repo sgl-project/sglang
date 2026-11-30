@@ -195,18 +195,20 @@ class MiniMaxM3Nvfp4MoE(CompressedTensorsW4A4Nvfp4MoE):
         w13_global_scale = layer.w13_weight_global_scale.data.float()
         if w13_global_scale.dim() > 1:
             # Marlin carries one global scale per expert, so gate and up must
-            # agree; a checkpoint where they differ would be silently rescaled.
-            if w13_global_scale.shape[1] >= 2 and not torch.allclose(
-                w13_global_scale[:, 0], w13_global_scale[:, 1]
-            ):
+            # agree; a padded gated shard refuses columns that are not exactly
+            # equal, and any other shard where they differ is silently rescaled.
+            if w13_global_scale.shape[1] >= 2:
                 if layer.moe_runner_config.is_gated:
                     check_gated_w13_scale_collapse_for_marlin(
-                        layer.w13_weight_packed.shape[1] // 2
+                        intermediate_size=layer.w13_weight_packed.shape[1] // 2,
+                        w1_global_scale=w13_global_scale[:, 0],
+                        w3_global_scale=w13_global_scale[:, 1],
                     )
-                logger.warning_once(
-                    "Gate and up global scales differ; Marlin keeps only the "
-                    "gate scale and accuracy may be affected."
-                )
+                if not torch.allclose(w13_global_scale[:, 0], w13_global_scale[:, 1]):
+                    logger.warning_once(
+                        "Gate and up global scales differ; Marlin keeps only the "
+                        "gate scale and accuracy may be affected."
+                    )
             w13_global_scale = w13_global_scale[:, 0]
         layer.w13_weight_scale_2 = torch.nn.Parameter(
             w13_global_scale.reciprocal().contiguous(), requires_grad=False

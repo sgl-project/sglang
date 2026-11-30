@@ -22,7 +22,7 @@ class _ReachedWeightPrep(Exception):
     pass
 
 
-def _layer(intermediate_size: int) -> torch.nn.Module:
+def _layer(intermediate_size: int, w1: float, w3: float) -> torch.nn.Module:
     n, h = 4, 128
     layer = torch.nn.Module()
     layer.moe_runner_config = SimpleNamespace(is_gated=True)
@@ -36,16 +36,29 @@ def _layer(intermediate_size: int) -> torch.nn.Module:
             name,
             torch.nn.Parameter(torch.ones(shape, dtype=dtype), requires_grad=False),
         )
-    layer.w13_weight_global_scale.data[:, 1] = 4.0
+    layer.w13_weight_global_scale.data[:, 0] = w1
+    layer.w13_weight_global_scale.data[:, 1] = w3
     return layer
 
 
 class TestMiniMaxM3Nvfp4MarlinScales(CustomTestCase):
     def test_marlin_refuses_padded_gated_shards_with_unequal_global_scales(self):
+        """Scales 2e-9 and 8e-9 pass torch.allclose, yet Marlin would run the
+        up projection at one quarter of its checkpoint value; a padded shard
+        refuses them and leaves every parameter as loaded."""
         scheme = object.__new__(MiniMaxM3Nvfp4MoE)
-        for size, raises in ((96, True), (128, False)):
+        for size, w1, w3, raises in (
+            (96, 1.0, 4.0, True),
+            (96, 2e-9, 8e-9, True),
+            (96, 1.0, 1.0, False),
+            (128, 1.0, 4.0, False),
+        ):
+            layer = _layer(size, w1, w3)
+            before = {
+                name: param.detach().clone() for name, param in layer.named_parameters()
+            }
             with (
-                self.subTest(size=size),
+                self.subTest(size=size, w1=w1, w3=w3),
                 mock.patch.object(
                     marlin_utils_fp4,
                     "prepare_moe_nvfp4_layer_for_marlin",
@@ -60,7 +73,12 @@ class TestMiniMaxM3Nvfp4MarlinScales(CustomTestCase):
                     else self.assertRaises(_ReachedWeightPrep)
                 )
                 with expected:
-                    scheme._process_marlin_weights(_layer(size))
+                    scheme._process_marlin_weights(layer)
+                if raises:
+                    after = dict(layer.named_parameters())
+                    self.assertEqual(after.keys(), before.keys())
+                    for name, value in before.items():
+                        self.assertTrue(torch.equal(after[name], value), name)
 
 
 if __name__ == "__main__":

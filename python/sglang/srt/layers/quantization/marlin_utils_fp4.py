@@ -566,16 +566,20 @@ def _nvfp4_moe_marlin_padded_intermediate_size(
     return round_up(intermediate_size, 128 // num_shards)
 
 
-def check_gated_w13_scale_collapse_for_marlin(intermediate_size: int) -> None:
-    """Refuse a gated layer whose w1 and w3 global scales differ when Marlin
-    pads its shard; callers check the scales first."""
+def check_gated_w13_scale_collapse_for_marlin(
+    intermediate_size: int, w1_global_scale: torch.Tensor, w3_global_scale: torch.Tensor
+) -> None:
+    """Refuse a gated layer whose w1 and w3 global scale columns are not
+    exactly equal when Marlin pads its shard."""
     # Stopgap until #48931 applies the up projection's own global scale. Such
     # shards did not run on Marlin before it padded them; refuse them rather
-    # than run w3 on w1's scale.
+    # than run w3 on w1's scale. Exact: 2e-9 and 8e-9 pass torch.allclose.
     padded_size = _nvfp4_moe_marlin_padded_intermediate_size(
         intermediate_size, num_shards=2
     )
-    if padded_size != intermediate_size:
+    if padded_size != intermediate_size and not torch.equal(
+        w1_global_scale, w3_global_scale
+    ):
         raise ValueError(
             "The gate (w1) and up (w3) global weight scales of this NVFP4 MoE "
             "layer differ, and NVFP4 Marlin MoE applies the gate's global scale "
