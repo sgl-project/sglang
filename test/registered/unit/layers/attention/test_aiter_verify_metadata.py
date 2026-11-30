@@ -290,6 +290,7 @@ class TestFp8QAsmSelection(CustomTestCase):
                 self.assertIsNone(self._skip_reason(verify_qlen=qlen))
 
     def test_refuses_broken_2_to_4_token_windows(self):
+        """2-4 token windows give wrong output on the fp8-query kernel, so they must keep asm."""
         for qlen in (2, 3, 4):
             with self.subTest(qlen=qlen):
                 self.assertIn("ROCm/aiter#7007", self._skip_reason(verify_qlen=qlen))
@@ -514,7 +515,7 @@ class TestFp8QAsmPersistScope(CustomTestCase):
 
 class TestFp8QAsmLaunchMatchesPlan(CustomTestCase):
     """The opt-in launches with the schedule its metadata was planned with;
-    the default route launches exactly as before the opt-in existed."""
+    the default route launches with the module intra_batch_mode and the caller's split count."""
 
     def _launch_kwargs(
         self, *, verify, auto_kv_splits, fp8_q_asm=True, launch_has_fast_mode=True
@@ -707,8 +708,8 @@ class TestFp8QAsmQueryCast(CustomTestCase):
                 quant.assert_called_once()
 
     def test_default_wide_window_keeps_plain_cast(self):
-        """With the opt-in off, a >4-token window keeps the plain fp8 cast at a fresh unit scale,
-        as before the opt-in; the quant kernel is not called."""
+        """With the opt-in off, a >4-token window keeps the plain fp8 cast at a fresh unit scale;
+        the quant kernel is not called."""
         q, q_in, scale, _, be, quant = self._run_decode(enabled=False, qlen=8)
         quant.assert_not_called()
         self.assertTrue(

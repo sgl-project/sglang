@@ -137,7 +137,7 @@ class TestFp8QAsmMlaNumerics(CustomTestCase):
         )
         # The reference reads the KV as it was before the launch, and the launch must not change it.
         self.assertTrue(torch.equal(kv_all[1:].float(), kv_before.float()))
-        ref = _reference(q_ref, kv_before, kv_lens, qlen)
+        ref = _reference(q=q_ref, kv=kv_before, kv_lens=kv_lens, qlen=qlen)
         return out.float(), ref
 
     def test_decode_and_verify_windows_match_fp32(self):

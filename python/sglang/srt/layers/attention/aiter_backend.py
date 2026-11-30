@@ -215,10 +215,9 @@ _use_fp8_prefill_attn = (
 
 # Max qlen limitation of the asm ps kernels to handle q with bf16 dtype
 _MLA_ASM_PS_MAX_QLEN = 4
-# SGLANG_AITER_MLA_DECODE_BACKEND value for the persistent fp8-query ASM MLA route,
-# taken where _fp8_q_asm_mla_skip_reason allows.
+# SGLANG_AITER_MLA_DECODE_BACKEND value for the persistent fp8-query ASM MLA route.
 _MLA_FP8_Q_ASM_DECODE_BACKEND = "asm_fp8q"
-# 2-4 token windows return wrong output at 16 padded heads (ROCm/aiter#7007);
+# 2-4 token windows return wrong output at 16 padded heads; allow them once the AITER pin fixes ROCm/aiter#7007.
 # 5-8 fold onto aiter's qlen-4 kernel, faster than Gluon on MI355X only past ~128K context.
 _MLA_FP8_Q_ASM_QLENS = frozenset((1, *range(5, 8 + 1)))
 
@@ -1329,17 +1328,8 @@ class AiterAttnBackend(AttentionBackend):
                 log_mla_gluon_capability(logger)
 
             if fp8_q_asm_requested:
-                skip_reason = _fp8_q_asm_mla_skip_reason(
-                    gfx950=_is_gfx950(),
-                    zero_padded_h12_fp8=is_zero_padded_h12_fp8_mla(
-                        head_pad_mode=self.head_pad_mode,
-                        num_head=self.num_head,
-                        kv_cache_dtype=self.kv_cache_dtype,
-                    ),
-                    verify_backend=self.mla_verify_backend,
-                    dcp_world_size=self.dcp_world_size,
-                    is_draft_worker=model_runner.is_draft_worker,
-                    verify_qlen=self.num_draft_tokens or 1,
+                skip_reason = self._mla_fp8_q_asm_skip_reason(
+                    is_draft_worker=model_runner.is_draft_worker
                 )
                 self.use_mla_fp8_q_asm = skip_reason is None
                 logger.info(
@@ -1434,6 +1424,20 @@ class AiterAttnBackend(AttentionBackend):
         if self.kv_cache_dtype != fp8_dtype:
             return "auto"
         return "fp8_e4m3"
+
+    def _mla_fp8_q_asm_skip_reason(self, *, is_draft_worker: bool) -> Optional[str]:
+        return _fp8_q_asm_mla_skip_reason(
+            gfx950=_is_gfx950(),
+            zero_padded_h12_fp8=is_zero_padded_h12_fp8_mla(
+                head_pad_mode=self.head_pad_mode,
+                num_head=self.num_head,
+                kv_cache_dtype=self.kv_cache_dtype,
+            ),
+            verify_backend=self.mla_verify_backend,
+            dcp_world_size=self.dcp_world_size,
+            is_draft_worker=is_draft_worker,
+            verify_qlen=self.num_draft_tokens or 1,
+        )
 
     def _mla_ps_kernel_enabled(self) -> bool:
         # Draft extend reads _use_mla_ps_kernel and keeps the process default.
@@ -2428,7 +2432,7 @@ class AiterAttnBackend(AttentionBackend):
             # their KV, and that KV can be NaN. Gluon, the kernel this path
             # replaces, does not read row 0.
             k_buffer_flat[0].zero_()
-        # Draft extend has no persist metadata under PERSIST=0 and keeps its bf16 query.
+        # Draft extend has no persist metadata under PERSIST=0, so it skips the opt-in quantizer.
         fp8_q_asm_call = (
             self.use_mla_fp8_q_asm and kwargs.get("work_meta_data") is not None
         )
