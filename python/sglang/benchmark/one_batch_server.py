@@ -1054,6 +1054,9 @@ def run_one_case(
     reported_output_tokens: Optional[int] = None
     tic = time.perf_counter()
     if backend == "vllm":
+        pending_indices = set(range(len(input_ids)))
+        if not pending_indices:
+            raise ValueError("No input prompts in the vLLM benchmark batch.")
         with requests.post(
             gen_url,
             json=payload,
@@ -1065,7 +1068,6 @@ def run_one_case(
             # Get the TTFT of the last request in the batch
             last_ttft = 0.0
             # Parse OpenAI-compatible streaming format from vLLM
-            first_token_indices = set()
             for chunk in response.iter_lines(decode_unicode=False):
                 chunk = chunk.decode("utf-8")
                 if chunk and chunk.startswith("data:"):
@@ -1080,10 +1082,14 @@ def run_one_case(
                         reported_output_tokens = data["usage"].get("completion_tokens")
                     for choice in choices:
                         idx = choice["index"]
-                        if idx not in first_token_indices:
-                            first_token_indices.add(idx)
-                            if len(first_token_indices) == batch_size:
+                        if idx in pending_indices:
+                            pending_indices.remove(idx)
+                            if not pending_indices:
                                 last_ttft = time.perf_counter() - tic
+        if pending_indices:
+            raise RuntimeError(
+                f"No stream chunk received for request indices {sorted(pending_indices)}."
+            )
     else:
         # mmmu can silently return fewer prompts than requested.
         recorder = BatchStreamRecorder(batch_size=len(input_ids))
