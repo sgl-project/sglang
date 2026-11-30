@@ -15,7 +15,7 @@ Two entries run it:
   and `commit`.
 
 Each stage reads its step state from `SamplingBatchInfo`, which the scheduler
-builds at each launch (`set_step_state`). A verify differs only in what each
+builds at each launch (`set_rows`, `set_step_state`). A verify differs only in what each
 stage gets: several rows per request, the penalty along the draft tree or
 chain, a grammar mask built over the draft tree, and custom logit processors
 that read each row's draft prefix. Penalty and watermark keep
