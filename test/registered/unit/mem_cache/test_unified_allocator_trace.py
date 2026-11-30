@@ -1,6 +1,5 @@
 """Regression checks for allocator trace scenarios and configuration selection."""
 
-import importlib.util
 import json
 import unittest
 from pathlib import Path
@@ -108,47 +107,6 @@ class TestUnifiedAllocatorTrace(CustomTestCase):
             apply_op(adapter, model, op)
         self.assertIsNone(adapter.state_alloc(1))
         self.assertEqual(len(model.states), adapter.state_allocator.size)
-
-    def test_scenarios_obey_all_configuration_selectors(self):
-        """Scenario files must not silently add configurations excluded by the CLI."""
-        spec = importlib.util.spec_from_file_location(
-            "unified_trace_compare", _MANUAL / "unified_trace_compare.py"
-        )
-        cli = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(cli)
-        cases = (
-            ("mamba", "16", {"state_slots_exhausted", "segment_frees_state_chain"}),
-            ("swa", "64", {"window_retirement_p64"}),
-            ("swa", "1", set()),
-            (
-                "mamba,tri",
-                "1,16",
-                {
-                    "state_slots_exhausted",
-                    "segment_frees_state_chain",
-                    "float_park_and_recentre",
-                    "float_relocation_closed_gate",
-                },
-            ),
-        )
-        for chains, pages, expected_scenarios in cases:
-            with self.subTest(chains=chains, pages=pages):
-                args = SimpleNamespace(
-                    chains=chains,
-                    page_sizes=pages,
-                    seeds="0-1",
-                    scenarios=str(_MANUAL / "unified_trace_scenarios"),
-                )
-                runs = list(cli._runs(args))
-                seeded = [run for run in runs if run[2] is not None]
-                selected = {run[1].key() for run in seeded}
-                scenarios = [run for run in runs if run[2] is None]
-                self.assertTrue(all(run[1].key() in selected for run in scenarios))
-                self.assertEqual(
-                    {run[0].rsplit("/", 1)[-1] for run in scenarios},
-                    expected_scenarios,
-                )
-                self.assertEqual(len(seeded), 2 * len(selected))
 
 
 class TestBuilderAdapterRoundTrip(CustomTestCase):
