@@ -1,34 +1,40 @@
-"""Double-buffered prefetch of per-layer weights on a copy stream."""
+"""Double-buffered prefetch of per-layer weights on a shared copy-engine stream pool."""
 
 from __future__ import annotations
 
-from typing import Callable, Dict, List
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 import torch
 
 
 class SlotPrefetcher:
-    """Copies unit ``u`` into slot ``u % num_slots`` on a copy stream, ahead of the compute that reads it."""
+    """Copies unit ``u`` into slot ``u % num_slots`` across ``streams``, ahead of compute."""
 
     def __init__(
         self,
-        copy_unit: Callable[[int, torch.cuda.Stream], None],
+        copy_unit: Callable[[int, Sequence[torch.cuda.Stream]], None],
         *,
         num_slots: int,
         device: torch.device,
+        streams: Optional[Sequence[torch.cuda.Stream]] = None,
     ):
         self._copy_unit = copy_unit
         self.num_slots = num_slots
         self._device = device
-        self._stream = torch.cuda.Stream(device=device)
-        self._stream_ctx = torch.cuda.stream(self._stream)
-        self._ready = [torch.cuda.Event() for _ in range(num_slots)]
+        self._streams: Tuple[torch.cuda.Stream, ...] = (
+            tuple(streams)
+            if streams is not None
+            else (torch.cuda.Stream(device=device),)
+        )
+        self._ready = [
+            tuple(torch.cuda.Event() for _ in self._streams) for _ in range(num_slots)
+        ]
         self._consumed = [torch.cuda.Event() for _ in range(num_slots)]
         current = torch.cuda.current_stream(device)
         for ev in self._consumed:
             ev.record(current)
-        # unit -> ready event, for copies issued and not yet waited on.
-        self._pending: Dict[int, torch.cuda.Event] = {}
+        # unit -> tuple of ready events (one per copy stream), for in-flight copies.
+        self._pending: Dict[int, Tuple[torch.cuda.Event, ...]] = {}
         self._issued: List[int] = []
 
     def issue(self, unit: int) -> None:
@@ -44,27 +50,36 @@ class SlotPrefetcher:
                 "breaks), and disable decode / full graphs"
             )
         slot = unit % self.num_slots
-        # Compute has finished reading the slot's previous unit.
-        self._stream.wait_event(self._consumed[slot])
-        with self._stream_ctx:
-            self._copy_unit(unit, self._stream)
-            self._ready[slot].record(self._stream)
-        self._pending[unit] = self._ready[slot]
+        consumed = self._consumed[slot]
+        # Every copy stream waits until compute has finished reading the slot's previous unit.
+        for s in self._streams:
+            s.wait_event(consumed)
+        self._copy_unit(unit, self._streams)
+        ready = self._ready[slot]
+        for s, ev in zip(self._streams, ready):
+            ev.record(s)
+        self._pending[unit] = ready
 
     def wait(self, unit: int) -> None:
         if unit not in self._pending:
             self._issue(unit)
-        torch.cuda.current_stream(self._device).wait_event(self._pending.pop(unit))
+        current = torch.cuda.current_stream(self._device)
+        for ev in self._pending.pop(unit):
+            current.wait_event(ev)
 
     def release(self, unit: int) -> None:
         self._consumed[unit % self.num_slots].record(
             torch.cuda.current_stream(self._device)
         )
 
+    def clear_issued(self) -> None:
+        self._issued.clear()
+
     def wait_issued(self) -> None:
         issued, self._issued = self._issued, []
         current = torch.cuda.current_stream(self._device)
         for unit in issued:
-            ev = self._pending.get(unit)
-            if ev is not None:
-                current.wait_event(ev)
+            evs = self._pending.get(unit)
+            if evs is not None:
+                for ev in evs:
+                    current.wait_event(ev)

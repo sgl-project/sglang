@@ -212,39 +212,57 @@ class ShardStore:
         slot = self.slots[u % self.slots.shape[0]]
         base = self._unit_offset[u]
         es = self.slots.element_size()
-        ops = []
+        # Group copy descriptors by peer (in rotated peer order) so copy_unit can
+        # round-robin peer transfers across a shared multi-stream CE pool with direct
+        # CUDA driver calls (no PyTorch dispatch overhead on the eager hot path).
+        peer_groups: List[List[tuple]] = []
+        last_src_rank = None
         for op in self.layouts[u].copy_ops(self.group_rank):
-            src = self.peers[op.src_rank][
-                base + op.src_offset : base + op.src_offset + op.rows * op.cols
-            ]
+            if op.src_rank != last_src_rank:
+                peer_groups.append([])
+                last_src_rank = op.src_rank
+            src_ptr = self.peers[op.src_rank].data_ptr() + (base + op.src_offset) * es
+            dst_ptr = slot.data_ptr() + op.dst_offset * es
             if not op.dst_pitch:
-                ops.append(
-                    (slot[op.dst_offset : op.dst_offset + op.rows * op.cols], src)
-                )
+                nbytes = op.rows * op.cols * es
+                peer_groups[-1].append((dst_ptr, src_ptr, nbytes))
                 continue
             # Copy-engine strided copy; a torch copy into the strided view would launch a kernel.
             args = drv.CUDA_MEMCPY2D()
             args.srcMemoryType = drv.CUmemorytype.CU_MEMORYTYPE_DEVICE
-            args.srcDevice = src.data_ptr()
+            args.srcDevice = src_ptr
             args.srcPitch = op.cols * es
             args.dstMemoryType = drv.CUmemorytype.CU_MEMORYTYPE_DEVICE
-            args.dstDevice = slot[op.dst_offset :].data_ptr()
+            args.dstDevice = dst_ptr
             args.dstPitch = op.dst_pitch * es
             args.WidthInBytes = op.cols * es
             args.Height = op.rows
-            ops.append((None, args))
-        return ops
+            peer_groups[-1].append((None, args, 0))
+        return peer_groups
 
-    def copy_unit(self, u: int, stream: torch.cuda.Stream) -> None:
+    def copy_unit(
+        self, u: int, streams: Sequence[torch.cuda.Stream] | torch.cuda.Stream
+    ) -> None:
         from cuda.bindings import driver as drv
 
-        for dst, src in self._ops[u]:
-            if dst is not None:
-                dst.copy_(src, non_blocking=True)
-            else:
-                check_drv(
-                    drv.cuMemcpy2DAsync(src, stream.cuda_stream), "cuMemcpy2DAsync"
-                )
+        if isinstance(streams, torch.cuda.Stream):
+            stream_handles = (streams.cuda_stream,)
+        else:
+            stream_handles = tuple(s.cuda_stream for s in streams)
+        n_streams = len(stream_handles)
+        for peer_idx, group_ops in enumerate(self._ops[u]):
+            h = stream_handles[peer_idx % n_streams]
+            for dst_ptr, src_or_args, nbytes in group_ops:
+                if dst_ptr is not None:
+                    check_drv(
+                        drv.cuMemcpyDtoDAsync(dst_ptr, src_or_args, nbytes, h),
+                        "cuMemcpyDtoDAsync",
+                    )
+                else:
+                    check_drv(
+                        drv.cuMemcpy2DAsync(src_or_args, h),
+                        "cuMemcpy2DAsync",
+                    )
 
     def nbytes(self) -> Tuple[int, int]:
         es = self.slots.element_size()
