@@ -11,7 +11,11 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
+from sglang.test.test_utils import (
+    CustomTestCase,
+    maybe_stub_sgl_kernel,
+    run_in_child,
+)
 
 maybe_stub_sgl_kernel()
 
@@ -530,14 +534,14 @@ class TestSyncRowExchangeGloo(CustomTestCase):
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
         sock.close()
-        # Every rank would otherwise be a fresh interpreter importing the whole
-        # package before it exchanges a single row; forking the ranks from one
-        # preloaded server keeps the test cheap on a small CPU runner.
-        ctx = mp.get_context("forkserver")
-        ctx.set_forkserver_preload([__name__])
+        # Fork: a fresh interpreter per rank would import the whole package
+        # before it exchanges a single row.
+        ctx = mp.get_context("fork")
         out_q = ctx.Queue()
         procs = [
-            ctx.Process(target=_exchange_worker, args=(r, world, port, out_q))
+            ctx.Process(
+                target=run_in_child, args=(_exchange_worker, r, world, port, out_q)
+            )
             for r in range(world)
         ]
         results = {}
